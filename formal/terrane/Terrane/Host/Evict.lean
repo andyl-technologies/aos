@@ -953,6 +953,149 @@ theorem planPreferring_spec (pinned covered : κ → Bool) (limit : Nat) (q : Qu
     simp only [planPreferring, bytes_append]
     omega
 
+/-- Every item in `coveredFirst`'s victims or remaining queue came from `items`. -/
+theorem coveredFirst_mem (pinned covered : κ → Bool) :
+    ∀ (window : Nat) (items : List (Item κ)) (need : Nat) (v : Item κ),
+      v ∈ (coveredFirst pinned covered window items need).1 ∨
+        v ∈ (coveredFirst pinned covered window items need).2.1 →
+      v ∈ items
+  | 0, items, _, _, h => by
+    simp only [coveredFirst, List.not_mem_nil, false_or] at h
+    exact h
+  | _ + 1, [], _, _, h => by simp [coveredFirst] at h
+  | window + 1, i :: rest, need, v, h => by
+    simp only [coveredFirst] at h
+    split at h
+    · simp only [List.not_mem_nil, false_or] at h
+      exact h
+    · split at h
+      · rcases h with hV | hR
+        · rcases List.mem_cons.mp hV with rfl | hTl
+          · exact List.mem_cons_self
+          · exact List.mem_cons_of_mem _ (coveredFirst_mem pinned covered window rest (need - i.size) v (.inl hTl))
+        · exact List.mem_cons_of_mem _ (coveredFirst_mem pinned covered window rest (need - i.size) v (.inr hR))
+      · rcases h with hV | hR
+        · exact List.mem_cons_of_mem _ (coveredFirst_mem pinned covered window rest need v (.inl hV))
+        · rcases List.mem_cons.mp hR with rfl | hTl
+          · exact List.mem_cons_self
+          · exact List.mem_cons_of_mem _ (coveredFirst_mem pinned covered window rest need v (.inr hTl))
+
+/-- With distinct keys in `items`, `coveredFirst` partitions keys without
+duplicating any key across victims and the remaining queue. -/
+theorem coveredFirst_distinct (pinned covered : κ → Bool) :
+    ∀ (window : Nat) (items : List (Item κ)) (need : Nat),
+      (items.map (·.key)).Nodup →
+      ((coveredFirst pinned covered window items need).1.map (·.key) ++
+        (coveredFirst pinned covered window items need).2.1.map (·.key)).Nodup
+  | 0, items, _, hNodup => by simpa [coveredFirst] using hNodup
+  | _ + 1, [], _, _ => by simp [coveredFirst]
+  | window + 1, i :: rest, need, hNodup => by
+    simp only [List.map_cons, List.nodup_cons] at hNodup
+    obtain ⟨hNotInRest, hRestNodup⟩ := hNodup
+    simp only [coveredFirst]
+    split
+    · simp only [List.map_nil, List.nil_append, List.map_cons, List.nodup_cons]
+      exact ⟨hNotInRest, hRestNodup⟩
+    · split
+      · have ih := coveredFirst_distinct pinned covered window rest (need - i.size) hRestNodup
+        simp only [List.map_cons, List.cons_append, List.nodup_cons]
+        refine ⟨fun hIn => hNotInRest ?_, ih⟩
+        rcases List.mem_append.mp hIn with h1 | h2
+        · obtain ⟨v, hv, hEq⟩ := List.mem_map.mp h1
+          exact List.mem_map.mpr ⟨v, coveredFirst_mem pinned covered window rest (need - i.size) v (.inl hv), hEq⟩
+        · obtain ⟨v, hv, hEq⟩ := List.mem_map.mp h2
+          exact List.mem_map.mpr ⟨v, coveredFirst_mem pinned covered window rest (need - i.size) v (.inr hv), hEq⟩
+      · have ih := coveredFirst_distinct pinned covered window rest need hRestNodup
+        have hNotInBoth : i.key ∉ (coveredFirst pinned covered window rest need).1.map (·.key) ∧
+            i.key ∉ (coveredFirst pinned covered window rest need).2.1.map (·.key) := by
+          constructor <;> intro hIn <;>
+            (obtain ⟨v, hv, hEq⟩ := List.mem_map.mp hIn;
+             exact hNotInRest (List.mem_map.mpr ⟨v, coveredFirst_mem pinned covered window rest need v
+               (by first | exact .inl hv | exact .inr hv), hEq⟩))
+        simp only [List.map_cons, List.nodup_append, List.nodup_cons] at ih ⊢
+        refine ⟨ih.1, ⟨hNotInBoth.2, ih.2.1⟩, fun a ha b hb => ?_⟩
+        rcases List.mem_cons.mp hb with rfl | hbTl
+        · exact fun hEq => hNotInBoth.1 (hEq ▸ ha)
+        · exact ih.2.2 a ha b hbTl
+
+/-- With distinct keys in `q`, `planPreferring`'s victims are distinct and none
+of them remains in its output queues. -/
+theorem planPreferring_distinct (pinned covered : κ → Bool) (limit : Nat) (q : Queues κ)
+    (need : Nat) (distinct : q.keys.Nodup) :
+    ((planPreferring pinned covered limit q need).victims.map (·.key) ++
+      (planPreferring pinned covered limit q need).queues.keys).Nodup := by
+  unfold planPreferring
+  dsimp only
+  let a := coveredFirst pinned covered (limit / 2) q.probation need
+  let b := coveredFirst pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1)
+  let qMid : Queues κ := { q with probation := a.2.1, main := b.2.1 }
+  let p := plan pinned (limit - a.2.2 - b.2.2) qMid (need - bytes a.1 - bytes b.1)
+  simp only [Queues.keys, List.map_append, List.nodup_append] at distinct
+  obtain ⟨hProbNd, hMainNd, hDisjOrig⟩ := distinct
+  have haNd := coveredFirst_distinct pinned covered (limit / 2) q.probation need hProbNd
+  have hbNd := coveredFirst_distinct pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1) hMainNd
+  have hSubA : ∀ k ∈ a.1.map (·.key) ++ a.2.1.map (·.key), k ∈ q.probation.map (·.key) := by
+    intro k hk
+    rcases List.mem_append.mp hk with h1 | h2
+    · obtain ⟨v, hv, rfl⟩ := List.mem_map.mp h1
+      exact List.mem_map.mpr ⟨v, coveredFirst_mem pinned covered (limit / 2) q.probation need v (.inl hv), rfl⟩
+    · obtain ⟨v, hv, rfl⟩ := List.mem_map.mp h2
+      exact List.mem_map.mpr ⟨v, coveredFirst_mem pinned covered (limit / 2) q.probation need v (.inr hv), rfl⟩
+  have hSubB : ∀ k ∈ b.1.map (·.key) ++ b.2.1.map (·.key), k ∈ q.main.map (·.key) := by
+    intro k hk
+    rcases List.mem_append.mp hk with h1 | h2
+    · obtain ⟨v, hv, rfl⟩ := List.mem_map.mp h1
+      exact List.mem_map.mpr ⟨v, coveredFirst_mem pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1) v (.inl hv), rfl⟩
+    · obtain ⟨v, hv, rfl⟩ := List.mem_map.mp h2
+      exact List.mem_map.mpr ⟨v, coveredFirst_mem pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1) v (.inr hv), rfl⟩
+  have hMidNd : qMid.keys.Nodup := by
+    simp only [qMid, Queues.keys, List.map_append, List.nodup_append]
+    exact ⟨(List.nodup_append.mp haNd).2.1, (List.nodup_append.mp hbNd).2.1,
+      fun x hx y hy => hDisjOrig x (hSubA x (List.mem_append_right _ hx))
+        y (hSubB y (List.mem_append_right _ hy))⟩
+  have hpNd := plan_distinct pinned (limit - a.2.2 - b.2.2) qMid (need - bytes a.1 - bytes b.1) hMidNd
+  have hpKeys := plan_keys pinned (limit - a.2.2 - b.2.2) qMid (need - bytes a.1 - bytes b.1)
+  have haDisj := (List.nodup_append.mp haNd).2.2
+  have hbDisj := (List.nodup_append.mp hbNd).2.2
+  simp only [List.map_append, List.append_assoc, List.nodup_append] at haNd hbNd hpNd ⊢
+  refine ⟨haNd.1, ⟨hbNd.1, hpNd, fun x hx y hy => ?_⟩, fun x hx y hy => ?_⟩
+  · have hyMid : y ∈ a.2.1.map (·.key) ∨ y ∈ b.2.1.map (·.key) := by
+      have hIn := hpKeys y (by simpa [List.mem_append] using hy)
+      simpa [qMid, Queues.keys, List.mem_append] using hIn
+    rcases hyMid with hyA | hyB
+    · exact fun hEq => hDisjOrig y (hSubA y (List.mem_append_right _ hyA)) x (hSubB x (List.mem_append_left _ hx)) hEq.symm
+    · exact hbDisj x hx y hyB
+  · rcases List.mem_append.mp hy with hyB | hyP
+    · exact hDisjOrig x (hSubA x (List.mem_append_left _ hx)) y (hSubB y (List.mem_append_left _ hyB))
+    · have hyMid : y ∈ a.2.1.map (·.key) ∨ y ∈ b.2.1.map (·.key) := by
+        have hIn := hpKeys y (by simpa [List.mem_append] using hyP)
+        simpa [qMid, Queues.keys, List.mem_append] using hIn
+      rcases hyMid with hyA | hyB
+      · exact haDisj x hx y hyA
+      · exact hDisjOrig x (hSubA x (List.mem_append_left _ hx)) y (hSubB y (List.mem_append_right _ hyB))
+
+/-- Every victim chosen by `planPreferring` is an entry held in `q`, with its size. -/
+theorem planPreferring_victims_held (pinned covered : κ → Bool) (limit : Nat) (q : Queues κ)
+    (need : Nat) :
+    ∀ v ∈ (planPreferring pinned covered limit q need).victims, (v.key, v.size) ∈ q.held := by
+  unfold planPreferring
+  dsimp only
+  let a := coveredFirst pinned covered (limit / 2) q.probation need
+  let b := coveredFirst pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1)
+  let qMid : Queues κ := { q with probation := a.2.1, main := b.2.1 }
+  intro v hv
+  simp only [List.mem_append] at hv
+  simp only [Queues.held, List.mem_map, List.mem_append]
+  rcases hv with (hA | hB) | hP
+  · exact ⟨v, .inl (coveredFirst_mem pinned covered (limit / 2) q.probation need v (.inl hA)), rfl⟩
+  · exact ⟨v, .inr (coveredFirst_mem pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1) v (.inl hB)), rfl⟩
+  · have hMid := plan_victims_held pinned (limit - a.2.2 - b.2.2) qMid
+      (need - bytes a.1 - bytes b.1) v hP
+    simp only [qMid, Queues.held, List.mem_map, List.mem_append] at hMid
+    obtain ⟨w, hwA | hwB, hPair⟩ := hMid
+    · exact ⟨w, .inl (coveredFirst_mem pinned covered (limit / 2) q.probation need w (.inr hwA)), hPair⟩
+    · exact ⟨w, .inr (coveredFirst_mem pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1) w (.inr hwB)), hPair⟩
+
 /-- `planPreferring` cannot be starved by uncovered queue prefixes: whenever
 `0 < need`, at least one entry in either queue is unpinned, and `limit` is at
 least `2 * (probation.length + main.length + 1)^2`, `planPreferring` always
@@ -1158,6 +1301,111 @@ theorem plan_evictable {s : State κ} {q : Queues κ} (tracks : Tracks q s) (lim
   obtain ⟨e, member, key, size, resident⟩ :=
     tracks.resident _ (plan_victims_held _ limit q need v mem)
   exact ⟨e, member, key, size, resident, key ▸ plan_spares _ limit q need v mem⟩
+
+omit [DecidableEq κ] in
+private theorem plan_queues_held (pinned : κ → Bool) :
+    ∀ (limit : Nat) (q : Queues κ) (need : Nat) (x : κ × Nat),
+      x ∈ (plan pinned limit q need).queues.held → x ∈ q.held
+  | 0, _, _, _, hx => by simpa [plan] using hx
+  | limit + 1, q, need, x, hx => by
+    simp only [plan] at hx
+    split at hx
+    · exact hx
+    · split at hx
+      · exact hx
+      · next outcome q' found =>
+        exact (scan_spec found).held x (plan_queues_held pinned limit q' _ x hx)
+
+private theorem evictOne_preserves_other {measure : Bytes → κ} {s : State κ} {k : κ}
+    {e : Entry κ} (hMem : e ∈ s.entries) (hNe : e.key ≠ k) :
+    e ∈ (evictOne measure s k).entries ∧ (evictOne measure s k).diskCharge = s.diskCharge := by
+  unfold evictOne
+  cases hRet : apply measure s (.retire k) with
+  | none => exact ⟨hMem, rfl⟩
+  | some u =>
+    simp only [apply] at hRet
+    cases hFind : find k s.entries with
+    | none => simp [hFind] at hRet
+    | some entry =>
+      rw [hFind] at hRet
+      simp only at hRet
+      split at hRet
+      · cases hRet
+        have hInU : e ∈ update k (fun x => { x with place := .pending }) s.entries :=
+          List.mem_map.mpr ⟨e, hMem, by simp [hNe]⟩
+        let u' : State κ := { s with
+          entries := update k (fun x => { x with place := .pending }) s.entries
+          ledger := { s.ledger with
+            resident := s.ledger.resident - entry.charge s.diskCharge
+            pending := s.ledger.pending + entry.charge s.diskCharge } }
+        change e ∈ ((apply measure u' (.unlink k)).getD u').entries ∧
+          ((apply measure u' (.unlink k)).getD u').diskCharge = s.diskCharge
+        cases hUnl : apply measure u' (.unlink k) with
+        | none => exact ⟨hInU, rfl⟩
+        | some t =>
+          simp only [apply, u'] at hUnl
+          cases hFind2 : find k (update k (fun x => { x with place := .pending }) s.entries) with
+          | none => simp [hFind2] at hUnl
+          | some entry2 =>
+            rw [hFind2] at hUnl
+            simp only at hUnl
+            split at hUnl
+            · cases hUnl
+              exact ⟨List.mem_filter.mpr ⟨hInU, by simpa using hNe⟩, rfl⟩
+            · cases hUnl
+      · cases hRet
+
+private theorem evict_preserves_other {measure : Bytes → κ} :
+    ∀ (victims : List (Item κ)) {s : State κ} {e : Entry κ},
+      e ∈ s.entries → e.key ∉ victims.map (·.key) →
+      e ∈ (evict measure s victims).entries ∧ (evict measure s victims).diskCharge = s.diskCharge
+  | [], _, _, hMem, _ => ⟨hMem, rfl⟩
+  | v :: rest, s, e, hMem, hNotIn => by
+    simp only [List.map_cons, List.mem_cons, not_or] at hNotIn
+    have ⟨hMem1, hCh1⟩ := evictOne_preserves_other (measure := measure) hMem hNotIn.1
+    have ⟨hMem2, hCh2⟩ := evict_preserves_other (measure := measure) rest hMem1 hNotIn.2
+    exact ⟨hMem2, hCh2.trans hCh1⟩
+
+/-- Reserve-then-evict preserves `Tracks q' t`: the remaining queues still have
+distinct keys and every queued entry remains resident in `t` with the exact
+recorded quota charge. -/
+theorem reserveEvicting_tracks {measure : Bytes → κ} {scanLimit id amount : Nat} {s t : State κ}
+    {q q' : Queues κ} (tracks : Tracks q s)
+    (h : reserveEvicting measure scanLimit s q id amount = some (t, q')) :
+    Tracks q' t := by
+  unfold reserveEvicting at h
+  dsimp only at h
+  split at h
+  · let p := plan (pinned s) scanLimit q (s.ledger.total + amount - s.limit)
+    cases reserved : apply measure (evict measure s p.victims) (.reserve id amount) with
+    | none => simp [p, reserved] at h
+    | some u =>
+      simp only [p, reserved, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      have hNd := plan_distinct (pinned s) scanLimit q (s.ledger.total + amount - s.limit) tracks.distinct
+      have hNdParts := List.nodup_append.mp hNd
+      refine ⟨hNdParts.2.1, fun x hx => ?_⟩
+      have hxInQ : x ∈ q.held := plan_queues_held (pinned s) scanLimit q _ x hx
+      obtain ⟨e, heMem, heKey, heCharge, heRes⟩ := tracks.resident x hxInQ
+      have hxInKeys : x.1 ∈ p.queues.keys := by
+        simp only [Queues.held, List.mem_map] at hx
+        obtain ⟨item, hItem, hPair⟩ := hx
+        have hK : item.key = x.1 := (Prod.mk.inj hPair).1
+        simp only [Queues.keys, List.mem_map, List.mem_append]
+        rcases List.mem_append.mp hItem with h1 | h2
+        · exact ⟨item, .inl h1, hK⟩
+        · exact ⟨item, .inr h2, hK⟩
+      have hNotVictim : e.key ∉ p.victims.map (·.key) := by
+        rw [heKey]
+        intro hInV
+        exact hNdParts.2.2 x.1 hInV x.1 hxInKeys rfl
+      have ⟨hStillIn, hChEq⟩ := evict_preserves_other (measure := measure) p.victims heMem hNotVictim
+      simp only [apply] at reserved
+      split at reserved
+      · cases reserved
+        exact ⟨e, hStillIn, heKey, hChEq ▸ heCharge, heRes⟩
+      · cases reserved
+  · simp at h
 
 /-- Reserve-then-evict keeps the invariant, and a result records the
 reservation. A refusal is `none`: the caller's state is untouched, so no

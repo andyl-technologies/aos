@@ -407,17 +407,74 @@ quotes. -/
 def etag (seq : Nat) : Bytes :=
   0x22 :: decimal seq ++ [0x22]
 
-/-- The `seq` an entity tag denotes. Refuses anything `etag` does not write,
-weak tags included. -/
+/-- The `seq` an entity tag denotes. Refuses anything `etag` does not write
+(weak tags included), `seq = 0`, and any `seq ≥ Cbor.limit` (`2^64`). -/
 def parseEtag (text : Bytes) : Option Nat :=
-  (parseDecimal ((text.drop 1).take (text.length - 2))).filter fun seq => etag seq == text
+  (parseDecimal ((text.drop 1).take (text.length - 2))).filter fun seq =>
+    decide (0 < seq ∧ seq < Cbor.limit) && (etag seq == text)
 
-/-- An entity tag is read back. -/
-theorem parseEtag_etag (seq : Nat) : parseEtag (etag seq) = some seq := by
+/-- Every entity tag accepted by `parseEtag` has `0 < seq < Cbor.limit`. -/
+theorem parseEtag_bounds {text : Bytes} {seq : Nat} (h : parseEtag text = some seq) :
+    0 < seq ∧ seq < Cbor.limit := by
+  simp only [parseEtag, Option.filter_eq_some_iff, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.2.1
+
+/-- A positive in-range entity tag is read back. -/
+theorem parseEtag_etag {seq : Nat} (pos : 0 < seq) (small : seq < Cbor.limit) :
+    parseEtag (etag seq) = some seq := by
   have inner : ((etag seq).drop 1).take ((etag seq).length - 2) = decimal seq := by
     simp [etag]
-  simp only [parseEtag, inner, parseDecimal_decimal]
-  simp
+  simp only [parseEtag, inner, parseDecimal_decimal, Option.filter_some, pos, small, and_self,
+    decide_true, beq_self_eq_true, Bool.and_true, ↓reduceIte]
+
+/-- Prefix of an HTTP byte-range header: `bytes=`. -/
+def rangePrefix : Bytes := ascii "bytes="
+
+/-- Parses a single HTTP byte-range header `bytes=<first>-<last>` into
+`(first, length)` where `length = last - first + 1`, requiring canonical
+decimal bounds with `first ≤ last < Cbor.limit` (preventing empty ranges and
+`u64` length overflow). -/
+def parseRange (header : Bytes) : Option (Nat × Nat) :=
+  if header.take 6 = rangePrefix then
+    match (header.drop 6).span (· != 0x2D) with
+    | (firstBytes, _ :: lastBytes) =>
+      match parseDecimal firstBytes, parseDecimal lastBytes with
+      | some first, some last =>
+        if first ≤ last ∧ last < Cbor.limit then some (first, last - first + 1)
+        else none
+      | _, _ => none
+    | _ => none
+  else none
+
+/-- Every range accepted by `parseRange` is non-empty (`0 < len`) and fits
+strictly within `Cbor.limit` (`first + len ≤ Cbor.limit`). -/
+theorem parseRange_bounds {header : Bytes} {first len : Nat}
+    (parsed : parseRange header = some (first, len)) :
+    0 < len ∧ first + len ≤ Cbor.limit := by
+  unfold parseRange at parsed
+  split at parsed
+  · cases hSpan : (header.drop 6).span (· != 0x2D) with
+    | mk firstBytes tail =>
+      rw [hSpan] at parsed
+      cases tail with
+      | nil => simp at parsed
+      | cons _ lastBytes =>
+        simp only at parsed
+        cases hF : parseDecimal firstBytes with
+        | none => simp [hF] at parsed
+        | some f =>
+          cases hL : parseDecimal lastBytes with
+          | none => simp [hF, hL] at parsed
+          | some l =>
+            rw [hF, hL] at parsed
+            simp only at parsed
+            split at parsed
+            · next hOk =>
+              simp only [Option.some.injEq, Prod.mk.injEq] at parsed
+              obtain ⟨rfl, rfl⟩ := parsed
+              omega
+            · cases parsed
+  · cases parsed
 
 /-! ## Domains in URLs -/
 
@@ -556,8 +613,10 @@ def Route.wellFormed : Route → Bool
   | .has domain | .presign domain => validDomain domain
   | .packGet domain pack | .packPut domain pack | .index domain pack =>
     validDomain domain && pack.bytes.length == 32
-  | .refGet domain name | .refPut domain name | .log domain name _ =>
+  | .refGet domain name | .refPut domain name =>
     validDomain domain && name.valid
+  | .log domain name start =>
+    validDomain domain && name.valid && decide (start < Cbor.limit)
   | .refList domain pre => validDomain domain && pre.all validUtf8Name
 
 /-- The method of a route. -/
@@ -603,9 +662,20 @@ def parsePrefix (query : Bytes) : Option Path :=
     | none => none
   else none
 
-/-- The first `seq` a log read's query names. -/
+/-- The first `seq` a log read's query names (bounded strictly below `Cbor.limit`). -/
 def parseStart (query : Bytes) : Option Nat :=
-  if query.take 5 = startKey then parseDecimal (query.drop 5) else none
+  if query.take 5 = startKey then
+    (parseDecimal (query.drop 5)).filter fun n => decide (n < Cbor.limit)
+  else none
+
+/-- Every start `seq` accepted by `parseStart` is strictly below `Cbor.limit`. -/
+theorem parseStart_lt_limit {query : Bytes} {start : Nat} (h : parseStart query = some start) :
+    start < Cbor.limit := by
+  unfold parseStart at h
+  split at h
+  · simp only [Option.filter_eq_some_iff, decide_eq_true_eq] at h
+    exact h.2
+  · cases h
 
 /-- The route of the last component under `packs`: an identifier for the
 pack, or an identifier followed by `.idx` for its index. -/
@@ -716,7 +786,7 @@ theorem Route.components_clean {route : Route} (wf : route.wellFormed = true) :
     exact under wf.1 (.cons (collection _) (.cons (by simp [idText_no_slash, suffix]) .nil))
   case refGet => exact under wf.1 (.cons (collection _) (refPath_no_slash wf.2))
   case refPut => exact under wf.1 (.cons (collection _) (refPath_no_slash wf.2))
-  case log => exact under wf.1 (.cons (collection _) (refPath_no_slash wf.2))
+  case log => exact under wf.1.1 (.cons (collection _) (refPath_no_slash wf.1.2))
 
 /-- Below `v1`, a valid domain's components and a collection are read as
 that domain's resource: the URL's domain is read by the reader of store
@@ -805,12 +875,13 @@ theorem parse_render {route : Route} (wf : route.wellFormed = true) :
     simp only [Route.components, route_domain _ _ wf.1]
     simp [Route.method, Route.query, resource, parsePrefix_query wf.2]
   case log domain name start =>
+    simp only [decide_eq_true_eq] at wf
     have named : Refs.Name.parse (Refs.join (refPath name)) = some name :=
-      Refs.Name.parse_render wf.2
+      Refs.Name.parse_render wf.1.2
     have length : startKey.length = 5 := by decide
-    simp only [Route.components, route_domain _ _ wf.1]
+    simp only [Route.components, route_domain _ _ wf.1.1]
     simp [Route.method, Route.query, resource, named, parseStart, List.take_left' length,
-      List.drop_left' length, parseDecimal_decimal]
+      List.drop_left' length, parseDecimal_decimal, wf.2]
 
 /-- No two well-formed routes render alike: the method, path, and query
 determine the route. -/
@@ -897,7 +968,8 @@ theorem resource_wellFormed {method : Method} {query : Bytes} {domain : Domain}
   case logs =>
     split at read
     · obtain ⟨start, parsed, rfl⟩ := Option.map_eq_some_iff.mp read
-      simp [Route.wellFormed, valid, (Refs.Name.render_parse (by assumption)).1]
+      simp [Route.wellFormed, valid, (Refs.Name.render_parse (by assumption)).1,
+        parseStart_lt_limit parsed]
     · cases read
 
 /-- Every name in a parsed route passed its validator: the domain, the ref
@@ -1008,11 +1080,18 @@ def Condition.ifNoneMatch : Condition → Option Bytes
   | .create => some anyTag
   | .swap _ => none
 
-/-- A condition is read back from its headers. -/
-theorem Condition.parse_headers (condition : Condition) :
+/-- Whether a ref-write condition has an in-range positive `seq` (when `.swap`). -/
+def Condition.wellFormed : Condition → Prop
+  | .create => True
+  | .swap seq => 0 < seq ∧ seq < Cbor.limit
+
+/-- A well-formed condition is read back from its headers. -/
+theorem Condition.parse_headers {condition : Condition} (wf : condition.wellFormed) :
     Condition.parse condition.ifMatch condition.ifNoneMatch = some condition := by
-  cases condition <;>
-    simp [Condition.parse, Condition.ifMatch, Condition.ifNoneMatch, parseEtag_etag]
+  cases condition with
+  | create => simp [Condition.parse, Condition.ifMatch, Condition.ifNoneMatch]
+  | swap seq =>
+    simp [Condition.parse, Condition.ifMatch, Condition.ifNoneMatch, parseEtag_etag wf.1 wf.2]
 
 /-- A ref PUT with neither header states no condition. -/
 theorem Condition.parse_neither : Condition.parse none none = none := rfl

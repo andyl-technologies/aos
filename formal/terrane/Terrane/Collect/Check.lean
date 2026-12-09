@@ -61,7 +61,7 @@ inductive Refusal where
   | noMarkStarted
   /-- MarkEnd: Phase 1 ref snapshot exceeded `Timing.markBudget`. -/
   | markBudgetExceeded
-  /-- Tombstone: the current mark was taken before the pack was born. -/
+  /-- Tombstone: the current mark was taken before the pack's grace window expired (`p.born + tm.grace ≤ m.taken` failed). -/
   | staleMark
   /-- No pack has this identifier. -/
   | noSuchPack
