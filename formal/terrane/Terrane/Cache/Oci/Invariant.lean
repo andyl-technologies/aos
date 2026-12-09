@@ -695,11 +695,11 @@ def checkRepo (contents : Contents) (blob : Bytes → Option Bytes) (repo : Node
       | some subj =>
         (bytesOf contents (Tree.find entry.1 (dirAt repo [manifestsDir]))).isSome &&
           (parseDigest subj).isSome && decide (subj ≠ entry.1)
-      | none => true) &&
+      | none => false) &&
     ((dirAt repo [mediaTypesDir]).all fun entry =>
       match bytesOf contents (some entry.2) with
       | some _ => (bytesOf contents (Tree.find entry.1 (dirAt repo [manifestsDir]))).isSome
-      | none => true)
+      | none => false)
 
 /-- Decides well-formedness from the tree and the content store alone: the
 tree is canonical, every readable blob is named by its SHA-256, and every

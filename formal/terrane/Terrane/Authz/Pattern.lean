@@ -17,7 +17,9 @@ In text a pattern is its components joined by `/`, with `**` last when the
 flag is set: `heads/main`, `heads/pr/*`, `heads/**`, `**`. A literal
 component is a valid entry name other than `*` and `**`, so the text of a
 pattern determines the pattern and the pattern determines its text
-(`parse_render`, `render_parse`). A token carries patterns in this text.
+(`parse_render`, `render_parse`). Human-facing configuration and CLI surfaces
+carry patterns in this text; wire tokens (`Format.Token`) encode patterns
+structurally as CBOR arrays of segments plus the `rest` flag.
 
 An implementer must: reject pattern text that `Pattern.parse` rejects (an
 empty component, an invalid name, `**` anywhere but last); match by
