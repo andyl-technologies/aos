@@ -435,6 +435,77 @@ theorem lookup_unplace_other {path other : Path} (tree : Node) (notBelow : ¬ pa
             · simp [same]
           · rfl
 
+private theorem insert_find_eq {entries : List (Bytes × Node)} {name : Bytes} {node : Node}
+    (hSorted : entries.Pairwise (fun a b => a.1 < b.1))
+    (hFind : Tree.find name entries = some node) :
+    Tree.insert name node entries = entries := by
+  induction entries with
+  | nil => simp [Tree.find] at hFind
+  | cons entry tail ih =>
+    obtain ⟨hHeadLt, hTailPair⟩ := List.pairwise_cons.mp hSorted
+    simp only [Tree.find] at hFind
+    simp only [Tree.insert]
+    split at hFind
+    · next hEq =>
+      have hVal : entry.2 = node := Option.some.inj hFind
+      have hNotLt : ¬ (name < entry.1) := by rw [← hEq]; exact List.lt_irrefl _
+      have hPairEq : (name, node) = entry := by
+        cases entry; simp only [Prod.mk.injEq]; exact ⟨hEq.symm, hVal.symm⟩
+      split
+      · next hLt => exact absurd hLt hNotLt
+      · split
+        · rw [hPairEq]
+        · next hNe2 => exact absurd hEq.symm hNe2
+    · next hNe =>
+      have hMem := Tree.mem_of_find hFind
+      have hLt : entry.1 < name := hHeadLt (name, node) hMem
+      have hNotLt : ¬ (name < entry.1) := fun h => List.lt_irrefl _ (List.lt_trans hLt h)
+      have hNeSymm : name ≠ entry.1 := fun h => hNe h.symm
+      simp only [hNotLt, ↓reduceIte, hNeSymm]
+      rw [ih hTailPair hFind]
+
+/-- `unplace` through an arbitrary-depth proper prefix `pref` that lands on a
+non-directory (`.file` or `.symlink`) leaves a canonical tree completely intact,
+never overwriting a file or symlink at `pref` with an empty directory when
+unplacing a nonexistent child path `pref ++ rest` (`rest ≠ []`). -/
+theorem unplace_leaves_prefix_non_dir_intact {tree : Node} (canon : Canonical tree)
+    {pref rest : Path} {node : Node}
+    (hNonDir : ∀ entries, node ≠ .dir entries)
+    (hFound : Tree.lookup tree pref = some node)
+    (hRest : rest ≠ []) :
+    unplace (pref ++ rest) tree = tree := by
+  induction pref generalizing tree with
+  | nil =>
+    simp only [List.nil_append]
+    simp only [Tree.lookup, Option.some.injEq] at hFound
+    subst hFound
+    cases tree with
+    | dir entries => exact absurd rfl (hNonDir entries)
+    | file _ _ _ =>
+      cases rest with
+      | nil => exact absurd rfl hRest
+      | cons _ _ => rfl
+    | symlink _ =>
+      cases rest with
+      | nil => exact absurd rfl hRest
+      | cons _ _ => rfl
+  | cons name more ih =>
+    cases tree with
+    | file _ _ _ => rfl
+    | symlink _ => rfl
+    | dir entries =>
+      simp only [List.cons_append]
+      have hTailNe : more ++ rest ≠ [] := fun h => hRest (List.append_eq_nil_iff.mp h).2
+      simp only [Tree.lookup, Tree.child] at hFound
+      cases hFind : Tree.find name entries with
+      | none => simp [hFind] at hFound
+      | some child =>
+        rw [hFind] at hFound
+        have hChildCanon : Canonical child := canon.find hFind
+        have hChildUnplace : unplace (more ++ rest) child = child := ih hChildCanon hFound
+        simp only [unplace, hTailNe, ↓reduceIte, hFind, hChildUnplace]
+        rw [insert_find_eq canon.sorted hFind]
+
 /-- `unplace` through a prefix that lands on a `.file` leaves a canonical tree
 completely intact, never overwriting a file at `a` with an empty directory when
 unplacing a nonexistent child path `a/b`. -/
@@ -442,50 +513,9 @@ theorem unplace_leaves_prefix_file_intact {tree : Node} (canon : Canonical tree)
     (name : Bytes) (rest : Path) (executable : Bool) (size : Nat) (content : ContentRef)
     (hFile : Tree.lookup tree [name] = some (.file executable size content))
     (hRest : rest ≠ []) :
-    unplace (name :: rest) tree = tree := by
-  cases tree with
-  | file _ _ _ => rfl
-  | symlink _ => rfl
-  | dir entries =>
-    have hFind : Tree.find name entries = some (.file executable size content) := by
-      simpa [lookup_one] using hFile
-    have hUnplaceFile : unplace rest (.file executable size content) = .file executable size content := by
-      cases rest with
-      | nil => exact absurd rfl hRest
-      | cons _ _ => rfl
-    simp only [unplace, hRest, ↓reduceIte, hFind, hUnplaceFile]
-    have hSorted := (canonical_dirAt canon []).sorted
-    have hInsert : ∀ (es : List (Bytes × Node)),
-        es.Pairwise (fun a b => a.1 < b.1) →
-        Tree.find name es = some (.file executable size content) →
-        Tree.insert name (.file executable size content) es = es := by
-      intro es
-      induction es with
-      | nil => intro _ h; simp [Tree.find] at h
-      | cons entry tail ih =>
-        intro hPair hF
-        obtain ⟨hHeadLt, hTailPair⟩ := List.pairwise_cons.mp hPair
-        simp only [Tree.find] at hF
-        simp only [Tree.insert]
-        split at hF
-        · next hEq =>
-          have hVal : entry.2 = .file executable size content := Option.some.inj hF
-          have hNotLt : ¬ (name < entry.1) := by rw [← hEq]; exact List.lt_irrefl _
-          have hPairEq : (name, Node.file executable size content) = entry := by
-            cases entry; simp only [Prod.mk.injEq]; exact ⟨hEq.symm, hVal.symm⟩
-          split
-          · next hLt => exact absurd hLt hNotLt
-          · split
-            · rw [hPairEq]
-            · next hNe2 => exact absurd hEq.symm hNe2
-        · next hNe =>
-          have hMem := Tree.mem_of_find hF
-          have hLt : entry.1 < name := hHeadLt (name, .file executable size content) hMem
-          have hNotLt : ¬ (name < entry.1) := fun h => List.lt_irrefl _ (List.lt_trans hLt h)
-          have hNeSymm : name ≠ entry.1 := fun h => hNe h.symm
-          simp only [hNotLt, ↓reduceIte, hNeSymm]
-          rw [ih hTailPair hF]
-    rw [hInsert entries hSorted hFind]
+    unplace (name :: rest) tree = tree :=
+  unplace_leaves_prefix_non_dir_intact canon (pref := [name]) (rest := rest)
+    (fun _ h => by cases h) hFile hRest
 
 /-- `place` with valid names and a canonical node keeps a tree canonical. -/
 theorem canonical_place {path : Path} {node tree : Node} (canon : Canonical tree)

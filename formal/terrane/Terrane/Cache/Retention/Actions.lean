@@ -269,11 +269,17 @@ theorem cleanPath_entry {contents : Contents} {tree : Node} {version key : Bytes
     · cases present
   refine decide_eq_true ⟨List.cons_ne_nil _ _, fun name mem => ?_⟩
   rcases List.mem_cons.mp mem with rfl | inKey
-  · refine ⟨?_, fun slash => ?_, validHash_clean valid⟩
+  · refine ⟨?_, fun slash => ?_, validHash_clean valid, fun nul => ?_, fun cr => ?_⟩
     · intro empty
       simp [validHash, empty] at valid
     · simp only [validHash, Bool.and_eq_true, List.all_eq_true] at valid
       exact (isHex_clean (valid.2 _ slash)).1 rfl
+    · simp only [validHash, Bool.and_eq_true, List.all_eq_true] at valid
+      have hHex := valid.2 _ nul
+      revert hHex; decide
+    · simp only [validHash, Bool.and_eq_true, List.all_eq_true] at valid
+      have hHex := valid.2 _ cr
+      revert hHex; decide
   · exact Actions.keyPath_clean (Actions.normalizeKey key) name inKey
 
 /-- Every entry of the published tree has the stamp it had before. `after` is
@@ -305,23 +311,41 @@ theorem actions_commit_stamp {contents : Contents} {age now : Nat} {added : Path
   have canonSwept : Canonical (actionsRetain contents age now side added tree).2 :=
     retain_wellFormed (Actions.lawful contents) actionsDelete _ _ canon
   have listed := actions_complete contents canonSwept ⟨version, key, norm⟩ swept
+  have sideBounded : ∀ row ∈ side, row.time < Cbor.limit :=
+    fun row hr => (sideOf_clean readable row hr).2.2
+  have hStampLt : stamp side added (Actions.entryPath version key) < Cbor.limit := by
+    unfold stamp
+    cases hA : added (Actions.entryPath version key) with
+    | some t => exact addedBounded _ t hA
+    | none =>
+      have hTime : ∀ (s : Side), (∀ r ∈ s, r.time < Cbor.limit) →
+          timeOf true s (Actions.entryPath version key) < Cbor.limit := by
+        intro s
+        induction s with
+        | nil => intro _; simp only [timeOf]; decide
+        | cons r rs ih =>
+          intro hB
+          simp only [timeOf]
+          split
+          · exact Nat.max_lt.mpr ⟨hB r List.mem_cons_self, ih fun x hx => hB x (List.mem_cons_of_mem _ hx)⟩
+          · exact ih fun x hx => hB x (List.mem_cons_of_mem _ hx)
+      exact hTime side sideBounded
   have survives : Actions.entryPath version key ∈
       ((actionsEntries contents
         (actionsRetain contents age now side added tree).2).map
-          actionsPath).filter cleanPath :=
+          actionsPath).filter (fun p => cleanPath p && decide (stamp side added p < Cbor.limit)) :=
     List.mem_filter.mpr ⟨List.mem_map.mpr ⟨⟨version, key, norm⟩, listed, rfl⟩,
-      cleanPath_entry swept⟩
-  have sideBounded : ∀ row ∈ side, row.time < Cbor.limit :=
-    fun row hr => (sideOf_clean readable row hr).2.2
+      by simp [cleanPath_entry swept, hStampLt]⟩
   simp only [actionsCommit, readable, Option.map_some, Option.some.injEq,
     Prod.mk.injEq] at committed
   rw [← committed.2]
   refine ⟨fun k => stamp side added (Actions.entryPath version k),
     fun k => stamp (squash side added (((actionsEntries contents
-      (actionsRetain contents age now side added tree).2).map actionsPath).filter cleanPath))
+      (actionsRetain contents age now side added tree).2).map actionsPath).filter
+        (fun p => cleanPath p && decide (stamp side added p < Cbor.limit))))
       after (Actions.entryPath version k),
     by simp [stampOf, readable],
-    by simp [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded addedBounded], ?_⟩
+    by simp [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded], ?_⟩
   exact squash_stamp side added survives first
 
 /-- A lookup is not disturbed by a retention commit. If it answered with an
@@ -352,17 +376,18 @@ theorem actions_commit_lookup {contents : Contents} {age now : Nat} {added : Pat
     simp only [actionsCommit, readable, Option.map_some, Option.some.injEq,
       Prod.mk.injEq] at committed
     refine ⟨fun k => stamp (squash side added (((actionsEntries contents
-        (actionsRetain contents age now side added tree).2).map actionsPath).filter cleanPath))
+        (actionsRetain contents age now side added tree).2).map actionsPath).filter
+          (fun p => cleanPath p && decide (stamp side added p < Cbor.limit))))
         after (Actions.entryPath version k), ?_, fun other present => ?_⟩
     · rw [← committed.2]
-      simp [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded addedBounded]
+      simp [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded]
     · have hComm' : actionsCommit contents age now added tree = some (removed, published) := by
         simp [actionsCommit, readable, committed.1, committed.2]
       obtain ⟨sB, sA, hsB, hsA, hEq⟩ :=
         actions_commit_stamp canon readable addedBounded hComm' (first other) present
       simp only [stampOf, readable, Option.map_some, Option.some.injEq] at hsB
       rw [← committed.2] at hsA
-      simp only [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded addedBounded,
+      simp only [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded,
         Option.map_some, Option.some.injEq] at hsA
       rw [hsA, hsB]
       exact hEq

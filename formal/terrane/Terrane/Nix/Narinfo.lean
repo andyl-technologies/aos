@@ -75,8 +75,10 @@ thing: the served narinfo holds exactly the `Sig` lines of the stored one,
 byte for byte and in order (`signatures_rewrite`).
 
 A signature is added to a stored narinfo with `addSignature`, which appends
-one `Sig` line and changes nothing else. The cache accepts a line that is
-not empty, holds no newline, and holds a `:` (`validSignature`).
+one `Sig` line and changes nothing else. The cache accepts a line whose key
+name before the single `:` is non-empty printable non-whitespace ASCII
+(`0x21..0x7E`) and whose body after `:` is non-empty base64 (`A-Z`, `a-z`,
+`0-9`, `+`, `/`, `=`) (`validSignature`).
 
 ## Theorems
 
@@ -952,19 +954,27 @@ it keeps them and never verifies one. -/
 theorem signatures_rewrite (lines : List Line) : values keySig (rewrite lines) = values keySig lines :=
   values_rewrite (by decide) lines
 
-/-- Whether `b` is allowed in a `Sig` value: printable non-whitespace ASCII
+/-- Whether `b` is a valid base64 character (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`). -/
+def validBase64Byte (b : UInt8) : Bool :=
+  (0x41 ≤ b && b ≤ 0x5A) || (0x61 ≤ b && b ≤ 0x7A) || (0x30 ≤ b && b ≤ 0x39) ||
+    b == 0x2B || b == 0x2F || b == 0x3D
+
+/-- Whether `b` is allowed in a `Sig` key name: printable non-whitespace ASCII
 (`0x21..0x7E`), rejecting spaces, control bytes (`< 0x21`), and DEL (`0x7F`). -/
 def validSigByte (b : UInt8) : Bool :=
   0x21 ≤ b && b ≤ 0x7E
 
-/-- Whether a signature may be added: holds a non-empty key name before the
-first `:`, a non-empty signature body after it, and only printable
-non-whitespace ASCII bytes (`0x21..0x7E`). The cache checks this much so the
-narinfo stays well formed; it does not check the cryptographic signature. -/
+/-- Whether a signature may be added: holds a non-empty key name of printable
+non-whitespace ASCII (`0x21..0x7E`) before the single `:`, followed by a
+non-empty base64 body (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`). Rejects multiple
+colons (`foo::`, `a:b:c`), spaces, control bytes, and non-base64 bytes. The
+cache checks this much so the narinfo stays well formed; it does not verify the
+cryptographic signature. -/
 def validSignature (signature : Bytes) : Bool :=
   signature.all validSigByte &&
     match signature.span (· != colon) with
-    | (keyName, _ :: sigBody) => !keyName.isEmpty && !sigBody.isEmpty
+    | (keyName, _ :: sigBody) =>
+      !keyName.isEmpty && !sigBody.isEmpty && sigBody.all validBase64Byte
     | _ => false
 
 /-- A signature that may be added is a clean narinfo value (holds no NUL, CR,

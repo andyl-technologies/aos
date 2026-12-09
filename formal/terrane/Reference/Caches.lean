@@ -549,7 +549,27 @@ def run (j : Json) : Except String Json := do
   match ← j.getObjValAs? String "surface" with
   | "reapi" =>
     if !Reapi.check contents tree then return notWellFormed
-    match reapiCommit contents age now (fun path => List.lookup path added) tree with
+    let table ← listFieldOr j "outputs" fun entry => do
+      return (← textField entry "result", ← listField entry "digests" ReapiCommand.digestFromJson)
+    let treeOutTable ← listFieldOr j "treeOutputs" fun entry => do
+      return (← textField entry "result",
+        (⟨← listFieldOr entry "directBlobs" ReapiCommand.digestFromJson,
+          ← listFieldOr entry "outputTrees" ReapiCommand.digestFromJson⟩ : Reapi.ActionOutputs))
+    let childTable ← listFieldOr j "treeChildren" fun entry => do
+      return (← textField entry "bytes", ← listField entry "digests" ReapiCommand.digestFromJson)
+    let depth ←
+      match j.getObjVal? "treeDepth" with
+      | .ok v => v.getNat?
+      | .error _ => pure 4
+    let transitiveOutputs : Reapi.Store → Bytes → List Reapi.BlobDigest :=
+      if treeOutTable.isEmpty then
+        if table.isEmpty then fun _ _ => []
+        else fun _ result => (table.lookup result).getD []
+      else
+        let direct := fun result => (treeOutTable.lookup result).getD ⟨[], []⟩
+        let children := fun bytes => (childTable.lookup bytes).getD []
+        fun store result => (Reapi.transitiveOutputs store direct children depth result).getD []
+    match reapiCommit contents age now (fun path => List.lookup path added) tree transitiveOutputs with
     | some (removed, final) => return answer (removed.map (·.path)) final
     | none => return corruptSide
   | "oci" =>
