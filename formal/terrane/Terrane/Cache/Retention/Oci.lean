@@ -451,7 +451,13 @@ theorem mem_ociManifestPairs_iff {contents : Contents} {tree : Node} {repo diges
 /-- One closure step predicate: `p = (repo, digest)` stays live if it is
 already in `live`, referenced as a child manifest (`manifestRefs`) by a live
 manifest in `repo`, or is an OCI v1.1 referrer whose `subject` is live in
-`repo`. -/
+`repo`.
+
+Note on directionality: liveness propagates unidirectionally from live subjects
+to their OCI v1.1 referrers (`subject → referrer`); an expired subject is not
+revived by a live referrer. This matches OCI Distribution Spec v1.1 (which
+permits referrers whose subject has been deleted) while preserving
+`Oci.WellFormed` and retention idempotency (`oci_retain_twice`). -/
 def ociLivePred (reg : Oci.Registry) (live : List (Bytes × Bytes)) (p : Bytes × Bytes) : Bool :=
   live.contains p ||
     live.any (fun q => q.1 == p.1 && (reg.manifestRefs p.1 q.2).contains p.2) ||
@@ -470,8 +476,9 @@ def ociLiveClosureAux (reg : Oci.Registry) (all : List (Bytes × Bytes)) :
   | k + 1, live => ociLiveClosureAux reg all k (ociLiveStep reg all live)
 
 /-- The fixed-point set of live manifests in `tree`: all non-expired manifests,
-closed transitively under forward `manifestRefs` (index -> child) and reverse
-OCI v1.1 `subject` edges (live subject -> referrer). -/
+closed transitively under forward `manifestRefs` (index → child) and
+unidirectional reverse OCI v1.1 `subject` edges (live subject → referrer; an
+expired subject is not revived by a live referrer). -/
 def ociLiveManifests (contents : Contents) (isExpired : OciEntry → Bool) (tree : Node) :
     List (Bytes × Bytes) :=
   let reg := Oci.project contents tree

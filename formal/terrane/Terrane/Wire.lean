@@ -432,25 +432,26 @@ def rangePrefix : Bytes := ascii "bytes="
 
 /-- Parses a single HTTP byte-range header `bytes=<first>-<last>` into
 `(first, length)` where `length = last - first + 1`, requiring canonical
-decimal bounds with `first ≤ last < Cbor.limit` (preventing empty ranges and
-`u64` length overflow). -/
+decimal bounds with `first ≤ last` and `last + 1 < Cbor.limit` (i.e.
+`last < Cbor.limit - 1`, preventing empty ranges, `u64` length overflow on
+`bytes=0-18446744073709551615`, and `first + len = Cbor.limit` violations). -/
 def parseRange (header : Bytes) : Option (Nat × Nat) :=
   if header.take 6 = rangePrefix then
     match (header.drop 6).span (· != 0x2D) with
     | (firstBytes, _ :: lastBytes) =>
       match parseDecimal firstBytes, parseDecimal lastBytes with
       | some first, some last =>
-        if first ≤ last ∧ last < Cbor.limit then some (first, last - first + 1)
+        if first ≤ last ∧ last + 1 < Cbor.limit then some (first, last - first + 1)
         else none
       | _, _ => none
     | _ => none
   else none
 
-/-- Every range accepted by `parseRange` is non-empty (`0 < len`) and fits
-strictly within `Cbor.limit` (`first + len ≤ Cbor.limit`). -/
+/-- Every range accepted by `parseRange` is non-empty (`0 < len`) and satisfies
+the strict `u64` endpoint bound `first + len < Cbor.limit`. -/
 theorem parseRange_bounds {header : Bytes} {first len : Nat}
     (parsed : parseRange header = some (first, len)) :
-    0 < len ∧ first + len ≤ Cbor.limit := by
+    0 < len ∧ first + len < Cbor.limit := by
   unfold parseRange at parsed
   split at parsed
   · cases hSpan : (header.drop 6).span (· != 0x2D) with
@@ -475,6 +476,31 @@ theorem parseRange_bounds {header : Bytes} {first len : Nat}
               omega
             · cases parsed
   · cases parsed
+
+/-- `parseRange` rejects `bytes=0-18446744073709551615` (`last = u64::MAX =
+Cbor.limit - 1`), whose length `2^64` would overflow `u64`. -/
+theorem parseRange_rejects_u64_max :
+    parseRange (ascii "bytes=0-18446744073709551615") = none := by
+  have hTake : (ascii "bytes=0-18446744073709551615").take 6 = rangePrefix := by decide
+  have hSpan : ((ascii "bytes=0-18446744073709551615").drop 6).span (· != 0x2D) =
+      (ascii "0", 0x2D :: ascii "18446744073709551615") := by decide
+  have hReadLast : readDigits (ascii "18446744073709551615") 0 = some (Cbor.limit - 1) := by decide
+  have hLast : parseDecimal (ascii "18446744073709551615") = none ∨
+      parseDecimal (ascii "18446744073709551615") = some (Cbor.limit - 1) := by
+    unfold parseDecimal
+    rw [hReadLast]
+    simp only [Option.filter_some]
+    split <;> simp
+  simp only [parseRange, hTake, ↓reduceIte, hSpan]
+  rcases hLast with hNone | hSome
+  · cases parseDecimal (ascii "0") <;> simp [hNone]
+  · cases parseDecimal (ascii "0") with
+    | none => simp
+    | some f =>
+      have hOverflow : ¬ (f ≤ Cbor.limit - 1 ∧ Cbor.limit - 1 + 1 < Cbor.limit) := by
+        have hPos : 0 < Cbor.limit := by simp [Cbor.limit]
+        omega
+      simp [hSome, hOverflow]
 
 /-! ## Domains in URLs -/
 
