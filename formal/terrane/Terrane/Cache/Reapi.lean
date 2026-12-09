@@ -704,6 +704,218 @@ theorem expandTrees_depth_zero_fails {store : Store} {children : Bytes → List 
       cases hR'
       exact absurd (hSub child hChild) (by simp)
 
+/-! ### Fallible protobuf decoding (fail-closed transitive outputs) -/
+
+/-- Expands one frontier level with a fallible `Tree`/`Directory` protobuf
+decoder `children`, failing closed (`none`) if any frontier blob is unreadable
+OR its protobuf bytes fail to decode (`children bytes = none`). -/
+def expandFrontierChecked (store : Store) (children : Bytes → Option (List BlobDigest)) :
+    List BlobDigest → Option (List BlobDigest)
+  | [] => some []
+  | d :: rest =>
+    match readBlob store d with
+    | none => none
+    | some bytes =>
+      match children bytes, expandFrontierChecked store children rest with
+      | some cs, some more => some (cs ++ more)
+      | _, _ => none
+
+/-- Expands a frontier of `Tree`/`Directory` proto digests up to `depth` levels
+with a fallible decoder `children`, failing closed (`none`) if any reachable
+blob is unreadable, fails protobuf decoding, or still has children at `depth = 0`. -/
+def expandTreesChecked (store : Store) (children : Bytes → Option (List BlobDigest)) :
+    Nat → List BlobDigest → Option (List BlobDigest)
+  | 0, frontier =>
+    match expandFrontierChecked store children frontier with
+    | some [] => some frontier
+    | _ => none
+  | depth + 1, frontier =>
+    match expandFrontierChecked store children frontier with
+    | none => none
+    | some next =>
+      (expandTreesChecked store children depth next).map (frontier ++ ·)
+
+/-- Fallible-decoder transitive CAS digests required by an `ActionResult`:
+fails closed (`none`) if decoding the `ActionResult` fails (`direct result = none`),
+or if any reachable `output_directories` `Tree`/`Directory` blob is unreadable,
+corrupt (`children bytes = none`), or exceeds `depth`. -/
+def transitiveOutputsChecked (store : Store) (direct : Bytes → Option ActionOutputs)
+    (children : Bytes → Option (List BlobDigest)) (depth : Nat) (result : Bytes) :
+    Option (List BlobDigest) :=
+  match direct result with
+  | none => none
+  | some out =>
+    (expandTreesChecked store children depth out.outputTrees).map (out.directBlobs ++ ·)
+
+/-- Transitive reachability of CAS blobs through validly decoded
+`output_directories` trees under a fallible decoder `children`. -/
+inductive ReachableOutputChecked (store : Store) (children : Bytes → Option (List BlobDigest))
+    (roots : List BlobDigest) : BlobDigest → Prop where
+  | root {d : BlobDigest} : d ∈ roots → ReachableOutputChecked store children roots d
+  | step {p child : BlobDigest} {bytes : Bytes} {cs : List BlobDigest} :
+      ReachableOutputChecked store children roots p →
+      readBlob store p = some bytes →
+      children bytes = some cs →
+      child ∈ cs →
+      ReachableOutputChecked store children roots child
+
+private theorem expandFrontierChecked_spec {store : Store}
+    {children : Bytes → Option (List BlobDigest)} {frontier next : List BlobDigest}
+    (h : expandFrontierChecked store children frontier = some next) :
+    ∀ d ∈ frontier, ∃ bytes cs, readBlob store d = some bytes ∧
+      children bytes = some cs ∧ ∀ c ∈ cs, c ∈ next := by
+  induction frontier generalizing next with
+  | nil => intro _ hd; cases hd
+  | cons d rest ih =>
+    unfold expandFrontierChecked at h
+    cases hRead : readBlob store d with
+    | none => simp [hRead] at h
+    | some bytes =>
+      rw [hRead] at h
+      simp only at h
+      cases hCh : children bytes with
+      | none => simp [hCh] at h
+      | some cs =>
+        cases hRest : expandFrontierChecked store children rest with
+        | none => simp [hCh, hRest] at h
+        | some more =>
+          simp only [hCh, hRest, Option.some.injEq] at h
+          subst h
+          intro x hx
+          rcases List.mem_cons.mp hx with rfl | hInRest
+          · exact ⟨bytes, cs, hRead, hCh, fun c hc => List.mem_append_left _ hc⟩
+          · obtain ⟨b', cs', hR', hC', hSub⟩ := ih hRest x hInRest
+            exact ⟨b', cs', hR', hC', fun c hc => List.mem_append_right _ (hSub c hc)⟩
+
+/-- If `expandTreesChecked` succeeds with `some acc`, then every blob
+transitively reachable from `frontier` is in `acc`, readable in `store`, and
+validly decoded by `children`. -/
+theorem expandTreesChecked_complete {store : Store}
+    {children : Bytes → Option (List BlobDigest)} {depth : Nat}
+    {frontier acc : List BlobDigest}
+    (h : expandTreesChecked store children depth frontier = some acc) :
+    (∀ d ∈ frontier, d ∈ acc) ∧
+      ∀ d, ReachableOutputChecked store children frontier d →
+        d ∈ acc ∧ ∃ bytes cs, readBlob store d = some bytes ∧ children bytes = some cs := by
+  induction depth generalizing frontier acc with
+  | zero =>
+    unfold expandTreesChecked at h
+    cases hFront : expandFrontierChecked store children frontier with
+    | none => simp [hFront] at h
+    | some next =>
+      cases next with
+      | cons _ _ => simp [hFront] at h
+      | nil =>
+        simp only [hFront, Option.some.injEq] at h
+        subst h
+        have hRead := expandFrontierChecked_spec hFront
+        refine ⟨fun _ hd => hd, fun d hReach => ?_⟩
+        induction hReach with
+        | root hd =>
+          obtain ⟨bytes, cs, hR, hC, _⟩ := hRead _ hd
+          exact ⟨hd, bytes, cs, hR, hC⟩
+        | step _ hReadP hChP hChild ih =>
+          obtain ⟨bytes, cs', hR, hC, hEmpty⟩ := hRead _ ih.1
+          rw [hReadP] at hR; cases hR
+          rw [hChP] at hC; cases hC
+          exact absurd (hEmpty _ hChild) (by simp)
+  | succ k ih =>
+    unfold expandTreesChecked at h
+    cases hFront : expandFrontierChecked store children frontier with
+    | none => simp [hFront] at h
+    | some next =>
+      simp only [hFront] at h
+      obtain ⟨rest, hRec, hEq⟩ := Option.map_eq_some_iff.mp h
+      subst hEq
+      have hRead := expandFrontierChecked_spec hFront
+      obtain ⟨hNextIn, hNextComplete⟩ := ih hRec
+      refine ⟨fun _ hd => List.mem_append_left _ hd, fun d hReach => ?_⟩
+      induction hReach with
+      | root hd =>
+        obtain ⟨bytes, cs, hR, hC, _⟩ := hRead _ hd
+        exact ⟨List.mem_append_left _ hd, bytes, cs, hR, hC⟩
+      | step hReachP hReadP hChP hChild _ =>
+        cases hReachP with
+        | root hp =>
+          obtain ⟨bytes, cs', hR, hC, hSub⟩ := hRead _ hp
+          rw [hReadP] at hR; cases hR
+          rw [hChP] at hC; cases hC
+          obtain ⟨hInRest, hDec⟩ := hNextComplete _ (.root (hSub _ hChild))
+          exact ⟨List.mem_append_right _ hInRest, hDec⟩
+        | step hReachPP hReadPP hChPP hChildP =>
+          have hReachNext : ∀ x, ReachableOutputChecked store children frontier x →
+              x ∈ frontier ∨ ReachableOutputChecked store children next x := by
+            intro x hx
+            induction hx with
+            | root hr => exact .inl hr
+            | step _ hRp hCp hChildx ihx =>
+              rcases ihx with hInF | hInN
+              · obtain ⟨b0, cs0, hR0, hC0, hSub0⟩ := hRead _ hInF
+                rw [hRp] at hR0; cases hR0
+                rw [hCp] at hC0; cases hC0
+                exact .inr (.root (hSub0 _ hChildx))
+              · exact .inr (.step hInN hRp hCp hChildx)
+          rcases hReachNext _ (.step hReachPP hReadPP hChPP hChildP) with hInF | hInN
+          · obtain ⟨b0, cs0, hR0, hC0, hSub0⟩ := hRead _ hInF
+            rw [hReadP] at hR0; cases hR0
+            rw [hChP] at hC0; cases hC0
+            obtain ⟨hInRest, hDec⟩ := hNextComplete _ (.root (hSub0 _ hChild))
+            exact ⟨List.mem_append_right _ hInRest, hDec⟩
+          · obtain ⟨hInRest, hDec⟩ := hNextComplete _ (.step hInN hReadP hChP hChild)
+            exact ⟨List.mem_append_right _ hInRest, hDec⟩
+
+/-- A corrupt `ActionResult` (`direct result = none`) fails closed with `none`. -/
+theorem transitiveOutputsChecked_none_of_corrupt_result {store : Store}
+    {direct : Bytes → Option ActionOutputs} {children : Bytes → Option (List BlobDigest)}
+    {depth : Nat} {result : Bytes} (hCorrupt : direct result = none) :
+    transitiveOutputsChecked store direct children depth result = none := by
+  simp [transitiveOutputsChecked, hCorrupt]
+
+/-- Any corrupt reachable `Tree`/`Directory` proto blob (`children bytes = none`)
+causes `transitiveOutputsChecked` to fail closed with `none`. -/
+theorem transitiveOutputsChecked_none_of_corrupt_tree {store : Store}
+    {direct : Bytes → Option ActionOutputs} {children : Bytes → Option (List BlobDigest)}
+    {depth : Nat} {result : Bytes} {out : ActionOutputs} {d : BlobDigest} {bytes : Bytes}
+    (hDirect : direct result = some out)
+    (hReach : ReachableOutputChecked store children out.outputTrees d)
+    (hRead : readBlob store d = some bytes) (hCorrupt : children bytes = none) :
+    transitiveOutputsChecked store direct children depth result = none := by
+  unfold transitiveOutputsChecked
+  rw [hDirect]
+  cases hT : expandTreesChecked store children depth out.outputTrees with
+  | none => simp [hT]
+  | some acc =>
+    exfalso
+    obtain ⟨_, b', cs', hR', hC'⟩ := (expandTreesChecked_complete hT).2 d hReach
+    rw [hRead] at hR'; cases hR'
+    rw [hCorrupt] at hC'; cases hC'
+
+/-- Wrapping total decoders in `some` recovers `transitiveOutputs` identically. -/
+theorem transitiveOutputsChecked_total_eq (store : Store) (direct : Bytes → ActionOutputs)
+    (children : Bytes → List BlobDigest) (depth : Nat) (result : Bytes) :
+    transitiveOutputsChecked store (fun b => some (direct b)) (fun b => some (children b))
+      depth result = transitiveOutputs store direct children depth result := by
+  have hFront : ∀ f, expandFrontierChecked store (fun b => some (children b)) f =
+      expandFrontier store children f := by
+    intro f
+    induction f with
+    | nil => rfl
+    | cons d rest ih =>
+      simp only [expandFrontierChecked, expandFrontier, ih]
+      cases readBlob store d <;> cases expandFrontier store children rest <;> rfl
+  have hTrees : ∀ k f, expandTreesChecked store (fun b => some (children b)) k f =
+      expandTrees store children k f := by
+    intro k
+    induction k with
+    | zero => intro f; simp [expandTreesChecked, expandTrees, hFront f]
+    | succ k ih =>
+      intro f
+      simp only [expandTreesChecked, expandTrees, hFront f]
+      cases expandFrontier store children f with
+      | none => rfl
+      | some nxt => simp [ih nxt]
+  simp [transitiveOutputsChecked, transitiveOutputs, hTrees]
+
 /-- The result served for an action: the stored result, when `outputs` succeeds
 (does not hit a missing or over-deep directory tree) and every output digest it
 names can be served. -/
