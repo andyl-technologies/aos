@@ -195,24 +195,51 @@ def reapiPinnedIn (transitiveOutputs : Reapi.Store → Bytes → Option (List Re
     transitiveOutputs refStore res = some ds ∧
     ∃ d ∈ ds, d.alg = alg ∧ d.hash = hash
 
+/-- Whether `path` in `tree` is either absent or a directory (never a corrupt
+non-directory file/symlink masquerading as a container). -/
+private def dirOrAbsent (tree : Node) (path : Path) : Bool :=
+  match Tree.lookup tree path with
+  | none | some (.dir _) => true
+  | some _ => false
+
 /-- Executable fail-closed pinned-blob set computed ONCE against a post-AC /
 pre-CAS tree `refTree`. Collects every `(alg, hash)` transitively needed by
 any surviving action result in `refTree`, and returns `none` (failing closed!)
-if ANY `ac/<alg>/` entry is unreadable (`bytesOf = none`) OR any surviving
-action result's `transitiveOutputs` returns `none` (for example on corrupt
+if `ac/` or any `ac/<alg>/` container is a non-directory, ANY `ac/<alg>/` entry
+is unreadable (`bytesOf = none`), OR any surviving action result's
+`transitiveOutputs` returns `none` (for example on corrupt
 `ActionResult`/`Directory` protos, `Directory`/`Tree` depth overflow, or an
 unreadable intermediate tree blob). -/
 def reapiPinnedBlobs? (contents : Contents)
     (transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest))
     (refTree : Node) : Option (List (Reapi.DigestAlg × Bytes)) :=
-  let store := Reapi.project contents refTree
-  collectOption (fun a =>
-    collectOption (fun entry =>
-      match bytesOf contents (some entry.2) with
-      | some res => (transitiveOutputs store res).map fun ds => ds.map fun d => (d.alg, d.hash)
-      | none => none)
-      (dirAt refTree [Reapi.acDir, a.dir]))
-    Reapi.DigestAlg.all
+  if !dirOrAbsent refTree [Reapi.acDir] ||
+      !(Reapi.DigestAlg.all.all fun a => dirOrAbsent refTree [Reapi.acDir, a.dir]) then
+    none
+  else
+    let store := Reapi.project contents refTree
+    collectOption (fun a =>
+      collectOption (fun entry =>
+        match bytesOf contents (some entry.2) with
+        | some res => (transitiveOutputs store res).map fun ds => ds.map fun d => (d.alg, d.hash)
+        | none => none)
+        (dirAt refTree [Reapi.acDir, a.dir]))
+      Reapi.DigestAlg.all
+
+/-- If `ac/` or any `ac/<alg>/` container in `refTree` is a non-directory
+(`.file` or `.symlink`), `reapiPinnedBlobs?` fails closed with `none`. -/
+theorem reapiPinnedBlobs?_eq_none_of_corrupt_ac_container {contents : Contents}
+    {transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest)}
+    {refTree : Node}
+    (hBad : dirOrAbsent refTree [Reapi.acDir] = false ∨
+      ∃ a : Reapi.DigestAlg, dirOrAbsent refTree [Reapi.acDir, a.dir] = false) :
+    reapiPinnedBlobs? contents transitiveOutputs refTree = none := by
+  unfold reapiPinnedBlobs?
+  rcases hBad with hTop | ⟨a, hAlg⟩
+  · simp [hTop]
+  · have hAllFalse : (Reapi.DigestAlg.all.all fun x => dirOrAbsent refTree [Reapi.acDir, x.dir]) = false :=
+      List.all_eq_false.mpr ⟨a, Reapi.DigestAlg.mem_all a, by simp [hAlg]⟩
+    simp [hAllFalse]
 
 /-- If any `ac/<alg>/` entry in `refTree` is unreadable (`bytesOf = none`, e.g.
 dangling content ref or non-file entry), `reapiPinnedBlobs?` fails closed with
@@ -223,15 +250,18 @@ theorem reapiPinnedBlobs?_eq_none_of_unreadable_ac {contents : Contents}
     (hMem : (action, node) ∈ dirAt refTree [Reapi.acDir, a.dir])
     (hUnreadable : bytesOf contents (some node) = none) :
     reapiPinnedBlobs? contents transitiveOutputs refTree = none := by
-  have hInnerNone :
-      collectOption (fun entry : Bytes × Node =>
-        match bytesOf contents (some entry.2) with
-        | some r => (transitiveOutputs (Reapi.project contents refTree) r).map
-            fun ds => ds.map fun d => (d.alg, d.hash)
-        | none => none)
-        (dirAt refTree [Reapi.acDir, a.dir]) = none :=
-    collectOption_eq_none_of_mem (x := (action, node)) hMem (by simp [hUnreadable])
-  exact collectOption_eq_none_of_mem (x := a) (Reapi.DigestAlg.mem_all a) hInnerNone
+  unfold reapiPinnedBlobs?
+  split
+  · rfl
+  · have hInnerNone :
+        collectOption (fun entry : Bytes × Node =>
+          match bytesOf contents (some entry.2) with
+          | some r => (transitiveOutputs (Reapi.project contents refTree) r).map
+              fun ds => ds.map fun d => (d.alg, d.hash)
+          | none => none)
+          (dirAt refTree [Reapi.acDir, a.dir]) = none :=
+      collectOption_eq_none_of_mem (x := (action, node)) hMem (by simp [hUnreadable])
+    exact collectOption_eq_none_of_mem (x := a) (Reapi.DigestAlg.mem_all a) hInnerNone
 
 /-- If any surviving action result fails transitive output expansion (`none`),
 `reapiPinnedBlobs?` fails closed with `none`. -/
@@ -241,23 +271,26 @@ theorem reapiPinnedBlobs?_eq_none_of_expand_none {contents : Contents}
     (hRes : (Reapi.project contents refTree).result a action = some res)
     (hNone : transitiveOutputs (Reapi.project contents refTree) res = none) :
     reapiPinnedBlobs? contents transitiveOutputs refTree = none := by
-  have hLoc := find_dirAt refTree [Reapi.acDir, a.dir] action
-  simp only [List.cons_append, List.nil_append] at hLoc
-  simp only [Reapi.project, fileAt, ← hLoc] at hRes
-  cases hFind : Tree.find action (dirAt refTree [Reapi.acDir, a.dir]) with
-  | none => simp [hFind, bytesOf] at hRes
-  | some node =>
-    rw [hFind] at hRes
-    have hInnerNone :
-        collectOption (fun entry : Bytes × Node =>
-          match bytesOf contents (some entry.2) with
-          | some r => (transitiveOutputs (Reapi.project contents refTree) r).map
-              fun ds => ds.map fun d => (d.alg, d.hash)
-          | none => none)
-          (dirAt refTree [Reapi.acDir, a.dir]) = none :=
-      collectOption_eq_none_of_mem (x := (action, node)) (Tree.mem_of_find hFind)
-        (by simp [hRes, hNone])
-    exact collectOption_eq_none_of_mem (x := a) (Reapi.DigestAlg.mem_all a) hInnerNone
+  unfold reapiPinnedBlobs?
+  split
+  · rfl
+  · have hLoc := find_dirAt refTree [Reapi.acDir, a.dir] action
+    simp only [List.cons_append, List.nil_append] at hLoc
+    simp only [Reapi.project, fileAt, ← hLoc] at hRes
+    cases hFind : Tree.find action (dirAt refTree [Reapi.acDir, a.dir]) with
+    | none => simp [hFind, bytesOf] at hRes
+    | some node =>
+      rw [hFind] at hRes
+      have hInnerNone :
+          collectOption (fun entry : Bytes × Node =>
+            match bytesOf contents (some entry.2) with
+            | some r => (transitiveOutputs (Reapi.project contents refTree) r).map
+                fun ds => ds.map fun d => (d.alg, d.hash)
+            | none => none)
+            (dirAt refTree [Reapi.acDir, a.dir]) = none :=
+        collectOption_eq_none_of_mem (x := (action, node)) (Tree.mem_of_find hFind)
+          (by simp [hRes, hNone])
+      exact collectOption_eq_none_of_mem (x := a) (Reapi.DigestAlg.mem_all a) hInnerNone
 
 /-- On a canonical tree, whenever `reapiPinnedBlobs?` succeeds with `some pinned`,
 membership in `pinned` agrees exactly with `reapiPinnedIn` on the projected store. -/
@@ -269,44 +302,47 @@ theorem mem_reapiPinnedBlobs?_some {contents : Contents}
     (alg : Reapi.DigestAlg) (hash : Bytes) :
     (alg, hash) ∈ pinned ↔
       reapiPinnedIn transitiveOutputs (Reapi.project contents refTree) alg hash := by
-  obtain ⟨_, hOuterMem⟩ := collectOption_eq_some_props hSome
-  constructor
-  · intro hIn
-    obtain ⟨a, _, algPairs, hAlgSome, hInAlg⟩ := (hOuterMem (alg, hash)).mp hIn
-    obtain ⟨_, hInnerMem⟩ := collectOption_eq_some_props hAlgSome
-    obtain ⟨⟨action, node⟩, hEntryMem, entryPairs, hEntrySome, hInEntry⟩ :=
-      (hInnerMem (alg, hash)).mp hInAlg
-    cases hBytes : bytesOf contents (some node) with
-    | none => simp [hBytes] at hEntrySome
-    | some res =>
-      simp only [hBytes, Option.map_eq_some_iff] at hEntrySome
-      obtain ⟨ds, hExp, rfl⟩ := hEntrySome
-      obtain ⟨d, hdMem, hPair⟩ := List.mem_map.mp hInEntry
-      obtain ⟨hdAlg, hdHash⟩ := Prod.mk.inj hPair
-      have root := canonical_dirAt canon [Reapi.acDir, a.dir]
-      have hFind : Tree.find action (dirAt refTree [Reapi.acDir, a.dir]) = some node :=
-        Tree.find_of_mem root.sorted hEntryMem
+  unfold reapiPinnedBlobs? at hSome
+  split at hSome
+  · cases hSome
+  · obtain ⟨_, hOuterMem⟩ := collectOption_eq_some_props hSome
+    constructor
+    · intro hIn
+      obtain ⟨a, _, algPairs, hAlgSome, hInAlg⟩ := (hOuterMem (alg, hash)).mp hIn
+      obtain ⟨_, hInnerMem⟩ := collectOption_eq_some_props hAlgSome
+      obtain ⟨⟨action, node⟩, hEntryMem, entryPairs, hEntrySome, hInEntry⟩ :=
+        (hInnerMem (alg, hash)).mp hInAlg
+      cases hBytes : bytesOf contents (some node) with
+      | none => simp [hBytes] at hEntrySome
+      | some res =>
+        simp only [hBytes, Option.map_eq_some_iff] at hEntrySome
+        obtain ⟨ds, hExp, rfl⟩ := hEntrySome
+        obtain ⟨d, hdMem, hPair⟩ := List.mem_map.mp hInEntry
+        obtain ⟨hdAlg, hdHash⟩ := Prod.mk.inj hPair
+        have root := canonical_dirAt canon [Reapi.acDir, a.dir]
+        have hFind : Tree.find action (dirAt refTree [Reapi.acDir, a.dir]) = some node :=
+          Tree.find_of_mem root.sorted hEntryMem
+        have hLoc := find_dirAt refTree [Reapi.acDir, a.dir] action
+        simp only [List.cons_append, List.nil_append] at hLoc
+        have hRes : (Reapi.project contents refTree).result a action = some res := by
+          simp only [Reapi.project, fileAt, ← hLoc, hFind]
+          exact hBytes
+        exact ⟨a, action, res, ds, hRes, hExp, d, hdMem, hdAlg, hdHash⟩
+    · rintro ⟨a, action, res, ds, hRes, hExp, d, hdMem, hdAlg, hdHash⟩
+      obtain ⟨hOuterAll, _⟩ := collectOption_eq_some_props hSome
+      obtain ⟨algPairs, hAlgSome⟩ := hOuterAll a (Reapi.DigestAlg.mem_all a)
+      obtain ⟨_, hInnerMem⟩ := collectOption_eq_some_props hAlgSome
       have hLoc := find_dirAt refTree [Reapi.acDir, a.dir] action
       simp only [List.cons_append, List.nil_append] at hLoc
-      have hRes : (Reapi.project contents refTree).result a action = some res := by
-        simp only [Reapi.project, fileAt, ← hLoc, hFind]
-        exact hBytes
-      exact ⟨a, action, res, ds, hRes, hExp, d, hdMem, hdAlg, hdHash⟩
-  · rintro ⟨a, action, res, ds, hRes, hExp, d, hdMem, hdAlg, hdHash⟩
-    obtain ⟨hOuterAll, _⟩ := collectOption_eq_some_props hSome
-    obtain ⟨algPairs, hAlgSome⟩ := hOuterAll a (Reapi.DigestAlg.mem_all a)
-    obtain ⟨_, hInnerMem⟩ := collectOption_eq_some_props hAlgSome
-    have hLoc := find_dirAt refTree [Reapi.acDir, a.dir] action
-    simp only [List.cons_append, List.nil_append] at hLoc
-    simp only [Reapi.project, fileAt, ← hLoc] at hRes
-    cases hFind : Tree.find action (dirAt refTree [Reapi.acDir, a.dir]) with
-    | none => simp [hFind, bytesOf] at hRes
-    | some node =>
-      rw [hFind] at hRes
-      refine (hOuterMem (alg, hash)).mpr ⟨a, Reapi.DigestAlg.mem_all a, algPairs, hAlgSome, ?_⟩
-      refine (hInnerMem (alg, hash)).mpr ⟨(action, node), Tree.mem_of_find hFind,
-        ds.map (fun d => (d.alg, d.hash)), ?_, List.mem_map.mpr ⟨d, hdMem, by simp [hdAlg, hdHash]⟩⟩
-      simp [hRes, hExp]
+      simp only [Reapi.project, fileAt, ← hLoc] at hRes
+      cases hFind : Tree.find action (dirAt refTree [Reapi.acDir, a.dir]) with
+      | none => simp [hFind, bytesOf] at hRes
+      | some node =>
+        rw [hFind] at hRes
+        refine (hOuterMem (alg, hash)).mpr ⟨a, Reapi.DigestAlg.mem_all a, algPairs, hAlgSome, ?_⟩
+        refine (hInnerMem (alg, hash)).mpr ⟨(action, node), Tree.mem_of_find hFind,
+          ds.map (fun d => (d.alg, d.hash)), ?_, List.mem_map.mpr ⟨d, hdMem, by simp [hdAlg, hdHash]⟩⟩
+        simp [hRes, hExp]
 
 /-- Frozen-pin REAPI store transition used by retention: refuses to evict any
 CAS blob in `pinned`. -/
@@ -1635,6 +1671,42 @@ theorem reapi_retain_fail_closed_on_unreadable_ac (contents : Contents) (age now
          (postAc.1 ++ postCas.1, postCas.2)).2).blob = (Reapi.project contents tree).blob
   rw [hPinNone]
   exact hBlobsAc
+
+/-- **Checked Transitive Output & `FileNode` Leaf Protection (`reapi_retain_keeps_transitiveChecked_output`):**
+When `reapiRetain` runs with `Reapi.transitiveOutputsChecked`, EVERY direct
+output blob, EVERY reachable `Directory` proto blob, AND EVERY regular
+`FileNode` leaf (`Reapi.ReachableOutputChecked`) of a non-expired `ActionResult`
+survives retention! -/
+theorem reapi_retain_keeps_transitiveChecked_output (contents : Contents) (age now : Nat)
+    (side : Side) (added : Path → Option Nat) {tree : Node}
+    (wellFormed : Reapi.WellFormed contents tree)
+    (direct : Bytes → Option Reapi.ActionOutputs)
+    (parseDir : Bytes → Option (List Reapi.BlobDigest × List Reapi.BlobDigest)) (depth : Nat)
+    {resAlg : Reapi.DigestAlg} {action result bytes : Bytes} {out : Reapi.ActionOutputs}
+    {acc : List Reapi.BlobDigest} {d : Reapi.BlobDigest}
+    (hResPresent : (Reapi.project contents tree).result resAlg action = some result)
+    (hResYoung : expired age now side added (ReapiEntry.result resAlg action).path = false)
+    (hDirect : direct result = some out)
+    (hExpand : Reapi.transitiveOutputsChecked (Reapi.project contents tree) direct parseDir
+      depth result = some acc)
+    (hNeeded : d ∈ out.directBlobs ∨
+      Reapi.ReachableOutputChecked (Reapi.project contents tree) parseDir out.outputTrees d)
+    (hBlobPresent : (Reapi.project contents tree).blob d.alg d.hash = some bytes) :
+    (Reapi.project contents (reapiRetain contents age now side added tree
+        (fun s res => Reapi.transitiveOutputsChecked s direct parseDir depth res)).2).blob
+        d.alg d.hash = some bytes := by
+  have hdInAcc : d ∈ acc := by
+    unfold Reapi.transitiveOutputsChecked at hExpand
+    rw [hDirect] at hExpand
+    obtain ⟨treeAcc, hT, hEq⟩ := Option.map_eq_some_iff.mp hExpand
+    subst hEq
+    rcases hNeeded with hDirBlob | hReach
+    · exact List.mem_append_left _ hDirBlob
+    · exact List.mem_append_right _ ((Reapi.expandTreesChecked_complete hT).2.2 d hReach)
+  exact reapi_retain_keeps_transitive_blob contents age now side added wellFormed
+    (fun s res => Reapi.transitiveOutputsChecked s direct parseDir depth res)
+    (fun _ _ res hEq => transitiveOutputsChecked_blob_only direct parseDir depth res hEq)
+    hResPresent hResYoung hExpand hdInAcc rfl rfl hBlobPresent
 
 /-- Idempotency of fail-closed 2-rank transitive REAPI retention instantiated
 directly with `Reapi.transitiveOutputsChecked`. -/
