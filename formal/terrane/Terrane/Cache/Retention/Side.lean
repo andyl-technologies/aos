@@ -735,7 +735,7 @@ private theorem split_props : ∀ (bs : Bytes),
           exact ⟨hNoSlash, fun b hb => List.mem_cons_of_mem _ (hSub b hb)⟩
 
 private theorem decodeRow_clean {line : Bytes} {row : Row}
-    (noLf : 0x0A ∉ line) (h : decodeRow line = some row) : row.Clean := by
+    (h : decodeRow line = some row) : row.Clean := by
   unfold decodeRow at h
   cases line with
   | nil => cases h
@@ -780,9 +780,9 @@ private theorem decodeRow_clean {line : Bytes} {row : Row}
       · cases h
 
 private theorem decodeRows_clean : ∀ {ls : List Bytes} {side : Side},
-    (∀ l ∈ ls, 0x0A ∉ l) → decodeRows ls = some side → ∀ row ∈ side, row.Clean
-  | [], _, _, h => by cases h; intro _ hm; cases hm
-  | l :: rest, side, hNoLf, h => by
+    decodeRows ls = some side → ∀ row ∈ side, row.Clean
+  | [], _, h => by cases h; intro _ hm; cases hm
+  | l :: rest, side, h => by
     simp only [decodeRows] at h
     cases hRow : decodeRow l with
     | none => simp [hRow] at h
@@ -794,8 +794,8 @@ private theorem decodeRows_clean : ∀ {ls : List Bytes} {side : Side},
         subst h
         intro row hMem
         rcases List.mem_cons.mp hMem with rfl | hIn
-        · exact decodeRow_clean (hNoLf l List.mem_cons_self) hRow
-        · exact decodeRows_clean (fun x hx => hNoLf x (List.mem_cons_of_mem _ hx)) hRest row hIn
+        · exact decodeRow_clean hRow
+        · exact decodeRows_clean hRest row hIn
 
 /-- Every row decoded by `decodeSide` satisfies `Row.Clean` (valid path and
 timestamp `< Cbor.limit`). -/
@@ -803,7 +803,7 @@ theorem decodeSide_clean {bytes : Bytes} {side : Side} (h : decodeSide bytes = s
     ∀ row ∈ side, row.Clean := by
   unfold decodeSide at h
   split at h
-  · exact decodeRows_clean (fun l hl => linesFrom_no_lf [] bytes (by simp) l hl) h
+  · exact decodeRows_clean h
   · cases h
 
 /-! ## The file in a tree -/

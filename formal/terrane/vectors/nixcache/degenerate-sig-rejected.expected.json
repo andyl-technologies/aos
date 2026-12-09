@@ -60,6 +60,18 @@
       "status": 400,
       "result": "refused",
       "error": "badSignature"
+    },
+    {
+      "verb": "commit",
+      "status": 400,
+      "result": "refused",
+      "error": "badSignature"
+    },
+    {
+      "verb": "commit",
+      "status": 400,
+      "result": "refused",
+      "error": "badSignature"
     }
   ]
 }

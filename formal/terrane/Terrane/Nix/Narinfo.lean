@@ -954,26 +954,64 @@ it keeps them and never verifies one. -/
 theorem signatures_rewrite (lines : List Line) : values keySig (rewrite lines) = values keySig lines :=
   values_rewrite (by decide) lines
 
+/-- Decodes a single RFC 4648 base64 data character (`A-Z`, `a-z`, `0-9`, `+`, `/`)
+to its 6-bit value (`0..63`), or `none` for any other byte. -/
+def base64DataValue (b : UInt8) : Option Nat :=
+  if 0x41 ≤ b && b ≤ 0x5A then some (b.toNat - 0x41)
+  else if 0x61 ≤ b && b ≤ 0x7A then some (b.toNat - 0x61 + 26)
+  else if 0x30 ≤ b && b ≤ 0x39 then some (b.toNat - 0x30 + 52)
+  else if b == 0x2B then some 62
+  else if b == 0x2F then some 63
+  else none
+
 /-- Whether `b` is a valid non-padding base64 data character (`A-Z`, `a-z`, `0-9`, `+`, `/`). -/
 def validBase64DataByte (b : UInt8) : Bool :=
-  (0x41 ≤ b && b ≤ 0x5A) || (0x61 ≤ b && b ≤ 0x7A) || (0x30 ≤ b && b ≤ 0x39) ||
-    b == 0x2B || b == 0x2F
+  (base64DataValue b).isSome
 
 /-- Whether `b` is a valid base64 character (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`). -/
 def validBase64Byte (b : UInt8) : Bool :=
   validBase64DataByte b || b == 0x3D
 
-/-- Whether `bytes` is a non-empty RFC 4648 base64 string: length is a positive
-multiple of 4 (`≥ 4`, `length % 4 == 0`), all data characters before `=` are in
-`[A-Za-z0-9+/]`, at least one data character is present, and at most 2 `=`
-padding characters appear strictly at the end (no `=` before non-`=`, and not
-all `=`). -/
+/-- Whether the final data byte before `padLen` padding `=` characters has
+canonical zero trailing bits per RFC 4648 §3.5:
+* `padLen = 0`: no trailing-bit constraint;
+* `padLen = 1` (`=`): low 2 bits must be zero (`val % 4 == 0`, i.e.,
+  `[A, E, I, M, Q, U, Y, c, g, k, o, s, w, 0, 4, 8]`);
+* `padLen = 2` (`==`): low 4 bits must be zero (`val % 16 == 0`, i.e.,
+  `[A, Q, g, w]`). -/
+def validBase64PaddingBits (data : Bytes) (padLen : Nat) : Bool :=
+  match padLen with
+  | 0 => true
+  | 1 => (data.getLast?.bind base64DataValue).any (· % 4 == 0)
+  | 2 => (data.getLast?.bind base64DataValue).any (· % 16 == 0)
+  | _ => false
+
+/-- Whether `bytes` is a non-empty canonical RFC 4648 §3.5 base64 string:
+length is a positive multiple of 4 (`≥ 4`, `length % 4 == 0`), all data
+characters before `=` are in `[A-Za-z0-9+/]`, at least one data character is
+present, at most 2 `=` padding characters appear strictly at the end (no `=`
+before non-`=`, and not all `=`), and any unused trailing bits before `=` or
+`==` are zero. -/
 def validBase64 (bytes : Bytes) : Bool :=
   bytes.length ≥ 4 && bytes.length % 4 == 0 &&
     match bytes.span (· != 0x3D) with
     | (data, pad) =>
       !data.isEmpty && data.all validBase64DataByte &&
-        pad.length ≤ 2 && pad.all (· == 0x3D)
+        pad.length ≤ 2 && pad.all (· == 0x3D) &&
+        validBase64PaddingBits data pad.length
+
+/-- Non-canonical trailing bits before `==` (`"AB=="`, low 4 bits = 1) are rejected. -/
+theorem validBase64_rejects_noncanonical_pad2 :
+    validBase64 [0x41, 0x42, 0x3D, 0x3D] = false := by decide
+
+/-- Non-canonical trailing bits before `=` (`"ABC="`, low 2 bits = 2) are rejected. -/
+theorem validBase64_rejects_noncanonical_pad1 :
+    validBase64 [0x41, 0x42, 0x43, 0x3D] = false := by decide
+
+/-- Canonical padding (`"AQ=="` and `"ABE="`) is accepted. -/
+theorem validBase64_accepts_canonical_padding :
+    validBase64 [0x41, 0x51, 0x3D, 0x3D] = true ∧
+      validBase64 [0x41, 0x42, 0x45, 0x3D] = true := by decide
 
 /-- Whether `b` is allowed in a `Sig` key name: printable non-whitespace ASCII
 (`0x21..0x7E`), rejecting spaces, control bytes (`< 0x21`), and DEL (`0x7F`). -/

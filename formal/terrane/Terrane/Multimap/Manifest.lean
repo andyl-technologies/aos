@@ -360,9 +360,12 @@ explicit `(prevSeq, prevManifestHash)` chain linkage:
        - ANY lower-epoch manifest exists strictly below `firstTop.seq`
          (`m.compactorEpoch < maxEp && m.seq < firstTop.seq`), blocking phantom-`prevSeq`
          skips and post-GC stale-`prevSeq` rollbacks (`[mLower(ep=1, seq=2), evil(ep=2,
-         seq=101, prevSeq=1)]`). Combined with `Collect.Catalog.deleteManifest_oldest_seq_first`
-         (which deletes oldest lower-epoch manifests before trimming accepted manifests above
-         them), clean post-GC states remain live.
+         seq=101, prevSeq=1)]`). Combined with
+         `Collect.Catalog.deleteManifest_oldest_seq_first` and
+         `Collect.Catalog.deleteManifest_lower_epoch_lex_first` (which delete
+         lower-epoch manifests in lexicographic `(compactorEpoch, seq)` order
+         before trimming accepted manifests above them), clean post-GC states
+         remain live.
      - Otherwise, folds `firstTop :: restTop` with fail-closed `foldAccept none` —
        higher-`seq` post-handoff zombies (`zombie.seq > firstTop.seq`) are skipped cleanly.
    - If such a `pred` DOES exist in `trusted`, recursively validates the full
