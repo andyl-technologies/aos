@@ -1416,29 +1416,29 @@ theorem reapi_retain_twice_transitive (contents : Contents) (age now : Nat) (sid
 
 /-- `Reapi.transitiveOutputsChecked` depends only on `store.blob`. -/
 theorem transitiveOutputsChecked_blob_only (direct : Bytes → Option Reapi.ActionOutputs)
-    (children : Bytes → Option (List Reapi.BlobDigest)) (depth : Nat)
+    (parseDir : Bytes → Option (List Reapi.BlobDigest × List Reapi.BlobDigest)) (depth : Nat)
     {s₁ s₂ : Reapi.Store} (res : Bytes) (hEq : s₁.blob = s₂.blob) :
-    Reapi.transitiveOutputsChecked s₁ direct children depth res =
-      Reapi.transitiveOutputsChecked s₂ direct children depth res := by
+    Reapi.transitiveOutputsChecked s₁ direct parseDir depth res =
+      Reapi.transitiveOutputsChecked s₂ direct parseDir depth res := by
   have hReadEq : ∀ x, Reapi.readBlob s₁ x = Reapi.readBlob s₂ x := fun x => by
     simp [Reapi.readBlob, hEq]
-  have hFront : ∀ f, Reapi.expandFrontierChecked s₁ children f =
-      Reapi.expandFrontierChecked s₂ children f := by
+  have hFront : ∀ f, Reapi.expandFrontierChecked s₁ parseDir f =
+      Reapi.expandFrontierChecked s₂ parseDir f := by
     intro f
     induction f with
     | nil => rfl
     | cons x xs ih => simp [Reapi.expandFrontierChecked, hReadEq x, ih]
-  have hTrees : ∀ k f, Reapi.expandTreesChecked s₁ children k f =
-      Reapi.expandTreesChecked s₂ children k f := by
+  have hTrees : ∀ k f, Reapi.expandTreesChecked s₁ parseDir k f =
+      Reapi.expandTreesChecked s₂ parseDir k f := by
     intro k
     induction k with
     | zero => intro f; simp [Reapi.expandTreesChecked, hFront f]
     | succ k ih =>
       intro f
       simp only [Reapi.expandTreesChecked, hFront f]
-      cases Reapi.expandFrontierChecked s₂ children f with
+      cases Reapi.expandFrontierChecked s₂ parseDir f with
       | none => rfl
-      | some nxt => simp [ih nxt]
+      | some res => simp [ih res.2]
   simp only [Reapi.transitiveOutputsChecked]
   cases direct res with
   | none => rfl
@@ -1448,18 +1448,18 @@ theorem transitiveOutputsChecked_blob_only (direct : Bytes → Option Reapi.Acti
 evicted: if `s₁` expands `res` to `some ds` and `s₂` preserves every blob in
 `ds`, then `s₂` expands `res` to the exact same `some ds`. -/
 theorem transitiveOutputsChecked_stable (direct : Bytes → Option Reapi.ActionOutputs)
-    (children : Bytes → Option (List Reapi.BlobDigest)) (depth : Nat)
+    (parseDir : Bytes → Option (List Reapi.BlobDigest × List Reapi.BlobDigest)) (depth : Nat)
     {s₁ s₂ : Reapi.Store} {res : Bytes} {ds : List Reapi.BlobDigest}
-    (hExp : Reapi.transitiveOutputsChecked s₁ direct children depth res = some ds)
+    (hExp : Reapi.transitiveOutputsChecked s₁ direct parseDir depth res = some ds)
     (hAgree : ∀ d ∈ ds, s₂.blob d.alg d.hash = s₁.blob d.alg d.hash) :
-    Reapi.transitiveOutputsChecked s₂ direct children depth res = some ds := by
+    Reapi.transitiveOutputsChecked s₂ direct parseDir depth res = some ds := by
   have hReadAgree : ∀ (l : List Reapi.BlobDigest),
       (∀ d ∈ l, s₂.blob d.alg d.hash = s₁.blob d.alg d.hash) →
       ∀ d ∈ l, Reapi.readBlob s₂ d = Reapi.readBlob s₁ d := fun l hA d hd => by
     simp [Reapi.readBlob, hA d hd]
   have hFrontEq : ∀ (f : List Reapi.BlobDigest),
       (∀ d ∈ f, s₂.blob d.alg d.hash = s₁.blob d.alg d.hash) →
-      Reapi.expandFrontierChecked s₂ children f = Reapi.expandFrontierChecked s₁ children f := by
+      Reapi.expandFrontierChecked s₂ parseDir f = Reapi.expandFrontierChecked s₁ parseDir f := by
     intro f
     induction f with
     | nil => intro _; rfl
@@ -1468,9 +1468,9 @@ theorem transitiveOutputsChecked_stable (direct : Bytes → Option Reapi.ActionO
       simp only [Reapi.expandFrontierChecked, hReadAgree (x :: xs) hA x List.mem_cons_self,
         ih fun d hd => hA d (List.mem_cons_of_mem _ hd)]
   have hTreesEq : ∀ (k : Nat) (f acc : List Reapi.BlobDigest),
-      Reapi.expandTreesChecked s₁ children k f = some acc →
+      Reapi.expandTreesChecked s₁ parseDir k f = some acc →
       (∀ d ∈ acc, s₂.blob d.alg d.hash = s₁.blob d.alg d.hash) →
-      Reapi.expandTreesChecked s₂ children k f = some acc := by
+      Reapi.expandTreesChecked s₂ parseDir k f = some acc := by
     intro k
     induction k with
     | zero =>
@@ -1484,24 +1484,25 @@ theorem transitiveOutputsChecked_stable (direct : Bytes → Option Reapi.ActionO
       have hF := hFrontEq f (fun d hd => hA d (hSub d hd))
       simp only [Reapi.expandTreesChecked] at hT ⊢
       rw [hF]
-      cases hFr : Reapi.expandFrontierChecked s₁ children f with
+      cases hFr : Reapi.expandFrontierChecked s₁ parseDir f with
       | none => simp [hFr] at hT
-      | some nxt =>
+      | some p =>
+        rcases p with ⟨filesAll, subdirsAll⟩
         simp only [hFr] at hT ⊢
-        cases hRec : Reapi.expandTreesChecked s₁ children k nxt with
+        cases hRec : Reapi.expandTreesChecked s₁ parseDir k subdirsAll with
         | none => simp [hRec] at hT
         | some restAcc =>
           rw [hRec] at hT
           simp only [Option.map_some, Option.some.injEq] at hT
           subst hT
-          rw [ih nxt restAcc hRec (fun d hd => hA d (List.mem_append_right _ hd))]
+          rw [ih subdirsAll restAcc hRec (fun d hd => hA d (List.mem_append_right _ hd))]
           rfl
   unfold Reapi.transitiveOutputsChecked at hExp ⊢
   cases hDir : direct res with
   | none => simp [hDir] at hExp
   | some out =>
     simp only [hDir] at hExp ⊢
-    cases hT : Reapi.expandTreesChecked s₁ children depth out.outputTrees with
+    cases hT : Reapi.expandTreesChecked s₁ parseDir depth out.outputTrees with
     | none => simp [hT] at hExp
     | some acc =>
       rw [hT] at hExp
@@ -1512,52 +1513,145 @@ theorem transitiveOutputsChecked_stable (direct : Bytes → Option Reapi.ActionO
 
 /-- **Fail-Closed REAPI Retention on Corrupt Protobufs (`reapi_retain_fail_closed_on_corrupt_proto`):**
 If ANY non-expired surviving `ActionResult` either fails to parse
-(`direct result = none`) OR reaches a `Tree`/`Directory` proto blob that fails
-to parse (`children bytes = none`), `reapiRetain` instantiated with
+(`direct result = none`) OR reaches a `Directory`/`Tree` proto blob that fails
+to parse (`parseDir bytes = none`), `reapiRetain` instantiated with
 `Reapi.transitiveOutputsChecked` fails closed for Phase 2 and evicts ZERO CAS
 blobs! -/
 theorem reapi_retain_fail_closed_on_corrupt_proto (contents : Contents) (age now : Nat)
     (side : Side) (added : Path → Option Nat) {tree : Node}
     (wellFormed : Reapi.WellFormed contents tree)
     (direct : Bytes → Option Reapi.ActionOutputs)
-    (children : Bytes → Option (List Reapi.BlobDigest)) (depth : Nat)
+    (parseDir : Bytes → Option (List Reapi.BlobDigest × List Reapi.BlobDigest)) (depth : Nat)
     {resAlg : Reapi.DigestAlg} {action result : Bytes}
     (hResPresent : (Reapi.project contents tree).result resAlg action = some result)
     (hResYoung : expired age now side added (ReapiEntry.result resAlg action).path = false)
     (hCorrupt : direct result = none ∨
       ∃ out d bytes, direct result = some out ∧
-        Reapi.ReachableOutputChecked (Reapi.project contents tree) children out.outputTrees d ∧
+        Reapi.ReachableDirChecked (Reapi.project contents tree) parseDir out.outputTrees d ∧
         Reapi.readBlob (Reapi.project contents tree) d = some bytes ∧
-        children bytes = none) :
+        parseDir bytes = none) :
     (Reapi.project contents (reapiRetain contents age now side added tree
-        (fun s res => Reapi.transitiveOutputsChecked s direct children depth res)).2).blob =
+        (fun s res => Reapi.transitiveOutputsChecked s direct parseDir depth res)).2).blob =
       (Reapi.project contents tree).blob := by
-  have hNone : Reapi.transitiveOutputsChecked (Reapi.project contents tree) direct children depth
+  have hNone : Reapi.transitiveOutputsChecked (Reapi.project contents tree) direct parseDir depth
       result = none := by
     rcases hCorrupt with hBadRes | ⟨out, d, bytes, hDir, hReach, hRead, hBadTree⟩
     · exact Reapi.transitiveOutputsChecked_none_of_corrupt_result hBadRes
     · exact Reapi.transitiveOutputsChecked_none_of_corrupt_tree hDir hReach hRead hBadTree
   exact reapi_retain_fail_closed_on_expand_none contents age now side added wellFormed
-    (fun s res => Reapi.transitiveOutputsChecked s direct children depth res)
-    (fun _ _ res hEq => transitiveOutputsChecked_blob_only direct children depth res hEq)
+    (fun s res => Reapi.transitiveOutputsChecked s direct parseDir depth res)
+    (fun _ _ res hEq => transitiveOutputsChecked_blob_only direct parseDir depth res hEq)
     hResPresent hResYoung hNone
+
+private theorem acSweep_keeps_unreadable_ac (contents : Contents) (entries : List ReapiEntry)
+    (hOnlyAc : ∀ e ∈ entries, ∃ a act, e = .result a act)
+    {a : Reapi.DigestAlg} {action : Bytes} {node : Node}
+    (hUnreadable : bytesOf contents (some node) = none) :
+    ∀ (tree : Node), Reapi.WellFormed contents tree →
+      (action, node) ∈ dirAt tree [Reapi.acDir, a.dir] →
+      (action, node) ∈ dirAt (sweep (reapiPinnedApply contents []) reapiDelete entries tree).2
+        [Reapi.acDir, a.dir] := by
+  induction entries with
+  | nil => intro _ _ hMem; exact hMem
+  | cons entry rest ih =>
+    intro tree wf hMem
+    obtain ⟨a', act', rfl⟩ := hOnlyAc entry List.mem_cons_self
+    have hRestAc : ∀ e ∈ rest, ∃ a act, e = .result a act :=
+      fun e he => hOnlyAc e (List.mem_cons_of_mem _ he)
+    simp only [sweep]
+    cases hApp : reapiPinnedApply contents [] (reapiDelete (.result a' act')) tree with
+    | error _ => exact ih hRestAc tree wf hMem
+    | ok next =>
+      have wf' : Reapi.WellFormed contents next :=
+        (reapiPinned_lawful contents []).preserves (reapiDelete (.result a' act')) tree next wf hApp
+      refine ih hRestAc next wf' ?_
+      simp only [reapiDelete, reapiPinnedApply, Reapi.apply] at hApp
+      cases hFile : fileAt contents tree [Reapi.acDir, a'.dir, act'] with
+      | none => simp [hFile, Except.mapError] at hApp
+      | some bytes =>
+        simp only [hFile, Except.mapError, Except.ok.injEq] at hApp
+        subst hApp
+        have hFindOrig : Tree.find action (dirAt tree [Reapi.acDir, a.dir]) = some node :=
+          Tree.find_of_mem (canonical_dirAt wf.1 [Reapi.acDir, a.dir]).sorted hMem
+        have hLoc : Tree.lookup tree [Reapi.acDir, a.dir, action] =
+            Tree.find action (dirAt tree [Reapi.acDir, a.dir]) := by
+          have h := find_dirAt tree [Reapi.acDir, a.dir] action
+          simpa using h.symm
+        have hSelfNone : fileAt contents tree [Reapi.acDir, a.dir, action] = none := by
+          simp [fileAt, hLoc, hFindOrig, hUnreadable]
+        have hDiff : ¬ (a' = a ∧ act' = action) := by
+          rintro ⟨rfl, rfl⟩
+          rw [hSelfNone] at hFile
+          cases hFile
+        have hLookupNext : Tree.lookup (Reapi.dropAlgEntry tree Reapi.acDir a' act')
+            [Reapi.acDir, a.dir, action] = some node := by
+          simp only [Reapi.dropAlgEntry, lookup_setEntry_below]
+          by_cases hAlgEq : a' = a
+          · subst hAlgEq
+            have hActNe : action ≠ act' := fun hEq => hDiff ⟨rfl, hEq.symm⟩
+            simp only [and_self, ite_true, Tree.lookup_one, Tree.find_erase, hActNe, ite_false]
+            exact hFindOrig
+          · have hDirNe : a.dir ≠ a'.dir := fun hEq => hAlgEq (Reapi.DigestAlg.dir_injective hEq).symm
+            simp only [hDirNe, and_false, ite_false, hLoc, hFindOrig]
+        have hLocNext : Tree.lookup (Reapi.dropAlgEntry tree Reapi.acDir a' act')
+            [Reapi.acDir, a.dir, action] =
+            Tree.find action (dirAt (Reapi.dropAlgEntry tree Reapi.acDir a' act') [Reapi.acDir, a.dir]) := by
+          have h := find_dirAt (Reapi.dropAlgEntry tree Reapi.acDir a' act') [Reapi.acDir, a.dir] action
+          simpa using h.symm
+        rw [hLocNext] at hLookupNext
+        exact Tree.mem_of_find hLookupNext
+
+/-- **Fail-Closed REAPI Retention on Unreadable `ac/` Entries (`reapi_retain_fail_closed_on_unreadable_ac`):**
+If ANY `ac/<alg>/` entry in `tree` is unreadable (`bytesOf = none`, e.g. a
+dangling content ref or non-file entry), Phase 1 cannot evict it, `reapiPinnedBlobs?`
+returns `none`, and Phase 2 evicts ZERO CAS blobs! -/
+theorem reapi_retain_fail_closed_on_unreadable_ac (contents : Contents) (age now : Nat)
+    (side : Side) (added : Path → Option Nat) {tree : Node}
+    (wellFormed : Reapi.WellFormed contents tree)
+    (transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest))
+    {a : Reapi.DigestAlg} {action : Bytes} {node : Node}
+    (hMem : (action, node) ∈ dirAt tree [Reapi.acDir, a.dir])
+    (hUnreadable : bytesOf contents (some node) = none) :
+    (Reapi.project contents (reapiRetain contents age now side added tree transitiveOutputs).2).blob =
+      (Reapi.project contents tree).blob := by
+  unfold reapiRetain
+  dsimp only
+  let isExpired : ReapiEntry → Bool := fun key => expired age now side added key.path
+  let postAc := retain (reapiPinnedApply contents []) reapiDelete isExpired (reapiAcEntries tree) tree
+  have hOnlyAc : ∀ e ∈ (reapiAcEntries tree).filter isExpired, ∃ a act, e = .result a act :=
+    fun e he => reapiAcEntries_only_ac tree e (List.mem_filter.mp he).1
+  have hBlobsAc : (Reapi.project contents postAc.2).blob = (Reapi.project contents tree).blob :=
+    acSweep_preserves_blobs contents _ hOnlyAc tree wellFormed
+  have hStillIn : (action, node) ∈ dirAt postAc.2 [Reapi.acDir, a.dir] :=
+    acSweep_keeps_unreadable_ac contents _ hOnlyAc hUnreadable tree wellFormed hMem
+  have hPinNone : reapiPinnedBlobs? contents transitiveOutputs postAc.2 = none :=
+    reapiPinnedBlobs?_eq_none_of_unreadable_ac hStillIn hUnreadable
+  change (Reapi.project contents
+      (match reapiPinnedBlobs? contents transitiveOutputs postAc.2 with
+       | none => postAc
+       | some pinned =>
+         let postCas := retain (reapiPinnedApply contents pinned) reapiDelete isExpired
+           (reapiCasEntries postAc.2) postAc.2
+         (postAc.1 ++ postCas.1, postCas.2)).2).blob = (Reapi.project contents tree).blob
+  rw [hPinNone]
+  exact hBlobsAc
 
 /-- Idempotency of fail-closed 2-rank transitive REAPI retention instantiated
 directly with `Reapi.transitiveOutputsChecked`. -/
 theorem reapi_retain_twice_transitiveChecked (contents : Contents) (age now : Nat) (side : Side)
     (added : Path → Option Nat) {tree : Node} (wellFormed : Reapi.WellFormed contents tree)
     (direct : Bytes → Option Reapi.ActionOutputs)
-    (children : Bytes → Option (List Reapi.BlobDigest)) (depth : Nat) :
+    (parseDir : Bytes → Option (List Reapi.BlobDigest × List Reapi.BlobDigest)) (depth : Nat) :
     reapiRetain contents age now side added
         (reapiRetain contents age now side added tree
-          (fun s res => Reapi.transitiveOutputsChecked s direct children depth res)).2
-        (fun s res => Reapi.transitiveOutputsChecked s direct children depth res) =
+          (fun s res => Reapi.transitiveOutputsChecked s direct parseDir depth res)).2
+        (fun s res => Reapi.transitiveOutputsChecked s direct parseDir depth res) =
       ([], (reapiRetain contents age now side added tree
-        (fun s res => Reapi.transitiveOutputsChecked s direct children depth res)).2) :=
+        (fun s res => Reapi.transitiveOutputsChecked s direct parseDir depth res)).2) :=
   reapi_retain_twice contents age now side added wellFormed
-    (fun s res => Reapi.transitiveOutputsChecked s direct children depth res)
+    (fun s res => Reapi.transitiveOutputsChecked s direct parseDir depth res)
     (fun _ _ _ ds hExp hAgree =>
-      ⟨ds, transitiveOutputsChecked_stable direct children depth hExp hAgree, fun _ hd => hd⟩)
+      ⟨ds, transitiveOutputsChecked_stable direct parseDir depth hExp hAgree, fun _ hd => hd⟩)
 
 /-- Nothing under `.terrane` is part of what a REAPI client sees. -/
 theorem side_ignored_reapi (contents : Contents) (tree : Node) (name : Bytes) (node : Node) :

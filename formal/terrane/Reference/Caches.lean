@@ -555,6 +555,8 @@ def run (j : Json) : Except String Json := do
       return (← textField entry "result",
         (⟨← listFieldOr entry "directBlobs" ReapiCommand.digestFromJson,
           ← listFieldOr entry "outputTrees" ReapiCommand.digestFromJson⟩ : Reapi.ActionOutputs))
+    let fileTable ← listFieldOr j "treeFiles" fun entry => do
+      return (← textField entry "bytes", ← listField entry "digests" ReapiCommand.digestFromJson)
     let childTable ← listFieldOr j "treeChildren" fun entry => do
       return (← textField entry "bytes", ← listField entry "digests" ReapiCommand.digestFromJson)
     let corruptResults ← listFieldOr j "corruptResults" nameFromJson
@@ -564,17 +566,17 @@ def run (j : Json) : Except String Json := do
       | .ok v => v.getNat?
       | .error _ => pure 4
     let transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest) :=
-      if treeOutTable.isEmpty && corruptResults.isEmpty && corruptTrees.isEmpty then
+      if treeOutTable.isEmpty && fileTable.isEmpty && corruptResults.isEmpty && corruptTrees.isEmpty then
         if table.isEmpty then fun _ _ => some []
         else fun _ result => some ((table.lookup result).getD [])
       else
         let direct : Bytes → Option Reapi.ActionOutputs := fun result =>
           if corruptResults.contains result then none
-          else some ((treeOutTable.lookup result).getD ⟨[], []⟩)
-        let children : Bytes → Option (List Reapi.BlobDigest) := fun bytes =>
+          else some ((treeOutTable.lookup result).getD ⟨(table.lookup result).getD [], []⟩)
+        let parseDir : Bytes → Option (List Reapi.BlobDigest × List Reapi.BlobDigest) := fun bytes =>
           if corruptTrees.contains bytes then none
-          else some ((childTable.lookup bytes).getD [])
-        fun store result => Reapi.transitiveOutputsChecked store direct children depth result
+          else some ((fileTable.lookup bytes).getD [], (childTable.lookup bytes).getD [])
+        fun store result => Reapi.transitiveOutputsChecked store direct parseDir depth result
     match reapiCommit contents age now (fun path => List.lookup path added) tree transitiveOutputs with
     | some (removed, final) => return answer (removed.map (·.path)) final
     | none => return corruptSide

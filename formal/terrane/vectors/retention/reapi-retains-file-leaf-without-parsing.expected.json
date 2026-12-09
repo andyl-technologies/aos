@@ -1,0 +1,143 @@
+{
+  "tree": {
+    "type": "dir",
+    "entries": [
+      {
+        "node": {
+          "type": "dir",
+          "entries": [
+            {
+              "node": {
+                "type": "file",
+                "contents": "c 950 ac/sha256/f6defafa368667296a8a122ff31e227bbdf86ef58fcc50cedd19debd46bb716f\nu 0 ac/sha256/f6defafa368667296a8a122ff31e227bbdf86ef58fcc50cedd19debd46bb716f\nc 100 cas/sha256/4d8bd5e4bfd5e9ccc8dbe4e006731c5e9189a36c53108ef0660d06b7279f0dbb\nu 0 cas/sha256/4d8bd5e4bfd5e9ccc8dbe4e006731c5e9189a36c53108ef0660d06b7279f0dbb\nc 100 cas/sha256/9ba84875374c8f09d819e7350d83c3f038cda342adce8692e3f4dc4e5a9cf784\nu 0 cas/sha256/9ba84875374c8f09d819e7350d83c3f038cda342adce8692e3f4dc4e5a9cf784\n"
+              },
+              "name": "used"
+            }
+          ]
+        },
+        "name": ".terrane"
+      },
+      {
+        "node": {
+          "type": "dir",
+          "entries": [
+            {
+              "node": {
+                "type": "dir",
+                "entries": [
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "result-with-file-leaf"
+                    },
+                    "name": "f6defafa368667296a8a122ff31e227bbdf86ef58fcc50cedd19debd46bb716f"
+                  }
+                ]
+              },
+              "name": "sha256"
+            }
+          ]
+        },
+        "name": "ac"
+      },
+      {
+        "node": {
+          "type": "dir",
+          "entries": [
+            {
+              "node": {
+                "type": "dir",
+                "entries": [
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "elf-binary-not-a-directory-proto"
+                    },
+                    "name": "4d8bd5e4bfd5e9ccc8dbe4e006731c5e9189a36c53108ef0660d06b7279f0dbb"
+                  },
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "valid-directory-proto"
+                    },
+                    "name": "9ba84875374c8f09d819e7350d83c3f038cda342adce8692e3f4dc4e5a9cf784"
+                  }
+                ]
+              },
+              "name": "sha256"
+            }
+          ]
+        },
+        "name": "cas"
+      }
+    ]
+  },
+  "side": [
+    {
+      "time": 950,
+      "path": [
+        "ac",
+        "sha256",
+        "f6defafa368667296a8a122ff31e227bbdf86ef58fcc50cedd19debd46bb716f"
+      ],
+      "kind": "carried"
+    },
+    {
+      "time": 0,
+      "path": [
+        "ac",
+        "sha256",
+        "f6defafa368667296a8a122ff31e227bbdf86ef58fcc50cedd19debd46bb716f"
+      ],
+      "kind": "used"
+    },
+    {
+      "time": 100,
+      "path": [
+        "cas",
+        "sha256",
+        "4d8bd5e4bfd5e9ccc8dbe4e006731c5e9189a36c53108ef0660d06b7279f0dbb"
+      ],
+      "kind": "carried"
+    },
+    {
+      "time": 0,
+      "path": [
+        "cas",
+        "sha256",
+        "4d8bd5e4bfd5e9ccc8dbe4e006731c5e9189a36c53108ef0660d06b7279f0dbb"
+      ],
+      "kind": "used"
+    },
+    {
+      "time": 100,
+      "path": [
+        "cas",
+        "sha256",
+        "9ba84875374c8f09d819e7350d83c3f038cda342adce8692e3f4dc4e5a9cf784"
+      ],
+      "kind": "carried"
+    },
+    {
+      "time": 0,
+      "path": [
+        "cas",
+        "sha256",
+        "9ba84875374c8f09d819e7350d83c3f038cda342adce8692e3f4dc4e5a9cf784"
+      ],
+      "kind": "used"
+    }
+  ],
+  "removed": [
+    [
+      "ac",
+      "sha256",
+      "9d59c69c667da508d7efba351a95b2805880e820ed5334c678e27330f4cd2268"
+    ],
+    [
+      "cas",
+      "sha256",
+      "243b62ccdeb5292c2288f33610adf4a04c8ce2562bcaf73067acc3970a7c1932"
+    ]
+  ]
+}

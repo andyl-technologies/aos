@@ -706,65 +706,97 @@ theorem expandTrees_depth_zero_fails {store : Store} {children : Bytes → List 
 
 /-! ### Fallible protobuf decoding (fail-closed transitive outputs) -/
 
-/-- Expands one frontier level with a fallible `Tree`/`Directory` protobuf
-decoder `children`, failing closed (`none`) if any frontier blob is unreadable
-OR its protobuf bytes fail to decode (`children bytes = none`). -/
-def expandFrontierChecked (store : Store) (children : Bytes → Option (List BlobDigest)) :
-    List BlobDigest → Option (List BlobDigest)
-  | [] => some []
+/-- Expands one frontier level of `Directory`/`Tree` protos using a typed
+fallible decoder `parseDir : Bytes → Option (List BlobDigest × List BlobDigest)`
+returning `(files, subdirs)`:
+* every `d ∈ frontier` is read from `store` and decoded via `parseDir` (failing
+  closed with `none` if any frontier blob is unreadable or corrupt);
+* `files` are collected as leaf blob digests without ever recursing into them
+  or attempting to parse regular file bytes as `Directory` protos;
+* `subdirs` form the next directory frontier. -/
+def expandFrontierChecked (store : Store)
+    (parseDir : Bytes → Option (List BlobDigest × List BlobDigest)) :
+    List BlobDigest → Option (List BlobDigest × List BlobDigest)
+  | [] => some ([], [])
   | d :: rest =>
     match readBlob store d with
     | none => none
     | some bytes =>
-      match children bytes, expandFrontierChecked store children rest with
-      | some cs, some more => some (cs ++ more)
+      match parseDir bytes, expandFrontierChecked store parseDir rest with
+      | some (files, subdirs), some (moreFiles, moreSubdirs) =>
+        some (files ++ moreFiles, subdirs ++ moreSubdirs)
       | _, _ => none
 
-/-- Expands a frontier of `Tree`/`Directory` proto digests up to `depth` levels
-with a fallible decoder `children`, failing closed (`none`) if any reachable
-blob is unreadable, fails protobuf decoding, or still has children at `depth = 0`. -/
-def expandTreesChecked (store : Store) (children : Bytes → Option (List BlobDigest)) :
+/-- Expands a frontier of `Directory`/`Tree` proto digests up to `depth` levels
+with a typed fallible decoder `parseDir` returning `(files, subdirs)`. Every
+discovered `FileNode` leaf is added to the returned pinned list without being
+recursively parsed as a `Directory`. Fails closed (`none`) if any reachable
+directory blob is unreadable, fails protobuf decoding, or still has non-empty
+`subdirs` at `depth = 0`. -/
+def expandTreesChecked (store : Store)
+    (parseDir : Bytes → Option (List BlobDigest × List BlobDigest)) :
     Nat → List BlobDigest → Option (List BlobDigest)
   | 0, frontier =>
-    match expandFrontierChecked store children frontier with
-    | some [] => some frontier
+    match expandFrontierChecked store parseDir frontier with
+    | some (files, []) => some (frontier ++ files)
     | _ => none
   | depth + 1, frontier =>
-    match expandFrontierChecked store children frontier with
+    match expandFrontierChecked store parseDir frontier with
     | none => none
-    | some next =>
-      (expandTreesChecked store children depth next).map (frontier ++ ·)
+    | some (files, subdirs) =>
+      (expandTreesChecked store parseDir depth subdirs).map (frontier ++ files ++ ·)
 
 /-- Fallible-decoder transitive CAS digests required by an `ActionResult`:
 fails closed (`none`) if decoding the `ActionResult` fails (`direct result = none`),
 or if any reachable `output_directories` `Tree`/`Directory` blob is unreadable,
-corrupt (`children bytes = none`), or exceeds `depth`. -/
+corrupt (`parseDir bytes = none`), or exceeds `depth`. Regular `FileNode` leaves
+returned in the first component of `parseDir` are pinned directly and are NEVER
+parsed as `Directory` protos. -/
 def transitiveOutputsChecked (store : Store) (direct : Bytes → Option ActionOutputs)
-    (children : Bytes → Option (List BlobDigest)) (depth : Nat) (result : Bytes) :
+    (parseDir : Bytes → Option (List BlobDigest × List BlobDigest)) (depth : Nat) (result : Bytes) :
     Option (List BlobDigest) :=
   match direct result with
   | none => none
   | some out =>
-    (expandTreesChecked store children depth out.outputTrees).map (out.directBlobs ++ ·)
+    (expandTreesChecked store parseDir depth out.outputTrees).map (out.directBlobs ++ ·)
 
-/-- Transitive reachability of CAS blobs through validly decoded
-`output_directories` trees under a fallible decoder `children`. -/
-inductive ReachableOutputChecked (store : Store) (children : Bytes → Option (List BlobDigest))
+/-- Transitive reachability of `Directory`/`Tree` proto blobs along `subdirs`
+edges under a typed fallible decoder `parseDir`. -/
+inductive ReachableDirChecked (store : Store)
+    (parseDir : Bytes → Option (List BlobDigest × List BlobDigest))
     (roots : List BlobDigest) : BlobDigest → Prop where
-  | root {d : BlobDigest} : d ∈ roots → ReachableOutputChecked store children roots d
-  | step {p child : BlobDigest} {bytes : Bytes} {cs : List BlobDigest} :
-      ReachableOutputChecked store children roots p →
+  | root {d : BlobDigest} : d ∈ roots → ReachableDirChecked store parseDir roots d
+  | subdir {p sub : BlobDigest} {bytes : Bytes} {files subdirs : List BlobDigest} :
+      ReachableDirChecked store parseDir roots p →
       readBlob store p = some bytes →
-      children bytes = some cs →
-      child ∈ cs →
-      ReachableOutputChecked store children roots child
+      parseDir bytes = some (files, subdirs) →
+      sub ∈ subdirs →
+      ReachableDirChecked store parseDir roots sub
+
+/-- Transitive reachability of ANY CAS output blob (either a reachable
+`Directory`/`Tree` proto OR a `FileNode` leaf inside a reachable directory)
+under a typed fallible decoder `parseDir`. -/
+inductive ReachableOutputChecked (store : Store)
+    (parseDir : Bytes → Option (List BlobDigest × List BlobDigest))
+    (roots : List BlobDigest) : BlobDigest → Prop where
+  | dir {d : BlobDigest} :
+      ReachableDirChecked store parseDir roots d →
+      ReachableOutputChecked store parseDir roots d
+  | file {p f : BlobDigest} {bytes : Bytes} {files subdirs : List BlobDigest} :
+      ReachableDirChecked store parseDir roots p →
+      readBlob store p = some bytes →
+      parseDir bytes = some (files, subdirs) →
+      f ∈ files →
+      ReachableOutputChecked store parseDir roots f
 
 private theorem expandFrontierChecked_spec {store : Store}
-    {children : Bytes → Option (List BlobDigest)} {frontier next : List BlobDigest}
-    (h : expandFrontierChecked store children frontier = some next) :
-    ∀ d ∈ frontier, ∃ bytes cs, readBlob store d = some bytes ∧
-      children bytes = some cs ∧ ∀ c ∈ cs, c ∈ next := by
-  induction frontier generalizing next with
+    {parseDir : Bytes → Option (List BlobDigest × List BlobDigest)}
+    {frontier filesAll subdirsAll : List BlobDigest}
+    (h : expandFrontierChecked store parseDir frontier = some (filesAll, subdirsAll)) :
+    ∀ d ∈ frontier, ∃ bytes files subdirs, readBlob store d = some bytes ∧
+      parseDir bytes = some (files, subdirs) ∧
+      (∀ f ∈ files, f ∈ filesAll) ∧ (∀ s ∈ subdirs, s ∈ subdirsAll) := by
+  induction frontier generalizing filesAll subdirsAll with
   | nil => intro _ hd; cases hd
   | cons d rest ih =>
     unfold expandFrontierChecked at h
@@ -773,141 +805,210 @@ private theorem expandFrontierChecked_spec {store : Store}
     | some bytes =>
       rw [hRead] at h
       simp only at h
-      cases hCh : children bytes with
-      | none => simp [hCh] at h
-      | some cs =>
-        cases hRest : expandFrontierChecked store children rest with
-        | none => simp [hCh, hRest] at h
+      cases hDir : parseDir bytes with
+      | none => simp [hDir] at h
+      | some fs =>
+        rcases fs with ⟨files, subdirs⟩
+        cases hRest : expandFrontierChecked store parseDir rest with
+        | none => simp [hDir, hRest] at h
         | some more =>
-          simp only [hCh, hRest, Option.some.injEq] at h
-          subst h
+          rcases more with ⟨moreFiles, moreSubdirs⟩
+          simp only [hDir, hRest, Option.some.injEq, Prod.mk.injEq] at h
+          obtain ⟨rfl, rfl⟩ := h
           intro x hx
           rcases List.mem_cons.mp hx with rfl | hInRest
-          · exact ⟨bytes, cs, hRead, hCh, fun c hc => List.mem_append_left _ hc⟩
-          · obtain ⟨b', cs', hR', hC', hSub⟩ := ih hRest x hInRest
-            exact ⟨b', cs', hR', hC', fun c hc => List.mem_append_right _ (hSub c hc)⟩
+          · exact ⟨bytes, files, subdirs, hRead, hDir,
+              fun f hf => List.mem_append_left _ hf,
+              fun s hs => List.mem_append_left _ hs⟩
+          · obtain ⟨b', fs', ss', hR', hD', hSubF, hSubS⟩ := ih hRest x hInRest
+            exact ⟨b', fs', ss', hR', hD',
+              fun f hf => List.mem_append_right _ (hSubF f hf),
+              fun s hs => List.mem_append_right _ (hSubS s hs)⟩
 
-/-- If `expandTreesChecked` succeeds with `some acc`, then every blob
-transitively reachable from `frontier` is in `acc`, readable in `store`, and
-validly decoded by `children`. -/
+/-- Expanding an empty frontier succeeds at any depth and yields `[]`. -/
+theorem expandTreesChecked_nil (store : Store)
+    (parseDir : Bytes → Option (List BlobDigest × List BlobDigest)) :
+    ∀ depth, expandTreesChecked store parseDir depth [] = some []
+  | 0 => rfl
+  | k + 1 => by simp [expandTreesChecked, expandFrontierChecked, expandTreesChecked_nil store parseDir k]
+
+/-- If `expandTreesChecked` succeeds with `some acc`, then every reachable
+`Directory`/`Tree` proto is in `acc`, readable in `store`, and validly decoded
+by `parseDir`, AND every `FileNode` leaf inside any reachable directory is also
+in `acc` (`ReachableOutputChecked`). -/
 theorem expandTreesChecked_complete {store : Store}
-    {children : Bytes → Option (List BlobDigest)} {depth : Nat}
+    {parseDir : Bytes → Option (List BlobDigest × List BlobDigest)} {depth : Nat}
     {frontier acc : List BlobDigest}
-    (h : expandTreesChecked store children depth frontier = some acc) :
+    (h : expandTreesChecked store parseDir depth frontier = some acc) :
     (∀ d ∈ frontier, d ∈ acc) ∧
-      ∀ d, ReachableOutputChecked store children frontier d →
-        d ∈ acc ∧ ∃ bytes cs, readBlob store d = some bytes ∧ children bytes = some cs := by
-  induction depth generalizing frontier acc with
-  | zero =>
-    unfold expandTreesChecked at h
-    cases hFront : expandFrontierChecked store children frontier with
-    | none => simp [hFront] at h
-    | some next =>
-      cases next with
-      | cons _ _ => simp [hFront] at h
-      | nil =>
-        simp only [hFront, Option.some.injEq] at h
-        subst h
-        have hRead := expandFrontierChecked_spec hFront
-        refine ⟨fun _ hd => hd, fun d hReach => ?_⟩
-        induction hReach with
-        | root hd =>
-          obtain ⟨bytes, cs, hR, hC, _⟩ := hRead _ hd
-          exact ⟨hd, bytes, cs, hR, hC⟩
-        | step _ hReadP hChP hChild ih =>
-          obtain ⟨bytes, cs', hR, hC, hEmpty⟩ := hRead _ ih.1
-          rw [hReadP] at hR; cases hR
-          rw [hChP] at hC; cases hC
-          exact absurd (hEmpty _ hChild) (by simp)
-  | succ k ih =>
-    unfold expandTreesChecked at h
-    cases hFront : expandFrontierChecked store children frontier with
-    | none => simp [hFront] at h
-    | some next =>
-      simp only [hFront] at h
-      obtain ⟨rest, hRec, hEq⟩ := Option.map_eq_some_iff.mp h
-      subst hEq
-      have hRead := expandFrontierChecked_spec hFront
-      obtain ⟨hNextIn, hNextComplete⟩ := ih hRec
-      refine ⟨fun _ hd => List.mem_append_left _ hd, fun d hReach => ?_⟩
-      induction hReach with
-      | root hd =>
-        obtain ⟨bytes, cs, hR, hC, _⟩ := hRead _ hd
-        exact ⟨List.mem_append_left _ hd, bytes, cs, hR, hC⟩
-      | step hReachP hReadP hChP hChild _ =>
-        cases hReachP with
-        | root hp =>
-          obtain ⟨bytes, cs', hR, hC, hSub⟩ := hRead _ hp
-          rw [hReadP] at hR; cases hR
-          rw [hChP] at hC; cases hC
-          obtain ⟨hInRest, hDec⟩ := hNextComplete _ (.root (hSub _ hChild))
-          exact ⟨List.mem_append_right _ hInRest, hDec⟩
-        | step hReachPP hReadPP hChPP hChildP =>
-          have hReachNext : ∀ x, ReachableOutputChecked store children frontier x →
-              x ∈ frontier ∨ ReachableOutputChecked store children next x := by
+      (∀ d, ReachableDirChecked store parseDir frontier d →
+        d ∈ acc ∧ ∃ bytes files subdirs,
+          readBlob store d = some bytes ∧ parseDir bytes = some (files, subdirs) ∧
+          ∀ f ∈ files, f ∈ acc) ∧
+      (∀ d, ReachableOutputChecked store parseDir frontier d → d ∈ acc) := by
+  have hMain :
+      (∀ d ∈ frontier, d ∈ acc) ∧
+      (∀ d, ReachableDirChecked store parseDir frontier d →
+        d ∈ acc ∧ ∃ bytes files subdirs,
+          readBlob store d = some bytes ∧ parseDir bytes = some (files, subdirs) ∧
+          ∀ f ∈ files, f ∈ acc) := by
+    induction depth generalizing frontier acc with
+    | zero =>
+      unfold expandTreesChecked at h
+      cases hFront : expandFrontierChecked store parseDir frontier with
+      | none => simp [hFront] at h
+      | some res =>
+        rcases res with ⟨filesAll, subdirsAll⟩
+        cases subdirsAll with
+        | cons _ _ => simp [hFront] at h
+        | nil =>
+          simp only [hFront, Option.some.injEq] at h
+          subst h
+          have hRead := expandFrontierChecked_spec hFront
+          have hNoSub : ∀ x, ReachableDirChecked store parseDir frontier x → x ∈ frontier := by
             intro x hx
             induction hx with
-            | root hr => exact .inl hr
-            | step _ hRp hCp hChildx ihx =>
-              rcases ihx with hInF | hInN
-              · obtain ⟨b0, cs0, hR0, hC0, hSub0⟩ := hRead _ hInF
-                rw [hRp] at hR0; cases hR0
-                rw [hCp] at hC0; cases hC0
-                exact .inr (.root (hSub0 _ hChildx))
-              · exact .inr (.step hInN hRp hCp hChildx)
-          rcases hReachNext _ (.step hReachPP hReadPP hChPP hChildP) with hInF | hInN
-          · obtain ⟨b0, cs0, hR0, hC0, hSub0⟩ := hRead _ hInF
-            rw [hReadP] at hR0; cases hR0
-            rw [hChP] at hC0; cases hC0
-            obtain ⟨hInRest, hDec⟩ := hNextComplete _ (.root (hSub0 _ hChild))
-            exact ⟨List.mem_append_right _ hInRest, hDec⟩
-          · obtain ⟨hInRest, hDec⟩ := hNextComplete _ (.step hInN hReadP hChP hChild)
-            exact ⟨List.mem_append_right _ hInRest, hDec⟩
+            | root hr => exact hr
+            | subdir _ hRx hDx hSx ihx =>
+              obtain ⟨b0, f0, s0, hR0, hD0, _, hSubS0⟩ := hRead _ ihx
+              rw [hRx] at hR0; cases hR0
+              rw [hDx] at hD0; cases hD0
+              exact absurd (hSubS0 _ hSx) (by simp)
+          refine ⟨fun _ hd => List.mem_append_left _ hd, fun d hReach => ?_⟩
+          have hd := hNoSub d hReach
+          obtain ⟨bytes, files, subdirs, hR, hD, hSubF, _⟩ := hRead d hd
+          exact ⟨List.mem_append_left _ hd, bytes, files, subdirs, hR, hD,
+            fun f hf => List.mem_append_right _ (hSubF f hf)⟩
+    | succ k ih =>
+      unfold expandTreesChecked at h
+      cases hFront : expandFrontierChecked store parseDir frontier with
+      | none => simp [hFront] at h
+      | some res =>
+        rcases res with ⟨filesAll, subdirsAll⟩
+        simp only [hFront] at h
+        obtain ⟨rest, hRec, hEq⟩ := Option.map_eq_some_iff.mp h
+        subst hEq
+        have hRead := expandFrontierChecked_spec hFront
+        obtain ⟨_, hNextComplete⟩ := ih hRec
+        refine ⟨fun _ hd => List.mem_append_left _ (List.mem_append_left _ hd), fun d hReach => ?_⟩
+        have hLiftNext : ∀ x, ReachableDirChecked store parseDir subdirsAll x →
+            x ∈ frontier ++ filesAll ++ rest ∧
+              ∃ bytes files subdirs, readBlob store x = some bytes ∧
+                parseDir bytes = some (files, subdirs) ∧
+                ∀ f ∈ files, f ∈ frontier ++ filesAll ++ rest := by
+          intro x hx
+          obtain ⟨hInRest, bytes, files, subdirs, hR, hD, hFilesRest⟩ := hNextComplete x hx
+          exact ⟨List.mem_append_right _ hInRest, bytes, files, subdirs, hR, hD,
+            fun f hf => List.mem_append_right _ (hFilesRest f hf)⟩
+        have hReachNext : ∀ x, ReachableDirChecked store parseDir frontier x →
+            x ∈ frontier ∨ ReachableDirChecked store parseDir subdirsAll x := by
+          intro x hx
+          induction hx with
+          | root hr => exact .inl hr
+          | subdir _ hRp hDp hSubx ihx =>
+            rcases ihx with hInF | hInN
+            · obtain ⟨b0, f0, s0, hR0, hD0, _, hSubS0⟩ := hRead _ hInF
+              rw [hRp] at hR0; cases hR0
+              rw [hDp] at hD0; cases hD0
+              exact .inr (.root (hSubS0 _ hSubx))
+            · exact .inr (.subdir hInN hRp hDp hSubx)
+        rcases hReachNext d hReach with hInF | hInN
+        · obtain ⟨bytes, files, subdirs, hR, hD, hSubF, _⟩ := hRead d hInF
+          exact ⟨List.mem_append_left _ (List.mem_append_left _ hInF),
+            bytes, files, subdirs, hR, hD,
+            fun f hf => List.mem_append_left _ (List.mem_append_right _ (hSubF f hf))⟩
+        · exact hLiftNext d hInN
+  refine ⟨hMain.1, hMain.2, fun d hOut => ?_⟩
+  cases hOut with
+  | dir hDir => exact (hMain.2 d hDir).1
+  | file hDir hRead hParse hFile =>
+    obtain ⟨_, b', fs', ss', hR', hD', hFilesAcc⟩ := hMain.2 _ hDir
+    rw [hRead] at hR'; cases hR'
+    rw [hParse] at hD'; cases hD'
+    exact hFilesAcc d hFile
+
+/-- A regular binary `FileNode` leaf whose bytes are unparseable as a
+`Directory` proto (`parseDir fileBytes = none`) NEVER fails closed: it is
+pinned alongside its containing `Directory` at every depth (including
+`depth = 0` when `subdirs = []`) without ever invoking `parseDir` on the file. -/
+theorem transitiveOutputsChecked_keeps_unparseable_file_leaf {store : Store}
+    {direct : Bytes → Option ActionOutputs}
+    {parseDir : Bytes → Option (List BlobDigest × List BlobDigest)}
+    {result dirBytes : Bytes} {directBlobs files : List BlobDigest}
+    {dirD fileD : BlobDigest}
+    (hDirect : direct result = some ⟨directBlobs, [dirD]⟩)
+    (hReadDir : readBlob store dirD = some dirBytes)
+    (hParseDir : parseDir dirBytes = some (files, []))
+    (hFileMem : fileD ∈ files) (depth : Nat) :
+    ∃ acc, transitiveOutputsChecked store direct parseDir depth result = some acc ∧
+      dirD ∈ acc ∧ fileD ∈ acc := by
+  have hFront : expandFrontierChecked store parseDir [dirD] = some (files, []) := by
+    simp [expandFrontierChecked, hReadDir, hParseDir]
+  cases depth with
+  | zero =>
+    refine ⟨directBlobs ++ ([dirD] ++ files), ?_, ?_, ?_⟩
+    · simp [transitiveOutputsChecked, hDirect, expandTreesChecked, hFront]
+    · exact List.mem_append_right _ (List.mem_append_left _ List.mem_cons_self)
+    · exact List.mem_append_right _ (List.mem_append_right _ hFileMem)
+  | succ k =>
+    refine ⟨directBlobs ++ ([dirD] ++ files ++ []), ?_, ?_, ?_⟩
+    · simp [transitiveOutputsChecked, hDirect, expandTreesChecked, hFront,
+        expandTreesChecked_nil]
+    · exact List.mem_append_right _ (List.mem_append_left _ (List.mem_append_left _ List.mem_cons_self))
+    · exact List.mem_append_right _ (List.mem_append_left _ (List.mem_append_right _ hFileMem))
 
 /-- A corrupt `ActionResult` (`direct result = none`) fails closed with `none`. -/
 theorem transitiveOutputsChecked_none_of_corrupt_result {store : Store}
-    {direct : Bytes → Option ActionOutputs} {children : Bytes → Option (List BlobDigest)}
+    {direct : Bytes → Option ActionOutputs}
+    {parseDir : Bytes → Option (List BlobDigest × List BlobDigest)}
     {depth : Nat} {result : Bytes} (hCorrupt : direct result = none) :
-    transitiveOutputsChecked store direct children depth result = none := by
+    transitiveOutputsChecked store direct parseDir depth result = none := by
   simp [transitiveOutputsChecked, hCorrupt]
 
-/-- Any corrupt reachable `Tree`/`Directory` proto blob (`children bytes = none`)
+/-- Any corrupt reachable `Directory`/`Tree` proto blob (`parseDir bytes = none`)
 causes `transitiveOutputsChecked` to fail closed with `none`. -/
 theorem transitiveOutputsChecked_none_of_corrupt_tree {store : Store}
-    {direct : Bytes → Option ActionOutputs} {children : Bytes → Option (List BlobDigest)}
+    {direct : Bytes → Option ActionOutputs}
+    {parseDir : Bytes → Option (List BlobDigest × List BlobDigest)}
     {depth : Nat} {result : Bytes} {out : ActionOutputs} {d : BlobDigest} {bytes : Bytes}
     (hDirect : direct result = some out)
-    (hReach : ReachableOutputChecked store children out.outputTrees d)
-    (hRead : readBlob store d = some bytes) (hCorrupt : children bytes = none) :
-    transitiveOutputsChecked store direct children depth result = none := by
+    (hReach : ReachableDirChecked store parseDir out.outputTrees d)
+    (hRead : readBlob store d = some bytes) (hCorrupt : parseDir bytes = none) :
+    transitiveOutputsChecked store direct parseDir depth result = none := by
   unfold transitiveOutputsChecked
   rw [hDirect]
-  cases hT : expandTreesChecked store children depth out.outputTrees with
+  cases hT : expandTreesChecked store parseDir depth out.outputTrees with
   | none => simp [hT]
   | some acc =>
     exfalso
-    obtain ⟨_, b', cs', hR', hC'⟩ := (expandTreesChecked_complete hT).2 d hReach
+    obtain ⟨_, b', _, _, hR', hD', _⟩ := (expandTreesChecked_complete hT).2.1 d hReach
     rw [hRead] at hR'; cases hR'
-    rw [hCorrupt] at hC'; cases hC'
+    rw [hCorrupt] at hD'; cases hD'
 
-/-- Wrapping total decoders in `some` recovers `transitiveOutputs` identically. -/
+/-- Wrapping total decoders as `parseDir := fun b => some ([], children b)`
+recovers `transitiveOutputs` identically. -/
 theorem transitiveOutputsChecked_total_eq (store : Store) (direct : Bytes → ActionOutputs)
     (children : Bytes → List BlobDigest) (depth : Nat) (result : Bytes) :
-    transitiveOutputsChecked store (fun b => some (direct b)) (fun b => some (children b))
+    transitiveOutputsChecked store (fun b => some (direct b)) (fun b => some ([], children b))
       depth result = transitiveOutputs store direct children depth result := by
-  have hFront : ∀ f, expandFrontierChecked store (fun b => some (children b)) f =
-      expandFrontier store children f := by
+  have hFront : ∀ f, expandFrontierChecked store (fun b => some ([], children b)) f =
+      (expandFrontier store children f).map (fun ns => ([], ns)) := by
     intro f
     induction f with
     | nil => rfl
     | cons d rest ih =>
       simp only [expandFrontierChecked, expandFrontier, ih]
-      cases readBlob store d <;> cases expandFrontier store children rest <;> rfl
-  have hTrees : ∀ k f, expandTreesChecked store (fun b => some (children b)) k f =
+      cases readBlob store d <;> cases expandFrontier store children rest <;> simp
+  have hTrees : ∀ k f, expandTreesChecked store (fun b => some ([], children b)) k f =
       expandTrees store children k f := by
     intro k
     induction k with
-    | zero => intro f; simp [expandTreesChecked, expandTrees, hFront f]
+    | zero =>
+      intro f
+      simp only [expandTreesChecked, expandTrees, hFront f]
+      cases expandFrontier store children f with
+      | none => rfl
+      | some ns => cases ns <;> simp
     | succ k ih =>
       intro f
       simp only [expandTreesChecked, expandTrees, hFront f]

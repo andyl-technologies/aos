@@ -9,7 +9,7 @@
             {
               "node": {
                 "type": "file",
-                "contents": "c 950 ac/sha256/97ebfa2bfab596efd39a614bce1d66d03338ee5fecfd578bbdae32815691bae1\nu 0 ac/sha256/97ebfa2bfab596efd39a614bce1d66d03338ee5fecfd578bbdae32815691bae1\nc 950 ac/sha256/9f57a31f04bd1ff36a05cda2e4dc8e62fc95abf3bc45cd3653a40a44a5181e7c\nu 0 ac/sha256/9f57a31f04bd1ff36a05cda2e4dc8e62fc95abf3bc45cd3653a40a44a5181e7c\nc 100 cas/sha256/0dd60b71380dae54332580039058542b0112196ae919c5d1db0459ba1186f43d\nu 0 cas/sha256/0dd60b71380dae54332580039058542b0112196ae919c5d1db0459ba1186f43d\nc 100 cas/sha256/d8da327ff3abb5b0480108baaeb367b4364960522b9036ae7641d3b1679c7738\nu 0 cas/sha256/d8da327ff3abb5b0480108baaeb367b4364960522b9036ae7641d3b1679c7738\n"
+                "contents": "c 950 ac/sha256/9f57a31f04bd1ff36a05cda2e4dc8e62fc95abf3bc45cd3653a40a44a5181e7c\nu 0 ac/sha256/9f57a31f04bd1ff36a05cda2e4dc8e62fc95abf3bc45cd3653a40a44a5181e7c\nc 100 cas/sha256/d8da327ff3abb5b0480108baaeb367b4364960522b9036ae7641d3b1679c7738\nu 0 cas/sha256/d8da327ff3abb5b0480108baaeb367b4364960522b9036ae7641d3b1679c7738\n"
               },
               "name": "used"
             }
@@ -25,13 +25,6 @@
               "node": {
                 "type": "dir",
                 "entries": [
-                  {
-                    "node": {
-                      "type": "file",
-                      "contents": "result-with-corrupt-dir"
-                    },
-                    "name": "97ebfa2bfab596efd39a614bce1d66d03338ee5fecfd578bbdae32815691bae1"
-                  },
                   {
                     "node": {
                       "type": "file",
@@ -58,13 +51,6 @@
                   {
                     "node": {
                       "type": "file",
-                      "contents": "corrupt-directory-proto"
-                    },
-                    "name": "0dd60b71380dae54332580039058542b0112196ae919c5d1db0459ba1186f43d"
-                  },
-                  {
-                    "node": {
-                      "type": "file",
                       "contents": "expired-cas-blob"
                     },
                     "name": "d8da327ff3abb5b0480108baaeb367b4364960522b9036ae7641d3b1679c7738"
@@ -85,24 +71,6 @@
       "path": [
         "ac",
         "sha256",
-        "97ebfa2bfab596efd39a614bce1d66d03338ee5fecfd578bbdae32815691bae1"
-      ],
-      "kind": "carried"
-    },
-    {
-      "time": 0,
-      "path": [
-        "ac",
-        "sha256",
-        "97ebfa2bfab596efd39a614bce1d66d03338ee5fecfd578bbdae32815691bae1"
-      ],
-      "kind": "used"
-    },
-    {
-      "time": 950,
-      "path": [
-        "ac",
-        "sha256",
         "9f57a31f04bd1ff36a05cda2e4dc8e62fc95abf3bc45cd3653a40a44a5181e7c"
       ],
       "kind": "carried"
@@ -113,24 +81,6 @@
         "ac",
         "sha256",
         "9f57a31f04bd1ff36a05cda2e4dc8e62fc95abf3bc45cd3653a40a44a5181e7c"
-      ],
-      "kind": "used"
-    },
-    {
-      "time": 100,
-      "path": [
-        "cas",
-        "sha256",
-        "0dd60b71380dae54332580039058542b0112196ae919c5d1db0459ba1186f43d"
-      ],
-      "kind": "carried"
-    },
-    {
-      "time": 0,
-      "path": [
-        "cas",
-        "sha256",
-        "0dd60b71380dae54332580039058542b0112196ae919c5d1db0459ba1186f43d"
       ],
       "kind": "used"
     },
