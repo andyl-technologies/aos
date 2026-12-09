@@ -83,8 +83,8 @@ continue with the [registry operator documentation](../users/registry/).
 
 | Page | Use it to |
 | --- | --- |
-| [Crucible gate evidence scope](../engineering/crucible/gate-evidence.md) | Tell component tests apart from live QEMU evidence |
-| [Crucible campaign performance baseline](../engineering/crucible/campaigns/performance-baseline.md) | Collect and pin the reference baseline for `gate:campaign-performance` |
+| [Crucible live QEMU verification scope](../engineering/crucible/testing-and-gates.md#live-qemu-verification-scope) | Tell component tests apart from live QEMU evidence |
+| [Crucible campaign performance baseline](../engineering/crucible/campaigns/performance-and-validation.md#pinning-the-performance-baseline) | Collect and pin the reference baseline for `gate:campaign-performance` |
 
 ## Glossary
 

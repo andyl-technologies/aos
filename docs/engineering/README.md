@@ -338,9 +338,7 @@ Exploration and debugging:
 Building and qualifying:
 
 - [Testing and determinism gates](crucible/testing-and-gates.md) covers the
-  layered gate harness.
-- [Gate evidence scope](crucible/gate-evidence.md) distinguishes component
-  tests from live QEMU evidence.
+  layered gate harness and live QEMU verification scope.
 - [Engineering standards](crucible/engineering-standards.md) adds
   Crucible-specific code rules.
 - [Crate structure](crucible/crate-structure.md) covers crates, layers, and
@@ -376,9 +374,8 @@ Building and qualifying:
 - [Security, compatibility, and operations](crucible/campaigns/security-and-operations.md)
   covers trust boundaries and fail-closed operation.
 - [Performance and validation](crucible/campaigns/performance-and-validation.md)
-  covers the campaign gate catalog and its performance checks.
-- [Campaign performance baseline](crucible/campaigns/performance-baseline.md)
-  covers measuring and pinning the baseline for `gate:campaign-performance`.
+  covers the campaign gate catalog, performance checks, and pinning the
+  reference baseline for `gate:campaign-performance`.
 - [Worked network fixture](crucible/campaigns/worked-network-fixture.md) covers
   the reference campaign that exercises the whole model.
 
