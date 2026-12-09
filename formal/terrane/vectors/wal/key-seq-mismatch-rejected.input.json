@@ -1,0 +1,20 @@
+{
+  "op": "pullValidation",
+  "cases": [
+    {
+      "label": "matching-key-seq",
+      "writer": "writer-a",
+      "tokenExpiry": 10000,
+      "serverCreatedAt": 500,
+      "attestedAt": 490
+    },
+    {
+      "label": "key-seq-mismatch-rejected",
+      "writer": "writer-a",
+      "tokenExpiry": 10000,
+      "serverCreatedAt": 500,
+      "attestedAt": 490,
+      "keySeqMismatch": true
+    }
+  ]
+}

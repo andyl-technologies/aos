@@ -30,5 +30,5 @@
       "value": "hydra"
     }
   ],
-  "walEntryNs": "a/b"
+  "walEntryNs": "nix"
 }

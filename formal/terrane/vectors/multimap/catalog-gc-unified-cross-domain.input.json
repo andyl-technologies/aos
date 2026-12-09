@@ -26,6 +26,14 @@
       "objects": ["shared-obj"]
     },
     {
+      "kind": "compact",
+      "domain": "public",
+      "seq": 2,
+      "compactorEpoch": 2,
+      "newPacks": [],
+      "objects": []
+    },
+    {
       "kind": "zombieCompact",
       "domain": "public",
       "seq": 99,
@@ -35,7 +43,13 @@
     },
     {"kind": "tick", "elapsed": 400},
     {"kind": "mark"},
+    {"kind": "deleteManifest", "domain": "public", "seq": 1},
+    {"kind": "deleteManifest", "domain": "public", "seq": 99},
+    {"kind": "mark"},
     {"kind": "tombstonePack", "pid": "pub-pack-1"},
-    {"kind": "deleteManifest", "domain": "public", "seq": 99}
+    {"kind": "deleteRef", "domain": "private:team-a", "name": "heads/main"},
+    {"kind": "tick", "elapsed": 400},
+    {"kind": "mark"},
+    {"kind": "tombstonePack", "pid": "pub-pack-1"}
   ]
 }

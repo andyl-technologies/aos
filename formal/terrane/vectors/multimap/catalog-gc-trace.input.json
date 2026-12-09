@@ -51,7 +51,7 @@
       "entry": {
         "kind": "content",
         "reason": "cve-2026",
-        "recalledAt": 10,
+        "recalledAt": 0,
         "target": "c-bad"
       },
       "kind": "addRecall"

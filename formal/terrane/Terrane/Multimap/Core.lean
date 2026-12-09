@@ -1813,7 +1813,7 @@ def recordLayout : Format.Layout Record where
   ]
   fromValue
     | .array [.bytes ns, .bytes key, vidV, valV] =>
-      if !ns.contains 0x00 && !key.contains 0x00 then
+      if Wal.validCatalogNamespace ns && !key.contains 0x00 then
         match Format.readDigest vidV, entryValueLayout.fromValue valV with
         | some vid, some val => some ⟨⟨ns, key, vid⟩, val⟩
         | _, _ => none

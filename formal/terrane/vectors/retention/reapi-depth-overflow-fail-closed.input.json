@@ -77,6 +77,13 @@
                       "type": "file",
                       "contents": "third"
                     }
+                  },
+                  {
+                    "name": "b583d80c8c759a700ef320d324671438cd94fac62502795b11069d7dc9369ac2",
+                    "node": {
+                      "type": "file",
+                      "contents": "orphan-blob"
+                    }
                   }
                 ]
               }
@@ -126,6 +133,14 @@
         "cas",
         "sha256",
         "b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927"
+      ],
+      "time": 100
+    },
+    {
+      "path": [
+        "cas",
+        "sha256",
+        "b583d80c8c759a700ef320d324671438cd94fac62502795b11069d7dc9369ac2"
       ],
       "time": 100
     },

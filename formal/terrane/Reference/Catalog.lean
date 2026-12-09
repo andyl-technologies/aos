@@ -29,6 +29,23 @@ open Terrane.Ident (ascii hexEncode)
 
 private def utf8 (s : String) : Bytes := s.toUTF8.toList
 
+/-- Reads an optional typed field from a JSON object, returning `default` ONLY
+when the key is absent and failing closed with `Except.error` on any JSON type
+mismatch. -/
+private def optFieldAs? {α : Type} [FromJson α] (j : Json) (key : String) (default : α) : Except String α :=
+  match j.getObjVal? key with
+  | .error _ => pure default
+  | .ok val => fromJson? val
+
+/-- Reads an optional typed field from a JSON object as `Option α`, returning
+`none` ONLY when the key is absent or `null` and failing closed with
+`Except.error` on any JSON type mismatch. -/
+private def optField? {α : Type} [FromJson α] (j : Json) (key : String) : Except String (Option α) :=
+  match j.getObjVal? key with
+  | .error _ => pure none
+  | .ok .null => pure none
+  | .ok val => some <$> fromJson? val
+
 private def toText (b : Bytes) : String :=
   match String.fromUTF8? ⟨b.toArray⟩ with
   | some s => s
@@ -100,7 +117,7 @@ private def scopedLabelJson (l : Provenance.ScopedLabel) : Json :=
 private def parseTier (j : Json) : Except String Provenance.Tier := do
   let name := utf8 (← j.getObjValAs? String "name")
   let prio ← j.getObjValAs? Nat "priority"
-  let reqs ← ((j.getObjValAs? (List Json) "requiredLabels").toOption.getD []).mapM parseScopedLabel
+  let reqs ← (← optFieldAs? (α := (List Json)) j "requiredLabels" []).mapM parseScopedLabel
   let fbMiss ← j.getObjValAs? Bool "allowFallbackOnMiss"
   let fbRecall ← j.getObjValAs? Bool "allowFallbackOnRecall"
   return ⟨name, reqs, prio, fbMiss, fbRecall⟩
@@ -118,27 +135,27 @@ private def parseRecallEntry (j : Json) : Except String Provenance.RecallEntry :
       let exp ← j.getObjValAs? Nat "tokenExpiry"
       pure (.tokenId (mkDigest val) exp)
     | other => throw s!"unknown recall kind {other}"
-  let reason := utf8 ((j.getObjValAs? String "reason").toOption.getD "recalled")
-  let at_ := (j.getObjValAs? Nat "recalledAt").toOption.getD 0
+  let reason := utf8 (← optFieldAs? (α := String) j "reason" "recalled")
+  let at_ ← optFieldAs? (α := Nat) j "recalledAt" 0
   return ⟨target, reason, at_⟩
 
 private def parseVariant (j : Json) : Except String Provenance.Variant := do
-  let ns := utf8 ((j.getObjValAs? String "ns").toOption.getD "nix")
+  let ns := utf8 (← optFieldAs? (α := String) j "ns" "nix")
   let key := utf8 (← j.getObjValAs? String "key")
   let vid := mkDigest (← j.getObjValAs? String "variant")
   let cid := mkDigest (← j.getObjValAs? String "content")
-  let uph := mkDigest ((j.getObjValAs? String "unsignedPayload").toOption.getD (← j.getObjValAs? String "content"))
-  let tid :=
-    match (j.getObjValAs? String "tokenRootSubject").toOption with
-    | some sub =>
-      let exp := (j.getObjValAs? Nat "tokenRootExpiry").toOption.getD 0
+  let uph := mkDigest (← optFieldAs? (α := String) j "unsignedPayload" (← j.getObjValAs? String "content"))
+  let tid ←
+    match ← optField? (α := String) j "tokenRootSubject" with
+    | some sub => do
+      let exp ← optFieldAs? (α := Nat) j "tokenRootExpiry" 0
       let realRoot : Authz.RootBlock := ⟨utf8 sub, [], exp, List.replicate 32 0x11, []⟩
-      symbolicHash .token (symbolicAuthScheme.encode (.root realRoot))
-    | none => mkDigest ((j.getObjValAs? String "tokenId").toOption.getD "tok-default")
-  let rawSig := utf8 ((j.getObjValAs? String "rawSignature").toOption.getD "sig")
-  let labs ← ((j.getObjValAs? (List Json) "labels").toOption.getD []).mapM parseScopedLabel
-  let attested := (j.getObjValAs? Nat "attestedAt").toOption.getD 100
-  let meta_ := utf8 ((j.getObjValAs? String "metadata").toOption.getD "")
+      pure (symbolicHash .token (symbolicAuthScheme.encode (.root realRoot)))
+    | none => pure (mkDigest (← optFieldAs? (α := String) j "tokenId" "tok-default"))
+  let rawSig := utf8 (← optFieldAs? (α := String) j "rawSignature" "sig")
+  let labs ← (← optFieldAs? (α := (List Json)) j "labels" []).mapM parseScopedLabel
+  let attested ← optFieldAs? (α := Nat) j "attestedAt" 100
+  let meta_ := utf8 (← optFieldAs? (α := String) j "metadata" "")
   return ⟨ns, key, vid, cid, uph, tid, rawSig, labs, attested, meta_⟩
 
 private def mkSignedSnapshotForManifest (m : Multimap.Manifest)
@@ -246,13 +263,13 @@ private def runWal (j : Json) : Except String Json := do
     let routes ← routesJson.mapM fun rj => do
       let pre := utf8 (← rj.getObjValAs? String "prefix")
       let cred ← rj.getObjValAs? String "cred"
-      let bucket := (rj.getObjValAs? String "bucket").toOption.getD cred
+      let bucket ← optFieldAs? (α := String) rj "bucket" cred
       let mode ← parseStoreMode (← rj.getObjValAs? String "mode")
       return (⟨pre, cred, bucket, mode⟩ : Store.Route String String)
     let emptyStore : Store.ScopedStore String String Bytes :=
       ⟨routes, fun _ => ⟨fun _ => none, 0, 0⟩⟩
     let probePrefix := utf8 (← j.getObjValAs? String "probePrefix")
-    let unconditional := (j.getObjValAs? Bool "unconditional").toOption.getD false
+    let unconditional ← optFieldAs? (α := Bool) j "unconditional" false
     let nonce32 := utf8 "0123456789abcdef0123456789abcdef"
     let (probeOk, afterProbe) :=
       if unconditional then
@@ -273,10 +290,10 @@ private def runWal (j : Json) : Except String Json := do
       let key := utf8 (← oj.getObjValAs? String "key")
       let req : Store.Request Bytes Bytes ←
         match reqKind with
-        | "create" => pure (.create key (utf8 ((oj.getObjValAs? String "value").toOption.getD "")))
+        | "create" => pure (.create key (utf8 (← optFieldAs? (α := String) oj "value" "")))
         | "swap" =>
-          pure (.swap key ((oj.getObjValAs? Nat "tag").toOption.getD 1)
-            (utf8 ((oj.getObjValAs? String "value").toOption.getD "")))
+          pure (.swap key (← optFieldAs? (α := Nat) oj "tag" 1)
+            (utf8 (← optFieldAs? (α := String) oj "value" "")))
         | "delete" => pure (.delete key)
         | "get" => pure (.get key)
         | other => throw s!"unknown store request kind {other}"
@@ -308,9 +325,9 @@ private def runWal (j : Json) : Except String Json := do
     let writerPk := symbolicSigScheme.publicKey (utf8 "writer-secret")
     let tok := mkTestToken "issuer-secret" "writer-secret" writer 10000 .public Authz.Pattern.everything
     let count ← j.getObjValAs? Nat "totalSegments"
-    let dropSeqs := (j.getObjValAs? (List Nat) "dropSeqs").toOption.getD []
-    let equivocateSeq? := (j.getObjValAs? Nat "equivocateSeq").toOption
-    let breakPrevHashSeq? := (j.getObjValAs? Nat "breakPrevHashSeq").toOption
+    let dropSeqs ← optFieldAs? (α := (List Nat)) j "dropSeqs" []
+    let equivocateSeq? ← optField? (α := Nat) j "equivocateSeq"
+    let breakPrevHashSeq? ← optField? (α := Nat) j "breakPrevHashSeq"
     let staleWmSeq ← j.getObjValAs? Nat "staleWatermarkSeq"
     let reloadWmSeq ← j.getObjValAs? Nat "reloadWatermarkSeq"
     let mut prevHash := Wal.genesisHash
@@ -397,11 +414,11 @@ private def runWal (j : Json) : Except String Json := do
       let tokenExpiry ← cj.getObjValAs? Nat "tokenExpiry"
       let serverCreatedAt ← cj.getObjValAs? Nat "serverCreatedAt"
       let attestedAt ← cj.getObjValAs? Nat "attestedAt"
-      let corruptSig := (cj.getObjValAs? Bool "corruptSig").toOption.getD false
-      let narrowWrongRef := (cj.getObjValAs? Bool "narrowWrongRef").toOption.getD false
-      let keySeqMismatch := (cj.getObjValAs? Bool "keySeqMismatch").toOption.getD false
-      let foreignStore := (cj.getObjValAs? Bool "foreignStore").toOption.getD false
-      let duplicateDeltaPacks := (cj.getObjValAs? Bool "duplicateDeltaPacks").toOption.getD false
+      let corruptSig ← optFieldAs? (α := Bool) cj "corruptSig" false
+      let narrowWrongRef ← optFieldAs? (α := Bool) cj "narrowWrongRef" false
+      let keySeqMismatch ← optFieldAs? (α := Bool) cj "keySeqMismatch" false
+      let foreignStore ← optFieldAs? (α := Bool) cj "foreignStore" false
+      let duplicateDeltaPacks ← optFieldAs? (α := Bool) cj "duplicateDeltaPacks" false
       let writerPk := symbolicSigScheme.publicKey (utf8 s!"secret-{toText writer}")
       let pat : Authz.Pattern :=
         if narrowWrongRef then ⟨[.literal (ascii "wal"), .literal (ascii "other-writer")], false⟩
@@ -454,7 +471,7 @@ private def runWal (j : Json) : Except String Json := do
       ("shortSigRejected", Json.bool decBadSig.isNone)
     ]
   | "corruptSlotAndWatermarkEquivocation" =>
-    let domain ← parseDomainStr ((j.getObjValAs? String "domain").toOption.getD "public")
+    let domain ← parseDomainStr (← optFieldAs? (α := String) j "domain" "public")
     let writer := utf8 (← j.getObjValAs? String "writer")
     let now ← j.getObjValAs? Nat "now"
     let issuerPk := symbolicSigScheme.publicKey (utf8 "issuer-secret")
@@ -758,17 +775,17 @@ private def parseRecord (j : Json) : Except String Multimap.Record := do
   let key := utf8 (← j.getObjValAs? String "key")
   let vid := mkDigest (← j.getObjValAs? String "variant")
   let cid := mkDigest (← j.getObjValAs? String "content")
-  let uph := mkDigest ((j.getObjValAs? String "unsignedPayload").toOption.getD (← j.getObjValAs? String "content"))
-  let tid :=
-    match (j.getObjValAs? String "tokenRootSubject").toOption with
-    | some sub =>
-      let exp := (j.getObjValAs? Nat "tokenRootExpiry").toOption.getD 0
+  let uph := mkDigest (← optFieldAs? (α := String) j "unsignedPayload" (← j.getObjValAs? String "content"))
+  let tid ←
+    match ← optField? (α := String) j "tokenRootSubject" with
+    | some sub => do
+      let exp ← optFieldAs? (α := Nat) j "tokenRootExpiry" 0
       let realRoot : Authz.RootBlock := ⟨utf8 sub, [], exp, List.replicate 32 0x11, []⟩
-      symbolicHash .token (symbolicAuthScheme.encode (.root realRoot))
-    | none => mkDigest ((j.getObjValAs? String "tokenId").toOption.getD "tok-default")
-  let meta_ := utf8 ((j.getObjValAs? String "metadata").toOption.getD "")
+      pure (symbolicHash .token (symbolicAuthScheme.encode (.root realRoot)))
+    | none => pure (mkDigest (← optFieldAs? (α := String) j "tokenId" "tok-default"))
+  let meta_ := utf8 (← optFieldAs? (α := String) j "metadata" "")
   let attested ← j.getObjValAs? Nat "attestedAt"
-  let labsJson := (j.getObjValAs? (List Json) "labels").toOption.getD []
+  let labsJson ← optFieldAs? (α := (List Json)) j "labels" []
   let labs ← labsJson.mapM fun lj => do
     return (utf8 (← lj.getObjValAs? String "key"), utf8 (← lj.getObjValAs? String "value"))
   return ⟨⟨ns, key, vid⟩, ⟨cid, uph, tid, meta_, labs, attested⟩⟩
@@ -779,7 +796,7 @@ private def runMultimap (j : Json) : Except String Json := do
   | "merge" =>
     let aRecs ← (← j.getObjValAs? (List Json) "a").mapM parseRecord
     let bRecs ← (← j.getObjValAs? (List Json) "b").mapM parseRecord
-    let indexed := ((j.getObjValAs? (List String) "indexedLabelKeys").toOption.getD []).map utf8
+    let indexed := (← optFieldAs? (α := (List String)) j "indexedLabelKeys" []).map utf8
     let a := Multimap.normalize aRecs
     let b := Multimap.normalize bRecs
     let ab := Multimap.merge a b
@@ -800,10 +817,10 @@ private def runMultimap (j : Json) : Except String Json := do
     ]
   | "hotcache" =>
     let recs ← (← j.getObjValAs? (List Json) "records").mapM parseRecord
-    let shardSize := (j.getObjValAs? Nat "shardSize").toOption.getD 2
-    let bloomBits := (j.getObjValAs? Nat "bloomBits").toOption.getD 16
-    let staleRoot := (j.getObjValAs? Bool "staleRoot").toOption.getD false
-    let forgedBloom := (j.getObjValAs? Bool "forgedBloom").toOption.getD false
+    let shardSize ← optFieldAs? (α := Nat) j "shardSize" 2
+    let bloomBits ← optFieldAs? (α := Nat) j "bloomBits" 16
+    let staleRoot ← optFieldAs? (α := Bool) j "staleRoot" false
+    let forgedBloom ← optFieldAs? (α := Bool) j "forgedBloom" false
     let tree := Multimap.normalize recs
     let treeRoot := Multimap.multimapRoot tree
     let (hc0, shards) := Multimap.buildHotcacheWithShards treeRoot tree bloomBits shardSize
@@ -841,18 +858,18 @@ private def runMultimap (j : Json) : Except String Json := do
     ]
   | "compaction" =>
     let storeId := List.replicate 16 0x42
-    let foreignStore := (j.getObjValAs? Bool "foreignStore").toOption.getD false
+    let foreignStore ← optFieldAs? (α := Bool) j "foreignStore" false
     let callerStoreId := if foreignStore then List.replicate 16 0x99 else storeId
     let holder := utf8 (← j.getObjValAs? String "holder")
     let expiresAt ← j.getObjValAs? Nat "expiresAt"
-    let margin := (j.getObjValAs? Nat "margin").toOption.getD 30
+    let margin ← optFieldAs? (α := Nat) j "margin" 30
     let epoch ← j.getObjValAs? Nat "epoch"
     if epoch == 0 then
       throw "compaction epoch must be > 0"
     let storeNow ← j.getObjValAs? Nat "storeNow"
     let newHolder := utf8 (← j.getObjValAs? String "newHolder")
     let newTerm ← j.getObjValAs? Nat "newTerm"
-    let lowerSeqZombie := (j.getObjValAs? Bool "lowerSeqZombie").toOption.getD false
+    let lowerSeqZombie ← optFieldAs? (α := Bool) j "lowerSeqZombie" false
     let lease : Multimap.CompactLease := ⟨storeId, holder, epoch, expiresAt, margin⟩
     let nextLease := Multimap.takeoverLease callerStoreId (some lease) newHolder storeNow newTerm margin 0
     let mkM (seq ep : Nat) (wms : List (Bytes × Wal.Watermark) := [])
@@ -893,9 +910,9 @@ private def runMultimap (j : Json) : Except String Json := do
     let newHolder := utf8 (← j.getObjValAs? String "newHolder")
     let storeNow ← j.getObjValAs? Nat "storeNow"
     let newTerm ← j.getObjValAs? Nat "newTerm"
-    let margin := (j.getObjValAs? Nat "margin").toOption.getD 30
-    let crossEpochEquiv := (j.getObjValAs? Bool "crossEpochEquivocation").toOption.getD false
-    let foreignManifestStore := (j.getObjValAs? Bool "foreignManifestStore").toOption.getD false
+    let margin ← optFieldAs? (α := Nat) j "margin" 30
+    let crossEpochEquiv ← optFieldAs? (α := Bool) j "crossEpochEquivocation" false
+    let foreignManifestStore ← optFieldAs? (α := Bool) j "foreignManifestStore" false
     let restoredLease :=
       Multimap.takeoverLease storeId none newHolder storeNow newTerm margin observedMaxEpoch
     let mStoreId := if foreignManifestStore then foreignStoreId else storeId
@@ -921,25 +938,19 @@ private def runMultimap (j : Json) : Except String Json := do
   | "resolveObject" =>
     let readerDomain ← parseDomainStr (← j.getObjValAs? String "readerDomain")
     let hintDomain ← parseDomainStr (← j.getObjValAs? String "hintDomain")
-    let fallbackDomain ← parseDomainStr ((j.getObjValAs? String "fallbackDomain").toOption.getD "public")
+    let fallbackDomain ← parseDomainStr (← optFieldAs? (α := String) j "fallbackDomain" "public")
     let payload := utf8 (← j.getObjValAs? String "payload")
     let cid : Digest := symbolicHash .chunk payload
+    let hintNonce := utf8 (← optFieldAs? (α := String) j "hintNonce" "0123456789abcdef")
     let hintLoc : Multimap.PackLocation :=
-      match (j.getObjValAs? String "hintWriter").toOption with
-      | some w =>
-        let n := utf8 ((j.getObjValAs? String "hintNonce").toOption.getD "0123456789abcdef")
-        .walDelta hintDomain (utf8 w) (mkDigest "pack-hint") n
-      | none =>
-        let n := utf8 ((j.getObjValAs? String "hintNonce").toOption.getD "0123456789abcdef")
-        .main hintDomain (mkDigest "pack-hint") n
+      match ← optField? (α := String) j "hintWriter" with
+      | some w => .walDelta hintDomain (utf8 w) (mkDigest "pack-hint") hintNonce
+      | none => .main hintDomain (mkDigest "pack-hint") hintNonce
+    let fbNonce := utf8 (← optFieldAs? (α := String) j "fallbackNonce" "0123456789abcdef")
     let fbLoc : Multimap.PackLocation :=
-      match (j.getObjValAs? String "fallbackWriter").toOption with
-      | some w =>
-        let n := utf8 ((j.getObjValAs? String "fallbackNonce").toOption.getD "0123456789abcdef")
-        .walDelta fallbackDomain (utf8 w) (mkDigest "pack-fb") n
-      | none =>
-        let n := utf8 ((j.getObjValAs? String "fallbackNonce").toOption.getD "0123456789abcdef")
-        .main fallbackDomain (mkDigest "pack-fb") n
+      match ← optField? (α := String) j "fallbackWriter" with
+      | some w => .walDelta fallbackDomain (utf8 w) (mkDigest "pack-fb") fbNonce
+      | none => .main fallbackDomain (mkDigest "pack-fb") fbNonce
     let hint : Multimap.PackHint := ⟨hintLoc, 0, payload.length⟩
     let pde : Multimap.PackDirEntry := ⟨fbLoc, 0, payload.length⟩
     let fetch : Bytes → Nat → Nat → Option Bytes := fun k _ _ =>
@@ -980,7 +991,7 @@ private def runMultimap (j : Json) : Except String Json := do
         ("disjointFromFormatKey", Json.bool (Format.Keys.parse rendered).isNone),
         ("disjointFromWalKey", Json.bool (Wal.parse rendered).isNone)
       ]
-    let badInputs : List String := (j.getObjValAs? (List String) "malformedKeys").toOption.getD []
+    let badInputs : List String  ← optFieldAs? (α := (List String)) j "malformedKeys" []
     let malformedResults := badInputs.map fun raw =>
       Json.mkObj [
         ("key", Json.str raw),
@@ -1003,16 +1014,16 @@ private def runMultimap (j : Json) : Except String Json := do
   | "catalogPromote" =>
     let srcDom ← parseDomainStr (← j.getObjValAs? String "srcDomain")
     let dstDom ← parseDomainStr (← j.getObjValAs? String "dstDomain")
-    let now := (j.getObjValAs? Nat "now").toOption.getD 1000
-    let recallContentInSrc := (j.getObjValAs? Bool "recallContentInSrc").toOption.getD false
-    let recallUnsignedInSrc := (j.getObjValAs? Bool "recallUnsignedPayloadInSrc").toOption.getD false
-    let recallTokenInSrc := (j.getObjValAs? Bool "recallTokenInSrc").toOption.getD false
-    let copyClosureToDst := (j.getObjValAs? Bool "copyClosureToDst").toOption.getD true
-    let foreignStoreId := (j.getObjValAs? Bool "foreignStoreId").toOption.getD false
-    let unauthorizedPromoter := (j.getObjValAs? Bool "unauthorizedPromoter").toOption.getD false
-    let extraWalEntry := (j.getObjValAs? Bool "extraWalEntry").toOption.getD false
-    let omitDeltaPackHeader := (j.getObjValAs? Bool "omitDeltaPackHeader").toOption.getD false
-    let forgedSrcVariant := (j.getObjValAs? Bool "forgedSrcVariant").toOption.getD false
+    let now ← optFieldAs? (α := Nat) j "now" 1000
+    let recallContentInSrc ← optFieldAs? (α := Bool) j "recallContentInSrc" false
+    let recallUnsignedInSrc ← optFieldAs? (α := Bool) j "recallUnsignedPayloadInSrc" false
+    let recallTokenInSrc ← optFieldAs? (α := Bool) j "recallTokenInSrc" false
+    let copyClosureToDst ← optFieldAs? (α := Bool) j "copyClosureToDst" true
+    let foreignStoreId ← optFieldAs? (α := Bool) j "foreignStoreId" false
+    let unauthorizedPromoter ← optFieldAs? (α := Bool) j "unauthorizedPromoter" false
+    let extraWalEntry ← optFieldAs? (α := Bool) j "extraWalEntry" false
+    let omitDeltaPackHeader ← optFieldAs? (α := Bool) j "omitDeltaPackHeader" false
+    let forgedSrcVariant ← optFieldAs? (α := Bool) j "forgedSrcVariant" false
     let issuerPk := symbolicSigScheme.publicKey (utf8 "issuer-secret")
     let promoterIssuerSecret := if unauthorizedPromoter then "rogue-issuer" else "issuer-secret"
     let promoterWriter := utf8 "promoter-1"
@@ -1069,23 +1080,24 @@ private def runMultimap (j : Json) : Except String Json := do
     let tm := Collect.Catalog.CatalogTiming.standard
     let variantObjects (v : Provenance.Variant) : List String :=
       if v.contentId == srcEntry.contentId then ["obj-1"] else []
-    let closureRoots : List String := if copyClosureToDst then ["obj-1"] else []
+    let extraClosureRoots ← optFieldAs? j "extraClosureRoots" ([] : List String)
+    let closureRoots : List String := ["obj-1"] ++ extraClosureRoots
     let nominalDigestOf (roots : List String) : Option Digest :=
       Domains.CatalogPromote.closureDigestOf ⟨fun _ => []⟩ (fun rs => rs.length + 1) utf8 roots
-    let trustedSecrets := (j.getObjValAs? (List String) "trustedEndorsers").toOption.getD ["endorser-1"]
+    let trustedSecrets ← optFieldAs? (α := (List String)) j "trustedEndorsers" ["endorser-1"]
     let trustedEndorserPks := trustedSecrets.map fun s => symbolicSigScheme.publicKey (utf8 s)
-    let dstEndsJson := (j.getObjValAs? (List Json) "dstEndorsements").toOption.getD []
+    let dstEndsJson ← optFieldAs? (α := (List Json)) j "dstEndorsements" []
     let mut dstEndorsements : List Provenance.Endorsement := []
     let mut closureFuelZero : Bool := false
     for ej in dstEndsJson do
       let secret ← ej.getObjValAs? String "signer"
       let pk := symbolicSigScheme.publicKey (utf8 secret)
-      let labelKey := utf8 ((ej.getObjValAs? String "labelKey").toOption.getD "reviewed")
-      let labelValue := utf8 ((ej.getObjValAs? String "labelValue").toOption.getD "true")
-      let exp? := (ej.getObjValAs? Nat "expiresAt").toOption
-      let wrongDom := (ej.getObjValAs? Bool "wrongDomain").toOption.getD false
-      let wrongStore := (ej.getObjValAs? Bool "wrongStore").toOption.getD false
-      let badSig := (ej.getObjValAs? Bool "badSig").toOption.getD false
+      let labelKey := utf8 (← optFieldAs? (α := String) ej "labelKey" "reviewed")
+      let labelValue := utf8 (← optFieldAs? (α := String) ej "labelValue" "true")
+      let exp? ← optField? (α := Nat) ej "expiresAt"
+      let wrongDom ← optFieldAs? (α := Bool) ej "wrongDomain" false
+      let wrongStore ← optFieldAs? (α := Bool) ej "wrongStore" false
+      let badSig ← optFieldAs? (α := Bool) ej "badSig" false
       let closureMode ←
         match ej.getObjVal? "closureDigestMode" with
         | .ok mv => mv.getStr?
@@ -1179,6 +1191,8 @@ private def runMultimap (j : Json) : Except String Json := do
           !(wOld.domain == dstDom && wOld.writer == promoterWriter && wOld.segment.header.seq == dstSeg.header.seq)) &&
         (variantObjects srcVar).all (fun o => req.closureRoots.contains o) &&
         (variantObjects dstVar).all (fun o => req.closureRoots.contains o) &&
+        req.closureRoots.all (fun o => (variantObjects srcVar).contains o) &&
+        req.closureRoots.all (fun o => (variantObjects dstVar).contains o) &&
         req.closureRoots.all (fun o => resolvableInBool packDomain dstDom (st0.packs ++ copiedPacks.map Prod.fst) o)
     let packsOk :=
       stringsNoDup (copiedPacks.map fun pn => pn.1.id) &&
@@ -1253,26 +1267,27 @@ private def runMultimap (j : Json) : Except String Json := do
       ("hotcacheBadPaddingRejected", Json.bool (Multimap.decodeHotcache badBloomCbor).isNone)
     ]
   | "catalogGc" =>
-    let timingJson? := (j.getObjVal? "timing").toOption
-    let tm : Collect.Catalog.CatalogTiming :=
+    let timingJson? ← optField? (α := Json) j "timing"
+    let tm : Collect.Catalog.CatalogTiming ←
       match timingJson? with
-      | none => Collect.Catalog.CatalogTiming.standard
-      | some tj =>
-        { writerTtl := (tj.getObjValAs? Nat "writerTtl").toOption.getD 3600
-          readerTtl := (tj.getObjValAs? Nat "readerTtl").toOption.getD 3600
-          listLag := (tj.getObjValAs? Nat "listLag").toOption.getD 3600
-          grace := (tj.getObjValAs? Nat "grace").toOption.getD (24 * 3600)
-          variantTtl := (tj.getObjValAs? Nat "variantTtl").toOption.getD (30 * 24 * 3600) }
+      | none => pure Collect.Catalog.CatalogTiming.standard
+      | some tj => do
+        let wTtl ← optFieldAs? (α := Nat) tj "writerTtl" 3600
+        let rTtl ← optFieldAs? (α := Nat) tj "readerTtl" 3600
+        let lLag ← optFieldAs? (α := Nat) tj "listLag" 3600
+        let gr ← optFieldAs? (α := Nat) tj "grace" (24 * 3600)
+        let vTtl ← optFieldAs? (α := Nat) tj "variantTtl" (30 * 24 * 3600)
+        pure { writerTtl := wTtl, readerTtl := rTtl, listLag := lLag, grace := gr, variantTtl := vTtl }
     if !(tm.writerTtl + 2 * tm.listLag < tm.grace && tm.readerTtl + 2 * tm.listLag < tm.grace) then
       throw "invalid CatalogTiming: grace must strictly exceed max(writerTtl, readerTtl) + 2 * listLag"
-    let packDomJson := (j.getObjValAs? (List Json) "packDomains").toOption.getD []
+    let packDomJson ← optFieldAs? (α := (List Json)) j "packDomains" []
     let packDomList ← packDomJson.mapM fun pj => do
       return (← pj.getObjValAs? String "pid", ← parseDomainStr (← pj.getObjValAs? String "domain"))
     let packDomain (pid : String) : Domain :=
       match packDomList.find? fun p => p.1 == pid with
       | some (_, d) => d
       | none => .public
-    let varObjJson := (j.getObjValAs? (List Json) "variantObjects").toOption.getD []
+    let varObjJson ← optFieldAs? (α := (List Json)) j "variantObjects" []
     let varObjList ← varObjJson.mapM fun vj => do
       return (mkDigest (← vj.getObjValAs? String "variant"), ← vj.getObjValAs? (List String) "objects")
     let variantObjects (v : Provenance.Variant) : List String :=
@@ -1281,11 +1296,11 @@ private def runMultimap (j : Json) : Except String Json := do
       | none => []
     let parseGcVariant (vj : Json) : Except String Provenance.Variant := do
       let v ← parseVariant vj
-      match (vj.getObjValAs? String "tokenRootSubject").toOption with
+      match ← optField? (α := String) vj "tokenRootSubject" with
       | some _ => pure v
       | none =>
-        let sub := (vj.getObjValAs? String "tokenId").toOption.getD "tok-default"
-        let exp := (vj.getObjValAs? Nat "tokenRootExpiry").toOption.getD 999999
+        let sub ← optFieldAs? (α := String) vj "tokenId" "tok-default"
+        let exp ← optFieldAs? (α := Nat) vj "tokenRootExpiry" 999999
         let realRoot : Authz.RootBlock := ⟨utf8 sub, [], exp, List.replicate 32 0x11, []⟩
         let tid := symbolicHash .token (symbolicAuthScheme.encode (.root realRoot))
         pure { v with writerTokenId := tid }
@@ -1295,12 +1310,12 @@ private def runMultimap (j : Json) : Except String Json := do
     let mut stepIdx : Nat := 0
     for ej in eventsJson do
       let evKind ← ej.getObjValAs? String "kind"
-      let evDom ← parseDomainStr ((ej.getObjValAs? String "domain").toOption.getD "public")
+      let evDom ← parseDomainStr (← optFieldAs? (α := String) ej "domain" "public")
       let ev : Collect.Catalog.CatalogEvent String String ←
         match evKind with
         | "putRef" =>
           let name := [utf8 (← ej.getObjValAs? String "name")]
-          let objs := (ej.getObjValAs? (List String) "objects").toOption.getD []
+          let objs ← optFieldAs? (α := (List String)) ej "objects" []
           pure (.putRef ⟨evDom, name, st.storeNow, objs, []⟩)
         | "deleteRef" =>
           let name := [utf8 (← ej.getObjValAs? String "name")]
@@ -1322,14 +1337,14 @@ private def runMultimap (j : Json) : Except String Json := do
         | "refCommit" =>
           let rid ← ej.getObjValAs? Nat "id"
           let name := [utf8 (← ej.getObjValAs? String "name")]
-          let objs := (ej.getObjValAs? (List String) "objects").toOption.getD []
+          let objs ← optFieldAs? (α := (List String)) ej "objects" []
           pure (.refCommit rid evDom name objs)
         | "refWriterAbandon" =>
           let rid ← ej.getObjValAs? Nat "id"
           pure (.refWriterAbandon rid)
         | "writerStart" =>
           let wid := utf8 (← ej.getObjValAs? String "writer")
-          let tok := mkDigest ((ej.getObjValAs? String "tokenId").toOption.getD "tok-w")
+          let tok := mkDigest (← optFieldAs? (α := String) ej "tokenId" "tok-w")
           let baseEp ← ej.getObjValAs? Nat "baseL1Epoch"
           pure (.writerStart evDom wid tok baseEp)
         | "writerDedup" =>
@@ -1339,27 +1354,41 @@ private def runMultimap (j : Json) : Except String Json := do
         | "writerAppendWal" =>
           let wid := utf8 (← ej.getObjValAs? String "writer")
           let seq ← ej.getObjValAs? Nat "seq"
-          let packsJson := (ej.getObjValAs? (List Json) "deltaPacks").toOption.getD []
+          let packsJson ← optFieldAs? (α := (List Json)) ej "deltaPacks" []
           let deltaPacks ← packsJson.mapM fun pj => do
             let pid ← pj.getObjValAs? String "id"
             let members ← pj.getObjValAs? (List String) "members"
-            let nonce := utf8 ((pj.getObjValAs? String "nonce").toOption.getD "0123456789abcdef")
+            let nonce := utf8 (← optFieldAs? (α := String) pj "nonce" "0123456789abcdef")
             return ((⟨pid, members, st.storeNow, none⟩ : Store.Pack String String), nonce)
-          let contentIds := (ej.getObjValAs? (List String) "contentIds").toOption.getD []
-          let varsJson := (ej.getObjValAs? (List Json) "variants").toOption.getD []
+          let contentIds ← optFieldAs? (α := (List String)) ej "contentIds" []
+          let varsJson ← optFieldAs? (α := (List Json)) ej "variants" []
           let vars ← varsJson.mapM parseGcVariant
-          let firstSub? := varsJson.head?.bind fun vj =>
-            (vj.getObjValAs? String "tokenRootSubject").toOption.orElse fun () =>
-              (vj.getObjValAs? String "tokenId").toOption
-          let firstExp? := varsJson.head?.bind fun vj =>
-            (vj.getObjValAs? Nat "tokenRootExpiry").toOption
-          let tokSub := (ej.getObjValAs? String "tokenRootSubject").toOption.orElse (fun () =>
-            (ej.getObjValAs? String "tokenId").toOption.orElse fun () => firstSub?) |>.getD "tok-default"
-          let tokExp := (ej.getObjValAs? Nat "tokenRootExpiry").toOption.orElse (fun () => firstExp?) |>.getD 999999
+          let firstSub? ←
+            match varsJson.head? with
+            | none => pure none
+            | some vj =>
+              match ← optField? (α := String) vj "tokenRootSubject" with
+              | some s => pure (some s)
+              | none => optField? (α := String) vj "tokenId"
+          let firstExp? ←
+            match varsJson.head? with
+            | none => pure none
+            | some vj => optField? (α := Nat) vj "tokenRootExpiry"
+          let tokSub ←
+            match ← optField? (α := String) ej "tokenRootSubject" with
+            | some s => pure s
+            | none =>
+              match ← optField? (α := String) ej "tokenId" with
+              | some s => pure s
+              | none => pure (firstSub?.getD "tok-default")
+          let tokExp ←
+            match ← optField? (α := Nat) ej "tokenRootExpiry" with
+            | some n => pure n
+            | none => pure (firstExp?.getD 999999)
           let realRoot : Authz.RootBlock := ⟨utf8 tokSub, [], tokExp, List.replicate 32 0x11, []⟩
           let tok : Authz.Token := ⟨realRoot, List.replicate 64 0x22, []⟩
           let activeBaseEp := (st.writers.find? fun w => w.domain == evDom && w.writerId == wid).map (·.baseL1Epoch) |>.getD (st.latestSeq evDom)
-          let baseEp := (ej.getObjValAs? Nat "baseL1Epoch").toOption.getD activeBaseEp
+          let baseEp ← optFieldAs? (α := Nat) ej "baseL1Epoch" activeBaseEp
           let hdr : Wal.SegmentHeader := {
             storeId := defaultStoreId, domain := evDom, writerId := wid, seq := seq,
             prevWalHash := Wal.genesisHash, baseL1Epoch := baseEp,
@@ -1375,14 +1404,14 @@ private def runMultimap (j : Json) : Except String Json := do
         | "compact" | "zombieCompact" =>
           let seq ← ej.getObjValAs? Nat "seq"
           let compEpoch ← ej.getObjValAs? Nat "compactorEpoch"
-          let packsJson := (ej.getObjValAs? (List Json) "newPacks").toOption.getD []
+          let packsJson ← optFieldAs? (α := (List Json)) ej "newPacks" []
           let newPacks ← packsJson.mapM fun pj => do
             let pid ← pj.getObjValAs? String "id"
             let members ← pj.getObjValAs? (List String) "members"
             return (⟨pid, members, st.storeNow, none⟩ : Store.Pack String String)
-          let objs := (ej.getObjValAs? (List String) "objects").toOption.getD []
-          let vars ← ((ej.getObjValAs? (List Json) "variants").toOption.getD []).mapM parseGcVariant
-          let wmsJson := (ej.getObjValAs? (List Json) "watermarks").toOption.getD []
+          let objs ← optFieldAs? (α := (List String)) ej "objects" []
+          let vars ← (← optFieldAs? (α := (List Json)) ej "variants" []).mapM parseGcVariant
+          let wmsJson ← optFieldAs? (α := (List Json)) ej "watermarks" []
           let wms ← wmsJson.mapM fun wj => do
             let w := utf8 (← wj.getObjValAs? String "writer")
             let wseq ← wj.getObjValAs? Nat "seq"
@@ -1411,68 +1440,72 @@ private def runMultimap (j : Json) : Except String Json := do
           if evKind == "zombieCompact" then pure (.zombieCompact newPacks sm)
           else pure (.compact newPacks sm)
         | "mark" =>
-          let ep := (ej.getObjValAs? Nat "epoch").toOption.getD st.lease
+          let ep ← optFieldAs? (α := Nat) ej "epoch" st.lease
           pure (.mark ep (computeCompleteMark tm st))
         | "markStart" =>
-          let ep := (ej.getObjValAs? Nat "epoch").toOption.getD st.lease
+          let ep ← optFieldAs? (α := Nat) ej "epoch" st.lease
           pure (.markStart ep)
         | "markEnd" =>
-          let ep := (ej.getObjValAs? Nat "epoch").toOption.getD st.lease
+          let ep ← optFieldAs? (α := Nat) ej "epoch" st.lease
           let mk := computeCompleteMark tm st
           let taken := st.markStarted.getD st.storeNow
           pure (.markEnd ep { mk with taken := taken })
         | "tombstonePack" =>
-          let ep := (ej.getObjValAs? Nat "epoch").toOption.getD st.lease
+          let ep ← optFieldAs? (α := Nat) ej "epoch" st.lease
           let pid ← ej.getObjValAs? String "pid"
           pure (.tombstonePack ep pid)
         | "restorePack" =>
-          let ep := (ej.getObjValAs? Nat "epoch").toOption.getD st.lease
+          let ep ← optFieldAs? (α := Nat) ej "epoch" st.lease
           let pid ← ej.getObjValAs? String "pid"
           pure (.restorePack ep pid)
         | "deleteWal" =>
-          let ep := (ej.getObjValAs? Nat "epoch").toOption.getD st.lease
+          let ep ← optFieldAs? (α := Nat) ej "epoch" st.lease
           let w := utf8 (← ej.getObjValAs? String "writer")
           let seq ← ej.getObjValAs? Nat "seq"
           pure (.deleteWal ep evDom w seq)
         | "deletePack" =>
-          let ep := (ej.getObjValAs? Nat "epoch").toOption.getD st.lease
+          let ep ← optFieldAs? (α := Nat) ej "epoch" st.lease
           let pid ← ej.getObjValAs? String "pid"
           pure (.deletePack ep pid)
         | "deleteManifest" =>
-          let ep := (ej.getObjValAs? Nat "epoch").toOption.getD st.lease
+          let ep ← optFieldAs? (α := Nat) ej "epoch" st.lease
           let seq ← ej.getObjValAs? Nat "seq"
           pure (.deleteManifest ep evDom seq)
         | "addRecall" =>
           let entryJ ← ej.getObjVal? "entry"
           let recRaw ← parseRecallEntry entryJ
-          let entry : Provenance.RecallEntry := { recRaw with recalledAt := st.storeNow }
+          let explicitRecalledAt? ← optField? (α := Nat) entryJ "recalledAt"
+          let entry : Provenance.RecallEntry :=
+            match explicitRecalledAt? with
+            | some ts => { recRaw with recalledAt := ts }
+            | none => { recRaw with recalledAt := st.storeNow }
           let scope? : Option Domain ←
-            match (ej.getObjValAs? String "recallScope").toOption with
+            match ← optField? (α := String) ej "recallScope" with
             | none | some "global" => pure none
             | some dStr => some <$> parseDomainStr dStr
           match entry.target with
           | .tokenId _ exp =>
             let targetLabel ← entryJ.getObjValAs? String "target"
-            let rootExp := (ej.getObjValAs? Nat "rootExpiry").toOption.getD exp
+            let rootExp ← optFieldAs? (α := Nat) ej "rootExpiry" exp
             let realRoot : Authz.RootBlock := ⟨utf8 targetLabel, [], rootExp, List.replicate 32 0x11, []⟩
             let tokId := symbolicHash .token (symbolicAuthScheme.encode (.root realRoot))
             let boundRec : Provenance.RecallEntry := { entry with target := .tokenId tokId exp }
-            let witnessSub := (ej.getObjValAs? String "witnessRootSubject").toOption.getD targetLabel
-            let witnessExp := (ej.getObjValAs? Nat "witnessRootExpiry").toOption.getD rootExp
+            let witnessSub ← optFieldAs? (α := String) ej "witnessRootSubject" targetLabel
+            let witnessExp ← optFieldAs? (α := Nat) ej "witnessRootExpiry" rootExp
             let witnessRoot : Authz.RootBlock := ⟨utf8 witnessSub, [], witnessExp, List.replicate 32 0x11, []⟩
             pure (.addRecall scope? boundRec (some witnessRoot))
           | _ => pure (.addRecall scope? entry none)
         | "pruneRecall" =>
-          let ep := (ej.getObjValAs? Nat "epoch").toOption.getD st.lease
+          let ep ← optFieldAs? (α := Nat) ej "epoch" st.lease
           let scope? : Option Domain ←
-            match (ej.getObjValAs? String "recallScope").toOption with
+            match ← optField? (α := String) ej "recallScope" with
             | none | some "global" => pure none
             | some dStr => some <$> parseDomainStr dStr
           pure (.pruneRecall ep scope?)
         | "createProbe" =>
           pure (.createProbe (utf8 (← ej.getObjValAs? String "key")))
         | "deleteProbe" =>
-          let ep := (ej.getObjValAs? Nat "epoch").toOption.getD st.lease
+          let ep ← optFieldAs? (α := Nat) ej "epoch" st.lease
           pure (.deleteProbe ep (utf8 (← ej.getObjValAs? String "key")))
         | "takeover" => pure .takeover
         | "tick" => pure (.tick (← ej.getObjValAs? Nat "elapsed"))
@@ -1493,11 +1526,11 @@ private def runMultimap (j : Json) : Except String Json := do
       ]]
       stepIdx := stepIdx + 1
     let probeRecalled ←
-      match (j.getObjVal? "probeRecall").toOption with
+      match ← optField? (α := Json) j "probeRecall" with
       | none => pure Json.null
       | some pj => do
-        let pv ← parseVariant pj
-        let probeDom ← parseDomainStr ((pj.getObjValAs? String "domain").toOption.getD "public")
+        let pv ← parseGcVariant pj
+        let probeDom ← parseDomainStr (← optFieldAs? pj "domain" "public")
         pure (Json.bool (Provenance.isRecalled (Collect.Catalog.effectiveRecalls st probeDom) pv))
     return Json.mkObj [
       ("steps", Json.arr traceOut.toArray),
@@ -1507,7 +1540,7 @@ private def runMultimap (j : Json) : Except String Json := do
       ("probeRecalledAfterTrace", probeRecalled)
     ]
   | "crossEpochRollbackAndFork" =>
-    let domain ← parseDomainStr ((j.getObjValAs? String "domain").toOption.getD "public")
+    let domain ← parseDomainStr (← optFieldAs? (α := String) j "domain" "public")
     let writer := utf8 "w1"
     let mkM (seq ep wmSeq : Nat) (wmHashTag : String)
         (prevSeq : Nat := 0) (prevHash : Digest := Wal.genesisHash) : Multimap.Manifest := {
@@ -1640,15 +1673,15 @@ private def runProvenance (j : Json) : Except String Json := do
   let kind ← j.getObjValAs? String "op"
   match kind with
   | "quorum" =>
-    let domain ← parseDomainStr ((j.getObjValAs? String "domain").toOption.getD "public")
-    let now := (j.getObjValAs? Nat "now").toOption.getD 1000
+    let domain ← parseDomainStr (← optFieldAs? (α := String) j "domain" "public")
+    let now ← optFieldAs? (α := Nat) j "now" 1000
     let target : Provenance.DigestTarget := {
       storeId := defaultStoreId
       domain := domain
       ns := utf8 (← j.getObjValAs? String "ns")
       key := utf8 (← j.getObjValAs? String "key")
       contentId := mkDigest (← j.getObjValAs? String "content")
-      closureDigest := (j.getObjValAs? String "closure").toOption.map mkDigest
+      closureDigest := (← optField? (α := String) j "closure").map mkDigest
     }
     let authSecrets ← j.getObjValAs? (List String) "authorizedEndorsers"
     let threshold ← j.getObjValAs? Nat "threshold"
@@ -1664,9 +1697,9 @@ private def runProvenance (j : Json) : Except String Json := do
     for ej in endsJson do
       let secret ← ej.getObjValAs? String "signer"
       let pk := symbolicSigScheme.publicKey (utf8 secret)
-      let exp? := (ej.getObjValAs? Nat "expiresAt").toOption
-      let wrongContent := (ej.getObjValAs? Bool "wrongContent").toOption.getD false
-      let badSig := (ej.getObjValAs? Bool "badSig").toOption.getD false
+      let exp? ← optField? (α := Nat) ej "expiresAt"
+      let wrongContent ← optFieldAs? (α := Bool) ej "wrongContent" false
+      let badSig ← optFieldAs? (α := Bool) ej "badSig" false
       let t := if wrongContent then { target with contentId := mkDigest "wrong-content" } else target
       let base : Provenance.Endorsement := ⟨t, labelKey, labelValue, exp?, pk, []⟩
       let sig := if badSig then List.replicate 64 0xAA else symbolicSign pk (Provenance.endorsementPreimage base)
@@ -1677,9 +1710,9 @@ private def runProvenance (j : Json) : Except String Json := do
       ("labels", Json.arr (derived.map scopedLabelJson).toArray)
     ]
   | "routing" =>
-    let domain ← parseDomainStr ((j.getObjValAs? String "domain").toOption.getD "public")
+    let domain ← parseDomainStr (← optFieldAs? (α := String) j "domain" "public")
     let now ← j.getObjValAs? Nat "now"
-    let minFreshness? := (j.getObjValAs? Nat "minFreshness").toOption
+    let minFreshness? ← optField? (α := Nat) j "minFreshness"
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
     let tsKey := symbolicSigScheme.publicKey (utf8 "ts-authority")
     let env : Provenance.RouterEnv := {
@@ -1695,39 +1728,37 @@ private def runProvenance (j : Json) : Except String Json := do
       minFreshness := minFreshness?
     }
     let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM parseTier
-    let reqLocal ← ((j.getObjValAs? (List Json) "requiredLocal").toOption.getD []).mapM parseScopedLabel
+    let reqLocal ← (← optFieldAs? (α := (List Json)) j "requiredLocal" []).mapM parseScopedLabel
     let freshStr ← j.getObjValAs? String "freshness"
-    let maxAge := (j.getObjValAs? Nat "maxAge").toOption.getD 300
-    let floorSeq := (j.getObjValAs? Nat "localFloorSeq").toOption.getD 0
+    let maxAge ← optFieldAs? (α := Nat) j "maxAge" 300
+    let floorSeq ← optFieldAs? (α := Nat) j "localFloorSeq" 0
     let freshMode : Provenance.FreshnessMode ←
       match freshStr with
       | "strict" => pure (.strict maxAge)
       | "monotonic" => pure .monotonic
       | other => throw s!"unknown freshness mode {other}"
     let sel : Provenance.Selector := ⟨tiers, reqLocal, freshMode, floorSeq⟩
-    let recalls ← ((j.getObjValAs? (List Json) "recalls").toOption.getD []).mapM parseRecallEntry
-    let snapSeq := (j.getObjValAs? Nat "snapshotSeq").toOption.getD 1
-    let snapSigner := (j.getObjValAs? String "snapshotSigner").toOption.getD "snap-authority"
-    let snapTamper := (j.getObjValAs? Bool "tamperSnapshot").toOption.getD false
-    let foreignStore := (j.getObjValAs? Bool "foreignStore").toOption.getD false
+    let recalls ← (← optFieldAs? (α := (List Json)) j "recalls" []).mapM parseRecallEntry
+    let snapSeq ← optFieldAs? (α := Nat) j "snapshotSeq" 1
+    let snapSigner ← optFieldAs? (α := String) j "snapshotSigner" "snap-authority"
+    let snapTamper ← optFieldAs? (α := Bool) j "tamperSnapshot" false
+    let foreignStore ← optFieldAs? (α := Bool) j "foreignStore" false
     let snapStoreId := if foreignStore then foreignStoreId else defaultStoreId
     let snap := mkSignedSnapshot domain snapSeq (mkDigest "cat-root") ⟨recalls⟩ snapSigner snapTamper snapStoreId
-    let tsOpt : Option Provenance.Timestamp :=
-      match (j.getObjVal? "timestamp").toOption with
-      | none => none
-      | some tj =>
-        if tj.isNull then none
-        else
-          let tsSeq := (tj.getObjValAs? Nat "snapshotSeq").toOption.getD snapSeq
-          let issuedAt := (tj.getObjValAs? Nat "issuedAt").toOption.getD now
-          let expiresAt := (tj.getObjValAs? Nat "expiresAt").toOption.getD (now + 300)
-          let tsSigner := (tj.getObjValAs? String "signer").toOption.getD "ts-authority"
-          let tamperTs := (tj.getObjValAs? Bool "tamperSig").toOption.getD false
-          let wrongHash := (tj.getObjValAs? Bool "wrongHash").toOption.getD false
-          let snapDig := if wrongHash then mkDigest "wrong-snap-digest" else snap.digest
-          some (mkSignedTimestamp domain tsSeq snapDig issuedAt expiresAt tsSigner tamperTs snapStoreId)
+    let tsOpt : Option Provenance.Timestamp ←
+      match ← optField? (α := Json) j "timestamp" with
+      | none => pure none
+      | some tj => do
+        let tsSeq ← optFieldAs? tj "snapshotSeq" snapSeq
+        let issuedAt ← optFieldAs? tj "issuedAt" now
+        let expiresAt ← optFieldAs? tj "expiresAt" (now + 300)
+        let tsSigner ← optFieldAs? tj "signer" "ts-authority"
+        let tamperTs ← optFieldAs? tj "tamperSig" false
+        let wrongHash ← optFieldAs? tj "wrongHash" false
+        let snapDig := if wrongHash then mkDigest "wrong-snap-digest" else snap.digest
+        pure (some (mkSignedTimestamp domain tsSeq snapDig issuedAt expiresAt tsSigner tamperTs snapStoreId))
     let variants ← (← j.getObjValAs? (List Json) "variants").mapM parseVariant
-    let qNs := utf8 ((j.getObjValAs? String "queryNs").toOption.getD "nix")
+    let qNs := utf8 (← optFieldAs? (α := String) j "queryNs" "nix")
     let qKey := utf8 (← j.getObjValAs? String "queryKey")
     let picked := Provenance.select env snap tsOpt variants sel qNs qKey
     let freshOk :=
@@ -1740,9 +1771,9 @@ private def runProvenance (j : Json) : Except String Json := do
       ("selectedContent", match picked with | some v => Json.str (toText (hexEncode v.contentId.bytes)) | none => Json.null)
     ]
   | "authorizedSelect" =>
-    let domain ← parseDomainStr ((j.getObjValAs? String "domain").toOption.getD "public")
+    let domain ← parseDomainStr (← optFieldAs? (α := String) j "domain" "public")
     let now ← j.getObjValAs? Nat "now"
-    let minFreshness? := (j.getObjValAs? Nat "minFreshness").toOption
+    let minFreshness? ← optField? (α := Nat) j "minFreshness"
     let issuerPk := symbolicSigScheme.publicKey (utf8 "issuer-secret")
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
     let tsKey := symbolicSigScheme.publicKey (utf8 "ts-authority")
@@ -1758,7 +1789,7 @@ private def runProvenance (j : Json) : Except String Json := do
       now := now
       minFreshness := minFreshness?
     }
-    let caveatJson? := (j.getObjValAs? (List Json) "tokenProvenanceCaveat").toOption
+    let caveatJson? ← optField? (α := (List Json)) j "tokenProvenanceCaveat"
     let caveatReqs? ←
       match caveatJson? with
       | none => pure none
@@ -1766,9 +1797,9 @@ private def runProvenance (j : Json) : Except String Json := do
         let pairs ← cs.mapM fun cj => do
           return (utf8 (← cj.getObjValAs? String "qualifiedKey"), utf8 (← cj.getObjValAs? String "value"))
         pure (some pairs)
-    let qNs := utf8 ((j.getObjValAs? String "queryNs").toOption.getD "nix")
-    let narrowRef := (j.getObjValAs? Bool "narrowRefScope").toOption.getD false
-    let catalogWildcard := (j.getObjValAs? Bool "catalogWildcardGrant").toOption.getD false
+    let qNs := utf8 (← optFieldAs? (α := String) j "queryNs" "nix")
+    let narrowRef ← optFieldAs? (α := Bool) j "narrowRefScope" false
+    let catalogWildcard ← optFieldAs? (α := Bool) j "catalogWildcardGrant" false
     let grantPat : Authz.Pattern :=
       if narrowRef then ⟨[.literal (ascii "heads"), .literal (ascii "pr"), .literal (ascii "42")], false⟩
       else if catalogWildcard then ⟨[.literal (ascii "catalog")], true⟩
@@ -1776,18 +1807,18 @@ private def runProvenance (j : Json) : Except String Json := do
     let (tok, poss) := mkReaderToken "issuer-secret" "reader-secret" (utf8 "reader-1") (now + 5000)
       domain qNs caveatReqs? grantPat
     let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM parseTier
-    let reqLocal ← ((j.getObjValAs? (List Json) "requiredLocal").toOption.getD []).mapM parseScopedLabel
+    let reqLocal ← (← optFieldAs? (α := (List Json)) j "requiredLocal" []).mapM parseScopedLabel
     let freshStr ← j.getObjValAs? String "freshness"
-    let maxAge := (j.getObjValAs? Nat "maxAge").toOption.getD 300
+    let maxAge ← optFieldAs? (α := Nat) j "maxAge" 300
     let freshMode : Provenance.FreshnessMode ←
       match freshStr with
       | "strict" => pure (.strict maxAge)
       | "monotonic" => pure .monotonic
       | other => throw s!"unknown freshness mode {other}"
     let sel : Provenance.Selector := ⟨tiers, reqLocal, freshMode, 0⟩
-    let l1Recs ← ((j.getObjValAs? (List Json) "l1Records").toOption.getD []).mapM parseRecord
+    let l1Recs ← (← optFieldAs? (α := (List Json)) j "l1Records" []).mapM parseRecord
     let l1 := Multimap.normalize l1Recs
-    let recalls ← ((j.getObjValAs? (List Json) "recalls").toOption.getD []).mapM parseRecallEntry
+    let recalls ← (← optFieldAs? (α := (List Json)) j "recalls" []).mapM parseRecallEntry
     let rs : Provenance.RecallSet := ⟨recalls⟩
     let manifest : Multimap.Manifest := {
       storeId := defaultStoreId, domain := domain, seq := 1, treeRoot := Multimap.multimapRoot l1,
@@ -1799,11 +1830,11 @@ private def runProvenance (j : Json) : Except String Json := do
       if freshStr == "strict" then
         some (mkSignedTimestamp domain 1 snap.digest now (now + 100) "ts-authority")
       else none
-    let dupWriter := (j.getObjValAs? Bool "duplicateWriterEquivocation").toOption.getD false
+    let dupWriter ← optFieldAs? (α := Bool) j "duplicateWriterEquivocation" false
     let writer := utf8 "w1"
     let wTok := mkTestToken "issuer-secret" "w1-secret" writer (now + 5000) domain
       ⟨[.literal (ascii "wal"), .literal writer], false⟩ [(ascii "builder", ascii "hydra")]
-    let walNs := utf8 ((j.getObjValAs? String "walEntryNs").toOption.getD "nix")
+    let walNs := utf8 (← optFieldAs? (α := String) j "walEntryNs" "nix")
     let walEntryA : Wal.WalEntry := {
       ns := walNs, key := utf8 "pkg-a",
       contentId := mkDigest "wal-a", metadata := utf8 "from-wal-a", attestedAt := now
@@ -1820,8 +1851,35 @@ private def runProvenance (j : Json) : Except String Json := do
       else
         [(writer, [⟨1, some ⟨segA, 1, now⟩⟩])]
     let qKey := utf8 (← j.getObjValAs? String "queryKey")
+    let policiesJson ← optFieldAs? j "quorumPolicies" ([] : List Json)
+    let policies ← policiesJson.mapM fun pj => do
+      let lk := utf8 (← pj.getObjValAs? String "labelKey")
+      let lv := utf8 (← pj.getObjValAs? String "labelValue")
+      let authSecrets ← pj.getObjValAs? (List String) "authorizedEndorsers"
+      let authPks := authSecrets.map fun s => symbolicSigScheme.publicKey (utf8 s)
+      let thresh ← pj.getObjValAs? Nat "threshold"
+      return (⟨lk, lv, authPks, thresh⟩ : Provenance.QuorumPolicy)
+    let endsJson ← optFieldAs? j "endorsements" ([] : List Json)
+    let endorsements ← endsJson.mapM fun ej => do
+      let secret ← ej.getObjValAs? String "signer"
+      let pk := symbolicSigScheme.publicKey (utf8 secret)
+      let lk := utf8 (← ej.getObjValAs? String "labelKey")
+      let lv := utf8 (← ej.getObjValAs? String "labelValue")
+      let exp? ← optField? (α := Nat) ej "expiresAt"
+      let tNs := utf8 (← optFieldAs? ej "ns" (toText walEntryA.ns))
+      let tKey := utf8 (← optFieldAs? ej "key" (toText walEntryA.key))
+      let tContent := mkDigest (← optFieldAs? ej "content" "wal-a")
+      let target : Provenance.DigestTarget :=
+        ⟨defaultStoreId, domain, tNs, tKey, tContent, none⟩
+      let base : Provenance.Endorsement := ⟨target, lk, lv, exp?, pk, []⟩
+      let sig := symbolicSign pk (Provenance.endorsementPreimage base)
+      return { base with signature := sig }
+    let localJson ← optFieldAs? j "localLabels" ([] : List Json)
+    let localPairs ← localJson.mapM fun lj => do
+      return (utf8 (← lj.getObjValAs? String "key"), utf8 (← lj.getObjValAs? String "value"))
     let picked := Provenance.authorizedSelect symbolicHash env tok poss manifest l1
-      Wal.Budget.standard pulledByWriter snap tsOpt [] (fun _ => []) [] (fun _ => none) sel qNs qKey
+      Wal.Budget.standard pulledByWriter snap tsOpt policies (fun _ => localPairs) endorsements
+      (fun _ => none) sel qNs qKey
     return Json.mkObj [
       ("tokenAdmittedSelector", Json.bool (Provenance.selectorAdmittedByToken tok sel)),
       ("freshnessPolicyOk", Json.bool (Provenance.freshnessPolicyAllowed env.minFreshness sel.freshness)),
@@ -1829,7 +1887,7 @@ private def runProvenance (j : Json) : Except String Json := do
       ("selectedMetadata", match picked with | some v => Json.str (toText v.metadata) | none => Json.null)
     ]
   | "hotcacheAuthorizedEquiv" =>
-    let domain ← parseDomainStr ((j.getObjValAs? String "domain").toOption.getD "public")
+    let domain ← parseDomainStr (← optFieldAs? (α := String) j "domain" "public")
     let now ← j.getObjValAs? Nat "now"
     let issuerPk := symbolicSigScheme.publicKey (utf8 "issuer-secret")
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
@@ -1839,15 +1897,15 @@ private def runProvenance (j : Json) : Except String Json := do
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
       tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
     }
-    let qNs := utf8 ((j.getObjValAs? String "queryNs").toOption.getD "nix")
+    let qNs := utf8 (← optFieldAs? (α := String) j "queryNs" "nix")
     let qKey := utf8 (← j.getObjValAs? String "queryKey")
-    let l1WinsKey := utf8 ((j.getObjValAs? String "l1WinsKey").toOption.getD "pkg-l1-only")
-    let fpKey := utf8 ((j.getObjValAs? String "bloomFpKey").toOption.getD "pkg-absent-fp")
+    let l1WinsKey := utf8 (← optFieldAs? (α := String) j "l1WinsKey" "pkg-l1-only")
+    let fpKey := utf8 (← optFieldAs? (α := String) j "bloomFpKey" "pkg-absent-fp")
     let (tok, poss) := mkReaderToken "issuer-secret" "reader-secret" (utf8 "reader-1") (now + 5000)
       domain qNs none
     let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM parseTier
     let sel : Provenance.Selector := ⟨tiers, [], .monotonic, 0⟩
-    let l1Recs ← ((j.getObjValAs? (List Json) "l1Records").toOption.getD []).mapM parseRecord
+    let l1Recs ← (← optFieldAs? (α := (List Json)) j "l1Records" []).mapM parseRecord
     let l1 := Multimap.normalize l1Recs
     let (hc, extShards) := Multimap.buildHotcacheWithShards (Multimap.multimapRoot l1) l1 64 1
     let fetchShard := Multimap.shardStoreOf extShards
@@ -1871,7 +1929,7 @@ private def runProvenance (j : Json) : Except String Json := do
       contentId := mkDigest "wal-fast", metadata := utf8 "from-wal-fast", attestedAt := now + 10
     }
     let seg := mkSignedWalSegment domain writer 1 Wal.genesisHash wTok "w1-secret" [walEntry]
-    let includeWal := (j.getObjValAs? Bool "includeWal").toOption.getD true
+    let includeWal ← optFieldAs? (α := Bool) j "includeWal" true
     let pulled : List (Bytes × List Wal.ListedWalObject) :=
       if includeWal then [(writer, [⟨1, some ⟨seg, 1, now⟩⟩])] else []
     let fullRes := Provenance.authorizedSelect symbolicHash env tok poss manifest l1
@@ -1906,11 +1964,11 @@ private def runProvenance (j : Json) : Except String Json := do
     ]
   | "antiResurrection" =>
     let recalls ← (← j.getObjValAs? (List Json) "recalls").mapM parseRecallEntry
-    let l1Vars ← ((j.getObjValAs? (List Json) "l1Variants").toOption.getD []).mapM parseVariant
-    let walVars ← ((j.getObjValAs? (List Json) "walVariants").toOption.getD []).mapM parseVariant
-    let now := (j.getObjValAs? Nat "now").toOption.getD 100000
-    let listLag := (j.getObjValAs? Nat "listLag").toOption.getD 3600
-    let grace := (j.getObjValAs? Nat "grace").toOption.getD (24 * 3600)
+    let l1Vars ← (← optFieldAs? (α := (List Json)) j "l1Variants" []).mapM parseVariant
+    let walVars ← (← optFieldAs? (α := (List Json)) j "walVariants" []).mapM parseVariant
+    let now ← optFieldAs? (α := Nat) j "now" 100000
+    let listLag ← optFieldAs? (α := Nat) j "listLag" 3600
+    let grace ← optFieldAs? (α := Nat) j "grace" (24 * 3600)
     let probe ← parseVariant (← j.getObjVal? "probe")
     let rs : Provenance.RecallSet := ⟨recalls⟩
     let drain : Provenance.DrainState := ⟨l1Vars, walVars, now, listLag, grace⟩
@@ -1944,7 +2002,7 @@ private def runProvenance (j : Json) : Except String Json := do
       ("invertedTimestampRejected", Json.bool (Provenance.decodeTimestamp (Provenance.encodeTimestamp badTs)).isNone)
     ]
   | "singleBadWriterNonDos" =>
-    let domain ← parseDomainStr ((j.getObjValAs? String "domain").toOption.getD "public")
+    let domain ← parseDomainStr (← optFieldAs? (α := String) j "domain" "public")
     let now ← j.getObjValAs? Nat "now"
     let issuerPk := symbolicSigScheme.publicKey (utf8 "issuer-secret")
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
@@ -2050,7 +2108,7 @@ private def runCatalog (j : Json) : Except String Json := do
     }
     let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM parseTier
     let sel : Provenance.Selector := ⟨tiers, [], .monotonic, 0⟩
-    let recalls ← ((j.getObjValAs? (List Json) "recalls").toOption.getD []).mapM parseRecallEntry
+    let recalls ← (← optFieldAs? (α := (List Json)) j "recalls" []).mapM parseRecallEntry
     let snap := mkSignedSnapshot .public 1 (mkDigest "nix-root") ⟨recalls⟩ "snap-authority"
     let bindingsJson ← j.getObjValAs? (List Json) "bindings"
     let mut bindings : List Nix.Catalog.NixBinding := []
@@ -2063,7 +2121,7 @@ private def runCatalog (j : Json) : Except String Json := do
       let sp : Nix.StorePath := ⟨utf8 hashStr, utf8 nameStr⟩
       let narBytes := mkSingleFileNar payloadStr
       let narDig : Digest := Nix.Catalog.narContentId narBytes
-      let refsJson := (bj.getObjValAs? (List Json) "refs").toOption.getD []
+      let refsJson ← optFieldAs? (α := (List Json)) bj "refs" []
       let mut refs : List (Nix.StorePath × Digest) := []
       let mut refBases : List Bytes := []
       for rj in refsJson do
@@ -2075,8 +2133,8 @@ private def runCatalog (j : Json) : Except String Json := do
         refs := refs ++ [(rSp, Nix.Catalog.narContentId rNar)]
         refBases := refBases ++ [rSp.base]
       let narinfo := mkValidNarinfo cfg.storeDir sp narBytes refBases
-      let labs ← ((bj.getObjValAs? (List Json) "labels").toOption.getD []).mapM parseScopedLabel
-      let attested := (bj.getObjValAs? Nat "attestedAt").toOption.getD 100
+      let labs ← (← optFieldAs? (α := (List Json)) bj "labels" []).mapM parseScopedLabel
+      let attested ← optFieldAs? (α := Nat) bj "attestedAt" 100
       let varName ← bj.getObjValAs? String "variant"
       let vid := mkDigest varName
       let metaDig := Nix.Catalog.nixBindingMetadataDigest sp narinfo refs
@@ -2086,7 +2144,7 @@ private def runCatalog (j : Json) : Except String Json := do
       narMap := (narDig, narBytes) :: narMap
       variantNames := (vid, varName) :: variantNames
     let roots := (← j.getObjValAs? (List String) "roots").map utf8
-    let fuel := (j.getObjValAs? Nat "fuel").toOption.getD (roots.length + Nix.Catalog.totalEdges bindings)
+    let fuel ← optFieldAs? (α := Nat) j "fuel" (roots.length + Nix.Catalog.totalEdges bindings)
     match Nix.Catalog.canonicalizeClosure cfg env snap none bindings sel fuel roots with
     | .ok closure =>
       let narLookup (d : Digest) : Option Bytes := (narMap.find? fun p => p.1 == d).map Prod.snd
@@ -2156,7 +2214,7 @@ private def runCatalog (j : Json) : Except String Json := do
       packDirRoot := mkDigest "pd-nix", watermarks := [],
       recallRoot := rs.root, compactorEpoch := 1, createdAt := 100
     }
-    let tamperSnap := (j.getObjValAs? Bool "tamperSnapshot").toOption.getD false
+    let tamperSnap ← optFieldAs? (α := Bool) j "tamperSnapshot" false
     let snap := mkSignedSnapshotForManifest manifest rs "snap-authority" tamperSnap
     let roots := (← j.getObjValAs? (List String) "roots").map utf8
     let decodeNix (_ : Multimap.Record) (v : Provenance.Variant) : Option Nix.Catalog.NixBinding :=
@@ -2381,29 +2439,29 @@ private def runCatalog (j : Json) : Except String Json := do
     }
     let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM parseTier
     let sel : Provenance.Selector := ⟨tiers, [], .monotonic, 0⟩
-    let recalls ← ((j.getObjValAs? (List Json) "recalls").toOption.getD []).mapM parseRecallEntry
+    let recalls ← (← optFieldAs? (α := (List Json)) j "recalls" []).mapM parseRecallEntry
     let snap := mkSignedSnapshot .public 1 (mkDigest "reapi-root") ⟨recalls⟩ "snap-authority"
-    let defaultAlg ← parseDigestAlg ((j.getObjValAs? String "alg").toOption.getD "blake3")
+    let defaultAlg ← parseDigestAlg (← optFieldAs? (α := String) j "alg" "blake3")
     let actionBytes := utf8 (← j.getObjValAs? String "actionPayload")
     let action := Cache.Reapi.digestOf defaultAlg actionBytes
     let casBlobsJson ← j.getObjValAs? (List Json) "casBlobs"
     let mut casList : List (Cache.Reapi.BlobDigest × Bytes × Option (List Cache.Reapi.BlobDigest × List Cache.Reapi.BlobDigest)) := []
     for cb in casBlobsJson do
-      let blobAlg ← parseDigestAlg ((cb.getObjValAs? String "alg").toOption.getD
+      let blobAlg ← parseDigestAlg (← optFieldAs? (α := String) cb "alg"
         (match defaultAlg with | .blake3 => "blake3" | .sha256 => "sha256"))
       let payload := utf8 (← cb.getObjValAs? String "payload")
       let dig := Cache.Reapi.digestOf blobAlg payload
-      let isCorrupt := (cb.getObjValAs? Bool "corrupt").toOption.getD false
-      let parsed? : Option (List Cache.Reapi.BlobDigest × List Cache.Reapi.BlobDigest) :=
-        if isCorrupt then none
-        else
-          let filePayloads := (cb.getObjValAs? (List String) "files").toOption.getD []
-          let subdirPayloads :=
-            match (cb.getObjValAs? (List String) "subdirs").toOption with
-            | some ss => ss
-            | none => (cb.getObjValAs? (List String) "children").toOption.getD []
-          some (filePayloads.map (fun fp => Cache.Reapi.digestOf blobAlg (utf8 fp)),
-                subdirPayloads.map (fun sp => Cache.Reapi.digestOf blobAlg (utf8 sp)))
+      let isCorrupt ← optFieldAs? (α := Bool) cb "corrupt" false
+      let parsed? : Option (List Cache.Reapi.BlobDigest × List Cache.Reapi.BlobDigest) ←
+        if isCorrupt then pure none
+        else do
+          let filePayloads ← optFieldAs? (α := (List String)) cb "files" []
+          let subdirPayloads ←
+            match ← optField? (α := (List String)) cb "subdirs" with
+            | some ss => pure ss
+            | none => optFieldAs? (α := (List String)) cb "children" []
+          pure (some (filePayloads.map (fun fp => Cache.Reapi.digestOf blobAlg (utf8 fp)),
+                subdirPayloads.map (fun sp => Cache.Reapi.digestOf blobAlg (utf8 sp))))
       casList := casList ++ [(dig, payload, parsed?)]
     let cas : Cache.Reapi.Store := {
       blob alg h :=
@@ -2421,16 +2479,16 @@ private def runCatalog (j : Json) : Except String Json := do
     let mut outputsMap : List (Bytes × Option Cache.Reapi.ActionOutputs) := []
     for bj in bindingsJson do
       let resBytes := utf8 (← bj.getObjValAs? String "result")
-      let bindAlg ← parseDigestAlg ((bj.getObjValAs? String "alg").toOption.getD
+      let bindAlg ← parseDigestAlg (← optFieldAs? (α := String) bj "alg"
         (match defaultAlg with | .blake3 => "blake3" | .sha256 => "sha256"))
-      let corruptResult := (bj.getObjValAs? Bool "corruptResult").toOption.getD false
-      let directBlobs := ((bj.getObjValAs? (List String) "directBlobs").toOption.getD []).map fun s =>
+      let corruptResult ← optFieldAs? (α := Bool) bj "corruptResult" false
+      let directBlobs := (← optFieldAs? (α := (List String)) bj "directBlobs" []).map fun s =>
         Cache.Reapi.digestOf bindAlg (utf8 s)
-      let outputTrees := ((bj.getObjValAs? (List String) "outputTrees").toOption.getD []).map fun s =>
+      let outputTrees := (← optFieldAs? (α := (List String)) bj "outputTrees" []).map fun s =>
         Cache.Reapi.digestOf bindAlg (utf8 s)
       outputsMap := (resBytes, if corruptResult then none else some ⟨directBlobs, outputTrees⟩) :: outputsMap
-      let labs ← ((bj.getObjValAs? (List Json) "labels").toOption.getD []).mapM parseScopedLabel
-      let attested := (bj.getObjValAs? Nat "attestedAt").toOption.getD 100
+      let labs ← (← optFieldAs? (α := (List Json)) bj "labels" []).mapM parseScopedLabel
+      let attested ← optFieldAs? (α := Nat) bj "attestedAt" 100
       let vid := mkDigest (← bj.getObjValAs? String "variant")
       let cid : Digest := Cache.ReapiCatalog.actionResultContentId resBytes
       let v : Provenance.Variant := ⟨Cache.ReapiCatalog.reapiAcNamespace,
@@ -2441,7 +2499,7 @@ private def runCatalog (j : Json) : Except String Json := do
       match outputsMap.find? fun p => p.1 == res with
       | some (_, o?) => o?
       | none => none
-    let depth := (j.getObjValAs? Nat "depth").toOption.getD 4
+    let depth ← optFieldAs? (α := Nat) j "depth" 4
     let picked := Cache.ReapiCatalog.selectActionResultTransitive env snap none bindings sel
       direct parseDir depth cas action
     return Json.mkObj [
@@ -2488,7 +2546,7 @@ private def runCatalog (j : Json) : Except String Json := do
       packDirRoot := mkDigest "pd-reapi", watermarks := [],
       recallRoot := rs.root, compactorEpoch := 1, createdAt := 100
     }
-    let tamperL1Root := (j.getObjValAs? Bool "tamperL1Root").toOption.getD false
+    let tamperL1Root ← optFieldAs? (α := Bool) j "tamperL1Root" false
     let effectiveManifest :=
       if tamperL1Root then { manifest with treeRoot := mkDigest "wrong-tree-root" } else manifest
     let snap := mkSignedSnapshotForManifest effectiveManifest rs "snap-authority"

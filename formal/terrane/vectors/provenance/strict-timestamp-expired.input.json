@@ -20,7 +20,7 @@
   ],
   "timestamp": {
     "expiresAt": 1300,
-    "issuedAt": 1000,
+    "issuedAt": 1250,
     "signer": "ts-authority",
     "snapshotSeq": 2
   },

@@ -43,6 +43,16 @@
       "step": 3,
       "storeNow": 1000,
       "walCount": 0
+    },
+    {
+      "allowed": false,
+      "kind": "addRecall",
+      "manifestCount": 0,
+      "packCount": 0,
+      "recallCount": 1,
+      "step": 4,
+      "storeNow": 1000,
+      "walCount": 0
     }
   ]
 }
