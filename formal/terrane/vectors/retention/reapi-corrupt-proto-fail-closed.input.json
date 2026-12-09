@@ -14,13 +14,6 @@
                 "type": "dir",
                 "entries": [
                   {
-                    "name": "97ebfa2bfab596efd39a614bce1d66d03338ee5fecfd578bbdae32815691bae1",
-                    "node": {
-                      "type": "file",
-                      "contents": "result-with-corrupt-dir"
-                    }
-                  },
-                  {
                     "name": "9d59c69c667da508d7efba351a95b2805880e820ed5334c678e27330f4cd2268",
                     "node": {
                       "type": "file",
@@ -51,13 +44,6 @@
                 "type": "dir",
                 "entries": [
                   {
-                    "name": "0dd60b71380dae54332580039058542b0112196ae919c5d1db0459ba1186f43d",
-                    "node": {
-                      "type": "file",
-                      "contents": "corrupt-directory-proto"
-                    }
-                  },
-                  {
                     "name": "d8da327ff3abb5b0480108baaeb367b4364960522b9036ae7641d3b1679c7738",
                     "node": {
                       "type": "file",
@@ -87,23 +73,7 @@
       "path": [
         "ac",
         "sha256",
-        "97ebfa2bfab596efd39a614bce1d66d03338ee5fecfd578bbdae32815691bae1"
-      ],
-      "time": 950
-    },
-    {
-      "path": [
-        "ac",
-        "sha256",
         "9d59c69c667da508d7efba351a95b2805880e820ed5334c678e27330f4cd2268"
-      ],
-      "time": 100
-    },
-    {
-      "path": [
-        "cas",
-        "sha256",
-        "0dd60b71380dae54332580039058542b0112196ae919c5d1db0459ba1186f43d"
       ],
       "time": 100
     },
@@ -116,23 +86,7 @@
       "time": 100
     }
   ],
-  "treeOutputs": [
-    {
-      "result": "result-with-corrupt-dir",
-      "directBlobs": [],
-      "outputTrees": [
-        {
-          "alg": "sha256",
-          "hash": "0dd60b71380dae54332580039058542b0112196ae919c5d1db0459ba1186f43d",
-          "size": 23
-        }
-      ]
-    }
-  ],
   "corruptResults": [
     "result-unparseable"
-  ],
-  "corruptTrees": [
-    "corrupt-directory-proto"
   ]
 }

@@ -664,41 +664,6 @@ theorem decodeSide_encodeSide {side : Side} (clean : ∀ row ∈ side, row.Clean
   obtain ⟨row, listed, rfl⟩ := List.mem_map.mp mem
   exact encodeRow_clean (clean row listed)
 
-private theorem linesFrom_no_lf : ∀ (cur rest : Bytes),
-    0x0A ∉ cur → ∀ line ∈ linesFrom cur rest, 0x0A ∉ line
-  | cur, [], hCur, line, hMem => by
-    simp only [linesFrom] at hMem
-    split at hMem
-    · cases hMem
-    · rw [List.mem_singleton.mp hMem]; exact hCur
-  | cur, b :: rest, hCur, line, hMem => by
-    simp only [linesFrom] at hMem
-    split at hMem
-    · rcases List.mem_cons.mp hMem with rfl | hTail
-      · exact hCur
-      · exact linesFrom_no_lf [] rest (by simp) line hTail
-    · next hNe =>
-      refine linesFrom_no_lf (cur ++ [b]) rest ?_ line hMem
-      intro hIn
-      rcases List.mem_append.mp hIn with h1 | h2
-      · exact hCur h1
-      · exact hNe (List.mem_singleton.mp h2).symm
-
-private theorem cutSpace_snd_mem : ∀ {rest first second : Bytes},
-    cutSpace rest = some (first, second) → ∀ b ∈ second, b ∈ rest
-  | [], _, _, h, _, _ => by cases h
-  | x :: tail, first, second, h, b, hb => by
-    simp only [cutSpace] at h
-    split at h
-    · cases h
-      exact List.mem_cons_of_mem _ hb
-    · cases hRec : cutSpace tail with
-      | none => simp [hRec] at h
-      | some p =>
-        rw [hRec] at h
-        cases h
-        exact List.mem_cons_of_mem _ (cutSpace_snd_mem hRec b hb)
-
 private theorem split_props : ∀ (bs : Bytes),
     Refs.split bs ≠ [] ∧
     (∀ part ∈ Refs.split bs, 0x2F ∉ part ∧ ∀ b ∈ part, b ∈ bs)
