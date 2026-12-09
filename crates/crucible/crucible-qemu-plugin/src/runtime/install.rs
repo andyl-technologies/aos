@@ -168,6 +168,7 @@ impl FailClosedOwnedCallbackRegistrar {
                     register_vcpu_init: capabilities.register_vcpu_init,
                     register_vcpu_idle_resume: capabilities.register_vcpu_idle_resume,
                     register_control_boundary: capabilities.register_control_boundary,
+                    register_control_boundary_needed: capabilities.register_control_boundary_needed,
                     register_sim_shmem_dispatch: capabilities.register_sim_shmem_dispatch,
                     register_sim_shmem_settlement: capabilities.register_sim_shmem_settlement,
                     register_time_advance_cb: capabilities.register_time_advance_cb,

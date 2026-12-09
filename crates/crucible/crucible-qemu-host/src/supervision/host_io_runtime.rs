@@ -513,7 +513,12 @@ impl QemuLiveHostIoRuntime {
                     self.scheduler_input_publish_generation = None;
                     self.checkpoint_idle_coordinate = None;
                     self.completed_settlement_snapshot = Some(snapshot);
-                    self.clamp_completed_quantum(&snapshot, timeout.max(self.clamp_timeout))?;
+                    self.clamp_completed_quantum_or_fast_skip(
+                        &snapshot,
+                        block_progress || ninep_progress || accelerator_progress,
+                        output_stop.is_some(),
+                        timeout.max(self.clamp_timeout),
+                    )?;
                     self.completed_outbound_write_index = self.outbound_write_index()?;
                     self.service_console_output()?;
                     return Ok(QemuAsyncWaitOutcome::Completed);

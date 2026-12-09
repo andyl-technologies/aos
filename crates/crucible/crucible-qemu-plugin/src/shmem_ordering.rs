@@ -82,6 +82,19 @@ impl PluginShmemOrdering {
         slot.publish_reached_icount(reached_icount)
     }
 
+    /// Publishes the reached icount and virtual time without waking waiting hosts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeSlotError`] when the reached icount exceeds the scheduler
+    /// ceiling.
+    pub fn publish_reached_icount_quiet(
+        slot: &NodeSlot,
+        reached_icount: u64,
+    ) -> Result<(), NodeSlotError> {
+        slot.publish_reached_icount_quiet(reached_icount)
+    }
+
     /// Publishes the reached icount, keeping an idle boundary already published there.
     ///
     /// # Errors

@@ -26,7 +26,7 @@ use crucible_campaign::{
 use crate::{
     CampaignRuntime, CampaignRuntimeCompletion, CampaignRuntimeConfig, CampaignRuntimeDriver,
     CampaignRuntimeJoinError, CampaignRuntimeReport, CampaignRuntimeStartError,
-    CampaignRuntimeStepDisposition, CanonicalPlannerProcessCancellation,
+    CampaignRuntimeStepDisposition, CampaignRuntimeWake, CanonicalPlannerProcessCancellation,
     CanonicalPlannerProcessConfig, CanonicalPlannerProcessError, CanonicalPlannerProcessSupervisor,
     ExecutorLoopbackEndpointConfig, LoopbackExecutorProtocolError, LoopbackExecutorService,
     ObjectivePublishingCampaignDriver, ObjectivePublishingCampaignDriverError,
@@ -393,6 +393,12 @@ impl AttachedCanonicalCampaignRuntime {
     #[must_use]
     pub fn completion_handle(&self) -> CampaignRuntimeCompletion {
         self.runtime.completion_handle()
+    }
+
+    /// Returns a cloneable explicit progress signal for this attached runtime.
+    #[must_use]
+    pub fn wake_handle(&self) -> CampaignRuntimeWake {
+        self.runtime.wake_handle()
     }
 
     /// Requests sticky runtime and in-flight planner-process cancellation.

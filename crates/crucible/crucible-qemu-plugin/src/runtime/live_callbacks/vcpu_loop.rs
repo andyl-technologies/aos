@@ -380,15 +380,30 @@ impl LiveVcpuTimeCallbackState {
             self.last_network_rx_floor_icount.load(Ordering::Acquire);
         self.inject_due_network_inbound(current_icount, passed_delivery_floor_icount)?;
         let slot = self.slot.get();
+        // Suppress intermediate cross-process FUTEX_WAKE only while running
+        // strictly below the scheduler ceiling with no control, pause,
+        // shutdown, device I/O, or selectable-vmstop transition pending.
+        let quiet_mid_quantum = current_icount < ceiling_icount
+            && !PluginShmemOrdering::device_io_active(slot)
+            && !PluginShmemOrdering::control_boundary_is_requested(slot)
+            && !self.selectable_vmstop.is_pending()
+            && PluginShmemOrdering::observe_control_action(self.header.get())
+                == RegionControlAction::Continue;
         match publication {
             BoundaryIcountPublication::Reached => {
-                PluginShmemOrdering::publish_reached_icount(slot, current_icount)
+                if quiet_mid_quantum {
+                    PluginShmemOrdering::publish_reached_icount_quiet(slot, current_icount)
+                } else {
+                    PluginShmemOrdering::publish_reached_icount(slot, current_icount)
+                }
             }
             BoundaryIcountPublication::RetainingIdle => {
                 if stop_condition == AdvanceStopCondition::Ceiling
                     && current_icount == ceiling_icount
                 {
                     PluginShmemOrdering::publish_reached_icount_retaining_idle(slot, current_icount)
+                } else if quiet_mid_quantum {
+                    PluginShmemOrdering::publish_reached_icount_quiet(slot, current_icount)
                 } else {
                     PluginShmemOrdering::publish_reached_icount(slot, current_icount)
                 }

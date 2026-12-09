@@ -15,6 +15,7 @@ pub(super) struct SharedExecutor<L, V> {
     pub(super) checkpoint_observer: Option<Arc<dyn PausedCheckpointObserver>>,
     pub(super) prepared_results: Option<PreparedResultJournalConfig>,
     pub(super) completion: Arc<PoolCompletionState>,
+    pub(super) attempt_completion_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(super) counters: PoolCounters,
     pub(super) last_promotion_activity:
         Mutex<Option<(AttemptExecutionKey, LocalExecutorPromotionPhase)>>,
@@ -47,9 +48,32 @@ impl<L, V> SharedExecutor<L, V> {
             completion: Arc::new(PoolCompletionState::new(
                 worker_count.saturating_add(promotion_worker_count),
             )),
+            attempt_completion_wake: Mutex::new(None),
             counters: PoolCounters::default(),
             last_promotion_activity: Mutex::new(None),
             last_promotion_failure: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn set_attempt_completion_wake(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let mut slot = match self.attempt_completion_wake.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = wake;
+    }
+
+    /// Invokes the installed attempt-completion wake hook if present.
+    ///
+    /// Callers MUST release `self.executor` before invoking this method so
+    /// external runtime wakeups never execute under the supervisor actor lock.
+    pub(super) fn notify_attempt_completed(&self) {
+        let hook = match self.attempt_completion_wake.lock() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(wake) = hook {
+            wake();
         }
     }
 

@@ -185,6 +185,7 @@ impl ProductionVmLifecycleLoop {
             (append, Vec::new())
         };
         if outcomes.is_empty() {
+            self.invalidate_settled_trigger_graph_cache();
             for _ in 0..8 {
                 let assertion_outcomes = self.arena.assertion_evaluator.observe_prefix(
                     self.authority
@@ -444,6 +445,7 @@ impl ProductionVmLifecycleLoop {
             .inner
             .loop_impl_mut()
             .apply_external_selection(parent, decision, selected, || Ok(()))?;
+        self.invalidate_settled_trigger_graph_cache();
         for _ in 0..8 {
             let assertion_outcomes = self.arena.assertion_evaluator.observe_prefix(
                 self.authority

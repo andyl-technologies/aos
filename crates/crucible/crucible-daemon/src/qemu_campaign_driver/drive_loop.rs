@@ -74,7 +74,13 @@ fn drive_modeled_attempt_inner(
         .set_attempt_stop_frontier(None)
         .map_err(classify_scheduler_error)?;
     lifecycle.set_live_network_choice_pause(
-        input.attempt().stop().accepts_next_choice() && replay_target.is_none(),
+        input.attempt().stop().accepts_next_choice()
+            && replay_target.is_none()
+            && input
+                .scenario()
+                .selectables()
+                .declaration("fault.network")
+                .is_some(),
     );
     let mut parallel_boot =
         EnvoyParallelBoot::arm(input, replay_target.is_none(), &event_log, lifecycle);

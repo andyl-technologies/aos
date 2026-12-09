@@ -548,6 +548,7 @@ impl OwnedCallbackRuntimeState {
             slot_index,
         )
         .map_err(|source| LiveVcpuTimeCallbackError::FaultCommands { source })?;
+        let fault_command_ring = fault_commands.command_ring_header();
         let router_slot = crucible_qemu_shmem::SLOT_NET_ROUTER as u32;
         let mapped = state
             .setup
@@ -580,6 +581,7 @@ impl OwnedCallbackRuntimeState {
             Arc::clone(&state.quiescence),
             Arc::clone(&state.teardown_router),
         )?
+        .attach_fault_command_ring(fault_command_ring)
         .attach_stop_caller_identity(stop_backing_identity, slot_index, process_generation)
         .attach_network(
             slot_index,

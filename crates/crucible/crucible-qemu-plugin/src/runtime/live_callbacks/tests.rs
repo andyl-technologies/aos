@@ -1610,5 +1610,169 @@ fn max_advance_deduplicates_sim_tick_observed_after_fault_pump() {
     assert_eq!(COUNTED_SIM_TICK_CALLS.with(std::cell::Cell::get), 1);
 }
 
+#[test]
+fn publish_boundary_icount_suppresses_mid_quantum_wake_and_wakes_on_transitions() {
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 500, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let state = test_live_state(45, 1, 0, &slot)
+        .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+
+    // Mid-quantum slice strictly below ceiling with no pending transitions
+    // publishes state cleanly without incrementing host_publication_signal.
+    state
+        .publish_boundary_icount_as(
+            2,
+            true,
+            "sim-publication",
+            BoundaryIcountPublication::Reached,
+        )
+        .unwrap_or_else(|error| panic!("mid-quantum reached should publish: {error}"));
+    let mid = slot.snapshot();
+    assert_eq!(mid.current_icount, 100);
+    assert_eq!(mid.host_publication_signal, 0);
+
+    // Mid-quantum RetainingIdle below ceiling also suppresses FUTEX_WAKE.
+    state
+        .publish_boundary_icount_as(
+            4,
+            true,
+            "sim-publication",
+            BoundaryIcountPublication::RetainingIdle,
+        )
+        .unwrap_or_else(|error| panic!("mid-quantum retaining-idle should publish: {error}"));
+    let mid_retaining = slot.snapshot();
+    assert_eq!(mid_retaining.current_icount, 200);
+    assert_eq!(mid_retaining.host_publication_signal, 0);
+
+    // Active device I/O must always wake the host even below ceiling.
+    slot.mark_device_io_active();
+    let signal_before_device = slot.host_publication_signal();
+    state
+        .publish_boundary_icount_as(
+            6,
+            true,
+            "sim-publication",
+            BoundaryIcountPublication::Reached,
+        )
+        .unwrap_or_else(|error| panic!("device-active publish should succeed: {error}"));
+    assert!(slot.host_publication_signal() > signal_before_device);
+    slot.clear_device_io_active();
+
+    // Reaching the ceiling must always wake the host.
+    let signal_before_ceiling = slot.host_publication_signal();
+    state
+        .publish_boundary_icount_as(
+            10,
+            true,
+            "sim-publication",
+            BoundaryIcountPublication::RetainingIdle,
+        )
+        .unwrap_or_else(|error| panic!("ceiling publish should succeed: {error}"));
+    assert!(slot.host_publication_signal() > signal_before_ceiling);
+}
+
+#[test]
+fn control_boundary_needed_predicate_is_lock_free_and_fails_closed() {
+    let _guard = crate::runtime::isolate_runtime_state_for_test();
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        std::ptr::null_mut(),
+    ));
+
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 500, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let fault_ring = RingHeader::new();
+    let mut state = test_live_state(45, 1, 0, &slot)
+        .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+
+    // Unattached fault-command ring fails closed to true.
+    assert!(state.control_boundary_needed());
+
+    state = state.attach_fault_command_ring(NonNull::from(&fault_ring));
+    let state_ptr = std::ptr::from_ref(&state).cast_mut();
+
+    // Unregistered LIVE_VCPU_TIME_STATE fails closed to true.
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+    LIVE_VCPU_TIME_STATE.store(state_ptr, Ordering::Release);
+
+    // Ordinary mid-quantum continuation needs no control boundary.
+    assert!(!crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+
+    // Explicit control boundary request -> true.
+    slot.request_control_boundary(0, None)
+        .unwrap_or_else(|error| panic!("control request should publish: {error}"));
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+    slot.acknowledge_control_boundary();
+    assert!(!crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+
+    // Active device I/O -> true.
+    slot.mark_device_io_active();
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+    slot.clear_device_io_active();
+    assert!(!crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+
+    // Pause action -> true.
+    state
+        .header
+        .get()
+        .request_pause([&slot])
+        .unwrap_or_else(|error| panic!("pause request should publish: {error}"));
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+    state.header.get().clear_pause();
+    assert!(!crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+
+    // Unread fault command entry -> true.
+    let mut dummy_entries = vec![FrameEntry::default(); 2];
+    let dummy_frame = FrameEntry::new(0, 0, 0, b"x")
+        .unwrap_or_else(|error| panic!("dummy frame should build: {error}"));
+    fault_ring
+        .enqueue(&mut dummy_entries, &dummy_frame)
+        .unwrap_or_else(|error| panic!("dummy ring enqueue should succeed: {error}"));
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+    let _ = fault_ring.dequeue(&dummy_entries);
+    assert!(!crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+
+    // Already at ceiling -> true.
+    state.last_icount.store(500, Ordering::Release);
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+    state.last_icount.store(100, Ordering::Release);
+    assert!(!crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+
+    // Closed quiescence gate fails closed to true.
+    state.quiescence.close();
+    assert!(crucible_qemu_plugin_live_control_boundary_needed_cb(
+        state_ptr.cast(),
+    ));
+}
+
 mod registration_stubs;
 use registration_stubs::*;

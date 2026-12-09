@@ -691,6 +691,7 @@ impl ProductionVmLifecycleLoop {
         candidate.authority.debug_gateway = self.authority.debug_gateway.take();
         candidate.caches.debug_runtime_evidence = self.caches.debug_runtime_evidence.clone();
         let mut previous = std::mem::replace(self, candidate);
+        self.invalidate_settled_trigger_graph_cache();
         let retired_world_cleanup = match previous.shutdown() {
             Ok(_) => DebugRetiredWorldCleanup::Reaped,
             Err(error) => DebugRetiredWorldCleanup::DetachedCleanupPending {
@@ -1216,6 +1217,41 @@ impl ProductionVmLifecycleLoop {
         })
     }
 
+    /// Clears the non-canonical trigger-settlement skip cache.
+    pub(in crate::vm_lifecycle) fn invalidate_settled_trigger_graph_cache(&mut self) {
+        self.caches.last_settled_trigger_key = None;
+    }
+
+    fn matches_settled_trigger_graph_key(
+        &self,
+        key: &run_state::SettledTriggerGraphKey,
+    ) -> Result<bool, SchedulerError> {
+        let scheduler = self.authority.inner.loop_impl();
+        if key.frontier != scheduler.frontier()
+            || key.event_log_offset != scheduler.event_log_offset()
+            || key.terminal_verdict_present != self.arena.terminal_verdict.is_some()
+            || key.trigger_wakeup != scheduler.trigger_wakeup()
+            || key.armed_timers != scheduler.trigger_actions().armed_timers
+        {
+            return Ok(false);
+        }
+        Ok(key.quiescence == scheduler.quiescence()?)
+    }
+
+    fn capture_settled_trigger_graph_key(
+        &self,
+    ) -> Result<run_state::SettledTriggerGraphKey, SchedulerError> {
+        let scheduler = self.authority.inner.loop_impl();
+        Ok(run_state::SettledTriggerGraphKey {
+            frontier: scheduler.frontier(),
+            event_log_offset: scheduler.event_log_offset(),
+            armed_timers: scheduler.trigger_actions().armed_timers.clone(),
+            quiescence: scheduler.quiescence()?,
+            terminal_verdict_present: self.arena.terminal_verdict.is_some(),
+            trigger_wakeup: scheduler.trigger_wakeup(),
+        })
+    }
+
     /// Fires authored entrypoints before any record leaves the genesis prefix.
     pub(super) fn settle_genesis_entrypoints(
         &mut self,
@@ -1223,6 +1259,7 @@ impl ProductionVmLifecycleLoop {
         if !self.arena.initial_lifecycle_observations_pending {
             return Ok(None);
         }
+        self.invalidate_settled_trigger_graph_cache();
         // Initial node-state and fault observations turn the prefix into an
         // event boundary. Entrypoints must run first; conditional events still
         // wait for the ordinary pass over those initial observations.
@@ -1273,6 +1310,19 @@ impl ProductionVmLifecycleLoop {
     pub(super) fn settle_trigger_graph(
         &mut self,
     ) -> Result<Vec<SchedulerEventLogAppend>, SchedulerError> {
+        if !self.arena.initial_lifecycle_observations_pending
+            && let Some(key) = self.caches.last_settled_trigger_key.as_ref()
+            && self.matches_settled_trigger_graph_key(key)?
+        {
+            return Ok(Vec::new());
+        }
+        self.caches.last_settled_trigger_key = None;
+        #[cfg(test)]
+        {
+            self.caches.trigger_settle_evaluations =
+                self.caches.trigger_settle_evaluations.saturating_add(1);
+        }
+
         let mut appends = Vec::new();
         if self.arena.initial_lifecycle_observations_pending {
             let at = self.authority.inner.loop_impl().frontier();
@@ -1341,6 +1391,8 @@ impl ProductionVmLifecycleLoop {
                     );
                     continue;
                 }
+                self.caches.last_settled_trigger_key =
+                    Some(self.capture_settled_trigger_graph_key()?);
                 return Ok(appends);
             }
             let assertion_outcomes = self.arena.assertion_evaluator.observe_prefix(
@@ -1378,6 +1430,8 @@ impl ProductionVmLifecycleLoop {
                 scheduler.frontier(),
             );
             if firings.is_empty() && !assertions_changed {
+                self.caches.last_settled_trigger_key =
+                    Some(self.capture_settled_trigger_graph_key()?);
                 return Ok(appends);
             }
             if !firings.is_empty() {

@@ -4335,3 +4335,43 @@ fn coupled_service_graceful_drain_exits_fast_when_idle() {
     assert!(!socket.exists());
     drop(directory);
 }
+
+#[test]
+fn attempt_completion_wake_fires_outside_executor_lock() {
+    let epoch = DaemonEpoch::from_bytes([0x93; 16]).expect("epoch");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let pool = pool(
+        epoch,
+        vec![SequencedFailureWorker {
+            calls: Arc::clone(&calls),
+        }],
+    );
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let service_for_wake = pool.service();
+    let wake_count_clone = Arc::clone(&wake_count);
+    pool.set_attempt_completion_wake(Some(Arc::new(move || {
+        // Re-acquiring `SharedExecutor.executor` via `report()` proves the
+        // wake hook runs strictly after releasing the supervisor actor mutex.
+        let report = service_for_wake
+            .report()
+            .expect("executor lock must not be held during wake");
+        let _ = report.terminal_stops();
+        wake_count_clone.fetch_add(1, Ordering::AcqRel);
+    })));
+
+    let mut service = pool.service();
+    assert!(matches!(
+        service
+            .submit_attempt(&request(epoch, 0x94))
+            .expect("submit failing attempt")
+            .disposition(),
+        SubmitAttemptDisposition::Accepted { .. }
+    ));
+
+    wait_until(Duration::from_secs(2), || {
+        wake_count.load(Ordering::Acquire) >= 1
+    });
+    assert!(wake_count.load(Ordering::Acquire) >= 1);
+    let report = pool.shutdown_and_join().expect("clean shutdown");
+    assert_eq!(report.terminal_stops(), 1);
+}

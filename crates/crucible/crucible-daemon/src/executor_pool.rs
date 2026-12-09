@@ -683,6 +683,12 @@ where
         self.service.shared.request_shutdown();
     }
 
+    /// Installs or clears an operational wake hook invoked after attempt completion.
+    #[cfg(test)]
+    pub(crate) fn set_attempt_completion_wake(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.service.shared.set_attempt_completion_wake(wake);
+    }
+
     pub(crate) fn is_draining(&self) -> bool {
         self.service.shared.state.load(Ordering::Acquire) == POOL_DRAINING
     }
@@ -761,6 +767,11 @@ impl<L, V> LocalExecutorPoolShutdown<L, V> {
     /// Signals every active execution and prevents new assignment admission.
     pub fn shutdown(&self) {
         self.shared.request_shutdown();
+    }
+
+    /// Installs or clears an operational wake hook invoked after attempt completion.
+    pub(crate) fn set_attempt_completion_wake(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.shared.set_attempt_completion_wake(wake);
     }
 
     /// Transitions the pool into graceful draining mode and requests checkpoints on active runs.

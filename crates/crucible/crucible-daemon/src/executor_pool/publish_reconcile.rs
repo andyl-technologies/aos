@@ -35,6 +35,7 @@ where
                 drop(executor);
                 cleanup_prepared_journal(shared, *prepared);
                 record_outcome(shared, outcome);
+                shared.notify_attempt_completed();
                 return StageDisposition::Finished(worker_reconcile_disposition(outcome));
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
@@ -132,7 +133,9 @@ where
         let mut executor = lock_or_retain(shared, &published);
         match reconcile_published_attempt_result::<L, V, ()>(executor.supervisor_mut(), published) {
             Ok(outcome) => {
+                drop(executor);
                 record_outcome(shared, outcome);
+                shared.notify_attempt_completed();
                 return worker_reconcile_disposition(outcome);
             }
             Err(AttemptWorkerReconcileError::CompletionPending {
@@ -188,6 +191,7 @@ where
             Err(_) => {
                 drop(executor);
                 shared.poison();
+                shared.notify_attempt_completed();
                 return AttemptExecutionDisposition::Failed;
             }
         }
@@ -216,7 +220,9 @@ pub(super) fn reconcile_worker_failure<L, V, W>(
                 | AttemptWorkerReconcileError::TerminalStopped { .. },
             )
             | Ok(()) => {
+                drop(executor);
                 increment(&shared.counters.terminal_stops);
+                shared.notify_attempt_completed();
                 return;
             }
             Err(AttemptWorkerReconcileError::FailurePending {
@@ -266,6 +272,7 @@ pub(super) fn abort_prepared<L, V>(
                 drop(executor);
                 cleanup_prepared_journal(shared, completed);
                 increment(&shared.counters.terminal_stops);
+                shared.notify_attempt_completed();
                 return;
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
@@ -297,6 +304,7 @@ where
                 drop(executor);
                 cleanup_staged_journal(shared, completed);
                 increment(&shared.counters.terminal_stops);
+                shared.notify_attempt_completed();
                 return;
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
@@ -328,6 +336,7 @@ where
                 drop(executor);
                 cleanup_published_journal(shared, completed);
                 increment(&shared.counters.terminal_stops);
+                shared.notify_attempt_completed();
                 return;
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
@@ -370,6 +379,7 @@ where
                 drop(executor);
                 cleanup_journal(shared, token);
                 increment(&shared.counters.terminal_stops);
+                shared.notify_attempt_completed();
                 return;
             }
             Err(error) if supervisor_error_is_retryable(&error) => {
@@ -502,7 +512,11 @@ pub(super) fn reconcile_panicked_worker<L, V>(
             .supervisor_mut()
             .reconcile_panicked_worker(key, execution)
         {
-            Ok(_) => return,
+            Ok(_) => {
+                drop(executor);
+                shared.notify_attempt_completed();
+                return;
+            }
             Err(error) if supervisor_error_is_retryable(&error) => {
                 drop(executor);
                 if !backoff.sleep_or_exhaust() {

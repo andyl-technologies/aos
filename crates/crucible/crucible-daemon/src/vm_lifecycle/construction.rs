@@ -1743,6 +1743,9 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
             debug_runtime_evidence: Vec::new(),
             ram_snapshot_manifests: BTreeMap::new(),
             ram_paging_stats,
+            last_settled_trigger_key: None,
+            #[cfg(test)]
+            trigger_settle_evaluations: 0,
         },
         transients: RunTransients {
             runtime_progress: runtime::progress::RuntimeProgress::from_environment(),

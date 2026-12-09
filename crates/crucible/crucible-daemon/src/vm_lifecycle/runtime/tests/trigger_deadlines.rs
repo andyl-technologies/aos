@@ -240,3 +240,112 @@ fn terminal_network_pass_waits_for_the_shared_frontier_to_commit_prior_output()
     ));
     Ok(())
 }
+
+#[test]
+fn settle_trigger_graph_cache_skips_unchanged_and_invalidates_fail_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let base = initially_violated_scenario();
+    let world = base.world();
+    let timer_a = crucible_engine::TimerId {
+        name: String::from("timer-a"),
+    };
+    let timer_b = crucible_engine::TimerId {
+        name: String::from("timer-b"),
+    };
+    let graph = EventGraph::builder()
+        .event("begin")
+        .entrypoint()
+        .action(crucible_engine::Action::arm_timer(
+            timer_a.clone(),
+            SimDuration { ticks: 10 },
+        ))
+        .event("done")
+        .when(crucible_engine::Condition::timer(timer_a.clone()))
+        .action(crucible_engine::Action::Pass)
+        .build_for_world(world)?;
+    let plan = crucible_engine::Plan::from_event_graph_for_world(world, graph)?;
+    let source = ScenarioDefForm::from_components(
+        world,
+        &plan,
+        &crucible_engine::Properties::empty(),
+        Seed::from_u64(99),
+    )?;
+    let mut lifecycle = production_loop_without_backends(&source);
+
+    // Fresh lifecycle starts with an empty skip cache.
+    assert!(lifecycle.caches.last_settled_trigger_key.is_none());
+    lifecycle.settle_genesis_entrypoints()?;
+    let first = lifecycle.settle_trigger_graph()?;
+    assert!(!first.is_empty());
+    assert_eq!(lifecycle.caches.trigger_settle_evaluations, 1);
+    assert!(lifecycle.caches.last_settled_trigger_key.is_some());
+
+    // Second call with identical state hits the cache and skips redundant evaluation.
+    let second = lifecycle.settle_trigger_graph()?;
+    assert!(second.is_empty());
+    assert_eq!(lifecycle.caches.trigger_settle_evaluations, 1);
+
+    // Cancel+rearm at the exact same `armed_timers.len()` (different timer ID
+    // or different fire time) MUST miss the cache and re-evaluate.
+    let mut replaced_timer_key = lifecycle
+        .caches
+        .last_settled_trigger_key
+        .clone()
+        .expect("cached key populated");
+    assert_eq!(replaced_timer_key.armed_timers.len(), 1);
+    replaced_timer_key.armed_timers.clear();
+    replaced_timer_key
+        .armed_timers
+        .insert(timer_b, VirtualTime { ticks: 10 });
+    lifecycle.caches.last_settled_trigger_key = Some(replaced_timer_key);
+    let _ = lifecycle.settle_trigger_graph()?;
+    assert_eq!(lifecycle.caches.trigger_settle_evaluations, 2);
+
+    let mut shifted_deadline_key = lifecycle
+        .caches
+        .last_settled_trigger_key
+        .clone()
+        .expect("cached key repopulated");
+    shifted_deadline_key
+        .armed_timers
+        .insert(timer_a, VirtualTime { ticks: 11 });
+    lifecycle.caches.last_settled_trigger_key = Some(shifted_deadline_key);
+    let _ = lifecycle.settle_trigger_graph()?;
+    assert_eq!(lifecycle.caches.trigger_settle_evaluations, 3);
+
+    // Event log append invalidates via `event_log_offset` and re-evaluates.
+    let first_node = world
+        .vm_nodes()
+        .iter()
+        .next()
+        .expect("scenario has at least one VM node")
+        .id
+        .clone();
+    lifecycle
+        .authority
+        .inner
+        .loop_impl_mut()
+        .append_observable_events(vec![ObservableEvent::console_output(
+            VirtualTime { ticks: 0 },
+            first_node,
+            b"invalidate-cache".to_vec(),
+        )])?;
+    let _ = lifecycle.settle_trigger_graph()?;
+    assert_eq!(lifecycle.caches.trigger_settle_evaluations, 4);
+
+    // Unchanged repeat hits again.
+    let _ = lifecycle.settle_trigger_graph()?;
+    assert_eq!(lifecycle.caches.trigger_settle_evaluations, 4);
+
+    // Explicit invalidation (e.g. restore/reset/mutation) forces re-evaluation
+    // without changing canonical StateRootV0.
+    let root_before = lifecycle.compute_state_root_v0()?;
+    lifecycle.invalidate_settled_trigger_graph_cache();
+    assert!(lifecycle.caches.last_settled_trigger_key.is_none());
+    let root_after_clear = lifecycle.compute_state_root_v0()?;
+    assert_eq!(root_before, root_after_clear);
+    let _ = lifecycle.settle_trigger_graph()?;
+    assert_eq!(lifecycle.caches.trigger_settle_evaluations, 5);
+    assert_eq!(root_before, lifecycle.compute_state_root_v0()?);
+    Ok(())
+}

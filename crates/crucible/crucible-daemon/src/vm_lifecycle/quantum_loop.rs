@@ -1,9 +1,8 @@
 //! `QuantumLoop` delegation for the production VM lifecycle.
 
 use super::checkpoint_store::{
-    PersistExactCheckpointError, hash_exact_checkpoint_open_file_sha256_with_boundary,
-    prepare_exact_checkpoint_set_with_boundary,
-    stage_open_checkpoint_artifact_chunks_with_boundary,
+    PersistExactCheckpointError, prepare_exact_checkpoint_set_with_boundary,
+    stage_open_checkpoint_artifact_chunks_with_sha256_and_boundary,
     stage_sparse_checkpoint_artifact_chunks_with_boundary,
 };
 use super::*;

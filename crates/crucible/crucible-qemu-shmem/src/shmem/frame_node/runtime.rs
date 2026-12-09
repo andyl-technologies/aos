@@ -256,6 +256,30 @@ impl NodeSlot {
         Ok(())
     }
 
+    /// Publishes the reached icount and derived virtual time without waking waiting hosts.
+    ///
+    /// Updates the `publish_gen` seqlock, `current_icount`, `current_ns`, and
+    /// `status = STATUS_RUNNING` identically to [`Self::publish_reached_icount`],
+    /// omitting the cross-process `host_publication_signal` increment and
+    /// `FUTEX_WAKE`. Intended only for intermediate mid-quantum progress slices
+    /// strictly below the ceiling while no control, pause, shutdown, or device
+    /// transition requires host wakeup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeSlotError`] when the reached icount exceeds the published
+    /// ceiling.
+    pub fn publish_reached_icount_quiet(&self, reached_icount: u64) -> Result<(), NodeSlotError> {
+        self.check_node_may_advance_to(reached_icount)?;
+        let current_ns = icount_to_virtual_ns(reached_icount);
+        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        self.current_icount.store(reached_icount, Ordering::Release);
+        self.current_ns.store(current_ns, Ordering::Release);
+        self.status.store(STATUS_RUNNING, Ordering::Release);
+        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
     /// Republishes the reached icount without demoting an idle boundary there.
     ///
     /// An answer to an advance that ends at the node's current coordinate adds
@@ -1008,4 +1032,52 @@ fn validate_raw_retirement_at_tick(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_reached_icount_quiet_matches_state_without_waking_host() {
+        let noisy = NodeSlot::new(KIND_VM);
+        let quiet = NodeSlot::new(KIND_VM);
+
+        noisy
+            .arm_external_state_restore_ceiling(500)
+            .unwrap_or_else(|error| panic!("noisy ceiling should arm: {error}"));
+        quiet
+            .arm_external_state_restore_ceiling(500)
+            .unwrap_or_else(|error| panic!("quiet ceiling should arm: {error}"));
+
+        noisy
+            .publish_reached_icount(250)
+            .unwrap_or_else(|error| panic!("noisy publish should succeed: {error}"));
+        quiet
+            .publish_reached_icount_quiet(250)
+            .unwrap_or_else(|error| panic!("quiet publish should succeed: {error}"));
+
+        let noisy_snap = noisy.snapshot();
+        let quiet_snap = quiet.snapshot();
+
+        assert_eq!(quiet_snap.publish_gen, noisy_snap.publish_gen);
+        assert_eq!(quiet_snap.publish_gen, 2);
+        assert_eq!(quiet_snap.current_icount, noisy_snap.current_icount);
+        assert_eq!(quiet_snap.current_icount, 250);
+        assert_eq!(quiet_snap.current_ns, noisy_snap.current_ns);
+        assert_eq!(quiet_snap.current_ns, icount_to_virtual_ns(250));
+        assert_eq!(quiet_snap.status, STATUS_RUNNING);
+        assert_eq!(noisy_snap.status, STATUS_RUNNING);
+
+        assert_eq!(noisy_snap.host_publication_signal, 1);
+        assert_eq!(quiet_snap.host_publication_signal, 0);
+
+        assert_eq!(
+            quiet.publish_reached_icount_quiet(501),
+            Err(NodeSlotError::NodeAdvancePastCeiling {
+                next_icount: 501,
+                max_advance_icount: 500,
+            })
+        );
+    }
 }

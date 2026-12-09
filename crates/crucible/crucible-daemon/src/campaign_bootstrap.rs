@@ -1312,6 +1312,9 @@ impl PreparedCampaignLocalService {
             state,
             packaged_scope,
         );
+        if let Some(executor) = executor.as_ref() {
+            executor.set_attempt_completion_wake(Some(runtime_registry.wake_notifier()));
+        }
         if let Some(planner_process) = runtime_control_planner {
             let controller = CanonicalCampaignRuntimeController::new(
                 runtime_registry.handle(),

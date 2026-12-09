@@ -308,6 +308,11 @@ impl<L, V> ExecutorLocalServiceShutdown<L, V> {
         self.listener.shutdown();
     }
 
+    /// Installs or clears an operational wake hook invoked after attempt completion.
+    pub(crate) fn set_attempt_completion_wake(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.pool.set_attempt_completion_wake(wake);
+    }
+
     /// Transitions the service into graceful draining mode.
     ///
     /// New submissions and resumes are rejected immediately with

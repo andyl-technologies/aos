@@ -203,6 +203,7 @@ impl QuantumLoop for ProductionVmLifecycleLoop {
         &mut self,
         control: Vec<ControlOperation>,
     ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        self.invalidate_settled_trigger_graph_cache();
         let snapshot_requested = control.iter().any(|operation| {
             matches!(
                 operation.kind,
@@ -235,6 +236,7 @@ impl QuantumLoop for ProductionVmLifecycleLoop {
         &mut self,
         entries: Vec<crucible_engine::SchedulerEventLogEntry>,
     ) -> Result<Vec<crucible_engine::SchedulerEventLogEntry>, SchedulerError> {
+        self.invalidate_settled_trigger_graph_cache();
         self.authority
             .inner
             .append_noncanonical_debug_event_log_entries(entries)
@@ -366,6 +368,7 @@ impl QuantumLoop for ProductionVmLifecycleLoop {
         &mut self,
         events: Vec<crucible_engine::ObservableEvent>,
     ) -> Result<SchedulerEventLogAppend, SchedulerError> {
+        self.invalidate_settled_trigger_graph_cache();
         self.authority
             .inner
             .append_backend_observable_events(events)
@@ -375,6 +378,7 @@ impl QuantumLoop for ProductionVmLifecycleLoop {
         &mut self,
         at: VirtualTime,
     ) -> Result<SchedulerEventLogAppend, SchedulerError> {
+        self.invalidate_settled_trigger_graph_cache();
         self.authority.inner.append_backend_evaluation_boundary(at)
     }
 
@@ -383,6 +387,7 @@ impl QuantumLoop for ProductionVmLifecycleLoop {
         events: Vec<crucible_engine::ObservableEvent>,
         at: VirtualTime,
     ) -> Result<SchedulerEventLogAppend, SchedulerError> {
+        self.invalidate_settled_trigger_graph_cache();
         self.authority
             .inner
             .append_backend_observations_at_boundary(events, at)
@@ -400,6 +405,7 @@ impl QuantumLoop for ProductionVmLifecycleLoop {
         ),
         SchedulerError,
     > {
+        self.invalidate_settled_trigger_graph_cache();
         self.authority.inner.append_backend_rng_evidence(decisions)
     }
 
@@ -457,6 +463,7 @@ impl QuantumLoop for ProductionVmLifecycleLoop {
 
     fn take_terminal_verdict(&mut self) -> Option<QuantumTerminalVerdict> {
         if self.terminal_stop_ready() {
+            self.invalidate_settled_trigger_graph_cache();
             self.arena.terminal_verdict.take()
         } else {
             None

@@ -37,8 +37,9 @@ use crate::{
     QemuClockDeadlineFn, QemuForceVcpuExitFn, QemuIcountRawFn, QemuIdleWakeWait,
     QemuIdleWakeWaitStatus, QemuPluginExecutionModel, QemuPluginId, QemuPluginNetInjectFn,
     QemuPluginTargetArchitecture, QemuRegisterBlkCbFn, QemuRegisterBlkEventCbFn,
-    QemuRegisterBlkWaitCbFn, QemuRegisterControlBoundaryCbFn, QemuRegisterNetTxCbFn,
-    QemuRegisterNinePCbFn, QemuRegisterSimShmemDispatchCbFn, QemuRegisterSimShmemSettlementCbFn,
+    QemuRegisterBlkWaitCbFn, QemuRegisterControlBoundaryCbFn,
+    QemuRegisterControlBoundaryNeededCbFn, QemuRegisterNetTxCbFn, QemuRegisterNinePCbFn,
+    QemuRegisterSimShmemDispatchCbFn, QemuRegisterSimShmemSettlementCbFn,
     QemuRegisterTimeAdvanceCbFn, QemuRegisterVcpuIdleResumeCbFn, QemuRegisterVcpuInitCbFn,
     QueuedIdleAdvance, QueuedIdleAdvanceError, RoundRobinError, SchedulerCeiling,
     TimeAdvanceCompletion, VcpuHaltTracker, compute_idle_wake_plan,
@@ -80,6 +81,7 @@ use handles::*;
 use io_and_faults::*;
 pub(crate) use io_and_faults::{
     crucible_qemu_plugin_live_block_wait_cb, crucible_qemu_plugin_live_control_boundary_cb,
+    crucible_qemu_plugin_live_control_boundary_needed_cb,
     crucible_qemu_plugin_live_logical_ceiling_cb, crucible_qemu_plugin_live_max_advance_icount_cb,
     crucible_qemu_plugin_live_network_tx_cb, crucible_qemu_plugin_live_publish_icount_cb,
     crucible_qemu_plugin_live_time_advance_completion_cb, crucible_qemu_plugin_live_vcpu_idle_cb,
@@ -153,6 +155,7 @@ pub(crate) struct LiveVcpuTimeCallbackState {
     network: Option<LiveNetworkCallbackState>,
     devices: Option<Mutex<LiveDeviceCallbackState>>,
     fingerprint: Option<LiveFingerprintCallbackState>,
+    fault_command_ring: Option<StableRingHeaderHandle>,
     fault_commands: Mutex<Box<dyn LiveFaultCommandControl>>,
 }
 
@@ -348,6 +351,7 @@ impl LiveVcpuTimeCallbackState {
             network: None,
             devices: None,
             fingerprint: None,
+            fault_command_ring: None,
             fault_commands: Mutex::new(fault_commands),
         })
     }
@@ -391,6 +395,11 @@ impl LiveVcpuTimeCallbackState {
         self.teardown_router
             .send(LiveRuntimeTeardownTrigger::SharedShutdown(proof))
             .map_err(|()| LiveVcpuTimeCallbackError::TeardownWorkerUnavailable)
+    }
+
+    pub(super) fn attach_fault_command_ring(mut self, header: NonNull<RingHeader>) -> Self {
+        self.fault_command_ring = Some(StableRingHeaderHandle::new(header));
+        self
     }
 
     pub(super) fn attach_network(

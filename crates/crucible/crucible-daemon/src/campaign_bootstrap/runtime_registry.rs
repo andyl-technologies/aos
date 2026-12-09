@@ -20,7 +20,7 @@ use crucible_campaign::{
 
 use crate::{
     AttachCampaignRuntimeRequest, AttachCampaignRuntimeResponse,
-    CampaignRuntimeAttachmentDisposition, CampaignRuntimeControlService,
+    CampaignRuntimeAttachmentDisposition, CampaignRuntimeControlService, CampaignRuntimeWake,
     CanonicalCampaignRuntimeError, CanonicalPlannerProcessConfig, ExecutorLoopbackEndpointConfig,
 };
 
@@ -217,6 +217,21 @@ impl CampaignRuntimeRegistryOwner {
         CampaignRuntimeAttachmentHandle {
             shared: Arc::downgrade(&self.shared),
         }
+    }
+
+    /// Returns a cloneable notifier that wakes every currently attached campaign runtime.
+    ///
+    /// The notifier holds only a weak reference to the registry so it cannot
+    /// retain repository ownership across shutdown. Handles are snapshotted
+    /// under the registry mutex and woken strictly after releasing it.
+    pub(super) fn wake_notifier(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let weak = Arc::downgrade(&self.shared);
+        Arc::new(move || {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            shared.wake_attached_runtimes();
+        })
     }
 
     pub(super) fn attach_prepared(
@@ -417,6 +432,21 @@ impl CampaignRuntimeRegistry {
             .lock()
             .map_err(|_| CampaignLocalServiceError::RuntimeRegistryPoisoned)
     }
+
+    fn wake_attached_runtimes(&self) {
+        let wakes: Vec<CampaignRuntimeWake> = match self.state.lock() {
+            Ok(state) => state
+                .runtimes
+                .values()
+                .map(|entry| entry.wake.clone())
+                .collect(),
+            Err(_) => return,
+        };
+        // Invoke wake() strictly after dropping the RegistryState lock.
+        for wake in wakes {
+            wake.wake();
+        }
+    }
 }
 
 impl Drop for CampaignRuntimeRegistry {
@@ -454,6 +484,7 @@ impl RuntimeReservation {
             return Err(CampaignLocalServiceError::RuntimeAttachmentClosed);
         }
         let runtime = prepared.start()?;
+        let wake = runtime.wake_handle();
         let completion = runtime.completion_handle();
         let shutdown = self.shared.shutdown.clone();
         let monitor_id = state.next_monitor_id;
@@ -480,6 +511,7 @@ impl RuntimeReservation {
             self.campaign.clone(),
             AttachedRuntimeEntry {
                 runtime,
+                wake,
                 monitor,
                 request_digest: self.request_digest,
             },
@@ -525,6 +557,7 @@ impl RegistryState {
 
 struct AttachedRuntimeEntry {
     runtime: AttachedCanonicalCampaignRuntime,
+    wake: CampaignRuntimeWake,
     monitor: JoinHandle<()>,
     request_digest: Option<CampaignHash>,
 }
@@ -552,6 +585,7 @@ fn shutdown_entries(
     for entry in entries.drain(..) {
         let AttachedRuntimeEntry {
             runtime,
+            wake: _,
             monitor,
             request_digest: _,
         } = entry;

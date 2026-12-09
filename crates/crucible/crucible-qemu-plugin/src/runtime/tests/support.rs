@@ -262,6 +262,7 @@ pub(super) const fn test_capabilities() -> LiveInstallCapabilities {
         register_vcpu_init: Some(test_register_vcpu_init),
         register_vcpu_idle_resume: Some(test_register_vcpu_idle_resume),
         register_control_boundary: Some(test_register_control_boundary),
+        register_control_boundary_needed: Some(test_register_control_boundary_needed),
         register_sim_shmem_dispatch: Some(test_register_sim_shmem_dispatch),
         register_sim_shmem_settlement: Some(test_register_sim_shmem_settlement),
         register_net_tx: Some(test_register_net_tx),
@@ -502,6 +503,12 @@ extern "C" fn test_register_vcpu_idle_resume(
 
 extern "C" fn test_register_control_boundary(
     _callback: Option<crate::QemuVcpuIdleResumeCbFn>,
+    _userdata: *mut std::ffi::c_void,
+) {
+}
+
+pub(super) extern "C" fn test_register_control_boundary_needed(
+    _callback: Option<crate::QemuControlBoundaryNeededCbFn>,
     _userdata: *mut std::ffi::c_void,
 ) {
 }

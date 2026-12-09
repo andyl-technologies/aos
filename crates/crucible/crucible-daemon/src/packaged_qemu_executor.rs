@@ -606,6 +606,11 @@ impl AttachedPackagedQemuExecutor {
         self.shutdown.shutdown();
     }
 
+    /// Installs or clears an operational wake hook invoked after attempt completion.
+    pub(crate) fn set_attempt_completion_wake(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.shutdown.set_attempt_completion_wake(wake);
+    }
+
     /// Requests graceful draining of active runs to `Paused(Raw)` before shutdown.
     ///
     /// New submissions and resumes are rejected immediately with `Draining`,

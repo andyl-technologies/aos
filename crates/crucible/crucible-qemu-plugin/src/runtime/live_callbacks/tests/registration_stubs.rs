@@ -22,6 +22,12 @@ pub(super) extern "C" fn test_register_control_boundary(
 ) {
 }
 
+pub(super) extern "C" fn test_register_control_boundary_needed(
+    _callback: Option<crate::QemuControlBoundaryNeededCbFn>,
+    _userdata: *mut std::ffi::c_void,
+) {
+}
+
 pub(super) extern "C" fn test_register_sim_dispatch(
     _publish: Option<crate::QemuSimShmemPublishIcountCbFn>,
     _ceiling: Option<crate::QemuSimShmemMaxAdvanceIcountCbFn>,

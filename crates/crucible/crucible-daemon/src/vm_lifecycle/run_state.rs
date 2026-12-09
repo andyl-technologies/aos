@@ -124,6 +124,22 @@ pub(crate) struct RunAuthority {
         BTreeMap<NodeId, Vec<hot_fork::disk_basis::ImmutableHotForkBackingFile>>,
 }
 
+/// Non-canonical cache key for skipping redundant pre-RUN
+/// [`ProductionVmLifecycleLoop::settle_trigger_graph`] evaluations.
+///
+/// Stored strictly in [`RunCaches`] (never in [`RunArena`]). Equality requires
+/// exact agreement across every scheduler and arena input that affects trigger
+/// evaluation, assertion observation, or derived scheduler wakeup caps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SettledTriggerGraphKey {
+    pub(super) frontier: crucible_engine::VirtualTime,
+    pub(super) event_log_offset: crucible_engine::EventLogOffset,
+    pub(super) armed_timers: BTreeMap<crucible_engine::TimerId, crucible_engine::VirtualTime>,
+    pub(super) quiescence: crucible_engine::SchedulerQuiescence,
+    pub(super) terminal_verdict_present: bool,
+    pub(super) trigger_wakeup: Option<crucible_engine::SimInstant>,
+}
+
 /// Class 4: reconstructible derived graphs, lookup tables, and run-local catalogs.
 pub(crate) struct RunCaches {
     pub(super) trigger_graph: EventGraph,
@@ -136,6 +152,9 @@ pub(crate) struct RunCaches {
     pub(super) debug_runtime_evidence: Vec<ProductionVmDebugRuntimeEvidence>,
     pub(super) ram_snapshot_manifests: BTreeMap<NodeId, crucible_store::ram::PersistedRamSnapshot>,
     pub(super) ram_paging_stats: ram_paging::ProductionVmRamPagingStats,
+    pub(super) last_settled_trigger_key: Option<SettledTriggerGraphKey>,
+    #[cfg(test)]
+    pub(super) trigger_settle_evaluations: u64,
 }
 
 /// Class 5: per-quantum scratch state and unsettled host continuations.
@@ -735,6 +754,8 @@ mod tests {
                         debug_runtime_evidence,
                         ram_snapshot_manifests,
                         ram_paging_stats,
+                        last_settled_trigger_key,
+                        trigger_settle_evaluations,
                     },
                 transients:
                     RunTransients {
@@ -798,6 +819,8 @@ mod tests {
                 debug_runtime_evidence,
                 ram_snapshot_manifests,
                 ram_paging_stats,
+                last_settled_trigger_key,
+                trigger_settle_evaluations,
                 runtime_progress,
                 pending_live_network_prefix,
                 pending_held_host_outcomes,

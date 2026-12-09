@@ -286,6 +286,7 @@ impl ProductionVmLifecycleLoop {
         }
         drop(release_runtime);
         if !lifecycle_events.is_empty() {
+            self.invalidate_settled_trigger_graph_cache();
             let lifecycle_append = self
                 .authority
                 .inner

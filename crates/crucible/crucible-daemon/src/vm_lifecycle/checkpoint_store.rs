@@ -110,6 +110,7 @@ pub(super) fn hash_exact_checkpoint_file_sha256_with_boundary(
     hash_exact_checkpoint_open_file_sha256_with_boundary(&mut file, path, boundary)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn hash_exact_checkpoint_open_file_sha256_with_boundary(
     file: &mut File,
     diagnostic_path: &Path,
@@ -774,6 +775,7 @@ pub(super) fn stage_checkpoint_artifact_chunks_with_boundary(
     )
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn stage_open_checkpoint_artifact_chunks_with_boundary(
     source_file: &mut File,
     diagnostic_path: &Path,
@@ -783,6 +785,30 @@ pub(super) fn stage_open_checkpoint_artifact_chunks_with_boundary(
     resource_limits: FaultResourceLimits,
     boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
 ) -> Result<ProductionCheckpointArtifact, SchedulerError> {
+    stage_open_checkpoint_artifact_chunks_with_sha256_and_boundary(
+        source_file,
+        diagnostic_path,
+        object_directory,
+        role,
+        current_artifact_bytes,
+        resource_limits,
+        boundary,
+    )
+    .map(|(artifact, _)| artifact)
+}
+
+/// Streams one already-open exact-checkpoint artifact into content-addressed
+/// chunks while computing both its BLAKE3 artifact identity and SHA-256 content
+/// digest in a single sequential pass.
+pub(super) fn stage_open_checkpoint_artifact_chunks_with_sha256_and_boundary(
+    source_file: &mut File,
+    diagnostic_path: &Path,
+    object_directory: &Path,
+    role: &str,
+    current_artifact_bytes: u64,
+    resource_limits: FaultResourceLimits,
+    boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
+) -> Result<(ProductionCheckpointArtifact, ContentHash), SchedulerError> {
     boundary()?;
     source_file.seek(SeekFrom::Start(0)).map_err(|error| {
         store_error(format!(
@@ -815,6 +841,7 @@ pub(super) fn stage_open_checkpoint_artifact_chunks_with_boundary(
     })?;
     let mut buffer = vec![0_u8; ARTIFACT_CHUNK_BYTES];
     let mut hasher = blake3::Hasher::new();
+    let mut sha256_hasher = Sha256::new();
     let mut chunks = Vec::new();
     let mut length = 0_u64;
 
@@ -843,6 +870,7 @@ pub(super) fn stage_open_checkpoint_artifact_chunks_with_boundary(
         persist_object_deferred_sync_with_boundary(object_directory, identity, bytes, boundary)?;
         chunks.push(identity);
         hasher.update(bytes);
+        sha256_hasher.update(bytes);
         length = length
             .checked_add(u64::try_from(filled).map_err(|error| {
                 store_error(format!(
@@ -878,6 +906,8 @@ pub(super) fn stage_open_checkpoint_artifact_chunks_with_boundary(
     }
     sync_object_filesystem(object_directory)?;
 
+    let mut sha256_bytes = [0_u8; 32];
+    sha256_bytes.copy_from_slice(&sha256_hasher.finalize());
     let artifact = ProductionCheckpointArtifact {
         source: ProductionCheckpointArtifactSource::ChunkStore(object_directory.to_path_buf()),
         identity: ContentHash {
@@ -889,7 +919,14 @@ pub(super) fn stage_open_checkpoint_artifact_chunks_with_boundary(
         extents: Vec::new(),
     };
     let manifest = artifact_manifest_with_boundary(&artifact, boundary)?;
-    install_retained_artifact_from_manifest(&artifact, object_directory, &manifest, boundary)
+    let retained =
+        install_retained_artifact_from_manifest(&artifact, object_directory, &manifest, boundary)?;
+    Ok((
+        retained,
+        ContentHash {
+            bytes: sha256_bytes,
+        },
+    ))
 }
 
 pub(super) fn load_exact_checkpoint_set(

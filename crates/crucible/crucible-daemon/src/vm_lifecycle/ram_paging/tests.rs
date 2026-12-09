@@ -462,3 +462,102 @@ fn lifecycle_loop_preserves_state_root_v0_and_enforces_pre_quantum_guard_and_shu
     let _ = paged_loop.shutdown();
     assert_eq!(shared_budget.used_bytes(), 0);
 }
+
+#[test]
+fn crucram_sparse_direct_capture_matches_dense_and_fails_closed_on_duplicates() {
+    use crucible_store::ram::RegionInput;
+
+    let tail_len = 777_usize;
+    let region_len = (5 * HOST_PAGE_SIZE + tail_len) as u64;
+    let page1 = patterned_page(0x41);
+    let page3 = patterned_page(0x7B);
+    let tail_page: Vec<u8> = (0..tail_len)
+        .map(|i| (i as u8).wrapping_add(0x13))
+        .collect();
+
+    // Omitted pages (0, 4) and an explicit all-zero page (2) must produce a
+    // bit-identical snapshot to dense `persist_snapshot`.
+    let sparse_layer = CrucramLayer {
+        kind: QmpCheckpointRamKind::Direct,
+        page_size: HOST_PAGE_SIZE as u32,
+        regions: vec![CrucramRegion {
+            name: String::from("pc.ram"),
+            length: region_len,
+            maximum_length: region_len,
+            backing_page_size: HOST_PAGE_SIZE as u64,
+        }],
+        records: vec![
+            CrucramRecord {
+                region: 0,
+                offset: HOST_PAGE_SIZE as u64,
+                bytes: page1.clone(),
+            },
+            CrucramRecord {
+                region: 0,
+                offset: (2 * HOST_PAGE_SIZE) as u64,
+                bytes: vec![0_u8; HOST_PAGE_SIZE],
+            },
+            CrucramRecord {
+                region: 0,
+                offset: (3 * HOST_PAGE_SIZE) as u64,
+                bytes: page3.clone(),
+            },
+            CrucramRecord {
+                region: 0,
+                offset: (5 * HOST_PAGE_SIZE) as u64,
+                bytes: tail_page.clone(),
+            },
+        ],
+    };
+
+    let mut dense = vec![0_u8; region_len as usize];
+    dense[HOST_PAGE_SIZE..2 * HOST_PAGE_SIZE].copy_from_slice(&page1);
+    dense[3 * HOST_PAGE_SIZE..4 * HOST_PAGE_SIZE].copy_from_slice(&page3);
+    dense[5 * HOST_PAGE_SIZE..].copy_from_slice(&tail_page);
+
+    let sparse_backend: Arc<dyn ImmutableBlobBackend> = Arc::new(MemoryBlobBackend::new(
+        "ram-sparse-test",
+        TEST_STORE_MAX_BYTES,
+    ));
+    let dense_backend: Arc<dyn ImmutableBlobBackend> = Arc::new(MemoryBlobBackend::new(
+        "ram-dense-test",
+        TEST_STORE_MAX_BYTES,
+    ));
+
+    let sparse_snapshot =
+        persist_crucram_layer_to_store(&sparse_backend, &sparse_layer, None, 1 << 24)
+            .expect("persist sparse direct layer");
+    let dense_descriptor =
+        RegionDescriptor::new(String::from("pc.ram"), RegionClass::MutableMain, region_len)
+            .expect("dense descriptor");
+    let dense_snapshot = PageGranularRamStore::new(Arc::clone(&dense_backend))
+        .persist_snapshot(&[RegionInput {
+            descriptor: dense_descriptor,
+            bytes: dense.as_slice(),
+        }])
+        .expect("persist dense snapshot");
+
+    assert_eq!(sparse_snapshot.manifest_id, dense_snapshot.manifest_id);
+    assert_eq!(sparse_snapshot.root_digest, dense_snapshot.root_digest);
+    assert_eq!(sparse_snapshot.summary, dense_snapshot.summary);
+
+    // Duplicate non-zero page must fail closed.
+    let mut duplicate_layer = sparse_layer.clone();
+    duplicate_layer.records.push(CrucramRecord {
+        region: 0,
+        offset: HOST_PAGE_SIZE as u64,
+        bytes: patterned_page(0x99),
+    });
+    assert!(matches!(
+        persist_crucram_layer_to_store(&sparse_backend, &duplicate_layer, None, 1 << 24),
+        Err(ProductionVmRamPagingError::InvalidCrucramLayout { .. })
+    ));
+
+    // Unaligned record offset must fail closed.
+    let mut unaligned_layer = sparse_layer;
+    unaligned_layer.records[0].offset = 128;
+    assert!(matches!(
+        persist_crucram_layer_to_store(&sparse_backend, &unaligned_layer, None, 1 << 24),
+        Err(ProductionVmRamPagingError::InvalidCrucramLayout { .. })
+    ));
+}

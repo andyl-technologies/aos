@@ -288,6 +288,8 @@ pub(super) fn install_owned_boundary(
     let register_vcpu_init = resolve_qemu_register_vcpu_init_cb_symbol();
     let register_vcpu_idle_resume = resolve_qemu_register_vcpu_idle_resume_cb_symbol();
     let register_control_boundary = resolve_qemu_register_control_boundary_cb_symbol();
+    let register_control_boundary_needed =
+        resolve_qemu_register_control_boundary_needed_cb_symbol();
     let register_sim_shmem_dispatch = resolve_qemu_register_sim_shmem_dispatch_cb_symbol();
     let register_sim_shmem_settlement = resolve_qemu_register_sim_shmem_settlement_cb_symbol();
     let register_net_tx = crate::resolve_qemu_register_net_tx_cb_symbol();
@@ -351,6 +353,7 @@ pub(super) fn install_owned_boundary(
         register_vcpu_init,
         register_vcpu_idle_resume,
         register_control_boundary,
+        register_control_boundary_needed,
         register_sim_shmem_dispatch,
         register_sim_shmem_settlement,
         register_net_tx,

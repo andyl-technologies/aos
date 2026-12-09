@@ -891,6 +891,39 @@ pub const fn resolve_qemu_register_control_boundary_cb_symbol()
     None
 }
 
+/// Resolves QEMU's optional lock-free control-boundary-needed predicate export.
+#[cfg(unix)]
+#[must_use]
+pub fn resolve_qemu_register_control_boundary_needed_cb_symbol()
+-> Option<QemuRegisterControlBoundaryNeededCbFn> {
+    // SAFETY: `dlsym` receives a static NUL-terminated symbol name. The
+    // Crucible patch declares this symbol with the exact callback ABI above.
+    let symbol = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            QEMU_PLUGIN_REGISTER_CONTROL_BOUNDARY_NEEDED_CB_SYMBOL_C
+                .as_ptr()
+                .cast(),
+        )
+    };
+    if symbol.is_null() {
+        None
+    } else {
+        // SAFETY: the exact patched API name establishes the function type.
+        Some(unsafe {
+            std::mem::transmute::<*mut c_void, QemuRegisterControlBoundaryNeededCbFn>(symbol)
+        })
+    }
+}
+
+/// Resolves no control-boundary-needed registration export outside Unix QEMU environments.
+#[cfg(not(unix))]
+#[must_use]
+pub const fn resolve_qemu_register_control_boundary_needed_cb_symbol()
+-> Option<QemuRegisterControlBoundaryNeededCbFn> {
+    None
+}
+
 /// Resolves QEMU's sim-loop shared-memory dispatch registration export.
 #[cfg(unix)]
 #[must_use]

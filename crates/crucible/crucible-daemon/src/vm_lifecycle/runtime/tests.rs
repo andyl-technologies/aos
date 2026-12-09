@@ -1101,6 +1101,8 @@ pub(in crate::vm_lifecycle) fn production_loop_without_backends(
             debug_runtime_evidence: Vec::new(),
             ram_snapshot_manifests: BTreeMap::new(),
             ram_paging_stats: ram_paging::ProductionVmRamPagingStats::default(),
+            last_settled_trigger_key: None,
+            trigger_settle_evaluations: 0,
         },
         transients: RunTransients {
             runtime_progress: runtime::progress::RuntimeProgress::default(),

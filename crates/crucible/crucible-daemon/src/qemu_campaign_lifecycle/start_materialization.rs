@@ -55,12 +55,18 @@ pub(crate) fn materialize_start_from<F, D>(
 
     // Match drive_modeled_attempt_inner's live network-choice pause policy so
     // replay produces identical per-route EvaluationBoundary(Quantum) framing
-    // even when a NextChoice scenario contains no campaign network branches.
+    // whenever `fault.network` is declared, even when a NextChoice scenario
+    // contains no campaign network branches.
     lifecycle.set_live_network_choice_pause(
-        input.attempt().stop().accepts_next_choice()
-            || target.schedule.decisions().iter().any(|decision| {
-                matches!(decision, Decision::Selection(selection) if selection.is_campaign_branch())
-            }),
+        input
+            .scenario()
+            .selectables()
+            .declaration("fault.network")
+            .is_some()
+            && (input.attempt().stop().accepts_next_choice()
+                || target.schedule.decisions().iter().any(|decision| {
+                    matches!(decision, Decision::Selection(selection) if selection.is_campaign_branch())
+                })),
     );
 
     // A guest selectable can already be pending at lifecycle admission. Replay

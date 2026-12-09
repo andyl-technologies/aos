@@ -377,20 +377,16 @@ impl ProductionVmLifecycleLoop {
                         message: format!("admit exact QEMU outputs: {error}"),
                     })?;
 
-                let ram_content_sha256 = hash_exact_checkpoint_open_file_sha256_with_boundary(
-                    ram_file,
-                    &ram_output,
-                    boundary,
-                )?;
-                let ram_artifact = stage_open_checkpoint_artifact_chunks_with_boundary(
-                    ram_file,
-                    &ram_output,
-                    &staged_ram_chunks,
-                    "exact RAM",
-                    artifact_bytes,
-                    resource_limits,
-                    boundary,
-                )?;
+                let (ram_artifact, ram_content_sha256) =
+                    stage_open_checkpoint_artifact_chunks_with_sha256_and_boundary(
+                        ram_file,
+                        &ram_output,
+                        &staged_ram_chunks,
+                        "exact RAM",
+                        artifact_bytes,
+                        resource_limits,
+                        boundary,
+                    )?;
                 artifact_bytes =
                     artifact_bytes
                         .checked_add(ram_artifact.length)
@@ -468,20 +464,16 @@ impl ProductionVmLifecycleLoop {
                 } else if let Some(paging) = self.authority.ram_paging.as_mut() {
                     paging.mark_node_paused(&capture.node, true);
                 }
-                let device_content_sha256 = hash_exact_checkpoint_open_file_sha256_with_boundary(
-                    device_file,
-                    &device_output,
-                    boundary,
-                )?;
-                let device_artifact = stage_open_checkpoint_artifact_chunks_with_boundary(
-                    device_file,
-                    &device_output,
-                    &staged_device_chunks,
-                    "exact device VMState",
-                    artifact_bytes,
-                    resource_limits,
-                    boundary,
-                )?;
+                let (device_artifact, device_content_sha256) =
+                    stage_open_checkpoint_artifact_chunks_with_sha256_and_boundary(
+                        device_file,
+                        &device_output,
+                        &staged_device_chunks,
+                        "exact device VMState",
+                        artifact_bytes,
+                        resource_limits,
+                        boundary,
+                    )?;
                 artifact_bytes = artifact_bytes
                     .checked_add(device_artifact.length)
                     .ok_or_else(|| SchedulerError::BoundaryViolation {

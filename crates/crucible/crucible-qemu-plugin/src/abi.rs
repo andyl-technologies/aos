@@ -118,6 +118,9 @@ pub const QEMU_PLUGIN_REGISTER_VCPU_IDLE_RESUME_CB_SYMBOL: &str =
 /// QEMU plugin API symbol used to register exact drained-control boundaries.
 pub const QEMU_PLUGIN_REGISTER_CONTROL_BOUNDARY_CB_SYMBOL: &str =
     "qemu_plugin_register_control_boundary_cb";
+/// QEMU plugin API symbol used to register the lock-free control-boundary predicate.
+pub const QEMU_PLUGIN_REGISTER_CONTROL_BOUNDARY_NEEDED_CB_SYMBOL: &str =
+    "qemu_plugin_register_control_boundary_needed_cb";
 /// QEMU plugin API symbol used to connect the sim loop to shared-memory time state.
 pub const QEMU_PLUGIN_REGISTER_SIM_SHMEM_DISPATCH_CB_SYMBOL: &str =
     "qemu_plugin_register_sim_shmem_dispatch_cb";
@@ -181,6 +184,8 @@ const QEMU_PLUGIN_REGISTER_VCPU_IDLE_RESUME_CB_SYMBOL_C: &[u8] =
     b"qemu_plugin_register_vcpu_idle_resume_cb\0";
 const QEMU_PLUGIN_REGISTER_CONTROL_BOUNDARY_CB_SYMBOL_C: &[u8] =
     b"qemu_plugin_register_control_boundary_cb\0";
+const QEMU_PLUGIN_REGISTER_CONTROL_BOUNDARY_NEEDED_CB_SYMBOL_C: &[u8] =
+    b"qemu_plugin_register_control_boundary_needed_cb\0";
 const QEMU_PLUGIN_REGISTER_SIM_SHMEM_DISPATCH_CB_SYMBOL_C: &[u8] =
     b"qemu_plugin_register_sim_shmem_dispatch_cb\0";
 const QEMU_PLUGIN_REGISTER_SIM_SHMEM_SETTLEMENT_CB_SYMBOL_C: &[u8] =
@@ -610,6 +615,11 @@ pub type QemuRegisterVcpuIdleResumeCbFn =
 /// QEMU registration function for exact drained-control boundaries.
 pub type QemuRegisterControlBoundaryCbFn =
     extern "C" fn(Option<QemuVcpuIdleResumeCbFn>, *mut c_void);
+/// Lock-free predicate reporting whether QEMU must take a main-loop control boundary.
+pub type QemuControlBoundaryNeededCbFn = extern "C" fn(*mut c_void) -> bool;
+/// QEMU registration function for the optional lock-free control-boundary predicate.
+pub type QemuRegisterControlBoundaryNeededCbFn =
+    extern "C" fn(Option<QemuControlBoundaryNeededCbFn>, *mut c_void);
 /// Sim-loop callback that publishes the raw aggregate instruction count.
 pub type QemuSimShmemPublishIcountCbFn = extern "C" fn(u64, *mut c_void);
 /// Sim-loop callback that reads the scheduler-published instruction ceiling.

@@ -1052,3 +1052,153 @@ fn active_device_io_freeze_holds_both_unpinned_and_due_idle_publications_pending
     assert!(slot.publish_idle(500, IDLE_WAKE_NONE).is_ok());
     assert!(!device_io_freeze_is_pending(&slot.snapshot()));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn completed_quantum_clamp_fast_skips_when_settled_and_falls_back_when_devices_require_fence()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+
+    let allocation = crucible_qemu_shmem::RegionAllocation::new_model(
+        crucible_qemu_shmem::RegionConfig::new(1, 4),
+    )?;
+    let layout = allocation.layout();
+    let bytes = allocation.setup_region_bytes()?;
+    let mut shmem = std::fs::File::from(crate::spawn::memfd_region(layout.region_size)?);
+    shmem.write_all(&bytes)?;
+    let (mut wake_notifications, wake) = UnixStream::pair()?;
+    wake_notifications.set_nonblocking(true)?;
+    let mut plugin = crucible_qemu_shmem::mmap_setup_region(shmem.as_fd(), layout.region_size)?;
+
+    // Case 1: No device servicers attached, settled below ceiling with a
+    // staged fault event -> fast-skips signal_wake(), revokes unused tail, and
+    // drains the fault event.
+    let ceiling = authorize_advance_ceiling(0, 500, None)?;
+    plugin
+        .node_slot(0)?
+        .publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)?;
+    plugin.node_slot(0)?.publish_settled_icount(200, 500)?;
+    {
+        let transport = plugin.fault_event_transport_mut(0)?;
+        crucible_qemu_shmem::enqueue_fault_event(
+            transport.ring,
+            transport.slots,
+            transport.arena_header,
+            transport.arena,
+            transport.arena_region_offset,
+            crucible_qemu_shmem::FaultEventHeaderV1 {
+                command_kind: crucible_qemu_shmem::FaultCommandKind::MemoryAccessTransform,
+                outcome: crucible_qemu_shmem::FaultEventOutcomeV1::Applied,
+                event_sequence: 1,
+                rule_command_sequence: 1,
+                observed_icount: 200,
+                model_phase: 18,
+                target_kind: 4,
+                generation: 1,
+                binding_hash: [1; 32],
+                opportunity_hash: [2; 32],
+                action_hash: [3; 32],
+                target_hash: [4; 32],
+                before_hash: [5; 32],
+                after_hash: [6; 32],
+                evidence_hash: [0; 32],
+                payload_hash: [0; 32],
+                payload_offset: 0,
+                payload_length: 0,
+            },
+            b"y",
+        )?;
+    }
+
+    let mut runtime = QemuLiveHostIoRuntime::from_shmem_fd_with_poll_interval(
+        shmem.as_fd(),
+        wake.as_fd(),
+        layout.region_size,
+        0,
+        Duration::from_millis(1),
+    )?;
+    let snapshot = plugin.node_slot(0)?.snapshot();
+    assert!(snapshot.settles_current_advance());
+    runtime.clamp_completed_quantum_or_fast_skip(
+        &snapshot,
+        false,
+        false,
+        Duration::from_secs(1),
+    )?;
+
+    // No signal_wake() control boundary was requested (token stayed odd and
+    // wake socket received zero bytes), unused tail was revoked to 200, and
+    // the fault event was drained.
+    let after = plugin.node_slot(0)?.snapshot();
+    assert_eq!(after.control_boundary_ack & 1, 1);
+    assert_eq!(after.max_advance_icount, 200);
+    assert_eq!(runtime.staged_fault_events.len(), 1);
+    let mut buf = [0_u8; 8];
+    assert!(matches!(
+        wake_notifications.read(&mut buf),
+        Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+
+    // Case 2: With a 9p servicer attached and STATUS_IDLE + settled + empty
+    // rings, fast-skip still succeeds without waking QEMU.
+    let ninep = QemuLive9pIoServicer::from_shmem_fd(shmem.as_fd(), layout.region_size, 0)?;
+    let mut device_runtime = QemuLiveHostIoRuntime::from_shmem_fd_with_poll_interval(
+        shmem.as_fd(),
+        wake.as_fd(),
+        layout.region_size,
+        0,
+        Duration::from_millis(1),
+    )?
+    .with_ninep_servicer(ninep, NinepIoDiagnostics::shared());
+    let ceiling2 = authorize_advance_ceiling(200, 600, None)?;
+    plugin
+        .node_slot(0)?
+        .publish_scheduler_advance(ceiling2, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)?;
+    plugin.node_slot(0)?.publish_idle(300, 600)?;
+    plugin.node_slot(0)?.publish_settled_icount(300, 600)?;
+    let idle_settled = plugin.node_slot(0)?.snapshot();
+    assert_eq!(idle_settled.status, STATUS_IDLE);
+    assert!(idle_settled.settles_current_advance());
+    device_runtime.clamp_completed_quantum_or_fast_skip(
+        &idle_settled,
+        false,
+        false,
+        Duration::from_secs(1),
+    )?;
+    assert_eq!(plugin.node_slot(0)?.snapshot().max_advance_icount, 300);
+    assert_eq!(plugin.node_slot(0)?.snapshot().control_boundary_ack & 1, 1);
+    assert!(matches!(
+        wake_notifications.read(&mut buf),
+        Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+
+    // Case 3: With a device servicer attached and STATUS_RUNNING (even at
+    // exact ceiling), fast-skip must fall back to full clamp with signal_wake().
+    let ceiling3 = authorize_advance_ceiling(300, 400, None)?;
+    plugin
+        .node_slot(0)?
+        .publish_scheduler_advance(ceiling3, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)?;
+    plugin.node_slot(0)?.publish_reached_icount(400)?;
+    let running_at_ceiling = plugin.node_slot(0)?.snapshot();
+    drop(wake);
+    wake_notifications.set_nonblocking(false)?;
+    let host = std::thread::spawn(move || {
+        device_runtime.clamp_completed_quantum_or_fast_skip(
+            &running_at_ceiling,
+            false,
+            false,
+            Duration::from_secs(1),
+        )
+    });
+    wake_notifications.read_exact(&mut buf)?;
+    assert_eq!(u64::from_ne_bytes(buf), 1);
+    let requested = plugin.node_slot(0)?.snapshot();
+    assert_eq!(requested.control_boundary_ack & 1, 0);
+    plugin.node_slot(0)?.publish_control_boundary(400, 0)?;
+    plugin.node_slot(0)?.acknowledge_control_boundary();
+    host.join()
+        .map_err(|_panic| "full-clamp fallback thread panicked")??;
+    Ok(())
+}

@@ -24,7 +24,7 @@ use crucible_store::content_store::ImmutableBlobBackend;
 use crucible_store::decode_budget::DecodeBudget;
 use crucible_store::ram::{
     DEFAULT_RAM_METADATA_BUDGET_BYTES, DirtyRegionUpdate, PageGranularRamStore, PageWriteSummary,
-    PersistedRamSnapshot, RamStoreError, RegionInput,
+    PersistedRamSnapshot, RamStoreError,
 };
 use thiserror::Error;
 
@@ -821,12 +821,12 @@ pub(crate) fn persist_crucram_layer_to_store(
         )?);
     }
 
-    // Direct capture (or first snapshot without a prior base manifest): build
-    // contiguous region buffers bounded by `maximum_logical_bytes`.
+    // Direct capture (or first snapshot without a prior base manifest): index
+    // only non-zero 4 KiB pages directly from `layer.records` so omitted and
+    // zero pages never allocate a dense logical-RAM buffer.
     let mut total_logical_bytes = 0_u64;
     let mut region_index_map: Vec<Option<usize>> = Vec::with_capacity(layer.regions.len());
     let mut descriptors: Vec<RegionDescriptor> = Vec::new();
-    let mut buffers: Vec<Vec<u8>> = Vec::new();
 
     for region in &layer.regions {
         if region.length == 0 {
@@ -843,16 +843,10 @@ pub(crate) fn persist_crucram_layer_to_store(
                 ),
             });
         }
-        let len_usize = usize::try_from(region.length).map_err(|_| {
-            ProductionVmRamPagingError::InvalidCrucramLayout {
-                message: String::from("CRUCRAM2 region length overflows host usize"),
-            }
-        })?;
         let descriptor =
             RegionDescriptor::new(region.name.clone(), RegionClass::MutableMain, region.length)?;
         region_index_map.push(Some(descriptors.len()));
         descriptors.push(descriptor);
-        buffers.push(vec![0_u8; len_usize]);
     }
 
     if descriptors.is_empty() {
@@ -861,8 +855,11 @@ pub(crate) fn persist_crucram_layer_to_store(
         });
     }
 
+    let page_granule = u64::from(LOGICAL_PAGE_SIZE);
+    let mut nonzero_pages: BTreeMap<String, BTreeMap<u64, &[u8]>> = BTreeMap::new();
+
     for record in &layer.records {
-        let Some(Some(buf_idx)) = region_index_map.get(record.region) else {
+        let Some(Some(desc_idx)) = region_index_map.get(record.region) else {
             return Err(ProductionVmRamPagingError::InvalidCrucramLayout {
                 message: format!(
                     "CRUCRAM2 record references unknown or empty region {}",
@@ -870,38 +867,79 @@ pub(crate) fn persist_crucram_layer_to_store(
                 ),
             });
         };
-        let buf = &mut buffers[*buf_idx];
-        let start = usize::try_from(record.offset).map_err(|_| {
-            ProductionVmRamPagingError::InvalidCrucramLayout {
-                message: String::from("CRUCRAM2 record offset overflows host usize"),
-            }
-        })?;
-        let end = start.checked_add(record.bytes.len()).ok_or_else(|| {
-            ProductionVmRamPagingError::InvalidCrucramLayout {
-                message: String::from("CRUCRAM2 record span overflows host usize"),
-            }
-        })?;
-        if end > buf.len() {
+        let descriptor = &descriptors[*desc_idx];
+        if !record.offset.is_multiple_of(page_granule) {
             return Err(ProductionVmRamPagingError::InvalidCrucramLayout {
                 message: format!(
-                    "CRUCRAM2 record span {start}..{end} exceeds region buffer length {}",
-                    buf.len()
+                    "CRUCRAM2 record offset {} in `{}` is not 4 KiB aligned",
+                    record.offset,
+                    descriptor.id()
                 ),
             });
         }
-        buf[start..end].copy_from_slice(&record.bytes);
+        let record_len = u64::try_from(record.bytes.len()).map_err(|_| {
+            ProductionVmRamPagingError::InvalidCrucramLayout {
+                message: String::from("CRUCRAM2 record length overflows u64"),
+            }
+        })?;
+        let end = record.offset.checked_add(record_len).ok_or_else(|| {
+            ProductionVmRamPagingError::InvalidCrucramLayout {
+                message: String::from("CRUCRAM2 record span overflows u64"),
+            }
+        })?;
+        if end > descriptor.logical_length() {
+            return Err(ProductionVmRamPagingError::InvalidCrucramLayout {
+                message: format!(
+                    "CRUCRAM2 record span {}..{end} exceeds region length {}",
+                    record.offset,
+                    descriptor.logical_length()
+                ),
+            });
+        }
+
+        let geometry = descriptor.geometry();
+        let start_page = record.offset / page_granule;
+        for (chunk_idx, chunk) in record.bytes.chunks(LOGICAL_PAGE_SIZE as usize).enumerate() {
+            let page_index = start_page
+                .checked_add(chunk_idx as u64)
+                .ok_or(crucible_ram::RamError::Overflow)?;
+            let expected_len = geometry.valid_length(page_index)? as usize;
+            if chunk.len() != expected_len {
+                return Err(ProductionVmRamPagingError::InvalidCrucramLayout {
+                    message: format!(
+                        "CRUCRAM2 record page {page_index} in `{}` has length {}, expected {expected_len}",
+                        descriptor.id(),
+                        chunk.len()
+                    ),
+                });
+            }
+            if is_all_zero(chunk) {
+                continue;
+            }
+            let region_pages = nonzero_pages.entry(descriptor.id().to_owned()).or_default();
+            if region_pages.insert(page_index, chunk).is_some() {
+                return Err(ProductionVmRamPagingError::InvalidCrucramLayout {
+                    message: format!(
+                        "CRUCRAM2 direct capture repeated page {page_index} in `{}`",
+                        descriptor.id()
+                    ),
+                });
+            }
+        }
     }
 
-    let inputs: Vec<RegionInput<'_>> = descriptors
-        .into_iter()
-        .zip(buffers.iter())
-        .map(|(descriptor, bytes)| RegionInput {
-            descriptor,
-            bytes: bytes.as_slice(),
-        })
-        .collect();
+    Ok(store.persist_sparse_snapshot(&descriptors, &nonzero_pages)?)
+}
 
-    Ok(store.persist_snapshot(&inputs)?)
+#[inline]
+fn is_all_zero(bytes: &[u8]) -> bool {
+    let mut chunks = bytes.chunks_exact(8);
+    let words_zero = chunks.by_ref().all(|word| {
+        u64::from_ne_bytes([
+            word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+        ]) == 0
+    });
+    words_zero && chunks.remainder().iter().all(|&byte| byte == 0)
 }
 
 fn compute_flat_region_page_layout(

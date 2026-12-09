@@ -699,6 +699,56 @@ impl LiveVcpuTimeCallbackState {
             Err(LiveVcpuTimeCallbackError::VcpuNotInitialized { vcpu_index })
         }
     }
+
+    /// Lock-free predicate reporting whether QEMU must take a full two-pass
+    /// main-loop control boundary after a wake-doorbell signal.
+    ///
+    /// Fails closed to `true` whenever a control boundary is requested, a
+    /// global pause or shutdown is active, device I/O is active, a restore,
+    /// idle advance, selectable vmstop, or network output refusal is pending,
+    /// the fault-command ring is unattached or has unread entries, or the
+    /// scheduler ceiling is at or below the current icount.
+    pub(super) fn control_boundary_needed(&self) -> bool {
+        let header = self.header.get();
+        let slot = self.slot.get();
+
+        if PluginShmemOrdering::control_boundary_is_requested(slot) {
+            return true;
+        }
+        if PluginShmemOrdering::observe_control_action(header) != RegionControlAction::Continue {
+            return true;
+        }
+        if PluginShmemOrdering::device_io_active(slot) {
+            return true;
+        }
+        if PluginShmemOrdering::pending_logical_time_restore(slot).is_some()
+            || self.selectable_vmstop.is_pending()
+            || self.pending_idle_advance_active.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        if self
+            .network
+            .as_ref()
+            .is_some_and(|network| network.output_stop_refusal.load(Ordering::Acquire) != 0)
+        {
+            return true;
+        }
+        let Some(fault_command_ring) = self.fault_command_ring.as_ref() else {
+            return true;
+        };
+        let ring = fault_command_ring.get();
+        if ring.read_index() != ring.write_index() {
+            return true;
+        }
+        let Ok((logical_ceiling, _stop_condition)) =
+            PluginShmemOrdering::load_scheduler_advance(slot)
+        else {
+            return true;
+        };
+        let current_icount = self.last_icount.load(Ordering::Acquire);
+        logical_ceiling <= current_icount
+    }
 }
 
 pub(super) struct NetworkTxActiveGuard<'a>(pub(super) &'a AtomicBool);
@@ -794,6 +844,31 @@ pub(crate) extern "C" fn crucible_qemu_plugin_live_control_boundary_cb(
 ) {
     let state = callback_userdata_or_abort(userdata);
     state.control_callback_with_witness(raw_icount);
+}
+
+/// Lock-free QEMU callback reporting whether a wake signal requires a full
+/// two-pass main-loop control boundary.
+///
+/// Fails closed to `true` when live plugin state is uninitialized, mismatched,
+/// or quiesced for teardown or hot fork.
+pub(crate) extern "C" fn crucible_qemu_plugin_live_control_boundary_needed_cb(
+    userdata: *mut c_void,
+) -> bool {
+    let Some(state_ptr) = NonNull::new(userdata.cast::<LiveVcpuTimeCallbackState>()) else {
+        return true;
+    };
+    let live_ptr = LIVE_VCPU_TIME_STATE.load(Ordering::Acquire);
+    if live_ptr.is_null() || live_ptr != state_ptr.as_ptr() {
+        return true;
+    }
+    // SAFETY: `live_ptr` matches the pinned live callback allocation published
+    // by `LiveVcpuTimeCallbackRegistrar::register` and retained for process
+    // lifetime.
+    let state = unsafe { state_ptr.as_ref() };
+    let Some(_in_flight) = state.quiescence.enter() else {
+        return true;
+    };
+    state.control_boundary_needed()
 }
 
 pub(crate) extern "C" fn crucible_qemu_plugin_live_max_advance_icount_cb(

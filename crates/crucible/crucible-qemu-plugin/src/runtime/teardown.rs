@@ -241,6 +241,8 @@ pub(crate) struct LiveInstallCapabilities {
     pub(crate) register_vcpu_init: Option<crate::QemuRegisterVcpuInitCbFn>,
     pub(crate) register_vcpu_idle_resume: Option<crate::QemuRegisterVcpuIdleResumeCbFn>,
     pub(crate) register_control_boundary: Option<crate::QemuRegisterControlBoundaryCbFn>,
+    pub(crate) register_control_boundary_needed:
+        Option<crate::QemuRegisterControlBoundaryNeededCbFn>,
     pub(crate) register_sim_shmem_dispatch: Option<crate::QemuRegisterSimShmemDispatchCbFn>,
     pub(crate) register_sim_shmem_settlement: Option<crate::QemuRegisterSimShmemSettlementCbFn>,
     pub(crate) register_net_tx: Option<crate::QemuRegisterNetTxCbFn>,

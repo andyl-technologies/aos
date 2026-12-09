@@ -152,6 +152,173 @@ impl QemuLiveHostIoRuntime {
         self.clamp_completed_quantum(&snapshot, timeout)
     }
 
+    /// Completes post-quantum clamping, fast-skipping the QEMU `signal_wake()`
+    /// roundtrip when the boundary is already settled and device-quiescent.
+    pub(super) fn clamp_completed_quantum_or_fast_skip(
+        &mut self,
+        snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
+        device_progress: bool,
+        output_stop_active: bool,
+        timeout: Duration,
+    ) -> Result<(), QemuAsyncDriverRuntimeError> {
+        if self.can_fast_skip_completed_quantum_clamp(
+            snapshot,
+            device_progress,
+            output_stop_active,
+        )? {
+            self.fast_skip_completed_quantum_clamp(snapshot, timeout)
+        } else {
+            self.clamp_completed_quantum(snapshot, timeout)
+        }
+    }
+
+    fn can_fast_skip_completed_quantum_clamp(
+        &mut self,
+        snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
+        device_progress: bool,
+        output_stop_active: bool,
+    ) -> Result<bool, QemuAsyncDriverRuntimeError> {
+        if output_stop_active
+            || snapshot.device_io_active != 0
+            || (snapshot.control_boundary_ack & 1) == 0
+        {
+            return Ok(false);
+        }
+        let slot_deadline = self
+            .region
+            .node_slot(self.vm_slot)
+            .map_err(map_slot_error)?
+            .device_completion_deadline_tick();
+        if slot_deadline != 0 {
+            return Ok(false);
+        }
+        let fault_commands_pending = {
+            let transport = self
+                .region
+                .fault_command_transport_mut(self.vm_slot)
+                .map_err(map_slot_error)?;
+            transport.ring.read_index() != transport.ring.write_index()
+        };
+        if fault_commands_pending {
+            return Ok(false);
+        }
+
+        let boundary_settled = snapshot.settles_current_advance()
+            || (snapshot.current_icount == snapshot.max_advance_icount
+                && self.advance_stop_condition == crate::QemuQuantumStopCondition::Ceiling);
+        if !boundary_settled {
+            return Ok(false);
+        }
+
+        let no_devices_attached =
+            self.block.is_none() && self.ninep.is_none() && self.accelerator.is_none();
+        if no_devices_attached {
+            return Ok(true);
+        }
+
+        if snapshot.status != STATUS_IDLE || !snapshot.settles_current_advance() || device_progress
+        {
+            return Ok(false);
+        }
+
+        self.all_device_rings_empty()
+    }
+
+    fn all_device_rings_empty(&mut self) -> Result<bool, QemuAsyncDriverRuntimeError> {
+        if let Some(block) = &self.block {
+            if block.worker.work_in_flight() || block.worker.has_pending_completions() {
+                return Ok(false);
+            }
+            let blk_slot = crucible_qemu_shmem::SLOT_BLK_IO as u32;
+            let pair = self
+                .region
+                .node_directed_ring_pair_mut(
+                    self.vm_slot,
+                    self.vm_slot,
+                    blk_slot,
+                    blk_slot,
+                    self.vm_slot,
+                )
+                .map_err(map_slot_error)?;
+            if pair.first.header.read_index() != pair.first.header.write_index()
+                || pair.second.header.read_index() != pair.second.header.write_index()
+            {
+                return Ok(false);
+            }
+        }
+        if let Some(ninep) = &self.ninep {
+            if ninep.servicer.next_completion_icount().is_some() {
+                return Ok(false);
+            }
+            let ninep_slot = crucible_qemu_shmem::SLOT_9P_IO as u32;
+            let pair = self
+                .region
+                .node_directed_ring_pair_mut(
+                    self.vm_slot,
+                    self.vm_slot,
+                    ninep_slot,
+                    ninep_slot,
+                    self.vm_slot,
+                )
+                .map_err(map_slot_error)?;
+            if pair.first.header.read_index() != pair.first.header.write_index()
+                || pair.second.header.read_index() != pair.second.header.write_index()
+            {
+                return Ok(false);
+            }
+        }
+        if let Some(accelerator) = &mut self.accelerator {
+            let pending = accelerator.has_pending_work().map_err(|source| {
+                QemuAsyncDriverRuntimeError::new(
+                    "inspect pending accelerator I/O",
+                    source.to_string(),
+                )
+            })?;
+            if pending {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn fast_skip_completed_quantum_clamp(
+        &mut self,
+        snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
+        timeout: Duration,
+    ) -> Result<(), QemuAsyncDriverRuntimeError> {
+        self.performance.boundary(self.vm_slot);
+        if snapshot.current_icount < snapshot.max_advance_icount {
+            let ceiling =
+                authorize_advance_ceiling(snapshot.current_icount, snapshot.current_icount, None)
+                    .map_err(|source| {
+                    QemuAsyncDriverRuntimeError::new("clamp completed quantum", source.to_string())
+                })?;
+            self.region
+                .node_slot(self.vm_slot)
+                .map_err(map_slot_error)?
+                .publish_scheduler_advance(
+                    ceiling,
+                    crucible_qemu_shmem::AdvanceStopCondition::Ceiling,
+                )
+                .map(|_| ())
+                .map_err(|source| {
+                    QemuAsyncDriverRuntimeError::new(
+                        "publish completed-quantum ceiling",
+                        source.to_string(),
+                    )
+                })?;
+        }
+        let deadline = HostSupervisionDeadline::start(timeout);
+        self.drain_fault_events_for_pump(
+            self.fault_event_staging_limit,
+            &deadline,
+            timeout,
+            "drain fault events on fast-skipped completed-quantum clamp",
+        )?;
+        self.performance.finish(self.vm_slot, "fast-skipped");
+        Ok(())
+    }
+
     /// Revokes the unused tail of a completed quantum before returning it.
     ///
     /// A reached boundary already equals its ceiling. An early idle boundary

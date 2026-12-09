@@ -12,6 +12,24 @@ pub(super) struct StableRegionHeaderHandle {
     pub(super) header: NonNull<RegionHeader>,
 }
 
+/// Stable shared-memory ring header retained by the setup mapping owner.
+pub(super) struct StableRingHeaderHandle {
+    pub(super) header: NonNull<RingHeader>,
+}
+
+impl StableRingHeaderHandle {
+    pub(super) const fn new(header: NonNull<RingHeader>) -> Self {
+        Self { header }
+    }
+
+    pub(super) fn get(&self) -> &RingHeader {
+        // SAFETY: the same pinned `OwnedCallbackRuntimeState` that retains this
+        // handle owns the setup mapping containing the ring header for process
+        // lifetime. Ring indices are read only through their atomic accessors.
+        unsafe { self.header.as_ref() }
+    }
+}
+
 impl StableRegionHeaderHandle {
     pub(super) fn new(header: &RegionHeader) -> Self {
         Self {

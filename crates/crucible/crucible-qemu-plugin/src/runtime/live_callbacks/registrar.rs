@@ -15,6 +15,7 @@ pub(crate) struct LiveVcpuTimeCallbackCapabilities {
     pub(crate) register_vcpu_init: Option<QemuRegisterVcpuInitCbFn>,
     pub(crate) register_vcpu_idle_resume: Option<QemuRegisterVcpuIdleResumeCbFn>,
     pub(crate) register_control_boundary: Option<QemuRegisterControlBoundaryCbFn>,
+    pub(crate) register_control_boundary_needed: Option<QemuRegisterControlBoundaryNeededCbFn>,
     pub(crate) register_sim_shmem_dispatch: Option<QemuRegisterSimShmemDispatchCbFn>,
     pub(crate) register_sim_shmem_settlement: Option<QemuRegisterSimShmemSettlementCbFn>,
     pub(crate) register_time_advance_cb: Option<QemuRegisterTimeAdvanceCbFn>,
@@ -109,7 +110,6 @@ impl SelectableVmstopHandoff {
         self.pending.store(tag, Ordering::Release);
     }
 
-    #[cfg(test)]
     pub(crate) fn is_pending(&self) -> bool {
         self.pending.load(Ordering::Acquire) != 0
     }
@@ -237,6 +237,7 @@ impl LiveVcpuTimeCallbackRegistrar {
             register_vcpu_init,
             register_vcpu_idle_resume,
             register_control_boundary,
+            register_control_boundary_needed: self.capabilities.register_control_boundary_needed,
             register_sim_shmem_dispatch,
             register_sim_shmem_settlement,
             register_time_advance_cb,
@@ -324,6 +325,14 @@ impl OwnedCallbackRegistrar for LiveVcpuTimeCallbackRegistrar {
             Some(crucible_qemu_plugin_live_control_boundary_cb),
             callback_state.cast(),
         );
+        if let Some(register_control_boundary_needed) =
+            capabilities.register_control_boundary_needed
+        {
+            register_control_boundary_needed(
+                Some(crucible_qemu_plugin_live_control_boundary_needed_cb),
+                callback_state.cast(),
+            );
+        }
         (capabilities.register_sim_shmem_dispatch)(
             Some(crucible_qemu_plugin_live_publish_icount_cb),
             Some(crucible_qemu_plugin_live_max_advance_icount_cb),
@@ -434,6 +443,7 @@ pub(super) struct RequiredLiveVcpuTimeCapabilities {
     register_vcpu_init: QemuRegisterVcpuInitCbFn,
     register_vcpu_idle_resume: QemuRegisterVcpuIdleResumeCbFn,
     register_control_boundary: QemuRegisterControlBoundaryCbFn,
+    register_control_boundary_needed: Option<QemuRegisterControlBoundaryNeededCbFn>,
     register_sim_shmem_dispatch: QemuRegisterSimShmemDispatchCbFn,
     register_sim_shmem_settlement: QemuRegisterSimShmemSettlementCbFn,
     register_time_advance_cb: QemuRegisterTimeAdvanceCbFn,

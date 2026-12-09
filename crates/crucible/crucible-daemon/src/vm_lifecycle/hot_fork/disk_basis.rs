@@ -4,15 +4,21 @@
 //! native seal has made it read-only. The original boot image and parentless
 //! VMState inode remain separately owned through child file staging.
 
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crucible_engine::ContentHash;
+use sha2::{Digest as _, Sha256};
 
 use super::hot_fork_boundary_error;
 use crucible_engine::SchedulerError;
+
+/// Maximum number of immutable read-only file digests retained in process memory.
+const IMMUTABLE_DIGEST_CACHE_MAX_ENTRIES: usize = 256;
 
 /// Size threshold above which an already-authenticated immutable file is
 /// re-verified through its POSIX metadata fingerprint instead of re-reading
@@ -28,7 +34,7 @@ pub(in crate::vm_lifecycle) const IMMUTABLE_STAT_FAST_PATH_MIN_BYTES: u64 = 1024
 /// On Linux/POSIX, userspace cannot restore `st_ctim` (even via `futimens`), so
 /// any in-place write, truncate, permission change, or path replacement
 /// invalidates `(dev, ino, len, mtime, mtime_nsec, ctime, ctime_nsec)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::vm_lifecycle) struct FileStatFingerprint {
     dev: u64,
     ino: u64,
@@ -37,6 +43,71 @@ pub(in crate::vm_lifecycle) struct FileStatFingerprint {
     mtime_nsec: i64,
     ctime: i64,
     ctime_nsec: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedImmutableDigests {
+    sha256_hex: String,
+    blake3: ContentHash,
+}
+
+#[derive(Default)]
+struct ImmutableDigestCache {
+    entries: HashMap<FileStatFingerprint, CachedImmutableDigests>,
+    order: VecDeque<FileStatFingerprint>,
+}
+
+static IMMUTABLE_DIGEST_CACHE: OnceLock<Mutex<ImmutableDigestCache>> = OnceLock::new();
+
+#[cfg(test)]
+static IMMUTABLE_DIGEST_CACHE_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+static IMMUTABLE_DIGEST_CACHE_STORES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn is_immutable_read_only(metadata: &std::fs::Metadata) -> bool {
+    metadata.is_file() && (metadata.mode() & 0o222 == 0)
+}
+
+fn lookup_immutable_digest(stat: FileStatFingerprint) -> Option<CachedImmutableDigests> {
+    let cache = IMMUTABLE_DIGEST_CACHE.get_or_init(|| Mutex::new(ImmutableDigestCache::default()));
+    let guard = cache.lock().ok()?;
+    let hit = guard.entries.get(&stat).cloned();
+    #[cfg(test)]
+    if hit.is_some() {
+        IMMUTABLE_DIGEST_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    hit
+}
+
+fn store_immutable_digest(stat: FileStatFingerprint, digests: CachedImmutableDigests) {
+    let cache = IMMUTABLE_DIGEST_CACHE.get_or_init(|| Mutex::new(ImmutableDigestCache::default()));
+    let Ok(mut guard) = cache.lock() else {
+        return;
+    };
+    if guard.entries.contains_key(&stat) {
+        return;
+    }
+    if guard.order.len() >= IMMUTABLE_DIGEST_CACHE_MAX_ENTRIES
+        && let Some(evicted) = guard.order.pop_front()
+    {
+        guard.entries.remove(&evicted);
+    }
+    guard.entries.insert(stat, digests);
+    guard.order.push_back(stat);
+    #[cfg(test)]
+    IMMUTABLE_DIGEST_CACHE_STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn format_sha256_hex(digest: &[u8]) -> String {
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 impl FileStatFingerprint {
@@ -497,7 +568,6 @@ impl PinnedHotForkDiskFiles {
         &self,
         members: &[((u64, u64), u64, &str, bool)],
     ) -> Result<(), SchedulerError> {
-        use sha2::{Digest, Sha256};
         use std::os::unix::fs::FileExt;
 
         let mut admitted = vec![
@@ -526,21 +596,44 @@ impl PinnedHotForkDiskFiles {
                 ));
             }
         }
-        let mut buffer = vec![0_u8; 64 * 1024];
-        for (file, identity, _) in admitted {
+        let mut buffer = Vec::new();
+        for (file, identity, originally_writable) in admitted {
             let &(size, digest, _) = seen.get(&identity).ok_or_else(|| {
                 hot_fork_boundary_error("complete native graph omitted an admitted file")
             })?;
             let before = file
                 .metadata()
                 .map_err(|error| hot_fork_boundary_error(format!("inspect graph file: {error}")))?;
-            if !before.is_file() || (before.dev(), before.ino()) != identity || before.len() != size
-            {
+            let Some(before_stat) = FileStatFingerprint::from_metadata(&before) else {
+                return Err(hot_fork_boundary_error(
+                    "native graph differs from the admitted regular inode and size",
+                ));
+            };
+            if before_stat.identity() != identity || before_stat.len != size {
                 return Err(hot_fork_boundary_error(
                     "native graph differs from the admitted regular inode and size",
                 ));
             }
-            let mut hash = Sha256::new();
+            let can_cache = !originally_writable && is_immutable_read_only(&before);
+            if can_cache && let Some(cached) = lookup_immutable_digest(before_stat) {
+                let after = file.metadata().map_err(|error| {
+                    hot_fork_boundary_error(format!("reinspect graph file: {error}"))
+                })?;
+                if cached.sha256_hex != digest
+                    || FileStatFingerprint::from_metadata(&after) != Some(before_stat)
+                    || !is_immutable_read_only(&after)
+                {
+                    return Err(hot_fork_boundary_error(
+                        "native complete-file digest differs from independently held bytes",
+                    ));
+                }
+                continue;
+            }
+            if buffer.is_empty() {
+                buffer.resize(64 * 1024, 0_u8);
+            }
+            let mut sha256 = Sha256::new();
+            let mut blake3_hasher = can_cache.then(blake3::Hasher::new);
             let mut offset = 0_u64;
             while offset < size {
                 let limit =
@@ -557,23 +650,36 @@ impl PinnedHotForkDiskFiles {
                         "graph file became shorter during authentication",
                     ));
                 }
-                hash.update(&buffer[..count]);
+                sha256.update(&buffer[..count]);
+                if let Some(hasher) = blake3_hasher.as_mut() {
+                    hasher.update(&buffer[..count]);
+                }
                 offset += count as u64;
             }
-            let actual = hash
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
+            let actual = format_sha256_hex(&sha256.finalize());
             let after = file.metadata().map_err(|error| {
                 hot_fork_boundary_error(format!("reinspect graph file: {error}"))
             })?;
-            if actual != digest
-                || (after.dev(), after.ino()) != identity
-                || after.len() != size
-                || before.ctime() != after.ctime()
-                || before.ctime_nsec() != after.ctime_nsec()
+            if FileStatFingerprint::from_metadata(&after) != Some(before_stat) {
+                return Err(hot_fork_boundary_error(
+                    "native complete-file digest differs from independently held bytes",
+                ));
+            }
+            if can_cache
+                && is_immutable_read_only(&after)
+                && let Some(hasher) = blake3_hasher
             {
+                store_immutable_digest(
+                    before_stat,
+                    CachedImmutableDigests {
+                        sha256_hex: actual.clone(),
+                        blake3: ContentHash {
+                            bytes: *hasher.finalize().as_bytes(),
+                        },
+                    },
+                );
+            }
+            if actual != digest {
                 return Err(hot_fork_boundary_error(
                     "native complete-file digest differs from independently held bytes",
                 ));
@@ -730,6 +836,20 @@ fn hash_owned_file(
             "{purpose} changed while its contents were authenticated",
         )));
     }
+    let can_cache = is_immutable_read_only(&before);
+    if can_cache && let Some(cached) = lookup_immutable_digest(before_stat) {
+        let after = reader
+            .metadata()
+            .map_err(|error| hot_fork_boundary_error(format!("reinspect {purpose}: {error}",)))?;
+        if FileStatFingerprint::from_metadata(&after) != Some(before_stat)
+            || !is_immutable_read_only(&after)
+        {
+            return Err(hot_fork_boundary_error(format!(
+                "{purpose} changed while its contents were authenticated",
+            )));
+        }
+        return Ok((before_stat, cached.blake3));
+    }
     reader
         .seek(SeekFrom::Start(0))
         .map_err(|error| hot_fork_boundary_error(format!("seek {purpose}: {error}",)))?;
@@ -738,6 +858,7 @@ fn hash_owned_file(
     // authentication at any admission boundary.
     let mut buffer = vec![0_u8; 1024 * 1024];
     let mut hasher = blake3::Hasher::new();
+    let mut sha256 = can_cache.then(Sha256::new);
     loop {
         let count = reader
             .read(&mut buffer)
@@ -746,6 +867,9 @@ fn hash_owned_file(
             break;
         }
         hasher.update(&buffer[..count]);
+        if let Some(sha_hasher) = sha256.as_mut() {
+            sha_hasher.update(&buffer[..count]);
+        }
     }
     let after = reader
         .metadata()
@@ -755,12 +879,22 @@ fn hash_owned_file(
             "{purpose} changed while its contents were authenticated",
         )));
     }
-    Ok((
-        before_stat,
-        ContentHash {
-            bytes: *hasher.finalize().as_bytes(),
-        },
-    ))
+    let blake3 = ContentHash {
+        bytes: *hasher.finalize().as_bytes(),
+    };
+    if can_cache
+        && is_immutable_read_only(&after)
+        && let Some(sha_hasher) = sha256
+    {
+        store_immutable_digest(
+            before_stat,
+            CachedImmutableDigests {
+                sha256_hex: format_sha256_hex(&sha_hasher.finalize()),
+                blake3,
+            },
+        );
+    }
+    Ok((before_stat, blake3))
 }
 
 fn pinned_identity_current(
@@ -1105,6 +1239,98 @@ mod tests {
         );
         assert!(!files2.current()?);
         assert!(files2.basis().reopen_current(expected_boot).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn immutable_read_only_digest_cache_hits_and_misses_on_metadata_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+
+        let directory = tempfile::tempdir()?;
+        let paths =
+            ["snapshot", "boot", "vmstate", "detached"].map(|name| directory.path().join(name));
+        let contents = [
+            b"sealed-snapshot-bytes-01".as_slice(),
+            b"authored-boot-bytes-0002",
+            b"mutable-vmstate-bytes-03",
+            b"mutable-detached-bytes-4",
+        ];
+        for (path, bytes) in paths.iter().zip(contents) {
+            std::fs::write(path, bytes)?;
+        }
+        // Make snapshot and boot read-only (`mode & 0o222 == 0`); keep vmstate
+        // and detached writable.
+        std::fs::set_permissions(&paths[0], std::fs::Permissions::from_mode(0o444))?;
+        std::fs::set_permissions(&paths[1], std::fs::Permissions::from_mode(0o444))?;
+
+        let snapshot = File::open(&paths[0])?;
+        let snapshot_meta = snapshot.metadata()?;
+        let expected_boot = ContentHash::from_bytes(contents[1]);
+        let stores_before = IMMUTABLE_DIGEST_CACHE_STORES.load(Ordering::Relaxed);
+        let files = PinnedHotForkDiskFiles::capture(
+            NativeDiskSealIdentity {
+                source_pid: 701,
+                generation: 1,
+                backend_id: 4,
+                snapshot_identity: (snapshot_meta.dev(), snapshot_meta.ino()),
+            },
+            (snapshot, &paths[0]),
+            (File::open(&paths[1])?, &paths[1]),
+            expected_boot,
+            (File::open(&paths[2])?, &paths[2]),
+            (File::open(&paths[3])?, &paths[3]),
+        )?;
+        // Exactly snapshot and boot populated the read-only digest cache.
+        assert!(IMMUTABLE_DIGEST_CACHE_STORES.load(Ordering::Relaxed) >= stores_before + 2);
+
+        let digests = paths
+            .each_ref()
+            .map(|path| format_sha256_hex(&Sha256::digest(std::fs::read(path).unwrap())));
+        let mut members = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            let metadata = std::fs::metadata(path)?;
+            members.push((
+                (metadata.dev(), metadata.ino()),
+                metadata.len(),
+                digests[index].as_str(),
+                index >= 2,
+            ));
+        }
+
+        // authenticate_graph_files hits the cache for snapshot & boot.
+        let hits_before = IMMUTABLE_DIGEST_CACHE_HITS.load(Ordering::Relaxed);
+        files.authenticate_graph_files(&members)?;
+        assert!(IMMUTABLE_DIGEST_CACHE_HITS.load(Ordering::Relaxed) >= hits_before + 2);
+
+        // current() and reopen_current() also hit the cache for small read-only files.
+        let hits_before_current = IMMUTABLE_DIGEST_CACHE_HITS.load(Ordering::Relaxed);
+        assert!(files.current()?);
+        assert!(IMMUTABLE_DIGEST_CACHE_HITS.load(Ordering::Relaxed) >= hits_before_current + 2);
+
+        let hits_before_reopen = IMMUTABLE_DIGEST_CACHE_HITS.load(Ordering::Relaxed);
+        assert_eq!(files.basis().reopen_current(expected_boot)?.len(), 4);
+        assert!(IMMUTABLE_DIGEST_CACHE_HITS.load(Ordering::Relaxed) >= hits_before_reopen + 2);
+
+        // Mutating boot (even restoring the exact original mtime and mode 0o444)
+        // changes ctime, invalidating the cache and failing closed.
+        let orig_mtime = std::fs::metadata(&paths[1])?.modified()?;
+        std::fs::set_permissions(&paths[1], std::fs::Permissions::from_mode(0o644))?;
+        std::fs::write(&paths[1], b"tampered-boot-bytes-0002")?;
+        File::options()
+            .write(true)
+            .open(&paths[1])?
+            .set_times(std::fs::FileTimes::new().set_modified(orig_mtime))?;
+        std::fs::set_permissions(&paths[1], std::fs::Permissions::from_mode(0o444))?;
+
+        assert!(!files.current()?);
+        assert!(files.basis().reopen_current(expected_boot).is_err());
+        assert!(files.authenticate_graph_files(&members).is_err());
+
+        // Restore write permissions before tempdir drop so cleanup succeeds.
+        std::fs::set_permissions(&paths[0], std::fs::Permissions::from_mode(0o644))?;
+        std::fs::set_permissions(&paths[1], std::fs::Permissions::from_mode(0o644))?;
         Ok(())
     }
 }

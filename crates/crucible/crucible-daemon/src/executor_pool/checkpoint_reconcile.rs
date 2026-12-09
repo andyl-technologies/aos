@@ -326,6 +326,7 @@ where
                 drop(guard);
                 cleanup_prepared_journal(shared, *prepared);
                 record_outcome(shared, outcome);
+                shared.notify_attempt_completed();
                 return CaptureRootDisposition::Finished(worker_reconcile_disposition(outcome));
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
@@ -508,6 +509,7 @@ where
                 drop(executor);
                 retire_native_checkpoint_source(shared, prepared.native_retirement());
                 record_checkpoint_stage_outcome(shared, checkpoint, outcome);
+                shared.notify_attempt_completed();
                 return checkpoint_stage_disposition(checkpoint, outcome);
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
@@ -568,13 +570,17 @@ where
                 increment(&shared.counters.checkpoints_paused);
                 drop(executor);
                 if !observe_paused_checkpoint(shared, checkpoint) {
+                    shared.notify_attempt_completed();
                     return AttemptExecutionDisposition::ExactCheckpoint(checkpoint);
                 }
                 enqueue_paused_checkpoint_promotion(shared, key);
+                shared.notify_attempt_completed();
                 return AttemptExecutionDisposition::ExactCheckpoint(checkpoint);
             }
             Ok(crate::CheckpointCompletionOutcome::NotCurrent) => {
+                drop(executor);
                 increment(&shared.counters.checkpoints_discarded);
+                shared.notify_attempt_completed();
                 return AttemptExecutionDisposition::Failed;
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
@@ -682,6 +688,7 @@ where
                 retire_native_checkpoint_source(shared, native_retirement);
                 increment(&shared.counters.checkpoints_discarded);
                 increment(&shared.counters.terminal_stops);
+                shared.notify_attempt_completed();
                 return;
             }
             Err(error) if supervisor_error_is_retryable(&error.source) => {
