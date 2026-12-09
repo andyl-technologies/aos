@@ -2,7 +2,8 @@
   "op": "catalogGc",
   "packDomains": [
     { "pid": "pack-evict", "domain": "private:team-a" },
-    { "pid": "pack-live", "domain": "private:team-a" }
+    { "pid": "pack-live", "domain": "private:team-a" },
+    { "pid": "pack-resurrect", "domain": "private:team-a" }
   ],
   "variantObjects": [
     { "variant": "v-tok", "objects": ["obj-evict"] },
@@ -295,7 +296,9 @@
       "domain": "private:team-a",
       "writer": "w-tok-late",
       "seq": 1,
-      "deltaPacks": [],
+      "deltaPacks": [
+        { "id": "pack-resurrect", "members": ["obj-evict"] }
+      ],
       "contentIds": ["obj-evict"],
       "variants": [
         {

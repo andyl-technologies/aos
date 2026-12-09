@@ -5,6 +5,6 @@
   "storeNow": 1000,
   "newTerm": 600,
   "margin": 30,
-  "crossEpochEquivocation": true,
+  "crossEpochEquivocation": false,
   "foreignManifestStore": true
 }

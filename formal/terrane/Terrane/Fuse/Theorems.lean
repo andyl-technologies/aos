@@ -1012,22 +1012,54 @@ theorem getattr_reply {index : Index} (valid : Format.Index.Valid index) (config
       (state, .attr ino (presentAttr config node) (timeout config.mode)) := by
   simp [step, named, attrAtFor_tree config valid, here]
 
+/-- Every `some attr` emitted by `enterAll config` equals `presentAttr config n`
+for the corresponding tree node `n`. -/
+theorem enterAll_attr_presentAttr (config : Config) {index : Index} (valid : Format.Index.Valid index)
+    (path : Path) :
+    ∀ (items : List (Bytes × FileKind)) (state : State) (next : Nat)
+      (d : Dirent) (a : Attr),
+      (d, some a) ∈ (enterAll config index path state next items).2 →
+      ∃ n, a = presentAttr config n
+  | [], _, _, _, _, hMem => by simp [enterAll] at hMem
+  | (name, kind) :: rest, state, next, d, a, hMem => by
+    simp only [enterAll] at hMem
+    cases hFound : attrAtFor config index (path ++ [name]) with
+    | none =>
+      rw [hFound] at hMem
+      simp only [List.mem_cons, Prod.mk.injEq, reduceCtorEq, and_false, false_or] at hMem
+      exact enterAll_attr_presentAttr config valid path rest state (next + 1) d a hMem
+    | some attr =>
+      rw [hFound] at hMem
+      simp only [List.mem_cons, Prod.mk.injEq, Option.some.injEq] at hMem
+      rcases hMem with ⟨_, rfl⟩ | hTail
+      · rw [attrAtFor_tree config valid] at hFound
+        cases hTree : Tree.lookup index.tree (path ++ [name]) with
+        | none => simp [hTree] at hFound
+        | some n =>
+          simp only [hTree, Option.map_some, Option.some.injEq] at hFound
+          exact ⟨n, hFound.symm⟩
+      · exact enterAll_attr_presentAttr config valid path rest _ (next + 1) d a hTail
+
 /-- When `terrane-fuse` serves a read-only lower layer beneath a writable
 overlayfs mount inside a `0 buildUid 1` user namespace (`uid := buildUid`,
-`gid := buildGid`, `forWritableLower := true`), every `LOOKUP` and `GETATTR`
-reply reports mapped host ownership `(buildUid, buildGid)` satisfying
-`Mount.UsernsMap.canCopyUp` (preventing Linux 6.x `-EOVERFLOW` on copy-up)
-together with owner-read/owner-write permission bits (`0o600`, plus `0o700`
-on directories). -/
+`gid := buildGid`, `forWritableLower := true`), every `LOOKUP`, `GETATTR`, and
+`READDIRPLUS` reply reports mapped host ownership `(buildUid, buildGid)`
+satisfying `Mount.UsernsMap.canCopyUp` (preventing Linux 6.x `-EOVERFLOW` on
+copy-up) together with owner-read/owner-write permission bits (`0o600`, plus
+`0o700` on directories). -/
 theorem writable_lower_can_copy_up {index : Index} (valid : Format.Index.Valid index)
     (mode : Surface.ReaderMode) (lease : Nat) (passthrough : Bool) (buildUid buildGid : Nat)
-    (env : Env) {state : State} {parent ino : Nat} {parentPath path : Path} {name : Bytes}
+    (env : Env) {state : State} {parent ino handle offset size : Nat}
+    {parentPath path : Path} {name : Bytes}
     {entries : List (Bytes × Node)} {childNode node : Node}
     (namedParent : state.path parent = some parentPath)
     (directory : Tree.lookup index.tree parentPath = some (.dir entries))
     (child : Tree.lookup index.tree (parentPath ++ [name]) = some childNode)
     (named : state.path ino = some path)
-    (here : Tree.lookup index.tree path = some node) :
+    (here : Tree.lookup index.tree path = some node)
+    (opened : state.handles.lookup handle = some (.dir parent))
+    (room : ¬(page direntPlusCost (Mount.listing (.dir entries)) offset size = [] ∧
+      offset < (Mount.listing (.dir entries)).length)) :
     let cfg : Config :=
       { mode := mode, lease := lease, passthrough := passthrough,
         uid := buildUid, gid := buildGid, forWritableLower := true }
@@ -1043,7 +1075,15 @@ theorem writable_lower_can_copy_up {index : Index} (valid : Format.Index.Valid i
         attr.uid = buildUid ∧ attr.gid = buildGid ∧
         m.canCopyUp attr.uid attr.gid = true ∧
         attr.mode &&& 0o600 = 0o600 ∧
-        (∀ es, node = .dir es → attr.mode &&& 0o700 = 0o700)) := by
+        (∀ es, node = .dir es → attr.mode &&& 0o700 = 0o700)) ∧
+    (∃ nextState plusEntries to,
+      step index cfg env state (.readdirplus parent handle offset size) =
+          (nextState, .entriesPlus plusEntries to) ∧
+        ∀ d a, (d, some a) ∈ plusEntries →
+          a.uid = buildUid ∧ a.gid = buildGid ∧
+            m.canCopyUp a.uid a.gid = true ∧
+            a.mode &&& 0o600 = 0o600 ∧
+            (a.kind = .directory → a.mode &&& 0o700 = 0o700)) := by
   let cfg : Config :=
     { mode := mode, lease := lease, passthrough := passthrough,
       uid := buildUid, gid := buildGid, forWritableLower := true }
@@ -1051,7 +1091,7 @@ theorem writable_lower_can_copy_up {index : Index} (valid : Format.Index.Valid i
   have hGetattr := getattr_reply valid cfg env named here
   have hChildOwn := Mount.fuseAttr_owner_writable buildUid buildGid childNode
   have hNodeOwn := Mount.fuseAttr_owner_writable buildUid buildGid node
-  constructor
+  refine ⟨?_, ?_, ?_⟩
   · refine ⟨(enter state (parentPath ++ [name])).1, (state.conn.lookup (parentPath ++ [name])).2,
       presentAttr cfg childNode, timeout cfg.mode, hLookup, ?_, ?_, ?_, ?_, ?_⟩
     · exact hChildOwn.1
@@ -1067,6 +1107,25 @@ theorem writable_lower_can_copy_up {index : Index} (valid : Format.Index.Valid i
       exact Mount.userns_can_copy_up_mapped_owner buildUid buildGid
     · exact hNodeOwn.2.2.1
     · exact hNodeOwn.2.2.2
+  · have hPlus : step index cfg env state (.readdirplus parent handle offset size) =
+        ((enterAll cfg index parentPath state (offset + 1)
+            (page direntPlusCost (Mount.listing (.dir entries)) offset size)).1,
+          .entriesPlus (enterAll cfg index parentPath state (offset + 1)
+            (page direntPlusCost (Mount.listing (.dir entries)) offset size)).2
+            (timeout cfg.mode)) := by
+      simp only [step, namedParent, opened, listAt_tree valid, directory, Format.Index.listingOf,
+        Option.bind_some, ↓reduceIte, room]
+    refine ⟨_, _, _, hPlus, fun d a hMem => ?_⟩
+    obtain ⟨n, rfl⟩ := enterAll_attr_presentAttr cfg valid parentPath _ state (offset + 1) d a hMem
+    have hOwn := Mount.fuseAttr_owner_writable buildUid buildGid n
+    refine ⟨hOwn.1, hOwn.2.1, ?_, hOwn.2.2.1, ?_⟩
+    · simp only [presentAttr, cfg, hOwn.1, hOwn.2.1]
+      exact Mount.userns_can_copy_up_mapped_owner buildUid buildGid
+    · intro hKind
+      cases n with
+      | file exec _ _ => cases exec <;> simp [presentAttr, cfg, Mount.fuseAttr] at hKind
+      | symlink _ => simp [presentAttr, cfg, Mount.fuseAttr] at hKind
+      | dir es => exact hOwn.2.2.2 es rfl
 
 /-- READLINK answers the link's target. -/
 theorem readlink_reply {index : Index} (valid : Format.Index.Valid index) (config : Config) (env : Env)

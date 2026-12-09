@@ -1,0 +1,6 @@
+{
+  "freshnessPolicyOk": true,
+  "selectedMetadata": "from-wal-a",
+  "tokenAdmittedSelector": true,
+  "writersDistinct": true
+}

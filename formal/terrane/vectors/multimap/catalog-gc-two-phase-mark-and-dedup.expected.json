@@ -1,0 +1,132 @@
+{
+  "finalManifestSeqs": [
+    2
+  ],
+  "finalPackIds": [
+    "pack-old"
+  ],
+  "finalWalCount": 1,
+  "probeRecalledAfterTrace": null,
+  "steps": [
+    {
+      "allowed": true,
+      "kind": "compact",
+      "manifestCount": 1,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 0,
+      "storeNow": 0,
+      "walCount": 0
+    },
+    {
+      "allowed": true,
+      "kind": "compact",
+      "manifestCount": 2,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 1,
+      "storeNow": 0,
+      "walCount": 0
+    },
+    {
+      "allowed": true,
+      "kind": "tick",
+      "manifestCount": 2,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 2,
+      "storeNow": 400,
+      "walCount": 0
+    },
+    {
+      "allowed": true,
+      "kind": "mark",
+      "manifestCount": 2,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 3,
+      "storeNow": 400,
+      "walCount": 0
+    },
+    {
+      "allowed": true,
+      "kind": "deleteManifest",
+      "manifestCount": 1,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 4,
+      "storeNow": 400,
+      "walCount": 0
+    },
+    {
+      "allowed": true,
+      "kind": "markStart",
+      "manifestCount": 1,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 5,
+      "storeNow": 400,
+      "walCount": 0
+    },
+    {
+      "allowed": true,
+      "kind": "writerStart",
+      "manifestCount": 1,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 6,
+      "storeNow": 400,
+      "walCount": 0
+    },
+    {
+      "allowed": true,
+      "kind": "writerDedup",
+      "manifestCount": 1,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 7,
+      "storeNow": 400,
+      "walCount": 0
+    },
+    {
+      "allowed": true,
+      "kind": "writerAppendWal",
+      "manifestCount": 1,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 8,
+      "storeNow": 400,
+      "walCount": 1
+    },
+    {
+      "allowed": true,
+      "kind": "tick",
+      "manifestCount": 1,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 9,
+      "storeNow": 460,
+      "walCount": 1
+    },
+    {
+      "allowed": true,
+      "kind": "markEnd",
+      "manifestCount": 1,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 10,
+      "storeNow": 460,
+      "walCount": 1
+    },
+    {
+      "allowed": false,
+      "kind": "tombstonePack",
+      "manifestCount": 1,
+      "packCount": 1,
+      "recallCount": 0,
+      "step": 11,
+      "storeNow": 460,
+      "walCount": 1
+    }
+  ]
+}

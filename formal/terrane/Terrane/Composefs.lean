@@ -33,8 +33,8 @@ SIZE     decimal: a file's size, a link's target length, 0 for a directory
 MODE     octal, type and permission bits: 100444 or 100555 for a file,
          120777 for a link, 40555 for a directory
 NLINK    decimal link count
-UID      0
-GID      0
+UID      0 by default, or mapped host buildUid for userns copy-up
+GID      0 by default, or mapped host buildGid for userns copy-up
 RDEV     0
 MTIME    1.0
 PAYLOAD  a file: "aa/<64 hex>", the sealed file's path relative to the
@@ -799,16 +799,20 @@ def expressible (tree : Node) : Bool :=
 
 /-- The dump to build the image mount's image from, or nothing when a file
 is not resident with a 32-byte fs-verity digest or the tree has no image.
-The caller then serves the tree with the FUSE mount. -/
-def image (present : Digest → Bool) (sealing : ContentRef → Digest) (verity : Digest → Bytes) (tree : Node) :
+Optional `uid` and `gid` default to `0`. The caller then serves the tree with
+the FUSE mount. -/
+def image (present : Digest → Bool) (sealing : ContentRef → Digest) (verity : Digest → Bytes) (tree : Node)
+    (uid : Nat := 0) (gid : Nat := 0) :
     Option Bytes :=
-  if resident present sealing verity tree && expressible tree then some (dump sealing verity tree) else none
+  if resident present sealing verity tree && expressible tree then some (dump sealing verity tree uid gid) else none
 
 /-- An image exists only for a tree whose files are all resident with valid
 32-byte fs-verity digests and which the builder accepts. -/
 theorem image_requires {present : Digest → Bool} {sealing : ContentRef → Digest} {verity : Digest → Bytes}
-    {tree : Node} {text : Bytes} (built : image present sealing verity tree = some text) :
-    resident present sealing verity tree = true ∧ expressible tree = true ∧ text = dump sealing verity tree := by
+    {tree : Node} {uid gid : Nat} {text : Bytes}
+    (built : image present sealing verity tree uid gid = some text) :
+    resident present sealing verity tree = true ∧ expressible tree = true ∧
+      text = dump sealing verity tree uid gid := by
   unfold image at built
   split at built
   · next holds =>

@@ -49,11 +49,6 @@
                 "commit"
               ]
             }
-          ],
-          "caveats": [
-            {
-              "ref": "wal/w1"
-            }
           ]
         }
       ]

@@ -1859,7 +1859,7 @@ theorem buildHotcacheWithShards_shardsOrdered (treeRoot : Digest) {m : Multimap}
     split at hFrom
     · rename_i hCond
       simp only [Bool.and_eq_true, Bool.not_eq_true'] at hCond
-      exact not_mem_zero_of_contains_false hCond.1
+      exact not_mem_zero_of_contains_false (Wal.validCatalogNamespace_no_nul hCond.1)
     · cases hFrom
   have hPairCk : m.Pairwise (fun a b =>
       ¬ (compositeKey b.rkey.ns b.rkey.key < compositeKey a.rkey.ns a.rkey.key)) := by

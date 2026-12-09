@@ -156,6 +156,7 @@ def Endorsement.wellFormed (e : Endorsement) : Bool :=
   (endorsementValue e).wellFormed &&
     (e.target.storeId.length == Wal.storeIdBytes) &&
     Format.Token.domainValid e.target.domain &&
+    Wal.validCatalogNamespace e.target.ns &&
     validUtf8Name e.labelKey &&
     validUtf8 e.labelValue &&
     !e.labelKey.contains 0x00 &&
@@ -176,14 +177,14 @@ theorem endorsementPreimage_injective {a b : Endorsement}
   simp only [Endorsement.wellFormed, Bool.and_eq_true] at wa wb
   obtain ⟨_, enc⟩ :=
     Ident.zero_terminated_injective endorsementDomain_no_zero endorsementDomain_no_zero same
-  have hVal := Cbor.encode_injective wa.1.1.1.1.1.1.1.1.1.1 wb.1.1.1.1.1.1.1.1.1.1 enc
+  have hVal := Cbor.encode_injective wa.1.1.1.1.1.1.1.1.1.1.1 wb.1.1.1.1.1.1.1.1.1.1.1 enc
   unfold endorsementValue at hVal
   simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.bytes.injEq] at hVal
   obtain ⟨hStore, hDom, hNs, hKey, hCid, hClos, hLk, hLv, hExp, hEnd, _⟩ := hVal
   have hDomEq : a.target.domain = b.target.domain := by
     have h := congrArg Format.Token.domainOf hDom
-    rw [Format.Token.domain_roundtrip wa.1.1.1.1.1.1.1.1.2,
-      Format.Token.domain_roundtrip wb.1.1.1.1.1.1.1.1.2] at h
+    rw [Format.Token.domain_roundtrip wa.1.1.1.1.1.1.1.1.1.2,
+      Format.Token.domain_roundtrip wb.1.1.1.1.1.1.1.1.1.2] at h
     exact Option.some.inj h
   have hCidEq : a.target.contentId = b.target.contentId := by
     cases ha : a.target.contentId; cases hb : b.target.contentId
@@ -449,7 +450,8 @@ def endorsementLayout : Format.Layout Endorsement where
         match Format.Token.domainOf domV, Format.readDigest cidV,
             readOptDigest closV, readOptNat expV with
         | some dom, some cid, some clos, some exp =>
-          if validUtf8Name lk && validUtf8 lv && !lk.contains 0x00 && !lv.contains 0x00 &&
+          if Wal.validCatalogNamespace ns && validUtf8Name lk && validUtf8 lv &&
+              !lk.contains 0x00 && !lv.contains 0x00 &&
               (endorser.length == 32) && (sig.length == 64) then
             some ⟨⟨sid, dom, ns, key, cid, clos⟩, lk, lv, exp, endorser, sig⟩
           else none
