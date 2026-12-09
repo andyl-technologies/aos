@@ -387,10 +387,13 @@ structure Line where
   digest : Option Bytes
 
 /-- The line of a node. `sealing` gives a file's sealed-file id and `verity`
-the fs-verity digest of the sealed file with an id. -/
-def line (sealing : ContentRef → Digest) (verity : Digest → Bytes) (path : Path) (node : Node) : Line :=
+the fs-verity digest of the sealed file with an id. Optional `uid` and `gid`
+default to `0` (`Mount.attr`); passing mapped host `(buildUid, buildGid)` emits
+composefs lines whose lower-layer inodes satisfy `Mount.UsernsMap.canCopyUp`. -/
+def line (sealing : ContentRef → Digest) (verity : Digest → Bytes) (path : Path) (node : Node)
+    (uid : Nat := 0) (gid : Nat := 0) : Line :=
   { path := path
-    attr := Mount.attr node
+    attr := if uid = 0 ∧ gid = 0 then Mount.attr node else { Mount.attr node with uid := uid, gid := gid }
     payload :=
       match node with
       | .file _ size content => if size = 0 then none else some (payloadPath (sealing content))
@@ -401,10 +404,37 @@ def line (sealing : ContentRef → Digest) (verity : Digest → Bytes) (path : P
       | .file _ size content => if size = 0 then none else some (Ident.hexEncode (verity (sealing content)))
       | _ => none }
 
-/-- A line carries its node's attributes. -/
+/-- A line with default ownership (`0`, `0`) carries its node's read-only
+attributes. -/
 theorem line_attr (sealing : ContentRef → Digest) (verity : Digest → Bytes) (path : Path) (node : Node) :
     (line sealing verity path node).attr = Mount.attr node :=
   rfl
+
+/-- A line built with explicit owner `(uid, gid)` reports `attr.uid = uid` and
+`attr.gid = gid`. -/
+theorem line_attr_owner (sealing : ContentRef → Digest) (verity : Digest → Bytes) (path : Path)
+    (node : Node) (uid gid : Nat) :
+    (line sealing verity path node uid gid).attr.uid = uid ∧
+      (line sealing verity path node uid gid).attr.gid = gid := by
+  unfold line
+  split
+  · next hZero =>
+    obtain ⟨rfl, rfl⟩ := hZero
+    cases node <;> exact ⟨rfl, rfl⟩
+  · exact ⟨rfl, rfl⟩
+
+/-- Every composefs dump line built with mapped host ownership
+`(buildUid, buildGid)` reports `attr.uid = buildUid` and `attr.gid = buildGid`,
+so Linux 6.x overlayfs copy-up inside a `0 buildUid 1` user namespace
+(`Mount.UsernsMap.mk 0 buildUid 0 buildGid`) succeeds without `-EOVERFLOW`. -/
+theorem mapped_owner_can_copy_up (sealing : ContentRef → Digest) (verity : Digest → Bytes)
+    (path : Path) (node : Node) (buildUid buildGid : Nat) :
+    let entry := line sealing verity path node buildUid buildGid
+    let m := Mount.UsernsMap.mk 0 buildUid 0 buildGid
+    entry.attr.uid = buildUid ∧ entry.attr.gid = buildGid ∧
+      m.canCopyUp entry.attr.uid entry.attr.gid = true := by
+  have ⟨hUid, hGid⟩ := line_attr_owner sealing verity path node buildUid buildGid
+  exact ⟨hUid, hGid, by rw [hUid, hGid]; exact Mount.userns_can_copy_up_mapped_owner buildUid buildGid⟩
 
 /-- The seven numeric fields of a line: size, mode, link count, owner,
 group, device, and time. -/
@@ -560,9 +590,10 @@ def walkEntries : List (Bytes × Node) → List (Path × Node)
 
 end
 
-/-- The lines of a tree, in order. -/
-def lines (sealing : ContentRef → Digest) (verity : Digest → Bytes) (tree : Node) : List Line :=
-  (walk tree).map fun item => line sealing verity item.1 item.2
+/-- The lines of a tree, in order. Optional `uid` and `gid` default to `0`. -/
+def lines (sealing : ContentRef → Digest) (verity : Digest → Bytes) (tree : Node)
+    (uid : Nat := 0) (gid : Nat := 0) : List Line :=
+  (walk tree).map fun item => line sealing verity item.1 item.2 uid gid
 
 /-- Lines written one after another, each ended by a newline. -/
 def render : List Line → Bytes
@@ -570,10 +601,12 @@ def render : List Line → Bytes
   | entry :: rest => entry.text ++ newline :: render rest
 
 /-- The dump of a tree: the input of `mkcomposefs --from-file`. It is a
-function of the tree, the sealed-file ids, and the fs-verity digests, and of
-nothing else, so equal trees give byte-identical dumps and one image. -/
-def dump (sealing : ContentRef → Digest) (verity : Digest → Bytes) (tree : Node) : Bytes :=
-  render (lines sealing verity tree)
+function of the tree, the sealed-file ids, the fs-verity digests, and the
+optional owner `(uid, gid)`, so equal inputs give byte-identical dumps and one
+image. -/
+def dump (sealing : ContentRef → Digest) (verity : Digest → Bytes) (tree : Node)
+    (uid : Nat := 0) (gid : Nat := 0) : Bytes :=
+  render (lines sealing verity tree uid gid)
 
 /-- The dump splits at newlines into exactly its lines, followed by the
 empty text after the last newline. -/

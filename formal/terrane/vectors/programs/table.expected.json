@@ -313,6 +313,7 @@
   },
   {
    "vectors": [
+    "config",
     "wal",
     "multimap",
     "provenance",

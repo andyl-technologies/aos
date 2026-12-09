@@ -65,6 +65,40 @@ theorem attrAt_isNode {index : Index} (valid : Format.Index.Valid index) {path :
   | none => simp [here] at found
   | some node => exact ⟨node, rfl⟩
 
+/-- Applying `config`'s presentation rule to `Mount.attr node` produces
+`presentAttr config node` (`Mount.fuseAttr config.uid config.gid config.forWritableLower node`). -/
+theorem applyConfigAttr_mountAttr (config : Config) (node : Node) :
+    applyConfigAttr config (Mount.attr node) = presentAttr config node := by
+  cases hW : config.forWritableLower
+  · simp [applyConfigAttr, presentAttr, Mount.fuseAttr, hW]
+  · cases node with
+    | file exec size content =>
+      cases exec <;> simp [applyConfigAttr, presentAttr, Mount.fuseAttr, Mount.attr, hW]
+    | symlink target =>
+      simp [applyConfigAttr, presentAttr, Mount.fuseAttr, Mount.attr, hW]
+    | dir entries =>
+      simp [applyConfigAttr, presentAttr, Mount.fuseAttr, Mount.attr, hW]
+
+/-- The attributes `terrane-fuse` presents at a path under `config` are
+`presentAttr config` of the tree's node there. -/
+theorem attrAtFor_tree (config : Config) {index : Index} (valid : Format.Index.Valid index) (path : Path) :
+    attrAtFor config index path = (Tree.lookup index.tree path).map (presentAttr config) := by
+  unfold attrAtFor
+  rw [attrAt_tree valid, Option.map_map]
+  cases Tree.lookup index.tree path with
+  | none => rfl
+  | some node =>
+    simp only [Option.map_some, Function.comp, applyConfigAttr_mountAttr]
+
+/-- A path with presented attributes names a node of the tree. -/
+theorem attrAtFor_isNode {config : Config} {index : Index} (valid : Format.Index.Valid index)
+    {path : Path} {attr : Attr} (found : attrAtFor config index path = some attr) :
+    ∃ node, Tree.lookup index.tree path = some node := by
+  rw [attrAtFor_tree config valid] at found
+  cases here : Tree.lookup index.tree path with
+  | none => simp [here] at found
+  | some node => exact ⟨node, rfl⟩
+
 /-- The target the server reads at a path is the tree's link target there. -/
 theorem linkAt_tree {index : Index} (valid : Format.Index.Valid index) (path : Path) :
     linkAt index path = (Tree.lookup index.tree path).bind Format.Index.targetOf := by
@@ -258,16 +292,17 @@ theorem enter_inv {index : Index} {state : State} {path : Path} (inv : Inv index
     backingCount := inv.backingCount }
 
 /-- A READDIRPLUS reply keeps the invariant. -/
-theorem enterAll_inv {index : Index} (valid : Format.Index.Valid index) (path : Path) :
+theorem enterAll_inv (config : Config) {index : Index} (valid : Format.Index.Valid index) (path : Path) :
     ∀ (items : List (Bytes × FileKind)) (state : State) (next : Nat), Inv index state →
-      Inv index (enterAll index path state next items).1
+      Inv index (enterAll config index path state next items).1
   | [], _, _, inv => inv
   | (name, kind) :: rest, state, next, inv => by
     simp only [enterAll]
-    cases found : attrAt index (path ++ [name]) with
-    | none => exact enterAll_inv valid path rest state (next + 1) inv
+    cases found : attrAtFor config index (path ++ [name]) with
+    | none => exact enterAll_inv config valid path rest state (next + 1) inv
     | some attr =>
-      exact enterAll_inv valid path rest _ (next + 1) (enter_inv inv (by simp) (attrAt_isNode valid found))
+      exact enterAll_inv config valid path rest _ (next + 1)
+        (enter_inv inv (by simp) (attrAtFor_isNode valid found))
 
 /-- A key absent from `map (·.1)` is not found by `lookup`. -/
 theorem lookup_eq_none_of_not_mem {α β : Type} [BEq α] [LawfulBEq α] :
@@ -785,7 +820,7 @@ theorem step_inv {index : Index} (valid : Format.Index.Valid index) (config : Co
     repeat' split
     all_goals first
       | exact inv
-      | exact enter_inv inv (by simp) (attrAt_isNode valid (by assumption))
+      | exact enter_inv inv (by simp) (attrAtFor_isNode valid (by assumption))
   | forget ino count =>
     exact
       { conn := inv.conn
@@ -819,7 +854,7 @@ theorem step_inv {index : Index} (valid : Format.Index.Valid index) (config : Co
     repeat' split
     all_goals first
       | exact inv
-      | exact enterAll_inv valid _ _ _ _ inv
+      | exact enterAll_inv config valid _ _ _ _ inv
   | releasedir ino handle =>
     simp only [step]
     split
@@ -943,8 +978,10 @@ theorem write_refused (index : Index) (config : Config) (env : Env) (state : Sta
     step index config env state (.write op ino) = (state, .error .readOnly) :=
   rfl
 
-/-- LOOKUP of an existing name answers the number and attributes that
-`Mount.stat` specifies for the path, and leaves the inode table as `stat`
+/-- LOOKUP of an existing name answers the number that `Mount.stat` specifies
+for the path together with `presentAttr config node` (which equals `Mount.attr node`
+when `config.forWritableLower = false`, and `Mount.fuseAttr config.uid config.gid true node`
+when `config.forWritableLower = true`), and leaves the inode table as `stat`
 leaves it. -/
 theorem lookup_reply {index : Index} (valid : Format.Index.Valid index) (config : Config) (env : Env)
     {state : State} {parent : Nat} {path : Path} {name : Bytes} {entries : List (Bytes × Node)} {node : Node}
@@ -952,12 +989,12 @@ theorem lookup_reply {index : Index} (valid : Format.Index.Valid index) (config 
     (child : Tree.lookup index.tree (path ++ [name]) = some node) :
     step index config env state (.lookup parent name) =
         ((enter state (path ++ [name])).1,
-          .entry (state.conn.lookup (path ++ [name])).2 (Mount.attr node) (timeout config.mode)) ∧
+          .entry (state.conn.lookup (path ++ [name])).2 (presentAttr config node) (timeout config.mode)) ∧
       Mount.stat state.conn index.tree (path ++ [name]) =
         some ((enter state (path ++ [name])).1.conn,
           { ino := (state.conn.lookup (path ++ [name])).2, attr := Mount.attr node }) := by
-  simp [step, named, listAt_tree valid, attrAt_tree valid, directory, child, Format.Index.listingOf, enter,
-    Mount.stat]
+  simp [step, named, listAt_tree valid, attrAtFor_tree config valid, directory, child, Format.Index.listingOf,
+    enter, Mount.stat]
 
 /-- LOOKUP of a name the directory does not have answers `ENOENT`. -/
 theorem lookup_absent {index : Index} (valid : Format.Index.Valid index) (config : Config) (env : Env)
@@ -965,14 +1002,71 @@ theorem lookup_absent {index : Index} (valid : Format.Index.Valid index) (config
     (named : state.path parent = some path) (directory : Tree.lookup index.tree path = some (.dir entries))
     (child : Tree.lookup index.tree (path ++ [name]) = none) :
     step index config env state (.lookup parent name) = (state, .error .absent) := by
-  simp [step, named, listAt_tree valid, attrAt_tree valid, directory, child, Format.Index.listingOf]
+  simp [step, named, listAt_tree valid, attrAtFor_tree config valid, directory, child, Format.Index.listingOf]
 
-/-- GETATTR answers the attributes of the tree's node. -/
+/-- GETATTR answers `presentAttr config` of the tree's node. -/
 theorem getattr_reply {index : Index} (valid : Format.Index.Valid index) (config : Config) (env : Env)
     {state : State} {ino : Nat} {path : Path} {node : Node} (named : state.path ino = some path)
     (here : Tree.lookup index.tree path = some node) :
-    step index config env state (.getattr ino) = (state, .attr ino (Mount.attr node) (timeout config.mode)) := by
-  simp [step, named, attrAt_tree valid, here]
+    step index config env state (.getattr ino) =
+      (state, .attr ino (presentAttr config node) (timeout config.mode)) := by
+  simp [step, named, attrAtFor_tree config valid, here]
+
+/-- When `terrane-fuse` serves a read-only lower layer beneath a writable
+overlayfs mount inside a `0 buildUid 1` user namespace (`uid := buildUid`,
+`gid := buildGid`, `forWritableLower := true`), every `LOOKUP` and `GETATTR`
+reply reports mapped host ownership `(buildUid, buildGid)` satisfying
+`Mount.UsernsMap.canCopyUp` (preventing Linux 6.x `-EOVERFLOW` on copy-up)
+together with owner-read/owner-write permission bits (`0o600`, plus `0o700`
+on directories). -/
+theorem writable_lower_can_copy_up {index : Index} (valid : Format.Index.Valid index)
+    (mode : Surface.ReaderMode) (lease : Nat) (passthrough : Bool) (buildUid buildGid : Nat)
+    (env : Env) {state : State} {parent ino : Nat} {parentPath path : Path} {name : Bytes}
+    {entries : List (Bytes × Node)} {childNode node : Node}
+    (namedParent : state.path parent = some parentPath)
+    (directory : Tree.lookup index.tree parentPath = some (.dir entries))
+    (child : Tree.lookup index.tree (parentPath ++ [name]) = some childNode)
+    (named : state.path ino = some path)
+    (here : Tree.lookup index.tree path = some node) :
+    let cfg : Config :=
+      { mode := mode, lease := lease, passthrough := passthrough,
+        uid := buildUid, gid := buildGid, forWritableLower := true }
+    let m : Mount.UsernsMap := Mount.UsernsMap.mk 0 buildUid 0 buildGid
+    (∃ nextState childIno childAttr to,
+      step index cfg env state (.lookup parent name) = (nextState, .entry childIno childAttr to) ∧
+        childAttr.uid = buildUid ∧ childAttr.gid = buildGid ∧
+        m.canCopyUp childAttr.uid childAttr.gid = true ∧
+        childAttr.mode &&& 0o600 = 0o600 ∧
+        (∀ es, childNode = .dir es → childAttr.mode &&& 0o700 = 0o700)) ∧
+    (∃ attr to,
+      step index cfg env state (.getattr ino) = (state, .attr ino attr to) ∧
+        attr.uid = buildUid ∧ attr.gid = buildGid ∧
+        m.canCopyUp attr.uid attr.gid = true ∧
+        attr.mode &&& 0o600 = 0o600 ∧
+        (∀ es, node = .dir es → attr.mode &&& 0o700 = 0o700)) := by
+  let cfg : Config :=
+    { mode := mode, lease := lease, passthrough := passthrough,
+      uid := buildUid, gid := buildGid, forWritableLower := true }
+  have hLookup := (lookup_reply valid cfg env namedParent directory child).1
+  have hGetattr := getattr_reply valid cfg env named here
+  have hChildOwn := Mount.fuseAttr_owner_writable buildUid buildGid childNode
+  have hNodeOwn := Mount.fuseAttr_owner_writable buildUid buildGid node
+  constructor
+  · refine ⟨(enter state (parentPath ++ [name])).1, (state.conn.lookup (parentPath ++ [name])).2,
+      presentAttr cfg childNode, timeout cfg.mode, hLookup, ?_, ?_, ?_, ?_, ?_⟩
+    · exact hChildOwn.1
+    · exact hChildOwn.2.1
+    · simp only [presentAttr, cfg, hChildOwn.1, hChildOwn.2.1]
+      exact Mount.userns_can_copy_up_mapped_owner buildUid buildGid
+    · exact hChildOwn.2.2.1
+    · exact hChildOwn.2.2.2
+  · refine ⟨presentAttr cfg node, timeout cfg.mode, hGetattr, ?_, ?_, ?_, ?_, ?_⟩
+    · exact hNodeOwn.1
+    · exact hNodeOwn.2.1
+    · simp only [presentAttr, cfg, hNodeOwn.1, hNodeOwn.2.1]
+      exact Mount.userns_can_copy_up_mapped_owner buildUid buildGid
+    · exact hNodeOwn.2.2.1
+    · exact hNodeOwn.2.2.2
 
 /-- READLINK answers the link's target. -/
 theorem readlink_reply {index : Index} (valid : Format.Index.Valid index) (config : Config) (env : Env)
@@ -1012,17 +1106,17 @@ theorem forget_counts (index : Index) (config : Config) (env : Env) (state : Sta
 
 /-- A READDIRPLUS reply adds to each number's count the entries that name
 it with attributes. -/
-theorem enterAll_counts (index : Index) (path : Path) (ino : Nat) :
+theorem enterAll_counts (config : Config) (index : Index) (path : Path) (ino : Nat) :
     ∀ (items : List (Bytes × FileKind)) (state : State) (next : Nat),
-      (enterAll index path state next items).1.counts ino = state.counts ino +
-        ((enterAll index path state next items).2.filter fun item => item.2.isSome && item.1.ino == ino).length
+      (enterAll config index path state next items).1.counts ino = state.counts ino +
+        ((enterAll config index path state next items).2.filter fun item => item.2.isSome && item.1.ino == ino).length
   | [], _, _ => rfl
   | (name, kind) :: rest, state, next => by
     simp only [enterAll]
-    cases found : attrAt index (path ++ [name]) with
-    | none => simpa using enterAll_counts index path ino rest state (next + 1)
+    cases found : attrAtFor config index (path ++ [name]) with
+    | none => simpa using enterAll_counts config index path ino rest state (next + 1)
     | some attr =>
-      have later := enterAll_counts index path ino rest (enter state (path ++ [name])).1 (next + 1)
+      have later := enterAll_counts config index path ino rest (enter state (path ++ [name])).1 (next + 1)
       have first := lookup_counts state (path ++ [name]) ino
       by_cases same : ino = (enter state (path ++ [name])).2
       · simp only [same, ↓reduceIte] at first later ⊢
@@ -1052,7 +1146,7 @@ theorem step_counts (index : Index) (config : Config) (env : Env) (state : State
     simp only [step]
     repeat' split
     all_goals first
-      | exact enterAll_counts index _ ino _ state _
+      | exact enterAll_counts config index _ ino _ state _
       | simp [Reply.issued]
   | _ =>
     simp only [step]
@@ -1070,15 +1164,15 @@ theorem enter_keeps (state : State) (path : Path) {other : Path} {ino : Nat}
   Mount.lookup_stable path number
 
 /-- A READDIRPLUS reply moves no number. -/
-theorem enterAll_keeps (index : Index) (path : Path) {other : Path} {ino : Nat} :
+theorem enterAll_keeps (config : Config) (index : Index) (path : Path) {other : Path} {ino : Nat} :
     ∀ (items : List (Bytes × FileKind)) (state : State) (next : Nat), state.conn.ino other = some ino →
-      (enterAll index path state next items).1.conn.ino other = some ino
+      (enterAll config index path state next items).1.conn.ino other = some ino
   | [], _, _, number => number
   | (name, kind) :: rest, state, next, number => by
     simp only [enterAll]
-    cases attrAt index (path ++ [name]) with
-    | none => exact enterAll_keeps index path rest state (next + 1) number
-    | some attr => exact enterAll_keeps index path rest _ (next + 1) (enter_keeps state _ number)
+    cases attrAtFor config index (path ++ [name]) with
+    | none => exact enterAll_keeps config index path rest state (next + 1) number
+    | some attr => exact enterAll_keeps config index path rest _ (next + 1) (enter_keeps state _ number)
 
 /-- A number, once given to a node, is that node's number after every
 request: it is never taken back and never given to another node. -/
@@ -1101,7 +1195,7 @@ theorem number_kept (index : Index) (config : Config) (env : Env) (state : State
       repeat' split
       all_goals first
         | exact number
-        | exact enterAll_keeps index _ _ state _ number
+        | exact enterAll_keeps config index _ _ state _ number
     | _ => simp [Request.quiet] at quiet
 
 /-- Two nodes never share a number. -/
@@ -1258,14 +1352,14 @@ theorem delivered_exact (index : Index) (config : Config) {env : Env} (sound : e
 /-- In READDIRPLUS, `.` and `..` are never children of a valid canonical
 tree, so they carry `fuse_dirent.ino = unknownIno` and `none`
 (`fuse_entry_out.nodeid = 0`) and do not change the connection state. -/
-theorem enterAll_dot_dotDot {index : Index} (valid : Format.Index.Valid index) (path : Path)
+theorem enterAll_dot_dotDot (config : Config) {index : Index} (valid : Format.Index.Valid index) (path : Path)
     {name : Bytes} (dot : name = Surface.dot ∨ name = Surface.dotDot)
     (state : State) (next : Nat) (rest : List (Bytes × FileKind)) :
-    enterAll index path state next ((name, .directory) :: rest) =
-      ((enterAll index path state (next + 1) rest).1,
-        (⟨unknownIno, next, .directory, name⟩, none) :: (enterAll index path state (next + 1) rest).2) := by
-  have absent : attrAt index (path ++ [name]) = none := by
-    rw [attrAt_tree valid, Tree.lookup_append]
+    enterAll config index path state next ((name, .directory) :: rest) =
+      ((enterAll config index path state (next + 1) rest).1,
+        (⟨unknownIno, next, .directory, name⟩, none) :: (enterAll config index path state (next + 1) rest).2) := by
+  have absent : attrAtFor config index (path ++ [name]) = none := by
+    rw [attrAtFor_tree config valid, Tree.lookup_append]
     cases here : Tree.lookup index.tree path with
     | none => rfl
     | some node =>

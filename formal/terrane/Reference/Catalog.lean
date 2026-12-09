@@ -1768,8 +1768,10 @@ private def runProvenance (j : Json) : Except String Json := do
         pure (some pairs)
     let qNs := utf8 ((j.getObjValAs? String "queryNs").toOption.getD "nix")
     let narrowRef := (j.getObjValAs? Bool "narrowRefScope").toOption.getD false
+    let catalogWildcard := (j.getObjValAs? Bool "catalogWildcardGrant").toOption.getD false
     let grantPat : Authz.Pattern :=
       if narrowRef then ⟨[.literal (ascii "heads"), .literal (ascii "pr"), .literal (ascii "42")], false⟩
+      else if catalogWildcard then ⟨[.literal (ascii "catalog")], true⟩
       else Authz.Pattern.everything
     let (tok, poss) := mkReaderToken "issuer-secret" "reader-secret" (utf8 "reader-1") (now + 5000)
       domain qNs caveatReqs? grantPat
@@ -1801,12 +1803,13 @@ private def runProvenance (j : Json) : Except String Json := do
     let writer := utf8 "w1"
     let wTok := mkTestToken "issuer-secret" "w1-secret" writer (now + 5000) domain
       ⟨[.literal (ascii "wal"), .literal writer], false⟩ [(ascii "builder", ascii "hydra")]
+    let walNs := utf8 ((j.getObjValAs? String "walEntryNs").toOption.getD "nix")
     let walEntryA : Wal.WalEntry := {
-      ns := ascii "nix", key := utf8 "pkg-a",
+      ns := walNs, key := utf8 "pkg-a",
       contentId := mkDigest "wal-a", metadata := utf8 "from-wal-a", attestedAt := now
     }
     let walEntryB : Wal.WalEntry := {
-      ns := ascii "nix", key := utf8 "pkg-a",
+      ns := walNs, key := utf8 "pkg-a",
       contentId := mkDigest "wal-b", metadata := utf8 "from-wal-b", attestedAt := now + 1
     }
     let segA := mkSignedWalSegment domain writer 1 Wal.genesisHash wTok "w1-secret" [walEntryA]

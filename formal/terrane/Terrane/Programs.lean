@@ -257,7 +257,7 @@ def compactor : Program where
      "Terrane.Multimap.Core", "Terrane.Multimap.Manifest",
      "Terrane.Provenance.Labels", "Terrane.Provenance.Recall", "Terrane.Provenance.Router"]
   vectors :=
-    ["wal", "multimap", "provenance", "keys", "records", "store", "token"]
+    ["config", "wal", "multimap", "provenance", "keys", "records", "store", "token"]
   denied := [.clientKey, .issuerKey, .refWrite, .storeDelete, .cacheWrite, .sealedWrite]
 
 /-- The host cache daemon. -/

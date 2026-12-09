@@ -75,6 +75,25 @@ theorem validWriterName_utf8 {w : Bytes} (h : validWriterName w = true) :
   simp only [validWriterName, Bool.and_eq_true] at h
   exact h.1.1
 
+/-- Whether a catalog namespace is a valid non-wildcard UTF-8 protocol name
+(`validUtf8Name` and neither `"*"` nor `"**"`). Enforced across WAL entry
+decoding/budgeting, multimap `RecordKey.valid`, and catalog authorization so
+every `catalogRefPath ns = ["catalog", ns]` satisfies `Format.Token.pathValid`
+and `Format.Token.requestValid`, and every namespace is `0x00`-free. -/
+def validCatalogNamespace (ns : Bytes) : Bool :=
+  validUtf8Name ns && ns != [0x2A] && ns != [0x2A, 0x2A]
+
+theorem validCatalogNamespace_utf8 {ns : Bytes} (h : validCatalogNamespace ns = true) :
+    validUtf8Name ns = true := by
+  simp only [validCatalogNamespace, Bool.and_eq_true] at h
+  exact h.1.1
+
+theorem validCatalogNamespace_no_nul {ns : Bytes} (h : validCatalogNamespace ns = true) :
+    ns.contains 0x00 = false := by
+  have hName : validName ns = true := validName_of_validUtf8Name (validCatalogNamespace_utf8 h)
+  simp only [validName, Bool.and_eq_true, Bool.not_eq_true'] at hName
+  exact hName.1.1.2
+
 /-- Whether a WAL key is well-formed and writable. Segment sequences are
 1-indexed (`1 ≤ seq < seqLimit`) so watermark `0` uniquely denotes an empty
 history. -/

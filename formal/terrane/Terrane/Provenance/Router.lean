@@ -487,7 +487,8 @@ def authorizedSelect (hash : Hash) (env : RouterEnv)
     (closureOf : Multimap.Record → Option Digest)
     (sel : Selector) (ns key : Bytes)
     (reloadedAfterGap : Bool := false) : Option Variant :=
-  if !Format.Token.wellFormed token ||
+  if !Wal.validCatalogNamespace ns ||
+     !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
     none
   else if !Authz.authorize env.authScheme env.issuers env.now env.epochs token
@@ -1256,7 +1257,7 @@ theorem authorizedSelect_sound {hash : Hash} {env : RouterEnv}
               have hSel := deny_overrides_all_positive picked
               simp only [Bool.not_eq_true', Bool.or_eq_true, bne_iff_ne, not_or,
                 Bool.not_eq_false, Decidable.not_not] at hTok hAuth hAdm hPol hBind
-              refine ⟨hTok.1, hTok.2, hAuth, hAdm, hPol, hSel.2.1,
+              refine ⟨hTok.1.2, hTok.2, hAuth, hAdm, hPol, hSel.2.1,
                 hBind.1.1.1.1.1.1.1.1.1.1.1,
                 hBind.1.1.1.1.1.1.1.1.1.1.2,
                 hBind.1.1.1.1.1.1.1.1.1.2,
@@ -1272,6 +1273,56 @@ theorem authorizedSelect_sound {hash : Hash} {env : RouterEnv}
                 hDistinct,
                 hSel.2.2.1,
                 hSel.2.2.2.2.2.2⟩
+
+private theorem catalogRefPath_valid {ns : Bytes} (hNs : Wal.validCatalogNamespace ns = true) :
+    Format.Token.pathValid (catalogRefPath ns) = true := by
+  have hCat : validUtf8Name (Ident.ascii "catalog") = true := by decide
+  have hNsUtf8 : validUtf8Name ns = true := Wal.validCatalogNamespace_utf8 hNs
+  simp [Format.Token.pathValid, catalogRefPath, hCat, hNsUtf8]
+
+/-- Whenever `authorizedSelect` returns `some v`, the authorization request
+`⟨env.domain, some (catalogRefPath ns), .read⟩` satisfies
+`Format.Token.requestValid` (connecting directly to
+`Format.Token.Message.wellFormed` and `Format.Token.Message.bytes_injective`). -/
+theorem authorizedSelect_request_valid {hash : Hash} {env : RouterEnv}
+    {token : Authz.Token} {possession : Authz.Signature}
+    {manifest : Multimap.Manifest}
+    {l1 : Multimap.Multimap}
+    {budget : Wal.Budget}
+    {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
+    {snap : Snapshot} {ts : Option Timestamp}
+    {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
+    {endorsements : List Endorsement}
+    {closureOf : Multimap.Record → Option Digest}
+    {sel : Selector} {ns key : Bytes} {v : Variant}
+    {reloadedAfterGap : Bool}
+    (picked : authorizedSelect hash env token possession manifest l1 budget pulledByWriter
+      snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap = some v) :
+    Format.Token.requestValid ⟨env.domain, some (catalogRefPath ns), .read⟩ = true := by
+  unfold authorizedSelect at picked
+  split at picked
+  · cases picked
+  · rename_i hTok
+    split at picked
+    · cases picked
+    · split at picked
+      · cases picked
+      · split at picked
+        · cases picked
+        · split at picked
+          · cases picked
+          · rename_i hBind
+            simp only [Bool.not_eq_true', Bool.or_eq_true, bne_iff_ne, not_or,
+              Bool.not_eq_false, Decidable.not_not] at hTok hBind
+            have hNs : Wal.validCatalogNamespace ns = true := hTok.1.1
+            have hManWf : manifest.wellFormed = true := hBind.1.1.1.1.1.1.1.1.1.1.1
+            have hDomEq : manifest.domain = env.domain := hBind.1.1.1.1.1.1.1.1.1.2
+            have hDom : Format.Token.domainValid env.domain = true := by
+              rw [← hDomEq]
+              unfold Multimap.Manifest.wellFormed at hManWf
+              simp only [Bool.and_eq_true] at hManWf
+              exact hManWf.1.1.1.1.1.1.1.1.1.2
+            simp [Format.Token.requestValid, hDom, catalogRefPath_valid hNs]
 
 /-! ## Hotcache-Accelerated Authorized Selection & Observational Equivalence -/
 
@@ -1295,7 +1346,8 @@ def hotcacheAuthorizedSelect (hash : Hash) (env : RouterEnv)
     (closureOf : Multimap.Record → Option Digest)
     (sel : Selector) (ns key : Bytes)
     (reloadedAfterGap : Bool := false) : Option Variant :=
-  if !Format.Token.wellFormed token ||
+  if !Wal.validCatalogNamespace ns ||
+     !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
     none
   else if !Authz.authorize env.authScheme env.issuers env.now env.epochs token
@@ -1328,6 +1380,49 @@ def hotcacheAuthorizedSelect (hash : Hash) (env : RouterEnv)
       let keyVariants := keyRecs.map (variantOfRecord env policies localLabels endorsements closureOf)
       select env snap ts keyVariants sel ns key
     | _, _ => none
+
+/-- **Hotcache Authorization Request Validity:** Whenever
+`hotcacheAuthorizedSelect` returns `some v`, the authorization request
+`⟨env.domain, some (catalogRefPath ns), .read⟩` satisfies
+`Format.Token.requestValid`. -/
+theorem hotcacheAuthorizedSelect_request_valid {hash : Hash} {env : RouterEnv}
+    {token : Authz.Token} {possession : Authz.Signature}
+    {manifest : Multimap.Manifest} {hc : Multimap.Hotcache}
+    {fetchShard : Digest → Option (List Multimap.Record)}
+    {budget : Wal.Budget}
+    {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
+    {snap : Snapshot} {ts : Option Timestamp}
+    {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
+    {endorsements : List Endorsement} {closureOf : Multimap.Record → Option Digest}
+    {sel : Selector} {ns key : Bytes} {v : Variant} {reloadedAfterGap : Bool}
+    (picked : hotcacheAuthorizedSelect hash env token possession manifest hc fetchShard budget
+      pulledByWriter snap ts policies localLabels endorsements closureOf sel ns key
+      reloadedAfterGap = some v) :
+    Format.Token.requestValid ⟨env.domain, some (catalogRefPath ns), .read⟩ = true := by
+  unfold hotcacheAuthorizedSelect at picked
+  split at picked
+  · cases picked
+  · rename_i hTok
+    split at picked
+    · cases picked
+    · split at picked
+      · cases picked
+      · split at picked
+        · cases picked
+        · split at picked
+          · cases picked
+          · rename_i hBind
+            simp only [Bool.not_eq_true', Bool.or_eq_true, bne_iff_ne, not_or,
+              Bool.not_eq_false, Decidable.not_not] at hTok hBind
+            have hNs : Wal.validCatalogNamespace ns = true := hTok.1.1
+            have hManWf : manifest.wellFormed = true := hBind.1.1.1.1.1.1.1.1.1
+            have hDomEq : manifest.domain = env.domain := hBind.1.1.1.1.1.1.1.2
+            have hDom : Format.Token.domainValid env.domain = true := by
+              rw [← hDomEq]
+              unfold Multimap.Manifest.wellFormed at hManWf
+              simp only [Bool.and_eq_true] at hManWf
+              exact hManWf.1.1.1.1.1.1.1.1.1.2
+            simp [Format.Token.requestValid, hDom, catalogRefPath_valid hNs]
 
 /-- **Forged Hotcache Fail-Closed:** If `hotcacheDigest hc ≠ manifest.hotcacheHash`,
 `hotcacheAuthorizedSelect` ALWAYS returns `none`. -/

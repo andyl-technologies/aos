@@ -32,6 +32,13 @@
                       "type": "file",
                       "contents": "elf-binary-not-a-directory"
                     }
+                  },
+                  {
+                    "name": "f78b4cf4b6995655308c3e0f00ce183a84522dc2775a6999eb418ce70c6679cf",
+                    "node": {
+                      "type": "file",
+                      "contents": "valid-dir-missing-leaf"
+                    }
                   }
                 ]
               }
@@ -62,6 +69,16 @@
           "size": 17
         }
       ]
+    },
+    {
+      "result": "res-missing-leaf",
+      "directBlobs": [],
+      "outputTrees": [
+        {
+          "hash": "f78b4cf4b6995655308c3e0f00ce183a84522dc2775a6999eb418ce70c6679cf",
+          "size": 22
+        }
+      ]
     }
   ],
   "treeFiles": [
@@ -71,6 +88,15 @@
         {
           "hash": "c13a29e06bc8fd082a1b865706f2ce628a0b83eadbcbc8a695541c77791d5824",
           "size": 26
+        }
+      ]
+    },
+    {
+      "bytes": "valid-dir-missing-leaf",
+      "digests": [
+        {
+          "hash": "3ebae1283baf64e37a7994f29ee9439fde7018a3ce2ddfc2e70ddb48eb4fcdac",
+          "size": 18
         }
       ]
     }
@@ -126,6 +152,21 @@
       "action": {
         "hash": "1cfba237dac15e7c3b233deecad82ee400c1b8f5edb5d90f0a5579b8d12f8342",
         "size": 10
+      }
+    },
+    {
+      "call": "updateActionResult",
+      "action": {
+        "hash": "4d3afd921f14fdb8ddb4001a271abd518f5ec3a1b27950813ea01d288d590a29",
+        "size": 16
+      },
+      "result": "res-missing-leaf"
+    },
+    {
+      "call": "getActionResult",
+      "action": {
+        "hash": "4d3afd921f14fdb8ddb4001a271abd518f5ec3a1b27950813ea01d288d590a29",
+        "size": 16
       }
     }
   ]
