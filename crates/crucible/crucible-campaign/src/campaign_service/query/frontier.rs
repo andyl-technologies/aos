@@ -74,29 +74,13 @@ impl QueryCampaignFrontierRequest {
     pub const fn limit(&self) -> u32 {
         self.limit
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("query-campaign-frontier", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded frontier query.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "query-campaign-frontier-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(QueryCampaignFrontierRequest, "query-campaign-frontier");
+impl_canonical_service_message!(
+    QueryCampaignFrontierRequest,
+    "query-campaign-frontier-request-encoded-bytes"
+);
 
 impl Canonical for QueryCampaignFrontierRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -191,22 +175,6 @@ impl QueryCampaignFrontierResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded frontier response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "query-campaign-frontier-response-encoded-bytes")
-    }
-
     fn validate_body_for(
         &self,
         request: &QueryCampaignFrontierRequest,
@@ -244,6 +212,11 @@ impl QueryCampaignFrontierResponse {
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    QueryCampaignFrontierResponse,
+    "query-campaign-frontier-response-encoded-bytes"
+);
 
 impl Canonical for QueryCampaignFrontierResponse {
     fn encode(&self, encoder: &mut Encoder) {
@@ -333,29 +306,16 @@ impl GetCampaignFrontierObjectRequest {
     pub const fn request(&self) -> BranchRequestId {
         self.request
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("get-campaign-frontier-object", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded frontier-object request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-frontier-object-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(
+    GetCampaignFrontierObjectRequest,
+    "get-campaign-frontier-object"
+);
+impl_canonical_service_message!(
+    GetCampaignFrontierObjectRequest,
+    "get-campaign-frontier-object-request-encoded-bytes"
+);
 
 impl Canonical for GetCampaignFrontierObjectRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -447,22 +407,6 @@ impl GetCampaignFrontierObjectResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded frontier-object response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-frontier-object-response-encoded-bytes")
-    }
-
     fn validate_body_for(
         &self,
         request: &GetCampaignFrontierObjectRequest,
@@ -479,6 +423,11 @@ impl GetCampaignFrontierObjectResponse {
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    GetCampaignFrontierObjectResponse,
+    "get-campaign-frontier-object-response-encoded-bytes"
+);
 
 impl Canonical for GetCampaignFrontierObjectResponse {
     fn encode(&self, encoder: &mut Encoder) {

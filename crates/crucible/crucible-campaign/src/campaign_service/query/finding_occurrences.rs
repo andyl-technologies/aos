@@ -86,32 +86,16 @@ impl QueryCampaignFindingOccurrencesRequest {
     pub const fn limit(&self) -> u32 {
         self.limit
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("query-campaign-finding-occurrences", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded occurrence query.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(
-            bytes,
-            "query-campaign-finding-occurrences-request-encoded-bytes",
-        )
-    }
 }
+
+impl_service_request_digest!(
+    QueryCampaignFindingOccurrencesRequest,
+    "query-campaign-finding-occurrences"
+);
+impl_canonical_service_message!(
+    QueryCampaignFindingOccurrencesRequest,
+    "query-campaign-finding-occurrences-request-encoded-bytes"
+);
 
 impl Canonical for QueryCampaignFindingOccurrencesRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -246,25 +230,6 @@ impl QueryCampaignFindingOccurrencesResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded occurrence response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(
-            bytes,
-            "query-campaign-finding-occurrences-response-encoded-bytes",
-        )
-    }
-
     fn validate_body_for(
         &self,
         request: &QueryCampaignFindingOccurrencesRequest,
@@ -314,6 +279,11 @@ impl QueryCampaignFindingOccurrencesResponse {
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    QueryCampaignFindingOccurrencesResponse,
+    "query-campaign-finding-occurrences-response-encoded-bytes"
+);
 
 impl Canonical for QueryCampaignFindingOccurrencesResponse {
     fn encode(&self, encoder: &mut Encoder) {
@@ -569,32 +539,16 @@ impl GetCampaignFindingOccurrenceObjectRequest {
     pub const fn kind(&self) -> CampaignFindingOccurrenceObjectKind {
         self.kind
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("get-campaign-finding-occurrence-object", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded occurrence-dependency request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(
-            bytes,
-            "get-campaign-finding-occurrence-object-request-encoded-bytes",
-        )
-    }
 }
+
+impl_service_request_digest!(
+    GetCampaignFindingOccurrenceObjectRequest,
+    "get-campaign-finding-occurrence-object"
+);
+impl_canonical_service_message!(
+    GetCampaignFindingOccurrenceObjectRequest,
+    "get-campaign-finding-occurrence-object-request-encoded-bytes"
+);
 
 impl Canonical for GetCampaignFindingOccurrenceObjectRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -699,25 +653,6 @@ impl GetCampaignFindingOccurrenceObjectResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded occurrence-dependency response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(
-            bytes,
-            "get-campaign-finding-occurrence-object-response-encoded-bytes",
-        )
-    }
-
     fn validate_body_for(
         &self,
         request: &GetCampaignFindingOccurrenceObjectRequest,
@@ -736,6 +671,11 @@ impl GetCampaignFindingOccurrenceObjectResponse {
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    GetCampaignFindingOccurrenceObjectResponse,
+    "get-campaign-finding-occurrence-object-response-encoded-bytes"
+);
 
 impl Canonical for GetCampaignFindingOccurrenceObjectResponse {
     fn encode(&self, encoder: &mut Encoder) {

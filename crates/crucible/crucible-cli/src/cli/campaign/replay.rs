@@ -265,38 +265,41 @@ pub(super) fn render_campaign_replay(
     report: &CampaignReplayReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Json | OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("campaign replay encoding failed: {error}"))),
-        OutputFormat::Table => Ok(format!(
-            "campaign={} snapshot={} finding={} reproduction={} minimized={} replay-mode={} artifact={} scenario={} configuration={} replayed-state={} authenticated={}",
-            report.campaign,
-            report.snapshot,
-            report.finding,
-            report.reproduction,
-            report.minimized,
-            report.replay_mode,
-            report.artifact,
-            report.scenario,
-            report.configuration,
-            report.replayed_state,
-            report.authenticated,
-        )),
-        OutputFormat::Markdown => Ok(format!(
-            "| Field | Value |\n| --- | --- |\n| campaign | `{}` |\n| snapshot | `{}` |\n| finding | `{}` |\n| reproduction | `{}` |\n| minimized | {} |\n| replay mode | `{}` |\n| artifact | `{}` |\n| scenario | `{}` |\n| configuration | `{}` |\n| replayed state | `{}` |\n| authenticated | {} |",
-            report.campaign,
-            report.snapshot,
-            report.finding,
-            report.reproduction,
-            report.minimized,
-            report.replay_mode,
-            report.artifact,
-            report.scenario,
-            report.configuration,
-            report.replayed_state,
-            report.authenticated,
-        )),
-    }
+    render_compact_structured(
+        report,
+        format,
+        "campaign replay encoding failed",
+        |human| match human {
+            OutputFormat::Table => Ok(format!(
+                "campaign={} snapshot={} finding={} reproduction={} minimized={} replay-mode={} artifact={} scenario={} configuration={} replayed-state={} authenticated={}",
+                report.campaign,
+                report.snapshot,
+                report.finding,
+                report.reproduction,
+                report.minimized,
+                report.replay_mode,
+                report.artifact,
+                report.scenario,
+                report.configuration,
+                report.replayed_state,
+                report.authenticated,
+            )),
+            _ => Ok(format!(
+                "| Field | Value |\n| --- | --- |\n| campaign | `{}` |\n| snapshot | `{}` |\n| finding | `{}` |\n| reproduction | `{}` |\n| minimized | {} |\n| replay mode | `{}` |\n| artifact | `{}` |\n| scenario | `{}` |\n| configuration | `{}` |\n| replayed state | `{}` |\n| authenticated | {} |",
+                report.campaign,
+                report.snapshot,
+                report.finding,
+                report.reproduction,
+                report.minimized,
+                report.replay_mode,
+                report.artifact,
+                report.scenario,
+                report.configuration,
+                report.replayed_state,
+                report.authenticated,
+            )),
+        },
+    )
 }
 
 #[cfg(test)]

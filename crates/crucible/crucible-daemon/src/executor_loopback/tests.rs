@@ -32,6 +32,8 @@ use crate::{
     MemoryAssignmentLedger,
 };
 
+use std::io::Read;
+
 use super::*;
 
 struct RejectingExecutor;

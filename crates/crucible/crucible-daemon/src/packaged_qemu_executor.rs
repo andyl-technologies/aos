@@ -12,7 +12,7 @@
 //! helpers can still omit promotion deliberately.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -1563,24 +1563,13 @@ fn remove_packaged_native_namespace(
 }
 
 fn sync_packaged_native_parent(parent: &Path) -> Result<(), PackagedNativeCatalogRecoveryError> {
-    let directory = match File::open(parent) {
-        Ok(directory) => directory,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(source) => {
-            return Err(PackagedNativeCatalogRecoveryError::Io {
-                operation: "open parent for synchronization",
-                path: parent.to_path_buf(),
-                source,
-            });
-        }
-    };
-    directory
-        .sync_all()
-        .map_err(|source| PackagedNativeCatalogRecoveryError::Io {
+    crate::anchored_fs::sync_directory_if_exists(parent).map_err(|source| {
+        PackagedNativeCatalogRecoveryError::Io {
             operation: "synchronize parent",
             path: parent.to_path_buf(),
             source,
-        })
+        }
+    })
 }
 
 fn packaged_resource_ceiling(

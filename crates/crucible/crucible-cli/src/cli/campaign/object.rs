@@ -477,24 +477,13 @@ pub(super) fn render_campaign_object(
     report: &CampaignObjectReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Table => Ok(campaign_object_fields(report)?
-            .into_iter()
-            .map(|(field, value)| format!("{field:<28} {value}"))
-            .collect::<Vec<_>>()
-            .join("\n")),
-        OutputFormat::Markdown => {
-            let mut output = String::from("| Field | Value |\n| --- | --- |\n");
-            for (field, value) in campaign_object_fields(report)? {
-                output.push_str(&format!("| {field} | {value} |\n"));
-            }
-            Ok(output.trim_end().to_owned())
-        }
-    }
+    render_structured(report, format, "campaign JSON encoding failed", |human| {
+        Ok(render_field_rows(
+            campaign_object_fields(report)?,
+            human,
+            28,
+        ))
+    })
 }
 
 fn campaign_object_fields(

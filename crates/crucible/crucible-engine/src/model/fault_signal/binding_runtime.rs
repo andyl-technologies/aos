@@ -377,5 +377,4 @@ mod checkpoint_validation;
 use checkpoint_validation::*;
 
 #[cfg(test)]
-#[path = "binding_runtime_test.rs"]
 mod tests;

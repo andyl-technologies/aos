@@ -1,34 +1,23 @@
 # Engineering standards
 
-Crucible code is a determinism artifact. A bug in ordinary code produces a
-wrong answer; a determinism bug produces a flaky answer, which is the exact
-failure the system exists to remove. The standards on this page add
-Crucible-specific rules on top of the repository-wide Rust and documentation
-standard in the root [`AGENTS.md`](../../../AGENTS.md) and
-[`docs/engineering/code-style.md`](../code-style.md). Where they appear to
-differ, the root guidance wins. Sections below state only what Crucible adds
-and which check enforces it; they do not repeat the repository-wide rules.
-Terms such as decision RNG, virtual time, icount, and gate are defined in the
-[glossary](glossary.md).
+Crucible code is a determinism artifact: a determinism bug produces flaky
+results, which is the exact failure mode Crucible exists to eliminate. This page
+states only what Crucible adds on top of the repository-wide Rust, Nix,
+documentation, and license rules in [`AGENTS.md`](../../../AGENTS.md),
+[`docs/engineering/code-style.md`](../code-style.md), and
+[`docs/legal/licensing.md`](../../legal/licensing.md).
 
-The standards form layered defenses, each refusing a class of nondeterminism
-the next would miss:
+See [testing-and-gates.md](testing-and-gates.md) for the gate catalog,
+[crate-structure.md](crate-structure.md) for crate layering and unsafe fences,
+and the [glossary](glossary.md) for vocabulary.
 
 ```text
-compile time   gate:harness-lint             bans the constructs that leak order
-run time       gate:layer0-determinism,      detect leaks the lint cannot see
+compile time   gate:harness-lint             bans constructs that leak order
+run time       gate:layer0-determinism,      detects leaks static lint cannot see
                gate:adversarial-determinism
 diagnosis      gate:divergence-bisect        localizes what slips through
 review         determinism review checklist  catches design-level leaks
 ```
-
-Code quality and documentation standards are enforced directly by `cargo clippy -D warnings`,
-`cargo doc -D warnings -D missing_docs`, and `cargo test --doc` inside `checks.rust.crucible-*`,
-while license and process-boundary compliance is enforced by `gate_license_boundary.rs`
-(`checks.crucible.phase1.gates.licenseBoundary`) and `checks.crucible.phase6.qemuPatchLicenseLedger`.
-The gate catalog and test layering are in [testing-and-gates.md](testing-and-gates.md);
-crate layering, the unsafe fence, and feature rules are in
-[crate-structure.md](crate-structure.md).
 
 | Standard | Enforcer | Nix check |
 | --- | --- | --- |
@@ -37,341 +26,112 @@ crate layering, the unsafe fence, and feature rules are in
 | QEMU patch license ledger | `phase6-qemu-patch-license-ledger.nix` | `checks.crucible.phase6.qemuPatchLicenseLedger` |
 | ABI conformance | `gate_abi_conformance` targets | `checks.crucible.phase2.gates.abiConformance` |
 
-## Rustdoc bar
+## Crucible-specific rustdoc and error rules
 
-Every Crucible crate meets the Rust documentation standard in the root
-[`AGENTS.md`](../../../AGENTS.md) (module headers, item docs, `# Errors` and
-`# Panics`, tagged fences, the clap derive caveat, ASCII punctuation).
-Rustdoc's own lints cover missing public docs and broken intra-doc links: crate
-roots set `#![deny(missing_docs)]` (all but `crucible-store-s3` today), and
-`cargo doc` is part of the build. `tests/rustdoc_bar.rs` checks the source
-shape that rustdoc does not model. Beyond the repository-wide rules it adds:
+In addition to [`AGENTS.md`](../../../AGENTS.md) (`#![deny(missing_docs)]`,
+tagged fences, comments-only doc passes, no `.unwrap()`/`.expect()` in
+production):
 
-- Every crate root has a `Module map:` paragraph naming its modules.
-- The checked format owners, which must show their format in a tagged sketch,
-  are the shared-memory ABI (`crucible-qemu-shmem/src/lib.rs`), the wire
-  protocol (`crucible-qemu-protocol/src/lib.rs`), and the golden-vector
-  records (`crucible-test-support/src/abi.rs`). Other format-owning modules,
-  such as the reproduction-artifact format, follow the same convention.
-- The accepted fence tags are `text`, `rust`, `toml`, `no_run`, and `ignore`.
-  `crucible-cli` and `crucible-qemu-plugin` are not covered by
-  `cargo test --doc`, so a `rust` or `no_run` fence there is a finding.
-- Because Crucible errors are usually determinism-relevant (a divergence, a
-  hash mismatch, an ABI version mismatch), the `# Errors` text names the
-  invariant or gate the error defends where one applies.
-
-## Error handling and logging
-
-The harness lint's error and logging pass (`error_logging.rs` under
-`tests/support/harness_lint/`) applies to production sources of every Crucible
-crate; `#[cfg(test)]` code and test-only sources are exempt.
-
-- The repository-wide ban on `.unwrap()` and `.expect()` is the
-  `panic-shortcut` rule. A determinism-invariant violation that must fail
-  loudly does so with an explicit `panic!` or `assert!` whose message names
-  the invariant.
-- Library crates model errors with typed enums: the manifest declares
-  `thiserror` or the crate defines its own typed error. Erased error crates
-  (`anyhow`, `eyre`, `miette`) and `bail!` are findings (`erased-error`) in a
-  library manifest or source, and `Result<_, String>` is a finding
-  (`stringly-error`).
-- Libraries never write to stdout or stderr: `println!`, `eprintln!`, and
-  `print!` are findings (`direct-diagnostic`). Diagnostics go through
-  `tracing`, which is observational: a `tracing` field never feeds back into
-  run state.
-- The binary boundary is exempt from the erased-error and direct-output
-  rules: all of `crucible-cli/src`, the `src/main.rs` or `src/main/` entry of
-  `crucible-qemu-debug-gateway` and `crucible-guest`, and any `src/bin/`
-  target.
+- **Crate-root module maps & format sketches**: Every crate root documents a
+  `Module map:` paragraph; format owners (`crucible-qemu-shmem/src/lib.rs`,
+  `crucible-qemu-protocol/src/lib.rs`, `crucible-test-support/src/abi.rs`)
+  include a tagged format sketch. `crucible-cli` and `crucible-qemu-plugin` are
+  excluded from `cargo test --doc`, so avoid `rust`/`no_run` fences there.
+  `# Errors` sections name the determinism invariant or gate defended.
+- **Typed errors and observational logging**: Library crates use typed error
+  enums (`thiserror`); erased error crates (`anyhow`, `eyre`, `miette`),
+  `bail!`, `Result<_, String>`, and direct `println!`/`eprintln!`/`print!` are
+  banned outside binary entry points (`crucible-cli`, `src/main.rs`,
+  `src/bin/`). Diagnostics go through `tracing` and never feed back into run
+  state. Invariant violations that must fail loudly use an explicit `panic!` or
+  `assert!` naming the invariant.
 
 ## Harness lint
 
-`gate:harness-lint` is the cheapest, broadest determinism defense: a static
-lint that bans constructs that introduce ordering nondeterminism before any
-runtime test sees them. It is zero-tolerance; a single finding fails the gate.
+`gate:harness-lint` enforces zero-tolerance static bans via two tiers:
 
-### Banned patterns
+1. **Clippy tier**: `[workspace.lints.clippy]` in `crates/Cargo.toml` denies
+   `all`, `disallowed_methods`, `disallowed_types`, `expect_used`,
+   `float_arithmetic`, and `unwrap_used`; `crates/clippy.toml` bans host clocks,
+   host RNGs, and `HashMap`/`HashSet`/`DefaultHasher`/`RandomState`. Package
+   builds run `cargo clippy --all-targets -- -D warnings`.
+2. **Static-analysis tier**: Scans Crucible sources for hash iteration,
+   unordered `select!`, bare `unsafe`, distribution-metadata flow into identity
+   paths, guidance floats, and malformed lint annotations.
 
 | Rule | Banned construct | Use instead |
 | --- | --- | --- |
-| `host-wall-clock` | `SystemTime`, `UNIX_EPOCH` | Virtual time derived from icount |
-| `host-monotonic-time` | `Instant` | Virtual time; wall clock only in observational logging |
-| `thread-global-rng` | `thread_rng`, `rand::rng`, `StdRng::from_entropy`, `SmallRng::from_entropy` | The seeded decision RNG |
-| `host-rng` | `OsRng`, `getrandom` | The seeded decision RNG |
-| `unordered-map-set` | `HashMap`, `HashSet` types | `BTreeMap`, `BTreeSet`, or a sorted `Vec` |
-| `default-random-hasher` | `DefaultHasher`, `RandomState` | A fixed-seed hasher with an annotated exception |
-| `nondeterministic-select` | An unbiased `select!` | A biased, priority-ordered selection |
-| `hash-iteration` | Iterating a hash container binding | Sort before iterating, or an ordered container |
-| `unordered-select` | Unordered selection over simultaneous readiness | Explicit poll order |
-| `distribution-metadata-flow` | Host, lease, claim, or fleet metadata flowing into identity paths | Keep coordination metadata out of `State`, `Decision`, `ContentHash`, and artifacts |
-| `guidance-ordering-float` | `f32`/`f64` in guidance and adaptive-ordering sources | Integer or fixed-point scores |
+| `host-wall-clock`, `host-monotonic-time` | `SystemTime`, `UNIX_EPOCH`, `Instant` | Virtual time derived from icount (wall clock only in observational tracing) |
+| `thread-global-rng`, `host-rng` | `thread_rng`, `rand::rng`, `from_entropy`, `OsRng`, `getrandom` | Seeded decision RNG (forked per entity by name hash) |
+| `unordered-map-set`, `hash-iteration`, `default-random-hasher` | `HashMap`, `HashSet`, `DefaultHasher`, `RandomState`, hash iteration | `BTreeMap`, `BTreeSet`, or sorted `Vec` |
+| `nondeterministic-select`, `unordered-select` | Unbiased `select!` or unordered readiness poll | Biased, priority-ordered selection |
+| `distribution-metadata-flow` | Host/lease/claim/fleet metadata in `State`, `Decision`, `ContentHash`, artifacts | Keep coordination metadata strictly off identity paths |
+| `guidance-ordering-float` | `f32`/`f64` on decision, guidance, or adaptive-ordering paths | Integers, basis points, or fixed-point |
 
-Randomness comes only from the seeded decision RNG, whose per-entity streams
-are forked by name hash so adding or renaming a node does not perturb other
-streams. Decision-path quantities that look fractional (loss probability,
-jitter weight, firing thresholds) are integer basis points or another
-fixed-point scale, so comparisons are exact and independent of the host FPU.
-
-The rules apply with different strength by crate, as described in
-[crate-structure.md](crate-structure.md): reduction-path crates may not
-contain the constructs at all, host-nondeterminism boundary crates may use
-them only in supervision and diagnostics code that never reaches run state,
-and other crates carry capped baseline debt.
-
-### Enforcement tiers
-
-The lint has two tiers, and both must pass.
-
-1. **Clippy tier.** The workspace denies `all`, `disallowed_methods`,
-   `disallowed_types`, `expect_used`, `float_arithmetic`, and `unwrap_used`
-   (`[workspace.lints.clippy]` in `crates/Cargo.toml`), and every Crucible
-   package inherits them with `[lints] workspace = true`. `crates/clippy.toml`
-   disallows the methods `std::time::Instant::now`,
-   `std::time::Instant::elapsed`, `std::time::SystemTime::now`,
-   `rand::thread_rng`, `rand::rng`, `rand::random`, and
-   `getrandom::getrandom`, and the types `std::collections::HashMap`,
-   `std::collections::HashSet`, `std::collections::hash_map::DefaultHasher`,
-   and `std::collections::hash_map::RandomState`. The package build in
-   `pkgs/tools/crucible/crucible.nix` runs `cargo clippy --all-targets` with
-   `-D warnings`. `clippy_tier_is_checked_in_and_wired` checks all of this.
-2. **Custom static-analysis tier.** A comment- and string-aware token scanner
-   over every Crucible crate's sources catches what clippy cannot express:
-   hash-container iteration, default hashers, unordered selection, bare
-   `unsafe` blocks, distribution-metadata flow, guidance floats, and malformed
-   or missing lint annotations. Findings carry file, line, and rule.
-
-The same gate also runs the check-reference integrity lint
-(`gate_evidence_references_are_integral`): every source path a Nix check reads
-with `failuresFor` must exist, and no check may prove itself by asserting
-checklist state.
-
-### Annotated exceptions
-
-A construct that is provably safe (for example a hash map used as a pure
-lookup cache whose order never escapes) needs an explicit annotation on the
-line before it:
+Strength varies by crate role (see [crate-structure.md](crate-structure.md)).
+Provably safe exceptions require a comment immediately above the item (and above
+any `#[allow(...)]`):
 
 ```rust
 // crucible-lint: allow unordered-map-set -- lookup-only cache; iteration order never escapes
 ```
 
-The marker is `crucible-lint: allow <rule> -- <rationale>`, and `<rule>` must
-be one of `LINT_RULES`: `host-wall-clock`, `host-monotonic-time`,
-`thread-global-rng`, `host-rng`, `unordered-map-set`, `default-random-hasher`,
-`nondeterministic-select`, `hash-iteration`, `unordered-select`,
-`clippy-disallowed-method`, `clippy-disallowed-type`, `rust-allow`,
-`panic-shortcut`, `erased-error`, `direct-diagnostic`, `stringly-error`,
-`host-nondeterminism-state`, and `distribution-metadata-flow`. A malformed
-marker is a finding, and every `#[allow(...)]` attribute needs a marker for
-its rule in the comment block above it; an unannotated allow is a finding. So
-every use of a banned construct is either rejected or justified in place.
+Never weaken lint configuration to turn a check green; fix the root cause.
 
-The banned list and rule set are versioned with the code. Changing them is a
-reviewed change under the determinism review checklist, and the lint is never
-weakened to make a change pass: a finding is fixed at its root.
+## Concurrency, ABI, and oracle tests
 
-## Unsafe discipline
-
-The fence lists, the per-crate safe-wrapper contracts, and the `// SAFETY:`
-and `# Safety` rules that `tests/crate_unsafe_fence.rs` enforces are in
-[crate-structure.md](crate-structure.md#unsafe-fence). One rule is specific to
-this page: the SPSC ring's `unsafe` is relied on only after the exhaustive
-ordering model described under
-[Concurrency, ABI, and oracle tests](#concurrency-abi-and-oracle-tests)
-passes.
-
-## Testing standards
-
-A layer's determinism property is owned by that layer's gate and is never
-covered only from a higher layer. `tests/testing_standards.rs` encodes this as
-a `GateTestingStandard` per gate (owner packages, layers, test shape, and
-backend) and checks it against `GATE_TARGETS`:
-
-- The set of packages with a target for a gate must equal the standard's owner
-  set, and each crate must keep a target for each gate it owns.
-- A real-QEMU-only gate must be owned by an L2 crate; a double-backed gate may
-  not be owned by an L2 crate, and an engine double-backed target must require
-  the `test-double` feature.
-- `gate:replay-oracle` and `gate:content-address` targets use the
-  twice-reduce, compare-by-hash shape: they call
-  `assert_twice_reduce_canonical_digest(` to drive the unit twice through a
-  fixed decision sequence and compare canonical digests. Comparing a
-  human-formatted dump (`human_formatted_dump`, `formatted_dump`, `dump()`)
-  is a finding. Canonical digests exclude observational entries.
-- Flaky is failing. A flake is a residual nondeterminism to fix, never something
-  to retry or `#[ignore]`.
-
-The bulk of L1, L3, and L4 determinism tests run against the in-process double
-so they finish in milliseconds; only per-VM instruction determinism, guest
-non-mutation, and patch inertness need real QEMU (see
-[testing-and-gates.md](testing-and-gates.md)).
-
-### Concurrency, ABI, and oracle tests
-
-`tests/concurrency_abi_oracle_standards.rs` requires:
-
-- the SPSC ring tests to call `assert_spsc_ring_exhaustive_ordering_model(`
-  and `assert_spsc_ring_exhaustive_trace_properties(`, covering every
-  producer and consumer interleaving under the declared orderings and the
-  no-loss, no-duplication, FIFO, full and empty, and wraparound properties,
-  with weakened-ordering negative controls;
-- golden-vector, version, and round-trip coverage for the shmem layout, the
-  protocol framing, and the RPC schema, with fuzzing of the codec and the
-  block and 9p wire handlers;
-- the replay-oracle targets to materialize fat checkpoints and replay schedule
-  deltas (`materialize_fat_checkpoint`, `schedule_delta`, `replay_schedule`).
-
-The exhaustive model is used instead of an external model-checking crate
-because it is built entirely from the workspace and covers the same bounded
-state space; its gate marker is `spsc=exhaustive-ordering-model`.
-
-### Determinism-core coverage floor
-
-Coverage is a floor on the determinism core, not a workspace-wide percentage.
-`tests/determinism_core_coverage.rs` lists the surfaces whose ordering
-branches and error variants must each be exercised by a named test:
-
-```text
-scheduler-quantum-loop         scheduler-ordering-keys
-error-variant-floor            instantiate-recursion
-sim-backend-error-variants     content-addressed-digest
-replay-oracle-path             decision-rng-and-forking
-spsc-ring                      protocol-codec
-reproduction-artifact-serializer
-```
-
-Coverage is measured in a separate deterministic instrumentation build
-(profile `crucible-determinism-core-coverage`), so instrumentation never
-perturbs the determinism tests themselves.
-
-## File, module, and commit hygiene
-
-`tests/engineering_hygiene.rs` (`checks.crucible.phase1.engineeringHygiene`)
-owns the source-shape and review-policy rules.
-
-**Size.** The 1000-line and 1500-line review thresholds are the
-repository-wide ones in [code-style.md](../code-style.md). Count
-`#[cfg(test)]` modules separately from the implementation and a test-only
-source wholly as tests.
-
-**Modules.** Every `.rs` file is a module with a `//!` header and owns one
-coherent concern: one ABI format, one scheduler concern, one fault family. A
-function on a determinism-significant path (the quantum loop, an ordering
-comparator, a codec) is small enough to review for nondeterminism in one
-sitting, or is decomposed so each ordering decision is reviewable on its own.
-Module boundaries follow the layer map; the dependency rules and the QEMU
-token boundary are in [crate-structure.md](crate-structure.md).
-
-**Commits.** Commits are focused and atomic: one logical change per commit,
-with an imperative summary line and a body explaining why when it is not
-obvious. A change to a versioned ABI, its golden-vector regeneration, and the
-engine logic that depends on it land together, never split in a way that
-leaves CI red or the ABI unversioned. A determinism-relevant change never
-shares a commit with unrelated formatting churn, so a reviewer can see exactly
-what changed on an ordering-significant path. The hygiene check publishes the
-rules as `atomic-logical-change`, `imperative-summary`,
-`abi-golden-engine-together`, and `no-determinism-format-churn`.
-
-## Documentation hygiene
-
-The first rule restates the root [`AGENTS.md`](../../../AGENTS.md) rule, and
-`tests/documentation_hygiene.rs` requires both files to carry it.
-
-**Documenting existing code is comments-only.** A documentation pass does
-NOT reorder, rename, or reformat code; it adds `//!`, `///`, and `// SAFETY:`
-comments only. If a doc claim contradicts the code, the doc is fixed to match
-the observed behavior and the discrepancy is flagged in the PR for separate
-resolution. This keeps a determinism-relevant code change from hiding inside a
-documentation diff.
-
-**Doc-lint and the gate catalog.** Gate names are kept in sync between
-the code, `tests/crucible/default.nix`, and
-[testing-and-gates.md](testing-and-gates.md).
-
-## License-boundary review
-
-The component, dependency, and public-protocol rules for code and
-documentation that touch QEMU integration, the plugin, the two public protocol
-crates, packaging, or guest doorbells are in
-[../../legal/licensing.md](../../legal/licensing.md). The `Always` gate
-`gate:license-boundary` enforces them and fails closed; its pass criterion is
-in the [gate catalog](testing-and-gates.md#gate-catalog).
+- **Unsafe and SPSC**: Crate-level unsafe fences live in
+  [crate-structure.md](crate-structure.md#unsafe-fence). SPSC ring `unsafe` is
+  admitted only when `assert_spsc_ring_exhaustive_ordering_model` and
+  `assert_spsc_ring_exhaustive_trace_properties` (with weakened-ordering
+  negative controls) pass (`spsc=exhaustive-ordering-model`).
+- **ABI and oracle**: Golden-vector, version, and round-trip tests plus codec
+  and block/9p wire fuzzing cover all versioned boundaries. Replay-oracle
+  targets materialize fat checkpoints and compare canonical hashes against thin
+  replay (`assert_twice_reduce_canonical_digest`; never human-formatted dumps).
+- **No flakes or retries**: Gate tests never sleep, retry, or `#[ignore]`
+  nondeterminism.
+- **Determinism-core coverage floor**: Separate instrumented builds
+  (`crucible-determinism-core-coverage`) require named branch/error coverage of
+  `scheduler-quantum-loop`, `scheduler-ordering-keys`, `error-variant-floor`,
+  `instantiate-recursion`, `sim-backend-error-variants`,
+  `content-addressed-digest`, `replay-oracle-path`, `decision-rng-and-forking`,
+  `spsc-ring`, `protocol-codec`, and `reproduction-artifact-serializer`.
+- **Commit atomicity**: Versioned ABI changes, golden-vector regeneration, and
+  dependent engine logic land together; determinism changes never mix with
+  unrelated formatting churn.
+- **License boundary**: Enforced fail-closed by `gate:license-boundary`
+  ([gate catalog](testing-and-gates.md#gate-catalog)); see
+  [../../legal/licensing.md](../../legal/licensing.md).
 
 ## Determinism review checklist
 
-The lint catches mechanical cases and the runtime gates catch what runs; the
-review checklist catches design-level leaks neither can see. It applies to
-every change to an engine, scheduler, or transport crate
-(`crucible-determinism`, `crucible-qemu-shmem`, `crucible-qemu-protocol`,
-`crucible-device`, `crucible-engine`) and to host code on an
-ordering-significant path. A green `gate:harness-lint` is not sufficient for
-such a change.
-
-A reviewer MUST apply the checklist below to
-any PR touching an engine/scheduler/transport crate, and MUST block the PR on
-any unchecked item. The completed checklist is recorded in the PR description
-or review.
+Apply to every PR touching `crucible-determinism`, `crucible-qemu-shmem`,
+`crucible-qemu-protocol`, `crucible-device`, `crucible-engine`, or any
+ordering-significant host path. Block merge on any unchecked item:
 
 ```text
-DETERMINISM REVIEW CHECKLIST (apply to any engine/scheduler/transport PR)
-
 Ordering
-[ ] Every collection on an ordering-significant path is ordered (BTree*,
-    IndexMap with fixed order, sorted Vec) or carries an annotated
-    crucible-lint allow. No HashMap/HashSet iteration leaks order into State,
-    the Schedule, the canonical log, or a hash.
-[ ] Any sort uses a total, stable key; the cross-node order key is
-    (virtual_time, consumer node_id, producer node_id, sequence). Ties never
-    resolve by address, pointer, allocation order, or hash order.
-[ ] Any select/poll over simultaneous readiness is biased/priority-ordered;
-    the branch taken on a tie is a pure function of declared priority.
+[ ] Ordering-significant collections use BTree*/sorted Vec (or annotated allow).
+[ ] Sorts use total, stable keys: (virtual_time, consumer, producer, sequence).
+[ ] Simultaneous readiness polls are biased/priority-ordered.
 
 Time, randomness, numerics
-[ ] No host wall-clock (Instant::now, SystemTime::now, elapsed) feeds State;
-    virtual time is icount-derived. Wall-clock appears only in observational
-    tracing that never feeds back.
-[ ] No thread_rng, getrandom, or host entropy; all randomness is the seeded
-    decision RNG, forked per entity by name hash so adding or renaming a node
-    does not perturb others.
-[ ] No f32/f64 on a decision path; fractional decision quantities are integer
-    basis points (or fixed-point) so comparisons are exact and FPU-independent.
+[ ] No host wall/monotonic clock feeds State; virtual time is icount-derived.
+[ ] All randomness uses the seeded per-entity decision RNG.
+[ ] No f32/f64 on decision/guidance paths; use integers or fixed-point.
 
 State purity and content addressing
-[ ] State is still a pure function of (ScenarioDef, Schedule); no new
-    uncontrolled input (env var, file mtime, host core count, address)
-    reaches it.
-[ ] Anything newly added to the canonical log or hash is canonical, not
-    observational; anything that may vary between equivalent runs is
-    observational by schema, not by a side flag.
-[ ] Content addressing holds: equal content gives an equal id; the
-    (de)serializer is canonical (stable field order, no map-order dependence).
+[ ] State remains a pure function of (ScenarioDef, Schedule).
+[ ] Canonical vs observational log entries are separated by schema.
+[ ] Serialization and content hashing are canonical and order-independent.
 
-ABI, unsafe, errors
-[ ] If a boundary ABI changed: version bumped AND golden vectors regenerated
-    in THIS change; the round-trip property still holds; gate:abi-conformance
-    passes.
-[ ] If unsafe was added or touched: the crate is an enumerated unsafe-boundary
-    crate; every block has a // SAFETY: comment; the safe wrapper upholds the
-    invariant; SPSC changes are covered by the exhaustive ordering model and
-    its negative controls.
-[ ] No .unwrap()/.expect() in production; library errors are typed
-    (thiserror); erased errors only at the binary boundary; a loud-failure
-    panic names the invariant it defends.
-
-Tests and gates
-[ ] The relevant layer gate covers the change (not a higher layer); a new
-    determinism property has a test that FAILS when it is violated.
-[ ] If the change could introduce nondeterminism the lint cannot express, it
-    is exercised under gate:adversarial-determinism and localizable by
-    bisection.
-[ ] The gate:harness-lint configuration was not weakened to make this change
-    green; any new crucible-lint allow has a written rationale.
+ABI, unsafe, errors, tests
+[ ] ABI changes bump versions, regenerate golden vectors, and pass gate:abi-conformance.
+[ ] Any unsafe is inside an unsafe-boundary crate with // SAFETY: and SPSC model tests.
+[ ] No .unwrap()/.expect() in production; typed library errors; explicit invariant panics.
+[ ] Layer gate covers the change with a failing negative control; no lint weakening or retries.
 ```
 
-When the checklist surfaces a leak, the fix MUST be at the source of the
-nondeterminism, never a workaround that smooths it over: no retry, no
-jitter tolerance, no comparison with a fudge factor. A change that
-papers over a determinism leak rather than eliminating it is blocked even if
-CI is green, because the gates prove only the interleavings they test and the
-leak will resurface. This is the same localize-never-smooth-over rule that
-divergence bisection serves.
+Fix every surfaced leak at its root — never with retries, jitter tolerances, or
+comparison fudge factors.

@@ -753,24 +753,13 @@ fn decode_authority_record(
 }
 
 fn sync_directory(path: &Path) -> Result<(), RunAuthorityJournalError> {
-    let directory = match File::open(path) {
-        Ok(directory) => directory,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(source) => {
-            return Err(RunAuthorityJournalError::Io {
-                operation: "open directory for sync",
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    directory
-        .sync_all()
-        .map_err(|source| RunAuthorityJournalError::Io {
+    crate::anchored_fs::sync_directory_if_exists(path).map_err(|source| {
+        RunAuthorityJournalError::Io {
             operation: "synchronize directory",
             path: path.to_path_buf(),
             source,
-        })
+        }
+    })
 }
 
 #[cfg(test)]

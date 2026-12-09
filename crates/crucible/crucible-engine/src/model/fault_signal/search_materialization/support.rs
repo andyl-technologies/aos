@@ -107,15 +107,7 @@ pub(super) fn materialization_digest(
     ))
 }
 
-pub(super) fn hex_bytes(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(DIGITS[usize::from(byte >> 4)] as char);
-        output.push(DIGITS[usize::from(byte & 0x0f)] as char);
-    }
-    output
-}
+use super::super::codec_util::hex_bytes;
 
 /// Failure to turn a bounded mutation policy into ordinary fixed inputs.
 #[derive(Debug)]

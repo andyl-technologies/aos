@@ -511,8 +511,4 @@ pub use support::SearchMaterializationError;
 use support::*;
 
 #[cfg(test)]
-#[path = "search_materialization_test.rs"]
 mod tests;
-#[cfg(test)]
-#[path = "search_materialization_trace_test.rs"]
-mod trace_tests;

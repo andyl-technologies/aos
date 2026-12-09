@@ -16,7 +16,7 @@ pub(super) fn load_policy(
     {
         return Err(CampaignLocalServiceError::InvalidPolicyFile);
     }
-    let mut file: File = rustix::fs::open(
+    let file: File = rustix::fs::open(
         path,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
         Mode::empty(),
@@ -45,14 +45,19 @@ pub(super) fn load_policy(
         return Err(UnixPeerCampaignPolicyLoadError::TooLarge.into());
     }
 
-    let mut bytes = Vec::with_capacity(file_metadata.len() as usize);
-    Read::by_ref(&mut file)
-        .take((MAX_CAMPAIGN_POLICY_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|source| io_error("read-policy-file", path, source))?;
-    if bytes.len() > MAX_CAMPAIGN_POLICY_BYTES {
-        return Err(UnixPeerCampaignPolicyLoadError::TooLarge.into());
-    }
+    let bytes = crate::anchored_fs::read_bounded_reader(
+        file,
+        MAX_CAMPAIGN_POLICY_BYTES as u64,
+        file_metadata.len() as usize,
+    )
+    .map_err(|error| match error {
+        crate::anchored_fs::BoundedReadFileError::TooLarge => {
+            UnixPeerCampaignPolicyLoadError::TooLarge.into()
+        }
+        crate::anchored_fs::BoundedReadFileError::Io { source, .. } => {
+            io_error("read-policy-file", path, source)
+        }
+    })?;
     UnixPeerCampaignPolicy::from_toml_bytes(&bytes).map_err(Into::into)
 }
 

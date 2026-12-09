@@ -26,10 +26,9 @@
 //! checked client, while the adapter itself also strictly authenticates the
 //! response against the exact request.
 
-use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crucible_campaign::{
     CampaignCodecError, CampaignHash, CancelAttemptExecutionRequest,
@@ -43,9 +42,16 @@ use crucible_campaign::{
 };
 
 use crate::campaign_endpoint::{ExecutorLoopbackEndpointConfig, LocalComponentEndpointError};
+use crate::loopback_framing::{self, DEFAULT_LOOPBACK_TIMEOUT, FrameError, FrameSpec};
 
 const FRAME_MAGIC: &[u8; 8] = b"CRUCEX05";
-const FRAME_HEADER_BYTES: usize = 16;
+#[cfg(test)]
+const FRAME_HEADER_BYTES: usize = loopback_framing::FRAME_HEADER_BYTES;
+const EXECUTOR_FRAME_SPEC: FrameSpec = FrameSpec {
+    magic: FRAME_MAGIC,
+    max_body_bytes: MAX_EXECUTOR_COMPONENT_MESSAGE_BYTES,
+    label: "executor",
+};
 const SUBMIT_ATTEMPT_REQUEST_KIND: u8 = 1;
 const SUBMIT_ATTEMPT_RESPONSE_KIND: u8 = 2;
 const DESCRIBE_EXECUTOR_REQUEST_KIND: u8 = 3;
@@ -60,8 +66,6 @@ const CHECKPOINT_ATTEMPT_EXECUTION_REQUEST_KIND: u8 = 11;
 const CHECKPOINT_ATTEMPT_EXECUTION_RESPONSE_KIND: u8 = 12;
 const RESUME_ATTEMPT_EXECUTION_REQUEST_KIND: u8 = 13;
 const RESUME_ATTEMPT_EXECUTION_RESPONSE_KIND: u8 = 14;
-const DEFAULT_LOOPBACK_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_LOOPBACK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Default fairness ceiling for one executor connection.
 pub const DEFAULT_EXECUTOR_REQUESTS_PER_CONNECTION: usize = 4_096;
 /// Maximum complete exchanges admitted on one executor connection.
@@ -82,13 +86,7 @@ impl LoopbackExecutorTimeouts {
     /// Returns [`LoopbackExecutorProtocolError::InvalidTimeout`] when either
     /// duration is zero or exceeds one hour.
     pub fn new(read: Duration, write: Duration) -> Result<Self, LoopbackExecutorProtocolError> {
-        if read.is_zero()
-            || write.is_zero()
-            || read > MAX_LOOPBACK_TIMEOUT
-            || write > MAX_LOOPBACK_TIMEOUT
-        {
-            return Err(LoopbackExecutorProtocolError::InvalidTimeout);
-        }
+        loopback_framing::validate_timeouts(read, write)?;
         Ok(Self { read, write })
     }
 
@@ -678,6 +676,17 @@ pub enum LoopbackExecutorProtocolError {
     },
 }
 
+impl From<FrameError> for LoopbackExecutorProtocolError {
+    fn from(error: FrameError) -> Self {
+        match error {
+            FrameError::Io(error) => Self::Io(error),
+            FrameError::InvalidTimeout => Self::InvalidTimeout,
+            FrameError::ConnectionClosed => Self::ConnectionClosed,
+            FrameError::InvalidFrame { reason } => Self::InvalidFrame { reason },
+        }
+    }
+}
+
 impl LoopbackExecutorProtocolError {
     fn is_transport_turnover(&self) -> bool {
         matches!(self, Self::Io(_) | Self::ConnectionClosed)
@@ -688,16 +697,7 @@ fn configure_stream(
     stream: &UnixStream,
     timeouts: LoopbackExecutorTimeouts,
 ) -> Result<(), LoopbackExecutorProtocolError> {
-    if timeouts.read.is_zero()
-        || timeouts.write.is_zero()
-        || timeouts.read > MAX_LOOPBACK_TIMEOUT
-        || timeouts.write > MAX_LOOPBACK_TIMEOUT
-    {
-        return Err(LoopbackExecutorProtocolError::InvalidTimeout);
-    }
-    stream.set_read_timeout(Some(timeouts.read))?;
-    stream.set_write_timeout(Some(timeouts.write))?;
-    Ok(())
+    loopback_framing::configure_stream(stream, timeouts.read, timeouts.write).map_err(Into::into)
 }
 
 fn exchange_once(
@@ -734,23 +734,8 @@ fn write_frame(
     body: &[u8],
     timeout: Duration,
 ) -> Result<(), LoopbackExecutorProtocolError> {
-    if body.len() > MAX_EXECUTOR_COMPONENT_MESSAGE_BYTES {
-        return Err(LoopbackExecutorProtocolError::InvalidFrame {
-            reason: "component-message-too-large",
-        });
-    }
-    let length =
-        u32::try_from(body.len()).map_err(|_| LoopbackExecutorProtocolError::InvalidFrame {
-            reason: "component-message-length-overflow",
-        })?;
-    let mut header = [0_u8; FRAME_HEADER_BYTES];
-    header[..FRAME_MAGIC.len()].copy_from_slice(FRAME_MAGIC);
-    header[8] = kind;
-    header[12..].copy_from_slice(&length.to_be_bytes());
-    let deadline = operation_deadline(timeout)?;
-    write_all_until(stream, &header, deadline)?;
-    write_all_until(stream, body, deadline)?;
-    Ok(())
+    loopback_framing::write_frame(stream, &EXECUTOR_FRAME_SPEC, kind, body, timeout)
+        .map_err(Into::into)
 }
 
 fn read_frame(
@@ -780,109 +765,8 @@ fn read_frame_any(
     stream: &mut UnixStream,
     timeout: Duration,
 ) -> Result<(u8, Vec<u8>), LoopbackExecutorProtocolError> {
-    let mut header = [0_u8; FRAME_HEADER_BYTES];
-    let deadline = operation_deadline(timeout)?;
-    read_exact_until(stream, &mut header, deadline, true)?;
-    if &header[..FRAME_MAGIC.len()] != FRAME_MAGIC {
-        return Err(LoopbackExecutorProtocolError::InvalidFrame {
-            reason: "unsupported-frame-version",
-        });
-    }
-    if header[9..12] != [0; 3] {
-        return Err(LoopbackExecutorProtocolError::InvalidFrame {
-            reason: "nonzero-reserved-bits",
-        });
-    }
-    let length = u32::from_be_bytes(header[12..].try_into().map_err(|_| {
-        LoopbackExecutorProtocolError::InvalidFrame {
-            reason: "invalid-length-field",
-        }
-    })?) as usize;
-    if length > MAX_EXECUTOR_COMPONENT_MESSAGE_BYTES {
-        return Err(LoopbackExecutorProtocolError::InvalidFrame {
-            reason: "component-message-too-large",
-        });
-    }
-    let mut body = vec![0; length];
-    read_exact_until(stream, &mut body, deadline, false)?;
-    Ok((header[8], body))
-}
-
-fn operation_deadline(timeout: Duration) -> Result<Instant, LoopbackExecutorProtocolError> {
-    if timeout.is_zero() || timeout > MAX_LOOPBACK_TIMEOUT {
-        return Err(LoopbackExecutorProtocolError::InvalidTimeout);
-    }
-    transport_now()
-        .checked_add(timeout)
-        .ok_or(LoopbackExecutorProtocolError::InvalidTimeout)
-}
-
-fn read_exact_until(
-    stream: &mut UnixStream,
-    buffer: &mut [u8],
-    deadline: Instant,
-    clean_initial_eof: bool,
-) -> Result<(), LoopbackExecutorProtocolError> {
-    let mut offset = 0;
-    while offset < buffer.len() {
-        let remaining = deadline
-            .checked_duration_since(transport_now())
-            .ok_or_else(timeout_io_error)?;
-        stream.set_read_timeout(Some(remaining))?;
-        match stream.read(&mut buffer[offset..]) {
-            Ok(0) if offset == 0 && clean_initial_eof => {
-                return Err(LoopbackExecutorProtocolError::ConnectionClosed);
-            }
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "executor loopback peer closed a partial frame",
-                )
-                .into());
-            }
-            Ok(count) => offset += count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-fn write_all_until(
-    stream: &mut UnixStream,
-    buffer: &[u8],
-    deadline: Instant,
-) -> Result<(), LoopbackExecutorProtocolError> {
-    let mut offset = 0;
-    while offset < buffer.len() {
-        let remaining = deadline
-            .checked_duration_since(transport_now())
-            .ok_or_else(timeout_io_error)?;
-        stream.set_write_timeout(Some(remaining))?;
-        match stream.write(&buffer[offset..]) {
-            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
-            Ok(count) => offset += count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-fn timeout_io_error() -> LoopbackExecutorProtocolError {
-    std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        "executor loopback absolute operation deadline elapsed",
-    )
-    .into()
-}
-
-// Wall-independent monotonic time bounds only operational socket blocking; it
-// never enters a campaign object, semantic result, or deterministic decision.
-// crucible-lint: allow clippy-disallowed-method -- the bounded host operation is operational only and cannot enter modeled state.
-#[allow(clippy::disallowed_methods)]
-fn transport_now() -> Instant {
-    Instant::now()
+    loopback_framing::read_frame_any(stream, &EXECUTOR_FRAME_SPEC, timeout, true)
+        .map_err(Into::into)
 }
 
 #[cfg(test)]

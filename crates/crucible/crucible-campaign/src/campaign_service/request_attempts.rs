@@ -134,29 +134,16 @@ impl QueryCampaignRequestAttemptsRequest {
     pub const fn limit(&self) -> u32 {
         self.limit
     }
-
-    /// Returns a digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("query-campaign-request-attempts", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes a strict bounded request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical, or
-    /// unsupported input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "query-campaign-request-attempts-request-bytes")
-    }
 }
+
+impl_service_request_digest!(
+    QueryCampaignRequestAttemptsRequest,
+    "query-campaign-request-attempts"
+);
+impl_canonical_service_message!(
+    QueryCampaignRequestAttemptsRequest,
+    "query-campaign-request-attempts-request-bytes"
+);
 
 impl Canonical for QueryCampaignRequestAttemptsRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -252,22 +239,6 @@ impl QueryCampaignRequestAttemptsResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes a strict bounded response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical, or
-    /// unsupported input. Call [`Self::validate_for`] before using entries.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "query-campaign-request-attempts-response-bytes")
-    }
-
     fn validate_body_for(
         &self,
         request: &QueryCampaignRequestAttemptsRequest,
@@ -325,6 +296,11 @@ impl QueryCampaignRequestAttemptsResponse {
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    QueryCampaignRequestAttemptsResponse,
+    "query-campaign-request-attempts-response-bytes"
+);
 
 impl Canonical for QueryCampaignRequestAttemptsResponse {
     fn encode(&self, encoder: &mut Encoder) {

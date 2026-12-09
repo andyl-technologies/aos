@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -107,7 +107,7 @@ pub(crate) fn run_finding_bundle_branch(
     let private = tempfile::Builder::new()
         .prefix(".crucible-finding-branch-")
         .tempdir_in(&output_parent)?;
-    fs::set_permissions(private.path(), fs::Permissions::from_mode(0o700))?;
+    chmod_private_dir(private.path())?;
     let state = private.path().join("state");
     secure_directory(&state)?;
     transfer_archive_objects(
@@ -498,12 +498,6 @@ fn branch_error(error: impl std::fmt::Display) -> CliError {
     backend_error(format!("private finding branch failed: {error}"))
 }
 
-fn secure_directory(path: &Path) -> Result<(), CliError> {
-    fs::create_dir(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
 fn transfer_archive_objects(
     source: &Path,
     destination: &Path,
@@ -584,30 +578,33 @@ fn render_branch_report(
     report: &FindingBundleBranchReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Json | OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("branch report encoding failed: {error}"))),
-        OutputFormat::Table => Ok(format!(
-            "branch-classification=canonical output={} source={} branch={} request={} attempt={} observation={} value={} stop={} original-archive-unchanged=true",
-            report.output,
-            report.source_snapshot,
-            report.branch_snapshot,
-            report.request,
-            report.attempt,
-            report.observation,
-            report.selected_value,
-            report.stop,
-        )),
-        OutputFormat::Markdown => Ok(format!(
-            "| Field | Value |\n| --- | --- |\n| branch classification | canonical |\n| output | `{}` |\n| source snapshot | `{}` |\n| branch snapshot | `{}` |\n| request | `{}` |\n| attempt | `{}` |\n| observation | `{}` |\n| alternate value | `{}` |\n| stop | `{}` |\n| original archive unchanged | true |",
-            report.output,
-            report.source_snapshot,
-            report.branch_snapshot,
-            report.request,
-            report.attempt,
-            report.observation,
-            report.selected_value,
-            report.stop,
-        )),
-    }
+    render_compact_structured(
+        report,
+        format,
+        "branch report encoding failed",
+        |human| match human {
+            OutputFormat::Table => Ok(format!(
+                "branch-classification=canonical output={} source={} branch={} request={} attempt={} observation={} value={} stop={} original-archive-unchanged=true",
+                report.output,
+                report.source_snapshot,
+                report.branch_snapshot,
+                report.request,
+                report.attempt,
+                report.observation,
+                report.selected_value,
+                report.stop,
+            )),
+            _ => Ok(format!(
+                "| Field | Value |\n| --- | --- |\n| branch classification | canonical |\n| output | `{}` |\n| source snapshot | `{}` |\n| branch snapshot | `{}` |\n| request | `{}` |\n| attempt | `{}` |\n| observation | `{}` |\n| alternate value | `{}` |\n| stop | `{}` |\n| original archive unchanged | true |",
+                report.output,
+                report.source_snapshot,
+                report.branch_snapshot,
+                report.request,
+                report.attempt,
+                report.observation,
+                report.selected_value,
+                report.stop,
+            )),
+        },
+    )
 }

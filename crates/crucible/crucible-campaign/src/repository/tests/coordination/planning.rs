@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::{
-    CanonicalBeamPlanner, Objective, ObjectiveGoal, ObjectiveRejection, ObjectiveValue,
-    RankingDisposition, StopOutcome, evaluate_objectives,
+    CanonicalBeamPlanner, ObjectiveRejection, ObjectiveValue, RankingDisposition,
+    evaluate_objectives,
 };
 
 mod budget;
@@ -30,36 +30,12 @@ fn encoded_remaining_request_attempts(budget: &crate::PlannerCandidateBudget) ->
 fn beam_named_boundary_metric_selects_the_deeper_survivor_and_filters_missing_metric() {
     let (repository, lineage, base_policy) = fixture();
     let metric = "boundary.latency";
-    let policy = CampaignPolicy::new(
-        CampaignPolicy::identity(
-            base_policy.scenario(),
-            base_policy.campaign_seed(),
-            base_policy.mode(),
-            ExplorerPolicy::Beam {
-                width: 1,
-                novelty_reserve: 0,
-            },
-        ),
-        CampaignPolicy::rules(
-            base_policy.choice_policies().clone(),
-            BTreeMap::from([(
-                metric.to_owned(),
-                Objective::new(metric, ObjectiveGoal::Minimize, 1_000_000).expect("Beam objective"),
-            )]),
-            base_policy.guidance().clone(),
-            base_policy.stop_conditions().clone(),
-            base_policy.fairness(),
-            base_policy.retention(),
-            base_policy.admits_scenario_defaults(),
-        ),
-    )
-    .expect("Beam policy")
-    .with_intervention_learning_policy(InterventionLearningPolicy::IncludeInGuidance)
-    .expect("intervention-guided Beam policy");
     let name = "beam-boundary-metric";
-    let genesis = repository
-        .create_funded(name, &lineage, &policy, &BTreeMap::new())
-        .expect("create Beam campaign");
+    let (policy, genesis) = TestCampaignBuilder::new(&repository, &lineage, &base_policy, name)
+        .beam(1, 0)
+        .minimize_objective(metric, 1_000_000)
+        .intervention_learning(InterventionLearningPolicy::IncludeInGuidance)
+        .create_funded();
     let producing_request = branch_request(
         &repository,
         &lineage,
@@ -67,143 +43,71 @@ fn beam_named_boundary_metric_selects_the_deeper_survivor_and_filters_missing_me
         lineage.genesis(),
         "beam-producing-request",
     );
-    let requested = repository
-        .submit_known_branch_request(name, genesis.snapshot_id(), &producing_request)
-        .expect("submit producing request");
-
-    let selected_proposal = finite_proposal(
+    let (_, selected_attempt) = submit_and_admit_attempt(
+        &repository,
+        name,
+        genesis.snapshot_id(),
         &producing_request,
         &policy,
-        &repository.head(name).expect("selected proposal head"),
         ChoiceValue::Boolean(false),
         1,
     );
-    let selected_issued = repository
-        .issue_proposal(name, requested.new_snapshot, &selected_proposal)
-        .expect("issue selected sibling");
-    let (selected_selection, selected_path, selected_attempt) =
-        branch_attempt(&repository, &producing_request, &selected_proposal);
-    let selected_admission = repository
-        .admit_proposal(
-            name,
-            selected_issued.new_snapshot,
-            selected_issued.proposal,
-            &selected_selection,
-            &selected_path,
-            &selected_attempt,
-        )
-        .expect("admit selected sibling");
-
-    let filtered_proposal = finite_proposal(
+    let filtered_attempt = issue_and_admit_finite_proposal(
+        &repository,
+        name,
+        selected_attempt.admission.new_snapshot,
         &producing_request,
         &policy,
-        &repository.head(name).expect("filtered proposal head"),
         ChoiceValue::Boolean(true),
         2,
     );
-    let filtered_issued = repository
-        .issue_proposal(name, selected_admission.new_snapshot, &filtered_proposal)
-        .expect("issue filtered sibling");
-    let (filtered_selection, filtered_path, filtered_attempt) =
-        branch_attempt(&repository, &producing_request, &filtered_proposal);
-    let filtered_admission = repository
-        .admit_proposal(
-            name,
-            filtered_issued.new_snapshot,
-            filtered_issued.proposal,
-            &filtered_selection,
-            &filtered_path,
-            &filtered_attempt,
-        )
-        .expect("admit filtered sibling");
 
-    let selected_configuration =
-        ConfigurationId::from_hash(CampaignHash::derive("test-beam-child", b"selected"));
-    let selected_content = repository
-        .publish_configuration_artifact(
-            lineage.scenario(),
-            lineage.scenario_content(),
-            selected_configuration,
-            1,
-            b"selected child".to_vec(),
-        )
-        .expect("publish selected child");
-    let selected_continuation = branch_request(
+    let (selected_configuration, selected_content, selected_continuation) = make_child_continuation(
         &repository,
         &lineage,
-        selected_content,
-        selected_configuration,
+        "test-beam-child",
+        b"selected",
+        b"selected child".to_vec(),
         "beam-selected-continuation",
     );
-    let filtered_configuration =
-        ConfigurationId::from_hash(CampaignHash::derive("test-beam-child", b"filtered"));
-    let filtered_content = repository
-        .publish_configuration_artifact(
-            lineage.scenario(),
-            lineage.scenario_content(),
-            filtered_configuration,
-            1,
-            b"filtered child".to_vec(),
-        )
-        .expect("publish filtered child");
-    let filtered_continuation = branch_request(
+    let (filtered_configuration, filtered_content, filtered_continuation) = make_child_continuation(
         &repository,
         &lineage,
-        filtered_content,
-        filtered_configuration,
+        "test-beam-child",
+        b"filtered",
+        b"filtered child".to_vec(),
         "beam-filtered-continuation",
     );
 
-    let selected_measurements = MeasurementSet::test_evaluation(metric.as_bytes(), BTreeSet::new())
-        .expect("selected measurements");
     let selected_measurements = repository
-        .publish_measurement_set(&selected_measurements)
-        .expect("publish selected measurements");
-    let filtered_measurements = repository
         .publish_measurement_set(
-            &MeasurementSet::test_evaluation(b"empty", BTreeSet::new())
-                .expect("empty measurements"),
+            &MeasurementSet::test_evaluation(metric.as_bytes(), BTreeSet::new())
+                .expect("selected measurements"),
         )
-        .expect("publish filtered measurements");
-    let properties = PropertyVerdictSet::new(BTreeMap::new()).expect("properties");
-    let properties_id = repository
-        .publish_property_verdict_set(&properties)
-        .expect("publish properties");
-    let coverage = repository
-        .publish_coverage_projection(
-            &CoverageProjection::new(BTreeSet::new(), BTreeSet::new()).expect("coverage"),
-        )
-        .expect("publish coverage");
-    let selected_observation = Observation::new(
-        selected_admission.attempt,
-        Observation::outcome(
-            selected_configuration,
-            selected_content,
-            selected_path.id().expect("selected path"),
-            StopOutcome::Reached(StopCondition::NextChoice),
-            selected_measurements,
-            properties_id,
-            coverage,
-        ),
-        BTreeSet::from([selected_continuation.opportunity()]),
-    )
-    .expect("selected observation");
-    let filtered_observation = Observation::new(
-        filtered_admission.attempt,
-        Observation::outcome(
-            filtered_configuration,
-            filtered_content,
-            filtered_path.id().expect("filtered path"),
-            StopOutcome::Reached(StopCondition::NextChoice),
-            filtered_measurements,
-            properties_id,
-            coverage,
-        ),
-        BTreeSet::from([filtered_continuation.opportunity()]),
-    )
-    .expect("filtered observation");
+        .expect("publish selected measurements");
+    let artifacts = publish_empty_observation_artifacts(&repository);
+    let selected_observation = build_next_choice_observation(
+        selected_attempt.admission.attempt,
+        (selected_configuration, selected_content),
+        &selected_attempt.path,
+        selected_measurements,
+        &artifacts,
+        selected_continuation.opportunity(),
+    );
+    let filtered_observation = build_next_choice_observation(
+        filtered_attempt.admission.attempt,
+        (filtered_configuration, filtered_content),
+        &filtered_attempt.path,
+        artifacts.measurements,
+        &artifacts,
+        filtered_continuation.opportunity(),
+    );
     let selected_observed = repository
-        .publish_observation(name, filtered_admission.new_snapshot, &selected_observation)
+        .publish_observation(
+            name,
+            filtered_attempt.admission.new_snapshot,
+            &selected_observation,
+        )
         .expect("publish selected observation");
     let filtered_observed = repository
         .publish_observation(name, selected_observed.new_snapshot, &filtered_observation)
@@ -212,16 +116,20 @@ fn beam_named_boundary_metric_selects_the_deeper_survivor_and_filters_missing_me
     let selected_evaluation = evaluate_objectives(
         &policy,
         &selected_observation,
-        &properties,
+        &artifacts.properties,
         BTreeMap::from([(metric.to_owned(), ObjectiveValue::Unsigned(7))]),
     )
     .expect("evaluate selected observation");
     let selected_evaluated = repository
         .publish_objective_evaluation(name, filtered_observed.new_snapshot, &selected_evaluation)
         .expect("publish selected evaluation");
-    let filtered_evaluation =
-        evaluate_objectives(&policy, &filtered_observation, &properties, BTreeMap::new())
-            .expect("evaluate missing boundary metric");
+    let filtered_evaluation = evaluate_objectives(
+        &policy,
+        &filtered_observation,
+        &artifacts.properties,
+        BTreeMap::new(),
+    )
+    .expect("evaluate missing boundary metric");
     let filtered_evaluated = repository
         .publish_objective_evaluation(name, selected_evaluated.new_snapshot, &filtered_evaluation)
         .expect("publish filtered evaluation");
@@ -334,17 +242,7 @@ fn beam_named_boundary_metric_selects_the_deeper_survivor_and_filters_missing_me
                     .expect("retained Beam object")
             })
             .collect::<Vec<_>>();
-        let bundle = CampaignPlanningBundle::new(objects).expect("tampered Beam bundle");
-        PlannerRequest::new(
-            request.expected_snapshot(),
-            request.invocation().clone(),
-            request.engine().clone(),
-            request.policy_artifact().clone(),
-            request.policy().clone(),
-            request.planner_state().clone(),
-            *request.input_view(),
-            bundle,
-        )
+        rebuild_planner_request(&request, objects)
     };
     let missing_selection = request_without(selection_id.content_id());
     assert!(
@@ -398,31 +296,10 @@ fn beam_named_boundary_metric_selects_the_deeper_survivor_and_filters_missing_me
 #[test]
 fn beam_projection_failure_discards_partial_cache_state() {
     let (repository, lineage, base_policy) = fixture();
-    let policy = CampaignPolicy::new(
-        CampaignPolicy::identity(
-            base_policy.scenario(),
-            base_policy.campaign_seed(),
-            base_policy.mode(),
-            ExplorerPolicy::Beam {
-                width: 1,
-                novelty_reserve: 0,
-            },
-        ),
-        CampaignPolicy::rules(
-            base_policy.choice_policies().clone(),
-            base_policy.objectives().clone(),
-            base_policy.guidance().clone(),
-            base_policy.stop_conditions().clone(),
-            base_policy.fairness(),
-            base_policy.retention(),
-            base_policy.admits_scenario_defaults(),
-        ),
-    )
-    .expect("Beam cache failure policy");
     let name = "beam-cache-failure";
-    let created = repository
-        .create_funded(name, &lineage, &policy, &BTreeMap::new())
-        .expect("create Beam cache campaign");
+    let (policy, created) = TestCampaignBuilder::new(&repository, &lineage, &base_policy, name)
+        .beam(1, 0)
+        .create_funded();
     let initial_snapshot = repository
         .read_snapshot(created.snapshot_id().content_id())
         .expect("load initial Beam snapshot");
@@ -486,27 +363,15 @@ fn planner_no_work_is_owned_replayable_and_state_continuous() {
     let genesis = repository
         .create("planner-owner", &lineage, &policy, &BTreeMap::new())
         .expect("create");
-    let engine = PlannerEngine::new("closed-rust", 1, 1, BTreeSet::new()).expect("planner engine");
-    let initial_state = PlannerState::new(
-        engine.id().expect("engine id"),
-        "closed-rust-state",
-        1,
-        vec![0],
-    )
-    .expect("initial state");
+    let engine = closed_rust_engine();
+    let initial_state = closed_rust_state(&engine, 0);
     let (engine, artifact, invocation) = planner_basis(
         &repository,
         "planner-owner",
         genesis.snapshot_id(),
         initial_state,
     );
-    let next_state = PlannerState::new(
-        engine.id().expect("engine id"),
-        "closed-rust-state",
-        1,
-        vec![1],
-    )
-    .expect("next state");
+    let next_state = closed_rust_state(&engine, 1);
     let proposal = no_work_proposal(invocation.id().expect("invocation id"), next_state.clone());
     let measured = PlanningUsage {
         branch_requests: 0,
@@ -554,13 +419,7 @@ fn planner_no_work_is_owned_replayable_and_state_continuous() {
 
     let conflicting = no_work_proposal(
         invocation.id().expect("invocation id"),
-        PlannerState::new(
-            engine.id().expect("engine id"),
-            "closed-rust-state",
-            1,
-            vec![9],
-        )
-        .expect("conflicting state"),
+        closed_rust_state(&engine, 9),
     );
     assert!(matches!(
         repository.accept_planner_step(
@@ -599,13 +458,7 @@ fn planner_no_work_is_owned_replayable_and_state_continuous() {
     let requested = repository
         .submit_known_branch_request("planner-owner", accepted.new_snapshot, &request)
         .expect("submit intervening request");
-    let wrong_input_state = PlannerState::new(
-        engine.id().expect("engine id"),
-        "closed-rust-state",
-        1,
-        vec![99],
-    )
-    .expect("wrong input state");
+    let wrong_input_state = closed_rust_state(&engine, 99);
     assert!(matches!(
         repository.prepare_planner_invocation(
             "planner-owner",
@@ -632,24 +485,12 @@ fn planner_no_work_is_owned_replayable_and_state_continuous() {
         next_invocation.policy_artifact(),
         artifact.id().expect("artifact id")
     );
-    let final_state = PlannerState::new(
-        engine.id().expect("engine id"),
-        "closed-rust-state",
-        1,
-        vec![2],
-    )
-    .expect("final state");
+    let final_state = closed_rust_state(&engine, 2);
     let second_proposal = no_work_proposal(
         next_invocation.id().expect("next invocation id"),
         final_state.clone(),
     );
-    let second_measured = PlanningUsage {
-        branch_requests: 0,
-        proposals: 0,
-        input_objects: next_invocation.scan_page().input_objects(),
-        input_bytes: next_invocation.scan_page().input_bytes(),
-        fuel: measured.fuel,
-    };
+    let second_measured = planning_usage_for_page(&next_invocation, 0, 0, measured.fuel);
     let second = repository
         .accept_planner_step(
             "planner-owner",
@@ -772,14 +613,8 @@ fn planner_scan_results_are_bound_to_exact_served_pages() {
         ),
     ];
     expected_positions.sort();
-    let engine = PlannerEngine::new("closed-rust", 1, 1, BTreeSet::new()).expect("planner engine");
-    let initial_state = PlannerState::new(
-        engine.id().expect("engine id"),
-        "closed-rust-state",
-        1,
-        vec![0],
-    )
-    .expect("initial state");
+    let engine = closed_rust_engine();
+    let initial_state = closed_rust_state(&engine, 0);
     let (engine, artifact, invocation) = planner_basis_with_page(
         &repository,
         "planner-pages",
@@ -805,20 +640,8 @@ fn planner_scan_results_are_bound_to_exact_served_pages() {
             reason: "planner-invocation-scan-start-mismatch"
         })
     ));
-    let measured = PlanningUsage {
-        branch_requests: 0,
-        proposals: 0,
-        input_objects: invocation.scan_page().input_objects(),
-        input_bytes: invocation.scan_page().input_bytes(),
-        fuel: 1,
-    };
-    let next_state = PlannerState::new(
-        engine.id().expect("engine id"),
-        "closed-rust-state",
-        1,
-        vec![1],
-    )
-    .expect("next state");
+    let measured = planning_usage_for_page(&invocation, 0, 0, 1);
+    let next_state = closed_rust_state(&engine, 1);
     repository
         .put_planner_state(&next_state)
         .expect("put forged-step state");
@@ -968,22 +791,10 @@ fn planner_scan_results_are_bound_to_exact_served_pages() {
         &expected_positions[1..]
     );
     assert!(next_invocation.scan_page().complete());
-    let final_measured = PlanningUsage {
-        branch_requests: 0,
-        proposals: 0,
-        input_objects: next_invocation.scan_page().input_objects(),
-        input_bytes: next_invocation.scan_page().input_bytes(),
-        fuel: 1,
-    };
+    let final_measured = planning_usage_for_page(&next_invocation, 0, 0, 1);
     let done = no_work_proposal(
         next_invocation.id().expect("next invocation id"),
-        PlannerState::new(
-            engine.id().expect("engine id"),
-            "closed-rust-state",
-            1,
-            vec![2],
-        )
-        .expect("done state"),
+        closed_rust_state(&engine, 2),
     );
     let finished = repository
         .accept_planner_step(
@@ -1037,23 +848,7 @@ fn canonical_frontier_planner_carries_the_first_ready_offer_across_pages() {
         .submit_known_branch_request("canonical-planner", first.new_snapshot, &second_request)
         .expect("submit second planner request");
 
-    let engine = CanonicalFrontierPlanner::descriptor().expect("closed planner descriptor");
-    let initial_state = CanonicalFrontierPlanner::initial_state().expect("closed planner state");
-    let dependency_bytes = b"canonical planner dependency".to_vec();
-    let dependency = ContentId::for_bytes(ObjectKind::Trace, 1, &dependency_bytes);
-    repository
-        .blobs
-        .put_if_absent(dependency, &BlobHandle::from_bytes(dependency_bytes))
-        .expect("planner dependency");
-    let artifact = PolicyArtifact::new(
-        engine.id().expect("engine id"),
-        1,
-        dependency,
-        BTreeSet::new(),
-        BTreeMap::new(),
-    )
-    .expect("planner artifact");
-    let budget = PlanningBudget::new(1, 1, 8, 8192, 100).expect("planner budget");
+    let (engine, artifact, initial_state, budget) = canonical_planner_driver_basis(&repository);
     let wide_invocation = repository
         .prepare_planner_invocation(
             "canonical-planner",
@@ -1172,17 +967,8 @@ fn canonical_frontier_planner_carries_the_first_ready_offer_across_pages() {
             }
         })
         .collect::<Vec<_>>();
-    let tampered = PlannerRequest::new(
-        first_request_message.expected_snapshot(),
-        first_request_message.invocation().clone(),
-        first_request_message.engine().clone(),
-        first_request_message.policy_artifact().clone(),
-        first_request_message.policy().clone(),
-        first_request_message.planner_state().clone(),
-        *first_request_message.input_view(),
-        CampaignPlanningBundle::new(tampered_objects).expect("tampered bundle"),
-    )
-    .expect("structurally valid tampered request");
+    let tampered = rebuild_planner_request(&first_request_message, tampered_objects)
+        .expect("structurally valid tampered request");
     let before_rejection = blobs.object_count().expect("object count before rejection");
     assert!(matches!(
         repository.preflight_planner_request_inputs(&tampered),
@@ -1304,30 +1090,10 @@ fn canonical_frontier_planner_carries_the_first_ready_offer_across_pages() {
 #[test]
 fn canonical_search_driver_carries_a_first_page_winner_through_restart_and_acceptance() {
     let (repository, lineage, base_policy, _) = authorized_fixture();
-    let policy = CampaignPolicy::new(
-        CampaignPolicy::identity(
-            base_policy.scenario(),
-            base_policy.campaign_seed(),
-            base_policy.mode(),
-            ExplorerPolicy::Exhaustive {
-                maximum_cardinality: 100,
-            },
-        ),
-        CampaignPolicy::rules(
-            base_policy.choice_policies().clone(),
-            base_policy.objectives().clone(),
-            base_policy.guidance().clone(),
-            base_policy.stop_conditions().clone(),
-            base_policy.fairness(),
-            base_policy.retention(),
-            base_policy.admits_scenario_defaults(),
-        ),
-    )
-    .expect("exhaustive search policy");
     let name = "canonical-search-driver-restart";
-    let genesis = repository
-        .create_funded(name, &lineage, &policy, &BTreeMap::new())
-        .expect("create search campaign");
+    let (_, genesis) = TestCampaignBuilder::new(&repository, &lineage, &base_policy, name)
+        .exhaustive(100)
+        .create_funded();
     let mut snapshot = genesis.snapshot_id();
     let domain = ChoiceDomain::Boolean(BooleanDomain::new(1).expect("boolean domain"));
     let mut candidates = Vec::new();
@@ -1386,16 +1152,12 @@ fn canonical_search_driver_carries_a_first_page_winner_through_restart_and_accep
     let expected_winner = candidates[winner].0;
     let scan_limit = u32::try_from(candidates.len() - 1).expect("scan limit");
 
-    let running = repository
-        .apply_control(
-            name,
-            &command(
-                "canonical-search-driver-resume",
-                snapshot,
-                CampaignControlAction::Resume,
-            ),
-        )
-        .expect("resume search campaign");
+    let running = resume_campaign(
+        &repository,
+        name,
+        snapshot,
+        "canonical-search-driver-resume",
+    );
     let strategy = crate::CanonicalSearchStrategy::BreadthFirst;
     let basis = repository
         .publish_canonical_search_planner_basis(strategy)
@@ -1550,16 +1312,7 @@ fn canonical_search_request_rejects_forged_domain_semantics_and_parent_ancestry(
             })
             .collect::<Vec<_>>();
         objects.extend(extras);
-        PlannerRequest::new(
-            request.expected_snapshot(),
-            request.invocation().clone(),
-            request.engine().clone(),
-            request.policy_artifact().clone(),
-            request.policy().clone(),
-            request.planner_state().clone(),
-            *request.input_view(),
-            CampaignPlanningBundle::new(objects).expect("tampered search bundle"),
-        )
+        rebuild_planner_request(&request, objects)
     };
 
     let wrong_semantics = crate::ChoiceDomainSemanticId::from_hash(CampaignHash::derive(
@@ -1675,30 +1428,10 @@ fn canonical_search_request_rejects_forged_domain_semantics_and_parent_ancestry(
 #[test]
 fn canonical_search_request_rejects_coherent_unrelated_parent_before_acceptance() {
     let (repository, lineage, base_policy, _) = authorized_fixture();
-    let policy = CampaignPolicy::new(
-        CampaignPolicy::identity(
-            base_policy.scenario(),
-            base_policy.campaign_seed(),
-            base_policy.mode(),
-            ExplorerPolicy::Exhaustive {
-                maximum_cardinality: 100,
-            },
-        ),
-        CampaignPolicy::rules(
-            base_policy.choice_policies().clone(),
-            base_policy.objectives().clone(),
-            base_policy.guidance().clone(),
-            base_policy.stop_conditions().clone(),
-            base_policy.fairness(),
-            base_policy.retention(),
-            base_policy.admits_scenario_defaults(),
-        ),
-    )
-    .expect("exhaustive search policy");
     let name = "canonical-search-forged-acceptance";
-    let genesis = repository
-        .create_funded(name, &lineage, &policy, &BTreeMap::new())
-        .expect("create search campaign");
+    let (_, genesis) = TestCampaignBuilder::new(&repository, &lineage, &base_policy, name)
+        .exhaustive(100)
+        .create_funded();
     let branch = branch_request(
         &repository,
         &lineage,
@@ -1801,17 +1534,8 @@ fn canonical_search_request_rejects_coherent_unrelated_parent_before_acceptance(
             ObjectEnvelope::for_branch_path(&forged_path).expect("forged path envelope"),
         ])
         .collect::<Vec<_>>();
-    let forged_request = PlannerRequest::new(
-        request.expected_snapshot(),
-        request.invocation().clone(),
-        request.engine().clone(),
-        request.policy_artifact().clone(),
-        request.policy().clone(),
-        request.planner_state().clone(),
-        *request.input_view(),
-        CampaignPlanningBundle::new(objects).expect("forged search bundle"),
-    )
-    .expect("structurally coherent forged request");
+    let forged_request =
+        rebuild_planner_request(&request, objects).expect("structurally coherent forged request");
     let response =
         canonical_search_planner_client(Arc::new(std::sync::atomic::AtomicUsize::new(0)), strategy)
             .plan(&forged_request)
@@ -1863,71 +1587,37 @@ fn canonical_puct_planner_ranks_every_ready_offer_and_replays_owner_guidance() {
         guided.id().expect("guided request id"),
     );
 
-    let completed_proposal = finite_proposal(
+    let admitted = issue_and_admit_finite_proposal(
+        &repository,
+        "canonical-puct",
+        second.new_snapshot,
         &guided,
         &policy,
-        &repository.head("canonical-puct").expect("request head"),
         ChoiceValue::Boolean(false),
         1,
     );
-    let proposed = repository
-        .issue_proposal("canonical-puct", second.new_snapshot, &completed_proposal)
-        .expect("issue completed-edge proposal");
-    let (selection, path, attempt) = branch_attempt(&repository, &guided, &completed_proposal);
-    let admitted = repository
-        .admit_proposal(
-            "canonical-puct",
-            proposed.new_snapshot,
-            proposed.proposal,
-            &selection,
-            &path,
-            &attempt,
-        )
-        .expect("admit completed-edge attempt");
-    let child = ConfigurationId::from_hash(CampaignHash::derive(
+    let child = publish_child_configuration(
+        &repository,
+        &lineage,
         "test.canonical-puct",
         b"completed-child",
-    ));
-    let child_content = repository
-        .publish_configuration_artifact(
-            lineage.scenario(),
-            lineage.scenario_content(),
-            child,
-            1,
-            b"canonical PUCT completed child".to_vec(),
-        )
-        .expect("publish completed child");
-    let measurements = repository
-        .publish_measurement_set(
-            &MeasurementSet::test_evaluation(b"empty", BTreeSet::new()).expect("measurements"),
-        )
-        .expect("publish measurements");
-    let properties = repository
-        .publish_property_verdict_set(
-            &PropertyVerdictSet::new(BTreeMap::new()).expect("properties"),
-        )
-        .expect("publish properties");
-    let coverage = repository
-        .publish_coverage_projection(
-            &CoverageProjection::new(BTreeSet::new(), BTreeSet::new()).expect("coverage"),
-        )
-        .expect("publish coverage");
-    let observation = Observation::new(
-        admitted.attempt,
-        Observation::outcome(
-            child,
-            child_content,
-            path.id().expect("path id"),
-            StopOutcome::Reached(StopCondition::NextChoice),
-            measurements,
-            properties,
-            coverage,
-        ),
-        BTreeSet::from([guided.opportunity()]),
-    )
-    .expect("completed observation");
+        b"canonical PUCT completed child".to_vec(),
+    );
+    let artifacts = publish_empty_observation_artifacts(&repository);
+    let observation = build_next_choice_observation(
+        admitted.admission.attempt,
+        child,
+        &admitted.path,
+        artifacts.measurements,
+        &artifacts,
+        guided.opportunity(),
+    );
     let observed = repository
-        .publish_observation("canonical-puct", admitted.new_snapshot, &observation)
+        .publish_observation(
+            "canonical-puct",
+            admitted.admission.new_snapshot,
+            &observation,
+        )
         .expect("publish completed observation");
 
     let basis = repository
@@ -2063,17 +1753,8 @@ fn canonical_puct_planner_ranks_every_ready_offer_and_replays_owner_guidance() {
             .expect("forged guidance envelope")
         })
         .collect::<Vec<_>>();
-    let tampered = PlannerRequest::new(
-        request.expected_snapshot(),
-        request.invocation().clone(),
-        request.engine().clone(),
-        request.policy_artifact().clone(),
-        request.policy().clone(),
-        request.planner_state().clone(),
-        *request.input_view(),
-        CampaignPlanningBundle::new(tampered_objects).expect("tampered PUCT bundle"),
-    )
-    .expect("structurally valid owner-guidance forgery");
+    let tampered = rebuild_planner_request(&request, tampered_objects)
+        .expect("structurally valid owner-guidance forgery");
     assert!(matches!(
         repository.preflight_planner_request_inputs(&tampered),
         Err(CampaignRepositoryError::Integrity {
@@ -2188,29 +1869,15 @@ fn campaign_supervisor_applies_cancel_and_checkpoint_pause_policies_without_plan
     let (repository, lineage, policy, _) = authorized_fixture();
     let (_, admitted, _) =
         admitted_observation_fixture(&repository, &lineage, &policy, "campaign-supervisor-pause");
-    let running = repository
-        .apply_control(
-            "campaign-supervisor-pause",
-            &command(
-                "campaign-supervisor-pause-resume",
-                admitted.new_snapshot,
-                CampaignControlAction::Resume,
-            ),
-        )
-        .expect("resume campaign");
+    let running = resume_campaign(
+        &repository,
+        "campaign-supervisor-pause",
+        admitted.new_snapshot,
+        "campaign-supervisor-pause-resume",
+    );
     let repository = Arc::new(repository);
     let planner_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (engine, artifact, initial_state, budget) = canonical_planner_driver_basis(&repository);
-    let planner = CampaignPlannerDriver::new(
-        Arc::clone(&repository),
-        canonical_planner_client(Arc::clone(&planner_calls)),
-        engine,
-        artifact,
-        initial_state,
-        16,
-        budget,
-    )
-    .expect("planner driver");
+    let planner = canonical_planner_driver(Arc::clone(&repository), Arc::clone(&planner_calls), 16);
     let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let execution = ExecutionId::from_bytes([0x73; 16]).expect("execution");
     let resources = AttemptResourceLimits::new(1, 256 * 1024 * 1024, 0, 10_000).expect("resources");
@@ -2275,16 +1942,12 @@ fn campaign_supervisor_applies_cancel_and_checkpoint_pause_policies_without_plan
     assert_eq!(supervisor.reservation_count(), 1);
     assert_eq!(cancellations.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(planner_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    let drain_resume = repository
-        .apply_control(
-            "campaign-supervisor-pause",
-            &command(
-                "campaign-supervisor-drain-resume",
-                drain_pause.new_snapshot,
-                CampaignControlAction::Resume,
-            ),
-        )
-        .expect("resume drained campaign");
+    let drain_resume = resume_campaign(
+        &repository,
+        "campaign-supervisor-pause",
+        drain_pause.new_snapshot,
+        "campaign-supervisor-drain-resume",
+    );
     let cancel_pause = repository
         .apply_control(
             "campaign-supervisor-pause",
@@ -2317,16 +1980,12 @@ fn campaign_supervisor_applies_cancel_and_checkpoint_pause_policies_without_plan
             && snapshot == cancel_pause.new_snapshot
     ));
 
-    let resumed = repository
-        .apply_control(
-            "campaign-supervisor-pause",
-            &command(
-                "campaign-supervisor-second-resume",
-                cancel_pause.new_snapshot,
-                CampaignControlAction::Resume,
-            ),
-        )
-        .expect("resume canceled attempt");
+    let resumed = resume_campaign(
+        &repository,
+        "campaign-supervisor-pause",
+        cancel_pause.new_snapshot,
+        "campaign-supervisor-second-resume",
+    );
     assert!(matches!(
         supervisor.step().expect("reassign canceled attempt"),
         CampaignSupervisorStepOutcome::Executor {
@@ -2370,29 +2029,15 @@ fn campaign_supervisor_plans_only_after_executor_scan_proves_no_ready_attempt() 
             &BTreeMap::new(),
         )
         .expect("create campaign");
-    repository
-        .apply_control(
-            "campaign-supervisor-planning",
-            &command(
-                "campaign-supervisor-planning-resume",
-                created.snapshot_id(),
-                CampaignControlAction::Resume,
-            ),
-        )
-        .expect("resume campaign");
+    resume_campaign(
+        &repository,
+        "campaign-supervisor-planning",
+        created.snapshot_id(),
+        "campaign-supervisor-planning-resume",
+    );
     let repository = Arc::new(repository);
     let planner_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (engine, artifact, initial_state, budget) = canonical_planner_driver_basis(&repository);
-    let planner = CampaignPlannerDriver::new(
-        Arc::clone(&repository),
-        canonical_planner_client(Arc::clone(&planner_calls)),
-        engine,
-        artifact,
-        initial_state,
-        16,
-        budget,
-    )
-    .expect("planner driver");
+    let planner = canonical_planner_driver(Arc::clone(&repository), Arc::clone(&planner_calls), 16);
     let resources = AttemptResourceLimits::new(1, 4096, 0, 64).expect("resources");
     let executor = CampaignExecutorDriver::new(
         Arc::clone(&repository),
@@ -2467,18 +2112,8 @@ fn planner_driver_does_not_reinvoke_a_terminal_current_view() {
             &BTreeMap::new(),
         )
         .expect("create empty campaign");
-    let (engine, artifact, initial_state, budget) = canonical_planner_driver_basis(&repository);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut driver = CampaignPlannerDriver::new(
-        Arc::clone(&repository),
-        canonical_planner_client(Arc::clone(&calls)),
-        engine,
-        artifact,
-        initial_state,
-        16,
-        budget,
-    )
-    .expect("planner driver");
+    let mut driver = canonical_planner_driver(Arc::clone(&repository), Arc::clone(&calls), 16);
 
     assert_eq!(
         driver
@@ -2490,16 +2125,12 @@ fn planner_driver_does_not_reinvoke_a_terminal_current_view() {
         }
     );
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-    repository
-        .apply_control(
-            "planner-driver-settled",
-            &command(
-                "planner-driver-settled-resume",
-                created.snapshot_id(),
-                CampaignControlAction::Resume,
-            ),
-        )
-        .expect("resume empty campaign");
+    resume_campaign(
+        &repository,
+        "planner-driver-settled",
+        created.snapshot_id(),
+        "planner-driver-settled-resume",
+    );
 
     let accepted = driver
         .step("planner-driver-settled")
@@ -2545,28 +2176,14 @@ fn planner_driver_waits_for_each_allowance_and_resumes_after_a_grant() {
     let requested = repository
         .submit_known_branch_request("planner-budget", created.snapshot_id(), &request)
         .expect("request");
-    repository
-        .apply_control(
-            "planner-budget",
-            &command(
-                "resume",
-                requested.new_snapshot,
-                CampaignControlAction::Resume,
-            ),
-        )
-        .expect("resume");
-    let (engine, artifact, state, budget) = canonical_planner_driver_basis(&repository);
+    resume_campaign(
+        &repository,
+        "planner-budget",
+        requested.new_snapshot,
+        "resume",
+    );
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut driver = CampaignPlannerDriver::new(
-        Arc::clone(&repository),
-        canonical_planner_client(Arc::clone(&calls)),
-        engine,
-        artifact,
-        state,
-        16,
-        budget,
-    )
-    .expect("driver");
+    let mut driver = canonical_planner_driver(Arc::clone(&repository), Arc::clone(&calls), 16);
 
     for (reason, proposals, attempts, command_name) in [
         (
@@ -2665,16 +2282,12 @@ fn planner_driver_releases_repository_mutation_ownership_during_component_work()
             &BTreeMap::new(),
         )
         .expect("create campaign");
-    let running = repository
-        .apply_control(
-            "planner-driver-concurrency",
-            &command(
-                "planner-driver-concurrency-resume",
-                genesis.snapshot_id(),
-                CampaignControlAction::Resume,
-            ),
-        )
-        .expect("resume planner campaign");
+    let running = resume_campaign(
+        &repository,
+        "planner-driver-concurrency",
+        genesis.snapshot_id(),
+        "planner-driver-concurrency-resume",
+    );
     let running_snapshot = running.new_snapshot;
     let (engine, artifact, initial_state, budget) = canonical_planner_driver_basis(&repository);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2834,14 +2447,8 @@ fn finite_vector_issue_charges_its_authenticated_closure_delta() {
         .submit_known_branch_request(campaign, genesis.snapshot_id(), &request)
         .expect("submit finite request");
 
-    let engine = PlannerEngine::new("closed-rust", 1, 1, BTreeSet::new()).expect("planner engine");
-    let state = PlannerState::new(
-        engine.id().expect("engine id"),
-        "closed-rust-state",
-        1,
-        vec![0],
-    )
-    .expect("initial state");
+    let engine = closed_rust_engine();
+    let state = closed_rust_state(&engine, 0);
     let (engine, artifact, _) =
         planner_basis(&repository, campaign, requested.new_snapshot, state.clone());
     let invocation = repository
@@ -2860,47 +2467,27 @@ fn finite_vector_issue_charges_its_authenticated_closure_delta() {
         .into_iter()
         .enumerate()
         .map(|(index, value)| {
-            Proposal::new(
-                request.branch_point(),
-                request.id().expect("request id"),
-                request.domain(),
+            planner_proposal_for_invocation(
+                &request,
+                &policy,
+                &invocation,
                 value,
-                policy.id().expect("policy id"),
-                Some(invocation.id().expect("invocation id")),
                 u64::try_from(index + 1).expect("proposal ordinal"),
-                invocation.input_view(),
             )
-            .expect("ordered finite proposal")
         })
         .collect::<Vec<_>>();
-    let usage = PlanningUsage {
-        branch_requests: 0,
-        proposals: 16,
-        input_objects: invocation.scan_page().input_objects(),
-        input_bytes: invocation.scan_page().input_bytes(),
-        fuel: 18,
-    };
-    let step = PlannerStepProposal::new(
-        invocation.id().expect("invocation id"),
-        PlannerState::new(
-            engine.id().expect("engine id"),
-            "closed-rust-state",
-            1,
-            vec![1],
-        )
-        .expect("next state"),
+    let usage = planning_usage_for_page(&invocation, 0, 16, 18);
+    let selected =
+        PlanningScanPosition::new(request.branch_point(), request.id().expect("request id"));
+    let step = planner_issue_step(
+        &invocation,
+        closed_rust_state(&engine, 1),
         usage,
-        GuidanceEvidence::new(BTreeMap::new()).expect("guidance"),
-        PlannerProposalDisposition::Issue {
-            selected: PlanningScanPosition::new(
-                request.branch_point(),
-                request.id().expect("request id"),
-            ),
-            branch_requests: Vec::new(),
-            proposals: proposals.clone(),
-        },
-    )
-    .expect("vector Issue");
+        BTreeMap::new(),
+        selected,
+        Vec::new(),
+        proposals.clone(),
+    );
     let prior_closure = repository
         .load_validation_checkpoint(requested.new_snapshot.content_id())
         .expect("prior checkpoint")
@@ -2909,21 +2496,15 @@ fn finite_vector_issue_charges_its_authenticated_closure_delta() {
 
     let mut out_of_order = proposals.clone();
     out_of_order.swap(0, 1);
-    let rejected = PlannerStepProposal::new(
-        invocation.id().expect("invocation id"),
+    let rejected = planner_issue_step(
+        &invocation,
         step.next_state().clone(),
         usage,
-        GuidanceEvidence::new(BTreeMap::new()).expect("guidance"),
-        PlannerProposalDisposition::Issue {
-            selected: PlanningScanPosition::new(
-                request.branch_point(),
-                request.id().expect("request id"),
-            ),
-            branch_requests: Vec::new(),
-            proposals: out_of_order,
-        },
-    )
-    .expect("out-of-order vector shape");
+        BTreeMap::new(),
+        selected,
+        Vec::new(),
+        out_of_order,
+    );
     assert!(
         repository
             .accept_planner_step(campaign, requested.new_snapshot, &rejected, usage)
@@ -2996,14 +2577,8 @@ fn planner_issue_atomically_admits_attempts_and_deduplicates_replay() {
     let requested = repository
         .submit_known_branch_request("planner-issue", genesis.snapshot_id(), &source_request)
         .expect("submit source request");
-    let engine = PlannerEngine::new("closed-rust", 1, 1, BTreeSet::new()).expect("planner engine");
-    let initial_state = PlannerState::new(
-        engine.id().expect("engine id"),
-        "closed-rust-state",
-        1,
-        vec![0],
-    )
-    .expect("initial state");
+    let engine = closed_rust_engine();
+    let initial_state = closed_rust_state(&engine, 0);
     let (engine, artifact, invocation) = planner_basis(
         &repository,
         "planner-issue",
@@ -3025,79 +2600,45 @@ fn planner_issue_atomically_admits_attempts_and_deduplicates_replay() {
         source_request.stop().clone(),
     )
     .expect("planner request");
-    let first_proposal = Proposal::new(
+    let first_proposal = planner_proposal_for_invocation(
+        &source_request,
+        &policy,
+        &invocation,
+        ChoiceValue::Boolean(false),
+        1,
+    );
+    let first_state = closed_rust_state(&engine, 1);
+    let first_usage = planning_usage_for_page(&invocation, 1, 1, 3);
+    let source_position = PlanningScanPosition::new(
         source_request.branch_point(),
         source_request.id().expect("source request id"),
-        source_request.domain(),
-        ChoiceValue::Boolean(false),
-        policy.id().expect("policy id"),
-        Some(invocation.id().expect("invocation id")),
-        1,
-        invocation.input_view(),
-    )
-    .expect("first proposal");
-    let first_state = PlannerState::new(
-        engine.id().expect("engine id"),
-        "closed-rust-state",
-        1,
-        vec![1],
-    )
-    .expect("first state");
-    let first_usage = PlanningUsage {
-        branch_requests: 1,
-        proposals: 1,
-        input_objects: invocation.scan_page().input_objects(),
-        input_bytes: invocation.scan_page().input_bytes(),
-        fuel: 3,
-    };
-    let first_step = PlannerStepProposal::new(
-        invocation.id().expect("invocation id"),
+    );
+    let first_step = planner_issue_step(
+        &invocation,
         first_state.clone(),
         first_usage,
-        GuidanceEvidence::new(BTreeMap::from([("score".to_owned(), 7)])).expect("evidence"),
-        PlannerProposalDisposition::Issue {
-            selected: PlanningScanPosition::new(
-                source_request.branch_point(),
-                source_request.id().expect("source request id"),
-            ),
-            branch_requests: vec![planner_request.clone()],
-            proposals: vec![first_proposal.clone()],
-        },
-    )
-    .expect("first issue");
-    let skipped_proposal = Proposal::new(
-        source_request.branch_point(),
-        source_request.id().expect("source request id"),
-        source_request.domain(),
+        BTreeMap::from([("score".to_owned(), 7)]),
+        source_position,
+        vec![planner_request.clone()],
+        vec![first_proposal.clone()],
+    );
+    let skipped_proposal = planner_proposal_for_invocation(
+        &source_request,
+        &policy,
+        &invocation,
         ChoiceValue::Boolean(true),
-        policy.id().expect("policy id"),
-        Some(invocation.id().expect("invocation id")),
         3,
-        invocation.input_view(),
-    )
-    .expect("skipped proposal");
-    let invalid_usage = PlanningUsage {
-        branch_requests: 1,
-        proposals: 2,
-        input_objects: invocation.scan_page().input_objects(),
-        input_bytes: invocation.scan_page().input_bytes(),
-        fuel: 4,
-    };
-    let invalid_step = PlannerStepProposal::new(
-        invocation.id().expect("invocation id"),
+    );
+    let invalid_usage = planning_usage_for_page(&invocation, 1, 2, 4);
+    let invalid_step = planner_issue_step(
+        &invocation,
         first_state.clone(),
         invalid_usage,
-        GuidanceEvidence::new(BTreeMap::new()).expect("invalid evidence"),
-        PlannerProposalDisposition::Issue {
-            selected: PlanningScanPosition::new(
-                source_request.branch_point(),
-                source_request.id().expect("source request id"),
-            ),
-            branch_requests: vec![planner_request.clone()],
-            proposals: vec![first_proposal.clone(), skipped_proposal],
-        },
-    )
-    .expect("structurally valid late-invalid issue");
+        BTreeMap::new(),
+        source_position,
+        vec![planner_request.clone()],
+        vec![first_proposal.clone(), skipped_proposal],
+    );
     let objects_before_rejection = blobs.object_count().expect("count before rejection");
     let rejected = repository.accept_planner_step(
         "planner-issue",
@@ -3134,21 +2675,15 @@ fn planner_issue_atomically_admits_attempts_and_deduplicates_replay() {
         vec![1],
     )
     .expect("wrong-engine state");
-    let wrong_state_step = PlannerStepProposal::new(
-        invocation.id().expect("invocation id"),
+    let wrong_state_step = planner_issue_step(
+        &invocation,
         wrong_state,
         first_usage,
-        GuidanceEvidence::new(BTreeMap::new()).expect("wrong-state evidence"),
-        PlannerProposalDisposition::Issue {
-            selected: PlanningScanPosition::new(
-                source_request.branch_point(),
-                source_request.id().expect("source request id"),
-            ),
-            branch_requests: vec![planner_request.clone()],
-            proposals: vec![first_proposal.clone()],
-        },
-    )
-    .expect("wrong-state issue");
+        BTreeMap::new(),
+        source_position,
+        vec![planner_request.clone()],
+        vec![first_proposal.clone()],
+    );
     let objects_before_wrong_state = blobs.object_count().expect("count before wrong state");
     assert!(matches!(
         repository.accept_planner_step(
@@ -3211,7 +2746,8 @@ fn planner_issue_atomically_admits_attempts_and_deduplicates_replay() {
         )
         .expect("forged accounting root")
         .content_id();
-    let forged = CampaignSnapshot::successor(
+    let forged_content = put_forged_successor(
+        &repository,
         requested.new_snapshot,
         first_head.snapshot().lineage(),
         first_head.snapshot().active_policy(),
@@ -3221,11 +2757,7 @@ fn planner_issue_atomically_admits_attempts_and_deduplicates_replay() {
             .transition()
             .expect("first issue transition"),
         crate::test_budget_ledger_id(),
-    )
-    .expect("forged issue successor");
-    let forged_content = repository
-        .put_snapshot(&forged)
-        .expect("put forged issue successor");
+    );
     let objects_before_validation = blobs.object_count().expect("count objects before import");
     assert!(matches!(
         repository.validate_complete_head(forged_content),
@@ -3294,45 +2826,26 @@ fn planner_issue_atomically_admits_attempts_and_deduplicates_replay() {
         })
     ));
 
-    let second_proposal = Proposal::new(
-        planner_request.branch_point(),
-        planner_request.id().expect("planner request id"),
-        planner_request.domain(),
+    let second_proposal = planner_proposal_for_invocation(
+        &planner_request,
+        &policy,
+        &second_invocation,
         ChoiceValue::Boolean(false),
-        policy.id().expect("policy id"),
-        Some(second_invocation.id().expect("second invocation id")),
         1,
-        second_invocation.input_view(),
-    )
-    .expect("second proposal");
-    let second_usage = PlanningUsage {
-        branch_requests: 0,
-        proposals: 1,
-        input_objects: second_invocation.scan_page().input_objects(),
-        input_bytes: second_invocation.scan_page().input_bytes(),
-        fuel: 3,
-    };
-    let second_step = PlannerStepProposal::new(
-        second_invocation.id().expect("second invocation id"),
-        PlannerState::new(
-            engine.id().expect("engine id"),
-            "closed-rust-state",
-            1,
-            vec![2],
-        )
-        .expect("second state"),
+    );
+    let second_usage = planning_usage_for_page(&second_invocation, 0, 1, 3);
+    let second_step = planner_issue_step(
+        &second_invocation,
+        closed_rust_state(&engine, 2),
         second_usage,
-        GuidanceEvidence::new(BTreeMap::from([("score".to_owned(), 7)])).expect("evidence"),
-        PlannerProposalDisposition::Issue {
-            selected: PlanningScanPosition::new(
-                planner_request.branch_point(),
-                planner_request.id().expect("planner request id"),
-            ),
-            branch_requests: Vec::new(),
-            proposals: vec![second_proposal],
-        },
-    )
-    .expect("second issue");
+        BTreeMap::from([("score".to_owned(), 7)]),
+        PlanningScanPosition::new(
+            planner_request.branch_point(),
+            planner_request.id().expect("planner request id"),
+        ),
+        Vec::new(),
+        vec![second_proposal],
+    );
     repository
         .validated_heads
         .lock()
@@ -3401,36 +2914,18 @@ fn planner_issue_uses_the_canonical_authenticated_path_after_convergence() {
     let first_path = repository
         .read_branch_path(first_observation.path().content_id())
         .expect("first path");
-    let second_proposal = finite_proposal(
+    let second_admitted = issue_and_admit_finite_proposal(
+        &repository,
+        "planner-nested-path",
+        first_observed.new_snapshot,
         &source_request,
         &policy,
-        &repository
-            .head("planner-nested-path")
-            .expect("first observation head"),
         ChoiceValue::Boolean(true),
         2,
     );
-    let second_proposed = repository
-        .issue_proposal(
-            "planner-nested-path",
-            first_observed.new_snapshot,
-            &second_proposal,
-        )
-        .expect("issue second convergent proposal");
-    let (second_selection, second_path, second_attempt) =
-        branch_attempt(&repository, &source_request, &second_proposal);
-    let second_admitted = repository
-        .admit_proposal(
-            "planner-nested-path",
-            second_proposed.new_snapshot,
-            second_proposed.proposal,
-            &second_selection,
-            &second_path,
-            &second_attempt,
-        )
-        .expect("admit second convergent attempt");
+    let second_path = second_admitted.path;
     let second_observation = Observation::new(
-        second_admitted.attempt,
+        second_admitted.admission.attempt,
         Observation::outcome(
             first_observation.child(),
             first_observation.child_content(),
@@ -3446,7 +2941,7 @@ fn planner_issue_uses_the_canonical_authenticated_path_after_convergence() {
     let second_observed = repository
         .publish_observation(
             "planner-nested-path",
-            second_admitted.new_snapshot,
+            second_admitted.admission.new_snapshot,
             &second_observation,
         )
         .expect("publish second convergent observation");
@@ -3490,59 +2985,34 @@ fn planner_issue_uses_the_canonical_authenticated_path_after_convergence() {
         )
         .expect("submit nested request");
 
-    let engine = PlannerEngine::new("closed-rust", 1, 1, BTreeSet::new()).expect("planner engine");
-    let initial_state = PlannerState::new(
-        engine.id().expect("engine id"),
-        "closed-rust-state",
-        1,
-        vec![0],
-    )
-    .expect("planner state");
+    let engine = closed_rust_engine();
+    let initial_state = closed_rust_state(&engine, 0);
     let (_, _, invocation) = planner_basis(
         &repository,
         "planner-nested-path",
         nested_requested.new_snapshot,
         initial_state,
     );
-    let proposal = Proposal::new(
-        branch_point,
-        nested_request.id().expect("nested request id"),
-        nested_request.domain(),
+    let proposal = planner_proposal_for_invocation(
+        &nested_request,
+        &policy,
+        &invocation,
         ChoiceValue::Boolean(false),
-        policy.id().expect("policy id"),
-        Some(invocation.id().expect("invocation id")),
         1,
-        invocation.input_view(),
-    )
-    .expect("nested proposal");
-    let usage = PlanningUsage {
-        branch_requests: 0,
-        proposals: 1,
-        input_objects: invocation.scan_page().input_objects(),
-        input_bytes: invocation.scan_page().input_bytes(),
-        fuel: 3,
-    };
-    let step = PlannerStepProposal::new(
-        invocation.id().expect("invocation id"),
-        PlannerState::new(
-            engine.id().expect("engine id"),
-            "closed-rust-state",
-            1,
-            vec![1],
-        )
-        .expect("next planner state"),
+    );
+    let usage = planning_usage_for_page(&invocation, 0, 1, 3);
+    let step = planner_issue_step(
+        &invocation,
+        closed_rust_state(&engine, 1),
         usage,
-        GuidanceEvidence::new(BTreeMap::new()).expect("guidance evidence"),
-        PlannerProposalDisposition::Issue {
-            selected: PlanningScanPosition::new(
-                branch_point,
-                nested_request.id().expect("nested request id"),
-            ),
-            branch_requests: Vec::new(),
-            proposals: vec![proposal.clone()],
-        },
-    )
-    .expect("nested planner issue");
+        BTreeMap::new(),
+        PlanningScanPosition::new(
+            branch_point,
+            nested_request.id().expect("nested request id"),
+        ),
+        Vec::new(),
+        vec![proposal.clone()],
+    );
     let accepted = repository
         .accept_planner_step(
             "planner-nested-path",
@@ -3615,14 +3085,8 @@ fn planner_cursor_and_imported_root_fail_closed() {
     let genesis = repository
         .create_funded("planner-forgery", &lineage, &policy, &BTreeMap::new())
         .expect("create");
-    let engine = PlannerEngine::new("closed-rust", 1, 1, BTreeSet::new()).expect("planner engine");
-    let initial_state = PlannerState::new(
-        engine.id().expect("engine id"),
-        "closed-rust-state",
-        1,
-        vec![0],
-    )
-    .expect("initial state");
+    let engine = closed_rust_engine();
+    let initial_state = closed_rust_state(&engine, 0);
     let (engine, _, invocation) = planner_basis(
         &repository,
         "planner-forgery",
@@ -3637,13 +3101,7 @@ fn planner_cursor_and_imported_root_fail_closed() {
     .expect("fabricated source");
     let cursor_proposal = PlannerStepProposal::new(
         invocation.id().expect("invocation id"),
-        PlannerState::new(
-            engine.id().expect("engine id"),
-            "closed-rust-state",
-            1,
-            vec![1],
-        )
-        .expect("next state"),
+        closed_rust_state(&engine, 1),
         PlanningUsage {
             branch_requests: 0,
             proposals: 0,
@@ -3713,18 +3171,15 @@ fn planner_cursor_and_imported_root_fail_closed() {
     let transition = repository
         .put_fact(&CampaignFact::PlannerAdvanced(accepted.step))
         .expect("planner fact");
-    let forged = CampaignSnapshot::successor(
+    let forged_content = put_forged_successor(
+        &repository,
         genesis.snapshot_id(),
         genesis.snapshot().lineage(),
         genesis.snapshot().active_policy(),
         forged_roots,
         CampaignFactId::from_content_id(transition).expect("fact id"),
         crate::test_budget_ledger_id(),
-    )
-    .expect("forged snapshot");
-    let forged_content = repository
-        .put_snapshot(&forged)
-        .expect("put forged snapshot");
+    );
     assert!(matches!(
         repository.validate_complete_head(forged_content),
         Err(CampaignRepositoryError::Integrity {

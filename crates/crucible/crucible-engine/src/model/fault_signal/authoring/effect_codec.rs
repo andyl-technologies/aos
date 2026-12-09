@@ -315,15 +315,7 @@ pub(super) fn parse_value_type(value: &str) -> Result<SignalValueType, FaultSign
     }
 }
 
-pub(super) fn hex_bytes(value: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(value.len() * 2);
-    for byte in value {
-        output.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        output.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-    }
-    output
-}
+pub(super) use super::super::codec_util::hex_bytes;
 
 pub(super) fn parse_hex_value(value: toml::Value) -> Result<Vec<u8>, FaultSignalAuthoringError> {
     let toml::Value::String(value) = value else {

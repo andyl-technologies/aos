@@ -126,41 +126,36 @@ pub(super) fn render_campaign_configuration_compilation(
     report: &CampaignConfigurationCompilationReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report).map_err(|error| {
-            backend_error(format!(
-                "campaign configuration compilation JSON encoding failed: {error}"
-            ))
-        }),
-        OutputFormat::Json => serde_json::to_string_pretty(report).map_err(|error| {
-            backend_error(format!(
-                "campaign configuration compilation JSON encoding failed: {error}"
-            ))
-        }),
-        OutputFormat::Table => Ok([
-            format!("{:<24} {}", "scenario", report.scenario),
-            format!("{:<24} {}", "scenario_artifact", report.scenario_artifact),
-            format!("{:<24} {}", "configuration", report.configuration),
-            format!(
-                "{:<24} {}",
-                "configuration_artifact", report.configuration_artifact
-            ),
-            format!("{:<24} {}", "decisions", report.decisions),
-            format!("{:<24} {}", "manifest", report.manifest),
-            format!("{:<24} {}", "directory", report.directory),
-        ]
-        .join("\n")),
-        OutputFormat::Markdown => Ok(format!(
-            "| Field | Value |\n| --- | --- |\n| scenario | {} |\n| scenario artifact | {} |\n| configuration | {} |\n| configuration artifact | {} |\n| decisions | {} |\n| manifest | {} |\n| directory | {} |",
-            report.scenario,
-            report.scenario_artifact,
-            report.configuration,
-            report.configuration_artifact,
-            report.decisions,
-            report.manifest,
-            report.directory
-        )),
-    }
+    render_structured(
+        report,
+        format,
+        "campaign configuration compilation JSON encoding failed",
+        |human| match human {
+            OutputFormat::Table => Ok([
+                format!("{:<24} {}", "scenario", report.scenario),
+                format!("{:<24} {}", "scenario_artifact", report.scenario_artifact),
+                format!("{:<24} {}", "configuration", report.configuration),
+                format!(
+                    "{:<24} {}",
+                    "configuration_artifact", report.configuration_artifact
+                ),
+                format!("{:<24} {}", "decisions", report.decisions),
+                format!("{:<24} {}", "manifest", report.manifest),
+                format!("{:<24} {}", "directory", report.directory),
+            ]
+            .join("\n")),
+            _ => Ok(format!(
+                "| Field | Value |\n| --- | --- |\n| scenario | {} |\n| scenario artifact | {} |\n| configuration | {} |\n| configuration artifact | {} |\n| decisions | {} |\n| manifest | {} |\n| directory | {} |",
+                report.scenario,
+                report.scenario_artifact,
+                report.configuration,
+                report.configuration_artifact,
+                report.decisions,
+                report.manifest,
+                report.directory
+            )),
+        },
+    )
 }
 
 fn validate_import_body_size(kind: &str, bytes: usize) -> Result<(), CliError> {

@@ -431,3 +431,355 @@ pub(super) fn encode_streaming_state_update_frame(frame: StreamingStateUpdateFra
     );
     output
 }
+
+pub(super) fn lifecycle_error_response(error: LifecycleApiError) -> Response {
+    match error {
+        LifecycleApiError::EpochMismatch {
+            session_id,
+            expected,
+            actual,
+        } => lifecycle_epoch_mismatch_response(session_id, expected, actual),
+        LifecycleApiError::ScenarioNotFound { name } => {
+            let mut output = String::from("crucible.rpc/error\n");
+            push_wire_line(&mut output, "status", "not-found");
+            push_wire_line(&mut output, "reason", "scenario-not-found");
+            push_wire_line(&mut output, "name", &hex_encode(name.as_bytes()));
+            http2_response(StatusCode::NOT_FOUND, output)
+        }
+        LifecycleApiError::SessionNotFound { session } => {
+            lifecycle_session_not_found_response(session)
+        }
+        LifecycleApiError::SessionLimitReached { .. } => typed_rpc_status_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            RpcStatusCode::InvalidState,
+            "session-limit",
+            &error.to_string(),
+        ),
+        LifecycleApiError::ScenarioSeedMismatch { .. }
+        | LifecycleApiError::ResumeCheckpoint { .. } => typed_rpc_status_response(
+            StatusCode::BAD_REQUEST,
+            RpcStatusCode::InvalidArgument,
+            "invalid-argument",
+            &error.to_string(),
+        ),
+        LifecycleApiError::ResumeReplayClosure { .. } => typed_rpc_status_response(
+            StatusCode::BAD_REQUEST,
+            RpcStatusCode::InvalidArgument,
+            "resume-replay-closure",
+            &error.to_string(),
+        ),
+        LifecycleApiError::ResumeObservationSource { .. } => typed_rpc_status_response(
+            StatusCode::BAD_REQUEST,
+            RpcStatusCode::InvalidArgument,
+            "resume-observation-source",
+            &error.to_string(),
+        ),
+        LifecycleApiError::DebugAccess { .. }
+        | LifecycleApiError::DebugEndpointUnavailable
+        | LifecycleApiError::ReadOnlySession { .. } => typed_rpc_status_response(
+            StatusCode::FORBIDDEN,
+            RpcStatusCode::InvalidState,
+            "debug-access-denied",
+            &error.to_string(),
+        ),
+        LifecycleApiError::SessionCommandRejected { .. } => typed_rpc_status_response(
+            StatusCode::CONFLICT,
+            RpcStatusCode::InvalidState,
+            "session-command-rejected",
+            &error.to_string(),
+        ),
+        LifecycleApiError::PayloadTooLarge { .. } => typed_rpc_status_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            RpcStatusCode::InvalidArgument,
+            "resume-inline-payload-too-large",
+            &error.to_string(),
+        ),
+        LifecycleApiError::ResourceLimit(limit) => resource_limit::response(&limit),
+        LifecycleApiError::RpcAbi { .. }
+        | LifecycleApiError::GenesisGraph { .. }
+        | LifecycleApiError::LoopFactory { .. }
+        | LifecycleApiError::AttemptOperational { .. }
+        | LifecycleApiError::CommandChannelClosed { .. }
+        | LifecycleApiError::SessionRetention { .. }
+        | LifecycleApiError::StateDidNotAdvance { .. }
+        | LifecycleApiError::ActorJoin { .. }
+        | LifecycleApiError::ActorFailed { .. } => typed_rpc_status_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            RpcStatusCode::Internal,
+            "internal",
+            &error.to_string(),
+        ),
+    }
+}
+
+pub(super) fn debug_relay_error_response(error: crate::DebugRelayError) -> Response {
+    let (status, code, reason) = match &error {
+        crate::DebugRelayError::NotFound => (
+            StatusCode::NOT_FOUND,
+            RpcStatusCode::InvalidState,
+            "debug-relay-not-found",
+        ),
+        crate::DebugRelayError::StaleOrForeignLease => (
+            StatusCode::FORBIDDEN,
+            RpcStatusCode::InvalidState,
+            "debug-relay-lease-denied",
+        ),
+        crate::DebugRelayError::InvalidGatewayEndpoint
+        | crate::DebugRelayError::ChunkTooLarge { .. }
+        | crate::DebugRelayError::InvalidReadMaximum { .. }
+        | crate::DebugRelayError::InvalidReadOnlyPacket => (
+            StatusCode::BAD_REQUEST,
+            RpcStatusCode::InvalidArgument,
+            "debug-relay-invalid-request",
+        ),
+        crate::DebugRelayError::ReadOnlyCommand => (
+            StatusCode::FORBIDDEN,
+            RpcStatusCode::InvalidState,
+            "debug-relay-read-only",
+        ),
+        crate::DebugRelayError::CapacityExhausted => (
+            StatusCode::TOO_MANY_REQUESTS,
+            RpcStatusCode::InvalidState,
+            "debug-relay-capacity-exhausted",
+        ),
+        crate::DebugRelayError::Busy => (
+            StatusCode::CONFLICT,
+            RpcStatusCode::InvalidState,
+            "debug-relay-busy",
+        ),
+        crate::DebugRelayError::Connect { .. }
+        | crate::DebugRelayError::ConnectTimeout
+        | crate::DebugRelayError::IdentifierExhausted
+        | crate::DebugRelayError::Io { .. }
+        | crate::DebugRelayError::IoTimeout => (
+            StatusCode::BAD_GATEWAY,
+            RpcStatusCode::Internal,
+            "debug-relay-backend-error",
+        ),
+    };
+    typed_rpc_status_response(status, code, reason, &error.to_string())
+}
+
+pub(super) fn streaming_error_response(error: StreamingApiError) -> Response {
+    match error {
+        StreamingApiError::EpochMismatch { expected, actual } => {
+            streaming_epoch_mismatch_response(expected, actual)
+        }
+        StreamingApiError::SessionNotFound { session } => {
+            streaming_session_not_found_response(session)
+        }
+        StreamingApiError::SessionMismatch { .. } => typed_rpc_status_response(
+            StatusCode::BAD_REQUEST,
+            RpcStatusCode::InvalidArgument,
+            "invalid-argument",
+            &error.to_string(),
+        ),
+        StreamingApiError::CommandChannelClosed { .. }
+        | StreamingApiError::CommandResponseMissing { .. }
+        | StreamingApiError::StateDidNotAdvance { .. }
+        | StreamingApiError::EventStreamLagged { .. } => typed_rpc_status_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            RpcStatusCode::Internal,
+            "internal",
+            &error.to_string(),
+        ),
+    }
+}
+
+fn lifecycle_epoch_mismatch_response(
+    session_id: SessionId,
+    expected: u64,
+    actual: u64,
+) -> Response {
+    let mut output = String::from("crucible.rpc/error\n");
+    push_wire_line(&mut output, "status", "invalid-state");
+    push_wire_line(&mut output, "reason", "epoch-mismatch");
+    push_wire_line(&mut output, "session-id", &session_id.value.to_string());
+    push_wire_line(&mut output, "expected", &expected.to_string());
+    push_wire_line(&mut output, "actual", &actual.to_string());
+    http2_response(StatusCode::PRECONDITION_FAILED, output)
+}
+
+fn lifecycle_session_not_found_response(session: SessionRef) -> Response {
+    let mut output = String::from("crucible.rpc/error\n");
+    push_wire_line(&mut output, "status", "not-found");
+    push_wire_line(&mut output, "reason", "lifecycle-session-not-found");
+    push_session_ref(&mut output, session);
+    http2_response(StatusCode::NOT_FOUND, output)
+}
+
+fn streaming_session_not_found_response(session: SessionRef) -> Response {
+    let mut output = String::from("crucible.rpc/error\n");
+    push_wire_line(&mut output, "status", "not-found");
+    push_wire_line(&mut output, "reason", "streaming-session-not-found");
+    push_session_ref(&mut output, session);
+    http2_response(StatusCode::NOT_FOUND, output)
+}
+
+fn streaming_epoch_mismatch_response(expected: u64, actual: u64) -> Response {
+    let mut output = String::from("crucible.rpc/error\n");
+    push_wire_line(&mut output, "status", "invalid-state");
+    push_wire_line(&mut output, "reason", "streaming-epoch-mismatch");
+    push_wire_line(&mut output, "expected", &expected.to_string());
+    push_wire_line(&mut output, "actual", &actual.to_string());
+    http2_response(StatusCode::PRECONDITION_FAILED, output)
+}
+
+pub(super) fn send_parse_error_response(error: &str) -> Response {
+    let (status, reason) = if error.starts_with("unknown command")
+        || error.contains("has no representative payload")
+    {
+        (RpcStatusCode::Unsupported, "unsupported")
+    } else {
+        (RpcStatusCode::InvalidArgument, "invalid-argument")
+    };
+    typed_rpc_status_response(StatusCode::BAD_REQUEST, status, reason, error)
+}
+
+pub(super) fn read_only_rejection_response(operation: &str) -> Response {
+    let message = format!("read-only daemon rejects state-mutating API call `{operation}`");
+    typed_rpc_status_response(
+        StatusCode::FORBIDDEN,
+        RpcStatusCode::Unsupported,
+        "read-only",
+        &message,
+    )
+}
+
+pub(super) fn typed_rpc_status_response(
+    http_status: StatusCode,
+    status: RpcStatusCode,
+    reason: &'static str,
+    message: &str,
+) -> Response {
+    let mut output = String::from("crucible.rpc/error\n");
+    push_wire_line(&mut output, "status", rpc_status_code_wire_name(status));
+    push_wire_line(&mut output, "reason", reason);
+    push_wire_line(&mut output, "message", &hex_encode(message.as_bytes()));
+    http2_response(http_status, output)
+}
+
+pub(super) fn http2_stream_response(
+    body: impl futures_util::Stream<Item = Result<Bytes, Infallible>> + Send + 'static,
+) -> Response {
+    http2_response(StatusCode::OK, Body::from_stream(body))
+}
+
+pub(super) fn http2_response(status: StatusCode, body: impl Into<Body>) -> Response {
+    let mut response = Response::new(body.into());
+    *response.status_mut() = status;
+    response
+}
+
+fn framed_rpc_message(message: String) -> Bytes {
+    let mut message = message;
+    message.push('\n');
+    Bytes::from(message)
+}
+
+fn snapshot_wire(attached: &Attached) -> String {
+    let Some(snapshot) = &attached.snapshot else {
+        return String::from("none");
+    };
+    let last = snapshot
+        .last_sequence
+        .map(|sequence| sequence.to_string())
+        .unwrap_or_else(|| String::from("none"));
+    format!(
+        "{}|{}|{}|{}|{}",
+        snapshot.through.next_sequence,
+        snapshot.event_count,
+        snapshot.causal_event_count,
+        snapshot.observational_event_count,
+        last,
+    )
+}
+
+fn reproduction_records_wire(commands: &[ReproductionCommandRecord]) -> String {
+    if commands.is_empty() {
+        return String::from("none");
+    }
+    commands
+        .iter()
+        .map(reproduction_record_wire)
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn reproduction_record_wire(command: &ReproductionCommandRecord) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        command.sequence,
+        command_name(command.payload.command),
+        command.virtual_time.ticks,
+        command.quanta,
+        command.at_sequence,
+        match command.result {
+            ReproductionCommandResult::Accepted => "accepted",
+        },
+        command.observational_order,
+        command.payload.scheduler_batch,
+        scheduler_control_wire(command.payload.scheduler_control.as_ref()),
+        command_payload_material_wire(&command.payload.command_payload),
+    )
+}
+
+fn command_payload_material_wire(material: &str) -> String {
+    hex_encode(material.as_bytes())
+}
+
+fn scheduler_control_wire(control: Option<&String>) -> String {
+    control
+        .map(|material| hex_encode(material.as_bytes()))
+        .unwrap_or_else(|| String::from("none"))
+}
+
+fn command_status_wire(status: CommandResultStatus) -> String {
+    match status {
+        CommandResultStatus::Accepted => String::from("accepted"),
+        CommandResultStatus::Rejected { reason } => {
+            format!(
+                "rejected:{}",
+                rpc_status_code_wire_name(reason.rpc_status())
+            )
+        }
+    }
+}
+
+fn state_update_wire(update: StateUpdate) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        update.session.id.value,
+        update.session.epoch,
+        update.session.seed.to_hex(),
+        state_wire_name(update.state),
+    )
+}
+
+fn optional_string_wire(value: Option<&str>) -> String {
+    value
+        .map(|value| hex_encode(value.as_bytes()))
+        .unwrap_or_else(|| String::from("none"))
+}
+
+fn event_source_wire(source: &OpenSetEventSource) -> String {
+    match source {
+        OpenSetEventSource::Scenario { event } => {
+            format!("scenario|{}", hex_encode(event.as_bytes()))
+        }
+        OpenSetEventSource::Engine => String::from("engine"),
+        OpenSetEventSource::Node { node } => format!("node|{}", hex_encode(node.as_bytes())),
+        OpenSetEventSource::Guest { node } => format!("guest|{}", hex_encode(node.as_bytes())),
+        OpenSetEventSource::Command { command_id } => format!("command|{command_id}"),
+    }
+}
+
+fn event_level_wire(level: EventLevel) -> &'static str {
+    match level {
+        EventLevel::Trace => "trace",
+        EventLevel::Debug => "debug",
+        EventLevel::Info => "info",
+        EventLevel::Warn => "warn",
+        EventLevel::Error => "error",
+    }
+}

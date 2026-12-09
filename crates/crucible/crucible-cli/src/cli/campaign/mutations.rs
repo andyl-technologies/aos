@@ -299,54 +299,53 @@ pub(super) fn render_campaign_import_validation(
     report: &CampaignImportValidationReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report).map_err(|error| {
-            backend_error(format!("campaign import JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Json => serde_json::to_string_pretty(report).map_err(|error| {
-            backend_error(format!("campaign import JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Table => {
-            let mut lines = vec![
-                format!("{:<16} {}", "manifests", report.manifest_count()),
-                format!("{:<16} {}", "configurations", report.configurations().len()),
-                format!("{:<16} {}", "generators", report.generators().len()),
-            ];
-            lines.extend(
-                report
-                    .configurations()
-                    .iter()
-                    .map(|id| format!("{:<16} {id}", "configuration")),
-            );
-            lines.extend(
-                report
-                    .generators()
-                    .iter()
-                    .map(|id| format!("{:<16} {id}", "generator")),
-            );
-            Ok(lines.join("\n"))
-        }
-        OutputFormat::Markdown => {
-            let mut lines = vec![
-                String::from("| Kind | Identity |"),
-                String::from("| --- | --- |"),
-                format!("| manifests | {} |", report.manifest_count()),
-            ];
-            lines.extend(
-                report
-                    .configurations()
-                    .iter()
-                    .map(|id| format!("| configuration | {id} |")),
-            );
-            lines.extend(
-                report
-                    .generators()
-                    .iter()
-                    .map(|id| format!("| generator | {id} |")),
-            );
-            Ok(lines.join("\n"))
-        }
-    }
+    render_structured(
+        report,
+        format,
+        "campaign import JSON encoding failed",
+        |human| match human {
+            OutputFormat::Table => {
+                let mut lines = vec![
+                    format!("{:<16} {}", "manifests", report.manifest_count()),
+                    format!("{:<16} {}", "configurations", report.configurations().len()),
+                    format!("{:<16} {}", "generators", report.generators().len()),
+                ];
+                lines.extend(
+                    report
+                        .configurations()
+                        .iter()
+                        .map(|id| format!("{:<16} {id}", "configuration")),
+                );
+                lines.extend(
+                    report
+                        .generators()
+                        .iter()
+                        .map(|id| format!("{:<16} {id}", "generator")),
+                );
+                Ok(lines.join("\n"))
+            }
+            _ => {
+                let mut lines = vec![
+                    String::from("| Kind | Identity |"),
+                    String::from("| --- | --- |"),
+                    format!("| manifests | {} |", report.manifest_count()),
+                ];
+                lines.extend(
+                    report
+                        .configurations()
+                        .iter()
+                        .map(|id| format!("| configuration | {id} |")),
+                );
+                lines.extend(
+                    report
+                        .generators()
+                        .iter()
+                        .map(|id| format!("| generator | {id} |")),
+                );
+                Ok(lines.join("\n"))
+            }
+        },
+    )
 }
 
 pub(super) fn read_campaign_record(path: &Path, kind: &str) -> Result<Vec<u8>, CliError> {

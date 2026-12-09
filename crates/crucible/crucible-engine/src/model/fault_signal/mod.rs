@@ -19,6 +19,7 @@ mod authoring;
 mod binding;
 mod binding_runtime;
 mod canonical;
+mod codec_util;
 mod effect;
 mod effect_implementation;
 mod effect_parameters;

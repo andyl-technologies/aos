@@ -130,28 +130,13 @@ impl GetCampaignTraceChunkRequest {
     pub const fn limit(&self) -> u32 {
         self.limit
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("get-campaign-trace-chunk", self)
-    }
-
-    /// Returns strict canonical bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for invalid, unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-trace-chunk-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(GetCampaignTraceChunkRequest, "get-campaign-trace-chunk");
+impl_canonical_service_message!(
+    GetCampaignTraceChunkRequest,
+    "get-campaign-trace-chunk-request-encoded-bytes"
+);
 
 impl Canonical for GetCampaignTraceChunkRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -316,22 +301,12 @@ impl GetCampaignTraceChunkResponse {
         }
         Ok(())
     }
-
-    /// Returns strict canonical bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded response; callers validate it against a request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for invalid, unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-trace-chunk-response-encoded-bytes")
-    }
 }
+
+impl_canonical_service_message!(
+    GetCampaignTraceChunkResponse,
+    "get-campaign-trace-chunk-response-encoded-bytes"
+);
 
 impl Canonical for GetCampaignTraceChunkResponse {
     fn encode(&self, encoder: &mut Encoder) {

@@ -6,7 +6,7 @@
 
 use crucible_store::content_store::{ContentId, ObjectKind};
 
-use crate::codec::{self, Canonical, Decoder, Encoder};
+use crate::codec::{Canonical, Decoder, Encoder};
 use crate::{
     CampaignCodecError, CampaignHash, CampaignName, CampaignPrincipal, CampaignSnapshot,
     CampaignSnapshotId, Finding, FindingCandidateBundle, FindingCandidateBundleId, FindingId,
@@ -14,10 +14,7 @@ use crate::{
     MAX_FINDING_TRIAGE_REPLAY_STORAGE_RANGE_BYTES,
 };
 
-use super::{
-    CAMPAIGN_SERVICE_SCHEMA_VERSION, decode_message, ensure_message_size, require_service_version,
-    service_request_digest,
-};
+use super::{CAMPAIGN_SERVICE_SCHEMA_VERSION, ensure_message_size, require_service_version};
 
 const MAX_STORAGE_DESCRIPTION_BYTES: usize = 16 * 1024;
 const MAX_STORAGE_OBJECT_ORDINAL: u32 = 3;
@@ -267,32 +264,16 @@ impl GetCampaignFindingTriageReplaySegmentRequest {
     pub const fn segment_index(&self) -> u32 {
         self.segment_index
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("get-campaign-finding-triage-replay-segment", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded segment request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(
-            bytes,
-            "get-campaign-finding-triage-replay-segment-request-encoded-bytes",
-        )
-    }
 }
+
+impl_service_request_digest!(
+    GetCampaignFindingTriageReplaySegmentRequest,
+    "get-campaign-finding-triage-replay-segment"
+);
+impl_canonical_service_message!(
+    GetCampaignFindingTriageReplaySegmentRequest,
+    "get-campaign-finding-triage-replay-segment-request-encoded-bytes"
+);
 
 impl Canonical for GetCampaignFindingTriageReplaySegmentRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -457,25 +438,6 @@ impl GetCampaignFindingTriageReplaySegmentResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded segment response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(
-            bytes,
-            "get-campaign-finding-triage-replay-segment-response-encoded-bytes",
-        )
-    }
-
     fn validate_body_for(
         &self,
         request: &GetCampaignFindingTriageReplaySegmentRequest,
@@ -512,6 +474,11 @@ impl GetCampaignFindingTriageReplaySegmentResponse {
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    GetCampaignFindingTriageReplaySegmentResponse,
+    "get-campaign-finding-triage-replay-segment-response-encoded-bytes"
+);
 
 impl Canonical for GetCampaignFindingTriageReplaySegmentResponse {
     fn encode(&self, encoder: &mut Encoder) {

@@ -173,30 +173,24 @@ pub(super) fn render_campaign_savepoint(
     report: &CampaignSavepointReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("savepoint JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| backend_error(format!("savepoint JSON encoding failed: {error}"))),
-        OutputFormat::Table | OutputFormat::Markdown => {
-            let mut fields = vec![
-                format!("operation: {}", report.operation),
-                format!("campaign: {}", report.campaign),
-                format!("snapshot: {}", report.snapshot),
-            ];
-            if let Some(value) = &report.request {
-                fields.push(format!("request: {value}"));
-            }
-            if let Some(value) = &report.attempt {
-                fields.push(format!("attempt: {value}"));
-            }
-            if let Some(value) = report.outcome {
-                fields.push(format!("outcome: {value}"));
-            }
-            if let Some(value) = &report.checkpoint {
-                fields.push(format!("checkpoint: {value}"));
-            }
-            Ok(fields.join("\n"))
+    render_structured(report, format, "savepoint JSON encoding failed", |_| {
+        let mut fields = vec![
+            format!("operation: {}", report.operation),
+            format!("campaign: {}", report.campaign),
+            format!("snapshot: {}", report.snapshot),
+        ];
+        if let Some(value) = &report.request {
+            fields.push(format!("request: {value}"));
         }
-    }
+        if let Some(value) = &report.attempt {
+            fields.push(format!("attempt: {value}"));
+        }
+        if let Some(value) = report.outcome {
+            fields.push(format!("outcome: {value}"));
+        }
+        if let Some(value) = &report.checkpoint {
+            fields.push(format!("checkpoint: {value}"));
+        }
+        Ok(fields.join("\n"))
+    })
 }

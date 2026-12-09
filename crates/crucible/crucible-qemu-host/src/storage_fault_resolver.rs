@@ -396,5 +396,4 @@ use block_directive::resolve_block_fault_directive_with_capacity;
 #[cfg(test)]
 use persistence::select_volatile_cache_loss;
 #[cfg(test)]
-#[path = "storage_fault_resolver_tests.rs"]
 mod tests;

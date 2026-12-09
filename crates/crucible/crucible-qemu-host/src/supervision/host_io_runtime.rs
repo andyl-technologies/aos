@@ -1658,5 +1658,4 @@ use error::map_slot_error;
 mod fault_result;
 
 #[cfg(test)]
-#[path = "host_io_runtime_tests.rs"]
 pub(crate) mod tests;

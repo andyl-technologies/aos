@@ -328,6 +328,8 @@ mod cli_control;
 mod cli_dispatch;
 #[path = "cli/exploration.rs"]
 mod cli_exploration;
+#[path = "cli/output.rs"]
+mod cli_output;
 #[path = "cli/planning.rs"]
 mod cli_planning;
 #[path = "cli/replay.rs"]
@@ -357,6 +359,7 @@ use cli_campaign::*;
 use cli_control::*;
 use cli_dispatch::*;
 use cli_exploration::*;
+use cli_output::*;
 use cli_planning::*;
 use cli_replay::*;
 use cli_report::*;

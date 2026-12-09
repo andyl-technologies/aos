@@ -122,29 +122,13 @@ impl QueryCampaignChoicesRequest {
     pub const fn limit(&self) -> u32 {
         self.limit
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("query-campaign-choices", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded choice query.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "query-campaign-choices-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(QueryCampaignChoicesRequest, "query-campaign-choices");
+impl_canonical_service_message!(
+    QueryCampaignChoicesRequest,
+    "query-campaign-choices-request-encoded-bytes"
+);
 
 impl Canonical for QueryCampaignChoicesRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -239,22 +223,6 @@ impl QueryCampaignChoicesResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded choice response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "query-campaign-choices-response-encoded-bytes")
-    }
-
     fn validate_body_for(
         &self,
         request: &QueryCampaignChoicesRequest,
@@ -291,6 +259,11 @@ impl QueryCampaignChoicesResponse {
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    QueryCampaignChoicesResponse,
+    "query-campaign-choices-response-encoded-bytes"
+);
 
 impl Canonical for QueryCampaignChoicesResponse {
     fn encode(&self, encoder: &mut Encoder) {
@@ -462,29 +435,13 @@ impl GetCampaignChoiceObjectRequest {
     pub const fn kind(&self) -> CampaignChoiceObjectKind {
         self.kind
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("get-campaign-choice-object", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded choice-dependency request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-choice-object-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(GetCampaignChoiceObjectRequest, "get-campaign-choice-object");
+impl_canonical_service_message!(
+    GetCampaignChoiceObjectRequest,
+    "get-campaign-choice-object-request-encoded-bytes"
+);
 
 impl Canonical for GetCampaignChoiceObjectRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -578,22 +535,6 @@ impl GetCampaignChoiceObjectResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded choice-dependency response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-choice-object-response-encoded-bytes")
-    }
-
     fn validate_body_for(
         &self,
         request: &GetCampaignChoiceObjectRequest,
@@ -620,6 +561,11 @@ impl GetCampaignChoiceObjectResponse {
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    GetCampaignChoiceObjectResponse,
+    "get-campaign-choice-object-response-encoded-bytes"
+);
 
 impl Canonical for GetCampaignChoiceObjectResponse {
     fn encode(&self, encoder: &mut Encoder) {

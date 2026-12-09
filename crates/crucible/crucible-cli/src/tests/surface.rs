@@ -182,238 +182,251 @@ pub(super) fn valid_run_scenario_form() -> Result<crucible_engine::ScenarioDefFo
     )?)
 }
 
-pub(super) fn write_search_frontier_scenario(temp: &TempDir) -> Result<PathBuf, Box<dyn Error>> {
-    let form = search_frontier_scenario_form()?;
-    let path = temp.path().join("search-frontier-scenario.toml");
-    fs::write(&path, form.to_canonical_toml()?)?;
+/// Parameterized fixture builder for search scenario TOML and retained-evidence
+/// inputs used across CLI surface and replay-artifact tests.
+#[derive(Clone, Copy)]
+pub(super) enum SearchScenarioFixture {
+    Frontier,
+    NamedTruth,
+    RetainedEvidence,
+    TerminalQuiescence,
+    TerminalSometimes,
+}
+
+impl SearchScenarioFixture {
+    fn filename(self) -> &'static str {
+        match self {
+            Self::Frontier => "search-frontier-scenario.toml",
+            Self::NamedTruth => "search-named-truth-scenario.toml",
+            Self::RetainedEvidence => "search-retained-evidence-scenario.toml",
+            Self::TerminalQuiescence => "search-terminal-quiescence-scenario.toml",
+            Self::TerminalSometimes => "search-terminal-sometimes-scenario.toml",
+        }
+    }
+
+    pub(super) fn form(self) -> Result<crucible_engine::ScenarioDefForm, Box<dyn Error>> {
+        let (world, assertion, seed) = match self {
+            Self::Frontier => (
+                search_frontier_world()?,
+                None,
+                crucible_engine::Seed::default(),
+            ),
+            Self::NamedTruth => (
+                search_frontier_world()?,
+                Some((
+                    "cli-search-named-truth",
+                    "CLI search named truth must hold",
+                    crucible_engine::Property::Always {
+                        predicate: crucible_engine::Predicate::named("cli-search/named-truth"),
+                    },
+                )),
+                crucible_engine::Seed::from_u64(0x5151),
+            ),
+            Self::RetainedEvidence => (
+                search_retained_evidence_world()?,
+                Some((
+                    "cli-search-retained-evidence",
+                    "CLI search retained evidence marker must not appear",
+                    crucible_engine::Property::Always {
+                        predicate: crucible_engine::Predicate::not(
+                            crucible_engine::Predicate::guest_marker(
+                                crucible_engine::MarkerId::from_name("forbidden-search-marker"),
+                            ),
+                        ),
+                    },
+                )),
+                crucible_engine::Seed::from_u64(0x5252),
+            ),
+            Self::TerminalQuiescence => (
+                search_retained_evidence_world()?,
+                Some((
+                    "cli-search-retained-terminal-quiescence",
+                    "CLI search terminal quiescence must not be retained",
+                    crucible_engine::Property::AfterQuiescence {
+                        predicate: crucible_engine::Predicate::not(
+                            crucible_engine::Predicate::quiescent(),
+                        ),
+                    },
+                )),
+                crucible_engine::Seed::from_u64(0x5353),
+            ),
+            Self::TerminalSometimes => (
+                search_retained_evidence_world()?,
+                Some((
+                    "cli-search-retained-terminal-sometimes",
+                    "CLI search terminal retained marker must eventually appear",
+                    crucible_engine::Property::Sometimes {
+                        predicate: crucible_engine::Predicate::guest_marker(
+                            crucible_engine::MarkerId::from_name("never-terminal-sometimes-marker"),
+                        ),
+                    },
+                )),
+                crucible_engine::Seed::from_u64(0x5454),
+            ),
+        };
+        let properties = match assertion {
+            Some((id, message, property)) => {
+                crucible_engine::Properties::from_assertions_for_world(
+                    &world,
+                    vec![crucible_engine::AssertionDef {
+                        id: crucible_engine::AssertionId::from_name(id),
+                        message: String::from(message),
+                        property,
+                    }],
+                )?
+            }
+            None => crucible_engine::Properties::empty(),
+        };
+        Ok(crucible_engine::ScenarioDefForm::from_components(
+            &world,
+            &crucible_engine::Plan::empty(),
+            &properties,
+            seed,
+        )?)
+    }
+
+    pub(super) fn write_scenario(self, temp: &TempDir) -> Result<PathBuf, Box<dyn Error>> {
+        write_temp_toml(temp, self.filename(), &self.form()?.to_canonical_toml()?)
+    }
+
+    pub(super) fn retained_evidence_toml(self, configuration: &str) -> String {
+        let body = match self {
+            Self::RetainedEvidence => format!(
+                "[[evidence]]\nconfiguration = \"{configuration}\"\nkind = \"guest-marker\"\nnode = \"cli-search-retained-node\"\nmarker = \"forbidden-search-marker\"\nretired_icount = 7\n"
+            ),
+            Self::TerminalQuiescence => format!(
+                "[[evidence]]\nconfiguration = \"{configuration}\"\nkind = \"terminal-quiescence\"\nquiescent = true\n"
+            ),
+            Self::TerminalSometimes => format!(
+                "[[evidence]]\nconfiguration = \"{configuration}\"\nkind = \"evaluation-boundary\"\nvirtual_time_ticks = 50\n\n[[evidence]]\nconfiguration = \"{configuration}\"\nkind = \"terminal-quiescence\"\nquiescent = true\n"
+            ),
+            Self::Frontier | Self::NamedTruth => String::new(),
+        };
+        format!("schema = \"crucible.search-retained-evidence.v1\"\n\n{body}")
+    }
+}
+
+fn write_temp_toml(temp: &TempDir, name: &str, body: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let path = temp.path().join(name);
+    fs::write(&path, body)?;
     Ok(path)
 }
 
+fn single_node_search_world(
+    name: &str,
+    cmdline: &str,
+    white_box: crucible_engine::WhiteBoxPolicy,
+) -> Result<crucible_engine::World, Box<dyn Error>> {
+    Ok(crucible_engine::World::from_nodes(vec![
+        crucible_engine::WorldNode {
+            id: crucible_engine::NodeId {
+                name: String::from(name),
+            },
+            arch: crucible_engine::NodeTemplate::DEFAULT_ARCH,
+            memory_mib: crucible_engine::NodeTemplate::DEFAULT_MEMORY_MIB,
+            cmdline: String::from(cmdline),
+            ready_point: crucible_engine::ReadyPoint::FixedIcount {
+                icount: crucible_engine::Icount { retired: 100 },
+            },
+            white_box,
+            smp_vcpus: crucible_engine::NodeTemplate::DEFAULT_SMP_VCPUS,
+            kernel: None,
+            root_image: None,
+            initrd: None,
+        },
+    ])?)
+}
+
+pub(super) fn write_search_frontier_scenario(temp: &TempDir) -> Result<PathBuf, Box<dyn Error>> {
+    SearchScenarioFixture::Frontier.write_scenario(temp)
+}
+
 pub(super) fn write_search_named_truth_scenario(temp: &TempDir) -> Result<PathBuf, Box<dyn Error>> {
-    let form = search_named_truth_scenario_form()?;
-    let path = temp.path().join("search-named-truth-scenario.toml");
-    fs::write(&path, form.to_canonical_toml()?)?;
-    Ok(path)
+    SearchScenarioFixture::NamedTruth.write_scenario(temp)
 }
 
 pub(super) fn write_search_retained_evidence_scenario(
     temp: &TempDir,
 ) -> Result<PathBuf, Box<dyn Error>> {
-    let form = search_retained_evidence_scenario_form()?;
-    let path = temp.path().join("search-retained-evidence-scenario.toml");
-    fs::write(&path, form.to_canonical_toml()?)?;
-    Ok(path)
+    SearchScenarioFixture::RetainedEvidence.write_scenario(temp)
 }
 
 pub(super) fn write_search_terminal_quiescence_scenario(
     temp: &TempDir,
 ) -> Result<PathBuf, Box<dyn Error>> {
-    let form = search_terminal_quiescence_scenario_form()?;
-    let path = temp.path().join("search-terminal-quiescence-scenario.toml");
-    fs::write(&path, form.to_canonical_toml()?)?;
-    Ok(path)
+    SearchScenarioFixture::TerminalQuiescence.write_scenario(temp)
 }
 
 pub(super) fn write_search_terminal_sometimes_scenario(
     temp: &TempDir,
 ) -> Result<PathBuf, Box<dyn Error>> {
-    let form = search_terminal_sometimes_scenario_form()?;
-    let path = temp.path().join("search-terminal-sometimes-scenario.toml");
-    fs::write(&path, form.to_canonical_toml()?)?;
-    Ok(path)
-}
-
-pub(super) fn search_named_truth_scenario_form()
--> Result<crucible_engine::ScenarioDefForm, Box<dyn Error>> {
-    let world = search_frontier_world()?;
-    let properties = crucible_engine::Properties::from_assertions_for_world(
-        &world,
-        vec![crucible_engine::AssertionDef {
-            id: crucible_engine::AssertionId::from_name("cli-search-named-truth"),
-            message: String::from("CLI search named truth must hold"),
-            property: crucible_engine::Property::Always {
-                predicate: crucible_engine::Predicate::named("cli-search/named-truth"),
-            },
-        }],
-    )?;
-    Ok(crucible_engine::ScenarioDefForm::from_components(
-        &world,
-        &crucible_engine::Plan::empty(),
-        &properties,
-        crucible_engine::Seed::from_u64(0x5151),
-    )?)
-}
-
-pub(super) fn search_retained_evidence_scenario_form()
--> Result<crucible_engine::ScenarioDefForm, Box<dyn Error>> {
-    let world = search_retained_evidence_world()?;
-    let properties = crucible_engine::Properties::from_assertions_for_world(
-        &world,
-        vec![crucible_engine::AssertionDef {
-            id: crucible_engine::AssertionId::from_name("cli-search-retained-evidence"),
-            message: String::from("CLI search retained evidence marker must not appear"),
-            property: crucible_engine::Property::Always {
-                predicate: crucible_engine::Predicate::not(
-                    crucible_engine::Predicate::guest_marker(crucible_engine::MarkerId::from_name(
-                        "forbidden-search-marker",
-                    )),
-                ),
-            },
-        }],
-    )?;
-    Ok(crucible_engine::ScenarioDefForm::from_components(
-        &world,
-        &crucible_engine::Plan::empty(),
-        &properties,
-        crucible_engine::Seed::from_u64(0x5252),
-    )?)
-}
-
-pub(super) fn search_terminal_quiescence_scenario_form()
--> Result<crucible_engine::ScenarioDefForm, Box<dyn Error>> {
-    let world = search_retained_evidence_world()?;
-    let properties = crucible_engine::Properties::from_assertions_for_world(
-        &world,
-        vec![crucible_engine::AssertionDef {
-            id: crucible_engine::AssertionId::from_name("cli-search-retained-terminal-quiescence"),
-            message: String::from("CLI search terminal quiescence must not be retained"),
-            property: crucible_engine::Property::AfterQuiescence {
-                predicate: crucible_engine::Predicate::not(crucible_engine::Predicate::quiescent()),
-            },
-        }],
-    )?;
-    Ok(crucible_engine::ScenarioDefForm::from_components(
-        &world,
-        &crucible_engine::Plan::empty(),
-        &properties,
-        crucible_engine::Seed::from_u64(0x5353),
-    )?)
-}
-
-pub(super) fn search_terminal_sometimes_scenario_form()
--> Result<crucible_engine::ScenarioDefForm, Box<dyn Error>> {
-    let world = search_retained_evidence_world()?;
-    let properties = crucible_engine::Properties::from_assertions_for_world(
-        &world,
-        vec![crucible_engine::AssertionDef {
-            id: crucible_engine::AssertionId::from_name("cli-search-retained-terminal-sometimes"),
-            message: String::from("CLI search terminal retained marker must eventually appear"),
-            property: crucible_engine::Property::Sometimes {
-                predicate: crucible_engine::Predicate::guest_marker(
-                    crucible_engine::MarkerId::from_name("never-terminal-sometimes-marker"),
-                ),
-            },
-        }],
-    )?;
-    Ok(crucible_engine::ScenarioDefForm::from_components(
-        &world,
-        &crucible_engine::Plan::empty(),
-        &properties,
-        crucible_engine::Seed::from_u64(0x5454),
-    )?)
+    SearchScenarioFixture::TerminalSometimes.write_scenario(temp)
 }
 
 pub(super) fn write_search_schedule_named_truths(
     temp: &TempDir,
     value: bool,
 ) -> Result<PathBuf, Box<dyn Error>> {
-    let path = temp.path().join(if value {
+    let filename = if value {
         "search-named-truths-true.toml"
     } else {
         "search-named-truths-false.toml"
-    });
-    fs::write(&path, valid_search_schedule_named_truths_toml(value))?;
-    Ok(path)
+    };
+    write_temp_toml(
+        temp,
+        filename,
+        &valid_search_schedule_named_truths_toml(value),
+    )
 }
 
 pub(super) fn valid_search_schedule_named_truths_toml(value: bool) -> String {
     format!(
-        r#"schema = "crucible.search-schedule-named-truths.v1"
-
-[[truth]]
-name = "cli-search/named-truth"
-value = {value}
-"#
+        "schema = \"crucible.search-schedule-named-truths.v1\"\n\n[[truth]]\nname = \"cli-search/named-truth\"\nvalue = {value}\n"
     )
 }
 
 pub(super) fn write_search_retained_evidence(temp: &TempDir) -> Result<PathBuf, Box<dyn Error>> {
-    let path = temp.path().join("search-retained-evidence.toml");
-    fs::write(&path, valid_search_retained_evidence_toml("root"))?;
-    Ok(path)
+    write_temp_toml(
+        temp,
+        "search-retained-evidence.toml",
+        &valid_search_retained_evidence_toml("root"),
+    )
 }
 
 pub(super) fn write_search_terminal_quiescence_retained_evidence(
     temp: &TempDir,
 ) -> Result<PathBuf, Box<dyn Error>> {
-    let path = temp
-        .path()
-        .join("search-terminal-quiescence-retained-evidence.toml");
-    fs::write(
-        &path,
-        valid_search_terminal_quiescence_retained_evidence_toml("root"),
-    )?;
-    Ok(path)
+    write_temp_toml(
+        temp,
+        "search-terminal-quiescence-retained-evidence.toml",
+        &valid_search_terminal_quiescence_retained_evidence_toml("root"),
+    )
 }
 
 pub(super) fn write_search_terminal_sometimes_retained_evidence(
     temp: &TempDir,
 ) -> Result<PathBuf, Box<dyn Error>> {
-    let path = temp
-        .path()
-        .join("search-terminal-sometimes-retained-evidence.toml");
-    fs::write(
-        &path,
-        valid_search_terminal_sometimes_retained_evidence_toml("root"),
-    )?;
-    Ok(path)
+    write_temp_toml(
+        temp,
+        "search-terminal-sometimes-retained-evidence.toml",
+        &valid_search_terminal_sometimes_retained_evidence_toml("root"),
+    )
 }
 
 pub(super) fn valid_search_retained_evidence_toml(configuration: &str) -> String {
-    format!(
-        r#"schema = "crucible.search-retained-evidence.v1"
-
-[[evidence]]
-configuration = "{configuration}"
-kind = "guest-marker"
-node = "cli-search-retained-node"
-marker = "forbidden-search-marker"
-retired_icount = 7
-"#
-    )
+    SearchScenarioFixture::RetainedEvidence.retained_evidence_toml(configuration)
 }
 
 pub(super) fn valid_search_terminal_quiescence_retained_evidence_toml(
     configuration: &str,
 ) -> String {
-    format!(
-        r#"schema = "crucible.search-retained-evidence.v1"
-
-[[evidence]]
-configuration = "{configuration}"
-kind = "terminal-quiescence"
-quiescent = true
-"#
-    )
+    SearchScenarioFixture::TerminalQuiescence.retained_evidence_toml(configuration)
 }
 
 pub(super) fn valid_search_terminal_sometimes_retained_evidence_toml(
     configuration: &str,
 ) -> String {
-    format!(
-        r#"schema = "crucible.search-retained-evidence.v1"
-
-[[evidence]]
-configuration = "{configuration}"
-kind = "evaluation-boundary"
-virtual_time_ticks = 50
-
-[[evidence]]
-configuration = "{configuration}"
-kind = "terminal-quiescence"
-quiescent = true
-"#
-    )
+    SearchScenarioFixture::TerminalSometimes.retained_evidence_toml(configuration)
 }
 
 pub(super) fn valid_fuzz_family_toml() -> &'static str {
@@ -493,57 +506,20 @@ pub(super) fn write_valid_fuzz_family(temp: &TempDir) -> Result<PathBuf, Box<dyn
     Ok(path)
 }
 
-pub(super) fn search_frontier_scenario_form()
--> Result<crucible_engine::ScenarioDefForm, Box<dyn Error>> {
-    let world = search_frontier_world()?;
-    Ok(crucible_engine::ScenarioDefForm::from_components(
-        &world,
-        &crucible_engine::Plan::empty(),
-        &crucible_engine::Properties::empty(),
-        crucible_engine::Seed::default(),
-    )?)
-}
-
 pub(super) fn search_frontier_world() -> Result<crucible_engine::World, Box<dyn Error>> {
-    Ok(crucible_engine::World::from_nodes(vec![
-        crucible_engine::WorldNode {
-            id: crucible_engine::NodeId {
-                name: String::from("cli-search-node"),
-            },
-            arch: crucible_engine::NodeTemplate::DEFAULT_ARCH,
-            memory_mib: crucible_engine::NodeTemplate::DEFAULT_MEMORY_MIB,
-            cmdline: String::from("crucible-cli-search-frontier"),
-            ready_point: crucible_engine::ReadyPoint::FixedIcount {
-                icount: crucible_engine::Icount { retired: 100 },
-            },
-            white_box: crucible_engine::WhiteBoxPolicy::Disabled,
-            smp_vcpus: crucible_engine::NodeTemplate::DEFAULT_SMP_VCPUS,
-            kernel: None,
-            root_image: None,
-            initrd: None,
-        },
-    ])?)
+    single_node_search_world(
+        "cli-search-node",
+        "crucible-cli-search-frontier",
+        crucible_engine::WhiteBoxPolicy::Disabled,
+    )
 }
 
 pub(super) fn search_retained_evidence_world() -> Result<crucible_engine::World, Box<dyn Error>> {
-    Ok(crucible_engine::World::from_nodes(vec![
-        crucible_engine::WorldNode {
-            id: crucible_engine::NodeId {
-                name: String::from("cli-search-retained-node"),
-            },
-            arch: crucible_engine::NodeTemplate::DEFAULT_ARCH,
-            memory_mib: crucible_engine::NodeTemplate::DEFAULT_MEMORY_MIB,
-            cmdline: String::from("crucible-cli-search-retained"),
-            ready_point: crucible_engine::ReadyPoint::FixedIcount {
-                icount: crucible_engine::Icount { retired: 100 },
-            },
-            white_box: crucible_engine::WhiteBoxPolicy::Enabled,
-            smp_vcpus: crucible_engine::NodeTemplate::DEFAULT_SMP_VCPUS,
-            kernel: None,
-            root_image: None,
-            initrd: None,
-        },
-    ])?)
+    single_node_search_world(
+        "cli-search-retained-node",
+        "crucible-cli-search-retained",
+        crucible_engine::WhiteBoxPolicy::Enabled,
+    )
 }
 
 pub(super) fn search_frontier_decisions() -> Vec<crucible_engine::Decision> {
@@ -2268,281 +2244,217 @@ pub(super) fn cli_serve_quantum_budget_requires_production_qemu_and_positive_lim
 
 #[test]
 pub(super) fn cli_serve_campaign_profile_rejects_partial_or_invalid_input() {
-    for argv in [
-        vec![
-            "crucible",
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
-            "--campaign-socket",
-            "/tmp/campaign.sock",
-        ],
-        vec![
-            "crucible",
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
+    let base = ["crucible", "serve", "--listen", "127.0.0.1:0"];
+    let campaign_base = [
+        "--campaign-socket",
+        "/tmp/campaign.sock",
+        "--campaign-state",
+        "/tmp/campaign-state",
+        "--campaign-policy",
+        "/tmp/campaign-policy",
+    ];
+    let authority_base = [
+        "--trusted-unauthenticated-bind",
+        "--campaign-socket",
+        "/tmp/campaign.sock",
+        "--campaign-state",
+        "/tmp/campaign-state",
+        "--campaign-policy",
+        "/tmp/campaign-policy",
+        "--campaign-component-authority",
+        "/tmp/component-authority",
+    ];
+    let build_argv = |prefixes: &[&[&'static str]], extra: &[&'static str]| -> Vec<&'static str> {
+        let mut argv = base.to_vec();
+        for prefix in prefixes {
+            argv.extend_from_slice(prefix);
+        }
+        argv.extend_from_slice(extra);
+        argv
+    };
+    let parse_serve = |argv: Vec<&str>| -> ServeArgs {
+        let cli = Cli::parse_from(argv);
+        let Commands::Serve(args) = cli.command else {
+            panic!("expected serve command");
+        };
+        args
+    };
+
+    for extra in [
+        &["--campaign-socket", "/tmp/campaign.sock"][..],
+        &[
             "--campaign-socket",
             "/tmp/campaign.sock",
             "--campaign-state",
             "/tmp/campaign-state",
-        ],
+        ][..],
     ] {
-        let cli = Cli::parse_from(argv);
-        let Commands::Serve(args) = &cli.command else {
-            panic!("expected serve command");
-        };
         assert!(matches!(
-            validate_serve_invocation(args),
+            validate_serve_invocation(&parse_serve(build_argv(&[], extra))),
             Err(CliError::Usage(_))
         ));
     }
 
-    let invalid_mode = Cli::parse_from([
-        "crucible",
-        "serve",
-        "--listen",
-        "127.0.0.1:0",
-        "--campaign-socket",
-        "/tmp/campaign.sock",
-        "--campaign-state",
-        "/tmp/campaign-state",
-        "--campaign-policy",
-        "/tmp/campaign-policy",
-        "--campaign-socket-mode",
-        "000",
-    ]);
-    let Commands::Serve(args) = &invalid_mode.command else {
-        panic!("expected serve command");
-    };
     assert!(matches!(
-        validate_serve_invocation(args),
+        validate_serve_invocation(&parse_serve(build_argv(
+            &[&campaign_base],
+            &["--campaign-socket-mode", "000"],
+        ))),
         Err(CliError::Usage(_))
     ));
     assert!(
-        Cli::try_parse_from([
-            "crucible",
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
-            "--campaign-socket",
-            "/tmp/campaign.sock",
-            "--campaign-state",
-            "/tmp/campaign-state",
-            "--campaign-policy",
-            "/tmp/campaign-policy",
-            "--campaign-socket-mode",
-            "888",
-        ])
+        Cli::try_parse_from(build_argv(
+            &[&campaign_base],
+            &["--campaign-socket-mode", "888"],
+        ))
         .is_err()
     );
 
-    let invalid_maintenance = Cli::parse_from([
-        "crucible",
-        "serve",
-        "--listen",
-        "127.0.0.1:0",
-        "--trusted-unauthenticated-bind",
-        "--campaign-socket",
-        "/tmp/campaign.sock",
-        "--campaign-state",
-        "/tmp/campaign-state",
-        "--campaign-policy",
-        "/tmp/campaign-policy",
-        "--campaign-store",
-        "/tmp/campaign-store.toml",
-        "--campaign-maintenance-interval-ms",
-        "99",
-    ]);
-    let Commands::Serve(args) = &invalid_maintenance.command else {
-        panic!("expected serve command");
-    };
-    let error = validate_serve_invocation(args)
-        .expect_err("maintenance bounds must fail before deployment file I/O");
+    let error = validate_serve_invocation(&parse_serve(build_argv(
+        &[&["--trusted-unauthenticated-bind"], &campaign_base],
+        &[
+            "--campaign-store",
+            "/tmp/campaign-store.toml",
+            "--campaign-maintenance-interval-ms",
+            "99",
+        ],
+    )))
+    .expect_err("maintenance bounds must fail before deployment file I/O");
     assert!(matches!(error, CliError::Usage(_)));
     assert!(error.to_string().contains("outside 100ms..=24h"));
 
-    let valid_maintenance = Cli::parse_from([
-        "crucible",
-        "serve",
-        "--listen",
-        "127.0.0.1:0",
-        "--trusted-unauthenticated-bind",
-        "--campaign-socket",
-        "/tmp/campaign.sock",
-        "--campaign-state",
-        "/tmp/campaign-state",
-        "--campaign-policy",
-        "/tmp/campaign-policy",
-        "--campaign-store",
-        "/tmp/campaign-store.toml",
-        "--campaign-maintenance-interval-ms",
-        "100",
-        "--campaign-maintenance-write-back-transfers",
-        "65536",
-        "--campaign-maintenance-s3-nodes",
-        "256",
-        "--campaign-maintenance-s3-uploads",
-        "1000",
-    ]);
-    let Commands::Serve(args) = &valid_maintenance.command else {
-        panic!("expected serve command");
-    };
-    validate_serve_invocation(args).expect("maximum maintenance bounds are valid");
-    assert!(
-        Cli::try_parse_from([
-            "crucible",
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
-            "--campaign-maintenance-s3-uploads",
-            "1",
-        ])
-        .is_err(),
-        "maintenance bounds require an explicit cadence"
-    );
-    assert!(
-        Cli::try_parse_from([
-            "crucible",
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
-            "--read-only",
+    validate_serve_invocation(&parse_serve(build_argv(
+        &[&["--trusted-unauthenticated-bind"], &campaign_base],
+        &[
             "--campaign-store",
             "/tmp/campaign-store.toml",
             "--campaign-maintenance-interval-ms",
             "100",
-        ])
-        .is_err(),
-        "read-only service cannot schedule physical mutations"
-    );
-    assert!(
-        Cli::try_parse_from([
-            "crucible",
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
-            "--read-only",
-            "--campaign-socket",
-            "/tmp/campaign.sock",
-            "--campaign-state",
-            "/tmp/campaign-state",
-            "--campaign-policy",
-            "/tmp/campaign-policy",
-            "--campaign-import-manifest",
-            "/tmp/campaign-import.toml",
-        ])
-        .is_err()
-    );
+            "--campaign-maintenance-write-back-transfers",
+            "65536",
+            "--campaign-maintenance-s3-nodes",
+            "256",
+            "--campaign-maintenance-s3-uploads",
+            "1000",
+        ],
+    )))
+    .expect("maximum maintenance bounds are valid");
 
-    for argv in [
-        vec![
-            "crucible",
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
-            "--campaign-runtime",
-            "attached",
-        ],
-        vec![
-            "crucible",
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
-            "--campaign-executor-socket",
-            "/tmp/executor.sock",
-        ],
-        vec![
-            "crucible",
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
-            "--read-only",
-            "--campaign-runtime",
-            "attached",
-            "--campaign-executor-socket",
-            "/tmp/executor.sock",
-        ],
+    for (prefixes, extra, msg) in [
+        (
+            &[][..],
+            &["--campaign-maintenance-s3-uploads", "1"][..],
+            "maintenance bounds require an explicit cadence",
+        ),
+        (
+            &[][..],
+            &[
+                "--read-only",
+                "--campaign-store",
+                "/tmp/campaign-store.toml",
+                "--campaign-maintenance-interval-ms",
+                "100",
+            ][..],
+            "read-only service cannot schedule physical mutations",
+        ),
+        (
+            &[&["--read-only"][..], &campaign_base[..]][..],
+            &["--campaign-import-manifest", "/tmp/campaign-import.toml"][..],
+            "read-only service cannot import campaign manifests",
+        ),
+        (
+            &[][..],
+            &["--campaign-runtime", "attached"][..],
+            "runtime attachment must require its complete writable profile",
+        ),
+        (
+            &[][..],
+            &["--campaign-executor-socket", "/tmp/executor.sock"][..],
+            "runtime attachment must require its complete writable profile",
+        ),
+        (
+            &[][..],
+            &[
+                "--read-only",
+                "--campaign-runtime",
+                "attached",
+                "--campaign-executor-socket",
+                "/tmp/executor.sock",
+            ][..],
+            "runtime attachment must require its complete writable profile",
+        ),
+        (
+            &[
+                &["--production-qemu"][..],
+                &campaign_base[..],
+                &["--campaign-component-authority", "/tmp/component-authority"][..],
+            ][..],
+            &[
+                "--campaign-runtime-all",
+                "--campaign-runtime",
+                "alpha",
+                "--campaign-executor-socket",
+                "/tmp/shared-executor.sock",
+                "--campaign-packaged-executor",
+                "/tmp/executor-deployment.toml",
+            ][..],
+            "--campaign-runtime-all conflicts with --campaign-runtime",
+        ),
     ] {
         assert!(
-            Cli::try_parse_from(argv).is_err(),
-            "runtime attachment must require its complete writable profile"
+            Cli::try_parse_from(build_argv(prefixes, extra)).is_err(),
+            "{msg}"
         );
     }
 
-    let invalid_campaign = Cli::parse_from([
-        "crucible",
-        "serve",
-        "--listen",
-        "127.0.0.1:0",
-        "--campaign-socket",
-        "/tmp/campaign.sock",
-        "--campaign-state",
-        "/tmp/campaign-state",
-        "--campaign-policy",
-        "/tmp/campaign-policy",
-        "--campaign-component-authority",
-        "/tmp/component-authority",
-        "--campaign-runtime",
-        "bad:name",
-        "--campaign-executor-socket",
-        "/tmp/executor.sock",
-    ]);
-    let Commands::Serve(args) = &invalid_campaign.command else {
-        panic!("expected serve command");
-    };
     assert!(matches!(
-        validate_serve_invocation(args),
+        validate_serve_invocation(&parse_serve(build_argv(
+            &[&campaign_base],
+            &[
+                "--campaign-component-authority",
+                "/tmp/component-authority",
+                "--campaign-runtime",
+                "bad:name",
+                "--campaign-executor-socket",
+                "/tmp/executor.sock",
+            ],
+        ))),
         Err(CliError::Usage(_))
     ));
 
-    let multiple = Cli::parse_from([
-        "crucible",
-        "serve",
-        "--listen",
-        "127.0.0.1:0",
-        "--trusted-unauthenticated-bind",
-        "--campaign-socket",
-        "/tmp/campaign.sock",
-        "--campaign-state",
-        "/tmp/campaign-state",
-        "--campaign-policy",
-        "/tmp/campaign-policy",
-        "--campaign-component-authority",
-        "/tmp/component-authority",
-        "--campaign-runtime",
-        "alpha",
-        "--campaign-executor-socket",
-        "/tmp/executor-alpha.sock",
-        "--campaign-runtime",
-        "beta",
-        "--campaign-executor-socket",
-        "/tmp/executor-beta.sock",
-    ]);
-    let Commands::Serve(args) = &multiple.command else {
-        panic!("expected serve command");
-    };
-    assert_eq!(args.campaign_runtime, ["alpha", "beta"]);
-    assert_eq!(
-        args.campaign_executor_socket,
-        [
-            PathBuf::from("/tmp/executor-alpha.sock"),
-            PathBuf::from("/tmp/executor-beta.sock")
-        ]
-    );
-    validate_serve_invocation(args).expect("two unique runtime pairs are valid");
-
-    for invalid in [
-        [
+    let multiple = parse_serve(build_argv(
+        &[&authority_base],
+        &[
             "--campaign-runtime",
             "alpha",
             "--campaign-executor-socket",
             "/tmp/executor-alpha.sock",
             "--campaign-runtime",
             "beta",
-        ]
-        .as_slice(),
+            "--campaign-executor-socket",
+            "/tmp/executor-beta.sock",
+        ],
+    ));
+    assert_eq!(multiple.campaign_runtime, ["alpha", "beta"]);
+    assert_eq!(
+        multiple.campaign_executor_socket,
         [
+            PathBuf::from("/tmp/executor-alpha.sock"),
+            PathBuf::from("/tmp/executor-beta.sock"),
+        ]
+    );
+    validate_serve_invocation(&multiple).expect("two unique runtime pairs are valid");
+
+    for invalid in [
+        &[
+            "--campaign-runtime",
+            "alpha",
+            "--campaign-executor-socket",
+            "/tmp/executor-alpha.sock",
+            "--campaign-runtime",
+            "beta",
+        ][..],
+        &[
             "--campaign-runtime",
             "alpha",
             "--campaign-executor-socket",
@@ -2551,152 +2463,58 @@ pub(super) fn cli_serve_campaign_profile_rejects_partial_or_invalid_input() {
             "alpha",
             "--campaign-executor-socket",
             "/tmp/executor-beta.sock",
-        ]
-        .as_slice(),
+        ][..],
+        &[
+            "--production-qemu",
+            "--campaign-runtime",
+            "alpha",
+            "--campaign-executor-socket",
+            "/tmp/executor-alpha.sock",
+            "--campaign-runtime",
+            "beta",
+            "--campaign-executor-socket",
+            "/tmp/executor-beta.sock",
+            "--campaign-packaged-executor",
+            "/tmp/executor-deployment.toml",
+        ][..],
     ] {
-        let mut argv = vec![
-            "crucible",
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
-            "--trusted-unauthenticated-bind",
-            "--campaign-socket",
-            "/tmp/campaign.sock",
-            "--campaign-state",
-            "/tmp/campaign-state",
-            "--campaign-policy",
-            "/tmp/campaign-policy",
-            "--campaign-component-authority",
-            "/tmp/component-authority",
-        ];
-        argv.extend_from_slice(invalid);
-        let cli = Cli::parse_from(argv);
-        let Commands::Serve(args) = &cli.command else {
-            panic!("expected serve command");
-        };
         assert!(matches!(
-            validate_serve_invocation(args),
+            validate_serve_invocation(&parse_serve(build_argv(&[&authority_base], invalid))),
             Err(CliError::Usage(_))
         ));
     }
 
-    let multiple_with_packaged_executor = Cli::parse_from([
-        "crucible",
-        "serve",
-        "--listen",
-        "127.0.0.1:0",
-        "--trusted-unauthenticated-bind",
-        "--production-qemu",
-        "--campaign-socket",
-        "/tmp/campaign.sock",
-        "--campaign-state",
-        "/tmp/campaign-state",
-        "--campaign-policy",
-        "/tmp/campaign-policy",
-        "--campaign-component-authority",
-        "/tmp/component-authority",
-        "--campaign-runtime",
-        "alpha",
-        "--campaign-executor-socket",
-        "/tmp/executor-alpha.sock",
-        "--campaign-runtime",
-        "beta",
-        "--campaign-executor-socket",
-        "/tmp/executor-beta.sock",
-        "--campaign-packaged-executor",
-        "/tmp/executor-deployment.toml",
-    ]);
-    let Commands::Serve(args) = &multiple_with_packaged_executor.command else {
-        panic!("expected serve command");
-    };
-    assert!(matches!(
-        validate_serve_invocation(args),
-        Err(CliError::Usage(_))
-    ));
-
-    let shared_packaged_executor = Cli::parse_from([
-        "crucible",
-        "serve",
-        "--listen",
-        "127.0.0.1:0",
-        "--trusted-unauthenticated-bind",
-        "--production-qemu",
-        "--campaign-socket",
-        "/tmp/campaign.sock",
-        "--campaign-state",
-        "/tmp/campaign-state",
-        "--campaign-policy",
-        "/tmp/campaign-policy",
-        "--campaign-component-authority",
-        "/tmp/component-authority",
-        "--campaign-runtime",
-        "beta",
-        "--campaign-executor-socket",
-        "/tmp/shared-executor.sock",
-        "--campaign-runtime",
-        "alpha",
-        "--campaign-executor-socket",
-        "/tmp/shared-executor.sock",
-        "--campaign-packaged-executor",
-        "/tmp/executor-deployment.toml",
-    ]);
-    let Commands::Serve(args) = &shared_packaged_executor.command else {
-        panic!("expected serve command");
-    };
-    validate_serve_invocation(args).expect("shared packaged executor invocation");
-
-    let discovered_packaged_executor = Cli::parse_from([
-        "crucible",
-        "serve",
-        "--listen",
-        "127.0.0.1:0",
-        "--trusted-unauthenticated-bind",
-        "--production-qemu",
-        "--campaign-socket",
-        "/tmp/campaign.sock",
-        "--campaign-state",
-        "/tmp/campaign-state",
-        "--campaign-policy",
-        "/tmp/campaign-policy",
-        "--campaign-component-authority",
-        "/tmp/component-authority",
-        "--campaign-runtime-all",
-        "--campaign-executor-socket",
-        "/tmp/shared-executor.sock",
-        "--campaign-packaged-executor",
-        "/tmp/executor-deployment.toml",
-    ]);
-    let Commands::Serve(args) = &discovered_packaged_executor.command else {
-        panic!("expected serve command");
-    };
-    assert!(args.campaign_runtime_all);
-    validate_serve_invocation(args).expect("automatic packaged runtime discovery");
-
-    assert!(
-        Cli::try_parse_from([
-            "crucible",
-            "serve",
-            "--listen",
-            "127.0.0.1:0",
+    validate_serve_invocation(&parse_serve(build_argv(
+        &[&authority_base],
+        &[
             "--production-qemu",
-            "--campaign-socket",
-            "/tmp/campaign.sock",
-            "--campaign-state",
-            "/tmp/campaign-state",
-            "--campaign-policy",
-            "/tmp/campaign-policy",
-            "--campaign-component-authority",
-            "/tmp/component-authority",
-            "--campaign-runtime-all",
+            "--campaign-runtime",
+            "beta",
+            "--campaign-executor-socket",
+            "/tmp/shared-executor.sock",
             "--campaign-runtime",
             "alpha",
             "--campaign-executor-socket",
             "/tmp/shared-executor.sock",
             "--campaign-packaged-executor",
             "/tmp/executor-deployment.toml",
-        ])
-        .is_err()
-    );
+        ],
+    )))
+    .expect("shared packaged executor invocation");
+
+    let discovered = parse_serve(build_argv(
+        &[&authority_base],
+        &[
+            "--production-qemu",
+            "--campaign-runtime-all",
+            "--campaign-executor-socket",
+            "/tmp/shared-executor.sock",
+            "--campaign-packaged-executor",
+            "/tmp/executor-deployment.toml",
+        ],
+    ));
+    assert!(discovered.campaign_runtime_all);
+    validate_serve_invocation(&discovered).expect("automatic packaged runtime discovery");
 }
 
 #[test]

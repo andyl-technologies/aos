@@ -26,6 +26,23 @@ where
         Self { service }
     }
 
+    fn checked_call<Resp>(
+        result: Result<Resp, S::Error>,
+        validate_failure: impl FnOnce(CampaignServiceFailure) -> Result<(), CampaignCodecError>,
+        validate_response: impl FnOnce(&Resp) -> Result<(), CampaignCodecError>,
+    ) -> Result<Resp, CampaignClientError> {
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                let failure = error.campaign_service_failure();
+                validate_failure(failure).map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
+                return Err(failure.into());
+            }
+        };
+        validate_response(&response).map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
+        Ok(response)
+    }
+
     /// Lists campaigns and validates exact response, order, cursor, and bounds.
     ///
     /// # Errors
@@ -36,20 +53,11 @@ where
         &self,
         request: &ListCampaignsRequest,
     ) -> Result<ListCampaignsResponse, CampaignClientError> {
-        let response = match self.service.list_campaigns(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_list_campaigns()
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.list_campaigns(request),
+            CampaignServiceFailure::validate_for_list_campaigns,
+            |response| response.validate_for(request),
+        )
     }
 
     /// Creates one campaign and validates exact response binding.
@@ -62,20 +70,11 @@ where
         &self,
         request: &CreateCampaignRequest,
     ) -> Result<CreateCampaignResponse, CampaignClientError> {
-        let response = match self.service.create_campaign(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_create_campaign()
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.create_campaign(request),
+            CampaignServiceFailure::validate_for_create_campaign,
+            |response| response.validate_for(request),
+        )
     }
 
     /// Derives one campaign and validates exact response binding.
@@ -88,20 +87,11 @@ where
         &self,
         request: &DeriveCampaignRequest,
     ) -> Result<DeriveCampaignResponse, CampaignClientError> {
-        let response = match self.service.derive_campaign(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_derive_campaign()
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.derive_campaign(request),
+            CampaignServiceFailure::validate_for_derive_campaign,
+            |response| response.validate_for(request),
+        )
     }
 
     /// Gets one campaign and validates exact response binding.
@@ -114,20 +104,11 @@ where
         &self,
         request: &GetCampaignRequest,
     ) -> Result<GetCampaignResponse, CampaignClientError> {
-        let response = match self.service.get_campaign(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_get_campaign()
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.get_campaign(request),
+            CampaignServiceFailure::validate_for_get_campaign,
+            |response| response.validate_for(request),
+        )
     }
 
     /// Gets one exact campaign status projection and validates response binding.
@@ -140,20 +121,11 @@ where
         &self,
         request: &GetCampaignStatusRequest,
     ) -> Result<GetCampaignStatusResponse, CampaignClientError> {
-        let response = match self.service.get_campaign_status(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_get_campaign_status(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.get_campaign_status(request),
+            |failure| failure.validate_for_get_campaign_status(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Gets one exact campaign report page and validates response binding.
@@ -166,20 +138,11 @@ where
         &self,
         request: &QueryCampaignReportRequest,
     ) -> Result<QueryCampaignReportResponse, CampaignClientError> {
-        let response = match self.service.query_campaign_report(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_query_campaign_report(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.query_campaign_report(request),
+            |failure| failure.validate_for_query_campaign_report(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Loads one exact named-history snapshot and validates response binding.
@@ -192,20 +155,11 @@ where
         &self,
         request: &GetCampaignSnapshotRequest,
     ) -> Result<GetCampaignSnapshotResponse, CampaignClientError> {
-        let response = match self.service.get_campaign_snapshot(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_get_campaign()
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.get_campaign_snapshot(request),
+            CampaignServiceFailure::validate_for_get_campaign,
+            |response| response.validate_for(request),
+        )
     }
 
     /// Watches one campaign through a coalesced snapshot cursor and validates
@@ -219,20 +173,11 @@ where
         &self,
         request: &WatchCampaignRequest,
     ) -> Result<WatchCampaignResponse, CampaignClientError> {
-        let response = match self.service.watch_campaign(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_watch_campaign()
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.watch_campaign(request),
+            CampaignServiceFailure::validate_for_watch_campaign,
+            |response| response.validate_for(request),
+        )
     }
 
     /// Queries one snapshot-bound graph page and validates exact response binding.
@@ -245,20 +190,11 @@ where
         &self,
         request: &QueryCampaignGraphRequest,
     ) -> Result<QueryCampaignGraphResponse, CampaignClientError> {
-        let response = match self.service.query_campaign_graph(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_query_campaign_graph(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.query_campaign_graph(request),
+            |failure| failure.validate_for_query_campaign_graph(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Gets one proof-bearing planner-ranking page and validates exact binding.
@@ -271,20 +207,11 @@ where
         &self,
         request: &GetCampaignPlannerRankingsRequest,
     ) -> Result<GetCampaignPlannerRankingsResponse, CampaignClientError> {
-        let response = match self.service.get_campaign_planner_rankings(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_get_campaign_planner_rankings(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.get_campaign_planner_rankings(request),
+            |failure| failure.validate_for_get_campaign_planner_rankings(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Gets one snapshot-bound graph object and validates its membership proof.
@@ -297,20 +224,11 @@ where
         &self,
         request: &GetCampaignGraphObjectRequest,
     ) -> Result<GetCampaignGraphObjectResponse, CampaignClientError> {
-        let response = match self.service.get_campaign_graph_object(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_get_campaign_graph_object(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.get_campaign_graph_object(request),
+            |failure| failure.validate_for_get_campaign_graph_object(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Queries one snapshot-bound choice page and validates both Merkle proofs.
@@ -323,20 +241,11 @@ where
         &self,
         request: &QueryCampaignChoicesRequest,
     ) -> Result<QueryCampaignChoicesResponse, CampaignClientError> {
-        let response = match self.service.query_campaign_choices(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_query_campaign_choices(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.query_campaign_choices(request),
+            |failure| failure.validate_for_query_campaign_choices(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Queries one request-local attempt page and validates both Merkle proofs.
@@ -349,20 +258,11 @@ where
         &self,
         request: &QueryCampaignRequestAttemptsRequest,
     ) -> Result<QueryCampaignRequestAttemptsResponse, CampaignClientError> {
-        let response = match self.service.query_campaign_request_attempts(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_query_campaign_request_attempts(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.query_campaign_request_attempts(request),
+            |failure| failure.validate_for_query_campaign_request_attempts(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Queries one snapshot-bound frontier page and validates both Merkle proofs.
@@ -375,20 +275,11 @@ where
         &self,
         request: &QueryCampaignFrontierRequest,
     ) -> Result<QueryCampaignFrontierResponse, CampaignClientError> {
-        let response = match self.service.query_campaign_frontier(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_query_campaign_frontier(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.query_campaign_frontier(request),
+            |failure| failure.validate_for_query_campaign_frontier(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Queries one snapshot-bound finding page and validates its Merkle proof.
@@ -401,20 +292,11 @@ where
         &self,
         request: &QueryCampaignFindingsRequest,
     ) -> Result<QueryCampaignFindingsResponse, CampaignClientError> {
-        let response = match self.service.query_campaign_findings(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_query_campaign_findings(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.query_campaign_findings(request),
+            |failure| failure.validate_for_query_campaign_findings(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Queries one finding's candidate occurrences and validates both Merkle proofs.
@@ -430,20 +312,11 @@ where
     where
         S: CampaignFindingOccurrenceService,
     {
-        let response = match self.service.query_campaign_finding_occurrences(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_query_campaign_finding_occurrences(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.query_campaign_finding_occurrences(request),
+            |failure| failure.validate_for_query_campaign_finding_occurrences(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Reads one retained candidate dependency and validates both Merkle proofs.
@@ -459,20 +332,13 @@ where
     where
         S: CampaignFindingOccurrenceService,
     {
-        let response = match self.service.get_campaign_finding_occurrence_object(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_get_campaign_finding_occurrence_object(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.get_campaign_finding_occurrence_object(request),
+            |failure| {
+                failure.validate_for_get_campaign_finding_occurrence_object(request.snapshot())
+            },
+            |response| response.validate_for(request),
+        )
     }
 
     /// Reads one candidate triage-replay storage segment and validates its basis.
@@ -488,23 +354,14 @@ where
     where
         S: CampaignFindingOccurrenceService,
     {
-        let response = match self
-            .service
-            .get_campaign_finding_triage_replay_segment(request)
-        {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_get_campaign_finding_triage_replay_segment(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service
+                .get_campaign_finding_triage_replay_segment(request),
+            |failure| {
+                failure.validate_for_get_campaign_finding_triage_replay_segment(request.snapshot())
+            },
+            |response| response.validate_for(request),
+        )
     }
 
     /// Reads one finding dependency and validates its exact Merkle membership.
@@ -517,20 +374,11 @@ where
         &self,
         request: &GetCampaignFindingObjectRequest,
     ) -> Result<GetCampaignFindingObjectResponse, CampaignClientError> {
-        let response = match self.service.get_campaign_finding_object(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_get_campaign_finding_object(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.get_campaign_finding_object(request),
+            |failure| failure.validate_for_get_campaign_finding_object(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Explains one attempt and validates its exact execution provenance.
@@ -544,20 +392,11 @@ where
         &self,
         request: &ExplainCampaignAttemptRequest,
     ) -> Result<ExplainCampaignAttemptResponse, CampaignClientError> {
-        let response = match self.service.explain_campaign_attempt(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_explain_campaign_attempt(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.explain_campaign_attempt(request),
+            |failure| failure.validate_for_explain_campaign_attempt(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Runs one authenticated savepoint action and validates request binding.
@@ -569,20 +408,11 @@ where
         &self,
         request: &CampaignSavepointRequest,
     ) -> Result<CampaignSavepointResponse, CampaignClientError> {
-        let response = match self.service.campaign_savepoint(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_query_campaign_graph(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(CampaignClientError::from(failure));
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.campaign_savepoint(request),
+            |failure| failure.validate_for_query_campaign_graph(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Reads one authenticated trace chunk and validates its owner and range.
@@ -595,20 +425,11 @@ where
         &self,
         request: &GetCampaignTraceChunkRequest,
     ) -> Result<GetCampaignTraceChunkResponse, CampaignClientError> {
-        let response = match self.service.get_campaign_trace_chunk(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_get_campaign_trace_chunk(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.get_campaign_trace_chunk(request),
+            |failure| failure.validate_for_get_campaign_trace_chunk(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Reads one branch request and validates its exact frontier membership.
@@ -621,20 +442,11 @@ where
         &self,
         request: &GetCampaignFrontierObjectRequest,
     ) -> Result<GetCampaignFrontierObjectResponse, CampaignClientError> {
-        let response = match self.service.get_campaign_frontier_object(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_get_campaign_frontier_object(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.get_campaign_frontier_object(request),
+            |failure| failure.validate_for_get_campaign_frontier_object(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Reads one choice dependency and validates its exact opportunity binding.
@@ -647,20 +459,11 @@ where
         &self,
         request: &GetCampaignChoiceObjectRequest,
     ) -> Result<GetCampaignChoiceObjectResponse, CampaignClientError> {
-        let response = match self.service.get_campaign_choice_object(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_get_campaign_choice_object(request.snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.get_campaign_choice_object(request),
+            |failure| failure.validate_for_get_campaign_choice_object(request.snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Applies one command and validates exact response binding.
@@ -673,20 +476,13 @@ where
         &self,
         request: &ApplyCampaignCommandRequest,
     ) -> Result<ApplyCampaignCommandResponse, CampaignClientError> {
-        let response = match self.service.apply_campaign_command(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_apply_campaign_command(request.command().expected_snapshot)
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.apply_campaign_command(request),
+            |failure| {
+                failure.validate_for_apply_campaign_command(request.command().expected_snapshot)
+            },
+            |response| response.validate_for(request),
+        )
     }
 
     /// Applies one semantic pin command and validates exact response binding.
@@ -699,20 +495,11 @@ where
         &self,
         request: &PinCampaignRequest,
     ) -> Result<PinCampaignResponse, CampaignClientError> {
-        let response = match self.service.pin_campaign(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_pin_campaign(request.command().expected_snapshot)
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.pin_campaign(request),
+            |failure| failure.validate_for_pin_campaign(request.command().expected_snapshot),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Submits one explicit discovery request and validates exact response binding.
@@ -725,20 +512,13 @@ where
         &self,
         request: &SubmitCampaignDiscoveryRequest,
     ) -> Result<SubmitCampaignDiscoveryResponse, CampaignClientError> {
-        let response = match self.service.submit_discovery_request(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_submit_discovery_request(request.command().expected_snapshot)
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.submit_discovery_request(request),
+            |failure| {
+                failure.validate_for_submit_discovery_request(request.command().expected_snapshot)
+            },
+            |response| response.validate_for(request),
+        )
     }
 
     /// Submits one branch request and validates exact response binding.
@@ -751,20 +531,11 @@ where
         &self,
         request: &SubmitCampaignBranchRequest,
     ) -> Result<SubmitCampaignBranchResponse, CampaignClientError> {
-        let response = match self.service.submit_branch_request(request) {
-            Ok(response) => response,
-            Err(error) => {
-                let failure = error.campaign_service_failure();
-                failure
-                    .validate_for_submit_branch_request(request.expected_snapshot())
-                    .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-                return Err(failure.into());
-            }
-        };
-        response
-            .validate_for(request)
-            .map_err(|_| CampaignServiceFailure::ProtocolViolation)?;
-        Ok(response)
+        Self::checked_call(
+            self.service.submit_branch_request(request),
+            |failure| failure.validate_for_submit_branch_request(request.expected_snapshot()),
+            |response| response.validate_for(request),
+        )
     }
 
     /// Returns the wrapped service adapter.

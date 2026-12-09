@@ -17,7 +17,7 @@
 //! mutation in the owning process during GC plan/apply inventory.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -761,14 +761,22 @@ fn read_selection(
     if metadata.len() > MAX_SELECTION_RECORD_BYTES {
         return Err(corrupt("selection-record-size"));
     }
-    let mut file =
-        File::open(path).map_err(|source| io_error("open-selection-record", path, source))?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    Read::by_ref(&mut file)
-        .take(MAX_SELECTION_RECORD_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|source| io_error("read-selection-record", path, source))?;
-    if bytes.len() as u64 != metadata.len() || bytes.len() as u64 > MAX_SELECTION_RECORD_BYTES {
+    let bytes = crate::anchored_fs::read_bounded_file(path, MAX_SELECTION_RECORD_BYTES).map_err(
+        |error| match error {
+            crate::anchored_fs::BoundedReadFileError::TooLarge => {
+                corrupt("selection-record-length-changed")
+            }
+            crate::anchored_fs::BoundedReadFileError::Io { stage, source } => {
+                let operation = match stage {
+                    crate::anchored_fs::BoundedReadStage::Open => "open-selection-record",
+                    crate::anchored_fs::BoundedReadStage::Stat => "stat-selection-record",
+                    crate::anchored_fs::BoundedReadStage::Read => "read-selection-record",
+                };
+                io_error(operation, path, source)
+            }
+        },
+    )?;
+    if bytes.len() as u64 != metadata.len() {
         return Err(corrupt("selection-record-length-changed"));
     }
     let selection = decode_selection(&bytes)?;
@@ -921,10 +929,7 @@ fn sync_record_parent(path: &Path) -> Result<(), ExactPinRetentionError> {
 }
 
 fn sync_directory(path: &Path, operation: &'static str) -> Result<(), ExactPinRetentionError> {
-    let directory = File::open(path).map_err(|source| io_error(operation, path, source))?;
-    directory
-        .sync_all()
-        .map_err(|source| io_error(operation, path, source))
+    crate::anchored_fs::sync_directory(path).map_err(|source| io_error(operation, path, source))
 }
 
 fn io_error(

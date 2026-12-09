@@ -747,21 +747,7 @@ fn usize_to_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-fn put_u16(output: &mut Vec<u8>, value: u16) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_u32(output: &mut Vec<u8>, value: u32) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_u64(output: &mut Vec<u8>, value: u64) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
-
-fn put_i64(output: &mut Vec<u8>, value: i64) {
-    output.extend_from_slice(&value.to_be_bytes());
-}
+use super::codec_util::{put_i64, put_u16, put_u32, put_u64};
 
 fn put_text(output: &mut Vec<u8>, value: &str) {
     put_u32(output, usize_to_u32(value.len()));

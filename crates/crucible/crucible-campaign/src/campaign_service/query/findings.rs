@@ -77,29 +77,13 @@ impl QueryCampaignFindingsRequest {
     pub const fn limit(&self) -> u32 {
         self.limit
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("query-campaign-findings", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded finding query.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "query-campaign-findings-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(QueryCampaignFindingsRequest, "query-campaign-findings");
+impl_canonical_service_message!(
+    QueryCampaignFindingsRequest,
+    "query-campaign-findings-request-encoded-bytes"
+);
 
 impl Canonical for QueryCampaignFindingsRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -195,22 +179,6 @@ impl QueryCampaignFindingsResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded finding response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "query-campaign-findings-response-encoded-bytes")
-    }
-
     fn validate_body_for(
         &self,
         request: &QueryCampaignFindingsRequest,
@@ -248,6 +216,11 @@ impl QueryCampaignFindingsResponse {
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    QueryCampaignFindingsResponse,
+    "query-campaign-findings-response-encoded-bytes"
+);
 
 impl Canonical for QueryCampaignFindingsResponse {
     fn encode(&self, encoder: &mut Encoder) {
@@ -441,29 +414,16 @@ impl GetCampaignFindingObjectRequest {
     pub const fn kind(&self) -> CampaignFindingObjectKind {
         self.kind
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("get-campaign-finding-object", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded finding-dependency request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-finding-object-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(
+    GetCampaignFindingObjectRequest,
+    "get-campaign-finding-object"
+);
+impl_canonical_service_message!(
+    GetCampaignFindingObjectRequest,
+    "get-campaign-finding-object-request-encoded-bytes"
+);
 
 impl Canonical for GetCampaignFindingObjectRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -557,22 +517,6 @@ impl GetCampaignFindingObjectResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded finding-dependency response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-finding-object-response-encoded-bytes")
-    }
-
     fn validate_body_for(
         &self,
         request: &GetCampaignFindingObjectRequest,
@@ -589,6 +533,11 @@ impl GetCampaignFindingObjectResponse {
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    GetCampaignFindingObjectResponse,
+    "get-campaign-finding-object-response-encoded-bytes"
+);
 
 impl Canonical for GetCampaignFindingObjectResponse {
     fn encode(&self, encoder: &mut Encoder) {

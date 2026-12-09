@@ -196,12 +196,39 @@ fn load_authenticated_bundle(input: &Path) -> Result<AuthenticatedFindingBundle,
     })
 }
 
+pub(super) fn chmod_private_dir(path: &Path) -> Result<(), CliError> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(CliError::Io)
+}
+
+pub(super) fn secure_directory(path: &Path) -> Result<(), CliError> {
+    std::fs::create_dir(path).map_err(CliError::Io)?;
+    chmod_private_dir(path)
+}
+
 fn private_bundle_tempdir() -> Result<tempfile::TempDir, CliError> {
     let directory = tempfile::tempdir().map_err(CliError::Io)?;
     // Tempdir mode follows host defaults; clamp it before writing guest assets or keys.
-    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-        .map_err(CliError::Io)?;
+    chmod_private_dir(directory.path())?;
     Ok(directory)
+}
+
+pub(super) fn lower_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        encoded.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        encoded.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    encoded
+}
+
+pub(super) fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Exports one retained finding through the existing authenticated triage ledger.
@@ -273,8 +300,7 @@ pub(crate) fn export_finding_bundle(
         plan.manifest_id()
     );
     let (output, ()) = write_new_bundle(&args.output, "finding bundle", |staged, _| {
-        std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o700))
-            .map_err(CliError::Io)?;
+        chmod_private_dir(staged)?;
         let archive = archive_repository(&staged.join("archive"));
         source
             .export_campaign_archive_to_repository(
@@ -408,68 +434,66 @@ fn render_export(
     report: &FindingBundleExportReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Json | OutputFormat::Jsonl => {
-            serde_json::to_string(report).map_err(|error| {
-                backend_error(format!(
-                    "finding bundle export report encoding failed: {error}"
-                ))
-            })
-        }
-        OutputFormat::Table => Ok(format!(
-            "output={} campaign={} snapshot={} finding={} archive={} {} native-signature-verified=true",
-            report.output,
-            report.campaign,
-            report.snapshot,
-            report.finding,
-            report.archive_manifest,
-            report.minimization.table_summary()
-        )),
-        OutputFormat::Markdown => Ok(format!(
-            "| Field | Value |\n| --- | --- |\n| output | `{}` |\n| campaign | `{}` |\n| snapshot | `{}` |\n| finding | `{}` |\n| archive manifest | `{}` |{}\n| native signature verified | true |",
-            report.output,
-            report.campaign,
-            report.snapshot,
-            report.finding,
-            report.archive_manifest,
-            report.minimization.markdown_rows()
-        )),
-    }
+    render_compact_structured(
+        report,
+        format,
+        "finding bundle export report encoding failed",
+        |human| match human {
+            OutputFormat::Table => Ok(format!(
+                "output={} campaign={} snapshot={} finding={} archive={} {} native-signature-verified=true",
+                report.output,
+                report.campaign,
+                report.snapshot,
+                report.finding,
+                report.archive_manifest,
+                report.minimization.table_summary()
+            )),
+            _ => Ok(format!(
+                "| Field | Value |\n| --- | --- |\n| output | `{}` |\n| campaign | `{}` |\n| snapshot | `{}` |\n| finding | `{}` |\n| archive manifest | `{}` |{}\n| native signature verified | true |",
+                report.output,
+                report.campaign,
+                report.snapshot,
+                report.finding,
+                report.archive_manifest,
+                report.minimization.markdown_rows()
+            )),
+        },
+    )
 }
 
 fn render_verification(
     report: &FindingBundleVerificationReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Json | OutputFormat::Jsonl => {
-            serde_json::to_string(report).map_err(|error| {
-                backend_error(format!(
-                    "finding bundle verification report encoding failed: {error}"
+    render_compact_structured(
+        report,
+        format,
+        "finding bundle verification report encoding failed",
+        |human| {
+            match human {
+            OutputFormat::Table => Ok(format!(
+                "native-signature-verified=true occurrence-count={} {} {}{}",
+                report.occurrence_count,
+                render_campaign_replay(&report.model_replay, human)?,
+                report.minimization.table_summary(),
+                report.exact_replay.as_ref().map_or(String::new(), |exact| format!(
+                    " exact-role={} exact-reproduced={} quanta={} frontier={}",
+                    exact.role, exact.reproduced, exact.completed_quanta, exact.frontier_ticks
                 ))
-            })
+            )),
+            _ => Ok(format!(
+                "{}\n| native signature verified | true |\n| occurrence count | {} |{}{}",
+                render_campaign_replay(&report.model_replay, human)?,
+                report.occurrence_count,
+                report.minimization.markdown_rows(),
+                report.exact_replay.as_ref().map_or(String::new(), |exact| format!(
+                    "\n| exact role | `{}` |\n| exact reproduced | {} |\n| exact quanta | {} |\n| exact frontier | {} |",
+                    exact.role, exact.reproduced, exact.completed_quanta, exact.frontier_ticks
+                ))
+            )),
         }
-        OutputFormat::Table => Ok(format!(
-            "native-signature-verified=true occurrence-count={} {} {}{}",
-            report.occurrence_count,
-            render_campaign_replay(&report.model_replay, format)?,
-            report.minimization.table_summary(),
-            report.exact_replay.as_ref().map_or(String::new(), |exact| format!(
-                " exact-role={} exact-reproduced={} quanta={} frontier={}",
-                exact.role, exact.reproduced, exact.completed_quanta, exact.frontier_ticks
-            ))
-        )),
-        OutputFormat::Markdown => Ok(format!(
-            "{}\n| native signature verified | true |\n| occurrence count | {} |{}{}",
-            render_campaign_replay(&report.model_replay, format)?,
-            report.occurrence_count,
-            report.minimization.markdown_rows(),
-            report.exact_replay.as_ref().map_or(String::new(), |exact| format!(
-                "\n| exact role | `{}` |\n| exact reproduced | {} |\n| exact quanta | {} |\n| exact frontier | {} |",
-                exact.role, exact.reproduced, exact.completed_quanta, exact.frontier_ticks
-            ))
-        )),
-    }
+        },
+    )
 }
 
 #[cfg(test)]

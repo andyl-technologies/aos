@@ -5,7 +5,6 @@ use super::*;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd as _;
 
-#[path = "hot_fork/isolation.rs"]
 mod isolation;
 
 trait HotForkHostContinuationTestExt {

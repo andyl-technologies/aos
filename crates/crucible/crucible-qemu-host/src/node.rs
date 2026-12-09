@@ -1005,5 +1005,4 @@ pub use test_support::hot_fork::{
 #[cfg(test)]
 // crucible-lint: allow panic-shortcut -- test assertions use panic shortcuts for fixture setup and failure localization.
 #[allow(clippy::expect_used, clippy::unwrap_used)]
-#[path = "node_tests.rs"]
 pub(crate) mod tests;

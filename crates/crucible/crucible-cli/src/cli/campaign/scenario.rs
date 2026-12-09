@@ -99,36 +99,31 @@ pub(super) fn render_campaign_scenario_compilation(
     report: &CampaignScenarioCompilationReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report).map_err(|error| {
-            backend_error(format!(
-                "campaign scenario compilation JSON encoding failed: {error}"
-            ))
-        }),
-        OutputFormat::Json => serde_json::to_string_pretty(report).map_err(|error| {
-            backend_error(format!(
-                "campaign scenario compilation JSON encoding failed: {error}"
-            ))
-        }),
-        OutputFormat::Table => Ok([
-            format!("{:<20} {}", "scenario", report.scenario),
-            format!("{:<20} {}", "scenario_artifact", report.scenario_artifact),
-            format!("{:<20} {}", "genesis", report.genesis),
-            format!("{:<20} {}", "genesis_artifact", report.genesis_artifact),
-            format!("{:<20} {}", "manifest", report.manifest),
-            format!("{:<20} {}", "directory", report.directory),
-        ]
-        .join("\n")),
-        OutputFormat::Markdown => Ok(format!(
-            "| Field | Value |\n| --- | --- |\n| scenario | {} |\n| scenario artifact | {} |\n| genesis | {} |\n| genesis artifact | {} |\n| manifest | {} |\n| directory | {} |",
-            report.scenario,
-            report.scenario_artifact,
-            report.genesis,
-            report.genesis_artifact,
-            report.manifest,
-            report.directory
-        )),
-    }
+    render_structured(
+        report,
+        format,
+        "campaign scenario compilation JSON encoding failed",
+        |human| match human {
+            OutputFormat::Table => Ok([
+                format!("{:<20} {}", "scenario", report.scenario),
+                format!("{:<20} {}", "scenario_artifact", report.scenario_artifact),
+                format!("{:<20} {}", "genesis", report.genesis),
+                format!("{:<20} {}", "genesis_artifact", report.genesis_artifact),
+                format!("{:<20} {}", "manifest", report.manifest),
+                format!("{:<20} {}", "directory", report.directory),
+            ]
+            .join("\n")),
+            _ => Ok(format!(
+                "| Field | Value |\n| --- | --- |\n| scenario | {} |\n| scenario artifact | {} |\n| genesis | {} |\n| genesis artifact | {} |\n| manifest | {} |\n| directory | {} |",
+                report.scenario,
+                report.scenario_artifact,
+                report.genesis,
+                report.genesis_artifact,
+                report.manifest,
+                report.directory
+            )),
+        },
+    )
 }
 
 fn validate_import_body_size(kind: &str, bytes: usize) -> Result<(), CliError> {

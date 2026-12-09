@@ -378,145 +378,207 @@ enum CampaignChoiceSelector {
     Tag(String),
 }
 
-pub(super) fn run_campaign_invocation(cli: &Cli, args: &CampaignArgs) -> Result<(), CliError> {
-    if let CampaignCommand::Fixture(fixture) = &args.command {
-        let rendered = match &fixture.fixture {
-            CampaignFixtureCommand::WorkedNetwork(worked) => {
-                let qemu_build = match (&worked.qemu, &worked.plugin) {
-                    (Some(qemu), Some(plugin)) => Some(
-                        crucible_daemon::packaged_qemu_identity::authenticated_qemu_build_id(
-                            qemu, plugin,
-                        )
-                        .map_err(|error| {
-                            usage_error(format!("invalid worked-network QEMU artifacts: {error}"))
-                        })?,
-                    ),
-                    (None, None) => None,
-                    _ => {
-                        return Err(usage_error(
-                            "worked-network QEMU and plugin must be supplied together",
-                        ));
-                    }
-                };
-                let report = generate_worked_network_fixture(
-                    &worked.output,
-                    worked.kernel.as_deref(),
-                    worked.root_image.as_deref(),
-                    qemu_build.as_deref(),
-                )?;
-                render_worked_network_fixture(&report, cli.output_format())?
+fn try_run_offline_campaign_command(
+    cli: &Cli,
+    command: &CampaignCommand,
+) -> Result<bool, CliError> {
+    let format = cli.output_format();
+    match command {
+        CampaignCommand::Fixture(fixture) => {
+            let rendered = match &fixture.fixture {
+                CampaignFixtureCommand::WorkedNetwork(worked) => {
+                    let qemu_build = match (&worked.qemu, &worked.plugin) {
+                        (Some(qemu), Some(plugin)) => Some(
+                            crucible_daemon::packaged_qemu_identity::authenticated_qemu_build_id(
+                                qemu, plugin,
+                            )
+                            .map_err(|error| {
+                                usage_error(format!(
+                                    "invalid worked-network QEMU artifacts: {error}"
+                                ))
+                            })?,
+                        ),
+                        (None, None) => None,
+                        _ => {
+                            return Err(usage_error(
+                                "worked-network QEMU and plugin must be supplied together",
+                            ));
+                        }
+                    };
+                    let report = generate_worked_network_fixture(
+                        &worked.output,
+                        worked.kernel.as_deref(),
+                        worked.root_image.as_deref(),
+                        qemu_build.as_deref(),
+                    )?;
+                    render_worked_network_fixture(&report, format)
+                }
+            };
+            print_rendered(rendered)?;
+        }
+        CampaignCommand::ValidateImport(validate) => {
+            let report = validate_campaign_import_manifests(&validate.manifests)?;
+            print_rendered(render_campaign_import_validation(&report, format))?;
+        }
+        CampaignCommand::Validate(validate) if validate.policy.is_some() => {
+            if let Some(policy) = validate.policy.as_deref() {
+                let report = validate_campaign_policy_file(policy)?;
+                print_rendered(render_campaign_validation(&report, format))?;
             }
-        };
-        println!("{rendered}");
-        return Ok(());
-    }
-    if let CampaignCommand::ValidateImport(validate) = &args.command {
-        let report = validate_campaign_import_manifests(&validate.manifests)?;
-        println!(
-            "{}",
-            render_campaign_import_validation(&report, cli.output_format())?
-        );
-        return Ok(());
-    }
-    if let CampaignCommand::Validate(validate) = &args.command
-        && let Some(policy) = validate.policy.as_deref()
-    {
-        let report = validate_campaign_policy_file(policy)?;
-        println!(
-            "{}",
-            render_campaign_validation(&report, cli.output_format())?
-        );
-        return Ok(());
-    }
-    if let CampaignCommand::Scenario(scenario) = &args.command {
-        let report = match &scenario.command {
-            CampaignScenarioCommand::Compile(compile) => {
-                compile_campaign_scenario(&compile.input, &compile.output)?
-            }
-        };
-        println!(
-            "{}",
-            render_campaign_scenario_compilation(&report, cli.output_format())?
-        );
-        return Ok(());
-    }
-    if let CampaignCommand::Configuration(configuration) = &args.command {
-        let report = match &configuration.command {
-            CampaignConfigurationCommand::Compile(compile) => compile_campaign_configuration(
+        }
+        CampaignCommand::Scenario(scenario) => {
+            let CampaignScenarioCommand::Compile(compile) = &scenario.command;
+            let report = compile_campaign_scenario(&compile.input, &compile.output)?;
+            print_rendered(render_campaign_scenario_compilation(&report, format))?;
+        }
+        CampaignCommand::Configuration(configuration) => {
+            let CampaignConfigurationCommand::Compile(compile) = &configuration.command;
+            let report = compile_campaign_configuration(
                 &compile.scenario,
                 &compile.schedule,
                 &compile.output,
-            )?,
-        };
-        println!(
-            "{}",
-            render_campaign_configuration_compilation(&report, cli.output_format())?
-        );
-        return Ok(());
-    }
-    if let CampaignCommand::Schedule(schedule) = &args.command {
-        let report = match &schedule.command {
-            CampaignScheduleCommand::Compile(compile) => {
-                compile_campaign_schedule(&compile.input, &compile.output)?
-            }
-        };
-        println!(
-            "{}",
-            render_campaign_schedule_compilation(&report, cli.output_format())?
-        );
-        return Ok(());
-    }
-    if let CampaignCommand::Policy(policy) = &args.command {
-        let report = match &policy.command {
-            CampaignPolicyCommand::Compile(compile) => compile_campaign_policy(
+            )?;
+            print_rendered(render_campaign_configuration_compilation(&report, format))?;
+        }
+        CampaignCommand::Schedule(schedule) => {
+            let CampaignScheduleCommand::Compile(compile) = &schedule.command;
+            let report = compile_campaign_schedule(&compile.input, &compile.output)?;
+            print_rendered(render_campaign_schedule_compilation(&report, format))?;
+        }
+        CampaignCommand::Policy(policy) => {
+            let CampaignPolicyCommand::Compile(compile) = &policy.command;
+            let report = compile_campaign_policy(
                 &compile.input,
                 compile.scenario.as_deref(),
                 &compile.output,
-            )?,
-        };
-        println!(
-            "{}",
-            render_campaign_policy_compilation(&report, cli.output_format())?
-        );
-        return Ok(());
-    }
-    if let CampaignCommand::Lineage(lineage) = &args.command {
-        let report = match &lineage.command {
-            CampaignLineageCommand::Compile(compile) => {
-                compile_campaign_lineage(&compile.input, &compile.output)?
-            }
-        };
-        println!(
-            "{}",
-            render_campaign_lineage_compilation(&report, cli.output_format())?
-        );
-        return Ok(());
-    }
-    if let CampaignCommand::Archive(archive) = &args.command {
-        println!("{}", run_campaign_archive(archive, cli.output_format())?);
-        return Ok(());
-    }
-    if let CampaignCommand::FindingBundle(bundle) = &args.command {
-        let report = match &bundle.command {
+            )?;
+            print_rendered(render_campaign_policy_compilation(&report, format))?;
+        }
+        CampaignCommand::Lineage(lineage) => {
+            let CampaignLineageCommand::Compile(compile) = &lineage.command;
+            let report = compile_campaign_lineage(&compile.input, &compile.output)?;
+            print_rendered(render_campaign_lineage_compilation(&report, format))?;
+        }
+        CampaignCommand::Archive(archive) => {
+            print_rendered(run_campaign_archive(archive, format))?;
+        }
+        CampaignCommand::FindingBundle(bundle) => match &bundle.command {
             CampaignFindingBundleCommand::Export(export) => {
-                export_finding_bundle(export, cli.output_format())?
+                print_rendered(export_finding_bundle(export, format))?;
             }
             CampaignFindingBundleCommand::Verify(verify) => {
-                verify_exported_finding(cli, verify, cli.output_format())?
+                print_rendered(verify_exported_finding(cli, verify, format))?;
             }
             CampaignFindingBundleCommand::Midpoint(midpoint) => {
                 run_finding_bundle_midpoint(cli, midpoint)?;
-                return Ok(());
             }
             CampaignFindingBundleCommand::ForkWrite(fork) => {
                 run_finding_bundle_fork_write(cli, fork)?;
-                return Ok(());
             }
             CampaignFindingBundleCommand::Branch(branch) => {
-                run_finding_bundle_branch(cli, branch, cli.output_format())?
+                print_rendered(run_finding_bundle_branch(cli, branch, format))?;
             }
+        },
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn run_campaign_debug_command(
+    cli: &Cli,
+    service: &LoopbackCampaignService,
+    principal: CampaignPrincipal,
+    debug: &CampaignDebugArgs,
+) -> Result<(), CliError> {
+    let campaign = CampaignName::new(&debug.name)
+        .map_err(|error| usage_error(format!("invalid campaign name: {error}")))?;
+    let snapshot = CampaignSnapshotId::parse(&debug.snapshot)
+        .map_err(|error| usage_error(format!("invalid campaign snapshot: {error}")))?;
+    let finding = crucible_campaign::FindingId::parse(&debug.finding)
+        .map_err(|error| usage_error(format!("invalid finding identity: {error}")))?;
+    let request = crucible_daemon::OpenCampaignDebugSessionRequest::new(
+        principal, campaign, snapshot, finding,
+    )
+    .map_err(|error| usage_error(format!("campaign debug request is invalid: {error}")))?;
+    let response = service
+        .open_campaign_debug_session(&request)
+        .map_err(|error| {
+            backend_error(format!("campaign debug session allocation failed: {error}"))
+        })?;
+    response
+        .validate_for(&request)
+        .map_err(|error| backend_error(format!("campaign debug response failed: {error}")))?;
+    let session = response.session();
+    let session_ref = format!(
+        "{}:{}:{}",
+        session.id.value,
+        session.epoch,
+        session.seed.to_hex()
+    );
+    if debug.writable && !cli.quiet {
+        println!(
+            "campaign-debug-source\tcheckpoint={}\tconfiguration={}\trole={:?}\tread_only=true\tsession={session_ref}",
+            response.checkpoint().to_text(),
+            response.configuration().to_hex(),
+            response.role(),
+        );
+    }
+    if debug.writable {
+        let fork_args = DebugArgs {
+            target: None,
+            session: Some(session_ref.clone()),
+            at: None,
+            at_event: None,
+            at_failure: false,
+            at_checkpoint: None,
+            node: Some(debug.node.clone()),
+            gdb_listen: None,
+            read_only: false,
+            allow_mutate: true,
+            checkpoint_stride: None,
+            record_transcript: None,
+            guest_idle_timeout: None,
+            verb: Some(DebugVerbArgs::ForkDebug),
         };
-        println!("{report}");
+        let fork_plan = plan_debug_invocation(cli, &fork_args)?;
+        run_remote_debug_relay(cli, &fork_plan)?;
+    }
+    if !cli.quiet {
+        let provenance = if debug.writable {
+            "\tprovenance=campaign-finding"
+        } else {
+            ""
+        };
+        println!(
+            "campaign-debug\tcheckpoint={}\tconfiguration={}\trole={:?}\tread_only={}{provenance}\tsession={session_ref}",
+            response.checkpoint().to_text(),
+            response.configuration().to_hex(),
+            response.role(),
+            !debug.writable,
+        );
+    }
+    let relay_args = DebugArgs {
+        target: None,
+        session: Some(session_ref),
+        at: None,
+        at_event: None,
+        at_failure: false,
+        at_checkpoint: None,
+        node: Some(debug.node.clone()),
+        gdb_listen: Some(debug.gdb_listen.clone()),
+        read_only: !debug.writable,
+        allow_mutate: debug.writable,
+        checkpoint_stride: None,
+        record_transcript: None,
+        guest_idle_timeout: None,
+        verb: Some(DebugVerbArgs::AttachGdb),
+    };
+    let plan = plan_debug_invocation(cli, &relay_args)?;
+    run_remote_debug_relay(cli, &plan)
+}
+
+pub(super) fn run_campaign_invocation(cli: &Cli, args: &CampaignArgs) -> Result<(), CliError> {
+    if try_run_offline_campaign_command(cli, &args.command)? {
         return Ok(());
     }
 
@@ -553,202 +615,67 @@ pub(super) fn run_campaign_invocation(cli: &Cli, args: &CampaignArgs) -> Result<
         LoopbackCampaignService::new(stream)
     }
     .map_err(|error| backend_error(format!("campaign transport setup failed: {error}")))?;
-    if matches!(args.command, CampaignCommand::Attach(_)) {
-        let Some(PreparedCampaignCommand::Attach(request)) = prepared.take() else {
-            return Err(backend_error(
-                "campaign runtime attachment was not prepared before connection",
-            ));
-        };
-        let response = service.attach_campaign_runtime(&request).map_err(|error| {
-            backend_error(format!("campaign runtime attachment failed: {error}"))
-        })?;
-        let report = CampaignRuntimeAttachmentReport {
-            schema: CAMPAIGN_RUNTIME_ATTACHMENT_REPORT_SCHEMA,
-            operation: "attach-runtime",
-            campaign: response.campaign().as_str().to_owned(),
-            request_digest: response.request_digest().to_hex(),
-            disposition: match response.disposition() {
-                CampaignRuntimeAttachmentDisposition::Attached => "attached",
-                CampaignRuntimeAttachmentDisposition::Replayed => "replayed",
-            },
-            attached_runtime_count: response.attached_runtime_count(),
-        };
-        println!(
-            "{}",
-            render_campaign_runtime_attachment(&report, cli.output_format())?
-        );
-        return Ok(());
-    }
-    if matches!(
-        args.command,
-        CampaignCommand::CaptureAttempt(_)
-            | CampaignCommand::CaptureStatus(_)
-            | CampaignCommand::SelectCapture(_)
-    ) {
-        let Some(PreparedCampaignCommand::Savepoint(request)) = prepared.take() else {
-            return Err(backend_error("campaign savepoint request was not prepared"));
-        };
-        let client = CampaignClient::new(service);
-        let report = query_campaign_savepoint(&client, &request)?;
-        println!(
-            "{}",
-            render_campaign_savepoint(&report, cli.output_format())?
-        );
-        return Ok(());
-    }
-    if let CampaignCommand::Triage(triage) = &args.command {
-        let client = CampaignClient::new(service);
-        let report = run_campaign_triage_invocation(cli, triage, &client, principal)?;
-        emit_triage_report(cli, &report);
-        return Ok(());
-    }
-    if let CampaignCommand::Debug(debug) = &args.command {
-        let campaign = CampaignName::new(&debug.name)
-            .map_err(|error| usage_error(format!("invalid campaign name: {error}")))?;
-        let snapshot = CampaignSnapshotId::parse(&debug.snapshot)
-            .map_err(|error| usage_error(format!("invalid campaign snapshot: {error}")))?;
-        let finding = crucible_campaign::FindingId::parse(&debug.finding)
-            .map_err(|error| usage_error(format!("invalid finding identity: {error}")))?;
-        let request = crucible_daemon::OpenCampaignDebugSessionRequest::new(
-            principal.clone(),
-            campaign,
-            snapshot,
-            finding,
-        )
-        .map_err(|error| usage_error(format!("campaign debug request is invalid: {error}")))?;
-        let response = service
-            .open_campaign_debug_session(&request)
-            .map_err(|error| {
-                backend_error(format!("campaign debug session allocation failed: {error}"))
-            })?;
-        response
-            .validate_for(&request)
-            .map_err(|error| backend_error(format!("campaign debug response failed: {error}")))?;
-        let session = response.session();
-        if debug.writable && !cli.quiet {
-            println!(
-                "campaign-debug-source\tcheckpoint={}\tconfiguration={}\trole={:?}\tread_only=true\tsession={}:{}:{}",
-                response.checkpoint().to_text(),
-                response.configuration().to_hex(),
-                response.role(),
-                session.id.value,
-                session.epoch,
-                session.seed.to_hex(),
-            );
-        }
-        if debug.writable {
-            let fork_args = DebugArgs {
-                target: None,
-                session: Some(format!(
-                    "{}:{}:{}",
-                    session.id.value,
-                    session.epoch,
-                    session.seed.to_hex()
-                )),
-                at: None,
-                at_event: None,
-                at_failure: false,
-                at_checkpoint: None,
-                node: Some(debug.node.clone()),
-                gdb_listen: None,
-                read_only: false,
-                allow_mutate: true,
-                checkpoint_stride: None,
-                record_transcript: None,
-                guest_idle_timeout: None,
-                verb: Some(DebugVerbArgs::ForkDebug),
+
+    let format = cli.output_format();
+    match &args.command {
+        CampaignCommand::Attach(_) => {
+            let Some(PreparedCampaignCommand::Attach(request)) = prepared.take() else {
+                return Err(backend_error(
+                    "campaign runtime attachment was not prepared before connection",
+                ));
             };
-            let fork_plan = plan_debug_invocation(cli, &fork_args)?;
-            run_remote_debug_relay(cli, &fork_plan)?;
+            let response = service.attach_campaign_runtime(&request).map_err(|error| {
+                backend_error(format!("campaign runtime attachment failed: {error}"))
+            })?;
+            let report = CampaignRuntimeAttachmentReport {
+                schema: CAMPAIGN_RUNTIME_ATTACHMENT_REPORT_SCHEMA,
+                operation: "attach-runtime",
+                campaign: response.campaign().as_str().to_owned(),
+                request_digest: response.request_digest().to_hex(),
+                disposition: match response.disposition() {
+                    CampaignRuntimeAttachmentDisposition::Attached => "attached",
+                    CampaignRuntimeAttachmentDisposition::Replayed => "replayed",
+                },
+                attached_runtime_count: response.attached_runtime_count(),
+            };
+            return print_rendered(render_campaign_runtime_attachment(&report, format));
         }
-        if !cli.quiet {
-            if debug.writable {
-                println!(
-                    "campaign-debug\tcheckpoint={}\tconfiguration={}\trole={:?}\tread_only=false\tprovenance=campaign-finding\tsession={}:{}:{}",
-                    response.checkpoint().to_text(),
-                    response.configuration().to_hex(),
-                    response.role(),
-                    session.id.value,
-                    session.epoch,
-                    session.seed.to_hex(),
-                );
-            } else {
-                println!(
-                    "campaign-debug\tcheckpoint={}\tconfiguration={}\trole={:?}\tread_only=true\tsession={}:{}:{}",
-                    response.checkpoint().to_text(),
-                    response.configuration().to_hex(),
-                    response.role(),
-                    session.id.value,
-                    session.epoch,
-                    session.seed.to_hex(),
-                );
-            }
+        CampaignCommand::CaptureAttempt(_)
+        | CampaignCommand::CaptureStatus(_)
+        | CampaignCommand::SelectCapture(_) => {
+            let Some(PreparedCampaignCommand::Savepoint(request)) = prepared.take() else {
+                return Err(backend_error("campaign savepoint request was not prepared"));
+            };
+            let client = CampaignClient::new(service);
+            let report = query_campaign_savepoint(&client, &request)?;
+            return print_rendered(render_campaign_savepoint(&report, format));
         }
-        let relay_args = DebugArgs {
-            target: None,
-            session: Some(format!(
-                "{}:{}:{}",
-                session.id.value,
-                session.epoch,
-                session.seed.to_hex()
-            )),
-            at: None,
-            at_event: None,
-            at_failure: false,
-            at_checkpoint: None,
-            node: Some(debug.node.clone()),
-            gdb_listen: Some(debug.gdb_listen.clone()),
-            read_only: !debug.writable,
-            allow_mutate: debug.writable,
-            checkpoint_stride: None,
-            record_transcript: None,
-            guest_idle_timeout: None,
-            verb: Some(DebugVerbArgs::AttachGdb),
-        };
-        let plan = plan_debug_invocation(cli, &relay_args)?;
-        return run_remote_debug_relay(cli, &plan);
+        CampaignCommand::Triage(triage) => {
+            let client = CampaignClient::new(service);
+            let report = run_campaign_triage_invocation(cli, triage, &client, principal)?;
+            emit_triage_report(cli, &report);
+            return Ok(());
+        }
+        CampaignCommand::Debug(debug) => {
+            return run_campaign_debug_command(cli, &service, principal, debug);
+        }
+        _ => {}
     }
+
     let client = CampaignClient::new(service);
     let rendered = match &args.command {
-        CampaignCommand::ValidateImport(_) => {
-            return Err(backend_error(
-                "offline campaign import validation reached the connected dispatch path",
-            ));
-        }
-        CampaignCommand::Validate(validate) => {
-            let report = query_campaign_validation(&client, principal, validate)?;
-            render_campaign_validation(&report, cli.output_format())?
-        }
-        CampaignCommand::Fixture(_) => {
-            return Err(backend_error(
-                "offline campaign fixture generation reached the connected dispatch path",
-            ));
-        }
-        CampaignCommand::Scenario(_)
-        | CampaignCommand::Configuration(_)
-        | CampaignCommand::Schedule(_)
-        | CampaignCommand::Policy(_)
-        | CampaignCommand::Lineage(_)
-        | CampaignCommand::Archive(_) => {
-            return Err(backend_error(
-                "offline campaign authoring reached the connected dispatch path",
-            ));
-        }
+        CampaignCommand::Validate(validate) => render_campaign_validation(
+            &query_campaign_validation(&client, principal, validate)?,
+            format,
+        ),
         CampaignCommand::Create(_) | CampaignCommand::Derive(_) => {
             let prepared = prepared.ok_or_else(|| {
                 backend_error("campaign acceptance command was not prepared before connection")
             })?;
-            let report = apply_campaign_acceptance(&client, prepared)?;
-            render_campaign_acceptance(&report, cli.output_format())?
+            render_campaign_acceptance(&apply_campaign_acceptance(&client, prepared)?, format)
         }
         CampaignCommand::List(list) => {
-            let report = query_campaign_list(&client, principal, list)?;
-            render_campaign_list(&report, cli.output_format())?
-        }
-        CampaignCommand::Attach(_) => {
-            return Err(backend_error(
-                "campaign runtime attachment reached semantic campaign dispatch",
-            ));
+            render_campaign_list(&query_campaign_list(&client, principal, list)?, format)
         }
         CampaignCommand::Branch(branch) => {
             let report = if !branch.selector.is_empty() {
@@ -758,90 +685,91 @@ pub(super) fn run_campaign_invocation(cli: &Cli, args: &CampaignArgs) -> Result<
             } else {
                 apply_campaign_direct_branch(&client, principal.clone(), branch)?
             };
-            render_campaign_acceptance(&report, cli.output_format())?
+            render_campaign_acceptance(&report, format)
         }
-        CampaignCommand::Status(_) | CampaignCommand::Watch(_) => {
-            let report = query_campaign_head(&client, principal, &args.command)?;
-            render_campaign_head(&report, cli.output_format())?
-        }
-        CampaignCommand::Report(_) => {
-            let report = query_campaign_report(&client, principal, &args.command)?;
-            render_campaign_report(&report, cli.output_format())?
-        }
-        CampaignCommand::Snapshot(_) | CampaignCommand::Compare(_) => {
-            let report = query_campaign_snapshot(&client, principal, &args.command)?;
-            render_campaign_snapshot(&report, cli.output_format())?
-        }
-        CampaignCommand::Explain(_) => {
-            let report = query_campaign_explanation(&client, principal, &args.command)?;
-            render_campaign_explanation(&report, cli.output_format())?
-        }
-        CampaignCommand::ExplainFinding(_) => {
-            let report = query_campaign_finding_explanation(&client, principal, &args.command)?;
-            render_campaign_finding_explanation(&report, cli.output_format())?
-        }
-        CampaignCommand::ExplainAttempt(_) => {
-            let report = query_campaign_attempt_explanation(&client, principal, &args.command)?;
-            render_campaign_attempt_explanation(&report, cli.output_format())?
-        }
-        CampaignCommand::CaptureAttempt(_)
-        | CampaignCommand::CaptureStatus(_)
-        | CampaignCommand::SelectCapture(_) => {
-            return Err(backend_error(
-                "campaign savepoint reached semantic dispatch",
-            ));
-        }
-        CampaignCommand::Rankings(_) => {
-            let report = query_campaign_rankings(&client, principal, &args.command)?;
-            render_campaign_rankings(&report, cli.output_format())?
-        }
-        CampaignCommand::RequestAttempts(request) => {
-            let report = query_campaign_request_attempts(&client, principal, request)?;
-            render_campaign_request_attempts(&report, cli.output_format())?
-        }
+        CampaignCommand::Status(_) | CampaignCommand::Watch(_) => render_campaign_head(
+            &query_campaign_head(&client, principal, &args.command)?,
+            format,
+        ),
+        CampaignCommand::Report(_) => render_campaign_report(
+            &query_campaign_report(&client, principal, &args.command)?,
+            format,
+        ),
+        CampaignCommand::Snapshot(_) | CampaignCommand::Compare(_) => render_campaign_snapshot(
+            &query_campaign_snapshot(&client, principal, &args.command)?,
+            format,
+        ),
+        CampaignCommand::Explain(_) => render_campaign_explanation(
+            &query_campaign_explanation(&client, principal, &args.command)?,
+            format,
+        ),
+        CampaignCommand::ExplainFinding(_) => render_campaign_finding_explanation(
+            &query_campaign_finding_explanation(&client, principal, &args.command)?,
+            format,
+        ),
+        CampaignCommand::ExplainAttempt(_) => render_campaign_attempt_explanation(
+            &query_campaign_attempt_explanation(&client, principal, &args.command)?,
+            format,
+        ),
+        CampaignCommand::Rankings(_) => render_campaign_rankings(
+            &query_campaign_rankings(&client, principal, &args.command)?,
+            format,
+        ),
+        CampaignCommand::RequestAttempts(request) => render_campaign_request_attempts(
+            &query_campaign_request_attempts(&client, principal, request)?,
+            format,
+        ),
         CampaignCommand::Graph(_)
         | CampaignCommand::Choices(_)
         | CampaignCommand::Frontier(_)
-        | CampaignCommand::Findings(_) => {
-            let report = query_campaign_page(&client, principal, &args.command)?;
-            render_campaign_page(&report, cli.output_format())?
-        }
+        | CampaignCommand::Findings(_) => render_campaign_page(
+            &query_campaign_page(&client, principal, &args.command)?,
+            format,
+        ),
         CampaignCommand::GraphObject(_)
         | CampaignCommand::ChoiceObject(_)
-        | CampaignCommand::FrontierObject(_) => {
-            let report = query_campaign_object(&client, principal, &args.command)?;
-            render_campaign_object(&report, cli.output_format())?
-        }
-        CampaignCommand::ChoiceValue(value) => {
-            let report = encode_campaign_choice_value(&client, principal, value)?;
-            render_campaign_choice_value(&report, cli.output_format())?
-        }
-        CampaignCommand::Replay(_) => {
-            let report = query_campaign_replay(cli, &client, principal, &args.command)?;
-            render_campaign_replay(&report, cli.output_format())?
-        }
-        CampaignCommand::FindingBundle(_) => {
+        | CampaignCommand::FrontierObject(_) => render_campaign_object(
+            &query_campaign_object(&client, principal, &args.command)?,
+            format,
+        ),
+        CampaignCommand::ChoiceValue(value) => render_campaign_choice_value(
+            &encode_campaign_choice_value(&client, principal, value)?,
+            format,
+        ),
+        CampaignCommand::Replay(_) => render_campaign_replay(
+            &query_campaign_replay(cli, &client, principal, &args.command)?,
+            format,
+        ),
+        CampaignCommand::Pin(_) | CampaignCommand::Unpin(_) => render_campaign_mutation(
+            &apply_campaign_pin(&client, principal, &args.command)?,
+            format,
+        ),
+        CampaignCommand::ValidateImport(_)
+        | CampaignCommand::Fixture(_)
+        | CampaignCommand::Scenario(_)
+        | CampaignCommand::Configuration(_)
+        | CampaignCommand::Schedule(_)
+        | CampaignCommand::Policy(_)
+        | CampaignCommand::Lineage(_)
+        | CampaignCommand::Archive(_)
+        | CampaignCommand::FindingBundle(_)
+        | CampaignCommand::Attach(_)
+        | CampaignCommand::CaptureAttempt(_)
+        | CampaignCommand::CaptureStatus(_)
+        | CampaignCommand::SelectCapture(_)
+        | CampaignCommand::Triage(_)
+        | CampaignCommand::Debug(_) => {
             return Err(backend_error(
-                "offline finding bundle operation reached connected campaign dispatch",
+                "non-semantic campaign command reached semantic dispatch",
             ));
         }
-        CampaignCommand::Debug(_) => {
-            return Err(backend_error(
-                "campaign debug allocation reached semantic campaign dispatch",
-            ));
-        }
-        CampaignCommand::Pin(_) | CampaignCommand::Unpin(_) => {
-            let report = apply_campaign_pin(&client, principal, &args.command)?;
-            render_campaign_mutation(&report, cli.output_format())?
-        }
-        _ => {
-            let report = apply_campaign_mutation(&client, principal, &args.command)?;
-            render_campaign_mutation(&report, cli.output_format())?
-        }
+        _ => render_campaign_mutation(
+            &apply_campaign_mutation(&client, principal, &args.command)?,
+            format,
+        ),
     };
 
-    println!("{rendered}");
-    Ok(())
+    print_rendered(rendered)
 }
 
 #[path = "campaign/branch.rs"]

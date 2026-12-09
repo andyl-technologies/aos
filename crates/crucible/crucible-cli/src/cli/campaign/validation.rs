@@ -103,16 +103,15 @@ pub(super) fn render_campaign_validation(
     report: &CampaignValidationReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report).map_err(|error| {
-            backend_error(format!("campaign validation JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Json => serde_json::to_string_pretty(report).map_err(|error| {
-            backend_error(format!("campaign validation JSON encoding failed: {error}"))
-        }),
-        OutputFormat::Table => Ok(render_campaign_validation_table(report)),
-        OutputFormat::Markdown => Ok(render_campaign_validation_markdown(report)),
-    }
+    render_structured(
+        report,
+        format,
+        "campaign validation JSON encoding failed",
+        |human| match human {
+            OutputFormat::Table => Ok(render_campaign_validation_table(report)),
+            _ => Ok(render_campaign_validation_markdown(report)),
+        },
+    )
 }
 
 fn render_campaign_validation_table(report: &CampaignValidationReport) -> String {

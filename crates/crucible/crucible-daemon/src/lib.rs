@@ -138,6 +138,7 @@ pub mod hot_checkpoint_manager;
 mod hot_checkpoint_pool;
 #[cfg(target_os = "linux")]
 pub mod hot_checkpoint_retention;
+mod loopback_framing;
 #[cfg(target_os = "linux")]
 mod managed_qemu_hot_fork_source_world_pool;
 mod owned_advisory_lock;

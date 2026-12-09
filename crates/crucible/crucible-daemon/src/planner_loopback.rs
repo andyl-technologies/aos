@@ -13,22 +13,25 @@
 //! pinning a local component handler. Any protocol, service, or I/O error
 //! poisons the connection by shutting down both stream directions.
 
-use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crucible_campaign::{
     CampaignCodecError, MAX_PLANNER_COMPONENT_MESSAGE_BYTES, PlannerRequest, PlannerResponse,
     PlannerService,
 };
 
+use crate::loopback_framing::{self, DEFAULT_LOOPBACK_TIMEOUT, FrameError, FrameSpec};
+
 const FRAME_MAGIC: &[u8; 8] = b"CRUCPL01";
-const FRAME_HEADER_BYTES: usize = 16;
+const PLANNER_FRAME_SPEC: FrameSpec = FrameSpec {
+    magic: FRAME_MAGIC,
+    max_body_bytes: MAX_PLANNER_COMPONENT_MESSAGE_BYTES,
+    label: "planner",
+};
 const PLANNER_REQUEST_KIND: u8 = 1;
 const PLANNER_SUBMISSION_KIND: u8 = 2;
-const DEFAULT_LOOPBACK_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_LOOPBACK_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// Finite read/write deadlines for one loopback planner exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,13 +48,7 @@ impl LoopbackPlannerTimeouts {
     /// Returns [`LoopbackPlannerProtocolError::InvalidTimeout`] when either
     /// duration is zero or exceeds one hour.
     pub fn new(read: Duration, write: Duration) -> Result<Self, LoopbackPlannerProtocolError> {
-        if read.is_zero()
-            || write.is_zero()
-            || read > MAX_LOOPBACK_TIMEOUT
-            || write > MAX_LOOPBACK_TIMEOUT
-        {
-            return Err(LoopbackPlannerProtocolError::InvalidTimeout);
-        }
+        loopback_framing::validate_timeouts(read, write)?;
         Ok(Self { read, write })
     }
 
@@ -216,6 +213,21 @@ pub enum LoopbackPlannerProtocolError {
     },
 }
 
+impl From<FrameError> for LoopbackPlannerProtocolError {
+    fn from(error: FrameError) -> Self {
+        match error {
+            FrameError::Io(error) => Self::Io(error),
+            FrameError::InvalidTimeout => Self::InvalidTimeout,
+            FrameError::ConnectionClosed => std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "planner loopback peer closed a partial frame",
+            )
+            .into(),
+            FrameError::InvalidFrame { reason } => Self::InvalidFrame { reason },
+        }
+    }
+}
+
 /// Failure while serving one loopback planner exchange.
 #[derive(Debug, thiserror::Error)]
 pub enum LoopbackPlannerServerError<E> {
@@ -237,16 +249,7 @@ fn configure_stream(
     stream: &UnixStream,
     timeouts: LoopbackPlannerTimeouts,
 ) -> Result<(), LoopbackPlannerProtocolError> {
-    if timeouts.read.is_zero()
-        || timeouts.write.is_zero()
-        || timeouts.read > MAX_LOOPBACK_TIMEOUT
-        || timeouts.write > MAX_LOOPBACK_TIMEOUT
-    {
-        return Err(LoopbackPlannerProtocolError::InvalidTimeout);
-    }
-    stream.set_read_timeout(Some(timeouts.read))?;
-    stream.set_write_timeout(Some(timeouts.write))?;
-    Ok(())
+    loopback_framing::configure_stream(stream, timeouts.read, timeouts.write).map_err(Into::into)
 }
 
 fn write_frame(
@@ -255,23 +258,8 @@ fn write_frame(
     body: &[u8],
     timeout: Duration,
 ) -> Result<(), LoopbackPlannerProtocolError> {
-    if body.len() > MAX_PLANNER_COMPONENT_MESSAGE_BYTES {
-        return Err(LoopbackPlannerProtocolError::InvalidFrame {
-            reason: "component-message-too-large",
-        });
-    }
-    let length =
-        u32::try_from(body.len()).map_err(|_| LoopbackPlannerProtocolError::InvalidFrame {
-            reason: "component-message-length-overflow",
-        })?;
-    let mut header = [0_u8; FRAME_HEADER_BYTES];
-    header[..FRAME_MAGIC.len()].copy_from_slice(FRAME_MAGIC);
-    header[8] = kind;
-    header[12..].copy_from_slice(&length.to_be_bytes());
-    let deadline = operation_deadline(timeout)?;
-    write_all_until(stream, &header, deadline)?;
-    write_all_until(stream, body, deadline)?;
-    Ok(())
+    loopback_framing::write_frame(stream, &PLANNER_FRAME_SPEC, kind, body, timeout)
+        .map_err(Into::into)
 }
 
 fn read_frame(
@@ -279,110 +267,14 @@ fn read_frame(
     expected_kind: u8,
     timeout: Duration,
 ) -> Result<Vec<u8>, LoopbackPlannerProtocolError> {
-    let mut header = [0_u8; FRAME_HEADER_BYTES];
-    let deadline = operation_deadline(timeout)?;
-    read_exact_until(stream, &mut header, deadline)?;
-    if &header[..FRAME_MAGIC.len()] != FRAME_MAGIC {
-        return Err(LoopbackPlannerProtocolError::InvalidFrame {
-            reason: "unsupported-frame-version",
-        });
-    }
-    if header[8] != expected_kind {
-        return Err(LoopbackPlannerProtocolError::InvalidFrame {
-            reason: "unexpected-message-kind",
-        });
-    }
-    if header[9..12] != [0; 3] {
-        return Err(LoopbackPlannerProtocolError::InvalidFrame {
-            reason: "nonzero-reserved-bits",
-        });
-    }
-    let length = u32::from_be_bytes(header[12..].try_into().map_err(|_| {
-        LoopbackPlannerProtocolError::InvalidFrame {
-            reason: "invalid-length-field",
-        }
-    })?) as usize;
-    if length > MAX_PLANNER_COMPONENT_MESSAGE_BYTES {
-        return Err(LoopbackPlannerProtocolError::InvalidFrame {
-            reason: "component-message-too-large",
-        });
-    }
-    let mut body = vec![0; length];
-    read_exact_until(stream, &mut body, deadline)?;
-    Ok(body)
-}
-
-fn operation_deadline(timeout: Duration) -> Result<Instant, LoopbackPlannerProtocolError> {
-    if timeout.is_zero() || timeout > MAX_LOOPBACK_TIMEOUT {
-        return Err(LoopbackPlannerProtocolError::InvalidTimeout);
-    }
-    transport_now()
-        .checked_add(timeout)
-        .ok_or(LoopbackPlannerProtocolError::InvalidTimeout)
-}
-
-fn read_exact_until(
-    stream: &mut UnixStream,
-    buffer: &mut [u8],
-    deadline: Instant,
-) -> Result<(), LoopbackPlannerProtocolError> {
-    let mut offset = 0;
-    while offset < buffer.len() {
-        let remaining = deadline
-            .checked_duration_since(transport_now())
-            .ok_or_else(timeout_io_error)?;
-        stream.set_read_timeout(Some(remaining))?;
-        match stream.read(&mut buffer[offset..]) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "planner loopback peer closed a partial frame",
-                )
-                .into());
-            }
-            Ok(count) => offset += count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-fn write_all_until(
-    stream: &mut UnixStream,
-    buffer: &[u8],
-    deadline: Instant,
-) -> Result<(), LoopbackPlannerProtocolError> {
-    let mut offset = 0;
-    while offset < buffer.len() {
-        let remaining = deadline
-            .checked_duration_since(transport_now())
-            .ok_or_else(timeout_io_error)?;
-        stream.set_write_timeout(Some(remaining))?;
-        match stream.write(&buffer[offset..]) {
-            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
-            Ok(count) => offset += count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-fn timeout_io_error() -> LoopbackPlannerProtocolError {
-    std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        "planner loopback absolute operation deadline elapsed",
+    loopback_framing::read_frame_exact_kind(
+        stream,
+        &PLANNER_FRAME_SPEC,
+        expected_kind,
+        timeout,
+        false,
     )
-    .into()
-}
-
-// Monotonic transport time bounds only operational socket blocking and never
-// enters planner input, output, or deterministic fuel accounting.
-// crucible-lint: allow clippy-disallowed-method -- the bounded host operation is operational only and cannot enter modeled state.
-#[allow(clippy::disallowed_methods)]
-fn transport_now() -> Instant {
-    Instant::now()
+    .map_err(Into::into)
 }
 
 #[cfg(test)]

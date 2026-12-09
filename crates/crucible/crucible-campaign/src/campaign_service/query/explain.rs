@@ -61,29 +61,13 @@ impl ExplainCampaignAttemptRequest {
     pub const fn attempt(&self) -> AttemptId {
         self.attempt
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("explain-campaign-attempt", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded attempt-explanation request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "explain-campaign-attempt-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(ExplainCampaignAttemptRequest, "explain-campaign-attempt");
+impl_canonical_service_message!(
+    ExplainCampaignAttemptRequest,
+    "explain-campaign-attempt-request-encoded-bytes"
+);
 
 impl Canonical for ExplainCampaignAttemptRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -244,22 +228,6 @@ impl ExplainCampaignAttemptResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded attempt-explanation response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "explain-campaign-attempt-response-encoded-bytes")
-    }
-
     fn validate_body_for(
         &self,
         request: &ExplainCampaignAttemptRequest,
@@ -412,6 +380,11 @@ impl ExplainCampaignAttemptResponse {
         }
     }
 }
+
+impl_canonical_service_message!(
+    ExplainCampaignAttemptResponse,
+    "explain-campaign-attempt-response-encoded-bytes"
+);
 
 impl Canonical for ExplainCampaignAttemptResponse {
     fn encode(&self, encoder: &mut Encoder) {

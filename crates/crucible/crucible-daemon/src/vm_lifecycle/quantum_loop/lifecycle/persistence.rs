@@ -169,11 +169,9 @@ pub(in crate::vm_lifecycle) fn persist_run_state_atomic(
     let parent = path.parent().ok_or_else(|| DurableRunStateError::Invalid {
         message: format!("durable state path {} has no parent", path.display()),
     })?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| DurableRunStateError::Invalid {
-            message: format!("flush durable state directory: {error}"),
-        })?;
+    crate::anchored_fs::sync_directory(parent).map_err(|error| DurableRunStateError::Invalid {
+        message: format!("flush durable state directory: {error}"),
+    })?;
     Ok(encoding.capacity())
 }
 
@@ -547,11 +545,11 @@ impl ProductionVmLifecycleLoop {
                 self.authority.lifecycle_persistence.path.display()
             ),
         })?;
-        File::open(self.authority._run_directory.path())
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| SchedulerError::BoundaryViolation {
+        crate::anchored_fs::sync_directory(self.authority._run_directory.path()).map_err(|error| {
+            SchedulerError::BoundaryViolation {
                 message: format!("flush lifecycle journal directory: {error}"),
-            })
+            }
+        })
     }
 }
 

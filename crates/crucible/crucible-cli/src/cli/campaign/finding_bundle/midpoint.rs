@@ -1,6 +1,5 @@
 //! Private read-only exact midpoint and retained evidence from one bundle.
 
-use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -388,26 +387,13 @@ fn midpoint_report(
     }))
 }
 
-fn lower_hex(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
-}
-
 pub(super) fn print_midpoint_report(report: &Value, format: OutputFormat) -> Result<(), CliError> {
-    match format {
-        OutputFormat::Json | OutputFormat::Jsonl => {
-            println!(
-                "{}",
-                serde_json::to_string(report).map_err(|error| {
-                    backend_error(format!("finding midpoint report encoding failed: {error}"))
-                })?
-            );
-        }
-        OutputFormat::Table | OutputFormat::Markdown => {
-            println!(
+    print_rendered(render_compact_structured(
+        report,
+        format,
+        "finding midpoint report encoding failed",
+        |_| {
+            Ok(format!(
                 "finding-midpoint checkpoint={} role={} configuration={} read-only={} branch={} selection={} failure={}",
                 report["checkpoint"],
                 report["checkpoint_role"],
@@ -416,9 +402,9 @@ pub(super) fn print_midpoint_report(report: &Value, format: OutputFormat) -> Res
                 report["branch_classification"],
                 report["selection_sequence"],
                 report["failure_detail"],
-            );
-        }
-    }
+            ))
+        },
+    ))?;
     std::io::stdout().flush().map_err(CliError::Io)
 }
 

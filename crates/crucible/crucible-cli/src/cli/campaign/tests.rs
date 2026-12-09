@@ -12,16 +12,128 @@ use super::*;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crucible_campaign::*;
 use crucible_store::content_store::{ContentId, MemoryBlobBackend, ObjectKind};
 
-#[derive(Clone, Copy)]
-struct FixedHeadService;
+type StubHandler<S, Req, Resp, E> = Box<dyn Fn(&S, &Req) -> Result<Resp, E>>;
 
-struct StatusSequenceService {
+macro_rules! stub {
+    ($handler:expr) => {
+        Some(Box::new($handler))
+    };
+}
+
+macro_rules! define_stub_campaign_service {
+    (
+        campaign {
+            $(fn $op:ident($req:ty) -> $resp:ty;)*
+        }
+        occurrences {
+            $(fn $occ_op:ident($occ_req:ty) -> $occ_resp:ty;)*
+        }
+    ) => {
+        struct StubCampaignService<E, S = ()> {
+            state: S,
+            $($op: Option<StubHandler<S, $req, $resp, E>>,)*
+            $($occ_op: Option<StubHandler<S, $occ_req, $occ_resp, E>>,)*
+        }
+
+        impl<E, S> StubCampaignService<E, S> {
+            fn new(state: S) -> Self {
+                Self {
+                    state,
+                    $($op: None,)*
+                    $($occ_op: None,)*
+                }
+            }
+        }
+
+        impl<E, S> Deref for StubCampaignService<E, S> {
+            type Target = S;
+
+            fn deref(&self) -> &Self::Target {
+                &self.state
+            }
+        }
+
+        impl<E, S> DerefMut for StubCampaignService<E, S> {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.state
+            }
+        }
+
+        impl<E, S> CampaignService for StubCampaignService<E, S> {
+            type Error = E;
+
+            $(
+                fn $op(&self, request: &$req) -> Result<$resp, Self::Error> {
+                    match &self.$op {
+                        Some(handler) => handler(&self.state, request),
+                        None => unreachable!(concat!(
+                            stringify!($op),
+                            " is not configured on this StubCampaignService"
+                        )),
+                    }
+                }
+            )*
+        }
+
+        impl<E, S> CampaignFindingOccurrenceService for StubCampaignService<E, S> {
+            $(
+                fn $occ_op(&self, request: &$occ_req) -> Result<$occ_resp, Self::Error> {
+                    match &self.$occ_op {
+                        Some(handler) => handler(&self.state, request),
+                        None => unreachable!(concat!(
+                            stringify!($occ_op),
+                            " is not configured on this StubCampaignService"
+                        )),
+                    }
+                }
+            )*
+        }
+    };
+}
+
+define_stub_campaign_service! {
+    campaign {
+        fn campaign_savepoint(CampaignSavepointRequest) -> CampaignSavepointResponse;
+        fn list_campaigns(ListCampaignsRequest) -> ListCampaignsResponse;
+        fn create_campaign(CreateCampaignRequest) -> CreateCampaignResponse;
+        fn derive_campaign(DeriveCampaignRequest) -> DeriveCampaignResponse;
+        fn get_campaign(GetCampaignRequest) -> GetCampaignResponse;
+        fn get_campaign_status(GetCampaignStatusRequest) -> GetCampaignStatusResponse;
+        fn query_campaign_report(QueryCampaignReportRequest) -> QueryCampaignReportResponse;
+        fn get_campaign_snapshot(GetCampaignSnapshotRequest) -> GetCampaignSnapshotResponse;
+        fn watch_campaign(WatchCampaignRequest) -> WatchCampaignResponse;
+        fn query_campaign_graph(QueryCampaignGraphRequest) -> QueryCampaignGraphResponse;
+        fn query_campaign_findings(QueryCampaignFindingsRequest) -> QueryCampaignFindingsResponse;
+        fn get_campaign_finding_object(GetCampaignFindingObjectRequest) -> GetCampaignFindingObjectResponse;
+        fn explain_campaign_attempt(ExplainCampaignAttemptRequest) -> ExplainCampaignAttemptResponse;
+        fn get_campaign_trace_chunk(GetCampaignTraceChunkRequest) -> GetCampaignTraceChunkResponse;
+        fn query_campaign_request_attempts(QueryCampaignRequestAttemptsRequest) -> QueryCampaignRequestAttemptsResponse;
+        fn get_campaign_planner_rankings(GetCampaignPlannerRankingsRequest) -> GetCampaignPlannerRankingsResponse;
+        fn get_campaign_graph_object(GetCampaignGraphObjectRequest) -> GetCampaignGraphObjectResponse;
+        fn query_campaign_choices(QueryCampaignChoicesRequest) -> QueryCampaignChoicesResponse;
+        fn query_campaign_frontier(QueryCampaignFrontierRequest) -> QueryCampaignFrontierResponse;
+        fn get_campaign_frontier_object(GetCampaignFrontierObjectRequest) -> GetCampaignFrontierObjectResponse;
+        fn get_campaign_choice_object(GetCampaignChoiceObjectRequest) -> GetCampaignChoiceObjectResponse;
+        fn apply_campaign_command(ApplyCampaignCommandRequest) -> ApplyCampaignCommandResponse;
+        fn pin_campaign(PinCampaignRequest) -> PinCampaignResponse;
+        fn submit_branch_request(SubmitCampaignBranchRequest) -> SubmitCampaignBranchResponse;
+        fn submit_discovery_request(SubmitCampaignDiscoveryRequest) -> SubmitCampaignDiscoveryResponse;
+    }
+    occurrences {
+        fn query_campaign_finding_occurrences(QueryCampaignFindingOccurrencesRequest) -> QueryCampaignFindingOccurrencesResponse;
+        fn get_campaign_finding_occurrence_object(GetCampaignFindingOccurrenceObjectRequest) -> GetCampaignFindingOccurrenceObjectResponse;
+        fn get_campaign_finding_triage_replay_segment(GetCampaignFindingTriageReplaySegmentRequest) -> GetCampaignFindingTriageReplaySegmentResponse;
+    }
+}
+
+struct StatusSequenceState {
     calls: Arc<StatusSequenceCalls>,
     stale_statuses: usize,
     terminal_failure: Option<CampaignServiceFailure>,
@@ -33,17 +145,7 @@ struct StatusSequenceCalls {
     status: AtomicUsize,
 }
 
-macro_rules! unreachable_status_sequence_operations {
-    ($(fn $name:ident($request:ty) -> $response:ty;)*) => {
-        $(
-            fn $name(&self, _request: &$request) -> Result<$response, Self::Error> {
-                unreachable!(concat!(stringify!($name), " is not used by the status retry fixture"))
-            }
-        )*
-    };
-}
-
-struct GraphPageService {
+struct GraphPageFixture {
     map: MerkleMap,
     root: ContentId,
     snapshot: CampaignSnapshot,
@@ -68,40 +170,12 @@ struct GraphPageService {
     attempt_proposal: Proposal,
 }
 
+type GraphPageService = StubCampaignService<Infallible, GraphPageFixture>;
+
 fn budget_ledger(label: &str) -> CampaignBudgetLedgerId {
     CampaignBudgetLedgerId::parse(&fixture_record_id(CampaignRecordKind::BudgetLedger, label))
         .expect("current budget-ledger ID")
 }
-
-macro_rules! impl_unused_finding_occurrence_service {
-    ($service:ty) => {
-        impl CampaignFindingOccurrenceService for $service {
-            fn query_campaign_finding_occurrences(
-                &self,
-                _request: &QueryCampaignFindingOccurrencesRequest,
-            ) -> Result<QueryCampaignFindingOccurrencesResponse, Self::Error> {
-                unreachable!("unused campaign finding occurrence query")
-            }
-
-            fn get_campaign_finding_occurrence_object(
-                &self,
-                _request: &GetCampaignFindingOccurrenceObjectRequest,
-            ) -> Result<GetCampaignFindingOccurrenceObjectResponse, Self::Error> {
-                unreachable!("unused campaign finding occurrence object query")
-            }
-
-            fn get_campaign_finding_triage_replay_segment(
-                &self,
-                _request: &GetCampaignFindingTriageReplaySegmentRequest,
-            ) -> Result<GetCampaignFindingTriageReplaySegmentResponse, Self::Error> {
-                unreachable!("unused campaign finding triage replay segment query")
-            }
-        }
-    };
-}
-
-impl_unused_finding_occurrence_service!(FixedHeadService);
-impl_unused_finding_occurrence_service!(GraphPageService);
 
 fn fixed_branch_response(
     request: &SubmitCampaignBranchRequest,
@@ -176,742 +250,366 @@ fn fixed_branch_response(
     .expect("fixed branch response")
 }
 
-impl CampaignService for FixedHeadService {
-    type Error = Infallible;
-
-    fn campaign_savepoint(
-        &self,
-        _request: &crucible_campaign::CampaignSavepointRequest,
-    ) -> Result<crucible_campaign::CampaignSavepointResponse, Self::Error> {
-        panic!("savepoint is not used by this fixed test service")
-    }
-
-    fn list_campaigns(
-        &self,
-        request: &crucible_campaign::ListCampaignsRequest,
-    ) -> Result<crucible_campaign::ListCampaignsResponse, Self::Error> {
-        let (name, next_after) = match request.after().map(CampaignName::as_str) {
-            None => ("alpha", Some(CampaignName::new("alpha").expect("cursor"))),
-            Some("alpha") => ("middle", None),
-            _ => {
-                return Ok(crucible_campaign::ListCampaignsResponse::new(
-                    request,
-                    Vec::new(),
-                    None,
-                    0,
-                )
-                .expect("empty list response"));
-            }
-        };
-        Ok(crucible_campaign::ListCampaignsResponse::new(
-            request,
-            vec![crucible_campaign::CampaignListEntry::new(
-                CampaignName::new(name).expect("campaign name"),
-                snapshot(name),
-                lineage("lineage"),
-                policy("policy"),
-                CampaignState::Running,
-            )],
-            next_after,
-            1,
-        )
-        .expect("list response"))
-    }
-
-    fn create_campaign(
-        &self,
-        request: &CreateCampaignRequest,
-    ) -> Result<CreateCampaignResponse, Self::Error> {
-        Ok(
-            CreateCampaignResponse::new(request, snapshot("created"), false)
-                .expect("fixed create response"),
-        )
-    }
-
-    fn derive_campaign(
-        &self,
-        request: &DeriveCampaignRequest,
-    ) -> Result<DeriveCampaignResponse, Self::Error> {
-        let active_policy = request
-            .policy()
-            .map(CampaignPolicy::id)
-            .transpose()
-            .expect("derived policy ID")
-            .unwrap_or_else(|| policy("policy"));
-        Ok(DeriveCampaignResponse::new(
-            request,
-            CampaignDerivationResult {
-                source_snapshot: request.source_snapshot(),
-                new_snapshot: snapshot("derived"),
-                active_policy,
-                replayed: false,
-            },
-        )
-        .expect("fixed derive response"))
-    }
-
-    fn get_campaign(
-        &self,
-        request: &GetCampaignRequest,
-    ) -> Result<GetCampaignResponse, Self::Error> {
-        let policy_body = campaign_records().1;
-        Ok(GetCampaignResponse::new(
-            request,
-            snapshot("current"),
-            lineage("lineage"),
-            policy_body.id().expect("fixed policy ID"),
-            policy_body,
-            CampaignState::Running,
-        )
-        .expect("fixed get response"))
-    }
-
-    fn get_campaign_status(
-        &self,
-        request: &GetCampaignStatusRequest,
-    ) -> Result<GetCampaignStatusResponse, Self::Error> {
-        Ok(render_status::fixed_campaign_status_response(request))
-    }
-
-    fn query_campaign_report(
-        &self,
-        _request: &crucible_campaign::QueryCampaignReportRequest,
-    ) -> Result<crucible_campaign::QueryCampaignReportResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn get_campaign_snapshot(
-        &self,
-        _request: &GetCampaignSnapshotRequest,
-    ) -> Result<GetCampaignSnapshotResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn watch_campaign(
-        &self,
-        request: &WatchCampaignRequest,
-    ) -> Result<WatchCampaignResponse, Self::Error> {
-        Ok(WatchCampaignResponse::new(
-            request,
-            snapshot("current"),
-            lineage("lineage"),
-            policy("policy"),
-            CampaignState::Running,
-        )
-        .expect("fixed watch response"))
-    }
-
-    fn query_campaign_graph(
-        &self,
-        _request: &QueryCampaignGraphRequest,
-    ) -> Result<QueryCampaignGraphResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn query_campaign_findings(
-        &self,
-        _request: &QueryCampaignFindingsRequest,
-    ) -> Result<QueryCampaignFindingsResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn get_campaign_finding_object(
-        &self,
-        _request: &GetCampaignFindingObjectRequest,
-    ) -> Result<GetCampaignFindingObjectResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn explain_campaign_attempt(
-        &self,
-        _request: &ExplainCampaignAttemptRequest,
-    ) -> Result<ExplainCampaignAttemptResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn get_campaign_trace_chunk(
-        &self,
-        _request: &GetCampaignTraceChunkRequest,
-    ) -> Result<GetCampaignTraceChunkResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn query_campaign_request_attempts(
-        &self,
-        _request: &QueryCampaignRequestAttemptsRequest,
-    ) -> Result<QueryCampaignRequestAttemptsResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn get_campaign_planner_rankings(
-        &self,
-        _request: &GetCampaignPlannerRankingsRequest,
-    ) -> Result<GetCampaignPlannerRankingsResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn get_campaign_graph_object(
-        &self,
-        _request: &GetCampaignGraphObjectRequest,
-    ) -> Result<GetCampaignGraphObjectResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn query_campaign_choices(
-        &self,
-        _request: &QueryCampaignChoicesRequest,
-    ) -> Result<QueryCampaignChoicesResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn query_campaign_frontier(
-        &self,
-        _request: &QueryCampaignFrontierRequest,
-    ) -> Result<QueryCampaignFrontierResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn get_campaign_frontier_object(
-        &self,
-        _request: &GetCampaignFrontierObjectRequest,
-    ) -> Result<GetCampaignFrontierObjectResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn get_campaign_choice_object(
-        &self,
-        _request: &GetCampaignChoiceObjectRequest,
-    ) -> Result<GetCampaignChoiceObjectResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn apply_campaign_command(
-        &self,
-        request: &ApplyCampaignCommandRequest,
-    ) -> Result<ApplyCampaignCommandResponse, Self::Error> {
-        assert!(matches!(
-            request.command().action,
-            CampaignControlAction::Pause(ActiveAttemptPolicy::ExactCheckpoint)
-                | CampaignControlAction::Resume
-        ));
-        let next = match request.command().action {
-            CampaignControlAction::Resume => snapshot("started"),
-            _ => snapshot("mutated"),
-        };
-        Ok(ApplyCampaignCommandResponse::new(
-            request,
-            CampaignCommandResult {
-                prior_snapshot: request.command().expected_snapshot,
-                new_snapshot: next,
-                replayed: false,
-            },
-        )
-        .expect("fixed campaign mutation response"))
-    }
-
-    fn pin_campaign(
-        &self,
-        request: &PinCampaignRequest,
-    ) -> Result<PinCampaignResponse, Self::Error> {
-        Ok(PinCampaignResponse::new(
-            request,
-            CampaignCommandResult {
-                prior_snapshot: request.command().expected_snapshot,
-                new_snapshot: snapshot("pinned"),
-                replayed: false,
-            },
-        )
-        .expect("fixed campaign pin response"))
-    }
-
-    fn submit_branch_request(
-        &self,
-        request: &SubmitCampaignBranchRequest,
-    ) -> Result<SubmitCampaignBranchResponse, Self::Error> {
-        Ok(fixed_branch_response(request, "branched"))
-    }
-
-    fn submit_discovery_request(
-        &self,
-        _request: &SubmitCampaignDiscoveryRequest,
-    ) -> Result<SubmitCampaignDiscoveryResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-}
-
-impl CampaignService for StatusSequenceService {
-    type Error = CampaignServiceFailure;
-
-    fn campaign_savepoint(
-        &self,
-        _request: &crucible_campaign::CampaignSavepointRequest,
-    ) -> Result<crucible_campaign::CampaignSavepointResponse, Self::Error> {
-        panic!("savepoint is not used by this fixed test service")
-    }
-
-    fn get_campaign(
-        &self,
-        request: &GetCampaignRequest,
-    ) -> Result<GetCampaignResponse, Self::Error> {
-        let get_index = self.calls.get.fetch_add(1, Ordering::SeqCst);
-        let head = render_status::status_sequence_head(get_index);
-        let policy_body = campaign_records().1;
-
-        Ok(GetCampaignResponse::new(
-            request,
-            head,
-            lineage("lineage"),
-            policy_body.id().expect("scripted policy ID"),
-            policy_body,
-            CampaignState::Running,
-        )
-        .expect("scripted get response"))
-    }
-
-    fn get_campaign_status(
-        &self,
-        request: &GetCampaignStatusRequest,
-    ) -> Result<GetCampaignStatusResponse, Self::Error> {
-        let status_index = self.calls.status.fetch_add(1, Ordering::SeqCst);
-        if let Some(failure) = self.terminal_failure {
-            return Err(failure);
-        }
-        if status_index < self.stale_statuses {
-            return Err(CampaignServiceFailure::Stale {
-                expected: request.snapshot(),
-                current: render_status::status_sequence_head(status_index + 1),
-            });
-        }
-
-        Ok(render_status::fixed_campaign_status_response(request))
-    }
-
-    unreachable_status_sequence_operations! {
-        fn list_campaigns(ListCampaignsRequest) -> ListCampaignsResponse;
-        fn create_campaign(CreateCampaignRequest) -> CreateCampaignResponse;
-        fn derive_campaign(DeriveCampaignRequest) -> DeriveCampaignResponse;
-        fn get_campaign_snapshot(GetCampaignSnapshotRequest) -> GetCampaignSnapshotResponse;
-        fn query_campaign_report(crucible_campaign::QueryCampaignReportRequest) -> crucible_campaign::QueryCampaignReportResponse;
-        fn watch_campaign(WatchCampaignRequest) -> WatchCampaignResponse;
-        fn query_campaign_graph(QueryCampaignGraphRequest) -> QueryCampaignGraphResponse;
-        fn get_campaign_graph_object(GetCampaignGraphObjectRequest) -> GetCampaignGraphObjectResponse;
-        fn query_campaign_choices(QueryCampaignChoicesRequest) -> QueryCampaignChoicesResponse;
-        fn query_campaign_frontier(QueryCampaignFrontierRequest) -> QueryCampaignFrontierResponse;
-        fn query_campaign_findings(QueryCampaignFindingsRequest) -> QueryCampaignFindingsResponse;
-        fn get_campaign_finding_object(GetCampaignFindingObjectRequest) -> GetCampaignFindingObjectResponse;
-        fn explain_campaign_attempt(ExplainCampaignAttemptRequest) -> ExplainCampaignAttemptResponse;
-        fn get_campaign_trace_chunk(GetCampaignTraceChunkRequest) -> GetCampaignTraceChunkResponse;
-        fn query_campaign_request_attempts(QueryCampaignRequestAttemptsRequest) -> QueryCampaignRequestAttemptsResponse;
-        fn get_campaign_planner_rankings(GetCampaignPlannerRankingsRequest) -> GetCampaignPlannerRankingsResponse;
-        fn get_campaign_frontier_object(GetCampaignFrontierObjectRequest) -> GetCampaignFrontierObjectResponse;
-        fn get_campaign_choice_object(GetCampaignChoiceObjectRequest) -> GetCampaignChoiceObjectResponse;
-        fn apply_campaign_command(ApplyCampaignCommandRequest) -> ApplyCampaignCommandResponse;
-        fn pin_campaign(PinCampaignRequest) -> PinCampaignResponse;
-        fn submit_branch_request(SubmitCampaignBranchRequest) -> SubmitCampaignBranchResponse;
-        fn submit_discovery_request(SubmitCampaignDiscoveryRequest) -> SubmitCampaignDiscoveryResponse;
-    }
-}
-
-impl CampaignService for GraphPageService {
-    type Error = Infallible;
-
-    fn campaign_savepoint(
-        &self,
-        _request: &crucible_campaign::CampaignSavepointRequest,
-    ) -> Result<crucible_campaign::CampaignSavepointResponse, Self::Error> {
-        panic!("savepoint is not used by this fixed test service")
-    }
-
-    fn list_campaigns(
-        &self,
-        _request: &crucible_campaign::ListCampaignsRequest,
-    ) -> Result<crucible_campaign::ListCampaignsResponse, Self::Error> {
-        unreachable!("graph-page service does not list campaigns")
-    }
-
-    fn create_campaign(
-        &self,
-        _request: &CreateCampaignRequest,
-    ) -> Result<CreateCampaignResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn derive_campaign(
-        &self,
-        _request: &DeriveCampaignRequest,
-    ) -> Result<DeriveCampaignResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn get_campaign(
-        &self,
-        request: &GetCampaignRequest,
-    ) -> Result<GetCampaignResponse, Self::Error> {
-        Ok(GetCampaignResponse::new(
-            request,
-            self.snapshot.id().expect("graph head ID"),
-            self.snapshot.lineage(),
-            self.snapshot.active_policy(),
-            self.active_policy_body.clone(),
-            CampaignState::Running,
-        )
-        .expect("graph head with authenticated policy"))
-    }
-
-    fn get_campaign_status(
-        &self,
-        _request: &GetCampaignStatusRequest,
-    ) -> Result<GetCampaignStatusResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn query_campaign_report(
-        &self,
-        request: &crucible_campaign::QueryCampaignReportRequest,
-    ) -> Result<crucible_campaign::QueryCampaignReportResponse, Self::Error> {
-        Ok(crucible_campaign::QueryCampaignReportResponse::new(
-            request,
-            self.snapshot.clone(),
-            empty_report_summary(),
-            Vec::new(),
-        )
-        .expect("fixed report response"))
-    }
-
-    fn get_campaign_snapshot(
-        &self,
-        request: &GetCampaignSnapshotRequest,
-    ) -> Result<GetCampaignSnapshotResponse, Self::Error> {
-        let snapshot = self
-            .snapshots
-            .get(&request.snapshot())
-            .expect("requested fixture snapshot")
-            .clone();
-        Ok(GetCampaignSnapshotResponse::new(request, snapshot)
-            .expect("bound campaign snapshot response"))
-    }
-
-    fn watch_campaign(
-        &self,
-        _request: &WatchCampaignRequest,
-    ) -> Result<WatchCampaignResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn query_campaign_graph(
-        &self,
-        request: &QueryCampaignGraphRequest,
-    ) -> Result<QueryCampaignGraphResponse, Self::Error> {
-        let page = self
-            .map
-            .scan_checked(self.root, request.after(), request.limit() as usize)
-            .expect("graph page");
-        let entries = page
-            .entries()
-            .iter()
-            .map(|(key, object)| CampaignGraphEntry::new(*key, *object))
-            .collect();
-        Ok(QueryCampaignGraphResponse::new(
-            request,
-            self.snapshot.clone(),
-            entries,
-            page.next_after(),
-        )
-        .expect("bound graph response"))
-    }
-
-    fn query_campaign_findings(
-        &self,
-        request: &QueryCampaignFindingsRequest,
-    ) -> Result<QueryCampaignFindingsResponse, Self::Error> {
-        let page = self
-            .map
-            .scan_checked(self.finding_root, request.after(), request.limit() as usize)
-            .expect("finding page");
-        Ok(QueryCampaignFindingsResponse::new(
-            request,
-            self.snapshot.clone(),
-            vec![self.finding.clone()],
-            page.next_after(),
-        )
-        .expect("bound finding response"))
-    }
-
-    fn get_campaign_finding_object(
-        &self,
-        request: &GetCampaignFindingObjectRequest,
-    ) -> Result<GetCampaignFindingObjectResponse, Self::Error> {
-        assert_eq!(
-            request.finding(),
-            self.finding.id().expect("explanation finding ID")
-        );
-        let object = match request.kind() {
-            CampaignFindingObjectKind::Observation => {
-                CampaignFindingObject::Observation(self.finding_observation.clone())
-            }
-            CampaignFindingObjectKind::LatestOccurrence => {
-                CampaignFindingObject::LatestOccurrence(self.finding_observation.clone())
-            }
-            CampaignFindingObjectKind::Reproduction => {
-                CampaignFindingObject::Reproduction(self.finding_reproduction.clone())
-            }
-            CampaignFindingObjectKind::MinimizedReproduction => {
-                unreachable!("fixture finding has no minimized reproduction")
-            }
-        };
-        Ok(GetCampaignFindingObjectResponse::new(
-            request,
-            self.snapshot.clone(),
-            self.finding.clone(),
-            object,
-        )
-        .expect("bound finding explanation response"))
-    }
-
-    fn explain_campaign_attempt(
-        &self,
-        request: &ExplainCampaignAttemptRequest,
-    ) -> Result<ExplainCampaignAttemptResponse, Self::Error> {
-        assert_eq!(
-            request.attempt(),
-            self.attempt.id().expect("explanation attempt ID")
-        );
-        let roots = self.snapshot.roots();
-        let branch_provenance = matches!(self.attempt.start(), AttemptStart::Branch { .. });
-        let observation_id = self
-            .map
-            .get(
-                roots.observations,
-                content_index_key("observations.attempt", request.attempt().content_id()),
-            )
-            .expect("attempt observation explanation lookup");
-        let observation = observation_id.map(|_| self.finding_observation.clone());
-        Ok(ExplainCampaignAttemptResponse::new(
-            request,
-            self.snapshot.clone(),
-            self.attempt.clone(),
-            self.attempt_admission,
-            self.attempt_path.clone(),
-            branch_provenance.then(|| self.attempt_selection.clone()),
-            branch_provenance.then(|| self.attempt_proposal.clone()),
-            None,
-            observation,
-        )
-        .expect("bound attempt explanation response"))
-    }
-
-    fn get_campaign_trace_chunk(
-        &self,
-        _request: &GetCampaignTraceChunkRequest,
-    ) -> Result<GetCampaignTraceChunkResponse, Self::Error> {
-        unreachable!("graph-page fixture does not retain trace leaves")
-    }
-
-    fn query_campaign_request_attempts(
-        &self,
-        _request: &QueryCampaignRequestAttemptsRequest,
-    ) -> Result<QueryCampaignRequestAttemptsResponse, Self::Error> {
-        unreachable!("graph-page fixture does not retain request attempt links")
-    }
-
-    fn get_campaign_planner_rankings(
-        &self,
-        _request: &GetCampaignPlannerRankingsRequest,
-    ) -> Result<GetCampaignPlannerRankingsResponse, Self::Error> {
-        unreachable!("graph fixture has no retained planner request")
-    }
-
-    fn get_campaign_graph_object(
-        &self,
-        request: &GetCampaignGraphObjectRequest,
-    ) -> Result<GetCampaignGraphObjectResponse, Self::Error> {
-        assert_eq!(request.key(), self.object_key);
-        Ok(
-            GetCampaignGraphObjectResponse::new(
+fn fixed_head_service() -> StubCampaignService<Infallible> {
+    StubCampaignService {
+        list_campaigns: stub!(|_, request| {
+            let (name, next_after) = match request.after().map(CampaignName::as_str) {
+                None => ("alpha", Some(CampaignName::new("alpha").expect("cursor"))),
+                Some("alpha") => ("middle", None),
+                _ => {
+                    return Ok(ListCampaignsResponse::new(request, Vec::new(), None, 0)
+                        .expect("empty list response"));
+                }
+            };
+            Ok(ListCampaignsResponse::new(
                 request,
-                self.snapshot.clone(),
-                self.object.clone(),
+                vec![CampaignListEntry::new(
+                    CampaignName::new(name).expect("campaign name"),
+                    snapshot(name),
+                    lineage("lineage"),
+                    policy("policy"),
+                    CampaignState::Running,
+                )],
+                next_after,
+                1,
             )
-            .expect("bound graph object response"),
-        )
+            .expect("list response"))
+        }),
+        create_campaign: stub!(|_, request| {
+            Ok(
+                CreateCampaignResponse::new(request, snapshot("created"), false)
+                    .expect("fixed create response"),
+            )
+        }),
+        apply_campaign_command: stub!(|_, request| {
+            assert!(matches!(
+                request.command().action,
+                CampaignControlAction::Pause(ActiveAttemptPolicy::ExactCheckpoint)
+                    | CampaignControlAction::Resume
+            ));
+            let next = match request.command().action {
+                CampaignControlAction::Resume => snapshot("started"),
+                _ => snapshot("mutated"),
+            };
+            Ok(ApplyCampaignCommandResponse::new(
+                request,
+                CampaignCommandResult {
+                    prior_snapshot: request.command().expected_snapshot,
+                    new_snapshot: next,
+                    replayed: false,
+                },
+            )
+            .expect("fixed campaign mutation response"))
+        }),
+        ..StubCampaignService::new(())
     }
+}
 
-    fn query_campaign_choices(
-        &self,
-        request: &QueryCampaignChoicesRequest,
-    ) -> Result<QueryCampaignChoicesResponse, Self::Error> {
-        let graph = self.snapshot.roots().graph;
-        let index = self
-            .map
-            .get(graph, CampaignChoiceEntry::index_anchor_key())
-            .expect("selector choice index lookup")
-            .expect("selector choice index root");
-        let page = self
-            .map
-            .scan_checked(
-                index,
-                request
-                    .after()
-                    .map(|value| CampaignChoiceEntry::new(value).index_key()),
-                usize::try_from(request.limit()).expect("selector page limit"),
+fn status_sequence_service(
+    calls: Arc<StatusSequenceCalls>,
+    stale_statuses: usize,
+    terminal_failure: Option<CampaignServiceFailure>,
+) -> StubCampaignService<CampaignServiceFailure, StatusSequenceState> {
+    StubCampaignService {
+        get_campaign: stub!(|state, request| {
+            let get_index = state.calls.get.fetch_add(1, Ordering::SeqCst);
+            let head = render_status::status_sequence_head(get_index);
+            let policy_body = campaign_records().1;
+            Ok(GetCampaignResponse::new(
+                request,
+                head,
+                lineage("lineage"),
+                policy_body.id().expect("scripted policy ID"),
+                policy_body,
+                CampaignState::Running,
             )
-            .expect("selector choice page");
-        let entries = page
-            .entries()
-            .iter()
-            .map(|(_, value)| {
-                let selected = std::iter::once(&self.opportunity)
-                    .chain(self.additional_choices.iter().map(|(value, _, _)| value))
+            .expect("scripted get response"))
+        }),
+        get_campaign_status: stub!(|state, request| {
+            let status_index = state.calls.status.fetch_add(1, Ordering::SeqCst);
+            if let Some(failure) = state.terminal_failure {
+                return Err(failure);
+            }
+            if status_index < state.stale_statuses {
+                return Err(CampaignServiceFailure::Stale {
+                    expected: request.snapshot(),
+                    current: render_status::status_sequence_head(status_index + 1),
+                });
+            }
+            Ok(render_status::fixed_campaign_status_response(request))
+        }),
+        ..StubCampaignService::new(StatusSequenceState {
+            calls,
+            stale_statuses,
+            terminal_failure,
+        })
+    }
+}
+
+fn build_graph_page_service(fixture: GraphPageFixture) -> GraphPageService {
+    StubCampaignService {
+        get_campaign: stub!(|state, request| {
+            Ok(GetCampaignResponse::new(
+                request,
+                state.snapshot.id().expect("graph head ID"),
+                state.snapshot.lineage(),
+                state.snapshot.active_policy(),
+                state.active_policy_body.clone(),
+                CampaignState::Running,
+            )
+            .expect("graph head with authenticated policy"))
+        }),
+        query_campaign_report: stub!(|state, request| {
+            Ok(QueryCampaignReportResponse::new(
+                request,
+                state.snapshot.clone(),
+                empty_report_summary(),
+                Vec::new(),
+            )
+            .expect("fixed report response"))
+        }),
+        get_campaign_snapshot: stub!(|state, request| {
+            let snapshot = state
+                .snapshots
+                .get(&request.snapshot())
+                .expect("requested fixture snapshot")
+                .clone();
+            Ok(GetCampaignSnapshotResponse::new(request, snapshot)
+                .expect("bound campaign snapshot response"))
+        }),
+        query_campaign_graph: stub!(|state, request| {
+            let page = state
+                .map
+                .scan_checked(state.root, request.after(), request.limit() as usize)
+                .expect("graph page");
+            let entries = page
+                .entries()
+                .iter()
+                .map(|(key, object)| CampaignGraphEntry::new(*key, *object))
+                .collect();
+            Ok(QueryCampaignGraphResponse::new(
+                request,
+                state.snapshot.clone(),
+                entries,
+                page.next_after(),
+            )
+            .expect("bound graph response"))
+        }),
+        query_campaign_findings: stub!(|state, request| {
+            let page = state
+                .map
+                .scan_checked(
+                    state.finding_root,
+                    request.after(),
+                    request.limit() as usize,
+                )
+                .expect("finding page");
+            Ok(QueryCampaignFindingsResponse::new(
+                request,
+                state.snapshot.clone(),
+                vec![state.finding.clone()],
+                page.next_after(),
+            )
+            .expect("bound finding response"))
+        }),
+        get_campaign_finding_object: stub!(|state, request| {
+            assert_eq!(
+                request.finding(),
+                state.finding.id().expect("explanation finding ID")
+            );
+            let object = match request.kind() {
+                CampaignFindingObjectKind::Observation => {
+                    CampaignFindingObject::Observation(state.finding_observation.clone())
+                }
+                CampaignFindingObjectKind::LatestOccurrence => {
+                    CampaignFindingObject::LatestOccurrence(state.finding_observation.clone())
+                }
+                CampaignFindingObjectKind::Reproduction => {
+                    CampaignFindingObject::Reproduction(state.finding_reproduction.clone())
+                }
+                CampaignFindingObjectKind::MinimizedReproduction => {
+                    unreachable!("fixture finding has no minimized reproduction")
+                }
+            };
+            Ok(GetCampaignFindingObjectResponse::new(
+                request,
+                state.snapshot.clone(),
+                state.finding.clone(),
+                object,
+            )
+            .expect("bound finding explanation response"))
+        }),
+        explain_campaign_attempt: stub!(|state, request| {
+            assert_eq!(
+                request.attempt(),
+                state.attempt.id().expect("explanation attempt ID")
+            );
+            let roots = state.snapshot.roots();
+            let branch_provenance = matches!(state.attempt.start(), AttemptStart::Branch { .. });
+            let observation_id = state
+                .map
+                .get(
+                    roots.observations,
+                    content_index_key("observations.attempt", request.attempt().content_id()),
+                )
+                .expect("attempt observation explanation lookup");
+            let observation = observation_id.map(|_| state.finding_observation.clone());
+            Ok(ExplainCampaignAttemptResponse::new(
+                request,
+                state.snapshot.clone(),
+                state.attempt.clone(),
+                state.attempt_admission,
+                state.attempt_path.clone(),
+                branch_provenance.then(|| state.attempt_selection.clone()),
+                branch_provenance.then(|| state.attempt_proposal.clone()),
+                None,
+                observation,
+            )
+            .expect("bound attempt explanation response"))
+        }),
+        get_campaign_graph_object: stub!(|state, request| {
+            assert_eq!(request.key(), state.object_key);
+            Ok(GetCampaignGraphObjectResponse::new(
+                request,
+                state.snapshot.clone(),
+                state.object.clone(),
+            )
+            .expect("bound graph object response"))
+        }),
+        query_campaign_choices: stub!(|state, request| {
+            let graph = state.snapshot.roots().graph;
+            let index = state
+                .map
+                .get(graph, CampaignChoiceEntry::index_anchor_key())
+                .expect("selector choice index lookup")
+                .expect("selector choice index root");
+            let page = state
+                .map
+                .scan_checked(
+                    index,
+                    request
+                        .after()
+                        .map(|value| CampaignChoiceEntry::new(value).index_key()),
+                    usize::try_from(request.limit()).expect("selector page limit"),
+                )
+                .expect("selector choice page");
+            let find_opportunity = |content_id: ContentId| {
+                std::iter::once(&state.opportunity)
+                    .chain(state.additional_choices.iter().map(|(value, _, _)| value))
                     .find_map(|candidate| {
                         let id = candidate.id().expect("selector opportunity ID");
-                        (id.content_id() == *value).then_some(id)
+                        (id.content_id() == content_id).then_some(id)
                     })
-                    .expect("selector indexed opportunity ID");
-                CampaignChoiceEntry::new(selected)
-            })
-            .collect();
-        Ok(QueryCampaignChoicesResponse::new(
-            request,
-            self.snapshot.clone(),
-            entries,
-            page.next_after().map(|_| {
-                page.entries()
-                    .last()
-                    .and_then(|(_, value)| {
-                        std::iter::once(&self.opportunity)
-                            .chain(
-                                self.additional_choices
-                                    .iter()
-                                    .map(|(candidate, _, _)| candidate),
-                            )
-                            .find_map(|candidate| {
-                                let id = candidate.id().expect("selector opportunity ID");
-                                (id.content_id() == *value).then_some(id)
-                            })
-                    })
-                    .expect("selector page cursor opportunity")
-            }),
-        )
-        .expect("bound selector choice page"))
-    }
-
-    fn query_campaign_frontier(
-        &self,
-        request: &QueryCampaignFrontierRequest,
-    ) -> Result<QueryCampaignFrontierResponse, Self::Error> {
-        let exploration = self.snapshot.roots().exploration;
-        let anchor = CampaignHash::derive("crucible.campaign-exploration-frontier-index.v1", b"");
-        let frontier_index = self
-            .map
-            .get(exploration, anchor)
-            .expect("frontier query index lookup")
-            .expect("frontier query index root");
-        let page = self
-            .map
-            .scan_checked(
-                frontier_index,
-                request
-                    .after()
-                    .map(|after| CampaignHash::from_bytes(after.content_id().digest())),
-                request.limit() as usize,
-            )
-            .expect("frontier query page");
-        let entries = page
-            .entries()
-            .iter()
-            .map(|(_, value)| {
-                assert_eq!(
-                    *value,
-                    self.frontier_projection
-                        .id()
-                        .expect("frontier projection ID")
-                        .content_id()
-                );
-                self.frontier_projection
-            })
-            .collect::<Vec<_>>();
-        let next_after = page
-            .next_after()
-            .and_then(|_| entries.last().map(|entry| entry.request()));
-        Ok(
-            QueryCampaignFrontierResponse::new(request, self.snapshot.clone(), entries, next_after)
-                .expect("bound frontier query response"),
-        )
-    }
-
-    fn get_campaign_frontier_object(
-        &self,
-        request: &GetCampaignFrontierObjectRequest,
-    ) -> Result<GetCampaignFrontierObjectResponse, Self::Error> {
-        assert_eq!(request.request(), self.frontier_projection.request());
-        Ok(GetCampaignFrontierObjectResponse::new(
-            request,
-            self.snapshot.clone(),
-            self.frontier_projection,
-            self.branch_request.clone(),
-        )
-        .expect("bound frontier explanation response"))
-    }
-
-    fn get_campaign_choice_object(
-        &self,
-        request: &GetCampaignChoiceObjectRequest,
-    ) -> Result<GetCampaignChoiceObjectResponse, Self::Error> {
-        let (opportunity, declaration, domain) = if request.opportunity()
-            == self.opportunity.id().expect("explanation opportunity ID")
-        {
-            (&self.opportunity, &self.declaration, &self.domain)
-        } else {
-            let (opportunity, declaration, domain) = self
-                .additional_choices
+                    .expect("selector indexed opportunity ID")
+            };
+            let entries = page
+                .entries()
                 .iter()
-                .find(|(value, _, _)| {
-                    value.id().expect("additional opportunity ID") == request.opportunity()
+                .map(|(_, value)| CampaignChoiceEntry::new(find_opportunity(*value)))
+                .collect();
+            let next_after = page.next_after().map(|_| {
+                let (_, last_value) = page
+                    .entries()
+                    .last()
+                    .expect("selector page cursor opportunity");
+                find_opportunity(*last_value)
+            });
+            Ok(QueryCampaignChoicesResponse::new(
+                request,
+                state.snapshot.clone(),
+                entries,
+                next_after,
+            )
+            .expect("bound selector choice page"))
+        }),
+        query_campaign_frontier: stub!(|state, request| {
+            let exploration = state.snapshot.roots().exploration;
+            let anchor =
+                CampaignHash::derive("crucible.campaign-exploration-frontier-index.v1", b"");
+            let frontier_index = state
+                .map
+                .get(exploration, anchor)
+                .expect("frontier query index lookup")
+                .expect("frontier query index root");
+            let page = state
+                .map
+                .scan_checked(
+                    frontier_index,
+                    request
+                        .after()
+                        .map(|after| CampaignHash::from_bytes(after.content_id().digest())),
+                    request.limit() as usize,
+                )
+                .expect("frontier query page");
+            let entries = page
+                .entries()
+                .iter()
+                .map(|(_, value)| {
+                    assert_eq!(
+                        *value,
+                        state
+                            .frontier_projection
+                            .id()
+                            .expect("frontier projection ID")
+                            .content_id()
+                    );
+                    state.frontier_projection
                 })
-                .expect("requested choice fixture");
-            (opportunity, declaration, domain)
-        };
-        let object = match request.kind() {
-            CampaignChoiceObjectKind::Declaration => {
-                CampaignChoiceObject::Declaration(declaration.clone())
-            }
-            CampaignChoiceObjectKind::Domain => CampaignChoiceObject::Domain(domain.clone()),
-        };
-        Ok(GetCampaignChoiceObjectResponse::new(
-            request,
-            self.snapshot.clone(),
-            opportunity.clone(),
-            object,
-        )
-        .expect("bound choice explanation response"))
-    }
-
-    fn apply_campaign_command(
-        &self,
-        _request: &ApplyCampaignCommandRequest,
-    ) -> Result<ApplyCampaignCommandResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn pin_campaign(
-        &self,
-        _request: &PinCampaignRequest,
-    ) -> Result<PinCampaignResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
-    }
-
-    fn submit_branch_request(
-        &self,
-        request: &SubmitCampaignBranchRequest,
-    ) -> Result<SubmitCampaignBranchResponse, Self::Error> {
-        Ok(fixed_branch_response(request, "graph-page-branched"))
-    }
-
-    fn submit_discovery_request(
-        &self,
-        _request: &SubmitCampaignDiscoveryRequest,
-    ) -> Result<SubmitCampaignDiscoveryResponse, Self::Error> {
-        unreachable!("unused campaign-service operation")
+                .collect::<Vec<_>>();
+            let next_after = page
+                .next_after()
+                .and_then(|_| entries.last().map(|entry| entry.request()));
+            Ok(QueryCampaignFrontierResponse::new(
+                request,
+                state.snapshot.clone(),
+                entries,
+                next_after,
+            )
+            .expect("bound frontier query response"))
+        }),
+        get_campaign_frontier_object: stub!(|state, request| {
+            assert_eq!(request.request(), state.frontier_projection.request());
+            Ok(GetCampaignFrontierObjectResponse::new(
+                request,
+                state.snapshot.clone(),
+                state.frontier_projection,
+                state.branch_request.clone(),
+            )
+            .expect("bound frontier explanation response"))
+        }),
+        get_campaign_choice_object: stub!(|state, request| {
+            let (opportunity, declaration, domain) = if request.opportunity()
+                == state.opportunity.id().expect("explanation opportunity ID")
+            {
+                (&state.opportunity, &state.declaration, &state.domain)
+            } else {
+                let (opportunity, declaration, domain) = state
+                    .additional_choices
+                    .iter()
+                    .find(|(value, _, _)| {
+                        value.id().expect("additional opportunity ID") == request.opportunity()
+                    })
+                    .expect("requested choice fixture");
+                (opportunity, declaration, domain)
+            };
+            let object = match request.kind() {
+                CampaignChoiceObjectKind::Declaration => {
+                    CampaignChoiceObject::Declaration(declaration.clone())
+                }
+                CampaignChoiceObjectKind::Domain => CampaignChoiceObject::Domain(domain.clone()),
+            };
+            Ok(GetCampaignChoiceObjectResponse::new(
+                request,
+                state.snapshot.clone(),
+                opportunity.clone(),
+                object,
+            )
+            .expect("bound choice explanation response"))
+        }),
+        submit_branch_request: stub!(|_, request| {
+            Ok(fixed_branch_response(request, "graph-page-branched"))
+        }),
+        ..StubCampaignService::new(fixture)
     }
 }
 
@@ -1097,7 +795,7 @@ fn campaign_choice_frontier_and_finding_pages_use_checked_query_paths() {
 
 #[test]
 fn campaign_list_follows_checked_pages_to_authenticated_eof() {
-    let client = CampaignClient::new(FixedHeadService);
+    let client = CampaignClient::new(fixed_head_service());
     let args = CampaignListArgs {
         after: None,
         limit: 1,
@@ -1600,7 +1298,7 @@ fn campaign_create_and_start_uses_the_checked_genesis_snapshot() {
     let request = CreateCampaignRequest::new(principal, campaign, lineage, policy)
         .expect("campaign creation request");
     let command = CampaignCommandId::from_hash(hash("start-created"));
-    let client = CampaignClient::new(FixedHeadService);
+    let client = CampaignClient::new(fixed_head_service());
 
     let report = apply_campaign_create(&client, request, Some(command))
         .expect("checked campaign creation and start");
@@ -2009,86 +1707,73 @@ fn campaign_group_value_label_round_trips_through_operator_input() {
 
 #[test]
 fn campaign_status_watch_and_list_parse_under_the_nested_cli() {
-    let fixture = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "fixture",
-        "worked-network",
-        "--output",
-        "/tmp/worked-network",
-    ])
-    .expect("offline worked-network fixture arguments");
-    assert!(matches!(
-        fixture.command,
-        Commands::Campaign(CampaignArgs {
+    let parse_offline = |args: &[&str]| -> CampaignCommand {
+        let mut argv = vec!["crucible", "campaign"];
+        argv.extend_from_slice(args);
+        let cli = Cli::try_parse_from(argv).expect("offline campaign arguments");
+        let Commands::Campaign(CampaignArgs {
             socket: None,
             principal: None,
-            command: CampaignCommand::Fixture(CampaignFixtureArgs {
-                fixture: CampaignFixtureCommand::WorkedNetwork(
-                    CampaignWorkedNetworkFixtureArgs {
-                        ref output,
-                        kernel: None,
-                        root_image: None,
-                        qemu: None,
-                        plugin: None,
-                    },
-                ),
-            }),
-        }) if output == &PathBuf::from("/tmp/worked-network")
-    ));
-
-    let materialized = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "fixture",
-        "worked-network",
-        "--output",
-        "/tmp/envoy-network",
-        "--kernel",
-        "/tmp/vmlinuz",
-        "--root-image",
-        "/tmp/root.ext4",
-        "--qemu",
-        "/tmp/qemu-system-x86_64",
-        "--plugin",
-        "/tmp/libcrucible_qemu_plugin.so",
-    ])
-    .expect("materialized worked-network fixture arguments");
-    assert!(matches!(
-        materialized.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Fixture(CampaignFixtureArgs {
-                fixture: CampaignFixtureCommand::WorkedNetwork(CampaignWorkedNetworkFixtureArgs {
-                    kernel: Some(ref kernel),
-                    root_image: Some(ref root_image),
-                    qemu: Some(ref qemu),
-                    plugin: Some(ref plugin),
-                    ..
-                }),
-            }),
-            ..
-        }) if kernel == &PathBuf::from("/tmp/vmlinuz")
-            && root_image == &PathBuf::from("/tmp/root.ext4")
-            && qemu == &PathBuf::from("/tmp/qemu-system-x86_64")
-            && plugin == &PathBuf::from("/tmp/libcrucible_qemu_plugin.so")
-    ));
-    assert!(
-        Cli::try_parse_from([
+            command,
+        }) = cli.command
+        else {
+            panic!("expected offline campaign command without socket or principal");
+        };
+        command
+    };
+    let parse_connected = |args: &[&str]| -> CampaignCommand {
+        let mut argv = vec![
             "crucible",
             "campaign",
+            "--socket",
+            "/run/crucible/campaign.sock",
+            "--principal",
+            "operator",
+        ];
+        argv.extend_from_slice(args);
+        let cli = Cli::try_parse_from(argv).expect("connected campaign arguments");
+        let Commands::Campaign(CampaignArgs { command, .. }) = cli.command else {
+            panic!("expected connected campaign command");
+        };
+        command
+    };
+    let assert_rejected = |prefix: &[&str], args: &[&str]| {
+        let mut argv = prefix.to_vec();
+        argv.extend_from_slice(args);
+        assert!(
+            Cli::try_parse_from(argv).is_err(),
+            "expected rejection for {args:?}"
+        );
+    };
+    let offline_prefix = ["crucible", "campaign"];
+    let connected_prefix = [
+        "crucible",
+        "campaign",
+        "--socket",
+        "/run/crucible/campaign.sock",
+        "--principal",
+        "operator",
+    ];
+
+    assert!(matches!(
+        parse_offline(&[
             "fixture",
             "worked-network",
             "--output",
-            "/tmp/envoy-network",
-            "--kernel",
-            "/tmp/vmlinuz",
-        ])
-        .is_err()
-    );
-    assert!(
-        Cli::try_parse_from([
-            "crucible",
-            "campaign",
+            "/tmp/worked-network",
+        ]),
+        CampaignCommand::Fixture(CampaignFixtureArgs {
+            fixture: CampaignFixtureCommand::WorkedNetwork(CampaignWorkedNetworkFixtureArgs {
+                ref output,
+                kernel: None,
+                root_image: None,
+                qemu: None,
+                plugin: None,
+            }),
+        }) if output == &PathBuf::from("/tmp/worked-network")
+    ));
+    assert!(matches!(
+        parse_offline(&[
             "fixture",
             "worked-network",
             "--output",
@@ -2097,210 +1782,152 @@ fn campaign_status_watch_and_list_parse_under_the_nested_cli() {
             "/tmp/vmlinuz",
             "--root-image",
             "/tmp/root.ext4",
-        ])
-        .is_err()
-    );
-
-    let validate = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "validate-import",
-        "/tmp/campaign-import.toml",
-    ])
-    .expect("offline campaign import validation arguments");
-    assert!(matches!(
-        validate.command,
-        Commands::Campaign(CampaignArgs {
-            socket: None,
-            principal: None,
-            command: CampaignCommand::ValidateImport(CampaignValidateImportArgs {
-                ref manifests,
+            "--qemu",
+            "/tmp/qemu-system-x86_64",
+            "--plugin",
+            "/tmp/libcrucible_qemu_plugin.so",
+        ]),
+        CampaignCommand::Fixture(CampaignFixtureArgs {
+            fixture: CampaignFixtureCommand::WorkedNetwork(CampaignWorkedNetworkFixtureArgs {
+                kernel: Some(ref kernel),
+                root_image: Some(ref root_image),
+                qemu: Some(ref qemu),
+                plugin: Some(ref plugin),
+                ..
             }),
-        }) if manifests == &[PathBuf::from("/tmp/campaign-import.toml")]
+        }) if kernel == &PathBuf::from("/tmp/vmlinuz")
+            && root_image == &PathBuf::from("/tmp/root.ext4")
+            && qemu == &PathBuf::from("/tmp/qemu-system-x86_64")
+            && plugin == &PathBuf::from("/tmp/libcrucible_qemu_plugin.so")
     ));
 
-    let validate_policy = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "validate",
-        "--policy",
-        "/tmp/policy.bin",
-    ])
-    .expect("offline campaign policy validation arguments");
+    for rejected_offline in [
+        &[
+            "fixture",
+            "worked-network",
+            "--output",
+            "/tmp/envoy-network",
+            "--kernel",
+            "/tmp/vmlinuz",
+        ][..],
+        &[
+            "fixture",
+            "worked-network",
+            "--output",
+            "/tmp/envoy-network",
+            "--kernel",
+            "/tmp/vmlinuz",
+            "--root-image",
+            "/tmp/root.ext4",
+        ][..],
+        &["validate", "example", "--policy", "/tmp/policy.bin"][..],
+    ] {
+        assert_rejected(&offline_prefix, rejected_offline);
+    }
+
     assert!(matches!(
-        validate_policy.command,
-        Commands::Campaign(CampaignArgs {
-            socket: None,
-            principal: None,
-            command: CampaignCommand::Validate(CampaignValidateArgs {
-                name: None,
-                policy: Some(ref policy),
-            }),
+        parse_offline(&["validate-import", "/tmp/campaign-import.toml"]),
+        CampaignCommand::ValidateImport(CampaignValidateImportArgs { ref manifests })
+            if manifests == &[PathBuf::from("/tmp/campaign-import.toml")]
+    ));
+    assert!(matches!(
+        parse_offline(&["validate", "--policy", "/tmp/policy.bin"]),
+        CampaignCommand::Validate(CampaignValidateArgs {
+            name: None,
+            policy: Some(ref policy),
         }) if policy == &PathBuf::from("/tmp/policy.bin")
     ));
-
-    let validate_campaign = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "validate",
-        "example",
-    ])
-    .expect("connected campaign validation arguments");
     assert!(matches!(
-        validate_campaign.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Validate(CampaignValidateArgs {
-                name: Some(ref name),
-                policy: None,
-            }),
-            ..
+        parse_connected(&["validate", "example"]),
+        CampaignCommand::Validate(CampaignValidateArgs {
+            name: Some(ref name),
+            policy: None,
         }) if name == "example"
     ));
-    assert!(
-        Cli::try_parse_from([
-            "crucible",
-            "campaign",
-            "validate",
-            "example",
-            "--policy",
-            "/tmp/policy.bin",
-        ])
-        .is_err()
-    );
 
-    let scenario = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "scenario",
-        "compile",
-        "/tmp/scenario.toml",
-        "--output",
-        "/tmp/scenario-bundle",
-    ])
-    .expect("offline campaign scenario compilation arguments");
     assert!(matches!(
-        scenario.command,
-        Commands::Campaign(CampaignArgs {
-            socket: None,
-            principal: None,
-            command: CampaignCommand::Scenario(CampaignScenarioArgs {
-                command: CampaignScenarioCommand::Compile(CampaignScenarioCompileArgs {
-                    ref input,
-                    ref output,
-                }),
+        parse_offline(&[
+            "scenario",
+            "compile",
+            "/tmp/scenario.toml",
+            "--output",
+            "/tmp/scenario-bundle",
+        ]),
+        CampaignCommand::Scenario(CampaignScenarioArgs {
+            command: CampaignScenarioCommand::Compile(CampaignScenarioCompileArgs {
+                ref input,
+                ref output,
             }),
         }) if input == &PathBuf::from("/tmp/scenario.toml")
             && output == &PathBuf::from("/tmp/scenario-bundle")
     ));
-
-    let configuration = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "configuration",
-        "compile",
-        "/tmp/scenario.toml",
-        "/tmp/schedule.bin",
-        "--output",
-        "/tmp/configuration-bundle",
-    ])
-    .expect("offline campaign configuration compilation arguments");
     assert!(matches!(
-        configuration.command,
-        Commands::Campaign(CampaignArgs {
-            socket: None,
-            principal: None,
-            command: CampaignCommand::Configuration(CampaignConfigurationArgs {
-                command: CampaignConfigurationCommand::Compile(
-                    CampaignConfigurationCompileArgs {
-                        ref scenario,
-                        ref schedule,
-                        ref output,
-                    },
-                ),
+        parse_offline(&[
+            "configuration",
+            "compile",
+            "/tmp/scenario.toml",
+            "/tmp/schedule.bin",
+            "--output",
+            "/tmp/configuration-bundle",
+        ]),
+        CampaignCommand::Configuration(CampaignConfigurationArgs {
+            command: CampaignConfigurationCommand::Compile(CampaignConfigurationCompileArgs {
+                ref scenario,
+                ref schedule,
+                ref output,
             }),
         }) if scenario == &PathBuf::from("/tmp/scenario.toml")
             && schedule == &PathBuf::from("/tmp/schedule.bin")
             && output == &PathBuf::from("/tmp/configuration-bundle")
     ));
-
-    let schedule = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "schedule",
-        "compile",
-        "/tmp/decisions.toml",
-        "--output",
-        "/tmp/schedule.bin",
-    ])
-    .expect("offline campaign schedule compilation arguments");
     assert!(matches!(
-        schedule.command,
-        Commands::Campaign(CampaignArgs {
-            socket: None,
-            principal: None,
-            command: CampaignCommand::Schedule(CampaignScheduleArgs {
-                command: CampaignScheduleCommand::Compile(CampaignScheduleCompileArgs {
-                    ref input,
-                    ref output,
-                }),
+        parse_offline(&[
+            "schedule",
+            "compile",
+            "/tmp/decisions.toml",
+            "--output",
+            "/tmp/schedule.bin",
+        ]),
+        CampaignCommand::Schedule(CampaignScheduleArgs {
+            command: CampaignScheduleCommand::Compile(CampaignScheduleCompileArgs {
+                ref input,
+                ref output,
             }),
         }) if input == &PathBuf::from("/tmp/decisions.toml")
             && output == &PathBuf::from("/tmp/schedule.bin")
     ));
-
-    let policy = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "policy",
-        "compile",
-        "/tmp/policy.toml",
-        "--scenario",
-        "/tmp/scenario.toml",
-        "--output",
-        "/tmp/policy.bin",
-    ])
-    .expect("offline campaign policy compilation arguments");
     assert!(matches!(
-        policy.command,
-        Commands::Campaign(CampaignArgs {
-            socket: None,
-            principal: None,
-            command: CampaignCommand::Policy(CampaignPolicyArgs {
-                command: CampaignPolicyCommand::Compile(CampaignPolicyCompileArgs {
-                    ref input,
-                    scenario: Some(ref scenario),
-                    ref output,
-                }),
+        parse_offline(&[
+            "policy",
+            "compile",
+            "/tmp/policy.toml",
+            "--scenario",
+            "/tmp/scenario.toml",
+            "--output",
+            "/tmp/policy.bin",
+        ]),
+        CampaignCommand::Policy(CampaignPolicyArgs {
+            command: CampaignPolicyCommand::Compile(CampaignPolicyCompileArgs {
+                ref input,
+                scenario: Some(ref scenario),
+                ref output,
             }),
         }) if input == &PathBuf::from("/tmp/policy.toml")
             && scenario == &PathBuf::from("/tmp/scenario.toml")
             && output == &PathBuf::from("/tmp/policy.bin")
     ));
-
-    let lineage = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "lineage",
-        "compile",
-        "/tmp/lineage.toml",
-        "--output",
-        "/tmp/lineage.bin",
-    ])
-    .expect("offline campaign lineage compilation arguments");
     assert!(matches!(
-        lineage.command,
-        Commands::Campaign(CampaignArgs {
-            socket: None,
-            principal: None,
-            command: CampaignCommand::Lineage(CampaignLineageArgs {
-                command: CampaignLineageCommand::Compile(CampaignLineageCompileArgs {
-                    ref input,
-                    ref output,
-                }),
+        parse_offline(&[
+            "lineage",
+            "compile",
+            "/tmp/lineage.toml",
+            "--output",
+            "/tmp/lineage.bin",
+        ]),
+        CampaignCommand::Lineage(CampaignLineageArgs {
+            command: CampaignLineageCommand::Compile(CampaignLineageCompileArgs {
+                ref input,
+                ref output,
             }),
         }) if input == &PathBuf::from("/tmp/lineage.toml")
             && output == &PathBuf::from("/tmp/lineage.bin")
@@ -2318,625 +1945,382 @@ fn campaign_status_watch_and_list_parse_under_the_nested_cli() {
             .contains("require --socket")
     );
 
-    let status = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "status",
-        "example",
-    ])
-    .expect("campaign status arguments");
     assert!(matches!(
-        status.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Status(CampaignStatusArgs { ref name }),
-            ..
-        }) if name == "example"
+        parse_connected(&["status", "example"]),
+        CampaignCommand::Status(CampaignStatusArgs { ref name }) if name == "example"
     ));
-
-    let attach = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "attach",
-        "example",
-        "--executor-socket",
-        "/run/crucible/executor.sock",
-    ])
-    .expect("campaign runtime attachment arguments");
     assert!(matches!(
-        attach.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Attach(CampaignAttachArgs {
-                ref name,
-                ref executor_socket,
-            }),
-            ..
+        parse_connected(&[
+            "attach",
+            "example",
+            "--executor-socket",
+            "/run/crucible/executor.sock",
+        ]),
+        CampaignCommand::Attach(CampaignAttachArgs {
+            ref name,
+            ref executor_socket,
         }) if name == "example" && executor_socket == &PathBuf::from("/run/crucible/executor.sock")
     ));
 
     let cursor = snapshot("cursor").to_string();
-    let watch = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "watch",
-        "example",
-        "--after",
-        &cursor,
-    ])
-    .expect("campaign watch arguments");
     assert!(matches!(
-        watch.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Watch(CampaignWatchArgs { after: Some(_), .. }),
-            ..
-        })
+        parse_connected(&["watch", "example", "--after", &cursor]),
+        CampaignCommand::Watch(CampaignWatchArgs { after: Some(_), .. })
     ));
-
-    let list = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "list",
-        "--after",
-        "alpha",
-        "--limit",
-        "4",
-        "--pages",
-        "2",
-    ])
-    .expect("campaign list arguments");
     assert!(matches!(
-        list.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::List(CampaignListArgs {
-                after: Some(ref after),
-                limit: 4,
-                pages: 2,
-            }),
-            ..
+        parse_connected(&["list", "--after", "alpha", "--limit", "4", "--pages", "2"]),
+        CampaignCommand::List(CampaignListArgs {
+            after: Some(ref after),
+            limit: 4,
+            pages: 2,
         }) if after == "alpha"
     ));
 
     let left_snapshot = snapshot("left").to_string();
     let right_snapshot = snapshot("right").to_string();
-    let snapshot_command = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "snapshot",
-        "example",
-        "--snapshot",
-        &left_snapshot,
-    ])
-    .expect("campaign snapshot arguments");
-    assert!(matches!(
-        snapshot_command.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Snapshot(_),
-            ..
-        })
-    ));
-    let compare_command = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "compare",
-        "example",
-        "--left",
-        &left_snapshot,
-        "--right",
-        &right_snapshot,
-    ])
-    .expect("campaign compare arguments");
-    assert!(matches!(
-        compare_command.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Compare(_),
-            ..
-        })
-    ));
     let explanation_request = branch_request("explanation-parser");
     let explanation_request_id = explanation_request
         .id()
         .expect("explanation request ID")
         .to_string();
     let explanation_opportunity = explanation_request.opportunity().to_string();
-    let explain_command = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "explain",
-        "example",
-        "--snapshot",
-        &left_snapshot,
-        "--opportunity",
-        &explanation_opportunity,
-        "--request",
-        &explanation_request_id,
-    ])
-    .expect("campaign explanation arguments");
-    assert!(matches!(
-        explain_command.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Explain(_),
-            ..
-        })
-    ));
     let finding = FindingId::parse(&fixture_record_id(
         CampaignRecordKind::Finding,
         "finding-explanation-parser",
     ))
     .expect("finding explanation ID")
     .to_string();
-    let explain_finding = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "explain-finding",
-        "example",
-        "--snapshot",
-        &left_snapshot,
-        "--finding",
-        &finding,
-    ])
-    .expect("campaign finding explanation arguments");
-    assert!(matches!(
-        explain_finding.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::ExplainFinding(_),
-            ..
-        })
-    ));
     let attempt = AttemptId::parse(&fixture_record_id(
         CampaignRecordKind::Attempt,
         "attempt-explanation-parser",
     ))
     .expect("attempt explanation ID")
     .to_string();
-    let explain_attempt = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "explain-attempt",
-        "example",
-        "--snapshot",
-        &left_snapshot,
-        "--attempt",
-        &attempt,
-    ])
-    .expect("campaign attempt explanation arguments");
-    assert!(matches!(
-        explain_attempt.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::ExplainAttempt(_),
-            ..
-        })
-    ));
+    let object_snapshot = snapshot("object").to_string();
+    let object_key_hex = hash("graph-object").to_hex();
+    let frontier_request_id = branch_request("objects")
+        .id()
+        .expect("request ID")
+        .to_string();
+    let created_snapshot = snapshot("created").to_string();
+    let start_cmd_hex = hash("start").to_hex();
 
-    for operation in ["graph", "choices", "frontier", "findings"] {
-        let page = Cli::try_parse_from([
-            "crucible",
-            "campaign",
-            "--socket",
-            "/run/crucible/campaign.sock",
-            "--principal",
-            "operator",
-            operation,
+    assert!(matches!(
+        parse_connected(&["snapshot", "example", "--snapshot", &left_snapshot]),
+        CampaignCommand::Snapshot(_)
+    ));
+    assert!(matches!(
+        parse_connected(&[
+            "compare",
+            "example",
+            "--left",
+            &left_snapshot,
+            "--right",
+            &right_snapshot,
+        ]),
+        CampaignCommand::Compare(_)
+    ));
+    assert!(matches!(
+        parse_connected(&[
+            "explain",
             "example",
             "--snapshot",
-            &snapshot("page").to_string(),
-            "--limit",
-            "3",
-            "--pages",
-            "2",
-        ])
-        .expect("campaign page arguments");
+            &left_snapshot,
+            "--opportunity",
+            &explanation_opportunity,
+            "--request",
+            &explanation_request_id,
+        ]),
+        CampaignCommand::Explain(_)
+    ));
+    assert!(matches!(
+        parse_connected(&[
+            "explain-finding",
+            "example",
+            "--snapshot",
+            &left_snapshot,
+            "--finding",
+            &finding,
+        ]),
+        CampaignCommand::ExplainFinding(_)
+    ));
+    assert!(matches!(
+        parse_connected(&[
+            "explain-attempt",
+            "example",
+            "--snapshot",
+            &left_snapshot,
+            "--attempt",
+            &attempt,
+        ]),
+        CampaignCommand::ExplainAttempt(_)
+    ));
+
+    let page_snapshot = snapshot("page").to_string();
+    for operation in ["graph", "choices", "frontier", "findings"] {
         assert!(matches!(
-            page.command,
-            Commands::Campaign(CampaignArgs {
-                command: CampaignCommand::Graph(CampaignPageArgs {
-                    limit: 3,
-                    pages: 2,
-                    ..
-                }) | CampaignCommand::Choices(CampaignPageArgs {
-                    limit: 3,
-                    pages: 2,
-                    ..
-                }) | CampaignCommand::Frontier(CampaignPageArgs {
-                    limit: 3,
-                    pages: 2,
-                    ..
-                }) | CampaignCommand::Findings(CampaignPageArgs {
-                    limit: 3,
-                    pages: 2,
-                    ..
-                }),
+            parse_connected(&[
+                operation,
+                "example",
+                "--snapshot",
+                &page_snapshot,
+                "--limit",
+                "3",
+                "--pages",
+                "2",
+            ]),
+            CampaignCommand::Graph(CampaignPageArgs {
+                limit: 3,
+                pages: 2,
+                ..
+            }) | CampaignCommand::Choices(CampaignPageArgs {
+                limit: 3,
+                pages: 2,
+                ..
+            }) | CampaignCommand::Frontier(CampaignPageArgs {
+                limit: 3,
+                pages: 2,
+                ..
+            }) | CampaignCommand::Findings(CampaignPageArgs {
+                limit: 3,
+                pages: 2,
                 ..
             })
         ));
     }
 
-    let object_snapshot = snapshot("object").to_string();
-    let graph_object = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "graph-object",
-        "example",
-        "--snapshot",
-        &object_snapshot,
-        "--key",
-        &hash("graph-object").to_hex(),
-    ])
-    .expect("campaign graph-object arguments");
     assert!(matches!(
-        graph_object.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::GraphObject(_),
-            ..
-        })
+        parse_connected(&[
+            "graph-object",
+            "example",
+            "--snapshot",
+            &object_snapshot,
+            "--key",
+            &object_key_hex,
+        ]),
+        CampaignCommand::GraphObject(_)
     ));
-
     let object_branch = branch_args("objects");
-    let choice_object = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "choice-object",
-        "example",
-        "--snapshot",
-        &object_snapshot,
-        "--opportunity",
-        object_branch
-            .opportunity
-            .as_deref()
-            .expect("object opportunity"),
-        "--kind",
-        "domain",
-    ])
-    .expect("campaign choice-object arguments");
     assert!(matches!(
-        choice_object.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::ChoiceObject(CampaignChoiceObjectArgs {
-                kind: CampaignChoiceObjectKindArg::Domain,
-                ..
-            }),
+        parse_connected(&[
+            "choice-object",
+            "example",
+            "--snapshot",
+            &object_snapshot,
+            "--opportunity",
+            object_branch
+                .opportunity
+                .as_deref()
+                .expect("object opportunity"),
+            "--kind",
+            "domain",
+        ]),
+        CampaignCommand::ChoiceObject(CampaignChoiceObjectArgs {
+            kind: CampaignChoiceObjectKindArg::Domain,
             ..
         })
     ));
-
-    let frontier_object = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "frontier-object",
-        "example",
-        "--snapshot",
-        &object_snapshot,
-        "--request",
-        &branch_request("objects")
-            .id()
-            .expect("request ID")
-            .to_string(),
-    ])
-    .expect("campaign frontier-object arguments");
     assert!(matches!(
-        frontier_object.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::FrontierObject(_),
-            ..
-        })
+        parse_connected(&[
+            "frontier-object",
+            "example",
+            "--snapshot",
+            &object_snapshot,
+            "--request",
+            &frontier_request_id,
+        ]),
+        CampaignCommand::FrontierObject(_)
     ));
 
     let create_start = hash("create-start").to_hex();
-    let create = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "create",
-        "created",
-        "--lineage",
-        "lineage.bin",
-        "--policy",
-        "policy.bin",
-        "--start-command",
-        &create_start,
-    ])
-    .expect("campaign create arguments");
     assert!(matches!(
-        create.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Create(CampaignCreateArgs {
-                ref name,
-                ref start_command,
-                ..
-            }),
+        parse_connected(&[
+            "create",
+            "created",
+            "--lineage",
+            "lineage.bin",
+            "--policy",
+            "policy.bin",
+            "--start-command",
+            &create_start,
+        ]),
+        CampaignCommand::Create(CampaignCreateArgs {
+            ref name,
+            ref start_command,
             ..
         }) if name == "created" && start_command.as_deref() == Some(create_start.as_str())
     ));
-
-    let start = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "start",
-        "created",
-        "--expected",
-        &snapshot("created").to_string(),
-        "--command",
-        &hash("start").to_hex(),
-    ])
-    .expect("campaign start arguments");
     assert!(matches!(
-        start.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Start(_),
-            ..
-        })
+        parse_connected(&[
+            "start",
+            "created",
+            "--expected",
+            &created_snapshot,
+            "--command",
+            &start_cmd_hex,
+        ]),
+        CampaignCommand::Start(_)
     ));
 
     let planner_step = PlannerStepId::parse(&fixture_record_id(
         CampaignRecordKind::PlannerStep,
         "planner ranking step",
     ))
-    .expect("planner step ID");
-    let branch_point = BranchPointId::from_hash(hash("planner-ranking-branch-point"));
+    .expect("planner step ID")
+    .to_string();
+    let branch_point = BranchPointId::from_hash(hash("planner-ranking-branch-point")).to_string();
     let source = BranchRequestId::parse(&fixture_record_id(
         CampaignRecordKind::BranchRequest,
         "planner ranking source",
     ))
-    .expect("branch request ID");
-    let rankings = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "rankings",
-        "created",
-        "--snapshot",
-        &snapshot("created").to_string(),
-        "--step",
-        &planner_step.to_string(),
-        "--pages",
-        "4",
-        "--policy-groups",
-        "--branch-point",
-        &branch_point.to_string(),
-        "--source",
-        &source.to_string(),
-        "--top",
-        "2",
-    ])
-    .expect("campaign rankings arguments");
+    .expect("branch request ID")
+    .to_string();
     assert!(matches!(
-        rankings.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Rankings(CampaignRankingsArgs {
-                pages: 4,
-                policy_groups: true,
-                branch_point: Some(_),
-                source: Some(_),
-                top: Some(2),
-                ..
-            }),
+        parse_connected(&[
+            "rankings",
+            "created",
+            "--snapshot",
+            &created_snapshot,
+            "--step",
+            &planner_step,
+            "--pages",
+            "4",
+            "--policy-groups",
+            "--branch-point",
+            &branch_point,
+            "--source",
+            &source,
+            "--top",
+            "2",
+        ]),
+        CampaignCommand::Rankings(CampaignRankingsArgs {
+            pages: 4,
+            policy_groups: true,
+            branch_point: Some(_),
+            source: Some(_),
+            top: Some(2),
             ..
         })
     ));
-
-    let derive = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "derive",
-        "created",
-        "--snapshot",
-        &snapshot("created").to_string(),
-        "derived",
-        "--policy",
-        "policy.bin",
-    ])
-    .expect("campaign derive arguments");
     assert!(matches!(
-        derive.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Derive(CampaignDeriveArgs {
-                ref source,
-                ref target,
-                ..
-            }),
+        parse_connected(&[
+            "derive",
+            "created",
+            "--snapshot",
+            &created_snapshot,
+            "derived",
+            "--policy",
+            "policy.bin",
+        ]),
+        CampaignCommand::Derive(CampaignDeriveArgs {
+            ref source,
+            ref target,
             ..
         }) if source == "created" && target == "derived"
     ));
 
     let branch = branch_args("parse");
-    let branch_cli = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
+    let branch_cmd = branch.command.as_deref().expect("operator command");
+    let branch_opp = branch.opportunity.as_deref().expect("branch opportunity");
+    let branch_dom = branch.domain.as_deref().expect("branch domain");
+    let branch_base = [
         "branch",
         "created",
         "--expected",
         &branch.expected,
         "--command",
-        branch.command.as_deref().expect("operator command"),
+        branch_cmd,
         "--branch-point",
         &branch.branch_point,
         "--parent",
         &branch.parent,
-        "--opportunity",
-        branch.opportunity.as_deref().expect("branch opportunity"),
-        "--domain",
-        branch.domain.as_deref().expect("branch domain"),
-        "--value",
-        "false",
-        "--value",
-        "true",
-        "--attempts",
-        "1",
-        "--stop",
-        "next-choice",
-    ])
-    .expect("campaign branch arguments");
+    ];
+    fn branch_with_target<'a>(
+        base: &[&'a str],
+        opp: &'a str,
+        dom: &'a str,
+        extra: &[&'a str],
+    ) -> Vec<&'a str> {
+        let mut args = base.to_vec();
+        args.extend_from_slice(&["--opportunity", opp, "--domain", dom]);
+        args.extend_from_slice(extra);
+        args
+    }
+    let generator_id = fixture_record_id(
+        CampaignRecordKind::CandidateGeneratorSpec,
+        "parser-generator",
+    );
+
     assert!(matches!(
-        branch_cli.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Branch(CampaignBranchArgs { ref values, .. }),
-            ..
-        }) if values == &["false", "true"]
+        parse_connected(&branch_with_target(
+            &branch_base,
+            branch_opp,
+            branch_dom,
+            &[
+                "--value",
+                "false",
+                "--value",
+                "true",
+                "--attempts",
+                "1",
+                "--stop",
+                "next-choice",
+            ],
+        )),
+        CampaignCommand::Branch(CampaignBranchArgs { ref values, .. })
+            if values == &["false", "true"]
     ));
-    let generated_branch = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "branch",
-        "created",
-        "--expected",
-        &branch.expected,
-        "--command",
-        branch.command.as_deref().expect("operator command"),
-        "--branch-point",
-        &branch.branch_point,
-        "--parent",
-        &branch.parent,
-        "--opportunity",
-        branch.opportunity.as_deref().expect("branch opportunity"),
-        "--domain",
-        branch.domain.as_deref().expect("branch domain"),
-        "--generator",
-        &fixture_record_id(
-            CampaignRecordKind::CandidateGeneratorSpec,
-            "parser-generator",
-        ),
-        "--proposals",
-        "8",
-        "--attempts",
-        "2",
-    ])
-    .expect("campaign generated branch arguments");
     assert!(matches!(
-        generated_branch.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Branch(CampaignBranchArgs {
-                values,
-                generator: Some(_),
-                proposals: Some(8),
-                attempts: 2,
-                ..
-            }),
+        parse_connected(&branch_with_target(
+            &branch_base,
+            branch_opp,
+            branch_dom,
+            &[
+                "--generator",
+                &generator_id,
+                "--proposals",
+                "8",
+                "--attempts",
+                "2",
+            ],
+        )),
+        CampaignCommand::Branch(CampaignBranchArgs {
+            values,
+            generator: Some(_),
+            proposals: Some(8),
+            attempts: 2,
             ..
         }) if values.is_empty()
     ));
-    let all_branch = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "branch",
-        "created",
-        "--expected",
-        &branch.expected,
-        "--branch-point",
-        &branch.branch_point,
-        "--parent",
-        &branch.parent,
-        "--opportunity",
-        branch.opportunity.as_deref().expect("branch opportunity"),
-        "--domain",
-        branch.domain.as_deref().expect("branch domain"),
-        "--all",
-        "--attempts",
-        "2",
-    ])
-    .expect("campaign exhaustive branch arguments");
     assert!(matches!(
-        all_branch.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Branch(CampaignBranchArgs {
-                all: true,
-                values,
-                generator: None,
-                proposals: None,
-                attempts: 2,
-                ..
-            }),
+        parse_connected(&[
+            "branch",
+            "created",
+            "--expected",
+            &branch.expected,
+            "--branch-point",
+            &branch.branch_point,
+            "--parent",
+            &branch.parent,
+            "--opportunity",
+            branch_opp,
+            "--domain",
+            branch_dom,
+            "--all",
+            "--attempts",
+            "2",
+        ]),
+        CampaignCommand::Branch(CampaignBranchArgs {
+            all: true,
+            values,
+            generator: None,
+            proposals: None,
+            attempts: 2,
             ..
         }) if values.is_empty()
     ));
-    let selector_branch = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "branch",
-        "created",
-        "--expected",
-        &branch.expected,
-        "--command",
-        branch.command.as_deref().expect("operator command"),
-        "--branch-point",
-        &branch.branch_point,
-        "--parent",
-        &branch.parent,
+    let mut selector_args = branch_base.to_vec();
+    selector_args.extend_from_slice(&[
         "--selector",
         "tag:network",
         "--selector",
@@ -2947,19 +2331,15 @@ fn campaign_status_watch_and_list_parse_under_the_nested_cli() {
         "32",
         "--value",
         "true",
-    ])
-    .expect("campaign selector branch arguments");
+    ]);
     assert!(matches!(
-        selector_branch.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Branch(CampaignBranchArgs {
-                opportunity: None,
-                domain: None,
-                selector: ref selectors,
-                instance: Some(ref instance),
-                selector_scan_limit: 32,
-                ..
-            }),
+        parse_connected(&selector_args),
+        CampaignCommand::Branch(CampaignBranchArgs {
+            opportunity: None,
+            domain: None,
+            selector: ref selectors,
+            instance: Some(ref instance),
+            selector_scan_limit: 32,
             ..
         }) if selectors
             == &[
@@ -2968,40 +2348,13 @@ fn campaign_status_watch_and_list_parse_under_the_nested_cli() {
             ]
             && instance == "network-retry"
     ));
-    assert!(
-        Cli::try_parse_from([
-            "crucible",
-            "campaign",
-            "--socket",
-            "/run/crucible/campaign.sock",
-            "--principal",
-            "operator",
-            "branch",
-            "created",
-            "--expected",
-            &branch.expected,
-            "--command",
-            branch.command.as_deref().expect("operator command"),
-            "--branch-point",
-            &branch.branch_point,
-            "--parent",
-            &branch.parent,
-            "--opportunity",
-            branch.opportunity.as_deref().expect("branch opportunity"),
-            "--domain",
-            branch.domain.as_deref().expect("branch domain"),
-            "--all",
-        ])
-        .is_err()
+    assert_rejected(
+        &connected_prefix,
+        &branch_with_target(&branch_base, branch_opp, branch_dom, &["--all"]),
     );
-    assert!(
-        Cli::try_parse_from([
-            "crucible",
-            "campaign",
-            "--socket",
-            "/run/crucible/campaign.sock",
-            "--principal",
-            "operator",
+    assert_rejected(
+        &connected_prefix,
+        &[
             "branch",
             "created",
             "--expected",
@@ -3011,135 +2364,91 @@ fn campaign_status_watch_and_list_parse_under_the_nested_cli() {
             "--parent",
             &branch.parent,
             "--opportunity",
-            branch.opportunity.as_deref().expect("branch opportunity"),
+            branch_opp,
             "--domain",
-            branch.domain.as_deref().expect("branch domain"),
+            branch_dom,
             "--value",
             "false",
-        ])
-        .is_err()
+        ],
     );
 
     let expected = snapshot("current").to_string();
-    let command = hash("pause").to_hex();
-    let pause = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "pause",
-        "example",
-        "--expected",
-        &expected,
-        "--command",
-        &command,
-        "--active",
-        "checkpoint",
-    ])
-    .expect("campaign pause arguments");
-    assert!(matches!(
-        pause.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Pause(CampaignPauseArgs {
-                active: CampaignPausePolicyArg::Checkpoint,
-                ..
-            }),
-            ..
-        })
-    ));
-
-    let budget = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "budget",
-        "example",
-        "--expected",
-        &expected,
-        "--command",
-        &hash("budget").to_hex(),
-        "add",
-        "11",
-        "--proposals",
-        "13",
-    ])
-    .expect("campaign budget arguments");
-    assert!(matches!(
-        budget.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Budget(CampaignBudgetArgs {
-                operation: CampaignBudgetCommand::Add(CampaignBudgetAddArgs {
-                    attempts: 11,
-                    proposals: 13,
-                }),
-                ..
-            }),
-            ..
-        })
-    ));
-
+    let pause_cmd = hash("pause").to_hex();
+    let budget_cmd = hash("budget").to_hex();
+    let pin_cmd = hash("pin").to_hex();
+    let unpin_cmd = hash("unpin").to_hex();
     let configuration = ConfigurationId::from_hash(hash("pin-configuration")).to_string();
-    let pin = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "pin",
-        "example",
-        "--expected",
-        &expected,
-        "--command",
-        &hash("pin").to_hex(),
-        &configuration,
-        "--tier",
-        "exact",
-        "--reason",
-        "retain reproducer",
-    ])
-    .expect("campaign pin arguments");
+
     assert!(matches!(
-        pin.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Pin(CampaignPinArgs {
-                tier: CampaignPinRetentionArg::Exact,
-                ref reason,
-                ..
+        parse_connected(&[
+            "pause",
+            "example",
+            "--expected",
+            &expected,
+            "--command",
+            &pause_cmd,
+            "--active",
+            "checkpoint",
+        ]),
+        CampaignCommand::Pause(CampaignPauseArgs {
+            active: CampaignPausePolicyArg::Checkpoint,
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_connected(&[
+            "budget",
+            "example",
+            "--expected",
+            &expected,
+            "--command",
+            &budget_cmd,
+            "add",
+            "11",
+            "--proposals",
+            "13",
+        ]),
+        CampaignCommand::Budget(CampaignBudgetArgs {
+            operation: CampaignBudgetCommand::Add(CampaignBudgetAddArgs {
+                attempts: 11,
+                proposals: 13,
             }),
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_connected(&[
+            "pin",
+            "example",
+            "--expected",
+            &expected,
+            "--command",
+            &pin_cmd,
+            &configuration,
+            "--tier",
+            "exact",
+            "--reason",
+            "retain reproducer",
+        ]),
+        CampaignCommand::Pin(CampaignPinArgs {
+            tier: CampaignPinRetentionArg::Exact,
+            ref reason,
             ..
         }) if reason == "retain reproducer"
     ));
-
-    let unpin = Cli::try_parse_from([
-        "crucible",
-        "campaign",
-        "--socket",
-        "/run/crucible/campaign.sock",
-        "--principal",
-        "operator",
-        "unpin",
-        "example",
-        "--expected",
-        &expected,
-        "--command",
-        &hash("unpin").to_hex(),
-        &configuration,
-        "--reason",
-        "resolved",
-    ])
-    .expect("campaign unpin arguments");
     assert!(matches!(
-        unpin.command,
-        Commands::Campaign(CampaignArgs {
-            command: CampaignCommand::Unpin(CampaignUnpinArgs { ref reason, .. }),
-            ..
-        }) if reason == "resolved"
+        parse_connected(&[
+            "unpin",
+            "example",
+            "--expected",
+            &expected,
+            "--command",
+            &unpin_cmd,
+            &configuration,
+            "--reason",
+            "resolved",
+        ]),
+        CampaignCommand::Unpin(CampaignUnpinArgs { ref reason, .. }) if reason == "resolved"
     ));
 }
 
@@ -3559,7 +2868,7 @@ fn graph_page_service() -> (GraphPageService, CampaignSnapshotId, CampaignSnapsh
     let snapshot_id = snapshot.id().expect("current graph snapshot ID");
     let snapshots = BTreeMap::from([(historical_id, historical), (snapshot_id, snapshot.clone())]);
     (
-        GraphPageService {
+        build_graph_page_service(GraphPageFixture {
             map,
             root: root.content_id(),
             snapshot,
@@ -3582,7 +2891,7 @@ fn graph_page_service() -> (GraphPageService, CampaignSnapshotId, CampaignSnapsh
             attempt_path: path,
             attempt_selection: selection,
             attempt_proposal: proposal,
-        },
+        }),
         snapshot_id,
         historical_id,
     )
@@ -3613,9 +2922,8 @@ fn bounded_graph_page_service() -> (GraphPageService, CampaignSnapshotId, Campai
     )
     .expect("bounded head");
     let bounded_snapshot = service.snapshot.id().expect("bounded head ID");
-    service
-        .snapshots
-        .insert(bounded_snapshot, service.snapshot.clone());
+    let bounded_head = service.snapshot.clone();
+    service.snapshots.insert(bounded_snapshot, bounded_head);
     (service, bounded_snapshot, old_snapshot)
 }
 
@@ -3712,11 +3020,11 @@ fn add_ambiguous_selector_choice(
     service.root = graph.content_id();
     service.snapshot = snapshot.clone();
     service.snapshots.insert(snapshot_id, snapshot);
-    service.additional_choices.push((
-        opportunity,
-        service.declaration.clone(),
-        service.domain.clone(),
-    ));
+    let declaration = service.declaration.clone();
+    let domain = service.domain.clone();
+    service
+        .additional_choices
+        .push((opportunity, declaration, domain));
     (service, snapshot_id)
 }
 

@@ -820,5 +820,4 @@ pub enum FaultCommandBridgeError {
 }
 
 #[cfg(test)]
-#[path = "fault_command_test.rs"]
 mod tests;

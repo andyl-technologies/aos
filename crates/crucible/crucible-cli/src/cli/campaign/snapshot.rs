@@ -234,24 +234,13 @@ pub(super) fn render_campaign_snapshot(
     report: &CampaignSnapshotReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| backend_error(format!("campaign JSON encoding failed: {error}"))),
-        OutputFormat::Table => Ok(snapshot_report_fields(report)?
-            .into_iter()
-            .map(|(field, value)| format!("{field:<30} {value}"))
-            .collect::<Vec<_>>()
-            .join("\n")),
-        OutputFormat::Markdown => {
-            let mut output = String::from("| Field | Value |\n| --- | --- |\n");
-            for (field, value) in snapshot_report_fields(report)? {
-                output.push_str(&format!("| {field} | {value} |\n"));
-            }
-            Ok(output.trim_end().to_owned())
-        }
-    }
+    render_structured(report, format, "campaign JSON encoding failed", |human| {
+        Ok(render_field_rows(
+            snapshot_report_fields(report)?,
+            human,
+            30,
+        ))
+    })
 }
 
 fn snapshot_report_fields(

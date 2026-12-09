@@ -1,5 +1,7 @@
 //! Canonical encoding and decoding for assignment-ledger records.
 
+use std::io::Read;
+
 use super::*;
 
 pub(super) fn encode_assignment_record(record: &AssignmentRecord) -> Vec<u8> {

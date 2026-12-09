@@ -1165,5 +1165,4 @@ fn peek_head_frame(ring: &BlockInboundRing<'_>) -> Result<Option<FrameEntry>, Bl
 }
 
 #[cfg(test)]
-#[path = "block_io_tests.rs"]
 mod tests;

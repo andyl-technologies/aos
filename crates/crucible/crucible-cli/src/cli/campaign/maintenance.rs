@@ -149,74 +149,74 @@ fn render_credential_refresh(
     report: &StoreCredentialRefreshReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report).map_err(render_error),
-        OutputFormat::Json => serde_json::to_string_pretty(report).map_err(render_error),
-        OutputFormat::Table => Ok([
-            format!("{:<24} {}", "configuration", report.configuration),
-            format!("{:<24} {}", "capabilities", report.capabilities.join(",")),
-            format!(
-                "{:<24} {}",
-                "physical-placements", report.physical_placements
-            ),
-            format!(
-                "{:<24} {}",
-                "reference-generation", report.reference_generation
-            ),
-            format!("{:<24} {}", "references", report.references),
-            format!("{:<24} {}", "authenticated", report.authenticated),
-        ]
-        .join("\n")),
-        OutputFormat::Markdown => Ok(format!(
-            "| Field | Value |\n| --- | --- |\n| configuration | {} |\n| capabilities | {} |\n| physical placements | {} |\n| reference generation | {} |\n| references | {} |\n| authenticated | {} |",
-            report.configuration,
-            report.capabilities.join(","),
-            report.physical_placements,
-            report.reference_generation,
-            report.references,
-            report.authenticated
-        )),
-    }
+    render_structured(
+        report,
+        format,
+        "store maintenance report rendering failed",
+        |human| match human {
+            OutputFormat::Table => Ok([
+                format!("{:<24} {}", "configuration", report.configuration),
+                format!("{:<24} {}", "capabilities", report.capabilities.join(",")),
+                format!(
+                    "{:<24} {}",
+                    "physical-placements", report.physical_placements
+                ),
+                format!(
+                    "{:<24} {}",
+                    "reference-generation", report.reference_generation
+                ),
+                format!("{:<24} {}", "references", report.references),
+                format!("{:<24} {}", "authenticated", report.authenticated),
+            ]
+            .join("\n")),
+            _ => Ok(format!(
+                "| Field | Value |\n| --- | --- |\n| configuration | {} |\n| capabilities | {} |\n| physical placements | {} |\n| reference generation | {} |\n| references | {} |\n| authenticated | {} |",
+                report.configuration,
+                report.capabilities.join(","),
+                report.physical_placements,
+                report.reference_generation,
+                report.references,
+                report.authenticated
+            )),
+        },
+    )
 }
 
 fn render_incomplete_pack_cleanup(
     report: &StoreIncompletePackCleanupReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report).map_err(render_error),
-        OutputFormat::Json => serde_json::to_string_pretty(report).map_err(render_error),
-        OutputFormat::Table => Ok([
-            format!("{:<28} {}", "configuration", report.configuration),
-            format!("{:<28} {}", "node", report.node),
-            format!("{:<28} {}", "index-generation", report.index_generation),
-            format!(
-                "{:<28} {}",
-                "removed-unreferenced-packs", report.removed_unreferenced_packs
-            ),
-            format!(
-                "{:<28} {}",
-                "removed-staging-packs", report.removed_staging_packs
-            ),
-            format!("{:<28} {}", "authenticated", report.authenticated),
-        ]
-        .join("\n")),
-        OutputFormat::Markdown => Ok(format!(
-            "| Field | Value |\n| --- | --- |\n| configuration | {} |\n| node | {} |\n| index generation | {} |\n| removed unreferenced packs | {} |\n| removed staging packs | {} |\n| authenticated | {} |",
-            report.configuration,
-            report.node,
-            report.index_generation,
-            report.removed_unreferenced_packs,
-            report.removed_staging_packs,
-            report.authenticated
-        )),
-    }
-}
-
-fn render_error(error: serde_json::Error) -> CliError {
-    maintenance_error(format!(
-        "store maintenance report rendering failed: {error}"
-    ))
+    render_structured(
+        report,
+        format,
+        "store maintenance report rendering failed",
+        |human| match human {
+            OutputFormat::Table => Ok([
+                format!("{:<28} {}", "configuration", report.configuration),
+                format!("{:<28} {}", "node", report.node),
+                format!("{:<28} {}", "index-generation", report.index_generation),
+                format!(
+                    "{:<28} {}",
+                    "removed-unreferenced-packs", report.removed_unreferenced_packs
+                ),
+                format!(
+                    "{:<28} {}",
+                    "removed-staging-packs", report.removed_staging_packs
+                ),
+                format!("{:<28} {}", "authenticated", report.authenticated),
+            ]
+            .join("\n")),
+            _ => Ok(format!(
+                "| Field | Value |\n| --- | --- |\n| configuration | {} |\n| node | {} |\n| index generation | {} |\n| removed unreferenced packs | {} |\n| removed staging packs | {} |\n| authenticated | {} |",
+                report.configuration,
+                report.node,
+                report.index_generation,
+                report.removed_unreferenced_packs,
+                report.removed_staging_packs,
+                report.authenticated
+            )),
+        },
+    )
 }
 
 fn maintenance_error(message: impl Into<String>) -> CliError {

@@ -5,7 +5,6 @@
 //! acknowledges it, branch readback matches, and the original readback stays
 //! unchanged.
 
-use std::fmt::Write as _;
 use std::time::Duration;
 
 use crucible_control_api::{DebugRelayId, SessionRef};
@@ -443,21 +442,4 @@ async fn rsp_exchange(
     })
     .await
     .map_err(|_| backend_error("GDB relay response timed out"))?
-}
-
-fn lower_hex(bytes: &[u8]) -> String {
-    let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }

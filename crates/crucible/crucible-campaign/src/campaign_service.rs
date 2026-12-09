@@ -18,6 +18,40 @@ use crate::{
     CampaignState, ChoiceOpportunityId, ControlRequest, FindingCandidateBundleId, ObjectEnvelope,
 };
 
+macro_rules! impl_canonical_service_message {
+    ($ty:ty, $limit:literal) => {
+        impl $ty {
+            /// Returns strict canonical component-message bytes.
+            #[must_use]
+            pub fn canonical_bytes(&self) -> Vec<u8> {
+                $crate::codec::encode(self)
+            }
+
+            /// Decodes one strict bounded message from canonical bytes.
+            ///
+            /// # Errors
+            ///
+            /// Returns [`crate::CampaignCodecError`] for malformed, noncanonical,
+            /// unsupported, or oversized input.
+            pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, $crate::CampaignCodecError> {
+                $crate::campaign_service::decode_message(bytes, $limit)
+            }
+        }
+    };
+}
+
+macro_rules! impl_service_request_digest {
+    ($ty:ty, $domain:literal) => {
+        impl $ty {
+            /// Returns the domain-separated digest of this exact canonical request.
+            #[must_use]
+            pub fn request_digest(&self) -> $crate::CampaignHash {
+                $crate::campaign_service::service_request_digest($domain, self)
+            }
+        }
+    };
+}
+
 mod client;
 mod create;
 mod derive;

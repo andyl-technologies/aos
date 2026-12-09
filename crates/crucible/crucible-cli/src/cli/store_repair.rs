@@ -130,26 +130,27 @@ fn render_store_repair(
     report: &StoreRepairReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| repair_error(format!("store repair JSON encoding failed: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| repair_error(format!("store repair JSON encoding failed: {error}"))),
-        OutputFormat::Table => Ok(render_fields(report)
-            .into_iter()
-            .map(|(field, value)| format!("{field:<24} {value}"))
-            .collect::<Vec<_>>()
-            .join("\n")),
-        OutputFormat::Markdown => {
-            let mut lines = vec![String::from("| field | value |"), String::from("|---|---|")];
-            lines.extend(
-                render_fields(report)
-                    .into_iter()
-                    .map(|(field, value)| format!("| {field} | `{value}` |")),
-            );
-            Ok(lines.join("\n"))
-        }
-    }
+    render_structured(
+        report,
+        format,
+        "store repair JSON encoding failed",
+        |human| match human {
+            OutputFormat::Table => Ok(render_fields(report)
+                .into_iter()
+                .map(|(field, value)| format!("{field:<24} {value}"))
+                .collect::<Vec<_>>()
+                .join("\n")),
+            _ => {
+                let mut lines = vec![String::from("| field | value |"), String::from("|---|---|")];
+                lines.extend(
+                    render_fields(report)
+                        .into_iter()
+                        .map(|(field, value)| format!("| {field} | `{value}` |")),
+                );
+                Ok(lines.join("\n"))
+            }
+        },
+    )
 }
 
 fn render_fields(report: &StoreRepairReport) -> [(&'static str, String); 12] {

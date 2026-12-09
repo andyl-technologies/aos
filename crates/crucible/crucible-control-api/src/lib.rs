@@ -85,6 +85,8 @@ pub use streaming::{
 };
 pub mod wire_model;
 pub use wire_model::{ControlTransportKind, ControlWireModel, HelloRequest, HelloResponse};
+pub mod wire_parse;
+pub use wire_parse::WireParseError;
 
 pub use crucible_qemu_protocol::guest_introspection::{
     GuestIntrospectionFailureCode, GuestIntrospectionMessage, GuestIntrospectionRecord,

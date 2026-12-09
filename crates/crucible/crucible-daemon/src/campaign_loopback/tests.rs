@@ -52,6 +52,11 @@ use crucible_campaign::{
 use crucible_store::content_store::{ContentId, MemoryBlobBackend, MemoryRefBackend, ObjectKind};
 
 use super::*;
+use crate::{
+    AttachCampaignRuntimeRequest, AttachCampaignRuntimeResponse, CampaignRuntimeControlService,
+};
+use crucible_campaign::CampaignServiceFailure;
+
 use crate::{CampaignRuntimeAttachmentDisposition, CrucibleCampaignArtifactStore};
 
 mod authentication;

@@ -83,6 +83,25 @@ pub enum CampaignServiceRetryDisposition {
     DoNotRetry,
 }
 
+macro_rules! delegate_snapshot_query_validation {
+    ($( $name:ident => $summary:literal ),* $(,)?) => {
+        $(
+            #[doc = $summary]
+            ///
+            /// # Errors
+            ///
+            /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
+            /// or when a stale failure does not describe this request's exact snapshot.
+            pub fn $name(
+                self,
+                expected_snapshot: CampaignSnapshotId,
+            ) -> Result<(), CampaignCodecError> {
+                self.validate_for_query_campaign_graph(expected_snapshot)
+            }
+        )*
+    };
+}
+
 impl CampaignServiceFailure {
     /// Returns the language-neutral caller action for this failure.
     #[must_use]
@@ -161,19 +180,6 @@ impl CampaignServiceFailure {
         }
     }
 
-    /// Validates a failure for one exact campaign status projection.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
-    /// or when a stale failure does not describe this request's exact snapshot.
-    pub fn validate_for_get_campaign_status(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
     /// Validates that this failure is meaningful for `ListCampaigns`.
     ///
     /// # Errors
@@ -232,199 +238,23 @@ impl CampaignServiceFailure {
         }
     }
 
-    /// Validates a failure for one exact campaign graph-object lookup.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
-    /// or when a stale failure does not describe this lookup's exact snapshot.
-    pub fn validate_for_get_campaign_graph_object(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
-    /// Validates a failure for one exact planner-ranking lookup.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
-    /// or when a stale failure does not describe this lookup's exact snapshot.
-    pub fn validate_for_get_campaign_planner_rankings(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
-    /// Validates a failure for one exact campaign choice query.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
-    /// or when a stale failure does not describe this query's exact snapshot.
-    pub fn validate_for_query_campaign_choices(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
-    /// Validates a failure for one exact request-local attempt query.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a mutation-only failure or a stale
-    /// failure naming a different snapshot.
-    pub fn validate_for_query_campaign_request_attempts(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
-    /// Validates a failure for one exact campaign frontier query.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
-    /// or when a stale failure does not describe this query's exact snapshot.
-    pub fn validate_for_query_campaign_frontier(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
-    /// Validates a failure for one exact campaign report query.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
-    /// or when a stale failure does not describe this query's exact snapshot.
-    pub fn validate_for_query_campaign_report(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
-    /// Validates a failure for one exact campaign findings query.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
-    /// or when a stale failure does not describe this query's exact snapshot.
-    pub fn validate_for_query_campaign_findings(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
-    /// Validates a failure for one exact finding-occurrence query.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
-    /// or when a stale failure does not describe this query's exact snapshot.
-    pub fn validate_for_query_campaign_finding_occurrences(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
-    /// Validates a failure for one exact candidate-occurrence dependency read.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
-    /// or when a stale failure does not describe this request's exact snapshot.
-    pub fn validate_for_get_campaign_finding_occurrence_object(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
-    /// Validates a failure for one exact triage-replay storage-segment read.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
-    /// or when a stale failure does not describe this request's exact snapshot.
-    pub fn validate_for_get_campaign_finding_triage_replay_segment(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
-    /// Validates a failure for one exact campaign finding-dependency read.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
-    /// or when a stale failure does not describe this request's exact snapshot.
-    pub fn validate_for_get_campaign_finding_object(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
-    /// Validates a failure for one exact campaign attempt explanation.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
-    /// or when a stale failure does not describe this request's exact snapshot.
-    pub fn validate_for_explain_campaign_attempt(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
-    /// Validates a failure for one exact observation-linked trace read.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a mutation-only failure or a stale
-    /// failure naming a different snapshot.
-    pub fn validate_for_get_campaign_trace_chunk(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
-    /// Validates a failure for one exact campaign frontier-object read.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
-    /// or when a stale failure does not describe this read's exact snapshot.
-    pub fn validate_for_get_campaign_frontier_object(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
-    }
-
-    /// Validates a failure for one exact campaign choice-object read.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for a create- or mutation-only failure,
-    /// or when a stale failure does not describe this read's exact snapshot.
-    pub fn validate_for_get_campaign_choice_object(
-        self,
-        expected_snapshot: CampaignSnapshotId,
-    ) -> Result<(), CampaignCodecError> {
-        self.validate_for_query_campaign_graph(expected_snapshot)
+    delegate_snapshot_query_validation! {
+        validate_for_get_campaign_status => "Validates a failure for one exact campaign status projection.",
+        validate_for_get_campaign_graph_object => "Validates a failure for one exact campaign graph-object lookup.",
+        validate_for_get_campaign_planner_rankings => "Validates a failure for one exact planner-ranking lookup.",
+        validate_for_query_campaign_choices => "Validates a failure for one exact campaign choice query.",
+        validate_for_query_campaign_request_attempts => "Validates a failure for one exact request-local attempt query.",
+        validate_for_query_campaign_frontier => "Validates a failure for one exact campaign frontier query.",
+        validate_for_query_campaign_report => "Validates a failure for one exact campaign report query.",
+        validate_for_query_campaign_findings => "Validates a failure for one exact campaign findings query.",
+        validate_for_query_campaign_finding_occurrences => "Validates a failure for one exact finding-occurrence query.",
+        validate_for_get_campaign_finding_occurrence_object => "Validates a failure for one exact candidate-occurrence dependency read.",
+        validate_for_get_campaign_finding_triage_replay_segment => "Validates a failure for one exact triage-replay storage-segment read.",
+        validate_for_get_campaign_finding_object => "Validates a failure for one exact campaign finding-dependency read.",
+        validate_for_explain_campaign_attempt => "Validates a failure for one exact campaign attempt explanation.",
+        validate_for_get_campaign_trace_chunk => "Validates a failure for one exact observation-linked trace read.",
+        validate_for_get_campaign_frontier_object => "Validates a failure for one exact campaign frontier-object read.",
+        validate_for_get_campaign_choice_object => "Validates a failure for one exact campaign choice-object read.",
     }
 
     /// Validates a failure for one exact campaign-command request.
@@ -696,23 +526,12 @@ impl CampaignServiceErrorResponse {
     ) -> Result<(), CampaignCodecError> {
         validate_request_digest(self.request_digest, request_digest)
     }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded error response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical, unsupported,
-    /// or oversized input. Exact request validation remains required.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "campaign-service-error-response-encoded-bytes")
-    }
 }
+
+impl_canonical_service_message!(
+    CampaignServiceErrorResponse,
+    "campaign-service-error-response-encoded-bytes"
+);
 
 impl Canonical for CampaignServiceErrorResponse {
     fn encode(&self, encoder: &mut Encoder) {

@@ -842,6 +842,82 @@ fn errno_error(operation: &'static str, path: &Path, source: rustix::io::Errno) 
     )
 }
 
+/// Stage at which a bounded regular-file read encountered an OS I/O error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoundedReadStage {
+    Open,
+    Stat,
+    Read,
+}
+
+/// Failure while reading a bounded file into memory.
+#[derive(Debug)]
+pub(crate) enum BoundedReadFileError {
+    Io {
+        stage: BoundedReadStage,
+        source: std::io::Error,
+    },
+    TooLarge,
+}
+
+/// Opens a directory by path and flushes its entries to durable storage.
+pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+/// Flushes a directory by path when it exists, ignoring `NotFound`.
+pub(crate) fn sync_directory_if_exists(path: &Path) -> std::io::Result<()> {
+    match File::open(path) {
+        Ok(directory) => directory.sync_all(),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(source),
+    }
+}
+
+/// Reads at most `max_bytes` from an already-opened reader, failing closed on overflow.
+pub(crate) fn read_bounded_reader(
+    reader: impl Read,
+    max_bytes: u64,
+    capacity_hint: usize,
+) -> Result<Vec<u8>, BoundedReadFileError> {
+    let read_limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::with_capacity(capacity_hint);
+    reader
+        .take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|source| BoundedReadFileError::Io {
+            stage: BoundedReadStage::Read,
+            source,
+        })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(BoundedReadFileError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// Opens a file by path and reads at most `max_bytes`, failing closed on overflow.
+pub(crate) fn read_bounded_file(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, BoundedReadFileError> {
+    let file = File::open(path).map_err(|source| BoundedReadFileError::Io {
+        stage: BoundedReadStage::Open,
+        source,
+    })?;
+    let length = file
+        .metadata()
+        .map_err(|source| BoundedReadFileError::Io {
+            stage: BoundedReadStage::Stat,
+            source,
+        })?
+        .len();
+    if length > max_bytes {
+        return Err(BoundedReadFileError::TooLarge);
+    }
+    let capacity = usize::try_from(length.min(max_bytes)).unwrap_or(0);
+    read_bounded_reader(file, max_bytes, capacity)
+}
+
 #[cfg(test)]
 mod tests {
     // crucible-lint: allow panic-shortcut -- test fixtures use panic shortcuts for exact failure localization.

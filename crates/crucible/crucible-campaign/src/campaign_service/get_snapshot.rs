@@ -50,29 +50,13 @@ impl GetCampaignSnapshotRequest {
     pub const fn snapshot(&self) -> CampaignSnapshotId {
         self.snapshot
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("get-campaign-snapshot", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded snapshot request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-snapshot-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(GetCampaignSnapshotRequest, "get-campaign-snapshot");
+impl_canonical_service_message!(
+    GetCampaignSnapshotRequest,
+    "get-campaign-snapshot-request-encoded-bytes"
+);
 
 impl Canonical for GetCampaignSnapshotRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -153,23 +137,12 @@ impl GetCampaignSnapshotResponse {
         }
         Ok(())
     }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded snapshot response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-snapshot-response-encoded-bytes")
-    }
 }
+
+impl_canonical_service_message!(
+    GetCampaignSnapshotResponse,
+    "get-campaign-snapshot-response-encoded-bytes"
+);
 
 impl Canonical for GetCampaignSnapshotResponse {
     fn encode(&self, encoder: &mut Encoder) {

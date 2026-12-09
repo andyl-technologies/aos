@@ -192,11 +192,7 @@ pub(super) fn render_worked_network_fixture(
     report: &WorkedNetworkFixtureReport,
     format: OutputFormat,
 ) -> Result<String, CliError> {
-    match format {
-        OutputFormat::Jsonl => serde_json::to_string(report)
-            .map_err(|error| fixture_error(format!("encode fixture JSON: {error}"))),
-        OutputFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|error| fixture_error(format!("encode fixture JSON: {error}"))),
+    render_structured(report, format, "encode fixture JSON", |human| match human {
         OutputFormat::Table => {
             let mut lines = vec![
                 format!("{:<16} {}", "directory", report.directory.display()),
@@ -214,7 +210,7 @@ pub(super) fn render_worked_network_fixture(
             );
             Ok(lines.join("\n"))
         }
-        OutputFormat::Markdown => {
+        _ => {
             let mut lines = vec![
                 String::from("| Fixture field | Value |"),
                 String::from("| --- | --- |"),
@@ -233,7 +229,7 @@ pub(super) fn render_worked_network_fixture(
             );
             Ok(lines.join("\n"))
         }
-    }
+    })
 }
 
 fn worked_network_fixture(

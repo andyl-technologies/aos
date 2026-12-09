@@ -272,7 +272,6 @@ pub(crate) use driver::run_bounded_qemu_node_step_with_start_hook;
 pub use driver::{await_bounded_lifecycle_event, run_bounded_qemu_node_step};
 
 #[cfg(test)]
-#[path = "async_driver_test.rs"]
 mod tests;
 
 mod hot_path;

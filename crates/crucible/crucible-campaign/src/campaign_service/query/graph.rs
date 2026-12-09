@@ -118,29 +118,13 @@ impl QueryCampaignGraphRequest {
     pub const fn limit(&self) -> u32 {
         self.limit
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("query-campaign-graph", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded graph query.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "query-campaign-graph-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(QueryCampaignGraphRequest, "query-campaign-graph");
+impl_canonical_service_message!(
+    QueryCampaignGraphRequest,
+    "query-campaign-graph-request-encoded-bytes"
+);
 
 impl Canonical for QueryCampaignGraphRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -243,22 +227,6 @@ impl QueryCampaignGraphResponse {
         self.validate_page_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded graph response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "query-campaign-graph-response-encoded-bytes")
-    }
-
     fn validate_page_for(
         &self,
         request: &QueryCampaignGraphRequest,
@@ -295,6 +263,11 @@ impl QueryCampaignGraphResponse {
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    QueryCampaignGraphResponse,
+    "query-campaign-graph-response-encoded-bytes"
+);
 
 impl Canonical for QueryCampaignGraphResponse {
     fn encode(&self, encoder: &mut Encoder) {
@@ -386,29 +359,13 @@ impl GetCampaignGraphObjectRequest {
     pub const fn key(&self) -> CampaignHash {
         self.key
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("get-campaign-graph-object", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded graph-object request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-graph-object-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(GetCampaignGraphObjectRequest, "get-campaign-graph-object");
+impl_canonical_service_message!(
+    GetCampaignGraphObjectRequest,
+    "get-campaign-graph-object-request-encoded-bytes"
+);
 
 impl Canonical for GetCampaignGraphObjectRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -491,22 +448,6 @@ impl GetCampaignGraphObjectResponse {
         self.validate_body_for(request)
     }
 
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded graph-object response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical,
-    /// unsupported, or oversized input. Use [`Self::validate_for`] before use.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-graph-object-response-encoded-bytes")
-    }
-
     fn validate_body_for(
         &self,
         request: &GetCampaignGraphObjectRequest,
@@ -524,6 +465,11 @@ impl GetCampaignGraphObjectResponse {
         Ok(())
     }
 }
+
+impl_canonical_service_message!(
+    GetCampaignGraphObjectResponse,
+    "get-campaign-graph-object-response-encoded-bytes"
+);
 
 impl Canonical for GetCampaignGraphObjectResponse {
     fn encode(&self, encoder: &mut Encoder) {

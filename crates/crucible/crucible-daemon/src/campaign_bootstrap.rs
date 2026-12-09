@@ -1828,8 +1828,7 @@ fn load_or_create_state_identity(
             )
             .map_err(io::Error::from)
             .map_err(|source| io_error("publish-state-identity", &path, source))?;
-            File::open(root)
-                .and_then(|directory| directory.sync_all())
+            crate::anchored_fs::sync_directory(root)
                 .map_err(|source| io_error("sync-state-identity-parent", root, source))?;
             file.rewind()
                 .map_err(|source| io_error("rewind-state-identity", &path, source))?;

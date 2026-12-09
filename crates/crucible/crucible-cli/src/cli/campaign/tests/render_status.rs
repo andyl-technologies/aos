@@ -340,11 +340,7 @@ fn campaign_page_reports_render_all_query_shapes() {
 #[test]
 fn campaign_status_refreshes_the_entire_pair_after_one_stale_snapshot() {
     let calls = Arc::new(StatusSequenceCalls::default());
-    let client = CampaignClient::new(StatusSequenceService {
-        calls: Arc::clone(&calls),
-        stale_statuses: 1,
-        terminal_failure: None,
-    });
+    let client = CampaignClient::new(status_sequence_service(Arc::clone(&calls), 1, None));
     let command = CampaignCommand::Status(CampaignStatusArgs {
         name: "example".to_string(),
     });
@@ -364,11 +360,11 @@ fn campaign_status_refreshes_the_entire_pair_after_one_stale_snapshot() {
 #[test]
 fn campaign_status_stops_after_bounded_snapshot_churn() {
     let calls = Arc::new(StatusSequenceCalls::default());
-    let client = CampaignClient::new(StatusSequenceService {
-        calls: Arc::clone(&calls),
-        stale_statuses: usize::MAX,
-        terminal_failure: None,
-    });
+    let client = CampaignClient::new(status_sequence_service(
+        Arc::clone(&calls),
+        usize::MAX,
+        None,
+    ));
     let command = CampaignCommand::Status(CampaignStatusArgs {
         name: "example".to_string(),
     });
@@ -397,11 +393,11 @@ fn campaign_status_stops_after_bounded_snapshot_churn() {
 #[test]
 fn campaign_status_does_not_retry_a_non_stale_failure() {
     let calls = Arc::new(StatusSequenceCalls::default());
-    let client = CampaignClient::new(StatusSequenceService {
-        calls: Arc::clone(&calls),
-        stale_statuses: 0,
-        terminal_failure: Some(CampaignServiceFailure::Unauthorized),
-    });
+    let client = CampaignClient::new(status_sequence_service(
+        Arc::clone(&calls),
+        0,
+        Some(CampaignServiceFailure::Unauthorized),
+    ));
     let command = CampaignCommand::Status(CampaignStatusArgs {
         name: "example".to_string(),
     });

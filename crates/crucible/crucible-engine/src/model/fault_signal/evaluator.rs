@@ -2231,5 +2231,4 @@ impl Error for SignalEvaluationError {
 }
 
 #[cfg(test)]
-#[path = "evaluator_test.rs"]
 mod tests;

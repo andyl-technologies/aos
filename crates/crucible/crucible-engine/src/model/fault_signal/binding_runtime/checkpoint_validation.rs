@@ -397,12 +397,4 @@ pub(super) fn mapping_output_matches(
     }
 }
 
-pub(super) fn hex_bytes(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(DIGITS[usize::from(byte >> 4)] as char);
-        output.push(DIGITS[usize::from(byte & 0x0f)] as char);
-    }
-    output
-}
+pub(super) use super::super::codec_util::hex_bytes;

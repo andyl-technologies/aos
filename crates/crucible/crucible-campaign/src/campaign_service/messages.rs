@@ -41,29 +41,10 @@ impl GetCampaignRequest {
     pub const fn campaign(&self) -> &CampaignName {
         &self.campaign
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("get-campaign", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical, unsupported,
-    /// or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(GetCampaignRequest, "get-campaign");
+impl_canonical_service_message!(GetCampaignRequest, "get-campaign-request-encoded-bytes");
 
 impl Canonical for GetCampaignRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -171,23 +152,9 @@ impl GetCampaignResponse {
         }
         Ok(())
     }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical, unsupported,
-    /// or oversized input. Exact request validation remains required.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "get-campaign-response-encoded-bytes")
-    }
 }
+
+impl_canonical_service_message!(GetCampaignResponse, "get-campaign-response-encoded-bytes");
 
 impl Canonical for GetCampaignResponse {
     fn encode(&self, encoder: &mut Encoder) {
@@ -273,29 +240,13 @@ impl ApplyCampaignCommandRequest {
     pub const fn command(&self) -> &ControlRequest {
         &self.command
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("apply-campaign-command", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical, unsupported,
-    /// or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "apply-campaign-command-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(ApplyCampaignCommandRequest, "apply-campaign-command");
+impl_canonical_service_message!(
+    ApplyCampaignCommandRequest,
+    "apply-campaign-command-request-encoded-bytes"
+);
 
 impl Canonical for ApplyCampaignCommandRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -372,29 +323,13 @@ impl SubmitCampaignBranchRequest {
     pub const fn request(&self) -> &BranchRequest {
         &self.request
     }
-
-    /// Returns the digest of every canonical request byte.
-    #[must_use]
-    pub fn request_digest(&self) -> CampaignHash {
-        service_request_digest("submit-branch-request", self)
-    }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical, unsupported,
-    /// or oversized input.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "submit-campaign-branch-request-encoded-bytes")
-    }
 }
+
+impl_service_request_digest!(SubmitCampaignBranchRequest, "submit-branch-request");
+impl_canonical_service_message!(
+    SubmitCampaignBranchRequest,
+    "submit-campaign-branch-request-encoded-bytes"
+);
 
 impl Canonical for SubmitCampaignBranchRequest {
     fn encode(&self, encoder: &mut Encoder) {
@@ -491,23 +426,12 @@ impl ApplyCampaignCommandResponse {
             })
         }
     }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical, unsupported,
-    /// or oversized input. Exact request validation remains required.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "apply-campaign-command-response-encoded-bytes")
-    }
 }
+
+impl_canonical_service_message!(
+    ApplyCampaignCommandResponse,
+    "apply-campaign-command-response-encoded-bytes"
+);
 
 impl Canonical for ApplyCampaignCommandResponse {
     fn encode(&self, encoder: &mut Encoder) {
@@ -654,23 +578,12 @@ impl SubmitCampaignBranchResponse {
         }
         Ok(())
     }
-
-    /// Returns strict canonical component-message bytes.
-    #[must_use]
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        codec::encode(self)
-    }
-
-    /// Decodes one strict bounded response.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CampaignCodecError`] for malformed, noncanonical, unsupported,
-    /// or oversized input. Exact request validation remains required.
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, CampaignCodecError> {
-        decode_message(bytes, "submit-campaign-branch-response-encoded-bytes")
-    }
 }
+
+impl_canonical_service_message!(
+    SubmitCampaignBranchResponse,
+    "submit-campaign-branch-response-encoded-bytes"
+);
 
 impl Canonical for SubmitCampaignBranchResponse {
     fn encode(&self, encoder: &mut Encoder) {

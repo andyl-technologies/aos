@@ -75,8 +75,7 @@ never identity.
 | [Storage](storage.md) | Content envelope, blob and ref backends, composition graph, durability, transfer, retention, garbage collection |
 | [Observability and findings](observability-and-findings.md) | Measurements, event streams, findings, reproduction artifacts, explanation |
 | [Security and operations](security-and-operations.md) | Trust domains, resource admission, license boundary, compatibility, authorization, failure handling |
-| [Performance and validation](performance-and-validation.md) | Cost model, gated performance targets, correctness gates, release acceptance, planner cost profile |
-| [Campaign performance baseline](performance-baseline.md) | Measuring and pinning the reference baseline for `gate:campaign-performance` |
+| [Performance and validation](performance-and-validation.md) | Cost model, gated performance targets, pinning the `gate:campaign-performance` baseline, correctness gates, release acceptance, planner cost profile |
 | [Worked network fixture](worked-network-fixture.md) | The executable five-VM (three routers, two traffic endpoints) reference campaign |
 
 ## Vocabulary
