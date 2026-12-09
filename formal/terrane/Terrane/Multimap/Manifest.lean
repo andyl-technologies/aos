@@ -375,8 +375,11 @@ explicit `(prevSeq, prevManifestHash)` chain linkage:
      watermark monotonicity!).
 
 **Information-theoretic trust boundary (bucket listing alone):**
-From bucket listing alone without client state, a rogue higher-epoch manifest
-placed at a GC-vacated sequence `2 ≤ evil.seq < mLower.seq` (e.g.,
+Note that a rogue `seq = 1` genesis alongside any lower-epoch manifest
+(`{ evil=(ep=2, seq=1), mLower=(ep=1, seq=2) }`) IS rejected by
+`resolveFromTrusted` (`firstTop.seq == 1 && trusted.any (m.compactorEpoch < maxEp)`).
+From bucket listing alone without client state, however, a rogue higher-epoch
+manifest placed at a GC-vacated sequence `2 ≤ evil.seq < mLower.seq` (e.g.,
 `{ evil=(ep=2, seq=2, prevSeq=1), mLower=(ep=1, seq=3) }`) is observationally
 indistinguishable from a legitimate handoff followed by a post-handoff zombie
 (`{ curr=(ep=2, seq=2, prevSeq=1), postHandoffZombie=(ep=1, seq=3) }`).
@@ -549,9 +552,11 @@ After `m₁ (seq = 1)` is GC'd leaving a lower-epoch manifest `mLower` (`mLower.
 pointing its `prevSeq` to a GC'd sequence (`evil.prevSeq ≠ mLower.seq`, e.g.,
 `mLower (ep=1, seq=2)` + `evil (ep=2, seq=101, prevSeq=1)`) cannot skip past `mLower`
 and wipe out the domain: `resolveLatestManifest` fails closed (`none`)!
-Combined with `Collect.Catalog.deleteManifest_orders_lower_epoch_first` (which deletes
-lower-epoch zombies before trimming accepted manifests), clean post-GC states remain
-live while stale-`prevSeq` attacks always fail closed. -/
+Combined with `Collect.Catalog.deleteManifest_oldest_seq_first` and
+`Collect.Catalog.deleteManifest_lower_epoch_lex_first` (which delete
+lower-epoch manifests in lexicographic `(compactorEpoch, seq)` order before
+trimming accepted manifests above them), clean post-GC states remain live while
+stale-`prevSeq` attacks always fail closed. -/
 theorem resolveLatestManifest_rejects_post_gc_stale_prevSeq {expectedStoreId : Bytes}
     {domain : Domain} {isTrusted : Manifest → Bool} {mLower evil : Manifest}
     (hlStore : mLower.storeId = expectedStoreId) (hlDom : mLower.domain = domain)

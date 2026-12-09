@@ -707,10 +707,6 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
     let maxEp := Collect.Catalog.maxEpochIn s domain
     let oldestInDomain := s.manifests.all fun z =>
       if z.manifest.domain == domain then !decide (z.manifest.seq < seq) else true
-    let oldestLowerInDomain := s.manifests.all fun z =>
-      if z.manifest.domain == domain && decide (z.manifest.compactorEpoch < maxEp) then
-        !decide (z.manifest.seq < seq)
-      else true
     (epoch == s.lease) &&
       match s.mark with
       | none => false
@@ -727,9 +723,15 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
                   else true) ||
            ((s.manifests.all fun m =>
               if m.manifest.domain == domain && m.manifest.seq == seq then
-                decide (m.manifest.compactorEpoch < maxEp) && decide (m.createdAt + tm.grace ≤ mk.taken)
+                decide (m.manifest.compactorEpoch < maxEp) &&
+                  decide (m.createdAt + tm.grace ≤ mk.taken) &&
+                  s.manifests.all fun z =>
+                    if z.manifest.domain == domain && decide (z.manifest.compactorEpoch < maxEp) then
+                      !decide (z.manifest.compactorEpoch < m.manifest.compactorEpoch) &&
+                        (!(z.manifest.compactorEpoch == m.manifest.compactorEpoch) ||
+                          !decide (z.manifest.seq < m.manifest.seq))
+                    else true
               else true) &&
-            oldestLowerInDomain &&
             (acc.any fun m' =>
               decide (m'.createdAt + tm.listLag < mk.taken) &&
                 decide (m'.createdAt + tm.grace ≤ mk.taken))))
@@ -1555,6 +1557,26 @@ private def runMultimap (j : Json) : Except String Json := do
     let gcAfterTrim := Collect.Catalog.catalogApply gcTiming gcAfterZombie (.deleteManifest 1 domain 2)
     let orderedGcRes := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
       none (gcAfterTrim.manifests.map (·.manifest))
+    -- P0-1 (3-epoch handoff + stale zombie): [m2(ep=2, seq=2), z(ep=1, seq=3), m3(ep=3, seq=4, prevSeq=2)]
+    let mEp3Live := mkM 4 3 15 "wal-h15" 2 (Multimap.manifestHash mValidHandoff)
+    let gc3EpInit : Collect.Catalog.CatalogState String String := {
+      packs := [], refs := [], refWriters := [], writers := [], wals := [], readers := []
+      manifests := [mkStored mEp3Live 400, mkStored mPostHandoffZombie 300, mkStored mValidHandoff 200]
+      compactorEpoch := fun d => if d == domain then 3 else 0
+      latestSeq := fun d => if d == domain then 4 else 0
+      globalRecalls := ⟨[]⟩, domainRecalls := fun _ => ⟨[]⟩
+      mark := some { taken := 600, live := [], liveDeltaPacks := [], liveEpochs := [(domain, 4)] }
+      markStarted := none, probes := [], lease := 1, storeNow := 600
+    }
+    let gc3EpRefusesEp2BeforeEp1Zombie := !gcAllow gc3EpInit (.deleteManifest 1 domain 2)
+    let gc3EpAllowsEp1ZombieFirst := gcAllow gc3EpInit (.deleteManifest 1 domain 3)
+    let gc3EpAfterZombie := Collect.Catalog.catalogApply gcTiming gc3EpInit (.deleteManifest 1 domain 3)
+    let gc3EpHealthyAfterZombie := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
+      none (gc3EpAfterZombie.manifests.map (·.manifest))
+    let gc3EpAllowsEp2AfterZombie := gcAllow gc3EpAfterZombie (.deleteManifest 1 domain 2)
+    let gc3EpAfterEp2 := Collect.Catalog.catalogApply gcTiming gc3EpAfterZombie (.deleteManifest 1 domain 2)
+    let gc3EpHealthyAfterEp2 := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
+      none (gc3EpAfterEp2.manifests.map (·.manifest))
     -- P0-1: phantom prevSeq skip (ep=2, seq=3, prevSeq=2, wm=1) strictly above earlier-epoch mPrev (ep=1, seq=1, wm=10)
     let mPhantomSkip := mkM 3 2 1 "wal-h1" 2 (mkDigest "phantom-2")
     let phantomSkipRes := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
@@ -1585,6 +1607,11 @@ private def runMultimap (j : Json) : Except String Json := do
       ("gcAllowsZombieFirst", Json.bool gcAllowsZombieFirst),
       ("gcAllowsAcceptedAfterZombie", Json.bool gcAllowsAcceptedAfterZombie),
       ("orderedGcPostZombieSeq", seqOpt orderedGcRes),
+      ("gc3EpRefusesEp2BeforeEp1Zombie", Json.bool gc3EpRefusesEp2BeforeEp1Zombie),
+      ("gc3EpAllowsEp1ZombieFirst", Json.bool gc3EpAllowsEp1ZombieFirst),
+      ("gc3EpHealthyAfterZombieSeq", seqOpt gc3EpHealthyAfterZombie),
+      ("gc3EpAllowsEp2AfterZombie", Json.bool gc3EpAllowsEp2AfterZombie),
+      ("gc3EpHealthyAfterEp2Seq", seqOpt gc3EpHealthyAfterEp2),
       ("phantomPrevSeqSkipRejected", Json.bool phantomSkipRes.isNone),
       ("staleAncestorRollbackRejected", Json.bool staleAncestorRes.isNone),
       ("hiddenLowerEpochForkRejected", Json.bool hiddenForkRes.isNone),

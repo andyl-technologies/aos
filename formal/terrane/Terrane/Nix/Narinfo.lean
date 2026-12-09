@@ -954,10 +954,26 @@ it keeps them and never verifies one. -/
 theorem signatures_rewrite (lines : List Line) : values keySig (rewrite lines) = values keySig lines :=
   values_rewrite (by decide) lines
 
+/-- Whether `b` is a valid non-padding base64 data character (`A-Z`, `a-z`, `0-9`, `+`, `/`). -/
+def validBase64DataByte (b : UInt8) : Bool :=
+  (0x41 ≤ b && b ≤ 0x5A) || (0x61 ≤ b && b ≤ 0x7A) || (0x30 ≤ b && b ≤ 0x39) ||
+    b == 0x2B || b == 0x2F
+
 /-- Whether `b` is a valid base64 character (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`). -/
 def validBase64Byte (b : UInt8) : Bool :=
-  (0x41 ≤ b && b ≤ 0x5A) || (0x61 ≤ b && b ≤ 0x7A) || (0x30 ≤ b && b ≤ 0x39) ||
-    b == 0x2B || b == 0x2F || b == 0x3D
+  validBase64DataByte b || b == 0x3D
+
+/-- Whether `bytes` is a non-empty RFC 4648 base64 string: length is a positive
+multiple of 4 (`≥ 4`, `length % 4 == 0`), all data characters before `=` are in
+`[A-Za-z0-9+/]`, at least one data character is present, and at most 2 `=`
+padding characters appear strictly at the end (no `=` before non-`=`, and not
+all `=`). -/
+def validBase64 (bytes : Bytes) : Bool :=
+  bytes.length ≥ 4 && bytes.length % 4 == 0 &&
+    match bytes.span (· != 0x3D) with
+    | (data, pad) =>
+      !data.isEmpty && data.all validBase64DataByte &&
+        pad.length ≤ 2 && pad.all (· == 0x3D)
 
 /-- Whether `b` is allowed in a `Sig` key name: printable non-whitespace ASCII
 (`0x21..0x7E`), rejecting spaces, control bytes (`< 0x21`), and DEL (`0x7F`). -/
@@ -966,15 +982,16 @@ def validSigByte (b : UInt8) : Bool :=
 
 /-- Whether a signature may be added: holds a non-empty key name of printable
 non-whitespace ASCII (`0x21..0x7E`) before the single `:`, followed by a
-non-empty base64 body (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`). Rejects multiple
-colons (`foo::`, `a:b:c`), spaces, control bytes, and non-base64 bytes. The
-cache checks this much so the narinfo stays well formed; it does not verify the
+structurally valid RFC 4648 base64 body (`validBase64`). Rejects multiple
+colons (`foo::`, `a:b:c`), spaces, control bytes, non-base64 bytes, invalid
+lengths, all-padding (`====`), and misplaced `=` (`a=b`, `aa=b`). The cache
+checks this much so the narinfo stays well formed; it does not verify the
 cryptographic signature. -/
 def validSignature (signature : Bytes) : Bool :=
   signature.all validSigByte &&
     match signature.span (· != colon) with
     | (keyName, _ :: sigBody) =>
-      !keyName.isEmpty && !sigBody.isEmpty && sigBody.all validBase64Byte
+      !keyName.isEmpty && validBase64 sigBody
     | _ => false
 
 /-- A signature that may be added is a clean narinfo value (holds no NUL, CR,

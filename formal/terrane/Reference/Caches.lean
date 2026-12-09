@@ -561,14 +561,14 @@ def run (j : Json) : Except String Json := do
       match j.getObjVal? "treeDepth" with
       | .ok v => v.getNat?
       | .error _ => pure 4
-    let transitiveOutputs : Reapi.Store → Bytes → List Reapi.BlobDigest :=
+    let transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest) :=
       if treeOutTable.isEmpty then
-        if table.isEmpty then fun _ _ => []
-        else fun _ result => (table.lookup result).getD []
+        if table.isEmpty then fun _ _ => some []
+        else fun _ result => some ((table.lookup result).getD [])
       else
         let direct := fun result => (treeOutTable.lookup result).getD ⟨[], []⟩
         let children := fun bytes => (childTable.lookup bytes).getD []
-        fun store result => (Reapi.transitiveOutputs store direct children depth result).getD []
+        fun store result => Reapi.transitiveOutputs store direct children depth result
     match reapiCommit contents age now (fun path => List.lookup path added) tree transitiveOutputs with
     | some (removed, final) => return answer (removed.map (·.path)) final
     | none => return corruptSide

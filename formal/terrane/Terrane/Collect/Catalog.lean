@@ -723,9 +723,13 @@ def CatalogAllowed (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTiming
               z.manifest.compactorEpoch < maxEpochIn s domain →
               ¬ (z.manifest.seq < m'.manifest.seq)) ∨
          ((∀ m ∈ s.manifests, m.manifest.domain = domain → m.manifest.seq = seq →
-             m.manifest.compactorEpoch < maxEpochIn s domain ∧ m.createdAt + tm.grace ≤ mk.taken) ∧
-          (∀ z ∈ s.manifests, z.manifest.domain = domain →
-             z.manifest.compactorEpoch < maxEpochIn s domain → ¬ (z.manifest.seq < seq)) ∧
+             m.manifest.compactorEpoch < maxEpochIn s domain ∧
+             m.createdAt + tm.grace ≤ mk.taken ∧
+             ∀ z ∈ s.manifests, z.manifest.domain = domain →
+               z.manifest.compactorEpoch < maxEpochIn s domain →
+                 ¬ (z.manifest.compactorEpoch < m.manifest.compactorEpoch) ∧
+                 (z.manifest.compactorEpoch = m.manifest.compactorEpoch →
+                   ¬ (z.manifest.seq < m.manifest.seq))) ∧
           ∃ m' ∈ acceptedManifestsIn s domain,
             m'.createdAt + tm.listLag < mk.taken ∧
             m'.createdAt + tm.grace ≤ mk.taken))
@@ -1516,7 +1520,7 @@ private theorem deleteManifest_survives_latest {hash : Hash} {authScheme : Authz
         (∀ m ∈ s.manifests, m.manifest.domain = domain → m.manifest.seq = seq →
           m.manifest.compactorEpoch < s.compactorEpoch domain ∧ m.createdAt + tm.grace ≤ mk.taken)) := by
   obtain ⟨_, mk, hmk, hNotLiveEp, hCase⟩ := hAllow
-  rcases hCase with ⟨_, mSup, hmSupAcc, hListed, hSeqLt, hGrace, _⟩ | ⟨hZombieAll, _, mSup, hmSupAcc, hListed, hGrace⟩
+  rcases hCase with ⟨_, mSup, hmSupAcc, hListed, hSeqLt, hGrace, _⟩ | ⟨hZombieAll, mSup, hmSupAcc, hListed, hGrace⟩
   · obtain ⟨hmSup, hDomSup, hEpSup⟩ := inv.mem_acceptedIn_iff.mp hmSupAcc
     have hWfSup := (inv.manifests_wf mSup hmSup).2.2 (by rw [hDomSup]; exact hEpSup)
     rw [hDomSup] at hWfSup
@@ -1537,18 +1541,20 @@ private theorem deleteManifest_survives_latest {hash : Hash} {authScheme : Authz
     intro m hm hDomM hSeqM
     have hZ := hZombieAll m hm hDomM hSeqM
     rw [hMaxEq] at hZ
-    exact hZ
+    exact ⟨hZ.1, hZ.2.1⟩
 
-/-- **Strict Oldest-`seq`-First Manifest Deletion (`deleteManifest_oldest_seq_first`):**
+/-- **Strict Oldest-`seq`-First & Lexicographic Lower-Epoch Manifest Deletion (`deleteManifest_oldest_seq_first`):**
 Whenever `deleteManifest epoch domain seq` is allowed:
 1. If deleting an accepted manifest `m ∈ acceptedManifestsIn s domain` at `seq`,
    NO manifest `z ∈ s.manifests` in `domain` has `z.manifest.seq < seq`, AND there
    is a witnessing accepted manifest `m'` (`seq < m'.manifest.seq`) with NO
    lower-epoch manifest strictly below `m'.manifest.seq` — preventing post-GC
    sandwiched-zombie bricking of `resolveLatestManifest`.
-2. If deleting a lower-epoch manifest at `seq`, NO lower-epoch manifest
-   `z ∈ s.manifests` in `domain` has `z.manifest.seq < seq` — preventing out-of-order
-   deletion of `m₂ (ep=1, seq=2)` before `m₁ (ep=1, seq=1)`. -/
+2. If deleting a lower-epoch manifest `m` at `seq`, `m` is lexicographically
+   minimal in `(compactorEpoch, seq)` among all lower-epoch manifests in `domain`:
+   lowest `compactorEpoch` first, and oldest `seq` within that epoch — keeping
+   `resolveLatestManifest` live across arbitrary multi-epoch handoffs with
+   interleaved stale-epoch zombies! -/
 theorem deleteManifest_oldest_seq_first {hash : Hash} {authScheme : Authz.Scheme}
     {tm : CatalogTiming} {packDomain : ι → Domains.Domain} {g : Graph α}
     {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
@@ -1564,7 +1570,9 @@ theorem deleteManifest_oldest_seq_first {hash : Hash} {authScheme : Authz.Scheme
       m.manifest.compactorEpoch < maxEpochIn s domain →
       ∀ z ∈ s.manifests, z.manifest.domain = domain →
         z.manifest.compactorEpoch < maxEpochIn s domain →
-        ¬ (z.manifest.seq < seq)) := by
+          ¬ (z.manifest.compactorEpoch < m.manifest.compactorEpoch) ∧
+          (z.manifest.compactorEpoch = m.manifest.compactorEpoch →
+            ¬ (z.manifest.seq < m.manifest.seq))) := by
   obtain ⟨_, mk, _, _, hCase⟩ := hAllow
   constructor
   · intro m hmAcc hSeq
@@ -1578,10 +1586,56 @@ theorem deleteManifest_oldest_seq_first {hash : Hash} {authScheme : Authz.Scheme
     · have hLt := (hZombieAll m hmIn hDomM hSeq).1
       omega
   · intro m hm hDomM hSeq hLower
-    rcases hCase with ⟨hOldest, _⟩ | ⟨_, hOldestLower, _⟩
-    · intro z hz hDomZ _
-      exact hOldest z hz hDomZ
-    · exact hOldestLower
+    rcases hCase with ⟨_, m', _, _, hSeqLt, _, hNoSandwiched⟩ | ⟨hZombieAll, _⟩
+    · have hNotLt := hNoSandwiched m hm hDomM hLower
+      rw [hSeq] at hNotLt
+      exact absurd hSeqLt hNotLt
+    · exact (hZombieAll m hm hDomM hSeq).2.2
+
+/-- **3-Epoch Handoff + Stale Zombie Lexicographic GC Ordering (`deleteManifest_lower_epoch_lex_first`):**
+On a multi-epoch state containing a superseded epoch-2 manifest `m₂ (ep=2, seq=2)`,
+a stale epoch-1 zombie `z (ep=1, seq=3)` with higher `seq`, and an accepted epoch-3
+manifest `m₃ (ep=3, seq=4)`, GC REFUSES deleting `m₂` before `z` (which would
+leave `[z(ep=1, seq=3), m₃(ep=3, seq=4)]` and brick `resolveFromTrusted`) and
+ALLOWS deleting `z` first (lowest lower `compactorEpoch` first, then oldest `seq`
+within that epoch)! -/
+theorem deleteManifest_lower_epoch_lex_first {hash : Hash} {authScheme : Authz.Scheme}
+    {tm : CatalogTiming} {packDomain : ι → Domains.Domain} {g : Graph α}
+    {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
+    {domain : Domains.Domain} {mk : CatalogMark ι α}
+    {m₂ z m₃ : StoredManifest ι α}
+    (hMarkEq : s.mark = some mk)
+    (hUniqueSeq : ∀ a ∈ s.manifests, ∀ b ∈ s.manifests,
+      a.manifest.domain = domain → b.manifest.domain = domain →
+      a.manifest.seq = b.manifest.seq → a = b)
+    (hm₂In : m₂ ∈ s.manifests) (hm₂Dom : m₂.manifest.domain = domain)
+    (hzIn : z ∈ s.manifests) (hzDom : z.manifest.domain = domain)
+    (hm₃Acc : m₃ ∈ acceptedManifestsIn s domain)
+    (hm₃List : m₃.createdAt + tm.listLag < mk.taken)
+    (hm₃Grace : m₃.createdAt + tm.grace ≤ mk.taken)
+    (hEpOrder : z.manifest.compactorEpoch < m₂.manifest.compactorEpoch ∧
+      m₂.manifest.compactorEpoch < maxEpochIn s domain)
+    (hzNotLive : (domain, z.manifest.seq) ∉ mk.liveEpochs)
+    (hzGrace : z.createdAt + tm.grace ≤ mk.taken)
+    (hzLexMin : ∀ w ∈ s.manifests, w.manifest.domain = domain →
+      w.manifest.compactorEpoch < maxEpochIn s domain →
+        ¬ (w.manifest.compactorEpoch < z.manifest.compactorEpoch) ∧
+        (w.manifest.compactorEpoch = z.manifest.compactorEpoch →
+          ¬ (w.manifest.seq < z.manifest.seq))) :
+    ¬ CatalogAllowed hash authScheme tm packDomain g variantObjects s
+        (.deleteManifest s.lease domain m₂.manifest.seq) ∧
+      CatalogAllowed hash authScheme tm packDomain g variantObjects s
+        (.deleteManifest s.lease domain z.manifest.seq) := by
+  constructor
+  · intro hAllowM₂
+    have hLex := (deleteManifest_oldest_seq_first hAllowM₂).2 m₂ hm₂In hm₂Dom rfl hEpOrder.2
+      z hzIn hzDom (Nat.lt_trans hEpOrder.1 hEpOrder.2)
+    exact hLex.1 hEpOrder.1
+  · refine ⟨rfl, mk, hMarkEq, hzNotLive, .inr ⟨?_, m₃, hm₃Acc, hm₃List, hm₃Grace⟩⟩
+    intro m hm hDomM hSeqM
+    have hEq := hUniqueSeq m hm z hzIn hDomM hzDom hSeqM
+    subst hEq
+    exact ⟨Nat.lt_trans hEpOrder.1 hEpOrder.2, hzGrace, hzLexMin⟩
 
 /-- **Higher-`seq` Zombies Never Starve Accepted-Manifest GC (`deleteManifest_not_starved_by_higher_seq_zombie`):**
 If `seq` is the oldest manifest sequence in `domain`, is not pinned in `mk.liveEpochs`,
@@ -3914,9 +3968,11 @@ theorem zombie_manifest_reclaimable [DecidableEq ι] {hash : Hash} {authScheme :
     (hMarkEq : s.mark = some mk)
     (hNotLiveEp : (m_z.manifest.domain, m_z.manifest.seq) ∉ mk.liveEpochs)
     (hZGrace : m_z.createdAt + tm.grace ≤ mk.taken)
-    (hOldestLower : ∀ z ∈ s.manifests, z.manifest.domain = m_z.manifest.domain →
+    (hLexMinLower : ∀ z ∈ s.manifests, z.manifest.domain = m_z.manifest.domain →
       z.manifest.compactorEpoch < s.compactorEpoch m_z.manifest.domain →
-      ¬ (z.manifest.seq < m_z.manifest.seq))
+        ¬ (z.manifest.compactorEpoch < m_z.manifest.compactorEpoch) ∧
+        (z.manifest.compactorEpoch = m_z.manifest.compactorEpoch →
+          ¬ (z.manifest.seq < m_z.manifest.seq)))
     (hm'Acc : m' ∈ acceptedManifestsIn s m_z.manifest.domain)
     (hm'List : m'.createdAt + tm.listLag < mk.taken)
     (hm'Grace : m'.createdAt + tm.grace ≤ mk.taken) :
@@ -3933,15 +3989,12 @@ theorem zombie_manifest_reclaimable [DecidableEq ι] {hash : Hash} {authScheme :
     inv.maxEpochIn_eq hPos
   have hAllow : CatalogAllowed hash authScheme tm packDomain g variantObjects s
       (.deleteManifest s.lease m_z.manifest.domain m_z.manifest.seq) := by
-    refine ⟨rfl, mk, hMarkEq, hNotLiveEp, .inr ⟨?_, ?_, m', hm'Acc, hm'List, hm'Grace⟩⟩
-    · intro m hm hDom hSeq
-      have hEq := inv.manifests_unique_seq m hm m_z hZMem hDom hSeq
-      subst hEq
-      rw [hMaxEq]
-      exact ⟨hZStale, hZGrace⟩
-    · intro z hz hDomZ hLower
-      rw [hMaxEq] at hLower
-      exact hOldestLower z hz hDomZ hLower
+    refine ⟨rfl, mk, hMarkEq, hNotLiveEp, .inr ⟨?_, m', hm'Acc, hm'List, hm'Grace⟩⟩
+    intro m hm hDom hSeq
+    have hEq := inv.manifests_unique_seq m hm m_z hZMem hDom hSeq
+    subst hEq
+    rw [hMaxEq]
+    exact ⟨hZStale, hZGrace, hLexMinLower⟩
   refine ⟨hAllow, ?_, inv.step valid ⟨_, hAllow, rfl⟩⟩
   simp [catalogApply]
 
