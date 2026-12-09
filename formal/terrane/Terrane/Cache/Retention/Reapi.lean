@@ -129,51 +129,156 @@ inductive ReapiRetainError where
   | referenced
   deriving DecidableEq, Repr
 
+/-- Collects `f x` across `xs`, flattening results if all succeed or failing
+closed with `none` if any element returns `none`. -/
+private def collectOption {α β : Type} (f : α → Option (List β)) : List α → Option (List β)
+  | [] => some []
+  | x :: xs =>
+    match f x, collectOption f xs with
+    | some head, some tail => some (head ++ tail)
+    | _, _ => none
+
+private theorem collectOption_eq_none_of_mem {α β : Type} {f : α → Option (List β)}
+    {xs : List α} {x : α} (hMem : x ∈ xs) (hNone : f x = none) :
+    collectOption f xs = none := by
+  induction xs with
+  | nil => cases hMem
+  | cons hd tl ih =>
+    simp only [collectOption]
+    rcases List.mem_cons.mp hMem with rfl | hTl
+    · simp [hNone]
+    · simp [ih hTl]
+
+private theorem collectOption_eq_some_props {α β : Type} {f : α → Option (List β)}
+    {xs : List α} {out : List β} (hSome : collectOption f xs = some out) :
+    (∀ x ∈ xs, ∃ ys, f x = some ys) ∧
+    (∀ b, b ∈ out ↔ ∃ x ∈ xs, ∃ ys, f x = some ys ∧ b ∈ ys) := by
+  induction xs generalizing out with
+  | nil =>
+    simp only [collectOption, Option.some.injEq] at hSome
+    subst hSome
+    constructor
+    · intro _ hm; cases hm
+    · intro _; simp
+  | cons hd tl ih =>
+    simp only [collectOption] at hSome
+    cases hHd : f hd with
+    | none => simp [hHd] at hSome
+    | some head =>
+      cases hTl : collectOption f tl with
+      | none => simp [hHd, hTl] at hSome
+      | some tail =>
+        simp only [hHd, hTl, Option.some.injEq] at hSome
+        subst hSome
+        obtain ⟨hAllTl, hMemTl⟩ := ih hTl
+        refine ⟨fun x hx => ?_, fun b => ?_⟩
+        · rcases List.mem_cons.mp hx with rfl | hInTl
+          · exact ⟨head, hHd⟩
+          · exact hAllTl x hInTl
+        · simp only [List.mem_append, hMemTl]
+          constructor
+          · rintro (hInHd | ⟨x, hxTl, ys, hFx, hbYs⟩)
+            · exact ⟨hd, List.mem_cons_self, head, hHd, hInHd⟩
+            · exact ⟨x, List.mem_cons_of_mem _ hxTl, ys, hFx, hbYs⟩
+          · rintro ⟨x, hx, ys, hFx, hbYs⟩
+            rcases List.mem_cons.mp hx with rfl | hInTl
+            · rw [hHd, Option.some.injEq] at hFx
+              subst hFx
+              exact .inl hbYs
+            · exact .inr ⟨x, hInTl, ys, hFx, hbYs⟩
+
 /-- Whether `(alg, hash)` is transitively referenced by any action result in
 `refStore` under `transitiveOutputs`. -/
-def reapiPinnedIn (transitiveOutputs : Reapi.Store → Bytes → List Reapi.BlobDigest)
+def reapiPinnedIn (transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest))
     (refStore : Reapi.Store) (alg : Reapi.DigestAlg) (hash : Bytes) : Prop :=
-  ∃ a action res, refStore.result a action = some res ∧
-    ∃ d ∈ transitiveOutputs refStore res, d.alg = alg ∧ d.hash = hash
+  ∃ a action res ds, refStore.result a action = some res ∧
+    transitiveOutputs refStore res = some ds ∧
+    ∃ d ∈ ds, d.alg = alg ∧ d.hash = hash
 
-/-- Executable pinned-blob set computed ONCE against a post-AC / pre-CAS tree
-`refTree`, collecting every `(alg, hash)` transitively needed by any surviving
-action result in `refTree`. -/
-def reapiPinnedBlobs (contents : Contents)
-    (transitiveOutputs : Reapi.Store → Bytes → List Reapi.BlobDigest)
-    (refTree : Node) : List (Reapi.DigestAlg × Bytes) :=
+/-- Executable fail-closed pinned-blob set computed ONCE against a post-AC /
+pre-CAS tree `refTree`. Collects every `(alg, hash)` transitively needed by
+any surviving action result in `refTree`, and returns `none` (failing closed!)
+if ANY surviving action result's `transitiveOutputs` returns `none` (for
+example on `Directory`/`Tree` depth overflow or an unreadable intermediate
+tree blob). -/
+def reapiPinnedBlobs? (contents : Contents)
+    (transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest))
+    (refTree : Node) : Option (List (Reapi.DigestAlg × Bytes)) :=
   let store := Reapi.project contents refTree
-  Reapi.DigestAlg.all.flatMap fun a =>
-    (dirAt refTree [Reapi.acDir, a.dir]).flatMap fun entry =>
+  collectOption (fun a =>
+    collectOption (fun entry =>
       match bytesOf contents (some entry.2) with
-      | some res => (transitiveOutputs store res).map fun d => (d.alg, d.hash)
-      | none => []
+      | some res => (transitiveOutputs store res).map fun ds => ds.map fun d => (d.alg, d.hash)
+      | none => some [])
+      (dirAt refTree [Reapi.acDir, a.dir]))
+    Reapi.DigestAlg.all
 
-/-- On a canonical tree, membership in `reapiPinnedBlobs` agrees exactly with
-`reapiPinnedIn` on the projected store. -/
-theorem mem_reapiPinnedBlobs_iff {contents : Contents}
-    {transitiveOutputs : Reapi.Store → Bytes → List Reapi.BlobDigest}
-    {refTree : Node} (canon : Canonical refTree) (alg : Reapi.DigestAlg) (hash : Bytes) :
-    (alg, hash) ∈ reapiPinnedBlobs contents transitiveOutputs refTree ↔
+/-- If any surviving action result fails transitive output expansion (`none`),
+`reapiPinnedBlobs?` fails closed with `none`. -/
+theorem reapiPinnedBlobs?_eq_none_of_expand_none {contents : Contents}
+    {transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest)}
+    {refTree : Node} {a : Reapi.DigestAlg} {action res : Bytes}
+    (hRes : (Reapi.project contents refTree).result a action = some res)
+    (hNone : transitiveOutputs (Reapi.project contents refTree) res = none) :
+    reapiPinnedBlobs? contents transitiveOutputs refTree = none := by
+  have hLoc := find_dirAt refTree [Reapi.acDir, a.dir] action
+  simp only [List.cons_append, List.nil_append] at hLoc
+  simp only [Reapi.project, fileAt, ← hLoc] at hRes
+  cases hFind : Tree.find action (dirAt refTree [Reapi.acDir, a.dir]) with
+  | none => simp [hFind, bytesOf] at hRes
+  | some node =>
+    rw [hFind] at hRes
+    have hInnerNone :
+        collectOption (fun entry : Bytes × Node =>
+          match bytesOf contents (some entry.2) with
+          | some r => (transitiveOutputs (Reapi.project contents refTree) r).map
+              fun ds => ds.map fun d => (d.alg, d.hash)
+          | none => some [])
+          (dirAt refTree [Reapi.acDir, a.dir]) = none :=
+      collectOption_eq_none_of_mem (x := (action, node)) (Tree.mem_of_find hFind)
+        (by simp [hRes, hNone])
+    exact collectOption_eq_none_of_mem (x := a) (Reapi.DigestAlg.mem_all a) hInnerNone
+
+/-- On a canonical tree, whenever `reapiPinnedBlobs?` succeeds with `some pinned`,
+membership in `pinned` agrees exactly with `reapiPinnedIn` on the projected store. -/
+theorem mem_reapiPinnedBlobs?_some {contents : Contents}
+    {transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest)}
+    {refTree : Node} {pinned : List (Reapi.DigestAlg × Bytes)}
+    (canon : Canonical refTree)
+    (hSome : reapiPinnedBlobs? contents transitiveOutputs refTree = some pinned)
+    (alg : Reapi.DigestAlg) (hash : Bytes) :
+    (alg, hash) ∈ pinned ↔
       reapiPinnedIn transitiveOutputs (Reapi.project contents refTree) alg hash := by
-  simp only [reapiPinnedBlobs, reapiPinnedIn, List.mem_flatMap]
+  obtain ⟨_, hOuterMem⟩ := collectOption_eq_some_props hSome
   constructor
-  · rintro ⟨a, _, ⟨action, node⟩, hMem, hIn⟩
+  · intro hIn
+    obtain ⟨a, _, algPairs, hAlgSome, hInAlg⟩ := (hOuterMem (alg, hash)).mp hIn
+    obtain ⟨_, hInnerMem⟩ := collectOption_eq_some_props hAlgSome
+    obtain ⟨⟨action, node⟩, hEntryMem, entryPairs, hEntrySome, hInEntry⟩ :=
+      (hInnerMem (alg, hash)).mp hInAlg
     cases hBytes : bytesOf contents (some node) with
-    | none => simp [hBytes] at hIn
+    | none =>
+      simp only [hBytes, Option.some.injEq] at hEntrySome
+      subst hEntrySome
+      cases hInEntry
     | some res =>
-      simp only [hBytes, List.mem_map, Prod.mk.injEq] at hIn
-      obtain ⟨d, hdMem, hdAlg, hdHash⟩ := hIn
+      simp only [hBytes, Option.map_eq_some_iff] at hEntrySome
+      obtain ⟨ds, hExp, rfl⟩ := hEntrySome
+      obtain ⟨d, hdMem, hPair⟩ := List.mem_map.mp hInEntry
+      obtain ⟨hdAlg, hdHash⟩ := Prod.mk.inj hPair
       have root := canonical_dirAt canon [Reapi.acDir, a.dir]
       have hFind : Tree.find action (dirAt refTree [Reapi.acDir, a.dir]) = some node :=
-        Tree.find_of_mem root.sorted hMem
+        Tree.find_of_mem root.sorted hEntryMem
       have hLoc := find_dirAt refTree [Reapi.acDir, a.dir] action
       simp only [List.cons_append, List.nil_append] at hLoc
       have hRes : (Reapi.project contents refTree).result a action = some res := by
         simp only [Reapi.project, fileAt, ← hLoc, hFind]
         exact hBytes
-      exact ⟨a, action, res, hRes, d, hdMem, hdAlg, hdHash⟩
-  · rintro ⟨a, action, res, hRes, d, hdMem, hdAlg, hdHash⟩
+      exact ⟨a, action, res, ds, hRes, hExp, d, hdMem, hdAlg, hdHash⟩
+  · rintro ⟨a, action, res, ds, hRes, hExp, d, hdMem, hdAlg, hdHash⟩
+    obtain ⟨hOuterAll, _⟩ := collectOption_eq_some_props hSome
+    obtain ⟨algPairs, hAlgSome⟩ := hOuterAll a (Reapi.DigestAlg.mem_all a)
+    obtain ⟨_, hInnerMem⟩ := collectOption_eq_some_props hAlgSome
     have hLoc := find_dirAt refTree [Reapi.acDir, a.dir] action
     simp only [List.cons_append, List.nil_append] at hLoc
     simp only [Reapi.project, fileAt, ← hLoc] at hRes
@@ -181,9 +286,10 @@ theorem mem_reapiPinnedBlobs_iff {contents : Contents}
     | none => simp [hFind, bytesOf] at hRes
     | some node =>
       rw [hFind] at hRes
-      refine ⟨a, Reapi.DigestAlg.mem_all a, (action, node), Tree.mem_of_find hFind, ?_⟩
-      simp only [hRes, List.mem_map, Prod.mk.injEq]
-      exact ⟨d, hdMem, hdAlg, hdHash⟩
+      refine (hOuterMem (alg, hash)).mpr ⟨a, Reapi.DigestAlg.mem_all a, algPairs, hAlgSome, ?_⟩
+      refine (hInnerMem (alg, hash)).mpr ⟨(action, node), Tree.mem_of_find hFind,
+        ds.map (fun d => (d.alg, d.hash)), ?_, List.mem_map.mpr ⟨d, hdMem, by simp [hdAlg, hdHash]⟩⟩
+      simp [hRes, hExp]
 
 /-- Frozen-pin REAPI store transition used by retention: refuses to evict any
 CAS blob in `pinned`. -/
@@ -458,33 +564,40 @@ theorem reapi_cas_complete (contents : Contents) (tree : Node) (alg : Reapi.Dige
     refine List.mem_flatMap.mpr ⟨alg, Reapi.DigestAlg.mem_all alg, ?_⟩
     exact List.mem_map.mpr ⟨(hash, node), Tree.mem_of_find entry, rfl⟩
 
-/-- 2-rank transitive retention of a REAPI cache:
+/-- Fail-closed 2-rank transitive retention of a REAPI cache:
 1. Rank-0 sweep evicts expired action results (`reapiAcEntries`).
-2. Computes the frozen transitive pin set (`reapiPinnedBlobs`) ONCE against
+2. Computes the frozen transitive pin set (`reapiPinnedBlobs?`) ONCE against
    the post-AC / pre-CAS tree via `transitiveOutputs`.
-3. Rank-1 sweep evicts expired CAS blobs (`reapiCasEntries`) not in the pin set. -/
+3. If ANY surviving action result fails transitive expansion (`none`, e.g.
+   depth overflow or unreadable tree), Phase 2 FAILS CLOSED and skips CAS
+   eviction completely (zero CAS blobs removed); otherwise Rank-1 sweep evicts
+   expired CAS blobs (`reapiCasEntries`) not in the pin set. -/
 def reapiRetain (contents : Contents) (age now : Nat) (side : Side) (added : Path → Option Nat)
     (tree : Node)
-    (transitiveOutputs : Reapi.Store → Bytes → List Reapi.BlobDigest := fun _ _ => []) :
+    (transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest) := fun _ _ => some []) :
     List ReapiEntry × Node :=
   let isExpired : ReapiEntry → Bool := fun key => expired age now side added key.path
   let postAc := retain (reapiPinnedApply contents []) reapiDelete isExpired (reapiAcEntries tree) tree
-  let pinned := reapiPinnedBlobs contents transitiveOutputs postAc.2
-  let postCas := retain (reapiPinnedApply contents pinned) reapiDelete isExpired
-    (reapiCasEntries postAc.2) postAc.2
-  (postAc.1 ++ postCas.1, postCas.2)
+  match reapiPinnedBlobs? contents transitiveOutputs postAc.2 with
+  | none => postAc
+  | some pinned =>
+    let postCas := retain (reapiPinnedApply contents pinned) reapiDelete isExpired
+      (reapiCasEntries postAc.2) postAc.2
+    (postAc.1 ++ postCas.1, postCas.2)
 
 /-- `reapiRetain` preserves REAPI well-formedness. -/
 theorem reapi_retain_wellFormed (contents : Contents) (age now : Nat) (side : Side)
     (added : Path → Option Nat) {tree : Node} (wellFormed : Reapi.WellFormed contents tree)
-    (transitiveOutputs : Reapi.Store → Bytes → List Reapi.BlobDigest := fun _ _ => []) :
+    (transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest) := fun _ _ => some []) :
     Reapi.WellFormed contents (reapiRetain contents age now side added tree transitiveOutputs).2 := by
   unfold reapiRetain
   dsimp only
   have wfAc := retain_wellFormed (reapiPinned_lawful contents []) reapiDelete
     (fun key => expired age now side added key.path) (reapiAcEntries tree) wellFormed
-  exact retain_wellFormed (reapiPinned_lawful contents _) reapiDelete
-    (fun key => expired age now side added key.path) _ wfAc
+  split
+  · exact wfAc
+  · exact retain_wellFormed (reapiPinned_lawful contents _) reapiDelete
+      (fun key => expired age now side added key.path) _ wfAc
 
 private theorem acSweep_preserves_blobs (contents : Contents) (entries : List ReapiEntry)
     (hOnlyAc : ∀ e ∈ entries, ∃ a act, e = .result a act) (tree : Node)
@@ -645,22 +758,65 @@ private theorem reapiCasEntries_only_cas (tree : Node) :
   obtain ⟨entry, _, rfl⟩ := List.mem_map.mp hIn
   exact ⟨alg, entry.1, rfl⟩
 
+/-- **Fail-Closed REAPI CAS Retention on Expansion Failure (`reapi_retain_fail_closed_on_expand_none`):**
+Whenever ANY non-expired surviving `ActionResult` fails transitive expansion
+(`transitiveOutputs (Reapi.project contents tree) result = none`, e.g., on
+`Directory`/`Tree` depth overflow or an unreadable sibling tree), `reapiRetain`
+fails closed for Phase 2 and evicts ZERO CAS blobs — preserving every blob in
+`cas/` (both `directBlobs` and all tree blobs) untouched! -/
+theorem reapi_retain_fail_closed_on_expand_none (contents : Contents) (age now : Nat) (side : Side)
+    (added : Path → Option Nat) {tree : Node} (wellFormed : Reapi.WellFormed contents tree)
+    (transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest))
+    (hBlobOnly : ∀ s₁ s₂ res, s₁.blob = s₂.blob → transitiveOutputs s₁ res = transitiveOutputs s₂ res)
+    {resAlg : Reapi.DigestAlg} {action result : Bytes}
+    (hResPresent : (Reapi.project contents tree).result resAlg action = some result)
+    (hResYoung : expired age now side added (ReapiEntry.result resAlg action).path = false)
+    (hNone : transitiveOutputs (Reapi.project contents tree) result = none) :
+    (Reapi.project contents (reapiRetain contents age now side added tree transitiveOutputs).2).blob =
+      (Reapi.project contents tree).blob := by
+  unfold reapiRetain
+  dsimp only
+  let isExpired : ReapiEntry → Bool := fun key => expired age now side added key.path
+  let postAc := retain (reapiPinnedApply contents []) reapiDelete isExpired (reapiAcEntries tree) tree
+  have hOnlyAc : ∀ e ∈ (reapiAcEntries tree).filter isExpired, ∃ a act, e = .result a act :=
+    fun e he => reapiAcEntries_only_ac tree e (List.mem_filter.mp he).1
+  have hBlobsAc : (Reapi.project contents postAc.2).blob = (Reapi.project contents tree).blob :=
+    acSweep_preserves_blobs contents _ hOnlyAc tree wellFormed
+  have hResAc : (Reapi.project contents postAc.2).result resAlg action = some result :=
+    acSweep_keeps_young contents age now side added _
+      (fun e he => (List.mem_filter.mp he).2) hOnlyAc tree wellFormed hResYoung hResPresent
+  have hNoneAc : transitiveOutputs (Reapi.project contents postAc.2) result = none := by
+    rwa [hBlobOnly (Reapi.project contents postAc.2) (Reapi.project contents tree) result hBlobsAc]
+  have hPinNone : reapiPinnedBlobs? contents transitiveOutputs postAc.2 = none :=
+    reapiPinnedBlobs?_eq_none_of_expand_none hResAc hNoneAc
+  change (Reapi.project contents
+      (match reapiPinnedBlobs? contents transitiveOutputs postAc.2 with
+       | none => postAc
+       | some pinned =>
+         let postCas := retain (reapiPinnedApply contents pinned) reapiDelete isExpired
+           (reapiCasEntries postAc.2) postAc.2
+         (postAc.1 ++ postCas.1, postCas.2)).2).blob = (Reapi.project contents tree).blob
+  rw [hPinNone]
+  exact hBlobsAc
+
 /-- **Transitive CAS Blobs Survive REAPI Retention (`reapi_retain_keeps_transitive_blob`):**
 If a CAS blob `(alg, hash)` is present and a non-expired action result at
 `(resAlg, action)` transitively references `(alg, hash)` via `transitiveOutputs`
 (where `transitiveOutputs` depends only on `store.blob`, as `Reapi.transitiveOutputs`
 does), then `reapiRetain` keeps the blob even if BOTH the blob itself AND any
 intermediate `Tree`/`Directory` proto blob are expired, regardless of
-lexicographic hash order! -/
+lexicographic hash order (and also if any other live result overflows and
+triggers fail-closed CAS preservation)! -/
 theorem reapi_retain_keeps_transitive_blob (contents : Contents) (age now : Nat) (side : Side)
     (added : Path → Option Nat) {tree : Node} (wellFormed : Reapi.WellFormed contents tree)
-    (transitiveOutputs : Reapi.Store → Bytes → List Reapi.BlobDigest)
+    (transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest))
     (hBlobOnly : ∀ s₁ s₂ res, s₁.blob = s₂.blob → transitiveOutputs s₁ res = transitiveOutputs s₂ res)
-    {resAlg alg : Reapi.DigestAlg} {action result hash bytes : Bytes} {d : Reapi.BlobDigest}
+    {resAlg alg : Reapi.DigestAlg} {action result hash bytes : Bytes}
+    {ds : List Reapi.BlobDigest} {d : Reapi.BlobDigest}
     (hResPresent : (Reapi.project contents tree).result resAlg action = some result)
     (hResYoung : expired age now side added (ReapiEntry.result resAlg action).path = false)
-    (hRef : d ∈ transitiveOutputs (Reapi.project contents tree) result)
-    (hAlg : d.alg = alg) (hHash : d.hash = hash)
+    (hExp : transitiveOutputs (Reapi.project contents tree) result = some ds)
+    (hRef : d ∈ ds) (hAlg : d.alg = alg) (hHash : d.hash = hash)
     (hBlobPresent : (Reapi.project contents tree).blob alg hash = some bytes) :
     (Reapi.project contents (reapiRetain contents age now side added tree transitiveOutputs).2).blob
         alg hash = some bytes := by
@@ -677,15 +833,27 @@ theorem reapi_retain_keeps_transitive_blob (contents : Contents) (age now : Nat)
   have hResAc : (Reapi.project contents postAc.2).result resAlg action = some result :=
     acSweep_keeps_young contents age now side added _
       (fun e he => (List.mem_filter.mp he).2) hOnlyAc tree wellFormed hResYoung hResPresent
-  have hRefAc : d ∈ transitiveOutputs (Reapi.project contents postAc.2) result := by
+  have hExpAc : transitiveOutputs (Reapi.project contents postAc.2) result = some ds := by
     rwa [hBlobOnly (Reapi.project contents postAc.2) (Reapi.project contents tree) result hBlobsAc]
-  have hPinned : (alg, hash) ∈ reapiPinnedBlobs contents transitiveOutputs postAc.2 :=
-    (mem_reapiPinnedBlobs_iff wfAc.1 alg hash).mpr ⟨resAlg, action, result, hResAc, d, hRefAc, hAlg, hHash⟩
-  have hOnlyCas : ∀ e ∈ (reapiCasEntries postAc.2).filter isExpired, ∃ a h, e = .blob a h :=
-    fun e he => reapiCasEntries_only_cas postAc.2 e (List.mem_filter.mp he).1
-  exact (casSweep_keeps_pinned contents (reapiPinnedBlobs contents transitiveOutputs postAc.2)
-    ((reapiCasEntries postAc.2).filter isExpired) hOnlyCas hPinned postAc.2 wfAc).trans
-    (by rw [hBlobsAc, hBlobPresent])
+  change (Reapi.project contents
+      (match reapiPinnedBlobs? contents transitiveOutputs postAc.2 with
+       | none => postAc
+       | some pinned =>
+         let postCas := retain (reapiPinnedApply contents pinned) reapiDelete isExpired
+           (reapiCasEntries postAc.2) postAc.2
+         (postAc.1 ++ postCas.1, postCas.2)).2).blob alg hash = some bytes
+  cases hPin : reapiPinnedBlobs? contents transitiveOutputs postAc.2 with
+  | none =>
+    simp only [hBlobsAc, hBlobPresent]
+  | some pinned =>
+    have hPinned : (alg, hash) ∈ pinned :=
+      (mem_reapiPinnedBlobs?_some wfAc.1 hPin alg hash).mpr
+        ⟨resAlg, action, result, ds, hResAc, hExpAc, d, hRef, hAlg, hHash⟩
+    have hOnlyCas : ∀ e ∈ (reapiCasEntries postAc.2).filter isExpired, ∃ a h, e = .blob a h :=
+      fun e he => reapiCasEntries_only_cas postAc.2 e (List.mem_filter.mp he).1
+    exact (casSweep_keeps_pinned contents pinned
+      ((reapiCasEntries postAc.2).filter isExpired) hOnlyCas hPinned postAc.2 wfAc).trans
+      (by rw [hBlobsAc, hBlobPresent])
 
 /-- Direct-output specialization of `reapi_retain_keeps_transitive_blob`. -/
 theorem reapi_retain_keeps_referenced_blob (contents : Contents) (age now : Nat) (side : Side)
@@ -697,16 +865,17 @@ theorem reapi_retain_keeps_referenced_blob (contents : Contents) (age now : Nat)
     (hRef : d ∈ outputs result) (hAlg : d.alg = alg) (hHash : d.hash = hash)
     (hBlobPresent : (Reapi.project contents tree).blob alg hash = some bytes) :
     (Reapi.project contents
-        (reapiRetain contents age now side added tree (fun _ res => outputs res)).2).blob alg hash =
-      some bytes :=
-  reapi_retain_keeps_transitive_blob contents age now side added wellFormed (fun _ res => outputs res)
-    (fun _ _ _ _ => rfl) hResPresent hResYoung hRef hAlg hHash hBlobPresent
+        (reapiRetain contents age now side added tree (fun _ res => some (outputs res))).2).blob
+        alg hash = some bytes :=
+  reapi_retain_keeps_transitive_blob contents age now side added wellFormed
+    (fun _ res => some (outputs res)) (fun _ _ _ _ => rfl)
+    hResPresent hResYoung rfl hRef hAlg hHash hBlobPresent
 
 /-- **Transitive `Tree`/`Directory` Child Protection (`reapi_retain_keeps_transitive_tree_child`):**
-When `reapiRetain` runs with `Reapi.transitiveOutputs`, EVERY blob `d` transitively
-reachable through `output_directories` (`Reapi.ReachableOutput`) — both the
-`Directory` proto blob AND every nested child file/subdirectory blob — survives
-retention while its owning `ActionResult` is not expired! -/
+When `reapiRetain` runs directly with `Reapi.transitiveOutputs`, EVERY blob `d`
+transitively reachable through `output_directories` (`Reapi.ReachableOutput`) —
+both the `Directory` proto blob AND every nested child file/subdirectory blob —
+survives retention while its owning `ActionResult` is not expired! -/
 theorem reapi_retain_keeps_transitive_tree_child (contents : Contents) (age now : Nat) (side : Side)
     (added : Path → Option Nat) {tree : Node} (wellFormed : Reapi.WellFormed contents tree)
     (direct : Bytes → Reapi.ActionOutputs) (children : Bytes → List Reapi.BlobDigest) (depth : Nat)
@@ -718,11 +887,11 @@ theorem reapi_retain_keeps_transitive_tree_child (contents : Contents) (age now 
     (hReach : Reapi.ReachableOutput (Reapi.project contents tree) children (direct result).outputTrees d)
     (hBlobPresent : (Reapi.project contents tree).blob d.alg d.hash = some bytes) :
     (Reapi.project contents (reapiRetain contents age now side added tree
-        (fun s res => (Reapi.transitiveOutputs s direct children depth res).getD [])).2).blob
+        (fun s res => Reapi.transitiveOutputs s direct children depth res)).2).blob
         d.alg d.hash = some bytes := by
   have hBlobOnly : ∀ s₁ s₂ res, s₁.blob = s₂.blob →
-      (Reapi.transitiveOutputs s₁ direct children depth res).getD [] =
-      (Reapi.transitiveOutputs s₂ direct children depth res).getD [] := by
+      Reapi.transitiveOutputs s₁ direct children depth res =
+      Reapi.transitiveOutputs s₂ direct children depth res := by
     intro s₁ s₂ res hEq
     have hReadEq : ∀ x, Reapi.readBlob s₁ x = Reapi.readBlob s₂ x := fun x => by
       simp [Reapi.readBlob, hEq]
@@ -742,30 +911,29 @@ theorem reapi_retain_keeps_transitive_tree_child (contents : Contents) (age now 
         | none => rfl
         | some nxt => simp [ih nxt]
     simp [Reapi.transitiveOutputs, hTrees]
-  unfold Reapi.transitiveOutputs at hExpand
-  dsimp only at hExpand
-  cases hT : Reapi.expandTrees (Reapi.project contents tree) children depth (direct result).outputTrees with
-  | none => simp [hT] at hExpand
-  | some treeAcc =>
-    rw [hT] at hExpand
-    simp only [Option.map_some, Option.some.injEq] at hExpand
-    have hdInTree : d ∈ treeAcc := (Reapi.expandTrees_complete hT).2 d hReach |>.1
-    have hdInAcc : d ∈ (Reapi.transitiveOutputs (Reapi.project contents tree) direct children depth result).getD [] := by
-      simp [Reapi.transitiveOutputs, hT, List.mem_append_right _ hdInTree]
-    exact reapi_retain_keeps_transitive_blob contents age now side added wellFormed
-      (fun s res => (Reapi.transitiveOutputs s direct children depth res).getD [])
-      hBlobOnly hResPresent hResYoung hdInAcc rfl rfl hBlobPresent
+  have hdInAcc : d ∈ acc := by
+    unfold Reapi.transitiveOutputs at hExpand
+    dsimp only at hExpand
+    cases hT : Reapi.expandTrees (Reapi.project contents tree) children depth (direct result).outputTrees with
+    | none => simp [hT] at hExpand
+    | some treeAcc =>
+      rw [hT] at hExpand
+      simp only [Option.map_some, Option.some.injEq] at hExpand
+      subst hExpand
+      exact List.mem_append_right _ ((Reapi.expandTrees_complete hT).2 d hReach |>.1)
+  exact reapi_retain_keeps_transitive_blob contents age now side added wellFormed
+    (fun s res => Reapi.transitiveOutputs s direct children depth res)
+    hBlobOnly hResPresent hResYoung hExpand hdInAcc rfl rfl hBlobPresent
 
-/-- `Reapi.transitiveOutputs` is monotone/stable when unreferenced blobs are evicted:
-if `s₂` preserves every blob returned by `transitiveOutputs s₁ res`, then every
-such blob remains in `transitiveOutputs s₂ res`. -/
+/-- `Reapi.transitiveOutputs` is stable when unreferenced blobs are evicted:
+if `s₁` expands `res` to `some ds` and `s₂` preserves every blob in `ds`,
+then `s₂` expands `res` to the exact same `some ds`. -/
 theorem transitiveOutputs_stable (direct : Bytes → Reapi.ActionOutputs)
     (children : Bytes → List Reapi.BlobDigest) (depth : Nat)
-    {s₁ s₂ : Reapi.Store} {res : Bytes}
-    (hAgree : ∀ d ∈ (Reapi.transitiveOutputs s₁ direct children depth res).getD [],
-      s₂.blob d.alg d.hash = s₁.blob d.alg d.hash) :
-    ∀ d ∈ (Reapi.transitiveOutputs s₁ direct children depth res).getD [],
-      d ∈ (Reapi.transitiveOutputs s₂ direct children depth res).getD [] := by
+    {s₁ s₂ : Reapi.Store} {res : Bytes} {ds : List Reapi.BlobDigest}
+    (hExp : Reapi.transitiveOutputs s₁ direct children depth res = some ds)
+    (hAgree : ∀ d ∈ ds, s₂.blob d.alg d.hash = s₁.blob d.alg d.hash) :
+    Reapi.transitiveOutputs s₂ direct children depth res = some ds := by
   have hReadAgree : ∀ (l : List Reapi.BlobDigest),
       (∀ d ∈ l, s₂.blob d.alg d.hash = s₁.blob d.alg d.hash) →
       ∀ d ∈ l, Reapi.readBlob s₂ d = Reapi.readBlob s₁ d := fun l hA d hd => by
@@ -811,16 +979,16 @@ theorem transitiveOutputs_stable (direct : Bytes → Reapi.ActionOutputs)
             fun d hd => hA d (List.mem_append_right _ hd)
           rw [ih nxt restAcc hRec hRestA]
           rfl
-  unfold Reapi.transitiveOutputs at hAgree ⊢
-  dsimp only at hAgree ⊢
+  unfold Reapi.transitiveOutputs at hExp ⊢
+  dsimp only at hExp ⊢
   cases hT : Reapi.expandTrees s₁ children depth (direct res).outputTrees with
-  | none =>
-    simp
+  | none => simp [hT] at hExp
   | some acc =>
-    rw [hT] at hAgree
-    simp only [Option.map_some, Option.getD_some] at hAgree
+    rw [hT] at hExp
+    simp only [Option.map_some, Option.some.injEq] at hExp
+    subst hExp
     rw [hTreesEq depth _ acc hT (fun d hd => hAgree d (List.mem_append_right _ hd))]
-    exact fun _ hd => hd
+    rfl
 
 private theorem sweep_no_ops_when_all_refused {Op Error Key : Type}
     {apply : Op → Node → Except Error Node} {delete : Key → Op}
@@ -1031,149 +1199,203 @@ private theorem reapiPinnedApply_error_of_step_error (contents : Contents)
   | error e' => exact ⟨e', rfl⟩
   | ok next => rw [hApp] at hSim; cases hSim
 
-/-- A second 2-rank transitive retention of a REAPI cache removes nothing,
-whenever `transitiveOutputs` is stable under eviction of unreferenced blobs
-(which holds trivially for `fun _ _ => []`, for direct `outputs`, and for
-`Reapi.transitiveOutputs` via `transitiveOutputs_stable`). -/
+/-- A second fail-closed 2-rank transitive retention of a REAPI cache removes
+nothing, whenever `transitiveOutputs` is stable under eviction of unreferenced
+blobs (holding trivially for `fun _ _ => some []`, for direct `outputs`, and for
+`Reapi.transitiveOutputs` via `transitiveOutputs_stable`) — including when
+expansion fails closed (`none`)! -/
 theorem reapi_retain_twice (contents : Contents) (age now : Nat) (side : Side)
     (added : Path → Option Nat) {tree : Node} (wellFormed : Reapi.WellFormed contents tree)
-    (transitiveOutputs : Reapi.Store → Bytes → List Reapi.BlobDigest)
-    (hStable : ∀ (s₁ s₂ : Reapi.Store) (res : Bytes),
-      (∀ d ∈ transitiveOutputs s₁ res, s₂.blob d.alg d.hash = s₁.blob d.alg d.hash) →
-      ∀ d ∈ transitiveOutputs s₁ res, d ∈ transitiveOutputs s₂ res) :
+    (transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest))
+    (hStable : ∀ (s₁ s₂ : Reapi.Store) (res : Bytes) (ds : List Reapi.BlobDigest),
+      transitiveOutputs s₁ res = some ds →
+      (∀ d ∈ ds, s₂.blob d.alg d.hash = s₁.blob d.alg d.hash) →
+      ∃ ds', transitiveOutputs s₂ res = some ds' ∧ ∀ d ∈ ds, d ∈ ds') :
     reapiRetain contents age now side added
         (reapiRetain contents age now side added tree transitiveOutputs).2 transitiveOutputs =
       ([], (reapiRetain contents age now side added tree transitiveOutputs).2) := by
-  unfold reapiRetain
-  dsimp only
   let isExpired : ReapiEntry → Bool := fun key => expired age now side added key.path
   let postAc := retain (reapiPinnedApply contents []) reapiDelete isExpired (reapiAcEntries tree) tree
-  let pinned₁ := reapiPinnedBlobs contents transitiveOutputs postAc.2
-  let postCas := retain (reapiPinnedApply contents pinned₁) reapiDelete isExpired
-    (reapiCasEntries postAc.2) postAc.2
   have wfAc : Reapi.WellFormed contents postAc.2 :=
     retain_wellFormed (reapiPinned_lawful contents []) reapiDelete isExpired (reapiAcEntries tree) wellFormed
-  have wfCas : Reapi.WellFormed contents postCas.2 :=
-    retain_wellFormed (reapiPinned_lawful contents pinned₁) reapiDelete isExpired
-      (reapiCasEntries postAc.2) wfAc
   have hOnlyAc : ∀ e ∈ (reapiAcEntries tree).filter isExpired, ∃ a act, e = .result a act :=
     fun e he => reapiAcEntries_only_ac tree e (List.mem_filter.mp he).1
-  have hOnlyCas : ∀ e ∈ (reapiCasEntries postAc.2).filter isExpired, ∃ a h, e = .blob a h :=
-    fun e he => reapiCasEntries_only_cas postAc.2 e (List.mem_filter.mp he).1
-  have hResEq : (Reapi.project contents postCas.2).result = (Reapi.project contents postAc.2).result :=
-    casSweep_preserves_results contents pinned₁ _ hOnlyCas postAc.2 wfAc
-  have hAcRefused : ∀ k ∈ (reapiAcEntries postCas.2).filter isExpired,
-      ∃ e, reapiPinnedApply contents [] (reapiDelete k) postCas.2 = .error e := by
-    intro k hk
-    obtain ⟨hkIn, hkExp⟩ := List.mem_filter.mp hk
-    obtain ⟨alg, act, rfl⟩ := reapiAcEntries_only_ac postCas.2 k hkIn
-    have hNone : (Reapi.project contents postCas.2).result alg act = none := by
-      rw [hResEq]
-      cases hR : (Reapi.project contents tree).result alg act with
-      | none => exact acSweep_preserves_none contents _ hOnlyAc tree wellFormed hR
-      | some _ =>
-        have hListed : .result alg act ∈ (reapiAcEntries tree).filter isExpired :=
-          List.mem_filter.mpr ⟨reapi_ac_complete contents tree alg act (by simp [hR]), hkExp⟩
-        exact acSweep_evicts_all contents _ hOnlyAc hListed tree wellFormed
-    exact reapiPinnedApply_error_of_step_error contents [] (reapiDelete (.result alg act))
-      postCas.2 wfCas (e := .base .notFound)
-      (by simp [reapiDelete, reapiPinnedStep, Reapi.step, hNone, Except.mapError])
-  have hPhase1 : retain (reapiPinnedApply contents []) reapiDelete isExpired
-      (reapiAcEntries postCas.2) postCas.2 = ([], postCas.2) :=
-    sweep_no_ops_when_all_refused hAcRefused
-  have hPinSub : ∀ pair ∈ pinned₁, pair ∈ reapiPinnedBlobs contents transitiveOutputs postCas.2 := by
-    intro ⟨alg, hash⟩ hMem
-    obtain ⟨resAlg, action, result, hResAc, d, hRefAc, hAlg, hHash⟩ :=
-      (mem_reapiPinnedBlobs_iff wfAc.1 alg hash).mp hMem
-    have hAgree : ∀ d' ∈ transitiveOutputs (Reapi.project contents postAc.2) result,
-        (Reapi.project contents postCas.2).blob d'.alg d'.hash =
-        (Reapi.project contents postAc.2).blob d'.alg d'.hash := by
-      intro d' hd'
-      have hPin' : (d'.alg, d'.hash) ∈ pinned₁ :=
-        (mem_reapiPinnedBlobs_iff wfAc.1 d'.alg d'.hash).mpr
-          ⟨resAlg, action, result, hResAc, d', hd', rfl, rfl⟩
-      exact casSweep_keeps_pinned contents pinned₁ _ hOnlyCas hPin' postAc.2 wfAc
-    have hRefCas : d ∈ transitiveOutputs (Reapi.project contents postCas.2) result :=
-      hStable (Reapi.project contents postAc.2) (Reapi.project contents postCas.2) result
-        hAgree d hRefAc
-    have hResCas : (Reapi.project contents postCas.2).result resAlg action = some result := by
-      rw [hResEq]; exact hResAc
-    exact (mem_reapiPinnedBlobs_iff wfCas.1 alg hash).mpr
-      ⟨resAlg, action, result, hResCas, d, hRefCas, hAlg, hHash⟩
-  let pinned₂ := reapiPinnedBlobs contents transitiveOutputs postCas.2
-  have hCasRefused : ∀ k ∈ (reapiCasEntries postCas.2).filter isExpired,
-      ∃ e, reapiPinnedApply contents pinned₂ (reapiDelete k) postCas.2 = .error e := by
-    intro k hk
-    obtain ⟨hkIn, hkExp⟩ := List.mem_filter.mp hk
-    obtain ⟨alg, hash, rfl⟩ := reapiCasEntries_only_cas postCas.2 k hkIn
-    by_cases hPin : (alg, hash) ∈ pinned₁
-    · have hPin2 : pinned₂.contains (alg, hash) = true :=
-        List.contains_iff_mem.mpr (hPinSub (alg, hash) hPin)
-      cases hB : (Reapi.project contents postCas.2).blob alg hash with
-      | none =>
-        exact reapiPinnedApply_error_of_step_error contents pinned₂ (reapiDelete (.blob alg hash))
-          postCas.2 wfCas (e := .base .notFound) (by simp [reapiDelete, reapiPinnedStep, hB])
-      | some _ =>
-        exact reapiPinnedApply_error_of_step_error contents pinned₂ (reapiDelete (.blob alg hash))
-          postCas.2 wfCas (e := .referenced)
-          (by simp only [reapiDelete, reapiPinnedStep, hB, hPin2, ↓reduceIte])
-    · have hNone : (Reapi.project contents postCas.2).blob alg hash = none := by
-        cases hB : (Reapi.project contents postAc.2).blob alg hash with
-        | none => exact casSweep_preserves_none contents pinned₁ _ hOnlyCas postAc.2 wfAc hB
-        | some _ =>
-          have hListed : .blob alg hash ∈ (reapiCasEntries postAc.2).filter isExpired :=
-            List.mem_filter.mpr ⟨reapi_cas_complete contents postAc.2 alg hash (by simp [hB]), hkExp⟩
-          exact casSweep_evicts_unpinned contents pinned₁ _ hOnlyCas hListed hPin postAc.2 wfAc
-      exact reapiPinnedApply_error_of_step_error contents pinned₂ (reapiDelete (.blob alg hash))
-        postCas.2 wfCas (e := .base .notFound) (by simp [reapiDelete, reapiPinnedStep, hNone])
-  have hPhase2 : retain (reapiPinnedApply contents pinned₂) reapiDelete isExpired
-      (reapiCasEntries postCas.2) postCas.2 = ([], postCas.2) :=
-    sweep_no_ops_when_all_refused hCasRefused
-  show ((retain (reapiPinnedApply contents []) reapiDelete isExpired
-        (reapiAcEntries postCas.2) postCas.2).1 ++
-      (retain (reapiPinnedApply contents
-          (reapiPinnedBlobs contents transitiveOutputs
+  have hAcGone : ∀ alg act, isExpired (.result alg act) = true →
+      (Reapi.project contents postAc.2).result alg act = none := by
+    intro alg act hkExp
+    cases hR : (Reapi.project contents tree).result alg act with
+    | none => exact acSweep_preserves_none contents _ hOnlyAc tree wellFormed hR
+    | some _ =>
+      have hListed : .result alg act ∈ (reapiAcEntries tree).filter isExpired :=
+        List.mem_filter.mpr ⟨reapi_ac_complete contents tree alg act (by simp [hR]), hkExp⟩
+      exact acSweep_evicts_all contents _ hOnlyAc hListed tree wellFormed
+  cases hPin1 : reapiPinnedBlobs? contents transitiveOutputs postAc.2 with
+  | none =>
+    have hRun1 : reapiRetain contents age now side added tree transitiveOutputs = postAc := by
+      unfold reapiRetain
+      change (match reapiPinnedBlobs? contents transitiveOutputs postAc.2 with
+        | none => postAc
+        | some pinned =>
+          let postCas := retain (reapiPinnedApply contents pinned) reapiDelete isExpired
+            (reapiCasEntries postAc.2) postAc.2
+          (postAc.1 ++ postCas.1, postCas.2)) = postAc
+      rw [hPin1]
+    rw [hRun1]
+    have hAcRefused : ∀ k ∈ (reapiAcEntries postAc.2).filter isExpired,
+        ∃ e, reapiPinnedApply contents [] (reapiDelete k) postAc.2 = .error e := by
+      intro k hk
+      obtain ⟨hkIn, hkExp⟩ := List.mem_filter.mp hk
+      obtain ⟨alg, act, rfl⟩ := reapiAcEntries_only_ac postAc.2 k hkIn
+      exact reapiPinnedApply_error_of_step_error contents [] (reapiDelete (.result alg act))
+        postAc.2 wfAc (e := .base .notFound)
+        (by simp [reapiDelete, reapiPinnedStep, Reapi.step, hAcGone alg act hkExp, Except.mapError])
+    have hPhase1 : retain (reapiPinnedApply contents []) reapiDelete isExpired
+        (reapiAcEntries postAc.2) postAc.2 = ([], postAc.2) :=
+      sweep_no_ops_when_all_refused hAcRefused
+    unfold reapiRetain
+    dsimp only
+    show (match reapiPinnedBlobs? contents transitiveOutputs
+          (retain (reapiPinnedApply contents []) reapiDelete isExpired
+            (reapiAcEntries postAc.2) postAc.2).2 with
+      | none => retain (reapiPinnedApply contents []) reapiDelete isExpired
+          (reapiAcEntries postAc.2) postAc.2
+      | some pinned =>
+        let postCas := retain (reapiPinnedApply contents pinned) reapiDelete isExpired
+          (reapiCasEntries
             (retain (reapiPinnedApply contents []) reapiDelete isExpired
-              (reapiAcEntries postCas.2) postCas.2).2))
-        reapiDelete isExpired
-        (reapiCasEntries
+              (reapiAcEntries postAc.2) postAc.2).2)
           (retain (reapiPinnedApply contents []) reapiDelete isExpired
-            (reapiAcEntries postCas.2) postCas.2).2)
-        (retain (reapiPinnedApply contents []) reapiDelete isExpired
-          (reapiAcEntries postCas.2) postCas.2).2).1,
-    (retain (reapiPinnedApply contents
-        (reapiPinnedBlobs contents transitiveOutputs
+            (reapiAcEntries postAc.2) postAc.2).2
+        ((retain (reapiPinnedApply contents []) reapiDelete isExpired
+            (reapiAcEntries postAc.2) postAc.2).1 ++ postCas.1, postCas.2)) = ([], postAc.2)
+    rw [hPhase1]
+    dsimp only
+    rw [hPin1]
+  | some pinned₁ =>
+    let postCas := retain (reapiPinnedApply contents pinned₁) reapiDelete isExpired
+      (reapiCasEntries postAc.2) postAc.2
+    have hRun1 : reapiRetain contents age now side added tree transitiveOutputs =
+        (postAc.1 ++ postCas.1, postCas.2) := by
+      unfold reapiRetain
+      change (match reapiPinnedBlobs? contents transitiveOutputs postAc.2 with
+        | none => postAc
+        | some pinned =>
+          let pCas := retain (reapiPinnedApply contents pinned) reapiDelete isExpired
+            (reapiCasEntries postAc.2) postAc.2
+          (postAc.1 ++ pCas.1, pCas.2)) = (postAc.1 ++ postCas.1, postCas.2)
+      rw [hPin1]
+    rw [hRun1]
+    dsimp only
+    have wfCas : Reapi.WellFormed contents postCas.2 :=
+      retain_wellFormed (reapiPinned_lawful contents pinned₁) reapiDelete isExpired
+        (reapiCasEntries postAc.2) wfAc
+    have hOnlyCas : ∀ e ∈ (reapiCasEntries postAc.2).filter isExpired, ∃ a h, e = .blob a h :=
+      fun e he => reapiCasEntries_only_cas postAc.2 e (List.mem_filter.mp he).1
+    have hResEq : (Reapi.project contents postCas.2).result = (Reapi.project contents postAc.2).result :=
+      casSweep_preserves_results contents pinned₁ _ hOnlyCas postAc.2 wfAc
+    have hAcRefused : ∀ k ∈ (reapiAcEntries postCas.2).filter isExpired,
+        ∃ e, reapiPinnedApply contents [] (reapiDelete k) postCas.2 = .error e := by
+      intro k hk
+      obtain ⟨hkIn, hkExp⟩ := List.mem_filter.mp hk
+      obtain ⟨alg, act, rfl⟩ := reapiAcEntries_only_ac postCas.2 k hkIn
+      have hNone : (Reapi.project contents postCas.2).result alg act = none := by
+        rw [hResEq]; exact hAcGone alg act hkExp
+      exact reapiPinnedApply_error_of_step_error contents [] (reapiDelete (.result alg act))
+        postCas.2 wfCas (e := .base .notFound)
+        (by simp [reapiDelete, reapiPinnedStep, Reapi.step, hNone, Except.mapError])
+    have hPhase1 : retain (reapiPinnedApply contents []) reapiDelete isExpired
+        (reapiAcEntries postCas.2) postCas.2 = ([], postCas.2) :=
+      sweep_no_ops_when_all_refused hAcRefused
+    unfold reapiRetain
+    dsimp only
+    show (match reapiPinnedBlobs? contents transitiveOutputs
           (retain (reapiPinnedApply contents []) reapiDelete isExpired
-            (reapiAcEntries postCas.2) postCas.2).2))
-      reapiDelete isExpired
-      (reapiCasEntries
-        (retain (reapiPinnedApply contents []) reapiDelete isExpired
-          (reapiAcEntries postCas.2) postCas.2).2)
-      (retain (reapiPinnedApply contents []) reapiDelete isExpired
-        (reapiAcEntries postCas.2) postCas.2).2).2) = ([], postCas.2)
-  rw [hPhase1]
-  dsimp only
-  change ([] ++ (retain (reapiPinnedApply contents pinned₂) reapiDelete isExpired
-      (reapiCasEntries postCas.2) postCas.2).1,
-    (retain (reapiPinnedApply contents pinned₂) reapiDelete isExpired
-      (reapiCasEntries postCas.2) postCas.2).2) = ([], postCas.2)
-  rw [hPhase2]
-  rfl
+            (reapiAcEntries postCas.2) postCas.2).2 with
+      | none => retain (reapiPinnedApply contents []) reapiDelete isExpired
+          (reapiAcEntries postCas.2) postCas.2
+      | some pinned =>
+        let pCas := retain (reapiPinnedApply contents pinned) reapiDelete isExpired
+          (reapiCasEntries
+            (retain (reapiPinnedApply contents []) reapiDelete isExpired
+              (reapiAcEntries postCas.2) postCas.2).2)
+          (retain (reapiPinnedApply contents []) reapiDelete isExpired
+            (reapiAcEntries postCas.2) postCas.2).2
+        ((retain (reapiPinnedApply contents []) reapiDelete isExpired
+            (reapiAcEntries postCas.2) postCas.2).1 ++ pCas.1, pCas.2)) = ([], postCas.2)
+    rw [hPhase1]
+    dsimp only
+    cases hPin2 : reapiPinnedBlobs? contents transitiveOutputs postCas.2 with
+    | none => rfl
+    | some pinned₂ =>
+      have hPinSub : ∀ pair ∈ pinned₁, pair ∈ pinned₂ := by
+        intro ⟨alg, hash⟩ hMem
+        obtain ⟨resAlg, action, result, ds, hResAc, hExpAc, d, hRefAc, hAlg, hHash⟩ :=
+          (mem_reapiPinnedBlobs?_some wfAc.1 hPin1 alg hash).mp hMem
+        have hAgree : ∀ d' ∈ ds,
+            (Reapi.project contents postCas.2).blob d'.alg d'.hash =
+            (Reapi.project contents postAc.2).blob d'.alg d'.hash := by
+          intro d' hd'
+          have hPin' : (d'.alg, d'.hash) ∈ pinned₁ :=
+            (mem_reapiPinnedBlobs?_some wfAc.1 hPin1 d'.alg d'.hash).mpr
+              ⟨resAlg, action, result, ds, hResAc, hExpAc, d', hd', rfl, rfl⟩
+          exact casSweep_keeps_pinned contents pinned₁ _ hOnlyCas hPin' postAc.2 wfAc
+        obtain ⟨ds', hExpCas, hSub⟩ :=
+          hStable (Reapi.project contents postAc.2) (Reapi.project contents postCas.2) result ds
+            hExpAc hAgree
+        have hResCas : (Reapi.project contents postCas.2).result resAlg action = some result := by
+          rw [hResEq]; exact hResAc
+        exact (mem_reapiPinnedBlobs?_some wfCas.1 hPin2 alg hash).mpr
+          ⟨resAlg, action, result, ds', hResCas, hExpCas, d, hSub d hRefAc, hAlg, hHash⟩
+      have hCasRefused : ∀ k ∈ (reapiCasEntries postCas.2).filter isExpired,
+          ∃ e, reapiPinnedApply contents pinned₂ (reapiDelete k) postCas.2 = .error e := by
+        intro k hk
+        obtain ⟨hkIn, hkExp⟩ := List.mem_filter.mp hk
+        obtain ⟨alg, hash, rfl⟩ := reapiCasEntries_only_cas postCas.2 k hkIn
+        by_cases hPin : (alg, hash) ∈ pinned₁
+        · have hPin2Mem : pinned₂.contains (alg, hash) = true :=
+            List.contains_iff_mem.mpr (hPinSub (alg, hash) hPin)
+          cases hB : (Reapi.project contents postCas.2).blob alg hash with
+          | none =>
+            exact reapiPinnedApply_error_of_step_error contents pinned₂ (reapiDelete (.blob alg hash))
+              postCas.2 wfCas (e := .base .notFound) (by simp [reapiDelete, reapiPinnedStep, hB])
+          | some _ =>
+            exact reapiPinnedApply_error_of_step_error contents pinned₂ (reapiDelete (.blob alg hash))
+              postCas.2 wfCas (e := .referenced)
+              (by simp only [reapiDelete, reapiPinnedStep, hB, hPin2Mem, ↓reduceIte])
+        · have hNone : (Reapi.project contents postCas.2).blob alg hash = none := by
+            cases hB : (Reapi.project contents postAc.2).blob alg hash with
+            | none => exact casSweep_preserves_none contents pinned₁ _ hOnlyCas postAc.2 wfAc hB
+            | some _ =>
+              have hListed : .blob alg hash ∈ (reapiCasEntries postAc.2).filter isExpired :=
+                List.mem_filter.mpr ⟨reapi_cas_complete contents postAc.2 alg hash (by simp [hB]), hkExp⟩
+              exact casSweep_evicts_unpinned contents pinned₁ _ hOnlyCas hListed hPin postAc.2 wfAc
+          exact reapiPinnedApply_error_of_step_error contents pinned₂ (reapiDelete (.blob alg hash))
+            postCas.2 wfCas (e := .base .notFound) (by simp [reapiDelete, reapiPinnedStep, hNone])
+      have hPhase2 : retain (reapiPinnedApply contents pinned₂) reapiDelete isExpired
+          (reapiCasEntries postCas.2) postCas.2 = ([], postCas.2) :=
+        sweep_no_ops_when_all_refused hCasRefused
+      change ([] ++ (retain (reapiPinnedApply contents pinned₂) reapiDelete isExpired
+          (reapiCasEntries postCas.2) postCas.2).1,
+        (retain (reapiPinnedApply contents pinned₂) reapiDelete isExpired
+          (reapiCasEntries postCas.2) postCas.2).2) = ([], postCas.2)
+      rw [hPhase2]
+      rfl
 
-/-- Idempotency of 2-rank transitive REAPI retention instantiated directly with
-`Reapi.transitiveOutputs`. -/
+/-- Idempotency of fail-closed 2-rank transitive REAPI retention instantiated
+directly with `Reapi.transitiveOutputs`. -/
 theorem reapi_retain_twice_transitive (contents : Contents) (age now : Nat) (side : Side)
     (added : Path → Option Nat) {tree : Node} (wellFormed : Reapi.WellFormed contents tree)
     (direct : Bytes → Reapi.ActionOutputs) (children : Bytes → List Reapi.BlobDigest) (depth : Nat) :
     reapiRetain contents age now side added
         (reapiRetain contents age now side added tree
-          (fun s res => (Reapi.transitiveOutputs s direct children depth res).getD [])).2
-        (fun s res => (Reapi.transitiveOutputs s direct children depth res).getD []) =
+          (fun s res => Reapi.transitiveOutputs s direct children depth res)).2
+        (fun s res => Reapi.transitiveOutputs s direct children depth res) =
       ([], (reapiRetain contents age now side added tree
-        (fun s res => (Reapi.transitiveOutputs s direct children depth res).getD [])).2) :=
+        (fun s res => Reapi.transitiveOutputs s direct children depth res)).2) :=
   reapi_retain_twice contents age now side added wellFormed
-    (fun s res => (Reapi.transitiveOutputs s direct children depth res).getD [])
-    (fun _ _ _ hAgree => transitiveOutputs_stable direct children depth hAgree)
+    (fun s res => Reapi.transitiveOutputs s direct children depth res)
+    (fun _ _ _ ds hExp hAgree =>
+      ⟨ds, transitiveOutputs_stable direct children depth hExp hAgree, fun _ hd => hd⟩)
 
 /-- Nothing under `.terrane` is part of what a REAPI client sees. -/
 theorem side_ignored_reapi (contents : Contents) (tree : Node) (name : Bytes) (node : Node) :
@@ -1187,7 +1409,7 @@ to publish as a commit without parents, or `none` if `.terrane/used` is
 corrupt (failing closed so the cache is never wiped). `added` is history's
 answer for each entry's written time. -/
 def reapiCommit (contents : Contents) (age now : Nat) (added : Path → Option Nat) (tree : Node)
-    (transitiveOutputs : Reapi.Store → Bytes → List Reapi.BlobDigest := fun _ _ => []) :
+    (transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest) := fun _ _ => some []) :
     Option (List ReapiEntry × Node) :=
   (sideOf contents tree).map fun side =>
     let swept := reapiRetain contents age now side added tree transitiveOutputs
@@ -1196,14 +1418,14 @@ def reapiCommit (contents : Contents) (age now : Nat) (added : Path → Option N
 /-- A corrupt `.terrane/used` aborts the REAPI retention sweep. -/
 theorem reapi_corrupt_side_aborts_sweep (contents : Contents) (age now : Nat)
     (added : Path → Option Nat) {tree : Node} (corrupt : sideOf contents tree = none)
-    (transitiveOutputs : Reapi.Store → Bytes → List Reapi.BlobDigest := fun _ _ => []) :
+    (transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest) := fun _ _ => some []) :
     reapiCommit contents age now added tree transitiveOutputs = none := by
   simp [reapiCommit, corrupt]
 
 /-- The published tree is well formed. -/
 theorem reapi_commit_wellFormed {contents : Contents} {age now : Nat} {added : Path → Option Nat}
     {tree : Node} {removed : List ReapiEntry} {published : Node}
-    {transitiveOutputs : Reapi.Store → Bytes → List Reapi.BlobDigest}
+    {transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest)}
     (wellFormed : Reapi.WellFormed contents tree)
     (committed : reapiCommit contents age now added tree transitiveOutputs = some (removed, published)) :
     Reapi.WellFormed contents published := by

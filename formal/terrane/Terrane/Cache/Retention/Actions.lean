@@ -313,39 +313,26 @@ theorem actions_commit_stamp {contents : Contents} {age now : Nat} {added : Path
   have listed := actions_complete contents canonSwept ⟨version, key, norm⟩ swept
   have sideBounded : ∀ row ∈ side, row.time < Cbor.limit :=
     fun row hr => (sideOf_clean readable row hr).2.2
-  have hStampLt : stamp side added (Actions.entryPath version key) < Cbor.limit := by
-    unfold stamp
-    cases hA : added (Actions.entryPath version key) with
-    | some t => exact addedBounded _ t hA
-    | none =>
-      have hTime : ∀ (s : Side), (∀ r ∈ s, r.time < Cbor.limit) →
-          timeOf true s (Actions.entryPath version key) < Cbor.limit := by
-        intro s
-        induction s with
-        | nil => intro _; simp only [timeOf]; decide
-        | cons r rs ih =>
-          intro hB
-          simp only [timeOf]
-          split
-          · exact Nat.max_lt.mpr ⟨hB r List.mem_cons_self, ih fun x hx => hB x (List.mem_cons_of_mem _ hx)⟩
-          · exact ih fun x hx => hB x (List.mem_cons_of_mem _ hx)
-      exact hTime side sideBounded
+  have hClampedEq : (fun p => (added p).map clampTime) = added := by
+    funext p
+    cases hA : added p with
+    | none => rfl
+    | some t => simp [clampTime_eq_of_lt (addedBounded p t hA)]
   have survives : Actions.entryPath version key ∈
       ((actionsEntries contents
         (actionsRetain contents age now side added tree).2).map
-          actionsPath).filter (fun p => cleanPath p && decide (stamp side added p < Cbor.limit)) :=
+          actionsPath).filter cleanPath :=
     List.mem_filter.mpr ⟨List.mem_map.mpr ⟨⟨version, key, norm⟩, listed, rfl⟩,
-      by simp [cleanPath_entry swept, hStampLt]⟩
+      cleanPath_entry swept⟩
   simp only [actionsCommit, readable, Option.map_some, Option.some.injEq,
     Prod.mk.injEq] at committed
   rw [← committed.2]
   refine ⟨fun k => stamp side added (Actions.entryPath version k),
     fun k => stamp (squash side added (((actionsEntries contents
-      (actionsRetain contents age now side added tree).2).map actionsPath).filter
-        (fun p => cleanPath p && decide (stamp side added p < Cbor.limit))))
+      (actionsRetain contents age now side added tree).2).map actionsPath).filter cleanPath))
       after (Actions.entryPath version k),
     by simp [stampOf, readable],
-    by simp [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded], ?_⟩
+    by simp [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded, hClampedEq], ?_⟩
   exact squash_stamp side added survives first
 
 /-- A lookup is not disturbed by a retention commit. If it answered with an
@@ -368,6 +355,11 @@ theorem actions_commit_lookup {contents : Contents} {age now : Nat} {added : Pat
       Actions.lookup contents published sAfter version key restoreKeys = some (found, archive) := by
   have sideBounded : ∀ row ∈ side, row.time < Cbor.limit :=
     fun row hr => (sideOf_clean readable row hr).2.2
+  have hClampedEq : (fun p => (added p).map clampTime) = added := by
+    funext p
+    cases hA : added p with
+    | none => rfl
+    | some t => simp [clampTime_eq_of_lt (addedBounded p t hA)]
   have hPub : ∃ sAfter, stampOf contents published after version = some sAfter ∧
       ∀ other, (Actions.project contents published version other).isSome = true →
         sAfter other = sBefore other := by
@@ -376,18 +368,17 @@ theorem actions_commit_lookup {contents : Contents} {age now : Nat} {added : Pat
     simp only [actionsCommit, readable, Option.map_some, Option.some.injEq,
       Prod.mk.injEq] at committed
     refine ⟨fun k => stamp (squash side added (((actionsEntries contents
-        (actionsRetain contents age now side added tree).2).map actionsPath).filter
-          (fun p => cleanPath p && decide (stamp side added p < Cbor.limit))))
+        (actionsRetain contents age now side added tree).2).map actionsPath).filter cleanPath))
         after (Actions.entryPath version k), ?_, fun other present => ?_⟩
     · rw [← committed.2]
-      simp [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded]
+      simp [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded, hClampedEq]
     · have hComm' : actionsCommit contents age now added tree = some (removed, published) := by
         simp [actionsCommit, readable, committed.1, committed.2]
       obtain ⟨sB, sA, hsB, hsA, hEq⟩ :=
         actions_commit_stamp canon readable addedBounded hComm' (first other) present
       simp only [stampOf, readable, Option.map_some, Option.some.injEq] at hsB
       rw [← committed.2] at hsA
-      simp only [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded,
+      simp only [stampOf, sideOf_squashTree _ _ _ _ _ sideBounded, hClampedEq,
         Option.map_some, Option.some.injEq] at hsA
       rw [hsA, hsB]
       exact hEq
