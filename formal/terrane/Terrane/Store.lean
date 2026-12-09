@@ -93,8 +93,12 @@ commit its tree and parents, a node its children, a manifest its chunks).
 * `probe_rejects_no_delete`: a store whose `DELETE` fails or leaves the key present fails the probe and opens `readOnly`.
 * `probe_rejects_swap_on_absent`: a store whose conditional `swap` succeeds on an absent key fails the probe and opens `readOnly`.
 * `probe_rejects_resurrect_on_deleted_tag`: a store that resurrects a deleted key on its pre-delete tag `u` fails the probe and opens `readOnly`.
+* `ScopedStore.confined`: every physical bucket mutation under `applyWith` targets only the bucket authorized by the matched route.
 * `ScopedStore.probePrefix_rejects_route_divergence`: the prefix probe refuses a store when `<prefix_>PROBE/<nonce>` matches a different route than `prefix_`.
-* `ScopedStore.probePrefix_rejects_unconditional`: a store whose prefix route ignores conditional semantics fails the prefix probe even if `PROBE/` passes.
+* `ScopedStore.probePrefix_faithful`: a faithful `readWrite` prefix passes the prefix probe when `<prefix_>PROBE/<nonce>` resolves to the same route as `prefix_`.
+* `ScopedStore.probePrefix_createOnly_faithful`: a faithful `createOnly` prefix passes the prefix probe without needing `swap` or `delete` permissions.
+* `ScopedStore.probePrefix_rejects_unconditional`: an unconditional bucket backend that ignores conditional headers fails the prefix probe under every route mode.
+* `ScopedStore.probePrefix_clean`: the prefix probe leaves every key in every physical bucket unchanged (except the per-invocation `PROBE/<nonce>` key on `createOnly` prefixes).
 * `readOnly_only_reads`: a read-only store is never changed.
 * `probeStore_clean`: the probe leaves every key in the bucket unchanged, whether or not the probe key was vacant.
 * `Resolvable.readable`: what `has` reports can be read.
