@@ -136,7 +136,10 @@ def narinfo (j : Json) : Except String Json := do
 /-! ## `nixcache`
 
 ```text
-input:  {"config": {"storeDir": NAME, "priority": N, "allowDangling": BOOL},
+input:  {"config": {"storeDir": NAME, "priority": N, "allowDangling": BOOL,
+                    "maxStagedPerKey": N, "maxStagedInfos": N, "maxStagedNars": N},
+         "decompress": [{"compression": "none" | "zstd" | "xz",
+                         "compressed": NAME, "nar": NAME}, ...],
          "tree": TREE,
          "requests": [{"method": "GET" | "HEAD" | "PUT" | "DELETE", "path": NAME, "body": NAME,
                        "at": N}, ...]}
@@ -146,7 +149,7 @@ RESPONSE = {"status": N, "verb": "read" | "commit" | null, "result": "ok", "body
          | {"status": N, "verb": ..., "result": "present" | "done" | "absent" | "unsupported"}
          | {"status": N, "verb": ..., "result": "refused", "error": ERROR}
 ERROR    = "notCanonical" | "hashMismatch" | "sizeMismatch" | "wrongName" | "absent" | "referenced"
-         | "badSignature" | "signaturePresent"
+         | "badSignature" | "signaturePresent" | "badCompression" | "stagingFull"
          | {"missingReference": NAME} | {"narinfo": PROBLEM}
 BODY     = STRING | {"hex": HEX}
 ```
@@ -154,12 +157,16 @@ BODY     = STRING | {"hex": HEX}
 A response body is written as `{"hex": HEX}` when it holds a zero byte or
 is not UTF-8, as every archive is, and as a string otherwise.
 
-Every `config` field may be omitted: `/nix/store`, priority 40, and no
-dangling references. `body` may be omitted and is then empty. `at` is the
-gateway's clock in seconds when the request arrives; when present,
-`Cache.tick` runs first and drops uploads staged for an hour or more, and
-when omitted the clock stays where it was (0 at the start). The requests
-are answered in order by `Cache.request`, starting from `tree` with nothing
+Every `config` field may be omitted: `/nix/store`, priority `40`,
+`allowDangling` `false`, `maxStagedPerKey` `4`, `maxStagedInfos` `1024`, and
+`maxStagedNars` `1024`. Top-level `decompress` may be omitted and defaults to
+an empty table (`none` compression passes bytes through verbatim; `zstd` and
+`xz` look up `(compression, body)` in `decompress` and refuse with
+`"badCompression"` when absent). `body` may be omitted and is then empty. `at`
+is the gateway's clock in seconds when the request arrives; when present,
+`Cache.tick` runs first and drops uploads staged for an hour or more, and when
+omitted the clock stays where it was (0 at the start). The requests are
+answered in order by `Cache.request`, starting from `tree` with nothing
 staged. `verb` is the token verb the request needs (`Cache.verb`), or `null`
 for a request the cache does not have. `tree` is the tree after the last
 request; `staged` lists the NAR hashes of staged archives, newest first, and

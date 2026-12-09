@@ -80,6 +80,9 @@ Theorems:
   change.
 * `foldAll_preserves`: folding all shards, one after another, keeps the
   target's value at every key no shard touched.
+* `foldAll_delivers`: for disjoint shards, folding all shards delivers each
+  shard's changes at every key the target left at `base`, surviving all
+  subsequent folds.
 -/
 
 namespace Terrane.Jobs
@@ -391,6 +394,50 @@ theorem foldAll_preserves {get : τ → κ → Option ν} {merge : τ → τ →
       have later := foldAll_preserves respects key folded
         (fun other mem => untouched other (List.mem_cons_of_mem _ mem))
       exact later.trans (respects.keepsOurs key first (untouched shard (by simp)))
+
+/-- After all shards are folded, every key that `target` left at `base` and
+every other shard (`j ≠ i`) left at `base` holds shard `i`'s value in `merged`.
+For disjoint shards, each shard's changes therefore survive all subsequent
+folds. -/
+theorem foldAll_delivers {get : τ → κ → Option ν} {merge : τ → τ → τ → Option τ}
+    (respects : Respects get merge) {base : τ} (key : κ) :
+    ∀ {target : τ} {results : List τ} {merged : τ} {i : Nat} {shard : τ},
+      foldAll merge base target results = some merged →
+      get target key = get base key →
+      results[i]? = some shard →
+      (∀ j other, j ≠ i → results[j]? = some other → get other key = get base key) →
+      get merged key = get shard key
+  | _, [], _, _, _, _, _, atI, _ => by simp at atI
+  | target, hd :: rest, merged, 0, shard, folded, targetUnchanged, atI, othersUntouched => by
+    simp only [List.getElem?_cons_zero, Option.some.injEq] at atI
+    subst atI
+    rw [foldAll] at folded
+    cases first : merge base target hd with
+    | none => simp [first] at folded
+    | some next =>
+      rw [first, Option.bind_some] at folded
+      have restUntouched : ∀ other ∈ rest, get other key = get base key := by
+        intro other hMem
+        obtain ⟨j, hLt, hj⟩ := List.getElem_of_mem hMem
+        exact othersUntouched (j + 1) other (Nat.succ_ne_zero j)
+          (by rw [List.getElem?_cons_succ, List.getElem?_eq_getElem hLt, hj])
+      have later := foldAll_preserves respects key folded restUntouched
+      exact later.trans (respects.takesTheirs key first targetUnchanged)
+  | target, hd :: rest, merged, i + 1, shard, folded, targetUnchanged, atI, othersUntouched => by
+    simp only [List.getElem?_cons_succ] at atI
+    rw [foldAll] at folded
+    cases first : merge base target hd with
+    | none => simp [first] at folded
+    | some next =>
+      rw [first, Option.bind_some] at folded
+      have hdUntouched : get hd key = get base key :=
+        othersUntouched 0 hd (Nat.zero_ne_add_one i) (by simp)
+      have nextUnchanged : get next key = get base key :=
+        (respects.keepsOurs key first hdUntouched).trans targetUnchanged
+      exact foldAll_delivers respects key folded nextUnchanged atI
+        (fun j other hNe hAt =>
+          othersUntouched (j + 1) other (fun h => hNe (Nat.succ.inj h))
+            (by simpa [List.getElem?_cons_succ] using hAt))
 
 /-! ## Cursor records and pinned base commits -/
 
