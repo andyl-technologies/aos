@@ -28,13 +28,17 @@ Theorems:
   no read grant in holds, no answer changes.
 * `observe_attenuated`: a domain hidden from a token is hidden from every
   token cut from it.
-* `writeRef_authorized`: a ref is written only for an allowed request in a
-  readable domain.
+* `writeRef_authorized`: a ref is written only for an allowed write verb
+  (`.commit` or `.tag`) in a readable domain.
+* `writeRef_readOnly_refused`, `writeRef_fork_refused`: `.read` and `.fork`
+  verbs are unconditionally refused by `writeRef`.
 * `writeRef_closed`: every object of the written commit is held by the ref's
   domain or by `public`.
 * `writeRef_step`, `writeRef_sound`: a write is a step of the domain model
   and keeps the reference rule.
-* `writeRef_unreadable`: no write happens in a domain the token cannot read.
+* `writeRef_unreadable`, `writeRef_unreadable_update`: no write happens in a
+  domain the token cannot read, and updating any unreadable domain never
+  changes whether a ref write is accepted.
 -/
 
 namespace Terrane.Authz
@@ -87,7 +91,8 @@ further condition, specified with refs. -/
 def writeRef (scheme : Scheme) (issuers : List Key) (now : Nat) (epochs : Domain → Path → Nat)
     (children : Digest → List Digest) (fuel : Nat) (token : Token) (possession : Signature)
     (s : Store) (d : Domain) (name : Path) (verb : Verb) (commit : Digest) : Option Store :=
-  if authorize scheme issuers now epochs token ⟨d, some name, verb⟩ possession = true ∧
+  if (verb = .commit ∨ verb = .tag) ∧
+      authorize scheme issuers now epochs token ⟨d, some name, verb⟩ possession = true ∧
       token.observe children fuel s (.publish d commit) = .accepted true then
     some (s.setRef d name commit)
   else none
@@ -99,25 +104,39 @@ variable {fuel : Nat} {token : Token} {possession : Signature} {s t : Store} {d 
 theorem writeRef_some
     (wrote : writeRef scheme issuers now epochs children fuel token possession s d name verb
       commit = some t) :
-    authorize scheme issuers now epochs token ⟨d, some name, verb⟩ possession = true ∧
+    (verb = .commit ∨ verb = .tag) ∧
+      authorize scheme issuers now epochs token ⟨d, some name, verb⟩ possession = true ∧
       token.observe children fuel s (.publish d commit) = .accepted true ∧
       t = s.setRef d name commit := by
   unfold writeRef at wrote
   split at wrote
-  · next passed => exact ⟨passed.1, passed.2, (Option.some.inj wrote).symm⟩
+  · next passed => exact ⟨passed.1, passed.2.1, passed.2.2, (Option.some.inj wrote).symm⟩
   · cases wrote
 
-/-- A ref is written only for a request the token allows, in a domain the
-token can read. -/
+/-- A ref is written only for an allowed write verb (`.commit` or `.tag`), in
+a domain the token can read. -/
 theorem writeRef_authorized
     (wrote : writeRef scheme issuers now epochs children fuel token possession s d name verb
       commit = some t) :
-    authorize scheme issuers now epochs token ⟨d, some name, verb⟩ possession = true ∧
+    (verb = .commit ∨ verb = .tag) ∧
+      authorize scheme issuers now epochs token ⟨d, some name, verb⟩ possession = true ∧
       d ∈ token.readable := by
-  obtain ⟨allowed, accepted, -⟩ := writeRef_some wrote
-  refine ⟨allowed, Classical.byContradiction fun hidden => ?_⟩
+  obtain ⟨hVerb, allowed, accepted, -⟩ := writeRef_some wrote
+  refine ⟨hVerb, allowed, Classical.byContradiction fun hidden => ?_⟩
   rw [Token.observe, Domains.publish_unreadable fuel s hidden commit] at accepted
   simp at accepted
+
+/-- A `.read` request can never mutate a ref through `writeRef`. -/
+theorem writeRef_readOnly_refused :
+    writeRef scheme issuers now epochs children fuel token possession s d name .read commit =
+      none := by
+  simp [writeRef]
+
+/-- A `.fork` request can never mutate a ref through `writeRef`. -/
+theorem writeRef_fork_refused :
+    writeRef scheme issuers now epochs children fuel token possession s d name .fork commit =
+      none := by
+  simp [writeRef]
 
 /-- Every object of a commit written to a ref of domain `d` is held by `d`
 or by `public`, before the write and after it. A token that reads several
@@ -128,7 +147,7 @@ theorem writeRef_closed
     {x : Digest} (reach : Reach children commit x) :
     ((s d).holds x = true ∨ (s .public).holds x = true) ∧
       ((t d).holds x = true ∨ (t .public).holds x = true) := by
-  obtain ⟨-, accepted, rfl⟩ := writeRef_some wrote
+  obtain ⟨-, -, accepted, rfl⟩ := writeRef_some wrote
   have seen := Domains.publish_resolved fuel s accepted reach
   simp only [Store.visible, Bool.or_eq_true] at seen
   exact ⟨seen, by simpa [setRef_holds] using seen⟩
@@ -138,7 +157,7 @@ theorem writeRef_step
     (wrote : writeRef scheme issuers now epochs children fuel token possession s d name verb
       commit = some t) :
     Step children s t := by
-  obtain ⟨-, accepted, rfl⟩ := writeRef_some wrote
+  obtain ⟨-, -, accepted, rfl⟩ := writeRef_some wrote
   exact Domains.publish_step fuel s name accepted
 
 /-- A write through the gateway keeps the reference rule, so with
@@ -155,5 +174,29 @@ theorem writeRef_unreadable (hidden : d ∉ token.readable) :
     writeRef scheme issuers now epochs children fuel token possession s d name verb commit =
       none := by
   simp [writeRef, Token.observe, Domains.publish_unreadable fuel s hidden commit]
+
+/-- Non-interference for ref writes: updating an unreadable domain `d'` (and
+even replacing `epochs` on unreadable domains) never changes whether `writeRef`
+accepts or refuses a ref write. -/
+theorem writeRef_unreadable_update {d' : Domain} (hidden : d' ∉ token.readable) (shelf : Shelf)
+    {epochs' : Domain → Path → Nat} (hEpAgree : ∀ r ∈ token.readable, epochs' r = epochs r) :
+    (writeRef scheme issuers now epochs' children fuel token possession (s.update d' shelf)
+        d name verb commit).isSome =
+      (writeRef scheme issuers now epochs children fuel token possession s
+        d name verb commit).isSome := by
+  by_cases hRead : d ∈ token.readable
+  · have hObs : token.observe children fuel (s.update d' shelf) (.publish d commit) =
+        token.observe children fuel s (.publish d commit) :=
+      observe_unreadable fuel token s hidden shelf (.publish d commit)
+    have hCav : ∀ c : Caveat, c.holds now epochs' ⟨d, some name, verb⟩ =
+        c.holds now epochs ⟨d, some name, verb⟩ := by
+      intro c
+      cases c <;> simp [Caveat.holds, hEpAgree d hRead]
+    have hAuth : authorize scheme issuers now epochs' token ⟨d, some name, verb⟩ possession =
+        authorize scheme issuers now epochs token ⟨d, some name, verb⟩ possession := by
+      simp [authorize, Scope.permits, hCav]
+    simp only [writeRef, hObs, hAuth]
+    split <;> rfl
+  · rw [writeRef_unreadable hRead, writeRef_unreadable hRead]
 
 end Terrane.Authz

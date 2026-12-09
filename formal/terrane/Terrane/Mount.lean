@@ -56,13 +56,17 @@ overlayfs mount and commit safely without running as root or holding
   the host build user's `(buildUid, buildGid)` alongside `upperdir`/`workdir`
   owned by that user and `userxattr` so upper-layer overlayfs metadata lives in
   `user.overlay.*`. Inside the user namespace, host `buildUid:buildGid` files
-  (`upperdir`, `workdir`, or a `fuseAttr buildUid buildGid` lower layer) appear
-  as container `(0, 0)` (`UsernsMap.toInsideOwner`), new files created by
-  container root `(0, 0)` are owned by host `buildUid:buildGid`
-  (`UsernsMap.toHostOwner`), and unmapped host `(0, 0)` composefs lower-layer
-  inodes appear as `overflowId` (`65534`, `nobody`) — readable via world-read
-  `0444`/`0555` bits and copied up into `upperdir` owned by container `(0, 0)`
-  (= host `buildUid:buildGid`).
+  (`upperdir`, `workdir`, or a `fuseAttr buildUid buildGid true` /
+  `buildUid:buildGid`-owned composefs lower layer) appear as container `(0, 0)`
+  (`UsernsMap.toInsideOwner`), new files created by container root `(0, 0)` are
+  owned by host `buildUid:buildGid` (`UsernsMap.toHostOwner`), and overlayfs
+  copy-up succeeds (`userns_can_copy_up_mapped_owner`). On Linux 6.x
+  (post-CVE-2023-0386), `ovl_copy_up_one()` rejects copying up any lower inode
+  whose host UID/GID is unmapped in the user namespace with `-EOVERFLOW`
+  (`userns_cannot_copy_up_hostRoot`), so any lower layer mounted beneath a
+  userns writable overlayfs MUST report mapped host `(buildUid, buildGid)`
+  ownership (via `fuseAttr buildUid buildGid true` or a composefs image built
+  with `buildUid:buildGid` inodes) rather than host `(0, 0)`.
 
 In both cases `upperdir` and `workdir` MUST be owned by the build/commit user
 on a filesystem supporting `user.*` xattrs, and `writableMountAttrs` attaches
@@ -973,13 +977,38 @@ theorem userns_toInside_build_is_root (buildUid buildGid : Nat) :
 
 /-- Unmapped host `(0, 0)` lower-layer inodes (e.g., an initial-userns
 composefs image when `buildUid ≠ 0 ∧ buildGid ≠ 0`) appear inside the userns as
-`overflowId` (`65534`, `nobody`) rather than root or `buildUid` — they are
-readable via world-read `0444`/`0555` bits and copied up into `upperdir` under
-container `(0, 0)` (= host `buildUid:buildGid`). -/
+`overflowId` (`65534`, `nobody`) rather than root or `buildUid` — they remain
+readable via world-read `0444`/`0555` bits, but Linux 6.x `ovl_copy_up_one()`
+refuses copy-up with `-EOVERFLOW` (`userns_cannot_copy_up_hostRoot`). -/
 theorem userns_toInside_hostRoot_is_overflow {buildUid buildGid : Nat}
     (hUid : buildUid ≠ 0) (hGid : buildGid ≠ 0) :
     (UsernsMap.mk 0 buildUid 0 buildGid).toInsideOwner 0 0 = (overflowId, overflowId) := by
   simp [UsernsMap.toInsideOwner, hUid.symm, hGid.symm]
+
+/-- Whether Linux 6.x `ovl_copy_up_one()` permits copying up a lower-layer inode
+with host ownership `(hostUid, hostGid)` inside the user namespace `m` (requiring
+both UID and GID to be mapped in `m`, otherwise copy-up fails with `-EOVERFLOW`). -/
+def UsernsMap.canCopyUp (m : UsernsMap) (hostUid hostGid : Nat) : Bool :=
+  decide (hostUid = m.outsideUid ∧ hostGid = m.outsideGid)
+
+/-- On Linux 6.x (post-CVE-2023-0386), an unprivileged `0 buildUid 1` user
+namespace (`buildUid ≠ 0 ∨ buildGid ≠ 0`) CANNOT copy up host-`(0, 0)` lower
+inodes (`ovl_copy_up_one()` fails with `-EOVERFLOW`). -/
+theorem userns_cannot_copy_up_hostRoot {buildUid buildGid : Nat}
+    (hUnmapped : buildUid ≠ 0 ∨ buildGid ≠ 0) :
+    (UsernsMap.mk 0 buildUid 0 buildGid).canCopyUp 0 0 = false := by
+  simp only [UsernsMap.canCopyUp, decide_eq_false_iff_not, not_and]
+  intro hU hG
+  rcases hUnmapped with hNeU | hNeG
+  · exact hNeU hU.symm
+  · exact hNeG hG.symm
+
+/-- Lower-layer inodes reporting mapped host `(buildUid, buildGid)` ownership
+(from `fuseAttr buildUid buildGid true` or a composefs image built with
+`buildUid:buildGid` inodes) copy up cleanly inside a `0 buildUid 1` userns. -/
+theorem userns_can_copy_up_mapped_owner (buildUid buildGid : Nat) :
+    (UsernsMap.mk 0 buildUid 0 buildGid).canCopyUp buildUid buildGid = true := by
+  simp [UsernsMap.canCopyUp]
 
 /-- The image mount's calls, or nothing when a path is not absolute or
 contains a NUL byte. -/

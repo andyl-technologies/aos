@@ -180,7 +180,8 @@ def manifestRefusal (blob : Bytes → Option Bytes) (manifest : Bytes → Option
     match named with
     | some error => some error
     | none =>
-      if !(subject.all fun s => (parseDigest s).isSome) then some .digestInvalid
+      if !(subject.all fun s => (parseDigest s).isSome && decide (s ≠ digestOf bytes)) then
+        some .digestInvalid
       else if !(refs.all fun hash => validHash hash && (blob hash).isSome) then
         some .manifestBlobUnknown
       else if !(manifestRefs.all fun child => (parseDigest child).isSome) then
@@ -296,6 +297,33 @@ noncomputable def step : Op → Registry → Except Error Registry
       if ∃ repo digest, hash ∈ registry.refs repo digest then .error .denied
       else .ok { registry with blob := assign registry.blob hash none }
     | none => .error .blobUnknown
+
+/-- A manifest whose `subject` points to its own digest is always refused. -/
+theorem manifestRefusal_self_subject (blob : Bytes → Option Bytes)
+    (manifest : Bytes → Option Bytes) (manifestRefsOf : Bytes → List Bytes)
+    (pinnedAsChild : Bool) (repo : Bytes) (reference : Reference) (bytes : Bytes)
+    (refs manifestRefs : List Bytes) :
+    ∃ err, manifestRefusal blob manifest manifestRefsOf pinnedAsChild repo reference bytes
+      refs manifestRefs (some (digestOf bytes)) = some err := by
+  unfold manifestRefusal
+  by_cases hRepo : validName repo = true
+  · simp only [hRepo, ↓reduceIte]
+    split
+    · next err _ => exact ⟨err, rfl⟩
+    · exact ⟨.digestInvalid, by simp⟩
+  · exact ⟨.nameInvalid, by simp [hRepo]⟩
+
+open Classical in
+/-- `step` refuses every `putManifest` whose `subject` equals its own digest,
+preventing trivial self-referential referrer cycles. -/
+theorem putManifest_rejects_self_subject (repo : Bytes) (reference : Reference)
+    (bytes mediaType : Bytes) (refs manifestRefs : List Bytes) (registry : Registry) :
+    ∃ err, step (.putManifest repo reference bytes mediaType refs manifestRefs
+      (some (digestOf bytes))) registry = .error err := by
+  obtain ⟨err, hRef⟩ := manifestRefusal_self_subject registry.blob (registry.manifest repo)
+    (registry.manifestRefs repo) (decide (∃ parent, digestOf bytes ∈ registry.manifestRefs repo parent))
+    repo reference bytes refs manifestRefs
+  exact ⟨err, by simp [step, hRef]⟩
 
 /-! ## The tree side -/
 

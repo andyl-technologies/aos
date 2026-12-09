@@ -93,7 +93,7 @@ commit its tree and parents, a node its children, a manifest its chunks).
 * `probe_rejects_no_delete`: a store whose `DELETE` fails or leaves the key present fails the probe and opens `readOnly`.
 * `probe_rejects_swap_on_absent`: a store whose conditional `swap` succeeds on an absent key fails the probe and opens `readOnly`.
 * `probe_rejects_resurrect_on_deleted_tag`: a store that resurrects a deleted key on its pre-delete tag `u` fails the probe and opens `readOnly`.
-* `ScopedStore.confined`: every physical bucket mutation under `applyWith` targets only the bucket authorized by the matched route.
+* `ScopedStore.confined`: under `store.apply` (`applyWith Bucket.apply`), a writer with credentials restricted to a prefix can mutate only keys matching a permitted route's prefix.
 * `ScopedStore.probePrefix_rejects_route_divergence`: the prefix probe refuses a store when `<prefix_>PROBE/<nonce>` matches a different route than `prefix_`.
 * `ScopedStore.probePrefix_faithful`: a faithful `readWrite` prefix passes the prefix probe when `<prefix_>PROBE/<nonce>` resolves to the same route as `prefix_`.
 * `ScopedStore.probePrefix_createOnly_faithful`: a faithful `createOnly` prefix passes the prefix probe without needing `swap` or `delete` permissions.

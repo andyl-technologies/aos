@@ -477,18 +477,31 @@ where `members` is sorted strictly ascending and deduplicated. -/
 def closurePreimage (members : List Bytes) : Bytes :=
   closureDigestDomain ++ [0x00] ++ Cbor.encode (.array (members.map .bytes))
 
-/-- Concrete canonical BLAKE3-256 closure digest for a finite-closure graph:
+/-- Fail-closed canonical BLAKE3-256 closure digest:
 computes the reachable closure via `Store.closure? g (fuel roots) roots`,
 encodes each reachable object with `enc`, sorts and deduplicates the byte
 strings strictly ascending, frames them as a canonical CBOR byte-string array
-under domain tag `"terrane-closure-v1"`, and hashes with `Blake3.hash256`. -/
+under domain tag `"terrane-closure-v1"`, and hashes with `Blake3.hash256`.
+Returns `none` (failing closed rather than aliasing to `roots = []`) whenever
+`Store.closure?` runs out of fuel, the closure cardinality reaches `Cbor.limit`,
+or any encoded member length reaches `Cbor.limit`. -/
 def closureDigestOf [DecidableEq α] (g : Graph α) (fuel : List α → Nat) (enc : α → Bytes)
-    (roots : List α) : Digest :=
-  let members :=
-    match Store.closure? g (fuel roots) roots with
-    | some cl => sortDedupBytes (cl.map enc)
-    | none => []
-  ⟨Blake3.hash256 (closurePreimage members)⟩
+    (roots : List α) : Option Digest :=
+  match Store.closure? g (fuel roots) roots with
+  | none => none
+  | some cl =>
+    let members := sortDedupBytes (cl.map enc)
+    if decide (members.length < Cbor.limit) &&
+        members.all (fun b => decide (b.length < Cbor.limit)) then
+      some ⟨Blake3.hash256 (closurePreimage members)⟩
+    else none
+
+/-- Out-of-fuel closure computation fails closed with `none` (never aliasing
+an uncomputed closure to the empty closure `roots = []`). -/
+theorem closureDigestOf_none_of_closure_none [DecidableEq α] (g : Graph α) (fuel : List α → Nat)
+    (enc : α → Bytes) (roots : List α) (hNone : Store.closure? g (fuel roots) roots = none) :
+    closureDigestOf g fuel enc roots = none := by
+  simp [closureDigestOf, hNone]
 
 private theorem cbor_array_bytes_wellFormed {ms : List Bytes}
     (hLen : ms.length < Cbor.limit)
@@ -507,92 +520,135 @@ private theorem cbor_array_bytes_wellFormed {ms : List Bytes}
   simp only [Cbor.Value.wellFormed, List.length_map, Bool.and_eq_true, decide_eq_true_eq]
   exact ⟨hLen, hItems ms hElemLen⟩
 
-/-- **Constructive BLAKE3 Witness for `ClosureDigestSound` (`closureDigestOf_sound`):**
-For any graph `g` whose reachable closures terminate within `fuel` and fit
-within CBOR length limits, and any injective object encoding `enc` whose outputs
-fit within CBOR length limits, `closureDigestOf g fuel enc` constructively
-satisfies `ClosureDigestSound g` with zero axioms (producing a concrete
-`Blake3Collision` if two distinct closures ever share a digest). -/
-theorem closureDigestOf_sound [DecidableEq α] (g : Graph α) (fuel : List α → Nat) (enc : α → Bytes)
-    (hEncInj : ∀ a b, enc a = enc b → a = b)
-    (hEncLen : ∀ o : α, (enc o).length < Cbor.limit)
-    (hFin : ∀ r : List α, ∃ cl, Store.closure? g (fuel r) r = some cl ∧
-      (sortDedupBytes (cl.map enc)).length < Cbor.limit) :
-    ClosureDigestSound g (closureDigestOf g fuel enc) := by
+/-- **Constructive BLAKE3 Closure-Digest Soundness (`closureDigestOf_sound`):**
+With zero axioms and ZERO universal finiteness/cardinality hypotheses on the
+ambient type `α`, any two root lists for which `closureDigestOf` succeeds
+(`some d₁`, `some d₂`) satisfy both closure-digest soundness laws:
+1. Reachable-set equivalence (`∀ o, Reachable g r₁ o ↔ Reachable g r₂ o`)
+   implies identical digests `d₁ = d₂` (independent of root ordering,
+   duplicates, or fuel choice);
+2. Equal digests `d₁ = d₂` under any injective `enc` either prove identical
+   reachable sets or constructively exhibit a `Blake3Collision`! -/
+theorem closureDigestOf_sound [DecidableEq α] (g : Graph α) (enc : α → Bytes)
+    (hEncInj : ∀ a b, enc a = enc b → a = b) :
+    (∀ (fuel₁ fuel₂ : List α → Nat) (r₁ r₂ : List α) (d₁ d₂ : Digest),
+      closureDigestOf g fuel₁ enc r₁ = some d₁ →
+      closureDigestOf g fuel₂ enc r₂ = some d₂ →
+      (∀ o, Reachable g r₁ o ↔ Reachable g r₂ o) →
+        d₁ = d₂) ∧
+    (∀ (fuel₁ fuel₂ : List α → Nat) (r₁ r₂ : List α) (d : Digest),
+      closureDigestOf g fuel₁ enc r₁ = some d →
+      closureDigestOf g fuel₂ enc r₂ = some d →
+        (∀ o, Reachable g r₁ o ↔ Reachable g r₂ o) ∨ Blake3Collision) := by
   constructor
-  · intro r₁ r₂ hSameReach
-    obtain ⟨cl₁, hCl₁, _⟩ := hFin r₁
-    obtain ⟨cl₂, hCl₂, _⟩ := hFin r₂
-    have hSpec₁ := Store.closure?_spec hCl₁
-    have hSpec₂ := Store.closure?_spec hCl₂
-    have hMemEq : ∀ b, b ∈ sortDedupBytes (cl₁.map enc) ↔ b ∈ sortDedupBytes (cl₂.map enc) := by
-      intro b
-      simp only [mem_sortDedupBytes, List.mem_map]
-      constructor
-      · rintro ⟨o, ho, rfl⟩
-        exact ⟨o, (hSpec₂ o).mpr ((hSameReach o).mp ((hSpec₁ o).mp ho)), rfl⟩
-      · rintro ⟨o, ho, rfl⟩
-        exact ⟨o, (hSpec₁ o).mpr ((hSameReach o).mpr ((hSpec₂ o).mp ho)), rfl⟩
-    have hListEq : sortDedupBytes (cl₁.map enc) = sortDedupBytes (cl₂.map enc) :=
-      pairwise_lt_eq_of_mem_iff (sortDedupBytes_sorted _) (sortDedupBytes_sorted _) hMemEq
-    simp [closureDigestOf, hCl₁, hCl₂, hListEq]
-  · intro r₁ r₂ hDigEq
-    obtain ⟨cl₁, hCl₁, hLen₁⟩ := hFin r₁
-    obtain ⟨cl₂, hCl₂, hLen₂⟩ := hFin r₂
-    have hSpec₁ := Store.closure?_spec hCl₁
-    have hSpec₂ := Store.closure?_spec hCl₂
-    let ms₁ := sortDedupBytes (cl₁.map enc)
-    let ms₂ := sortDedupBytes (cl₂.map enc)
-    have hHashEq : Blake3.hash256 (closurePreimage ms₁) = Blake3.hash256 (closurePreimage ms₂) := by
-      have h := congrArg Digest.bytes hDigEq
-      simpa [closureDigestOf, hCl₁, hCl₂, ms₁, ms₂] using h
-    rcases Blake3.eq_or_collision hHashEq with hPreEq | hColl
-    · refine .inl fun o => ?_
-      have hCborEq : Cbor.encode (.array (ms₁.map .bytes)) =
-          Cbor.encode (.array (ms₂.map .bytes)) := by
-        simpa [closurePreimage] using hPreEq
-      have hElem₁ : ∀ b ∈ ms₁, b.length < Cbor.limit := by
-        intro b hb
-        obtain ⟨x, _, rfl⟩ := List.mem_map.mp ((mem_sortDedupBytes b _).mp hb)
-        exact hEncLen x
-      have hElem₂ : ∀ b ∈ ms₂, b.length < Cbor.limit := by
-        intro b hb
-        obtain ⟨x, _, rfl⟩ := List.mem_map.mp ((mem_sortDedupBytes b _).mp hb)
-        exact hEncLen x
-      have hValEq := Cbor.encode_injective
-        (cbor_array_bytes_wellFormed hLen₁ hElem₁)
-        (cbor_array_bytes_wellFormed hLen₂ hElem₂) hCborEq
-      have hMapEq : ms₁.map Cbor.Value.bytes = ms₂.map Cbor.Value.bytes :=
-        Cbor.Value.array.inj hValEq
-      have hMsEq : ms₁ = ms₂ := by
-        have hInj : ∀ (a b : List Bytes), a.map Cbor.Value.bytes = b.map Cbor.Value.bytes → a = b := by
-          intro a
-          induction a with
-          | nil => intro b hb; cases b <;> simp_all
-          | cons x xs ih =>
-            intro b hb
-            cases b with
-            | nil => simp at hb
-            | cons y ys =>
-              simp only [List.map_cons, List.cons.injEq, Cbor.Value.bytes.injEq] at hb
-              rw [hb.1, ih ys hb.2]
-        exact hInj ms₁ ms₂ hMapEq
-      constructor
-      · intro hR₁
-        have hIn₁ : enc o ∈ ms₁ :=
-          (mem_sortDedupBytes _ _).mpr (List.mem_map.mpr ⟨o, (hSpec₁ o).mpr hR₁, rfl⟩)
-        have hIn₂ : enc o ∈ ms₂ := hMsEq ▸ hIn₁
-        obtain ⟨o', ho', hEncEq⟩ := List.mem_map.mp ((mem_sortDedupBytes _ _).mp hIn₂)
-        have hoEq : o' = o := hEncInj o' o hEncEq
-        exact (hSpec₂ o).mp (hoEq ▸ ho')
-      · intro hR₂
-        have hIn₂ : enc o ∈ ms₂ :=
-          (mem_sortDedupBytes _ _).mpr (List.mem_map.mpr ⟨o, (hSpec₂ o).mpr hR₂, rfl⟩)
-        have hIn₁ : enc o ∈ ms₁ := hMsEq.symm ▸ hIn₂
-        obtain ⟨o', ho', hEncEq⟩ := List.mem_map.mp ((mem_sortDedupBytes _ _).mp hIn₁)
-        have hoEq : o' = o := hEncInj o' o hEncEq
-        exact (hSpec₁ o).mp (hoEq ▸ ho')
-    · exact .inr hColl
+  · intro fuel₁ fuel₂ r₁ r₂ d₁ d₂ h1 h2 hSameReach
+    unfold closureDigestOf at h1 h2
+    cases hCl₁ : Store.closure? g (fuel₁ r₁) r₁ with
+    | none => simp [hCl₁] at h1
+    | some cl₁ =>
+      cases hCl₂ : Store.closure? g (fuel₂ r₂) r₂ with
+      | none => simp [hCl₂] at h2
+      | some cl₂ =>
+        rw [hCl₁] at h1; rw [hCl₂] at h2
+        simp only at h1 h2
+        split at h1
+        · split at h2
+          · simp only [Option.some.injEq] at h1 h2
+            have hSpec₁ := Store.closure?_spec hCl₁
+            have hSpec₂ := Store.closure?_spec hCl₂
+            have hMemEq : ∀ b, b ∈ sortDedupBytes (cl₁.map enc) ↔ b ∈ sortDedupBytes (cl₂.map enc) := by
+              intro b
+              simp only [mem_sortDedupBytes, List.mem_map]
+              constructor
+              · rintro ⟨o, ho, rfl⟩
+                exact ⟨o, (hSpec₂ o).mpr ((hSameReach o).mp ((hSpec₁ o).mp ho)), rfl⟩
+              · rintro ⟨o, ho, rfl⟩
+                exact ⟨o, (hSpec₁ o).mpr ((hSameReach o).mpr ((hSpec₂ o).mp ho)), rfl⟩
+            have hListEq : sortDedupBytes (cl₁.map enc) = sortDedupBytes (cl₂.map enc) :=
+              pairwise_lt_eq_of_mem_iff (sortDedupBytes_sorted _) (sortDedupBytes_sorted _) hMemEq
+            rw [← h1, ← h2, hListEq]
+          · cases h2
+        · cases h1
+  · intro fuel₁ fuel₂ r₁ r₂ d h1 h2
+    unfold closureDigestOf at h1 h2
+    cases hCl₁ : Store.closure? g (fuel₁ r₁) r₁ with
+    | none => simp [hCl₁] at h1
+    | some cl₁ =>
+      cases hCl₂ : Store.closure? g (fuel₂ r₂) r₂ with
+      | none => simp [hCl₂] at h2
+      | some cl₂ =>
+        rw [hCl₁] at h1; rw [hCl₂] at h2
+        simp only at h1 h2
+        split at h1
+        · next hOk₁ =>
+          split at h2
+          · next hOk₂ =>
+            simp only [Option.some.injEq] at h1 h2
+            simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hOk₁ hOk₂
+            have hSpec₁ := Store.closure?_spec hCl₁
+            have hSpec₂ := Store.closure?_spec hCl₂
+            let ms₁ := sortDedupBytes (cl₁.map enc)
+            let ms₂ := sortDedupBytes (cl₂.map enc)
+            have hHashEq : Blake3.hash256 (closurePreimage ms₁) = Blake3.hash256 (closurePreimage ms₂) := by
+              have hEq : (⟨Blake3.hash256 (closurePreimage ms₁)⟩ : Digest) =
+                  ⟨Blake3.hash256 (closurePreimage ms₂)⟩ := h1.trans h2.symm
+              exact congrArg Digest.bytes hEq
+            rcases Blake3.eq_or_collision hHashEq with hPreEq | hColl
+            · refine .inl fun o => ?_
+              have hCborEq : Cbor.encode (.array (ms₁.map .bytes)) =
+                  Cbor.encode (.array (ms₂.map .bytes)) := by
+                simpa [closurePreimage] using hPreEq
+              have hValEq := Cbor.encode_injective
+                (cbor_array_bytes_wellFormed hOk₁.1 hOk₁.2)
+                (cbor_array_bytes_wellFormed hOk₂.1 hOk₂.2) hCborEq
+              have hMapEq : ms₁.map Cbor.Value.bytes = ms₂.map Cbor.Value.bytes :=
+                Cbor.Value.array.inj hValEq
+              have hMsEq : ms₁ = ms₂ := by
+                have hInj : ∀ (a b : List Bytes), a.map Cbor.Value.bytes = b.map Cbor.Value.bytes → a = b := by
+                  intro a
+                  induction a with
+                  | nil => intro b hb; cases b <;> simp_all
+                  | cons x xs ih =>
+                    intro b hb
+                    cases b with
+                    | nil => simp at hb
+                    | cons y ys =>
+                      simp only [List.map_cons, List.cons.injEq, Cbor.Value.bytes.injEq] at hb
+                      rw [hb.1, ih ys hb.2]
+                exact hInj ms₁ ms₂ hMapEq
+              constructor
+              · intro hR₁
+                have hIn₁ : enc o ∈ ms₁ :=
+                  (mem_sortDedupBytes _ _).mpr (List.mem_map.mpr ⟨o, (hSpec₁ o).mpr hR₁, rfl⟩)
+                have hIn₂ : enc o ∈ ms₂ := hMsEq ▸ hIn₁
+                obtain ⟨o', ho', hEncEq⟩ := List.mem_map.mp ((mem_sortDedupBytes _ _).mp hIn₂)
+                have hoEq : o' = o := hEncInj o' o hEncEq
+                exact (hSpec₂ o).mp (hoEq ▸ ho')
+              · intro hR₂
+                have hIn₂ : enc o ∈ ms₂ :=
+                  (mem_sortDedupBytes _ _).mpr (List.mem_map.mpr ⟨o, (hSpec₂ o).mpr hR₂, rfl⟩)
+                have hIn₁ : enc o ∈ ms₁ := hMsEq.symm ▸ hIn₂
+                obtain ⟨o', ho', hEncEq⟩ := List.mem_map.mp ((mem_sortDedupBytes _ _).mp hIn₁)
+                have hoEq : o' = o := hEncInj o' o hEncEq
+                exact (hSpec₁ o).mp (hoEq ▸ ho')
+            · exact .inr hColl
+          · cases h2
+        · cases h1
+
+/-- Non-vacuous specialization of `closureDigestOf_sound` directly to `α := Digest`
+with `enc := Digest.bytes`, discharging injectivity unconditionally with zero
+axioms or universal cardinality assumptions. -/
+theorem closureDigestOf_digest_sound (g : Graph Digest) :
+    (∀ (fuel₁ fuel₂ : List Digest → Nat) (r₁ r₂ : List Digest) (d₁ d₂ : Digest),
+      closureDigestOf g fuel₁ Digest.bytes r₁ = some d₁ →
+      closureDigestOf g fuel₂ Digest.bytes r₂ = some d₂ →
+      (∀ o, Reachable g r₁ o ↔ Reachable g r₂ o) →
+        d₁ = d₂) ∧
+    (∀ (fuel₁ fuel₂ : List Digest → Nat) (r₁ r₂ : List Digest) (d : Digest),
+      closureDigestOf g fuel₁ Digest.bytes r₁ = some d →
+      closureDigestOf g fuel₂ Digest.bytes r₂ = some d →
+        (∀ o, Reachable g r₁ o ↔ Reachable g r₂ o) ∨ Blake3Collision) :=
+  closureDigestOf_sound g Digest.bytes fun a b h => by cases a; cases b; cases h; rfl
 
 /-- **Canonical Closure Digest Under Reachable-Set Equivalence:**
 Under `ClosureDigestSound g computeClosureDigest`, every allowed promotion binds

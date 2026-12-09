@@ -369,9 +369,10 @@ def allDomainTags : List Bytes :=
   , Nix.Catalog.narContentDomain
   , Nix.Catalog.nixBindingMetaDomain
   , Cache.ReapiCatalog.actionResultContentDomain
+  , Domains.CatalogPromote.closureDigestDomain
   ]
 
-/-- **Global Domain-Tag Disjointness:** All 28 `"terrane-*-v1"` domain separation
+/-- **Global Domain-Tag Disjointness:** All 29 `"terrane-*-v1"` domain separation
 tags across the entire library are pairwise distinct (closing the
 `"terrane-manifest-v1"` collision between `Ident.Kind.manifest` and
 `Multimap.manifestDomain` and guaranteeing no two object/signature domains ever
