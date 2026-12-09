@@ -646,9 +646,10 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
   | .zombieCompact newPacks zombieM =>
     let d := zombieM.manifest.domain
     decide (0 < s.latestSeq d) &&
+      decide (0 < zombieM.manifest.compactorEpoch) &&
       decide (zombieM.manifest.compactorEpoch < s.compactorEpoch d) &&
       (zombieM.createdAt == s.storeNow) &&
-      (s.manifests.all fun m => m.manifest.domain != d || m.manifest.seq != zombieM.manifest.seq) &&
+      (s.manifests.all fun m => m.manifest.domain != d || decide (m.manifest.seq < zombieM.manifest.seq)) &&
       (newPacks.all fun p =>
         p.tombstone.isNone && (p.born == s.storeNow) && s.packs.all fun old => old.id != p.id)
   | .mark epoch mk =>
@@ -704,22 +705,31 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
   | .deleteManifest epoch domain seq =>
     let acc := Collect.Catalog.acceptedManifestsIn s domain
     let maxEp := Collect.Catalog.maxEpochIn s domain
-    let noLowerEpoch := s.manifests.all fun z =>
-      if z.manifest.domain == domain then !decide (z.manifest.compactorEpoch < maxEp) else true
+    let oldestInDomain := s.manifests.all fun z =>
+      if z.manifest.domain == domain then !decide (z.manifest.seq < seq) else true
+    let oldestLowerInDomain := s.manifests.all fun z =>
+      if z.manifest.domain == domain && decide (z.manifest.compactorEpoch < maxEp) then
+        !decide (z.manifest.seq < seq)
+      else true
     (epoch == s.lease) &&
       match s.mark with
       | none => false
       | some mk =>
         !mk.liveEpochs.contains (domain, seq) &&
-          ((noLowerEpoch &&
+          ((oldestInDomain &&
             acc.any fun m' =>
               decide (m'.createdAt + tm.listLag < mk.taken) &&
                 decide (seq < m'.manifest.seq) &&
-                decide (m'.createdAt + tm.grace ≤ mk.taken)) ||
+                decide (m'.createdAt + tm.grace ≤ mk.taken) &&
+                s.manifests.all fun z =>
+                  if z.manifest.domain == domain && decide (z.manifest.compactorEpoch < maxEp) then
+                    !decide (z.manifest.seq < m'.manifest.seq)
+                  else true) ||
            ((s.manifests.all fun m =>
               if m.manifest.domain == domain && m.manifest.seq == seq then
                 decide (m.manifest.compactorEpoch < maxEp) && decide (m.createdAt + tm.grace ≤ mk.taken)
               else true) &&
+            oldestLowerInDomain &&
             (acc.any fun m' =>
               decide (m'.createdAt + tm.listLag < mk.taken) &&
                 decide (m'.createdAt + tm.grace ≤ mk.taken))))
@@ -852,7 +862,11 @@ private def runMultimap (j : Json) : Except String Json := do
       recallRoot := mkDigest "rec", compactorEpoch := ep, createdAt := 100 + seq
     }
     let currentM := mkM 2 epoch [] 1 (mkDigest "prev-1")
-    let zombieM := mkM 3 (epoch - 1) [(utf8 "w1", ⟨50, mkDigest "z-50"⟩)] 2 (Multimap.manifestHash currentM)
+    let zombieM :=
+      if lowerSeqZombie then
+        mkM 3 (epoch - 1) [(utf8 "w1", ⟨50, mkDigest "z-50"⟩)] 2 (Multimap.manifestHash currentM)
+      else
+        mkM 4 (epoch - 1) [(utf8 "w1", ⟨50, mkDigest "z-50"⟩)] 2 (Multimap.manifestHash currentM)
     let validNextM :=
       if lowerSeqZombie then
         mkM 4 epoch [(utf8 "w1", ⟨20, mkDigest "live-20"⟩)] 2 (Multimap.manifestHash currentM)

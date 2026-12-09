@@ -52,13 +52,14 @@ def escByte (b : UInt8) : Bytes :=
   else if b = 0x00 then [0x25, 0x30, 0x30]
   else if b = 0x2E then [0x25, 0x32, 0x65]
   else if b = 0x0A then [0x25, 0x30, 0x61]
+  else if b = 0x0D then [0x25, 0x30, 0x64]
   else [b]
 
 /-- The escaped form of a key. -/
 def escape (key : Bytes) : Bytes :=
   key.flatMap escByte
 
-/-- The byte two hexadecimal digits after `%` stand for. Only the five
+/-- The byte two hexadecimal digits after `%` stand for. Only the six
 escapes `escByte` writes are accepted. -/
 def escaped (high low : UInt8) : Option UInt8 :=
   if high = 0x32 ∧ low = 0x66 then some 0x2F
@@ -66,6 +67,7 @@ def escaped (high low : UInt8) : Option UInt8 :=
   else if high = 0x30 ∧ low = 0x30 then some 0x00
   else if high = 0x32 ∧ low = 0x65 then some 0x2E
   else if high = 0x30 ∧ low = 0x61 then some 0x0A
+  else if high = 0x30 ∧ low = 0x64 then some 0x0D
   else none
 
 /-- Where the reader of escaped text stands. -/
@@ -85,7 +87,7 @@ def unescapeFrom : Reading → Bytes → Option Bytes
   | .digit _, [] => none
   | .plain, b :: rest =>
     if b = 0x25 then unescapeFrom .percent rest
-    else if b = 0x2F ∨ b = 0x00 ∨ b = 0x2E ∨ b = 0x0A then none
+    else if b = 0x2F ∨ b = 0x00 ∨ b = 0x2E ∨ b = 0x0A ∨ b = 0x0D then none
     else (unescapeFrom .plain rest).map (b :: ·)
   | .percent, high :: rest => unescapeFrom (.digit high) rest
   | .digit high, low :: rest =>
@@ -109,8 +111,10 @@ theorem unescapeFrom_escByte (b : UInt8) (rest : Bytes) :
         · next h => subst h; rfl
         · split
           · next h => subst h; rfl
-          · next slash percent nul dot feed =>
-            simp [unescapeFrom, slash, percent, nul, dot, feed]
+          · split
+            · next h => subst h; rfl
+            · next slash percent nul dot feed cr =>
+              simp [unescapeFrom, slash, percent, nul, dot, feed, cr]
 
 /-- A key is read back from its escaped form. -/
 theorem unescape_escape (key : Bytes) : unescape (escape key) = some key := by
@@ -126,10 +130,10 @@ theorem escape_injective {first second : Bytes} (same : escape first = escape se
   rw [same, unescape_escape] at read
   exact (Option.some.inj read).symm
 
-/-- Escaped text holds none of the bytes a name must avoid, and no `.` or
-line feed. -/
+/-- Escaped text holds none of the bytes a name must avoid, and no `.`,
+line feed, or carriage return. -/
 theorem escape_clean (key : Bytes) :
-    ∀ c ∈ escape key, c ≠ 0x2F ∧ c ≠ 0x00 ∧ c ≠ 0x2E ∧ c ≠ 0x0A := by
+    ∀ c ∈ escape key, c ≠ 0x2F ∧ c ≠ 0x00 ∧ c ≠ 0x2E ∧ c ≠ 0x0A ∧ c ≠ 0x0D := by
   intro c mem
   obtain ⟨b, _, inByte⟩ := List.mem_flatMap.mp mem
   unfold escByte at inByte
@@ -139,7 +143,7 @@ theorem escape_clean (key : Bytes) :
        rcases inByte with rfl | rfl | rfl <;> decide)
     | (simp only [List.mem_cons, List.not_mem_nil, or_false] at inByte
        subst inByte
-       exact ⟨by assumption, by assumption, by assumption, by assumption⟩)
+       exact ⟨by assumption, by assumption, by assumption, by assumption, by assumption⟩)
 
 /-- An escaped byte is one to three bytes. -/
 theorem escByte_length (b : UInt8) : 1 ≤ (escByte b).length ∧ (escByte b).length ≤ 3 := by
@@ -410,39 +414,50 @@ theorem keyPath_length {key : Bytes} (valid : validKey key = true) :
   simp only [keyPath, maxNames, pieceSize] at *
   omega
 
-/-- Every name of a key's path is non-empty and holds no `/` or line feed, so
-the path can be written on one line of a side file. -/
+/-- Every name of a key's path is non-empty and holds no `/`, line feed, NUL,
+or carriage return, so the path can be written cleanly on one line of a side file. -/
 theorem keyPath_clean (key : Bytes) :
-    ∀ name ∈ keyPath key, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name := by
-  have general : ∀ text : Bytes, (∀ c ∈ text, c ≠ 0x2F ∧ c ≠ 0x0A) →
-      ∀ name ∈ keyNames text, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name := by
+    ∀ name ∈ keyPath key, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name ∧ 0x00 ∉ name ∧ 0x0D ∉ name := by
+  have general : ∀ text : Bytes, (∀ c ∈ text, c ≠ 0x2F ∧ c ≠ 0x0A ∧ c ≠ 0x00 ∧ c ≠ 0x0D) →
+      ∀ name ∈ keyNames text, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name ∧ 0x00 ∉ name ∧ 0x0D ∉ name := by
     intro text
     fun_induction keyNames text with
     | case1 text small =>
       intro clean name mem
       simp only [List.mem_singleton] at mem
       subst mem
-      refine ⟨by simp, ?_, ?_⟩
+      refine ⟨by simp, ?_, ?_, ?_, ?_⟩
       · intro inName
         rcases List.mem_append.mp inName with inText | last
         · exact (clean _ inText).1 rfl
         · simp at last
       · intro inName
         rcases List.mem_append.mp inName with inText | last
-        · exact (clean _ inText).2 rfl
+        · exact (clean _ inText).2.1 rfl
+        · simp at last
+      · intro inName
+        rcases List.mem_append.mp inName with inText | last
+        · exact (clean _ inText).2.2.1 rfl
+        · simp at last
+      · intro inName
+        rcases List.mem_append.mp inName with inText | last
+        · exact (clean _ inText).2.2.2 rfl
         · simp at last
     | case2 text large ih =>
       intro clean name mem
       rcases List.mem_cons.mp mem with first | later
       · subst first
         refine ⟨?_, fun inName => (clean _ (List.mem_of_mem_take inName)).1 rfl,
-          fun inName => (clean _ (List.mem_of_mem_take inName)).2 rfl⟩
+          fun inName => (clean _ (List.mem_of_mem_take inName)).2.1 rfl,
+          fun inName => (clean _ (List.mem_of_mem_take inName)).2.2.1 rfl,
+          fun inName => (clean _ (List.mem_of_mem_take inName)).2.2.2 rfl⟩
         intro empty
         have len := congrArg List.length empty
         simp only [List.length_take, List.length_nil, pieceSize] at len large
         omega
       · exact ih (fun c inRest => clean c (List.mem_of_mem_drop inRest)) name later
   exact general (escape key) fun c mem =>
-    ⟨(escape_clean key c mem).1, (escape_clean key c mem).2.2.2⟩
+    ⟨(escape_clean key c mem).1, (escape_clean key c mem).2.2.2.1,
+      (escape_clean key c mem).2.1, (escape_clean key c mem).2.2.2.2⟩
 
 end Terrane.Cache.Actions

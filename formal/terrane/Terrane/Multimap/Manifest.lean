@@ -354,15 +354,17 @@ explicit `(prevSeq, prevManifestHash)` chain linkage:
 2. Looks for a cross-epoch direct predecessor `pred ∈ trusted` with
    `pred.compactorEpoch < maxEp && pred.seq == firstTop.prevSeq`:
    - If NO such `pred` exists in `trusted`:
-     - If ANY earlier-epoch manifest exists strictly below `firstTop.prevSeq`
-       (`m.compactorEpoch < maxEp && m.seq < firstTop.prevSeq`), fails closed
-       (`none`)! Under prefix GC, `firstTop.prevSeq` cannot have been GC'd while
-       a lower-epoch manifest `< firstTop.prevSeq` still exists, so this blocks
-       phantom-`prevSeq` unlinked cross-epoch skips.
-     - Otherwise (either `firstTop.seq == 1`, or `firstTop.prevSeq` and all
-       earlier-epoch manifests below it were trimmed by prefix GC), folds
-       `firstTop :: restTop` with fail-closed `foldAccept none` — post-handoff
-       zombies at `seq > firstTop.prevSeq` NEVER brick the domain after GC!
+     - Fails closed (`none`) if EITHER:
+       - `firstTop.seq == 1` while ANY lower-epoch manifest (`m.compactorEpoch < maxEp`)
+         exists in `trusted` (rejecting forged genesis after GC), OR
+       - ANY lower-epoch manifest exists strictly below `firstTop.seq`
+         (`m.compactorEpoch < maxEp && m.seq < firstTop.seq`), blocking phantom-`prevSeq`
+         skips and post-GC stale-`prevSeq` rollbacks (`[mLower(ep=1, seq=2), evil(ep=2,
+         seq=101, prevSeq=1)]`). Combined with `Collect.Catalog.deleteManifest_oldest_seq_first`
+         (which deletes oldest lower-epoch manifests before trimming accepted manifests above
+         them), clean post-GC states remain live.
+     - Otherwise, folds `firstTop :: restTop` with fail-closed `foldAccept none` —
+       higher-`seq` post-handoff zombies (`zombie.seq > firstTop.seq`) are skipped cleanly.
    - If such a `pred` DOES exist in `trusted`, recursively validates the full
      earlier-epoch prefix strictly below `firstTop.seq`
      (`trusted.filter (fun m => m.compactorEpoch < maxEp && m.seq < firstTop.seq)`),
@@ -370,7 +372,19 @@ explicit `(prevSeq, prevManifestHash)` chain linkage:
      rollbacks to a stale ancestor and hidden lower-epoch forks in
      `(pred.seq, firstTop.seq)`!), and folds `firstTop :: restTop` starting from
      `some pred` (enforcing `firstTop.prevManifestHash == manifestHash pred` and
-     watermark monotonicity!). -/
+     watermark monotonicity!).
+
+**Information-theoretic trust boundary (bucket listing alone):**
+From bucket listing alone without client state, a rogue higher-epoch manifest
+placed at a GC-vacated sequence `2 ≤ evil.seq < mLower.seq` (e.g.,
+`{ evil=(ep=2, seq=2, prevSeq=1), mLower=(ep=1, seq=3) }`) is observationally
+indistinguishable from a legitimate handoff followed by a post-handoff zombie
+(`{ curr=(ep=2, seq=2, prevSeq=1), postHandoffZombie=(ep=1, seq=3) }`).
+Cross-epoch `seq` rollback to ANY `evil.seq < localFloorSeq` (including any
+GC-vacated `2 ≤ evil.seq < mLower.seq`) is closed at the client/authority layer
+by `Provenance.checkFreshness` + `localFloorSeq`
+(`snapshot_floor_blocks_cross_epoch_seq_rollback`) and Snapshot-authority
+monotonic `manifestSeq` signing. -/
 def resolveFromTrusted (trusted : List Manifest) : Option Manifest :=
   if trusted.isEmpty then none
   else

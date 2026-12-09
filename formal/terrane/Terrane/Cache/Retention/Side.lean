@@ -402,14 +402,15 @@ def cutSpace : Bytes → Option (Bytes × Bytes)
 
 /-- Reads one line. Refuses any kind but `c` and `u`, a missing first or second
 space (`0x20`), a time that is not a canonical decimal number below `Cbor.limit`
-(`2^64`), an empty path, or any empty path component. -/
+(`2^64`), an empty path, any NUL (`0x00`) or CR (`0x0D`) byte in the path, or
+any empty path component. -/
 def decodeRow (line : Bytes) : Option Row :=
   match line with
   | kind :: space :: rest =>
     if space = 0x20 ∧ (kind = 0x63 ∨ kind = 0x75) then
       match cutSpace rest with
       | some (timeBytes, pathBytes) =>
-        if pathBytes.isEmpty then none
+        if pathBytes.isEmpty || pathBytes.contains 0x00 || pathBytes.contains 0x0D then none
         else
           let parts := Refs.split pathBytes
           if parts.all (!·.isEmpty) then
@@ -481,10 +482,11 @@ theorem decodeSide_rejects_truncated {bytes : Bytes}
   simp [decodeSide, hNotEmpty, hNe]
 
 /-- A row that can be written on one line and decoded cleanly: its path has at
-least one component, every component is non-empty and holds no `/` or line feed,
-and its timestamp fits below `Cbor.limit` (`2^64`). -/
+least one component, every component is non-empty and holds no `/`, LF, NUL, or
+CR, and its timestamp fits below `Cbor.limit` (`2^64`). -/
 def Row.Clean (row : Row) : Prop :=
-  row.path ≠ [] ∧ (∀ name ∈ row.path, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name) ∧
+  row.path ≠ [] ∧
+    (∀ name ∈ row.path, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name ∧ 0x00 ∉ name ∧ 0x0D ∉ name) ∧
     row.time < Cbor.limit
 
 /-- Text without a space, then a space, is cut at that space. -/
@@ -560,6 +562,18 @@ theorem decodeRow_encodeRow {row : Row} (clean : row.Clean) : decodeRow (encodeR
   have split := Refs.split_join clean.1 fun name mem => (clean.2.1 name mem).2.1
   have joinedNe : (Refs.join path).isEmpty = false :=
     List.isEmpty_eq_false_iff.mpr (join_ne_nil clean.1 fun name mem => (clean.2.1 name mem).1)
+  have joinedNoNul : (Refs.join path).contains 0x00 = false := by
+    rw [List.contains_eq_mem, decide_eq_false_iff_not]
+    intro hIn
+    rcases mem_join hIn with hSlash | ⟨name, hMem, hInName⟩
+    · cases hSlash
+    · exact (clean.2.1 name hMem).2.2.2.1 hInName
+  have joinedNoCr : (Refs.join path).contains 0x0D = false := by
+    rw [List.contains_eq_mem, decide_eq_false_iff_not]
+    intro hIn
+    rcases mem_join hIn with hSlash | ⟨name, hMem, hInName⟩
+    · cases hSlash
+    · exact (clean.2.1 name hMem).2.2.2.2 hInName
   have partsNe : path.all (fun p => !p.isEmpty) = true :=
     List.all_eq_true.mpr fun name mem => by
       simp [List.isEmpty_eq_false_iff.mpr (clean.2.1 name mem).1]
@@ -568,7 +582,8 @@ theorem decodeRow_encodeRow {row : Row} (clean : row.Clean) : decodeRow (encodeR
     cases carried <;> decide
   have hBound : time < Cbor.limit := clean.2.2
   simp only [decodeRow, encodeRow, cutSpace_append _ _ (decimal_clean time).1, Wire.parseDecimal_decimal,
-    kind.1, and_self, joinedNe, Bool.false_eq_true, ↓reduceIte, Option.bind_some, hBound, kind.2]
+    kind.1, and_self, joinedNe, joinedNoNul, joinedNoCr, Bool.or_false, Bool.false_eq_true,
+    ↓reduceIte, Option.bind_some, hBound, kind.2]
   simp only at split
   simp [split, partsNe]
 
@@ -583,7 +598,7 @@ theorem encodeRow_clean {row : Row} (clean : row.Clean) : 0x0A ∉ encodeRow row
   · cases space
   · rcases mem_join path with slash | ⟨name, listed, inName⟩
     · cases slash
-    · exact (clean.2.1 name listed).2.2 inName
+    · exact (clean.2.1 name listed).2.2.1 inName
 
 /-- Clean rows are read back from their lines. -/
 theorem decodeRows_encode {side : Side} (clean : ∀ row ∈ side, row.Clean) :
@@ -730,7 +745,10 @@ private theorem decodeRow_clean {line : Bytes} {row : Row}
           simp only at h
           split at h
           · cases h
-          · split at h
+          · next hPathOk =>
+            simp only [Bool.or_eq_true, not_or, Bool.not_eq_true, List.contains_eq_mem,
+              decide_eq_false_iff_not] at hPathOk
+            split at h
             · next hAllNe =>
               cases hDec : Wire.parseDecimal pair.1 with
               | none => simp [hDec] at h
@@ -749,7 +767,9 @@ private theorem decodeRow_clean {line : Bytes} {row : Row}
                   have hNoLfName : 0x0A ∉ name := fun hLf =>
                     noLf (List.mem_cons_of_mem _ (List.mem_cons_of_mem _
                       (cutSpace_snd_mem hCut 0x0A (hSub 0x0A hLf))))
-                  exact ⟨hNameNe, hNoSlash, hNoLfName⟩
+                  have hNoNulName : 0x00 ∉ name := fun hNul => hPathOk.1.2 (hSub 0x00 hNul)
+                  have hNoCrName : 0x0D ∉ name := fun hCr => hPathOk.2 (hSub 0x0D hCr)
+                  exact ⟨hNameNe, hNoSlash, hNoLfName, hNoNulName, hNoCrName⟩
                 · cases h
             · cases h
       · cases h
@@ -831,9 +851,11 @@ theorem sideOf_clean {contents : Contents} {tree : Node} {side : Side}
       obtain ⟨bytes, _, hDec⟩ := Option.bind_eq_some_iff.mp readable
       exact decodeSide_clean hDec
 
-/-- Whether a path can be written on one line of the side file. -/
+/-- Whether a path can be written on one line of the side file (non-empty path
+whose components are non-empty and hold no `/`, LF, NUL, or CR). -/
 def cleanPath (path : Path) : Bool :=
-  decide (path ≠ [] ∧ ∀ name ∈ path, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name)
+  decide (path ≠ [] ∧
+    ∀ name ∈ path, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name ∧ 0x00 ∉ name ∧ 0x0D ∉ name)
 
 /-- The tree with its side file replaced. -/
 def setSide (contents : Contents) (tree : Node) (side : Side) : Node :=
@@ -917,11 +939,12 @@ theorem setSide_canonical {contents : Contents} {tree : Node} (canon : Canonical
 
 /-- The tree a retention commit publishes: the swept tree with the side file
 replaced by the survivors' rows. A survivor whose path cannot be written on
-one line gets no row, so the file always reads back; such an entry is not
-one any surface wrote. -/
+one line, or whose `stamp` reaches or exceeds `Cbor.limit` (`2^64`), gets no
+row so `.terrane/used` always decodes cleanly. -/
 def squashTree (contents : Contents) (side : Side) (added : Path → Option Nat)
     (survivors : List Path) (tree : Node) : Node :=
-  setSide contents tree (squash side added (survivors.filter cleanPath))
+  setSide contents tree
+    (squash side added (survivors.filter fun p => cleanPath p && decide (stamp side added p < Cbor.limit)))
 
 private theorem timeOf_lt_of_bounded {carried : Bool} {side : Side} {entry : Path}
     (hBound : ∀ row ∈ side, row.time < Cbor.limit) : timeOf carried side entry < Cbor.limit := by
@@ -937,22 +960,18 @@ private theorem timeOf_lt_of_bounded {carried : Bool} {side : Side} {entry : Pat
     · exact ih fun x hx => hBound x (List.mem_cons_of_mem _ hx)
 
 /-- The side file of a published retention commit is the survivors' rows,
-whenever the existing side file and commit history timestamps fit below
-`Cbor.limit` (`2^64`). -/
+requiring only that `side` itself has bounded timestamps (`< Cbor.limit`), even
+if `added` returns an unbounded timestamp on some path. -/
 theorem sideOf_squashTree (contents : Contents) (side : Side) (added : Path → Option Nat)
     (survivors : List Path) (tree : Node)
-    (sideBounded : ∀ row ∈ side, row.time < Cbor.limit)
-    (addedBounded : ∀ p t, added p = some t → t < Cbor.limit) :
+    (sideBounded : ∀ row ∈ side, row.time < Cbor.limit) :
     sideOf contents (squashTree contents side added survivors tree) =
-      some (squash side added (survivors.filter cleanPath)) := by
-  have hStampLt : ∀ p, stamp side added p < Cbor.limit := fun p => by
-    unfold stamp
-    cases hA : added p with
-    | some t => exact addedBounded p t hA
-    | none => exact timeOf_lt_of_bounded sideBounded
+      some (squash side added
+        (survivors.filter fun p => cleanPath p && decide (stamp side added p < Cbor.limit))) := by
   have hUsedLt : ∀ p, usedAt side p < Cbor.limit := fun _ => timeOf_lt_of_bounded sideBounded
   have hFoldClean : ∀ (paths : List Path) (rows : Side),
-      (∀ p ∈ paths, cleanPath p = true) → (∀ r ∈ rows, r.Clean) →
+      (∀ p ∈ paths, cleanPath p = true ∧ stamp side added p < Cbor.limit) →
+      (∀ r ∈ rows, r.Clean) →
       ∀ r ∈ paths.foldl
           (fun rows entry =>
             put false entry (usedAt side entry) (put true entry (stamp side added entry) rows))
@@ -966,8 +985,12 @@ theorem sideOf_squashTree (contents : Contents) (side : Side) (added : Path → 
       rw [List.foldl_cons]
       have hFirst := hPaths first List.mem_cons_self
       exact ih _ (fun p hp => hPaths p (List.mem_cons_of_mem _ hp))
-        (put_clean hFirst (hUsedLt first) (put_clean hFirst (hStampLt first) hRows))
-  refine sideOf_setSide contents tree (hFoldClean (survivors.filter cleanPath) []
-    (fun p hp => (List.mem_filter.mp hp).2) (fun _ hm => nomatch hm))
+        (put_clean hFirst.1 (hUsedLt first) (put_clean hFirst.1 hFirst.2 hRows))
+  refine sideOf_setSide contents tree (hFoldClean _ []
+    (fun p hp => by
+      have hF := (List.mem_filter.mp hp).2
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hF
+      exact hF)
+    (fun _ hm => nomatch hm))
 
 end Terrane.Cache.Retention
