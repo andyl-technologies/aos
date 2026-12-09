@@ -239,7 +239,8 @@ theorem manifestRefusal_none {blob : Bytes → Option Bytes} {manifest : Bytes �
       (∀ child ∈ manifestRefs, (parseDigest child).isSome = true ∧
         child ≠ digestOf bytes ∧ (manifest child).isSome = true ∧
         (manifestRefsOf child).isEmpty = true) ∧
-      (manifestRefs ≠ [] → pinnedAsChild = false) := by
+      (manifestRefs ≠ [] → pinnedAsChild = false) ∧
+      (∀ s, subject = some s → (parseDigest s).isSome = true ∧ s ≠ digestOf bytes) := by
   unfold manifestRefusal at accepted
   split at accepted
   · next validRepo =>
@@ -249,7 +250,8 @@ theorem manifestRefusal_none {blob : Bytes → Option Bytes} {manifest : Bytes �
     · next named =>
       split at accepted
       · cases accepted
-      · split at accepted
+      · next hSubj =>
+        split at accepted
         · cases accepted
         · next hBlobs =>
           split at accepted
@@ -261,7 +263,7 @@ theorem manifestRefusal_none {blob : Bytes → Option Bytes} {manifest : Bytes �
               split at accepted
               · cases accepted
               · next hPin =>
-                refine ⟨validRepo, ?_, ?_, ?_, ?_⟩
+                refine ⟨validRepo, ?_, ?_, ?_, ?_, ?_⟩
                 · rintro name rfl
                   simp only at named
                   split at named
@@ -295,6 +297,10 @@ theorem manifestRefusal_none {blob : Bytes → Option Bytes} {manifest : Bytes �
                   cases hp : pinnedAsChild with
                   | false => rfl
                   | true => simp [hne, hp] at hPin
+                · rintro s rfl
+                  simp only [Option.all_some, Bool.not_eq_true', Bool.and_eq_false_iff,
+                    decide_eq_false_iff_not, not_or, Bool.not_eq_false] at hSubj
+                  exact ⟨hSubj.1, fun hEq => hSubj.2 (by simp [hEq])⟩
   · cases accepted
 
 /-- A write to a canonical tree shows a client what the registry's rules

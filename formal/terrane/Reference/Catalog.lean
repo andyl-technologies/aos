@@ -1069,8 +1069,8 @@ private def runMultimap (j : Json) : Except String Json := do
     let tm := Collect.Catalog.CatalogTiming.standard
     let variantObjects (v : Provenance.Variant) : List String :=
       if v.contentId == srcEntry.contentId then ["obj-1"] else []
-    let computeClosureDigest (roots : List String) : Digest :=
-      ⟨Blake3.hash256 (ascii "terrane-closure-v1" ++ 0x00 :: (roots.flatMap fun r => utf8 r ++ [0x00]))⟩
+    let computeClosureDigest : List String → Option Digest :=
+      Domains.CatalogPromote.closureDigestOf ⟨fun _ => []⟩ (fun rs => rs.length + 1) utf8
     let closureRoots : List String := if copyClosureToDst then ["obj-1"] else []
     let actualClosureDigest := computeClosureDigest closureRoots
     let trustedSecrets := (j.getObjValAs? (List String) "trustedEndorsers").toOption.getD ["endorser-1"]
@@ -1093,8 +1093,8 @@ private def runMultimap (j : Json) : Except String Json := do
       let endClosureDigest : Option Digest ←
         match closureMode with
         | "none" => pure none
-        | "match" => pure (some actualClosureDigest)
-        | "mismatch" => pure (some (computeClosureDigest ["compromised-other-closure"]))
+        | "match" => pure actualClosureDigest
+        | "mismatch" => pure (computeClosureDigest ["compromised-other-closure"])
         | other => throw s!"unknown closureDigestMode {other}"
       let t : Provenance.DigestTarget := {
         storeId := if wrongStore then List.replicate 16 0x99 else defaultStoreId
@@ -1151,7 +1151,7 @@ private def runMultimap (j : Json) : Except String Json := do
       e.target.contentId == srcEntry.contentId &&
       (match e.target.closureDigest with
        | none => true
-       | some d => d == computeClosureDigest req.closureRoots) &&
+       | some d => computeClosureDigest req.closureRoots == some d) &&
       trustedEndorserPks.contains e.endorser &&
       symbolicSigScheme.verify e.endorser (Provenance.endorsementPreimage e) e.signature
     let writerAndClosureOk :=

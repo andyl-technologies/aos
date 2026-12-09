@@ -485,9 +485,10 @@ def apply (contents : Contents) : Op → Node → Except Error Node
 
 /-- A registry state is sound when every blob and manifest is stored under
 its own digest, every tag names a present manifest, every blob a present
-manifest references is present, no absent manifest holds child-manifest
-references, and every child manifest an image index references is a present
-leaf manifest in that repository. -/
+manifest references is present, no absent manifest holds blob/child-manifest
+references, subjects, or media types, every stored subject is a valid digest
+distinct from its own manifest, and every child manifest an image index
+references is a present leaf manifest in that repository. -/
 structure Sound (registry : Registry) : Prop where
   /-- A blob's name is the SHA-256 of its bytes. -/
   blobs : ∀ hash bytes, registry.blob hash = some bytes → hash = sha256Hex bytes
@@ -511,6 +512,16 @@ structure Sound (registry : Registry) : Prop where
   manifestComplete : ∀ repo digest child, (registry.manifest repo digest).isSome = true →
     child ∈ registry.manifestRefs repo digest →
     (registry.manifest repo child).isSome = true ∧ (registry.manifestRefs repo child).isEmpty = true
+  /-- An absent manifest holds no subject entry (no orphan `subjects/<d>`). -/
+  subjectsExist : ∀ repo digest, (registry.manifest repo digest).isNone = true →
+    registry.subject repo digest = none
+  /-- Every stored subject is a syntactically valid digest distinct from its own
+  manifest digest (no self-subjects). -/
+  subjectsValid : ∀ repo digest subj, registry.subject repo digest = some subj →
+    (parseDigest subj).isSome = true ∧ subj ≠ digest
+  /-- An absent manifest holds no media type entry (no orphan `media-types/<d>`). -/
+  mediaTypesExist : ∀ repo digest, (registry.manifest repo digest).isNone = true →
+    registry.mediaType repo digest = none
 
 /-- The trees the surface presents: canonical, with a sound projection. -/
 def WellFormed (contents : Contents) (tree : Node) : Prop :=
