@@ -31,7 +31,8 @@ Theorems:
 
 * `decodeWith_encode`: a body written as a well-formed value is read back.
 * `ids_roundtrip`, `ranges_roundtrip`, `links_roundtrip`,
-  `listing_roundtrip`, `bits_roundtrip`: each body's value is read back.
+  `listing_roundtrip`, `bits_roundtrip`, `bitsOf_sound`: each body's value is
+  read back, and `bitsOf` accepts only canonical bitmaps of exact bit length.
 * `Bitmap.bits_byte`, `Bitmap.unpack_pack`: bits are read back from their
   bytes.
 -/
@@ -242,5 +243,21 @@ def bitsOf (count : Nat) : Value → Option (List Bool)
 theorem bits_roundtrip (present : List Bool) :
     bitsOf present.length (bitsValue present) = some present := by
   simp [bitsValue, bitsOf, Bitmap.unpack_pack]
+
+/-- Every CBOR value accepted by `bitsOf count` is the canonical bitmap encoding
+of a bit list of exact length `count` (no trailing padding bits or length
+mismatches). -/
+theorem bitsOf_sound {count : Nat} {v : Value} {present : List Bool}
+    (parsed : bitsOf count v = some present) :
+    v = bitsValue present ∧ present.length = count := by
+  cases v with
+  | bytes content =>
+    simp only [bitsOf] at parsed
+    split at parsed
+    · next hOk =>
+      cases parsed
+      exact ⟨by simp [bitsValue, hOk.2], hOk.1⟩
+    · cases parsed
+  | _ => simp [bitsOf] at parsed
 
 end Terrane.Wire

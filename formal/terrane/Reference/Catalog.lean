@@ -1069,14 +1069,14 @@ private def runMultimap (j : Json) : Except String Json := do
     let tm := Collect.Catalog.CatalogTiming.standard
     let variantObjects (v : Provenance.Variant) : List String :=
       if v.contentId == srcEntry.contentId then ["obj-1"] else []
-    let computeClosureDigest : List String → Option Digest :=
-      Domains.CatalogPromote.closureDigestOf ⟨fun _ => []⟩ (fun rs => rs.length + 1) utf8
     let closureRoots : List String := if copyClosureToDst then ["obj-1"] else []
-    let actualClosureDigest := computeClosureDigest closureRoots
+    let nominalDigestOf (roots : List String) : Option Digest :=
+      Domains.CatalogPromote.closureDigestOf ⟨fun _ => []⟩ (fun rs => rs.length + 1) utf8 roots
     let trustedSecrets := (j.getObjValAs? (List String) "trustedEndorsers").toOption.getD ["endorser-1"]
     let trustedEndorserPks := trustedSecrets.map fun s => symbolicSigScheme.publicKey (utf8 s)
     let dstEndsJson := (j.getObjValAs? (List Json) "dstEndorsements").toOption.getD []
     let mut dstEndorsements : List Provenance.Endorsement := []
+    let mut closureFuelZero : Bool := false
     for ej in dstEndsJson do
       let secret ← ej.getObjValAs? String "signer"
       let pk := symbolicSigScheme.publicKey (utf8 secret)
@@ -1093,8 +1093,19 @@ private def runMultimap (j : Json) : Except String Json := do
       let endClosureDigest : Option Digest ←
         match closureMode with
         | "none" => pure none
-        | "match" => pure actualClosureDigest
-        | "mismatch" => pure (computeClosureDigest ["compromised-other-closure"])
+        | "match" =>
+          match nominalDigestOf closureRoots with
+          | some d => pure (some d)
+          | none => throw "closureDigestOf failed unexpectedly for match"
+        | "mismatch" =>
+          match nominalDigestOf ["compromised-other-closure"] with
+          | some d => pure (some d)
+          | none => throw "closureDigestOf failed unexpectedly for mismatch"
+        | "failClosed" =>
+          closureFuelZero := true
+          match nominalDigestOf closureRoots with
+          | some d => pure (some d)
+          | none => throw "closureDigestOf failed unexpectedly for failClosed"
         | other => throw s!"unknown closureDigestMode {other}"
       let t : Provenance.DigestTarget := {
         storeId := if wrongStore then List.replicate 16 0x99 else defaultStoreId
@@ -1107,6 +1118,9 @@ private def runMultimap (j : Json) : Except String Json := do
       let base : Provenance.Endorsement := ⟨t, labelKey, labelValue, exp?, pk, []⟩
       let sig := if badSig then List.replicate 64 0xAA else symbolicSign pk (Provenance.endorsementPreimage base)
       dstEndorsements := dstEndorsements ++ [{ base with signature := sig }]
+    let computeClosureDigest : List String → Option Digest :=
+      Domains.CatalogPromote.closureDigestOf ⟨fun _ => []⟩
+        (if closureFuelZero then fun _ => 0 else fun rs => rs.length + 1) utf8
     let req : Domains.CatalogPromote.PromotionRequest String String := {
       srcDomain := srcDom, dstDomain := dstDom, srcVariant := srcVar, srcEntry := srcEntry,
       closureRoots := closureRoots,
