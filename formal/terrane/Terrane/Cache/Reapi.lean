@@ -985,6 +985,27 @@ theorem transitiveOutputsChecked_none_of_corrupt_tree {store : Store}
     rw [hRead] at hR'; cases hR'
     rw [hCorrupt] at hD'; cases hD'
 
+/-- At `depth = 0`, `expandTreesChecked` fails closed (`none`) if any frontier
+`Directory` still has non-empty `subdirs`. -/
+theorem expandTreesChecked_depth_zero_fails {store : Store}
+    {parseDir : Bytes → Option (List BlobDigest × List BlobDigest)}
+    {frontier files subdirs : List BlobDigest} {d sub : BlobDigest} {bytes : Bytes}
+    (hd : d ∈ frontier) (hRead : readBlob store d = some bytes)
+    (hParse : parseDir bytes = some (files, subdirs)) (hSub : sub ∈ subdirs) :
+    expandTreesChecked store parseDir 0 frontier = none := by
+  unfold expandTreesChecked
+  cases hFront : expandFrontierChecked store parseDir frontier with
+  | none => rfl
+  | some res =>
+    rcases res with ⟨filesAll, subdirsAll⟩
+    cases subdirsAll with
+    | cons _ _ => rfl
+    | nil =>
+      obtain ⟨b', fs', ss', hR', hD', _, hSubS⟩ := expandFrontierChecked_spec hFront d hd
+      rw [hRead] at hR'; cases hR'
+      rw [hParse] at hD'; cases hD'
+      exact absurd (hSubS sub hSub) (by simp)
+
 /-- Wrapping total decoders as `parseDir := fun b => some ([], children b)`
 recovers `transitiveOutputs` identically. -/
 theorem transitiveOutputsChecked_total_eq (store : Store) (direct : Bytes → ActionOutputs)
@@ -1098,6 +1119,33 @@ theorem getActionResult_transitive_complete {store : Store}
   obtain ⟨_, hComplete⟩ := expandTrees_complete hExp
   refine ⟨fun d mem => allPresent d (List.mem_append_left _ mem), fun d hReach => ?_⟩
   exact allPresent d (List.mem_append_right _ (hComplete d hReach).1)
+
+/-- With `transitiveOutputsChecked`, serving an `ActionResult` guarantees
+`direct result = some out` AND every direct blob, every reachable `Directory`
+proto, AND every regular `FileNode` leaf (`ReachableOutputChecked`) is present
+and size-verified in the CAS. -/
+theorem getActionResult_transitiveChecked_complete {store : Store}
+    {direct : Bytes → Option ActionOutputs}
+    {parseDir : Bytes → Option (List BlobDigest × List BlobDigest)} {depth : Nat}
+    {action : BlobDigest} {result : Bytes}
+    (served : getActionResult (transitiveOutputsChecked store direct parseDir depth) store action =
+      some result) :
+    ∃ out, direct result = some out ∧
+      (∀ d ∈ out.directBlobs, findMissing store [d] = []) ∧
+      (∀ d, ReachableOutputChecked store parseDir out.outputTrees d →
+        findMissing store [d] = []) := by
+  obtain ⟨_, needed, hOut, allPresent⟩ := getActionResult_complete served
+  unfold transitiveOutputsChecked at hOut
+  cases hDir : direct result with
+  | none => simp [hDir] at hOut
+  | some out =>
+    rw [hDir] at hOut
+    obtain ⟨acc, hExp, hEq⟩ := Option.map_eq_some_iff.mp hOut
+    subst hEq
+    have hComp := (expandTreesChecked_complete hExp).2.2
+    exact ⟨out, rfl,
+      fun d mem => allPresent d (List.mem_append_left _ mem),
+      fun d hReach => allPresent d (List.mem_append_right _ (hComp d hReach))⟩
 
 /-- A result that names a missing output is answered exactly like an action
 that was never recorded. -/

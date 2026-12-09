@@ -243,8 +243,12 @@ def run (j : Json) : Except String Json := do
     return (← textField entry "result",
       (⟨← listFieldOr entry "directBlobs" digestFromJson,
         ← listFieldOr entry "outputTrees" digestFromJson⟩ : ActionOutputs))
+  let fileTable ← listFieldOr j "treeFiles" fun entry => do
+    return (← textField entry "bytes", ← listField entry "digests" digestFromJson)
   let childTable ← listFieldOr j "treeChildren" fun entry => do
     return (← textField entry "bytes", ← listField entry "digests" digestFromJson)
+  let corruptResults ← listFieldOr j "corruptResults" nameFromJson
+  let corruptTrees ← listFieldOr j "corruptTrees" nameFromJson
   let depth ←
     match j.getObjVal? "treeDepth" with
     | .ok v => v.getNat?
@@ -254,12 +258,17 @@ def run (j : Json) : Except String Json := do
   return played <| play
     (fun req current =>
       let outputs : Bytes → Option (List BlobDigest) :=
-        if treeOutTable.isEmpty then fun result => some ((table.lookup result).getD [])
+        if treeOutTable.isEmpty && fileTable.isEmpty && corruptResults.isEmpty && corruptTrees.isEmpty then
+          fun result => some ((table.lookup result).getD [])
         else
           let store := project contents current
-          let direct := fun result => (treeOutTable.lookup result).getD ⟨[], []⟩
-          let children := fun bytes => (childTable.lookup bytes).getD []
-          transitiveOutputs store direct children depth
+          let direct : Bytes → Option ActionOutputs := fun result =>
+            if corruptResults.contains result then none
+            else some ((treeOutTable.lookup result).getD ⟨(table.lookup result).getD [], []⟩)
+          let parseDir : Bytes → Option (List BlobDigest × List BlobDigest) := fun bytes =>
+            if corruptTrees.contains bytes then none
+            else some ((fileTable.lookup bytes).getD [], (childTable.lookup bytes).getD [])
+          transitiveOutputsChecked store direct parseDir depth
       let (response, next) := serve cfg contents outputs req current
       (responseToJson req.call.verb response, next))
     calls tree

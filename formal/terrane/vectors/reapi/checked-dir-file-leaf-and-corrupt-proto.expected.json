@@ -1,0 +1,107 @@
+{
+  "tree": {
+    "type": "dir",
+    "entries": [
+      {
+        "node": {
+          "type": "dir",
+          "entries": [
+            {
+              "node": {
+                "type": "dir",
+                "entries": [
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "res-corrupt-proto"
+                    },
+                    "name": "1cfba237dac15e7c3b233deecad82ee400c1b8f5edb5d90f0a5579b8d12f8342"
+                  },
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "res-file-leaf"
+                    },
+                    "name": "88e7a7617c241f30412b14e4825a94a3c4a4eb7c3692f5b577608414b3bd14bc"
+                  },
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "res-corrupt-dir"
+                    },
+                    "name": "d19b2ad12723d2c974657c6df0e2e0926a01f2a8e90430d9aa2be7b005f103d0"
+                  }
+                ]
+              },
+              "name": "sha256"
+            }
+          ]
+        },
+        "name": "ac"
+      },
+      {
+        "node": {
+          "type": "dir",
+          "entries": [
+            {
+              "node": {
+                "type": "dir",
+                "entries": [
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "valid-dir-proto"
+                    },
+                    "name": "aff43685f0b35af330e1770393257f110c01e61f244951749098919a5233ecdb"
+                  },
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "corrupt-dir-proto"
+                    },
+                    "name": "bb51002b2da4ef59362f44babed386106453e46320ae08f62fd570536c6a2f50"
+                  },
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "elf-binary-not-a-directory"
+                    },
+                    "name": "c13a29e06bc8fd082a1b865706f2ce628a0b83eadbcbc8a695541c77791d5824"
+                  }
+                ]
+              },
+              "name": "sha256"
+            }
+          ]
+        },
+        "name": "cas"
+      }
+    ]
+  },
+  "responses": [
+    {
+      "written": true,
+      "verb": "commit"
+    },
+    {
+      "verb": "read",
+      "result": "res-file-leaf"
+    },
+    {
+      "written": true,
+      "verb": "commit"
+    },
+    {
+      "verb": "read",
+      "result": null
+    },
+    {
+      "written": true,
+      "verb": "commit"
+    },
+    {
+      "verb": "read",
+      "result": null
+    }
+  ]
+}
