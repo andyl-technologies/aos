@@ -133,7 +133,7 @@ def Budget.standard : Budget where
   maxDepth := 16
   maxDeltaPacks := 64
   maxFilterBytes := 65536
-  maxNsBytes := 256
+  maxNsBytes := 255
   maxKeyBytes := 1024
   maxMetadataBytes := 65536
   maxTokenLinks := Format.Token.maxLinks
@@ -688,7 +688,7 @@ def walEntryLayout : Format.Layout WalEntry where
   toValue := entryValue
   fromValue
     | .array [.bytes ns, .bytes key, cidV, .bytes meta_, .uint att] =>
-      if !ns.contains 0x00 && !key.contains 0x00 then
+      if validCatalogNamespace ns && !key.contains 0x00 then
         (Format.readDigest cidV).map fun cid => ⟨ns, key, cid, meta_, att⟩
       else none
     | _ => none
@@ -837,7 +837,7 @@ def withinBudget (budget : Budget) (seg : Segment) : Bool :=
     decide (seg.header.token.links.length ≤ budget.maxTokenLinks) &&
     Format.Token.withinLimits seg.header.token (Format.Token.encode seg.header.token).length &&
     (seg.entries.all fun e =>
-      !e.ns.contains 0x00 &&
+      validCatalogNamespace e.ns &&
         !e.key.contains 0x00 &&
         decide (e.ns.length ≤ budget.maxNsBytes) &&
         decide (e.key.length ≤ budget.maxKeyBytes) &&

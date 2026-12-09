@@ -74,10 +74,12 @@ structure RecordKey where
   variantId : Digest
   deriving DecidableEq, Repr
 
-/-- Whether a `RecordKey` satisfies the unambiguous key-encoding invariants:
-no `0x00` byte in `ns` or `key`, and 32-byte `variantId`. -/
+/-- Whether a `RecordKey` satisfies the unambiguous key-encoding and protocol
+namespace invariants: `validCatalogNamespace ns` (non-wildcard `validUtf8Name`,
+which is strictly `0x00`-free and `≤ 255` bytes), no `0x00` byte in `key`, and
+32-byte `variantId`. -/
 def RecordKey.valid (rk : RecordKey) : Bool :=
-  !rk.ns.contains 0x00 && !rk.key.contains 0x00 && (rk.variantId.bytes.length == 32)
+  Wal.validCatalogNamespace rk.ns && !rk.key.contains 0x00 && (rk.variantId.bytes.length == 32)
 
 /-- Value stored under a primary `RecordKey`, carrying every field needed to
 bridge cleanly to Layer 3 (`Terrane.Provenance`). -/
@@ -224,9 +226,9 @@ theorem primaryKeyBytes_lt_iff {a b : RecordKey}
     (va : a.valid = true) (vb : b.valid = true) :
     a.lt b = true ↔ primaryKeyBytes a < primaryKeyBytes b := by
   simp only [RecordKey.valid, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at va vb
-  have haNs := not_mem_of_contains_false va.1.1
+  have haNs := not_mem_of_contains_false (Wal.validCatalogNamespace_no_nul va.1.1)
   have haKey := not_mem_of_contains_false va.1.2
-  have hbNs := not_mem_of_contains_false vb.1.1
+  have hbNs := not_mem_of_contains_false (Wal.validCatalogNamespace_no_nul vb.1.1)
   have hbKey := not_mem_of_contains_false vb.1.2
   unfold primaryKeyBytes RecordKey.lt
   simp only [List.append_assoc, List.cons_append, List.nil_append]
@@ -243,9 +245,9 @@ theorem primaryKeyBytes_injective {a b : RecordKey}
     (va : a.valid = true) (vb : b.valid = true)
     (same : primaryKeyBytes a = primaryKeyBytes b) : a = b := by
   simp only [RecordKey.valid, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at va vb
-  have haNs := not_mem_of_contains_false va.1.1
+  have haNs := not_mem_of_contains_false (Wal.validCatalogNamespace_no_nul va.1.1)
   have haKey := not_mem_of_contains_false va.1.2
-  have hbNs := not_mem_of_contains_false vb.1.1
+  have hbNs := not_mem_of_contains_false (Wal.validCatalogNamespace_no_nul vb.1.1)
   have hbKey := not_mem_of_contains_false vb.1.2
   unfold primaryKeyBytes at same
   simp only [List.append_assoc, List.cons_append, List.nil_append] at same
@@ -1253,11 +1255,11 @@ theorem secondaryKeyBytes_injective {a b : SecondaryEntry}
     beq_iff_eq] at va vb
   have hka := not_mem_of_contains_false va.1.1
   have hva := not_mem_of_contains_false va.1.2
-  have hna := not_mem_of_contains_false va.2.1.1
+  have hna := not_mem_of_contains_false (Wal.validCatalogNamespace_no_nul va.2.1.1)
   have hya := not_mem_of_contains_false va.2.1.2
   have hkb := not_mem_of_contains_false vb.1.1
   have hvb := not_mem_of_contains_false vb.1.2
-  have hnb := not_mem_of_contains_false vb.2.1.1
+  have hnb := not_mem_of_contains_false (Wal.validCatalogNamespace_no_nul vb.2.1.1)
   have hyb := not_mem_of_contains_false vb.2.1.2
   unfold secondaryKeyBytes at same
   have h0 : a.labelKey ++ 0x00 :: (a.labelValue ++ 0x00 :: (a.rkey.ns ++ 0x00 :: (a.rkey.key ++ 0x00 :: a.rkey.variantId.bytes))) =
@@ -1289,11 +1291,11 @@ theorem secondaryKeyBytes_lt_iff {a b : SecondaryEntry}
     beq_iff_eq] at va vb
   have hka := not_mem_of_contains_false va.1.1
   have hva := not_mem_of_contains_false va.1.2
-  have hna := not_mem_of_contains_false va.2.1.1
+  have hna := not_mem_of_contains_false (Wal.validCatalogNamespace_no_nul va.2.1.1)
   have hya := not_mem_of_contains_false va.2.1.2
   have hkb := not_mem_of_contains_false vb.1.1
   have hvb := not_mem_of_contains_false vb.1.2
-  have hnb := not_mem_of_contains_false vb.2.1.1
+  have hnb := not_mem_of_contains_false (Wal.validCatalogNamespace_no_nul vb.2.1.1)
   have hyb := not_mem_of_contains_false vb.2.1.2
   unfold secondaryKeyBytes
   have hAssoc : ∀ e : SecondaryEntry,

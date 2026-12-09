@@ -314,7 +314,7 @@ theorem fuse_sees {index : Index} (valid : Format.Index.Valid index) (store : Di
 theorem find_line (sealing : ContentRef → Digest) (verity : Digest → Bytes) {tree : Node}
     (canonical : Tree.Canonical tree) (path : Path) :
     ((Composefs.lines sealing verity tree).find? fun entry => entry.path = path) =
-      (Tree.lookup tree path).map (Composefs.line sealing verity path) := by
+      (Tree.lookup tree path).map (fun node => Composefs.line sealing verity path node) := by
   cases here : Tree.lookup tree path with
   | none =>
     refine List.find?_eq_none.mpr fun entry member => ?_

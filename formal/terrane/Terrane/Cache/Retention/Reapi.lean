@@ -197,7 +197,7 @@ def reapiPinnedIn (transitiveOutputs : Reapi.Store → Bytes → Option (List Re
 
 /-- Whether `path` in `tree` is either absent or a directory (never a corrupt
 non-directory file/symlink masquerading as a container). -/
-private def dirOrAbsent (tree : Node) (path : Path) : Bool :=
+def dirOrAbsent (tree : Node) (path : Path) : Bool :=
   match Tree.lookup tree path with
   | none | some (.dir _) => true
   | some _ => false
@@ -810,6 +810,153 @@ private theorem reapiCasEntries_only_cas (tree : Node) :
   obtain ⟨alg, _, hIn⟩ := List.mem_flatMap.mp he
   obtain ⟨entry, _, rfl⟩ := List.mem_map.mp hIn
   exact ⟨alg, entry.1, rfl⟩
+
+private theorem acSweep_preserves_blobs_uncond (contents : Contents) (entries : List ReapiEntry)
+    (hOnlyAc : ∀ e ∈ entries, ∃ a act, e = .result a act) (tree : Node) :
+    (Reapi.project contents (sweep (reapiPinnedApply contents []) reapiDelete entries tree).2).blob =
+      (Reapi.project contents tree).blob := by
+  induction entries generalizing tree with
+  | nil => rfl
+  | cons entry rest ih =>
+    obtain ⟨a, act, rfl⟩ := hOnlyAc entry List.mem_cons_self
+    simp only [sweep]
+    cases hApp : reapiPinnedApply contents [] (reapiDelete (.result a act)) tree with
+    | error _ => exact ih (fun e he => hOnlyAc e (List.mem_cons_of_mem _ he)) tree
+    | ok next =>
+      have hSim := Reapi.simulates contents (.evictResult a act) tree
+      simp only [reapiPinnedApply, reapiDelete] at hApp
+      cases hBase : Reapi.apply contents (.evictResult a act) tree with
+      | error e => simp [hBase, Except.mapError] at hApp
+      | ok t' =>
+        simp only [hBase, Except.mapError, Except.ok.injEq] at hApp
+        subst hApp
+        rw [hBase] at hSim
+        have hStep : Reapi.step (.evictResult a act) (Reapi.project contents tree) =
+            .ok (Reapi.project contents t') := hSim.symm
+        have hBlobsEq : (Reapi.project contents t').blob = (Reapi.project contents tree).blob := by
+          simp only [Reapi.step] at hStep
+          cases hR : (Reapi.project contents tree).result a act with
+          | none => simp [hR] at hStep
+          | some _ =>
+            simp only [hR, Except.ok.injEq] at hStep
+            rw [← hStep]
+        rw [ih (fun e he => hOnlyAc e (List.mem_cons_of_mem _ he)) t', hBlobsEq]
+
+private theorem fileAt_none_of_not_dirOrAbsent_top (contents : Contents) (tree : Node)
+    (hTop : dirOrAbsent tree [Reapi.acDir] = false) (a : Reapi.DigestAlg) (act : Bytes) :
+    fileAt contents tree [Reapi.acDir, a.dir, act] = none := by
+  have hLookup : Tree.lookup tree [Reapi.acDir, a.dir, act] = none := by
+    have hSplit : Tree.lookup tree ([Reapi.acDir] ++ [a.dir, act]) =
+        (Tree.lookup tree [Reapi.acDir]).bind fun n => Tree.lookup n [a.dir, act] :=
+      Tree.lookup_append tree [Reapi.acDir] [a.dir, act]
+    simp only [List.cons_append, List.nil_append] at hSplit
+    rw [hSplit]
+    unfold dirOrAbsent at hTop
+    cases hNode : Tree.lookup tree [Reapi.acDir] with
+    | none => simp [hNode] at hTop
+    | some n =>
+      rw [hNode] at hTop
+      cases n with
+      | dir _ => simp at hTop
+      | file _ _ _ => rfl
+      | symlink _ => rfl
+  simp [fileAt, hLookup, bytesOf]
+
+private theorem fileAt_none_of_not_dirOrAbsent_alg (contents : Contents) (tree : Node)
+    {a : Reapi.DigestAlg} (hAlg : dirOrAbsent tree [Reapi.acDir, a.dir] = false) (act : Bytes) :
+    fileAt contents tree [Reapi.acDir, a.dir, act] = none := by
+  have hLookup : Tree.lookup tree [Reapi.acDir, a.dir, act] = none := by
+    have hSplit : Tree.lookup tree ([Reapi.acDir, a.dir] ++ [act]) =
+        (Tree.lookup tree [Reapi.acDir, a.dir]).bind fun n => Tree.lookup n [act] :=
+      Tree.lookup_append tree [Reapi.acDir, a.dir] [act]
+    simp only [List.cons_append, List.nil_append] at hSplit
+    rw [hSplit]
+    unfold dirOrAbsent at hAlg
+    cases hNode : Tree.lookup tree [Reapi.acDir, a.dir] with
+    | none => simp [hNode] at hAlg
+    | some n =>
+      rw [hNode] at hAlg
+      cases n with
+      | dir _ => simp at hAlg
+      | file _ _ _ => rfl
+      | symlink _ => rfl
+  simp [fileAt, hLookup, bytesOf]
+
+private theorem acSweep_preserves_corrupt_ac_container (contents : Contents)
+    (entries : List ReapiEntry) (hOnlyAc : ∀ e ∈ entries, ∃ a act, e = .result a act)
+    (tree : Node)
+    (hBad : dirOrAbsent tree [Reapi.acDir] = false ∨
+      ∃ a : Reapi.DigestAlg, dirOrAbsent tree [Reapi.acDir, a.dir] = false) :
+    dirOrAbsent (sweep (reapiPinnedApply contents []) reapiDelete entries tree).2 [Reapi.acDir] = false ∨
+      ∃ a : Reapi.DigestAlg,
+        dirOrAbsent (sweep (reapiPinnedApply contents []) reapiDelete entries tree).2
+          [Reapi.acDir, a.dir] = false := by
+  induction entries generalizing tree with
+  | nil => exact hBad
+  | cons entry rest ih =>
+    obtain ⟨a, act, rfl⟩ := hOnlyAc entry List.mem_cons_self
+    simp only [sweep]
+    cases hApp : reapiPinnedApply contents [] (reapiDelete (.result a act)) tree with
+    | error _ => exact ih (fun e he => hOnlyAc e (List.mem_cons_of_mem _ he)) tree hBad
+    | ok next =>
+      simp only [reapiPinnedApply, reapiDelete, Reapi.apply] at hApp
+      cases hFile : fileAt contents tree [Reapi.acDir, a.dir, act] with
+      | none => simp [hFile, Except.mapError] at hApp
+      | some _ =>
+        simp only [hFile, Except.mapError, Except.ok.injEq] at hApp
+        subst hApp
+        rcases hBad with hTop | ⟨badAlg, hAlg⟩
+        · have hNone := fileAt_none_of_not_dirOrAbsent_top contents tree hTop a act
+          rw [hNone] at hFile; cases hFile
+        · by_cases hEq : badAlg = a
+          · subst hEq
+            have hNone := fileAt_none_of_not_dirOrAbsent_alg contents tree hAlg act
+            rw [hNone] at hFile; cases hFile
+          · have hDirNe : badAlg.dir ≠ a.dir := fun eq => hEq (Reapi.DigestAlg.dir_injective eq)
+            have hStill : dirOrAbsent (Reapi.dropAlgEntry tree Reapi.acDir a act)
+                [Reapi.acDir, badAlg.dir] = false := by
+              unfold dirOrAbsent Reapi.dropAlgEntry
+              rw [lookup_setEntry]
+              simp only [hDirNe, and_false, ↓reduceIte]
+              exact hAlg
+            exact ih (fun e he => hOnlyAc e (List.mem_cons_of_mem _ he))
+              (Reapi.dropAlgEntry tree Reapi.acDir a act) (.inr ⟨badAlg, hStill⟩)
+
+/-- **Fail-Closed REAPI CAS Retention on Corrupt `ac/` Container
+(`reapi_retain_fail_closed_on_corrupt_ac_container`):**
+Whenever `ac/` or any `ac/<alg>/` container in `tree` is a corrupt non-directory
+(`.file` or `.symlink`), Phase 1 preserves that corrupt container,
+`reapiPinnedBlobs?` returns `none`, and Phase 2 FAILS CLOSED — evicting ZERO
+CAS blobs and leaving every blob in `cas/` untouched! -/
+theorem reapi_retain_fail_closed_on_corrupt_ac_container (contents : Contents) (age now : Nat)
+    (side : Side) (added : Path → Option Nat) (tree : Node)
+    (transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest))
+    (hBad : dirOrAbsent tree [Reapi.acDir] = false ∨
+      ∃ a : Reapi.DigestAlg, dirOrAbsent tree [Reapi.acDir, a.dir] = false) :
+    (Reapi.project contents (reapiRetain contents age now side added tree transitiveOutputs).2).blob =
+      (Reapi.project contents tree).blob := by
+  unfold reapiRetain
+  dsimp only
+  let isExpired : ReapiEntry → Bool := fun key => expired age now side added key.path
+  let postAc := retain (reapiPinnedApply contents []) reapiDelete isExpired (reapiAcEntries tree) tree
+  have hOnlyAc : ∀ e ∈ (reapiAcEntries tree).filter isExpired, ∃ a act, e = .result a act :=
+    fun e he => reapiAcEntries_only_ac tree e (List.mem_filter.mp he).1
+  have hBlobsAc : (Reapi.project contents postAc.2).blob = (Reapi.project contents tree).blob :=
+    acSweep_preserves_blobs_uncond contents _ hOnlyAc tree
+  have hBadAc : dirOrAbsent postAc.2 [Reapi.acDir] = false ∨
+      ∃ a : Reapi.DigestAlg, dirOrAbsent postAc.2 [Reapi.acDir, a.dir] = false :=
+    acSweep_preserves_corrupt_ac_container contents _ hOnlyAc tree hBad
+  have hPinNone : reapiPinnedBlobs? contents transitiveOutputs postAc.2 = none :=
+    reapiPinnedBlobs?_eq_none_of_corrupt_ac_container hBadAc
+  change (Reapi.project contents
+      (match reapiPinnedBlobs? contents transitiveOutputs postAc.2 with
+       | none => postAc
+       | some pinned =>
+         let postCas := retain (reapiPinnedApply contents pinned) reapiDelete isExpired
+           (reapiCasEntries postAc.2) postAc.2
+         (postAc.1 ++ postCas.1, postCas.2)).2).blob = (Reapi.project contents tree).blob
+  rw [hPinNone]
+  exact hBlobsAc
 
 /-- **Fail-Closed REAPI CAS Retention on Expansion Failure (`reapi_retain_fail_closed_on_expand_none`):**
 Whenever ANY non-expired surviving `ActionResult` fails transitive expansion

@@ -176,6 +176,18 @@ structure Config where
   /-- Whether OPEN replies name a backing file: the connection negotiated
   passthrough at INIT and the server may register backing files. -/
   passthrough : Bool
+  /-- Owner UID presented when `forWritableLower = true` (e.g., host
+  `buildUid` mapped in a `0 buildUid 1` userns); ignored when
+  `forWritableLower = false`. -/
+  uid : Nat := 0
+  /-- Owner GID presented when `forWritableLower = true` (e.g., host
+  `buildGid` mapped in a `0 buildGid 1` userns); ignored when
+  `forWritableLower = false`. -/
+  gid : Nat := 0
+  /-- Whether this FUSE mount serves as the read-only lower layer beneath a
+  writable overlayfs mount (`Mount.fuseAttr`). When `false`, attributes are
+  the standalone read-only `Mount.attr` (`uid = 0, gid = 0, 0444/0555`). -/
+  forWritableLower : Bool := false
 
 /-- The host as the server sees it. A descriptor is the file it is open on,
 so it is modelled as the file's inode number. -/
@@ -345,6 +357,27 @@ def passthroughOpens (handles : List (Nat × Handle)) (ino : Nat) : Nat :=
 def attrAt (index : Index) (path : Path) : Option Attr :=
   (locate index path).bind (attrOf index)
 
+/-- The attributes of a tree node as presented by `terrane-fuse` under
+`config`: standalone read-only `Mount.attr` when `config.forWritableLower = false`,
+or mapped owner `(config.uid, config.gid)` with owner-write bits (`0644`/`0755`)
+via `Mount.fuseAttr` when `config.forWritableLower = true`. -/
+def presentAttr (config : Config) (node : Node) : Attr :=
+  Mount.fuseAttr config.uid config.gid config.forWritableLower node
+
+/-- Transforms index-read read-only attributes (`Mount.attr node`) into
+`presentAttr config node`. -/
+def applyConfigAttr (config : Config) (a : Attr) : Attr :=
+  if !config.forWritableLower then a
+  else
+    match a.kind with
+    | .regular => { a with mode := a.mode ||| 0o200, uid := config.uid, gid := config.gid }
+    | .symlink => { a with uid := config.uid, gid := config.gid }
+    | .directory => { a with mode := a.mode ||| 0o200, uid := config.uid, gid := config.gid }
+
+/-- The attributes `terrane-fuse` presents at `path` under `config`. -/
+def attrAtFor (config : Config) (index : Index) (path : Path) : Option Attr :=
+  (attrAt index path).map (applyConfigAttr config)
+
 /-- The target of the link at a path. -/
 def linkAt (index : Index) (path : Path) : Option Bytes :=
   (locate index path).bind (readlink index)
@@ -502,18 +535,18 @@ carries its number and attributes (`fuse_entry_out.nodeid = ino`,
 `fuse_dirent.ino = ino`); `.` and `..` are not children, so they carry
 `fuse_dirent.ino = unknownIno` and `none` (`fuse_entry_out.nodeid = 0`).
 `next` is the offset after the first entry. -/
-def enterAll (index : Index) (path : Path) : State → Nat → List (Bytes × FileKind) →
+def enterAll (config : Config) (index : Index) (path : Path) : State → Nat → List (Bytes × FileKind) →
     State × List (Dirent × Option Attr)
   | state, _, [] => (state, [])
   | state, next, (name, kind) :: rest =>
-    match attrAt index (path ++ [name]) with
+    match attrAtFor config index (path ++ [name]) with
     | some attr =>
-      ((enterAll index path (enter state (path ++ [name])).1 (next + 1) rest).1,
+      ((enterAll config index path (enter state (path ++ [name])).1 (next + 1) rest).1,
         (⟨(enter state (path ++ [name])).2, next, kind, name⟩, some attr) ::
-          (enterAll index path (enter state (path ++ [name])).1 (next + 1) rest).2)
+          (enterAll config index path (enter state (path ++ [name])).1 (next + 1) rest).2)
     | none =>
-      ((enterAll index path state (next + 1) rest).1,
-        (⟨unknownIno, next, kind, name⟩, none) :: (enterAll index path state (next + 1) rest).2)
+      ((enterAll config index path state (next + 1) rest).1,
+        (⟨unknownIno, next, kind, name⟩, none) :: (enterAll config index path state (next + 1) rest).2)
 
 /-- Handles one request. -/
 def step (index : Index) (config : Config) (env : Env) (state : State) : Request → State × Reply
@@ -524,7 +557,7 @@ def step (index : Index) (config : Config) (env : Env) (state : State) : Request
       match listAt index path with
       | none => (state, .error .notDirectory)
       | some _ =>
-        match attrAt index (path ++ [name]) with
+        match attrAtFor config index (path ++ [name]) with
         | none => (state, .error .absent)
         | some attr =>
           ((enter state (path ++ [name])).1, .entry (enter state (path ++ [name])).2 attr (timeout config.mode))
@@ -535,7 +568,7 @@ def step (index : Index) (config : Config) (env : Env) (state : State) : Request
     match state.path ino with
     | none => (state, .error .stale)
     | some path =>
-      match attrAt index path with
+      match attrAtFor config index path with
       | none => (state, .error .io)
       | some attr => (state, .attr ino attr (timeout config.mode))
   | .readlink ino =>
@@ -573,8 +606,8 @@ def step (index : Index) (config : Config) (env : Env) (state : State) : Request
         | some listing =>
           if page direntPlusCost listing offset size = [] ∧ offset < listing.length then (state, .error .invalid)
           else
-            ((enterAll index path state (offset + 1) (page direntPlusCost listing offset size)).1,
-              .entriesPlus (enterAll index path state (offset + 1) (page direntPlusCost listing offset size)).2
+            ((enterAll config index path state (offset + 1) (page direntPlusCost listing offset size)).1,
+              .entriesPlus (enterAll config index path state (offset + 1) (page direntPlusCost listing offset size)).2
                 (timeout config.mode))
       else (state, .error .badHandle)
   | .releasedir ino handle =>

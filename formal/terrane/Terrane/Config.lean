@@ -664,10 +664,12 @@ def catalogTimingProblems : Option Collect.Catalog.CatalogTiming → List Proble
      else [.catalogGraceTooShort])
 
 /-- Whether one endorsement quorum rule is valid: non-empty valid UTF-8
-`labelKey` and `labelValue`, distinct 32-byte Ed25519 `authorizedEndorsers`,
-and `0 < threshold ≤ authorizedEndorsers.length`. -/
+protocol name `labelKey`, `0x00`-free valid UTF-8 `labelValue` (matching
+`Provenance.Labels`, `Format.Token`, and `Cli.provenance?`, permitting values
+like `"ci/release"` or `"org/repo"`), distinct 32-byte Ed25519
+`authorizedEndorsers`, and `0 < threshold ≤ authorizedEndorsers.length`. -/
 def quorumRuleValid (r : QuorumRuleConfig) : Bool :=
-  validUtf8Name r.labelKey && validUtf8Name r.labelValue &&
+  validUtf8Name r.labelKey && validUtf8 r.labelValue && !r.labelValue.contains 0x00 &&
     r.authorizedEndorsers.all (fun k => k.length == 32) &&
     decide r.authorizedEndorsers.Nodup &&
     decide (0 < r.threshold) &&

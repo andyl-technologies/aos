@@ -43,8 +43,9 @@ the bytes should have and their length. The sealer runs these steps in order
    measured id and length equal the claim; `link` never replaces a name, and
    if the name exists the other copy won and this sealer also reports
    success;
-8. fsync the directory, and only then report success;
-9. unlink the staging name.
+8. fsync the directory;
+9. unlink the staging name, and only then report success (`System.apply .record`
+   expects the staging entry to be unlinked, matching `Inv.stagingCoupled`).
 
 The sealer never trusts the claim: the name it links is the name it measured.
 The model lets any sealer take any step on any staging file at any time, and

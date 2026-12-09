@@ -1,0 +1,34 @@
+{
+  "catalogWildcardGrant": true,
+  "domain": "public",
+  "freshness": "strict",
+  "l1Records": [],
+  "maxAge": 120,
+  "minFreshness": 300,
+  "now": 1000,
+  "op": "authorizedSelect",
+  "queryKey": "pkg-a",
+  "queryNs": "a/b",
+  "tiers": [
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "hydra-ci",
+      "priority": 10,
+      "requiredLabels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "hydra"
+        }
+      ]
+    }
+  ],
+  "tokenProvenanceCaveat": [
+    {
+      "qualifiedKey": "origin.builder",
+      "value": "hydra"
+    }
+  ],
+  "walEntryNs": "a/b"
+}

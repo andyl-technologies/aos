@@ -20,6 +20,13 @@
                   {
                     "node": {
                       "type": "file",
+                      "contents": "res-missing-leaf"
+                    },
+                    "name": "4d3afd921f14fdb8ddb4001a271abd518f5ec3a1b27950813ea01d288d590a29"
+                  },
+                  {
+                    "node": {
+                      "type": "file",
                       "contents": "res-file-leaf"
                     },
                     "name": "88e7a7617c241f30412b14e4825a94a3c4a4eb7c3692f5b577608414b3bd14bc"
@@ -67,6 +74,13 @@
                       "contents": "elf-binary-not-a-directory"
                     },
                     "name": "c13a29e06bc8fd082a1b865706f2ce628a0b83eadbcbc8a695541c77791d5824"
+                  },
+                  {
+                    "node": {
+                      "type": "file",
+                      "contents": "valid-dir-missing-leaf"
+                    },
+                    "name": "f78b4cf4b6995655308c3e0f00ce183a84522dc2775a6999eb418ce70c6679cf"
                   }
                 ]
               },
@@ -86,6 +100,14 @@
     {
       "verb": "read",
       "result": "res-file-leaf"
+    },
+    {
+      "written": true,
+      "verb": "commit"
+    },
+    {
+      "verb": "read",
+      "result": null
     },
     {
       "written": true,

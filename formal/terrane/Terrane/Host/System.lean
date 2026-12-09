@@ -17,7 +17,8 @@ root helper sets up before either program runs.
 * **Seal and record.** The cache reserves space, reassembles the file from
   verified chunks, and hands the sealer a descriptor and a claim. The sealer
   runs its procedure (`Op.sealer`). When it reports success, which it does
-  only after the directory fsync, the cache records the entry and settles
+  only after the directory fsync and unlinking the staging name (matching
+  `Inv.stagingCoupled`), the cache records the entry and settles
   the reservation to the file's measured size (`Op.record`). Between the
   link and the record the name is in `sealed/` with no entry; that is the
   only way such a name arises in normal running (`sealed_origin`).
@@ -165,8 +166,8 @@ namespace Terrane.Host.System
 `terrane-seal` has no network access and serves only these four verbs. -/
 inductive SealerVerb where
   /-- `Seal`: receive a read-only file descriptor (`SCM_RIGHTS`) and claim
-  `(fileId, length)`, run the 9-step sealing procedure, and reply after
-  `fsyncDir`. -/
+  `(fileId, length)`, run the 9-step sealing procedure (through `fsyncDir` and
+  unlinking the staging name), and only then reply success. -/
   | seal
   /-- `RenameToPending`: atomically rename `sealed/<aa>/<hex>` to
   `pending/<hex>`. -/
