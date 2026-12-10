@@ -109,6 +109,11 @@ pub(crate) fn invalidates_browse_directory(method: &str, path: &str) -> bool {
         "Search",
         "Resolve",
         "Preview",
+        "Explain",
+        "Compare",
+        "Test",
+        "Validate",
+        "Watch",
         "WhoAmI",
         "GitLog",
         "GitDiff",
@@ -319,6 +324,10 @@ fn request_kind(path: &str, body: Option<&[u8]>) -> RequestShardKind {
         || path.contains(".PackageService/")
         || path.contains(".ChannelService/")
         || path.contains(".ImageService/")
+        || path.contains(".DocumentationService/")
+        || path.contains(".AssessmentService/")
+        || path.contains(".ScanService/")
+        || path.contains(".AbilityDeploymentService/")
     {
         return RequestShardKind::Registry;
     }
@@ -344,17 +353,18 @@ fn request_kind(path: &str, body: Option<&[u8]>) -> RequestShardKind {
     }
     if path.contains(".TopologyService/") {
         if let Some(body) = body
-            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
-                if json_has_any_key(&value, &["cache", "cacheId", "cacheSlug"]) {
-                    return RequestShardKind::Cache;
-                }
-                if json_has_any_key(
-                    &value,
-                    &["registry", "registryId", "registrySlug", "publicationId"],
-                ) {
-                    return RequestShardKind::Registry;
-                }
+            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(body)
+        {
+            if json_has_any_key(&value, &["cache", "cacheId", "cacheSlug"]) {
+                return RequestShardKind::Cache;
             }
+            if json_has_any_key(
+                &value,
+                &["registry", "registryId", "registrySlug", "publicationId"],
+            ) {
+                return RequestShardKind::Registry;
+            }
+        }
         return RequestShardKind::Tenant;
     }
     if !is_connect_path(path) && path != "/" && !path.starts_with("/_") {
@@ -371,14 +381,16 @@ fn resource_key_from_path(kind: RequestShardKind, path: &str) -> Option<String> 
         "BinaryCacheService/UploadPart/",
     ] {
         if let Some(rest) = path.split_once(marker).map(|(_, rest)| rest)
-            && let Some(identity) = rest.split('/').find(|part| !part.is_empty()) {
-                return Some(format!("path-id:{identity}"));
-            }
+            && let Some(identity) = rest.split('/').find(|part| !part.is_empty())
+        {
+            return Some(format!("path-id:{identity}"));
+        }
     }
     if kind == RequestShardKind::Registry
-        && let Some(slug) = browse_registry_slug(path) {
-            return Some(format!("registry:{slug}"));
-        }
+        && let Some(slug) = browse_registry_slug(path)
+    {
+        return Some(format!("registry:{slug}"));
+    }
     None
 }
 
@@ -452,9 +464,10 @@ fn find_json_string(
         serde_json::Value::Object(fields) => {
             for candidate in candidates {
                 if let Some(value) = fields.get(*candidate).and_then(serde_json::Value::as_str)
-                    && !value.is_empty() {
-                        return Some(format!("{candidate}:{value}"));
-                    }
+                    && !value.is_empty()
+                {
+                    return Some(format!("{candidate}:{value}"));
+                }
             }
             fields
                 .values()
@@ -482,6 +495,11 @@ fn request_is_read_only(method: &str, path: &str) -> bool {
         "Search",
         "Resolve",
         "Preview",
+        "Explain",
+        "Compare",
+        "Test",
+        "Validate",
+        "Watch",
         "WhoAmI",
         "GitLog",
         "GitDiff",
@@ -828,6 +846,10 @@ mod tests {
             ("PackageService", RequestShardKind::Registry),
             ("ChannelService", RequestShardKind::Registry),
             ("ImageService", RequestShardKind::Registry),
+            ("DocumentationService", RequestShardKind::Registry),
+            ("AssessmentService", RequestShardKind::Registry),
+            ("ScanService", RequestShardKind::Registry),
+            ("AbilityDeploymentService", RequestShardKind::Registry),
             ("PublishService", RequestShardKind::Registry),
             ("GitService", RequestShardKind::Registry),
             ("ContainerService", RequestShardKind::Control),
@@ -895,6 +917,25 @@ mod tests {
             );
             assert_eq!(classified.kind, RequestShardKind::Control, "{method}");
             assert!(!classified.resource_specific, "{method}");
+        }
+    }
+
+    #[test]
+    fn read_only_prefixes_include_explain_compare_test_validate_and_watch() {
+        for method in [
+            "ExplainPolicy",
+            "ComparePackageDocumentation",
+            "TestWebhook",
+            "ValidateConfig",
+            "WatchOperation",
+        ] {
+            let path = format!("/aos.hub.v1.DocumentationService/{method}");
+            let classified = classify_request("POST", &path, "hub.example", None);
+            assert!(classified.read_only, "{method} should be read_only");
+            assert!(
+                !invalidates_browse_directory("POST", &path),
+                "{method} should not invalidate browse directory"
+            );
         }
     }
 }

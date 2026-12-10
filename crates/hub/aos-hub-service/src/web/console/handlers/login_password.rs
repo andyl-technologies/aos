@@ -5,16 +5,17 @@ use anyhow::Context as _;
 use aos_hub_db::db::{EnforcedSsoProvider, SessionAuthentication};
 use aos_hub_model::auth::session::set_cookie_header;
 use axum::extract::{Form, Query};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
 
 use crate::web::console::ports::ConsoleDeps;
 use crate::web::console_render as console;
+use crate::web::session::resolve_session_from_headers;
 
 use super::passkeys::passkey_html_response;
 use super::session::{
-    effective_session_lifetime, internal, password_login_enabled, resolved_client_ip,
-    too_many_requests, urlencode, RequestStart,
+    RequestStart, auth_html_response, effective_session_lifetime, internal, password_login_enabled,
+    resolved_client_ip, too_many_requests, urlencode,
 };
 
 /// `GET /login` — the email-first login form, plus the passkey sign-in button.
@@ -44,6 +45,7 @@ pub(crate) async fn login_form(
             password_login_enabled: pw_enabled,
             magic_mode,
             email_prefill,
+            session: console::SessionIndicator::default(),
         },
         started,
     );
@@ -94,18 +96,24 @@ async fn login_submit_inner(
     let magic_mode = form.mode.as_deref() == Some("magic");
     if email.is_empty() || !email.contains('@') {
         let pw_enabled = password_login_enabled(&deps).await;
-        return Ok(Html(console::login_page(
+        let nonce = crate::auth::webauthn::new_challenge();
+        let session = match resolve_session_from_headers(&deps.db, &headers).await {
+            Ok(Some(resolved)) => console::SessionIndicator::signed_in(resolved.email),
+            _ => console::SessionIndicator::anonymous(),
+        };
+        let html = console::login_page(
             &console::LoginPageOptions {
                 error: Some("Enter a valid email address."),
-                passkey_nonce: None,
+                passkey_nonce: Some(&nonce),
                 next,
                 password_login_enabled: pw_enabled,
                 magic_mode,
                 email_prefill: None,
+                session,
             },
             started,
-        ))
-        .into_response());
+        );
+        return Ok(passkey_html_response(html, &nonce));
     }
     // Rate-limit magic-link issuance on both the target email and the source IP.
     let now = aos_hub_model::clock::now_unix_secs();
@@ -136,10 +144,10 @@ async fn login_submit_inner(
             return Ok(Redirect::to(&start).into_response());
         }
         if !magic_mode {
-            return Ok(Html(console::login_sso_page(
-                &email, &org_slug, &start, next, started,
-            ))
-            .into_response());
+            return Ok(auth_html_response(
+                StatusCode::OK,
+                console::login_sso_page(&email, &org_slug, &start, next, started),
+            ));
         }
     }
     let secret = deps.db.create_magic_link(&email).await?;
@@ -157,7 +165,10 @@ async fn login_submit_inner(
         tracing::warn!(error = %format!("{err:#}"), "magic link delivery failed");
     }
     let dev_link = deps.dev.then_some(link.as_str());
-    Ok(Html(console::login_sent_page(&email, dev_link, started)).into_response())
+    Ok(auth_html_response(
+        StatusCode::OK,
+        console::login_sent_page(&email, dev_link, started),
+    ))
 }
 
 /// `POST /login/password` body: the email and password to authenticate.
@@ -190,40 +201,48 @@ async fn login_password_inner(
     let email = form.email.trim().to_lowercase();
     let next = safe_return_path(form.next.as_deref());
     let pw_enabled = password_login_enabled(&deps).await;
+    let session = match resolve_session_from_headers(&deps.db, &headers).await {
+        Ok(Some(resolved)) => console::SessionIndicator::signed_in(resolved.email),
+        _ => console::SessionIndicator::anonymous(),
+    };
     // The single generic failure render, used for every rejection path so the
     // endpoint is not an account-existence oracle.
     let invalid = || {
-        Html(console::login_page(
+        let nonce = crate::auth::webauthn::new_challenge();
+        let html = console::login_page(
             &console::LoginPageOptions {
                 error: Some("Invalid email or password."),
-                passkey_nonce: None,
+                passkey_nonce: Some(&nonce),
                 next,
                 password_login_enabled: pw_enabled,
                 magic_mode: false,
                 email_prefill: None,
+                session: session.clone(),
             },
             started,
-        ))
-        .into_response()
+        );
+        passkey_html_response(html, &nonce)
     };
     if email.is_empty() || !email.contains('@') || form.password.is_empty() {
         return Ok(invalid());
     }
     if !pw_enabled {
-        return Ok(Html(console::login_page(
+        let nonce = crate::auth::webauthn::new_challenge();
+        let html = console::login_page(
             &console::LoginPageOptions {
                 error: Some(
                     "Password login is disabled on this instance. Use SSO or a magic link.",
                 ),
-                passkey_nonce: None,
+                passkey_nonce: Some(&nonce),
                 next,
                 password_login_enabled: false,
                 magic_mode: false,
                 email_prefill: None,
+                session,
             },
             started,
-        ))
-        .into_response());
+        );
+        return Ok(passkey_html_response(html, &nonce));
     }
     // Rate-limit on both the target email and the source IP before doing the
     // (deliberately expensive) Argon2 verify, so a spray cannot burn CPU.

@@ -1,12 +1,12 @@
 //! OAuth 2.0 device authorization, token exchange, and refresh-token revocation handlers.
 
-use axum::extract::Form;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
 use axum::Json;
+use axum::extract::Form;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 
 use crate::web::console::ports::ConsoleDeps;
-use aos_hub_model::domain::{iam, Role, Scope};
+use aos_hub_model::domain::{Role, Scope, iam};
 
 use super::session::{internal, resolved_client_ip};
 
@@ -336,13 +336,17 @@ pub(crate) async fn oauth_revoke(
     headers: HeaderMap,
     Form(form): Form<OAuthRevokeForm>,
 ) -> Response {
-    if form.client_id.as_deref() != Some(CLI_CLIENT_ID)
-        || form.token_type_hint.as_deref() != Some("refresh_token")
-    {
+    // RFC 7009 §2.1: `token_type_hint` is optional; when provided, only
+    // refresh tokens are revocable here.
+    let valid_hint = matches!(
+        form.token_type_hint.as_deref(),
+        None | Some("") | Some("refresh_token")
+    );
+    if form.client_id.as_deref() != Some(CLI_CLIENT_ID) || !valid_hint {
         return oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_request",
-            "client_id and refresh_token token_type_hint are required",
+            "client_id must identify the AOS CLI and token_type_hint, if set, must be refresh_token",
         );
     }
     if let Some(response) =

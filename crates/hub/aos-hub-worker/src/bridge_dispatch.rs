@@ -9,13 +9,35 @@
 use std::future::Future;
 
 use axum::body::{Body, Bytes};
+use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, Method, Uri};
 use axum::response::{IntoResponse, Response};
 use tower::ServiceExt;
 
 use aos_hub_service::service::RpcService;
-use aos_hub_service::web::console::dispatch_nested;
 use aos_hub_service::web::console::ConsoleDeps;
+use aos_hub_service::web::console::dispatch_nested;
+
+/// Stamps the first-party security headers onto every Worker response.
+///
+/// Mirrors the native server's outer security-headers middleware: honors any
+/// handler-set `Content-Security-Policy` (such as passkey nonce CSPs or
+/// producer `sandbox` CSPs) while setting the strict default everywhere else,
+/// and unconditionally enforces `X-Content-Type-Options: nosniff` and
+/// `X-Frame-Options: DENY`.
+#[must_use]
+pub(crate) fn stamp_security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("default-src 'self'; frame-ancestors 'none'"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    response
+}
 
 /// Classifies a potentially streaming upload without reading its body.
 ///
@@ -108,7 +130,7 @@ pub(crate) async fn dispatch_converted_request(
 ) -> ConvertedDispatch {
     let request = match aos_hub_service::connect::rewrite_for_route(svc, request).await {
         Ok(request) => request,
-        Err(response) => return ConvertedDispatch::Response(response),
+        Err(response) => return ConvertedDispatch::Response(stamp_security_headers(response)),
     };
 
     // Request shards outlive settings writes made in other isolates. Refresh
@@ -135,15 +157,15 @@ pub(crate) async fn dispatch_converted_request(
             Err(error) => {
                 tracing::warn!(error = %error, "loading site presentation");
                 if browser_page {
-                    return ConvertedDispatch::Response(
+                    return ConvertedDispatch::Response(stamp_security_headers(
                         aos_hub_service::web::status_pages::unavailable(
                             "We could not load the settings for this page. Please try again later.",
                         ),
-                    );
+                    ));
                 }
-                return ConvertedDispatch::Response(
+                return ConvertedDispatch::Response(stamp_security_headers(
                     axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                );
+                ));
             }
         }
     }
@@ -162,14 +184,14 @@ pub(crate) async fn dispatch_converted_request(
         match nested {
             Err(error) => return ConvertedDispatch::PayloadTooLarge(error),
             Ok(NestedDispatch::Handled(response)) => {
-                return ConvertedDispatch::Response(response);
+                return ConvertedDispatch::Response(stamp_security_headers(response));
             }
             Ok(NestedDispatch::Forward(request)) => request,
         }
     };
 
     match router.oneshot(request).await {
-        Ok(response) => ConvertedDispatch::Response(response),
+        Ok(response) => ConvertedDispatch::Response(stamp_security_headers(response)),
         Err(error) => match error {},
     }
 }
@@ -183,10 +205,10 @@ mod tests {
     use aos_hub_service::reindex::Reindexer;
     use aos_hub_service::surface_write::SurfaceWriteProvider;
     use aos_hub_service::topology_probe::DatabaseTopologyProbeScheduler;
-    use aos_hub_service::web::console::console_router;
-    use aos_hub_service::web::console::route_manifest;
     use aos_hub_service::web::console::ConsoleRouteMatched;
     use aos_hub_service::web::console::RouteMethods;
+    use aos_hub_service::web::console::console_router;
+    use aos_hub_service::web::console::route_manifest;
     use axum::http::StatusCode;
     use tokio::sync::Mutex;
 
@@ -677,9 +699,10 @@ mod tests {
             .plan
             .unwrap();
         assert_eq!(plan.effects.len(), 6);
-        assert!(plan
-            .effects
-            .contains(&"Site title: AOS Hub (default) → \"Example <Hub>\"".to_string()));
+        assert!(
+            plan.effects
+                .contains(&"Site title: AOS Hub (default) → \"Example <Hub>\"".to_string())
+        );
         assert_eq!(
             db.instance_settings().await.unwrap().site_title,
             None,
@@ -1355,5 +1378,52 @@ mod tests {
             Some("Cached Edge Hub Title")
         );
         assert!(kv.get("cfg:instance").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn worker_dispatch_stamps_security_headers_and_preserves_handler_csp() {
+        let _presentation = SITE_PRESENTATION.lock().await;
+
+        let db = Arc::new(aos_hub_db::db::Database::open_in_memory().await.unwrap());
+        let state = Arc::new(
+            aos_hub_native::server::AppState::new(
+                Arc::clone(&db),
+                "http://worker.test".to_string(),
+            )
+            .await,
+        );
+        let svc = worker_rpc_service(&state);
+        let deps = aos_hub_native::server::console_deps_for_worker_test(&state);
+        let router = console_router(deps.clone());
+
+        let login = worker_console_request(
+            router.clone(),
+            &svc,
+            deps.clone(),
+            converted_request(Method::GET, "/login"),
+        )
+        .await;
+        assert_eq!(login.status(), StatusCode::OK);
+        let login_csp = login.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(login_csp.contains("frame-ancestors 'none'"), "{login_csp}");
+        assert!(login_csp.contains("'nonce-"), "{login_csp}");
+        assert_eq!(login.headers()[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(login.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+
+        let api_404 = worker_console_request(
+            router,
+            &svc,
+            deps,
+            converted_request(Method::GET, "/missing-path"),
+        )
+        .await;
+        assert_eq!(
+            api_404.headers()[header::CONTENT_SECURITY_POLICY],
+            "default-src 'self'; frame-ancestors 'none'"
+        );
+        assert_eq!(api_404.headers()[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(api_404.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
 }

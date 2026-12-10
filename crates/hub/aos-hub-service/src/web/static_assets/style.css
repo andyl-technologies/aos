@@ -92,6 +92,18 @@ body {
 }
 .skip-link:focus { transform: translateY(0); }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
 p { margin: 0.7rem 0; }
 
 a { color: var(--link); text-decoration: none; }
@@ -457,6 +469,40 @@ tbody tr:hover > td { background: var(--surface); }
 .hash-copy.copied { color: var(--ok); }
 .hash-copy.copied .hash-copy-icon { display: none; }
 .hash-copy.copied .hash-copy-done { display: block; }
+/* Text copy buttons reuse `.hash-copy` for progressive visibility, but must
+ * render as rectangular controls rather than overflowing the 1.35rem circle. */
+.hash-copy.copy-btn {
+  width: auto;
+  height: auto;
+  margin-left: 0;
+  padding: 0.45rem 0.75rem;
+  border: 1px solid var(--rule-strong);
+  border-radius: 3px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 0.85rem;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.hash-controls-ready .hash-copy.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.hash-copy.copy-btn:hover {
+  border-color: var(--accent);
+  background: var(--surface);
+  color: var(--ink);
+}
+.hash-copy.copy-btn:focus-visible {
+  border: 1px solid var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.hash-copy.copy-btn.copied {
+  border-color: var(--ok);
+  color: var(--ok);
+}
 
 /* Bindings — a compact stacked list, not a 4-column table: a long
  * object-store endpoint URL gets the full content width to wrap into rather
@@ -1227,14 +1273,15 @@ form.console label {
   max-width: 42rem;
 }
 /* The submit row of a stacked (block) console form is a distinct action region:
- * clearly separated from the fields above. Inline action forms (delete/role/GC,
- * style="display:inline") are excluded so their buttons stay compact in place. */
-form.console:not([style]) > button { margin-top: 1.5rem; }
+ * clearly separated from the fields above. Inline action forms (`.inline-action`
+ * or legacy inline style) are excluded so their buttons stay compact in place. */
+form.console.inline-action { display: inline; margin: 0; }
+form.console:not([style]):not(.inline-action) > button { margin-top: 1.5rem; }
 /* In a label-grid form, align the submit with the control column — not the label
  * column — so it reads as the action for the inputs (the horizontal-form
  * convention). Only forms that actually have a label grid are indented, so a
  * button-only form (e.g. "sign out everywhere") isn't pushed off to the right. */
-form.console:not([style]):has(label) > button {
+form.console:not([style]):not(.inline-action):has(label) > button {
   margin-left: calc(var(--form-label-col) + var(--form-col-gap));
 }
 /* The control fills the second column (any text-like input, select, textarea). */
@@ -1923,6 +1970,10 @@ label.inline {
 @media (max-width: 40rem) {
   .release-selector .release-jump { width: 100%; }
   .release-jump input[type=search] { width: 100%; }
+  form.console label { grid-template-columns: 1fr; }
+  form.console label > span.dim,
+  form.console label > .hint { grid-column: 1; }
+  form.console:not([style]):not(.inline-action):has(label) > button { margin-left: 0; }
 }
 .release-suggest .release-suggest-channel { font-weight: 600; }
 .release-link { font-size: .85rem; }
@@ -1931,10 +1982,12 @@ label.inline {
 .support-tile { display: flex; flex-direction: column; gap: .15rem; min-width: 11rem; padding: .7rem .9rem; border: 1px solid var(--rule); border-top: 3px solid var(--rule); text-decoration: none; color: var(--ink); }
 .support-tile:hover { border-color: var(--ink); text-decoration: none; }
 .support-tile.supported { border-top-color: var(--ok); }
+.support-tile.ending { border-top-color: var(--warn); }
 .support-train { font-size: .75rem; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); }
 .support-tile strong { font-size: 1.1rem; }
 .support-state, .support-channels { font-size: .8rem; color: var(--dim); }
 .support-tile.supported .support-state { color: var(--ok); }
+.support-tile.ending .support-state { color: var(--warn); }
 .release-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin: 0 0 .6rem; }
 .release-filter label { display: flex; align-items: center; gap: .4rem; }
 .release-directory .table-scroll table { width: 100%; min-width: 0; }

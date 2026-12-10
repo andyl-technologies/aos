@@ -567,6 +567,14 @@ fn delivery_browse_paths_admit_reads_but_not_management() {
         Some("docs")
     );
     assert_eq!(
+        public_browse_delivery_path("/acme/main/-/abilities"),
+        Some("abilities")
+    );
+    assert_eq!(
+        public_browse_delivery_path("/acme/main/-/containers/repository"),
+        Some("containers/repository")
+    );
+    assert_eq!(
         public_browse_delivery_path("/acme/project/main/-/api/v1/packages"),
         Some("api/v1/packages")
     );
@@ -574,6 +582,21 @@ fn delivery_browse_paths_admit_reads_but_not_management() {
         public_browse_delivery_path("/acme/main/-/settings/routes"),
         None
     );
+}
+
+#[test]
+fn redirect_segment_encoding_rejects_control_bytes_and_encodes_non_ascii() {
+    use super::browse_routes::encode_redirect_segment;
+
+    assert_eq!(encode_redirect_segment("acme").as_deref(), Some("acme"));
+    assert_eq!(
+        encode_redirect_segment("caf\u{00e9}").as_deref(),
+        Some("caf%C3%A9")
+    );
+    assert_eq!(encode_redirect_segment(""), None);
+    assert_eq!(encode_redirect_segment(".."), None);
+    assert_eq!(encode_redirect_segment("bad\r\nheader"), None);
+    assert_eq!(encode_redirect_segment("bad\\path"), None);
 }
 
 #[test]
