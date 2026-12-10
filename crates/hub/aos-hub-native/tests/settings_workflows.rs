@@ -16,9 +16,9 @@ use aos_hub_native::db::{
     GatewayRevisionSpec, GrantResource,
 };
 use aos_hub_native::domain::{Permission, Principal, Scope};
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use tower::ServiceExt as _;
 
 /// Uses a deterministic signing key for Connect authentication fixtures.
@@ -170,7 +170,7 @@ async fn scoped_gateway_selector_requires_current_active_grants() {
         &owner_scope,
         Some(owner_id),
         "http",
-        &EndpointHostInput::Ipv4([127, 0, 0, 1]),
+        &EndpointHostInput::Ipv4([93, 184, 216, 10]),
         8443,
         "instance:public",
         &EndpointRevisionSpec {

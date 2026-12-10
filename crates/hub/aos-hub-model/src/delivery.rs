@@ -353,7 +353,11 @@ fn is_registry_git_path(path: &str) -> bool {
         || path.starts_with("releases/")
         || path == "channels"
         || path.starts_with("channels/")
+        || path == "images"
+        || path.starts_with("images/")
+        || path == "tuf"
         || path.starts_with("tuf/")
+        || path == "publication-receipts"
         || path.starts_with("publication-receipts/")
 }
 
@@ -668,6 +672,40 @@ mod tests {
             classify_capability(DeliverySurfaceKind::BinaryCache, "nested/x.narinfo"),
             DeliveryCapability::Web
         );
+        // Signed images and bare machine-namespace roots are classified consistently.
+        for path in [
+            "info",
+            "objects",
+            "releases",
+            "channels",
+            "images",
+            "images/aos-server.qcow2",
+            "tuf",
+            "publication-receipts",
+        ] {
+            assert_eq!(
+                classify_capability(DeliverySurfaceKind::Registry, path),
+                DeliveryCapability::Git,
+                "registry path {path}"
+            );
+            assert_eq!(
+                classify_capability(DeliverySurfaceKind::BinaryCache, path),
+                DeliveryCapability::Web,
+                "binary cache path {path}"
+            );
+        }
+        for path in ["nix-cache-info", "query-paths", "nar", "nar/a.nar.zst"] {
+            assert_eq!(
+                classify_capability(DeliverySurfaceKind::Registry, path),
+                DeliveryCapability::NixCache,
+                "registry nix path {path}"
+            );
+            assert_eq!(
+                classify_capability(DeliverySurfaceKind::BinaryCache, path),
+                DeliveryCapability::NixCache,
+                "cache nix path {path}"
+            );
+        }
     }
 
     #[test]

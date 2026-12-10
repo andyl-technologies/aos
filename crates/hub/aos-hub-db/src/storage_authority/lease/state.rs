@@ -2,7 +2,7 @@
 
 use std::future::Future;
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::wire::{contains, digest, key, prefix};
@@ -10,10 +10,10 @@ use super::{
     EpochLeasePayload, EpochLeaseSigningKey, EpochLeaseVerifier, LeaseCohort, LeaseEffect,
     LeaseInteger, LeaseTimingProfile,
 };
-use crate::storage_authority::canonical_digest;
-use crate::storage_authority::control::StorageAuthorityPublication;
 use crate::storage_authority::CreatePhysicalStorageAuthority;
 use crate::storage_authority::StorageAuthorityAdmissionState;
+use crate::storage_authority::canonical_digest;
+use crate::storage_authority::control::StorageAuthorityPublication;
 
 /// Trusted adapter observation with an explicitly qualified uncertainty bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,15 +50,55 @@ impl LeaseClock {
     }
 }
 
+/// Default positive dispatch-pause margin (in seconds) required past the
+/// largest issued lease expiry before re-admission is allowed.
+///
+/// Covers bounded post-check pauses between an executor's expiry check and
+/// actual provider I/O dispatch so a newly admitted epoch cannot overlap an
+/// in-flight request authorized under a revoked epoch.
+pub const DEFAULT_DISPATCH_PAUSE_SECS: i64 = 5;
+
+fn default_dispatch_pause_secs() -> i64 {
+    DEFAULT_DISPATCH_PAUSE_SECS
+}
+
 /// Explicit bounded-revocation policy, distinct from immediate BeginDispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoundedLeaseRevocationPolicy {
     /// Caller-reviewed exact timing profile.
     pub timing_profile: LeaseTimingProfile,
+    /// Explicit positive dispatch-pause margin (in seconds) added to the
+    /// largest issued lease expiry before re-admission cutoff is reached.
+    #[serde(default = "default_dispatch_pause_secs")]
+    pub dispatch_pause_secs: i64,
 }
 
 impl BoundedLeaseRevocationPolicy {
+    /// Constructs a bounded revocation policy using
+    /// [`DEFAULT_DISPATCH_PAUSE_SECS`].
+    #[must_use]
+    pub const fn new(timing_profile: LeaseTimingProfile) -> Self {
+        Self {
+            timing_profile,
+            dispatch_pause_secs: DEFAULT_DISPATCH_PAUSE_SECS,
+        }
+    }
+
+    /// Validates the timing profile and positive dispatch-pause margin.
+    ///
+    /// # Errors
+    /// Returns an error if the timing profile is malformed or if
+    /// `dispatch_pause_secs` is not strictly positive.
+    pub fn validate(&self) -> Result<()> {
+        self.timing_profile.validate()?;
+        ensure!(
+            self.dispatch_pause_secs > 0,
+            "dispatch_pause_secs must be strictly positive"
+        );
+        Ok(())
+    }
+
     /// Tests only closure of the old lease admission window.
     ///
     /// A true result proves neither provider drain nor safe receipt retirement.
@@ -67,16 +107,22 @@ impl BoundedLeaseRevocationPolicy {
     /// Caller persists the returned observation floor before acting on it.
     ///
     /// # Errors
-    /// Returns an error for unqualified, rolled-back or overflowing time.
+    /// Returns an error for unqualified, rolled-back, non-positive-margin, or
+    /// overflowing time.
     pub fn admission_cutoff(
         &self,
         largest_issued_expiry: LeaseInteger,
         clock_floor: LeaseInteger,
         clock: LeaseClock,
     ) -> Result<LeaseAdmissionCutoff> {
+        self.validate()?;
         let (earliest, _) = clock.bounds(&self.timing_profile, clock_floor)?;
+        let cutoff_at = largest_issued_expiry
+            .get()
+            .checked_add(self.dispatch_pause_secs)
+            .ok_or_else(|| anyhow::anyhow!("admission cutoff overflow"))?;
         Ok(LeaseAdmissionCutoff {
-            reached: earliest >= largest_issued_expiry.get(),
+            reached: earliest >= cutoff_at,
             next_clock_floor: LeaseInteger::new(clock.observed_at)?,
         })
     }
@@ -142,6 +188,7 @@ impl EpochLeaseIssuerJournal {
             publication.generation == 1 && publication.admission.expected_generation == 0,
             "used namespace requires retained issuer journal"
         );
+        policy.validate()?;
         clock.bounds(&policy.timing_profile, LeaseInteger::new(0)?)?;
         Ok(Self {
             authority: publication.authority.clone(),
@@ -172,7 +219,7 @@ impl EpochLeaseIssuerJournal {
         );
         digest(&self.admission_digest)?;
         digest(&self.publication_digest)?;
-        self.policy.timing_profile.validate()?;
+        self.policy.validate()?;
         ensure!(
             (self.last_sequence.get() == 0) == (self.largest_issued_expiry.get() == 0),
             "expiry without issuance history"

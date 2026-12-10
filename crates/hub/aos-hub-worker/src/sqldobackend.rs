@@ -38,15 +38,15 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use worker::{SqlStorage, SqlStorageValue, Storage};
 
-use aos_hub_db::backend::prepare;
-use aos_hub_db::backend::split_statements;
 use aos_hub_db::backend::Backend;
 use aos_hub_db::backend::CheckedStatement;
 use aos_hub_db::backend::Statement;
+use aos_hub_db::backend::prepare;
+use aos_hub_db::backend::split_statements;
 use aos_hub_db::db::HISTORICAL_SCHEMA_IDENTITY;
 use aos_hub_db::db::MIGRATIONS;
 use aos_hub_db::db::SCHEMA_IDENTITY;
@@ -382,6 +382,16 @@ async fn migrate_held(backend: &SqlDoBackend) -> Result<()> {
                 )
                 .await?;
         } else {
+            let stamped = backend
+                .execute(
+                    "UPDATE hub_schema_identity SET identity=?1",
+                    &[Value::Text(SCHEMA_IDENTITY.into())],
+                )
+                .await?;
+            anyhow::ensure!(
+                stamped == 1,
+                "forward HubDb serving identity did not settle"
+            );
             let updated = backend
                 .execute(
                     "UPDATE _do_migrations SET applied=?1 WHERE id=0 AND applied=?2",
@@ -408,14 +418,14 @@ async fn migrate_held(backend: &SqlDoBackend) -> Result<()> {
 async fn inspect_held(
     backend: &SqlDoBackend,
 ) -> Result<aos_hub_db::backend::schema_lineage::SchemaAdmission> {
-    use aos_hub_db::backend::schema_lineage::admit_sqlite;
-    use aos_hub_db::backend::schema_lineage::SqliteMigrationLedger;
-    use aos_hub_db::backend::schema_lineage::SqliteSchemaObject;
     use aos_hub_db::backend::schema_lineage::MAX_SCHEMA_BYTES;
     use aos_hub_db::backend::schema_lineage::MAX_SCHEMA_DEFINITION_BYTES;
     use aos_hub_db::backend::schema_lineage::MAX_SCHEMA_IDENTIFIER_BYTES;
     use aos_hub_db::backend::schema_lineage::MAX_SCHEMA_OBJECTS;
     use aos_hub_db::backend::schema_lineage::RESET_REQUIRED;
+    use aos_hub_db::backend::schema_lineage::SqliteMigrationLedger;
+    use aos_hub_db::backend::schema_lineage::SqliteSchemaObject;
+    use aos_hub_db::backend::schema_lineage::admit_sqlite;
 
     let totals = backend.query(
         "SELECT COUNT(*),COALESCE(SUM(length(CAST(type AS BLOB))+length(CAST(name AS BLOB))+length(CAST(tbl_name AS BLOB))+COALESCE(length(CAST(sql AS BLOB)),0)),0) FROM sqlite_schema",
@@ -475,7 +485,11 @@ async fn inspect_held(
             )
             .await?;
         anyhow::ensure!(
-            sizes.len() == 1 && sizes[0].get::<i64>(0)? == i64::try_from(SCHEMA_IDENTITY.len())?,
+            sizes.len() == 1
+                && (1..=i64::try_from(
+                    aos_hub_db::backend::schema_lineage::MAX_SCHEMA_IDENTITY_BYTES,
+                )?)
+                    .contains(&sizes[0].get::<i64>(0)?),
             "{RESET_REQUIRED}"
         );
         for row in backend

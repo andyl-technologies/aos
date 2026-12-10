@@ -25,8 +25,8 @@ async fn planned_project_create_and_delete_emit_one_atomic_history_chain() {
     assert_eq!(db.list_revisions(&create_id).await.unwrap().len(), 1);
 
     let stale_delete = uuid::Uuid::new_v4().to_string();
-    assert!(!db
-        .delete_project_at_version(
+    assert!(
+        !db.delete_project_at_version(
             org,
             project_id,
             2,
@@ -36,12 +36,13 @@ async fn planned_project_create_and_delete_emit_one_atomic_history_chain() {
             "owner@acme.test",
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     assert!(db.changeset(&stale_delete).await.unwrap().is_none());
 
     let delete_id = uuid::Uuid::new_v4().to_string();
-    assert!(db
-        .delete_project_at_version(
+    assert!(
+        db.delete_project_at_version(
             org,
             project_id,
             1,
@@ -51,7 +52,8 @@ async fn planned_project_create_and_delete_emit_one_atomic_history_chain() {
             "owner@acme.test",
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     assert!(db.project_by_path(org, "infra").await.unwrap().is_none());
     assert_eq!(db.list_revisions(&delete_id).await.unwrap().len(), 1);
     assert_eq!(db.materialize_topology_events().await.unwrap(), 2);
@@ -121,10 +123,11 @@ async fn deleted_co_owner_cannot_mask_the_last_live_human_owner() {
         .unwrap();
 
     assert!(db.delete_user(remaining).await.is_err());
-    assert!(db
-        .revoke_membership("user", remaining, &scope)
-        .await
-        .is_err());
+    assert!(
+        db.revoke_membership("user", remaining, &scope)
+            .await
+            .is_err()
+    );
     assert_eq!(owner_count(&db, &scope).await, 1);
 }
 
@@ -231,10 +234,11 @@ async fn sole_owner_delete_blocked_then_transfer_succeeds() {
     assert!(db.validate_token(&secret).await.unwrap().is_some());
     assert!(db.validate_session(&session).await.unwrap().is_some());
 
-    assert!(db
-        .transfer_org_ownership(org, alice, i64::MAX)
-        .await
-        .is_err());
+    assert!(
+        db.transfer_org_ownership(org, alice, i64::MAX)
+            .await
+            .is_err()
+    );
     assert_eq!(db.sole_owned_orgs(alice).await.unwrap(), vec!["acme"]);
 
     // Transfer ownership to Bob, then Alice is deletable.
@@ -248,9 +252,11 @@ async fn sole_owner_delete_blocked_then_transfer_succeeds() {
     let _ = token_id;
     // Bob now owns acme.
     let grants = db.effective_scopes(Principal::user(bob)).await.unwrap();
-    assert!(grants
-        .iter()
-        .any(|(s, r)| s.as_str() == org_scope && *r == Role::Owner));
+    assert!(
+        grants
+            .iter()
+            .any(|(s, r)| s.as_str() == org_scope && *r == Role::Owner)
+    );
 }
 
 #[tokio::test]
@@ -283,4 +289,197 @@ async fn create_org_initializes_quota_usage() {
         db.reserve_org_usage(org_id, 1, 1).await.unwrap(),
         "the initialized row accepts an atomic reservation"
     );
+}
+
+#[tokio::test]
+async fn create_org_from_plan_atomically_grants_founder_owner_and_rolls_back_if_deleted() {
+    use aos_hub_model::domain::{Principal, Role};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let founder = db.create_user("founder@acme.test", None).await.unwrap();
+
+    let org_id = db
+        .create_org_from_plan("atomic-org", "Atomic Org", "plan-atomic-1", Some(founder))
+        .await
+        .unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let grants = db.effective_scopes(Principal::user(founder)).await.unwrap();
+    assert!(
+        grants
+            .iter()
+            .any(|(scope, role)| scope.as_str() == org.stable_id && *role == Role::Owner),
+        "founder must receive owner membership atomically on org creation"
+    );
+
+    // If the founding user is deleted or absent, the entire batch rolls back
+    // and no ownerless organization is persisted.
+    let deleted_user = db.create_user("deleted@acme.test", None).await.unwrap();
+    assert!(db.delete_user(deleted_user).await.unwrap());
+    assert!(db
+        .create_org_from_plan(
+            "ghost-org",
+            "Ghost Org",
+            "plan-atomic-2",
+            Some(deleted_user),
+        )
+        .await
+        .is_err());
+    assert!(
+        db.org_by_slug_including_deleted("ghost-org")
+            .await
+            .unwrap()
+            .is_none(),
+        "failed founder grant must roll back org creation"
+    );
+}
+
+#[tokio::test]
+async fn soft_deleted_org_blocks_sole_owner_deletion_until_purged() {
+    let db = Database::open_in_memory().await.unwrap();
+    let alice = db.create_user("alice@softdel.test", None).await.unwrap();
+    let org_id = db
+        .create_org_from_plan("softdel-org", "Softdel Org", "plan-softdel", Some(alice))
+        .await
+        .unwrap();
+    let scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+
+    // Soft-delete the org with zero grace so it is still restorable until purged.
+    assert!(db.soft_delete_org(org_id, 0).await.unwrap());
+
+    // Alice is still sole owner while the org remains restorable.
+    assert_eq!(
+        db.sole_owned_orgs(alice).await.unwrap(),
+        vec!["softdel-org".to_string()]
+    );
+    assert!(
+        db.delete_user(alice).await.is_err(),
+        "deleting a soft-deleted org's sole owner must be refused"
+    );
+
+    // Restoring the org preserves Alice as its live human owner.
+    assert!(db.restore_org(org_id).await.unwrap());
+    assert_eq!(owner_count(&db, &scope).await, 1);
+
+    // After soft-deleting and hard-purging the org, Alice can be deleted.
+    assert!(db.soft_delete_org(org_id, 0).await.unwrap());
+    assert!(db.hard_purge_org(org_id, unix_now()).await.unwrap());
+    assert!(db.sole_owned_orgs(alice).await.unwrap().is_empty());
+    assert!(db.delete_user(alice).await.unwrap());
+}
+
+#[tokio::test]
+async fn owner_guard_version_bumps_on_upsert_soft_delete_and_restore() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("guard-bump", "Guard Bump").await.unwrap();
+    let scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+    let alice = db.create_user("alice@guard.test", None).await.unwrap();
+
+    async fn version_of(db: &Database, scope: &str) -> i64 {
+        db.scope_guard_versions(scope)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(key, _)| key == scope)
+            .unwrap()
+            .1
+    }
+
+    let v0 = version_of(&db, &scope).await;
+
+    // Granting 'owner' routes through `upsert_live_membership_role`.
+    db.grant_membership("user", alice, &scope, "owner")
+        .await
+        .unwrap();
+    let v1 = version_of(&db, &scope).await;
+    assert!(
+        v1 > v0,
+        "upsert_live_membership_role must bump owner_guard_version"
+    );
+
+    assert!(db.soft_delete_org(org_id, 3_600).await.unwrap());
+    let v2 = version_of(&db, &scope).await;
+    assert!(v2 > v1, "soft_delete_org must bump owner_guard_version");
+
+    assert!(db.restore_org(org_id).await.unwrap());
+    let v3 = version_of(&db, &scope).await;
+    assert!(v3 > v2, "restore_org must bump owner_guard_version");
+
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    assert!(db
+        .soft_delete_org_at_version(org_id, 3_600, org.resource_version, "plan-soft-delete")
+        .await
+        .unwrap());
+    let v4 = version_of(&db, &scope).await;
+    assert!(
+        v4 > v3,
+        "soft_delete_org_at_version must bump owner_guard_version"
+    );
+}
+
+#[tokio::test]
+async fn create_org_from_plan_for_owner_enforces_owner_cap_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("org-cap-atomic.sqlite");
+    let db = Database::open(&path).await.unwrap();
+    let user_id = db.create_user("cap-user@example.test", None).await.unwrap();
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        db.create_org_from_plan_for_owner("cap-org-1", "Org 1", "plan:1", Some(user_id), Some(2)),
+        db.create_org_from_plan_for_owner("cap-org-2", "Org 2", "plan:2", Some(user_id), Some(2)),
+        db.create_org_from_plan_for_owner("cap-org-3", "Org 3", "plan:3", Some(user_id), Some(2)),
+        db.create_org_from_plan_for_owner("cap-org-4", "Org 4", "plan:4", Some(user_id), Some(2)),
+    );
+    let results = [r1, r2, r3, r4];
+    let successes = results.iter().filter(|res| res.is_ok()).count();
+    let cap_errors = results
+        .iter()
+        .filter(|res| {
+            res.as_ref()
+                .err()
+                .and_then(|err| err.downcast_ref::<OrgOwnerLimitExceeded>())
+                .is_some()
+        })
+        .count();
+    assert_eq!(successes, 2);
+    assert_eq!(cap_errors, 2);
+    assert_eq!(db.count_user_owned_orgs(user_id).await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn create_managed_registry_enforces_org_registry_quota_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reg-cap-atomic.sqlite");
+    let db = Database::open(&path).await.unwrap();
+    let org_id = db.create_org("reg-cap-org", "Reg Cap Org").await.unwrap();
+    db.set_org_quota(
+        org_id,
+        &OrgQuota {
+            max_bytes: None,
+            max_objects: None,
+            max_registries: Some(2),
+            max_tokens: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        db.create_managed_registry(org_id, "", "reg-1", "private", &[], false),
+        db.create_managed_registry(org_id, "", "reg-2", "private", &[], false),
+        db.create_managed_registry(org_id, "", "reg-3", "private", &[], false),
+        db.create_managed_registry(org_id, "", "reg-4", "private", &[], false),
+    );
+    let results = [r1, r2, r3, r4];
+    let successes = results.iter().filter(|res| res.is_ok()).count();
+    let quota_errors = results
+        .iter()
+        .filter(|res| {
+            res.as_ref()
+                .err()
+                .is_some_and(|err| format!("{err:#}").contains("org registry quota of 2 reached"))
+        })
+        .count();
+    assert_eq!(successes, 2);
+    assert_eq!(quota_errors, 2);
+    assert_eq!(db.org_registry_count(org_id).await.unwrap(), 2);
 }

@@ -244,13 +244,11 @@ impl Database {
                 Role::parse(role).with_context(|| format!("unknown membership role '{role}'"))
             })
             .transpose()?;
-        let required_rank = expected_role
-            .into_iter()
-            .chain(desired_role)
-            .map(Role::rank)
-            .chain(std::iter::once(Role::Admin.rank()))
-            .max()
-            .unwrap_or(Role::Admin.rank()) as i64;
+        let requires_owner =
+            i64::from(expected_role == Some(Role::Owner) || desired_role == Some(Role::Owner));
+        let requires_maintainer = i64::from(
+            expected_role == Some(Role::Maintainer) || desired_role == Some(Role::Maintainer),
+        );
         let expected_id = expected.map(|snapshot| snapshot.id);
         let expected_role_name = expected.map(|snapshot| snapshot.role.as_str());
         let target_kind = target.kind.as_str();
@@ -290,10 +288,7 @@ impl Database {
                     WHERE ancestry.descendant_scope_key = ?3
                       AND actor_membership.principal_kind = ?6
                       AND actor_membership.principal_id = ?7
-                      AND CASE actor_membership.role
-                            WHEN 'owner' THEN 4 WHEN 'admin' THEN 3
-                            WHEN 'maintainer' THEN 2 WHEN 'developer' THEN 1
-                            ELSE 0 END >= ?8
+                      AND actor_membership.role IN ('owner', 'admin')
                       AND ((?6 = 'user' AND EXISTS (
                              SELECT 1 FROM users actor_user
                               WHERE actor_user.id = ?7 AND actor_user.deleted_at IS NULL))
@@ -301,6 +296,22 @@ impl Database {
                              SELECT 1 FROM service_accounts actor_account
                              JOIN orgs actor_org ON actor_org.id = actor_account.org_id
                               WHERE actor_account.id = ?7 AND actor_org.deleted_at IS NULL))))
+                AND (?8 = 0 OR EXISTS (
+                     SELECT 1 FROM memberships actor_owner
+                     JOIN authorization_scope_ancestors ancestry
+                       ON ancestry.ancestor_scope_key = actor_owner.scope_key
+                    WHERE ancestry.descendant_scope_key = ?3
+                      AND actor_owner.principal_kind = ?6
+                      AND actor_owner.principal_id = ?7
+                      AND actor_owner.role = 'owner'))
+                AND (?11 = 0 OR EXISTS (
+                     SELECT 1 FROM memberships actor_maintainer
+                     JOIN authorization_scope_ancestors ancestry
+                       ON ancestry.ancestor_scope_key = actor_maintainer.scope_key
+                    WHERE ancestry.descendant_scope_key = ?3
+                      AND actor_maintainer.principal_kind = ?6
+                      AND actor_maintainer.principal_id = ?7
+                      AND actor_maintainer.role IN ('owner', 'maintainer')))
                 AND (NOT EXISTS (
                        SELECT 1 FROM memberships target_owner
                         WHERE target_owner.principal_kind = ?1
@@ -327,9 +338,10 @@ impl Database {
                 expected_role_name,
                 actor_kind,
                 actor.id,
-                required_rank,
+                requires_owner,
                 desired_role.map(Role::as_str),
                 expected.and_then(|snapshot| snapshot.incarnation_id.as_deref()),
+                requires_maintainer,
             ],
         )
         .expecting(1);
@@ -408,7 +420,7 @@ impl Database {
                 return Err(anyhow::Error::new(LastOwnerError(scope.to_string())));
             }
             if !self
-                .principal_has_membership_rank(actor, scope, required_rank)
+                .principal_has_membership_authority(actor, scope, expected_role, desired_role)
                 .await?
             {
                 return Err(anyhow::Error::new(MembershipMutationConflictError));

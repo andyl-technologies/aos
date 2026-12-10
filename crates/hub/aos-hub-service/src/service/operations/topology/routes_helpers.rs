@@ -432,6 +432,21 @@ impl RpcService {
             external_provider_resource_id,
             external_provider_revision,
         ) = Self::route_access_policy_fields(access_policy)?;
+        if mode == "hub_redirect" && endpoint.scheme != "https" {
+            return Err(RpcError::invalid(
+                "hub-redirect routes require an HTTPS endpoint",
+            ));
+        }
+        if mode == "hub_redirect"
+            && matches!(
+                access_policy_kind.as_str(),
+                "external_provider" | "private_network"
+            )
+        {
+            return Err(RpcError::invalid(
+                "hub-redirect mode is not permitted on external-provider or unconfined private-network routes",
+            ));
+        }
         if spec.enabled
             && access_policy_kind == "public"
             && !self
@@ -787,21 +802,39 @@ impl RpcService {
             self.wake_route_probe_controller().await;
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            plan_kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, RouteMutationPlanInput) = self
             .load_control_plan(auth, &req.plan_id, plan_kind, Some(&req.confirmation_hash))
             .await?;
         let surface = Self::route_surface_from_plan(&input.surface)?;
         let owner_scope_key = self.route_surface_owner_scope(surface).await?;
+        // Authorize before reserving the plan so a denied retry cannot strand it.
         self.require_delivery_scope(auth, &owner_scope_key, Permission::RouteManage)
             .await?;
+        if let Err(error) = self
+            .begin_control_plan_apply(
+                auth,
+                &req.plan_id,
+                plan_kind,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+            )
+            .await
+        {
+            if let Some(response) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    plan_kind,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                self.wake_route_probe_controller().await;
+                return Ok(response);
+            }
+            return Err(error);
+        }
         let (spec, canonical_url, endpoint) = self
             .route_spec(
                 surface,
@@ -986,20 +1019,53 @@ impl RpcService {
         operation: &str,
     ) -> Result<Result<pb::RouteResponse, pb::DeleteTopologyResourceResponse>, RpcError> {
         let plan_kind = format!("{operation}_route");
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            &plan_kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, RouteLifecyclePlanInput) = self
             .load_control_plan(auth, &req.plan_id, &plan_kind, Some(&req.confirmation_hash))
             .await?;
+        // Authorize before reserving the plan so a denied retry cannot strand it.
         let route = self
             .authorized_route(auth, &input.request.stable_id, Permission::RouteManage)
             .await?;
+        if let Err(error) = self
+            .begin_control_plan_apply(
+                auth,
+                &req.plan_id,
+                &plan_kind,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+            )
+            .await
+        {
+            if operation == "delete" {
+                if let Some(response) = self
+                    .replayed_control_result::<pb::DeleteTopologyResourceResponse>(
+                        auth,
+                        &req.plan_id,
+                        &plan_kind,
+                        Some(&req.confirmation_hash),
+                        &req.idempotency_key,
+                    )
+                    .await?
+                {
+                    return Ok(Err(response));
+                }
+            } else if let Some(response) = self
+                .replayed_control_result::<pb::RouteResponse>(
+                    auth,
+                    &req.plan_id,
+                    &plan_kind,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                if operation == "enable" {
+                    self.wake_route_probe_controller().await;
+                }
+                return Ok(Ok(response));
+            }
+            return Err(error);
+        }
         if operation == "delete" {
             let claims = self.require_claims(auth)?;
             let deleted = self

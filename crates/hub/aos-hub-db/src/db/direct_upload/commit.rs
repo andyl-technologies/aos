@@ -55,7 +55,9 @@ impl Database {
         let observation = Started::new();
         let statements = self.direct_commit_plan(deployment, &commit, now).await?;
         if let Some(statements) = &statements {
-            self.direct_batch(record).checked_batch(statements).await?;
+            self.direct_batch(record)
+                .checked_settlement_batch(statements)
+                .await?;
         }
         if let Some(observation) = observation {
             observation.direct_commit(
@@ -112,7 +114,7 @@ impl Database {
                 .iter()
                 .map(|item| (item.commit.record, item.statements.clone()))
                 .collect();
-            self.checked_direct_group(&group, false).await.is_ok()
+            self.checked_direct_settlement_group(&group).await.is_ok()
         } else {
             false
         };
@@ -121,19 +123,20 @@ impl Database {
                 Ok(())
             } else {
                 self.direct_batch(item.commit.record)
-                    .checked_batch(&item.statements)
+                    .checked_settlement_batch(&item.statements)
                     .await
             };
             if result.is_ok()
-                && let Some(observation) = item.observation {
-                    observation.direct_commit(
-                        deployment,
-                        item.commit.record,
-                        item.commit.evidence,
-                        item.commit.final_guards,
-                        Some(&item.statements),
-                    );
-                }
+                && let Some(observation) = item.observation
+            {
+                observation.direct_commit(
+                    deployment,
+                    item.commit.record,
+                    item.commit.evidence,
+                    item.commit.final_guards,
+                    Some(&item.statements),
+                );
+            }
             results[item.index] = Some(result);
         }
 
@@ -216,10 +219,10 @@ impl Database {
             );
         }
 
-        // Fresh independent final verification settles originals after expiry
-        // without authorizing another provider effect.
+        // Fresh independent final verification settles promoted originals
+        // without re-asserting mutable placement/binding/actor pins or expiry.
         let mut statements = self.direct_publication_accounting_prefix(record).await?;
-        statements.push(current_guard_with_recovery(record, now, true)?);
+        statements.push(session_identity_guard(record, now)?);
         statements.extend(target_statements.iter().cloned());
         statements.push(Statement::new(
             "INSERT INTO direct_upload_completion_receipts

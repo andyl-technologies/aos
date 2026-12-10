@@ -23,6 +23,7 @@
 
 use anyhow::{bail, Context, Result};
 
+use super::worker::OCI_GC_FAILED_RUN_LOCK_EXPIRY_SECONDS;
 use super::OciGcGenerationRecord;
 use crate::backend::Statement;
 use crate::db::validate_key_bytes;
@@ -30,6 +31,10 @@ use crate::db::Database;
 
 /// Durable failure detail recorded on a run an operator cancelled before apply.
 pub const OCI_GC_CANCELLED_REASON: &str = "cancelled by operator before apply";
+
+/// Durable failure detail recorded on stalled placement actions cancelled by an operator.
+pub const OCI_GC_STALLED_CANCELLED_REASON: &str =
+    "cancelled by operator after applying run stalled";
 
 /// Exact identity of one reviewed GC run an operator wants to discard.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +72,9 @@ impl Database {
             .oci_gc_generation(input.registry_id, &input.generation_id)
             .await?
             .context("OCI GC generation does not exist")?;
+        if run.state == "applying" {
+            return self.cancel_stalled_applying_oci_gc_run(&run, input).await;
+        }
         if let Some(settled) = settled_cancellation(&run)? {
             return Ok(settled);
         }
@@ -104,6 +112,110 @@ impl Database {
                 Some(settled) => Ok(settled),
                 None => Err(error.context("OCI GC generation changed during cancellation")),
             },
+        }
+    }
+
+    /// Cancels a stalled `applying` run when its registry lock has outlived the
+    /// bounded recovery window and no placement action has a live worker claim.
+    async fn cancel_stalled_applying_oci_gc_run(
+        &self,
+        run: &OciGcGenerationRecord,
+        input: &CancelOciGc,
+    ) -> Result<OciGcGenerationRecord> {
+        let stall_cutoff = input
+            .now
+            .saturating_sub(OCI_GC_FAILED_RUN_LOCK_EXPIRY_SECONDS);
+        let stalled_lock = input.now >= OCI_GC_FAILED_RUN_LOCK_EXPIRY_SECONDS
+            && self
+                .backend
+                .query_opt(
+                    "SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.run_id = ?1
+                       AND registry_lock.registry_id = ?2
+                       AND registry_lock.acquired_at <= ?3
+                       AND NOT EXISTS (SELECT 1 FROM oci_gc_placement_actions action
+                         WHERE action.run_id = ?1
+                           AND action.state = 'claimed'
+                           AND action.lease_expires_at > ?4)",
+                    &vals![
+                        input.generation_id,
+                        input.registry_id,
+                        stall_cutoff,
+                        input.now
+                    ],
+                )
+                .await?
+                .is_some();
+        if !stalled_lock {
+            bail!(
+                "OCI GC generation is applying and cannot be cancelled; physical recovery owns it"
+            );
+        }
+        if run.resource_version != input.expected_resource_version {
+            bail!("OCI GC generation resource version is stale");
+        }
+
+        // Fail any remaining pending or lease-expired actions atomically while
+        // verifying that no worker concurrently acquired a live claim.
+        self.backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE oci_gc_runs SET resource_version = resource_version
+                     WHERE id = ?1 AND registry_id = ?2 AND state = 'applying'
+                       AND resource_version = ?3
+                       AND EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                         WHERE registry_lock.run_id = ?1
+                           AND registry_lock.registry_id = ?2
+                           AND registry_lock.acquired_at <= ?4)
+                       AND NOT EXISTS (SELECT 1 FROM oci_gc_placement_actions action
+                         WHERE action.run_id = ?1
+                           AND action.state = 'claimed'
+                           AND action.lease_expires_at > ?5)",
+                    vals![
+                        input.generation_id,
+                        input.registry_id,
+                        input.expected_resource_version,
+                        stall_cutoff,
+                        input.now
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE oci_gc_placement_actions
+                     SET state = 'failed',
+                         worker_id = NULL,
+                         claim_token = NULL,
+                         lease_expires_at = NULL,
+                         last_error = ?3,
+                         resource_version = resource_version + 1
+                     WHERE run_id = ?1
+                       AND (state = 'pending'
+                         OR (state = 'claimed' AND lease_expires_at <= ?2))",
+                    vals![
+                        input.generation_id,
+                        input.now,
+                        OCI_GC_STALLED_CANCELLED_REASON
+                    ],
+                )
+                .unchecked(),
+            ])
+            .await?;
+
+        let has_failed_action = self
+            .backend
+            .query_opt(
+                "SELECT 1 FROM oci_gc_placement_actions
+                 WHERE run_id = ?1 AND state = 'failed' LIMIT 1",
+                &vals![input.generation_id],
+            )
+            .await?
+            .is_some();
+        if has_failed_action {
+            self.finalize_failed_oci_gc_generation(&input.generation_id, input.now)
+                .await
+        } else {
+            self.finalize_oci_gc_generation(&input.generation_id, input.now)
+                .await
         }
     }
 }

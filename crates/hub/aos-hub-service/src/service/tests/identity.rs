@@ -558,7 +558,14 @@ async fn service_account_token_delegation_is_bounded_and_rechecked() {
             },
         )
         .await;
-    assert!(matches!(stale, Err(RpcError::Unauthenticated(_))));
+    // Losing `tokens.manage` denies token issuance (mapped to FailedPrecondition
+    // during apply) without invalidating the live bearer credential itself.
+    assert!(matches!(stale, Err(RpcError::FailedPrecondition(_))));
+    let demoted_claims = service.require_claims(Some(&auth)).unwrap();
+    service
+        .require_permission(&demoted_claims, Permission::Read, &Scope::root())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1433,4 +1440,348 @@ async fn list_memberships_paginates_filters_and_enforces_members_manage() {
     assert_eq!(sa_only.memberships[0].principal_ref, "acme-members/ci-bot");
     assert_eq!(sa_only.memberships[0].role, "maintainer");
     assert_eq!(sa_only.memberships[0].resource_version, "maintainer");
+}
+
+#[tokio::test]
+async fn admin_cannot_grant_or_revoke_maintainer_or_owner_via_membership_plans() {
+    let (service, db, _lease, _root_auth) = injected_service(vec![], vec![]).await;
+    let org_id = db.create_org("ceiling-rpc", "Ceiling RPC").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let owner_id = db
+        .create_user("owner@ceiling-rpc.test", None)
+        .await
+        .unwrap();
+    let admin_id = db
+        .create_user("admin@ceiling-rpc.test", None)
+        .await
+        .unwrap();
+    let maint_id = db
+        .create_user("maintainer@ceiling-rpc.test", None)
+        .await
+        .unwrap();
+    let dev_id = db.create_user("dev@ceiling-rpc.test", None).await.unwrap();
+
+    db.grant_membership("user", owner_id, &org.stable_id, Role::Owner.as_str())
+        .await
+        .unwrap();
+    db.grant_membership("user", admin_id, &org.stable_id, Role::Admin.as_str())
+        .await
+        .unwrap();
+    db.grant_membership("user", maint_id, &org.stable_id, Role::Maintainer.as_str())
+        .await
+        .unwrap();
+
+    let (_, admin_secret) = db
+        .create_token(
+            Principal::user(admin_id),
+            &org.stable_id,
+            &[Permission::MembersManage],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let admin_token = db.validate_token(&admin_secret).await.unwrap().unwrap();
+    let admin_auth = format!(
+        "Bearer {}",
+        service.jwt_keys.mint(&admin_token, 3_600).unwrap()
+    );
+
+    let (_, owner_secret) = db
+        .create_token(
+            Principal::user(owner_id),
+            &org.stable_id,
+            &[Permission::MembersManage],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let owner_token = db.validate_token(&owner_secret).await.unwrap().unwrap();
+    let owner_auth = format!(
+        "Bearer {}",
+        service.jwt_keys.mint(&owner_token, 3_600).unwrap()
+    );
+
+    // Admin cannot grant Maintainer to another user.
+    assert!(matches!(
+        service
+            .plan_set_membership(
+                Some(&admin_auth),
+                pb::PlanSetMembershipRequest {
+                    principal_kind: "user".into(),
+                    principal_ref: "dev@ceiling-rpc.test".into(),
+                    scope: org.stable_id.clone(),
+                    role: "maintainer".into(),
+                    expected_resource_version: "absent".into(),
+                    idempotency_key: "admin-grant-maint-other".into(),
+                },
+            )
+            .await,
+        Err(RpcError::PermissionDenied(_))
+    ));
+
+    // Admin cannot grant Maintainer to themselves.
+    assert!(matches!(
+        service
+            .plan_set_membership(
+                Some(&admin_auth),
+                pb::PlanSetMembershipRequest {
+                    principal_kind: "user".into(),
+                    principal_ref: "admin@ceiling-rpc.test".into(),
+                    scope: org.stable_id.clone(),
+                    role: "maintainer".into(),
+                    expected_resource_version: "admin".into(),
+                    idempotency_key: "admin-grant-maint-self".into(),
+                },
+            )
+            .await,
+        Err(RpcError::PermissionDenied(_))
+    ));
+
+    // Admin cannot invite someone as Maintainer.
+    assert!(matches!(
+        service
+            .plan_create_invitation(
+                Some(&admin_auth),
+                pb::PlanCreateInvitationRequest {
+                    org_slug: org.slug.clone(),
+                    email: "invitee@ceiling-rpc.test".into(),
+                    scope: org.stable_id.clone(),
+                    role: "maintainer".into(),
+                    ttl_secs: 3_600,
+                    expected_resource_version: String::new(),
+                    idempotency_key: "admin-invite-maint".into(),
+                },
+            )
+            .await,
+        Err(RpcError::PermissionDenied(_))
+    ));
+
+    // Admin cannot revoke Maintainer or Owner.
+    assert!(matches!(
+        service
+            .plan_set_membership(
+                Some(&admin_auth),
+                pb::PlanSetMembershipRequest {
+                    principal_kind: "user".into(),
+                    principal_ref: "maintainer@ceiling-rpc.test".into(),
+                    scope: org.stable_id.clone(),
+                    role: String::new(),
+                    expected_resource_version: "maintainer".into(),
+                    idempotency_key: "admin-revoke-maint".into(),
+                },
+            )
+            .await,
+        Err(RpcError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        service
+            .plan_set_membership(
+                Some(&admin_auth),
+                pb::PlanSetMembershipRequest {
+                    principal_kind: "user".into(),
+                    principal_ref: "owner@ceiling-rpc.test".into(),
+                    scope: org.stable_id.clone(),
+                    role: String::new(),
+                    expected_resource_version: "owner".into(),
+                    idempotency_key: "admin-revoke-owner".into(),
+                },
+            )
+            .await,
+        Err(RpcError::PermissionDenied(_))
+    ));
+
+    // Admin can still grant Developer, and Owner can grant Maintainer.
+    let dev_plan = service
+        .plan_set_membership(
+            Some(&admin_auth),
+            pb::PlanSetMembershipRequest {
+                principal_kind: "user".into(),
+                principal_ref: "dev@ceiling-rpc.test".into(),
+                scope: org.stable_id.clone(),
+                role: "developer".into(),
+                expected_resource_version: "absent".into(),
+                idempotency_key: "admin-grant-dev".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .plan
+        .unwrap();
+    service
+        .apply_set_membership(
+            Some(&admin_auth),
+            pb::ApplyTopologyPlanRequest {
+                plan_id: dev_plan.plan_id,
+                idempotency_key: "admin-grant-dev-apply".into(),
+                confirmation_hash: dev_plan.confirmation_hash,
+            },
+        )
+        .await
+        .unwrap();
+
+    let owner_plan = service
+        .plan_set_membership(
+            Some(&owner_auth),
+            pb::PlanSetMembershipRequest {
+                principal_kind: "user".into(),
+                principal_ref: "dev@ceiling-rpc.test".into(),
+                scope: org.stable_id.clone(),
+                role: "maintainer".into(),
+                expected_resource_version: "developer".into(),
+                idempotency_key: "owner-grant-maint".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .plan
+        .unwrap();
+    service
+        .apply_set_membership(
+            Some(&owner_auth),
+            pb::ApplyTopologyPlanRequest {
+                plan_id: owner_plan.plan_id,
+                idempotency_key: "owner-grant-maint-apply".into(),
+                confirmation_hash: owner_plan.confirmation_hash,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        db.membership_snapshot("user", dev_id, &org.stable_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .role,
+        "maintainer"
+    );
+}
+
+#[tokio::test]
+async fn partial_grant_loss_preserves_unrelated_read_on_same_bearer_token() {
+    let (service, db, _lease, _admin_auth) = injected_service(vec![], vec![]).await;
+    let org_id = db
+        .create_org("partial-grant", "Partial Grant")
+        .await
+        .unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let org_scope = Scope::parse(&org.stable_id);
+
+    let owner_id = db.create_user("owner@partial.test", None).await.unwrap();
+    let user_id = db.create_user("member@partial.test", None).await.unwrap();
+    db.grant_membership("user", owner_id, &org.stable_id, Role::Owner.as_str())
+        .await
+        .unwrap();
+    db.grant_membership("user", user_id, &org.stable_id, Role::Maintainer.as_str())
+        .await
+        .unwrap();
+
+    let (token_id, secret) = db
+        .create_token(
+            Principal::user(user_id),
+            &org.stable_id,
+            &[Permission::Read, Permission::Publish],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let token_auth = db.validate_token(&secret).await.unwrap().unwrap();
+    let bearer = service.jwt_keys.mint(&token_auth, 3_600).unwrap();
+    let claims = service.jwt_keys.verify(&bearer).unwrap();
+
+    service
+        .require_permission(&claims, Permission::Read, &org_scope)
+        .await
+        .unwrap();
+    service
+        .require_permission(&claims, Permission::Publish, &org_scope)
+        .await
+        .unwrap();
+
+    // Demote to Viewer: Publish is revoked while Read remains live.
+    db.grant_membership("user", user_id, &org.stable_id, Role::Viewer.as_str())
+        .await
+        .unwrap();
+
+    service
+        .require_permission(&claims, Permission::Read, &org_scope)
+        .await
+        .unwrap();
+    assert!(
+        service
+            .claims_allow(Some(&claims), Permission::Read, &org_scope)
+            .await
+    );
+    assert!(matches!(
+        service
+            .require_permission(&claims, Permission::Publish, &org_scope)
+            .await,
+        Err(RpcError::PermissionDenied(_))
+    ));
+    assert!(
+        !service
+            .claims_allow(Some(&claims), Permission::Publish, &org_scope)
+            .await
+    );
+
+    // Revoking the parent token still invalidates the bearer immediately.
+    db.revoke_token(&token_id).await.unwrap();
+    assert!(matches!(
+        service
+            .require_permission(&claims, Permission::Read, &org_scope)
+            .await,
+        Err(RpcError::Unauthenticated(_))
+    ));
+
+    // Ancestor-scope grant loss must not invalidate unrelated descendant Read.
+    let second_user = db
+        .create_user("descendant@partial.test", None)
+        .await
+        .unwrap();
+    db.grant_membership("user", owner_id, "instance", Role::Owner.as_str())
+        .await
+        .unwrap();
+    db.grant_membership("user", second_user, "instance", Role::Maintainer.as_str())
+        .await
+        .unwrap();
+    db.grant_membership("user", second_user, &org.stable_id, Role::Viewer.as_str())
+        .await
+        .unwrap();
+    let (_, instance_secret) = db
+        .create_token(
+            Principal::user(second_user),
+            "instance",
+            &[Permission::Read, Permission::Publish],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let instance_auth = db.validate_token(&instance_secret).await.unwrap().unwrap();
+    let instance_claims = service
+        .jwt_keys
+        .verify(&service.jwt_keys.mint(&instance_auth, 3_600).unwrap())
+        .unwrap();
+
+    db.revoke_membership("user", second_user, "instance")
+        .await
+        .unwrap();
+    service
+        .require_permission(&instance_claims, Permission::Read, &org_scope)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .require_permission(&instance_claims, Permission::Publish, &org_scope)
+            .await,
+        Err(RpcError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        service
+            .require_permission(&instance_claims, Permission::Read, &Scope::root())
+            .await,
+        Err(RpcError::PermissionDenied(_))
+    ));
 }

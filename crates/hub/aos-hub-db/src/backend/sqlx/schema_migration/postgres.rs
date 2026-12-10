@@ -1,11 +1,12 @@
 //! PostgreSQL reset-only initialization under one transaction advisory lock.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use sqlx::{PgConnection, PgPool};
 
-use crate::backend::schema_lineage::admit_serving;
-use crate::backend::schema_lineage::SchemaAdmission;
+use crate::backend::schema_lineage::MAX_SCHEMA_IDENTITY_BYTES;
 use crate::backend::schema_lineage::RESET_REQUIRED;
+use crate::backend::schema_lineage::SchemaAdmission;
+use crate::backend::schema_lineage::admit_serving;
 use crate::db::HISTORICAL_SCHEMA_IDENTITY;
 use crate::db::MIGRATIONS;
 use crate::db::SCHEMA_IDENTITY;
@@ -65,6 +66,14 @@ pub(super) async fn migrate(pool: &PgPool) -> Result<()> {
                 .execute(&mut *transaction)
                 .await?;
         } else {
+            let stamped = sqlx::query("UPDATE hub_schema_identity SET identity=$1")
+                .bind(SCHEMA_IDENTITY)
+                .execute(&mut *transaction)
+                .await?;
+            ensure!(
+                stamped.rows_affected() == 1,
+                "forward PostgreSQL serving identity did not settle"
+            );
             let updated = sqlx::query("UPDATE schema_version SET version=$1 WHERE version=$2")
                 .bind(i64::try_from(MIGRATIONS.len())?)
                 .bind(i64::try_from(admission.applied)?)
@@ -103,7 +112,7 @@ async fn inspect(connection: &mut PgConnection) -> Result<SchemaAdmission> {
             .fetch_all(&mut *connection)
             .await?;
     ensure!(
-        sizes == [i32::try_from(SCHEMA_IDENTITY.len())?],
+        sizes.len() == 1 && (1..=i32::try_from(MAX_SCHEMA_IDENTITY_BYTES)?).contains(&sizes[0]),
         "{RESET_REQUIRED}"
     );
     let identities: Vec<String> =

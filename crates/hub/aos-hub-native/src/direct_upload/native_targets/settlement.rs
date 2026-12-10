@@ -65,28 +65,26 @@ impl NativeUploadTargets {
         Ok(())
     }
 
-    /// Builds current SQL checks and target settlement after complete-byte verification.
+    /// Builds target settlement statements after complete-byte verification.
     ///
     /// The caller must check every completed provider object against the original
-    /// SHA-256 and size before invoking this method. The returned statements must
-    /// commit with the journal's verified source and terminal transition.
+    /// SHA-256 and size before invoking this method. Because promotion was already
+    /// authorized before any final-key write, settlement intentionally does not
+    /// re-assert mutable placement/binding/actor pins or session expiry.
     ///
     /// # Errors
-    /// Rejects changed authority, missing dependencies, invalid provider results or accounting failures.
+    /// Rejects missing dependencies, invalid provider results or accounting failures.
     pub(crate) async fn final_statements(
         &self,
-        claims: &Claims,
         original: &NativeUploadOriginal,
         verified: &[NativeVerifiedPlacement],
         projection: Option<&aos_hub_db::hybrid_ingress::HybridObjectProjection>,
         now: i64,
     ) -> Result<Vec<aos_hub_db::backend::CheckedStatement>> {
-        self.authorize(claims, original, now).await?;
         ensure!(
             verified.len() == original.placements.len(),
             "native direct final placement set differs"
         );
-        let mut statements = self.authority_statements(claims, original, now).await?;
         for (pin, result) in original.placements.iter().zip(verified) {
             ensure!(
                 pin.placement_id == result.placement_id
@@ -99,7 +97,7 @@ impl NativeUploadTargets {
                 "native direct final provider identity differs"
             );
         }
-        statements.extend(self.dependency_statements(original, projection).await?);
+        let mut statements = self.dependency_statements(original, projection).await?;
         match (&original.owner, &original.intent.target) {
             (
                 NativeTargetOwner::Cache { ticket_id, .. },
@@ -141,10 +139,7 @@ impl NativeUploadTargets {
                                 i64::try_from(original.intent.byte_size.get())?,
                                 Some(&result.etag),
                                 now,
-                                Some((
-                                    pin.placement_resource_version,
-                                    pin.binding_resource_version,
-                                )),
+                                None,
                             )
                             .await?
                     } else {
@@ -156,7 +151,7 @@ impl NativeUploadTargets {
                             i64::try_from(original.intent.byte_size.get())?,
                             Some(&result.etag),
                             now,
-                            Some((pin.placement_resource_version, pin.binding_resource_version)),
+                            None,
                         )?
                     };
                     statements.extend(presence);
@@ -174,7 +169,11 @@ impl NativeUploadTargets {
                 );
                 let upload = self
                     .db
-                    .direct_oci_upload_for_actor(&self.deployment, &original.actor, upload_id, now)
+                    .direct_oci_upload_for_actor_recovery(
+                        &self.deployment,
+                        &original.actor,
+                        upload_id,
+                    )
                     .await?;
                 let pin = &original.placements[0];
                 let digest = aos_oci_types::Sha256Digest::parse(&format!(

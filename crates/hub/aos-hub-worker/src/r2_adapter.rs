@@ -4,7 +4,7 @@
 //! bounds, metadata-before-body reads, resumable multipart identity, and
 //! ambiguous abort handling live here so native tests can exercise them.
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 
 use aos_hub_model::delivery_http::strong_if_match_etag;
@@ -170,7 +170,11 @@ where
         let size_matches = expected
             .size
             .is_none_or(|size| u64::try_from(size).ok() == Some(current.size));
-        if current_etag != expected_etag || !size_matches {
+        let version_matches = expected
+            .expected_provider_version
+            .as_deref()
+            .is_none_or(|version| current.version == version);
+        if current_etag != expected_etag || !size_matches || !version_matches {
             return Ok(SurfaceDeleteOutcome::PreconditionFailed {
                 detail: "backend object identity changed after inventory".to_string(),
             });
@@ -479,9 +483,11 @@ mod tests {
             MultipartAbortOutcome::Aborted
         );
         let calls = contract.adapter.calls.borrow();
-        assert!(calls
-            .windows(2)
-            .any(|pair| pair[0] == "head:p/o" && pair[1] == "read:p/o"));
+        assert!(
+            calls
+                .windows(2)
+                .any(|pair| pair[0] == "head:p/o" && pair[1] == "read:p/o")
+        );
         assert!(calls.iter().any(|call| call.ends_with(":[1, 2]")));
     }
 
@@ -489,12 +495,14 @@ mod tests {
     async fn contract_rejects_caps_and_preserves_abort_ambiguity() {
         let oversized = fake(5, vec![1; 5]);
         assert!(oversized.read_bounded("o", 4).await.is_err());
-        assert!(!oversized
-            .adapter
-            .calls
-            .borrow()
-            .iter()
-            .any(|call| call.starts_with("read:")));
+        assert!(
+            !oversized
+                .adapter
+                .calls
+                .borrow()
+                .iter()
+                .any(|call| call.starts_with("read:"))
+        );
 
         let ambiguous = fake(0, Vec::new());
         ambiguous.adapter.abort_fails.set(true);
@@ -512,10 +520,12 @@ mod tests {
                 etag: "b".into(),
             },
         ];
-        assert!(ambiguous
-            .complete_multipart("o", "u", &duplicate)
-            .await
-            .is_err());
+        assert!(
+            ambiguous
+                .complete_multipart("o", "u", &duplicate)
+                .await
+                .is_err()
+        );
     }
 
     fn precondition(etag: Option<&str>, size: Option<i64>) -> SurfaceDeletePrecondition {
@@ -572,10 +582,42 @@ mod tests {
                 .unwrap(),
             SurfaceDeleteOutcome::NotFound
         ));
-        assert!(absent
-            .delete_if_matches("k", &precondition(None, Some(4)))
-            .await
-            .is_err());
+        assert!(
+            absent
+                .delete_if_matches("k", &precondition(None, Some(4)))
+                .await
+                .is_err()
+        );
         assert_eq!(*absent.adapter.calls.borrow(), vec!["head:k"]);
+
+        // EFF-5: expected_provider_version must match the live R2 object version
+        // before deleting; a mismatched version returns PreconditionFailed.
+        let version_mismatch = fake(4, b"body".to_vec());
+        let mut wrong_version = precondition(Some("fixture-etag"), Some(4));
+        wrong_version.expected_provider_version = Some("stale-upload-version".into());
+        assert!(matches!(
+            version_mismatch
+                .delete_if_matches("k", &wrong_version)
+                .await
+                .unwrap(),
+            SurfaceDeleteOutcome::PreconditionFailed { .. }
+        ));
+        assert_eq!(*version_mismatch.adapter.calls.borrow(), vec!["head:k"]);
+
+        let version_match = fake(4, b"body".to_vec());
+        let mut exact_version = precondition(Some("fixture-etag"), Some(4));
+        exact_version.expected_provider_version = Some("fixture-upload-version".into());
+        assert!(matches!(
+            version_match
+                .delete_if_matches("k", &exact_version)
+                .await
+                .unwrap(),
+            SurfaceDeleteOutcome::ConditionalDeleteAcknowledged { ref etag }
+                if etag == "fixture-etag"
+        ));
+        assert_eq!(
+            *version_match.adapter.calls.borrow(),
+            vec!["head:k", "delete:k"]
+        );
     }
 }

@@ -9,8 +9,8 @@ use aos_hub_model::storage::StorageCredentialProbeResult;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use ed25519_dalek::Signer as _;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::{Signer as _, Verifier as _};
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -1491,9 +1491,10 @@ impl TopologyProbeScheduler for DatabaseTopologyProbeScheduler {
                 && targets[0].configuration_digest == configuration_digest
             {
                 if matches!(existing.state.as_str(), "pending" | "running")
-                    && let Some(wakeup) = &self.wakeup {
-                        wakeup.enqueue(&Job::RunTopologyProbes).await?;
-                    }
+                    && let Some(wakeup) = &self.wakeup
+                {
+                    wakeup.enqueue(&Job::RunTopologyProbes).await?;
+                }
                 return Ok(existing);
             }
             anyhow::bail!("probe idempotency key is already used by another operation");
@@ -1536,9 +1537,10 @@ impl TopologyProbeScheduler for DatabaseTopologyProbeScheduler {
             }
         }?;
         if matches!(operation.state.as_str(), "pending" | "running")
-            && let Some(wakeup) = &self.wakeup {
-                wakeup.enqueue(&Job::RunTopologyProbes).await?;
-            }
+            && let Some(wakeup) = &self.wakeup
+        {
+            wakeup.enqueue(&Job::RunTopologyProbes).await?;
+        }
         Ok(operation)
     }
 
@@ -2158,6 +2160,13 @@ impl DomainProbeController {
     ) -> Result<()> {
         let detail: BoundaryCoordinationDetail = serde_json::from_str(&operation.detail_json)
             .context("boundary coordination operation has malformed detail")?;
+        self.db
+            .reclaim_stale_topology_pin_resolution_jobs(
+                &operation.operation_id,
+                aos_hub_db::db::PIN_RESOLUTION_JOB_LEASE_TIMEOUT_SECS,
+                aos_hub_model::clock::now_unix_secs(),
+            )
+            .await?;
         let jobs = self
             .db
             .topology_pin_resolution_jobs(&operation.operation_id)
@@ -3395,67 +3404,77 @@ mod tests {
         };
         let nonce = URL_SAFE_NO_PAD.encode([7_u8; 32]);
         let proof = signed_proof(&signing_key, &nonce, 90);
-        assert!(verifier
-            .verify(
-                &proof,
-                &nonce,
-                "cache.example",
-                "endpoint-1",
-                4,
-                &identity,
-                100
-            )
-            .is_ok());
-        assert!(verifier
-            .verify(
-                &proof,
-                "another-nonce",
-                "cache.example",
-                "endpoint-1",
-                4,
-                &identity,
-                100
-            )
-            .is_err());
-        assert!(verifier
-            .verify(
-                &proof,
-                &nonce,
-                "other.example",
-                "endpoint-1",
-                4,
-                &identity,
-                100
-            )
-            .is_err());
-        assert!(verifier
-            .verify(
-                &proof,
-                &nonce,
-                "cache.example",
-                "endpoint-1",
-                4,
-                &identity,
-                121
-            )
-            .is_err());
+        assert!(
+            verifier
+                .verify(
+                    &proof,
+                    &nonce,
+                    "cache.example",
+                    "endpoint-1",
+                    4,
+                    &identity,
+                    100
+                )
+                .is_ok()
+        );
+        assert!(
+            verifier
+                .verify(
+                    &proof,
+                    "another-nonce",
+                    "cache.example",
+                    "endpoint-1",
+                    4,
+                    &identity,
+                    100
+                )
+                .is_err()
+        );
+        assert!(
+            verifier
+                .verify(
+                    &proof,
+                    &nonce,
+                    "other.example",
+                    "endpoint-1",
+                    4,
+                    &identity,
+                    100
+                )
+                .is_err()
+        );
+        assert!(
+            verifier
+                .verify(
+                    &proof,
+                    &nonce,
+                    "cache.example",
+                    "endpoint-1",
+                    4,
+                    &identity,
+                    121
+                )
+                .is_err()
+        );
 
         let other_key = ed25519_dalek::SigningKey::from_bytes(&[12_u8; 32]);
         let other_identity = aos_hub_db::db::EndpointProbeSigningIdentity {
             public_key: URL_SAFE_NO_PAD.encode(other_key.verifying_key().as_bytes()),
             ..identity.clone()
         };
-        assert!(verifier
-            .verify(
-                &proof,
-                &nonce,
-                "cache.example",
-                "endpoint-1",
-                4,
-                &other_identity,
-                100
-            )
-            .is_err());
+        assert!(
+            verifier
+                .verify(
+                    &proof,
+                    &nonce,
+                    "cache.example",
+                    "endpoint-1",
+                    4,
+                    &other_identity,
+                    100
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -3554,18 +3573,22 @@ mod tests {
         let now = clock::now_unix_secs();
 
         assert!(publication_manifest_provider(&signing_key, now, now - 1).is_err());
-        assert!(publication_manifest_provider(
-            &signing_key,
-            now,
-            now + MAX_PUBLICATION_MANIFEST_VALIDITY_SECS + 1
-        )
-        .is_err());
-        assert!(publication_manifest_provider(
-            &signing_key,
-            now,
-            now + MAX_PUBLICATION_MANIFEST_VALIDITY_SECS
-        )
-        .is_ok());
+        assert!(
+            publication_manifest_provider(
+                &signing_key,
+                now,
+                now + MAX_PUBLICATION_MANIFEST_VALIDITY_SECS + 1
+            )
+            .is_err()
+        );
+        assert!(
+            publication_manifest_provider(
+                &signing_key,
+                now,
+                now + MAX_PUBLICATION_MANIFEST_VALIDITY_SECS
+            )
+            .is_ok()
+        );
     }
 
     #[tokio::test]

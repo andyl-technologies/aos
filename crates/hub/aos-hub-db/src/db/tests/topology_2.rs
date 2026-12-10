@@ -229,11 +229,12 @@ async fn topology_v34_opens_and_rejects_xor_and_location_collisions() {
         )
         .await
         .unwrap();
-    assert!(db
-        .pending_surface_write_authorities(1)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.pending_surface_write_authorities(1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let _pending = db
         .request_surface_write_promotion(
             restored.id,
@@ -246,10 +247,11 @@ async fn topology_v34_opens_and_rejects_xor_and_location_collisions() {
         )
         .await
         .unwrap();
-    assert!(db
-        .retire_binding_write_revision(binding, revision.revision)
-        .await
-        .is_err());
+    assert!(
+        db.retire_binding_write_revision(binding, revision.revision)
+            .await
+            .is_err()
+    );
     let pending = db.pending_surface_write_authorities(1).await.unwrap();
     assert_eq!(pending.len(), 1);
     for authority in pending {
@@ -270,28 +272,31 @@ async fn topology_v34_opens_and_rejects_xor_and_location_collisions() {
         rotated.observed_binding_write_revision,
         Some(rotated_revision.revision)
     );
-    assert!(db
-        .retire_binding_write_revision(binding, revision.revision)
-        .await
-        .unwrap());
-    assert!(!db
-        .remove_surface_write_authority(
+    assert!(
+        db.retire_binding_write_revision(binding, revision.revision)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.remove_surface_write_authority(
             rotated.id,
             &rotated.incarnation_id,
             rotated.resource_version,
             rotated.observed_generation.unwrap() + 1,
         )
         .await
-        .unwrap());
-    assert!(db
-        .remove_surface_write_authority(
+        .unwrap()
+    );
+    assert!(
+        db.remove_surface_write_authority(
             rotated.id,
             &rotated.incarnation_id,
             rotated.resource_version,
             rotated.observed_generation.unwrap(),
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     let replacement = db
         .create_surface_write_authority(
             SurfaceTarget::Registry(registry),
@@ -303,15 +308,16 @@ async fn topology_v34_opens_and_rejects_xor_and_location_collisions() {
         )
         .await
         .unwrap();
-    assert!(!db
-        .remove_surface_write_authority(
+    assert!(
+        !db.remove_surface_write_authority(
             rotated.id,
             &rotated.incarnation_id,
             rotated.resource_version,
             rotated.observed_generation.unwrap(),
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     assert_eq!(
         db.surface_write_authority(SurfaceTarget::Registry(registry))
             .await
@@ -320,15 +326,16 @@ async fn topology_v34_opens_and_rejects_xor_and_location_collisions() {
             .incarnation_id,
         replacement.incarnation_id
     );
-    assert!(db
-        .remove_surface_write_authority(
+    assert!(
+        db.remove_surface_write_authority(
             replacement.id,
             &replacement.incarnation_id,
             replacement.resource_version,
             replacement.observed_generation.unwrap(),
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     assert!(
         !db.surface_placement(first.id)
             .await
@@ -350,8 +357,8 @@ async fn topology_v34_opens_and_rejects_xor_and_location_collisions() {
         .unwrap();
     assert_eq!(drained.desired_state, "draining");
     assert_eq!(drained.write_spec_version, first.write_spec_version + 1);
-    assert!(db
-        .create_surface_write_authority(
+    assert!(
+        db.create_surface_write_authority(
             SurfaceTarget::Registry(registry),
             "authority-registry-v2",
             first.id,
@@ -360,7 +367,8 @@ async fn topology_v34_opens_and_rejects_xor_and_location_collisions() {
             rotated_revision.revision,
         )
         .await
-        .is_err());
+        .is_err()
+    );
 
     let mut conditional = topology_placement(
         SurfaceTarget::BinaryCache(cache),
@@ -394,8 +402,8 @@ async fn topology_v34_opens_and_rejects_xor_and_location_collisions() {
     db.bind_surface_placement_write_capability(conditional.id, ordinary_only.revision)
         .await
         .unwrap();
-    assert!(db
-        .create_surface_write_authority(
+    assert!(
+        db.create_surface_write_authority(
             SurfaceTarget::BinaryCache(cache),
             "authority-cache-v1",
             conditional.id,
@@ -404,7 +412,8 @@ async fn topology_v34_opens_and_rejects_xor_and_location_collisions() {
             ordinary_only.revision,
         )
         .await
-        .is_err());
+        .is_err()
+    );
 
     let mut invalid_shard = topology_placement(
         SurfaceTarget::BinaryCache(cache),
@@ -529,10 +538,11 @@ async fn topology_orders_named_placements_and_rejects_stale_versions() {
         .await
         .unwrap();
     assert_eq!(updated.resource_version, selected.resource_version + 1);
-    assert!(db
-        .update_surface_placement(selected.id, &update)
-        .await
-        .is_err());
+    assert!(
+        db.update_surface_placement(selected.id, &update)
+            .await
+            .is_err()
+    );
 
     let owner = db.org_by_id(org).await.unwrap().unwrap();
     let binding = db.binding(binding).await.unwrap().unwrap();
@@ -551,8 +561,8 @@ async fn topology_orders_named_placements_and_rejects_stale_versions() {
         )
         .await
         .unwrap();
-    assert!(db
-        .set_stable_topology_defaults(
+    assert!(
+        db.set_stable_topology_defaults(
             "organization",
             Some(org),
             &owner.stable_id,
@@ -565,7 +575,8 @@ async fn topology_orders_named_placements_and_rejects_stale_versions() {
             Some(defaults.resource_version + 1),
         )
         .await
-        .is_err());
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -882,8 +893,8 @@ async fn public_route_admission_enforces_surface_visibility() {
         .await
         .unwrap();
     let reg_before = db.registry_by_id(public_reg).await.unwrap().unwrap();
-    assert!(!db
-        .apply_registry_configuration_change(
+    assert!(
+        !db.apply_registry_configuration_change(
             public_reg,
             reg_before.resource_version,
             "private",
@@ -896,7 +907,8 @@ async fn public_route_admission_enforces_surface_visibility() {
             "operator",
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     db.update_route(
         &pub_reg_route.id,
         &make_spec("/pub-reg", "public", pub_reg_placement.id, false, false),
@@ -906,8 +918,8 @@ async fn public_route_admission_enforces_surface_visibility() {
     )
     .await
     .unwrap();
-    assert!(db
-        .apply_registry_configuration_change(
+    assert!(
+        db.apply_registry_configuration_change(
             public_reg,
             reg_before.resource_version,
             "private",
@@ -920,7 +932,8 @@ async fn public_route_admission_enforces_surface_visibility() {
             "operator",
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
 
     let digest6 = [6_u8; 32];
     let pub_cache_route = db
@@ -938,8 +951,8 @@ async fn public_route_admission_enforces_surface_visibility() {
         .await
         .unwrap();
     let cache_before = db.binary_cache_by_id(public_cache).await.unwrap().unwrap();
-    assert!(!db
-        .update_binary_cache_identity(
+    assert!(
+        !db.update_binary_cache_identity(
             public_cache,
             cache_before.resource_version,
             &cache_before.name,
@@ -949,7 +962,8 @@ async fn public_route_admission_enforces_surface_visibility() {
             cache_before.want_mass_query,
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     db.update_route(
         &pub_cache_route.id,
         &make_spec("/pub-cache", "public", pub_cache_placement.id, true, false),
@@ -959,8 +973,8 @@ async fn public_route_admission_enforces_surface_visibility() {
     )
     .await
     .unwrap();
-    assert!(db
-        .update_binary_cache_identity(
+    assert!(
+        db.update_binary_cache_identity(
             public_cache,
             cache_before.resource_version,
             &cache_before.name,
@@ -970,5 +984,200 @@ async fn public_route_admission_enforces_surface_visibility() {
             cache_before.want_mass_query,
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn topology_plan_apply_fences_in_flight_reentry_and_mismatched_completion_key() {
+    let db = Database::open_in_memory().await.unwrap();
+    let plan_id = "plan:ctl2-ctl5-fence";
+    db.create_topology_plan(&NewTopologyPlan {
+        plan_id: plan_id.to_owned(),
+        plan_kind: "create_route".to_owned(),
+        actor_kind: "system".to_owned(),
+        actor_id: None,
+        actor_incarnation: None,
+        actor_label: "system:test".to_owned(),
+        scope: "instance".to_owned(),
+        input_versions_json: "{}".to_owned(),
+        effects_json: "[]".to_owned(),
+        warnings_json: "[]".to_owned(),
+        confirmation_hash: Some("hash-1".to_owned()),
+        request_idempotency_key: Some("plan-req-1".to_owned()),
+        expires_at: unix_now() + 300,
+    })
+    .await
+    .unwrap();
+
+    // Completing an unreserved plan must fail.
+    assert!(
+        db.complete_topology_plan_apply(plan_id, "apply-key-1", "{\"ok\":true}", unix_now())
+            .await
+            .is_err()
+    );
+
+    // First reservation succeeds.
+    db.begin_topology_plan_apply(plan_id, "apply-key-1")
+        .await
+        .unwrap();
+
+    // Re-entrant reservation of the same key while in flight must fail rather than double-mutate.
+    let reentry = db
+        .begin_topology_plan_apply(plan_id, "apply-key-1")
+        .await
+        .expect_err("re-entrant in-flight reservation must fail");
+    assert!(format!("{reentry:#}").contains("already in flight"));
+
+    // Reservation with a different key must also fail.
+    assert!(
+        db.begin_topology_plan_apply(plan_id, "apply-key-2")
+            .await
+            .is_err()
+    );
+
+    // Stale caller with a different key cannot finalize a plan reserved under `apply-key-1`.
+    assert!(
+        db.complete_topology_plan_apply(plan_id, "apply-key-2", "{\"ok\":false}", unix_now())
+            .await
+            .is_err()
+    );
+    let still_open = db.topology_plan(plan_id).await.unwrap().unwrap();
+    assert!(still_open.applied_at.is_none());
+    assert_eq!(
+        still_open.apply_idempotency_key.as_deref(),
+        Some("apply-key-1")
+    );
+
+    // Matching key finalizes the plan cleanly, and exact replay succeeds idempotently.
+    let applied_at = unix_now();
+    db.complete_topology_plan_apply(plan_id, "apply-key-1", "{\"ok\":true}", applied_at)
+        .await
+        .unwrap();
+    db.complete_topology_plan_apply(plan_id, "apply-key-1", "{\"ok\":true}", applied_at + 1)
+        .await
+        .unwrap();
+    assert!(
+        db.complete_topology_plan_apply(plan_id, "apply-key-1", "{\"ok\":false}", applied_at + 2)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn create_surface_placement_serializes_overlapping_prefixes_on_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("placement-overlap.sqlite");
+    let db = Database::open(&path).await.unwrap();
+    let org_id = db.create_org("overlap-org", "Overlap Org").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "binding:overlap",
+            &org.stable_id,
+            "overlap",
+            "r2",
+            None,
+            Some("overlap-bucket"),
+            Some("root"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let reg_a = db
+        .create_managed_registry(org_id, "", "reg-a", "private", &[], false)
+        .await
+        .unwrap();
+    let reg_b = db
+        .create_managed_registry(org_id, "", "reg-b", "private", &[], false)
+        .await
+        .unwrap();
+
+    let spec_parent = NewSurfacePlacementSpec {
+        surface: SurfaceTarget::Registry(reg_a),
+        name: "parent".to_owned(),
+        binding_id,
+        prefix: "team".to_owned(),
+        kind: "complete".to_owned(),
+        desired_state: "active".to_owned(),
+        hash_range: None,
+        desired_read_enabled: true,
+        read_order: 0,
+        requires_conditional_writes: false,
+    };
+    let spec_child = NewSurfacePlacementSpec {
+        surface: SurfaceTarget::Registry(reg_b),
+        name: "child".to_owned(),
+        binding_id,
+        prefix: "team/sub".to_owned(),
+        kind: "complete".to_owned(),
+        desired_state: "active".to_owned(),
+        hash_range: None,
+        desired_read_enabled: true,
+        read_order: 0,
+        requires_conditional_writes: false,
+    };
+
+    let (first, second) = tokio::join!(
+        db.create_surface_placement(&spec_parent),
+        db.create_surface_placement(&spec_child),
+    );
+    let (winner, loser) = match (first, second) {
+        (Ok(w), Err(e)) | (Err(e), Ok(w)) => (w, e),
+        (Ok(_), Ok(_)) => panic!("overlapping prefixes must not both commit"),
+        (Err(e1), Err(e2)) => panic!("at least one placement must succeed: {e1:#}; {e2:#}"),
+    };
+    assert!(winner.id > 0);
+    let failure = loser
+        .downcast_ref::<SurfacePlacementCreateFailure>()
+        .expect("typed placement failure");
+    assert_eq!(failure.kind, SurfacePlacementCreateFailureKind::Conflict);
+
+    // Non-overlapping sibling prefix on the same binding succeeds.
+    let sibling = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(reg_b),
+            name: "sibling".to_owned(),
+            binding_id,
+            prefix: "other-team".to_owned(),
+            kind: "complete".to_owned(),
+            desired_state: "active".to_owned(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(sibling.prefix, "other-team");
+
+    // Non-existent binding returns InvalidArgument cleanly.
+    let missing_err = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(reg_b),
+            name: "missing-binding".to_owned(),
+            binding_id: 999_999,
+            prefix: "missing".to_owned(),
+            kind: "complete".to_owned(),
+            desired_state: "active".to_owned(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .expect_err("missing binding must fail");
+    let missing_failure = missing_err
+        .downcast_ref::<SurfacePlacementCreateFailure>()
+        .expect("typed placement failure");
+    assert_eq!(
+        missing_failure.kind,
+        SurfacePlacementCreateFailureKind::InvalidArgument
+    );
 }

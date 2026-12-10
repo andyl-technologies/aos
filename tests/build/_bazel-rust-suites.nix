@@ -253,6 +253,7 @@ in rec {
       "//crates/hub/aos-hub-console:aos_hub_console_test"
       "//crates/hub/aos-hub-db:aos_hub_db_test"
       "//crates/hub/aos-hub-model:aos_hub_model_test"
+      "//crates/hub/aos-hub-model:formal_conformance_vectors"
       "//crates/hub/aos-hub-native:aos_hub_native_test"
       "//crates/hub/aos-hub-service:aos_hub_service_test"
       "//crates/hub/aos-hub-ui:aos_hub_ui_test"

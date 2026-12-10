@@ -52,9 +52,7 @@ fn configuration(file: &Fixture) -> AuthorityConfiguration {
         installation: file.marker.clone(),
         hub_root: file.boundary.hub_root.clone(),
         hub_sqlite_file: None,
-        policy: aos_hub_db::storage_authority::lease::BoundedLeaseRevocationPolicy {
-            timing_profile: profile(),
-        },
+        policy: aos_hub_db::storage_authority::lease::BoundedLeaseRevocationPolicy::new(profile()),
         clock_uncertainty: integer(0),
         clock_commit_latency: integer(1),
         clock_recovery: Some(policy()),
@@ -217,12 +215,10 @@ async fn actual_process_lock_reviewed_successor_and_sigkill_preserve_cold_refusa
     let occupied_output = absolute.join("occupied-output.json");
     private_json(&occupied_output, &"retain this existing file");
     let existing_bytes = std::fs::read(&occupied_output).unwrap();
-    assert!(super::super::recovery_operator::resolve(
-        &configuration,
-        &review_path,
-        &occupied_output
-    )
-    .is_err());
+    assert!(
+        super::super::recovery_operator::resolve(&configuration, &review_path, &occupied_output)
+            .is_err()
+    );
     assert_eq!(std::fs::read(&occupied_output).unwrap(), existing_bytes);
     assert!(AuthorityServer::open(&configuration).is_err());
     super::super::recovery_operator::resolve(

@@ -78,6 +78,22 @@ pub enum SqlxBackend {
 const SQLITE_LOCK_RETRY_LIMIT: Duration = Duration::from_secs(30);
 const SQLITE_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Isolation-level statement applied to every MySQL connection so the
+/// lock-first portability model matches PostgreSQL `READ COMMITTED`.
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+const MYSQL_SESSION_ISOLATION_SQL: &str = "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED";
+
+/// MySQL server error number for `ER_LOCK_DEADLOCK`.
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+const MYSQL_DEADLOCK_ERROR_NUMBER: u16 = 1213;
+
+/// Returns whether a MySQL error number or stringified code identifies a
+/// server-confirmed transaction deadlock (`ER_LOCK_DEADLOCK`, 1213).
+#[cfg_attr(not(feature = "mysql"), allow(dead_code))]
+fn is_mysql_deadlock_code(number: Option<u16>, code: Option<&str>) -> bool {
+    number == Some(MYSQL_DEADLOCK_ERROR_NUMBER) || code == Some("1213")
+}
+
 /// Returns whether sqlite rejected an operation because the database is busy
 /// or a table is locked.
 fn sqlite_lock_error(error: &sqlx::Error) -> bool {
@@ -225,7 +241,8 @@ impl SqlxBackend {
     #[cfg(feature = "mysql")]
     pub async fn connect_mysql(url: &str) -> Result<Self> {
         let redacted = super::redact_db_url(url);
-        let pool = sqlx::MySqlPool::connect(url)
+        let pool = mysql::pool_options()
+            .connect(url)
             .await
             .with_context(|| format!("connecting to mysql {redacted}"))?;
         Ok(Self::Mysql(pool))
@@ -396,9 +413,9 @@ mod sqlite {
 
     use super::super::super::dialect::Dialect;
     use super::super::super::value::{Row, Value};
-    use super::super::{prepare, CheckedStatement, Statement};
+    use super::super::{CheckedStatement, Statement, prepare};
     use super::{
-        begin_sqlite_write, sqlite_lock_error, SQLITE_LOCK_RETRY_INTERVAL, SQLITE_LOCK_RETRY_LIMIT,
+        SQLITE_LOCK_RETRY_INTERVAL, SQLITE_LOCK_RETRY_LIMIT, begin_sqlite_write, sqlite_lock_error,
     };
 
     /// Binds `params` onto a sqlite query, encoding each [`Value`] in its
@@ -590,12 +607,12 @@ mod postgres {
     //! Translation rewrites `?N` to `$N` and the DDL types to their postgres
     //! spellings; `execute_insert` appends `RETURNING id` and reads column 0.
 
-    use anyhow::{bail, Context, Result};
+    use anyhow::{Context, Result, bail};
     use sqlx::{PgPool, Postgres, Row as _, TypeInfo, ValueRef};
 
     use super::super::super::dialect::Dialect;
     use super::super::super::value::{Row, Value};
-    use super::super::{prepare, with_returning_id, CheckedStatement, Statement};
+    use super::super::{CheckedStatement, Statement, prepare, with_returning_id};
     use super::SqlxBackend;
 
     /// PostgreSQL null with the type advertised to the Parse message.
@@ -994,8 +1011,8 @@ mod postgres {
 
         #[tokio::test]
         #[ignore = "requires an isolated PostgreSQL server via AOS_TEST_POSTGRES_SOCKET"]
-        async fn row_locks_preserve_tuples_block_writers_and_roll_back_count_mismatches(
-        ) -> Result<()> {
+        async fn row_locks_preserve_tuples_block_writers_and_roll_back_count_mismatches()
+        -> Result<()> {
             let socket = std::env::var("AOS_TEST_POSTGRES_SOCKET")?;
             anyhow::ensure!(socket.starts_with('/'), "a local Unix socket is required");
             let pool = PgPoolOptions::new()
@@ -1090,8 +1107,8 @@ mod postgres {
 
         #[tokio::test]
         #[ignore = "requires an isolated PostgreSQL server via AOS_TEST_POSTGRES_SOCKET"]
-        async fn deadlocks_retry_after_rollback_and_row_count_failures_remain_terminal(
-        ) -> Result<()> {
+        async fn deadlocks_retry_after_rollback_and_row_count_failures_remain_terminal()
+        -> Result<()> {
             let socket = std::env::var("AOS_TEST_POSTGRES_SOCKET")
                 .context("AOS_TEST_POSTGRES_SOCKET is required")?;
             anyhow::ensure!(socket.starts_with('/'), "a local Unix socket is required");
@@ -1295,7 +1312,7 @@ mod mysql {
 
     use super::super::super::dialect::Dialect;
     use super::super::super::value::{Row, Value};
-    use super::super::{prepare, CheckedStatement, Statement};
+    use super::super::{CheckedStatement, Statement, prepare};
 
     /// Parses an aggregate DECIMAL that is contractually an integer.
     ///
@@ -1416,9 +1433,77 @@ mod mysql {
         Ok(())
     }
 
-    /// Runs a checked mysql transaction, rolling back on a row-count mismatch.
+    /// Configures every pooled MySQL connection for `READ COMMITTED` isolation
+    /// so lock-first transactions match the PostgreSQL portability contract.
+    pub(super) fn pool_options() -> sqlx::mysql::MySqlPoolOptions {
+        use sqlx::Executor as _;
+
+        sqlx::mysql::MySqlPoolOptions::new().after_connect(|connection, _metadata| {
+            Box::pin(async move {
+                connection
+                    .execute(super::MYSQL_SESSION_ISOLATION_SQL)
+                    .await?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Returns whether `error` wraps a MySQL `ER_LOCK_DEADLOCK` (1213) error.
+    pub(super) fn is_mysql_deadlock(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause.downcast_ref::<sqlx::Error>().is_some_and(|sqlx_err| {
+                sqlx_err.as_database_error().is_some_and(|db_err| {
+                    let number = db_err
+                        .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                        .map(sqlx::mysql::MySqlDatabaseError::number);
+                    super::is_mysql_deadlock_code(number, db_err.code().as_deref())
+                })
+            })
+        })
+    }
+
+    /// Runs a checked MySQL transaction with bounded deadlock recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for failed statements, row-count assertions, rollback,
+    /// commit, or exhausted deadlock recovery.
     pub(super) async fn checked_batch(pool: &MySqlPool, stmts: &[CheckedStatement]) -> Result<()> {
-        let mut tx = pool.begin().await.context("beginning mysql transaction")?;
+        const MAX_DEADLOCK_RETRIES: u8 = 2;
+        let mut retries = 0_u8;
+
+        loop {
+            let mut tx = pool.begin().await.context("beginning mysql transaction")?;
+            match checked_statements(&mut tx, stmts).await {
+                Ok(()) => {
+                    return tx.commit().await.context("committing mysql transaction");
+                }
+                Err(error) => {
+                    let deadlock = is_mysql_deadlock(&error);
+
+                    // Only a server-confirmed deadlock (1213) and acknowledged
+                    // rollback allow the original statement list to run again.
+                    // Every affected-row fence remains in place on retry.
+                    tx.rollback()
+                        .await
+                        .context("rolling back mysql checked transaction")?;
+                    if !deadlock || retries == MAX_DEADLOCK_RETRIES {
+                        return Err(error);
+                    }
+
+                    retries += 1;
+                    tracing::warn!(retries, "retrying rolled-back mysql deadlock");
+                    tokio::time::sleep(std::time::Duration::from_millis(5 * u64::from(retries)))
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn checked_statements(
+        tx: &mut sqlx::Transaction<'_, MySql>,
+        stmts: &[CheckedStatement],
+    ) -> Result<()> {
         for checked in stmts {
             let (sql, params) = prepare(
                 Dialect::Mysql,
@@ -1426,7 +1511,7 @@ mod mysql {
                 &checked.statement.params,
             )?;
             let result = bind(sqlx::query(&sql), &params)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .with_context(|| format!("executing {sql}"))?;
             if let Some(expected) = checked.expected_rows {
@@ -1437,13 +1522,54 @@ mod mysql {
                 );
             }
         }
-        tx.commit().await.context("committing mysql transaction")?;
         Ok(())
     }
 
     #[cfg(test)]
     mod tests {
-        use super::decode_decimal_i64;
+        use std::borrow::Cow;
+        use std::fmt;
+
+        use super::{decode_decimal_i64, is_mysql_deadlock};
+
+        #[derive(Debug)]
+        struct FakeDbError {
+            code: Option<String>,
+        }
+
+        impl fmt::Display for FakeDbError {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "fake mysql error ({:?})", self.code)
+            }
+        }
+
+        impl std::error::Error for FakeDbError {}
+
+        impl sqlx::error::DatabaseError for FakeDbError {
+            fn message(&self) -> &str {
+                "fake mysql error"
+            }
+
+            fn code(&self) -> Option<Cow<'_, str>> {
+                self.code.as_deref().map(Cow::Borrowed)
+            }
+
+            fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+
+            fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+
+            fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                self
+            }
+
+            fn kind(&self) -> sqlx::error::ErrorKind {
+                sqlx::error::ErrorKind::Other
+            }
+        }
 
         #[test]
         fn decodes_integral_mysql_decimal_values() {
@@ -1461,6 +1587,49 @@ mod mysql {
             assert!(decode_decimal_i64("9223372036854775808").is_err());
             assert!(decode_decimal_i64("not-a-number").is_err());
         }
+
+        #[test]
+        fn classifies_mysql_1213_deadlock_errors() {
+            let deadlock: anyhow::Error =
+                anyhow::Error::new(sqlx::Error::Database(Box::new(FakeDbError {
+                    code: Some("1213".to_owned()),
+                })))
+                .context("executing statement");
+            assert!(is_mysql_deadlock(&deadlock));
+
+            let dup_key: anyhow::Error =
+                anyhow::Error::new(sqlx::Error::Database(Box::new(FakeDbError {
+                    code: Some("1062".to_owned()),
+                })))
+                .context("executing statement");
+            assert!(!is_mysql_deadlock(&dup_key));
+
+            let row_mismatch = anyhow::anyhow!("checked batch expected 1 affected rows, got 0");
+            assert!(!is_mysql_deadlock(&row_mismatch));
+        }
+    }
+}
+
+#[cfg(test)]
+mod mysql_portability_tests {
+    use super::{MYSQL_DEADLOCK_ERROR_NUMBER, MYSQL_SESSION_ISOLATION_SQL, is_mysql_deadlock_code};
+
+    #[test]
+    fn mysql_session_isolation_matches_read_committed_and_classifies_1213_deadlock() {
+        assert_eq!(
+            MYSQL_SESSION_ISOLATION_SQL,
+            "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"
+        );
+        assert_eq!(MYSQL_DEADLOCK_ERROR_NUMBER, 1213);
+
+        assert!(is_mysql_deadlock_code(Some(1213), Some("40001")));
+        assert!(is_mysql_deadlock_code(Some(1213), None));
+        assert!(is_mysql_deadlock_code(None, Some("1213")));
+
+        assert!(!is_mysql_deadlock_code(Some(1205), Some("HY000")));
+        assert!(!is_mysql_deadlock_code(Some(1062), Some("23000")));
+        assert!(!is_mysql_deadlock_code(None, Some("40001")));
+        assert!(!is_mysql_deadlock_code(None, None));
     }
 }
 

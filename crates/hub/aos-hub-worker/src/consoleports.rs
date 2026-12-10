@@ -30,15 +30,15 @@
 //! Worker secret by [`sealer_from_secret`]. The *crypto* is shared; only the
 //! Worker's key *sourcing* (a Wrangler secret) is platform-specific.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_hub_db::db::Database;
 use aos_hub_db::db::RegistryRecord;
 use aos_hub_db::db::SurfacePlacementRecord;
-use aos_hub_model::auth::seal::parse_key;
 use aos_hub_model::auth::seal::AesGcmSealer;
 use aos_hub_model::auth::seal::SecretSealer;
-use aos_hub_model::secret_version::verify_secret_fingerprint;
+use aos_hub_model::auth::seal::parse_key;
 use aos_hub_model::secret_version::SecretVersionResolver;
+use aos_hub_model::secret_version::verify_secret_fingerprint;
 use aos_hub_model::url_guard;
 use aos_hub_service::auth::magic::Mailer;
 use aos_hub_service::email::EmailContent;
@@ -62,6 +62,41 @@ use worker::{Bucket, Fetch, Headers, Method, Request, RequestInit, RequestRedire
 /// 1 MiB cap leaves ample headroom while bounding a hostile IdP endpoint, matching
 /// the native hub's `MAX_OIDC_BODY_BYTES`.
 const MAX_OIDC_BODY_BYTES: usize = 1024 * 1024;
+
+/// Per-request timeout for an outbound Worker webhook delivery `POST`.
+///
+/// Matches the native hub's `DELIVERY_TIMEOUT_SECS` (15s) and stays strictly
+/// below the Worker's 60-second single-delivery lease.
+pub const WEBHOOK_POST_TIMEOUT_SECS: u64 = 15;
+
+const _: () = assert!(
+    WEBHOOK_POST_TIMEOUT_SECS > 0 && WEBHOOK_POST_TIMEOUT_SECS < 60,
+    "Worker webhook POST timeout must fit strictly inside the 60s delivery lease"
+);
+
+/// Executes one Worker Fetch request, aborting it via `AbortController` if an
+/// explicit timeout elapses first.
+async fn fetch_with_timeout(
+    request: Request,
+    timeout_secs: Option<u64>,
+) -> Result<worker::Response> {
+    let Some(seconds) = timeout_secs else {
+        return Ok(Fetch::Request(request).send().await?);
+    };
+    let controller = worker::web_sys::AbortController::new()
+        .map_err(|_| anyhow::anyhow!("Worker egress AbortController unavailable"))?;
+    let signal = worker::AbortSignal::from(controller.signal());
+    let fetch_req = Fetch::Request(request);
+    let fetch = std::pin::pin!(fetch_req.send_with_signal(&signal));
+    let timer = std::pin::pin!(worker::Delay::from(std::time::Duration::from_secs(seconds)));
+    match futures_util::future::select(fetch, timer).await {
+        futures_util::future::Either::Left((result, _)) => Ok(result?),
+        futures_util::future::Either::Right(((), _)) => {
+            controller.abort();
+            bail!("Worker egress request timed out after {seconds}s")
+        }
+    }
+}
 
 /// Worker storage-credential probe adapter over the selected egress transport.
 pub struct WorkerStorageCredentialProbeProvider {
@@ -771,16 +806,18 @@ impl WorkerEgressClient {
             if_match,
             authorization,
             None,
+            None,
         )
         .await
     }
 
-    /// Sends one signed webhook JSON POST through the closed egress contract.
+    /// Sends one signed webhook JSON POST through the closed egress contract
+    /// with an explicit [`WEBHOOK_POST_TIMEOUT_SECS`] per-request timeout.
     ///
     /// # Errors
     ///
-    /// Returns an error for malformed closed headers or any ordinary hardened
-    /// egress validation, transport, or evidence failure.
+    /// Returns an error for malformed closed headers, timeout, or any ordinary
+    /// hardened egress validation, transport, or evidence failure.
     pub async fn send_webhook(
         &self,
         target: &str,
@@ -798,6 +835,7 @@ impl WorkerEgressClient {
             None,
             None,
             Some((event, signature, delivery_id)),
+            Some(WEBHOOK_POST_TIMEOUT_SECS),
         )
         .await
     }
@@ -836,6 +874,7 @@ impl WorkerEgressClient {
                     Some(if_none_match),
                     None,
                     None,
+                    None,
                 )
                 .await
             }
@@ -856,6 +895,7 @@ impl WorkerEgressClient {
         if_match: Option<&str>,
         authorization: Option<&str>,
         webhook: Option<(&str, &str, &str)>,
+        timeout_secs: Option<u64>,
     ) -> Result<worker::Response> {
         url_guard::is_safe_remote_url(target)?;
         match &self.transport {
@@ -870,6 +910,7 @@ impl WorkerEgressClient {
                     None,
                     authorization,
                     webhook,
+                    timeout_secs,
                 )
                 .await
             }
@@ -890,6 +931,7 @@ impl WorkerEgressClient {
                     if_match,
                     authorization,
                     webhook,
+                    timeout_secs,
                 )
                 .await
             }
@@ -908,6 +950,7 @@ impl WorkerEgressClient {
         if_none_match: Option<&str>,
         authorization: Option<&str>,
         webhook: Option<(&str, &str, &str)>,
+        timeout_secs: Option<u64>,
     ) -> Result<worker::Response> {
         let request_method = match method {
             "GET" => Method::Get,
@@ -950,7 +993,7 @@ impl WorkerEgressClient {
                 init.with_body(Some(js_body));
             }
             let request = Request::new_with_init(current.as_str(), &init)?;
-            let response = Fetch::Request(request).send().await?;
+            let response = fetch_with_timeout(request, timeout_secs).await?;
             if !matches!(response.status_code(), 301 | 302 | 303 | 307 | 308) {
                 return Ok(response);
             }
@@ -994,6 +1037,7 @@ impl WorkerEgressClient {
         if_match: Option<&str>,
         authorization: Option<&str>,
         webhook: Option<(&str, &str, &str)>,
+        timeout_secs: Option<u64>,
     ) -> Result<worker::Response> {
         let body = body.unwrap_or_default();
         let body_digest = aos_hub_service::egress_protocol::body_sha256(&body);
@@ -1063,7 +1107,7 @@ impl WorkerEgressClient {
             init.with_body(Some(body));
         }
         let request = Request::new_with_init(gateway_url, &init)?;
-        let response = Fetch::Request(request).send().await?;
+        let response = fetch_with_timeout(request, timeout_secs).await?;
         Self::verify_gateway_response(&response, &nonce, key_id, key)?;
         Ok(response)
     }

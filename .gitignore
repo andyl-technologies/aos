@@ -43,3 +43,6 @@ result-*
 # Dev hub state (aos-hub `serve --dev`): local db + seeded bucket.
 /crates/.aos-hub/
 /crates/hub/aos-hub-native/.aos-hub/
+
+# Lake build output for the Lean models under formal/
+.lake/

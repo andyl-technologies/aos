@@ -28,6 +28,7 @@ use crate::fetch::SurfaceObjectEvidence;
 use crate::fetch::SurfaceProvider;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::PlacementReadRequirement;
+use aos_hub_db::db::RoutePlacementSelection;
 use aos_hub_db::db::SurfacePlacementRecord;
 use aos_hub_db::db::SurfaceTarget;
 
@@ -558,8 +559,33 @@ pub async fn fetch_from_placements(
     surface: SurfaceTarget,
     path: &str,
 ) -> Result<PlacementReadOutcome<Vec<u8>>> {
+    fetch_from_placements_for_route(db, provider, surface, path, None).await
+}
+
+/// Reads a complete object honoring an optional resolved route's placement
+/// pin or placement policy.
+///
+/// Falls back to the surface default `(read_order, name, id)` complete
+/// placement plan when `selection` is absent or attaches no pin/policy.
+///
+/// # Errors
+///
+/// Returns an error when placement selection fails, a terminal backend failure
+/// occurs, or every candidate fails retryably.
+pub async fn fetch_from_placements_for_route(
+    db: &Database,
+    provider: &dyn SurfaceProvider,
+    surface: SurfaceTarget,
+    path: &str,
+    selection: Option<&RoutePlacementSelection>,
+) -> Result<PlacementReadOutcome<Vec<u8>>> {
     let plan = db
-        .readable_surface_placements(surface, requirement_for_path(surface, path))
+        .readable_surface_placements_for_route(
+            surface,
+            requirement_for_path(surface, path),
+            Some(path),
+            selection,
+        )
         .await?;
     if !plan.has_configured_placements {
         return Err(terminal_read_error(
@@ -591,13 +617,32 @@ pub async fn stream_from_placements(
     path: &str,
     range: Option<(u64, u64)>,
 ) -> Result<PlacementReadOutcome<StreamedRead>> {
-    stream_from_placements_with_requirement(
+    stream_from_placements_for_route(db, provider, surface, path, range, None).await
+}
+
+/// Opens a streaming object honoring an optional resolved route's placement
+/// pin or placement policy.
+///
+/// # Errors
+///
+/// Returns an error when placement selection fails, a terminal backend failure
+/// occurs, or every candidate fails retryably before streaming begins.
+pub async fn stream_from_placements_for_route(
+    db: &Database,
+    provider: &dyn SurfaceProvider,
+    surface: SurfaceTarget,
+    path: &str,
+    range: Option<(u64, u64)>,
+    selection: Option<&RoutePlacementSelection>,
+) -> Result<PlacementReadOutcome<StreamedRead>> {
+    stream_from_placements_with_requirement_for_route(
         db,
         provider,
         surface,
         path,
         range,
         requirement_for_path(surface, path),
+        selection,
     )
     .await
 }
@@ -621,7 +666,37 @@ pub async fn stream_from_placements_with_requirement(
     range: Option<(u64, u64)>,
     requirement: PlacementReadRequirement<'_>,
 ) -> Result<PlacementReadOutcome<StreamedRead>> {
-    let plan = db.readable_surface_placements(surface, requirement).await?;
+    stream_from_placements_with_requirement_for_route(
+        db,
+        provider,
+        surface,
+        path,
+        range,
+        requirement,
+        None,
+    )
+    .await
+}
+
+/// Opens a streaming object using an explicit consistency requirement and
+/// optional resolved route placement selection.
+///
+/// # Errors
+///
+/// Returns an error when placement selection fails, a terminal backend failure
+/// occurs, or every candidate fails retryably before streaming begins.
+pub async fn stream_from_placements_with_requirement_for_route(
+    db: &Database,
+    provider: &dyn SurfaceProvider,
+    surface: SurfaceTarget,
+    path: &str,
+    range: Option<(u64, u64)>,
+    requirement: PlacementReadRequirement<'_>,
+    selection: Option<&RoutePlacementSelection>,
+) -> Result<PlacementReadOutcome<StreamedRead>> {
+    let plan = db
+        .readable_surface_placements_for_route(surface, requirement, Some(path), selection)
+        .await?;
     if !plan.has_configured_placements {
         return Err(terminal_read_error(
             "surface has no configured storage placements",
@@ -666,10 +741,42 @@ pub async fn stream_verified_image_from_placements(
     expected_size: u64,
     range: Option<(u64, u64)>,
 ) -> Result<PlacementReadOutcome<StreamedRead>> {
+    stream_verified_image_from_placements_for_route(
+        db,
+        provider,
+        registry_id,
+        path,
+        expected_sha256,
+        expected_size,
+        range,
+        None,
+    )
+    .await
+}
+
+/// Opens a verified signed image honoring an optional resolved route's
+/// placement pin or placement policy.
+///
+/// # Errors
+///
+/// Same as [`stream_verified_image_from_placements`].
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_verified_image_from_placements_for_route(
+    db: &Database,
+    provider: &dyn SurfaceProvider,
+    registry_id: i64,
+    path: &str,
+    expected_sha256: &str,
+    expected_size: u64,
+    range: Option<(u64, u64)>,
+    selection: Option<&RoutePlacementSelection>,
+) -> Result<PlacementReadOutcome<StreamedRead>> {
     let plan = db
-        .readable_surface_placements(
+        .readable_surface_placements_for_route(
             SurfaceTarget::Registry(registry_id),
             PlacementReadRequirement::ImmutableObject(path),
+            Some(path),
+            selection,
         )
         .await?;
     if !plan.has_configured_placements {
@@ -719,11 +826,14 @@ pub(crate) async fn head_verified_image_from_placements(
     path: &str,
     expected_sha256: &str,
     expected_size: u64,
+    selection: Option<&RoutePlacementSelection>,
 ) -> Result<PlacementReadOutcome<VerifiedObjectHead>> {
     let plan = db
-        .readable_surface_placements(
+        .readable_surface_placements_for_route(
             SurfaceTarget::Registry(registry_id),
             PlacementReadRequirement::ImmutableObject(path),
+            Some(path),
+            selection,
         )
         .await?;
     if !plan.has_configured_placements {
@@ -1193,9 +1303,11 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(classify_read_error(&error), ReadFailureClass::Terminal);
-        assert!(error
-            .to_string()
-            .contains("no configured storage placements"));
+        assert!(
+            error
+                .to_string()
+                .contains("no configured storage placements")
+        );
         assert!(opened.lock().unwrap().is_empty());
     }
 
@@ -1444,5 +1556,604 @@ mod tests {
             let error = http_status_read_error("GET", status);
             assert_eq!(classify_read_error(&error), ReadFailureClass::Retryable);
         }
+    }
+
+    #[tokio::test]
+    async fn route_pinned_and_ordered_failover_override_default_read_order() {
+        let (db, cache) = cache_with_placements().await;
+        let placements = db
+            .list_surface_placements(SurfaceTarget::BinaryCache(cache))
+            .await
+            .unwrap();
+        let second = placements.iter().find(|p| p.name == "second").unwrap();
+        let third = placements.iter().find(|p| p.name == "third").unwrap();
+
+        // Pinned route selects ONLY `third`, never `first` or `second`.
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider {
+            behavior: HashMap::from([
+                ("first".to_string(), Behavior::Hit),
+                ("second".to_string(), Behavior::Hit),
+                ("third".to_string(), Behavior::Hit),
+            ]),
+            opened: Arc::clone(&opened),
+        };
+        let pinned = RoutePlacementSelection {
+            placement_id: Some(third.id),
+            placement_policy_revision_id: None,
+            verified_local_boundary: None,
+        };
+        let found = match fetch_from_placements_for_route(
+            &db,
+            &provider,
+            SurfaceTarget::BinaryCache(cache),
+            "nix-cache-info",
+            Some(&pinned),
+        )
+        .await
+        .unwrap()
+        {
+            PlacementReadOutcome::Found(found) => found,
+            PlacementReadOutcome::NotFound => panic!("expected pinned placement hit"),
+        };
+        assert_eq!(found.placement.name, "third");
+        assert_eq!(*opened.lock().unwrap(), ["third"]);
+
+        // Ordered-failover policy selecting third -> second reverses default read_order.
+        let org = db.org_by_slug("planner").await.unwrap().unwrap();
+        let policy = db
+            .create_placement_policy_identity(
+                SurfaceTarget::BinaryCache(cache),
+                "policy:ordered",
+                "ordered",
+                "tok-ordered",
+            )
+            .await
+            .unwrap();
+        let rev = db
+            .begin_placement_policy_revision(
+                &policy.id,
+                &org.stable_id,
+                &aos_hub_db::db::PlacementPolicyRevisionSpec {
+                    kind: "ordered_failover".into(),
+                    local_boundary_id: None,
+                    local_boundary_revision: None,
+                    allow_remote_fallback: None,
+                    hash_rule: None,
+                    expected_group_count: 1,
+                    expected_member_count: 2,
+                    retry_on: vec!["origin_503".into()],
+                },
+                policy.resource_version,
+                "test",
+            )
+            .await
+            .unwrap();
+        let rev = db
+            .add_placement_policy_group(&rev.id, rev.build_version, "g1", 0, "ordered", None, None)
+            .await
+            .unwrap();
+        let rev = db
+            .add_placement_policy_complete_member(&rev.id, rev.build_version, "g1", third.id, 0)
+            .await
+            .unwrap();
+        let rev = db
+            .add_placement_policy_complete_member(&rev.id, rev.build_version, "g1", second.id, 1)
+            .await
+            .unwrap();
+        let published = db
+            .publish_placement_policy_revision(
+                &rev.id,
+                rev.build_version,
+                policy.resource_version,
+                "test",
+            )
+            .await
+            .unwrap();
+
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider {
+            behavior: HashMap::from([
+                ("first".to_string(), Behavior::Hit),
+                ("second".to_string(), Behavior::Hit),
+                ("third".to_string(), Behavior::Retryable),
+            ]),
+            opened: Arc::clone(&opened),
+        };
+        let ordered_selection = RoutePlacementSelection {
+            placement_id: None,
+            placement_policy_revision_id: Some(published.id),
+            verified_local_boundary: None,
+        };
+        let found = match fetch_from_placements_for_route(
+            &db,
+            &provider,
+            SurfaceTarget::BinaryCache(cache),
+            "nix-cache-info",
+            Some(&ordered_selection),
+        )
+        .await
+        .unwrap()
+        {
+            PlacementReadOutcome::Found(found) => found,
+            PlacementReadOutcome::NotFound => panic!("expected failover to second"),
+        };
+        assert_eq!(found.placement.name, "second");
+        assert_eq!(*opened.lock().unwrap(), ["third", "second"]);
+    }
+
+    #[tokio::test]
+    async fn local_then_remote_policy_gates_local_group_on_verified_boundary() {
+        let (db, cache) = cache_with_placements().await;
+        let org = db.org_by_slug("planner").await.unwrap().unwrap();
+        let placements = db
+            .list_surface_placements(SurfaceTarget::BinaryCache(cache))
+            .await
+            .unwrap();
+        let local_p = placements.iter().find(|p| p.name == "first").unwrap();
+        let remote_p = placements.iter().find(|p| p.name == "second").unwrap();
+
+        db.create_network_policy(
+            "boundary:local-dc",
+            "instance",
+            None,
+            "local-dc",
+            &aos_hub_db::db::NetworkPolicyIdentitySpec::Vpc {
+                provider: "aws".into(),
+                account_or_tenant: "acct-1".into(),
+                resource_id: "vpc-dc1".into(),
+            },
+            &aos_hub_db::db::NetworkPolicyRevisionSpec {
+                protected_transport_required: true,
+                trusted_ingress_kind: "none".into(),
+                trusted_ingress_configuration: "{}".into(),
+                source_allowlist_cidrs: None,
+                probe_location_configuration: "probe:dc1".into(),
+            },
+            "test",
+            "req:boundary-dc1",
+        )
+        .await
+        .unwrap();
+        db.reconcile_network_policy_revision(
+            "boundary:local-dc",
+            1,
+            "verified",
+            true,
+            "none",
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        let default_cas = aos_hub_db::db::NetworkPolicyDefaultCas {
+            boundary_resource_version: 1,
+            previous_revision: None,
+            previous_resource_version: None,
+        };
+        db.activate_network_policy_revision(
+            "boundary:local-dc",
+            1,
+            "overlap",
+            Some(&default_cas),
+            2,
+            "system",
+            None,
+            "test",
+            None,
+            &[],
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+        db.grant_consumer_scope(
+            aos_hub_db::db::GrantResource::NetworkPolicy {
+                id: "boundary:local-dc",
+            },
+            &org.stable_id,
+            "explicit",
+            "test",
+            "req:grant-local-dc",
+        )
+        .await
+        .unwrap();
+
+        let policy = db
+            .create_placement_policy_identity(
+                SurfaceTarget::BinaryCache(cache),
+                "policy:local-remote",
+                "local-remote",
+                "tok-lr",
+            )
+            .await
+            .unwrap();
+        let rev = db
+            .begin_placement_policy_revision(
+                &policy.id,
+                &org.stable_id,
+                &aos_hub_db::db::PlacementPolicyRevisionSpec {
+                    kind: "local_then_remote".into(),
+                    local_boundary_id: Some("boundary:local-dc".into()),
+                    local_boundary_revision: Some(1),
+                    allow_remote_fallback: Some(true),
+                    hash_rule: None,
+                    expected_group_count: 2,
+                    expected_member_count: 2,
+                    retry_on: vec!["origin_503".into()],
+                },
+                policy.resource_version,
+                "test",
+            )
+            .await
+            .unwrap();
+        let rev = db
+            .add_placement_policy_group(&rev.id, rev.build_version, "local", 0, "local", None, None)
+            .await
+            .unwrap();
+        let rev = db
+            .add_placement_policy_group(
+                &rev.id,
+                rev.build_version,
+                "remote",
+                1,
+                "remote",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let rev = db
+            .add_placement_policy_complete_member(
+                &rev.id,
+                rev.build_version,
+                "local",
+                local_p.id,
+                0,
+            )
+            .await
+            .unwrap();
+        let rev = db
+            .add_placement_policy_complete_member(
+                &rev.id,
+                rev.build_version,
+                "remote",
+                remote_p.id,
+                0,
+            )
+            .await
+            .unwrap();
+        let published = db
+            .publish_placement_policy_revision(
+                &rev.id,
+                rev.build_version,
+                policy.resource_version,
+                "test",
+            )
+            .await
+            .unwrap();
+
+        // Remote request (no verified boundary) uses ONLY remote placement (`second`), never `first`.
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider {
+            behavior: HashMap::from([
+                ("first".to_string(), Behavior::Hit),
+                ("second".to_string(), Behavior::Hit),
+            ]),
+            opened: Arc::clone(&opened),
+        };
+        let remote_sel = RoutePlacementSelection {
+            placement_id: None,
+            placement_policy_revision_id: Some(published.id.clone()),
+            verified_local_boundary: None,
+        };
+        let found = match fetch_from_placements_for_route(
+            &db,
+            &provider,
+            SurfaceTarget::BinaryCache(cache),
+            "nix-cache-info",
+            Some(&remote_sel),
+        )
+        .await
+        .unwrap()
+        {
+            PlacementReadOutcome::Found(found) => found,
+            PlacementReadOutcome::NotFound => panic!("expected remote hit"),
+        };
+        assert_eq!(found.placement.name, "second");
+        assert_eq!(*opened.lock().unwrap(), ["second"]);
+
+        // Local request with matching verified boundary tries local (`first`) then falls back to remote (`second`).
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider {
+            behavior: HashMap::from([
+                ("first".to_string(), Behavior::Retryable),
+                ("second".to_string(), Behavior::Hit),
+            ]),
+            opened: Arc::clone(&opened),
+        };
+        let local_sel = RoutePlacementSelection {
+            placement_id: None,
+            placement_policy_revision_id: Some(published.id),
+            verified_local_boundary: Some(("boundary:local-dc".into(), 1)),
+        };
+        let found = match fetch_from_placements_for_route(
+            &db,
+            &provider,
+            SurfaceTarget::BinaryCache(cache),
+            "nix-cache-info",
+            Some(&local_sel),
+        )
+        .await
+        .unwrap()
+        {
+            PlacementReadOutcome::Found(found) => found,
+            PlacementReadOutcome::NotFound => panic!("expected remote fallback hit"),
+        };
+        assert_eq!(found.placement.name, "second");
+        assert_eq!(*opened.lock().unwrap(), ["first", "second"]);
+    }
+
+    #[tokio::test]
+    async fn hash_partition_policy_reads_shard_only_objects_by_bucket() {
+        let db = Database::open_in_memory().await.unwrap();
+        let org = db.create_org("sharded", "Sharded").await.unwrap();
+        let owner = db.org_by_id(org).await.unwrap().unwrap();
+        let binding = db
+            .create_topology_binding(
+                Some(org),
+                "sharded-binding",
+                &owner.stable_id,
+                "sharded",
+                "r2",
+                None,
+                Some("sharded-bucket"),
+                Some("sharded"),
+                Some("https"),
+                Some("dns"),
+                Some(b"storage.example.invalid"),
+                Some(443),
+                Some("auto"),
+                Some("private"),
+            )
+            .await
+            .unwrap();
+        let cache = db
+            .create_binary_cache(Some(org), "sharded", "Sharded", "public", 40, "zstd", false)
+            .await
+            .unwrap();
+
+        let low = db
+            .create_surface_placement(&NewSurfacePlacementSpec {
+                surface: SurfaceTarget::BinaryCache(cache),
+                name: "shard-low".to_string(),
+                binding_id: binding,
+                prefix: "low".to_string(),
+                kind: "shard".to_string(),
+                desired_state: "active".to_string(),
+                hash_range: Some(aos_hub_db::db::SurfacePlacementHashRange {
+                    start: 0,
+                    end: 32_768,
+                }),
+                desired_read_enabled: true,
+                read_order: 0,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        db.observe_surface_placement(low.id, "ready", "complete", 1)
+            .await
+            .unwrap();
+        let high = db
+            .create_surface_placement(&NewSurfacePlacementSpec {
+                surface: SurfaceTarget::BinaryCache(cache),
+                name: "shard-high".to_string(),
+                binding_id: binding,
+                prefix: "high".to_string(),
+                kind: "shard".to_string(),
+                desired_state: "active".to_string(),
+                hash_range: Some(aos_hub_db::db::SurfacePlacementHashRange {
+                    start: 32_768,
+                    end: 65_536,
+                }),
+                desired_read_enabled: true,
+                read_order: 1,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        db.observe_surface_placement(high.id, "ready", "complete", 1)
+            .await
+            .unwrap();
+
+        let policy = db
+            .create_placement_policy_identity(
+                SurfaceTarget::BinaryCache(cache),
+                "policy:sharded",
+                "sharded",
+                "tok-sharded",
+            )
+            .await
+            .unwrap();
+        let rev = db
+            .begin_placement_policy_revision(
+                &policy.id,
+                &owner.stable_id,
+                &aos_hub_db::db::PlacementPolicyRevisionSpec {
+                    kind: "hash_partition".into(),
+                    local_boundary_id: None,
+                    local_boundary_revision: None,
+                    allow_remote_fallback: None,
+                    hash_rule: Some("hash_range_v1".into()),
+                    expected_group_count: 2,
+                    expected_member_count: 2,
+                    retry_on: vec!["origin_503".into()],
+                },
+                policy.resource_version,
+                "test",
+            )
+            .await
+            .unwrap();
+        let rev = db
+            .add_placement_policy_group(
+                &rev.id,
+                rev.build_version,
+                "low",
+                0,
+                "hash_range",
+                Some(0),
+                Some(32_768),
+            )
+            .await
+            .unwrap();
+        let rev = db
+            .add_placement_policy_group(
+                &rev.id,
+                rev.build_version,
+                "high",
+                1,
+                "hash_range",
+                Some(32_768),
+                Some(65_536),
+            )
+            .await
+            .unwrap();
+        let rev = db
+            .add_placement_policy_shard_member(&rev.id, rev.build_version, "low", low.id, 0)
+            .await
+            .unwrap();
+        let rev = db
+            .add_placement_policy_shard_member(&rev.id, rev.build_version, "high", high.id, 0)
+            .await
+            .unwrap();
+        let published = db
+            .publish_placement_policy_revision(
+                &rev.id,
+                rev.build_version,
+                policy.resource_version,
+                "test",
+            )
+            .await
+            .unwrap();
+
+        // Pick a key and compute which shard owns its bucket.
+        let key = "nar/sharded-object.nar.zst";
+        let partition_key: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(key.as_bytes()).into();
+        let (_, bucket) = aos_hub_model::delivery::hash_range_v1(&partition_key);
+        let (owner_shard, expected_name) = if bucket < 32_768 {
+            (&low, "shard-low")
+        } else {
+            (&high, "shard-high")
+        };
+
+        let object = db
+            .create_surface_object(&SetSurfaceObject {
+                surface: SurfaceTarget::BinaryCache(cache),
+                object_key: key.to_string(),
+                content_hash: Some("sha256:sharded".to_string()),
+                size: Some(8),
+                object_kind: "immutable".to_string(),
+                mutable_publication_id: None,
+            })
+            .await
+            .unwrap();
+        db.begin_cache_inventory_topology(cache, 2, 0, "shard-test", 1, 100)
+            .await
+            .unwrap();
+        db.stage_cache_surface_object_identity(
+            cache,
+            2,
+            owner_shard.id,
+            "shard-test",
+            &object.object_key,
+            object.content_hash.as_deref().unwrap(),
+            object.size.unwrap(),
+        )
+        .await
+        .unwrap();
+        db.stage_cache_object_presence(
+            "shard-test",
+            &CacheObjectPresenceObservation {
+                provider_version: None,
+                cache_id: cache,
+                object_key: object.object_key.clone(),
+                placement_id: owner_shard.id,
+                state: "present".into(),
+                observed_hash: object.content_hash.clone(),
+                observed_size: object.size,
+                etag: Some("shard-etag".into()),
+                inventory_generation: 2,
+                observed_at: 2,
+            },
+        )
+        .await
+        .unwrap();
+        for placement in [&low, &high] {
+            if placement.id != owner_shard.id {
+                db.stage_missing_cache_inventory_observations(
+                    cache,
+                    2,
+                    placement.id,
+                    "shard-test",
+                    2,
+                )
+                .await
+                .unwrap();
+            }
+            db.stage_cache_inventory_manifest(
+                cache,
+                2,
+                placement.id,
+                "shard-test",
+                &format!("manifest-{}", placement.id),
+                i64::from(placement.id == owner_shard.id),
+                3,
+            )
+            .await
+            .unwrap();
+        }
+        db.publish_cache_inventory_topology(cache, 2, "shard-test", "shard-agg", 0, "shard-pub", 4)
+            .await
+            .unwrap();
+
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider {
+            behavior: HashMap::from([
+                ("shard-low".to_string(), Behavior::Hit),
+                ("shard-high".to_string(), Behavior::Hit),
+            ]),
+            opened: Arc::clone(&opened),
+        };
+
+        // Without a route policy, shard-only surfaces still fail closed.
+        let err = fetch_from_placements(&db, &provider, SurfaceTarget::BinaryCache(cache), key)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("explicit delivery-route placement policy"),
+            "{err:#}"
+        );
+
+        // With the published hash_partition policy, the owning shard serves the object.
+        let selection = RoutePlacementSelection {
+            placement_id: None,
+            placement_policy_revision_id: Some(published.id),
+            verified_local_boundary: None,
+        };
+        let found = match fetch_from_placements_for_route(
+            &db,
+            &provider,
+            SurfaceTarget::BinaryCache(cache),
+            key,
+            Some(&selection),
+        )
+        .await
+        .unwrap()
+        {
+            PlacementReadOutcome::Found(found) => found,
+            PlacementReadOutcome::NotFound => panic!("expected shard hit"),
+        };
+        assert_eq!(found.placement.name, expected_name);
+        assert_eq!(*opened.lock().unwrap(), [expected_name]);
     }
 }

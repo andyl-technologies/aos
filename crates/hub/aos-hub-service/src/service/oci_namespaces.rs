@@ -12,7 +12,7 @@ use aos_oci_types::RepositoryName;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    claims_principal, parse_resource_version, RouteReservationPlanSeal, RpcError, RpcService,
+    RouteReservationPlanSeal, RpcError, RpcService, claims_principal, parse_resource_version,
 };
 use aos_hub_db::db::InstanceOciRouteRecord;
 use aos_hub_db::db::InstanceOciRouteReservation;
@@ -1013,6 +1013,17 @@ impl RpcService {
         }
         if req.enabled {
             require_namespace_slug(&registry)?;
+            if let Some(detail) = self
+                .db
+                .oci_namespace_capture_collision(registry.id)
+                .await
+                .map_err(RpcError::internal)?
+            {
+                return Err(RpcError::FailedPrecondition(format!(
+                    "enabling OCI namespace '{}' would capture existing repositories: {detail}",
+                    registry.slug
+                )));
+            }
         }
         let (effects, warnings) = if req.enabled {
             (
@@ -1176,12 +1187,13 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?;
         if namespace.enabled
-            && let Some(route) = routes.first() {
-                return Ok(Some(ContainerDistributionExposure {
-                    origin: route.canonical_url.clone(),
-                    namespace: Some(registry.slug.clone()),
-                }));
-            }
+            && let Some(route) = routes.first()
+        {
+            return Ok(Some(ContainerDistributionExposure {
+                origin: route.canonical_url.clone(),
+                namespace: Some(registry.slug.clone()),
+            }));
+        }
         Ok(routes
             .iter()
             .find(|route| route.default_registry_id == Some(registry.id))

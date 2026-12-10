@@ -80,26 +80,50 @@ impl PlacementScanController {
             }
         }
 
+        let cache_quota_target = self.binary_cache_replication_quota_org(surface).await?;
+        let mut ordered_catalogue: Vec<&SurfaceObjectRecord> = catalogue.iter().collect();
+        ordered_catalogue.sort_by(|left, right| {
+            replication_copy_priority(&left.object_key)
+                .cmp(&replication_copy_priority(&right.object_key))
+                .then_with(|| left.object_key.cmp(&right.object_key))
+        });
+
         let mut copied_bytes = 0_u64;
-        for object in &catalogue {
-            // The adapter checks the pinned installed profile in its existing
-            // authenticated per-object metadata exchange before effects/replay.
-            let size = writes
-                .copy_placement_object_with_policy(
-                    operation,
-                    claim_token,
-                    source,
+        for object in ordered_catalogue {
+            let declared_size = object.size.context("trusted size disappeared")?;
+            let ticket = self
+                .begin_replication_cache_ticket(
+                    cache_quota_target,
                     destination,
                     &object.object_key,
-                    evidence.get(&object.object_key),
-                    Some(policy),
+                    declared_size,
                 )
-                .await?
-                .context("protected placement copy refuses a Native body fallback")?;
-            anyhow::ensure!(
-                u64::try_from(object.size.context("trusted size disappeared")?)? == size,
-                "protected copy receipt differs from trusted catalogue size"
-            );
+                .await?;
+            // The adapter checks the pinned installed profile in its existing
+            // authenticated per-object metadata exchange before effects/replay.
+            let copy_result: Result<u64> = async {
+                let size = writes
+                    .copy_placement_object_with_policy(
+                        operation,
+                        claim_token,
+                        source,
+                        destination,
+                        &object.object_key,
+                        evidence.get(&object.object_key),
+                        Some(policy),
+                    )
+                    .await?
+                    .context("protected placement copy refuses a Native body fallback")?;
+                anyhow::ensure!(
+                    u64::try_from(declared_size)? == size,
+                    "protected copy receipt differs from trusted catalogue size"
+                );
+                Ok(size)
+            }
+            .await;
+            let size = self
+                .finish_replication_cache_ticket(cache_quota_target, ticket, copy_result)
+                .await?;
             copied_bytes = copied_bytes
                 .checked_add(size)
                 .context("protected placement copy byte count overflow")?;

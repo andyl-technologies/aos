@@ -6,9 +6,9 @@
 
 use super::*;
 use aos_hub_db::db::ReviewedStorageAuthorityDecision;
-use aos_hub_db::storage_authority::canonical_digest;
 use aos_hub_db::storage_authority::StorageAuthorityDecisionInput;
 use aos_hub_db::storage_authority::StorageAuthorityReviewedPlanInput;
+use aos_hub_db::storage_authority::canonical_digest;
 
 mod conversion;
 
@@ -139,10 +139,10 @@ impl RpcService {
             ));
         }
 
-        if plan.applied_at.is_none() {
-            if plan.expires_at < clock::now_unix_secs()
-                && plan.apply_idempotency_key.as_deref() != Some(req.idempotency_key.as_str())
-            {
+        if plan.applied_at.is_none()
+            && plan.apply_idempotency_key.as_deref() != Some(req.idempotency_key.as_str())
+        {
+            if plan.expires_at < clock::now_unix_secs() {
                 return Err(RpcError::FailedPrecondition(
                     "plan expired before apply began".into(),
                 ));

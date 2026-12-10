@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use aos_assessment::evaluator::{PackageAssessmentV1, SubjectAssessment};
 use aos_assessment::model::{
     AdvisoryProvider, AdvisoryRecord, AssessmentProfile, CoverageState, Severity,
@@ -14,18 +14,25 @@ use crate::backend::{CheckedStatement, Statement};
 use crate::db::Database;
 
 use super::records::{
-    decode_alert_row, decode_head_row, decode_inventory_row, decode_scan_row,
     AlertTransitionSummary, AssessmentAlertRecord, AssessmentAlertState, AssessmentHeadRecord,
     AssessmentInventoryRecord, AssessmentScanRecord, AssessmentScanState, KeysetPage,
+    decode_alert_row, decode_head_row, decode_inventory_row, decode_scan_row,
 };
+
+/// Maximum compare-and-swap retry attempts for concurrent assessment mutations.
+const MAX_ASSESSMENT_CAS_RETRIES: usize = 8;
 
 impl Database {
     /// Admits a canonical subject inventory for a registry, reusing an existing
     /// row when the exact digest was already admitted.
     ///
+    /// Handles concurrent admission races on both `(registry_id, inventory_digest)`
+    /// and `(registry_id, revision)` via bounded re-read retries.
+    ///
     /// # Errors
     ///
-    /// Returns an error if serialization or SQL execution fails.
+    /// Returns an error if serialization or SQL execution fails, or if revision
+    /// contention exhausts the bounded retry budget.
     pub async fn admit_assessment_inventory(
         &self,
         registry_id: i64,
@@ -34,61 +41,98 @@ impl Database {
     ) -> Result<AssessmentInventoryRecord> {
         let digest =
             Sha256Digest::of_canonical("aos.assessment-inventory/v1", &subjects)?.to_string();
-
-        if let Some(existing) = self
-            .backend
-            .query_opt(
-                "SELECT id, registry_id, inventory_digest, revision, subject_count, subjects_json, admitted_at
-                 FROM assessment_inventories
-                 WHERE registry_id = ?1 AND inventory_digest = ?2",
-                &vals![registry_id, digest],
-            )
-            .await?
-        {
-            return decode_inventory_row(&existing);
-        }
-
-        let next_revision: i64 = self
-            .backend
-            .query_opt(
-                "SELECT COALESCE(MAX(revision), 0) + 1 FROM assessment_inventories WHERE registry_id = ?1",
-                &vals![registry_id],
-            )
-            .await?
-            .map(|row| row.get::<i64>(0))
-            .transpose()?
-            .unwrap_or(1);
-
         let subjects_json =
             serde_json::to_string(subjects).context("serializing assessment inventory")?;
         let subject_count = i64::try_from(subjects.len()).unwrap_or(i64::MAX);
 
-        let id = self
-            .backend
-            .execute_insert(
-                "INSERT INTO assessment_inventories
-                    (registry_id, inventory_digest, revision, subject_count, subjects_json, admitted_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                &vals![
-                    registry_id,
-                    digest,
-                    next_revision,
-                    subject_count,
-                    subjects_json,
-                    now
-                ],
-            )
-            .await?;
+        for attempt in 0..MAX_ASSESSMENT_CAS_RETRIES {
+            if let Some(existing) = self
+                .backend
+                .query_opt(
+                    "SELECT id, registry_id, inventory_digest, revision, subject_count, subjects_json, admitted_at
+                     FROM assessment_inventories
+                     WHERE registry_id = ?1 AND inventory_digest = ?2",
+                    &vals![registry_id, digest],
+                )
+                .await?
+            {
+                return decode_inventory_row(&existing);
+            }
 
-        Ok(AssessmentInventoryRecord {
-            id,
-            registry_id,
-            inventory_digest: digest,
-            revision: next_revision,
-            subject_count,
-            subjects: subjects.to_vec(),
-            admitted_at: now,
-        })
+            let next_revision: i64 = self
+                .backend
+                .query_opt(
+                    "SELECT COALESCE(MAX(revision), 0) + 1 FROM assessment_inventories WHERE registry_id = ?1",
+                    &vals![registry_id],
+                )
+                .await?
+                .map(|row| row.get::<i64>(0))
+                .transpose()?
+                .unwrap_or(1);
+
+            match self
+                .backend
+                .execute_insert(
+                    "INSERT INTO assessment_inventories
+                        (registry_id, inventory_digest, revision, subject_count, subjects_json, admitted_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    &vals![
+                        registry_id,
+                        digest,
+                        next_revision,
+                        subject_count,
+                        subjects_json,
+                        now
+                    ],
+                )
+                .await
+            {
+                Ok(id) => {
+                    return Ok(AssessmentInventoryRecord {
+                        id,
+                        registry_id,
+                        inventory_digest: digest,
+                        revision: next_revision,
+                        subject_count,
+                        subjects: subjects.to_vec(),
+                        admitted_at: now,
+                    });
+                }
+                Err(error) => {
+                    // A concurrent caller may have admitted the exact same digest.
+                    if let Some(existing) = self
+                        .backend
+                        .query_opt(
+                            "SELECT id, registry_id, inventory_digest, revision, subject_count, subjects_json, admitted_at
+                             FROM assessment_inventories
+                             WHERE registry_id = ?1 AND inventory_digest = ?2",
+                            &vals![registry_id, digest],
+                        )
+                        .await?
+                    {
+                        return decode_inventory_row(&existing);
+                    }
+
+                    // A concurrent caller with a different digest may have claimed `next_revision`.
+                    let revision_claimed = self
+                        .backend
+                        .query_opt(
+                            "SELECT 1 FROM assessment_inventories
+                             WHERE registry_id = ?1 AND revision = ?2",
+                            &vals![registry_id, next_revision],
+                        )
+                        .await?
+                        .is_some();
+                    if revision_claimed && attempt + 1 < MAX_ASSESSMENT_CAS_RETRIES {
+                        continue;
+                    }
+
+                    return Err(error);
+                }
+            }
+        }
+
+        bail!("exhausted retries admitting assessment inventory for registry {registry_id}")
     }
 
     /// Returns the most recently admitted inventory for `registry_id`, if any.
@@ -187,7 +231,8 @@ impl Database {
         let profiles_json =
             serde_json::to_string(&sorted_profiles).context("serializing scan profiles")?;
 
-        self.backend
+        if let Err(error) = self
+            .backend
             .execute(
                 "INSERT INTO assessment_scans
                     (scan_id, registry_id, inventory_id, profiles_json, state, requested_by,
@@ -203,7 +248,28 @@ impl Database {
                     now
                 ],
             )
-            .await?;
+            .await
+        {
+            // A concurrent request with the same `(registry_id, idempotency_key)`
+            // may have committed after our pre-check; return that winner cleanly.
+            if let Some(key) = idempotency_key
+                && let Some(existing) = self
+                    .backend
+                    .query_opt(
+                        "SELECT scan_id, registry_id, inventory_id, profiles_json, state, requested_by,
+                                idempotency_key, assessment_digest, result_json, summary_updates,
+                                summary_vulns, summary_coverage_gaps, error_summary, created_at,
+                                started_at, completed_at
+                         FROM assessment_scans
+                         WHERE registry_id = ?1 AND idempotency_key = ?2",
+                        &vals![registry_id, key],
+                    )
+                    .await?
+            {
+                return Ok((decode_scan_row(&existing)?, false));
+            }
+            return Err(error);
+        }
 
         Ok((
             AssessmentScanRecord {
@@ -436,9 +502,14 @@ impl Database {
     /// Atomically commits a completed assessment result, updates `assessment_heads`,
     /// and reconciles `assessment_alerts` (opening new findings and resolving cleared ones).
     ///
+    /// Every alert update is guarded by `AND revision = ?` with `.expecting(1)`
+    /// inside a bounded re-read retry loop so concurrent alert acknowledgements
+    /// are never clobbered and revisions remain strictly monotonic.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the scan is no longer `running` or the checked batch fails.
+    /// Returns an error if the scan is no longer `running`, the checked batch
+    /// fails, or alert CAS contention exhausts the bounded retry budget.
     pub async fn complete_assessment_scan(
         &self,
         registry_id: i64,
@@ -453,176 +524,8 @@ impl Database {
         let evaluated_at = i64::try_from(assessment.evaluated_at.unix_seconds()).unwrap_or(now);
         let expires_at = evaluated_at.saturating_add(freshness_ttl_seconds.max(60));
 
-        // Load existing alerts for this registry so opened/resolved transitions
-        // are reconciled deterministically in the same atomic batch.
-        let existing_rows = self
-            .backend
-            .query(
-                "SELECT alert_id, registry_id, subject_ref, profile, finding_key, severity, state,
-                        title, first_seen_at, last_seen_at, resolved_at, acknowledged_by,
-                        acknowledged_at, acknowledgement_note, revision, last_scan_id
-                 FROM assessment_alerts
-                 WHERE registry_id = ?1",
-                &vals![registry_id],
-            )
-            .await?;
-
-        let mut existing_by_key: BTreeMap<
-            (String, AssessmentProfile, String),
-            AssessmentAlertRecord,
-        > = BTreeMap::new();
-        for row in &existing_rows {
-            let alert = decode_alert_row(row)?;
-            existing_by_key.insert(
-                (
-                    alert.subject_ref.clone(),
-                    alert.profile,
-                    alert.finding_key.clone(),
-                ),
-                alert,
-            );
-        }
-
-        let mut statements: Vec<CheckedStatement> = Vec::new();
-        statements.push(CheckedStatement::exact(
-            "UPDATE assessment_scans
-             SET state = 'completed',
-                 assessment_digest = ?1,
-                 result_json = ?2,
-                 summary_updates = ?3,
-                 summary_vulns = ?4,
-                 summary_coverage_gaps = ?5,
-                 completed_at = ?6
-             WHERE registry_id = ?7 AND scan_id = ?8 AND state = 'running'",
-            vals![
-                digest,
-                result_json,
-                i64::from(assessment.summary.subjects_with_updates),
-                i64::from(assessment.summary.unresolved_vulnerabilities),
-                i64::from(assessment.summary.coverage_gaps),
-                now,
-                registry_id,
-                scan_id
-            ],
-            1,
-        ));
-
-        let mut active_finding_keys: BTreeSet<(String, AssessmentProfile, String)> =
-            BTreeSet::new();
-        let mut transitions = AlertTransitionSummary::default();
-
-        for subject in &assessment.subjects {
-            append_head_statements(
-                &mut statements,
-                registry_id,
-                scan_id,
-                &digest,
-                subject,
-                evaluated_at,
-                expires_at,
-            );
-
-            for vuln in &subject.vulnerabilities {
-                if !vuln.is_unresolved() {
-                    continue;
-                }
-                let key = (
-                    subject.subject_ref.clone(),
-                    AssessmentProfile::Vulnerabilities,
-                    vuln.advisory_id.clone(),
-                );
-                active_finding_keys.insert(key.clone());
-                let title = format!(
-                    "{} ({}) affected by {}: {}",
-                    subject.package_name, subject.current_version, vuln.advisory_id, vuln.summary
-                );
-                let title_bounded: String = title.chars().take(512).collect();
-
-                if let Some(prev) = existing_by_key.get(&key) {
-                    if prev.state == AssessmentAlertState::Resolved {
-                        let next_rev = prev.revision + 1;
-                        statements.push(CheckedStatement::unchecked(
-                            "UPDATE assessment_alerts
-                             SET state = 'open', severity = ?1, title = ?2, last_seen_at = ?3,
-                                 resolved_at = NULL, acknowledged_by = NULL, acknowledged_at = NULL,
-                                 acknowledgement_note = NULL, revision = ?4, last_scan_id = ?5
-                             WHERE alert_id = ?6",
-                            vals![
-                                vuln.severity.as_str(),
-                                title_bounded,
-                                now,
-                                next_rev,
-                                scan_id,
-                                prev.alert_id
-                            ],
-                        ));
-                        let mut reopened = prev.clone();
-                        reopened.state = AssessmentAlertState::Open;
-                        reopened.severity = vuln.severity;
-                        reopened.title = title_bounded;
-                        reopened.last_seen_at = now;
-                        reopened.resolved_at = None;
-                        reopened.revision = next_rev;
-                        reopened.last_scan_id = scan_id.to_owned();
-                        transitions.opened.push(reopened);
-                    } else {
-                        statements.push(CheckedStatement::unchecked(
-                            "UPDATE assessment_alerts
-                             SET severity = ?1, title = ?2, last_seen_at = ?3, last_scan_id = ?4
-                             WHERE alert_id = ?5",
-                            vals![
-                                vuln.severity.as_str(),
-                                title_bounded,
-                                now,
-                                scan_id,
-                                prev.alert_id
-                            ],
-                        ));
-                    }
-                } else {
-                    let alert_id = format!("alert-{}", uuid::Uuid::new_v4().simple());
-                    statements.push(CheckedStatement::unchecked(
-                        "INSERT INTO assessment_alerts
-                            (alert_id, registry_id, subject_ref, profile, finding_key, severity,
-                             state, title, first_seen_at, last_seen_at, revision, last_scan_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8, ?9, 1, ?10)",
-                        vals![
-                            alert_id,
-                            registry_id,
-                            subject.subject_ref,
-                            AssessmentProfile::Vulnerabilities.as_str(),
-                            vuln.advisory_id,
-                            vuln.severity.as_str(),
-                            title_bounded,
-                            now,
-                            now,
-                            scan_id
-                        ],
-                    ));
-                    transitions.opened.push(AssessmentAlertRecord {
-                        alert_id,
-                        registry_id,
-                        subject_ref: subject.subject_ref.clone(),
-                        profile: AssessmentProfile::Vulnerabilities,
-                        finding_key: vuln.advisory_id.clone(),
-                        severity: vuln.severity,
-                        state: AssessmentAlertState::Open,
-                        title: title_bounded,
-                        first_seen_at: now,
-                        last_seen_at: now,
-                        resolved_at: None,
-                        acknowledged_by: None,
-                        acknowledged_at: None,
-                        acknowledgement_note: None,
-                        revision: 1,
-                        last_scan_id: scan_id.to_owned(),
-                    });
-                }
-            }
-        }
-
-        // Resolve alerts whose subject & profile were assessed completely without
-        // reproducing the finding.
+        // Subjects whose coverage is complete determine which prior alerts can
+        // be resolved when no longer reproduced.
         let assessed_profiles: BTreeSet<(String, AssessmentProfile)> = assessment
             .subjects
             .iter()
@@ -635,31 +538,238 @@ impl Database {
             })
             .collect();
 
-        for (key, prev) in existing_by_key {
-            if prev.state == AssessmentAlertState::Resolved {
-                continue;
+        for attempt in 0..MAX_ASSESSMENT_CAS_RETRIES {
+            // Load existing alerts for this registry so opened/resolved transitions
+            // are reconciled deterministically under exact revision CAS.
+            let existing_rows = self
+                .backend
+                .query(
+                    "SELECT alert_id, registry_id, subject_ref, profile, finding_key, severity, state,
+                            title, first_seen_at, last_seen_at, resolved_at, acknowledged_by,
+                            acknowledged_at, acknowledgement_note, revision, last_scan_id
+                     FROM assessment_alerts
+                     WHERE registry_id = ?1",
+                    &vals![registry_id],
+                )
+                .await?;
+
+            let mut existing_by_key: BTreeMap<
+                (String, AssessmentProfile, String),
+                AssessmentAlertRecord,
+            > = BTreeMap::new();
+            for row in &existing_rows {
+                let alert = decode_alert_row(row)?;
+                existing_by_key.insert(
+                    (
+                        alert.subject_ref.clone(),
+                        alert.profile,
+                        alert.finding_key.clone(),
+                    ),
+                    alert,
+                );
             }
-            if assessed_profiles.contains(&(key.0.clone(), key.1))
-                && !active_finding_keys.contains(&key)
-            {
-                let next_rev = prev.revision + 1;
-                statements.push(CheckedStatement::unchecked(
-                    "UPDATE assessment_alerts
-                     SET state = 'resolved', resolved_at = ?1, revision = ?2, last_scan_id = ?3
-                     WHERE alert_id = ?4",
-                    vals![now, next_rev, scan_id, prev.alert_id],
-                ));
-                let mut resolved = prev;
-                resolved.state = AssessmentAlertState::Resolved;
-                resolved.resolved_at = Some(now);
-                resolved.revision = next_rev;
-                resolved.last_scan_id = scan_id.to_owned();
-                transitions.resolved.push(resolved);
+
+            let mut statements: Vec<CheckedStatement> = Vec::new();
+            statements.push(CheckedStatement::exact(
+                "UPDATE assessment_scans
+                 SET state = 'completed',
+                     assessment_digest = ?1,
+                     result_json = ?2,
+                     summary_updates = ?3,
+                     summary_vulns = ?4,
+                     summary_coverage_gaps = ?5,
+                     completed_at = ?6
+                 WHERE registry_id = ?7 AND scan_id = ?8 AND state = 'running'",
+                vals![
+                    digest,
+                    result_json,
+                    i64::from(assessment.summary.subjects_with_updates),
+                    i64::from(assessment.summary.unresolved_vulnerabilities),
+                    i64::from(assessment.summary.coverage_gaps),
+                    now,
+                    registry_id,
+                    scan_id
+                ],
+                1,
+            ));
+
+            let mut active_finding_keys: BTreeSet<(String, AssessmentProfile, String)> =
+                BTreeSet::new();
+            let mut transitions = AlertTransitionSummary::default();
+
+            for subject in &assessment.subjects {
+                append_head_statements(
+                    &mut statements,
+                    registry_id,
+                    scan_id,
+                    &digest,
+                    subject,
+                    evaluated_at,
+                    expires_at,
+                );
+
+                for vuln in &subject.vulnerabilities {
+                    if !vuln.is_unresolved() {
+                        continue;
+                    }
+                    let key = (
+                        subject.subject_ref.clone(),
+                        AssessmentProfile::Vulnerabilities,
+                        vuln.advisory_id.clone(),
+                    );
+                    active_finding_keys.insert(key.clone());
+                    let title = format!(
+                        "{} ({}) affected by {}: {}",
+                        subject.package_name,
+                        subject.current_version,
+                        vuln.advisory_id,
+                        vuln.summary
+                    );
+                    let title_bounded: String = title.chars().take(512).collect();
+
+                    if let Some(prev) = existing_by_key.get(&key) {
+                        if prev.state == AssessmentAlertState::Resolved {
+                            let next_rev = prev.revision + 1;
+                            statements.push(
+                                Statement::new(
+                                    "UPDATE assessment_alerts
+                                     SET state = 'open', severity = ?1, title = ?2, last_seen_at = ?3,
+                                         resolved_at = NULL, acknowledged_by = NULL, acknowledged_at = NULL,
+                                         acknowledgement_note = NULL, revision = ?4, last_scan_id = ?5
+                                     WHERE alert_id = ?6 AND revision = ?7",
+                                    vals![
+                                        vuln.severity.as_str(),
+                                        title_bounded,
+                                        now,
+                                        next_rev,
+                                        scan_id,
+                                        prev.alert_id,
+                                        prev.revision
+                                    ],
+                                )
+                                .expecting(1),
+                            );
+                            let mut reopened = prev.clone();
+                            reopened.state = AssessmentAlertState::Open;
+                            reopened.severity = vuln.severity;
+                            reopened.title = title_bounded;
+                            reopened.last_seen_at = now;
+                            reopened.resolved_at = None;
+                            reopened.acknowledged_by = None;
+                            reopened.acknowledged_at = None;
+                            reopened.acknowledgement_note = None;
+                            reopened.revision = next_rev;
+                            reopened.last_scan_id = scan_id.to_owned();
+                            transitions.opened.push(reopened);
+                        } else {
+                            statements.push(
+                                Statement::new(
+                                    "UPDATE assessment_alerts
+                                     SET severity = ?1, title = ?2, last_seen_at = ?3, last_scan_id = ?4
+                                     WHERE alert_id = ?5 AND revision = ?6",
+                                    vals![
+                                        vuln.severity.as_str(),
+                                        title_bounded,
+                                        now,
+                                        scan_id,
+                                        prev.alert_id,
+                                        prev.revision
+                                    ],
+                                )
+                                .expecting(1),
+                            );
+                        }
+                    } else {
+                        let alert_id = format!("alert-{}", uuid::Uuid::new_v4().simple());
+                        statements.push(
+                            Statement::new(
+                                "INSERT INTO assessment_alerts
+                                    (alert_id, registry_id, subject_ref, profile, finding_key, severity,
+                                     state, title, first_seen_at, last_seen_at, revision, last_scan_id)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8, ?9, 1, ?10)",
+                                vals![
+                                    alert_id,
+                                    registry_id,
+                                    subject.subject_ref,
+                                    AssessmentProfile::Vulnerabilities.as_str(),
+                                    vuln.advisory_id,
+                                    vuln.severity.as_str(),
+                                    title_bounded,
+                                    now,
+                                    now,
+                                    scan_id
+                                ],
+                            )
+                            .expecting(1),
+                        );
+                        transitions.opened.push(AssessmentAlertRecord {
+                            alert_id,
+                            registry_id,
+                            subject_ref: subject.subject_ref.clone(),
+                            profile: AssessmentProfile::Vulnerabilities,
+                            finding_key: vuln.advisory_id.clone(),
+                            severity: vuln.severity,
+                            state: AssessmentAlertState::Open,
+                            title: title_bounded,
+                            first_seen_at: now,
+                            last_seen_at: now,
+                            resolved_at: None,
+                            acknowledged_by: None,
+                            acknowledged_at: None,
+                            acknowledgement_note: None,
+                            revision: 1,
+                            last_scan_id: scan_id.to_owned(),
+                        });
+                    }
+                }
+            }
+
+            // Resolve alerts whose subject & profile were assessed completely without
+            // reproducing the finding.
+            for (key, prev) in existing_by_key {
+                if prev.state == AssessmentAlertState::Resolved {
+                    continue;
+                }
+                if assessed_profiles.contains(&(key.0.clone(), key.1))
+                    && !active_finding_keys.contains(&key)
+                {
+                    let next_rev = prev.revision + 1;
+                    statements.push(
+                        Statement::new(
+                            "UPDATE assessment_alerts
+                             SET state = 'resolved', resolved_at = ?1, revision = ?2, last_scan_id = ?3
+                             WHERE alert_id = ?4 AND revision = ?5",
+                            vals![now, next_rev, scan_id, prev.alert_id, prev.revision],
+                        )
+                        .expecting(1),
+                    );
+                    let mut resolved = prev;
+                    resolved.state = AssessmentAlertState::Resolved;
+                    resolved.resolved_at = Some(now);
+                    resolved.revision = next_rev;
+                    resolved.last_scan_id = scan_id.to_owned();
+                    transitions.resolved.push(resolved);
+                }
+            }
+
+            match self.backend.checked_batch(&statements).await {
+                Ok(()) => return Ok(transitions),
+                Err(error) => {
+                    // Only retry when the scan is still `running`, indicating an
+                    // alert revision CAS mismatch or concurrent alert insert.
+                    let still_running = self
+                        .get_assessment_scan(registry_id, scan_id)
+                        .await?
+                        .is_some_and(|scan| scan.state == AssessmentScanState::Running);
+                    if still_running && attempt + 1 < MAX_ASSESSMENT_CAS_RETRIES {
+                        continue;
+                    }
+                    return Err(error);
+                }
             }
         }
 
-        self.backend.checked_batch(&statements).await?;
-        Ok(transitions)
+        bail!("exhausted CAS retries completing assessment scan {scan_id}")
     }
 
     /// Lists latest materialized per-subject, per-profile heads using keyset pagination.
@@ -679,10 +789,11 @@ impl Database {
         let limit = i64::from(page_size.clamp(1, 500));
         let fetch = limit + 1;
 
-        let rows = match (profile_filter, page_token.filter(|t| !t.is_empty())) {
-            (Some(profile), Some(token)) => {
-                let (subj, _) = split_head_token(token)?;
-                self.backend
+        let rows =
+            match (profile_filter, page_token.filter(|t| !t.is_empty())) {
+                (Some(profile), Some(token)) => {
+                    let (subj, _) = split_head_token(token)?;
+                    self.backend
                     .query(
                         "SELECT registry_id, subject_ref, package_name, current_version, profile,
                                 scan_id, assessment_digest, coverage_state, update_count,
@@ -694,9 +805,9 @@ impl Database {
                         &vals![registry_id, profile.as_str(), subj, fetch],
                     )
                     .await?
-            }
-            (Some(profile), None) => {
-                self.backend
+                }
+                (Some(profile), None) => self
+                    .backend
                     .query(
                         "SELECT registry_id, subject_ref, package_name, current_version, profile,
                                 scan_id, assessment_digest, coverage_state, update_count,
@@ -707,11 +818,10 @@ impl Database {
                          LIMIT ?3",
                         &vals![registry_id, profile.as_str(), fetch],
                     )
-                    .await?
-            }
-            (None, Some(token)) => {
-                let (subj, prof) = split_head_token(token)?;
-                self.backend
+                    .await?,
+                (None, Some(token)) => {
+                    let (subj, prof) = split_head_token(token)?;
+                    self.backend
                     .query(
                         "SELECT registry_id, subject_ref, package_name, current_version, profile,
                                 scan_id, assessment_digest, coverage_state, update_count,
@@ -724,9 +834,9 @@ impl Database {
                         &vals![registry_id, subj, prof, fetch],
                     )
                     .await?
-            }
-            (None, None) => {
-                self.backend
+                }
+                (None, None) => self
+                    .backend
                     .query(
                         "SELECT registry_id, subject_ref, package_name, current_version, profile,
                                 scan_id, assessment_digest, coverage_state, update_count,
@@ -737,9 +847,8 @@ impl Database {
                          LIMIT ?2",
                         &vals![registry_id, fetch],
                     )
-                    .await?
-            }
-        };
+                    .await?,
+            };
 
         let mut items = Vec::with_capacity(rows.len());
         for row in &rows {

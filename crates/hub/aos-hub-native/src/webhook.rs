@@ -36,18 +36,54 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::db::{Database, DueDelivery};
-use aos_hub_model::secret_version::verify_secret_fingerprint;
 use aos_hub_model::secret_version::SecretVersionResolver;
+use aos_hub_model::secret_version::verify_secret_fingerprint;
 
+pub use aos_hub_model::webhook::MAX_ATTEMPTS;
+pub use aos_hub_model::webhook::WebhookEvent;
 pub use aos_hub_model::webhook::backoff_secs;
 pub use aos_hub_model::webhook::sign_body;
 pub use aos_hub_model::webhook::sign_body_bytes;
-pub use aos_hub_model::webhook::WebhookEvent;
-pub use aos_hub_model::webhook::MAX_ATTEMPTS;
 pub use aos_hub_service::webhook::dispatch;
 
 /// Per-request timeout for a delivery `POST`.
-const DELIVERY_TIMEOUT_SECS: u64 = 15;
+pub const DELIVERY_TIMEOUT_SECS: u64 = 15;
+
+/// Lease duration, in seconds, acquired when claiming a batch of due deliveries.
+pub const DELIVERY_LEASE_TTL_SECS: i64 = 60;
+
+/// Maximum deliveries claimed per sequential worker pass.
+///
+/// Strictly bounded so the worst-case sequential posting window
+/// (`DELIVERY_BATCH_SIZE * DELIVERY_TIMEOUT_SECS` = 45s) stays strictly below
+/// [`DELIVERY_LEASE_TTL_SECS`] (60s), preventing lease expiry and duplicate
+/// delivery while earlier items in the batch time out.
+pub const DELIVERY_BATCH_SIZE: u32 = 3;
+
+/// Reports whether a sequential webhook posting batch fits strictly inside its lease.
+#[must_use]
+pub const fn posting_window_is_admissible(
+    batch_size: u32,
+    post_timeout_secs: u64,
+    lease_ttl_secs: i64,
+) -> bool {
+    if batch_size == 0 || post_timeout_secs == 0 || lease_ttl_secs <= 0 {
+        return false;
+    }
+    let Some(worst_case_secs) = (batch_size as u64).checked_mul(post_timeout_secs) else {
+        return false;
+    };
+    worst_case_secs < lease_ttl_secs as u64
+}
+
+const _: () = assert!(
+    posting_window_is_admissible(
+        DELIVERY_BATCH_SIZE,
+        DELIVERY_TIMEOUT_SECS,
+        DELIVERY_LEASE_TTL_SECS,
+    ),
+    "webhook batch_size * post_timeout_secs must be strictly less than lease_ttl_secs"
+);
 
 /// Interval, in seconds, between delivery-worker sweeps of the due queue.
 const WORKER_INTERVAL_SECS: u64 = 5;
@@ -216,7 +252,10 @@ pub async fn deliver_due_pass(
     http: &reqwest::Client,
     secrets: &dyn SecretVersionResolver,
 ) {
-    let due = match db.claim_due_deliveries(now(), 100, 30).await {
+    let due = match db
+        .claim_due_deliveries(now(), DELIVERY_BATCH_SIZE, DELIVERY_LEASE_TTL_SECS)
+        .await
+    {
         Ok(due) => due,
         Err(err) => {
             tracing::warn!(error = %format!("{err:#}"), "listing due webhook deliveries");
@@ -261,4 +300,30 @@ fn now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webhook_posting_window_fits_strictly_within_lease_ttl() {
+        assert!(posting_window_is_admissible(
+            DELIVERY_BATCH_SIZE,
+            DELIVERY_TIMEOUT_SECS,
+            DELIVERY_LEASE_TTL_SECS,
+        ));
+        // Previous 100 * 15s >= 30s violated the lease window.
+        assert!(!posting_window_is_admissible(100, 15, 30));
+        // Boundary equality (4 * 15s == 60s) is rejected; strictly less is required.
+        assert!(!posting_window_is_admissible(4, 15, 60));
+        assert!(posting_window_is_admissible(3, 15, 60));
+        assert!(posting_window_is_admissible(3, 10, 45));
+        // Zero, negative, and overflowing inputs are rejected.
+        assert!(!posting_window_is_admissible(0, 15, 60));
+        assert!(!posting_window_is_admissible(1, 0, 60));
+        assert!(!posting_window_is_admissible(1, 15, 0));
+        assert!(!posting_window_is_admissible(1, 15, -10));
+        assert!(!posting_window_is_admissible(u32::MAX, u64::MAX, i64::MAX));
+    }
 }

@@ -59,19 +59,9 @@ impl RpcService {
                     "organization identity was claimed after planning".to_string(),
                 ));
             }
-            let claims = self.require_claims(auth)?;
-            if let Some(principal) = claims_principal(&claims)
-                && principal.kind == PrincipalKind::User {
-                    self.db
-                        .grant_membership(
-                            principal.kind.as_str(),
-                            principal.id,
-                            &org.stable_id,
-                            Role::Owner.as_str(),
-                        )
-                        .await
-                        .map_err(RpcError::internal)?;
-                }
+            // Organization creation and founder owner membership commit in the
+            // same transaction, so an exact plan recovery already holds the
+            // founder grant.
             pb::OrganizationResponse {
                 organization: Some(organization_message(&org)),
             }
@@ -95,9 +85,9 @@ impl RpcService {
                     Some(&organization.slug),
                 )
                 .await
-            {
-                tracing::warn!(error = %format!("{error:#}"), "recording organization creation audit");
-            }
+        {
+            tracing::warn!(error = %format!("{error:#}"), "recording organization creation audit");
+        }
         self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
@@ -126,14 +116,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "update_organization",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, OrganizationUpdatePlanInput) = self
             .load_control_plan(
                 auth,
@@ -144,12 +126,37 @@ impl RpcService {
             .await?;
         let mut org = self.org_or_not_found(&input.request.slug).await?;
         let claims = self.require_claims(auth)?;
+        // Authorize before reserving the plan so a denied retry cannot strand it.
         self.require_permission(
             &claims,
             Permission::MembersManage,
             &Scope::parse(&org.stable_id),
         )
         .await?;
+        if let Err(error) = self
+            .begin_control_plan_apply(
+                auth,
+                &req.plan_id,
+                "update_organization",
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+            )
+            .await
+        {
+            if let Some(response) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    "update_organization",
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(response);
+            }
+            return Err(error);
+        }
         if org.id != input.org_id {
             return Err(RpcError::FailedPrecondition(
                 "organization identity changed after planning".to_string(),

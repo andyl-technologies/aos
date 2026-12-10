@@ -5,19 +5,20 @@ mod mysql;
 #[cfg(feature = "postgres")]
 mod postgres;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use sqlx::{Row as _, SqliteConnection};
 
-use super::{begin_sqlite_write, SqlxBackend};
-use crate::backend::schema_lineage::admit_sqlite;
-use crate::backend::schema_lineage::SchemaAdmission;
-use crate::backend::schema_lineage::SqliteMigrationLedger;
-use crate::backend::schema_lineage::SqliteSchemaObject;
+use super::{SqlxBackend, begin_sqlite_write};
 use crate::backend::schema_lineage::MAX_SCHEMA_BYTES;
 use crate::backend::schema_lineage::MAX_SCHEMA_DEFINITION_BYTES;
 use crate::backend::schema_lineage::MAX_SCHEMA_IDENTIFIER_BYTES;
+use crate::backend::schema_lineage::MAX_SCHEMA_IDENTITY_BYTES;
 use crate::backend::schema_lineage::MAX_SCHEMA_OBJECTS;
 use crate::backend::schema_lineage::RESET_REQUIRED;
+use crate::backend::schema_lineage::SchemaAdmission;
+use crate::backend::schema_lineage::SqliteMigrationLedger;
+use crate::backend::schema_lineage::SqliteSchemaObject;
+use crate::backend::schema_lineage::admit_sqlite;
 use crate::db::HISTORICAL_SCHEMA_IDENTITY;
 use crate::db::MIGRATIONS;
 use crate::db::SCHEMA_IDENTITY;
@@ -63,6 +64,14 @@ pub(super) async fn migrate(backend: &SqlxBackend) -> Result<()> {
                         .execute(&mut *transaction)
                         .await?;
                 } else {
+                    let stamped = sqlx::query("UPDATE hub_schema_identity SET identity=?1")
+                        .bind(SCHEMA_IDENTITY)
+                        .execute(&mut *transaction)
+                        .await?;
+                    ensure!(
+                        stamped.rows_affected() == 1,
+                        "forward SQLite serving identity did not settle"
+                    );
                     let updated =
                         sqlx::query("UPDATE schema_version SET version=?1 WHERE version=?2")
                             .bind(i64::try_from(MIGRATIONS.len())?)
@@ -143,7 +152,8 @@ async fn inspect_sqlite(connection: &mut SqliteConnection) -> Result<SchemaAdmis
         .fetch_all(&mut *connection)
         .await?;
         ensure!(
-            lengths == [i64::try_from(crate::db::SCHEMA_IDENTITY.len())?],
+            lengths.len() == 1
+                && (1..=i64::try_from(MAX_SCHEMA_IDENTITY_BYTES)?).contains(&lengths[0]),
             "{RESET_REQUIRED}"
         );
         identities =

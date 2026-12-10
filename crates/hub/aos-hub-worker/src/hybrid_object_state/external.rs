@@ -6,7 +6,7 @@
 //! Credentials belong only to request-local effect closures, never this journal.
 //! Neither unknown effects nor receipts expire automatically.
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
 use aos_hub_db::storage_authority::control::StorageAuthorityObjectScope;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -436,6 +436,193 @@ pub(crate) trait ExternalJournal {
     /// # Errors
     /// Returns an error for missing receipt, different intent or failed persistence.
     async fn clear_pending(&mut self, mutation: &ExternalMutation) -> Result<()>;
+
+    /// Clears a pending intent that failed strictly BEFORE any provider request
+    /// was dispatched.
+    ///
+    /// Implementations must refuse to clear any intent that has already been
+    /// marked dispatched.
+    ///
+    /// # Errors
+    /// Returns an error when the pending intent differs or storage fails.
+    async fn clear_undispatched_pending(&mut self, mutation: &ExternalMutation) -> Result<()> {
+        self.clear_pending(mutation).await
+    }
+}
+
+/// Maximum read-back probes performed during one bounded settlement attempt.
+pub(crate) const MAX_READBACK_SETTLEMENT_ATTEMPTS: usize = 4;
+
+/// Distinguishes a pre-dispatch refusal (safe to roll back without fencing)
+/// from a post-dispatch or indeterminate provider failure (must stay fenced).
+#[derive(Debug)]
+pub(crate) enum ExternalDispatchFailure {
+    /// Failed before any provider network request was initiated.
+    PreDispatch(anyhow::Error),
+    /// Failed after provider dispatch began; provider outcome is unknown.
+    Unknown(anyhow::Error),
+}
+
+/// Verified read-back observation returned while settling an unknown intent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalReadback {
+    /// Full-object read-back verified exact PUT digest and size at the key.
+    VerifiedPut { sha256: String, size: u64 },
+    /// Full-object read-back verified the completed multipart object and strong ETag.
+    VerifiedMultipart {
+        etag: String,
+        matched_verified_content: bool,
+    },
+    /// Provider conclusively reported a terminal outcome compatible with the effect.
+    ConclusiveOutcome(ExternalOutcome),
+    /// Read-back could not prove whether the dispatched operation succeeded.
+    Indeterminate,
+}
+
+/// Executes an external mutation with an explicit pre-dispatch boundary.
+///
+/// Unlike [`mutate`], if `effect` returns [`ExternalDispatchFailure::PreDispatch`]
+/// (proving no provider I/O was started), the pending marker is cleared cleanly
+/// so the key is not permanently bricked. Any [`ExternalDispatchFailure::Unknown`]
+/// leaves the pending fence intact until settled.
+///
+/// # Errors
+/// Returns an error for identity changes, unknown outcomes, disabled DELETE,
+/// incompatible provider evidence, or journal/provider failure.
+pub(crate) async fn mutate_with_dispatch_mark<J, F, Fut>(
+    journal: &mut J,
+    mutation: &ExternalMutation,
+    effect: F,
+) -> Result<ExternalOutcome>
+where
+    J: ExternalJournal,
+    F: FnOnce() -> Fut,
+    Fut:
+        std::future::Future<Output = std::result::Result<ExternalOutcome, ExternalDispatchFailure>>,
+{
+    pin(journal, &mutation.scope).await?;
+    if let Some(receipt) = journal.receipt(&mutation.operation_id).await? {
+        ensure!(
+            receipt.mutation == *mutation,
+            "external operation changed scope or payload"
+        );
+        validate_outcome(&mutation.effect, &receipt.outcome)?;
+        if journal.pending().await?.as_ref() == Some(mutation) {
+            journal.clear_pending(mutation).await?;
+        }
+        return Ok(receipt.outcome);
+    }
+    ensure!(
+        journal.pending().await?.is_none(),
+        "external mutation outcome is unknown; provider settlement is required"
+    );
+    ensure!(
+        !matches!(mutation.effect, ExternalEffect::ConditionalDelete { .. }),
+        "external conditional DELETE dispatch is not qualified"
+    );
+
+    journal.write_pending(mutation).await?;
+    let outcome = match effect().await {
+        Ok(outcome) => outcome,
+        Err(ExternalDispatchFailure::PreDispatch(error)) => {
+            journal.clear_undispatched_pending(mutation).await?;
+            return Err(error);
+        }
+        Err(ExternalDispatchFailure::Unknown(error)) => return Err(error),
+    };
+    validate_outcome(&mutation.effect, &outcome)?;
+    journal
+        .write_receipt(&ExternalReceipt {
+            mutation: mutation.clone(),
+            outcome: outcome.clone(),
+        })
+        .await?;
+    journal.clear_pending(mutation).await?;
+    Ok(outcome)
+}
+
+/// Attempts bounded read-back settlement of an unknown pending external intent.
+///
+/// Probes `readback` at most `max_attempts` times (bounded by
+/// [`MAX_READBACK_SETTLEMENT_ATTEMPTS`]). Only exact verified read-back proof or
+/// a conclusive compatible provider outcome records a receipt and clears the
+/// fence; indeterminate or mismatched observations fail closed and leave the
+/// pending fence intact.
+///
+/// # Errors
+/// Returns an error for invalid attempt bounds, scope/pending mismatch,
+/// invalid ETag/outcome evidence, or journal/probe failure.
+pub(crate) async fn settle_unknown_by_readback<J, F, Fut>(
+    journal: &mut J,
+    mutation: &ExternalMutation,
+    max_attempts: usize,
+    mut readback: F,
+) -> Result<Option<ExternalOutcome>>
+where
+    J: ExternalJournal,
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<ExternalReadback>>,
+{
+    ensure!(
+        (1..=MAX_READBACK_SETTLEMENT_ATTEMPTS).contains(&max_attempts),
+        "external readback settlement attempt bound is invalid"
+    );
+    pin(journal, &mutation.scope).await?;
+    if let Some(receipt) = journal.receipt(&mutation.operation_id).await? {
+        ensure!(
+            receipt.mutation == *mutation,
+            "external operation changed scope or payload"
+        );
+        validate_outcome(&mutation.effect, &receipt.outcome)?;
+        if journal.pending().await?.as_ref() == Some(mutation) {
+            journal.clear_pending(mutation).await?;
+        }
+        return Ok(Some(receipt.outcome));
+    }
+    ensure!(
+        journal.pending().await?.as_ref() == Some(mutation),
+        "external unknown settlement requires a matching pending intent"
+    );
+
+    for attempt in 0..max_attempts {
+        let settled = match (readback(attempt).await?, &mutation.effect) {
+            (
+                ExternalReadback::VerifiedPut { sha256, size },
+                ExternalEffect::Put {
+                    sha256: expected_sha256,
+                    size: expected_size,
+                },
+            ) if sha256 == *expected_sha256 && size == *expected_size => {
+                Some(ExternalOutcome::PutAcknowledged)
+            }
+            (
+                ExternalReadback::VerifiedMultipart {
+                    etag,
+                    matched_verified_content: true,
+                },
+                ExternalEffect::CompleteMultipart { .. },
+            ) => {
+                let strong = aos_hub_model::delivery_http::strong_if_match_etag(&etag)?;
+                Some(ExternalOutcome::MultipartCompleted { etag: strong })
+            }
+            (ExternalReadback::ConclusiveOutcome(outcome), effect) => {
+                validate_outcome(effect, &outcome)?;
+                Some(outcome)
+            }
+            _ => None,
+        };
+        if let Some(outcome) = settled {
+            journal
+                .write_receipt(&ExternalReceipt {
+                    mutation: mutation.clone(),
+                    outcome: outcome.clone(),
+                })
+                .await?;
+            journal.clear_pending(mutation).await?;
+            return Ok(Some(outcome));
+        }
+    }
+    Ok(None)
 }
 
 /// Executes an effect under a durable fence or replays its exact terminal result.

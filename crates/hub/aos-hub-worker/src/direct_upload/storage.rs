@@ -6,15 +6,15 @@
 
 use std::sync::Arc;
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 use aos_hub_db::storage_work::StorageWorkKey;
 use futures_util::lock::Mutex;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 use worker::{
-    durable_object, DurableObject, Env, Headers, ListOptions, Method, Request, RequestInit,
-    Response, State, Storage,
+    DurableObject, Env, Headers, ListOptions, Method, Request, RequestInit, Response, State,
+    Storage, durable_object,
 };
 
 use super::journal::{self, Effect, PartRecord};
@@ -360,6 +360,13 @@ impl HybridDirectUpload {
             Operation::Register { part } => {
                 ensure!(
                     pending
+                        .read::<DirectAbortRequest>("abort/v1")
+                        .await?
+                        .is_none(),
+                    "direct abort already retained"
+                );
+                ensure!(
+                    pending
                         .read::<DirectCompleteRequest>("complete/v1")
                         .await?
                         .is_none(),
@@ -390,6 +397,13 @@ impl HybridDirectUpload {
                 Ok(Reply::Acknowledged)
             }
             Operation::Report { report } => {
+                ensure!(
+                    pending
+                        .read::<DirectAbortRequest>("abort/v1")
+                        .await?
+                        .is_none(),
+                    "direct abort already retained"
+                );
                 ensure!(
                     pending
                         .read::<DirectCompleteRequest>("complete/v1")

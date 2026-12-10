@@ -133,9 +133,11 @@ async fn snapshot_replace_is_idempotent() {
         .await
         .unwrap();
     assert_eq!(current_artifacts.len(), 3);
-    assert!(current_artifacts
-        .iter()
-        .all(|artifact| artifact.package_name == "curl"));
+    assert!(
+        current_artifacts
+            .iter()
+            .all(|artifact| artifact.package_name == "curl")
+    );
     assert!(current_artifacts.iter().any(|artifact| {
         artifact.artifact_kind == "output"
             && artifact.store_path == "/nix/store/dddddddddddddddddddddddddddddddd-curl-dev"
@@ -144,11 +146,12 @@ async fn snapshot_replace_is_idempotent() {
         db.list_complete_package_snapshots(id).await.unwrap(),
         [("1.0.0".to_string(), "c".repeat(64))]
     );
-    assert!(db
-        .list_complete_package_snapshots(id + 1000)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.list_complete_package_snapshots(id + 1000)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     // A moved tag cannot select a complete snapshot of its predecessor.
     db.backend
         .execute(
@@ -157,11 +160,12 @@ async fn snapshot_replace_is_idempotent() {
         )
         .await
         .unwrap();
-    assert!(db
-        .list_complete_package_snapshots(id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.list_complete_package_snapshots(id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     db.backend
         .execute(
             "UPDATE releases SET commit_oid = ?1 WHERE registry_id = ?2",
@@ -543,10 +547,12 @@ async fn snapshot_materializes_only_the_exact_signed_container_root() {
     assert_eq!(provenance.package, "aos");
     assert_eq!(provenance.closure_members.len(), 1);
     assert_eq!(provenance.evidence.len(), 8);
-    assert!(provenance
-        .evidence
-        .iter()
-        .all(|evidence| evidence.verification == "verified"));
+    assert!(
+        provenance
+            .evidence
+            .iter()
+            .all(|evidence| evidence.verification == "verified")
+    );
 
     let epoch_before_shared_root: i64 = db
         .backend
@@ -644,10 +650,11 @@ async fn snapshot_materializes_only_the_exact_signed_container_root() {
         )
         .await
         .unwrap();
-    assert!(db
-        .apply_snapshot_from_placement(registry_id, &snapshot, Some(placement.id))
-        .await
-        .is_err());
+    assert!(
+        db.apply_snapshot_from_placement(registry_id, &snapshot, Some(placement.id))
+            .await
+            .is_err()
+    );
     db.backend
         .execute(
             "UPDATE object_placements SET state = 'present'
@@ -672,10 +679,11 @@ async fn snapshot_materializes_only_the_exact_signed_container_root() {
         )
         .await
         .unwrap();
-    assert!(db
-        .apply_snapshot_from_placement(registry_id, &snapshot, Some(placement.id))
-        .await
-        .is_err());
+    assert!(
+        db.apply_snapshot_from_placement(registry_id, &snapshot, Some(placement.id))
+            .await
+            .is_err()
+    );
     let retained_after_object_interleaving: i64 = db
         .backend
         .query_opt(
@@ -705,10 +713,11 @@ async fn snapshot_materializes_only_the_exact_signed_container_root() {
         .as_mut()
         .unwrap()
         .index_size += 1;
-    assert!(db
-        .apply_snapshot_from_placement(registry_id, &mismatched, Some(placement.id))
-        .await
-        .is_err());
+    assert!(
+        db.apply_snapshot_from_placement(registry_id, &mismatched, Some(placement.id))
+            .await
+            .is_err()
+    );
     let retained: i64 = db
         .backend
         .query_opt(
@@ -726,10 +735,11 @@ async fn snapshot_materializes_only_the_exact_signed_container_root() {
     db.observe_surface_placement(placement.id, "ready", "complete", 2)
         .await
         .unwrap();
-    assert!(db
-        .apply_snapshot_from_placement(registry_id, &snapshot, Some(placement.id))
-        .await
-        .is_err());
+    assert!(
+        db.apply_snapshot_from_placement(registry_id, &snapshot, Some(placement.id))
+            .await
+            .is_err()
+    );
     let retained_after_placement_interleaving: i64 = db
         .backend
         .query_opt(
@@ -838,19 +848,21 @@ async fn managed_registry_canonical_slug_and_scope_lookup() {
     );
 
     // Duplicate canonical path is rejected.
-    assert!(db
-        .create_managed_registry(org, "infra/prod", "cdn", "public", &[], true)
-        .await
-        .is_err());
+    assert!(
+        db.create_managed_registry(org, "infra/prod", "cdn", "public", &[], true)
+            .await
+            .is_err()
+    );
 
     // A flat phase-1 slug coexists and resolves by its bare slug.
     db.register_registry("legacy", &[], false).await.unwrap();
     assert!(db.registry_by_slug("legacy").await.unwrap().is_some());
-    assert!(db
-        .registry_by_scope("acme", "", "legacy")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.registry_by_scope("acme", "", "legacy")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -866,8 +878,8 @@ async fn registry_crawl_policy_and_llms_defaults_and_round_trip() {
 
     // Registry configuration round-trips through the exact-version atomic path.
     let change_id = uuid::Uuid::new_v4().to_string();
-    assert!(db
-        .apply_registry_configuration_change(
+    assert!(
+        db.apply_registry_configuration_change(
             reg.id,
             reg.resource_version,
             &reg.visibility,
@@ -880,13 +892,14 @@ async fn registry_crawl_policy_and_llms_defaults_and_round_trip() {
             "test",
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     let reg = db.registry_by_slug("demo").await.unwrap().unwrap();
     assert_eq!(reg.crawl_policy, "deny_all");
     assert_eq!(reg.llms_txt_body, Some("# custom\n".to_string()));
     let clear_id = uuid::Uuid::new_v4().to_string();
-    assert!(db
-        .apply_registry_configuration_change(
+    assert!(
+        db.apply_registry_configuration_change(
             reg.id,
             reg.resource_version,
             &reg.visibility,
@@ -899,7 +912,8 @@ async fn registry_crawl_policy_and_llms_defaults_and_round_trip() {
             "test",
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     assert_eq!(
         db.registry_by_slug("demo")
             .await
@@ -1011,5 +1025,132 @@ async fn apply_snapshot_advances_linked_cache_gc_epoch() {
         after.root_generation,
         before.root_generation + 1,
         "registry index advance must bump linked cache_gc_state.root_generation"
+    );
+}
+
+#[tokio::test]
+async fn apply_snapshot_generation_cas_blocks_slow_indexer_overwrite() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db.register_registry("index-cas", &[], false).await.unwrap();
+    let gen0 = db
+        .index_status(registry_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .generation;
+
+    let first = IndexSnapshot {
+        commit: "1".repeat(40),
+        name: "index-cas".into(),
+        ..Default::default()
+    };
+    db.apply_snapshot_from_placement_at_generation(registry_id, &first, None, Some(gen0))
+        .await
+        .unwrap();
+    let gen1 = db
+        .index_status(registry_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .generation;
+    assert_eq!(gen1, gen0 + 1);
+
+    // PUB-I1: a slow indexer presenting the stale pre-fetch generation `gen0`
+    // must be rejected without overwriting `first`.
+    let stale = IndexSnapshot {
+        commit: "0".repeat(40),
+        name: "stale-overwrite".into(),
+        ..Default::default()
+    };
+    assert!(
+        db.apply_snapshot_from_placement_at_generation(registry_id, &stale, None, Some(gen0))
+            .await
+            .is_err()
+    );
+    let status = db.index_status(registry_id).await.unwrap().unwrap();
+    assert_eq!(status.generation, gen1);
+    assert_eq!(
+        status.last_indexed_commit.as_deref(),
+        Some("1".repeat(40).as_str())
+    );
+}
+
+#[tokio::test]
+async fn key_roster_replacement_enforces_version_floor_and_revocation_monotonicity() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("roster-floor", &[], false)
+        .await
+        .unwrap();
+
+    let v2 = IndexSnapshot {
+        commit: "2".repeat(40),
+        name: "roster-floor".into(),
+        roster: vec![
+            ("key-a".into(), "a:Ed25519:AA".into(), "active".into()),
+            ("key-old".into(), String::new(), "revoked".into()),
+        ],
+        ..Default::default()
+    };
+    db.apply_snapshot_from_placement_with_roster_version(registry_id, &v2, None, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.key_roster_version_floor(registry_id).await.unwrap(),
+        Some(2)
+    );
+
+    // PUB-I2: older roster version (1 < 2) must be rejected.
+    let v1 = IndexSnapshot {
+        commit: "1".repeat(40),
+        name: "roster-floor".into(),
+        roster: vec![
+            ("key-a".into(), "a:Ed25519:AA".into(), "active".into()),
+            ("key-old".into(), String::new(), "revoked".into()),
+        ],
+        ..Default::default()
+    };
+    assert!(
+        db.apply_snapshot_from_placement_with_roster_version(registry_id, &v1, None, 1)
+            .await
+            .is_err()
+    );
+
+    // Unversioned snapshot cannot roll back a recorded roster floor.
+    assert!(db.apply_snapshot(registry_id, &v1).await.is_err());
+
+    // Newer version that un-revokes `key-old` must also be rejected.
+    let v3_unrevoke = IndexSnapshot {
+        commit: "3".repeat(40),
+        name: "roster-floor".into(),
+        roster: vec![
+            ("key-a".into(), "a:Ed25519:AA".into(), "active".into()),
+            ("key-old".into(), "old:Ed25519:BB".into(), "active".into()),
+        ],
+        ..Default::default()
+    };
+    assert!(
+        db.apply_snapshot_from_placement_with_roster_version(registry_id, &v3_unrevoke, None, 3)
+            .await
+            .is_err()
+    );
+
+    // Monotonic advance preserving revocation succeeds.
+    let v3_valid = IndexSnapshot {
+        commit: "3".repeat(40),
+        name: "roster-floor".into(),
+        roster: vec![
+            ("key-a".into(), "a:Ed25519:AA".into(), "active".into()),
+            ("key-b".into(), "b:Ed25519:CC".into(), "active".into()),
+            ("key-old".into(), String::new(), "revoked".into()),
+        ],
+        ..Default::default()
+    };
+    db.apply_snapshot_from_placement_with_roster_version(registry_id, &v3_valid, None, 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.key_roster_version_floor(registry_id).await.unwrap(),
+        Some(3)
     );
 }

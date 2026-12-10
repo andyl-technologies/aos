@@ -142,6 +142,10 @@ max_batch_timeout = 5
 # Keep one CPU-bound index from head-of-line blocking maintenance and uploads.
 max_concurrency = 4
 max_retries = 5
+# Strictly less than the 14-day `worker_job_executions` DB deduplication window
+# (`DEFAULT_OPERATIONAL_RETENTION_SECS = 1209600`) so pruned completion rows can
+# never be re-executed by a late queue redelivery (4 days = 345600s <= 7d max).
+message_retention_period = 345600
 dead_letter_queue = "aos-hub-jobs-dlq"
 
 # KV for human sessions — also the read-through cache for hot point-key state

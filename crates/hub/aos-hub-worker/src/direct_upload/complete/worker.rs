@@ -1,16 +1,16 @@
 //! Worker journals and physical guards implementing the Complete phase ports.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 use worker::{Env, Request};
 
 use super::{
-    finish, require_historical_original, require_historical_publication, FailurePhase, Published,
-    Ready, Reserved, Runtime,
+    FailurePhase, Published, Ready, Reserved, Runtime, finish, require_historical_original,
+    require_historical_publication,
 };
 use crate::direct_upload::{
     broker::{created, current, fresh_context_at, logical_with_clock, parallelism},
-    config::{guard_latest_now, QualifiedConfig},
+    config::{QualifiedConfig, guard_latest_now},
     control::LogicalReply,
     storage::{self, Operation, Reply},
     verification::{self, VerificationJob},
@@ -134,7 +134,8 @@ impl Runtime for WorkerRuntime<'_> {
             .await?;
         }
         // Schedule bounded post-settlement DO cleanup after receipt replay grace.
-        let _ = storage::call(self.env, &item.ready.admission, Operation::MarkSettled).await;
+        // Propagate errors so an unsettled journal cannot silently pass acknowledgement.
+        storage::call(self.env, &item.ready.admission, Operation::MarkSettled).await?;
         Ok(())
     }
 }

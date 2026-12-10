@@ -13,21 +13,20 @@ mod upload;
 pub(crate) use upload::parse_start_query;
 
 pub use upload::observations::{
-    decode_hybrid_oci_upload_control_observation, HybridOciUploadControlObservation,
+    HybridOciUploadControlObservation, decode_hybrid_oci_upload_control_observation,
 };
-pub use upload::{recover_expired_oci_work, OciRecoverySummary};
+pub use upload::{OciRecoverySummary, recover_expired_oci_work};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_oci_types::{
-    to_canonical_json, Annotations, DistributionError, DistributionErrorCode,
-    DistributionErrorEnvelope, ImageIndex, ManifestReference, MediaType, RepositoryName,
-    Sha256Digest, Tag,
+    Annotations, DistributionError, DistributionErrorCode, DistributionErrorEnvelope, ImageIndex,
+    ManifestReference, MediaType, RepositoryName, Sha256Digest, Tag, to_canonical_json,
 };
 use axum::body::Body;
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use serde::Serialize;
@@ -1258,6 +1257,7 @@ impl RpcService {
                     &object_key,
                     &digest.encoded(),
                     byte_size,
+                    None,
                 )
                 .await;
                 return match probe {
@@ -1301,32 +1301,36 @@ impl RpcService {
         ]
         .iter()
         .any(|name| headers.contains_key(name));
-        if allow_direct_delivery && !private && *method == Method::GET && !has_conditions
+        if allow_direct_delivery
+            && !private
+            && *method == Method::GET
+            && !has_conditions
             && let Ok(Some(destination)) = self
                 .db
                 .public_object_delivery_url(registry_id, &object_key, &digest.encoded(), byte_size)
                 .await
-                && let Ok(location) = HeaderValue::from_str(&destination) {
-                    let mut redirect = Response::new(Body::empty());
-                    *redirect.status_mut() = StatusCode::TEMPORARY_REDIRECT;
-                    redirect.headers_mut().insert(header::LOCATION, location);
-                    redirect.headers_mut().insert(
-                        header::CACHE_CONTROL,
-                        HeaderValue::from_static("private, no-store"),
-                    );
-                    redirect
-                        .headers_mut()
-                        .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
-                    redirect.headers_mut().insert(
-                        "docker-distribution-api-version",
-                        HeaderValue::from_static("registry/2.0"),
-                    );
-                    return redirect;
-                }
+            && let Ok(location) = HeaderValue::from_str(&destination)
+        {
+            let mut redirect = Response::new(Body::empty());
+            *redirect.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+            redirect.headers_mut().insert(header::LOCATION, location);
+            redirect.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+            redirect
+                .headers_mut()
+                .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+            redirect.headers_mut().insert(
+                "docker-distribution-api-version",
+                HeaderValue::from_static("registry/2.0"),
+            );
+            return redirect;
+        }
         if self.hybrid_delivery {
+            use aos_hub_db::hybrid_ingress::HYBRID_DELIVERY_HEADER;
             use aos_hub_db::hybrid_ingress::HybridDeliveryTarget;
             use aos_hub_db::hybrid_ingress::HybridPlannedDelivery;
-            use aos_hub_db::hybrid_ingress::HYBRID_DELIVERY_HEADER;
 
             let snapshot = crate::placement_read::head_verified_image_from_placements(
                 &self.db,
@@ -1335,6 +1339,7 @@ impl RpcService {
                 &object_key,
                 &digest.encoded(),
                 byte_size,
+                None,
             )
             .await;
             let Ok(PlacementReadOutcome::Found(snapshot)) = snapshot else {
@@ -1353,7 +1358,7 @@ impl RpcService {
             {
                 Ok(binding) => binding,
                 Err(_) => {
-                    return unavailable_response("OCI delivery binding is unavailable", false)
+                    return unavailable_response("OCI delivery binding is unavailable", false);
                 }
             };
             let target = HybridDeliveryTarget {

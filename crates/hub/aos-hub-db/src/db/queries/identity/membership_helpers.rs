@@ -3,45 +3,34 @@
 use super::*;
 
 impl Database {
-    /// Checks the actor's current effective role at a descendant scope.
-    pub(in crate::db) async fn principal_has_membership_rank(
+    /// Checks whether `principal` currently holds `members.manage` and covers
+    /// every permission implied by `expected_role` and `desired_role` at `scope`.
+    pub(in crate::db) async fn principal_has_membership_authority(
         &self,
         principal: aos_hub_model::domain::Principal,
         scope: &str,
-        required_rank: i64,
+        expected_role: Option<aos_hub_model::domain::Role>,
+        desired_role: Option<aos_hub_model::domain::Role>,
     ) -> Result<bool> {
-        let present: i64 = self
-            .backend
-            .query_opt(
-                "SELECT EXISTS(
-                   SELECT 1 FROM memberships membership
-                   JOIN authorization_scope_ancestors ancestry
-                     ON ancestry.ancestor_scope_key = membership.scope_key
-                  WHERE ancestry.descendant_scope_key = ?3
-                    AND membership.principal_kind = ?1
-                    AND membership.principal_id = ?2
-                    AND CASE membership.role
-                          WHEN 'owner' THEN 4 WHEN 'admin' THEN 3
-                          WHEN 'maintainer' THEN 2 WHEN 'developer' THEN 1
-                          ELSE 0 END >= ?4
-                    AND ((?1 = 'user' AND EXISTS (
-                           SELECT 1 FROM users principal_user
-                            WHERE principal_user.id = ?2
-                              AND principal_user.deleted_at IS NULL))
-                      OR (?1 = 'service_account' AND EXISTS (
-                           SELECT 1 FROM service_accounts principal_account
-                           JOIN orgs principal_org ON principal_org.id = principal_account.org_id
-                            WHERE principal_account.id = ?2
-                              AND principal_org.deleted_at IS NULL))))",
-                &vals![principal.kind.as_str(), principal.id, scope, required_rank],
-            )
+        use aos_hub_model::domain::{iam, Permission};
+
+        if !self
+            .principal_is_live(principal.kind.as_str(), principal.id)
             .await?
-            .context("membership-rank query returned no row")?
-            .get(0)?;
-        Ok(present == 1)
+        {
+            return Ok(false);
+        }
+        let Some(context) = self.authorization_context(scope).await? else {
+            return Ok(false);
+        };
+        let grants = self.effective_scopes(principal).await?;
+        Ok(iam::allow(&grants, Permission::MembersManage, &context)
+            && expected_role.is_none_or(|role| iam::grants_cover_role(&grants, role, &context))
+            && desired_role.is_none_or(|role| iam::grants_cover_role(&grants, role, &context)))
     }
 
-    /// Writes one already-validated membership role at a live scope.
+    /// Writes one already-validated membership role at a live scope and bumps
+    /// the scope's `owner_guard_version` atomically.
     pub(in crate::db) async fn upsert_live_membership_role(
         &self,
         principal_kind: &str,
@@ -50,36 +39,54 @@ impl Database {
         role: &str,
     ) -> Result<()> {
         let incarnation_id = uuid::Uuid::new_v4().simple().to_string();
-        let affected = self
-            .backend
-            .execute(
-                "INSERT INTO memberships
-                 (principal_kind, principal_id, scope_key, role, created_at, incarnation_id)
-                 SELECT ?1, ?2, a.scope_key, ?4, ?5, ?6 FROM authorization_scopes a
-                 LEFT JOIN orgs o ON o.id = a.org_id
-                 WHERE a.scope_key = ?3 AND a.retired_at IS NULL
-                   AND (a.org_id IS NULL OR o.deleted_at IS NULL)
-                   AND ((?1 = 'user' AND EXISTS (
-                          SELECT 1 FROM users u WHERE u.id = ?2 AND u.deleted_at IS NULL))
-                     OR (?1 = 'service_account' AND EXISTS (
-                          SELECT 1 FROM service_accounts s
-                          JOIN orgs owner_org ON owner_org.id = s.org_id
-                           WHERE s.id = ?2 AND owner_org.deleted_at IS NULL)))
-                 ON CONFLICT(principal_kind, principal_id, scope_key)
-                 DO UPDATE SET role = excluded.role",
-                &vals![
-                    principal_kind,
-                    principal_id,
-                    scope,
-                    role,
-                    unix_now(),
-                    incarnation_id
-                ],
-            )
-            .await?;
-        if affected != 1 {
-            bail!("authorization scope does not identify a live scope");
-        }
+        let now = unix_now();
+        self.backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE authorization_scopes
+                        SET owner_guard_version = owner_guard_version + 1
+                      WHERE scope_key = ?3 AND retired_at IS NULL
+                        AND (org_id IS NULL OR EXISTS (
+                              SELECT 1 FROM orgs o
+                               WHERE o.id = authorization_scopes.org_id
+                                 AND o.deleted_at IS NULL))
+                        AND ((?1 = 'user' AND EXISTS (
+                               SELECT 1 FROM users u WHERE u.id = ?2 AND u.deleted_at IS NULL))
+                          OR (?1 = 'service_account' AND EXISTS (
+                               SELECT 1 FROM service_accounts s
+                               JOIN orgs owner_org ON owner_org.id = s.org_id
+                                WHERE s.id = ?2 AND owner_org.deleted_at IS NULL)))",
+                    vals![principal_kind, principal_id, scope],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO memberships
+                     (principal_kind, principal_id, scope_key, role, created_at, incarnation_id)
+                     SELECT ?1, ?2, a.scope_key, ?4, ?5, ?6 FROM authorization_scopes a
+                     LEFT JOIN orgs o ON o.id = a.org_id
+                     WHERE a.scope_key = ?3 AND a.retired_at IS NULL
+                       AND (a.org_id IS NULL OR o.deleted_at IS NULL)
+                       AND ((?1 = 'user' AND EXISTS (
+                              SELECT 1 FROM users u WHERE u.id = ?2 AND u.deleted_at IS NULL))
+                         OR (?1 = 'service_account' AND EXISTS (
+                              SELECT 1 FROM service_accounts s
+                              JOIN orgs owner_org ON owner_org.id = s.org_id
+                               WHERE s.id = ?2 AND owner_org.deleted_at IS NULL)))
+                     ON CONFLICT(principal_kind, principal_id, scope_key)
+                     DO UPDATE SET role = excluded.role",
+                    vals![
+                        principal_kind,
+                        principal_id,
+                        scope,
+                        role,
+                        now,
+                        incarnation_id
+                    ],
+                )
+                .unchecked(),
+            ])
+            .await
+            .context("authorization scope does not identify a live scope")?;
         Ok(())
     }
 
@@ -161,6 +168,13 @@ impl Database {
         if let Some(record) = &record {
             let membership_incarnation = uuid::Uuid::new_v4().simple().to_string();
             let mut statements = vec![
+                Statement::new(
+                    "UPDATE authorization_scopes
+                        SET owner_guard_version = owner_guard_version + 1
+                      WHERE scope_key = ?1 AND retired_at IS NULL",
+                    vals![record.scope],
+                )
+                .expecting(1),
                 Statement::new(
                     "UPDATE invitations SET accepted_at = ?5, secret_enc = NULL
                           WHERE id = ?1 AND token_hash = ?2 AND email = ?3

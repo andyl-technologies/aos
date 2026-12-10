@@ -4,8 +4,6 @@ mod copy_receipts;
 
 use std::cell::RefCell;
 
-use aos_hub_db::storage_authority::control::StorageAuthorityPublication;
-use aos_hub_db::storage_authority::lease::*;
 use aos_hub_db::storage_authority::ApproveStorageAuthorityAlias;
 use aos_hub_db::storage_authority::AssociateStorageAuthorityBinding;
 use aos_hub_db::storage_authority::AttestStorageAuthorityExclusivity;
@@ -16,6 +14,8 @@ use aos_hub_db::storage_authority::StorageAuthorityAdmissionState;
 use aos_hub_db::storage_authority::StorageAuthorityAliasSpec;
 use aos_hub_db::storage_authority::StorageAuthorityCredentialMember;
 use aos_hub_db::storage_authority::StorageAuthorityHost;
+use aos_hub_db::storage_authority::control::StorageAuthorityPublication;
+use aos_hub_db::storage_authority::lease::*;
 use aos_hub_db::storage_work::StorageWorkKey;
 use ed25519_dalek::SigningKey;
 
@@ -26,11 +26,11 @@ use super::{
     state,
 };
 use aos_hub_db::direct_upload::*;
+use aos_hub_db::storage_authority::GuardIncarnation;
+use aos_hub_db::storage_authority::StorageGuardStamp;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageContext;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageOperation as Operation;
 use aos_hub_db::storage_authority::external_object::stage::ExternalStageOutcome as Outcome;
-use aos_hub_db::storage_authority::GuardIncarnation;
-use aos_hub_db::storage_authority::StorageGuardStamp;
 
 const EXECUTOR: &str = "qualified-executor";
 const KEY_ID: &str = "external-issuer-one";
@@ -182,9 +182,7 @@ async fn token_at(config: &Config, index: usize, previous_sequence: i64, at: i64
     let mut journal = EpochLeaseIssuerJournal::initialize_fresh_namespace(
         publication,
         EXECUTOR,
-        BoundedLeaseRevocationPolicy {
-            timing_profile: profile(),
-        },
+        BoundedLeaseRevocationPolicy::new(profile()),
         clock(at),
     )
     .unwrap();
@@ -681,18 +679,20 @@ async fn unknown_create_never_regenerates_permit_or_allows_other_turn() {
         .begin(&f.fresh(false), intent.clone(), None, None)
         .unwrap();
     assert!(f.begin(&head, intent, None, None).is_err());
-    assert!(f
-        .begin(&head, f.intent("other", Operation::CreateStage), None, None)
-        .is_err());
+    assert!(
+        f.begin(&head, f.intent("other", Operation::CreateStage), None, None)
+            .is_err()
+    );
     let restored: Head = serde_json::from_slice(&serde_json::to_vec(&head).unwrap()).unwrap();
-    assert!(f
-        .begin(
+    assert!(
+        f.begin(
             &restored,
             f.intent("create", Operation::CreateStage),
             None,
             None
         )
-        .is_err());
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -710,14 +710,15 @@ async fn exact_closed_read_retries_original_turn_without_repeating_close() {
     let (retried, exact) = f.begin(&head, intent, None, None).unwrap();
     assert!(exact == original);
     assert!(retried.stage.as_ref().unwrap().pending.as_ref() == Some(&original));
-    assert!(f
-        .begin(
+    assert!(
+        f.begin(
             &head,
             f.intent("changed", original.intent.operation.clone()),
             None,
             None
         )
-        .is_err());
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -758,9 +759,10 @@ async fn concurrent_parts_complete_out_of_order_then_exclusive_complete() {
             manifest,
         },
     );
-    assert!(f
-        .begin(&head, complete.clone(), Some(proof.clone()), None)
-        .is_err());
+    assert!(
+        f.begin(&head, complete.clone(), Some(proof.clone()), None)
+            .is_err()
+    );
     for index in [2, 0, 3, 1] {
         let turn = turns[index].clone();
         head = f
@@ -795,9 +797,10 @@ async fn sixty_four_part_bound_keeps_compact_head_and_refuses_sixty_fifth() {
     }
     assert_eq!(head.stage.as_ref().unwrap().pending_parts.len(), 64);
     assert!(serde_json::to_vec(&head).unwrap().len() <= protocol::MAX_MESSAGE);
-    assert!(f
-        .begin(&head, f.copy_intent(&proof, 65), Some(proof), None)
-        .is_err());
+    assert!(
+        f.begin(&head, f.copy_intent(&proof, 65), Some(proof), None)
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -808,9 +811,10 @@ async fn unknown_copy_reuses_only_exact_durable_turn_and_bytes() {
     let (head, turn) = f
         .begin(&head, intent.clone(), Some(proof.clone()), None)
         .unwrap();
-    assert!(f
-        .begin(&head, intent.clone(), Some(proof.clone()), None)
-        .is_err());
+    assert!(
+        f.begin(&head, intent.clone(), Some(proof.clone()), None)
+            .is_err()
+    );
     let (same, replay) = f
         .begin(
             &head,
@@ -888,9 +892,10 @@ async fn source_digest_policy_and_closed_owner_forks_reject() {
             verified_stage_receipt_digest: expected.clone(),
         },
     );
-    assert!(f
-        .begin(&f.fresh(true), intent, Some(changed), None)
-        .is_err());
+    assert!(
+        f.begin(&f.fresh(true), intent, Some(changed), None)
+            .is_err()
+    );
     let mut changed = proof.clone();
     changed.closed.turn.intent.context.session_id = "forked-session".into();
     assert!(changed.validate(&f.context, &expected).is_err());
@@ -908,14 +913,15 @@ async fn incarnation_exhaustion_refuses_create_before_provider_allocation() {
     let f = Fixture::new(1).await;
     let mut head = f.fresh(false);
     head.incarnation = WireInteger::new(state::MAX_INCARNATION);
-    assert!(f
-        .begin(
+    assert!(
+        f.begin(
             &head,
             f.intent("create", Operation::CreateStage),
             None,
             None
         )
-        .is_err());
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -962,12 +968,10 @@ async fn original_deployment_and_complete_binding_write_revision_are_pinned() {
     expected.principal_id = admission.principal_id.clone();
     expected.logical_fingerprint = admission.logical_fingerprint.clone();
     assert!(selected == expected);
-    assert!(ExternalStageContext::from_admission(
-        &admission,
-        WireInteger::new(1),
-        "wrong-deployment"
-    )
-    .is_err());
+    assert!(
+        ExternalStageContext::from_admission(&admission, WireInteger::new(1), "wrong-deployment")
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -988,22 +992,20 @@ async fn application_domain_canonical_shape_and_body_bound_are_closed() {
     );
     let (body, signature) = work.sign(&key, DEPLOYMENT, 102).unwrap();
     assert!(ExternalStageRequest::authenticate(&key, &signature, &body, DEPLOYMENT, 102).is_ok());
-    assert!(ExternalStageRequest::authenticate(
-        &key,
-        &key.sign_body(&body).unwrap(),
-        &body,
-        DEPLOYMENT,
-        102
-    )
-    .is_err());
-    assert!(ExternalStageRequest::authenticate(
-        &key,
-        &signature,
-        &body,
-        "different-deployment",
-        102
-    )
-    .is_err());
+    assert!(
+        ExternalStageRequest::authenticate(
+            &key,
+            &key.sign_body(&body).unwrap(),
+            &body,
+            DEPLOYMENT,
+            102
+        )
+        .is_err()
+    );
+    assert!(
+        ExternalStageRequest::authenticate(&key, &signature, &body, "different-deployment", 102)
+            .is_err()
+    );
     assert!(ExternalStageRequest::authenticate(&key, &signature, &body, DEPLOYMENT, 130).is_err());
     let mut unknown: serde_json::Value = serde_json::from_slice(&body).unwrap();
     unknown
@@ -1047,9 +1049,10 @@ async fn corrupted_pending_incarnation_rejects_before_terminal_replay() {
         .as_mut()
         .unwrap()
         .expected_incarnation = WireInteger::new(9);
-    assert!(head
-        .validate(&f.object, &f.context.scope(false).unwrap())
-        .is_err());
+    assert!(
+        head.validate(&f.object, &f.context.scope(false).unwrap())
+            .is_err()
+    );
     let receipt = Receipt {
         provider_version: None,
         outcome: Outcome::EmptyClosed {

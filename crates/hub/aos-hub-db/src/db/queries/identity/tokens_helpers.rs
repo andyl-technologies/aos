@@ -3,11 +3,16 @@
 use super::*;
 
 impl Database {
-    pub(in crate::db) async fn live_token_auth_by_id(
+    async fn live_token_stored_by_id(
         &self,
         id: &str,
-        touch: bool,
-    ) -> Result<Option<TokenAuth>> {
+    ) -> Result<
+        Option<(
+            TokenAuth,
+            aos_hub_model::domain::iam::AuthorizationContext,
+            Option<i64>,
+        )>,
+    > {
         if !direct_identity::canonical_token_id(id) {
             return Ok(None);
         }
@@ -20,7 +25,8 @@ impl Database {
                  FROM tokens t
                  JOIN authorization_scopes a ON a.scope_key = t.scope_key
                  LEFT JOIN orgs o ON o.id = a.org_id
-                 WHERE t.id = ?1 AND (a.org_id IS NULL OR o.deleted_at IS NULL)
+                 WHERE t.id = ?1 AND a.retired_at IS NULL
+                   AND (a.org_id IS NULL OR o.deleted_at IS NULL)
                    AND ((t.owner_kind = 'user' AND EXISTS (
                           SELECT 1 FROM users u
                            WHERE u.id = t.owner_id AND u.deleted_at IS NULL
@@ -45,18 +51,20 @@ impl Database {
         let revoked_at: Option<i64> = row.get(5)?;
         let rotated_at: Option<i64> = row.get(6)?;
         if let Some(exp) = expires_at
-            && now >= exp {
-                return Ok(None);
-            }
+            && now >= exp
+        {
+            return Ok(None);
+        }
         // A hard revocation cuts off immediately; a rotation grants the
         // grace window so in-flight clients can finish.
         if revoked_at.is_some() {
             return Ok(None);
         }
         if let Some(rotated) = rotated_at
-            && now.saturating_sub(rotated) >= ROTATION_GRACE_SECS {
-                return Ok(None);
-            }
+            && now.saturating_sub(rotated) >= ROTATION_GRACE_SECS
+        {
+            return Ok(None);
+        }
         let Some(kind) = aos_hub_model::domain::PrincipalKind::parse(&owner_kind) else {
             return Ok(None);
         };
@@ -76,12 +84,65 @@ impl Database {
         let Some(context) = self.authorization_context(&scope).await? else {
             return Ok(None);
         };
-        let grants = self.effective_scopes(principal).await?;
-        let permissions: Vec<_> = parse_permission_names(&perms_json)
-            .into_iter()
-            .filter(|permission| aos_hub_model::domain::iam::allow(&grants, *permission, &context))
-            .collect();
-        if permissions.is_empty() {
+        let stored_permissions = parse_permission_names(&perms_json);
+        if stored_permissions.is_empty() {
+            return Ok(None);
+        }
+        let latest = unix_now();
+        if expires_at.is_some_and(|expiry| latest >= expiry)
+            || rotated_at
+                .is_some_and(|rotated| latest.saturating_sub(rotated) >= ROTATION_GRACE_SECS)
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            TokenAuth {
+                token_id: id.to_string(),
+                owner: principal,
+                owner_incarnation: Some(owner_incarnation),
+                browser_session_id_hash: None,
+                scope: aos_hub_model::domain::Scope::parse(&scope),
+                permissions: stored_permissions,
+                expires_at,
+            },
+            context,
+            rotated_at,
+        )))
+    }
+
+    /// Loads a live token's stored provenance without filtering by current
+    /// owner memberships.
+    ///
+    /// Bearer provenance verification checks this persisted grant set rather
+    /// than today's filtered memberships so losing one unrelated permission
+    /// (for example `publish`) does not invalidate unrelated grants (such as
+    /// `read`) on the same bearer JWT. Request authorization separately
+    /// intersects each requested `(permission, target_scope)` with the owner's
+    /// live IAM memberships.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or a malformed stored row.
+    pub async fn token_provenance(&self, token_id: &str) -> Result<Option<TokenAuth>> {
+        Ok(self
+            .live_token_stored_by_id(token_id)
+            .await?
+            .map(|(auth, _, _)| auth))
+    }
+
+    pub(in crate::db) async fn live_token_auth_by_id(
+        &self,
+        id: &str,
+        touch: bool,
+    ) -> Result<Option<TokenAuth>> {
+        let Some((mut auth, context, rotated_at)) = self.live_token_stored_by_id(id).await? else {
+            return Ok(None);
+        };
+        let now = unix_now();
+        let grants = self.effective_scopes(auth.owner).await?;
+        auth.permissions
+            .retain(|permission| aos_hub_model::domain::iam::allow(&grants, *permission, &context));
+        if auth.permissions.is_empty() {
             return Ok(None);
         }
         // Stamping `last_used_at` is bookkeeping, not part of the validation
@@ -96,24 +157,16 @@ impl Database {
                     &vals![id, now],
                 )
                 .await
-            {
-                tracing::warn!(error = %e, token_id = %id, "failed to stamp token last_used_at");
-            }
+        {
+            tracing::warn!(error = %e, token_id = %id, "failed to stamp token last_used_at");
+        }
         let latest = unix_now();
-        if expires_at.is_some_and(|expiry| latest >= expiry)
+        if auth.expires_at.is_some_and(|expiry| latest >= expiry)
             || rotated_at
                 .is_some_and(|rotated| latest.saturating_sub(rotated) >= ROTATION_GRACE_SECS)
         {
             return Ok(None);
         }
-        Ok(Some(TokenAuth {
-            token_id: id.to_string(),
-            owner: principal,
-            owner_incarnation: Some(owner_incarnation),
-            browser_session_id_hash: None,
-            scope: aos_hub_model::domain::Scope::parse(&scope),
-            permissions,
-            expires_at,
-        }))
+        Ok(Some(auth))
     }
 }

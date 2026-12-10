@@ -21,13 +21,58 @@
 //! makes catalog retirement and registry deletion fail closed exactly like an
 //! enabled registry-bound OCI route does.
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 
 use super::topology::{sha256_hex, validate_stable_id};
 use super::{
-    sanitize_log_text, unix_now, Database, InboundEndpointHost, NewTopologyEvent, SurfaceTarget,
+    Database, InboundEndpointHost, NewTopologyEvent, SurfaceTarget, sanitize_log_text, unix_now,
 };
 use crate::backend::Statement;
+
+/// SQL predicate detecting whether enabling registry `?1`'s OCI namespace would
+/// silently capture an existing non-deleted repository in either:
+///
+/// 1. an instance OCI route's default registry (different from `?1`), where an
+///    unprefixed repository equals `<slug>` or begins with `<slug>/`; or
+/// 2. another registry whose OCI namespace is already enabled under a strict
+///    segment-boundary prefix `<other>` of `<slug>`, where a repository equals
+///    the remaining tail `<slug_tail>` or begins with `<slug_tail>/`.
+const OCI_NAMESPACE_CAPTURE_COLLISION_SQL: &str = "(EXISTS (
+      SELECT 1
+      FROM instance_oci_routes route
+      JOIN oci_repositories repo ON repo.registry_id = route.default_registry_id
+      JOIN registries target ON target.id = ?1
+      WHERE route.default_registry_id IS NOT NULL
+        AND route.default_registry_id <> target.id
+        AND repo.lifecycle_state <> 'deleted'
+        AND (
+          repo.name = target.slug
+          OR (
+            substr(repo.name, 1, length(target.slug)) = target.slug
+            AND substr(repo.name, length(target.slug) + 1, 1) = '/'
+          )
+        )
+    ) OR EXISTS (
+      SELECT 1
+      FROM registry_oci_namespaces other_ns
+      JOIN registries other ON other.id = other_ns.registry_id
+      JOIN oci_repositories repo ON repo.registry_id = other.id
+      JOIN registries target ON target.id = ?1
+      WHERE other_ns.enabled = 1
+        AND other.id <> target.id
+        AND repo.lifecycle_state <> 'deleted'
+        AND length(other.slug) < length(target.slug)
+        AND substr(target.slug, 1, length(other.slug)) = other.slug
+        AND substr(target.slug, length(other.slug) + 1, 1) = '/'
+        AND (
+          repo.name = substr(target.slug, length(other.slug) + 2)
+          OR (
+            substr(repo.name, 1, length(target.slug) - length(other.slug) - 1)
+              = substr(target.slug, length(other.slug) + 2)
+            AND substr(repo.name, length(target.slug) - length(other.slug), 1) = '/'
+          )
+        )
+    ))";
 
 /// SQL predicate selecting a registry `?1` that instance routes still expose.
 ///
@@ -384,11 +429,25 @@ impl Database {
             ),
             route_params,
         );
+        let mut statements = vec![
+            reservation_statement.unchecked(),
+            route_statement.expecting(1),
+        ];
+        if spec.enabled
+            && let Some(registry_id) = spec.default_registry_id
+        {
+            statements.push(
+                Statement::new(
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                     WHERE registry_id = ?1",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+            );
+        }
         self.backend
-            .checked_batch(&[
-                reservation_statement.unchecked(),
-                route_statement.expecting(1),
-            ])
+            .checked_batch(&statements)
             .await
             .context("creating instance OCI route")?;
         self.instance_oci_route(id)
@@ -457,30 +516,51 @@ impl Database {
         if current.endpoint_id != spec.endpoint_id {
             bail!("an instance OCI route endpoint identity is immutable");
         }
-        let affected = self
-            .backend
-            .execute(
-                "UPDATE instance_oci_routes
-                 SET endpoint_generation = ?3, endpoint_ingress_kind = ?4,
-                     access_policy_kind = ?5, access_policy_json = ?6,
-                     access_policy_digest = ?7, default_registry_id = ?8, enabled = ?9,
-                     resource_version = resource_version + 1, updated_at = ?10
-                 WHERE id = ?1 AND resource_version = ?2",
-                &vals![
-                    id,
-                    expected_version,
-                    spec.endpoint_generation,
-                    spec.endpoint_ingress_kind,
-                    spec.access_policy_kind,
-                    spec.access_policy_json,
-                    spec.access_policy_digest,
-                    spec.default_registry_id,
-                    spec.enabled,
-                    unix_now()
-                ],
-            )
-            .await?;
-        Ok(affected == 1)
+        let now = unix_now();
+        let mut statements = vec![Statement::new(
+            "UPDATE instance_oci_routes
+             SET endpoint_generation = ?3, endpoint_ingress_kind = ?4,
+                 access_policy_kind = ?5, access_policy_json = ?6,
+                 access_policy_digest = ?7, default_registry_id = ?8, enabled = ?9,
+                 resource_version = resource_version + 1, updated_at = ?10
+             WHERE id = ?1 AND resource_version = ?2",
+            vals![
+                id,
+                expected_version,
+                spec.endpoint_generation,
+                spec.endpoint_ingress_kind,
+                spec.access_policy_kind,
+                spec.access_policy_json,
+                spec.access_policy_digest,
+                spec.default_registry_id,
+                spec.enabled,
+                now
+            ],
+        )
+        .expecting(1)];
+        if spec.enabled
+            && let Some(registry_id) = spec.default_registry_id
+        {
+            statements.push(
+                Statement::new(
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                     WHERE registry_id = ?1",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+            );
+        }
+        match self.backend.checked_batch(&statements).await {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let refreshed = self.instance_oci_route(id).await?;
+                if refreshed.is_none_or(|route| route.resource_version != expected_version) {
+                    return Ok(false);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Deletes a disabled instance OCI route, leaving its reservation in place.
@@ -550,10 +630,12 @@ impl Database {
                        AND r.enabled = 1
                      ORDER BY r.id"
                 ),
-                &[host_value,
+                &[
+                    host_value,
                     crate::value::Value::Int(i64::from(effective_port)),
                     crate::value::Value::Text(scheme.to_owned()),
-                    crate::value::Value::Text(ingress_kind.to_owned())],
+                    crate::value::Value::Text(ingress_kind.to_owned()),
+                ],
             )
             .await?
             .map(|row| {
@@ -623,15 +705,100 @@ impl Database {
         }
     }
 
+    /// Checks whether enabling one registry's OCI namespace would capture an
+    /// existing non-deleted repository in a default registry or a shorter-prefix
+    /// enabled namespace.
+    ///
+    /// Returns `Ok(Some(description))` naming the first conflicting repository
+    /// when a capture collision exists, or `Ok(None)` when enablement is clean.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn oci_namespace_capture_collision(
+        &self,
+        registry_id: i64,
+    ) -> Result<Option<String>> {
+        if let Some(row) = self
+            .backend
+            .query_opt(
+                "SELECT default_reg.slug, repo.name
+                 FROM instance_oci_routes route
+                 JOIN registries default_reg ON default_reg.id = route.default_registry_id
+                 JOIN oci_repositories repo ON repo.registry_id = route.default_registry_id
+                 JOIN registries target ON target.id = ?1
+                 WHERE route.default_registry_id IS NOT NULL
+                   AND route.default_registry_id <> target.id
+                   AND repo.lifecycle_state <> 'deleted'
+                   AND (
+                     repo.name = target.slug
+                     OR (
+                       substr(repo.name, 1, length(target.slug)) = target.slug
+                       AND substr(repo.name, length(target.slug) + 1, 1) = '/'
+                     )
+                   )
+                 ORDER BY repo.name
+                 LIMIT 1",
+                &vals![registry_id],
+            )
+            .await?
+        {
+            let owner_slug: String = row.get(0)?;
+            let repo_name: String = row.get(1)?;
+            return Ok(Some(format!(
+                "default registry '{owner_slug}' already serves repository '{repo_name}'"
+            )));
+        }
+        if let Some(row) = self
+            .backend
+            .query_opt(
+                "SELECT other.slug, repo.name
+                 FROM registry_oci_namespaces other_ns
+                 JOIN registries other ON other.id = other_ns.registry_id
+                 JOIN oci_repositories repo ON repo.registry_id = other.id
+                 JOIN registries target ON target.id = ?1
+                 WHERE other_ns.enabled = 1
+                   AND other.id <> target.id
+                   AND repo.lifecycle_state <> 'deleted'
+                   AND length(other.slug) < length(target.slug)
+                   AND substr(target.slug, 1, length(other.slug)) = other.slug
+                   AND substr(target.slug, length(other.slug) + 1, 1) = '/'
+                   AND (
+                     repo.name = substr(target.slug, length(other.slug) + 2)
+                     OR (
+                       substr(repo.name, 1, length(target.slug) - length(other.slug) - 1)
+                         = substr(target.slug, length(other.slug) + 2)
+                       AND substr(repo.name, length(target.slug) - length(other.slug), 1) = '/'
+                     )
+                   )
+                 ORDER BY other.slug, repo.name
+                 LIMIT 1",
+                &vals![registry_id],
+            )
+            .await?
+        {
+            let other_slug: String = row.get(0)?;
+            let repo_name: String = row.get(1)?;
+            return Ok(Some(format!(
+                "namespace '{other_slug}' already serves repository '{other_slug}/{repo_name}'"
+            )));
+        }
+        Ok(None)
+    }
+
     /// Sets one registry's OCI namespace exposure at an exact version.
     ///
     /// Version zero creates the row. The registry row is write-locked in the
     /// same transaction so retirement, deletion, and exposure changes serialize.
+    /// When `enabled` is `true`, the committing SQL atomically refuses any
+    /// repository-prefix capture collision against an instance route's default
+    /// registry or a shorter-prefix enabled namespace.
     ///
     /// # Errors
     ///
-    /// Returns an error for a missing registry or database failure. Returns
-    /// `Ok(false)` when `expected_version` is stale.
+    /// Returns an error for a missing registry, a repository-prefix capture
+    /// collision, or database failure. Returns `Ok(false)` when
+    /// `expected_version` is stale.
     pub async fn set_registry_oci_namespace(
         &self,
         registry_id: i64,
@@ -646,30 +813,51 @@ impl Database {
         .expecting(1);
         let write = if expected_version == 0 {
             Statement::new(
-                "INSERT INTO registry_oci_namespaces
-                 (registry_id, enabled, resource_version, created_at, updated_at)
-                 SELECT ?1, ?2, 1, ?3, ?3
-                 WHERE NOT EXISTS (
-                   SELECT 1 FROM registry_oci_namespaces WHERE registry_id = ?1)",
+                format!(
+                    "INSERT INTO registry_oci_namespaces
+                     (registry_id, enabled, resource_version, created_at, updated_at)
+                     SELECT ?1, ?2, 1, ?3, ?3
+                     WHERE NOT EXISTS (
+                       SELECT 1 FROM registry_oci_namespaces WHERE registry_id = ?1)
+                       AND (?2 = 0 OR NOT {OCI_NAMESPACE_CAPTURE_COLLISION_SQL})"
+                ),
                 vals![registry_id, enabled, now],
             )
         } else {
             Statement::new(
-                "UPDATE registry_oci_namespaces
-                 SET enabled = ?2, resource_version = resource_version + 1, updated_at = ?3
-                 WHERE registry_id = ?1 AND resource_version = ?4",
+                format!(
+                    "UPDATE registry_oci_namespaces
+                     SET enabled = ?2, resource_version = resource_version + 1, updated_at = ?3
+                     WHERE registry_id = ?1 AND resource_version = ?4
+                       AND (?2 = 0 OR NOT {OCI_NAMESPACE_CAPTURE_COLLISION_SQL})"
+                ),
                 vals![registry_id, enabled, now, expected_version],
             )
         };
-        match self
-            .backend
-            .checked_batch(&[lock, write.expecting(1)])
-            .await
-        {
+        let mut statements = vec![lock, write.expecting(1)];
+        if enabled {
+            // Invalidates in-review retiring OCI GC plans that froze a disabled
+            // exposure state before this namespace was enabled.
+            statements.push(
+                Statement::new(
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                     WHERE registry_id = ?1",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+            );
+        }
+        match self.backend.checked_batch(&statements).await {
             Ok(()) => Ok(true),
             Err(error) => {
                 if self.registry_by_id(registry_id).await?.is_none() {
                     bail!("registry does not exist");
+                }
+                if enabled
+                    && let Some(detail) = self.oci_namespace_capture_collision(registry_id).await?
+                {
+                    bail!("enabling OCI namespace would capture existing repositories: {detail}");
                 }
                 let current = self.registry_oci_namespace(registry_id).await?;
                 if current.resource_version != expected_version {
@@ -839,6 +1027,13 @@ impl Database {
                 )
                 .unchecked(),
                 Statement::new(
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                     WHERE registry_id = ?1",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+                Statement::new(
                     "DELETE FROM routes WHERE id = ?1 AND resource_version = ?2",
                     vals![route_id, expected_route_version],
                 )
@@ -938,11 +1133,12 @@ mod tests {
             )
             .await;
         assert!(refused.is_err());
-        assert!(db
-            .instance_oci_route("instance-oci:root")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.instance_oci_route("instance-oci:root")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // A reviewed binding reuses the reservation without inserting another.
         let bound = db
@@ -989,24 +1185,27 @@ mod tests {
         assert!(db.route_url_reservation_exists(&candidates).await.unwrap());
 
         // One endpoint carries at most one instance route.
-        assert!(db
-            .create_instance_oci_route(
+        assert!(
+            db.create_instance_oci_route(
                 "instance-oci:second",
                 &instance_spec(None, false),
                 "https://route-probes.example.test",
                 &reservation(&candidates, true),
             )
             .await
-            .is_err());
+            .is_err()
+        );
 
-        assert!(db
-            .update_instance_oci_route("instance-oci:fresh", &instance_spec(None, true), 1)
-            .await
-            .unwrap());
-        assert!(!db
-            .update_instance_oci_route("instance-oci:fresh", &instance_spec(None, true), 1)
-            .await
-            .unwrap());
+        assert!(
+            db.update_instance_oci_route("instance-oci:fresh", &instance_spec(None, true), 1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.update_instance_oci_route("instance-oci:fresh", &instance_spec(None, true), 1)
+                .await
+                .unwrap()
+        );
         let updated = db
             .instance_oci_route("instance-oci:fresh")
             .await
@@ -1016,18 +1215,21 @@ mod tests {
         assert_eq!(updated.resource_version, 2);
 
         // Deletion requires a disabled route and keeps the reservation.
-        assert!(!db
-            .delete_instance_oci_route("instance-oci:fresh", 2)
-            .await
-            .unwrap());
-        assert!(db
-            .update_instance_oci_route("instance-oci:fresh", &instance_spec(None, false), 2)
-            .await
-            .unwrap());
-        assert!(db
-            .delete_instance_oci_route("instance-oci:fresh", 3)
-            .await
-            .unwrap());
+        assert!(
+            !db.delete_instance_oci_route("instance-oci:fresh", 2)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.update_instance_oci_route("instance-oci:fresh", &instance_spec(None, false), 2)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.delete_instance_oci_route("instance-oci:fresh", 3)
+                .await
+                .unwrap()
+        );
         assert!(db.route_url_reservation_exists(&candidates).await.unwrap());
         assert!(db.list_instance_oci_routes().await.unwrap().is_empty());
     }
@@ -1040,14 +1242,16 @@ mod tests {
         assert_eq!(initial.resource_version, 0);
         assert!(db.enabled_oci_namespaces().await.unwrap().is_empty());
 
-        assert!(db
-            .set_registry_oci_namespace(registry_id, true, 0)
-            .await
-            .unwrap());
-        assert!(!db
-            .set_registry_oci_namespace(registry_id, true, 0)
-            .await
-            .unwrap());
+        assert!(
+            db.set_registry_oci_namespace(registry_id, true, 0)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.set_registry_oci_namespace(registry_id, true, 0)
+                .await
+                .unwrap()
+        );
         let enabled = db.registry_oci_namespace(registry_id).await.unwrap();
         assert!(enabled.enabled);
         assert_eq!(enabled.resource_version, 1);
@@ -1058,15 +1262,17 @@ mod tests {
                 slug: "route-probes/route-probes".to_string(),
             }]
         );
-        assert!(db
-            .set_registry_oci_namespace(999_999, true, 0)
-            .await
-            .is_err());
+        assert!(
+            db.set_registry_oci_namespace(999_999, true, 0)
+                .await
+                .is_err()
+        );
 
-        assert!(db
-            .set_registry_oci_namespace(registry_id, false, 1)
-            .await
-            .unwrap());
+        assert!(
+            db.set_registry_oci_namespace(registry_id, false, 1)
+                .await
+                .unwrap()
+        );
         assert!(db.enabled_oci_namespaces().await.unwrap().is_empty());
     }
 
@@ -1101,8 +1307,8 @@ mod tests {
             .get(0)
             .unwrap();
 
-        assert!(db
-            .convert_route_to_instance_oci_route(
+        assert!(
+            db.convert_route_to_instance_oci_route(
                 &route.id,
                 route.resource_version + 1,
                 "instance-oci:converted",
@@ -1111,7 +1317,8 @@ mod tests {
                 "test",
             )
             .await
-            .is_err());
+            .is_err()
+        );
         let converted = db
             .convert_route_to_instance_oci_route(
                 &route.id,
@@ -1179,5 +1386,151 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("also serves"), "{error:#}");
         assert!(db.route(&route.id).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn enabling_namespace_refuses_default_registry_and_shorter_prefix_captures() {
+        let (db, default_registry_id, _, _, _) = route_fixture().await;
+        let org = db.org_by_slug("route-probes").await.unwrap().unwrap();
+
+        // Bind `default_registry_id` as the default registry on an instance OCI route.
+        let candidates = vec![(1_i64, vec![12_u8; 32])];
+        db.create_instance_oci_route(
+            "instance-oci:capture",
+            &instance_spec(Some(default_registry_id), true),
+            "https://route-probes.example.test",
+            &reservation(&candidates, false),
+        )
+        .await
+        .unwrap();
+
+        // Create a second registry `route-probes/apps` and a colliding repository
+        // `route-probes/apps/web` inside the default registry.
+        let apps_registry = db
+            .create_managed_registry(org.id, "", "apps", "public", &[], false)
+            .await
+            .unwrap();
+        let clean_registry = db
+            .create_managed_registry(org.id, "", "clean", "public", &[], false)
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO oci_repositories
+                 (registry_id, name, visibility, lifecycle_state, resource_version, created_at, updated_at)
+                 VALUES (?1, 'route-probes/apps/web', 'inherit', 'active', 1, 1, 1)",
+                &vals![default_registry_id],
+            )
+            .await
+            .unwrap();
+
+        // 1. Default-registry capture collision is detected and refused atomically.
+        let collision = db
+            .oci_namespace_capture_collision(apps_registry)
+            .await
+            .unwrap();
+        assert!(
+            collision
+                .as_deref()
+                .is_some_and(|msg| msg.contains("route-probes/apps/web")),
+            "expected collision detail, got {collision:?}"
+        );
+        let err = db
+            .set_registry_oci_namespace(apps_registry, true, 0)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("capture existing repositories"),
+            "{err:#}"
+        );
+        assert!(
+            !db.registry_oci_namespace(apps_registry)
+                .await
+                .unwrap()
+                .enabled
+        );
+
+        // Non-colliding sibling registry enables cleanly.
+        assert!(
+            db.oci_namespace_capture_collision(clean_registry)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.set_registry_oci_namespace(clean_registry, true, 0)
+                .await
+                .unwrap()
+        );
+
+        // 2. Shorter-prefix enabled namespace capture collision:
+        // Enable `route-probes/clean` (already enabled above) and create a repo
+        // `team/service` in it; its wire name is `route-probes/clean/team/service`.
+        // Create a nested project registry whose slug is `route-probes/clean/team`.
+        let proj_clean = db.create_project(org.id, "clean", "Clean").await.unwrap();
+        let nested_registry = db
+            .create_managed_registry(org.id, "clean", "team", "public", &[], false)
+            .await
+            .unwrap();
+        let _ = proj_clean;
+        let sibling_nested = db
+            .create_managed_registry(org.id, "clean", "team2", "public", &[], false)
+            .await
+            .unwrap();
+
+        db.backend
+            .execute(
+                "INSERT INTO oci_repositories
+                 (registry_id, name, visibility, lifecycle_state, resource_version, created_at, updated_at)
+                 VALUES (?1, 'team/service', 'inherit', 'active', 1, 1, 1)",
+                &vals![clean_registry],
+            )
+            .await
+            .unwrap();
+
+        // `route-probes/clean/team` would hijack `route-probes/clean/team/service` -> refused!
+        let prefix_collision = db
+            .oci_namespace_capture_collision(nested_registry)
+            .await
+            .unwrap();
+        assert!(
+            prefix_collision
+                .as_deref()
+                .is_some_and(|msg| msg.contains("route-probes/clean/team/service")),
+            "expected shorter-prefix collision, got {prefix_collision:?}"
+        );
+        assert!(
+            db.set_registry_oci_namespace(nested_registry, true, 0)
+                .await
+                .is_err()
+        );
+
+        // `route-probes/clean/team2` does NOT collide on a segment boundary -> admitted!
+        assert!(
+            db.oci_namespace_capture_collision(sibling_nested)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.set_registry_oci_namespace(sibling_nested, true, 0)
+                .await
+                .unwrap()
+        );
+
+        // Marking the colliding repository deleted clears the block so enablement succeeds.
+        db.backend
+            .execute(
+                "UPDATE oci_repositories SET lifecycle_state = 'deleted'
+                 WHERE registry_id = ?1 AND name = 'team/service'",
+                &vals![clean_registry],
+            )
+            .await
+            .unwrap();
+        assert!(
+            db.set_registry_oci_namespace(nested_registry, true, 0)
+                .await
+                .unwrap()
+        );
     }
 }

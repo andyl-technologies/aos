@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::backend::CheckedStatement;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::NativeDirectUploadRecord;
@@ -23,15 +23,15 @@ use aos_hub_service::s3surface::S3Surface;
 use aos_hub_service::storage_credential::DatabaseStorageCredentialResolver;
 use aos_hub_service::storage_credential::StorageCredentialResolver;
 use axum::{
-    http::{header, StatusCode},
+    http::{StatusCode, header},
     response::{IntoResponse as _, Response},
 };
-use futures_util::{stream, StreamExt as _};
+use futures_util::{StreamExt as _, stream};
 use tokio::sync::{Mutex, Semaphore};
 
 use super::{
     native_provider::NativeS3Upload,
-    native_state::{digest, NativeDestination, NativePartState, NativeUploadState},
+    native_state::{NativeDestination, NativePartState, NativeUploadState, digest},
     native_targets::{NativePlacementPin, NativeTargetOwner, NativeUploadTargets},
 };
 
@@ -246,26 +246,52 @@ impl NativeDirectUpload {
     }
 
     async fn provider(&self, pin: &NativePlacementPin, purpose: &str) -> Result<NativeS3Upload> {
+        self.resolve_provider(pin, purpose, true).await
+    }
+
+    /// Resolves the provider for post-permit settlement, cleanup, or abort
+    /// without re-asserting mutable placement/binding metadata version pins.
+    async fn provider_for_settlement(
+        &self,
+        pin: &NativePlacementPin,
+        purpose: &str,
+    ) -> Result<NativeS3Upload> {
+        self.resolve_provider(pin, purpose, false).await
+    }
+
+    async fn resolve_provider(
+        &self,
+        pin: &NativePlacementPin,
+        purpose: &str,
+        enforce_version_pins: bool,
+    ) -> Result<NativeS3Upload> {
         let row = self
             .db
             .surface_placement(pin.placement_id)
             .await?
             .context("Native upload placement absent")?;
         ensure!(
-            row.resource_version == pin.placement_resource_version
-                && row.write_spec_version == pin.write_spec_version
-                && row.binding_id == pin.binding_id,
-            "Native upload placement changed"
+            row.binding_id == pin.binding_id,
+            "Native upload placement binding changed"
         );
+        if enforce_version_pins {
+            ensure!(
+                row.resource_version == pin.placement_resource_version
+                    && row.write_spec_version == pin.write_spec_version,
+                "Native upload placement changed"
+            );
+        }
         let binding = self
             .db
             .binding(pin.binding_id)
             .await?
             .context("Native upload binding absent")?;
-        ensure!(
-            binding.resource_version == pin.binding_resource_version,
-            "Native upload binding changed"
-        );
+        if enforce_version_pins {
+            ensure!(
+                binding.resource_version == pin.binding_resource_version,
+                "Native upload binding changed"
+            );
+        }
         let generation = match purpose {
             "write" => pin.write_credential_generation,
             "read" => pin.read_credential_generation,
@@ -285,6 +311,25 @@ impl NativeDirectUpload {
         &self,
         claims: &Claims,
         session: &DirectSessionRef,
+    ) -> Result<(NativeDirectUploadRecord, NativeUploadState)> {
+        self.load_checked(claims, session, true).await
+    }
+
+    /// Loads an existing session for post-permit settlement, status polling, or
+    /// abort without re-asserting mutable placement/binding/target-auth pins.
+    async fn load_for_settlement(
+        &self,
+        claims: &Claims,
+        session: &DirectSessionRef,
+    ) -> Result<(NativeDirectUploadRecord, NativeUploadState)> {
+        self.load_checked(claims, session, false).await
+    }
+
+    async fn load_checked(
+        &self,
+        claims: &Claims,
+        session: &DirectSessionRef,
+        check_authority: bool,
     ) -> Result<(NativeDirectUploadRecord, NativeUploadState)> {
         valid_claims(claims)?;
         let record = self
@@ -326,13 +371,22 @@ impl NativeDirectUpload {
                 "Native upload destination changed"
             );
         }
-        self.targets
-            .authorize(
-                claims,
-                &state.original,
-                aos_hub_model::clock::now_unix_secs(),
-            )
-            .await?;
+        let caller = self.targets.current_actor(claims).await?;
+        ensure!(
+            caller == state.original.actor,
+            DirectUploadRefusal {
+                code: DirectItemErrorCode::Denied
+            }
+        );
+        if check_authority {
+            self.targets
+                .authorize(
+                    claims,
+                    &state.original,
+                    aos_hub_model::clock::now_unix_secs(),
+                )
+                .await?;
+        }
         ensure!(
             state.original.actor.principal_id(&self.deployment)? == record.principal_id,
             "Native upload principal changed"
@@ -407,15 +461,33 @@ impl NativeDirectUpload {
             DirectUploadRequest::StatusBatch(batch) => {
                 let results = bounded(batch.items.into_iter().map(|query| async move {
                     let result = async {
-                        let (_, state) = self.load(claims, &query.session).await?;
+                        let (_, state) = self.load_for_settlement(claims, &query.session).await?;
+                        if !promotion_latched(&state)
+                            && !matches!(
+                                state.state,
+                                DirectSessionState::Committed
+                                    | DirectSessionState::Aborting
+                                    | DirectSessionState::Aborted
+                                    | DirectSessionState::BlockedUnknown
+                            )
+                        {
+                            self.targets
+                                .authorize(
+                                    claims,
+                                    &state.original,
+                                    aos_hub_model::clock::now_unix_secs(),
+                                )
+                                .await?;
+                        }
                         if state.complete.is_some()
-                            && state.pending.is_none()
-                            && (!terminal(state.state)
-                                || (state.state == DirectSessionState::Committed
-                                    && state
-                                        .destinations
-                                        .iter()
-                                        .any(|destination| destination.staging_object.is_some())))
+                            && ((state.pending.is_none()
+                                && (!terminal(state.state)
+                                    || (state.state == DirectSessionState::Committed
+                                        && state.destinations.iter().any(|destination| {
+                                            destination.staging_object.is_some()
+                                        }))))
+                                || (state.state == DirectSessionState::BlockedUnknown
+                                    && state.pending.is_some()))
                         {
                             self.schedule(claims.clone(), &state.session.session_id)
                                 .await?;
@@ -802,6 +874,16 @@ fn terminal(state: DirectSessionState) -> bool {
             | DirectSessionState::Aborted
             | DirectSessionState::BlockedUnknown
     )
+}
+
+fn promotion_latched(state: &NativeUploadState) -> bool {
+    matches!(
+        state.state,
+        DirectSessionState::Promoting | DirectSessionState::Committed
+    ) || state
+        .destinations
+        .iter()
+        .any(|destination| destination.final_upload.is_some() || destination.final_object.is_some())
 }
 
 fn phase(state: DirectSessionState) -> &'static str {

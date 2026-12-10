@@ -119,14 +119,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "set_route_advertisement",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, RouteAdvertisementPlanInput) = self
             .load_control_plan(
                 auth,
@@ -137,8 +129,33 @@ impl RpcService {
             .await?;
         let surface = Self::route_surface_from_plan(&input.surface)?;
         let owner_scope_key = self.route_surface_owner_scope(surface).await?;
+        // Authorize before reserving the plan so a denied retry cannot strand it.
         self.require_delivery_scope(auth, &owner_scope_key, Permission::RouteManage)
             .await?;
+        if let Err(error) = self
+            .begin_control_plan_apply(
+                auth,
+                &req.plan_id,
+                "set_route_advertisement",
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+            )
+            .await
+        {
+            if let Some(response) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    "set_route_advertisement",
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(response);
+            }
+            return Err(error);
+        }
         let record = self
             .db
             .set_route_advertisement(

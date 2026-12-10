@@ -401,7 +401,9 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("registry publication"))?;
-        if publication.state == "ready" {
+        if publication.state == "ready"
+            || (publication.state == "retired" && publication.completed_at.is_some())
+        {
             if stage.state != "releasing" {
                 return Err(RpcError::FailedPrecondition(
                     "committed stage is not frozen".into(),
@@ -655,10 +657,10 @@ impl RpcService {
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("registry publication"))?;
         if publication.registry_id != registry.id
-            || !matches!(
+            || !(matches!(
                 publication.state.as_str(),
                 "preparing" | "writing_pointers" | "ready"
-            )
+            ) || (publication.state == "retired" && publication.completed_at.is_some()))
         {
             return Err(RpcError::FailedPrecondition(
                 "stage publication is unavailable".into(),

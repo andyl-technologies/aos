@@ -15,10 +15,56 @@ impl RpcService {
         write_size: Option<u64>,
         exact_presign_generation: Option<i64>,
     ) -> anyhow::Result<Option<String>> {
+        self.presign_placement_for_operation(
+            placement,
+            path,
+            now,
+            match write_size {
+                Some(content_length) => PresignPlacementOperation::Put { content_length },
+                None => PresignPlacementOperation::Read(
+                    aos_hub_model::delivery_http::DeliveryMethod::Get,
+                ),
+            },
+            exact_presign_generation,
+        )
+        .await
+    }
+
+    /// Presigns a read (`GET` or `HEAD`) or ticketed `PUT` against one placement.
+    ///
+    /// Read presigns always enforce an `https` origin scheme and sign the exact
+    /// HTTP method (`HEAD` vs `GET`) requested by the client.
+    pub(in crate::service) async fn presign_placement_for_read_method(
+        &self,
+        placement: &aos_hub_db::db::SurfacePlacementRecord,
+        path: &str,
+        method: aos_hub_model::delivery_http::DeliveryMethod,
+        now: i64,
+    ) -> anyhow::Result<Option<String>> {
+        self.presign_placement_for_operation(
+            placement,
+            path,
+            now,
+            PresignPlacementOperation::Read(method),
+            None,
+        )
+        .await
+    }
+
+    async fn presign_placement_for_operation(
+        &self,
+        placement: &aos_hub_db::db::SurfacePlacementRecord,
+        path: &str,
+        now: i64,
+        operation: PresignPlacementOperation,
+        exact_presign_generation: Option<i64>,
+    ) -> anyhow::Result<Option<String>> {
         let Some(secret_versions) = self.secret_versions.as_ref() else {
             return Ok(None);
         };
-        if write_size.is_some() && !placement.effective_write_enabled {
+        if matches!(operation, PresignPlacementOperation::Put { .. })
+            && !placement.effective_write_enabled
+        {
             anyhow::bail!("presigned write placement is not the reconciled authority");
         }
         let binding = self
@@ -67,6 +113,9 @@ impl RpcService {
             .endpoint_scheme
             .as_deref()
             .context("presign binding has no typed endpoint scheme")?;
+        if matches!(operation, PresignPlacementOperation::Read(_)) && scheme != "https" {
+            anyhow::bail!("presigned redirect target must use HTTPS");
+        }
         let host_bytes = binding
             .endpoint_host_bytes
             .as_deref()
@@ -116,11 +165,23 @@ impl RpcService {
             expires_secs: PRESIGN_EXPIRES_SECS,
             amz_date: &crate::sigv4::amz_date_from_unix(now),
         };
-        let url = if let Some(content_length) = write_size {
-            crate::sigv4::presign_put_url_with_content_length(&params, content_length)?
-        } else {
-            crate::sigv4::presign_get_url(&params)?
+        let url = match operation {
+            PresignPlacementOperation::Put { content_length } => {
+                crate::sigv4::presign_put_url_with_content_length(&params, content_length)?
+            }
+            PresignPlacementOperation::Read(aos_hub_model::delivery_http::DeliveryMethod::Get) => {
+                crate::sigv4::presign_get_url(&params)?
+            }
+            PresignPlacementOperation::Read(aos_hub_model::delivery_http::DeliveryMethod::Head) => {
+                crate::sigv4::presign_head_url(&params)?
+            }
         };
         Ok(Some(url))
     }
+}
+
+#[derive(Clone, Copy)]
+enum PresignPlacementOperation {
+    Read(aos_hub_model::delivery_http::DeliveryMethod),
+    Put { content_length: u64 },
 }

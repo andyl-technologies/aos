@@ -5,6 +5,94 @@ use sha2::{Digest as _, Sha256};
 
 pub(crate) const MAX_CACHE_BODY_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_CACHE_AGE_SECS: i64 = 60;
+/// Optional header carrying the surface's publication generation / revision.
+pub(crate) const PUBLICATION_REVISION_HEADER: &str = "x-aos-publication-revision";
+/// Optional header carrying the surface's visibility revision.
+pub(crate) const VISIBILITY_REVISION_HEADER: &str = "x-aos-visibility-revision";
+
+/// Publication generation and visibility revision context bound into browse
+/// cache keys so making a surface private or advancing publication invalidates
+/// cached responses immediately.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BrowseCacheRevision<'a> {
+    /// Current publication generation or index epoch, when known.
+    pub(crate) publication: Option<&'a str>,
+    /// Current visibility / access-policy revision, when known.
+    pub(crate) visibility: Option<&'a str>,
+}
+
+impl<'a> BrowseCacheRevision<'a> {
+    /// Extracts publication and visibility revisions from HTTP headers when
+    /// present and non-empty.
+    #[must_use]
+    pub(crate) fn from_headers(headers: &'a HeaderMap) -> Self {
+        let non_empty = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        Self {
+            publication: non_empty(PUBLICATION_REVISION_HEADER),
+            visibility: non_empty(VISIBILITY_REVISION_HEADER),
+        }
+    }
+}
+
+/// Builds a deployment- and revision-scoped browse cache URL key.
+///
+/// Including `publication` and `visibility` revisions ensures advancing a
+/// publication or switching a surface from public to private immediately
+/// selects a fresh cache namespace rather than serving stale HTML.
+#[must_use]
+pub(crate) fn browse_cache_key_url(
+    mut url: url::Url,
+    deployment: &str,
+    revision: BrowseCacheRevision<'_>,
+) -> String {
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("__aos_browse_deployment", deployment);
+        if let Some(publication) = revision.publication.filter(|value| !value.is_empty()) {
+            pairs.append_pair("__aos_browse_pub", publication);
+        }
+        if let Some(visibility) = revision.visibility.filter(|value| !value.is_empty()) {
+            pairs.append_pair("__aos_browse_vis", visibility);
+        }
+    }
+    url.to_string()
+}
+
+/// Returns whether a Worker-only anonymous browse HTML response is eligible
+/// for edge caching.
+///
+/// Refuses non-200 responses, non-HTML bodies, `Set-Cookie` responses, and any
+/// response explicitly marked `private` or `no-store`.
+#[must_use]
+pub(crate) fn browse_response_cacheable(
+    status: u16,
+    content_type: Option<&str>,
+    cache_control: Option<&str>,
+    has_set_cookie: bool,
+) -> bool {
+    if status != 200 || has_set_cookie {
+        return false;
+    }
+    if !content_type.is_some_and(|value| value.starts_with("text/html")) {
+        return false;
+    }
+    if let Some(cc) = cache_control {
+        let forbidden = cc.split(',').map(str::trim).any(|directive| {
+            let lower = directive.to_ascii_lowercase();
+            lower == "private" || lower.starts_with("private=") || lower == "no-store"
+        });
+        if forbidden {
+            return false;
+        }
+    }
+    true
+}
 
 /// Separates expensive browse pages from machine delivery and batched controls.
 pub(crate) fn origin_class(
@@ -91,10 +179,12 @@ pub(crate) fn delivery_key(
     ))
 }
 
-/// Binds anonymous request variants to one deployment and asset build.
+/// Binds anonymous request variants to one deployment, asset build, and
+/// publication/visibility revision context.
 pub(crate) fn request_key(
     deployment: &str,
     asset_version: &str,
+    revision: BrowseCacheRevision<'_>,
     method: &Method,
     url: &url::Url,
     headers: &HeaderMap,
@@ -125,13 +215,25 @@ pub(crate) fn request_key(
 
     let mut digest = Sha256::new();
     for value in [
-        "aos-hybrid-public-cache-v1",
+        "aos-hybrid-public-cache-v2",
         deployment,
         asset_version,
         url.as_str(),
     ] {
         digest.update((value.len() as u64).to_be_bytes());
         digest.update(value.as_bytes());
+    }
+    for optional in [revision.publication, revision.visibility] {
+        match optional {
+            Some(value) => {
+                digest.update([1u8]);
+                digest.update((value.len() as u64).to_be_bytes());
+                digest.update(value.as_bytes());
+            }
+            None => {
+                digest.update([0u8]);
+            }
+        }
     }
     for name in ["accept", "accept-encoding", "accept-language"] {
         for value in headers.get_all(name) {

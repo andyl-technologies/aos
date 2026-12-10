@@ -47,9 +47,11 @@ async fn native_reference_schema_refuses_released_production_versions_without_sc
             Err(error) => error,
         };
 
-        assert!(error
-            .to_string()
-            .contains("explicitly initialize a new canonical database"));
+        assert!(
+            error
+                .to_string()
+                .contains("explicitly initialize a new canonical database")
+        );
         let connection = Connection::open(&path).unwrap();
         let version: i64 = connection
             .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
@@ -170,10 +172,11 @@ async fn scope_operation_inventory_includes_only_descendant_scopes() {
         .await
         .unwrap();
     assert_eq!(instance.records.len(), 3);
-    assert!(db
-        .list_scope_topology_operations_page(&acme_scope, None, 10, Some("operation-b"),)
-        .await
-        .is_err());
+    assert!(
+        db.list_scope_topology_operations_page(&acme_scope, None, 10, Some("operation-b"),)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -192,10 +195,11 @@ async fn caches_crud_and_servable_filter() {
         .await
         .unwrap();
     // Duplicate slug is rejected independently of physical placement.
-    assert!(db
-        .create_binary_cache(None, "acme-cache", "x", "public", 40, "zstd", true)
-        .await
-        .is_err());
+    assert!(
+        db.create_binary_cache(None, "acme-cache", "x", "public", 40, "zstd", true)
+            .await
+            .is_err()
+    );
     let c = db
         .binary_cache_by_slug("acme-cache")
         .await
@@ -226,10 +230,11 @@ async fn caches_crud_and_servable_filter() {
     assert!(!c.want_mass_query);
 
     // Soft-delete drops it from the servable list; hard-delete removes the row.
-    assert!(db
-        .soft_delete_binary_cache(id, unix_now() + 100)
-        .await
-        .unwrap());
+    assert!(
+        db.soft_delete_binary_cache(id, unix_now() + 100)
+            .await
+            .unwrap()
+    );
     assert_eq!(db.list_binary_caches().await.unwrap().len(), 1);
     assert!(db.delete_binary_cache(id).await.unwrap());
     assert!(db.binary_cache_by_id(id).await.unwrap().is_none());
@@ -295,20 +300,22 @@ async fn registry_publication_inventory_is_stable_and_filter_bound() {
         .unwrap();
     assert_eq!(failed.records.len(), 1);
     assert_eq!(failed.records[0].publication_id, "publication-history-2");
-    assert!(db
-        .list_registry_publications_page(registry_id, Some("failed"), 10, Some(3))
-        .await
-        .is_err());
+    assert!(
+        db.list_registry_publications_page(registry_id, Some("failed"), 10, Some(3))
+            .await
+            .is_err()
+    );
 
     let retried = db
         .retry_failed_registry_publication("publication-history-2", unix_now())
         .await
         .unwrap();
     assert_eq!(retried.state, "preparing");
-    assert!(db
-        .retry_failed_registry_publication("publication-history-2", unix_now())
-        .await
-        .is_err());
+    assert!(
+        db.retry_failed_registry_publication("publication-history-2", unix_now())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -424,10 +431,11 @@ async fn failed_publication_clears_pending_watermark_and_atomic_commit_promotes_
     )
     .await
     .unwrap();
-    assert!(db
-        .advance_registry_publication(pub1, "preparing", "writing_pointers", 4)
-        .await
-        .unwrap());
+    assert!(
+        db.advance_registry_publication(pub1, "preparing", "writing_pointers", 4)
+            .await
+            .unwrap()
+    );
 
     // Begin pointer advance sets `pending_publication_id = pub1`.
     let wv = placement.watermark_resource_version.unwrap();
@@ -472,10 +480,11 @@ async fn failed_publication_clears_pending_watermark_and_atomic_commit_promotes_
     // and atomic commit without deadlocking on `pending_publication_id`.
     let retried = db.retry_failed_registry_publication(pub1, 7).await.unwrap();
     assert_eq!(retried.state, "preparing");
-    assert!(db
-        .advance_registry_publication(pub1, "preparing", "writing_pointers", 8)
-        .await
-        .unwrap());
+    assert!(
+        db.advance_registry_publication(pub1, "preparing", "writing_pointers", 8)
+            .await
+            .unwrap()
+    );
     db.record_registry_publication_object_presence(
         pub1,
         ptr.id,
@@ -517,10 +526,11 @@ async fn failed_publication_clears_pending_watermark_and_atomic_commit_promotes_
         .await
         .unwrap()
         .unwrap();
-    assert!(db
-        .commit_ready_registry_publication(registry_id, pub1, head.resource_version + 99, 12)
-        .await
-        .is_err());
+    assert!(
+        db.commit_ready_registry_publication(registry_id, pub1, head.resource_version + 99, 12)
+            .await
+            .is_err()
+    );
     assert_eq!(
         db.registry_publication(pub1).await.unwrap().unwrap().state,
         "writing_pointers"
@@ -559,10 +569,11 @@ async fn failed_publication_clears_pending_watermark_and_atomic_commit_promotes_
     })
     .await
     .unwrap();
-    assert!(db
-        .advance_registry_publication(pub2, "preparing", "writing_pointers", 14)
-        .await
-        .unwrap());
+    assert!(
+        db.advance_registry_publication(pub2, "preparing", "writing_pointers", 14)
+            .await
+            .unwrap()
+    );
     let p_before_pub2 = db.surface_placement(placement.id).await.unwrap().unwrap();
     db.begin_registry_pointer_advance(
         pub2,
@@ -587,6 +598,15 @@ async fn failed_publication_clears_pending_watermark_and_atomic_commit_promotes_
     })
     .await
     .unwrap();
+    db.set_registry_publication_object(&SetRegistryPublicationObject {
+        publication_id: pub3.into(),
+        surface_object_id: ptr.id,
+        object_kind: "mutable_pointer".into(),
+        expected_hash: "c".repeat(64),
+        expected_size: 12,
+    })
+    .await
+    .unwrap();
     db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
         publication_id: pub3.into(),
         placement_id: placement.id,
@@ -596,20 +616,69 @@ async fn failed_publication_clears_pending_watermark_and_atomic_commit_promotes_
     })
     .await
     .unwrap();
-    assert!(db
-        .advance_registry_publication(pub3, "preparing", "writing_pointers", 18)
-        .await
-        .unwrap());
-    let p_before_pub3 = db.surface_placement(placement.id).await.unwrap().unwrap();
-    db.begin_registry_pointer_advance(
+    assert!(
+        db.advance_registry_publication(pub3, "preparing", "writing_pointers", 18)
+            .await
+            .unwrap()
+    );
+    db.record_registry_publication_object_presence(
         pub3,
-        p_before_pub3.id,
-        p_before_pub3.resource_version,
-        p_before_pub3.watermark_resource_version.unwrap(),
+        ptr.id,
+        placement.id,
+        &"c".repeat(64),
+        12,
+        Some("etag-ptr-3"),
         19,
     )
     .await
     .unwrap();
+    let p_before_pub3 = db.surface_placement(placement.id).await.unwrap().unwrap();
+    let begun_pub3 = db
+        .begin_registry_pointer_advance(
+            pub3,
+            p_before_pub3.id,
+            p_before_pub3.resource_version,
+            p_before_pub3.watermark_resource_version.unwrap(),
+            19,
+        )
+        .await
+        .unwrap();
+    db.finalize_registry_pointer_advance(
+        pub3,
+        begun_pub3.id,
+        begun_pub3.resource_version,
+        begun_pub3.watermark_resource_version.unwrap(),
+        20,
+    )
+    .await
+    .unwrap();
+    db.promote_registry_publication_mutable_objects(pub3)
+        .await
+        .unwrap();
+    let head_before_pub3 = db
+        .registry_publication_state(registry_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let committed_pub3 = db
+        .commit_ready_registry_publication(registry_id, pub3, head_before_pub3.resource_version, 21)
+        .await
+        .unwrap();
+    assert_eq!(committed_pub3.current_publication_id.as_deref(), Some(pub3));
+    assert_eq!(
+        db.registry_publication(pub3).await.unwrap().unwrap().state,
+        "ready"
+    );
+    // PUB-P4: committing pub3 atomically retires previous head pub1 and its placements.
+    assert_eq!(
+        db.registry_publication(pub1).await.unwrap().unwrap().state,
+        "retired"
+    );
+    let pub1_placements = db
+        .registry_publication_placement_records(pub1)
+        .await
+        .unwrap();
+    assert!(pub1_placements.iter().all(|row| row.state == "retired"));
 }
 
 #[tokio::test]
@@ -712,14 +781,15 @@ async fn immutable_object_presence_is_rejected_during_writing_pointers() {
         .unwrap()
         .unwrap();
 
-    assert!(db
-        .advance_registry_publication(pub_id, "preparing", "writing_pointers", 3)
-        .await
-        .unwrap());
+    assert!(
+        db.advance_registry_publication(pub_id, "preparing", "writing_pointers", 3)
+            .await
+            .unwrap()
+    );
 
     // PUB-P7: immutable presence is refused once in `writing_pointers`.
-    assert!(db
-        .record_registry_publication_object_presence(
+    assert!(
+        db.record_registry_publication_object_presence(
             pub_id,
             imm.id,
             placement.id,
@@ -729,7 +799,8 @@ async fn immutable_object_presence_is_rejected_during_writing_pointers() {
             4,
         )
         .await
-        .is_err());
+        .is_err()
+    );
 
     // Mutable pointer presence remains allowed during `writing_pointers`.
     db.record_registry_publication_object_presence(

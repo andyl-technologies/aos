@@ -53,6 +53,10 @@ impl CacheGcDeletionController {
     ///
     /// Returns an error only when the runnable-job scan itself fails.
     pub async fn run_due(&self, now: i64, limit: i64) -> Result<DeletionControllerStats> {
+        let _ = self
+            .db
+            .reclaim_stale_cache_gc_deletion_jobs(now, limit)
+            .await?;
         let jobs = self
             .db
             .list_runnable_object_deletion_jobs(now, limit)

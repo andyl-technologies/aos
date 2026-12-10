@@ -2,13 +2,154 @@
 
 use super::*;
 
+/// Refuses deleting an in-service placement (`desired_state <> 'offline'`) that
+/// holds the sole remaining verified (`present`) copy of any live object.
+///
+/// Empty placements, offline/drained placements, and placements whose live
+/// objects all have another verified copy on another active in-service placement
+/// remain delete-eligible. Objects linked solely to failed or retired registry
+/// publications are historical and do not block registry-placement deletion.
+const SOLE_LIVE_COPY_DRAIN_GUARD: &str = "(desired_state = 'offline'
+  OR NOT EXISTS (
+    SELECT 1
+    FROM object_placements op
+    JOIN surface_objects so ON so.id = op.surface_object_id
+    WHERE op.placement_id = ?1
+      AND op.state = 'present'
+      AND so.lifecycle_state = 'active'
+      AND (
+        so.cache_id IS NOT NULL
+        OR EXISTS (
+          SELECT 1 FROM oci_blobs blob
+          WHERE blob.surface_object_id = so.id
+            AND blob.lifecycle_state = 'active'
+        )
+        OR EXISTS (
+          SELECT 1 FROM registry_publication_objects rpo
+          JOIN registry_publications pub
+            ON pub.publication_id = rpo.publication_id
+          WHERE rpo.surface_object_id = so.id
+            AND pub.state NOT IN ('failed', 'retired')
+        )
+        OR NOT EXISTS (
+          SELECT 1 FROM registry_publication_objects rpo
+          WHERE rpo.surface_object_id = so.id
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM object_placements other_op
+        JOIN surface_placements other_p
+          ON other_p.id = other_op.placement_id
+        WHERE other_op.surface_object_id = op.surface_object_id
+          AND other_op.placement_id <> ?1
+          AND other_op.state = 'present'
+          AND other_p.desired_state = 'active'
+      )
+  ))";
+
+/// Returns the `instance_config` key persisting a registry's monotonic
+/// key-roster version floor.
+fn key_roster_floor_config_key(registry_id: i64) -> String {
+    format!("registry_key_roster_floor:{registry_id}")
+}
+
 impl Database {
+    /// Returns the persisted monotonic key-roster version floor for a registry,
+    /// if one has been recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the persisted floor is malformed or on database failure.
+    pub async fn key_roster_version_floor(&self, registry_id: i64) -> Result<Option<u64>> {
+        let key = key_roster_floor_config_key(registry_id);
+        let Some(row) = self
+            .backend
+            .query_opt(
+                "SELECT value FROM instance_config WHERE config_key = ?1",
+                &vals![key],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let raw: String = row.get(0)?;
+        let parsed = raw
+            .parse::<u64>()
+            .with_context(|| format!("invalid persisted key roster floor '{raw}'"))?;
+        Ok(Some(parsed))
+    }
+
+    /// Validates and builds atomic CAS statements guarding `key_rosters`
+    /// replacement against version-floor rollback and key un-revocation.
+    pub(in crate::db) async fn key_roster_floor_guard_statements(
+        &self,
+        registry_id: i64,
+        roster: &[(String, String, String)],
+        roster_version: Option<u64>,
+    ) -> Result<Vec<CheckedStatement>> {
+        // Previously revoked keys can never be un-revoked or dropped by an
+        // older signed roster snapshot.
+        let existing_revoked = self
+            .backend
+            .query(
+                "SELECT key_id FROM key_rosters
+                  WHERE registry_id = ?1 AND status = 'revoked'",
+                &vals![registry_id],
+            )
+            .await?;
+        for row in &existing_revoked {
+            let revoked_key_id: String = row.get(0)?;
+            let still_revoked = roster
+                .iter()
+                .any(|(key_id, _, status)| key_id == &revoked_key_id && status == "revoked");
+            anyhow::ensure!(
+                still_revoked,
+                "key roster cannot un-revoke or drop previously revoked key '{revoked_key_id}'"
+            );
+        }
+
+        let floor = self.key_roster_version_floor(registry_id).await?;
+        let key = key_roster_floor_config_key(registry_id);
+        let mut statements = Vec::new();
+        match (floor, roster_version) {
+            (Some(recorded), Some(incoming)) => {
+                anyhow::ensure!(
+                    incoming >= recorded,
+                    "key roster version {incoming} is below the recorded floor {recorded}: refusing rollback"
+                );
+                statements.push(CheckedStatement::exact(
+                    "DELETE FROM instance_config WHERE config_key = ?1 AND value = ?2",
+                    vals![key, recorded.to_string()].to_vec(),
+                    1,
+                ));
+                statements.push(CheckedStatement::exact(
+                    "INSERT INTO instance_config (config_key, value) VALUES (?1, ?2)",
+                    vals![key, incoming.to_string()].to_vec(),
+                    1,
+                ));
+            }
+            (Some(recorded), None) => {
+                bail!("unversioned key roster cannot roll back recorded roster floor {recorded}");
+            }
+            (None, Some(incoming)) => {
+                statements.push(CheckedStatement::exact(
+                    "INSERT INTO instance_config (config_key, value) VALUES (?1, ?2)",
+                    vals![key, incoming.to_string()].to_vec(),
+                    1,
+                ));
+            }
+            (None, None) => {}
+        }
+        Ok(statements)
+    }
+
     /// Atomically applies an index snapshot from an exact authoritative placement.
     ///
     /// # Errors
     ///
-    /// Returns an error for a non-authoritative source, malformed snapshot, or
-    /// database failure.
+    /// Returns an error for a non-authoritative source, malformed snapshot,
+    /// stale index generation, roster rollback, or database failure.
     pub async fn apply_snapshot_from_placement(
         &self,
         registry_id: i64,
@@ -17,6 +158,86 @@ impl Database {
     ) -> Result<()> {
         self.apply_snapshot_transaction(registry_id, snapshot, indexed_placement_id, None)
             .await
+    }
+
+    /// Atomically applies an index snapshot guarded by an exact pre-fetch
+    /// `registry_index.generation` compare-and-swap so a slow indexer cannot
+    /// overwrite a newer index commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a stale index generation, non-authoritative
+    /// source, malformed snapshot, roster rollback, or database failure.
+    pub async fn apply_snapshot_from_placement_at_generation(
+        &self,
+        registry_id: i64,
+        snapshot: &IndexSnapshot,
+        indexed_placement_id: Option<i64>,
+        expected_generation: Option<i64>,
+    ) -> Result<()> {
+        self.apply_snapshot_transaction_with_options(
+            registry_id,
+            snapshot,
+            indexed_placement_id,
+            None,
+            Some(expected_generation),
+            None,
+        )
+        .await
+    }
+
+    /// Atomically applies an index snapshot with verified image presence,
+    /// guarded by an exact pre-fetch `registry_index.generation` CAS.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a stale index generation, non-authoritative
+    /// source, malformed snapshot, roster rollback, or database failure.
+    pub async fn apply_snapshot_with_image_presence_at_generation(
+        &self,
+        registry_id: i64,
+        snapshot: &IndexSnapshot,
+        indexed_placement_id: i64,
+        image_presence: &[VerifiedRegistryImageObject],
+        observed_at: i64,
+        expected_generation: Option<i64>,
+    ) -> Result<()> {
+        self.apply_snapshot_transaction_with_options(
+            registry_id,
+            snapshot,
+            Some(indexed_placement_id),
+            Some((image_presence, observed_at)),
+            Some(expected_generation),
+            None,
+        )
+        .await
+    }
+
+    /// Atomically applies an index snapshot from an exact authoritative
+    /// placement while enforcing a monotonic persisted `key_rosters` version
+    /// floor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a non-authoritative source, malformed snapshot,
+    /// stale index generation, roster version rollback, key un-revocation, or
+    /// database failure.
+    pub async fn apply_snapshot_from_placement_with_roster_version(
+        &self,
+        registry_id: i64,
+        snapshot: &IndexSnapshot,
+        indexed_placement_id: Option<i64>,
+        roster_version: u64,
+    ) -> Result<()> {
+        self.apply_snapshot_transaction_with_options(
+            registry_id,
+            snapshot,
+            indexed_placement_id,
+            None,
+            None,
+            Some(roster_version),
+        )
+        .await
     }
 
     /// Mark a registry's index `empty`: it was indexed successfully and there is
@@ -41,6 +262,23 @@ impl Database {
     ) -> Result<()> {
         self.assert_registry_index_mutation_source(registry_id, Some(placement_id))
             .await?;
+        if let Some(floor) = self.key_roster_version_floor(registry_id).await? {
+            bail!(
+                "cannot clear registry key roster to empty once roster floor {floor} is recorded"
+            );
+        }
+        let has_revoked_key = self
+            .backend
+            .query_opt(
+                "SELECT 1 FROM key_rosters WHERE registry_id = ?1 AND status = 'revoked' LIMIT 1",
+                &vals![registry_id],
+            )
+            .await?
+            .is_some();
+        anyhow::ensure!(
+            !has_revoked_key,
+            "cannot clear registry key roster to empty while revoked keys are recorded"
+        );
         let generation = self
             .index_status(registry_id)
             .await?
@@ -789,101 +1027,103 @@ impl Database {
             .map_or((None, None), |range| (Some(range.start), Some(range.end)));
         let (registry_id, cache_id) = input.surface.ids();
         let now = unix_now();
-        let affected = match self
+        let batch_result = self
             .backend
-            .execute(
-                "INSERT INTO surface_placements
-                (registry_id, cache_id, name, binding_id,
-                 consumer_scope_key, binding_grant_generation, binding_grant_state,
-                 prefix, kind,
-                 desired_state, desired_read_enabled, read_order,
-                 hash_range_start, hash_range_end, write_spec_version,
-                 requires_conditional_writes, created_at, updated_at)
-             SELECT ?1, ?2, ?3, b.id, g.consumer_scope_key, g.grant_generation, g.state,
-                    ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?13
-             FROM bindings b
-             LEFT JOIN registries r ON r.id = ?1
-             LEFT JOIN binary_caches c ON c.id = ?2
-             JOIN binding_consumer_scopes g
-               ON g.binding_id = b.id
-              AND g.consumer_scope_key = COALESCE(r.owner_scope_key, c.owner_scope_key)
-              AND g.state = 'active'
-             WHERE b.id = ?4
-               AND ((CAST(?1 AS BIGINT) IS NOT NULL AND r.id IS NOT NULL)
-                 OR (CAST(?2 AS BIGINT) IS NOT NULL AND c.id IS NOT NULL))
-               AND (CAST(?1 AS BIGINT) IS NULL OR NOT EXISTS (
-                 SELECT 1 FROM oci_gc_registry_locks registry_lock
-                 WHERE registry_lock.registry_id = ?1))
-               AND NOT EXISTS (SELECT 1 FROM surface_placements existing
-                 WHERE existing.binding_id = b.id
-                   AND (existing.prefix = '' OR ?5 = ''
-                     OR existing.prefix = ?5
-                     OR (substr(existing.prefix, 1, length(?5)) = ?5
-                       AND substr(existing.prefix, length(?5) + 1, 1) = '/')
-                     OR (substr(?5, 1, length(existing.prefix)) = existing.prefix
-                       AND substr(?5, length(existing.prefix) + 1, 1) = '/')))",
-                &vals![
-                    registry_id,
-                    cache_id,
-                    input.name,
-                    input.binding_id,
-                    prefix,
-                    input.kind,
-                    input.desired_state,
-                    input.desired_read_enabled,
-                    input.read_order,
-                    hash_range_start,
-                    hash_range_end,
-                    input.requires_conditional_writes,
-                    now
-                ],
-            )
-            .await
-        {
-            Ok(affected) => affected,
-            Err(error) => {
-                // SQL engines format uniqueness failures differently. Inspect
-                // the now-authoritative rows after the failed statement so a
-                // concurrent winner and an ordinary duplicate receive the same
-                // typed result without parsing backend error strings.
-                let placements = self.list_surface_placements(input.surface).await?;
-                if placements
-                    .iter()
-                    .any(|placement| placement.name == input.name)
-                {
-                    return Err(SurfacePlacementCreateFailure::new(
-                        SurfacePlacementCreateFailureKind::AlreadyExists,
-                        format!("placement '{}' already exists", input.name),
-                    )
-                    .into());
-                }
-                if self
-                    .backend
-                    .query_opt(
-                        "SELECT 1 FROM surface_placements existing
-                         WHERE existing.binding_id = ?1
-                           AND (existing.prefix = '' OR ?2 = ''
-                             OR existing.prefix = ?2
-                             OR (substr(existing.prefix, 1, length(?2)) = ?2
-                               AND substr(existing.prefix, length(?2) + 1, 1) = '/')
-                             OR (substr(?2, 1, length(existing.prefix)) = existing.prefix
-                               AND substr(?2, length(existing.prefix) + 1, 1) = '/'))
-                         LIMIT 1",
-                        &vals![input.binding_id, prefix],
-                    )
-                    .await?
-                    .is_some()
-                {
-                    return Err(SurfacePlacementCreateFailure::new(
-                        SurfacePlacementCreateFailureKind::Conflict,
-                        "binding prefix overlaps another placement namespace",
-                    )
-                    .into());
-                }
-                return Err(error);
+            .checked_batch(&[
+                // Lock the owning binding row first so concurrent placement
+                // creations on the same binding serialize before the
+                // prefix-overlap `NOT EXISTS` guard runs under READ COMMITTED.
+                CheckedStatement::row_lock(
+                    "bindings",
+                    "resource_version",
+                    "id = ?1",
+                    vals![input.binding_id],
+                    1,
+                ),
+                Statement::new(
+                    "INSERT INTO surface_placements
+                    (registry_id, cache_id, name, binding_id,
+                     consumer_scope_key, binding_grant_generation, binding_grant_state,
+                     prefix, kind,
+                     desired_state, desired_read_enabled, read_order,
+                     hash_range_start, hash_range_end, write_spec_version,
+                     requires_conditional_writes, created_at, updated_at)
+                 SELECT ?1, ?2, ?3, b.id, g.consumer_scope_key, g.grant_generation, g.state,
+                        ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?13
+                 FROM bindings b
+                 LEFT JOIN registries r ON r.id = ?1
+                 LEFT JOIN binary_caches c ON c.id = ?2
+                 JOIN binding_consumer_scopes g
+                   ON g.binding_id = b.id
+                  AND g.consumer_scope_key = COALESCE(r.owner_scope_key, c.owner_scope_key)
+                  AND g.state = 'active'
+                 WHERE b.id = ?4
+                   AND ((CAST(?1 AS BIGINT) IS NOT NULL AND r.id IS NOT NULL)
+                     OR (CAST(?2 AS BIGINT) IS NOT NULL AND c.id IS NOT NULL))
+                   AND (CAST(?1 AS BIGINT) IS NULL OR NOT EXISTS (
+                     SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = ?1))
+                   AND NOT EXISTS (SELECT 1 FROM surface_placements existing
+                     WHERE existing.binding_id = b.id
+                       AND (existing.prefix = '' OR ?5 = ''
+                         OR existing.prefix = ?5
+                         OR (substr(existing.prefix, 1, length(?5)) = ?5
+                           AND substr(existing.prefix, length(?5) + 1, 1) = '/')
+                         OR (substr(?5, 1, length(existing.prefix)) = existing.prefix
+                           AND substr(?5, length(existing.prefix) + 1, 1) = '/')))",
+                    vals![
+                        registry_id,
+                        cache_id,
+                        input.name,
+                        input.binding_id,
+                        prefix,
+                        input.kind,
+                        input.desired_state,
+                        input.desired_read_enabled,
+                        input.read_order,
+                        hash_range_start,
+                        hash_range_end,
+                        input.requires_conditional_writes,
+                        now
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO surface_placement_observations
+                     (placement_id, state, completeness, observed_at)
+                     SELECT id, 'provisioning', 'unknown', ?3
+                     FROM surface_placements
+                     WHERE binding_id = ?1 AND prefix = ?2",
+                    vals![input.binding_id, prefix, now],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO registry_placement_publication_watermarks
+                     (placement_id, registry_id, mutable_publication_id, observed_at)
+                     SELECT id, registry_id, NULL, ?3
+                     FROM surface_placements
+                     WHERE binding_id = ?1 AND prefix = ?2 AND registry_id IS NOT NULL",
+                    vals![input.binding_id, prefix, now],
+                )
+                .expecting(u64::from(registry_id.is_some())),
+            ])
+            .await;
+        if let Err(error) = batch_result {
+            // SQL engines format uniqueness failures differently. Inspect
+            // the now-authoritative rows after the failed statement so a
+            // concurrent winner and an ordinary duplicate receive the same
+            // typed result without parsing backend error strings.
+            let placements = self.list_surface_placements(input.surface).await?;
+            if placements
+                .iter()
+                .any(|placement| placement.name == input.name)
+            {
+                return Err(SurfacePlacementCreateFailure::new(
+                    SurfacePlacementCreateFailureKind::AlreadyExists,
+                    format!("placement '{}' already exists", input.name),
+                )
+                .into());
             }
-        };
-        if affected != 1 {
             if self
                 .backend
                 .query_opt(
@@ -907,36 +1147,21 @@ impl Database {
                 )
                 .into());
             }
-            return Err(SurfacePlacementCreateFailure::new(
-                SurfacePlacementCreateFailureKind::InvalidArgument,
-                "surface and binding must exist in a compatible scope",
-            )
-            .into());
+            let message = format!("{error:#}");
+            if message.contains("checked batch expected")
+                || message.contains("checked lock group expected")
+            {
+                return Err(SurfacePlacementCreateFailure::new(
+                    SurfacePlacementCreateFailureKind::InvalidArgument,
+                    "surface and binding must exist in a compatible scope",
+                )
+                .into());
+            }
+            return Err(error);
         }
-        let placement = self
-            .surface_placement_at(input.binding_id, &prefix)
+        self.surface_placement_at(input.binding_id, &prefix)
             .await?
-            .context("created placement disappeared")?;
-        self.backend
-            .execute(
-                "INSERT INTO surface_placement_observations
-                 (placement_id, state, completeness, observed_at)
-                 VALUES (?1, 'provisioning', 'unknown', ?2)",
-                &vals![placement.id, now],
-            )
-            .await?;
-        self.backend
-            .execute(
-                "INSERT INTO registry_placement_publication_watermarks
-                 (placement_id, registry_id, mutable_publication_id, observed_at)
-                 SELECT id, registry_id, NULL, ?2 FROM surface_placements
-                 WHERE id = ?1 AND registry_id IS NOT NULL",
-                &vals![placement.id, now],
-            )
-            .await?;
-        self.surface_placement(placement.id)
-            .await?
-            .context("created placement disappeared after observation")
+            .context("created placement disappeared")
     }
 
     /// Returns a placement by id.
@@ -1258,6 +1483,7 @@ impl Database {
             "id = ?1 AND resource_version = ?2
                AND NOT EXISTS (SELECT 1 FROM surface_write_authorities a
                  WHERE a.desired_placement_id = ?1 OR a.observed_placement_id = ?1)
+               AND {SOLE_LIVE_COPY_DRAIN_GUARD}
                AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
                  WHERE ticket.placement_id = ?1 AND (ticket.active_cache_slot = 1 OR
                    (ticket.state = 'completed'
@@ -1304,11 +1530,13 @@ impl Database {
             return Ok(false);
         }
 
-        let mut statements = vec![Statement::new(
-            format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
-            values.clone(),
-        )
-        .expecting(1)];
+        let mut statements = vec![
+            Statement::new(
+                format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
+                values.clone(),
+            )
+            .expecting(1),
+        ];
         statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
             cleanup::PLACEMENT_SESSION_FILTER,
             None,
@@ -1389,6 +1617,7 @@ impl Database {
             "id = ?1 AND resource_version = ?2 AND registry_id IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM surface_write_authorities a
             WHERE a.desired_placement_id = ?1 OR a.observed_placement_id = ?1)
+          AND {SOLE_LIVE_COPY_DRAIN_GUARD}
           AND NOT EXISTS (SELECT 1 FROM registry_publication_placements progress
             WHERE progress.placement_id = ?1
               AND progress.state IN ('preparing', 'writing_pointers'))
@@ -1429,11 +1658,13 @@ impl Database {
             return Ok(false);
         }
 
-        let mut statements = vec![Statement::new(
-            format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
-            values.clone(),
-        )
-        .expecting(1)];
+        let mut statements = vec![
+            Statement::new(
+                format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
+                values.clone(),
+            )
+            .expecting(1),
+        ];
         statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
             cleanup::PLACEMENT_SESSION_FILTER,
             None,
