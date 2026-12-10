@@ -171,7 +171,7 @@ def terrane : Program where
      "Terrane.Cache.Retention", "Terrane.Cache.Retention.Side", "Terrane.Cache.Retention.Reapi",
      "Terrane.Cache.Retention.Oci", "Terrane.Cache.Retention.Actions",
      "Terrane.Wal.Keys", "Terrane.Wal.Segment", "Terrane.Wal.Overlay",
-     "Terrane.Multimap.Core", "Terrane.Multimap.Manifest",
+     "Terrane.Multimap.Core", "Terrane.Multimap.Manifest", "Terrane.Multimap.Retention",
      "Terrane.Provenance.Labels", "Terrane.Provenance.Recall", "Terrane.Provenance.Router"]
   vectors :=
     ["cli", "procedure", "checkout", "blake3", "cbor", "ident", "chunk", "gear", "content",
@@ -207,7 +207,7 @@ def terraned : Program where
      "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records",
      "Terrane.Format.Token",
      "Terrane.Wal.Keys", "Terrane.Wal.Segment", "Terrane.Wal.Overlay",
-     "Terrane.Multimap.Core", "Terrane.Multimap.Manifest",
+     "Terrane.Multimap.Core", "Terrane.Multimap.Manifest", "Terrane.Multimap.Retention",
      "Terrane.Provenance.Labels", "Terrane.Provenance.Recall", "Terrane.Provenance.Router"]
   vectors :=
     ["config", "blake3", "sha256", "cbor", "ident", "chunk", "gear", "content", "manifest",
@@ -231,7 +231,7 @@ def collector : Program where
      "Terrane.Format.Pack", "Terrane.Format.PackIndex", "Terrane.Format.RefRecord",
      "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records",
      "Terrane.Wal.Keys", "Terrane.Wal.Segment", "Terrane.Wal.Overlay",
-     "Terrane.Multimap.Core", "Terrane.Multimap.Manifest",
+     "Terrane.Multimap.Core", "Terrane.Multimap.Manifest", "Terrane.Multimap.Retention",
      "Terrane.Provenance.Labels", "Terrane.Provenance.Recall"]
   vectors :=
     ["config", "collect", "catalog", "procedure", "blake3", "cbor", "ident", "refs", "manifest",
@@ -254,7 +254,7 @@ def compactor : Program where
      "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records",
      "Terrane.Format.Token", "Terrane.Format.Commit",
      "Terrane.Wal.Keys", "Terrane.Wal.Segment", "Terrane.Wal.Overlay",
-     "Terrane.Multimap.Core", "Terrane.Multimap.Manifest",
+     "Terrane.Multimap.Core", "Terrane.Multimap.Manifest", "Terrane.Multimap.Retention",
      "Terrane.Provenance.Labels", "Terrane.Provenance.Recall", "Terrane.Provenance.Router"]
   vectors :=
     ["config", "wal", "multimap", "provenance", "keys", "records", "store", "token"]

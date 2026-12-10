@@ -2,6 +2,7 @@ import Lean.Data.Json
 import Terrane.Store
 import Terrane.Wal.Overlay
 import Terrane.Multimap.Manifest
+import Terrane.Multimap.Retention
 import Terrane.Collect.Catalog
 import Terrane.Domains.CatalogPromote
 import Terrane.Provenance.Router
@@ -558,9 +559,10 @@ private def computeCompleteMark (tm : Collect.Catalog.CatalogTiming)
       listedMans.flatMap (·.objects) ++ listedWals.flatMap (·.contentIds)
   let liveDelta := listedWals.flatMap (·.deltaPacks)
   let liveEpochs :=
-    listedMans.map (fun m => (m.manifest.domain, m.manifest.seq)) ++
+    listedMans.map (fun m => (m.manifest.domain, m.manifest.compactorEpoch, m.manifest.seq))
+  let liveWalBaseSeqs :=
     listedWals.map (fun w => (w.domain, w.baseL1Epoch))
-  ⟨s.storeNow, liveObjs, liveDelta, liveEpochs⟩
+  ⟨s.storeNow, liveObjs, liveDelta, liveEpochs, liveWalBaseSeqs⟩
 
 private def stringsNoDup : List String → Bool
   | [] => true
@@ -733,7 +735,8 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
       match s.mark with
       | none => false
       | some mk =>
-        !mk.liveEpochs.contains (domain, seq) &&
+        !mk.liveEpochs.contains (domain, compactorEpoch, seq) &&
+          !mk.liveWalBaseSeqs.contains (domain, seq) &&
           (((compactorEpoch == maxEp) &&
             (acc.all fun z => !decide (z.manifest.seq < seq)) &&
             acc.any fun m' =>
@@ -1594,7 +1597,7 @@ private def runMultimap (j : Json) : Except String Json := do
       compactorEpoch := fun d => if d == domain then 2 else 0
       latestSeq := fun d => if d == domain then 4 else 0
       globalRecalls := ⟨[]⟩, domainRecalls := fun _ => ⟨[]⟩
-      mark := some { taken := 600, live := [], liveDeltaPacks := [], liveEpochs := [(domain, 4)] }
+      mark := some { taken := 600, live := [], liveDeltaPacks := [], liveEpochs := [(domain, 2, 4)], liveWalBaseSeqs := [] }
       markStarted := none, probes := [], lease := 1, storeNow := 600
     }
     let gcAllowsAcceptedNotStarved := gcAllow gcVacInit (.deleteManifest 1 domain 2 2)
@@ -1611,7 +1614,7 @@ private def runMultimap (j : Json) : Except String Json := do
       compactorEpoch := fun d => if d == domain then 3 else 0
       latestSeq := fun d => if d == domain then 4 else 0
       globalRecalls := ⟨[]⟩, domainRecalls := fun _ => ⟨[]⟩
-      mark := some { taken := 600, live := [], liveDeltaPacks := [], liveEpochs := [(domain, 4)] }
+      mark := some { taken := 600, live := [], liveDeltaPacks := [], liveEpochs := [(domain, 3, 4)], liveWalBaseSeqs := [] }
       markStarted := none, probes := [], lease := 1, storeNow := 600
     }
     let gc3EpAllowsEp1Zombie := gcAllow gc3EpInit (.deleteManifest 1 domain 1 3)
@@ -1657,6 +1660,170 @@ private def runMultimap (j : Json) : Except String Json := do
       ("mismatchedKeySeqRejected", Json.bool badKeySeqRes.isNone),
       ("validKeyedResolutionSeq", seqOpt goodKeyRes),
       ("snapshotFloorBlocksCrossEpochRollback", Json.bool floorBlocksRollback)
+    ]
+  | "prefixScanAndAuthz" =>
+    let domain ← parseDomainStr (← optFieldAs? (α := String) j "domain" "public")
+    let now ← optFieldAs? (α := Nat) j "now" 1000
+    let ns := utf8 (← j.getObjValAs? String "ns")
+    let keyPrefix := utf8 (← j.getObjValAs? String "keyPrefix")
+    let l1Recs ← (← j.getObjValAs? (List Json) "l1Records").mapM parseRecord
+    let l1 := Multimap.normalize l1Recs
+    let bloomBits ← optFieldAs? (α := Nat) j "bloomBits" 64
+    let shardSize ← optFieldAs? (α := Nat) j "shardSize" 2
+    let (hc, shards) := Multimap.buildHotcacheWithShards (Multimap.multimapRoot l1) l1 bloomBits shardSize
+    let recalls ← (← optFieldAs? (α := (List Json)) j "recalls" []).mapM parseRecallEntry
+    let rs : Provenance.RecallSet := ⟨recalls⟩
+    let manifest : Multimap.Manifest := {
+      catalogId := defaultCatalogId, domain := domain, seq := 1,
+      treeRoot := Multimap.multimapRoot l1, packDirRoot := mkDigest "pd-1",
+      watermarks := [], recallRoot := rs.root,
+      hotcacheHash := Multimap.hotcacheDigest hc, compactorEpoch := 1, createdAt := 100
+    }
+    let fullScan := Multimap.prefixScan l1 ns keyPrefix
+    let hcScan := Multimap.hotcachePrefixScan manifest hc (Multimap.shardStoreOf shards) ns keyPrefix
+    let issuerPk := symbolicSigScheme.publicKey (utf8 "issuer-secret")
+    let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
+    let tsKey := symbolicSigScheme.publicKey (utf8 "ts-authority")
+    let env : Provenance.RouterEnv := {
+      catalogId := defaultCatalogId, domain := domain, sigScheme := symbolicSigScheme,
+      authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
+      tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
+    }
+    let (tok, poss) := mkReaderToken "issuer-secret" "reader-secret" (utf8 "reader-1") (now + 5000)
+      domain ns none Authz.Pattern.everything
+    let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM parseTier
+    let sel : Provenance.Selector := ⟨tiers, [], .strict 300, 0⟩
+    let snap := mkSignedSnapshotForManifest manifest rs "snap-authority"
+    let ts := mkSignedTimestamp domain 1 snap.digest now (now + 100) "ts-authority"
+    let scanRes := Provenance.authorizedPrefixScan symbolicHash env tok poss manifest l1
+      Wal.Budget.standard [] snap (some ts) [] (fun _ => []) [] (fun _ => none) sel ns keyPrefix
+    let (rowsJson, agreesAll, noRecalled) :=
+      match scanRes with
+      | none => ([], false, false)
+      | some rows =>
+        let rj := rows.map fun (p : Bytes × Provenance.Variant) => Json.mkObj [
+          ("key", Json.str (toText p.1)),
+          ("metadata", Json.str (toText p.2.metadata))
+        ]
+        let ag := rows.all fun (p : Bytes × Provenance.Variant) =>
+          Provenance.authorizedSelect symbolicHash env tok poss manifest l1
+            Wal.Budget.standard [] snap (some ts) [] (fun _ => []) [] (fun _ => none) sel ns p.1 == some p.2
+        let nr := rows.all fun (p : Bytes × Provenance.Variant) => !Provenance.isRecalled rs p.2
+        (rj, ag, nr)
+    return Json.mkObj [
+      ("fullScanCount", toJson fullScan.length),
+      ("hotcacheParity", Json.bool (hcScan == some fullScan)),
+      ("shardCount", toJson hc.shards.length),
+      ("overlappingShardCount", toJson (hc.shards.filter fun z => Multimap.ZoneShardMeta.overlapsPrefix z ns keyPrefix).length),
+      ("authorizedRows", Json.arr rowsJson.toArray),
+      ("agreesWithAuthorizedSelect", Json.bool agreesAll),
+      ("noRecalledReturned", Json.bool noRecalled)
+    ]
+  | "microBatchEquiv" =>
+    let domain ← parseDomainStr (← optFieldAs? (α := String) j "domain" "public")
+    let now ← optFieldAs? (α := Nat) j "now" 1000
+    let maxEntries ← optFieldAs? (α := Nat) j "maxEntries" 3
+    let maxBytes ← optFieldAs? (α := Nat) j "maxBytes" 65536
+    let longKeyLen ← optFieldAs? (α := Nat) j "longKeyLen" 1500
+    let writer := utf8 "batch-w1"
+    let issuerPk := symbolicSigScheme.publicKey (utf8 "issuer-secret")
+    let wTok := mkTestToken "issuer-secret" "batch-w1-secret" writer (now + 5000) domain
+      ⟨[.literal (ascii "wal"), .literal writer], false⟩ [(ascii "builder", ascii "gateway")]
+    let longKey := List.replicate longKeyLen (0x61 : UInt8)
+    let e1 : Wal.WalEntry := {
+      ns := ascii "actions", key := longKey,
+      contentId := mkDigest "obj-long", metadata := utf8 "long-key-entry", attestedAt := now - 5
+    }
+    let e2 : Wal.WalEntry := {
+      ns := ascii "actions", key := utf8 "v1/linux-build-2",
+      contentId := mkDigest "obj-2", metadata := utf8 "entry-2", attestedAt := now - 3
+    }
+    let e3 : Wal.WalEntry := {
+      ns := ascii "actions", key := utf8 "v1/linux-build-3",
+      contentId := mkDigest "obj-3", metadata := utf8 "entry-3", attestedAt := now - 1
+    }
+    let dpA := (mkDigest "dp-a", defaultNonce16)
+    let dpB := (mkDigest "dp-b", defaultNonce16)
+    let mb0 := Wal.MicroBatch.empty maxEntries maxBytes
+    let mb1 := mb0.stageEntry e1 [dpA]
+    let mb2 := mb1.stageEntry e2 [dpA, dpB]
+    let mb3 := mb2.stageEntry e3 [dpB]
+    let batchedSeg := mb3.flushSegment symbolicSigScheme defaultCatalogId domain writer
+      1 Wal.genesisHash 0 wTok (utf8 "batch-w1-secret")
+    let psBatched : Wal.PulledSegment := ⟨batchedSeg, 1, now⟩
+    let batchedValid := Wal.validateSegment symbolicSigScheme symbolicAuthScheme [issuerPk]
+      Wal.Budget.standard defaultCatalogId domain (fun _ _ => 0) psBatched
+    let batchedOverlay := Multimap.overlayAttributed symbolicHash symbolicAuthScheme []
+      (Wal.attributeSegment psBatched)
+    let singleSegs := Multimap.singleEntrySegments symbolicSigScheme defaultCatalogId domain writer
+      1 Wal.genesisHash 0 wTok (utf8 "batch-w1-secret") now mb3.entries
+    let singleOverlay := Multimap.overlayAttributed symbolicHash symbolicAuthScheme []
+      (singleSegs.flatMap Wal.attributeSegment)
+    return Json.mkObj [
+      ("budgetMaxKeyBytes", toJson Wal.Budget.standard.maxKeyBytes),
+      ("shouldFlushAfter1", Json.bool mb1.shouldFlush),
+      ("shouldFlushAfter3", Json.bool mb3.shouldFlush),
+      ("dedupedDeltaPackCount", toJson batchedSeg.header.deltaPacks.length),
+      ("deltaPacksDistinct", Json.bool (Wal.deltaPacksDistinct batchedSeg.header.deltaPacks)),
+      ("batchedSegmentValid", Json.bool batchedValid),
+      ("batchedEntryCount", toJson batchedSeg.entries.length),
+      ("singleSegmentCount", toJson singleSegs.length),
+      ("overlayExactMatch", Json.bool (batchedOverlay == singleOverlay))
+    ]
+  | "compactionRetention" =>
+    let now ← optFieldAs? (α := Nat) j "now" 1000
+    let ttl ← optFieldAs? (α := Nat) j "ttl" 300
+    let quotaBytes ← optFieldAs? (α := Nat) j "quotaBytes" 250
+    let mkV (ns key idTag meta_ : String) (attestedAt : Nat) : Provenance.Variant := {
+      ns := utf8 ns, key := utf8 key, variantId := mkDigest idTag,
+      contentId := mkDigest ("c-" ++ idTag), unsignedPayloadHash := mkDigest ("u-" ++ idTag),
+      writerTokenId := mkDigest "tok-1", rawSignature := [], labels := [],
+      attestedAt := attestedAt, metadata := utf8 meta_
+    }
+    -- 5 variants in "cas" (each 100 bytes):
+    -- vRecalled: attestedAt=950 (fresh, protected, touched), BUT recalled -> MUST drop!
+    -- vProt: attestedAt=100 (old, past TTL), protectedByLive -> MUST survive!
+    -- vTouched: attestedAt=500 (past attestedAt+300=800), touched at 920 -> TTL extended (920+300=1220>1000) & newer LRU -> survives!
+    -- vOldestUnprot: attestedAt=750 (within TTL, untouched) -> evicted FIRST by LRU quota (750 < 850 < 920)!
+    -- vMidUnprot: attestedAt=850 (within TTL, untouched) -> evicted SECOND by LRU quota to fit 250B (vProt=100 + vTouched=100 = 200 <= 250)!
+    let vRecalled := mkV "cas" "blob-recalled" "v-rec" "recalled" 950
+    let vProt := mkV "cas" "blob-prot" "v-prot" "protected" 100
+    let vTouched := mkV "cas" "blob-touched" "v-touch" "touched" 500
+    let vOldest := mkV "cas" "blob-oldest" "v-old" "oldest" 750
+    let vMid := mkV "cas" "blob-mid" "v-mid" "mid" 850
+    let variants := [vRecalled, vProt, vTouched, vOldest, vMid]
+    let tRecalled : Multimap.Retention.AccessTouch := ⟨utf8 "cas", utf8 "blob-recalled", vRecalled.variantId, 990⟩
+    let tTouched : Multimap.Retention.AccessTouch := ⟨utf8 "cas", utf8 "blob-touched", vTouched.variantId, 920⟩
+    let tOrphan : Multimap.Retention.AccessTouch := ⟨utf8 "cas", utf8 "blob-gone", mkDigest "v-gone", 980⟩
+    let allTouches := [tRecalled, tTouched, tOrphan]
+    let droppedTouches := [tOrphan]
+    let touchRoundtripOk :=
+      Multimap.Retention.decodeAccessTouch (Multimap.Retention.encodeAccessTouch tTouched) == some tTouched
+    let lostTouchSafeOk :=
+      Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches droppedTouches) vTouched ≤
+        Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches allTouches) vTouched
+    let pol : Multimap.Retention.RetentionPolicy := {
+      byNs := fun _ => { ttl := some ttl, quotaBytes := some quotaBytes }
+      sizeOf := fun _ => 100
+      protectedByLive := fun _ v => v.variantId == vProt.variantId || v.variantId == vRecalled.variantId
+    }
+    let recalls : Provenance.RecallSet :=
+      ⟨[⟨.contentDigest vRecalled.contentId, utf8 "cve", 960⟩]⟩
+    let plan := Multimap.Retention.planCompactionRetention pol recalls allTouches now variants
+    let survBytes := Multimap.Retention.totalBytes pol.sizeOf plan.survivingVariants
+    let noOrphanTouches := plan.survivingTouches.all fun t =>
+      plan.survivingVariants.any fun v =>
+        v.ns == t.targetNs && v.key == t.targetKey && v.variantId == t.targetVariantId
+    return Json.mkObj [
+      ("accessNamespaceValid", Json.bool (Wal.validCatalogNamespace Multimap.Retention.accessNamespace)),
+      ("touchRoundtripOk", Json.bool touchRoundtripOk),
+      ("lostTouchSafeOk", Json.bool lostTouchSafeOk),
+      ("survivingMetadata", Json.arr (plan.survivingVariants.map fun v => Json.str (toText v.metadata)).toArray),
+      ("evictedMetadata", Json.arr (plan.evictedVariants.map fun v => Json.str (toText v.metadata)).toArray),
+      ("survivingBytes", toJson survBytes),
+      ("withinQuota", Json.bool (decide (survBytes ≤ quotaBytes))),
+      ("survivingTouchCount", toJson plan.survivingTouches.length),
+      ("noOrphanTouches", Json.bool noOrphanTouches)
     ]
   | other => throw s!"unknown multimap op {other}"
 

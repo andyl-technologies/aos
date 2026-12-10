@@ -67,6 +67,7 @@ import Terrane.Jobs
 import Terrane.Mount
 import Terrane.Multimap.Core
 import Terrane.Multimap.Manifest
+import Terrane.Multimap.Retention
 import Terrane.Nar
 import Terrane.Nix.Base32
 import Terrane.Nix.Cache

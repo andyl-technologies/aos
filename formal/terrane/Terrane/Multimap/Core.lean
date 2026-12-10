@@ -2043,4 +2043,240 @@ theorem decodePackDirEntry_eq_some_iff (bs : Bytes) (e : PackDirEntry) :
     decodePackDirEntry bs = some e ↔ packDirEntryLayout.Valid e ∧ encodePackDirEntry e = bs :=
   Format.Layout.decode_eq_some_iff packDirEntryLayout_exact bs e
 
+/-! ## Native Prolly Prefix Scan (`prefixScan`) -/
+
+/-- Lower-bound byte prefix of a Prolly range scan over `(ns, keyPrefix)`:
+`entries\0<ns>\0<keyPrefix>`. -/
+def prefixRangeLow (ns keyPrefix : Bytes) : Bytes :=
+  ascii "entries" ++ [0x00] ++ ns ++ [0x00] ++ keyPrefix
+
+/-- Native Prolly prefix scan: returns all records in `m` matching `ns` whose
+`key` starts with `keyPrefix`, preserving canonical primary-key order. -/
+def prefixScan (m : Multimap) (ns keyPrefix : Bytes) : List Record :=
+  m.filter fun r => r.rkey.ns == ns && Store.bytesPrefix keyPrefix r.rkey.key
+
+/-- Lexicographic convexity of byte-string prefixes: if `p` is a prefix of `a`
+and `c` and `¬ (b < a)` and `¬ (c < b)`, then `p` is also a prefix of `b`. -/
+theorem bytesPrefix_of_between : ∀ {p a b c : Bytes},
+    Store.bytesPrefix p a = true → Store.bytesPrefix p c = true →
+    ¬ (b < a) → ¬ (c < b) → Store.bytesPrefix p b = true
+  | [], _, _, _, _, _, _, _ => rfl
+  | x :: ps, a, b, c, ha, hc, hba, hcb => by
+    cases a with
+    | nil => simp [Store.bytesPrefix] at ha
+    | cons a0 as =>
+      cases c with
+      | nil => simp [Store.bytesPrefix] at hc
+      | cons c0 cs =>
+        simp only [Store.bytesPrefix, Bool.and_eq_true, decide_eq_true_eq] at ha hc
+        obtain ⟨rfl, ha'⟩ := ha
+        obtain ⟨rfl, hc'⟩ := hc
+        cases b with
+        | nil => exact absurd (by simp) hba
+        | cons b0 bs =>
+          have hNotLt1 : ¬ (b0 < x) := fun h => hba (List.cons_lt_cons_iff.mpr (.inl h))
+          have hNotLt2 : ¬ (x < b0) := fun h => hcb (List.cons_lt_cons_iff.mpr (.inl h))
+          have hEq : b0 = x := by
+            have h1 : ¬ (b0.toNat < x.toNat) := fun h => hNotLt1 (UInt8.lt_iff_toNat_lt.mpr h)
+            have h2 : ¬ (x.toNat < b0.toNat) := fun h => hNotLt2 (UInt8.lt_iff_toNat_lt.mpr h)
+            exact UInt8.toNat_inj.mp (by omega)
+          subst hEq
+          have hba' : ¬ (bs < as) := fun h => hba (List.cons_lt_cons_iff.mpr (.inr ⟨rfl, h⟩))
+          have hcb' : ¬ (cs < bs) := fun h => hcb (List.cons_lt_cons_iff.mpr (.inr ⟨rfl, h⟩))
+          simp [Store.bytesPrefix, bytesPrefix_of_between ha' hc' hba' hcb']
+
+/-- Any byte string extending `p` is lexicographically `≥ p` (`¬ (p ++ rest < p)`). -/
+theorem not_append_lt_prefix : ∀ (p rest : Bytes), ¬ (p ++ rest < p)
+  | [], _ => by simp
+  | x :: xs, rest => by
+    intro h
+    rw [List.cons_append, List.cons_lt_cons_iff] at h
+    rcases h with hlt | ⟨_, htl⟩
+    · exact UInt8.lt_irrefl x hlt
+    · exact not_append_lt_prefix xs rest htl
+
+/-- **Prolly Prefix Range-Scan Contiguity (`primaryKeyBytes_prefix_range`):**
+For any `0x00`-free `(ns, keyPrefix)`:
+1. A valid `RecordKey` matches `(ns, keyPrefix)` iff `prefixRangeLow ns keyPrefix`
+   is a prefix of `primaryKeyBytes rk` (hence `¬ (primaryKeyBytes rk < prefixRangeLow ns keyPrefix)`).
+2. The matching keys form ONE contiguous lexicographic interval in
+   `primaryKeyBytes` order: if `rk₁` and `rk₃` match `(ns, keyPrefix)` and
+   `primaryKeyBytes rk₁ < primaryKeyBytes rk₂ < primaryKeyBytes rk₃`, then `rk₂`
+   also matches `(ns, keyPrefix)`! -/
+theorem primaryKeyBytes_prefix_range {ns keyPrefix : Bytes}
+    (hNs0 : (0x00 : UInt8) ∉ ns) (hPre0 : (0x00 : UInt8) ∉ keyPrefix) :
+    (∀ rk : RecordKey, (0x00 : UInt8) ∉ rk.ns → (0x00 : UInt8) ∉ rk.key →
+      (Store.bytesPrefix (prefixRangeLow ns keyPrefix) (primaryKeyBytes rk) = true ↔
+        rk.ns = ns ∧ Store.bytesPrefix keyPrefix rk.key = true) ∧
+      (rk.ns = ns → Store.bytesPrefix keyPrefix rk.key = true →
+        ¬ (primaryKeyBytes rk < prefixRangeLow ns keyPrefix))) ∧
+    (∀ rk₁ rk₂ rk₃ : RecordKey,
+      rk₁.valid = true → rk₂.valid = true → rk₃.valid = true →
+      rk₁.ns = ns → Store.bytesPrefix keyPrefix rk₁.key = true →
+      rk₃.ns = ns → Store.bytesPrefix keyPrefix rk₃.key = true →
+      primaryKeyBytes rk₁ < primaryKeyBytes rk₂ →
+      primaryKeyBytes rk₂ < primaryKeyBytes rk₃ →
+      rk₂.ns = ns ∧ Store.bytesPrefix keyPrefix rk₂.key = true) := by
+  have zero_split_prefix : ∀ {a b s t : Bytes}, (0x00 : UInt8) ∉ a → (0x00 : UInt8) ∉ b →
+      ∀ rest, b ++ 0x00 :: t = a ++ 0x00 :: s ++ rest → b = a ∧ t = s ++ rest := by
+    intro a b s t ha hb rest hEq
+    have hAssoc : a ++ 0x00 :: s ++ rest = a ++ 0x00 :: (s ++ rest) := by
+      simp [List.append_assoc]
+    rw [hAssoc] at hEq
+    exact Ident.zero_terminated_injective hb ha hEq
+  have prefix_zero_split : ∀ {p k s rest : Bytes}, (0x00 : UInt8) ∉ p → (0x00 : UInt8) ∉ k →
+      k ++ 0x00 :: s = p ++ rest → ∃ tail, k = p ++ tail := by
+    intro p
+    induction p with
+    | nil => intro k _ _ _ _ _; exact ⟨k, rfl⟩
+    | cons x xs ih =>
+      intro k s rest hp hk hEq
+      cases k with
+      | nil =>
+        simp only [List.nil_append, List.cons_append, List.cons.injEq] at hEq
+        exact absurd (hEq.1 ▸ List.mem_cons_self) hp
+      | cons y ys =>
+        simp only [List.cons_append, List.cons.injEq] at hEq
+        obtain ⟨rfl, hTl⟩ := hEq
+        obtain ⟨tail, hTail⟩ := ih (fun h => hp (List.mem_cons_of_mem _ h))
+          (fun h => hk (List.mem_cons_of_mem _ h)) hTl
+        exact ⟨tail, by simp [hTail]⟩
+  refine ⟨fun rk hRkNs0 hRkKey0 => ⟨?_, ?_⟩, ?_⟩
+  · rw [Store.bytesPrefix_iff, Store.bytesPrefix_iff]
+    constructor
+    · rintro ⟨rest, hEq⟩
+      unfold primaryKeyBytes prefixRangeLow at hEq
+      have hDrop : rk.ns ++ 0x00 :: (rk.key ++ 0x00 :: rk.variantId.bytes) =
+          ns ++ 0x00 :: keyPrefix ++ rest := by
+        have hL : ascii "entries" ++ [0x00] ++ rk.ns ++ [0x00] ++ rk.key ++ [0x00] ++ rk.variantId.bytes =
+            (ascii "entries" ++ [0x00]) ++ (rk.ns ++ 0x00 :: (rk.key ++ 0x00 :: rk.variantId.bytes)) := by
+          simp [List.append_assoc]
+        have hR : ascii "entries" ++ [0x00] ++ ns ++ [0x00] ++ keyPrefix ++ rest =
+            (ascii "entries" ++ [0x00]) ++ (ns ++ 0x00 :: keyPrefix ++ rest) := by
+          simp [List.append_assoc]
+        rw [hL, hR] at hEq
+        exact List.append_cancel_left hEq
+      obtain ⟨hNsEq, hKeyEq⟩ := zero_split_prefix hNs0 hRkNs0 rest hDrop
+      exact ⟨hNsEq, prefix_zero_split hPre0 hRkKey0 hKeyEq⟩
+    · rintro ⟨rfl, tail, hKey⟩
+      refine ⟨tail ++ [0x00] ++ rk.variantId.bytes, ?_⟩
+      simp [primaryKeyBytes, prefixRangeLow, hKey, List.append_assoc]
+  · intro hNsEq hPre
+    obtain ⟨tail, hKey⟩ := (Store.bytesPrefix_iff _ _).mp hPre
+    have hEq : primaryKeyBytes rk = prefixRangeLow ns keyPrefix ++ (tail ++ [0x00] ++ rk.variantId.bytes) := by
+      simp [primaryKeyBytes, prefixRangeLow, hNsEq, hKey, List.append_assoc]
+    rw [hEq]
+    exact not_append_lt_prefix _ _
+  · intro rk₁ rk₂ rk₃ v1 v2 v3 hNs1 hPre1 hNs3 hPre3 h12 h23
+    have hLt12 : rk₁.lt rk₂ = true := (primaryKeyBytes_lt_iff v1 v2).mpr h12
+    have hLt23 : rk₂.lt rk₃ = true := (primaryKeyBytes_lt_iff v2 v3).mpr h23
+    have hNs2 : rk₂.ns = ns := by
+      simp only [RecordKey.lt, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hLt12 hLt23
+      rw [hNs1] at hLt12
+      rw [hNs3] at hLt23
+      rcases hLt12 with h1 | ⟨hEq1, _⟩
+      · rcases hLt23 with h2 | ⟨hEq2, _⟩
+        · exact absurd (bytes_lt_trans h1 h2) (bytes_lt_irrefl ns)
+        · rw [hEq2] at h1; exact absurd h1 (bytes_lt_irrefl ns)
+      · exact hEq1.symm
+    have hNotLt12 : ¬ (rk₂.key < rk₁.key) := by
+      simp only [RecordKey.lt, hNs1, hNs2, bytes_lt_irrefl, decide_false, Bool.false_or,
+        Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hLt12
+      rcases hLt12.2 with hK | ⟨hEq, _⟩
+      · intro hRev; exact bytes_lt_irrefl _ (bytes_lt_trans hK hRev)
+      · rw [hEq]; exact bytes_lt_irrefl _
+    have hNotLt23 : ¬ (rk₃.key < rk₂.key) := by
+      simp only [RecordKey.lt, hNs2, hNs3, bytes_lt_irrefl, decide_false, Bool.false_or,
+        Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hLt23
+      rcases hLt23.2 with hK | ⟨hEq, _⟩
+      · intro hRev; exact bytes_lt_irrefl _ (bytes_lt_trans hK hRev)
+      · rw [hEq]; exact bytes_lt_irrefl _
+    exact ⟨hNs2, bytesPrefix_of_between hPre1 hPre3 hNotLt12 hNotLt23⟩
+
+/-- `prefixScan` on a `Canonical` multimap yields a `Canonical` list of records. -/
+theorem prefixScan_canonical {m : Multimap} (cm : Canonical m) (ns keyPrefix : Bytes) :
+    Canonical (prefixScan m ns keyPrefix) :=
+  ⟨cm.1.filter _, fun r hr => cm.2 r (List.mem_filter.mp hr).1⟩
+
+theorem findKey_prefixScan (m : Multimap) (ns keyPrefix : Bytes) (rk : RecordKey) :
+    findKey (prefixScan m ns keyPrefix) rk =
+      if rk.ns == ns && Store.bytesPrefix keyPrefix rk.key then findKey m rk else none := by
+  induction m with
+  | nil => simp [prefixScan, findKey]
+  | cons r rs ih =>
+    unfold prefixScan
+    rw [List.filter_cons]
+    by_cases hMatch : (r.rkey.ns == ns && Store.bytesPrefix keyPrefix r.rkey.key) = true
+    · simp only [hMatch, ↓reduceIte]
+      by_cases hEq : r.rkey = rk
+      · subst hEq; simp [findKey, hMatch]
+      · have hB : (r.rkey == rk) = false := beq_false_of_ne hEq
+        change findKey (r :: prefixScan rs ns keyPrefix) rk = _
+        simp only [findKey, List.find?_cons, hB]
+        exact ih
+    · have hF : (r.rkey.ns == ns && Store.bytesPrefix keyPrefix r.rkey.key) = false :=
+        Bool.eq_false_iff.mpr hMatch
+      simp only [hF, Bool.false_eq_true, ↓reduceIte]
+      change findKey (prefixScan rs ns keyPrefix) rk = _
+      by_cases hEq : r.rkey = rk
+      · subst hEq
+        rw [ih]
+        simp [hF]
+      · have hB : (r.rkey == rk) = false := beq_false_of_ne hEq
+        rw [ih]
+        simp [findKey, hB]
+
+/-- `prefixScan` commutes with `merge` on canonical multimaps: scanning a merged
+multimap equals merging the individual prefix scans! -/
+theorem prefixScan_merge_eq {a b : Multimap} (ca : Canonical a) (cb : Canonical b)
+    (ns keyPrefix : Bytes) :
+    prefixScan (merge a b) ns keyPrefix =
+      merge (prefixScan a ns keyPrefix) (prefixScan b ns keyPrefix) := by
+  refine canonical_ext_findKey (prefixScan_canonical (merge_canonical ca cb) ns keyPrefix)
+    (merge_canonical (prefixScan_canonical ca ns keyPrefix) (prefixScan_canonical cb ns keyPrefix)) fun rk => ?_
+  rw [findKey_prefixScan, findKey_merge (prefixScan_canonical ca ns keyPrefix) (prefixScan_canonical cb ns keyPrefix),
+    findKey_merge ca cb, findKey_prefixScan, findKey_prefixScan]
+  by_cases hMatch : (rk.ns == ns && Store.bytesPrefix keyPrefix rk.key) = true
+  · simp [hMatch]
+  · have hF : (rk.ns == ns && Store.bytesPrefix keyPrefix rk.key) = false := Bool.eq_false_iff.mpr hMatch
+    simp [hF]
+
+/-- `prefixScan` commutes with `normalize` (filtering raw records before
+normalization yields the exact same canonical prefix scan). -/
+theorem prefixScan_normalize_eq (rs : List Record) (ns keyPrefix : Bytes) :
+    prefixScan (normalize rs) ns keyPrefix =
+      normalize (rs.filter fun r => r.rkey.ns == ns && Store.bytesPrefix keyPrefix r.rkey.key) := by
+  let p : Record → Bool := fun r => r.rkey.ns == ns && Store.bytesPrefix keyPrefix r.rkey.key
+  have foldFilt : ∀ (xs : List Record) (acc : Multimap), Canonical acc →
+      prefixScan (xs.foldl (fun m r => insert r m) acc) ns keyPrefix =
+        (xs.filter p).foldl (fun m r => insert r m) (prefixScan acc ns keyPrefix) := by
+    intro xs
+    induction xs with
+    | nil => intro acc _; rfl
+    | cons x xs ih =>
+      intro acc cAcc
+      simp only [List.foldl_cons, List.filter_cons]
+      rw [ih (insert x acc) (insert_canonical cAcc x)]
+      have hStep : prefixScan (insert x acc) ns keyPrefix =
+          if p x then insert x (prefixScan acc ns keyPrefix) else prefixScan acc ns keyPrefix := by
+        cases hpx : p x
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          refine canonical_ext_findKey (prefixScan_canonical (insert_canonical cAcc x) ns keyPrefix)
+            (prefixScan_canonical cAcc ns keyPrefix) fun rk => ?_
+          rw [findKey_prefixScan, findKey_prefixScan, findKey_insert cAcc x rk]
+          by_cases hEq : x.rkey = rk
+          · subst hEq; dsimp only [p] at hpx; rw [hpx]; simp
+          · simp [hEq]
+        · simp only [↓reduceIte]
+          refine canonical_ext_findKey (prefixScan_canonical (insert_canonical cAcc x) ns keyPrefix)
+            (insert_canonical (prefixScan_canonical cAcc ns keyPrefix) x) fun rk => ?_
+          rw [findKey_prefixScan, findKey_insert (prefixScan_canonical cAcc ns keyPrefix) x rk,
+            findKey_insert cAcc x rk, findKey_prefixScan]
+          by_cases hEq : x.rkey = rk
+          · subst hEq; dsimp only [p] at hpx; rw [hpx]; simp
+          · simp [hEq]
+      rw [hStep]
+      cases hpx : p x <;> simp
+  exact foldFilt rs [] ⟨List.Pairwise.nil, fun _ h => by cases h⟩
+
 end Terrane.Multimap
