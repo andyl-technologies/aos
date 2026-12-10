@@ -6,19 +6,19 @@
 //! same router, so neither runtime can retain a server-rendered management form
 //! or a private mutation alias.
 
+use axum::Router;
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, MethodRouter};
-use axum::Router;
+use axum::routing::{MethodRouter, get, post};
 
 #[cfg(target_arch = "wasm32")]
 use send_wrapper::SendWrapper;
 
 use super::handlers;
 use super::handlers::RequestStart;
-use super::manifest::{declared_route, route_methods_for_path, ConsoleRouteMatched};
+use super::manifest::{ConsoleRouteMatched, declared_route, route_methods_for_path};
 use super::ports::ConsoleDeps;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -189,8 +189,16 @@ pub fn console_router(deps: ConsoleDeps) -> Router {
         .route(
             "/auth/magic",
             get(
-                |State(state): State<SharedState>, start: RequestStart, query: Query<_>| {
-                    send_bridge(handlers::magic_consume(from_state(state), start, query))
+                |State(state): State<SharedState>,
+                 headers,
+                 start: RequestStart,
+                 query: Query<_>| {
+                    send_bridge(handlers::magic_consume(
+                        from_state(state),
+                        headers,
+                        start,
+                        query,
+                    ))
                 },
             ),
         )
@@ -243,9 +251,11 @@ pub fn console_router(deps: ConsoleDeps) -> Router {
         )
         .route(
             "/-/account",
-            get(|State(state): State<SharedState>, headers, start| {
-                send_bridge(handlers::account(from_state(state), headers, start))
-            }),
+            get(
+                |State(state): State<SharedState>, headers, start, query: Query<_>| {
+                    send_bridge(handlers::account(from_state(state), headers, start, query))
+                },
+            ),
         )
         .route(
             "/-/account/password",
@@ -261,7 +271,10 @@ pub fn console_router(deps: ConsoleDeps) -> Router {
         .route(
             "/-/reauth",
             get(
-                |State(state): State<SharedState>, headers, start: RequestStart, query: Query<_>| {
+                |State(state): State<SharedState>,
+                 headers,
+                 start: RequestStart,
+                 query: Query<_>| {
                     send_bridge(handlers::reauth_form(
                         from_state(state),
                         headers,
@@ -318,9 +331,15 @@ pub fn console_router(deps: ConsoleDeps) -> Router {
         )
         .route(
             "/auth/passkey/finish",
-            post(|State(state): State<SharedState>, body: axum::Json<_>| {
-                send_bridge(handlers::passkey_login_finish(from_state(state), body))
-            }),
+            post(
+                |State(state): State<SharedState>, headers, body: axum::Json<_>| {
+                    send_bridge(handlers::passkey_login_finish(
+                        from_state(state),
+                        headers,
+                        body,
+                    ))
+                },
+            ),
         )
         .route(
             "/activate",

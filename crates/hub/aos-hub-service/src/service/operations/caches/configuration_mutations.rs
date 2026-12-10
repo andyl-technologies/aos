@@ -100,9 +100,20 @@ impl RpcService {
     ) -> Result<pb::CacheClosureResponse, RpcError> {
         let cache = self.binary_cache_or_not_found(&req.cache_id).await?;
         self.require_cache_read(auth, &cache).await?;
+        self.cache_closure_for_cache(cache.id, &req.store_hash)
+            .await
+    }
+
+    /// Walks a cache's transitive store-path closure for an already-authorized
+    /// caller (used by both the RPC endpoint and session-authenticated browse).
+    pub(crate) async fn cache_closure_for_cache(
+        &self,
+        cache_id: i64,
+        store_hash: &str,
+    ) -> Result<pb::CacheClosureResponse, RpcError> {
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-        queue.push_back(req.store_hash.clone());
+        queue.push_back(store_hash.to_owned());
         let mut nodes = Vec::new();
         let mut total_size = 0u64;
         while let Some(hash) = queue.pop_front() {
@@ -114,7 +125,7 @@ impl RpcService {
             }
             match self
                 .db
-                .normalized_cache_object(cache.id, &hash)
+                .normalized_cache_object(cache_id, &hash)
                 .await
                 .map_err(RpcError::internal)?
             {

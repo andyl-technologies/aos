@@ -11,9 +11,9 @@ use std::sync::Arc;
 use aos_hub_native::db::{Database, SurfaceTarget};
 use aos_hub_native::fetch::LocalFsFetch;
 use aos_hub_native::indexer::index_and_record;
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use tower::ServiceExt;
 
 async fn get(app: &axum::Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, String) {
@@ -214,9 +214,9 @@ async fn static_assets_are_served_by_the_shared_router() {
     let (app, _db) = serve_fixture(&surface, &fixture).await;
 
     for (uri, ctype) in [
-        ("/_assets/style.css", "text/css"),
-        ("/_assets/app.js", "text/javascript"),
-        ("/_assets/theme.js", "text/javascript"),
+        ("/_assets/style.css", "text/css; charset=utf-8"),
+        ("/_assets/app.js", "text/javascript; charset=utf-8"),
+        ("/_assets/theme.js", "text/javascript; charset=utf-8"),
         ("/_assets/geist-sans-variable.woff2", "font/woff2"),
         ("/_assets/geist-mono-variable.woff2", "font/woff2"),
         ("/_assets/OFL.txt", "text/plain; charset=utf-8"),
@@ -576,7 +576,7 @@ async fn registry_root_content_negotiates() {
 /// Generated producer files cannot shadow the Hub-owned registry Web surface.
 #[tokio::test]
 async fn generated_web_surface_cannot_shadow_hub_browse() {
-    use aos_registry_authoring::registry::webgen::{generate_web_surface, WebConfig};
+    use aos_registry_authoring::registry::webgen::{WebConfig, generate_web_surface};
 
     let dir = tempfile::tempdir().unwrap();
     let surface = dir.path().join("surface");
@@ -618,10 +618,12 @@ async fn generated_web_surface_cannot_shadow_hub_browse() {
     // Indexed metadata is still presented by the canonical Hub renderer.
     let (status, headers, body) = get(&app, "/demo/-/packages/curl?release=1.0.0").await;
     assert_eq!(status, StatusCode::OK);
-    assert!(headers[header::CONTENT_TYPE]
-        .to_str()
-        .unwrap()
-        .starts_with("text/html"));
+    assert!(
+        headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
     assert!(body.contains("curl"), "{body}");
     assert!(body.contains("x86_64-linux"), "{body}");
 }
@@ -805,4 +807,228 @@ async fn private_cache_machine_read_is_gated_on_the_streaming_path() {
         StatusCode::OK,
         "private cache must gate anonymous reads"
     );
+}
+
+#[tokio::test]
+async fn org_slug_redirect_hides_private_registries_and_supports_org_caches_and_unicode() {
+    use aos_hub_native::auth::session::COOKIE_NAME;
+
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let org = db.create_org("acme", "Acme").await.unwrap();
+    let org_row = db.org_by_id(org).await.unwrap().unwrap();
+    let _priv_reg = db
+        .create_managed_registry(org, "", "secret", "private", &[], false)
+        .await
+        .unwrap();
+    let _org_cache = db
+        .create_binary_cache(
+            Some(org),
+            "acme/nix-cache",
+            "Acme Nix Cache",
+            "public",
+            40,
+            "zstd",
+            true,
+        )
+        .await
+        .unwrap();
+    let user = db.create_user("member@acme.test", None).await.unwrap();
+    db.grant_membership("user", user, &org_row.stable_id, "viewer")
+        .await
+        .unwrap();
+    let secret = db.create_session(user, 3_600, 1).await.unwrap();
+    let app = router(Arc::new(
+        AppState::new(Arc::clone(&db), "http://127.0.0.1:8420".into()).await,
+    ))
+    .await;
+
+    // Anonymous GET /acme/secret must NOT disclose the private registry via 308.
+    let (status, _, _) = get(&app, "/acme/secret").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Authorized member gets the canonical slash redirect.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/acme/secret")
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(header::COOKIE, format!("{COOKIE_NAME}={secret}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(resp.headers()[header::LOCATION], "/acme/secret/");
+
+    // Visible org-owned binary cache also redirects cleanly.
+    let (status, headers, _) = get(&app, "/acme/nix-cache").await;
+    assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(headers[header::LOCATION], "/acme/nix-cache/");
+
+    // Non-ASCII single-segment slug percent-encodes cleanly without panicking.
+    let (status, headers, _) = get(&app, "/caf%C3%A9").await;
+    assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(headers[header::LOCATION], "/caf%C3%A9/");
+}
+
+#[tokio::test]
+async fn private_cache_direct_scope_grant_and_cookie_closure_browse_work() {
+    use aos_hub_native::auth::session::COOKIE_NAME;
+
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let org = db.create_org("acme", "Acme").await.unwrap();
+    let cache_id = db
+        .create_binary_cache(
+            Some(org),
+            "scoped-cache",
+            "Scoped Cache",
+            "private",
+            40,
+            "zstd",
+            true,
+        )
+        .await
+        .unwrap();
+    let cache = db.binary_cache_by_id(cache_id).await.unwrap().unwrap();
+    let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    // Grant viewer directly at the cache scope (NOT the org scope).
+    let user = db
+        .create_user("cache-reader@acme.test", None)
+        .await
+        .unwrap();
+    db.grant_membership("user", user, &cache.scope_key, "viewer")
+        .await
+        .unwrap();
+    let secret = db.create_session(user, 3_600, 1).await.unwrap();
+    let app = router(Arc::new(
+        AppState::new(Arc::clone(&db), "http://127.0.0.1:8420".into()).await,
+    ))
+    .await;
+
+    // Anonymous visitor gets 404.
+    let (anon_status, _, _) = get(&app, &format!("/scoped-cache/-/closure/{hash}")).await;
+    assert_eq!(anon_status, StatusCode::NOT_FOUND);
+
+    // Cookie-authenticated user with direct cache-scope Read grant can view home & closure.
+    for path in [
+        "/scoped-cache/".to_string(),
+        format!("/scoped-cache/-/closure/{hash}"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&path)
+                    .header(header::HOST, "127.0.0.1:8420")
+                    .header(header::COOKIE, format!("{COOKIE_NAME}={secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "expected 200 on {path}");
+    }
+}
+
+#[tokio::test]
+async fn browse_enforces_sso_policy_for_private_registries() {
+    use aos_hub_native::auth::session::COOKIE_NAME;
+    use aos_hub_native::db::{IdpConfigRecord, SessionAuthentication};
+
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let org = db.create_org("acme", "Acme").await.unwrap();
+    let org_row = db.org_by_id(org).await.unwrap().unwrap();
+    let _priv_reg = db
+        .create_managed_registry(org, "", "internal-reg", "internal", &[], false)
+        .await
+        .unwrap();
+    db.upsert_idp_config(&IdpConfigRecord {
+        org_id: org,
+        issuer: "https://idp.acme.test".into(),
+        authorization_endpoint: "https://idp.acme.test/authorize".into(),
+        token_endpoint: "https://idp.acme.test/token".into(),
+        jwks_uri: "https://idp.acme.test/jwks".into(),
+        client_id: "hub-client".into(),
+        client_secret_enc: None,
+        scopes: "openid email profile".into(),
+        groups_claim: None,
+        role_map_json: "{}".into(),
+        default_role: "viewer".into(),
+        allow_jit: true,
+        enforce_sso: true,
+        resource_version: 1,
+        incarnation_id: None,
+        mutation_plan_id: None,
+    })
+    .await
+    .unwrap();
+    let user = db.create_user("sso-user@acme.test", None).await.unwrap();
+    db.grant_membership("user", user, &org_row.stable_id, "viewer")
+        .await
+        .unwrap();
+
+    let local_secret = db
+        .create_session_with_authentication(user, 3_600, 1, &SessionAuthentication::Password)
+        .await
+        .unwrap();
+    let sso_secret = db
+        .create_session_with_authentication(
+            user,
+            3_600,
+            1,
+            &SessionAuthentication::Oidc("https://idp.acme.test".into()),
+        )
+        .await
+        .unwrap();
+
+    let app = router(Arc::new(
+        AppState::new(Arc::clone(&db), "http://127.0.0.1:8420".into()).await,
+    ))
+    .await;
+
+    // Local password session violates SSO policy and cannot read internal registry.
+    let local_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/acme/internal-reg/")
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(header::COOKIE, format!("{COOKIE_NAME}={local_secret}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(local_resp.status(), StatusCode::NOT_FOUND);
+
+    // Matching OIDC session can read it.
+    let sso_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/acme/internal-reg/")
+                .header(header::HOST, "127.0.0.1:8420")
+                .header(header::COOKIE, format!("{COOKIE_NAME}={sso_secret}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sso_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn releases_alias_redirects_temporarily_with_307() {
+    let dir = tempfile::tempdir().unwrap();
+    let surface = dir.path().join("surface");
+    std::fs::create_dir_all(&surface).unwrap();
+    let fixture = common::standard_registry(&surface);
+    let (app, _db) = serve_fixture(&surface, &fixture).await;
+
+    let (status, headers, _) = get(&app, "/demo/-/releases?release=stable").await;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(headers[header::LOCATION], "/demo/-/releases/1.0.0");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
 }

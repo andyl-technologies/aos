@@ -159,25 +159,39 @@ fn announcement_html() -> String {
     }
 }
 
-/// The footer legal/contact links HTML (empty when none are set).
-fn footer_links_html() -> String {
-    let chrome = SITE_CHROME.read().unwrap_or_else(|e| e.into_inner());
+/// Formats footer legal/contact links, keeping only `http://` and `https://` URLs.
+fn footer_links_for_urls(
+    tos_url: Option<&str>,
+    privacy_url: Option<&str>,
+    support_url: Option<&str>,
+) -> String {
     let mut links = Vec::new();
     for (label, url) in [
-        ("terms", &chrome.tos_url),
-        ("privacy", &chrome.privacy_url),
-        ("support", &chrome.support_url),
+        ("terms", tos_url),
+        ("privacy", privacy_url),
+        ("support", support_url),
     ] {
         if let Some(u) = url
-            && !u.is_empty() {
-                links.push(format!("<a href=\"{}\">{}</a>", escape(u), label));
-            }
+            && (u.starts_with("http://") || u.starts_with("https://"))
+        {
+            links.push(format!("<a href=\"{}\">{}</a>", escape(u), label));
+        }
     }
     if links.is_empty() {
         String::new()
     } else {
         format!("<span class=\"footer-links\">{}</span>", links.join(" · "))
     }
+}
+
+/// The footer legal/contact links HTML (empty when none are set).
+fn footer_links_html() -> String {
+    let chrome = SITE_CHROME.read().unwrap_or_else(|e| e.into_inner());
+    footer_links_for_urls(
+        chrome.tos_url.as_deref(),
+        chrome.privacy_url.as_deref(),
+        chrome.support_url.as_deref(),
+    )
 }
 
 /// Whether the binary-caches surface (the masthead **caches** tab, the global
@@ -311,9 +325,6 @@ impl SessionIndicator {
     /// (the entry points to all management pages) plus the email and a
     /// log-out link; when anonymous it is the home link plus log-in.
     fn render(&self) -> String {
-        // Signed-in users always see the caches tab; logged-out visitors see it
-        // only when the instance opts caches into anonymous visibility.
-        let caches = "<a href=\"/-/caches\">caches</a>";
         match &self.email {
             Some(email) => format!(
                 "<nav class=\"session\" aria-label=\"Account navigation\">\
@@ -322,12 +333,12 @@ impl SessionIndicator {
                 authenticated_navigation(),
                 escape(email),
             ),
-            None => format!(
-                "<nav class=\"session\" aria-label=\"Account navigation\">\
-                 <a href=\"/\">registries</a>{}\
-                 <a class=\"session-action\" href=\"/login\">log in</a></nav>",
-                if caches_public() { caches } else { "" },
-            ),
+            // `/-/caches` is an authenticated management shell route, so do not
+            // advertise it to anonymous visitors and send them into a login loop.
+            None => "<nav class=\"session\" aria-label=\"Account navigation\">\
+                 <a href=\"/\">registries</a>\
+                 <a class=\"session-action\" href=\"/login\">log in</a></nav>"
+                .to_string(),
         }
     }
 }
@@ -366,11 +377,8 @@ pub fn page_with_session(
 ) -> String {
     let mut statline = String::new();
     if let Some(commit) = &state.surface_commit {
-        let _ = write!(
-            statline,
-            "surface {}",
-            escape(&commit[..commit.len().min(12)])
-        );
+        let short: String = commit.chars().take(12).collect();
+        let _ = write!(statline, "surface {}", escape(&short));
     }
     if let Some(at) = state.indexed_at {
         if !statline.is_empty() {
@@ -379,12 +387,13 @@ pub fn page_with_session(
         let _ = write!(statline, "indexed at unix {at}");
     }
     if let Some(s) = &state.state
-        && s != "fresh" {
-            if !statline.is_empty() {
-                statline.push_str(" · ");
-            }
-            let _ = write!(statline, "index state: {}", escape(s));
+        && s != "fresh"
+    {
+        if !statline.is_empty() {
+            statline.push_str(" · ");
         }
+        let _ = write!(statline, "index state: {}", escape(s));
+    }
     if !statline.is_empty() {
         statline.push_str(" · ");
     }
@@ -436,27 +445,10 @@ pub fn page_with_session(
 
 /// Renders a semantic table in a keyboard-accessible horizontal scroll region.
 ///
-/// Cell content, font metrics, zoom, translations, and viewport size determine
-/// whether a table actually overflows; column count does not. Every wrapper is
-/// therefore a named focus target so keyboard users can scroll it whenever the
-/// CSS `overflow-x: auto` region becomes scrollable, without JavaScript.
+/// Delegates to [`crate::web::render::table`], which already emits the
+/// `.table-scroll` focusable region, accessible `<caption>`, and `<th scope="col">`.
 fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let subject = headers.first().copied().unwrap_or("Data");
-    let label = format!("{subject} table");
-    let table = render_table(headers, rows)
-        .replacen(
-            "<table>",
-            &format!(
-                "<table><caption class=\"visually-hidden\">{}</caption>",
-                escape(&label)
-            ),
-            1,
-        )
-        .replace("<th>", "<th scope=\"col\">");
-    format!(
-        "<div class=\"table-scroll\" role=\"region\" aria-label=\"{}\" tabindex=\"0\">{table}</div>",
-        escape(&format!("Scrollable {label}")),
-    )
+    render_table(headers, rows)
 }
 
 /// Render a table whose header cells are pre-rendered HTML.
@@ -767,6 +759,9 @@ pub struct LoginPageOptions<'a> {
     pub magic_mode: bool,
     /// Optional email prefill carried from an optional-SSO fallback link.
     pub email_prefill: Option<&'a str>,
+    /// Masthead session indicator (signed-in when rendering an error for an
+    /// already authenticated browser, anonymous otherwise).
+    pub session: SessionIndicator,
 }
 
 impl Default for LoginPageOptions<'_> {
@@ -778,6 +773,7 @@ impl Default for LoginPageOptions<'_> {
             password_login_enabled: true,
             magic_mode: false,
             email_prefill: None,
+            session: SessionIndicator::default(),
         }
     }
 }
@@ -810,9 +806,9 @@ pub fn login_page(options: &LoginPageOptions<'_>, started: Instant) -> String {
             escape(path)
         )
     });
-    let email_value = options.email_prefill.map_or_else(String::new, |email| {
-        format!(" value=\"{}\"", escape(email))
-    });
+    let email_value = options
+        .email_prefill
+        .map_or_else(String::new, |email| format!(" value=\"{}\"", escape(email)));
     if options.password_login_enabled && !options.magic_mode {
         let _ = write!(
             body,
@@ -859,7 +855,7 @@ pub fn login_page(options: &LoginPageOptions<'_>, started: Instant) -> String {
         &[(String::new(), "log in".into())],
         &body,
         &StateLine::timed(started),
-        &SessionIndicator::default(),
+        &options.session,
     )
 }
 
@@ -931,7 +927,8 @@ pub fn reauth_page(options: &ReauthPageOptions<'_>, started: Instant) -> String 
         email = escape(options.email),
         rt = escape(options.return_to),
     );
-    let next_q: String = url::form_urlencoded::byte_serialize(options.return_to.as_bytes()).collect();
+    let next_q: String =
+        url::form_urlencoded::byte_serialize(options.return_to.as_bytes()).collect();
     let _ = writeln!(
         body,
         "<p class=\"dim\">Using SSO? \
@@ -1079,17 +1076,24 @@ fn passkey_register_script(nonce: &str) -> String {
 const PASSKEY_LOGIN_FLOW: &str = r#"
 function b64uToBuf(s){s=s.replace(/-/g,'+').replace(/_/g,'/');var p=s.length%4;if(p)s+='='.repeat(4-p);var bin=atob(s);var b=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)b[i]=bin.charCodeAt(i);return b.buffer;}
 function bufToB64u(buf){var b=new Uint8Array(buf);var s='';for(var i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
+function parseErr(text,fallback){var j=null;try{j=JSON.parse(text);}catch(e){}return {json:j,message:(j&&j.error)||(text&&text.trim())||fallback};}
 document.getElementById('passkey-login').addEventListener('click', async function(){
   var err=document.getElementById('passkey-error'); err.textContent='';
   try{
-    var opts=await (await fetch('/auth/passkey/begin',{method:'POST',headers:{'connect-protocol-version':'1'}})).json();
-    var cred=await navigator.credentials.get({publicKey:{challenge:b64uToBuf(opts.challenge),rpId:opts.rp_id,userVerification:'preferred',timeout:60000}});
+    var beginRes=await fetch('/auth/passkey/begin',{method:'POST',headers:{'connect-protocol-version':'1'}});
+    var beginText=await beginRes.text();
+    var beginParsed=parseErr(beginText,'Could not start passkey sign-in.');
+    if(!beginRes.ok||!beginParsed.json){err.textContent=beginParsed.message;return;}
+    var opts=beginParsed.json;
+    var pk={challenge:b64uToBuf(opts.challenge),rpId:opts.rp_id,userVerification:'preferred',timeout:60000};
+    if(opts.allow_credentials&&opts.allow_credentials.length){pk.allowCredentials=opts.allow_credentials.map(function(id){return {type:'public-key',id:b64uToBuf(id)};});}
+    var cred=await navigator.credentials.get({publicKey:pk});
     var body={credential_id:bufToB64u(cred.rawId),client_data_json:bufToB64u(cred.response.clientDataJSON),authenticator_data:bufToB64u(cred.response.authenticatorData),signature:bufToB64u(cred.response.signature)};
     var r=await fetch('/auth/passkey/finish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     if(r.ok){window.location=aosLoginNext;return;}
-    var j=null;try{j=await r.json();}catch(e){}
-    if(j&&j.redirect){var sep=j.redirect.indexOf('?')<0?'?':'&';window.location=j.redirect+sep+'next='+encodeURIComponent(aosLoginNext);return;}
-    err.textContent='Passkey sign-in failed.';
+    var finishParsed=parseErr(await r.text(),'Passkey sign-in failed.');
+    if(finishParsed.json&&finishParsed.json.redirect){var sep=finishParsed.json.redirect.indexOf('?')<0?'?':'&';window.location=finishParsed.json.redirect+sep+'next='+encodeURIComponent(aosLoginNext);return;}
+    err.textContent=finishParsed.message;
   }catch(e){err.textContent='Passkey sign-in was cancelled or failed.';}
 });
 "#;
@@ -1098,16 +1102,18 @@ document.getElementById('passkey-login').addEventListener('click', async functio
 const PASSKEY_REGISTER_FLOW: &str = r#"
 function b64uToBuf(s){s=s.replace(/-/g,'+').replace(/_/g,'/');var p=s.length%4;if(p)s+='='.repeat(4-p);var bin=atob(s);var b=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)b[i]=bin.charCodeAt(i);return b.buffer;}
 function bufToB64u(buf){var b=new Uint8Array(buf);var s='';for(var i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
+function parseErr(text,fallback){var j=null;try{j=JSON.parse(text);}catch(e){}return {json:j,message:(j&&j.error)||(text&&text.trim())||fallback};}
 document.getElementById('passkey-add').addEventListener('click', async function(){
   var err=document.getElementById('passkey-error'); err.textContent='';
   var csrf=document.getElementById('passkey-csrf').value;
   var label=document.getElementById('passkey-label').value;
   try{
     var beginRes=await fetch('/-/account/passkeys/begin',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'csrf='+encodeURIComponent(csrf)});
-    var opts=null;try{opts=await beginRes.json();}catch(e){}
-    if(!beginRes.ok){
+    var beginParsed=parseErr(await beginRes.text(),'Could not start passkey registration.');
+    var opts=beginParsed.json;
+    if(!beginRes.ok||!opts){
       if(opts&&opts.reauth_url){window.location=opts.reauth_url;return;}
-      err.textContent=(opts&&opts.error)||'Could not start passkey registration.';
+      err.textContent=beginParsed.message;
       return;
     }
     var ex=(opts.exclude_credentials||[]).map(function(id){return {type:'public-key',id:b64uToBuf(id)};});
@@ -1124,9 +1130,9 @@ document.getElementById('passkey-add').addEventListener('click', async function(
     var body={csrf:csrf,label:label,client_data_json:bufToB64u(cred.response.clientDataJSON),attestation_object:bufToB64u(cred.response.attestationObject)};
     var r=await fetch('/-/account/passkeys/finish',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     if(r.ok){window.location.reload();return;}
-    var finishErr=null;try{finishErr=await r.json();}catch(e){}
-    if(finishErr&&finishErr.reauth_url){window.location=finishErr.reauth_url;return;}
-    err.textContent='Could not register the passkey.';
+    var finishParsed=parseErr(await r.text(),'Could not register the passkey.');
+    if(finishParsed.json&&finishParsed.json.reauth_url){window.location=finishParsed.json.reauth_url;return;}
+    err.textContent=finishParsed.message;
   }catch(e){err.textContent='Passkey registration was cancelled or failed.';}
 });
 "#;
@@ -1164,8 +1170,8 @@ pub fn passkeys_page(
                 let label = c.label.as_deref().unwrap_or("passkey");
                 let last = c.last_used_at.map_or_else(|| "never".to_string(), ago);
                 let remove = format!(
-                    "<form class=\"console\" method=\"post\" \
-                     action=\"/-/account/passkeys/remove\" style=\"display:inline\">{csrf}\
+                    "<form class=\"console inline-action\" method=\"post\" \
+                     action=\"/-/account/passkeys/remove\">{csrf}\
                      <input type=\"hidden\" name=\"id\" value=\"{id}\">\
                      <button class=\"danger\">remove</button></form>",
                     csrf = csrf_field(csrf),
@@ -1242,55 +1248,75 @@ pub fn token_manage_href(scope_key: &str, display_path: Option<&str>) -> Option<
     }
 }
 
+/// Display options for the account profile page ([`account_page`]).
+#[derive(Clone, Debug)]
+pub struct AccountPageOptions<'a> {
+    /// Whether the account currently has a local password configured.
+    pub password_set: bool,
+    /// Whether local password changes are allowed (`None` when allowed, or
+    /// `Some(reason)` explaining why the password form is unavailable).
+    pub password_disabled_reason: Option<&'a str>,
+    /// Inline confirmation notice (e.g. after updating the password).
+    pub notice: Option<&'a str>,
+    /// Inline error banner (e.g. validation or policy refusal).
+    pub error: Option<&'a str>,
+}
+
 /// The account profile page: email, password, sessions, tokens, passkeys.
 ///
 /// `tokens` lists every active provisioning token owned by the user, already
 /// resolved to human-readable scopes and canonical management URLs.
-/// `password_set` reflects whether the account currently has a password
-/// configured (it controls the heading and copy of the set/change-password
-/// form). `error` renders an inline error banner above the password form.
 #[must_use]
 pub fn account_page(
     email: &str,
     csrf: &str,
     tokens: &[AccountTokenItem],
-    password_set: bool,
-    error: Option<&str>,
+    options: &AccountPageOptions<'_>,
     started: Instant,
 ) -> String {
-    // No page-title <h1>: the masthead/title already say "account".
-    let mut body = format!("<p>signed in as <code>{}</code></p>\n", escape(email));
+    let mut body = format!(
+        "<h1>Account</h1>\n<p>signed in as <code>{}</code></p>\n",
+        escape(email)
+    );
 
-    if let Some(error) = error {
+    if let Some(notice) = options.notice {
+        let _ = writeln!(body, "<p class=\"notice\">{}</p>", escape(notice));
+    }
+    if let Some(error) = options.error {
         let _ = writeln!(body, "<p class=\"bad\">{}</p>", escape(error));
     }
 
-    // Password: set one, or change an existing one. The CSRF-protected form
-    // posts the new password to /-/account/password for the logged-in user.
+    // Password: set one, or change an existing one. Hidden when disabled by
+    // instance policy or SSO enforcement.
     body.push_str("<h2>Password</h2>\n");
-    if password_set {
-        body.push_str(
-            "<p class=\"dim\">A password is set for this account. \
-             Enter a new one to change it.</p>\n",
-        );
+    if let Some(reason) = options.password_disabled_reason {
+        let _ = writeln!(body, "<p class=\"dim\">{}</p>", escape(reason));
     } else {
-        body.push_str(
-            "<p class=\"dim\">No password is set. Set one to sign in with \
-             your email and password.</p>\n",
+        if options.password_set {
+            body.push_str(
+                "<p class=\"dim\">A password is set for this account. \
+                 Enter a new one (at least 12 characters) to change it.</p>\n",
+            );
+        } else {
+            body.push_str(
+                "<p class=\"dim\">No password is set. Set one (at least 12 characters) \
+                 to sign in with your email and password.</p>\n",
+            );
+        }
+        body.push_str("<form class=\"console\" method=\"post\" action=\"/-/account/password\">\n");
+        body.push_str(&csrf_field(csrf));
+        let _ = write!(
+            body,
+            "<label>new password <input type=\"password\" name=\"password\" required \
+             minlength=\"12\" maxlength=\"1024\" autocomplete=\"new-password\"></label>\n\
+             <button>{}</button>\n</form>\n",
+            if options.password_set {
+                "change password"
+            } else {
+                "set password"
+            },
         );
     }
-    body.push_str("<form class=\"console\" method=\"post\" action=\"/-/account/password\">\n");
-    body.push_str(&csrf_field(csrf));
-    let _ = write!(
-        body,
-        "<label>new password <input type=\"password\" name=\"password\" required \
-         autocomplete=\"new-password\"></label>\n<button>{}</button>\n</form>\n",
-        if password_set {
-            "change password"
-        } else {
-            "set password"
-        },
-    );
 
     body.push_str("<h2>Sessions</h2>\n");
     body.push_str(
@@ -1307,11 +1333,20 @@ pub fn account_page(
         body.push_str("<div class=\"token-list\">\n");
         for token in tokens {
             let short_id = token.id.chars().take(12).collect::<String>();
-            let suffix = if token.id.chars().count() > 12 { "…" } else { "" };
-            let manage_link = token.manage_href.as_deref().map_or_else(
-                String::new,
-                |href| format!("<a class=\"token-manage\" href=\"{}\">manage →</a>", escape(href)),
-            );
+            let suffix = if token.id.chars().count() > 12 {
+                "…"
+            } else {
+                ""
+            };
+            let manage_link = token
+                .manage_href
+                .as_deref()
+                .map_or_else(String::new, |href| {
+                    format!(
+                        "<a class=\"token-manage\" href=\"{}\">manage →</a>",
+                        escape(href)
+                    )
+                });
             let _ = writeln!(
                 body,
                 "<section class=\"token-item\"><div class=\"token-head\">\
@@ -1467,8 +1502,12 @@ mod tests {
             "user@example.test",
             "csrf",
             &tokens,
-            true,
-            None,
+            &AccountPageOptions {
+                password_set: true,
+                password_disabled_reason: None,
+                notice: None,
+                error: None,
+            },
             Instant::now(),
         );
 
@@ -1494,13 +1533,19 @@ mod tests {
             Some("/-/org/acme/tokens")
         );
         assert_eq!(
-            token_manage_href("reg:01900000-0000-7000-8000-000000000002", Some("acme/main"))
-                .as_deref(),
+            token_manage_href(
+                "reg:01900000-0000-7000-8000-000000000002",
+                Some("acme/main")
+            )
+            .as_deref(),
             Some("/acme/main/-/settings/tokens")
         );
         assert_eq!(
-            token_manage_href("cache:01900000-0000-7000-8000-000000000003", Some("acme/build"))
-                .as_deref(),
+            token_manage_href(
+                "cache:01900000-0000-7000-8000-000000000003",
+                Some("acme/build")
+            )
+            .as_deref(),
             Some("/-/org/acme/caches/build/tokens")
         );
         assert_eq!(
@@ -1509,8 +1554,11 @@ mod tests {
             Some("/-/caches/shared/tokens")
         );
         assert_eq!(
-            token_manage_href("prj:01900000-0000-7000-8000-000000000005", Some("acme/core"))
-                .as_deref(),
+            token_manage_href(
+                "prj:01900000-0000-7000-8000-000000000005",
+                Some("acme/core")
+            )
+            .as_deref(),
             Some("/-/org/acme/tokens")
         );
     }
@@ -1529,5 +1577,57 @@ mod tests {
         assert!(!html.contains("action=\"/login/password\""));
         assert!(html.contains("name=\"mode\" value=\"magic\""));
         assert!(html.contains("value=\"user@acme.example\""));
+    }
+
+    #[test]
+    fn table_has_single_scroll_wrapper_and_caption() {
+        let html = table(&["col"], &[vec!["val".into()]]);
+        assert_eq!(html.matches("class=\"table-scroll\"").count(), 1, "{html}");
+        assert_eq!(html.matches("<caption").count(), 1, "{html}");
+    }
+
+    #[test]
+    fn anonymous_masthead_does_not_link_auth_gated_caches() {
+        let html = SessionIndicator::default().render();
+        assert!(!html.contains("href=\"/-/caches\""), "{html}");
+    }
+
+    #[test]
+    fn footer_links_drop_non_http_schemes() {
+        let html = footer_links_for_urls(
+            Some("javascript:alert(1)"),
+            Some("https://example.test/privacy"),
+            Some("data:text/html,hi"),
+        );
+        assert!(!html.contains("javascript:"), "{html}");
+        assert!(!html.contains("data:"), "{html}");
+        assert!(
+            html.contains("href=\"https://example.test/privacy\""),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn passkeys_page_uses_inline_action_class_without_inline_style() {
+        let credential = aos_hub_db::db::WebauthnCredentialRecord {
+            id: 7,
+            user_id: 1,
+            credential_id: "AQID".into(),
+            public_key: "BAUG".into(),
+            sign_count: 0,
+            transports: None,
+            label: Some("laptop".into()),
+            created_at: 1_700_000_000,
+            last_used_at: None,
+        };
+        let html = passkeys_page(
+            "dev@example.test",
+            "csrf-tok",
+            &[credential],
+            "nonce-123",
+            Instant::now(),
+        );
+        assert!(!html.contains("style="), "{html}");
+        assert!(html.contains("class=\"console inline-action\""), "{html}");
     }
 }

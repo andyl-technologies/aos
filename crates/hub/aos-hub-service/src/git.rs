@@ -23,7 +23,7 @@
 //! the `aos-registry-format` and `aos-registry-client` parsers. This module is
 //! shared with the Worker.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::config::ChangeId;
 use crate::fetch::SurfaceFetch;
@@ -293,14 +293,23 @@ pub async fn load_committed_file(
 
 /// The `apr change merge <change_id>` command a proposed change renders.
 ///
-/// The maintainer runs it against the registry remote to fetch the draft,
-/// review the diff, re-sign the same tree with a roster key, and push.
+/// `apr change merge --registry <name>` accepts a local configured registry
+/// name (`[A-Za-z0-9_-]+`), not a URL. When given a URL or slash-delimited
+/// hub slug, this renders `<configured-registry>` so operators are never given
+/// a command that `apr` rejects.
 #[must_use]
-pub fn merge_command(registry_url: &str, change_id: &ChangeId) -> String {
-    format!(
-        "apr change merge {change_id} --registry {}",
-        registry_url.trim_end_matches('/'),
-    )
+pub fn merge_command(registry: &str, change_id: &ChangeId) -> String {
+    let trimmed = registry.trim().trim_end_matches('/');
+    let valid_local_name = !trimmed.is_empty()
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    let target = if valid_local_name {
+        trimmed
+    } else {
+        "<configured-registry>"
+    };
+    format!("apr change merge {change_id} --registry {target}")
 }
 
 #[cfg(test)]
@@ -329,11 +338,20 @@ mod tests {
     }
 
     #[test]
-    fn merge_command_trims_trailing_slash() {
-        let cmd = merge_command("https://hub.example/acme/cdn/", &ChangeId("01J0".into()));
+    fn merge_command_uses_configured_registry_placeholder_for_urls() {
+        let from_url = merge_command("https://hub.example/acme/cdn/", &ChangeId("01J0".into()));
         assert_eq!(
-            cmd,
-            "apr change merge 01J0 --registry https://hub.example/acme/cdn"
+            from_url,
+            "apr change merge 01J0 --registry <configured-registry>"
         );
+
+        let from_slug = merge_command("acme/cdn", &ChangeId("01J0".into()));
+        assert_eq!(
+            from_slug,
+            "apr change merge 01J0 --registry <configured-registry>"
+        );
+
+        let from_local = merge_command("prod_main", &ChangeId("01J0".into()));
+        assert_eq!(from_local, "apr change merge 01J0 --registry prod_main");
     }
 }

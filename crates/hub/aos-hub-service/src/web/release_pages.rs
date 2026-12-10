@@ -10,9 +10,9 @@ use std::fmt::Write as _;
 
 use super::browse::BrowseQuery;
 use super::browse_pages::{registry_crumbs, state_line};
-use super::console_render::{ago, page_with_session, urlencode, Pager, SessionIndicator};
+use super::console_render::{Pager, SessionIndicator, ago, page_with_session, urlencode};
 use super::release_browse::{
-    is_prerelease, release_href, release_order, unavailable_page, ReleaseContext,
+    ReleaseContext, is_prerelease, release_href, release_order, unavailable_page,
 };
 use super::render::{escape, hash_value, table};
 use aos_hub_db::db::ChannelSummary;
@@ -584,20 +584,17 @@ pub(crate) fn release_page(
     };
     let version = &release.semver;
     let mut body = context.nav(slug, "releases");
-    let _ = write!(
-        body,
-        "<h1>Release {}</h1><p>{} {}</p>",
-        escape(version),
-        if is_prerelease(version) {
-            "Prerelease ·"
-        } else {
-            ""
-        },
-        release
-            .tagged_at
-            .map(|at| format!("Published {}", ago(at)))
-            .unwrap_or_default()
-    );
+    let _ = write!(body, "<h1>Release {}</h1>", escape(version));
+    let mut meta = Vec::new();
+    if is_prerelease(version) {
+        meta.push("Prerelease".to_string());
+    }
+    if let Some(at) = release.tagged_at {
+        meta.push(format!("Published {}", ago(at)));
+    }
+    if !meta.is_empty() {
+        let _ = write!(body, "<p>{}</p>", meta.join(" · "));
+    }
     body.push_str(&contents_links(slug, version, contents));
     if let Some(notes) = notes.map(str::trim).filter(|notes| !notes.is_empty()) {
         body.push_str("<section class=\"release-notes\"><h2>Release notes</h2>");
@@ -659,6 +656,36 @@ pub(crate) fn release_page(
     )
 }
 
+fn release_class_label(class: aos_release_format::plan::ReleaseClass) -> &'static str {
+    match class {
+        aos_release_format::plan::ReleaseClass::Edge => "Edge",
+        aos_release_format::plan::ReleaseClass::Candidate => "Candidate",
+        aos_release_format::plan::ReleaseClass::Stable => "Stable",
+    }
+}
+
+fn qualification_phase_label(
+    phase: aos_release_format::qualification::QualificationPhase,
+) -> &'static str {
+    match phase {
+        aos_release_format::qualification::QualificationPhase::Build => "Build",
+        aos_release_format::qualification::QualificationPhase::Staging => "Staging",
+        aos_release_format::qualification::QualificationPhase::Rollout => "Rollout",
+        aos_release_format::qualification::QualificationPhase::Complete => "Complete",
+    }
+}
+
+fn assurance_level_label(
+    level: aos_release_format::qualification::claims::AssuranceLevel,
+) -> &'static str {
+    match level {
+        aos_release_format::qualification::claims::AssuranceLevel::A0 => "A0",
+        aos_release_format::qualification::claims::AssuranceLevel::A1 => "A1",
+        aos_release_format::qualification::claims::AssuranceLevel::A2 => "A2",
+        aos_release_format::qualification::claims::AssuranceLevel::A3 => "A3",
+    }
+}
+
 /// Renders the verified public release record: the qualification outcome,
 /// per-claim assurance, the train's support promise, and provenance digests.
 ///
@@ -684,11 +711,14 @@ fn qualification_section(
     );
     let _ = write!(
         body,
-        "<div class=\"release-fact\"><span>Class</span><strong>{:?}</strong>{}</div>",
-        record.release_class,
+        "<div class=\"release-fact\"><span>Class</span><strong>{}</strong>{}</div>",
+        release_class_label(record.release_class),
         summary
             .phase
-            .map(|phase| format!("<small class=\"dim\">{phase:?} hold point</small>"))
+            .map(|phase| format!(
+                "<small class=\"dim\">{} hold point</small>",
+                qualification_phase_label(phase)
+            ))
             .unwrap_or_default()
     );
     let _ = write!(
@@ -730,8 +760,11 @@ fn qualification_section(
                 };
                 vec![
                     escape(&claim.claim_id),
-                    format!("{:?}", claim.required_assurance),
-                    format!("<strong>{:?}</strong>", claim.achieved_assurance),
+                    assurance_level_label(claim.required_assurance).to_string(),
+                    format!(
+                        "<strong>{}</strong>",
+                        assurance_level_label(claim.achieved_assurance)
+                    ),
                     format!("<span class=\"{class}\">{label}</span>"),
                     if claim.blocks_release {
                         "Blocks release".into()
@@ -857,11 +890,17 @@ pub(crate) fn rollout_shares(channel: &ChannelSummary) -> Vec<(Option<&str>, usi
 /// Renders the complete channel distribution, including unassigned buckets.
 pub(crate) fn rollout_distribution(slug: &str, channel: &ChannelSummary) -> String {
     let releases = rollout_shares(channel);
-    let mut body = String::from("<div class=\"rollout-distribution\"><svg class=\"rollout-bar\" viewBox=\"0 0 256 8\" preserveAspectRatio=\"none\" aria-hidden=\"true\">");
+    let mut body = String::from(
+        "<div class=\"rollout-distribution\"><svg class=\"rollout-bar\" viewBox=\"0 0 256 8\" preserveAspectRatio=\"none\" aria-hidden=\"true\">",
+    );
     let mut offset = 0;
     for (index, (release, count)) in releases.iter().enumerate() {
-        let _ = write!(body, "<rect class=\"rollout-segment r{}{}\" x=\"{offset}\" y=\"0\" width=\"{count}\" height=\"8\"/>",
-            index % ROLLOUT_PALETTE, if release.is_none() { " unassigned" } else { "" });
+        let _ = write!(
+            body,
+            "<rect class=\"rollout-segment r{}{}\" x=\"{offset}\" y=\"0\" width=\"{count}\" height=\"8\"/>",
+            index % ROLLOUT_PALETTE,
+            if release.is_none() { " unassigned" } else { "" }
+        );
         offset += count;
     }
     body.push_str("</svg><ul class=\"rollout-labels\">");
@@ -1015,9 +1054,11 @@ mod tests {
             trains[3].supported(),
             "a channel target keeps an old train supported"
         );
-        assert!(trains
-            .iter()
-            .all(|train| train.kind == SupportKind::Standard));
+        assert!(
+            trains
+                .iter()
+                .all(|train| train.kind == SupportKind::Standard)
+        );
     }
 
     #[test]
@@ -1118,5 +1159,42 @@ mod tests {
             "end-of-life trains are not listed"
         );
         assert!(board.find("2026.9").unwrap() < board.find("2026.8").unwrap());
+    }
+
+    #[test]
+    fn prerelease_without_tagged_at_has_no_trailing_separator() {
+        let mut rel = release("2026.9.0-rc.1");
+        rel.tagged_at = None;
+        let reg = RegistryRecord {
+            id: 1,
+            stable_id: "reg:01900000-0000-7000-8000-000000000001".into(),
+            scope_key: "reg:01900000-0000-7000-8000-000000000001".into(),
+            owner_scope_key: "instance".into(),
+            slug: "org/main".into(),
+            trust_keys: Vec::new(),
+            require_signatures: false,
+            org_id: None,
+            project_path: String::new(),
+            visibility: "public".into(),
+            crawl_policy: "default".into(),
+            llms_txt_body: None,
+            resource_version: 1,
+            updated_at: 1,
+        };
+        let context = ReleaseContext::select(vec![rel], None, Some("2026.9.0-rc.1"), false)
+            .expect("release context");
+        let html = release_page(
+            &reg,
+            None,
+            &context,
+            &ReleaseContents::default(),
+            None,
+            &[],
+            None,
+            Instant::now(),
+            &SessionIndicator::default(),
+        );
+        assert!(html.contains("<p>Prerelease</p>"), "{html}");
+        assert!(!html.contains("Prerelease ·"), "{html}");
     }
 }
