@@ -10,7 +10,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use aos_sandbox_core::authz::{Grant, Record};
+use aos_sandbox_core::authz::{Grant, Peer, Record, Subject};
 use aos_sandbox_core::daemon::ExistingSandbox;
 use aos_sandbox_core::host_policy::HostPolicy;
 use aos_sandbox_core::layout::{
@@ -47,6 +47,8 @@ pub struct LoadedSandbox {
     pub spec: Spec,
     /// Grant list (`access.json`).
     pub access: Vec<Grant>,
+    /// Optional host-subject to default guest-user mappings persisted alongside grants.
+    pub guest_users: BTreeMap<Subject, String>,
 }
 
 impl LoadedSandbox {
@@ -58,6 +60,21 @@ impl LoadedSandbox {
             phase,
             access: self.access.clone(),
         }
+    }
+
+    /// Returns the mapped default guest user (name or numeric UID) for `peer`,
+    /// preferring an explicit user grant over a group grant.
+    #[must_use]
+    pub fn mapped_guest_user(&self, peer: &Peer) -> Option<&str> {
+        if let Some(mapped) = self.guest_users.get(&Subject::User(peer.uid)) {
+            return Some(mapped.as_str());
+        }
+        for gid in &peer.groups {
+            if let Some(mapped) = self.guest_users.get(&Subject::Group(*gid)) {
+                return Some(mapped.as_str());
+            }
+        }
+        None
     }
 }
 
@@ -163,12 +180,39 @@ pub fn write_spec(id: u64, spec: &Spec) -> io::Result<()> {
     atomic_write_file(Path::new(&Item::Spec.path(id)), &bytes, 0o600)
 }
 
-/// Writes `access.json` atomically for sandbox `id`.
+/// Writes `access.json` atomically for sandbox `id` with no guest-user mappings.
 ///
 /// # Errors
 /// Returns an I/O error on failure.
 pub fn write_access(id: u64, grants: &[Grant]) -> io::Result<()> {
-    let arr: Vec<Value> = grants.iter().map(grant_to_json).collect();
+    write_access_with_mappings(id, grants, &BTreeMap::new())
+}
+
+/// Writes `access.json` atomically for sandbox `id`, attaching optional
+/// host-to-guest user mappings (`guestUser`) on each matching grant entry.
+///
+/// # Errors
+/// Returns an I/O error on failure.
+pub fn write_access_with_mappings(
+    id: u64,
+    grants: &[Grant],
+    guest_users: &BTreeMap<Subject, String>,
+) -> io::Result<()> {
+    let arr: Vec<Value> = grants
+        .iter()
+        .map(|grant| {
+            let mut val = grant_to_json(grant);
+            if let Some(guest_user) = guest_users.get(&grant.subject)
+                && let Some(obj) = val.as_object_mut()
+            {
+                obj.insert(
+                    "guestUser".to_string(),
+                    Value::String(guest_user.clone()),
+                );
+            }
+            val
+        })
+        .collect();
     let bytes = serde_json::to_vec_pretty(&arr)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     atomic_write_file(Path::new(&Item::Access.path(id)), &bytes, 0o600)
@@ -198,18 +242,34 @@ pub fn load_sandbox(id: u64) -> io::Result<Option<LoadedSandbox>> {
     let spec =
         Spec::from_json(&spec_val).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
+    let mut guest_users = BTreeMap::new();
     let access = if access_path.is_file() {
         let arr: Vec<Value> = serde_json::from_str(&fs::read_to_string(&access_path)?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        arr.iter()
-            .map(parse_grant_json)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        let mut parsed = Vec::with_capacity(arr.len());
+        for entry in &arr {
+            let grant = parse_grant_json(entry)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if let Some(guest) = entry
+                .get("guestUser")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                guest_users.insert(grant.subject, guest.to_string());
+            }
+            parsed.push(grant);
+        }
+        parsed
     } else {
         Vec::new()
     };
 
-    Ok(Some(LoadedSandbox { meta, spec, access }))
+    Ok(Some(LoadedSandbox {
+        meta,
+        spec,
+        access,
+        guest_users,
+    }))
 }
 
 /// Lists all valid sandbox directories under `/var/lib/aos-sandbox/sandboxes/`.
@@ -309,7 +369,7 @@ pub fn detect_residue_with_units(id: u64, live_units: &[String]) -> Vec<Residue>
     if Path::new(&netns(id)).exists() {
         out.push(Residue::Net);
     }
-    if Path::new(&Runtime::Store.path(id)).exists() {
+    if crate::rootfs::is_mountpoint(Path::new(&Runtime::Store.path(id))) {
         out.push(Residue::Store);
     }
     if Path::new(&Runtime::Mnt.path(id)).exists() {

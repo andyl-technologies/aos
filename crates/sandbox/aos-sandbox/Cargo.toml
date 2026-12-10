@@ -10,11 +10,27 @@ workspace = true
 
 [dependencies]
 aos-sandbox-core = { workspace = true }
+aos-sbx-init = { workspace = true }
 base64 = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+ed25519-dalek = { workspace = true }
 libc = { workspace = true }
 rustix = { workspace = true, features = ["fs", "mount", "net", "process", "termios", "thread"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+terrane-authz = { workspace = true }
+terrane-cache-core = { workspace = true }
+terrane-checkout = { workspace = true }
+terrane-core = { workspace = true }
+terrane-format = { workspace = true }
+terrane-host-ipc = { workspace = true }
+terrane-index = { workspace = true }
+terrane-mount = { workspace = true }
+terrane-pack = { workspace = true }
+terrane-store = { workspace = true }
+terrane-surfaces = { workspace = true }
+terrane-trust = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 zbus = { workspace = true }
@@ -31,10 +47,6 @@ name = "aos-sandboxd"
 path = "src/bin/aos_sandboxd.rs"
 
 [[bin]]
-name = "aos-sbx-init"
-path = "src/bin/aos_sbx_init.rs"
-
-[[bin]]
 name = "aos-sbx-rootfs"
 path = "src/bin/aos_sbx_rootfs.rs"
 
@@ -49,10 +61,6 @@ path = "src/bin/aos_sbx_net.rs"
 [[bin]]
 name = "aos-sbx-store"
 path = "src/bin/aos_sbx_store.rs"
-
-[[bin]]
-name = "aos-sbx-nixproxy"
-path = "src/bin/aos_sbx_nixproxy.rs"
 
 [[bin]]
 name = "aos-sbx-tree"

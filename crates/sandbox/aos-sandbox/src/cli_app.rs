@@ -26,7 +26,7 @@ use aos_sandbox_core::init_proto::{Control, DEFAULT_LIMIT, Reply, exit_status};
 use aos_sandbox_core::layout::daemon_socket;
 use aos_sandbox_core::spec::{
     Allow, AttachSource, Attachment, Cache, Limits, Network, Secret, SecretSource, Socket, Spec,
-    StoreMode, Target,
+    Target,
 };
 use aos_sandbox_core::wire::{WireResult, grant_to_json};
 use base64::Engine;
@@ -63,7 +63,16 @@ pub fn run_cli_with_name(program: &str, args: &[String]) -> i32 {
         return 2;
     }
 
-    let invocation = match parse_cli(args) {
+    let mut normalized_args: Vec<String> = args.to_vec();
+    if let Some(first) = normalized_args.first_mut() {
+        match first.as_str() {
+            "rm" => *first = "remove".to_string(),
+            "ls" | "ps" => *first = "list".to_string(),
+            _ => {}
+        }
+    }
+
+    let invocation = match parse_cli(&normalized_args) {
         Ok(inv) => inv,
         Err(err) => {
             let (code, about) = err.code();
@@ -111,12 +120,13 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
                 );
             } else if let Some(arr) = reply.get("sandboxes").and_then(Value::as_array) {
                 for s in arr {
+                    let owner = format_owner(&s["owner"], s.get("ownerName").and_then(Value::as_str));
                     println!(
                         "{}\t{}\t{}\towner={}\tslot={}",
                         s["id"],
                         s["name"].as_str().unwrap_or(""),
                         s["phase"].as_str().unwrap_or(""),
-                        s["owner"],
+                        owner,
                         s["slot"],
                     );
                 }
@@ -154,17 +164,18 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
                 return Ok(status_code);
             }
             let base_spec = build_spec_from_flags(sock_path, inv, None, Some(&status_reply))?;
+            let config_modules = load_config_modules_from_flags(inv)?;
             let dry_run = has_flag(inv, "dry-run");
-            let reply = rpc_simple(
-                sock_path,
-                &json!({
-                    "version": 1,
-                    "do": "configure",
-                    "sandbox": id,
-                    "spec": base_spec.to_json(),
-                    "dry_run": dry_run,
-                }),
-            )?;
+            let mut req_obj = Map::new();
+            req_obj.insert("version".to_string(), json!(1));
+            req_obj.insert("do".to_string(), json!("configure"));
+            req_obj.insert("sandbox".to_string(), json!(id));
+            req_obj.insert("spec".to_string(), base_spec.to_json());
+            req_obj.insert("dry_run".to_string(), json!(dry_run));
+            if let Some(mods) = config_modules {
+                req_obj.insert("config_modules".to_string(), json!(mods));
+            }
+            let reply = rpc_simple(sock_path, &Value::Object(req_obj))?;
             let code = check_reply(&reply)?;
             if code == 0 && dry_run {
                 return Ok(print_dry_run_plan(&reply, json_output));
@@ -238,7 +249,7 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
             Ok(code)
         }
 
-        ["status"] | ["stats"] | ["access"] | ["store", "list"] | ["net", "show"] => {
+        ["status"] | ["stats"] | ["access"] | ["sessions"] | ["store", "list"] | ["net", "show"] => {
             let id = resolve_sandbox_id(sock_path, &inv.args[0])?;
             let reply = rpc_simple(
                 sock_path,
@@ -250,7 +261,8 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
             }
             match (words, json_output) {
                 (["store", "list"], true) => {
-                    let out = json!({"roots": reply.get("roots").cloned().unwrap_or_else(|| json!([]))});
+                    let out =
+                        json!({"roots": reply.get("roots").cloned().unwrap_or_else(|| json!([]))});
                     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
                 }
                 (["store", "list"], false) => {
@@ -276,6 +288,7 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
                 (["status"], false) => print_status_human(&reply),
                 (["stats"], false) => print_stats_human(&reply),
                 (["access"], false) => print_access_human(&reply),
+                (["sessions"], false) => print_sessions_human(&reply),
                 _ => {
                     println!(
                         "{}",
@@ -381,25 +394,49 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
             let source_raw = &inv.args[2];
             let write = has_flag(inv, "write");
             let replace = has_flag(inv, "replace");
-            let is_export = has_flag(inv, "export");
+            let mut is_export = has_flag(inv, "export");
+            let mut is_terrane = has_flag(inv, "terrane");
+            let mut source_str = source_raw.as_str();
+            if !is_export && !is_terrane {
+                if let Some(rest) = source_str.strip_prefix("terrane:") {
+                    is_terrane = true;
+                    source_str = rest;
+                } else if let Some(rest) = source_str.strip_prefix("export:") {
+                    is_export = true;
+                    source_str = rest;
+                }
+            }
             let noexec = has_flag(inv, "noexec");
+            if is_export && is_terrane {
+                return Err((2, "cannot specify both --export and --terrane".to_string()));
+            }
 
             let source = if is_export {
-                let (exp_sbx_raw, exp_name) = source_raw
+                let (exp_sbx_raw, exp_name) = source_str
                     .split_once('/')
-                    .ok_or_else(|| (2, format!("invalid export ref `{source_raw}`")))?;
+                    .ok_or_else(|| (2, format!("invalid export ref `{source_str}`")))?;
                 let exp_id = resolve_sandbox_id(sock_path, exp_sbx_raw)?;
                 AttachSource::Export {
                     exporter: exp_id,
                     name: exp_name.to_string(),
+                }
+            } else if is_terrane {
+                let domain = flag_value(inv, "domain").unwrap_or("public").to_string();
+                let subpath = flag_value(inv, "subpath").unwrap_or("").to_string();
+                let follow = has_flag(inv, "follow");
+                AttachSource::Terrane {
+                    reference: source_str.to_string(),
+                    domain,
+                    subpath,
+                    follow,
                 }
             } else {
                 let cwd = std::env::current_dir()
                     .map_err(|e| (1, format!("cwd: {e}")))?
                     .to_string_lossy()
                     .into_owned();
-                let abs = canonical_path(&cwd, source_raw)
-                    .ok_or_else(|| (2, format!("invalid host path `{source_raw}`")))?;
+                let abs = canonical_path(&cwd, source_str)
+                    .ok_or_else(|| (2, format!("invalid host path `{source_str}`")))?;
                 AttachSource::Host(abs)
             };
 
@@ -505,6 +542,100 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
             Ok(code)
         }
         ["export", "git-bundle"] => cmd_export_git_bundle(sock_path, inv),
+        ["export", "terrane"] => {
+            let id = resolve_sandbox_id(sock_path, &inv.args[0])?;
+            let ref_raw = &inv.args[1];
+            let subpath = flag_value(inv, "subpath").unwrap_or("");
+            let domain = flag_value(inv, "domain").unwrap_or("public");
+            let message = flag_value(inv, "message").unwrap_or("sandbox export");
+            let want_freeze = has_flag(inv, "freeze");
+            let mut froze = false;
+            if want_freeze {
+                let st = rpc_simple(
+                    sock_path,
+                    &json!({"version": 1, "do": "status", "sandbox": id}),
+                )?;
+                if st.get("phase").and_then(Value::as_str) == Some("running") {
+                    let fr = rpc_simple(
+                        sock_path,
+                        &json!({"version": 1, "do": "freeze", "sandbox": id}),
+                    )?;
+                    let fc = check_reply(&fr)?;
+                    if fc != 0 {
+                        return Ok(fc);
+                    }
+                    froze = true;
+                }
+            }
+            let reply = rpc_simple(
+                sock_path,
+                &json!({
+                    "version": 1,
+                    "do": "export",
+                    "sandbox": id,
+                    "name": "terrane",
+                    "subpath": subpath,
+                    "terrane": {
+                        "ref": ref_raw,
+                        "domain": domain,
+                        "message": message,
+                    },
+                }),
+            );
+            if froze {
+                let _ = rpc_simple(
+                    sock_path,
+                    &json!({"version": 1, "do": "thaw", "sandbox": id}),
+                );
+            }
+            let reply = reply?;
+            let code = check_reply(&reply)?;
+            if code != 0 {
+                return Ok(code);
+            }
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&reply).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "{}\t{}\tseq={}\tfiles={}\tbytes={}",
+                    reply.get("commit").and_then(Value::as_str).unwrap_or(""),
+                    reply.get("ref").and_then(Value::as_str).unwrap_or(ref_raw),
+                    reply.get("seq").and_then(Value::as_u64).unwrap_or(0),
+                    reply.get("files").and_then(Value::as_u64).unwrap_or(0),
+                    reply.get("bytes").and_then(Value::as_u64).unwrap_or(0),
+                );
+            }
+            Ok(0)
+        }
+        ["refresh"] => {
+            let id = resolve_sandbox_id(sock_path, &inv.args[0])?;
+            let att = Attachment {
+                name: inv.args[1].clone(),
+                source: AttachSource::Terrane {
+                    reference: "heads/refresh".to_string(),
+                    domain: "public".to_string(),
+                    subpath: String::new(),
+                    follow: true,
+                },
+                write: false,
+                noexec: false,
+            };
+            let reply = rpc_simple(
+                sock_path,
+                &json!({
+                    "version": 1,
+                    "do": "attach",
+                    "sandbox": id,
+                    "attachment": att.to_json(),
+                    "replace": true,
+                    "refresh": true,
+                }),
+            )?;
+            check_reply(&reply)
+        }
         ["inspect-files"] => cmd_inspect_files(sock_path, inv, json_output),
 
         ["net", "allow"] | ["net", "deny"] => {
@@ -524,6 +655,7 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
             let grant_arg = parse_grant(&inv.args[1])
                 .ok_or_else(|| (2, format!("invalid grant `{}`", inv.args[1])))?;
             let new_grant = resolve_grant_arg(&grant_arg)?;
+            let guest_as = flag_value(inv, "as").map(str::to_string);
             let access_reply = rpc_simple(
                 sock_path,
                 &json!({"version": 1, "do": "access", "sandbox": id}),
@@ -532,18 +664,35 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
             if code != 0 {
                 return Ok(code);
             }
-            let mut grants: Vec<aos_sandbox_core::authz::Grant> = access_reply
+            let mut grants_json: Vec<Value> = access_reply
                 .get("grants")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|v| aos_sandbox_core::wire::parse_grant_json(v).ok())
+                .filter_map(|v| {
+                    let g = aos_sandbox_core::wire::parse_grant_json(v).ok()?;
+                    if g.subject == new_grant.subject {
+                        return None;
+                    }
+                    let mut out = grant_to_json(&g);
+                    if let Some(gu) = v.get("guestUser").and_then(Value::as_str)
+                        && let Some(obj) = out.as_object_mut()
+                    {
+                        obj.insert("guestUser".to_string(), json!(gu));
+                    }
+                    Some(out)
+                })
                 .collect();
-            grants.retain(|g| g.subject != new_grant.subject);
-            grants.push(new_grant);
+            let mut new_val = grant_to_json(&new_grant);
+            if let Some(gu) = guest_as
+                && let Some(obj) = new_val.as_object_mut()
+            {
+                obj.insert("guestUser".to_string(), json!(gu));
+            }
+            grants_json.push(new_val);
             let reply = rpc_simple(
                 sock_path,
-                &json!({"version": 1, "do": "share", "sandbox": id, "grants": grants.iter().map(grant_to_json).collect::<Vec<_>>()}),
+                &json!({"version": 1, "do": "share", "sandbox": id, "grants": grants_json}),
             )?;
             check_reply(&reply)
         }
@@ -573,17 +722,28 @@ fn execute_invocation(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, S
             if code != 0 {
                 return Ok(code);
             }
-            let mut grants: Vec<aos_sandbox_core::authz::Grant> = access_reply
+            let grants_json: Vec<Value> = access_reply
                 .get("grants")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|v| aos_sandbox_core::wire::parse_grant_json(v).ok())
+                .filter_map(|v| {
+                    let g = aos_sandbox_core::wire::parse_grant_json(v).ok()?;
+                    if g.subject == target_subject {
+                        return None;
+                    }
+                    let mut out = grant_to_json(&g);
+                    if let Some(gu) = v.get("guestUser").and_then(Value::as_str)
+                        && let Some(obj) = out.as_object_mut()
+                    {
+                        obj.insert("guestUser".to_string(), json!(gu));
+                    }
+                    Some(out)
+                })
                 .collect();
-            grants.retain(|g| g.subject != target_subject);
             let reply = rpc_simple(
                 sock_path,
-                &json!({"version": 1, "do": "share", "sandbox": id, "grants": grants.iter().map(grant_to_json).collect::<Vec<_>>()}),
+                &json!({"version": 1, "do": "share", "sandbox": id, "grants": grants_json}),
             )?;
             check_reply(&reply)
         }
@@ -687,16 +847,52 @@ fn cmd_create(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, String)> 
     let dry_run = has_flag(inv, "dry-run");
     let json_output = has_flag(inv, "json");
 
-    let seed_flag = flag_value(inv, "seed").map(PathBuf::from);
-    let seed_export_flag = flag_value(inv, "seed-export");
-    let seed_git_flag = flag_value(inv, "seed-git").map(PathBuf::from);
+    let raw_seed = flag_value(inv, "seed");
+    let mut seed_flag: Option<PathBuf> = None;
+    let mut seed_export_flag = flag_value(inv, "seed-export");
+    let mut seed_git_flag = flag_value(inv, "seed-git").map(PathBuf::from);
+    let mut seed_terrane_flag = flag_value(inv, "seed-terrane");
+    if let Some(s) = raw_seed {
+        if let Some(rest) = s.strip_prefix("terrane:") {
+            if seed_terrane_flag.is_some() {
+                return Err((
+                    2,
+                    "cannot specify both --seed terrane:... and --seed-terrane".to_string(),
+                ));
+            }
+            seed_terrane_flag = Some(rest);
+        } else if let Some(rest) = s.strip_prefix("export:") {
+            if seed_export_flag.is_some() {
+                return Err((
+                    2,
+                    "cannot specify both --seed export:... and --seed-export".to_string(),
+                ));
+            }
+            seed_export_flag = Some(rest);
+        } else if let Some(rest) = s.strip_prefix("git:") {
+            if seed_git_flag.is_some() {
+                return Err((
+                    2,
+                    "cannot specify both --seed git:... and --seed-git".to_string(),
+                ));
+            }
+            seed_git_flag = Some(PathBuf::from(rest));
+        } else if let Some(rest) = s.strip_prefix("dir:") {
+            seed_flag = Some(PathBuf::from(rest));
+        } else {
+            seed_flag = Some(PathBuf::from(s));
+        }
+    }
+    let terrane_domain = flag_value(inv, "terrane-domain").unwrap_or("public");
     let seed_sources = usize::from(seed_flag.is_some())
         + usize::from(seed_export_flag.is_some())
-        + usize::from(seed_git_flag.is_some());
+        + usize::from(seed_git_flag.is_some())
+        + usize::from(seed_terrane_flag.is_some());
     if seed_sources > 1 {
         return Err((
             2,
-            "cannot specify more than one of --seed, --seed-export, and --seed-git".to_string(),
+            "cannot specify more than one of --seed, --seed-export, --seed-git, and --seed-terrane"
+                .to_string(),
         ));
     }
 
@@ -731,14 +927,28 @@ fn cmd_create(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, String)> 
     };
     let has_seed = seed_path.is_some();
 
-    let req = json!({
-        "version": 1,
-        "do": "create",
-        "spec": spec.to_json(),
-        "grants": grants.iter().map(grant_to_json).collect::<Vec<_>>(),
-        "seed": has_seed,
-        "dry_run": dry_run,
-    });
+    let config_modules = load_config_modules_from_flags(inv)?;
+
+    let mut req_obj = Map::new();
+    req_obj.insert("version".to_string(), json!(1));
+    req_obj.insert("do".to_string(), json!("create"));
+    req_obj.insert("spec".to_string(), spec.to_json());
+    req_obj.insert(
+        "grants".to_string(),
+        json!(grants.iter().map(grant_to_json).collect::<Vec<_>>()),
+    );
+    req_obj.insert("seed".to_string(), json!(has_seed));
+    req_obj.insert("dry_run".to_string(), json!(dry_run));
+    if let Some(mods) = config_modules {
+        req_obj.insert("config_modules".to_string(), json!(mods));
+    }
+    if let Some(tref) = seed_terrane_flag {
+        req_obj.insert(
+            "seed_terrane".to_string(),
+            json!({"ref": tref, "domain": terrane_domain}),
+        );
+    }
+    let req = Value::Object(req_obj);
 
     let mut stream = connect_daemon(sock_path)?;
     write_json_frame(&mut stream, &req).map_err(|e| (1, format!("send create: {e}")))?;
@@ -756,11 +966,11 @@ fn cmd_create(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, String)> 
     }
 
     if let Some(seed_dir) = seed_path {
-        let nar_res = crate::nar::write_nar(&seed_dir, &mut stream);
+        let seed_res = crate::terrane_bridge::write_seed_pack(&seed_dir, &mut stream);
         if let Some(tmp) = temp_git_seed {
             let _ = fs::remove_dir_all(tmp);
         }
-        nar_res.map_err(|e| (1, format!("stream seed NAR: {e}")))?;
+        seed_res.map_err(|e| (1, format!("stream Terrane seed pack: {e}")))?;
         let _ = stream.shutdown(Shutdown::Write);
         let final_reply =
             read_json_frame(&mut stream).map_err(|e| (1, format!("read seed reply: {e}")))?;
@@ -783,6 +993,28 @@ fn cmd_create(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, String)> 
 
 fn cmd_exec(sock_path: &Path, inv: &Invocation, is_shell: bool) -> Result<i32, (i32, String)> {
     let id = resolve_sandbox_id(sock_path, &inv.args[0])?;
+
+    if has_flag(inv, "start") {
+        let status = rpc_simple(
+            sock_path,
+            &json!({"version": 1, "do": "status", "sandbox": id}),
+        )?;
+        let status_code = check_reply(&status)?;
+        if status_code != 0 {
+            return Ok(status_code);
+        }
+        if status.get("phase").and_then(Value::as_str) == Some("stopped") {
+            let started = rpc_simple(
+                sock_path,
+                &json!({"version": 1, "do": "start", "sandbox": id, "secrets": {}}),
+            )?;
+            let start_code = check_reply(&started)?;
+            if start_code != 0 {
+                return Ok(start_code);
+            }
+        }
+    }
+
     let detach = !is_shell && has_flag(inv, "detach");
     let no_tty = has_flag(inv, "no-tty");
     let tty = if detach || no_tty {
@@ -797,9 +1029,16 @@ fn cmd_exec(sock_path: &Path, inv: &Invocation, is_shell: bool) -> Result<i32, (
         vec!["/bin/sh".to_string(), "-i".to_string()]
     } else if let Some(shell_cmd) = flag_value(inv, "shell") {
         if !inv.rest.is_empty() {
-            return Err((2, "cannot pass both --shell and trailing command".to_string()));
+            return Err((
+                2,
+                "cannot pass both --shell and trailing command".to_string(),
+            ));
         }
-        vec!["/bin/sh".to_string(), "-c".to_string(), shell_cmd.to_string()]
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            shell_cmd.to_string(),
+        ]
     } else if inv.rest.is_empty() {
         return Err((2, "missing command to execute".to_string()));
     } else {
@@ -824,6 +1063,9 @@ fn cmd_exec(sock_path: &Path, inv: &Invocation, is_shell: bool) -> Result<i32, (
     req.insert("tty".to_string(), json!(tty));
     req.insert("detach".to_string(), json!(detach));
     req.insert("limit".to_string(), json!(limit));
+    if is_shell {
+        req.insert("login_shell".to_string(), json!(true));
+    }
     if let Some(t) = flag_value(inv, "timeout").and_then(|s| s.parse::<u64>().ok()) {
         req.insert("timeout".to_string(), json!(t));
     }
@@ -833,11 +1075,19 @@ fn cmd_exec(sock_path: &Path, inv: &Invocation, is_shell: bool) -> Result<i32, (
     if let Some(el) = flag_value(inv, "stderr-limit").and_then(parse_size) {
         req.insert("stderr_limit".to_string(), json!(el));
     }
-    if let Some(u) = flag_value(inv, "user").and_then(|s| s.parse::<u32>().ok()) {
-        req.insert("user".to_string(), json!(u));
+    if let Some(raw_user) = flag_value(inv, "user") {
+        if let Ok(u) = raw_user.parse::<u32>() {
+            req.insert("user".to_string(), json!(u));
+        } else {
+            req.insert("user_name".to_string(), json!(raw_user));
+        }
     }
-    if let Some(g) = flag_value(inv, "group").and_then(|s| s.parse::<u32>().ok()) {
-        req.insert("group".to_string(), json!(g));
+    if let Some(raw_group) = flag_value(inv, "group") {
+        if let Ok(g) = raw_group.parse::<u32>() {
+            req.insert("group".to_string(), json!(g));
+        } else {
+            req.insert("group_name".to_string(), json!(raw_group));
+        }
     }
     if let Some(wd) = flag_value(inv, "workdir") {
         req.insert("workdir".to_string(), json!(wd));
@@ -845,9 +1095,7 @@ fn cmd_exec(sock_path: &Path, inv: &Invocation, is_shell: bool) -> Result<i32, (
     if let Ok(term) = std::env::var("TERM") {
         req.insert("term".to_string(), json!(term));
     }
-    if tty
-        && let Some((rows, cols)) = query_terminal_size()
-    {
+    if tty && let Some((rows, cols)) = query_terminal_size() {
         req.insert("rows".to_string(), json!(rows));
         req.insert("cols".to_string(), json!(cols));
     }
@@ -858,6 +1106,15 @@ fn cmd_exec(sock_path: &Path, inv: &Invocation, is_shell: bool) -> Result<i32, (
     let reply = read_json_frame(&mut stream).map_err(|e| (125, format!("read exec reply: {e}")))?;
     if reply.get("result").and_then(Value::as_str) != Some("ok") {
         let _ = check_reply(&reply);
+        if reply.get("result").and_then(Value::as_str) == Some("rejected")
+            && reply.get("phase").and_then(Value::as_str) == Some("stopped")
+            && !has_flag(inv, "start")
+        {
+            eprintln!(
+                "hint: sandbox `{}` is stopped; run `aos sandbox start {}` or pass `--start`",
+                inv.args[0], inv.args[0]
+            );
+        }
         return Ok(125);
     }
 
@@ -1312,7 +1569,6 @@ fn build_spec_from_flags(
                 version: 1,
                 name: st["name"].as_str().unwrap_or("sandbox").to_string(),
                 base: String::new(),
-                store: StoreMode::Closure,
                 roots: Vec::new(),
                 limits: Limits {
                     memory: 512 * 1024 * 1024,
@@ -1346,7 +1602,6 @@ fn build_spec_from_flags(
             version: 1,
             name: inv.args[0].clone(),
             base: default_image.to_string(),
-            store: StoreMode::Closure,
             roots: Vec::new(),
             limits: Limits {
                 memory: 512 * 1024 * 1024,
@@ -1387,12 +1642,6 @@ fn build_spec_from_flags(
     if let Some(img) = flag_value(inv, "image") {
         spec.base = img.to_string();
     }
-    if let Some(store_raw) = flag_value(inv, "store") {
-        spec.store = match store_raw {
-            "open" => StoreMode::Open,
-            _ => StoreMode::Closure,
-        };
-    }
     let root_vals = flag_values(inv, "root");
     if !root_vals.is_empty() {
         spec.roots = root_vals.into_iter().map(str::to_string).collect();
@@ -1419,8 +1668,7 @@ fn build_spec_from_flags(
     if !allow_vals.is_empty() {
         let mut allow = Vec::new();
         for raw in allow_vals {
-            let arg =
-                parse_rule(raw).ok_or_else(|| (2, format!("invalid allow rule `{raw}`")))?;
+            let arg = parse_rule(raw).ok_or_else(|| (2, format!("invalid allow rule `{raw}`")))?;
             allow.push(resolve_rule_arg(sock_path, arg)?);
         }
         spec.network.allow = allow;
@@ -1429,8 +1677,7 @@ fn build_spec_from_flags(
     if !publish_vals.is_empty() {
         let mut publish = Vec::new();
         for raw in publish_vals {
-            let p =
-                parse_publish(raw).ok_or_else(|| (2, format!("invalid publish `{raw}`")))?;
+            let p = parse_publish(raw).ok_or_else(|| (2, format!("invalid publish `{raw}`")))?;
             publish.push(p);
         }
         spec.network.publish = publish;
@@ -1631,10 +1878,20 @@ fn print_limits_human(reply: &Value) {
     }
 }
 
+fn format_owner(id: &Value, name: Option<&str>) -> String {
+    match name {
+        Some(n) if !n.is_empty() => format!("{n}({id})"),
+        _ => id.to_string(),
+    }
+}
+
 fn print_status_human(reply: &Value) {
     println!("id:\t\t{}", reply["id"]);
     println!("name:\t\t{}", reply["name"].as_str().unwrap_or(""));
-    println!("owner:\t\t{}", reply["owner"]);
+    println!(
+        "owner:\t\t{}",
+        format_owner(&reply["owner"], reply.get("ownerName").and_then(Value::as_str))
+    );
     println!("phase:\t\t{}", reply["phase"].as_str().unwrap_or(""));
     println!("slot:\t\t{}", reply["slot"]);
     println!("address:\t{}", reply["address"].as_str().unwrap_or(""));
@@ -1669,6 +1926,12 @@ fn print_status_human(reply: &Value) {
         let names: Vec<&str> = atts.iter().filter_map(Value::as_str).collect();
         println!("attachments:\t{}", names.join(", "));
     }
+    if let Some(mods) = reply.get("configModules").and_then(Value::as_array)
+        && !mods.is_empty()
+    {
+        let names: Vec<&str> = mods.iter().filter_map(Value::as_str).collect();
+        println!("config:\t\t{}", names.join(", "));
+    }
     if let Some(res) = reply.get("residue").and_then(Value::as_array)
         && !res.is_empty()
     {
@@ -1683,24 +1946,70 @@ fn print_stats_human(reply: &Value) {
     println!("memory_max:\t{} bytes", reply["memory_max"]);
     println!("cpu_usage:\t{} us", reply["cpu_usage"]);
     println!("cpu_throttled:\t{} us", reply["cpu_throttled"]);
-    println!("tasks:\t\t{} / {}", reply["tasks_current"], reply["tasks_max"]);
-    println!("disk:\t\t{} / {} bytes", reply["disk_used"], reply["disk_quota"]);
+    println!(
+        "tasks:\t\t{} / {}",
+        reply["tasks_current"], reply["tasks_max"]
+    );
+    println!(
+        "disk:\t\t{} / {} bytes",
+        reply["disk_used"], reply["disk_quota"]
+    );
     println!("oom_kills:\t{}", reply["oom_kills"]);
 }
 
 fn print_access_human(reply: &Value) {
-    println!("owner:\t{}", reply["owner"]);
+    println!(
+        "owner:\t{}",
+        format_owner(&reply["owner"], reply.get("ownerName").and_then(Value::as_str))
+    );
     if let Some(grants) = reply.get("grants").and_then(Value::as_array) {
         if grants.is_empty() {
             println!("grants:\t(none)");
         } else {
             for g in grants {
                 let kind = g["kind"].as_str().unwrap_or("?");
-                let id = &g["id"];
+                let subj = format_owner(&g["id"], g.get("subjectName").and_then(Value::as_str));
                 let share = g["share"].as_str().unwrap_or("?");
-                println!("grant:\t{kind}:{id}={share}");
+                if let Some(guest_user) = g.get("guestUser").and_then(Value::as_str) {
+                    println!("grant:\t{kind}:{subj}={share} [as {guest_user}]");
+                } else {
+                    println!("grant:\t{kind}:{subj}={share}");
+                }
             }
         }
+    }
+}
+
+fn print_sessions_human(reply: &Value) {
+    let Some(sessions) = reply.get("sessions").and_then(Value::as_array) else {
+        return;
+    };
+    if sessions.is_empty() {
+        println!("(no active sessions)");
+        return;
+    }
+    for s in sessions {
+        let sid = &s["sessionId"];
+        let host = match (
+            s.get("hostUser").and_then(Value::as_str),
+            s.get("hostUid").and_then(Value::as_u64),
+        ) {
+            (Some(name), Some(uid)) => format!("{name}({uid})"),
+            (None, Some(uid)) => uid.to_string(),
+            _ => "unknown".to_string(),
+        };
+        let guest = format_owner(
+            &s["guestUid"],
+            s.get("guestUser").and_then(Value::as_str),
+        );
+        let kind = if s.get("tty").and_then(Value::as_bool).unwrap_or(false) {
+            "tty"
+        } else {
+            "pipe"
+        };
+        let pid = &s["pid"];
+        let cmd = s.get("command").and_then(Value::as_str).unwrap_or("");
+        println!("session={sid}\thost={host}\tguest={guest}\tkind={kind}\tpid={pid}\tcmd={cmd}");
     }
 }
 
@@ -1980,7 +2289,11 @@ fn cmd_inspect_files(
         println!("export:\t{export_name}");
         println!("path:\t{view_path}");
         for e in &entries {
-            println!("  {}\t{}", e["kind"].as_str().unwrap_or(""), e["name"].as_str().unwrap_or(""));
+            println!(
+                "  {}\t{}",
+                e["kind"].as_str().unwrap_or(""),
+                e["name"].as_str().unwrap_or("")
+            );
         }
     }
     Ok(0)
@@ -2008,7 +2321,10 @@ fn cmd_store_install(sock_path: &Path, inv: &Invocation) -> Result<i32, (i32, St
             .map(str::to_string)
             .collect();
         if paths.is_empty() {
-            return Err((1, format!("nix build `{pkg}` produced no valid store paths")));
+            return Err((
+                1,
+                format!("nix build `{pkg}` produced no valid store paths"),
+            ));
         }
         paths
     };
@@ -2193,8 +2509,7 @@ fn copy_sanitized_git_dir(src: &Path, dst: &Path, rel: &Path) -> io::Result<()> 
         let rel_str = child_rel.to_string_lossy();
 
         // Strip `.git/hooks` and nested submodule hooks unconditionally.
-        if rel_str == ".git/hooks"
-            || (rel_str.starts_with(".git/modules/") && name_str == "hooks")
+        if rel_str == ".git/hooks" || (rel_str.starts_with(".git/modules/") && name_str == "hooks")
         {
             continue;
         }
@@ -2260,15 +2575,12 @@ fn apply_spec_overlay(spec: &mut Spec, overlay: &Value) -> Result<(), (i32, Stri
     let Some(obj) = overlay.as_object() else {
         return Err((2, "spec/profile must be a JSON object".to_string()));
     };
-    if let Some(base) = obj.get("base").or_else(|| obj.get("image")).and_then(Value::as_str) {
+    if let Some(base) = obj
+        .get("base")
+        .or_else(|| obj.get("image"))
+        .and_then(Value::as_str)
+    {
         spec.base = base.to_string();
-    }
-    if let Some(store) = obj.get("store").and_then(Value::as_str) {
-        spec.store = match store {
-            "open" => StoreMode::Open,
-            "closure" => StoreMode::Closure,
-            other => return Err((2, format!("invalid store mode `{other}` in spec/profile"))),
-        };
     }
     if let Some(roots) = obj.get("roots").and_then(Value::as_array) {
         spec.roots = roots
@@ -2326,4 +2638,86 @@ fn apply_spec_overlay(spec: &mut Spec, overlay: &Value) -> Result<(), (i32, Stri
             .collect();
     }
     Ok(())
+}
+
+const MAX_CONFIG_MODULES: usize = 32;
+const MAX_CONFIG_MODULE_BYTES: u64 = 1_048_576;
+
+/// Reads `--config <path.nix>` modules using the caller's unprivileged
+/// credentials and normalizes each filename to a deterministic `00-host-NN-*`
+/// entrypoint name accepted by `apm config add`.
+fn load_config_modules_from_flags(inv: &Invocation) -> Result<Option<Vec<Value>>, (i32, String)> {
+    let paths = flag_values(inv, "config");
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    if paths.len() > MAX_CONFIG_MODULES {
+        return Err((
+            2,
+            format!(
+                "too many --config modules (got {}, max {MAX_CONFIG_MODULES})",
+                paths.len()
+            ),
+        ));
+    }
+
+    let mut modules = Vec::with_capacity(paths.len());
+    for (idx, raw_path) in paths.into_iter().enumerate() {
+        let path = Path::new(raw_path);
+        let meta = fs::metadata(path)
+            .map_err(|e| (1, format!("read --config `{raw_path}` metadata: {e}")))?;
+        if !meta.is_file() {
+            return Err((2, format!("--config `{raw_path}` is not a regular file")));
+        }
+        if meta.len() > MAX_CONFIG_MODULE_BYTES {
+            return Err((
+                2,
+                format!(
+                    "--config `{raw_path}` exceeds maximum size of {MAX_CONFIG_MODULE_BYTES} bytes"
+                ),
+            ));
+        }
+
+        let content = fs::read_to_string(path)
+            .map_err(|e| (1, format!("read --config `{raw_path}` as UTF-8: {e}")))?;
+        if content.contains('\0') {
+            return Err((2, format!("--config `{raw_path}` contains NUL bytes")));
+        }
+
+        let raw_stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("module")
+            .strip_suffix(".nix")
+            .unwrap_or_else(|| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("module")
+            });
+        let sanitized: String = raw_stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(48)
+            .collect();
+        let trimmed = sanitized.trim_matches(|c| c == '.' || c == '-');
+        let stem = if trimmed.is_empty() {
+            "module"
+        } else {
+            trimmed
+        };
+        let name = format!("00-host-{idx:02}-{stem}.nix");
+
+        modules.push(json!({
+            "name": name,
+            "content": content,
+        }));
+    }
+
+    Ok(Some(modules))
 }

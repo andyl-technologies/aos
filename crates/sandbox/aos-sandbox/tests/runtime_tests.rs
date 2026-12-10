@@ -1,24 +1,24 @@
 //! Integration tests for `aos-sandbox` runtime primitives, seccomp filter,
-//! NAR serialization, audit logging, and the `aos-sbx-init` event loop.
+//! Terrane seed packs, audit logging, and the `aos-sbx-init` event loop.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::ffi::CString;
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixDatagram, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aos_sandbox::audit::write_audit;
 use aos_sandbox::init_engine::run_init_with_config;
 use aos_sandbox::ipc::{FrameError, read_json_frame, write_json_frame};
-use aos_sandbox::nar::{read_str, write_nar};
 use aos_sandbox::state::load_host_policy;
 use aos_sandbox::sys::{
     create_pipe, install_init_seccomp_filter, recv_msg_with_fds, send_msg_with_fds,
 };
+use aos_sandbox::terrane_bridge::{read_seed_pack, write_seed_pack};
 use aos_sandbox_core::authz::Response;
 use aos_sandbox_core::init_proto::Reply;
 use aos_sandbox_core::report::{AuditRecord, MESSAGE_ID};
@@ -51,7 +51,7 @@ fn ipc_frame_roundtrip_and_size_limit() {
 }
 
 #[test]
-fn nar_serializer_produces_canonical_header_and_sorted_entries() {
+fn terrane_seed_pack_verifies_integrity_and_rejects_tampering() {
     let src = tempdir().expect("src tempdir");
 
     fs::write(src.path().join("z.txt"), b"last\n").expect("write z");
@@ -60,20 +60,28 @@ fn nar_serializer_produces_canonical_header_and_sorted_entries() {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
     std::os::unix::fs::symlink("z.txt", src.path().join("m.link")).expect("symlink");
 
-    let mut archive = Vec::new();
-    write_nar(src.path(), &mut archive).expect("pack nar");
+    let mut pack_stream = Vec::new();
+    write_seed_pack(src.path(), &mut pack_stream).expect("pack terrane seed");
+    assert_eq!(&pack_stream[..8], b"TRNSEED1");
 
-    let mut cur = Cursor::new(&archive);
-    assert_eq!(read_str(&mut cur, 64).expect("magic"), b"nix-archive-1");
-    assert_eq!(read_str(&mut cur, 64).expect("open"), b"(");
-    assert_eq!(read_str(&mut cur, 64).expect("type"), b"type");
-    assert_eq!(read_str(&mut cur, 64).expect("directory"), b"directory");
+    let decoded = read_seed_pack(&mut pack_stream.as_slice()).expect("decode valid seed pack");
+    let terrane_core::tree::Node::Dir(entries) = &decoded.tree else {
+        panic!("expected root directory node");
+    };
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|(k, _)| std::str::from_utf8(k).expect("utf8"))
+        .collect();
+    assert_eq!(names, vec!["a.sh", "m.link", "z.txt"]);
 
-    // Entries must appear in lexicographic byte order: a.sh, m.link, z.txt.
-    assert_eq!(read_str(&mut cur, 64).expect("entry 1"), b"entry");
-    assert_eq!(read_str(&mut cur, 64).expect("open 1"), b"(");
-    assert_eq!(read_str(&mut cur, 64).expect("name 1"), b"name");
-    assert_eq!(read_str(&mut cur, 64).expect("a.sh"), b"a.sh");
+    // Flipping any payload byte must fail BLAKE3 pack verification.
+    let mut tampered = pack_stream.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    assert!(
+        read_seed_pack(&mut tampered.as_slice()).is_err(),
+        "tampered Terrane seed pack must fail verification"
+    );
 }
 
 #[test]
@@ -562,7 +570,6 @@ fn store_helper_job_parsing_and_mountinfo_scanning() {
     use std::path::Path;
 
     let valid = json!({
-        "mode": "closure",
         "desired": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jq-1.7"],
         "init": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-aos-sbx-init-0.1.0",
         "base": "/nix/store/cccccccccccccccccccccccccccccccc-aos-sandbox-base-image-0.1.0",
@@ -575,7 +582,7 @@ fn store_helper_job_parsing_and_mountinfo_scanning() {
     );
 
     assert_eq!(
-        parse_store_sync_job(&json!({"mode": "closure", "desired": ["/etc/passwd"]}))
+        parse_store_sync_job(&json!({"desired": ["/etc/passwd"]}))
             .unwrap_err()
             .0,
         2
@@ -599,157 +606,9 @@ fn store_helper_job_parsing_and_mountinfo_scanning() {
 }
 
 #[test]
-fn nix_proxy_sanitizes_set_options_syncs_realizations_and_refuses_admin_ops() {
-    use aos_sandbox::nix_proxy_server::{
-        MAX_PROTOCOL_VERSION, STDERR_ERROR, STDERR_LAST, WORKER_MAGIC_1, WORKER_MAGIC_2,
-        read_string, read_u64, serve_listener, write_string, write_string_list, write_u64,
-    };
-    use std::os::unix::net::{UnixListener, UnixStream};
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-
-    let dir = tempdir().expect("nixproxy tempdir");
-    let upstream_path = dir.path().join("upstream.sock");
-    let proxy_path = dir.path().join("proxy.sock");
-
-    let upstream_listener = UnixListener::bind(&upstream_path).expect("bind upstream");
-    let proxy_listener = UnixListener::bind(&proxy_path).expect("bind proxy");
-
-    let upstream_seen_ops: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
-    let upstream_seen_overrides: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
-    let synced_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-
-    // Mock Nix 2.24.12 (protocol 1.37) upstream daemon.
-    let seen_ops_srv = Arc::clone(&upstream_seen_ops);
-    let seen_ov_srv = Arc::clone(&upstream_seen_overrides);
-    let upstream_thread = thread::spawn(move || {
-        let (mut s, _) = upstream_listener.accept().expect("accept upstream");
-        assert_eq!(read_u64(&mut s).expect("magic1"), WORKER_MAGIC_1);
-        write_u64(&mut s, WORKER_MAGIC_2).expect("magic2");
-        write_u64(&mut s, MAX_PROTOCOL_VERSION).expect("server ver");
-        let _cver = read_u64(&mut s).expect("client ver");
-        let have_aff = read_u64(&mut s).expect("have_aff");
-        assert_eq!(have_aff, 0);
-        let _reserve = read_u64(&mut s).expect("reserve");
-        write_string(&mut s, "2.24.12").expect("daemon ver");
-        write_u64(&mut s, 2).expect("untrusted");
-        write_u64(&mut s, STDERR_LAST).expect("handshake last");
-
-        while let Ok(op) = read_u64(&mut s) {
-            seen_ops_srv.lock().expect("lock ops").push(op);
-            match op {
-                19 => {
-                    for _ in 0..12 {
-                        let _ = read_u64(&mut s).expect("opt");
-                    }
-                    let ov_count = read_u64(&mut s).expect("overrides count");
-                    *seen_ov_srv.lock().expect("lock ov") = Some(ov_count);
-                    write_u64(&mut s, STDERR_LAST).expect("opt last");
-                }
-                1 => {
-                    let path = read_string(&mut s).expect("query path");
-                    write_u64(&mut s, STDERR_LAST).expect("q last");
-                    write_u64(&mut s, u64::from(path.ends_with("-hello"))).expect("q res");
-                }
-                8 => {
-                    let _suffix = read_string(&mut s).expect("suffix");
-                    let _contents = read_string(&mut s).expect("contents");
-                    let _refs_count = read_u64(&mut s).expect("refs count");
-                    write_u64(&mut s, STDERR_LAST).expect("addtext last");
-                    write_string(&mut s, "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello")
-                        .expect("addtext path");
-                }
-                other => panic!("unexpected op {other} reached upstream daemon!"),
-            }
-        }
-    });
-
-    // Launch proxy with sync callback.
-    let synced_cb = Arc::clone(&synced_paths);
-    let up_clone = upstream_path.clone();
-    thread::spawn(move || {
-        serve_listener(
-            proxy_listener,
-            up_clone,
-            Some(Arc::new(move |paths: &[String]| {
-                synced_cb
-                    .lock()
-                    .expect("lock sync")
-                    .extend(paths.iter().cloned());
-                Ok(())
-            })),
-        );
-    });
-
-    // Connect client to proxy.
-    let mut c = UnixStream::connect(&proxy_path).expect("connect proxy");
-    write_u64(&mut c, WORKER_MAGIC_1).expect("c magic1");
-    assert_eq!(read_u64(&mut c).expect("c magic2"), WORKER_MAGIC_2);
-    assert_eq!(read_u64(&mut c).expect("c sver"), MAX_PROTOCOL_VERSION);
-    write_u64(&mut c, MAX_PROTOCOL_VERSION).expect("c cver");
-    write_u64(&mut c, 0).expect("c no aff");
-    write_u64(&mut c, 0).expect("c reserve");
-    assert_eq!(read_string(&mut c).expect("c daemon ver"), "2.24.12");
-    assert_eq!(read_u64(&mut c).expect("c trusted"), 2);
-    assert_eq!(read_u64(&mut c).expect("c hs last"), STDERR_LAST);
-
-    // 1. SetOptions with untrusted overrides -> must be stripped to 0 upstream.
-    write_u64(&mut c, 19).expect("op 19");
-    for _ in 0..12 {
-        write_u64(&mut c, 0).expect("opt");
-    }
-    write_u64(&mut c, 2).expect("2 overrides");
-    write_string(&mut c, "substituters").expect("k1");
-    write_string(&mut c, "http://evil.invalid").expect("v1");
-    write_string(&mut c, "sandbox").expect("k2");
-    write_string(&mut c, "false").expect("v2");
-    assert_eq!(read_u64(&mut c).expect("setopts last"), STDERR_LAST);
-    assert_eq!(*upstream_seen_overrides.lock().expect("ov"), Some(0));
-
-    // 2. Query op (IsValidPath).
-    write_u64(&mut c, 1).expect("op 1");
-    write_string(&mut c, "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello").expect("p");
-    assert_eq!(read_u64(&mut c).expect("q last"), STDERR_LAST);
-    assert_eq!(read_u64(&mut c).expect("q valid"), 1);
-
-    // 3. Realize op (AddTextToStore) -> must invoke sync_cb BEFORE returning STDERR_LAST.
-    write_u64(&mut c, 8).expect("op 8");
-    write_string(&mut c, "hello").expect("suffix");
-    write_string(&mut c, "payload").expect("contents");
-    write_string_list(&mut c, &[]).expect("refs");
-    assert_eq!(read_u64(&mut c).expect("r last"), STDERR_LAST);
-    let realized = read_string(&mut c).expect("r path");
-    assert_eq!(
-        realized,
-        "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello"
-    );
-    assert_eq!(
-        *synced_paths.lock().expect("synced"),
-        vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello".to_string()]
-    );
-
-    // 4. Refused admin op (CollectGarbage = 20) -> STDERR_ERROR, never reaches upstream!
-    write_u64(&mut c, 20).expect("op 20");
-    assert_eq!(read_u64(&mut c).expect("refuse err tag"), STDERR_ERROR);
-    let _err_type = read_string(&mut c).expect("err type");
-    let _err_lvl = read_u64(&mut c).expect("err lvl");
-    let _err_name = read_string(&mut c).expect("err name");
-    let err_msg = read_string(&mut c).expect("err msg");
-    assert!(
-        err_msg.contains("not permitted"),
-        "unexpected err: {err_msg}"
-    );
-    drop(c);
-
-    upstream_thread.join().expect("upstream exit cleanly");
-    assert_eq!(*upstream_seen_ops.lock().expect("ops"), vec![19, 1, 8]);
-}
-
-#[test]
-fn tree_helper_nar_seed_and_sanitized_export() {
-    use aos_sandbox::nar::write_nar;
+fn tree_helper_terrane_seed_and_sanitized_export() {
     use aos_sandbox::tree_helper::{
-        export_sanitized_tree, parse_relative_subpath, unpack_nar_into_dir,
+        export_sanitized_tree, parse_relative_subpath, unpack_seed_pack_into_dir,
     };
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -770,12 +629,13 @@ fn tree_helper_nar_seed_and_sanitized_export() {
     .expect("chmod run.sh");
     std::os::unix::fs::symlink("../hello.txt", src_dir.join("sub/link")).expect("symlink");
 
-    // 1. NAR roundtrip: write_nar -> unpack_nar_into_dir.
-    let mut nar_buf = Vec::new();
-    write_nar(&src_dir, &mut nar_buf).expect("write nar");
+    // 1. Terrane seed pack roundtrip: write_seed_pack -> unpack_seed_pack_into_dir.
+    let mut seed_buf = Vec::new();
+    write_seed_pack(&src_dir, &mut seed_buf).expect("write terrane seed pack");
     // SAFETY: Querying current effective UID/GID for unpack ownership.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    unpack_nar_into_dir(&mut nar_buf.as_slice(), &work_dir, uid, gid).expect("unpack nar");
+    unpack_seed_pack_into_dir(&mut seed_buf.as_slice(), &work_dir, uid, gid)
+        .expect("unpack terrane seed pack");
 
     assert_eq!(
         std::fs::read_to_string(work_dir.join("hello.txt")).expect("read hello"),
@@ -1069,4 +929,445 @@ fn init_engine_enforces_command_timeout_exit_124() {
         let mut st = 0;
         libc::waitpid(init_pid, &raw mut st, 0);
     }
+}
+
+#[test]
+fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
+    use aos_sandbox::terrane_bridge::{
+        materialize_terrane_tree, publish_dir_to_terrane, resolve_terrane_tree,
+        resolve_terrane_tree_verified,
+    };
+    use aos_sandbox_core::cli::parse;
+    use aos_sandbox_core::spec::{AttachSource, Attachment, valid_terrane_domain};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().expect("terrane bridge tmp");
+    let store_dir = tmp.path().join("store");
+    let store_url = format!("file://{}", store_dir.display());
+    let src_dir = tmp.path().join("src");
+    fs::create_dir_all(src_dir.join("sub")).expect("mkdir src");
+    fs::write(src_dir.join("sub/data.txt"), b"v1-payload\n").expect("write data");
+    fs::write(src_dir.join("sub/run.sh"), b"#!/bin/sh\necho hi\n").expect("write run.sh");
+    fs::set_permissions(src_dir.join("sub/run.sh"), fs::Permissions::from_mode(0o755))
+        .expect("chmod run.sh");
+    std::os::unix::fs::symlink("data.txt", src_dir.join("sub/link.txt")).expect("symlink");
+
+    // 1. Publish v1 to `heads/artifacts` in `public`.
+    let pub1 = publish_dir_to_terrane(
+        &store_url,
+        "public",
+        "heads/artifacts",
+        &src_dir,
+        "sandbox:1:uid:1000",
+        "initial export",
+    )
+    .expect("publish v1");
+    assert_eq!(pub1.seq, 1);
+    assert_eq!(pub1.files, 2);
+
+    // 2. Resolve with subpath `sub` and materialize + write TRNINDEX.
+    let resolved1 =
+        resolve_terrane_tree(&store_url, "public", "heads/artifacts", "sub").expect("resolve v1");
+    assert_eq!(resolved1.commit_hex, pub1.commit);
+    assert!(resolved1.structural_index.starts_with(b"TRNINDEX"));
+
+    let out1 = tmp.path().join("out1");
+    let idx1 = tmp.path().join("out1.trnindex");
+    materialize_terrane_tree(&resolved1, &out1, Some(&idx1)).expect("materialize v1");
+    assert_eq!(fs::read_to_string(out1.join("data.txt")).expect("read"), "v1-payload\n");
+    assert_eq!(
+        fs::read_link(out1.join("link.txt")).expect("readlink"),
+        PathBuf::from("data.txt")
+    );
+    assert!(idx1.exists());
+
+    // 3. Publish v2 and verify ref advances to seq=2 and resolves v2.
+    fs::write(src_dir.join("sub/data.txt"), b"v2-payload\n").expect("write v2");
+    let pub2 = publish_dir_to_terrane(
+        &store_url,
+        "public",
+        "heads/artifacts",
+        &src_dir,
+        "sandbox:1:uid:1000",
+        "second export",
+    )
+    .expect("publish v2");
+    assert_eq!(pub2.seq, 2);
+    assert_ne!(pub1.commit, pub2.commit);
+
+    let resolved2 =
+        resolve_terrane_tree(&store_url, "public", "heads/artifacts", "sub").expect("resolve v2");
+    let out2 = tmp.path().join("out2");
+    materialize_terrane_tree(&resolved2, &out2, None).expect("materialize v2");
+    assert_eq!(fs::read_to_string(out2.join("data.txt")).expect("read"), "v2-payload\n");
+
+    // 4. Verify CLI parsing for new Terrane commands and attachment JSON roundtrip.
+    let inv = parse(&[
+        "attach".to_string(),
+        "--terrane".to_string(),
+        "--follow".to_string(),
+        "--domain".to_string(),
+        "public".to_string(),
+        "--subpath".to_string(),
+        "sub".to_string(),
+        "--noexec".to_string(),
+        "alpha".to_string(),
+        "art".to_string(),
+        "heads/artifacts".to_string(),
+    ])
+    .expect("parse attach --terrane");
+    assert_eq!(inv.command.words, &["attach"]);
+
+    let exp_inv = parse(&[
+        "export".to_string(),
+        "terrane".to_string(),
+        "--freeze".to_string(),
+        "--subpath".to_string(),
+        "out".to_string(),
+        "--json".to_string(),
+        "alpha".to_string(),
+        "heads/artifacts".to_string(),
+    ])
+    .expect("parse export terrane");
+    assert_eq!(exp_inv.command.words, &["export", "terrane"]);
+
+    let att = Attachment {
+        name: "art".to_string(),
+        source: AttachSource::Terrane {
+            reference: "heads/artifacts".to_string(),
+            domain: "public".to_string(),
+            subpath: "sub".to_string(),
+            follow: true,
+        },
+        write: false,
+        noexec: true,
+    };
+    assert_eq!(Attachment::from_json(&att.to_json()).expect("roundtrip"), att);
+
+    // 5. Verify fail-closed issuer trust rejection (`terrane-trust` policy).
+    let fake_issuer = vec!["0000000000000000000000000000000000000000000000000000000000000000".to_string()];
+    let untrusted = resolve_terrane_tree_verified(
+        &store_url,
+        "public",
+        "heads/artifacts",
+        "sub",
+        &fake_issuer,
+        false,
+    );
+    assert!(untrusted.is_err(), "commit from untrusted signer must fail closed");
+
+    // 6. Verify canonical Terrane domain syntax (`public` / `private/<name>`) and `refresh` parsing.
+    assert!(valid_terrane_domain("public"));
+    assert!(valid_terrane_domain("private/alice"));
+    assert!(!valid_terrane_domain("private:alice"));
+
+    let ref_inv = parse(&[
+        "refresh".to_string(),
+        "alpha".to_string(),
+        "art".to_string(),
+    ])
+    .expect("parse refresh");
+    assert_eq!(ref_inv.command.words, &["refresh"]);
+}
+
+#[test]
+fn guest_identity_resolution_and_login_shell_ux() {
+    use aos_sandbox::daemon_server::{resolve_guest_identity_from_root, select_login_shell_argv};
+    use aos_sandbox_core::cli::parse;
+    use aos_sandbox_core::spec::{Limits, Network, Spec};
+    use aos_sandbox_core::wire::ExecCommand;
+
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    fs::create_dir_all(tmp.path().join("etc")).expect("mkdir etc");
+    fs::write(
+        tmp.path().join("etc/passwd"),
+        concat!(
+            "root:x:0:0:root:/root:/bin/bash\n",
+            "sandbox:x:1000:1000:sandbox:/home/sandbox:/bin/bash\n",
+            "nobody:x:65534:65534:nobody:/:/bin/false\n",
+        ),
+    )
+    .expect("write passwd");
+    fs::write(
+        tmp.path().join("etc/group"),
+        concat!(
+            "root:x:0:\n",
+            "sandbox:x:1000:\n",
+            "wheel:x:10:sandbox,root\n",
+            "devs:x:2000:sandbox\n",
+        ),
+    )
+    .expect("write group");
+
+    let spec = Spec {
+        version: 1,
+        name: "dev".to_string(),
+        base: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-base".to_string(),
+        roots: Vec::new(),
+        limits: Limits {
+            memory: 1_073_741_824,
+            cpu: 100,
+            tasks: 256,
+            disk: 1_073_741_824,
+        },
+        fuse: false,
+        network: Network {
+            dns: false,
+            allow: Vec::new(),
+            publish: Vec::new(),
+        },
+        caches: Vec::new(),
+        attachments: Vec::new(),
+        secrets: Vec::new(),
+        sockets: Vec::new(),
+        user: 0,
+        group: 0,
+        workdir: "/work".to_string(),
+        env: Vec::new(),
+    };
+
+    let base_cmd = ExecCommand {
+        argv: vec!["/bin/sh".to_string(), "-i".to_string()],
+        env: Vec::new(),
+        user: None,
+        group: None,
+        workdir: None,
+        tty: true,
+        detach: false,
+        limit: 1_048_576,
+    };
+
+    // 1. Named user resolves UID, primary GID, account shell, and supplementary groups.
+    let by_name = resolve_guest_identity_from_root(
+        tmp.path(),
+        &spec,
+        &base_cmd,
+        Some("sandbox"),
+        None,
+    )
+    .expect("resolve sandbox");
+    assert_eq!(by_name.uid, 1000);
+    assert_eq!(by_name.gid, 1000);
+    assert_eq!(by_name.groups, vec![1000, 10, 2000]);
+    assert_eq!(by_name.account.name, "sandbox");
+    assert_eq!(by_name.account.home, "/home/sandbox");
+    assert_eq!(by_name.account.shell, "/bin/bash");
+
+    // 2. Numeric --user without --group inherits user's primary GID from guest /etc/passwd.
+    let mut uid_only_cmd = base_cmd.clone();
+    uid_only_cmd.user = Some(1000);
+    let by_uid = resolve_guest_identity_from_root(tmp.path(), &spec, &uid_only_cmd, None, None)
+        .expect("resolve uid 1000");
+    assert_eq!(by_uid.uid, 1000);
+    assert_eq!(by_uid.gid, 1000);
+    assert_eq!(by_uid.groups, vec![1000, 10, 2000]);
+
+    // 3. Explicit --group by name overrides primary GID while retaining supplementary memberships.
+    let by_group_name = resolve_guest_identity_from_root(
+        tmp.path(),
+        &spec,
+        &base_cmd,
+        Some("sandbox"),
+        Some("devs"),
+    )
+    .expect("resolve group devs");
+    assert_eq!(by_group_name.uid, 1000);
+    assert_eq!(by_group_name.gid, 2000);
+    assert_eq!(by_group_name.groups, vec![2000, 10]);
+
+    // 4. Unknown guest user or group fails closed.
+    assert!(
+        resolve_guest_identity_from_root(tmp.path(), &spec, &base_cmd, Some("ghost"), None)
+            .is_err()
+    );
+    assert!(
+        resolve_guest_identity_from_root(tmp.path(), &spec, &base_cmd, None, Some("nogrp"))
+            .is_err()
+    );
+
+    // 5. Login shell selection uses account shell with `-l` and falls back for nologin shells.
+    assert_eq!(
+        select_login_shell_argv("/bin/bash"),
+        vec!["/bin/bash".to_string(), "-l".to_string()]
+    );
+    assert_eq!(
+        select_login_shell_argv("/bin/false"),
+        vec!["/bin/sh".to_string(), "-i".to_string()]
+    );
+
+    // 6. CLI parses `shell --start --user sandbox --group devs --env FOO=bar dev`.
+    let shell_inv = parse(&[
+        "shell".to_string(),
+        "--start".to_string(),
+        "--user".to_string(),
+        "sandbox".to_string(),
+        "--group".to_string(),
+        "devs".to_string(),
+        "--env".to_string(),
+        "FOO=bar".to_string(),
+        "dev".to_string(),
+    ])
+    .expect("parse shell flags");
+    assert_eq!(shell_inv.command.words, &["shell"]);
+    assert_eq!(shell_inv.args, vec!["dev".to_string()]);
+}
+
+#[test]
+fn multi_user_sessions_and_host_side_guest_mapping() {
+    use std::collections::BTreeMap;
+
+    use aos_sandbox::state::{LoadedSandbox, Meta};
+    use aos_sandbox_core::authz::{Grant, Peer, Share, Subject};
+    use aos_sandbox_core::cli::parse;
+    use aos_sandbox_core::lifecycle::Op;
+    use aos_sandbox_core::spec::{Limits, Network, Spec};
+    use aos_sandbox_core::wire::{Request, RequestKind};
+    use serde_json::json;
+
+    // 1. CLI parses `sessions` and `share --as <guest-user>`.
+    let sess_inv = parse(&[
+        "sessions".to_string(),
+        "--json".to_string(),
+        "dev".to_string(),
+    ])
+    .expect("parse sessions");
+    assert_eq!(sess_inv.command.words, &["sessions"]);
+    assert_eq!(sess_inv.command.sends, "sessions");
+
+    let share_inv = parse(&[
+        "share".to_string(),
+        "dev".to_string(),
+        "user:bob=operator".to_string(),
+        "--as".to_string(),
+        "sandbox".to_string(),
+    ])
+    .expect("parse share --as");
+    assert_eq!(share_inv.command.words, &["share"]);
+    assert!(
+        share_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "as" && v.as_deref() == Some("sandbox"))
+    );
+
+    // 2. Wire `sessions` request decodes and requires Viewer (`Op::View`).
+    let req = Request::from_json(&json!({
+        "version": 1,
+        "do": "sessions",
+        "sandbox": 7,
+    }))
+    .expect("decode sessions");
+    assert_eq!(req, Request::Sessions(7));
+    assert_eq!(req.kind(), RequestKind::Operate(7, Op::View));
+
+    // 3. Host-side guest-user mapping prefers explicit user grant over group grant.
+    let mut guest_users = BTreeMap::new();
+    guest_users.insert(Subject::Group(200), "groupguest".to_string());
+    guest_users.insert(Subject::User(1001), "sandbox".to_string());
+
+    let loaded = LoadedSandbox {
+        meta: Meta {
+            id: 7,
+            owner: 1000,
+            slot: 0,
+            created: 0,
+        },
+        spec: Spec {
+            version: 1,
+            name: "dev".to_string(),
+            base: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-base".to_string(),
+            roots: Vec::new(),
+            limits: Limits {
+                memory: 1_073_741_824,
+                cpu: 100,
+                tasks: 256,
+                disk: 1_073_741_824,
+            },
+            fuse: false,
+            network: Network {
+                dns: false,
+                allow: Vec::new(),
+                publish: Vec::new(),
+            },
+            caches: Vec::new(),
+            attachments: Vec::new(),
+            secrets: Vec::new(),
+            sockets: Vec::new(),
+            user: 0,
+            group: 0,
+            workdir: "/work".to_string(),
+            env: Vec::new(),
+        },
+        access: vec![
+            Grant {
+                subject: Subject::User(1001),
+                share: Share::Operator,
+            },
+            Grant {
+                subject: Subject::Group(200),
+                share: Share::Operator,
+            },
+        ],
+        guest_users,
+    };
+
+    let bob = Peer {
+        uid: 1001,
+        groups: vec![200],
+    };
+    let carol = Peer {
+        uid: 1002,
+        groups: vec![200],
+    };
+    let owner = Peer {
+        uid: 1000,
+        groups: vec![1000],
+    };
+    assert_eq!(loaded.mapped_guest_user(&bob), Some("sandbox"));
+    assert_eq!(loaded.mapped_guest_user(&carol), Some("groupguest"));
+    assert_eq!(loaded.mapped_guest_user(&owner), None);
+}
+
+#[test]
+fn first_boot_config_flag_parsing_and_layout() {
+    use aos_sandbox_core::cli::parse;
+    use aos_sandbox_core::layout::Item;
+
+    // 1. `create` accepts repeatable `--config <path.nix>`.
+    let create_inv = parse(&[
+        "create".to_string(),
+        "dev".to_string(),
+        "--config".to_string(),
+        "./base.nix".to_string(),
+        "--config".to_string(),
+        "/etc/aos/extra.nix".to_string(),
+    ])
+    .expect("parse create --config");
+    assert_eq!(create_inv.command.words, &["create"]);
+    let cfgs: Vec<&str> = create_inv
+        .flags
+        .iter()
+        .filter(|(k, _)| k == "config")
+        .filter_map(|(_, v)| v.as_deref())
+        .collect();
+    assert_eq!(cfgs, vec!["./base.nix", "/etc/aos/extra.nix"]);
+
+    // 2. `configure` also accepts repeatable `--config <path.nix>`.
+    let cfg_inv = parse(&[
+        "configure".to_string(),
+        "dev".to_string(),
+        "--config".to_string(),
+        "./updated.nix".to_string(),
+    ])
+    .expect("parse configure --config");
+    assert_eq!(cfg_inv.command.words, &["configure"]);
+    assert!(
+        cfg_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "config" && v.as_deref() == Some("./updated.nix"))
+    );
+
+    // 3. Persistent `Item::Config` path sits beneath the sandbox directory.
+    assert_eq!(Item::Config.path(7), "/var/lib/aos-sandbox/sandboxes/7/config");
 }

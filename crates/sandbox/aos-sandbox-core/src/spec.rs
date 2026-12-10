@@ -69,28 +69,6 @@ pub enum SchemaError {
     },
 }
 
-/// How `/nix/store` is exposed inside a sandbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum StoreMode {
-    /// Only the closure of the sandbox's roots is visible.
-    #[default]
-    Closure,
-    /// Whole host store is visible read-only; proxy still registers GC roots.
-    Open,
-}
-
-impl StoreMode {
-    /// Canonical lowercase wire string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Closure => "closure",
-            Self::Open => "open",
-        }
-    }
-}
-
 /// Transport protocol matched by a network allow rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -169,6 +147,17 @@ pub enum AttachSource {
         /// Export name.
         name: String,
     },
+    /// Content-addressed Terrane tree exposure (pinned commit or following ref).
+    Terrane {
+        /// Terrane ref name (e.g. `heads/main`) or 64-hex commit digest.
+        reference: String,
+        /// Terrane disclosure domain (`public`, `tenant:<name>`, `group:<name>`, `private:<name>`).
+        domain: String,
+        /// Optional relative subpath inside the Terrane tree.
+        subpath: String,
+        /// Whether live ref updates may be refreshed atomically via `MOVE_MOUNT_BENEATH`.
+        follow: bool,
+    },
 }
 
 /// One attachment declaration in a spec.
@@ -244,10 +233,8 @@ pub struct Spec {
     pub version: u64,
     /// Owner-unique sandbox label.
     pub name: String,
-    /// Store path of the read-only EROFS base image.
+    /// Store path of the read-only base image directory.
     pub base: String,
-    /// `/nix/store` visibility mode.
-    pub store: StoreMode,
     /// Requested Nix store roots.
     pub roots: Vec<String>,
     /// Resource limits.
@@ -321,6 +308,10 @@ pub enum Problem {
     AttachmentExport(String),
     /// Export attachment requested writable access.
     ExportWritable(String),
+    /// Terrane attachment has an invalid ref, domain, or subpath.
+    AttachmentTerrane(String),
+    /// Terrane attachment requested writable access.
+    TerraneWritable(String),
     /// Duplicate attachment names.
     DuplicateAttachment,
     /// Too many attachments.
@@ -382,6 +373,8 @@ impl Problem {
             Self::AttachmentPath(s) => ("attachmentPath", Some(s.clone())),
             Self::AttachmentExport(s) => ("attachmentExport", Some(s.clone())),
             Self::ExportWritable(s) => ("exportWritable", Some(s.clone())),
+            Self::AttachmentTerrane(s) => ("attachmentTerrane", Some(s.clone())),
+            Self::TerraneWritable(s) => ("terraneWritable", Some(s.clone())),
             Self::DuplicateAttachment => ("duplicateAttachment", None),
             Self::TooManyAttachments => ("tooManyAttachments", None),
             Self::SecretName(s) => ("secretName", Some(s.clone())),
@@ -424,6 +417,35 @@ pub const fn valid_port(port: u32) -> bool {
 #[must_use]
 pub fn is_store_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.' | '_' | '?' | '=')
+}
+
+/// Validates a Terrane disclosure domain (`public` or `private/<name>`,
+/// matching `Terrane.Format.Keys`).
+#[must_use]
+pub fn valid_terrane_domain(domain: &str) -> bool {
+    if domain == "public" {
+        return true;
+    }
+    if let Some(rest) = domain.strip_prefix("private/") {
+        return valid_name(rest);
+    }
+    false
+}
+
+/// Validates a Terrane ref name or commit digest (`Sandbox.Spec.validTerraneRef`).
+#[must_use]
+pub fn valid_terrane_ref(reference: &str) -> bool {
+    !reference.is_empty()
+        && reference
+            .chars()
+            .all(|ch| (33..=126).contains(&(ch as u32)))
+        && valid_path(&format!("/{reference}"))
+}
+
+/// Validates an optional clean relative subpath (`Sandbox.Spec.validSubpath`).
+#[must_use]
+pub fn valid_subpath(subpath: &str) -> bool {
+    subpath.is_empty() || valid_terrane_ref(subpath)
 }
 
 /// Validates a top-level `/nix/store/<name>` store path.
@@ -574,6 +596,22 @@ impl Spec {
                         out.push(Problem::ExportWritable(att.name.clone()));
                     }
                 }
+                AttachSource::Terrane {
+                    reference,
+                    domain,
+                    subpath,
+                    ..
+                } => {
+                    if !valid_terrane_ref(reference)
+                        || !valid_terrane_domain(domain)
+                        || !valid_subpath(subpath)
+                    {
+                        out.push(Problem::AttachmentTerrane(att.name.clone()));
+                    }
+                    if att.write {
+                        out.push(Problem::TerraneWritable(att.name.clone()));
+                    }
+                }
             }
         }
         if !all_distinct(self.attachments.iter().map(|a| a.name.as_str())) {
@@ -652,12 +690,6 @@ impl Spec {
             .ok_or_else(|| field_err("limits", "missing"))?;
         let limits_obj = as_object(limits_val, "limits")?;
 
-        let store = match get_opt_str(obj, "store")? {
-            None | Some("closure") => StoreMode::Closure,
-            Some("open") => StoreMode::Open,
-            Some(other) => return Err(field_err("store", &format!("unknown store mode {other}"))),
-        };
-
         let network = match obj.get("network") {
             Some(net_val) if !net_val.is_null() => Network::from_json(net_val)?,
             _ => Network::default(),
@@ -667,7 +699,6 @@ impl Spec {
             version: get_u64(obj, "version")?,
             name: get_str(obj, "name")?.to_string(),
             base: get_str(obj, "base")?.to_string(),
-            store,
             roots: get_str_list(obj, "roots")?,
             limits: Limits {
                 memory: get_u64(limits_obj, "memory")?,
@@ -710,7 +741,6 @@ impl Spec {
         obj.insert("version".to_string(), Value::from(self.version));
         obj.insert("name".to_string(), Value::from(self.name.clone()));
         obj.insert("base".to_string(), Value::from(self.base.clone()));
-        obj.insert("store".to_string(), Value::from(self.store.as_str()));
         obj.insert("roots".to_string(), Value::from(self.roots.clone()));
         obj.insert(
             "limits".to_string(),
@@ -890,6 +920,20 @@ impl Attachment {
                 exporter: get_u64(exp_obj, "sandbox")?,
                 name: get_str(exp_obj, "name")?.to_string(),
             }
+        } else if let Some(terrane_val) = obj.get("terrane") {
+            let reference = terrane_val
+                .as_str()
+                .ok_or_else(|| field_err("terrane", "expected string"))?
+                .to_string();
+            let domain = get_opt_str(obj, "domain")?.unwrap_or("public").to_string();
+            let subpath = get_opt_str(obj, "subpath")?.unwrap_or("").to_string();
+            let follow = get_bool_or(obj, "follow", false)?;
+            AttachSource::Terrane {
+                reference,
+                domain,
+                subpath,
+                follow,
+            }
         } else {
             AttachSource::Host(get_str(obj, "host")?.to_string())
         };
@@ -915,6 +959,21 @@ impl Attachment {
                     "export".to_string(),
                     serde_json::json!({"sandbox": exporter, "name": name}),
                 );
+            }
+            AttachSource::Terrane {
+                reference,
+                domain,
+                subpath,
+                follow,
+            } => {
+                obj.insert("terrane".to_string(), Value::from(reference.clone()));
+                obj.insert("domain".to_string(), Value::from(domain.clone()));
+                if !subpath.is_empty() {
+                    obj.insert("subpath".to_string(), Value::from(subpath.clone()));
+                }
+                if *follow {
+                    obj.insert("follow".to_string(), Value::from(true));
+                }
             }
         }
         obj.insert("write".to_string(), Value::from(self.write));

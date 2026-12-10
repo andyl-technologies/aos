@@ -40,25 +40,35 @@
     publishLow = cfg.publishLow;
     publishHigh = cfg.publishHigh;
     init = "${pkgs.aos-sandbox.passthru.initBinary}";
+    terrane = {
+      enabled = cfg.terrane.enable;
+      store = cfg.terrane.storeLocation;
+      ipcDir = cfg.terrane.ipcDir;
+      domains = cfg.terrane.domains;
+      issuers = cfg.terrane.issuers;
+    };
   };
 
-  helperPath = lib.concatStringsSep ":" [
-    "${pkgs.aos-sandbox}/libexec/aos-sandbox"
-    "${pkgs.util-linux}/bin"
-    "${pkgs.util-linux}/sbin"
-    "${pkgs.xfsprogs}/bin"
-    "${pkgs.xfsprogs}/sbin"
-    "${pkgs.nftables}/sbin"
-    "${pkgs.nftables}/bin"
-    "${pkgs.conntrack-tools}/sbin"
-    "${pkgs.conntrack-tools}/bin"
-    "${pkgs.iproute2}/sbin"
-    "${pkgs.iproute2}/bin"
-    "${pkgs.kmod}/sbin"
-    "${pkgs.coreutils}/bin"
-    "${pkgs.nix}/bin"
-    "${pkgs.systemd}/bin"
-  ];
+  helperPath = lib.concatStringsSep ":" (
+    [
+      "${pkgs.aos-sandbox}/libexec/aos-sandbox"
+      "${pkgs.util-linux}/bin"
+      "${pkgs.util-linux}/sbin"
+      "${pkgs.xfsprogs}/bin"
+      "${pkgs.xfsprogs}/sbin"
+      "${pkgs.nftables}/sbin"
+      "${pkgs.nftables}/bin"
+      "${pkgs.conntrack-tools}/sbin"
+      "${pkgs.conntrack-tools}/bin"
+      "${pkgs.iproute2}/sbin"
+      "${pkgs.iproute2}/bin"
+      "${pkgs.kmod}/sbin"
+      "${pkgs.coreutils}/bin"
+      "${pkgs.nix}/bin"
+      "${pkgs.systemd}/bin"
+    ]
+    ++ lib.optional cfg.terrane.enable "${pkgs.terrane}/bin"
+  );
 
   gatewayScript = builtins.toFile "aos-sbx-gateway.sh" ''
     set -eu
@@ -89,6 +99,195 @@
     path = ./_sandbox-host-network-policy.nix;
     name = "aos-sandbox-host-network-policy.nix";
   };
+
+  enabledSandboxes = lib.filterAttrs (_: sbx: sbx.enable) cfg.sandboxes;
+
+  renderSandboxReconcileBlock = name: sbx: let
+    inlineConfig = lib.optional (sbx.configuration != null) "${pkgs.writeTextFile {
+      name = "aos-sandbox-${name}-configuration";
+      text = sbx.configuration;
+      destination = "/${name}.nix";
+    }}/${name}.nix";
+    allConfigFiles = (map toString sbx.configFiles) ++ inlineConfig;
+    commonArgs =
+      [
+        "--image"
+        sbx.image
+        "--memory"
+        (toString sbx.memory)
+        "--cpu"
+        (toString sbx.cpu)
+        "--tasks"
+        (toString sbx.tasks)
+        "--disk"
+        (toString sbx.disk)
+        "--dns"
+        (
+          if sbx.dns
+          then "on"
+          else "off"
+        )
+        "--fuse"
+        (
+          if sbx.fuse
+          then "on"
+          else "off"
+        )
+        "--workdir"
+        sbx.workdir
+      ]
+      ++ lib.concatMap (r: ["--root" (toString r)]) sbx.roots
+      ++ lib.concatMap (rule: ["--allow" rule]) sbx.allow
+      ++ lib.concatMap (pub: ["--publish" pub]) sbx.publish
+      ++ lib.concatMap (k: ["--env" "${k}=${sbx.env.${k}}"]) (builtins.attrNames sbx.env)
+      ++ lib.concatMap (f: ["--config" (toString f)]) allConfigFiles;
+    quotedArgs = lib.concatMapStringsSep " " lib.escapeShellArg commonArgs;
+  in ''
+    reconcile_sandbox ${lib.escapeShellArg name} ${
+      if sbx.autoStart
+      then "1"
+      else "0"
+    } ${quotedArgs}
+  '';
+
+  reconcileScript =
+    if enabledSandboxes == {}
+    then "/var/empty"
+    else "${pkgs.writeTextFile {
+      name = "aos-sandbox-reconcile";
+      destination = "/aos-sandbox-reconcile.sh";
+      executable = true;
+      text = ''
+        #!${pkgs.bash}/bin/bash
+        set -euo pipefail
+
+        sbx_bin="${pkgs.aos-sandbox}/bin/aos-sandbox"
+        jq_bin="${pkgs.jq}/bin/jq"
+
+        reconcile_sandbox() {
+          local name="$1"
+          local auto_start="$2"
+          shift 2
+
+          local existing_phase
+          existing_phase="$("$sbx_bin" list --json | "$jq_bin" -r --arg name "$name" '.sandboxes[] | select(.name == $name and .owner == 0) | .phase' | "${pkgs.coreutils}/bin/head" -n 1 || true)"
+
+          if [ -z "$existing_phase" ]; then
+            "$sbx_bin" create "$name" "$@"
+            existing_phase="stopped"
+          elif [ "$existing_phase" = "stopped" ]; then
+            "$sbx_bin" configure "$name" "$@"
+          fi
+
+          if [ "$auto_start" = "1" ] && [ "$existing_phase" != "running" ]; then
+            "$sbx_bin" start "$name"
+          fi
+        }
+
+        ${lib.concatStringsSep "\n" (lib.mapAttrsToList renderSandboxReconcileBlock enabledSandboxes)}
+      '';
+    }}/aos-sandbox-reconcile.sh";
+
+  sandboxSubmodule = lib.types.submodule ({name, ...}: {
+    options = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Whether to reconcile this declarative sandbox on host activation.";
+      };
+
+      autoStart = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Whether to start this sandbox automatically once reconciled.";
+      };
+
+      image = lib.mkOption {
+        type = lib.types.str;
+        default = "${pkgs.aos-sandbox-base-image}";
+        defaultText = lib.literalExpression ''"''${pkgs.aos-sandbox-base-image}"'';
+        description = "Approved base image store path for this sandbox.";
+      };
+
+      memory = lib.mkOption {
+        type = lib.types.int;
+        default = 536870912;
+        description = "Memory limit in bytes (default 512 MiB).";
+      };
+
+      cpu = lib.mkOption {
+        type = lib.types.int;
+        default = 200;
+        description = "CPU quota percentage (100 = 1 vCPU).";
+      };
+
+      tasks = lib.mkOption {
+        type = lib.types.int;
+        default = 256;
+        description = "Maximum process/thread count inside the sandbox.";
+      };
+
+      disk = lib.mkOption {
+        type = lib.types.int;
+        default = 536870912;
+        description = "XFS project disk quota in bytes (default 512 MiB).";
+      };
+
+      dns = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Whether the sandbox may query the host sandbox DNS stub resolver.";
+      };
+
+      fuse = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Whether to expose /dev/fuse inside the sandbox.";
+      };
+
+      allow = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Egress allow rules in `aos sandbox` syntax (`DEST[:PORT][/tcp|/udp]`).";
+      };
+
+      publish = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Published port rules (`[HOSTADDR:]HOSTPORT:SANDBOXPORT`).";
+      };
+
+      roots = lib.mkOption {
+        type = lib.types.listOf (lib.types.either lib.types.package lib.types.str);
+        default = [];
+        description = "Additional Nix store roots mounted read-only into the sandbox store.";
+      };
+
+      workdir = lib.mkOption {
+        type = lib.types.str;
+        default = "/work";
+        description = "Default working directory for commands executed in the sandbox.";
+      };
+
+      env = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = {};
+        description = "Default environment variables passed into sandbox sessions.";
+      };
+
+      configFiles = lib.mkOption {
+        type = lib.types.listOf (lib.types.either lib.types.path lib.types.str);
+        default = [];
+        description = "Host Nix configuration module files layered into `/run/host/config` and activated via `apm config apply`.";
+      };
+
+      configuration = lib.mkOption {
+        type = lib.types.nullOr lib.types.lines;
+        default = null;
+        description = "Optional inline AOS Nix module text layered into `/run/host/config` on boot.";
+      };
+    };
+  });
 in {
   options.aos.sandbox = {
     enable = lib.mkOption {
@@ -184,7 +383,7 @@ in {
     images = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = ["${pkgs.aos-sandbox-base-image}"];
-      description = "Approved EROFS base image store paths.";
+      description = "Approved read-only base image directory store paths.";
     };
 
     attachRoots = lib.mkOption {
@@ -252,6 +451,57 @@ in {
       default = [];
       description = "Extra arguments passed to the sandbox gateway dnsmasq stub resolver.";
     };
+
+    terrane = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = (options.aos ? terrane) && config.aos.terrane.enable;
+        defaultText = lib.literalExpression "config.aos.terrane.enable";
+        description = "Enable native Terrane tree attachments, workspace seeding, and sandbox exports. Automatically defaults to true when `aos.terrane.enable` is enabled.";
+      };
+
+      storeLocation = lib.mkOption {
+        type = lib.types.str;
+        default =
+          if (options.aos ? terrane)
+          then config.aos.terrane.storeLocation
+          else "file:///var/lib/terrane/store";
+        defaultText = lib.literalExpression "config.aos.terrane.storeLocation";
+        description = "Home Terrane store URL used by `aos-sandboxd` and `aos-sbx-bind`.";
+      };
+
+      ipcDir = lib.mkOption {
+        type = lib.types.str;
+        default =
+          if (options.aos ? terrane)
+          then config.aos.terrane.ipcDir
+          else "/run/terrane";
+        defaultText = lib.literalExpression "config.aos.terrane.ipcDir";
+        description = "Unix-domain socket directory for host Terrane cache and sealer daemons.";
+      };
+
+      domains = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = ["public"];
+        description = "Disclosure domains sandboxes are permitted to read from and publish into (`public` or `private/<name>`).";
+      };
+
+      issuers = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default =
+          if (options.aos ? terrane)
+          then config.aos.terrane.issuers
+          else [];
+        defaultText = lib.literalExpression "config.aos.terrane.issuers";
+        description = "Trusted 64-hex Ed25519 issuer public keys permitted to sign Terrane commits read by sandboxes.";
+      };
+    };
+
+    sandboxes = lib.mkOption {
+      type = lib.types.attrsOf sandboxSubmodule;
+      default = {};
+      description = "Declarative host-managed sandboxes reconciled on activation via `aos-sandbox-reconcile.service`.";
+    };
   };
 
   config = lib.mkIf cfg.enable (lib.mkMerge [
@@ -282,24 +532,34 @@ in {
           assertion = cfg.publishLow >= 1024 && cfg.publishLow <= cfg.publishHigh && cfg.publishHigh <= 65535;
           message = "aos.sandbox.publishLow..publishHigh must lie within 1024..65535";
         }
+        {
+          assertion = !cfg.terrane.enable || (cfg.terrane.storeLocation != "" && builtins.length cfg.terrane.domains > 0);
+          message = "aos.sandbox.terrane requires a non-empty storeLocation and at least one permitted disclosure domain";
+        }
+        {
+          assertion = builtins.all (sbx: builtins.elem sbx.image cfg.images) (builtins.attrValues enabledSandboxes);
+          message = "every declarative aos.sandbox.sandboxes.<name>.image must be listed in aos.sandbox.images";
+        }
       ];
 
-      environment.systemPackages = [
-        pkgs.aos-sandbox
-        pkgs.conntrack-tools
-        pkgs.dnsmasq
-        pkgs.erofs-utils
-        pkgs.iproute2
-        pkgs.kmod
-        pkgs.nftables
-        pkgs.xfsprogs
-      ];
+      environment.systemPackages =
+        [
+          pkgs.aos-sandbox
+          pkgs.conntrack-tools
+          pkgs.dnsmasq
+          pkgs.iproute2
+          pkgs.kmod
+          pkgs.nftables
+          pkgs.xfsprogs
+        ]
+        ++ lib.optional cfg.terrane.enable pkgs.terrane;
 
       aos.users.groups.${cfg.usersGroup} = {
         gid = lib.mkDefault cfg.usersGid;
       };
       aos.users.groups.${cfg.adminsGroup} = {
         gid = lib.mkDefault cfg.adminsGid;
+        members = lib.mkIf (enabledSandboxes != {}) ["root"];
       };
 
       # Host sysctls required by `Confine.hostSysctls`. Write both the native
@@ -423,13 +683,18 @@ in {
       systemd.services."aos-sandboxd" = {
         description = "AOS local sandbox daemon";
         wantedBy = ["multi-user.target"];
-        after = [
-          "local-fs.target"
-          "aos-sbx-gateway.service"
-          "aos-sbx-dns.service"
-          "systemd-journald@aos-audit.socket"
-          "systemd-journald@aos-sandbox.socket"
-        ];
+        after =
+          [
+            "local-fs.target"
+            "aos-sbx-gateway.service"
+            "aos-sbx-dns.service"
+            "systemd-journald@aos-audit.socket"
+            "systemd-journald@aos-sandbox.socket"
+          ]
+          ++ lib.optionals cfg.terrane.enable [
+            "terrane-cached.service"
+            "terraned.service"
+          ];
         wants = [
           "aos-sbx-gateway.service"
           "aos-sbx-dns.service"
@@ -443,7 +708,6 @@ in {
           AOS_SANDBOX_HELPER_PATH = helperPath;
           AOS_SANDBOX_NSPAWN = "${pkgs.systemd}/bin/systemd-nspawn";
           AOS_SANDBOX_SOCKET_PROXYD = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd";
-          AOS_SANDBOX_NIX_PROXY_USER = "nobody";
           PATH = helperPath;
         };
         serviceConfig = {
@@ -454,5 +718,29 @@ in {
         };
       };
     }
+    (lib.mkIf (enabledSandboxes != {}) {
+      systemd.services."aos-sandbox-reconcile" = {
+        description = "Reconcile declarative AOS local sandboxes";
+        wantedBy = ["multi-user.target"];
+        after = [
+          "local-fs.target"
+          "aos-sandboxd.socket"
+          "aos-sandboxd.service"
+        ];
+        requires = [
+          "aos-sandboxd.socket"
+          "aos-sandboxd.service"
+        ];
+        unitConfig = {
+          ConditionPathIsDirectory = "/var/lib/aos-sandbox";
+        };
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          TimeoutStartSec = "10min";
+          ExecStart = "${pkgs.bash}/bin/bash ${reconcileScript}";
+        };
+      };
+    })
   ]);
 }

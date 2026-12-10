@@ -133,6 +133,23 @@ fn cmd_run(id: u64, job: &Value) -> Result<(), (i32, String)> {
                 _ => Err((1, "invalid reply from sandbox PID 1".to_string())),
             }
         }
+        "sessions" => {
+            use std::io::Read;
+            let (out_r, out_w) =
+                create_pipe().map_err(|e| (1, format!("pipe sessions out: {e}")))?;
+            send_msg_with_fds(init_sock.as_fd(), &payload, &[out_w.as_raw_fd()])
+                .map_err(|e| (1, format!("send sessions: {e}")))?;
+            drop(out_w);
+            let mut reply_buf = [0u8; 16];
+            let _ = recv_msg_with_fds(init_sock.as_fd(), &mut reply_buf, 0);
+            let mut body = String::new();
+            let mut reader = File::from(out_r);
+            reader
+                .read_to_string(&mut body)
+                .map_err(|e| (1, format!("read sessions listing: {e}")))?;
+            print!("{body}");
+            Ok(())
+        }
         "jobs" | "logs" => {
             let (out_r, out_w) = create_pipe().map_err(|e| (1, format!("pipe job out: {e}")))?;
             send_msg_with_fds(init_sock.as_fd(), &payload, &[out_w.as_raw_fd()])

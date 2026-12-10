@@ -7,7 +7,9 @@ Sandboxes serve development shells, builds, CI jobs, and automation through
 one CLI.
 
 The design is specified as a Lean model, which
-[Formal model](formal-model.md) describes. The model is the reference an
+[Formal model](formal-model.md) describes. Native integration with Terrane
+content-addressed trees is described in
+[Terrane integration](terrane-integration.md). The model is the reference an
 implementation is built from: it fixes every schema, path, unit property,
 `systemd-nspawn` argument, firewall rule, wire message, command-line form,
 helper invocation, and daemon procedure, and proves the properties below.
@@ -41,14 +43,13 @@ host owns.
 | --- | --- |
 | `aos-sandbox` | Unprivileged CLI. Speaks only the daemon socket; copies a command's bytes and forwards ports itself. |
 | `aos-sandboxd` | Socket-activated root daemon. Identifies clients with `SO_PEERCRED`, authorizes, serializes requests per sandbox with `flock`, writes specs, drives systemd, and writes the audit record. |
-| `aos-sbx-rootfs` | Mounts the EROFS base image under an overlay whose upper layer sits on XFS with a per-sandbox project quota, the workspace, and cache layers; reflink-copies for snapshots, restores, and forks. |
+| `aos-sbx-rootfs` | Mounts the read-only base rootfs directory under an overlay whose upper layer sits on XFS with a per-sandbox project quota, the workspace, and cache layers; reflink-copies for snapshots, restores, and forks. |
 | `aos-sbx-tree` | Unpacks a workspace seed and copies an export. |
 | `aos-sbx-net` | Creates the network namespace and interface and writes the sandbox's filter chain. |
-| `aos-sbx-store` | Registers GC roots and keeps the sandbox's store mounts equal to the closure of its roots. |
+| `aos-sbx-store` | Registers host GC roots, mounts the sandbox's writable XFS-quota `/nix/store` and `/nix/var`, and keeps lower read-only closure mounts equal to its roots. |
 | `aos-sbx-bind` | Opens attachment sources as the owner and keeps the attachment mounts equal to the spec. |
-| `aos-sbx-nixproxy` | Filters the sandbox's Nix daemon socket and registers realized paths before replying. |
 | `aos-sbx-exec` | Hands a command request and fresh pipe ends to a sandbox's PID 1. |
-| `aos-sbx-init` | PID 1 inside a sandbox. Installs the seccomp filter, then starts every command. |
+| `aos-sbx-init` | Confined seccomp trampoline and command/PTY agent inside a sandbox: installs the seccomp filter first, forks the exec agent into `/sys/fs/cgroup/aos-agent.scope`, runs Phase-1 native container setup, and hands PID 1 to guest `/lib/systemd/systemd`. |
 
 ## Confinement
 
@@ -279,11 +280,13 @@ record.
 
 ## The sandbox store
 
-Each sandbox's `/nix/store` is a slave bind of a host staging directory
-holding one read-only bind mount per visible store path. The host changes the
-staging directory, and mount propagation applies each change inside the
-running sandbox. The sandbox records *roots*; its visible store is the
-closure of those roots.
+Each sandbox has its own writable, XFS-quota-charged `/nix/store` and `/nix/var`
+mounted directly on the sandbox root with `MS_SHARED` mount propagation, plus
+one read-only bind mount per visible host closure path underneath it. The host
+changes those closure mounts in `aos-sbx-store`, and mount propagation applies
+each change inside the running sandbox. The sandbox records *roots*; its
+visible lower store is the closure of those roots, seeded into its local
+`/nix/var/nix/db/db.sqlite`.
 
 Three decisions follow from the model's theorems:
 
@@ -291,27 +294,77 @@ Three decisions follow from the model's theorems:
   not enough, because each mount is visible as soon as it is made. Mounts go
   dependency-first and unmounts referrer-first, so no state a process can
   observe exposes a path without its references.
-- **Realizing and rooting are one operation.** The helper registers a root
-  through the Nix daemon's realization, which holds a temporary root while it
-  builds or substitutes. Realizing first and rooting afterwards would let the
-  garbage collector delete the path in between.
+- **Realizing and rooting are one operation.** When adding a root from the
+  host, the helper registers it through the Nix daemon's realization, which
+  holds a temporary root while it builds or substitutes. Realizing first and
+  rooting afterwards would let the garbage collector delete the path in
+  between.
 - **Impossible orders fail closed.** The planner refuses a graph with a
   reference cycle between distinct paths rather than mount a path before its
   dependency. A Nix store cannot contain such a cycle, and the model proves
   the planner always succeeds on any store without one.
 
-In closure mode, builds inside a sandbox go through `aos-sbx-nixproxy`, which
-forwards ordinary daemon requests and adds each realized path to the
-sandbox's roots before it replies. It refuses requests that change
-daemon-wide state and requests that carry a trusted build setting, and it
-connects to the host daemon as an untrusted user, so a build submitted from a
-sandbox never runs with extra host paths exposed.
+The host `nix-daemon` socket is never exposed inside a sandbox (proved
+unconditionally by `Sandbox.Unit.argv_no_host_nix_daemon`). All builds run
+inside the sandbox's own cgroup, XFS project quota, and network namespace,
+writing only to the sandbox-local store. Artifacts meant to outlive the sandbox
+are published explicitly to Terrane or immutable exports.
 
-An open mode instead shows the whole host store read-only. The proxy still
-serves the daemon socket in open mode and registers each realized path as a
-root, although it mounts nothing. A build's result links live inside the
-sandbox where the host's garbage collector cannot see them, so without those
-roots it would delete the outputs from under the sandbox.
+## Native AOS abilities and APM runtime
+
+`pkgs.aos-sandbox-base-image` is evaluated through the same `lib.evalPackageModules`
+and native container deployment pipeline (`aos.initSystem.container = true`, profile
+scope `["profile" "/var/lib/profiles/per-user/root"]`) used by AOS OCI containers.
+It ships D-Bus, `apm`, `aos-package-runtime`, `aos-configuration-provider`,
+`aos-filesystem-provider`, `aos-init-provider`, `aos-host-policy`, and
+`systemd.handlers` in its authenticated deployment bundle at
+`/usr/lib/aos-container/native-deployment`.
+
+Boot follows AOS's two-phase container activation contract:
+
+1. Before `execve("/lib/systemd/systemd")`, `aos-sbx-init` runs
+   `/usr/lib/aos-container/setup --setup-only` synchronously to materialize
+   Phase-1 installation effects (bootstrap units for `dbus.service`,
+   `aos-container-startup.service`, and `multi-user.target`) and record the
+   PID 1 start time in `/nix/var/nix/.aos-container-ready`. Because `execve`
+   preserves PID 1's kernel start time, the readiness marker matches guest
+   `systemd` across the handoff.
+2. Guest `systemd` starts `dbus.service` and `aos-container-startup.service`,
+   which runs Phase-2 complete activation and publishes
+   `/run/aos/container-service-ready` before `multi-user.target` signals
+   `sd_notify(READY=1)` to `systemd-nspawn`.
+
+Inside a running sandbox, `AOS_RUNTIME=container` is set by default for `exec`,
+`shell`, and systemd units, so live `apm config add/apply/rollback`, `apm switch`,
+and `apm install` operate identically to containerized and bare-metal AOS while
+staying confined to the sandbox's writable overlay, local Nix store, and user
+namespace. Host-only abilities (EROFS `/etc`, kernel modules/sysctls, host
+`nftables`, `networkd`/`resolved`, host `nix-store-provider`, EFI boot commit,
+and TPM attestation) remain disabled via `aos.initSystem.container = true`.
+
+### First-boot `--config` layering and declarative host sandboxes
+
+- **Host staging (`Item::Config`)**: `aos sandbox create` and `aos sandbox configure`
+  accept repeatable `--config <path.nix>` flags. The unprivileged CLI reads each
+  module with the caller's credentials and sends normalized `00-host-NN-<stem>.nix`
+  entries to `aos-sandboxd`, which validates and atomically writes them under
+  `/var/lib/aos-sandbox/sandboxes/<id>/config/`. When non-empty, `aos-sandboxd`
+  passes `--bind-ro=...:/run/host/config` to `systemd-nspawn`.
+- **Guest convergence (`aos-sandbox-config.service`)**: ordered
+  `After=aos-container-startup.service dbus.service` and `Before=multi-user.target`
+  with `ConditionDirectoryNotEmpty=/run/host/config`. It hashes sorted
+  `/run/host/config/*.nix`, skips evaluation immediately when the digest matches
+  `/var/lib/apm/sandbox-config-adopted.sha256`, and otherwise syncs only
+  `00-host-*.nix` entries in `/var/lib/aos/config/modules.d` (preserving
+  interactive runtime modules added inside the sandbox) and runs
+  `apm config apply`. Because `systemd-nspawn` uses `--notify-ready=yes`,
+  `aos sandbox start` blocks until first-boot configuration has converged.
+- **Declarative host sandboxes**: `aos.sandbox.sandboxes.<name>` in
+  `modules/services/sandbox.nix` generates an idempotent
+  `aos-sandbox-reconcile.service` oneshot unit (gated on
+  `ConditionPathIsDirectory=/var/lib/aos-sandbox`) that creates, configures, and
+  optionally starts host-declared sandboxes with their Nix `configFiles`,
+  inline `configuration`, and store `roots`.
 
 ## Not built
 
@@ -322,5 +375,5 @@ roots it would delete the outputs from under the sandbox.
 - **Hostname network rules.** Shared addresses admit unrelated sites, and the
   name's owner chooses where it points.
 - **Tokens, expiring grants, projects, and cross-owner exports.**
-- **A private store mode**, which would depend on an experimental Nix store
-  type.
+- **Host Nix daemon proxying.** Guest builds execute inside the sandbox rather
+  than escaping to the host `nix-daemon`.

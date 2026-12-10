@@ -154,6 +154,60 @@ pub fn lookup_uid_by_name(name: &str) -> io::Result<u32> {
     Ok(pwd.pw_uid)
 }
 
+/// Resolves a host UID to its login username via `getpwuid_r`.
+#[must_use]
+pub fn lookup_username(uid: u32) -> Option<String> {
+    let mut buf = vec![0i8; 16_384];
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+
+    // SAFETY: Valid buffers passed to POSIX `getpwuid_r`.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &raw mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return None;
+    }
+    // SAFETY: `result` is non-null, so `pwd` is initialized and `pw_name` points into `buf`.
+    let pwd = unsafe { pwd.assume_init() };
+    // SAFETY: `pw_name` is a NUL-terminated string inside `buf`.
+    let name = unsafe { CStr::from_ptr(pwd.pw_name) };
+    Some(name.to_string_lossy().into_owned())
+}
+
+/// Resolves a host GID to its group name via `getgrgid_r`.
+#[must_use]
+pub fn lookup_groupname(gid: u32) -> Option<String> {
+    let mut buf = vec![0i8; 16_384];
+    let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
+    let mut result: *mut libc::group = std::ptr::null_mut();
+
+    // SAFETY: Valid buffers passed to POSIX `getgrgid_r`.
+    let rc = unsafe {
+        libc::getgrgid_r(
+            gid,
+            grp.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &raw mut result,
+        )
+    };
+    if rc != 0 || result.is_null() {
+        return None;
+    }
+    // SAFETY: `result` is non-null, so `grp` is initialized and `gr_name` points into `buf`.
+    let grp = unsafe { grp.assume_init() };
+    // SAFETY: `gr_name` is a NUL-terminated string inside `buf`.
+    let name = unsafe { CStr::from_ptr(grp.gr_name) };
+    Some(name.to_string_lossy().into_owned())
+}
+
 /// Resolves a group name to its GID via `getgrnam_r`.
 ///
 /// # Errors

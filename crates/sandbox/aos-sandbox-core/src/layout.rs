@@ -53,6 +53,8 @@ pub enum Item<'a> {
     Work,
     /// Indirect Nix GC root symlinks.
     GcRoots,
+    /// Host-layered Nix configuration modules bind-mounted read-only at `/run/host/config`.
+    Config,
     /// Named snapshot directory.
     Snapshot(&'a str),
     /// Named immutable export directory.
@@ -74,6 +76,7 @@ impl Item<'_> {
             Self::OverlayWork => "overlay-work".to_string(),
             Self::Work => "work".to_string(),
             Self::GcRoots => "gcroots".to_string(),
+            Self::Config => "config".to_string(),
             Self::Snapshot(name) => format!("snapshots/{name}"),
             Self::Exported(name) => format!("exports/{name}"),
             Self::Cache(index) => format!("caches/{index}"),
@@ -92,14 +95,12 @@ impl Item<'_> {
 pub enum Runtime<'a> {
     /// Mounted overlay root passed to `systemd-nspawn --directory=`.
     Root,
-    /// Shared staging directory for store bind mounts.
+    /// Shared staging mount for the sandbox's writable XFS-quota `/nix/store` and lower closure submounts.
     Store,
     /// Shared staging directory for attachment mounts.
     Mnt,
     /// PID 1 command `SOCK_SEQPACKET` socket (host-only, mode `0600`).
     ExecSocket,
-    /// Per-sandbox Nix daemon proxy Unix socket.
-    NixSocket,
     /// Directory holding staged secrets during start.
     Secrets,
     /// Single staged secret file.
@@ -121,7 +122,6 @@ impl Runtime<'_> {
             Self::Store => "store".to_string(),
             Self::Mnt => "mnt".to_string(),
             Self::ExecSocket => "exec.sock".to_string(),
-            Self::NixSocket => "nix.sock".to_string(),
             Self::Secrets => "secrets".to_string(),
             Self::Secret(name) => format!("secrets/{name}"),
             Self::Sockets => "sockets".to_string(),
@@ -195,12 +195,6 @@ pub fn publish_unit(id: u64, index: usize) -> String {
 #[must_use]
 pub fn socket_unit(id: u64, name: &str) -> String {
     format!("aos-sandbox-{id}-sock-{name}")
-}
-
-/// Systemd service unit name for sandbox `id`'s Nix proxy.
-#[must_use]
-pub fn proxy_unit(id: u64) -> String {
-    format!("aos-sandbox-{id}-nix.service")
 }
 
 /// Host veth interface name for sandbox `id`.

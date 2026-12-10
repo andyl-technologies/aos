@@ -15,9 +15,8 @@
 //!   properties, and `systemd-nspawn` argument rendering.
 //! - [`firewall`]: nftables script generation, packet evaluation, and ordered
 //!   chain/link/flow transitions.
-//! - [`store_plan`], [`attach`], [`tree`], and [`nix_proxy`]: dependency-ordered
-//!   store mount planning, attachment reconciliation, sanitized tree copying,
-//!   and Nix worker-protocol classification.
+//! - [`store_plan`], [`attach`], and [`tree`]: dependency-ordered
+//!   store mount planning, attachment reconciliation, and sanitized tree copying.
 //! - [`wire`], [`cli`], [`init_proto`], [`activation`], [`helpers`], [`daemon`],
 //!   and [`report`]: length-prefixed JSON framing, command-line parsing, PID 1
 //!   protocol, activation ordering, helper contracts, daemon procedures, and
@@ -37,7 +36,6 @@ pub mod host_policy;
 pub mod init_proto;
 pub mod layout;
 pub mod lifecycle;
-pub mod nix_proxy;
 pub mod report;
 pub mod spec;
 pub mod store_plan;

@@ -255,10 +255,10 @@ pub enum ValueKind {
     Phase,
     /// `on` or `off`.
     Switch,
-    /// `closure` or `open`.
-    StoreMode,
     /// Signal number (`1..=64`) or POSIX signal name (`TERM`, `SIGKILL`, ...).
     Signal,
+    /// Guest user or group name or numeric ID.
+    User,
     /// Any string.
     Free,
 }
@@ -313,8 +313,8 @@ pub fn accepts(kind: ValueKind, raw: &str) -> bool {
         },
         ValueKind::Phase => matches!(raw, "stopped" | "running" | "frozen" | "removed"),
         ValueKind::Switch => matches!(raw, "on" | "off"),
-        ValueKind::StoreMode => matches!(raw, "closure" | "open"),
         ValueKind::Signal => parse_signal(raw).is_some(),
+        ValueKind::User => valid_name(raw) || parse_number(raw).is_some(),
         ValueKind::Free => true,
     }
 }
@@ -371,8 +371,8 @@ const fn flag_switch(long: &'static str) -> FlagDef {
 
 const CONFIGURE_FLAGS: &[FlagDef] = &[
     flag_one("image", ValueKind::StorePath),
-    flag_one("store", ValueKind::StoreMode),
     flag_many("root", ValueKind::StorePath),
+    flag_many("config", ValueKind::Path),
     flag_one("memory", ValueKind::Size),
     flag_one("cpu", ValueKind::Number),
     flag_one("tasks", ValueKind::Number),
@@ -395,8 +395,8 @@ const CONFIGURE_FLAGS: &[FlagDef] = &[
 
 const CREATE_FLAGS: &[FlagDef] = &[
     flag_one("image", ValueKind::StorePath),
-    flag_one("store", ValueKind::StoreMode),
     flag_many("root", ValueKind::StorePath),
+    flag_many("config", ValueKind::Path),
     flag_one("memory", ValueKind::Size),
     flag_one("cpu", ValueKind::Number),
     flag_one("tasks", ValueKind::Number),
@@ -416,6 +416,8 @@ const CREATE_FLAGS: &[FlagDef] = &[
     flag_one("seed", ValueKind::Path),
     flag_one("seed-export", ValueKind::ExportRef),
     flag_one("seed-git", ValueKind::Path),
+    flag_one("seed-terrane", ValueKind::Free),
+    flag_one("terrane-domain", ValueKind::Free),
     flag_one("spec", ValueKind::Path),
     flag_one("profile", ValueKind::Free),
     flag_many("share", ValueKind::Grant),
@@ -433,10 +435,11 @@ const RUN_FLAGS: &[FlagDef] = &[
     flag_one("stderr-limit", ValueKind::Size),
     flag_one("timeout", ValueKind::Number),
     flag_one("shell", ValueKind::Free),
-    flag_one("user", ValueKind::Number),
-    flag_one("group", ValueKind::Number),
+    flag_one("user", ValueKind::User),
+    flag_one("group", ValueKind::User),
     flag_one("workdir", ValueKind::Free),
     flag_many("env", ValueKind::Assign),
+    flag_switch("start"),
 ];
 
 const BOX_ARG: (&str, ValueKind) = ("sandbox", ValueKind::Sandbox);
@@ -590,10 +593,20 @@ pub const COMMANDS: &[CommandDef] = &[
         args: &[BOX_ARG],
         rest: false,
         flags: &[
-            flag_one("user", ValueKind::Number),
+            flag_one("user", ValueKind::User),
+            flag_one("group", ValueKind::User),
             flag_one("workdir", ValueKind::Free),
+            flag_many("env", ValueKind::Assign),
+            flag_switch("start"),
         ],
         sends: "exec",
+    },
+    CommandDef {
+        words: &["sessions"],
+        args: &[BOX_ARG],
+        rest: false,
+        flags: &[flag_switch("json")],
+        sends: "sessions",
     },
     CommandDef {
         words: &["forward"],
@@ -699,6 +712,10 @@ pub const COMMANDS: &[CommandDef] = &[
             flag_switch("replace"),
             flag_switch("export"),
             flag_switch("noexec"),
+            flag_switch("terrane"),
+            flag_one("domain", ValueKind::Free),
+            flag_one("subpath", ValueKind::Free),
+            flag_switch("follow"),
         ],
         sends: "attach",
     },
@@ -745,6 +762,26 @@ pub const COMMANDS: &[CommandDef] = &[
         sends: "exec",
     },
     CommandDef {
+        words: &["export", "terrane"],
+        args: &[BOX_ARG, ("ref", ValueKind::Free)],
+        rest: false,
+        flags: &[
+            flag_one("subpath", ValueKind::Free),
+            flag_one("domain", ValueKind::Free),
+            flag_switch("freeze"),
+            flag_one("message", ValueKind::Free),
+            flag_switch("json"),
+        ],
+        sends: "export",
+    },
+    CommandDef {
+        words: &["refresh"],
+        args: &[BOX_ARG, ("name", ValueKind::Name)],
+        rest: false,
+        flags: &[],
+        sends: "attach",
+    },
+    CommandDef {
         words: &["inspect-files"],
         args: &[BOX_ARG],
         rest: false,
@@ -780,7 +817,7 @@ pub const COMMANDS: &[CommandDef] = &[
         words: &["share"],
         args: &[BOX_ARG, ("grant", ValueKind::Grant)],
         rest: false,
-        flags: &[],
+        flags: &[flag_one("as", ValueKind::User)],
         sends: "share",
     },
     CommandDef {
@@ -1237,11 +1274,7 @@ pub fn generate_completions(bin_name: &str, shell: &str) -> Option<String> {
             let _ = writeln!(out, "  fi");
             let _ = writeln!(out, "  case \"$words[2]\" in");
             for (first, subs) in &sub_words {
-                let _ = writeln!(
-                    out,
-                    "    {first}) compadd -- {} ;;",
-                    subs.join(" ")
-                );
+                let _ = writeln!(out, "    {first}) compadd -- {} ;;", subs.join(" "));
             }
             for (key, flags) in &flags_by_cmd {
                 if !key.contains(' ') && !flags.is_empty() {

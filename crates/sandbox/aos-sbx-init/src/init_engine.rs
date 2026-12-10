@@ -1,9 +1,14 @@
-//! Confined sandbox PID 1 (`aos-sbx-init`).
+//! Confined sandbox PID 1 trampoline and exec agent (`aos-sbx-init`).
 //!
 //! Installs the fixed 3-rule seccomp filter (`Confine.initRules`) before
-//! reading any input, links `/run/secrets -> /run/host/credentials`, reaps all
-//! zombie children, and serves `SOCK_SEQPACKET` command requests on inherited
-//! file descriptor 3.
+//! reading any input and links `/run/secrets -> /run/host/credentials`.
+//!
+//! When running as sandbox PID 1, forks a dedicated exec agent child into
+//! `/sys/fs/cgroup/aos-agent.scope` (preserving FD 3 `exec.sock`), runs
+//! Phase-1 native AOS container setup (`/usr/lib/aos-container/setup`), and
+//! `execve`s `/lib/systemd/systemd` as PID 1 so the sandbox boots full guest
+//! systemd and native AOS abilities under the inherited seccomp profile.
+//! Non-PID-1 test invocations run `run_agent_loop` directly in-process.
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -24,9 +29,18 @@ use crate::sys::{
 const LISTEN_FD: RawFd = 3;
 const MAX_REQ_BYTES: usize = 65_536;
 const JOBS_DIR: &str = "/run/aos/jobs";
+const GUEST_SYSTEMD_PATH: &str = "/lib/systemd/systemd";
+const CONTAINER_SETUP_PATH: &str = "/usr/lib/aos-container/setup";
+const CONTAINER_DEPLOYMENT_PATH: &str = "/usr/lib/aos-container/native-deployment";
+const AGENT_CGROUP_SCOPE: &str = "/sys/fs/cgroup/aos-agent.scope";
 
 struct AttachedProc {
     pid: libc::pid_t,
+    session_id: u64,
+    uid: u32,
+    gid: u32,
+    tty: bool,
+    command: String,
     conn: OwnedFd,
     disconnect_kill_at: Option<Instant>,
     exec_deadline: Option<Instant>,
@@ -95,7 +109,8 @@ pub fn run_init_with_config(
 ) -> io::Result<()> {
     verify_seqpacket_listener(listen_fd)?;
 
-    // Hardening MUST happen before reading any byte controlled by the payload.
+    // Hardening MUST happen before reading any byte controlled by the payload,
+    // and before forking the exec agent or exec'ing guest systemd.
     install_init_seccomp_filter()?;
 
     if link_secrets {
@@ -104,6 +119,194 @@ pub fn run_init_with_config(
     }
     let _ = fs::create_dir_all(jobs_dir);
 
+    if link_secrets && std::process::id() == 1 {
+        return handoff_to_systemd(listen_fd, jobs_dir);
+    }
+
+    run_agent_loop(listen_fd, jobs_dir)
+}
+
+/// Forks the exec/job agent into a dedicated leaf cgroup scope
+/// (`/sys/fs/cgroup/aos-agent.scope`) so guest `systemd` can enable controllers
+/// on the root cgroup without hitting Linux cgroupv2 `EBUSY`, runs Phase-1
+/// native container setup, and replaces PID 1 with `/lib/systemd/systemd`
+/// under the inherited seccomp filter.
+fn handoff_to_systemd(listen_fd: RawFd, jobs_dir: &Path) -> io::Result<()> {
+    for required in [
+        GUEST_SYSTEMD_PATH,
+        CONTAINER_SETUP_PATH,
+        CONTAINER_DEPLOYMENT_PATH,
+    ] {
+        if !Path::new(required).exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("sandbox base image missing required runtime asset `{required}`"),
+            ));
+        }
+    }
+
+    let (sync_r, sync_w) = create_pipe()?;
+
+    // SAFETY: Single-threaded PID 1 forking the exec agent before exec'ing guest systemd.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    if pid == 0 {
+        drop(sync_r);
+        // SAFETY: Ensure the agent exits cleanly if PID 1 guest systemd terminates.
+        unsafe {
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
+            if libc::getppid() != 1 {
+                libc::_exit(0);
+            }
+        }
+
+        // Move out of the root cgroup before guest systemd inspects `cgroup.procs`.
+        let scope = Path::new(AGENT_CGROUP_SCOPE);
+        if fs::create_dir_all(scope).is_ok() {
+            let _ = fs::write(
+                scope.join("cgroup.procs"),
+                format!("{}\n", std::process::id()),
+            );
+        }
+
+        let ready = [1u8];
+        // SAFETY: Signaling PID 1 over CLOEXEC sync pipe that cgroup placement is complete.
+        let _ = unsafe { libc::write(sync_w.as_raw_fd(), ready.as_ptr().cast(), ready.len()) };
+        drop(sync_w);
+
+        let code = match run_agent_loop(listen_fd, jobs_dir) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        };
+        // SAFETY: Exiting forked agent child without unwinding into PID 1 path.
+        unsafe { libc::_exit(code) };
+    }
+
+    drop(sync_w);
+    let mut ack = [0u8; 1];
+    // SAFETY: Waiting for the agent child to move into its leaf cgroup scope.
+    let _ = unsafe { libc::read(sync_r.as_raw_fd(), ack.as_mut_ptr().cast(), ack.len()) };
+    drop(sync_r);
+
+    // Guest systemd must not inherit `exec.sock` (FD 3) or socket-activation env vars.
+    // SAFETY: Closing `listen_fd` in PID 1; the forked agent retains ownership.
+    unsafe {
+        let _ = libc::close(listen_fd);
+    }
+
+    // Run Phase-1 native container setup (`ExecutionPolicy::Installation`) before
+    // `execve`ing guest systemd so bootstrap units (D-Bus, container startup,
+    // `/etc/aos/init.json`) and `.aos-container-ready` (bound to PID 1's start
+    // time, which persists across `execve`) exist before systemd parses units.
+    run_container_setup()?;
+
+    let c_systemd = CString::new(GUEST_SYSTEMD_PATH)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid systemd path"))?;
+    let argv_ptrs = [c_systemd.as_ptr(), std::ptr::null()];
+
+    let mut env_cstrings: Vec<CString> = Vec::new();
+    for (k, v) in std::env::vars() {
+        if matches!(
+            k.as_str(),
+            "LISTEN_FDS"
+                | "LISTEN_PID"
+                | "LISTEN_FDNAMES"
+                | "SYSTEMD_UNIT_PATH"
+                | "SYSTEMD_GENERATOR_PATH"
+                | "PATH"
+                | "AOS_RUNTIME"
+        ) {
+            continue;
+        }
+        if let Ok(pair) = CString::new(format!("{k}={v}")) {
+            env_cstrings.push(pair);
+        }
+    }
+    if let Ok(rt) = CString::new("AOS_RUNTIME=container") {
+        env_cstrings.push(rt);
+    }
+    if let Ok(unit_path) = CString::new(
+        "SYSTEMD_UNIT_PATH=/etc/systemd/system:/run/systemd/system:/usr/lib/systemd/system",
+    ) {
+        env_cstrings.push(unit_path);
+    }
+    if let Ok(gen_path) = CString::new("SYSTEMD_GENERATOR_PATH=/etc/systemd/system-generators") {
+        env_cstrings.push(gen_path);
+    }
+    if let Ok(path_env) = CString::new(
+        "PATH=/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    ) {
+        env_cstrings.push(path_env);
+    }
+    let mut envp_ptrs: Vec<*const libc::c_char> = env_cstrings.iter().map(|s| s.as_ptr()).collect();
+    envp_ptrs.push(std::ptr::null());
+
+    // SAFETY: `c_systemd`, `argv_ptrs`, and `envp_ptrs` are NUL-terminated and valid.
+    unsafe {
+        libc::execve(c_systemd.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+    }
+    Err(io::Error::last_os_error())
+}
+
+/// Runs `/usr/lib/aos-container/setup --setup-only` synchronously under PID 1's
+/// seccomp profile before handing PID 1 off to guest `systemd`.
+fn run_container_setup() -> io::Result<()> {
+    let c_setup = CString::new(CONTAINER_SETUP_PATH)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid setup path"))?;
+    let c_arg = CString::new("--setup-only")
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid setup arg"))?;
+    let argv_ptrs = [c_setup.as_ptr(), c_arg.as_ptr(), std::ptr::null()];
+    let env_cstrings = [
+        CString::new("AOS_RUNTIME=container")
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad env"))?,
+        CString::new("NIX_REMOTE=local")
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad env"))?,
+        CString::new("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad env"))?,
+    ];
+    let mut envp_ptrs: Vec<*const libc::c_char> = env_cstrings.iter().map(|s| s.as_ptr()).collect();
+    envp_ptrs.push(std::ptr::null());
+
+    // SAFETY: Single-threaded PID 1 forking Phase-1 setup helper before exec'ing systemd.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // SAFETY: Child immediately execs `/usr/lib/aos-container/setup --setup-only`.
+        unsafe {
+            libc::execve(c_setup.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+            libc::_exit(127);
+        }
+    }
+
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY: Waiting for the direct Phase-1 setup child process.
+        let rc = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        break;
+    }
+
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "container setup `{CONTAINER_SETUP_PATH}` failed with wait status {status}"
+        )))
+    }
+}
+
+fn run_agent_loop(listen_fd: RawFd, jobs_dir: &Path) -> io::Result<()> {
     let sig_fd = setup_signalfd()?;
     set_nonblocking(listen_fd)?;
 
@@ -298,6 +501,7 @@ fn setup_signalfd() -> io::Result<OwnedFd> {
         libc::sigaddset(mask.as_mut_ptr(), libc::SIGCHLD);
         libc::sigaddset(mask.as_mut_ptr(), libc::SIGTERM);
         libc::sigaddset(mask.as_mut_ptr(), libc::SIGINT);
+        libc::sigaddset(mask.as_mut_ptr(), libc::SIGRTMIN() + 3);
         if libc::sigprocmask(libc::SIG_BLOCK, mask.as_ptr(), std::ptr::null_mut()) != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -364,7 +568,7 @@ fn drain_signals(sig_fd: BorrowedFd<'_>, state: &mut InitState) {
         }
         // SAFETY: `read` returned full struct.
         let sig = unsafe { info.assume_init() }.ssi_signo as i32;
-        if sig == libc::SIGTERM || sig == libc::SIGINT {
+        if sig == libc::SIGTERM || sig == libc::SIGINT || sig == libc::SIGRTMIN() + 3 {
             state.exit_requested = true;
         }
     }
@@ -411,6 +615,7 @@ fn handle_new_connection(state: &mut InitState, conn: OwnedFd, buf: &mut [u8]) {
     match action {
         "spawn" => handle_spawn(state, conn, &req, fds),
         "jobs" => handle_jobs_list(state, conn, fds),
+        "sessions" => handle_sessions_list(state, conn, fds),
         "logs" => handle_job_logs(state, conn, &req, fds),
         "wait" => handle_job_wait(state, conn, &req),
         "kill" => handle_job_kill(state, conn, &req),
@@ -440,6 +645,19 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
         .to_string();
     let uid = req.get("uid").and_then(Value::as_u64).unwrap_or(0) as u32;
     let gid = req.get("gid").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let session_id = req.get("sessionId").and_then(Value::as_u64).unwrap_or(0);
+    let command_summary = argv.join(" ");
+    let mut groups: Vec<u32> = req
+        .get("groups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_u64().and_then(|g| u32::try_from(g).ok()))
+        .take(64)
+        .collect();
+    if !groups.contains(&gid) {
+        groups.insert(0, gid);
+    }
     let tty = req.get("tty").and_then(Value::as_bool).unwrap_or(false);
     let detach = req.get("detach").and_then(Value::as_bool).unwrap_or(false);
     let base_limit = req
@@ -480,7 +698,6 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
     }
 
     if detach {
-
         let job_id = state.next_job_id;
         state.next_job_id = state.next_job_id.wrapping_add(1).max(1);
         let job_dir = state.jobs_dir.join(job_id.to_string());
@@ -509,6 +726,7 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
             &cwd,
             uid,
             gid,
+            &groups,
             ChildStdio::DetachedPipe(pipe_w),
         ) {
             Ok(pid) => {
@@ -542,6 +760,7 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
     }
 
     if tty {
+        ensure_user_runtime_dir(uid, gid);
         match open_pty_pair(rows, cols) {
             Ok((master, slave)) => {
                 match spawn_child_process(
@@ -550,6 +769,7 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
                     &cwd,
                     uid,
                     gid,
+                    &groups,
                     ChildStdio::PtySlave(slave),
                 ) {
                     Ok(pid) => {
@@ -560,6 +780,11 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
                             pid,
                             AttachedProc {
                                 pid,
+                                session_id,
+                                uid,
+                                gid,
+                                tty: true,
+                                command: command_summary,
                                 conn,
                                 disconnect_kill_at: None,
                                 exec_deadline,
@@ -597,6 +822,7 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
         &cwd,
         uid,
         gid,
+        &groups,
         ChildStdio::Pipes(in_fd, out_fd, err_fd),
     ) {
         Ok(pid) => {
@@ -606,6 +832,11 @@ fn handle_spawn(state: &mut InitState, conn: OwnedFd, req: &Value, fds: Vec<Owne
                 pid,
                 AttachedProc {
                     pid,
+                    session_id,
+                    uid,
+                    gid,
+                    tty: false,
+                    command: command_summary,
                     conn,
                     disconnect_kill_at: None,
                     exec_deadline,
@@ -648,12 +879,25 @@ fn parse_env_list(req: &Value) -> Vec<EnvSpec> {
     out
 }
 
+fn ensure_user_runtime_dir(uid: u32, gid: u32) {
+    let dir = format!("/run/user/{uid}");
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(c_dir) = CString::new(dir) {
+        // SAFETY: Valid NUL-terminated path for chmod/chown on user runtime directory.
+        unsafe {
+            let _ = libc::chmod(c_dir.as_ptr(), 0o700);
+            let _ = libc::chown(c_dir.as_ptr(), uid, gid);
+        }
+    }
+}
+
 fn spawn_child_process(
     argv: &[String],
     env_specs: &[EnvSpec],
     cwd: &str,
     uid: u32,
     gid: u32,
+    groups: &[u32],
     stdio: ChildStdio,
 ) -> Result<libc::pid_t, u16> {
     let (err_r, err_w) = create_pipe().map_err(|_| libc::EMFILE as u16)?;
@@ -670,12 +914,11 @@ fn spawn_child_process(
         let val = match spec {
             EnvSpec::Literal(k, v) => format!("{k}={v}"),
             EnvSpec::Credential(k, cred) => {
-                let raw = fs::read_to_string(format!("/run/host/credentials/{cred}")).map_err(
-                    |err| {
+                let raw =
+                    fs::read_to_string(format!("/run/host/credentials/{cred}")).map_err(|err| {
                         u16::try_from(err.raw_os_error().unwrap_or(libc::ENOENT))
                             .unwrap_or(libc::EIO as u16)
-                    },
-                )?;
+                    })?;
                 format!("{k}={raw}")
             }
         };
@@ -694,7 +937,7 @@ fn spawn_child_process(
 
     if pid == 0 {
         drop(err_r);
-        child_exec_inner(&c_argv, &env_pairs, &c_cwd, uid, gid, stdio, err_w);
+        child_exec_inner(&c_argv, &env_pairs, &c_cwd, uid, gid, groups, stdio, err_w);
     }
 
     drop(err_w);
@@ -726,6 +969,7 @@ fn child_exec_inner(
     c_cwd: &CString,
     uid: u32,
     gid: u32,
+    groups: &[u32],
     stdio: ChildStdio,
     err_w: OwnedFd,
 ) -> ! {
@@ -783,8 +1027,12 @@ fn child_exec_inner(
     // Drop groups, group, and user in exact required order.
     // SAFETY: Standard POSIX credential drop in child process.
     unsafe {
-        let gids = [gid];
-        let _ = libc::setgroups(1, gids.as_ptr());
+        if groups.is_empty() {
+            let gids = [gid];
+            let _ = libc::setgroups(1, gids.as_ptr());
+        } else {
+            let _ = libc::setgroups(groups.len(), groups.as_ptr());
+        }
         if libc::setgid(gid) != 0 {
             fail(
                 io::Error::last_os_error()
@@ -1118,6 +1366,32 @@ fn handle_jobs_list(state: &InitState, conn: OwnedFd, fds: Vec<OwnedFd>) {
         .collect();
     if let Ok(bytes) = serde_json::to_vec(&list) {
         // SAFETY: Writing JSON job listing to client pipe FD.
+        let _ = unsafe { libc::write(out_fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+    }
+    let _ = send_reply(conn.as_fd(), Reply::Exited(0), &[]);
+}
+
+fn handle_sessions_list(state: &InitState, conn: OwnedFd, fds: Vec<OwnedFd>) {
+    let Some(out_fd) = fds.into_iter().next() else {
+        let _ = send_reply(conn.as_fd(), Reply::Failed(libc::EINVAL as u16), &[]);
+        return;
+    };
+    let list: Vec<Value> = state
+        .attached
+        .values()
+        .map(|s| {
+            json!({
+                "sessionId": s.session_id,
+                "pid": s.pid,
+                "uid": s.uid,
+                "gid": s.gid,
+                "tty": s.tty,
+                "command": s.command,
+            })
+        })
+        .collect();
+    if let Ok(bytes) = serde_json::to_vec(&list) {
+        // SAFETY: Writing JSON session listing to client pipe FD.
         let _ = unsafe { libc::write(out_fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
     }
     let _ = send_reply(conn.as_fd(), Reply::Exited(0), &[]);

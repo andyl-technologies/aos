@@ -1,7 +1,7 @@
 /-!
 # The programs
 
-The AOS local sandbox is eleven programs. This module is the table of them
+The AOS local sandbox is ten programs. This module is the table of them
 (`programs`): for each, its role, who it runs as, which modules of this model
 specify it, which `sandbox-model` commands it must reproduce, and what
 capabilities it must never hold.
@@ -29,9 +29,6 @@ The split follows what each program is trusted with:
     no nftables, store, or secret access.
   - `aos-sbx-logs` reads console and audit journals read-only with no
     mutating host capability (`logs_read_only`).
-* `aos-sbx-nixproxy` runs as unprivileged `nobody` (not a Nix trusted user) so
-  a sandbox can never pass trusted build settings to the host Nix daemon
-  (`nixproxy_unprivileged`).
 * `aos-sbx-init` runs as PID 1 inside the sandbox's private user namespace and
   seccomp filter, holding zero host capabilities (`init_confined`).
 
@@ -58,9 +55,8 @@ Theorems:
 * `one_audit_writer`, `one_nftables_writer`, `one_store_mounter`,
   `one_bind_mounter`: single-writer isolation for audit, nftables, store
   mounts, and attachment mounts.
-* `cli_unprivileged`, `nixproxy_unprivileged`, `init_confined`,
-  `tree_isolated`, `logs_read_only`: least-privilege boundaries on untrusted
-  and single-purpose programs.
+* `cli_unprivileged`, `init_confined`, `tree_isolated`, `logs_read_only`:
+  least-privilege boundaries on untrusted and single-purpose programs.
 -/
 
 namespace Sandbox.Programs
@@ -71,7 +67,7 @@ inductive Identity where
   | caller
   /-- Host root (either `aos-sandboxd` or a single-purpose root helper it spawns). -/
   | root
-  /-- An unprivileged system user (e.g. `nobody` for `aos-sbx-nixproxy`). -/
+  /-- An unprivileged system user. -/
   | system (user : String)
   /-- Inside the sandbox's unprivileged user namespace and seccomp profile. -/
   | payload
@@ -122,7 +118,7 @@ after its directory under `vectors/`. -/
 def modelCommands : List String :=
   ["activation", "admit", "attach", "audit", "caches", "cli", "commands", "confine", "disclosure",
    "environment", "exports", "firewall", "frame", "ids", "layers", "layout", "netsteps", "network",
-   "ports", "procedure", "proxy", "proxy-session", "quota", "reply", "report", "request",
+   "ports", "procedure", "quota", "reply", "report", "request",
    "requests", "secrets", "spec", "tree", "unit", "update", "values"]
 
 /-- The command that prints this table; checked by `tests/formal`, not a
@@ -192,7 +188,7 @@ def rootfs : Program where
 /-- The seed unpack and export sanitization helper. -/
 def tree : Program where
   name := "aos-sbx-tree"
-  role := "Unpacks client workspace seed NARs into work/ and creates sanitized immutable " ++
+  role := "Unpacks client workspace Terrane seed packs into work/ and creates sanitized immutable " ++
     "exports and read-only no-exec host views."
   identity := .root
   modules := ["Sandbox.Helpers", "Sandbox.Tree", "Sandbox.Exports", "Sandbox.Layout"]
@@ -231,18 +227,6 @@ def bind : Program where
   vectors := ["attach", "layout"]
   denied := [.nftablesWrite, .storeMount, .rootfsWrite, .secretRead, .auditWrite, .unitControl, .nixDaemon, .network]
 
-/-- The unprivileged Nix worker-protocol proxy. -/
-def nixproxy : Program where
-  name := "aos-sbx-nixproxy"
-  role := "Unprivileged Nix worker-protocol proxy: refuses administrative ops, strips " ++
-    "SetOptions overrides, and triggers store sync after realizations."
-  identity := .system "nobody"
-  modules := ["Sandbox.NixProxy", "Sandbox.Proxy"]
-  vectors := ["proxy", "proxy-session"]
-  denied :=
-    [.hostRoot, .nftablesWrite, .storeMount, .bindMount, .rootfsWrite, .secretRead, .auditWrite,
-     .unitControl, .network]
-
 /-- The command relay and port dial helper. -/
 def exec : Program where
   name := "aos-sbx-exec"
@@ -267,7 +251,7 @@ def logs : Program where
 
 /-- Every program of the AOS local sandbox. -/
 def programs : List Program :=
-  [cli, daemon, init, rootfs, tree, net, store, bind, nixproxy, exec, logs]
+  [cli, daemon, init, rootfs, tree, net, store, bind, exec, logs]
 
 /-- Without repeats, keeping the first occurrence of each name. -/
 def unique : List String → List String
@@ -355,14 +339,6 @@ theorem cli_unprivileged :
     cli.identity = .caller ∧ cli.mayHold .hostRoot = false ∧
       cli.mayHold .secretRead = false ∧ cli.mayHold .auditWrite = false ∧
       cli.mayHold .unitControl = false := by decide
-
-/-- `aos-sbx-nixproxy` runs as unprivileged `nobody` (never root), has no
-network or secret access, and connects only to the Nix daemon as an untrusted
-client. -/
-theorem nixproxy_unprivileged :
-    nixproxy.identity = .system "nobody" ∧ nixproxy.mayHold .hostRoot = false ∧
-      nixproxy.mayHold .nixDaemon = true ∧ nixproxy.mayHold .secretRead = false ∧
-      nixproxy.mayHold .nftablesWrite = false ∧ nixproxy.mayHold .network = false := by decide
 
 /-- `aos-sbx-init` runs inside the sandbox payload user namespace and holds
 zero host capabilities. -/

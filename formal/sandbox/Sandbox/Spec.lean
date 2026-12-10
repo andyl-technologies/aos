@@ -1,5 +1,4 @@
 import Sandbox.Addr
-import Sandbox.Proxy
 
 /-!
 # The sandbox spec
@@ -80,6 +79,8 @@ inductive AttachSource where
   | host (path : Text)
   /-- An export of another sandbox of the same owner. -/
   | export (exporter : Nat) (name : Text)
+  /-- A content-addressed Terrane tree exposure (pinned commit or following ref). -/
+  | terrane (ref : Text) (domain : Text) (subpath : Text) (follow : Bool)
   deriving Repr, DecidableEq
 
 /-- One attachment. -/
@@ -144,8 +145,6 @@ structure Spec where
   name : Text
   /-- The store path of the read-only base image. -/
   base : Text
-  /-- How the sandbox sees `/nix/store`. Fixed at creation. -/
-  store : Proxy.Mode
   /-- The store paths the sandbox asked for. -/
   roots : List Text
   limits : Limits
@@ -248,6 +247,8 @@ inductive Problem where
   | attachmentPath (name : Text)
   | attachmentExport (name : Text)
   | exportWritable (name : Text)
+  | attachmentTerrane (name : Text)
+  | terraneWritable (name : Text)
   | duplicateAttachment
   | tooManyAttachments
   | secretName (name : Text)
@@ -292,6 +293,8 @@ def Problem.code : Problem → Text × Option Text
   | .attachmentPath subject => (t!"attachmentPath", some subject)
   | .attachmentExport subject => (t!"attachmentExport", some subject)
   | .exportWritable subject => (t!"exportWritable", some subject)
+  | .attachmentTerrane subject => (t!"attachmentTerrane", some subject)
+  | .terraneWritable subject => (t!"terraneWritable", some subject)
   | .duplicateAttachment => (t!"duplicateAttachment", none)
   | .tooManyAttachments => (t!"tooManyAttachments", none)
   | .secretName subject => (t!"secretName", some subject)
@@ -332,6 +335,28 @@ def Publish.problems (index : Nat) (publish : Publish) : List Problem :=
   need (decide (publish.hostAddress < space) && validPort publish.hostPort &&
     validPort publish.sandboxPort) (.publishPort index)
 
+/-- Whether `domain` is a valid Terrane disclosure domain (`public` or
+`private/<name>`, matching `Terrane.Format.Keys`). -/
+def validTerraneDomain (domain : Text) : Bool :=
+  if domain == t!"public" then true
+  else
+    match domain with
+    | 'p' :: 'r' :: 'i' :: 'v' :: 'a' :: 't' :: 'e' :: '/' :: rest => validName rest
+    | _ => false
+
+/-- Whether `ref` is a valid Terrane ref name or commit digest (non-empty
+printable ASCII with no whitespace, leading/trailing `/`, empty segments, or
+`.`/`..` traversal segments). -/
+def validTerraneRef (ref : Text) : Bool :=
+  !ref.isEmpty &&
+    ref.all (fun c => 33 ≤ c.toNat && c.toNat ≤ 126) &&
+    validPath ('/' :: ref)
+
+/-- Whether `subpath` is empty or a clean relative subpath within a Terrane tree. -/
+def validSubpath (subpath : Text) : Bool :=
+  if subpath.isEmpty then true
+  else validTerraneRef subpath
+
 def Attachment.problems (attachment : Attachment) : List Problem :=
   need (validName attachment.name) (.attachmentName attachment.name) ++
   match attachment.source with
@@ -339,6 +364,10 @@ def Attachment.problems (attachment : Attachment) : List Problem :=
   | .export _ name =>
     need (validName name) (.attachmentExport attachment.name) ++
     need (!attachment.write) (.exportWritable attachment.name)
+  | .terrane ref domain subpath _ =>
+    need (validTerraneRef ref && validTerraneDomain domain && validSubpath subpath)
+      (.attachmentTerrane attachment.name) ++
+    need (!attachment.write) (.terraneWritable attachment.name)
 
 def optionalEnv (env : Option Text) : Bool :=
   match env with
@@ -458,6 +487,21 @@ theorem valid_attachments (valid : spec.Valid) :
     simpa [isHost, need_nil] using clean.2
   · intro exporter name isExport
     simpa [isExport, need_nil] using clean.2
+
+/-- Every Terrane attachment in a valid spec has a valid ref, disclosure domain,
+and relative subpath, and is strictly read-only. -/
+theorem valid_terrane_attachments (valid : spec.Valid) :
+    ∀ attachment ∈ spec.attachments, ∀ ref domain subpath follow,
+      attachment.source = .terrane ref domain subpath follow →
+      validTerraneRef ref = true ∧ validTerraneDomain domain = true ∧
+        validSubpath subpath = true ∧ attachment.write = false := by
+  have each : spec.attachments.flatMap Attachment.problems = [] :=
+    valid.check (by simp [Spec.checks])
+  intro attachment mem ref domain subpath follow isTerrane
+  have clean := flatMap_nil each attachment mem
+  simp only [Attachment.problems, isTerrane, List.append_eq_nil_iff, need_nil, Bool.and_eq_true,
+    Bool.not_eq_true'] at clean
+  exact ⟨clean.2.1.1.1, clean.2.1.1.2, clean.2.1.2, clean.2.2⟩
 
 /-- A valid spec's secrets and sockets have distinct names that are names. -/
 theorem valid_secrets (valid : spec.Valid) :

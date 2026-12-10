@@ -95,6 +95,16 @@ structure HostPolicy where
   publishHigh : Nat
   /-- The store path of `aos-sbx-init`. -/
   init : Text
+  /-- Whether Terrane integration is enabled on this host. -/
+  terraneEnabled : Bool := false
+  /-- Allowed Terrane disclosure domains (empty means any valid domain when enabled). -/
+  terraneDomains : List Text := []
+  /-- Configured Terrane store URL. -/
+  terraneStore : Text := t!""
+  /-- Configured Terrane IPC directory (`/run/terrane`). -/
+  terraneIpcDir : Text := t!"/run/terrane"
+  /-- Trusted 64-hex Ed25519 issuer public keys for Terrane commit verification. -/
+  terraneIssuers : List Text := []
   deriving Repr
 
 /-- The gateway address: the host's end of every sandbox interface, and the
@@ -180,7 +190,11 @@ def checks (pol : HostPolicy) (home : Text) (admin : Bool) (spec : Spec) : List 
    spec.attachments.flatMap (fun attachment =>
      match attachment.source with
      | .host path => need (under home pol.attachRoots path) (.attachment attachment.name)
-     | .export _ _ => []),
+     | .export _ _ => []
+     | .terrane _ domain _ _ =>
+       need (pol.terraneEnabled &&
+         (pol.terraneDomains.isEmpty || pol.terraneDomains.contains domain))
+         (.attachment attachment.name)),
    spec.secrets.flatMap (fun secret =>
      match secret.source with
      | .file path => need (under home pol.secretRoots path) (.secret secret.name)
@@ -257,7 +271,11 @@ theorem permits_paths (permits : Permits pol home admin spec) :
   have attachments := permits.check (group := spec.attachments.flatMap (fun attachment =>
      match attachment.source with
      | .host path => need (under home pol.attachRoots path) (.attachment attachment.name)
-     | .export _ _ => [])) (by simp [checks])
+     | .export _ _ => []
+     | .terrane _ domain _ _ =>
+       need (pol.terraneEnabled &&
+         (pol.terraneDomains.isEmpty || pol.terraneDomains.contains domain))
+         (.attachment attachment.name))) (by simp [checks])
   have secrets := permits.check (group := spec.secrets.flatMap (fun secret =>
      match secret.source with
      | .file path => need (under home pol.secretRoots path) (.secret secret.name)
@@ -400,5 +418,25 @@ theorem mayPublish_refines_net (pol : HostPolicy) (admin : Bool) (pub : Publish)
   | false =>
     simp only [mayPublish, Bool.false_or, Bool.and_eq_true, decide_eq_true_eq] at h
     simp [Net.mayPublish, h.1.1, h.1.2]
+
+/-- Every Terrane attachment in a permitted spec requires Terrane integration to
+be enabled on the host and its disclosure domain to be permitted by policy. -/
+theorem permits_terrane (permits : Permits pol home admin spec) :
+    ∀ attachment ∈ spec.attachments, ∀ ref domain subpath follow,
+      attachment.source = .terrane ref domain subpath follow →
+      pol.terraneEnabled = true ∧
+        (pol.terraneDomains = [] ∨ domain ∈ pol.terraneDomains) := by
+  have attachments := permits.check (group := spec.attachments.flatMap (fun attachment =>
+     match attachment.source with
+     | .host path => need (under home pol.attachRoots path) (.attachment attachment.name)
+     | .export _ _ => []
+     | .terrane _ domain _ _ =>
+       need (pol.terraneEnabled &&
+         (pol.terraneDomains.isEmpty || pol.terraneDomains.contains domain))
+         (.attachment attachment.name))) (by simp [checks])
+  intro attachment mem ref domain subpath follow isTerrane
+  have clean := List.flatMap_eq_nil_iff.mp attachments attachment mem
+  simp only [isTerrane, need_nil, Bool.and_eq_true, Bool.or_eq_true] at clean
+  simpa using clean
 
 end Sandbox.HostPolicy

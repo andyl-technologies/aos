@@ -45,7 +45,7 @@ pub enum HelperCall {
     RootfsCreate(u64),
     /// Delete sandbox directory and clear XFS project quota.
     RootfsDestroy(u64),
-    /// Mount EROFS + overlayfs + workspace + caches + staging dirs.
+    /// Mount base directory + overlayfs + workspace + caches + staging dirs.
     RootfsUp(u64),
     /// Unmount and remove runtime directory.
     RootfsDown(u64),
@@ -64,7 +64,7 @@ pub enum HelperCall {
     },
     /// Empty all private build cache layers.
     RootfsCacheClear(u64),
-    /// Unpack a workspace seed NAR into `work/`.
+    /// Unpack a Terrane workspace seed pack into `work/`.
     TreeSeed(u64),
     /// Copy `work/<subpath>` into an immutable sanitized export.
     TreeExport(u64, String),

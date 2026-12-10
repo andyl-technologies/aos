@@ -19,25 +19,28 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use aos_sandbox_core::layout::{Item, Runtime};
-use aos_sandbox_core::spec::{StoreMode, valid_store_path};
+use aos_sandbox_core::alloc::host_uid;
+use aos_sandbox_core::layout::{Item, Runtime, run_dir, sandbox_dir};
+use aos_sandbox_core::spec::valid_store_path;
 use aos_sandbox_core::store_plan::{StoreAction, StoreGraph, closure, procedure};
 use serde_json::Value;
 
-use crate::rootfs::{parse_helper_args, read_stdin_json};
+use crate::rootfs::{is_mountpoint, parse_helper_args, read_stdin_json, with_idmap_fsuid};
 use crate::sys::mount_idmapped_bind;
 
 /// Parsed job payload for `aos-sbx-store sync`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreSyncJob {
-    /// Store visibility mode (`closure` or `open`).
-    pub mode: StoreMode,
     /// Desired root store paths from `spec.roots`.
     pub desired: Vec<String>,
     /// Optional PID 1 store path whose mountpoint placeholder is preserved.
     pub init: Option<String>,
     /// Optional base image store path kept rooted alongside `desired`.
     pub base: Option<String>,
+    /// Optional sandbox slot index (used for idmapped local store mounts).
+    pub slot: Option<u64>,
+    /// Optional host policy `uidBase` (used for idmapped local store mounts).
+    pub uid_base: Option<u64>,
 }
 
 /// Runs the `aos-sbx-store` CLI helper.
@@ -64,16 +67,6 @@ pub fn run_store_helper(args: &[String]) -> Result<(), (i32, String)> {
 /// # Errors
 /// Returns `(2, message)` if required fields are missing or contain invalid store paths.
 pub fn parse_store_sync_job(job: &Value) -> Result<StoreSyncJob, (i32, String)> {
-    let mode_raw = job
-        .get("mode")
-        .and_then(Value::as_str)
-        .ok_or_else(|| (2, "missing job.mode".to_string()))?;
-    let mode = match mode_raw {
-        "closure" => StoreMode::Closure,
-        "open" => StoreMode::Open,
-        other => return Err((2, format!("invalid store mode `{other}`"))),
-    };
-
     let desired_arr = job
         .get("desired")
         .and_then(Value::as_array)
@@ -93,12 +86,15 @@ pub fn parse_store_sync_job(job: &Value) -> Result<StoreSyncJob, (i32, String)> 
 
     let init = parse_optional_store_path(job, "init")?;
     let base = parse_optional_store_path(job, "base")?;
+    let slot = job.get("slot").and_then(Value::as_u64);
+    let uid_base = job.get("uidBase").and_then(Value::as_u64);
 
     Ok(StoreSyncJob {
-        mode,
         desired,
         init,
         base,
+        slot,
+        uid_base,
     })
 }
 
@@ -157,6 +153,27 @@ fn parse_optional_store_path(job: &Value, field: &str) -> Result<Option<String>,
     }
 }
 
+/// Reads optional base-image required store roots from
+/// `<root_dir>/etc/aos-sandbox-roots`, validating each entry with
+/// [`valid_store_path`].
+fn read_base_image_roots(root_dir: &Path) -> Vec<String> {
+    let manifest = root_dir.join("etc/aos-sandbox-roots");
+    let Ok(raw) = fs::read_to_string(&manifest) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if valid_store_path(trimmed) && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
     let roots_dir = PathBuf::from(Item::GcRoots.path(id));
     fs::create_dir_all(&roots_dir).map_err(|e| (1, format!("mkdir roots dir: {e}")))?;
@@ -173,11 +190,24 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
         }
     }
 
-    let store_dir = PathBuf::from(Runtime::Store.path(id));
+    let root_dir = PathBuf::from(Runtime::Root.path(id));
+    let store_dir = prepare_local_store_mounts(id, job, &root_dir)?;
     let init_name = job
         .init
         .as_deref()
         .and_then(|p| Path::new(p).file_name().and_then(|s| s.to_str()));
+
+    // Merge user-requested roots with any runtime closures declared by the
+    // base image (`/etc/aos-sandbox-roots`, e.g. guest `systemd` and `nix`).
+    let mut effective_desired = job.desired.clone();
+    for base_root in read_base_image_roots(&root_dir) {
+        if !effective_desired
+            .iter()
+            .any(|existing| existing == &base_root)
+        {
+            effective_desired.push(base_root);
+        }
+    }
 
     let current_roots = discover_roots(&roots_dir)?;
     let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
@@ -186,7 +216,7 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
     // Step 1: realize and register any newly desired roots atomically BEFORE
     // querying references, so every desired root is valid and GC-protected.
     let mut newly_added = BTreeSet::new();
-    for root in &job.desired {
+    for root in &effective_desired {
         if !current_roots.iter().any(|existing| existing == root) {
             let link = roots_dir.join(root_link_name(root)?);
             register_gc_root(&link, root, true)?;
@@ -195,24 +225,19 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
     }
 
     // Step 2: build the reference graph over all desired + currently mounted paths.
-    let graph = build_store_graph(&job.desired, &mounted)?;
+    let graph = build_store_graph(&effective_desired, &mounted)?;
 
-    let target = match job.mode {
-        StoreMode::Closure => {
-            if job.desired.is_empty() {
-                Vec::new()
-            } else {
-                let fuel = graph.default_fuel(&job.desired);
-                closure(&graph, &job.desired, fuel)
-                    .ok_or_else(|| (1, "failed to compute closed store closure".to_string()))?
-            }
-        }
-        StoreMode::Open => Vec::new(),
+    let target = if effective_desired.is_empty() {
+        Vec::new()
+    } else {
+        let fuel = graph.default_fuel(&effective_desired);
+        closure(&graph, &effective_desired, fuel)
+            .ok_or_else(|| (1, "failed to compute closed store closure".to_string()))?
     };
 
     // Step 3: plan the GC-safe procedure using the formally verified planner.
-    let actions =
-        procedure(&graph, &current_roots, &mounted, &job.desired, &target).ok_or_else(|| {
+    let actions = procedure(&graph, &current_roots, &mounted, &effective_desired, &target)
+        .ok_or_else(|| {
             (
                 1,
                 "store reference cycle prevents closed mount transition".to_string(),
@@ -221,6 +246,11 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
 
     // Step 4: execute mounts (dependency-first), unmounts (referrer-first),
     // and finally drop obsolete GC roots.
+    let local_uid_first = job
+        .slot
+        .zip(job.uid_base)
+        .map(|(slot, uid_base)| host_uid(uid_base, slot, 0));
+
     for action in actions {
         match action {
             StoreAction::AddRoot(path) => {
@@ -230,7 +260,11 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
                 }
             }
             StoreAction::Mount(path) => {
-                mount_store_entry(&store_dir, &path)?;
+                if let Some(uid_first) = local_uid_first {
+                    mount_local_store_entry(&store_dir, &path, uid_first)?;
+                } else {
+                    mount_store_entry(&store_dir, &path)?;
+                }
             }
             StoreAction::Unmount(path) => {
                 unmount_store_entry(&store_dir, &path);
@@ -241,6 +275,8 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
             }
         }
     }
+
+    seed_local_nix_db(id, &target);
 
     // Step 5: maintain the `/usr/local/bin` PATH facade for installed store roots
     // when the sandbox rootfs is mounted, removing stale symlinks from removed roots.
@@ -299,15 +335,28 @@ fn sync_profile_bin_facade(id: u64, desired_roots: &[String]) {
 }
 
 fn cmd_down(id: u64) -> Result<(), (i32, String)> {
-    let store_dir = PathBuf::from(Runtime::Store.path(id));
-    if !store_dir.exists() {
-        return Ok(());
+    let root_dir = PathBuf::from(Runtime::Root.path(id));
+    let local_store = PathBuf::from(Runtime::Store.path(id));
+    let local_var = root_dir.join("nix/var");
+    if is_mountpoint(&local_store) {
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        for path in parse_mounted_store_paths(&mountinfo, &local_store, None) {
+            unmount_store_entry(&local_store, &path);
+        }
+        if let Ok(c_dst) = CString::new(local_store.as_os_str().as_bytes()) {
+            // SAFETY: Detaching local store mount on teardown.
+            unsafe {
+                let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH);
+            }
+        }
     }
-
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    let mounted = parse_mounted_store_paths(&mountinfo, &store_dir, None);
-    for path in mounted {
-        unmount_store_entry(&store_dir, &path);
+    if is_mountpoint(&local_var)
+        && let Ok(c_dst) = CString::new(local_var.as_os_str().as_bytes())
+    {
+        // SAFETY: Detaching local `/nix/var` mount on teardown.
+        unsafe {
+            let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH);
+        }
     }
     Ok(())
 }
@@ -470,5 +519,208 @@ fn unmount_store_entry(store_dir: &Path, store_path: &str) {
         let _ = fs::remove_dir(&dst);
     } else {
         let _ = fs::remove_file(&dst);
+    }
+}
+
+/// Prepares a writable, XFS-quota-charged `/nix/store` staging mount at
+/// `/run/aos-sandbox/<id>/store` (slave-bound into the container via
+/// `systemd-nspawn --bind=...:/nix/store` so live `store add`/`remove` mounts
+/// propagate atomically) plus writable `/nix/var` inside `root_dir`.
+fn prepare_local_store_mounts(
+    id: u64,
+    job: &StoreSyncJob,
+    root_dir: &Path,
+) -> Result<PathBuf, (i32, String)> {
+    let sbx_dir = PathBuf::from(sandbox_dir(id));
+    let store_upper = sbx_dir.join("nix-store-upper");
+    let nix_var = sbx_dir.join("nix-var");
+    for sub in [
+        store_upper.clone(),
+        nix_var.join("nix/builds"),
+        nix_var.join("nix/daemon-socket"),
+        nix_var.join("nix/db"),
+        nix_var.join("nix/gcroots"),
+        nix_var.join("nix/profiles"),
+        nix_var.join("nix/temproots"),
+        nix_var.join("nix/userpool"),
+    ] {
+        fs::create_dir_all(&sub)
+            .map_err(|e| (1, format!("mkdir local nix dir {}: {e}", sub.display())))?;
+    }
+    // Own `/nix/store` as container `root:nixbld` (`0:30000`, mode `1775`) so
+    // in-sandbox `nix-daemon` with `build-users-group = nixbld` passes Nix's
+    // store ownership check cleanly through the slot's ID-mapped mount.
+    if let Ok(c_upper) = CString::new(store_upper.as_os_str().as_bytes()) {
+        // SAFETY: Valid NUL-terminated path owned by the sandbox daemon.
+        unsafe {
+            let _ = libc::lchown(c_upper.as_ptr(), 0, 30_000);
+        }
+    }
+    let _ = fs::set_permissions(&store_upper, fs::Permissions::from_mode(0o1775));
+
+    let store_stage = PathBuf::from(Runtime::Store.path(id));
+    fs::create_dir_all(&store_stage)
+        .map_err(|e| (1, format!("mkdir store stage {}: {e}", store_stage.display())))?;
+    let local_var_dst = root_dir.join("nix/var");
+    let rw_mapped = PathBuf::from(run_dir(id)).join("rw");
+
+    let uid_first = job
+        .slot
+        .zip(job.uid_base)
+        .map(|(slot, base)| host_uid(base, slot, 0));
+
+    let store_src = if rw_mapped.join("nix-store-upper").is_dir() {
+        rw_mapped.join("nix-store-upper")
+    } else {
+        store_upper
+    };
+    if !is_mountpoint(&store_stage) {
+        mount_idmapped_bind(&store_src, &store_stage, None, false, false, false, false)
+            .map_err(|e| (1, format!("bind-mount local /nix/store stage: {e}")))?;
+
+        // Give `/run/aos-sandbox/<id>/store` its own dedicated shared peer group
+        // before `systemd-nspawn --bind=...:/nix/store` binds it into the
+        // container, so live `store add`/`store remove` propagates atomically.
+        if let Ok(c_dst) = CString::new(store_stage.as_os_str().as_bytes()) {
+            // SAFETY: Setting mount propagation flags on the staging mount we just created.
+            unsafe {
+                let _ = libc::mount(
+                    std::ptr::null(),
+                    c_dst.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_PRIVATE,
+                    std::ptr::null(),
+                );
+                let _ = libc::mount(
+                    std::ptr::null(),
+                    c_dst.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_SHARED,
+                    std::ptr::null(),
+                );
+            }
+        }
+    }
+
+    // Pre-create mountpoint placeholder for `policy.init` inside the writable store stage.
+    if let Some(init_path) = &job.init
+        && let Some(init_name) = Path::new(init_path).file_name()
+    {
+        let mp = store_stage.join(init_name);
+        if !mp.exists() {
+            if let Some(uf) = uid_first {
+                let _ = with_idmap_fsuid(uf, || fs::write(&mp, b""));
+            } else {
+                let _ = fs::write(&mp, b"");
+            }
+        }
+    }
+
+    if root_dir.is_dir() {
+        if let Some(uf) = uid_first {
+            let _ = with_idmap_fsuid(uf, || {
+                fs::create_dir_all(root_dir.join("nix/store"))?;
+                fs::create_dir_all(&local_var_dst)?;
+                let etc_nix = root_dir.join("etc/nix");
+                fs::create_dir_all(&etc_nix)?;
+                let conf = etc_nix.join("nix.conf");
+                if !conf.exists() {
+                    fs::write(
+                        &conf,
+                        b"build-users-group =\nsandbox = false\nexperimental-features = nix-command flakes\n",
+                    )?;
+                }
+                Ok(())
+            });
+        }
+
+        let var_src = if rw_mapped.join("nix-var").is_dir() {
+            rw_mapped.join("nix-var")
+        } else {
+            nix_var
+        };
+        if !is_mountpoint(&local_var_dst) {
+            mount_idmapped_bind(&var_src, &local_var_dst, None, false, false, false, false)
+                .map_err(|e| (1, format!("bind-mount local /nix/var: {e}")))?;
+        }
+    }
+
+    Ok(store_stage)
+}
+
+fn mount_local_store_entry(
+    store_dir: &Path,
+    store_path: &str,
+    uid_first: u64,
+) -> Result<(), (i32, String)> {
+    let src = Path::new(store_path);
+    let meta = fs::symlink_metadata(src)
+        .map_err(|e| (1, format!("stat store path `{store_path}`: {e}")))?;
+    let name = src
+        .file_name()
+        .ok_or_else(|| (2, format!("invalid store path `{store_path}`")))?;
+    let dst = store_dir.join(name);
+
+    with_idmap_fsuid(uid_first, || {
+        if meta.is_dir() {
+            fs::create_dir_all(&dst)
+        } else if !dst.exists() {
+            File::create(&dst).map(|_| ())
+        } else {
+            Ok(())
+        }
+    })
+    .map_err(|e| {
+        (
+            1,
+            format!("prepare local store mountpoint {}: {e}", dst.display()),
+        )
+    })?;
+
+    // Host `/nix/store` paths are already world-readable/executable (`0444`/`0555`)
+    // and often reside on EROFS/overlayfs which does not support `MOUNT_ATTR_IDMAP`.
+    mount_idmapped_bind(src, &dst, None, true, true, false, false).map_err(|e| {
+        (
+            1,
+            format!("bind-mount local store path `{store_path}`: {e}"),
+        )
+    })?;
+    Ok(())
+}
+
+/// Seeds the sandbox's local `/nix/var/nix/db/db.sqlite` from the mounted lower
+/// closure paths so standard in-sandbox `nix-build` / `nix-store` recognizes
+/// every pre-mounted and live-added dependency without talking to the host
+/// `nix-daemon`.
+fn seed_local_nix_db(id: u64, closure_paths: &[String]) {
+    if closure_paths.is_empty() {
+        return;
+    }
+    let state_dir = PathBuf::from(sandbox_dir(id)).join("nix-var/nix");
+    let Ok(dump) = Command::new("nix-store")
+        .arg("--dump-db")
+        .args(closure_paths)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return;
+    };
+    if !dump.status.success() || dump.stdout.is_empty() {
+        return;
+    }
+    if let Ok(mut child) = Command::new("nix-store")
+        .arg("--load-db")
+        .env("NIX_STATE_DIR", &state_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write as _;
+            let _ = stdin.write_all(&dump.stdout);
+        }
+        let _ = child.wait();
     }
 }
