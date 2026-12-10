@@ -11,14 +11,14 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{CopyButton, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::formatting::compute_ed25519_fingerprint;
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
+use crate::formatting::parse_ed25519_public_key;
+use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 
 use super::cache_integration_preview::CacheIntegrationPreview;
 use super::gateways::binding_option_label;
 use super::organization_scope::organization_authorization_scope;
-use super::routes::{registry_surface, Routes};
+use super::routes::{Routes, registry_surface};
 
 /// One step in the guided registry setup flow.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -353,6 +353,29 @@ fn StepRegistryAndTrust(
     let key_error = RwSignal::new(None::<String>);
     let key_busy = RwSignal::new(false);
     let key_enrolled = RwSignal::new(false);
+    let enrolled_key = RwSignal::new(None::<(String, u64)>);
+    let usage_pending = RwSignal::new(None::<PendingPlan>);
+    let usage_error = RwSignal::new(None::<String>);
+    let usage_busy = RwSignal::new(false);
+    let usage_attached = RwSignal::new(false);
+    let last_registry_id = RwSignal::new(active_registry.get_untracked().map(|reg| reg.stable_id));
+    Effect::new(move |_| {
+        let current_id = active_registry.get().map(|reg| reg.stable_id);
+        if current_id != last_registry_id.get_untracked() {
+            last_registry_id.set(current_id);
+            key_pending.set(None);
+            key_error.set(None);
+            key_enrolled.set(false);
+            enrolled_key.set(None);
+            usage_pending.set(None);
+            usage_error.set(None);
+            usage_attached.set(false);
+            key_name.set(String::new());
+            public_key.set(String::new());
+            fingerprint.set(String::new());
+            key_hint.set(None);
+        }
+    });
     let key_draft_epoch = watch_draft(
         move || {
             let _ = (key_name.get(), public_key.get(), fingerprint.get());
@@ -368,8 +391,13 @@ fn StepRegistryAndTrust(
             key_hint.set(None);
             return;
         }
-        match compute_ed25519_fingerprint(&value) {
-            Ok((_, computed)) => {
+        match parse_ed25519_public_key(&value) {
+            Ok((parsed_name, _, computed)) => {
+                if let Some(parsed_name) = parsed_name {
+                    if key_name.get_untracked().trim().is_empty() {
+                        key_name.set(parsed_name);
+                    }
+                }
                 fingerprint.set(computed);
                 key_hint.set(None);
             }
@@ -459,9 +487,9 @@ fn StepRegistryAndTrust(
             key_error.set(Some("Create or select a registry first.".to_string()));
             return;
         };
-        let (canonical_key, computed_fp) =
-            match compute_ed25519_fingerprint(&public_key.get_untracked()) {
-                Ok(pair) => pair,
+        let (_, canonical_key, computed_fp) =
+            match parse_ed25519_public_key(&public_key.get_untracked()) {
+                Ok(parsed) => parsed,
                 Err(detail) => {
                     key_error.set(Some(detail));
                     return;
@@ -509,7 +537,7 @@ fn StepRegistryAndTrust(
         });
     });
 
-    let key_apply_client = client;
+    let key_apply_client = client.clone();
     let on_apply_key = Callback::new(move |()| {
         let Some(reviewed) = key_pending.get_untracked() else {
             return;
@@ -525,13 +553,86 @@ fn StepRegistryAndTrust(
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(response) => {
                     key_pending.set(None);
                     key_enrolled.set(true);
+                    if let Some(signing_key) = response.signing_key {
+                        let generation = signing_key
+                            .latest_generation
+                            .map(|item| item.generation)
+                            .unwrap_or(1);
+                        enrolled_key.set(Some((signing_key.stable_id, generation)));
+                    }
                 }
                 Err(failure) => key_error.set(Some(failure.to_string())),
             }
             key_busy.set(false);
+        });
+    });
+
+    let usage_plan_client = client.clone();
+    let on_plan_usage = Callback::new(move |()| {
+        let Some(reg) = active_registry.get_untracked() else {
+            return;
+        };
+        let Some((signing_key_stable_id, signing_key_generation)) = enrolled_key.get_untracked()
+        else {
+            return;
+        };
+        let client = usage_plan_client.clone();
+        let key = idempotency_key("wizard-signing-key-usage");
+        let request = aos_hub_api::PlanSigningKeyUsageRequest {
+            consumer_stable_id: reg.stable_id,
+            purpose: "registry_publication".to_string(),
+            signing_key_stable_id,
+            signing_key_generation,
+            state: "active".to_string(),
+            expected_resource_version: "absent".to_string(),
+            idempotency_key: key.clone(),
+        };
+        usage_busy.set(true);
+        usage_error.set(None);
+        usage_pending.set(None);
+        spawn_local(async move {
+            let result = client
+                .call::<_, aos_hub_api::TopologyPlanResponse>(
+                    aos_hub_api::SIGNING_KEY_SERVICE_PLAN_SET_SIGNING_KEY_USAGE_PATH,
+                    &request,
+                )
+                .await
+                .map_err(|failure| failure.to_string())
+                .and_then(|response| PendingPlan::from_response(response, key));
+            match result {
+                Ok(reviewed) => usage_pending.set(Some(reviewed)),
+                Err(detail) => usage_error.set(Some(detail)),
+            }
+            usage_busy.set(false);
+        });
+    });
+
+    let usage_apply_client = client;
+    let on_apply_usage = Callback::new(move |()| {
+        let Some(reviewed) = usage_pending.get_untracked() else {
+            return;
+        };
+        let client = usage_apply_client.clone();
+        usage_busy.set(true);
+        usage_error.set(None);
+        spawn_local(async move {
+            match client
+                .call::<_, aos_hub_api::SigningKeyUsageResponse>(
+                    aos_hub_api::SIGNING_KEY_SERVICE_SET_SIGNING_KEY_USAGE_PATH,
+                    &reviewed.topology_apply(),
+                )
+                .await
+            {
+                Ok(_) => {
+                    usage_pending.set(None);
+                    usage_attached.set(true);
+                }
+                Err(failure) => usage_error.set(Some(failure.to_string())),
+            }
+            usage_busy.set(false);
         });
     });
 
@@ -635,8 +736,50 @@ fn StepRegistryAndTrust(
                         </div>
                     </form>
                     {move || key_error.get().map(|detail| view! { <InlineError detail=detail/> })}
-                    {move || key_enrolled.get().then(|| view! {
-                        <StatusBadge state="signing key enrolled".to_string() positive=true/>
+                    {move || key_enrolled.get().then(|| {
+                        let signing_href = active_registry
+                            .get()
+                            .map(|reg| format!("/{}/-/settings/signing-keys", reg.slug))
+                            .unwrap_or_default();
+                        let has_key = enrolled_key.get().is_some();
+                        view! {
+                            <div class="notice" role="status">
+                                <StatusBadge state=if usage_attached.get() { "signing key active on registry".to_string() } else { "signing key enrolled".to_string() } positive=true/>
+                                <p>
+                                    {if usage_attached.get() {
+                                        "This signing key generation is attached to the registry for publication verification."
+                                    } else {
+                                        "Enrolling a key registers its public material, but the registry only trusts it after you attach it as the active signing-key usage."
+                                    }}
+                                </p>
+                                <div class="form-actions">
+                                    {(has_key && !usage_attached.get()).then(|| view! {
+                                        <button
+                                            class="secondary-button"
+                                            type="button"
+                                            disabled=move || usage_busy.get()
+                                            on:click=move |_| on_plan_usage.run(())
+                                        >
+                                            "Review attaching key to registry"
+                                        </button>
+                                    })}
+                                    {(!signing_href.is_empty()).then(|| view! {
+                                        <a class="secondary-button" href=signing_href target="_blank">
+                                            "Open signing keys settings ↗"
+                                        </a>
+                                    })}
+                                </div>
+                            </div>
+                        }
+                    })}
+                    {move || usage_error.get().map(|detail| view! { <InlineError detail=detail/> })}
+                    {move || usage_pending.get().map(|reviewed| view! {
+                        <ReviewedPlanCard
+                            plan=reviewed.plan
+                            applying=usage_busy.get()
+                            on_apply=on_apply_usage
+                            on_cancel=Callback::new(move |()| usage_pending.set(None))
+                        />
                     })}
                     {move || key_pending.get().map(|reviewed| view! {
                         <ReviewedPlanCard
@@ -909,7 +1052,7 @@ fn StepStorageAndPlacement(
         });
     });
 
-    let reg_scope = registry.authorization_scope_key.clone();
+    let org_scope_for_grant = owner_scope_key.clone();
     let grant_plan_client = client.clone();
     let promote_plan_client = client.clone();
     let promote_surface = surface;
@@ -924,9 +1067,18 @@ fn StepStorageAndPlacement(
                     <h3>"Storage & placement"</h3>
                     <p>"Connect a complete storage placement to this registry and promote it to write authority."</p>
                 </div>
-                <a class="secondary-button" href=create_binding_href target="_blank">
-                    "Create a new binding ↗"
-                </a>
+                <div class="form-actions">
+                    <button
+                        class="secondary-button"
+                        type="button"
+                        on:click=move |_| refresh_tick.update(|tick| *tick = tick.wrapping_add(1))
+                    >
+                        "Refresh status"
+                    </button>
+                    <a class="secondary-button" href=create_binding_href target="_blank">
+                        "Create a new binding ↗"
+                    </a>
+                </div>
             </div>
 
             <Suspense fallback=move || view! { <p class="loading-row">"Loading placements and write authority…"</p> }>
@@ -940,9 +1092,24 @@ fn StepStorageAndPlacement(
                                     .as_ref()
                                     .map(|auth| auth.desired_placement_name.clone())
                                     .unwrap_or_default();
+                                let observed_writer = authority
+                                    .as_ref()
+                                    .map(|auth| auth.observed_placement_name.clone())
+                                    .unwrap_or_default();
+                                let reconciliation_state = authority
+                                    .as_ref()
+                                    .map(|auth| auth.reconciliation_state.clone())
+                                    .unwrap_or_default();
                                 view! {
                                     <div class="subworkflow">
                                         <h4>"Current placements"</h4>
+                                        {(!reconciliation_state.is_empty() || !current_writer.is_empty()).then(|| view! {
+                                            <div class="resource-identity">
+                                                <div><span>"Desired writer"</span><code>{if current_writer.is_empty() { "none".to_string() } else { current_writer.clone() }}</code></div>
+                                                <div><span>"Observed writer"</span><code>{if observed_writer.is_empty() { "none".to_string() } else { observed_writer }}</code></div>
+                                                <div><span>"Write authority reconciliation"</span><StatusBadge state=if reconciliation_state.is_empty() { "unknown".to_string() } else { reconciliation_state.clone() } positive=reconciliation_state == "ready"/></div>
+                                            </div>
+                                        })}
                                         {if items.is_empty() {
                                             view! { <p class="muted">"No placements attached yet. Attach a binding below."</p> }.into_any()
                                         } else {
@@ -950,6 +1117,19 @@ fn StepStorageAndPlacement(
                                                 <div class="compact-list">
                                                     {items.iter().cloned().map(|placement| {
                                                         let is_writer = placement.name == current_writer;
+                                                        let obs = placement.observation.clone().unwrap_or_default();
+                                                        let obs_state = if obs.state.is_empty() {
+                                                            "unknown".to_string()
+                                                        } else {
+                                                            obs.state.clone()
+                                                        };
+                                                        let obs_completeness = if obs.completeness.is_empty() {
+                                                            "unknown".to_string()
+                                                        } else {
+                                                            obs.completeness.clone()
+                                                        };
+                                                        let ready_to_promote = obs.state == "ready"
+                                                            && obs.completeness == "complete";
                                                         let plan_client = promote_client.clone();
                                                         let plan_surface = promote_surface.clone();
                                                         let p_name = placement.name.clone();
@@ -959,8 +1139,11 @@ fn StepStorageAndPlacement(
                                                                 <div>
                                                                     <strong>{placement.name}</strong>
                                                                     <code>{placement.prefix}</code>
+                                                                    <small>{format!("State: {obs_state} · Completeness: {obs_completeness}")}</small>
                                                                 </div>
                                                                 <div class="form-actions">
+                                                                    <StatusBadge state=obs_state.clone() positive=obs_state == "ready"/>
+                                                                    <StatusBadge state=obs_completeness.clone() positive=obs_completeness == "complete"/>
                                                                     <StatusBadge
                                                                         state=if is_writer { "write authority".to_string() } else { "replica / standby".to_string() }
                                                                         positive=is_writer
@@ -969,8 +1152,12 @@ fn StepStorageAndPlacement(
                                                                         <button
                                                                             class="secondary-button"
                                                                             type="button"
-                                                                            disabled=move || promote_busy.get()
+                                                                            disabled=move || promote_busy.get() || !ready_to_promote
+                                                                            title=if ready_to_promote { "Promote this placement to write authority" } else { "Wait until placement state is ready and completeness is complete, then refresh status" }
                                                                             on:click=move |_| {
+                                                                                if !ready_to_promote {
+                                                                                    return;
+                                                                                }
                                                                                 let client = plan_client.clone();
                                                                                 let key = idempotency_key("wizard-placement-promote");
                                                                                 let request = aos_hub_api::PlacementMutationRequest {
@@ -1007,6 +1194,7 @@ fn StepStorageAndPlacement(
                                                         }
                                                     }).collect_view()}
                                                 </div>
+                                                <p class="field-note">"Promotion is enabled once a placement is observed as ready and complete. Use Refresh status above after attaching a placement."</p>
                                             }.into_any()
                                         }}
                                         {move || promote_error.get().map(|detail| view! { <InlineError detail=detail/> })}
@@ -1032,7 +1220,7 @@ fn StepStorageAndPlacement(
                     <h4>"Attach a complete storage placement"</h4>
                     <Suspense fallback=move || view! { <p class="loading-row">"Loading storage bindings…"</p> }>
                         {move || {
-                            let reg_scope = reg_scope.clone();
+                            let org_scope = org_scope_for_grant.clone();
                             let grant_client = grant_plan_client.clone();
                             Suspend::new(async move {
                                 match bindings.await.as_ref() {
@@ -1074,23 +1262,22 @@ fn StepStorageAndPlacement(
                                             </form>
                                             {move || {
                                                 let chosen_id = selected_binding.get();
-                                                let reg_scope = reg_scope.clone();
+                                                let org_scope = org_scope.clone();
                                                 let grant_client = grant_client.clone();
                                                 list_for_grant
                                                     .iter()
                                                     .find(|b| b.stable_id == chosen_id)
                                                     .filter(|b| {
-                                                        b.owner_scope_key != reg_scope
+                                                        b.owner_scope_key != org_scope
                                                             && !b.grants.iter().any(|g| {
                                                                 g.state == "active"
-                                                                    && g.consumer_scope_key == reg_scope
+                                                                    && g.consumer_scope_key == org_scope
                                                             })
                                                     })
                                                     .cloned()
                                                     .map(move |binding| {
-                                                        let grant_scope = reg_scope.clone();
+                                                        let grant_scope = org_scope.clone();
                                                         let binding_id = binding.stable_id.clone();
-                                                        let binding_ver = binding.resource_version.clone();
                                                         let on_grant = move |_| {
                                                             let client = grant_client.clone();
                                                             let key = idempotency_key("wizard-binding-grant");
@@ -1099,7 +1286,7 @@ fn StepStorageAndPlacement(
                                                                 resource_stable_id: binding_id.clone(),
                                                                 resource_generation: 0,
                                                                 consumer_scope_key: grant_scope.clone(),
-                                                                expected_resource_version: binding_ver.clone(),
+                                                                expected_resource_version: String::new(),
                                                                 idempotency_key: key.clone(),
                                                                 pin_resolutions: Vec::new(),
                                                             };
@@ -1125,7 +1312,7 @@ fn StepStorageAndPlacement(
                                                         view! {
                                                             <div class="subworkflow">
                                                                 <p class="field-note">
-                                                                    "This binding is owned by "<code>{binding.owner_scope_key}</code>". Grant consumer scope "<code>{reg_scope}</code>" before attaching it if placement planning reports a scope mismatch."
+                                                                    "This binding is owned by "<code>{binding.owner_scope_key}</code>". Grant consumer scope "<code>{org_scope}</code>" (this organization's authorization scope) before attaching it."
                                                                 </p>
                                                                 {can_grant_binding.then(|| view! {
                                                                     <button class="secondary-button" type="button" disabled=move || grant_busy.get() on:click=on_grant>
@@ -1236,7 +1423,7 @@ fn StepFrontendAndDelivery(
                         <div>
                             <span class="resource-kind">"Containers"</span>
                             <h4>"OCI /v2 Distribution"</h4>
-                            <p>"Configure an OCI /v2 delivery destination and mark it canonical for OCI container clients."</p>
+                            <p>"Review how container clients access OCI /v2 repositories alongside canonical Git, Nix cache, and Web routes."</p>
                         </div>
                     </button>
                 </div>
@@ -1249,21 +1436,31 @@ fn StepFrontendAndDelivery(
                                 <code>{hub_registry_url.clone()}</code>
                                 <CopyButton value=hub_registry_url.clone() label="Copy URL"/>
                             </div>
-                            <p class="field-note">"You can advance immediately to Step 4, or switch to Direct CDN / OCI /v2 above to provision a custom delivery destination."</p>
+                            <p class="field-note">"You can advance immediately to Step 4, or switch to Direct CDN / OCI /v2 above to review custom delivery destinations."</p>
                         </div>
                     }.into_any(),
                     FrontendMode::DirectCdn => view! {
                         <p class="field-note">
-                            "Configure your Direct CDN destination below with structured provider fields. Verification status refreshes automatically every 3 seconds while pending."
+                            "Configure your Direct CDN destination below with structured provider fields. Registry routes advertise canonical delivery for Git, Nix cache, and Web clients; verification status refreshes automatically while pending."
                         </p>
                     }.into_any(),
-                    FrontendMode::OciV2 => view! {
-                        <div class="subworkflow">
-                            <p class="field-note">
-                                "In the delivery setup below, select the "<strong>"OCI clients"</strong>" canonical checkbox to advertise your OCI /v2 endpoint (for example "<code>{oci_hint.clone()}</code>")."
-                            </p>
-                        </div>
-                    }.into_any(),
+                    FrontendMode::OciV2 => {
+                        let containers_href = format!("/{}/-/settings/containers", registry.slug);
+                        view! {
+                            <div class="subworkflow">
+                                <h4>"OCI /v2 container distribution"</h4>
+                                <p class="field-note">
+                                    "Registry routes below advertise canonical delivery for "<strong>"git"</strong>", "<strong>"nix_cache"</strong>", and "<strong>"web"</strong>" clients. OCI /v2 container access is served through the deployment's OCI Distribution endpoint (for example "<code>{oci_hint.clone()}</code>") and managed under the registry's Containers settings."
+                                </p>
+                                <div class="form-actions">
+                                    <a class="secondary-button" href=containers_href target="_blank">
+                                        "Open registry containers ↗"
+                                    </a>
+                                </div>
+                            </div>
+                        }
+                        .into_any()
+                    }
                 }}
 
                 <WizardNavFooter step=step can_advance=can_advance/>
@@ -1307,7 +1504,6 @@ fn StepBinaryCacheIntegration(
     let finish_href = format!("/{}/-/settings", registry.slug);
     let new_cache_href = format!("/-/org/{organization}/caches/new");
     let registry_slug = registry.slug;
-    let can_advance = Signal::derive(|| false);
 
     view! {
         <div class="workflow-stack">
@@ -1350,7 +1546,11 @@ fn StepBinaryCacheIntegration(
                     })}
                 </Suspense>
                 <div class="form-actions wizard-footer">
-                    <WizardNavFooter step=step can_advance=can_advance/>
+                    {move || step.get().prev().map(|prev| view! {
+                        <button class="secondary-button" type="button" on:click=move |_| step.set(prev)>
+                            {format!("← Back: {}", prev.title())}
+                        </button>
+                    })}
                     <a class="button" href=finish_href>"Open registry settings →"</a>
                 </div>
             </section>

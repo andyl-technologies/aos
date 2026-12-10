@@ -15,6 +15,7 @@ use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
+use super::organization_scope::organization_authorization_scope;
 use super::organization_sso::OrganizationSsoWorkflow;
 
 /// Renders organization IAM workflows and delegates unrelated pages onward.
@@ -38,7 +39,7 @@ pub(super) fn OrganizationIdentityWorkflow(
 
 #[component]
 fn ServiceAccounts(client: ApiClient, organization: String) -> impl IntoView {
-    let can_manage = client.allows("members.manage");
+    let can_manage = client.allows("iam.admin");
     let list_client = client.clone();
     let list_org = organization.clone();
     let accounts = LocalResource::new(move || {
@@ -135,14 +136,15 @@ fn ServiceAccountCard(
     let new_name = RwSignal::new(account.name.clone());
     let update_pending = RwSignal::new(None::<PendingPlan>);
     let delete_pending = RwSignal::new(None::<PendingPlan>);
-    let error = RwSignal::new(None::<String>);
+    let update_error = RwSignal::new(None::<String>);
+    let delete_error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let update_epoch = watch_draft(
         move || {
             let _ = new_name.get();
         },
         update_pending,
-        error,
+        update_error,
     );
     let update_client = client.clone();
     let update_account = account.clone();
@@ -156,7 +158,7 @@ fn ServiceAccountCard(
             expected_resource_version: update_account.resource_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        PlanState::from_signals(update_pending, error, busy).begin(
+        PlanState::from_signals(update_pending, update_error, busy).begin(
             update_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_UPDATE_SERVICE_ACCOUNT_PATH,
             request,
@@ -174,7 +176,7 @@ fn ServiceAccountCard(
             expected_resource_version: delete_account.resource_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        PlanState::from_signals(delete_pending, error, busy).begin(
+        PlanState::from_signals(delete_pending, delete_error, busy).begin(
             delete_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_DELETE_SERVICE_ACCOUNT_PATH,
             request,
@@ -182,34 +184,73 @@ fn ServiceAccountCard(
             None,
         );
     };
-    let update_apply = PlanState::from_signals(update_pending, error, busy)
+    let update_apply = PlanState::from_signals(update_pending, update_error, busy)
         .apply_topology::<aos_hub_api::ServiceAccountResponse>(
         client.clone(),
         aos_hub_api::IDENTITY_SERVICE_UPDATE_SERVICE_ACCOUNT_PATH,
     );
-    let delete_apply = PlanState::from_signals(delete_pending, error, busy)
+    let delete_apply = PlanState::from_signals(delete_pending, delete_error, busy)
         .apply_topology::<aos_hub_api::DeleteTopologyResourceResponse>(
         client,
         aos_hub_api::IDENTITY_SERVICE_DELETE_SERVICE_ACCOUNT_PATH,
     );
 
     view! {
-        <details class="binding-card"><summary><div><span class="resource-kind">"service account"</span><h3>{account.name}</h3><code>{format!("principal id {}", account.id)}</code></div><StatusBadge state="active".to_string() positive=true/></summary><div class="binding-details"><div class="resource-identity"><div><span>"Version"</span><code>{account.resource_version}</code></div></div>{if can_manage { view! { <div class="subworkflow-grid"><section class="subworkflow"><h4>"Rename"</h4><form class="stacked-form" on:submit=on_update><label><span>"New name"</span><input required prop:value=move || new_name.get() on:input=move |event| new_name.set(event_target_value(&event))/></label><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review rename"</button></form><PlanReview pending=update_pending error=error busy=busy on_apply=update_apply/></section><section class="subworkflow danger-subworkflow"><h4>"Delete service account"</h4><p>"Deletion also removes this principal's direct memberships."</p><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_delete>"Review deletion"</button><PlanReview pending=delete_pending error=error busy=busy on_apply=delete_apply/></section></div> }.into_any() } else { view! { <p class="muted">"You can inspect this service account but cannot change it."</p> }.into_any() }}</div></details>
+        <details class="binding-card"><summary><div><span class="resource-kind">"service account"</span><h3>{account.name}</h3><code>{format!("principal id {}", account.id)}</code></div><StatusBadge state="active".to_string() positive=true/></summary><div class="binding-details"><div class="resource-identity"><div><span>"Version"</span><code>{account.resource_version}</code></div></div>{if can_manage { view! { <div class="subworkflow-grid"><section class="subworkflow"><h4>"Rename"</h4><form class="stacked-form" on:submit=on_update><label><span>"New name"</span><input required prop:value=move || new_name.get() on:input=move |event| new_name.set(event_target_value(&event))/></label><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review rename"</button></form><PlanReview pending=update_pending error=update_error busy=busy on_apply=update_apply/></section><section class="subworkflow danger-subworkflow"><h4>"Delete service account"</h4><p>"Deletion also removes this principal's direct memberships."</p><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_delete>"Review deletion"</button><PlanReview pending=delete_pending error=delete_error busy=busy on_apply=delete_apply/></section></div> }.into_any() } else { view! { <p class="muted">"You can inspect this service account but cannot change it."</p> }.into_any() }}</div></details>
     }
 }
 
 #[component]
 fn OrganizationMembers(client: ApiClient, organization: String) -> impl IntoView {
+    let resolve_client = client.clone();
+    let resolve_org = organization.clone();
+    let org_scope = LocalResource::new(move || {
+        let client = resolve_client.clone();
+        let org = resolve_org.clone();
+        async move { organization_authorization_scope(&client, org).await }
+    });
+    let view_client = client;
+    let view_org = organization;
+
+    view! {
+        <Suspense fallback=move || view! { <p class="loading-row">"Resolving organization authorization scope…"</p> }>
+            {move || {
+                let client = view_client.clone();
+                let organization = view_org.clone();
+                Suspend::new(async move {
+                    match org_scope.await.as_ref() {
+                        Ok(authorization_scope_key) => view! {
+                            <OrganizationMembersScoped
+                                client=client
+                                organization=organization
+                                authorization_scope_key=authorization_scope_key.clone()
+                            />
+                        }
+                        .into_any(),
+                        Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
+                    }
+                })
+            }}
+        </Suspense>
+    }
+}
+
+#[component]
+fn OrganizationMembersScoped(
+    client: ApiClient,
+    organization: String,
+    authorization_scope_key: String,
+) -> impl IntoView {
     let can_manage = client.allows("members.manage");
     let principal_kind = RwSignal::new("user".to_string());
     let principal_ref = RwSignal::new(String::new());
-    let scope = RwSignal::new(organization.clone());
+    let scope = RwSignal::new(authorization_scope_key.clone());
     let selected = RwSignal::new(None::<aos_hub_api::MembershipResponse>);
     view! {
         <div class="workflow-stack">
             <OrganizationMemberInventory
                 client=client.clone()
-                organization=organization.clone()
+                authorization_scope_key=authorization_scope_key.clone()
                 principal_kind=principal_kind
                 principal_ref=principal_ref
                 scope=scope
@@ -223,7 +264,12 @@ fn OrganizationMembers(client: ApiClient, organization: String) -> impl IntoView
                 loaded=selected
                 can_manage=can_manage
             />
-            <Invitations client=client organization=organization can_manage=can_manage/>
+            <Invitations
+                client=client
+                organization=organization
+                authorization_scope_key=authorization_scope_key
+                can_manage=can_manage
+            />
         </div>
     }
 }
@@ -231,7 +277,7 @@ fn OrganizationMembers(client: ApiClient, organization: String) -> impl IntoView
 #[component]
 fn OrganizationMemberInventory(
     client: ApiClient,
-    organization: String,
+    authorization_scope_key: String,
     principal_kind: RwSignal<String>,
     principal_ref: RwSignal<String>,
     scope: RwSignal<String>,
@@ -244,15 +290,15 @@ fn OrganizationMemberInventory(
 
     let load_page = {
         let client = client.clone();
-        let organization = organization.clone();
+        let authorization_scope_key = authorization_scope_key.clone();
         move |token: String, append: bool| {
             let client = client.clone();
-            let organization = organization.clone();
+            let authorization_scope_key = authorization_scope_key.clone();
             loading.set(true);
             error.set(None);
             spawn_local(async move {
                 let request = aos_hub_api::ListMembershipsRequest {
-                    scope: organization,
+                    scope: authorization_scope_key,
                     principal_kind: String::new(),
                     page_size: 100,
                     page_token: token,
@@ -401,7 +447,7 @@ fn MembershipLookup(
     };
 
     view! {
-        <section class="panel editor-panel"><div class="section-heading"><div><p class="section-kicker">"Direct access"</p><h2>"Members"<HelpTooltip term="Members" summary="Look up a user or service account at this organization or one of its child scopes. Role changes replace the exact direct grant."/></h2></div></div><form class="editor-form" on:submit=on_lookup><label><span>"Principal kind"</span><select prop:value=move || principal_kind.get() on:change=move |event| principal_kind.set(event_target_value(&event))><option value="user">"User"</option><option value="service_account">"Service account"</option></select></label><label><span>"Email or service-account path"</span><input required placeholder="person@example.com or org/name" prop:value=move || principal_ref.get() on:input=move |event| principal_ref.set(event_target_value(&event))/></label><label><span>"Resource scope"</span><input prop:value=move || scope.get() on:input=move |event| scope.set(event_target_value(&event))/><small>"Use the organization slug for organization-wide access, or a child resource's canonical scope."</small></label><div class="form-actions"><button class="button" type="submit" disabled=move || busy.get()>"Load membership"</button></div></form>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || loaded.get().map(|membership| view! { <MembershipEditor client=client.clone() membership=membership can_manage=can_manage/> })}</section>
+        <section class="panel editor-panel"><div class="section-heading"><div><p class="section-kicker">"Direct access"</p><h2>"Members"<HelpTooltip term="Members" summary="Look up a user or service account at this organization or one of its child scopes. Role changes replace the exact direct grant."/></h2></div></div><form class="editor-form" on:submit=on_lookup><label><span>"Principal kind"</span><select prop:value=move || principal_kind.get() on:change=move |event| principal_kind.set(event_target_value(&event))><option value="user">"User"</option><option value="service_account">"Service account"</option></select></label><label><span>"Email or service-account path"</span><input required placeholder="person@example.com or org/name" prop:value=move || principal_ref.get() on:input=move |event| principal_ref.set(event_target_value(&event))/></label><label><span>"Authorization scope key"</span><input prop:value=move || scope.get() on:input=move |event| scope.set(event_target_value(&event))/><small>"Defaults to this organization's canonical scope key (org:…), or enter a child registry or cache authorization scope key."</small></label><div class="form-actions"><button class="button" type="submit" disabled=move || busy.get()>"Load membership"</button></div></form>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || loaded.get().map(|membership| view! { <MembershipEditor client=client.clone() membership=membership can_manage=can_manage/> })}</section>
     }
 }
 
@@ -411,7 +457,8 @@ fn MembershipEditor(
     membership: aos_hub_api::MembershipResponse,
     can_manage: bool,
 ) -> impl IntoView {
-    let role = RwSignal::new(if membership.role.is_empty() {
+    let is_absent = membership.role.is_empty();
+    let role = RwSignal::new(if is_absent {
         "viewer".to_string()
     } else {
         membership.role.clone()
@@ -443,6 +490,9 @@ fn MembershipEditor(
     let remove_client = client.clone();
     let remove_membership = membership.clone();
     let on_remove = move |_| {
+        if is_absent {
+            return;
+        }
         plan_membership(
             remove_client.clone(),
             &remove_membership,
@@ -458,12 +508,17 @@ fn MembershipEditor(
     );
 
     view! {
-        <section class="subworkflow"><div class="resource-identity"><div><span>"Principal"</span><code>{format!("{}:{}", membership.principal_kind, membership.principal_ref)}</code></div><div><span>"Scope"</span><code>{membership.scope}</code></div><div><span>"Current role"</span><strong>{if membership.role.is_empty() { "absent".to_string() } else { membership.role }}</strong></div><div><span>"Version"</span><code>{membership.resource_version}</code></div></div>{if can_manage { view! { <form class="stacked-form" on:submit=on_set><label><span>"Replacement role"</span><select prop:value=move || role.get() on:change=move |event| role.set(event_target_value(&event))><option value="owner">"Owner"</option><option value="admin">"Admin"</option><option value="maintainer">"Maintainer"</option><option value="developer">"Developer"</option><option value="viewer">"Viewer"</option></select></label><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review role"</button><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_remove>"Review removal"</button></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/> }.into_any() } else { view! { <p class="muted">"You can inspect this direct membership but cannot change it."</p> }.into_any() }}</section>
+        <section class="subworkflow"><div class="resource-identity"><div><span>"Principal"</span><code>{format!("{}:{}", membership.principal_kind, membership.principal_ref)}</code></div><div><span>"Scope"</span><code>{membership.scope}</code></div><div><span>"Current role"</span><strong>{if is_absent { "absent".to_string() } else { membership.role }}</strong></div><div><span>"Version"</span><code>{membership.resource_version}</code></div></div>{if can_manage { view! { <form class="stacked-form" on:submit=on_set><label><span>"Replacement role"</span><select prop:value=move || role.get() on:change=move |event| role.set(event_target_value(&event))><option value="owner">"Owner"</option><option value="admin">"Admin"</option><option value="maintainer">"Maintainer"</option><option value="developer">"Developer"</option><option value="viewer">"Viewer"</option></select></label><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review role"</button><button class="danger-button" type="button" disabled=move || busy.get() || is_absent on:click=on_remove>"Review removal"</button></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/> }.into_any() } else { view! { <p class="muted">"You can inspect this direct membership but cannot change it."</p> }.into_any() }}</section>
     }
 }
 
 #[component]
-fn Invitations(client: ApiClient, organization: String, can_manage: bool) -> impl IntoView {
+fn Invitations(
+    client: ApiClient,
+    organization: String,
+    authorization_scope_key: String,
+    can_manage: bool,
+) -> impl IntoView {
     let refresh_tick = RwSignal::new(0_u64);
     let list_client = client.clone();
     let list_org = organization.clone();
@@ -503,7 +558,7 @@ fn Invitations(client: ApiClient, organization: String, can_manage: bool) -> imp
                     })
                 }}
             </Suspense>
-            {if can_manage { view! { <details class="advanced-controls"><summary>"Invite a member"</summary><InvitationCreate client=client organization=create_org refresh_tick=refresh_tick/></details> }.into_any() } else { view! { <p class="muted">"You can inspect invitations but cannot create or cancel them."</p> }.into_any() }}
+            {if can_manage { view! { <details class="advanced-controls"><summary>"Invite a member"</summary><InvitationCreate client=client organization=create_org authorization_scope_key=authorization_scope_key refresh_tick=refresh_tick/></details> }.into_any() } else { view! { <p class="muted">"You can inspect invitations but cannot create or cancel them."</p> }.into_any() }}
         </section>
     }
 }
@@ -512,10 +567,11 @@ fn Invitations(client: ApiClient, organization: String, can_manage: bool) -> imp
 fn InvitationCreate(
     client: ApiClient,
     organization: String,
+    authorization_scope_key: String,
     refresh_tick: RwSignal<u64>,
 ) -> impl IntoView {
     let email = RwSignal::new(String::new());
-    let scope = RwSignal::new(organization.clone());
+    let scope = RwSignal::new(authorization_scope_key);
     let role = RwSignal::new("viewer".to_string());
     let ttl = RwSignal::new("0".to_string());
     let pending = RwSignal::new(None::<PendingPlan>);
@@ -594,7 +650,7 @@ fn InvitationCreate(
             <h4>"Create invitation"</h4>
             <form class="editor-form" on:submit=on_plan>
                 <label><span>"Email"</span><input required type="email" prop:value=move || email.get() on:input=move |event| email.set(event_target_value(&event))/></label>
-                <label><span>"Granted scope"</span><input prop:value=move || scope.get() on:input=move |event| scope.set(event_target_value(&event))/></label>
+                <label><span>"Granted authorization scope"</span><input prop:value=move || scope.get() on:input=move |event| scope.set(event_target_value(&event))/><small>"Defaults to this organization's canonical scope key (org:…), or enter a child resource scope key."</small></label>
                 <label><span>"Role"</span><select prop:value=move || role.get() on:change=move |event| role.set(event_target_value(&event))><option value="owner">"Owner"</option><option value="admin">"Admin"</option><option value="maintainer">"Maintainer"</option><option value="developer">"Developer"</option><option value="viewer">"Viewer"</option></select></label>
                 <label><span>"Lifetime seconds (0 uses default)"</span><input type="number" min="0" prop:value=move || ttl.get() on:input=move |event| ttl.set(event_target_value(&event))/></label>
                 <div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review invitation"</button></div>
@@ -604,7 +660,8 @@ fn InvitationCreate(
                 let origin = leptos::web_sys::window()
                     .and_then(|window| window.location().origin().ok())
                     .unwrap_or_default();
-                let accept_url = format!("{origin}/-/org/{link_org}/invitations/accept?token={value}");
+                let encoded_token = js_sys::encode_uri_component(&value);
+                let accept_url = format!("{origin}/-/org/{link_org}/invitations/accept?token={encoded_token}");
                 view! {
                     <div class="credential-reveal">
                         <strong>"Invitation created — share this one-time link now"</strong>
@@ -617,7 +674,14 @@ fn InvitationCreate(
                             <code>{value.clone()}</code>
                             <CopyButton value=value label="Copy secret" aria_label="Copy invitation secret"/>
                         </div>
-                        <p>"This secret cannot be retrieved again after leaving the page."</p>
+                        <p>"This secret cannot be retrieved again after leaving or dismissing this card."</p>
+                        <button
+                            class="secondary-button"
+                            type="button"
+                            on:click=move |_| secret.set(None)
+                        >
+                            "Dismiss secret"
+                        </button>
                     </div>
                 }
             })}

@@ -6,6 +6,7 @@
 
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 
 use crate::components::{CopyButton, HelpTooltip, InlineError, PlanReview, StatusBadge};
 use crate::formatting::{SsoRoleMapEntry, decode_sso_role_map, encode_sso_role_map};
@@ -78,6 +79,40 @@ fn IdentityProviderEditor(client: ApiClient, organization: String) -> impl IntoV
     }
 }
 
+#[derive(Clone, Copy)]
+struct RoleMapRowSignals {
+    id: u64,
+    claim_value: RwSignal<String>,
+    role: RwSignal<String>,
+}
+
+fn role_map_rows_from_entries(
+    entries: Vec<SsoRoleMapEntry>,
+    next_id: RwSignal<u64>,
+) -> Vec<RoleMapRowSignals> {
+    entries
+        .into_iter()
+        .map(|entry| {
+            let id = next_id.get_untracked();
+            next_id.set(id.wrapping_add(1));
+            RoleMapRowSignals {
+                id,
+                claim_value: RwSignal::new(entry.claim_value),
+                role: RwSignal::new(entry.role),
+            }
+        })
+        .collect()
+}
+
+fn snapshot_role_map_rows(rows: &[RoleMapRowSignals]) -> Vec<SsoRoleMapEntry> {
+    rows.iter()
+        .map(|row| SsoRoleMapEntry {
+            claim_value: row.claim_value.get_untracked(),
+            role: row.role.get_untracked(),
+        })
+        .collect()
+}
+
 #[component]
 fn IdentityProviderForm(
     client: ApiClient,
@@ -107,8 +142,13 @@ fn IdentityProviderForm(
     };
     let parsed_rows = decode_sso_role_map(&initial_role_map);
     let role_map_raw_mode = RwSignal::new(parsed_rows.is_none());
-    let role_map_rows = RwSignal::new(parsed_rows.unwrap_or_default());
+    let next_row_id = RwSignal::new(1_u64);
+    let role_map_rows = RwSignal::new(role_map_rows_from_entries(
+        parsed_rows.unwrap_or_default(),
+        next_row_id,
+    ));
     let role_map_json = RwSignal::new(initial_role_map);
+    let role_map_mode_error = RwSignal::new(None::<String>);
     let allow_jit = RwSignal::new(existing.allow_jit);
     let enforce_sso = RwSignal::new(existing.enforce_sso);
     let default_role = RwSignal::new(if existing.default_role.is_empty() {
@@ -122,7 +162,8 @@ fn IdentityProviderForm(
         .unwrap_or_else(|| "absent".to_string());
     let pending = RwSignal::new(None::<PendingPlan>);
     let remove_pending = RwSignal::new(None::<PendingPlan>);
-    let error = RwSignal::new(None::<String>);
+    let save_error = RwSignal::new(None::<String>);
+    let remove_error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let draft_epoch = watch_draft(
         move || {
@@ -136,14 +177,16 @@ fn IdentityProviderForm(
             let _ = scopes.get();
             let _ = groups_claim.get();
             let _ = role_map_json.get();
-            let _ = role_map_rows.get();
+            for row in role_map_rows.get() {
+                let _ = (row.claim_value.get(), row.role.get());
+            }
             let _ = role_map_raw_mode.get();
             let _ = allow_jit.get();
             let _ = enforce_sso.get();
             let _ = default_role.get();
         },
         pending,
-        error,
+        save_error,
     );
     let plan_client = client.clone();
     let plan_org = organization.clone();
@@ -156,15 +199,16 @@ fn IdentityProviderForm(
                 .map(|value| !value.is_object())
                 .unwrap_or(true)
             {
-                error.set(Some("Role mapping must be a JSON object".to_string()));
+                save_error.set(Some("Role mapping must be a JSON object".to_string()));
                 return;
             }
             raw
         } else {
-            match encode_sso_role_map(&role_map_rows.get_untracked()) {
+            let entries = snapshot_role_map_rows(&role_map_rows.get_untracked());
+            match encode_sso_role_map(&entries) {
                 Ok(encoded) => encoded,
                 Err(detail) => {
-                    error.set(Some(detail));
+                    save_error.set(Some(detail));
                     return;
                 }
             }
@@ -197,7 +241,7 @@ fn IdentityProviderForm(
             expected_resource_version: plan_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        PlanState::from_signals(pending, error, busy).begin(
+        PlanState::from_signals(pending, save_error, busy).begin(
             plan_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_SET_IDENTITY_PROVIDER_PATH,
             request,
@@ -215,7 +259,7 @@ fn IdentityProviderForm(
             expected_resource_version: remove_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        PlanState::from_signals(remove_pending, error, busy).begin(
+        PlanState::from_signals(remove_pending, remove_error, busy).begin(
             remove_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_REMOVE_IDENTITY_PROVIDER_PATH,
             request,
@@ -223,12 +267,12 @@ fn IdentityProviderForm(
             None,
         );
     };
-    let on_apply = PlanState::from_signals(pending, error, busy)
+    let on_apply = PlanState::from_signals(pending, save_error, busy)
         .apply_topology::<aos_hub_api::IdentityProviderResponse>(
         client.clone(),
         aos_hub_api::IDENTITY_SERVICE_SET_IDENTITY_PROVIDER_PATH,
     );
-    let remove_apply = PlanState::from_signals(remove_pending, error, busy)
+    let remove_apply = PlanState::from_signals(remove_pending, remove_error, busy)
         .apply_topology::<aos_hub_api::DeleteTopologyResourceResponse>(
         client,
         aos_hub_api::IDENTITY_SERVICE_REMOVE_IDENTITY_PROVIDER_PATH,
@@ -292,17 +336,46 @@ fn IdentityProviderForm(
                                 on:change=move |event| {
                                     let checked = event_target_checked(&event);
                                     if checked {
-                                        if let Ok(encoded) = encode_sso_role_map(&role_map_rows.get_untracked()) {
-                                            role_map_json.set(encoded);
+                                        let entries = snapshot_role_map_rows(&role_map_rows.get_untracked());
+                                        match encode_sso_role_map(&entries) {
+                                            Ok(encoded) => {
+                                                role_map_json.set(encoded);
+                                                role_map_mode_error.set(None);
+                                                role_map_raw_mode.set(true);
+                                            }
+                                            Err(detail) => {
+                                                role_map_mode_error.set(Some(detail));
+                                                if let Some(input) = event
+                                                    .target()
+                                                    .and_then(|t| t.dyn_into::<leptos::web_sys::HtmlInputElement>().ok())
+                                                {
+                                                    input.set_checked(false);
+                                                }
+                                            }
                                         }
                                     } else if let Some(parsed) = decode_sso_role_map(&role_map_json.get_untracked()) {
-                                        role_map_rows.set(parsed);
+                                        role_map_rows.set(role_map_rows_from_entries(parsed, next_row_id));
+                                        role_map_mode_error.set(None);
+                                        role_map_raw_mode.set(false);
+                                    } else {
+                                        role_map_mode_error.set(Some(
+                                            "Fix or clear the raw role-map JSON before switching to structured rows."
+                                                .to_string(),
+                                        ));
+                                        if let Some(input) = event
+                                            .target()
+                                            .and_then(|t| t.dyn_into::<leptos::web_sys::HtmlInputElement>().ok())
+                                        {
+                                            input.set_checked(true);
+                                        }
                                     }
-                                    role_map_raw_mode.set(checked);
                                 }
                             />
                             <span>"Edit raw role-map JSON (advanced)"</span>
                         </label>
+                        {move || role_map_mode_error.get().map(|detail| view! {
+                            <p class="field-note" role="alert">{detail}</p>
+                        })}
                         {move || if role_map_raw_mode.get() {
                             view! {
                                 <label class="full-field">
@@ -310,71 +383,71 @@ fn IdentityProviderForm(
                                     <textarea
                                         required
                                         prop:value=move || role_map_json.get()
-                                        on:input=move |event| role_map_json.set(event_target_value(&event))
+                                        on:input=move |event| {
+                                            role_map_mode_error.set(None);
+                                            role_map_json.set(event_target_value(&event));
+                                        }
                                     ></textarea>
                                 </label>
                             }.into_any()
                         } else {
-                            let rows = role_map_rows.get();
                             view! {
                                 <div class="compact-list">
-                                    {rows.into_iter().enumerate().map(|(index, entry)| {
-                                        view! {
-                                            <div class="compact-list-row">
-                                                <input
-                                                    placeholder="IdP group or claim value"
-                                                    prop:value=entry.claim_value
-                                                    on:input=move |event| {
-                                                        let value = event_target_value(&event);
-                                                        role_map_rows.update(|list| {
-                                                            if let Some(row) = list.get_mut(index) {
-                                                                row.claim_value = value;
-                                                            }
-                                                        });
-                                                    }
-                                                />
-                                                <select
-                                                    prop:value=entry.role
-                                                    on:change=move |event| {
-                                                        let value = event_target_value(&event);
-                                                        role_map_rows.update(|list| {
-                                                            if let Some(row) = list.get_mut(index) {
-                                                                row.role = value;
-                                                            }
-                                                        });
-                                                    }
-                                                >
-                                                    <option value="owner">"Owner"</option>
-                                                    <option value="admin">"Admin"</option>
-                                                    <option value="maintainer">"Maintainer"</option>
-                                                    <option value="developer">"Developer"</option>
-                                                    <option value="viewer">"Viewer"</option>
-                                                </select>
-                                                <button
-                                                    class="table-action"
-                                                    type="button"
-                                                    on:click=move |_| {
-                                                        role_map_rows.update(|list| {
-                                                            if index < list.len() {
-                                                                list.remove(index);
-                                                            }
-                                                        });
-                                                    }
-                                                >
-                                                    "Remove"
-                                                </button>
-                                            </div>
+                                    <For
+                                        each=move || role_map_rows.get()
+                                        key=|row| row.id
+                                        children=move |row| {
+                                            let row_id = row.id;
+                                            let claim_value = row.claim_value;
+                                            let role = row.role;
+                                            view! {
+                                                <div class="compact-list-row">
+                                                    <input
+                                                        placeholder="IdP group or claim value"
+                                                        prop:value=move || claim_value.get()
+                                                        on:input=move |event| {
+                                                            claim_value.set(event_target_value(&event));
+                                                        }
+                                                    />
+                                                    <select
+                                                        prop:value=move || role.get()
+                                                        on:change=move |event| {
+                                                            role.set(event_target_value(&event));
+                                                        }
+                                                    >
+                                                        <option value="owner">"Owner"</option>
+                                                        <option value="admin">"Admin"</option>
+                                                        <option value="maintainer">"Maintainer"</option>
+                                                        <option value="developer">"Developer"</option>
+                                                        <option value="viewer">"Viewer"</option>
+                                                    </select>
+                                                    <button
+                                                        class="table-action"
+                                                        type="button"
+                                                        on:click=move |_| {
+                                                            role_map_rows.update(|list| {
+                                                                list.retain(|item| item.id != row_id);
+                                                            });
+                                                        }
+                                                    >
+                                                        "Remove"
+                                                    </button>
+                                                </div>
+                                            }
                                         }
-                                    }).collect_view()}
+                                    />
                                 </div>
                                 <button
                                     class="secondary-button"
                                     type="button"
                                     on:click=move |_| {
+                                        let id = next_row_id.get_untracked();
+                                        next_row_id.set(id.wrapping_add(1));
                                         role_map_rows.update(|list| {
-                                            list.push(SsoRoleMapEntry {
-                                                claim_value: String::new(),
-                                                role: "viewer".to_string(),
+                                            list.push(RoleMapRowSignals {
+                                                id,
+                                                claim_value: RwSignal::new(String::new()),
+                                                role: RwSignal::new("viewer".to_string()),
                                             });
                                         });
                                     }
@@ -388,8 +461,8 @@ fn IdentityProviderForm(
             </details>
             <div class="form-actions"><button class="button" type="submit" disabled=move || busy.get()>"Review OIDC configuration"</button>{current.is_some().then(|| view! { <button class="danger-button" type="button" disabled=move || busy.get() on:click=on_remove>"Review removal"</button> })}</div>
         </form>
-        <PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
-        <PlanReview pending=remove_pending error=error busy=busy on_apply=remove_apply/>
+        <PlanReview pending=pending error=save_error busy=busy on_apply=on_apply/>
+        <PlanReview pending=remove_pending error=remove_error busy=busy on_apply=remove_apply/>
     }
 }
 
@@ -487,7 +560,9 @@ fn OrganizationDomainCard(
     let verify_pending = RwSignal::new(None::<PendingPlan>);
     let rotate_pending = RwSignal::new(None::<PendingPlan>);
     let release_pending = RwSignal::new(None::<PendingPlan>);
-    let error = RwSignal::new(None::<String>);
+    let verify_error = RwSignal::new(None::<String>);
+    let rotate_error = RwSignal::new(None::<String>);
+    let release_error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
 
     let verify_client = client.clone();
@@ -500,7 +575,7 @@ fn OrganizationDomainCard(
             expected_resource_version: verify_domain.resource_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        PlanState::from_signals(verify_pending, error, busy).begin(
+        PlanState::from_signals(verify_pending, verify_error, busy).begin(
             verify_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_VERIFY_ORGANIZATION_DOMAIN_PATH,
             request,
@@ -518,7 +593,7 @@ fn OrganizationDomainCard(
             expected_resource_version: rotate_domain.resource_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        PlanState::from_signals(rotate_pending, error, busy).begin(
+        PlanState::from_signals(rotate_pending, rotate_error, busy).begin(
             rotate_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_CLAIM_ORGANIZATION_DOMAIN_PATH,
             request,
@@ -536,7 +611,7 @@ fn OrganizationDomainCard(
             expected_resource_version: release_domain.resource_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        PlanState::from_signals(release_pending, error, busy).begin(
+        PlanState::from_signals(release_pending, release_error, busy).begin(
             release_client.clone(),
             aos_hub_api::IDENTITY_SERVICE_PLAN_RELEASE_ORGANIZATION_DOMAIN_PATH,
             request,
@@ -544,22 +619,23 @@ fn OrganizationDomainCard(
             None,
         );
     };
-    let verify_apply = PlanState::from_signals(verify_pending, error, busy)
+    let verify_apply = PlanState::from_signals(verify_pending, verify_error, busy)
         .apply_topology::<aos_hub_api::OrganizationDomainResponse>(
         client.clone(),
         aos_hub_api::IDENTITY_SERVICE_VERIFY_ORGANIZATION_DOMAIN_PATH,
     );
-    let rotate_apply = PlanState::from_signals(rotate_pending, error, busy)
+    let rotate_apply = PlanState::from_signals(rotate_pending, rotate_error, busy)
         .apply_topology::<aos_hub_api::OrganizationDomainResponse>(
         client.clone(),
         aos_hub_api::IDENTITY_SERVICE_CLAIM_ORGANIZATION_DOMAIN_PATH,
     );
-    let release_apply = PlanState::from_signals(release_pending, error, busy)
+    let release_apply = PlanState::from_signals(release_pending, release_error, busy)
         .apply_topology::<aos_hub_api::DeleteTopologyResourceResponse>(
         client,
         aos_hub_api::IDENTITY_SERVICE_RELEASE_ORGANIZATION_DOMAIN_PATH,
     );
     let pending_state = domain.state == "pending";
+    let verified_state = domain.state == "verified";
     let record_name = domain.domain.clone();
     let txt_value = domain.txt_challenge.clone();
 
@@ -567,7 +643,7 @@ fn OrganizationDomainCard(
         <details class="binding-card">
             <summary>
                 <div><span class="resource-kind">"email domain"</span><h3>{domain.domain}</h3><code>{domain.resource_version}</code></div>
-                <StatusBadge state=domain.state.clone() positive=domain.state == "verified"/>
+                <StatusBadge state=domain.state.clone() positive=verified_state/>
             </summary>
             <div class="binding-details">
                 {pending_state.then(|| view! {
@@ -586,14 +662,25 @@ fn OrganizationDomainCard(
                         <p>"Publish this exact TXT record on the domain above before requesting verification."</p>
                     </section>
                 })}
+                {verified_state.then(|| view! {
+                    <p class="field-note">"Warning: rotating the DNS challenge on a verified domain returns it to pending and requires publishing a new TXT record to re-verify."</p>
+                })}
                 <div class="form-actions">
                     {pending_state.then(|| view! { <button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_verify>"Review verification"</button> })}
-                    <button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_rotate>"Review challenge rotation"</button>
+                    <button
+                        class="secondary-button"
+                        type="button"
+                        disabled=move || busy.get()
+                        title=if verified_state { "Rotating the challenge resets this verified domain to pending and requires DNS re-verification" } else { "Generate a new DNS TXT challenge" }
+                        on:click=on_rotate
+                    >
+                        {if verified_state { "Review challenge rotation (requires re-verification)" } else { "Review challenge rotation" }}
+                    </button>
                     <button class="danger-button" type="button" disabled=move || busy.get() on:click=on_release>"Review release"</button>
                 </div>
-                <PlanReview pending=verify_pending error=error busy=busy on_apply=verify_apply/>
-                <PlanReview pending=rotate_pending error=error busy=busy on_apply=rotate_apply/>
-                <PlanReview pending=release_pending error=error busy=busy on_apply=release_apply/>
+                <PlanReview pending=verify_pending error=verify_error busy=busy on_apply=verify_apply/>
+                <PlanReview pending=rotate_pending error=rotate_error busy=busy on_apply=rotate_apply/>
+                <PlanReview pending=release_pending error=release_error busy=busy on_apply=release_apply/>
             </div>
         </details>
     }

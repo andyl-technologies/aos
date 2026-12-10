@@ -3,7 +3,7 @@
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::app::navigate;
+use crate::app::{navigate, refresh};
 use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard};
 use crate::mutation::{
     PendingPlan, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
@@ -119,12 +119,11 @@ pub(super) fn ProjectInventory(
                 <Suspense fallback=move || view! { <p class="loading-row">"Loading projects…"</p> }>
                     {move || {
                         let client = client.clone();
-                        let organization = organization.clone();
                         Suspend::new(async move {
                             match inventory.await.as_ref() {
                                 Ok(projects) if projects.is_empty() => view! { <p class="muted">"No projects yet. Registries may still live at the organization root."</p> }.into_any(),
                                 Ok(projects) => view! { <table class="resource-table"><thead><tr><th>"Path"</th><th>"Name"</th><th>"Stable ID"</th><th><span class="visually-hidden">"Actions"</span></th></tr></thead><tbody>
-                                    {projects.iter().cloned().map(|project| view! { <ProjectRow client=client.clone() project=project return_path=format!("/-/org/{organization}/projects")/> }).collect_view()}
+                                    {projects.iter().cloned().map(|project| view! { <ProjectRow client=client.clone() project=project can_delete=can_create/> }).collect_view()}
                                 </tbody></table> }.into_any(),
                                 Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any(),
                             }
@@ -147,11 +146,7 @@ pub(super) fn ProjectInventory(
 }
 
 #[component]
-fn ProjectRow(
-    client: ApiClient,
-    project: aos_hub_api::Project,
-    return_path: String,
-) -> impl IntoView {
+fn ProjectRow(client: ApiClient, project: aos_hub_api::Project, can_delete: bool) -> impl IntoView {
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
@@ -193,7 +188,6 @@ fn ProjectRow(
             return;
         };
         let client = client.clone();
-        let return_path = return_path.clone();
         busy.set(true);
         spawn_local(async move {
             match client
@@ -203,7 +197,7 @@ fn ProjectRow(
                 )
                 .await
             {
-                Ok(_) => navigate(&return_path),
+                Ok(_) => refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -215,7 +209,7 @@ fn ProjectRow(
             <td><code>{project.path}</code></td>
             <td>{project.name}</td>
             <td><code>{project.stable_id}</code></td>
-            <td><button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review delete"</button></td>
+            <td>{can_delete.then(|| view! { <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review delete"</button> })}</td>
         </tr>
         {move || error.get().map(|detail| view! { <tr><td colspan="4"><InlineError detail=detail/></td></tr> })}
         {move || pending.get().map(|reviewed| view! {

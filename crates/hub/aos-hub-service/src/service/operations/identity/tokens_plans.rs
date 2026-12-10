@@ -106,12 +106,8 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("access token"))?;
-        self.require_permission(
-            &claims,
-            Permission::TokensManage,
-            &Scope::parse(&token_scope),
-        )
-        .await?;
+        self.authorize_access_token_retire(&claims, &req.token_id, &token_scope)
+            .await?;
         if req.expected_resource_version != current {
             return Err(RpcError::FailedPrecondition(
                 "access token resource version is stale".into(),
@@ -139,5 +135,59 @@ impl RpcService {
             Some(confirmation_hash),
         )
         .await
+    }
+
+    /// Authorizes access-token retirement for `tokens.manage` administrators or
+    /// for a principal holding `tokens.self` retiring its own token.
+    pub(super) async fn authorize_access_token_retire(
+        &self,
+        claims: &Claims,
+        token_id: &str,
+        token_scope: &str,
+    ) -> Result<(), RpcError> {
+        let scope = Scope::parse(token_scope);
+        match self
+            .require_permission(claims, Permission::TokensManage, &scope)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(RpcError::PermissionDenied(err)) => {
+                if self
+                    .token_is_owned_by_claims(claims, token_id, token_scope)
+                    .await?
+                {
+                    self.require_permission(claims, Permission::TokensSelf, &scope)
+                        .await
+                } else {
+                    Err(RpcError::PermissionDenied(err))
+                }
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    async fn token_is_owned_by_claims(
+        &self,
+        claims: &Claims,
+        token_id: &str,
+        token_scope: &str,
+    ) -> Result<bool, RpcError> {
+        let Some(actor) = claims_principal(claims) else {
+            return Ok(false);
+        };
+        let tokens = self
+            .db
+            .list_access_token_metadata(token_scope)
+            .await
+            .map_err(RpcError::internal)?;
+        Ok(tokens.into_iter().any(|token| {
+            token.token_id == token_id
+                && PrincipalKind::parse(&token.owner_kind).is_some_and(|kind| {
+                    Principal {
+                        kind,
+                        id: token.owner_id,
+                    } == actor
+                })
+        }))
     }
 }

@@ -601,10 +601,6 @@
       ],
       "web_method_exceptions": [
         {
-          "method": "TriggerInstanceMaintenance",
-          "reason": "Immediate maintenance scheduling is an explicit operator command used during registry retirement and incident response; the browser observes maintenance results but does not schedule work."
-        },
-        {
           "method": "ListInstanceOciRoutes",
           "reason": "Instance OCI root routes are deployment-wide delivery topology administered through the reviewed CLI workflow; the first console release observes registry container catalogs but does not manage instance routes."
         },
