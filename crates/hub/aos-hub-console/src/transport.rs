@@ -626,19 +626,6 @@ impl ApiClient {
         Ok(etag)
     }
 
-    /// Constructs a client around one synthetic session for pure UI tests.
-    #[cfg(test)]
-    pub(crate) fn for_test(session: aos_hub_api::BrowserSessionTokenResponse) -> Self {
-        Self {
-            csrf: "test-csrf".to_string(),
-            session: Arc::new(Mutex::new(session)),
-            direct_actor_proof: Arc::new(Mutex::new(None)),
-            direct_capabilities: None,
-            upload_policy: Arc::new(Mutex::new(None)),
-            require_legacy_upload_policy: false,
-        }
-    }
-
     /// Exchanges the ambient browser session for one short-lived API bearer.
     ///
     /// # Errors
@@ -1289,38 +1276,7 @@ pub enum TransportError {
 }
 
 fn is_generated_connect_path(path: &str) -> bool {
-    aos_hub_api::EXPECTED_CONNECT_PATHS.contains(&path)
-}
-
-#[cfg(test)]
-fn bounded_detail(body: &str) -> String {
-    crate::formatting::parse_connect_error_detail(body, None)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn browser_connect_requests_use_the_required_protocol_version() {
-        assert_eq!(
-            aos_hub_api::CONNECT_PROTOCOL_VERSION_HEADER,
-            "connect-protocol-version"
-        );
-        assert_eq!(aos_hub_api::CONNECT_PROTOCOL_VERSION, "1");
-    }
-
-    #[test]
-    fn connect_paths_are_closed_and_error_details_are_bounded() {
-        assert!(is_generated_connect_path(
-            "/aos.hub.v1.IdentityService/WhoAmI"
-        ));
-        assert!(!is_generated_connect_path("https://example.test/steal"));
-        assert!(!is_generated_connect_path("/aos.hub.v1.X/Method?token=x"));
-        assert_eq!(bounded_detail("bad\nrequest"), "bad request");
-        assert_eq!(bounded_detail("\n\r"), "request rejected");
-        assert_eq!(bounded_detail(&"x".repeat(20_000)).len(), 16_384);
-    }
+    crate::console_models::is_generated_connect_path(path)
 }
 
 /// Returns a local capability preflight time without asserting server qualification.

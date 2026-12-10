@@ -496,23 +496,7 @@ fn EndpointCreateForm(
 }
 
 fn domain_tls_defaults(domain: &aos_hub_api::Domain) -> (String, String) {
-    use aos_hub_api::certificate_configuration::Configuration;
-
-    match domain
-        .desired
-        .as_ref()
-        .and_then(|desired| desired.certificate_configuration.as_ref())
-        .and_then(|certificate| certificate.configuration.as_ref())
-    {
-        Some(Configuration::HubManaged(configuration)) => {
-            (configuration.issuer.clone(), domain.stable_id.clone())
-        }
-        Some(Configuration::External(configuration)) => (
-            "external".to_string(),
-            configuration.certificate_secret_ref.clone(),
-        ),
-        None => ("external".to_string(), domain.stable_id.clone()),
-    }
+    crate::topology_models::domain_tls_defaults(domain)
 }
 
 #[component]
@@ -1097,110 +1081,5 @@ fn ingress_name(value: i32) -> &'static str {
 }
 /// Formats the actual IP origin or a managed-domain reference without inventing a hostname.
 pub(super) fn endpoint_identity(endpoint: &aos_hub_api::Endpoint) -> String {
-    let Some(host) = endpoint.host.as_ref().and_then(|value| value.host.as_ref()) else {
-        return "Unknown endpoint host".to_string();
-    };
-
-    match host {
-        aos_hub_api::endpoint_host::Host::DomainId(value) => {
-            format!("Managed domain {value}")
-        }
-        aos_hub_api::endpoint_host::Host::Ipv4(bytes) => {
-            let host = bytes
-                .iter()
-                .map(u8::to_string)
-                .collect::<Vec<_>>()
-                .join(".");
-            format!("{}://{}:{}", endpoint.scheme, host, endpoint.effective_port)
-        }
-        aos_hub_api::endpoint_host::Host::Ipv6(bytes) => {
-            match <[u8; 16]>::try_from(bytes.as_slice()) {
-                Ok(bytes) => format!(
-                    "{}://[{}]:{}",
-                    endpoint.scheme,
-                    std::net::Ipv6Addr::from(bytes),
-                    endpoint.effective_port
-                ),
-                Err(_) => "Invalid IPv6 endpoint".to_string(),
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn http_endpoint_revision_omits_tls_configuration() {
-        let revision = crate::topology_models::build_endpoint_revision(
-            "http",
-            "3",
-            "external",
-            "listener:cdn",
-            "ignored",
-            "ignored",
-            true,
-            "",
-        )
-        .expect("HTTP endpoint revision");
-        assert_eq!(revision.boundary_revision, 3);
-        assert!(revision.tls.is_none());
-    }
-
-    #[test]
-    fn https_endpoint_revision_requires_tls_identity() {
-        let error = crate::topology_models::build_endpoint_revision(
-            "https",
-            "1",
-            "external",
-            "listener:cdn",
-            "",
-            "",
-            false,
-            "",
-        )
-        .expect_err("missing HTTPS TLS identity must fail");
-        assert!(error.contains("TLS provider"));
-    }
-
-    #[test]
-    fn external_domain_supplies_endpoint_tls_defaults() {
-        let domain = aos_hub_api::Domain {
-            stable_id: "domain:cdn".to_string(),
-            desired: Some(aos_hub_api::DomainDesiredState {
-                certificate_configuration: Some(aos_hub_api::CertificateConfiguration {
-                    configuration: Some(
-                        aos_hub_api::certificate_configuration::Configuration::External(
-                            aos_hub_api::ExternalCertificateConfiguration {
-                                certificate_secret_ref: "secret:cdn-cert".to_string(),
-                            },
-                        ),
-                    ),
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            domain_tls_defaults(&domain),
-            ("external".to_string(), "secret:cdn-cert".to_string())
-        );
-    }
-
-    #[test]
-    fn managed_domain_identity_is_not_rendered_as_a_hostname() {
-        let endpoint = aos_hub_api::Endpoint {
-            scheme: "https".to_string(),
-            effective_port: 443,
-            host: Some(aos_hub_api::EndpointHost {
-                host: Some(aos_hub_api::endpoint_host::Host::DomainId(
-                    "domain:cdn".to_string(),
-                )),
-            }),
-            ..Default::default()
-        };
-
-        assert_eq!(endpoint_identity(&endpoint), "Managed domain domain:cdn");
-    }
+    crate::topology_models::endpoint_identity(endpoint)
 }

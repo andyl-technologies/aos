@@ -12,9 +12,12 @@ use wasm_bindgen::{JsCast, JsValue};
 
 use aos_hub_ui::settings_navigation_starts_open;
 
+use crate::console_models::{
+    navigation_groups, related_settings, scope_identity, scope_kind, scope_title,
+};
 use crate::transport::ApiClient;
 use crate::workflows::ResourceWorkflow;
-use aos_hub_ui::{AUTHENTICATED_PRIMARY_NAVIGATION, ConsoleRoute, ConsoleScope, PageSpec};
+use aos_hub_ui::{AUTHENTICATED_PRIMARY_NAVIGATION, ConsoleRoute};
 
 /// Mounts the closed management application for the current canonical path.
 #[component]
@@ -372,53 +375,9 @@ fn ContextEdges(label: &'static str, edges: Vec<(&'static str, String)>) -> impl
     }
 }
 
-fn related_settings(route: &ConsoleRoute, permissions: &[String]) -> Vec<(&'static str, String)> {
-    let sibling = |suffix: &str| format!("{}/{suffix}", route.base_path);
-    let current_href = route.href(route.page);
-    let candidates = match &route.scope {
-        ConsoleScope::Registry { .. } => vec![
-            ("Placements", sibling("placements")),
-            ("Delivery", sibling("delivery")),
-            ("Binary caches", sibling("caches")),
-        ],
-        ConsoleScope::Cache { .. } => vec![
-            ("Placements", sibling("placements")),
-            ("Delivery", sibling("delivery")),
-            ("Registry integrations", sibling("integrations")),
-        ],
-        ConsoleScope::Organization { .. } => vec![
-            ("Bindings", sibling("bindings")),
-            ("Endpoints", sibling("endpoints")),
-            ("Gateways", sibling("gateways")),
-            ("Registries", sibling("registries")),
-            ("Binary caches", sibling("caches")),
-        ],
-        ConsoleScope::Instance => vec![
-            ("Bindings", sibling("bindings")),
-            ("Endpoints", sibling("endpoints")),
-            ("Gateways", sibling("gateways")),
-            ("Organizations", "/-/orgs".to_string()),
-        ],
-        ConsoleScope::Caches | ConsoleScope::Organizations => Vec::new(),
-    };
-    candidates
-        .into_iter()
-        .filter(|(_, href)| {
-            if *href == current_href {
-                return false;
-            }
-            ConsoleRoute::resolve(href).is_some_and(|target| {
-                permissions
-                    .iter()
-                    .any(|permission| permission == target.page.navigation_permission())
-            })
-        })
-        .collect()
-}
-
 #[component]
 fn Navigation(route: ConsoleRoute, client: ApiClient) -> impl IntoView {
-    let groups = navigation_groups(&route, &client);
+    let groups = navigation_groups(&route, &client.session().route_permissions);
     view! {
         <nav class="settings-nav" aria-label="Settings navigation">
             {groups.into_iter().map(|group| {
@@ -479,27 +438,6 @@ fn PermissionDenied(route: ConsoleRoute) -> impl IntoView {
             </div>
         </section>
     }
-}
-
-#[derive(Debug)]
-struct NavigationGroup {
-    label: &'static str,
-    pages: Vec<&'static PageSpec>,
-}
-
-fn navigation_groups(route: &ConsoleRoute, client: &ApiClient) -> Vec<NavigationGroup> {
-    let mut groups = Vec::<NavigationGroup>::new();
-    let permissions = client.session().route_permissions;
-    for page in route.visible_navigation(&permissions) {
-        match groups.last_mut() {
-            Some(group) if group.label == page.group => group.pages.push(page),
-            _ => groups.push(NavigationGroup {
-                label: page.group,
-                pages: vec![page],
-            }),
-        }
-    }
-    groups
 }
 
 /// Navigates to one canonical management route without replacing the document.
@@ -594,140 +532,6 @@ pub(crate) fn shell_feature(name: &str) -> bool {
     shell_meta(name).is_some_and(|value| value == "true")
 }
 
-fn scope_title(scope: &ConsoleScope) -> String {
-    match scope {
-        ConsoleScope::Instance => "Settings".to_string(),
-        ConsoleScope::Caches => "Caches".to_string(),
-        ConsoleScope::Organizations => "Organizations".to_string(),
-        ConsoleScope::Organization { slug } => slug.clone(),
-        ConsoleScope::Registry { path } => path.clone(),
-        ConsoleScope::Cache { path } => path.clone(),
-    }
-}
-
-fn scope_kind(scope: &ConsoleScope) -> &'static str {
-    match scope {
-        ConsoleScope::Instance => "Instance",
-        ConsoleScope::Caches => "Cache inventory",
-        ConsoleScope::Organizations => "Organization inventory",
-        ConsoleScope::Organization { .. } => "Organization",
-        ConsoleScope::Registry { .. } => "Registry",
-        ConsoleScope::Cache { .. } => "Binary cache",
-    }
-}
-
-fn scope_identity(scope: &ConsoleScope) -> String {
-    match scope {
-        ConsoleScope::Instance => "AOS Hub deployment".to_string(),
-        ConsoleScope::Caches => "All visible caches".to_string(),
-        ConsoleScope::Organizations => "All visible organizations".to_string(),
-        ConsoleScope::Organization { slug }
-        | ConsoleScope::Registry { path: slug }
-        | ConsoleScope::Cache { path: slug } => slug.clone(),
-    }
-}
-
 fn viewport_width() -> Option<f64> {
     leptos::web_sys::window()?.inner_width().ok()?.as_f64()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn navigation_preserves_first_page_and_group_boundaries() {
-        let route = ConsoleRoute::resolve("/-/org/acme/members").expect("route must resolve");
-        let session = aos_hub_api::BrowserSessionTokenResponse {
-            route_permissions: vec!["read".to_string(), "tokens.self".to_string()],
-            ..Default::default()
-        };
-        let client = ApiClient::for_test(session);
-        let groups = navigation_groups(&route, &client);
-        assert_eq!(groups[0].pages[0].key, "overview");
-        assert_eq!(groups[1].label, "Resources");
-        assert_eq!(groups[2].label, "Infrastructure");
-        assert_eq!(groups[3].label, "Access & trust");
-        let keys = groups
-            .iter()
-            .flat_map(|group| group.pages.iter().map(|page| page.key))
-            .collect::<Vec<_>>();
-        assert!(keys.contains(&"tokens"));
-        assert!(!keys.contains(&"sso"));
-        assert!(!keys.contains(&"audit"));
-        assert!(!keys.contains(&"danger"));
-    }
-
-    #[test]
-    fn related_settings_use_canonical_links_without_claiming_resource_relationships() {
-        let permissions = vec![
-            "read".to_string(),
-            "placement.read".to_string(),
-            "route.read".to_string(),
-        ];
-        let registry = ConsoleRoute::resolve("/acme/main/-/settings/placements")
-            .expect("registry topology route");
-        let registry_links = related_settings(&registry, &permissions);
-        assert_eq!(registry_links[0].1, "/acme/main/-/settings/delivery");
-        assert_eq!(registry_links[1].1, "/acme/main/-/settings/caches");
-        assert!(
-            !registry_links
-                .iter()
-                .any(|(_, href)| href == "/acme/main/-/settings/placements")
-        );
-
-        let cache = ConsoleRoute::resolve("/-/org/acme/caches/build/delivery")
-            .expect("cache topology route");
-        let cache_links = related_settings(&cache, &permissions);
-        assert_eq!(cache_links[0].1, "/-/org/acme/caches/build/placements");
-        assert_eq!(cache_links[1].1, "/-/org/acme/caches/build/integrations");
-        assert!(
-            !cache_links
-                .iter()
-                .any(|(_, href)| href == "/-/org/acme/caches/build/delivery")
-        );
-
-        let read_only_links = related_settings(&registry, &["read".to_string()]);
-        assert_eq!(read_only_links.len(), 1);
-        assert_eq!(read_only_links[0].1, "/acme/main/-/settings/caches");
-    }
-
-    #[test]
-    fn scope_header_names_resource_kind_and_exact_identity() {
-        let route = ConsoleRoute::resolve("/acme/main/-/settings/delivery")
-            .expect("registry delivery route");
-        assert_eq!(scope_kind(&route.scope), "Registry");
-        assert_eq!(scope_identity(&route.scope), "acme/main");
-    }
-
-    #[test]
-    fn stylesheet_extends_the_shared_paper_design_without_replacing_it() {
-        let css = include_str!("../assets/app.css");
-        assert!(css.contains("var(--paper)"));
-        assert!(css.contains("var(--rule)"));
-        assert!(css.contains("var(--form-label-col)"));
-        assert!(css.contains("@media (max-width: 48rem)"));
-        for forbidden in [
-            ":root",
-            "color-scheme:",
-            "--canvas:",
-            "font-family: system-ui",
-            "box-shadow:",
-            "backdrop-filter:",
-        ] {
-            assert!(
-                !css.contains(forbidden),
-                "supplemental console CSS redefines the shared design with {forbidden}"
-            );
-        }
-    }
-
-    #[test]
-    fn masthead_exposes_instance_settings() {
-        let settings = AUTHENTICATED_PRIMARY_NAVIGATION
-            .iter()
-            .find(|item| item.href == "/-/instance")
-            .expect("settings navigation item");
-        assert_eq!(settings.label, "settings");
-    }
 }

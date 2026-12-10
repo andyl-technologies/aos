@@ -405,45 +405,7 @@ fn BindingCard(
 fn storage_provider_details(
     spec: &aos_hub_api::BindingSpec,
 ) -> Option<Vec<(&'static str, String)>> {
-    use aos_hub_api::binding_spec::Provider;
-
-    let details = match spec.provider.as_ref()? {
-        Provider::LocalFilesystem(provider) => {
-            vec![("Root path", provider.root_path.clone())]
-        }
-        Provider::S3(provider) => object_storage_details(
-            provider.bucket.clone(),
-            provider.prefix.clone(),
-            provider.access_mode.clone(),
-        ),
-        Provider::R2(provider) => object_storage_details(
-            provider.bucket.clone(),
-            provider.prefix.clone(),
-            provider.access_mode.clone(),
-        ),
-        // The Worker runtime stores the physical R2 bucket name in this field.
-        // Calling it a deployment bucket prevents operators from mistaking it
-        // for the Worker's JavaScript binding identifier.
-        Provider::DeploymentR2(provider) => {
-            vec![("Runtime attachment", provider.bucket_binding.clone())]
-        }
-    };
-    Some(details)
-}
-
-fn object_storage_details(
-    bucket: String,
-    prefix: String,
-    access_mode: String,
-) -> Vec<(&'static str, String)> {
-    let mut details = vec![("Bucket", bucket)];
-    if !prefix.is_empty() {
-        details.push(("Object prefix", prefix));
-    }
-    if !access_mode.is_empty() {
-        details.push(("Access", access_mode));
-    }
-    details
+    crate::topology_models::storage_provider_details(spec)
 }
 
 #[component]
@@ -1394,25 +1356,4 @@ fn provider_label(provider: &aos_hub_api::binding_spec::Provider) -> &'static st
 }
 fn yes_no(value: bool) -> &'static str {
     if value { "Yes" } else { "No" }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deployment_binding_displays_runtime_attachment() {
-        let spec = aos_hub_api::BindingSpec {
-            name: "default".to_string(),
-            provider: Some(aos_hub_api::binding_spec::Provider::DeploymentR2(
-                aos_hub_api::DeploymentR2StorageProvider {
-                    bucket_binding: "REGISTRY_BUCKET".to_string(),
-                },
-            )),
-        };
-        assert_eq!(
-            storage_provider_details(&spec),
-            Some(vec![("Runtime attachment", "REGISTRY_BUCKET".to_string())])
-        );
-    }
 }

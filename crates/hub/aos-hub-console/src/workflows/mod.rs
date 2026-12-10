@@ -18,6 +18,7 @@ mod delivery_workflow;
 mod endpoints;
 mod gateways;
 mod infrastructure;
+mod instance_oci_routes;
 mod instance_settings;
 mod network_policies;
 mod networking;

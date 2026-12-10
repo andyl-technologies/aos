@@ -598,48 +598,6 @@
         "DeleteInstanceOciRoute",
         "PlanConvertRouteToInstanceOciRoute",
         "ConvertRouteToInstanceOciRoute"
-      ],
-      "web_method_exceptions": [
-        {
-          "method": "ListInstanceOciRoutes",
-          "reason": "Instance OCI root routes are deployment-wide delivery topology administered through the reviewed CLI workflow; the first console release observes registry container catalogs but does not manage instance routes."
-        },
-        {
-          "method": "GetInstanceOciRoute",
-          "reason": "Instance OCI root routes are deployment-wide delivery topology administered through the reviewed CLI workflow; the first console release observes registry container catalogs but does not manage instance routes."
-        },
-        {
-          "method": "PlanCreateInstanceOciRoute",
-          "reason": "Instance OCI root routes are deployment-wide delivery topology administered through the reviewed CLI workflow; the first console release observes registry container catalogs but does not manage instance routes."
-        },
-        {
-          "method": "CreateInstanceOciRoute",
-          "reason": "Instance OCI root routes are deployment-wide delivery topology administered through the reviewed CLI workflow; the first console release observes registry container catalogs but does not manage instance routes."
-        },
-        {
-          "method": "PlanUpdateInstanceOciRoute",
-          "reason": "Instance OCI root routes are deployment-wide delivery topology administered through the reviewed CLI workflow; the first console release observes registry container catalogs but does not manage instance routes."
-        },
-        {
-          "method": "UpdateInstanceOciRoute",
-          "reason": "Instance OCI root routes are deployment-wide delivery topology administered through the reviewed CLI workflow; the first console release observes registry container catalogs but does not manage instance routes."
-        },
-        {
-          "method": "PlanDeleteInstanceOciRoute",
-          "reason": "Instance OCI root routes are deployment-wide delivery topology administered through the reviewed CLI workflow; the first console release observes registry container catalogs but does not manage instance routes."
-        },
-        {
-          "method": "DeleteInstanceOciRoute",
-          "reason": "Instance OCI root routes are deployment-wide delivery topology administered through the reviewed CLI workflow; the first console release observes registry container catalogs but does not manage instance routes."
-        },
-        {
-          "method": "PlanConvertRouteToInstanceOciRoute",
-          "reason": "In-place conversion of a registry-bound OCI route is a one-time migration step run by instance administrators from the CLI."
-        },
-        {
-          "method": "ConvertRouteToInstanceOciRoute",
-          "reason": "In-place conversion of a registry-bound OCI route is a one-time migration step run by instance administrators from the CLI."
-        }
       ]
     },
     {

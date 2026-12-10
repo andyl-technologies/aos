@@ -13,6 +13,8 @@
 //! server-rendered management fallback.
 
 pub mod cache_models;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) mod console_models;
 pub mod formatting;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) mod registry_models;
