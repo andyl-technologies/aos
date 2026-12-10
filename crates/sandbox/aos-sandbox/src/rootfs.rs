@@ -151,12 +151,9 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
     let store_dir = PathBuf::from(Runtime::Store.path(id));
     let mnt_dir = PathBuf::from(Runtime::Mnt.path(id));
     if is_mountpoint(&root_dir) {
-        // Only treat `up` as already complete when `/work` and both shared staging
-        // directories are also mounted; otherwise clean up partial crash residue first.
-        if is_mountpoint(&root_dir.join("work"))
-            && is_mountpoint(&store_dir)
-            && is_mountpoint(&mnt_dir)
-        {
+        // Only treat `up` as already complete when `/work` and `/mnt` staging
+        // are also mounted; otherwise clean up partial crash residue first.
+        if is_mountpoint(&root_dir.join("work")) && is_mountpoint(&mnt_dir) {
             return Ok(());
         }
         unmount_all_under(&rdir);
@@ -181,43 +178,28 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
     let _ = fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755));
     let _ = fs::set_permissions(&mnt_dir, fs::Permissions::from_mode(0o755));
 
-    // Pre-create the empty mountpoint for `policy.init` inside the closure-mode
-    // `/nix/store` staging directory so `systemd-nspawn` can bind-mount `init`
-    // after mounting `store` read-only at `/nix/store`.
-    if let Some(init_path) = job.get("init").and_then(Value::as_str)
-        && let Some(init_name) = Path::new(init_path).file_name()
-    {
-        let mp = store_dir.join(init_name);
-        if !mp.exists() {
-            fs::write(&mp, b"").map_err(|e| (1, format!("touch store init mountpoint: {e}")))?;
-            let _ = fs::set_permissions(&mp, fs::Permissions::from_mode(0o444));
-        }
-    }
-
     // Create the slot's userns FD for ID-mapped mounts (`0..65536 -> uid_first`).
     let uid_first = host_uid(uid_base, slot, 0);
     let userns_fd = create_idmap_userns(uid_first, UID_SPAN)
         .map_err(|e| (1, format!("create idmap userns: {e}")))?;
 
-    // 1. Mount base image (EROFS image file or read-only directory store path).
+    // 1. Bind-mount read-only base image directory from `/nix/store` and ID-map
+    //    it to the sandbox's slot UID range. When host `/nix/store` sits on a
+    //    filesystem without `MOUNT_ATTR_IDMAP` support (e.g. composefs/overlayfs),
+    //    stage a shared read-only copy once under `<STATE_ROOT>/.bases/<name>` on
+    //    the XFS pool, which supports ID-mapped mounts natively without EROFS or
+    //    loop devices.
     let base_path = Path::new(base);
-    if base_path.is_file() {
-        run_mount_cmd(&[
-            "-t",
-            "erofs",
-            "-o",
-            "ro,loop",
-            base,
-            &lower_raw.to_string_lossy(),
-        ])?;
-    } else if base_path.is_dir() {
-        run_mount_cmd(&["--bind", base, &lower_raw.to_string_lossy()])?;
-        run_mount_cmd(&["-o", "remount,ro,bind", &lower_raw.to_string_lossy()])?;
-    } else {
-        return Err((1, format!("base image `{base}` not found")));
+    if !base_path.is_dir() {
+        return Err((
+            1,
+            format!("base image directory `{base}` not found or not a directory"),
+        ));
     }
+    run_mount_cmd(&["--bind", base, &lower_raw.to_string_lossy()])?;
+    run_mount_cmd(&["-o", "remount,ro,bind", &lower_raw.to_string_lossy()])?;
 
-    mount_idmapped_bind(
+    if let Err(err) = mount_idmapped_bind(
         &lower_raw,
         &lower_mapped,
         Some(userns_fd.as_fd()),
@@ -225,8 +207,34 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
         false,
         false,
         false,
-    )
-    .map_err(|e| (1, format!("idmap lower: {e}")))?;
+    ) {
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+        ) {
+            unmount_all_under(&lower_raw);
+            let staged = ensure_xfs_base_dir(base_path)
+                .map_err(|e| (1, format!("stage XFS base image `{base}`: {e}")))?;
+            run_mount_cmd(&[
+                "--bind",
+                &staged.to_string_lossy(),
+                &lower_raw.to_string_lossy(),
+            ])?;
+            run_mount_cmd(&["-o", "remount,ro,bind", &lower_raw.to_string_lossy()])?;
+            mount_idmapped_bind(
+                &lower_raw,
+                &lower_mapped,
+                Some(userns_fd.as_fd()),
+                true,
+                false,
+                false,
+                false,
+            )
+            .map_err(|e| (1, format!("idmap staged lower: {e}")))?;
+        } else {
+            return Err((1, format!("idmap lower: {err}")));
+        }
+    }
 
     // 2. ID-map sandbox persistent dir onto `rw_mapped` so upper/work/caches share one mount.
     let sbx_dir = PathBuf::from(sandbox_dir(id));
@@ -277,10 +285,6 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
         let resolv_target = root_dir.join("etc/resolv.conf");
         if !resolv_target.exists() {
             let _ = fs::write(&resolv_target, b"");
-        }
-        let nix_sock_target = root_dir.join("nix/var/nix/daemon-socket/socket");
-        if !nix_sock_target.exists() {
-            let _ = fs::write(&nix_sock_target, b"");
         }
         Ok(())
     })
@@ -396,15 +400,13 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
         }
     }
 
-    // 6. Make `store` and `mnt` staging directories shared mounts in their own
-    //    dedicated peer groups (`--make-private` detaches from `/run`'s shared group
-    //    before `--make-shared` creates a fresh group for this sandbox alone).
-    for staging in [&store_dir, &mnt_dir] {
-        let s = staging.to_string_lossy();
-        run_mount_cmd(&["--bind", &s, &s])?;
-        run_mount_cmd(&["--make-private", &s])?;
-        run_mount_cmd(&["--make-shared", &s])?;
-    }
+    // 6. Make the `mnt` staging directory a shared mount in its own dedicated
+    //    peer group (`--make-private` detaches from `/run`'s shared group before
+    //    `--make-shared` creates a fresh group for this sandbox alone).
+    let m = mnt_dir.to_string_lossy();
+    run_mount_cmd(&["--bind", &m, &m])?;
+    run_mount_cmd(&["--make-private", &m])?;
+    run_mount_cmd(&["--make-shared", &m])?;
 
     Ok(())
 }
@@ -468,9 +470,7 @@ fn cmd_snapshot(id: u64, name: &str, job: &Value) -> Result<(), (i32, String)> {
             Ok(status) => {
                 return Err((
                     1,
-                    format!(
-                        "nix-store --add-root failed for `{root}` with status {status}"
-                    ),
+                    format!("nix-store --add-root failed for `{root}` with status {status}"),
                 ));
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -545,7 +545,10 @@ fn cmd_fork(parent: u64, child: u64, job: &Value) -> Result<(), (i32, String)> {
     {
         let snap_dir = PathBuf::from(Item::Snapshot(snap).path(parent));
         if !snap_dir.is_dir() {
-            return Err((1, format!("snapshot `{snap}` not found on sandbox {parent}")));
+            return Err((
+                1,
+                format!("snapshot `{snap}` not found on sandbox {parent}"),
+            ));
         }
         (snap_dir.join("upper"), snap_dir.join("work"))
     } else {
@@ -612,7 +615,7 @@ fn unmount_all_under(root: &Path) {
     }
 }
 
-fn is_mountpoint(path: &Path) -> bool {
+pub(crate) fn is_mountpoint(path: &Path) -> bool {
     let target = path.to_string_lossy();
     let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
         return false;
@@ -648,7 +651,10 @@ const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 /// `fsuid` from 0 clears filesystem capabilities from the effective set, so we
 /// re-enable `permitted -> effective` via `capset(2)` before invoking `f`, then
 /// restore `0:0` and the original effective capabilities before returning.
-fn with_idmap_fsuid<T>(uid_first: u64, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn with_idmap_fsuid<T>(
+    uid_first: u64,
+    f: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     let uid = u32::try_from(uid_first)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "uid_first out of u32 range"))?;
     let mut hdr = CapUserHeader {
@@ -684,7 +690,7 @@ fn with_idmap_fsuid<T>(uid_first: u64, f: impl FnOnce() -> io::Result<T>) -> io:
     res
 }
 
-fn mount_overlay_idmapped(
+pub(crate) fn mount_overlay_idmapped(
     uid_first: u64,
     opts: &str,
     target: &Path,
@@ -723,6 +729,74 @@ fn run_mount_cmd(args: &[&str]) -> Result<(), (i32, String)> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err((1, format!("mount {} failed: {stderr}", args.join(" "))));
+    }
+    Ok(())
+}
+
+fn ensure_xfs_base_dir(base_path: &Path) -> io::Result<PathBuf> {
+    let store_name = base_path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "base path has no file name"))?;
+    let bases_dir = Path::new(STATE_ROOT).join(".bases");
+    let target = bases_dir.join(store_name);
+    if target.is_dir() {
+        return Ok(target);
+    }
+
+    fs::create_dir_all(&bases_dir)?;
+    let tmp = bases_dir.join(format!(
+        ".{}.tmp.{}",
+        store_name.to_string_lossy(),
+        std::process::id()
+    ));
+    if tmp.exists() {
+        make_tree_removable(&tmp);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    if let Err(err) = copy_base_tree(base_path, &tmp) {
+        make_tree_removable(&tmp);
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+
+    match fs::rename(&tmp, &target) {
+        Ok(()) => Ok(target),
+        Err(_) if target.is_dir() => {
+            make_tree_removable(&tmp);
+            let _ = fs::remove_dir_all(&tmp);
+            Ok(target)
+        }
+        Err(err) => {
+            make_tree_removable(&tmp);
+            let _ = fs::remove_dir_all(&tmp);
+            Err(err)
+        }
+    }
+}
+
+fn copy_base_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    let ft = meta.file_type();
+    if ft.is_dir() {
+        fs::create_dir_all(dst)?;
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o755))?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_base_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        fs::set_permissions(dst, meta.permissions())?;
+    } else if ft.is_symlink() {
+        let link_target = fs::read_link(src)?;
+        std::os::unix::fs::symlink(link_target, dst)?;
+    } else if ft.is_file() {
+        fs::copy(src, dst)?;
+        fs::set_permissions(dst, meta.permissions())?;
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported entry type in base image: {}", src.display()),
+        ));
     }
     Ok(())
 }

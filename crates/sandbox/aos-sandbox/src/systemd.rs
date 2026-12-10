@@ -65,6 +65,8 @@ impl SystemdClient {
 
     /// Starts the transient `systemd-nspawn` service for a sandbox, passing
     /// `exec_sock` via `ExtraFileDescriptors` so PID 1 inherits it as FD 3.
+    /// When `config_bind_ro` is `Some(spec)`, mounts the host-layered Nix
+    /// configuration directory read-only at `/run/host/config`.
     ///
     /// # Errors
     /// Returns an error if `StartTransientUnit` or waiting for the start job fails.
@@ -74,13 +76,20 @@ impl SystemdClient {
         spec: &Spec,
         nspawn_bin: &str,
         exec_sock: OwnedFd,
+        config_bind_ro: Option<&str>,
     ) -> Result<(), String> {
         let unit_name = unit(host.id);
         let _ = self.reset_failed_unit(&unit_name).await;
 
         let mut full_argv = Vec::new();
         full_argv.push(nspawn_bin.to_string());
-        full_argv.extend(unit_argv(host, spec));
+        let mut rendered = unit_argv(host, spec);
+        if let Some(bind_spec) = config_bind_ro
+            && let Some(sep_idx) = rendered.iter().position(|arg| arg == "--")
+        {
+            rendered.insert(sep_idx, format!("--bind-ro={bind_spec}"));
+        }
+        full_argv.extend(rendered);
 
         let mut props: Vec<(String, Value<'_>)> = Vec::new();
         let mut device_allow: Vec<(String, String)> = Vec::new();
@@ -139,6 +148,15 @@ impl SystemdClient {
 
         let extra_fds: Vec<(ZFd<'_>, String)> = vec![(ZFd::from(&exec_sock), "exec".to_string())];
         props.push(("ExtraFileDescriptors".to_string(), Value::from(extra_fds)));
+
+        // Allow sufficient startup time for Phase-1/Phase-2 native abilities
+        // activation and optional first-boot `/run/host/config` convergence.
+        let timeout_usec: u64 = if config_bind_ro.is_some() {
+            300_000_000
+        } else {
+            180_000_000
+        };
+        props.push(("TimeoutStartUSec".to_string(), Value::U64(timeout_usec)));
 
         self.start_transient_and_wait(&unit_name, props).await
     }
@@ -565,8 +583,10 @@ impl SystemdClient {
         job_path: &OwnedObjectPath,
         unit_name: &str,
     ) -> Result<(), String> {
-        // Poll the job object until systemd removes it, then inspect final unit ActiveState.
-        for _ in 0..600 {
+        // Poll the job object until systemd removes it (up to 5 minutes for
+        // first-boot native abilities & `/run/host/config` activation), then
+        // inspect final unit ActiveState.
+        for _ in 0..6_000 {
             let exists = self
                 .conn
                 .call_method(

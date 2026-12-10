@@ -11,8 +11,8 @@ layers.
   have to choose: the spec and policy schemas, every path and unit name, the
   unit's properties and `systemd-nspawn` arguments, the firewall text, the
   wire protocol, the command line, each helper's command line and contract,
-  PID 1's protocol, the Nix proxy's operation table, and the daemon's ordered
-  procedure for each request. Their theorems tie these to the abstract layer.
+  PID 1's protocol, and the daemon's ordered procedure for each request. Their
+  theorems tie these to the abstract layer.
 
 The proofs are checked whenever the project builds.
 [`Sandbox.lean`](../../../formal/sandbox/Sandbox.lean) maps each program to
@@ -30,7 +30,6 @@ dependencies, so building it never reaches the network.
 | `Sandbox.Store.Closure` | The store reference graph, the closure of a root list, closed mount sets, and the executable `closure?`. |
 | `Sandbox.Store.Reconcile` | Mount changes, their safety guards, the dependency-ordered planner `plan`, and its soundness, completeness, and crash-restart theorems. |
 | `Sandbox.Store.Update` | GC roots, the host state with a concurrent garbage collector, the full update `procedure`, and its use at start and stop. |
-| `Sandbox.Proxy` | The Nix daemon proxy in closure and open mode. |
 | `Sandbox.Lifecycle` | The sandbox phase table. |
 | `Sandbox.Authz` | Request dispatch in `aos-sandboxd`: roles, grants, and the ownership of forks. |
 | `Sandbox.System` | The daemon's whole step: request dispatch joined with slot allocation. |
@@ -61,12 +60,11 @@ dependencies, so building it never reaches the network.
 | `Sandbox.Helpers` | Each helper call: its command line and its contract. |
 | `Sandbox.Tree` | What a seed accepts and what an export keeps. |
 | `Sandbox.Init` | PID 1's replies, control messages, exit statuses, and a command's environment. |
-| `Sandbox.NixProxy` | The Nix worker-protocol operations and how each is handled. |
 | `Sandbox.Report` | Phase observation, status fields, journals, and the audit record's fields. |
 | `Sandbox.Disclosure` | Multi-tenant observational non-interference (`listView`, `statusView`), cross-owner firewall isolation, and secret-value non-disclosure. |
-| `Sandbox.Programs` | Table of all 11 binaries, their identities, specifying modules, vector commands, and capability-separation theorems (mechanically checked against the tree). |
+| `Sandbox.Programs` | Table of all 10 binaries, their identities, specifying modules, vector commands, and capability-separation theorems (mechanically checked against the tree). |
 | `SandboxAudit` | Fails the build when any `Sandbox` declaration (including `_private` helpers) depends on a nonstandard axiom. |
-| `Reference` | The JSON schemas of the spec and policy, and the 34 reference commands. Translation only; not audited. |
+| `Reference` | The JSON schemas of the spec and policy, and the 32 reference commands. Translation only; not audited. |
 | `Main` | `sandbox-model`, the executable reference model. |
 
 ## What is proved
@@ -85,8 +83,7 @@ lists the rest.
 | `procedure_crash`, `procedure_recovery_converges`, `hostStep_star_safe` | An update interrupted after any action, with any concurrent host steps, leaves a safe host from which a replanned update converges cleanly under further concurrent GC. |
 | `mount_before_dep_unsafe`, `unmount_before_referrer_unsafe`, `dropRoot_before_unmount_unsafe`, `split_realize_root_unsafe` | Constructive necessity counterexamples proving dependency-first mount, referrer-first unmount, unmount-before-dropRoot, and atomic realize+root are each required for safety. |
 | `start_only_mounts` | Starting a sandbox mounts and does nothing else: it registers no root and realizes nothing. |
-| `realize_rooted`, `realize_visible` | After the proxy acknowledges a build, every output is a registered root, and in closure mode its closure is mounted. |
-| `refused_iff_not_forwarded` | The proxy forwards neither a request that changes daemon-wide state nor one that carries a trusted build setting. |
+| `argv_no_host_nix_daemon` | `Unit.argv` never bind-mounts the host `/nix/var/nix/daemon-socket/socket` into any sandbox. |
 
 **Requests and access**
 
@@ -99,7 +96,7 @@ lists the rest.
 | `fork_owner`, `removed_permanent` | A fork's child is a new sandbox owned by the requesting client with no grants, and a removed identifier is never reused. |
 | `step_inv`, `System.star_inv`, `Observe.star_audit_prefix` | Across any sequence of requests, grant updates, exits, reboots, and foreign journal entries, a sandbox holds a slot iff it is live and the audit trail is strictly append-only. |
 | `Disclosure.listView_agree`, `statusView_agree`, `denied_independent_of_phase`, `firewall_ignores_foreign_owners` | Multi-tenant non-interference: unauthorized sandboxes and foreign owners never influence `list`, `status`, lifecycle error codes, or firewall verdicts. |
-| `Programs.one_audit_writer`, `one_nftables_writer`, `one_store_mounter`, `one_bind_mounter`, `nixproxy_unprivileged`, `init_confined` | Least-privilege capability separation across all 11 binaries, mechanically verified against the source tree and vector directories. |
+| `Programs.one_audit_writer`, `one_nftables_writer`, `one_store_mounter`, `one_bind_mounter`, `init_confined` | Least-privilege capability separation across all 10 binaries, mechanically verified against the source tree and vector directories. |
 | `start_allowed` | Every running sandbox's spec satisfied the host policy in force at its last start. |
 
 **Lifecycle and recovery**
@@ -211,12 +208,11 @@ lists the rest.
 | `take_fresh`, `create_no_conflict`, `fork_no_conflict` | A new identifier was never used before. |
 | `Helpers.argv_options` | A helper's command line is a program, a verb, and options; nothing from a user is read as anything but a value. |
 
-**Trees, the Nix proxy, and reporting**
+**Trees and reporting**
 
 | Theorem | Statement |
 | --- | --- |
 | `export_kinds`, `export_mode`, `export_executable` | An export holds only directories, files, and symlinks; nothing in it is writable or set-ID; a file stays executable exactly when its owner could execute it. |
-| `classify_closed`, `administrative_refused`, `toRequest_forwards` | An operation outside the table is refused, as is every administrative one, and a forwarded operation is one the abstract proxy forwards. |
 | `phase_active` | The observed phase is active exactly when the sandbox has a directory and a live unit. |
 | `fields_untrusted_names` | No field the daemon sends is one of the journal's trusted fields. |
 
@@ -235,7 +231,6 @@ runtime implementation must check each with a VM test.
 | Nix fixes a path's references when it becomes valid, and the references of store paths have no cycles except self-references. | One `Graph` for the whole update; `Ranked` in completeness. |
 | The garbage collector deletes no path a registered root reaches. | `Concurrent.collect`. |
 | Registering a root through the daemon's realization holds a temporary root until the permanent one exists. | `Effect.addRoot`. |
-| The Nix daemon ignores trusted build settings from an untrusted client. | `Proxy.forwards`. |
 | The daemon serializes requests and updates for one sandbox with a lock, and creation and forks with one host-wide lock. | `dispatch`, `procedure`, and `System.step` are single atomic steps. |
 | `SO_PEERCRED` reports the connecting process's user ID as the host sees it; a process in a sandbox reports an ID in its slot's range. | `Peer.uid`; `Policy.sandboxUids`. |
 | The user database reflects a removed group membership at the next request. | `Peer.groups`. |
@@ -246,7 +241,6 @@ runtime implementation must check each with a VM test.
 | A child of the sandbox's PID 1 has the same namespaces, cgroup, capability bounding set, no-new-privileges flag, and seccomp filters as PID 1, and can loosen none of them. | `Confine.step`; every `Exec` command is such a child. |
 | nspawn applies each argument of the profile as documented, and ignores settings files and inherited environment switches. | `Unit.argv`. |
 | nftables evaluates a chain's rules in order and a verdict map by the packet's input interface. | `Firewall.eval`. |
-| The Nix worker protocol's operation numbers are those of the packaged release. | `NixProxy.table`. |
 | No process in a sandbox can connect to its exec socket, and a file descriptor the helper identifies as a pseudo-terminal master is one. | `Exec.forward`. |
 | The kernel reports the interface a packet arrived on; sandbox root cannot change its address, routes, or the host end of its interface; a packet to a host address is never forwarded. | `Packet.sender`; `Dest.resolver`. |
 | An nftables transaction applies entirely or not at all, and a drop in the sandbox table is final. | One `Net.Step` is one change. |
@@ -304,7 +298,6 @@ that command: `NAME.input.json` and `NAME.expected.json`.
 | `network` | `aos-sbx-net` | The abstract chain a spec renders to and the verdict on each packet. |
 | `netsteps` | `aos-sbx-net` | Which orders of chain, interface, flow, and spec changes are accepted. |
 | `update` | `aos-sbx-store` | The target closure and the ordered root and mount actions of a store update. |
-| `proxy` | `aos-sbx-nixproxy` | How each worker-protocol operation number is handled. |
 | `attach` | `aos-sbx-bind` | The mount steps that bring one attachment to its wanted state from any state. |
 | `tree` | `aos-sbx-tree` | What an export keeps of each kind of node and mode, and which entry names a seed accepts. |
 | `environment` | `aos-sbx-exec` | A command's environment, user, group, and working directory. |
@@ -318,7 +311,6 @@ that command: `NAME.input.json` and `NAME.expected.json`.
 | `layers` | `aos-sbx-rootfs` | Writable layer snapshots, restores, discards, and fork image inheritance. |
 | `secrets` | `aos-sandboxd` | Owner-credential secret resolution, foreign-fork stripping, and unit-scoped lifetime clearing. |
 | `caches` | `aos-sbx-rootfs` | Multi-sandbox isolated cache pool over shared read-only seeds. |
-| `proxy-session` | `aos-sbx-nixproxy` | Abstract Nix proxy session transitions in closure and open modes. |
 | `programs` | `tests/formal` | Complete program-to-module-to-command inventory mechanically diffed against the tree. |
 
 Each command's input and output format is documented above its namespace in

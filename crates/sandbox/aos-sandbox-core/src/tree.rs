@@ -48,13 +48,13 @@ pub const fn export_node(node: Node) -> Option<Copied> {
     }
 }
 
-/// File mode written by `aos-sbx-tree seed` for a NAR file entry.
+/// File mode written by `aos-sbx-tree seed` for a tree file entry.
 #[must_use]
 pub const fn seed_mode(is_executable: bool) -> u32 {
     if is_executable { 0o755 } else { 0o644 }
 }
 
-/// Validates a directory entry name while unpacking a workspace seed NAR.
+/// Validates a directory entry name while unpacking a workspace seed.
 #[must_use]
 pub fn valid_entry(name: &str) -> bool {
     !name.is_empty()

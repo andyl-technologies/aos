@@ -223,10 +223,10 @@ inductive Kind where
   | phase
   /-- `on` or `off`. -/
   | switch
-  /-- `closure` or `open`. -/
-  | storeMode
   /-- Signal number (`1..64`) or POSIX signal name (`TERM`, `SIGKILL`, ...). -/
   | signal
+  /-- A guest user or group: a name or a numeric ID. -/
+  | user
   /-- Anything. -/
   | free
   deriving Repr, DecidableEq
@@ -276,8 +276,8 @@ def accepts : Kind → Text → Bool
     | none => false
   | .phase, raw => [t!"stopped", t!"running", t!"frozen", t!"removed"].contains raw
   | .switch, raw => raw = t!"on" || raw = t!"off"
-  | .storeMode, raw => raw = t!"closure" || raw = t!"open"
   | .signal, raw => (signal? raw).isSome
+  | .user, raw => validName raw || (number? raw).isSome
   | .free, _ => true
 
 /-! ## Commands -/
@@ -316,7 +316,7 @@ def switch (long : Text) : Flag := ⟨long, none, false⟩
 
 /-- The flags that set a spec, shared by `create` and `configure`. -/
 def specFlags : List Flag :=
-  [one t!"image" .storePath, one t!"store" .storeMode, many t!"root" .storePath,
+  [one t!"image" .storePath, many t!"root" .storePath, many t!"config" .path,
    one t!"memory" .size, one t!"cpu" .number, one t!"tasks" .number, one t!"disk" .size,
    one t!"fuse" .switch, one t!"dns" .switch, many t!"allow" .rule, many t!"publish" .publish,
    many t!"cache" .free, many t!"secret-file" .assign, many t!"secret-supplied" .name,
@@ -328,8 +328,8 @@ def runFlags : List Flag :=
   [switch t!"tty", switch t!"no-tty", switch t!"no-stdin", switch t!"detach",
    one t!"output-limit" .size, one t!"stdout-limit" .size, one t!"stderr-limit" .size,
    one t!"timeout" .number, one t!"shell" .free,
-   one t!"user" .number, one t!"group" .number,
-   one t!"workdir" .free, many t!"env" .assign]
+   one t!"user" .user, one t!"group" .user,
+   one t!"workdir" .free, many t!"env" .assign, switch t!"start"]
 
 /-- The sandbox argument every per-sandbox command starts with. -/
 def box : Text × Kind := (t!"sandbox", .sandbox)
@@ -338,6 +338,7 @@ def box : Text × Kind := (t!"sandbox", .sandbox)
 def commands : List Command :=
   [⟨[t!"create"], [(t!"name", .name)], false,
       specFlags ++ [one t!"seed" .path, one t!"seed-export" .exportRef, one t!"seed-git" .path,
+                    one t!"seed-terrane" .free, one t!"terrane-domain" .free,
                     one t!"spec" .path, one t!"profile" .free, many t!"share" .grant,
                     switch t!"dry-run", switch t!"json"],
       t!"create"⟩,
@@ -362,7 +363,11 @@ def commands : List Command :=
    ⟨[t!"stats"], [box], false, [switch t!"json"], t!"stats"⟩,
    ⟨[t!"wait"], [box], false, [one t!"for" .phase, one t!"timeout" .number], t!"wait"⟩,
    ⟨[t!"exec"], [box], true, runFlags, t!"exec"⟩,
-   ⟨[t!"shell"], [box], false, [one t!"user" .number, one t!"workdir" .free], t!"exec"⟩,
+   ⟨[t!"shell"], [box], false,
+      [one t!"user" .user, one t!"group" .user, one t!"workdir" .free,
+       many t!"env" .assign, switch t!"start"],
+      t!"exec"⟩,
+   ⟨[t!"sessions"], [box], false, [switch t!"json"], t!"sessions"⟩,
    ⟨[t!"forward"], [box, (t!"ports", .free)], false, [], t!"dial"⟩,
    ⟨[t!"job", t!"list"], [box], false, [switch t!"json"], t!"job"⟩,
    ⟨[t!"job", t!"logs"], [box, (t!"job", .number)], false, [switch t!"follow"], t!"job"⟩,
@@ -377,7 +382,9 @@ def commands : List Command :=
    ⟨[t!"store", t!"remove"], [box, (t!"remove", .storePath)], false, [], t!"roots"⟩,
    ⟨[t!"store", t!"list"], [box], false, [switch t!"json"], t!"status"⟩,
    ⟨[t!"attach"], [box, (t!"name", .name), (t!"source", .free)], false,
-      [switch t!"write", switch t!"replace", switch t!"export", switch t!"noexec"], t!"attach"⟩,
+      [switch t!"write", switch t!"replace", switch t!"export", switch t!"noexec",
+       switch t!"terrane", one t!"domain" .free, one t!"subpath" .free, switch t!"follow"],
+      t!"attach"⟩,
    ⟨[t!"detach"], [box, (t!"name", .name)], false, [], t!"detach"⟩,
    ⟨[t!"export", t!"create"], [box, (t!"name", .name)], false,
       [one t!"subpath" .free, switch t!"freeze"], t!"export"⟩,
@@ -386,12 +393,16 @@ def commands : List Command :=
    ⟨[t!"export", t!"path"], [box, (t!"name", .name)], false, [], t!"export-view"⟩,
    ⟨[t!"export", t!"git-bundle"], [box, (t!"output", .path)], false,
       [one t!"ref" .free], t!"exec"⟩,
+   ⟨[t!"export", t!"terrane"], [box, (t!"ref", .free)], false,
+      [one t!"subpath" .free, one t!"domain" .free, switch t!"freeze",
+       one t!"message" .free, switch t!"json"], t!"export"⟩,
+   ⟨[t!"refresh"], [box, (t!"name", .name)], false, [], t!"attach"⟩,
    ⟨[t!"inspect-files"], [box], false,
       [one t!"export" .name, one t!"subpath" .free, switch t!"json"], t!"export-view"⟩,
    ⟨[t!"net", t!"allow"], [box, (t!"rule", .rule)], false, [], t!"allow"⟩,
    ⟨[t!"net", t!"deny"], [box, (t!"rule", .rule)], false, [], t!"deny"⟩,
    ⟨[t!"net", t!"show"], [box], false, [switch t!"json"], t!"status"⟩,
-   ⟨[t!"share"], [box, (t!"grant", .grant)], false, [], t!"share"⟩,
+   ⟨[t!"share"], [box, (t!"grant", .grant)], false, [one t!"as" .user], t!"share"⟩,
    ⟨[t!"unshare"], [box, (t!"subject", .free)], false, [], t!"share"⟩,
    ⟨[t!"access"], [box], false, [switch t!"json"], t!"access"⟩,
    ⟨[t!"cache", t!"clear"], [box], false, [], t!"cache-clear"⟩,

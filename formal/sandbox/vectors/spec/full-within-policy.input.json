@@ -9,7 +9,6 @@
       "tasks": 4096,
       "disk": 10737418240
     },
-    "store": "closure",
     "roots": [
       "/nix/store/zc5n7d4h-dev-env"
     ],

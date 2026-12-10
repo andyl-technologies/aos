@@ -4,8 +4,9 @@
 //! exports and views). Implements the node-sanitization rules proved in
 //! `Sandbox.Tree`:
 //!
-//! - `seed`: unpacks a NAR stream from stdin (reading JSON job from `AOS_SBX_JOB`)
-//!   into `work/` using `openat(O_CREAT | O_EXCL | O_NOFOLLOW)`, enforcing
+//! - `seed`: reads a BLAKE3-verified `TRNSEED1` Terrane pack from stdin
+//!   (reading JSON job from `AOS_SBX_JOB`) and unpacks its canonical Prolly
+//!   tree into `work/` using `openat(O_CREAT | O_EXCL | O_NOFOLLOW)`, enforcing
 //!   [`aos_sandbox_core::tree::valid_entry`] and [`aos_sandbox_core::tree::seed_mode`].
 //! - `export`: walks `work/<subpath>` exclusively through directory FDs with
 //!   `O_NOFOLLOW` so guest symlinks cannot escape `work/`, applies
@@ -31,12 +32,13 @@ use aos_sandbox_core::layout::{Item, RUN_ROOT, sandbox_dir, view};
 use aos_sandbox_core::text::valid_name;
 use aos_sandbox_core::tree::{Copied, Node, export_node, seed_mode, valid_entry};
 use serde_json::Value;
+use terrane_core::tree::Node as TerraneNode;
 
-use crate::nar::{read_padding, read_str};
 use crate::rootfs::{parse_helper_args, read_stdin_json};
 use crate::sys::{create_idmap_userns, lookup_user, mount_idmapped_bind};
+use crate::terrane_bridge::{DecodedSeedPack, read_seed_pack};
 
-const MAX_NAR_TOKEN_BYTES: usize = 64 * 1024;
+const MAX_SYMLINK_BYTES: usize = 64 * 1024;
 const MAX_TREE_DEPTH: usize = 128;
 const FICLONE: libc::Ioctl = 0x4004_9409;
 
@@ -44,7 +46,7 @@ const FICLONE: libc::Ioctl = 0x4004_9409;
 ///
 /// # Errors
 /// Returns `(exit_code, message)` where exit code `2` indicates a malformed
-/// invocation or job and `1` indicates a filesystem or NAR failure.
+/// invocation or job and `1` indicates a filesystem or Terrane pack failure.
 pub fn run_tree_helper(args: &[String]) -> Result<(), (i32, String)> {
     let parsed = parse_helper_args(args)?;
 
@@ -58,8 +60,8 @@ pub fn run_tree_helper(args: &[String]) -> Result<(), (i32, String)> {
             let group = job.get("group").and_then(Value::as_u64).unwrap_or(0) as u32;
             let work_dir = PathBuf::from(Item::Work.path(parsed.id));
             let mut stdin = io::stdin().lock();
-            unpack_nar_into_dir(&mut stdin, &work_dir, user, group)
-                .map_err(|e| (1, format!("unpack seed NAR: {e}")))
+            unpack_seed_pack_into_dir(&mut stdin, &work_dir, user, group)
+                .map_err(|e| (1, format!("unpack Terrane seed pack: {e}")))
         }
         "export" => {
             let name = parsed
@@ -96,47 +98,26 @@ pub fn run_tree_helper(args: &[String]) -> Result<(), (i32, String)> {
     }
 }
 
-/// Unpacks a NAR archive stream into `dest_dir` with `openat(O_CREAT | O_EXCL | O_NOFOLLOW)`.
+/// Verifies and unpacks a framed `TRNSEED1` Terrane pack stream into `dest_dir`
+/// using strictly descriptor-relative `openat(O_CREAT | O_EXCL | O_NOFOLLOW)`
+/// calls.
 ///
-/// Sets ownership on every created file, symlink, and subdirectory to `(user, group)`
-/// and file modes according to [`seed_mode`].
+/// Sets ownership on every created file, symlink, and subdirectory to
+/// `(user, group)` and file modes according to [`seed_mode`].
 ///
 /// # Errors
-/// Returns an I/O error on invalid NAR syntax, illegal entry names, path collisions,
-/// or filesystem errors.
-pub fn unpack_nar_into_dir(
+/// Returns an I/O error on invalid Terrane pack framing, BLAKE3 digest
+/// mismatch, illegal entry names, path collisions, or filesystem errors.
+pub fn unpack_seed_pack_into_dir(
     reader: &mut impl Read,
     dest_dir: &Path,
     user: u32,
     group: u32,
 ) -> io::Result<()> {
+    let decoded = read_seed_pack(reader)?;
     fs::create_dir_all(dest_dir)?;
-    let magic = read_str(reader, 32)?;
-    if magic != b"nix-archive-1" {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid NAR header magic",
-        ));
-    }
-
     let root_fd = open_dir_nofollow(dest_dir)?;
-    expect_token(reader, b"(")?;
-    expect_token(reader, b"type")?;
-    let kind = read_str(reader, 32)?;
-
-    match kind.as_slice() {
-        b"directory" => unpack_directory_entries(reader, &root_fd, user, group, 0)?,
-        b"regular" => unpack_regular_file(reader, &root_fd, "seed", user, group)?,
-        b"symlink" => unpack_symlink(reader, &root_fd, "seed", user, group)?,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unknown top-level NAR node type",
-            ));
-        }
-    }
-
-    Ok(())
+    unpack_terrane_dir(&decoded, &decoded.tree, &root_fd, user, group, 0)
 }
 
 /// Exports `src_root/<subpath>` into a freshly built immutable sanitized directory `dst_dir`.
@@ -359,8 +340,9 @@ fn make_tree_writable(root: &Path) {
     }
 }
 
-fn unpack_directory_entries(
-    reader: &mut impl Read,
+fn unpack_terrane_dir(
+    pack: &DecodedSeedPack,
+    node: &TerraneNode,
     dir_fd: &OwnedFd,
     user: u32,
     group: u32,
@@ -369,188 +351,96 @@ fn unpack_directory_entries(
     if depth >= MAX_TREE_DEPTH {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "NAR directory nesting exceeds limit",
+            "Terrane seed directory nesting exceeds limit",
         ));
     }
 
-    let mut prev_name: Option<String> = None;
-    loop {
-        let tok = read_str(reader, 32)?;
-        if tok == b")" {
-            return Ok(());
-        }
-        if tok != b"entry" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected NAR `entry` or `)`",
-            ));
-        }
+    let TerraneNode::Dir(entries) = node else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected Terrane directory node",
+        ));
+    };
 
-        expect_token(reader, b"(")?;
-        expect_token(reader, b"name")?;
-        let name_bytes = read_str(reader, 4096)?;
-        let name = String::from_utf8(name_bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 NAR entry name"))?;
-        if !valid_entry(&name) {
+    for (raw_name, child) in entries {
+        let name = std::str::from_utf8(raw_name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 seed entry name"))?;
+        if !valid_entry(name) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("illegal NAR entry name `{name}`"),
+                format!("illegal seed entry name `{name}`"),
             ));
         }
-        if let Some(prev) = &prev_name
-            && name <= *prev
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("NAR entries out of order or duplicate at `{name}`"),
-            ));
-        }
-        prev_name = Some(name.clone());
+        let c_name = CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in entry name"))?;
 
-        expect_token(reader, b"node")?;
-        expect_token(reader, b"(")?;
-        expect_token(reader, b"type")?;
-        let kind = read_str(reader, 32)?;
-        match kind.as_slice() {
-            b"directory" => {
-                let c_name = CString::new(name.as_str()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "NUL in entry name")
-                })?;
+        match child {
+            TerraneNode::Dir(_) => {
                 // SAFETY: Creating a child directory strictly inside `dir_fd`.
                 if unsafe { libc::mkdirat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0o755) } != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                let child_fd = openat_dir_nofollow(dir_fd, &name)?;
+                let child_fd = openat_dir_nofollow(dir_fd, name)?;
                 // SAFETY: Setting ownership on freshly created child directory FD.
                 let _ = unsafe { libc::fchown(child_fd.as_raw_fd(), user, group) };
-                unpack_directory_entries(reader, &child_fd, user, group, depth + 1)?;
+                unpack_terrane_dir(pack, child, &child_fd, user, group, depth + 1)?;
             }
-            b"regular" => unpack_regular_file(reader, dir_fd, &name, user, group)?,
-            b"symlink" => unpack_symlink(reader, dir_fd, &name, user, group)?,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unknown NAR node type",
-                ));
+            TerraneNode::File {
+                executable,
+                content,
+                ..
+            } => {
+                let bytes = pack.read_content(content)?;
+                let mode = seed_mode(*executable);
+                // SAFETY: Creating a regular file strictly inside `dir_fd` with `O_CREAT | O_EXCL | O_NOFOLLOW`.
+                let fd = unsafe {
+                    libc::openat(
+                        dir_fd.as_raw_fd(),
+                        c_name.as_ptr(),
+                        libc::O_WRONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        mode,
+                    )
+                };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: `openat` returned a valid newly opened file descriptor.
+                let mut file = unsafe { File::from_raw_fd(fd) };
+                file.write_all(&bytes)?;
+                // SAFETY: Applying `fchmod` and `fchown` directly to our open file descriptor.
+                unsafe {
+                    if libc::fchmod(file.as_raw_fd(), mode) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let _ = libc::fchown(file.as_raw_fd(), user, group);
+                }
+            }
+            TerraneNode::Symlink(target_bytes) => {
+                let c_target = CString::new(target_bytes.as_slice()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "NUL in symlink target")
+                })?;
+                // SAFETY: Creating symlink strictly inside `dir_fd` and chowning without following.
+                unsafe {
+                    if libc::symlinkat(c_target.as_ptr(), dir_fd.as_raw_fd(), c_name.as_ptr()) != 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let _ = libc::fchownat(
+                        dir_fd.as_raw_fd(),
+                        c_name.as_ptr(),
+                        user,
+                        group,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    );
+                }
             }
         }
-        expect_token(reader, b")")?;
-    }
-}
-
-fn unpack_regular_file(
-    reader: &mut impl Read,
-    dir_fd: &OwnedFd,
-    name: &str,
-    user: u32,
-    group: u32,
-) -> io::Result<()> {
-    let mut tok = read_str(reader, 32)?;
-    let mut is_exec = false;
-    if tok == b"executable" {
-        let empty = read_str(reader, 16)?;
-        if !empty.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "NAR executable marker must be empty string",
-            ));
-        }
-        is_exec = true;
-        tok = read_str(reader, 32)?;
-    }
-    if tok != b"contents" {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected NAR `contents`",
-        ));
     }
 
-    let mut len_buf = [0u8; 8];
-    reader.read_exact(&mut len_buf)?;
-    let len = u64::from_le_bytes(len_buf);
-
-    let mode = seed_mode(is_exec);
-    let c_name = CString::new(name)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in file name"))?;
-    // SAFETY: Creating a new regular file strictly inside `dir_fd` with `O_CREAT | O_EXCL | O_NOFOLLOW`.
-    let fd = unsafe {
-        libc::openat(
-            dir_fd.as_raw_fd(),
-            c_name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            mode,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `openat` returned a valid newly opened file descriptor.
-    let mut file = unsafe { File::from_raw_fd(fd) };
-
-    let mut remaining = len;
-    let mut buf = [0u8; 65_536];
-    while remaining > 0 {
-        let chunk = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-        reader.read_exact(&mut buf[..chunk])?;
-        file.write_all(&buf[..chunk])?;
-        remaining -= chunk as u64;
-    }
-    read_padding(reader, len)?;
-
-    // SAFETY: Applying `fchmod` and `fchown` directly to our open file descriptor.
-    unsafe {
-        if libc::fchmod(file.as_raw_fd(), mode) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let _ = libc::fchown(file.as_raw_fd(), user, group);
-    }
-
-    expect_token(reader, b")")
-}
-
-fn unpack_symlink(
-    reader: &mut impl Read,
-    dir_fd: &OwnedFd,
-    name: &str,
-    user: u32,
-    group: u32,
-) -> io::Result<()> {
-    expect_token(reader, b"target")?;
-    let target_bytes = read_str(reader, MAX_NAR_TOKEN_BYTES)?;
-    let c_target = CString::new(target_bytes)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "NUL in symlink target"))?;
-    let c_name = CString::new(name)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in symlink name"))?;
-
-    // SAFETY: Creating symlink strictly inside `dir_fd` and chowning without following.
-    unsafe {
-        if libc::symlinkat(c_target.as_ptr(), dir_fd.as_raw_fd(), c_name.as_ptr()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let _ = libc::fchownat(
-            dir_fd.as_raw_fd(),
-            c_name.as_ptr(),
-            user,
-            group,
-            libc::AT_SYMLINK_NOFOLLOW,
-        );
-    }
-
-    expect_token(reader, b")")
-}
-
-fn expect_token(reader: &mut impl Read, expected: &[u8]) -> io::Result<()> {
-    let tok = read_str(reader, 32)?;
-    if tok != expected {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "expected NAR token `{}`, got `{}`",
-                String::from_utf8_lossy(expected),
-                String::from_utf8_lossy(&tok)
-            ),
-        ));
-    }
     Ok(())
 }
 
@@ -818,7 +708,7 @@ fn readlinkat_bytes(dir_fd: &OwnedFd, c_name: &CString) -> io::Result<Vec<u8>> {
             buf.truncate(len);
             return Ok(buf);
         }
-        if buf.len() >= MAX_NAR_TOKEN_BYTES {
+        if buf.len() >= MAX_SYMLINK_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "symlink target exceeds limit",

@@ -1,0 +1,18 @@
+[package]
+name = "aos-sbx-init"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Minimal statically linked confined PID 1 executable for AOS local sandboxes"
+
+[lints]
+workspace = true
+
+[dependencies]
+aos-sandbox-core = { workspace = true }
+libc = { workspace = true }
+serde_json = { workspace = true }
+
+[[bin]]
+name = "aos-sbx-init"
+path = "src/main.rs"

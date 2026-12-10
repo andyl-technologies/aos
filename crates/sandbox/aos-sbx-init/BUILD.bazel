@@ -1,0 +1,39 @@
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-sbx-init",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Minimal statically linked confined PID 1 executable for AOS local sandboxes",
+)
+
+DEPS = [
+    "//crates/sandbox/aos-sandbox-core:aos_sandbox_core",
+    "@aos_crates//:libc",
+    "@aos_crates//:serde_json",
+]
+
+rust_library(
+    name = "aos_sbx_init",
+    crate_name = "aos_sbx_init",
+    srcs = [
+        "src/init_engine.rs",
+        "src/lib.rs",
+        "src/sys.rs",
+    ],
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = DEPS,
+)
+
+rust_binary(
+    name = "aos-sbx-init",
+    srcs = ["src/main.rs"],
+    crate_name = "aos_sbx_init_bin",
+    package = PACKAGE,
+    deps = [":aos_sbx_init"] + DEPS,
+)

@@ -130,6 +130,7 @@ def parseRequest (j : Json) : Except String Wire.Request := do
   | "events" => .events <$> id
   | "snapshots" => .snapshots <$> id
   | "exports" => .exports <$> id
+  | "sessions" => .sessions <$> id
   | "exec" => return .exec (← id) (← parseCommand j)
   | "job" => return .job (← id) (← j.getObjValAs? Nat "job") (← parseAction (← j.getObjVal? "action"))
   | "dial" => return .dial (← id) (← j.getObjValAs? Nat "port")

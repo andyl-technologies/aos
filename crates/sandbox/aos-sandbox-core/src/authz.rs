@@ -73,7 +73,7 @@ impl Role {
 }
 
 /// Target subject of an access grant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Subject {
     /// Specific host UID.
     User(u32),

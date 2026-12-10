@@ -31,7 +31,6 @@ the checked-in vectors of the commands that cover it.
 | `network` | `aos-sbx-net` | `Net.render`, `Net.verdict` |
 | `netsteps` | `aos-sbx-net` | `Net.Step.apply` |
 | `update` | `aos-sbx-store` | `Store.closure?`, `Store.procedure` |
-| `proxy` | `aos-sbx-nixproxy` | `NixProxy.classify` |
 | `attach` | `aos-sbx-bind` | `Attach.reconcile` |
 | `tree` | `aos-sbx-tree` | `Tree.exportNode`, `Tree.validEntry` |
 | `environment` | `aos-sbx-exec` | `Init.environment` |
@@ -50,14 +49,14 @@ def commands : List (String × (Json → Except String Json)) :=
    ("attach", Attach.run), ("commands", Commands.run), ("quota", Quota.run),
    ("spec", SpecCheck.run), ("unit", UnitRender.run), ("firewall", FirewallRender.run),
    ("cli", CliParse.run), ("values", Values.run), ("procedure", Procedure.run),
-   ("frame", Frames.frame), ("reply", Frames.reply), ("proxy", ProxyTable.run),
+   ("frame", Frames.frame), ("reply", Frames.reply),
    ("tree", TreeCopy.run), ("layout", Places.run), ("admit", Admission.run),
    ("environment", Environment.run), ("audit", AuditRecord.run),
    ("request", WireJson.run), ("programs", ProgramsCmd.run),
    ("confine", ConfineCmd.run), ("ids", IdsCmd.run), ("report", ReportCmd.run),
    ("disclosure", DisclosureCmd.run), ("exports", ExportsCmd.run),
    ("layers", LayersCmd.run), ("secrets", SecretsCmd.run),
-   ("caches", CachesCmd.run), ("proxy-session", ProxySessionCmd.run)]
+   ("caches", CachesCmd.run)]
 
 def usage : IO UInt32 := do
   IO.eprintln s!"usage: sandbox-model COMMAND INPUT\ncommands: {" ".intercalate (commands.map (·.1))}"
