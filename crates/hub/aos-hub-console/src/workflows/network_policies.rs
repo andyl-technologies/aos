@@ -88,11 +88,13 @@ fn NetworkPolicies(
             |slug| format!("/-/org/{slug}/network-policies/new"),
         )
     });
+    let refresh_tick = RwSignal::new(0_u64);
     let list_client = client.clone();
     let list_scope = owner_scope_key.clone();
     let inventory = LocalResource::new(move || {
         let client = list_client.clone();
         let owner_scope_key = list_scope.clone();
+        let _tick = refresh_tick.get();
         async move {
             client
                 .collect_pages::<_, aos_hub_api::ListNetworkPoliciesResponse, _, _, _>(
@@ -114,7 +116,47 @@ fn NetworkPolicies(
         || "/-/instance/network-policies".to_string(),
         |slug| format!("/-/org/{slug}/network-policies"),
     );
-    view! { <div class="workflow-stack">{(!creation_only).then(|| view! { <section class="panel resource-panel"><div class="section-heading"><div><p class="section-kicker">"Trust and reachability"</p><div class="section-title"><h2>"Network policies"</h2><HelpTooltip term="Network policies" summary="Boundaries name verifiable network identity. Immutable revisions hold protected-transport, trusted-ingress, source, and probe policy."/></div></div>{create_href.map(|href| view! { <a class="button" href=href>"Create network policy"</a> })}</div><Suspense fallback=move || view! { <p class="loading-row">"Loading network policies…"</p> }>{move || { let client = view_client.clone(); let consumer_scope_key = card_scope.clone(); Suspend::new(async move { match inventory.await.as_ref() { Ok(boundaries) if boundaries.is_empty() => view! { <p class="muted">"No network policies in this scope."</p> }.into_any(), Ok(boundaries) => view! { <div class="binding-list">{boundaries.iter().cloned().map(|boundary| view! { <NetworkPolicyCard client=client.clone() boundary=boundary consumer_scope_key=consumer_scope_key.clone()/> }).collect_view()}</div> }.into_any(), Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any() } }) }}</Suspense></section> })}{creation_only.then(|| view! { <NetworkPolicyCreate client=client owner_scope_key=owner_scope_key return_path=inventory_path/> })}</div> }
+    view! {
+        <div class="workflow-stack">
+            {(!creation_only).then(|| view! {
+                <section class="panel resource-panel">
+                    <div class="section-heading">
+                        <div>
+                            <p class="section-kicker">"Trust and reachability"</p>
+                            <div class="section-title">
+                                <h2>"Network policies"</h2>
+                                <HelpTooltip term="Network policies" summary="Boundaries name verifiable network identity. Immutable revisions hold protected-transport, trusted-ingress, source, and probe policy."/>
+                            </div>
+                        </div>
+                        <div class="form-actions">
+                            <button
+                                class="secondary-button"
+                                type="button"
+                                on:click=move |_| refresh_tick.update(|tick| *tick = tick.wrapping_add(1))
+                            >
+                                "Refresh"
+                            </button>
+                            {create_href.map(|href| view! { <a class="button" href=href>"Create network policy"</a> })}
+                        </div>
+                    </div>
+                    <Suspense fallback=move || view! { <p class="loading-row">"Loading network policies…"</p> }>
+                        {move || {
+                            let client = view_client.clone();
+                            let consumer_scope_key = card_scope.clone();
+                            Suspend::new(async move {
+                                match inventory.await.as_ref() {
+                                    Ok(boundaries) if boundaries.is_empty() => view! { <p class="muted">"No network policies in this scope."</p> }.into_any(),
+                                    Ok(boundaries) => view! { <div class="binding-list">{boundaries.iter().cloned().map(|boundary| view! { <NetworkPolicyCard client=client.clone() boundary=boundary consumer_scope_key=consumer_scope_key.clone()/> }).collect_view()}</div> }.into_any(),
+                                    Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any(),
+                                }
+                            })
+                        }}
+                    </Suspense>
+                </section>
+            })}
+            {creation_only.then(|| view! { <NetworkPolicyCreate client=client owner_scope_key=owner_scope_key return_path=inventory_path/> })}
+        </div>
+    }
 }
 
 #[component]
@@ -123,6 +165,7 @@ fn NetworkPolicyCreate(
     owner_scope_key: String,
     return_path: String,
 ) -> impl IntoView {
+    let stable_id = RwSignal::new(String::new());
     let name = RwSignal::new(String::new());
     let kind = RwSignal::new("vpn".to_string());
     let provider = RwSignal::new(String::new());
@@ -135,6 +178,7 @@ fn NetworkPolicyCreate(
     let busy = RwSignal::new(false);
     let draft_epoch = watch_draft(
         move || {
+            let _ = stable_id.get();
             let _ = name.get();
             let _ = kind.get();
             let _ = provider.get();
@@ -149,8 +193,9 @@ fn NetworkPolicyCreate(
     let plan_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
-        let identity = match boundary_identity(
-            &kind.get_untracked(),
+        let selected_kind = kind.get_untracked();
+        let identity = match crate::topology_models::build_network_policy_identity(
+            &selected_kind,
             &provider.get_untracked(),
             &account.get_untracked(),
             &resource_id.get_untracked(),
@@ -163,20 +208,23 @@ fn NetworkPolicyCreate(
                 return;
             }
         };
-        let client = plan_client.clone();
         let idempotency_key = idempotency_key("network-boundary-create");
-        let request = aos_hub_api::PlanNetworkPolicyMutationRequest {
-            stable_id: String::new(),
-            owner_scope_key: owner_scope_key.clone(),
-            name: name.get_untracked().trim().to_string(),
-            kind: kind.get_untracked(),
-            identity: Some(aos_hub_api::NetworkPolicyIdentity {
-                identity: Some(identity),
-            }),
-            initial_revision: Some(default_boundary_revision()),
-            idempotency_key: idempotency_key.clone(),
-            expected_resource_version: String::new(),
+        let request = match crate::topology_models::plan_create_network_policy_request(
+            &stable_id.get_untracked(),
+            &owner_scope_key,
+            &name.get_untracked(),
+            &selected_kind,
+            identity,
+            default_boundary_revision(),
+            idempotency_key.clone(),
+        ) {
+            Ok(request) => request,
+            Err(detail) => {
+                error.set(Some(detail));
+                return;
+            }
         };
+        let client = plan_client.clone();
         let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
@@ -220,7 +268,79 @@ fn NetworkPolicyCreate(
             busy.set(false);
         });
     });
-    view! { <section class="panel editor-panel"><div class="section-heading"><div><p class="section-kicker">"Network identity"</p><h2>"Create network policy"<HelpTooltip term="Create network policy" summary="Identify the provider boundary first. Transport, trusted-ingress, source, and probe rules advance through reviewed revisions."/></h2></div></div><form class="editor-form" on:submit=on_plan><label><span>"Name"</span><input required prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event))/></label><label><span>"Identity kind"</span><select prop:value=move || kind.get() on:change=move |event| kind.set(event_target_value(&event))><option value="vpn">"VPN"</option><option value="vpc">"Provider network / VPC"</option><option value="tunnel">"Tunnel"</option><option value="source-allowlist">"Source allowlist"</option><option value="trusted-ingress">"Trusted ingress"</option></select></label>{move || if kind.get() == "source-allowlist" { view! { <label class="full-field"><span>"Allowlist resource ID"</span><input required prop:value=move || allowlist_id.get() on:input=move |event| allowlist_id.set(event_target_value(&event))/></label> }.into_any() } else { let needs_listener = matches!(kind.get().as_str(), "vpc" | "trusted-ingress"); view! { <label><span>"Provider"</span><input required prop:value=move || provider.get() on:input=move |event| provider.set(event_target_value(&event))/></label><label><span>"Account or tenant"</span><input required prop:value=move || account.get() on:input=move |event| account.set(event_target_value(&event))/></label><label><span>"Provider resource ID"</span><input required prop:value=move || resource_id.get() on:input=move |event| resource_id.set(event_target_value(&event))/></label>{needs_listener.then(|| view! { <label><span>"Listener ID"</span><input required prop:value=move || listener_id.get() on:input=move |event| listener_id.set(event_target_value(&event))/></label> })} }.into_any() }}<div class="form-actions"><a class="secondary-button" href=return_path>"Cancel"</a><button class="button" type="submit" disabled=move || busy.get()>"Review creation"</button></div></form>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
+    view! {
+        <section class="panel editor-panel">
+            <div class="section-heading">
+                <div>
+                    <p class="section-kicker">"Network identity"</p>
+                    <h2>
+                        "Create network policy"
+                        <HelpTooltip term="Create network policy" summary="Identify the provider boundary first. Transport, trusted-ingress, source, and probe rules advance through reviewed revisions."/>
+                    </h2>
+                </div>
+            </div>
+            <form class="editor-form" on:submit=on_plan>
+                <label>
+                    <span>"Stable ID"</span>
+                    <input required placeholder="boundary:corp-vpn" prop:value=move || stable_id.get() on:input=move |event| stable_id.set(event_target_value(&event))/>
+                </label>
+                <label>
+                    <span>"Name"</span>
+                    <input required prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event))/>
+                </label>
+                <label>
+                    <span>"Identity kind"</span>
+                    <select prop:value=move || kind.get() on:change=move |event| kind.set(event_target_value(&event))>
+                        {crate::topology_models::NETWORK_POLICY_KIND_OPTIONS.iter().map(|(value, label)| view! {
+                            <option value=*value>{*label}</option>
+                        }).collect_view()}
+                    </select>
+                </label>
+                {move || {
+                    let selected_kind = kind.get();
+                    if selected_kind == "source_allowlist" {
+                        view! {
+                            <label class="full-field">
+                                <span>"Allowlist resource ID"</span>
+                                <input required prop:value=move || allowlist_id.get() on:input=move |event| allowlist_id.set(event_target_value(&event))/>
+                            </label>
+                        }.into_any()
+                    } else {
+                        let uses_resource = crate::topology_models::network_policy_kind_uses_resource_id(&selected_kind);
+                        let uses_listener = crate::topology_models::network_policy_kind_uses_listener_id(&selected_kind);
+                        view! {
+                            <label>
+                                <span>"Provider"</span>
+                                <input required prop:value=move || provider.get() on:input=move |event| provider.set(event_target_value(&event))/>
+                            </label>
+                            <label>
+                                <span>"Account or tenant"</span>
+                                <input required prop:value=move || account.get() on:input=move |event| account.set(event_target_value(&event))/>
+                            </label>
+                            {uses_resource.then(|| view! {
+                                <label>
+                                    <span>"Provider resource ID"</span>
+                                    <input required prop:value=move || resource_id.get() on:input=move |event| resource_id.set(event_target_value(&event))/>
+                                </label>
+                            })}
+                            {uses_listener.then(|| view! {
+                                <label>
+                                    <span>"Listener ID"</span>
+                                    <input required prop:value=move || listener_id.get() on:input=move |event| listener_id.set(event_target_value(&event))/>
+                                </label>
+                            })}
+                        }.into_any()
+                    }
+                }}
+                <div class="form-actions">
+                    <a class="secondary-button" href=return_path>"Cancel"</a>
+                    <button class="button" type="submit" disabled=move || busy.get()>"Review creation"</button>
+                </div>
+            </form>
+            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+        </section>
+    }
 }
 
 #[component]
@@ -369,7 +489,41 @@ fn BoundaryRevisionRow(
             busy.set(false);
         });
     });
-    view! { <div class="revision-card"><div class="compact-list-row"><div><strong>{format!("Revision {}", revision.revision)}</strong><span>{format!("{} · observation {}", lifecycle.state, observation.state)}</span><HashValue value=revision.content_digest/></div><StatusBadge state=lifecycle.state.clone() positive=lifecycle.state == "active"/></div>{(can_manage && matches!(lifecycle.state.as_str(), "staged" | "active" | "retiring")).then(|| view! { <div class="inline-controls">{(lifecycle.state == "staged").then(|| view! { <select prop:value=move || mode.get() on:change=move |event| mode.set(event_target_value(&event))><option value="overlap">"Overlap"</option><option value="coordinated">"Coordinated"</option></select><label class="inline-check"><input type="checkbox" prop:checked=move || make_default.get() on:change=move |event| make_default.set(event_target_checked(&event))/><span>"Default for new plans"</span></label><button class="secondary-button" type="button" disabled=move || busy.get() on:click=move |_| plan_action.run(BoundaryLifecycleAction::Activate)>"Review activation"</button> })}{matches!(lifecycle.state.as_str(), "active" | "retiring").then(|| view! { <button class="danger-button" type="button" disabled=move || busy.get() on:click=move |_| plan_action.run(BoundaryLifecycleAction::Retire)>"Review retirement"</button> })}</div> })}{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|(reviewed, _)| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</div> }
+    let lifecycle_label = crate::topology_models::display_state(&lifecycle.state);
+    let observation_label = crate::topology_models::display_state(&observation.state);
+    view! {
+        <div class="revision-card">
+            <div class="compact-list-row">
+                <div>
+                    <strong>{format!("Revision {}", revision.revision)}</strong>
+                    <span>{format!("{lifecycle_label} · observation {observation_label}")}</span>
+                    <HashValue value=revision.content_digest/>
+                </div>
+                <StatusBadge state=lifecycle_label positive=lifecycle.state == "active"/>
+            </div>
+            {(!observation.error.is_empty()).then(|| view! { <InlineError detail=observation.error.clone()/> })}
+            {(can_manage && matches!(lifecycle.state.as_str(), "staged" | "active" | "retiring")).then(|| view! {
+                <div class="inline-controls">
+                    {(lifecycle.state == "staged").then(|| view! {
+                        <select prop:value=move || mode.get() on:change=move |event| mode.set(event_target_value(&event))>
+                            <option value="overlap">"Overlap"</option>
+                            <option value="coordinated">"Coordinated"</option>
+                        </select>
+                        <label class="inline-check">
+                            <input type="checkbox" prop:checked=move || make_default.get() on:change=move |event| make_default.set(event_target_checked(&event))/>
+                            <span>"Default for new plans"</span>
+                        </label>
+                        <button class="secondary-button" type="button" disabled=move || busy.get() on:click=move |_| plan_action.run(BoundaryLifecycleAction::Activate)>"Review activation"</button>
+                    })}
+                    {matches!(lifecycle.state.as_str(), "active" | "retiring").then(|| view! {
+                        <button class="danger-button" type="button" disabled=move || busy.get() on:click=move |_| plan_action.run(BoundaryLifecycleAction::Retire)>"Review retirement"</button>
+                    })}
+                </div>
+            })}
+            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+            {move || pending.get().map(|(reviewed, _)| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+        </div>
+    }
 }
 
 #[component]
@@ -504,19 +658,17 @@ fn BoundaryGrants(
         error,
     );
     let boundary_id = boundary.stable_id.clone();
-    let version = boundary.resource_version.clone();
     let plan_client = client.clone();
     let row_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("boundary-grant");
-        let request = grant_request(
+        let request = crate::topology_models::plan_new_consumer_grant_request(
             "network_policy",
             &boundary_id,
             0,
             &scope.get_untracked(),
-            &version,
             idempotency_key.clone(),
         );
         let planned_epoch = draft_epoch.get_untracked();
@@ -560,7 +712,32 @@ fn BoundaryGrants(
             busy.set(false);
         });
     });
-    view! { <section class="subworkflow"><h4>"Consumer scopes"</h4><div class="compact-list">{boundary.grants.into_iter().filter(|grant| grant.state == "active").map(|grant| view! { <BoundaryGrantRow client=row_client.clone() grant=grant can_grant=can_grant/> }).collect_view()}</div>{can_grant.then(|| view! { <form class="stacked-form" on:submit=on_plan><label><span>"Consumer scope key"</span><input required prop:value=move || scope.get() on:input=move |event| scope.set(event_target_value(&event))/></label><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review grant"</button></form> })}{can_grant.then(|| view! { {move || error.get().map(|detail| view! { <InlineError detail=detail/> })} {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })} })}</section> }
+    view! {
+        <section class="subworkflow">
+            <h4>"Consumer scopes"</h4>
+            <div class="compact-list">
+                {boundary.grants.into_iter().filter(|grant| grant.state == "active").map(|grant| view! {
+                    <BoundaryGrantRow client=row_client.clone() grant=grant can_grant=can_grant/>
+                }).collect_view()}
+            </div>
+            {can_grant.then(|| view! {
+                <form class="stacked-form" on:submit=on_plan>
+                    <label><span>"Consumer scope key"</span><input required prop:value=move || scope.get() on:input=move |event| scope.set(event_target_value(&event))/></label>
+                    <button class="secondary-button" type="submit" disabled=move || busy.get()>"Review grant"</button>
+                </form>
+            })}
+            {can_grant.then(|| view! {
+                {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+                {move || pending.get().map(|reviewed| {
+                    let pin_impacts = reviewed.plan.pin_impacts.clone();
+                    view! {
+                        {(!pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=pin_impacts/> })}
+                        <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
+                    }
+                })}
+            })}
+        </section>
+    }
 }
 
 #[component]
@@ -577,12 +754,8 @@ fn BoundaryGrantRow(
     let on_plan = move |_| {
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("boundary-revoke");
-        let request = grant_request(
-            &request_grant.resource_kind,
-            &request_grant.resource_stable_id,
-            request_grant.resource_generation,
-            &request_grant.consumer_scope_key,
-            &request_grant.resource_version,
+        let request = crate::topology_models::plan_revoke_consumer_grant_request(
+            &request_grant,
             idempotency_key.clone(),
         );
         busy.set(true);
@@ -623,7 +796,44 @@ fn BoundaryGrantRow(
             busy.set(false);
         });
     });
-    view! { <div class="compact-list-row"><div><code>{grant.consumer_scope_key}</code><span>{format!("{} live pins", grant.live_pin_count)}</span></div>{can_grant.then(|| view! { <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review revoke"</button> })}</div>{can_grant.then(|| view! { {move || error.get().map(|detail| view! { <InlineError detail=detail/> })} {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })} })} }
+    let live_pin_impacts = grant.live_pin_impacts;
+    view! {
+        <div class="compact-list-row">
+            <div>
+                <code>{grant.consumer_scope_key}</code>
+                <span>{format!("{} live pins", grant.live_pin_count)}</span>
+                {(!live_pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=live_pin_impacts/> })}
+            </div>
+            {can_grant.then(|| view! {
+                <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review revoke"</button>
+            })}
+        </div>
+        {can_grant.then(|| view! {
+            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+            {move || pending.get().map(|reviewed| {
+                let pin_impacts = reviewed.plan.pin_impacts.clone();
+                view! {
+                    {(!pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=pin_impacts/> })}
+                    <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
+                }
+            })}
+        })}
+    }
+}
+
+/// Renders live pin impacts returned on a grant or reviewed plan.
+#[component]
+pub(super) fn PinImpactsList(impacts: Vec<aos_hub_api::TopologyPinImpact>) -> impl IntoView {
+    view! {
+        <div class="warning-list">
+            <strong>"Live pin impacts"</strong>
+            <ul>
+                {impacts.into_iter().map(|impact| view! {
+                    <li><code>{crate::topology_models::format_pin_impact_summary(&impact)}</code></li>
+                }).collect_view()}
+            </ul>
+        </div>
+    }
 }
 
 #[component]
@@ -683,54 +893,6 @@ fn BoundaryDelete(client: ApiClient, boundary: aos_hub_api::NetworkPolicy) -> im
     view! { <section class="subworkflow danger-subworkflow"><h4>"Delete network policy"</h4><p>"Public identity is permanent; other network policies remain blocked by endpoints, grants, routes, or live pins."</p><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Delete"</button>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
 }
 
-fn boundary_identity(
-    kind: &str,
-    provider: &str,
-    account: &str,
-    resource_id: &str,
-    listener_id: &str,
-    allowlist_id: &str,
-) -> Result<aos_hub_api::network_policy_identity::Identity, String> {
-    use aos_hub_api::network_policy_identity::Identity;
-    if kind == "source-allowlist" {
-        if allowlist_id.trim().is_empty() {
-            return Err("Source allowlist identity requires an allowlist resource ID".to_string());
-        }
-        return Ok(Identity::SourceAllowlistId(allowlist_id.trim().to_string()));
-    }
-    if provider.trim().is_empty() || account.trim().is_empty() || resource_id.trim().is_empty() {
-        return Err(
-            "Provider boundary identity requires provider, account/tenant, and resource ID"
-                .to_string(),
-        );
-    }
-    let resource = aos_hub_api::ProviderResourceIdentity {
-        provider: provider.trim().to_string(),
-        account_or_tenant: account.trim().to_string(),
-        resource_id: resource_id.trim().to_string(),
-    };
-    match kind {
-        "vpn" => Ok(Identity::Vpn(resource)),
-        "tunnel" => Ok(Identity::Tunnel(resource)),
-        "vpc" | "trusted-ingress" => {
-            if listener_id.trim().is_empty() {
-                return Err("Provider-network identity requires a listener ID".to_string());
-            }
-            let network = aos_hub_api::ProviderNetworkIdentity {
-                provider: provider.trim().to_string(),
-                account_or_tenant: account.trim().to_string(),
-                resource_id: resource_id.trim().to_string(),
-                listener_id: listener_id.trim().to_string(),
-            };
-            if kind == "vpc" {
-                Ok(Identity::ProviderNetwork(network))
-            } else {
-                Ok(Identity::TrustedIngress(network))
-            }
-        }
-        _ => Err("Unsupported network-boundary kind".to_string()),
-    }
-}
 fn default_boundary_revision() -> aos_hub_api::NetworkPolicyRevisionSpec {
     aos_hub_api::NetworkPolicyRevisionSpec {
         protected_transport_required: true,
@@ -783,24 +945,6 @@ fn trusted_ingress(
     Ok(aos_hub_api::TrustedIngressConfiguration {
         configuration: Some(configuration),
     })
-}
-fn grant_request(
-    resource_kind: &str,
-    resource_id: &str,
-    generation: i64,
-    scope: &str,
-    version: &str,
-    idempotency_key: String,
-) -> aos_hub_api::PlanConsumerScopeGrantRequest {
-    aos_hub_api::PlanConsumerScopeGrantRequest {
-        resource_kind: resource_kind.to_string(),
-        resource_stable_id: resource_id.to_string(),
-        resource_generation: generation,
-        consumer_scope_key: scope.trim().to_string(),
-        expected_resource_version: version.to_string(),
-        idempotency_key,
-        pin_resolutions: Vec::new(),
-    }
 }
 fn split_values(value: &str) -> Vec<String> {
     value
