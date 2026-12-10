@@ -1,7 +1,7 @@
 ##! z3 — Z3 SMT solver with C/C++ API and Python bindings
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
   buildPackages,
 }: let
@@ -19,7 +19,7 @@
   soVersion = builtins.head (builtins.match "([0-9]+[.][0-9]+)[.].*" version);
   sitePackages = "lib/python3.14/site-packages";
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "z3";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -57,80 +57,53 @@ in
     inherit src;
 
     # CMake runs Python to generate API sources and the Python bindings.
-    buildDeps = [
-      buildPackages.cmake
-      buildPackages.ninja
-      buildPackages.python3
-    ];
+    extraBuildDeps = [buildPackages.python3];
     runtimeDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd z3-z3-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          # The release archive has no Git metadata; disable the version
-          # probes so configure cannot consult a host git.
-          cmake -S . -B build -G Ninja $cmakeFlags \
-            -DCMAKE_INSTALL_PREFIX="$out" \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DCMAKE_INSTALL_INCLUDEDIR=include \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DPython3_EXECUTABLE=${buildPackages.python3}/bin/python3 \
-            -DZ3_INCLUDE_GIT_HASH=OFF \
-            -DZ3_INCLUDE_GIT_DESCRIBE=OFF \
-            -DZ3_BUILD_PYTHON_BINDINGS=ON \
-            -DZ3_INSTALL_PYTHON_BINDINGS=ON \
-            -DCMAKE_INSTALL_PYTHON_PKG_DIR=${sitePackages} \
-            -DZ3_BUILD_TEST_EXECUTABLES=OFF
-
-          # Fail if an upstream default change drops a published component.
-          for setting in \
-            BUILD_SHARED_LIBS:BOOL=ON \
-            Z3_BUILD_EXECUTABLE:BOOL=ON \
-            Z3_BUILD_PYTHON_BINDINGS:BOOL=ON \
-            Z3_INSTALL_PYTHON_BINDINGS:BOOL=ON; do
-            grep -Fxq "$setting" build/CMakeCache.txt || {
-              echo "unexpected Z3 configuration: missing $setting" >&2
-              exit 1
-            }
-          done
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          cmake --build build --parallel "$NIX_BUILD_CORES"
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          cmake --install build
-
-          # Upstream installs the build tree's libz3 symlink beside the Python
-          # modules. Point it at the installed library so the bindings load
-          # this package's libz3 rather than a dangling build path.
-          site="$out/${sitePackages}"
-          for link in "$site"/z3/libz3.so*; do
-            test -L "$link" || continue
-            ln -sfn "../../../$(basename "$link")" "$link"
-          done
-          test -e "$site/z3/libz3.so.${soVersion}"
-          test -e "$out/lib/libz3.so.${soVersion}"
-          test -f "$out/lib/cmake/z3/Z3Config.cmake"
-
-          mkdir -p "$out/share/licenses/z3"
-          cp LICENSE.txt "$out/share/licenses/z3/"
-        '';
-      }
+    cmakeGenerator = "Ninja";
+    # The release archive has no Git metadata; disable the version
+    # probes so configure cannot consult a host git.
+    cmakeFlags = [
+      "-DCMAKE_INSTALL_INCLUDEDIR=include"
+      "-DPython3_EXECUTABLE=${buildPackages.python3}/bin/python3"
+      "-DZ3_INCLUDE_GIT_HASH=OFF"
+      "-DZ3_INCLUDE_GIT_DESCRIBE=OFF"
+      "-DZ3_BUILD_PYTHON_BINDINGS=ON"
+      "-DZ3_INSTALL_PYTHON_BINDINGS=ON"
+      "-DCMAKE_INSTALL_PYTHON_PKG_DIR=${sitePackages}"
+      "-DZ3_BUILD_TEST_EXECUTABLES=OFF"
     ];
+
+    postConfigure = ''
+      # Fail if an upstream default change drops a published component.
+      for setting in \
+        BUILD_SHARED_LIBS:BOOL=ON \
+        Z3_BUILD_EXECUTABLE:BOOL=ON \
+        Z3_BUILD_PYTHON_BINDINGS:BOOL=ON \
+        Z3_INSTALL_PYTHON_BINDINGS:BOOL=ON; do
+        grep -Fxq "$setting" build/CMakeCache.txt || {
+          echo "unexpected Z3 configuration: missing $setting" >&2
+          exit 1
+        }
+      done
+    '';
+
+    postInstall = ''
+      # Upstream installs the build tree's libz3 symlink beside the Python
+      # modules. Point it at the installed library so the bindings load
+      # this package's libz3 rather than a dangling build path.
+      site="$out/${sitePackages}"
+      for link in "$site"/z3/libz3.so*; do
+        test -L "$link" || continue
+        ln -sfn "../../../$(basename "$link")" "$link"
+      done
+      test -e "$site/z3/libz3.so.${soVersion}"
+      test -e "$out/lib/libz3.so.${soVersion}"
+      test -f "$out/lib/cmake/z3/Z3Config.cmake"
+
+      mkdir -p "$out/share/licenses/z3"
+      cp LICENSE.txt "$out/share/licenses/z3/"
+    '';
 
     checks = {
       self,

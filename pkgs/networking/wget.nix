@@ -1,12 +1,11 @@
 ##! wget — Non-interactive network downloader
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   stdenv,
   fetchurl,
   patch,
   buildPackages,
-  gnumake,
   gettext,
   pkg-config,
   perl,
@@ -98,7 +97,7 @@
     hash = "sha256-AWLWDP6a1G5Hvx3KWaJbiPJtNFRgMMA4CuITy5gr8ww=";
   };
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "wget";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -130,7 +129,7 @@ in
       hash = "sha256-GSJcx1awoIj8gRSNxqQKDI8ymvf9hIPxx7L+UPTgih8=";
     };
 
-    buildDeps = [patch gnumake gettext pkg-config perl lzip glib.dev buildPackages.glibc-locales] ++ perlTestDeps;
+    extraBuildDeps = [patch gettext pkg-config perl lzip glib.dev buildPackages.glibc-locales] ++ perlTestDeps;
     runtimeDeps = [
       c-ares
       gpgme
@@ -147,94 +146,76 @@ in
     ];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          lzip -dc "$src" | tar xf -
-          cd wget-${version}
-
-          patch -p1 < ${cve58471}
-          patch -p1 < ${cve58470}
-          patch -p1 < ${cve58469}
-          patch -p1 < ${cve58472}
-          patch -p1 < ${./wget-openssl4.patch}
-
-          # The Metalink sanitizer added by the security backport uses the
-          # standard character classification API explicitly.
-          sed -i '/#include <fcntl.h>/a #include <ctype.h>' src/metalink.c
-
-          # The Nix build filesystem rejects the deliberately malformed
-          # non-UTF-8 filenames used by these six filesystem behavior tests.
-          # Keep every protocol and Unicode correctness test that uses valid
-          # filenames, including the other IRI, IDN, HTTP, and FTP cases.
-          for test in \
-            tests/Test-ftp-iri.px \
-            tests/Test-ftp-iri-fallback.px \
-            tests/Test-ftp-iri-recursive.px \
-            tests/Test-ftp-iri-disabled.px \
-            tests/Test-iri-disabled.px \
-            tests/Test-iri-list.px; do
-            sed -i 's/^exit /exit 77; # /' "$test"
-          done
-
-          grep -rlZ \
-            -e '^#! */usr/bin/perl' \
-            -e '^#! */usr/bin/env perl' \
-            . | while IFS= read -r -d "" file; do
-            sed -i "1s|^#!.*|#!${testPerl}/bin/perl|" "$file"
-          done
-          grep -rlZ \
-            -e '^#! */bin/sh' \
-            -e '^#! */bin/bash' \
-            -e '^#! */usr/bin/env sh' \
-            -e '^#! */usr/bin/env bash' \
-            . | while IFS= read -r -d "" file; do
-            sed -i "1s|^#!.*|#!$CONFIG_SHELL|" "$file"
-          done
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          lib.optionalString isLinuxCross ''
-            # GLib keeps unversioned linker symlinks in its development output.
-            # The native development tools on PATH must not select native libs.
-            export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-            # Cross ld does not follow libproxy's RUNPATH to its private backend.
-            export LDFLAGS="-L${glib.dev}/lib -Wl,-rpath-link,${libproxy}/lib/libproxy''${LDFLAGS:+ $LDFLAGS}"
-          ''
-          + ''
-            ./configure \
-              $configureFlags \
-              --prefix="$out" \
-              --enable-libproxy \
-              --with-ssl=openssl \
-              --with-libpsl \
-              --with-metalink \
-              --with-cares \
-              --with-gpgme-prefix=${gpgme}
-          '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "check";
-        script = ''
-          LOCPATH=${buildPackages.glibc-locales}/lib/locale \
-            LC_ALL=C.UTF-8 \
-            PERL5LIB=${perlTestPath} \
-            make -j"$NIX_BUILD_CORES" check \
-              TESTS_ENVIRONMENT='export LOCPATH=${buildPackages.glibc-locales}/lib/locale; export LC_ALL=C.UTF-8;'
-        '';
-      }
-      {
-        name = "install";
-        script = ''make install'';
-      }
+    unpackCmd = ''lzip -dc "$src" | tar xf -'';
+    patches = [
+      cve58471
+      cve58470
+      cve58469
+      cve58472
+      ./wget-openssl4.patch
     ];
+    postPatch = ''
+      # The Metalink sanitizer added by the security backport uses the
+      # standard character classification API explicitly.
+      sed -i '/#include <fcntl.h>/a #include <ctype.h>' src/metalink.c
+
+      # The Nix build filesystem rejects the deliberately malformed
+      # non-UTF-8 filenames used by these six filesystem behavior tests.
+      # Keep every protocol and Unicode correctness test that uses valid
+      # filenames, including the other IRI, IDN, HTTP, and FTP cases.
+      for test in \
+        tests/Test-ftp-iri.px \
+        tests/Test-ftp-iri-fallback.px \
+        tests/Test-ftp-iri-recursive.px \
+        tests/Test-ftp-iri-disabled.px \
+        tests/Test-iri-disabled.px \
+        tests/Test-iri-list.px; do
+        sed -i 's/^exit /exit 77; # /' "$test"
+      done
+
+      grep -rlZ \
+        -e '^#! */usr/bin/perl' \
+        -e '^#! */usr/bin/env perl' \
+        . | while IFS= read -r -d "" file; do
+        sed -i "1s|^#!.*|#!${testPerl}/bin/perl|" "$file"
+      done
+      grep -rlZ \
+        -e '^#! */bin/sh' \
+        -e '^#! */bin/bash' \
+        -e '^#! */usr/bin/env sh' \
+        -e '^#! */usr/bin/env bash' \
+        . | while IFS= read -r -d "" file; do
+        sed -i "1s|^#!.*|#!$CONFIG_SHELL|" "$file"
+      done
+    '';
+
+    dontDisableStatic = true;
+    preConfigure = lib.optionalString isLinuxCross ''
+      # GLib keeps unversioned linker symlinks in its development output.
+      # The native development tools on PATH must not select native libs.
+      export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+      # Cross ld does not follow libproxy's RUNPATH to its private backend.
+      export LDFLAGS="-L${glib.dev}/lib -Wl,-rpath-link,${libproxy}/lib/libproxy''${LDFLAGS:+ $LDFLAGS}"
+    '';
+
+    configureFlags = [
+      "--enable-libproxy"
+      "--with-ssl=openssl"
+      "--with-libpsl"
+      "--with-metalink"
+      "--with-cares"
+      "--with-gpgme-prefix=${gpgme}"
+    ];
+
+    doCheck = true;
+    doCrossCheck = true;
+    checkPhase = ''
+      LOCPATH=${buildPackages.glibc-locales}/lib/locale \
+        LC_ALL=C.UTF-8 \
+        PERL5LIB=${perlTestPath} \
+        make -j"$NIX_BUILD_CORES" check \
+          TESTS_ENVIRONMENT='export LOCPATH=${buildPackages.glibc-locales}/lib/locale; export LC_ALL=C.UTF-8;'
+    '';
 
     checks = {
       testing,

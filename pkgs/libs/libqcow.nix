@@ -1,9 +1,8 @@
 ##! libqcow — QEMU Copy-On-Write (QCOW) image file library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   zlib,
   openssl,
@@ -11,7 +10,7 @@
 }: let
   version = "20240308";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libqcow";
     smokeTest = lib.qualification.cCompileProbe {
@@ -41,65 +40,25 @@ in
       hash = "sha256-94E7RvRtTWVoPyCvBz1zYvmSAs/bpzQhEmEWGAbXN7I=";
     };
 
-    buildDeps = [
-      gnumake
-      pkg-config
-    ];
+    extraBuildDeps = [pkg-config];
     runtimeDeps = [
       zlib
       openssl
     ];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libqcow-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          if stdenv.isCross
-          then ''
-            # This capability is true for the same AOS OpenSSL in the
-            # native build, but Autoconf otherwise tries to execute the
-            # target probe binary while cross compiling.
-            export ac_cv_openssl_xts_duplicate_keys=yes
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --enable-shared \
-              --disable-static \
-              --with-zlib=${zlib} \
-              --with-openssl=${openssl} \
-              --disable-python
-          ''
-          else ''
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --enable-shared \
-              --disable-static \
-              --with-zlib=${zlib} \
-              --with-openssl=${openssl} \
-              --disable-python
-          '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    preConfigure = lib.optionalString stdenv.isCross ''
+      # This capability is true for the same AOS OpenSSL in the
+      # native build, but Autoconf otherwise tries to execute the
+      # target probe binary while cross compiling.
+      export ac_cv_openssl_xts_duplicate_keys=yes
+    '';
+
+    configureFlags = [
+      "--enable-shared"
+      "--with-zlib=${zlib}"
+      "--with-openssl=${openssl}"
+      "--disable-python"
     ];
 
     checks = {
