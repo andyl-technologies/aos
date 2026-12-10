@@ -157,6 +157,7 @@ dependencies = [
  "aos-core",
  "aos-fs",
  "aos-module-format",
+ "aos-proc",
  "rustix",
  "serde",
  "serde_json",
@@ -385,6 +386,7 @@ dependencies = [
  "aos-core",
  "aos-fs",
  "aos-nix",
+ "aos-proc",
  "aos-release-format",
  "hex",
  "rustix",
@@ -438,6 +440,7 @@ dependencies = [
  "aos-fs",
  "aos-nar",
  "aos-nix",
+ "aos-proc",
  "axum",
  "base64 0.22.1",
  "buffa",
@@ -628,6 +631,7 @@ dependencies = [
  "aos-module-format",
  "aos-nar",
  "aos-nix",
+ "aos-proc",
  "aos-registry-format",
  "aos-release-format",
  "base64 0.22.1",
@@ -1013,6 +1017,7 @@ dependencies = [
  "aos-core",
  "aos-deployment-format",
  "aos-fs",
+ "aos-proc",
  "aos-release-format",
  "async-trait",
  "base64 0.22.1",
@@ -1112,6 +1117,7 @@ dependencies = [
  "aos-http",
  "aos-nix",
  "aos-package-maintenance",
+ "aos-proc",
  "aos-sshsig",
  "base64 0.22.1",
  "clap",
@@ -1187,6 +1193,7 @@ dependencies = [
  "anyhow",
  "aos-core",
  "aos-nar",
+ "aos-proc",
  "rustix",
  "serde",
  "serde_json",
@@ -1353,6 +1360,7 @@ dependencies = [
  "aos-nix-cache",
  "aos-package-attestation",
  "aos-platform-metadata",
+ "aos-proc",
  "aos-registry-authoring",
  "aos-registry-client",
  "aos-registry-format",
@@ -1406,10 +1414,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-proc"
+version = "0.1.0"
+dependencies = [
+ "aos-core",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "aos-reapi-local"
 version = "0.1.0"
 dependencies = [
  "aos-fs",
+ "aos-proc",
  "bytes",
  "clap",
  "h2",
@@ -1562,6 +1582,7 @@ dependencies = [
  "aos-image-finalizer",
  "aos-nar",
  "aos-nix-cache",
+ "aos-proc",
  "aos-registry-client",
  "aos-registry-format",
  "aos-release-format",
@@ -1598,6 +1619,7 @@ dependencies = [
  "aos-nix",
  "aos-nix-cache",
  "aos-oci-types",
+ "aos-proc",
  "aos-registry-authoring",
  "aos-registry-client",
  "aos-registry-format",

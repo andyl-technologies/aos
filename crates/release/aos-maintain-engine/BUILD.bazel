@@ -19,6 +19,7 @@ COMMON_DEPS = [
     "//crates/core/aos-crypto:aos_crypto",
     "//crates/core/aos-fs:aos_fs",
     "//crates/core/aos-http:aos_http",
+    "//crates/core/aos-proc:aos_proc",
     "//crates/core/aos-sshsig:aos_sshsig",
     "//crates/nix/aos-nix:aos_nix",
     "//crates/release/aos-advisory:aos_advisory",

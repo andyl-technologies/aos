@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -38,7 +37,6 @@ use aos_release_format::signing::{
     SignatureAlgorithm, SignerRole, SigningContext, SigningOperation, SigningRequest,
     TrustedEd25519Key,
 };
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 
 use crate::options::ReleaseQualifyRunArgs;
@@ -52,8 +50,8 @@ use super::verify::{VerifiedBundle, verified_bundle};
 use aos_release_coordinator::signer::ExternalSigner;
 use aos_release_coordinator::{readback, surface_layout};
 
-const MAX_EXECUTOR_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_EXECUTOR_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
+const MAX_EXECUTOR_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_EXECUTOR_DIAGNOSTIC_BYTES: usize = 64 * 1024;
 
 /// Runs one qualification phase, cleaning up its scratch directory on success
 /// and retaining it with diagnostics on failure.
@@ -482,86 +480,45 @@ pub(super) async fn invoke_scenario(
 ) -> Result<QualificationExecutorResponse> {
     aos_release_coordinator::signer::validate_signer_executable(executable)?;
     let input = canonical::to_vec(request)?;
-    let mut child = Command::new(executable)
-        .process_group(0)
-        .env_clear()
-        .current_dir(directory)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("starting qualification executor {}", executable.display()))?;
-    // A scenario may own QEMU and remote-transport children. Closing only its
-    // immediate process on timeout would leave those resources running.
-    let group = child
-        .id()
-        .and_then(|id| i32::try_from(id).ok())
-        .and_then(rustix::process::Pid::from_raw)
-        .context("qualification executor lacks a process group")?;
-    let _group = ScenarioGroup(group);
-    let mut stdin = child
-        .stdin
-        .take()
-        .context("qualification executor lacks stdin")?;
-    let stdout = child
-        .stdout
-        .take()
-        .context("qualification executor lacks stdout")?;
-    let stderr = child
-        .stderr
-        .take()
-        .context("qualification executor lacks stderr")?;
-    let exchange = async {
-        let write = async {
-            stdin.write_all(&input).await?;
-            stdin.shutdown().await?;
-            // The executor reads one canonical JSON document through EOF. A
-            // successful flush is not EOF while the pipe handle remains live.
-            drop(stdin);
-            Result::<()>::Ok(())
-        };
-        let read = read_limited(stdout, MAX_EXECUTOR_RESPONSE_BYTES);
-        let diagnostics = read_limited(stderr, MAX_EXECUTOR_DIAGNOSTIC_BYTES);
-        let (_, response, diagnostics) = tokio::try_join!(write, read, diagnostics)?;
-        let status = child.wait().await?;
-        Result::<_>::Ok((status, response, diagnostics))
+    let mut command = Command::new(executable);
+    command.env_clear().current_dir(directory);
+
+    let limits = aos_proc::CommandLimits::new()
+        .timeout(timeout)
+        .max_stdout_bytes(MAX_EXECUTOR_RESPONSE_BYTES)
+        .max_stderr_bytes(MAX_EXECUTOR_DIAGNOSTIC_BYTES)
+        .reject_on_overflow()
+        .stdin(&input);
+
+    let output = match aos_proc::run_bounded_async(command, &limits).await {
+        Ok(output) => output,
+        Err(aos_proc::ProcError::Timeout { .. }) => bail!("qualification executor timed out"),
+        Err(aos_proc::ProcError::OutputLimitExceeded { .. }) => {
+            bail!("qualification executor stream exceeds its byte limit")
+        }
+        Err(aos_proc::ProcError::Spawn { source, .. }) => {
+            return Err(source).with_context(|| {
+                format!("starting qualification executor {}", executable.display())
+            });
+        }
+        Err(error) => return Err(error.into()),
     };
-    let (status, response_bytes, diagnostics) = tokio::time::timeout(timeout, exchange)
-        .await
-        .context("qualification executor timed out")??;
+
     if directory != Path::new("/") {
-        fs::write(directory.join("scenario-stdout"), &response_bytes)?;
-        fs::write(directory.join("scenario-stderr"), &diagnostics)?;
+        fs::write(directory.join("scenario-stdout"), &output.stdout)?;
+        fs::write(directory.join("scenario-stderr"), &output.stderr)?;
     }
-    if !status.success() {
+    if !output.status.success() {
         bail!(
             "qualification executor failed: {}",
-            String::from_utf8_lossy(&diagnostics)
+            String::from_utf8_lossy(&output.stderr)
         );
     }
-    if !diagnostics.is_empty() {
+    if !output.stderr.is_empty() {
         bail!("qualification executor wrote diagnostics on a successful request");
     }
-    canonical::require_canonical(&response_bytes, "qualification executor response")?;
-    canonical::from_slice(&response_bytes, "qualification executor response")
-}
-
-struct ScenarioGroup(rustix::process::Pid);
-
-impl Drop for ScenarioGroup {
-    fn drop(&mut self) {
-        let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::KILL);
-    }
-}
-
-async fn read_limited(reader: impl AsyncRead + Unpin, maximum: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader.take(maximum + 1).read_to_end(&mut bytes).await?;
-    if u64::try_from(bytes.len())? > maximum {
-        bail!("qualification executor stream exceeds its byte limit");
-    }
-    Ok(bytes)
+    canonical::require_canonical(&output.stdout, "qualification executor response")?;
+    canonical::from_slice(&output.stdout, "qualification executor response")
 }
 
 async fn sign_receipt(

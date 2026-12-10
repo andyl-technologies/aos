@@ -111,34 +111,30 @@ fn encrypt_with_selected_provider(
 ) -> Result<String> {
     let override_path = std::env::var_os("AOS_CREDENTIAL_ENCRYPT_PROVIDER");
     let provider = selected_provider(override_path.as_deref(), Path::new(PROVIDER_LOCATOR))?;
-    let resolved = std::fs::canonicalize(&provider)
-        .context("resolving the selected credential encryption provider")?;
+    let resolved = aos_proc::validate_store_executable(&provider)
+        .context("the selected credential encryption provider must be an executable store file")?;
     checked_provider_path(resolved.as_os_str())?;
-    let metadata = std::fs::metadata(&resolved)?;
-    ensure!(
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
-        "the selected credential encryption provider must be an executable store file"
-    );
 
-    let mut command = Command::new(provider);
+    let mut command = Command::new(resolved);
     command.arg("--name").arg(name).arg("--input").arg(input);
     if let Some(public_key) = public_key {
         command.arg("--pcr-public-key").arg(public_key);
     }
 
-    let result = command
-        .output()
+    let limits = aos_proc::CommandLimits::new()
+        .max_stdout_bytes(1024 * 1024)
+        .max_stderr_bytes(64 * 1024);
+    let result = aos_proc::run_bounded(command, &limits)
         .context("running the selected credential encryption provider")?;
     if !result.status.success() {
-        let stderr = String::from_utf8_lossy(&result.stderr);
         bail!(
-            "credential encryption provider failed with {}{}",
-            result.status,
-            if stderr.trim().is_empty() {
-                String::new()
-            } else {
-                format!(": {}", stderr.trim())
-            }
+            "{}",
+            aos_proc::format_exit_error(
+                "credential encryption provider",
+                result.status,
+                &result.stderr,
+                4096
+            )
         );
     }
     let ciphertext = String::from_utf8(result.stdout)

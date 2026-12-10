@@ -89,16 +89,10 @@ impl DrainState {
 /// Returns an error if the SIGTERM or SIGINT handler cannot be registered.
 pub async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
     use anyhow::Context as _;
-    use tokio::signal::unix::{SignalKind, signal};
 
-    let mut sigterm =
-        signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?;
-    let mut sigint = signal(SignalKind::interrupt()).context("failed to install SIGINT handler")?;
-
-    tokio::select! {
-        _ = sigterm.recv() => {},
-        _ = sigint.recv() => {},
-    }
+    let _signal = aos_proc::signal::wait_for_shutdown_signal()
+        .await
+        .context("failed to install shutdown signal handler")?;
     Ok(())
 }
 

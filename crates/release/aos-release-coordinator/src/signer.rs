@@ -32,7 +32,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 
 use super::config::SignerConfig;
-use super::tooling::{self, ToolingEnvironment};
+use super::tooling::ToolingEnvironment;
 
 /// Environment variable through which the spawned signer receives its
 /// configuration path; `aos-release-signer` reads the same name.
@@ -373,53 +373,48 @@ impl ExternalSigner {
         Ok(verified)
     }
 
-    /// Starts the signer with piped standard streams for `sign-exchange-v1`.
-    fn spawn(&self) -> Result<tokio::process::Child> {
-        self.program
-            .command()
+    /// Starts the signer with piped standard streams for `sign-exchange-v1` in
+    /// its own Unix process group.
+    fn spawn(&self) -> Result<aos_proc::AsyncProcessGroupGuard> {
+        let mut command = self.program.command();
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "starting external signer executable {}",
-                    self.program.executable.display()
-                )
-            })
+            .stderr(Stdio::piped());
+        aos_proc::AsyncProcessGroupGuard::spawn(&mut command).with_context(|| {
+            format!(
+                "starting external signer executable {}",
+                self.program.executable.display()
+            )
+        })
     }
 
-    /// Starts the signer with piped standard streams for `operation`.
-    fn spawn_operation(&self, operation: &str) -> Result<tokio::process::Child> {
-        self.program
-            .command_for_operation(operation)
+    /// Starts the signer with piped standard streams for `operation` in its
+    /// own Unix process group.
+    fn spawn_operation(&self, operation: &str) -> Result<aos_proc::AsyncProcessGroupGuard> {
+        let mut command = self.program.command_for_operation(operation);
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "starting external signer executable {}",
-                    self.program.executable.display()
-                )
-            })
+            .stderr(Stdio::piped());
+        aos_proc::AsyncProcessGroupGuard::spawn(&mut command).with_context(|| {
+            format!(
+                "starting external signer executable {}",
+                self.program.executable.display()
+            )
+        })
     }
 
     async fn invoke_batch(&self, items: &[(Vec<u8>, &[u8])]) -> Result<Vec<Vec<u8>>> {
         let mut child = self.spawn_operation(SIGNER_BATCH_OPERATION)?;
         let stdin = child
-            .stdin
-            .take()
+            .take_stdin()
             .context("external signer has no standard input")?;
         let stdout = child
-            .stdout
-            .take()
+            .take_stdout()
             .context("external signer has no standard output")?;
         let stderr = child
-            .stderr
-            .take()
+            .take_stderr()
             .context("external signer has no diagnostic output")?;
 
         let expected = items.len();
@@ -462,16 +457,13 @@ impl ExternalSigner {
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         let mut child = self.spawn()?;
         let stdin = child
-            .stdin
-            .take()
+            .take_stdin()
             .context("external signer has no standard input")?;
         let stdout = child
-            .stdout
-            .take()
+            .take_stdout()
             .context("external signer has no standard output")?;
         let stderr = child
-            .stderr
-            .take()
+            .take_stderr()
             .context("external signer has no diagnostic output")?;
 
         let write_request = write_single_exchange(stdin, request, payload);
@@ -525,16 +517,13 @@ impl ExternalSigner {
 
         let mut child = self.spawn()?;
         let stdin = child
-            .stdin
-            .take()
+            .take_stdin()
             .context("external signer has no standard input")?;
         let stdout = child
-            .stdout
-            .take()
+            .take_stdout()
             .context("external signer has no standard output")?;
         let stderr = child
-            .stderr
-            .take()
+            .take_stderr()
             .context("external signer has no diagnostic output")?;
         let input_file = tokio::fs::File::from_std(input_capture.file.try_clone()?);
         let output_file = temporary
@@ -798,12 +787,15 @@ fn verify_payload_binding(request: &SigningRequest, payload: &[u8]) -> Result<()
 }
 
 async fn read_bounded(reader: impl AsyncRead + Unpin, maximum: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader.take(maximum + 1).read_to_end(&mut bytes).await?;
-    if u64::try_from(bytes.len())? > maximum {
-        bail!("external signer output exceeds its byte limit");
-    }
-    Ok(bytes)
+    let limit = usize::try_from(maximum).context("external signer byte limit overflow")?;
+    aos_proc::read_async_bounded(reader, limit)
+        .await
+        .map_err(|error| match error {
+            aos_proc::ProcError::OutputLimitExceeded { .. } => {
+                anyhow::anyhow!("external signer output exceeds its byte limit")
+            }
+            other => anyhow::Error::new(other),
+        })
 }
 
 async fn read_exchange_response(
@@ -925,27 +917,16 @@ fn verify_public_identity(
 /// # Errors
 /// Returns an error when `path` cannot be inspected or fails a check above.
 pub fn validate_signer_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let metadata = path
-        .symlink_metadata()
-        .with_context(|| format!("inspecting external signer {}", path.display()))?;
-    if !metadata.file_type().is_file() {
-        bail!("external signer must be a single-link regular file");
-    }
-    if metadata.nlink() != 1 && !immutable_store_file(path, metadata.mode()) {
-        bail!("external signer must be a single-link regular file");
-    }
-    if metadata.mode() & 0o022 != 0 {
-        bail!("external signer cannot be group- or world-writable");
-    }
+    aos_proc::validate_executable_with_policy(path, &aos_proc::ExecutablePolicy::external_signer())
+        .with_context(|| format!("validating external signer {}", path.display()))?;
     Ok(())
 }
 
 /// Reports whether `path` is a read-only file inside the Nix store, whose
 /// extra hard links come from store optimisation rather than aliasing.
+#[cfg(test)]
 fn immutable_store_file(path: &Path, mode: u32) -> bool {
-    mode & 0o222 == 0 && tooling::resolves_into_store(path)
+    mode & 0o222 == 0 && super::tooling::resolves_into_store(path)
 }
 
 #[cfg(test)]

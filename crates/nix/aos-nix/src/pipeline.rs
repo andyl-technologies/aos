@@ -7,15 +7,17 @@
 
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt as _;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command, ExitStatus, Stdio};
+use std::thread;
 
 use anyhow::{Context as _, Result, bail};
-use rustix::process::{Pid, Signal, kill_process_group};
+use aos_proc::ProcessGroupGuard;
 use sha2::{Digest as _, Sha256};
 
 use crate::env::{aos_management_nix_env, aos_nix_env};
 
 const HASH_BUF_SIZE: usize = 64 * 1024;
+const MAX_STDERR_BYTES: usize = 256 * 1024;
 
 /// Default argv byte budget when batching store paths for `nix-store`.
 pub const DEFAULT_ARG_BATCH_BYTES: usize = 64 * 1024;
@@ -137,53 +139,71 @@ impl Default for NixStoreCommand {
     }
 }
 
-/// RAII wrapper that kills and reaps a process-group-isolated child on drop
-/// unless explicitly finished.
+type StderrReader = thread::JoinHandle<io::Result<(Vec<u8>, bool)>>;
+
+/// RAII wrapper that spawns a process-group-isolated child, concurrently drains
+/// bounded stderr from spawn time so pipes can never deadlock, and kills/reaps
+/// the group on drop unless explicitly finished.
 struct ManagedChild {
-    child: Option<Child>,
+    // Dropped first so the child process group is killed and reaped before any
+    // background stderr drainer is dropped or joined.
+    guard: Option<ProcessGroupGuard>,
+    stderr_reader: Option<StderrReader>,
 }
 
 impl ManagedChild {
-    fn new(child: Child) -> Self {
-        Self { child: Some(child) }
+    fn spawn(command: &mut Command, description: &str) -> Result<Self> {
+        let mut guard = ProcessGroupGuard::spawn(command)
+            .with_context(|| format!("spawning {description}"))?;
+        let stderr_reader = guard.take_stderr().map(|mut stderr| {
+            thread::spawn(move || aos_core::io::read_bounded_draining(&mut stderr, MAX_STDERR_BYTES))
+        });
+        Ok(Self {
+            guard: Some(guard),
+            stderr_reader,
+        })
     }
 
     fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.child.as_mut().and_then(|child| child.stdout.take())
+        self.guard.as_mut().and_then(ProcessGroupGuard::take_stdout)
     }
 
-    fn wait_and_drain_stderr(mut self) -> Result<(std::process::ExitStatus, String)> {
-        let Some(mut child) = self.child.take() else {
+    fn wait_and_drain_stderr(mut self) -> Result<(ExitStatus, String)> {
+        let Some(guard) = self.guard.take() else {
             bail!("managed child already reaped");
         };
-        let mut stderr_text = String::new();
-        let stderr_handle = child.stderr.take();
-        let status = child.wait().context("waiting for managed child process")?;
-        if let Some(mut handle) = stderr_handle {
-            let _ = handle.read_to_string(&mut stderr_text);
+        let status = guard.wait().context("waiting for managed child process")?;
+        let stderr_bytes = match self.stderr_reader.take() {
+            Some(handle) => handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("managed child stderr drainer panicked"))?
+                .context("draining managed child stderr")?
+                .0,
+            None => Vec::new(),
+        };
+        Ok((status, String::from_utf8_lossy(&stderr_bytes).into_owned()))
+    }
+
+    fn wait_reading_stdout(mut self) -> Result<(ExitStatus, Vec<u8>, String)> {
+        let stdout_handle = self.take_stdout();
+        let mut stdout = Vec::new();
+        if let Some(mut handle) = stdout_handle {
+            handle
+                .read_to_end(&mut stdout)
+                .context("reading managed child stdout")?;
         }
-        Ok((status, stderr_text))
-    }
-
-    fn wait_with_output(mut self) -> Result<std::process::Output> {
-        let Some(child) = self.child.take() else {
-            bail!("managed child already reaped");
-        };
-        child
-            .wait_with_output()
-            .context("waiting for managed child output")
+        let (status, stderr) = self.wait_and_drain_stderr()?;
+        Ok((status, stdout, stderr))
     }
 }
 
 impl Drop for ManagedChild {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let pid_raw = child.id() as i32;
-            if let Some(pid) = Pid::from_raw(pid_raw) {
-                let _ = kill_process_group(pid, Signal::KILL);
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+        // Kill and reap the process group first so any background stderr
+        // drainer sees EOF immediately and exits cleanly.
+        drop(self.guard.take());
+        if let Some(handle) = self.stderr_reader.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -273,10 +293,8 @@ impl NarDumpPipeline {
     pub fn spawn_stdout(self) -> Result<NarDumpStream> {
         let mut command = self.base_command();
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let child = command
-            .spawn()
-            .with_context(|| format!("spawning nix-store --dump {}", self.store_path))?;
-        let mut managed = ManagedChild::new(child);
+        let mut managed =
+            ManagedChild::spawn(&mut command, &format!("nix-store --dump {}", self.store_path))?;
         let stdout = managed
             .take_stdout()
             .context("nix-store --dump produced no stdout")?;
@@ -350,10 +368,8 @@ impl NarDumpPipeline {
         let store_path = self.store_path.clone();
         let mut dump_cmd = self.base_command();
         dump_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let dump_child = dump_cmd
-            .spawn()
-            .with_context(|| format!("spawning nix-store --dump {store_path}"))?;
-        let mut dump = ManagedChild::new(dump_child);
+        let mut dump =
+            ManagedChild::spawn(&mut dump_cmd, &format!("nix-store --dump {store_path}"))?;
         let dump_stdout: Stdio = dump
             .take_stdout()
             .context("nix-store --dump produced no stdout")?
@@ -364,14 +380,10 @@ impl NarDumpPipeline {
             .args(args)
             .stdin(dump_stdout)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
-        let comp_child = comp_cmd
-            .spawn()
-            .with_context(|| format!("spawning {program} compressor"))?;
-        let comp = ManagedChild::new(comp_child);
+            .stderr(Stdio::piped());
+        let comp = ManagedChild::spawn(&mut comp_cmd, &format!("{program} compressor"))?;
 
-        let comp_output = comp.wait_with_output()?;
+        let (comp_status, comp_stdout, comp_stderr) = comp.wait_reading_stdout()?;
         let (dump_status, dump_stderr) = dump.wait_and_drain_stderr()?;
 
         if !dump_status.success() {
@@ -380,15 +392,14 @@ impl NarDumpPipeline {
                 dump_stderr.trim()
             );
         }
-        if !comp_output.status.success() {
-            let comp_stderr = String::from_utf8_lossy(&comp_output.stderr);
+        if !comp_status.success() {
             bail!(
                 "{program} compression failed for {store_path}: {}",
                 comp_stderr.trim()
             );
         }
 
-        Ok(comp_output.stdout)
+        Ok(comp_stdout)
     }
 }
 
@@ -430,5 +441,31 @@ mod tests {
             NarDumpCompression::Xz { level: 6 }
         );
         assert!(NarDumpCompression::from_algorithm("lz4", 1).is_err());
+    }
+
+    #[test]
+    fn managed_child_drains_large_stderr_without_deadlocking() {
+        let Some(shell) = std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("sh"))
+                .find(|candidate| candidate.is_file())
+        }) else {
+            return;
+        };
+
+        let mut cmd = Command::new(shell);
+        cmd.args([
+            "-c",
+            "head -c 300000 /dev/zero | tr '\\0' 'e' >&2; printf done",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let child = ManagedChild::spawn(&mut cmd, "stderr-stress").unwrap();
+        let (status, stdout, stderr) = child.wait_reading_stdout().unwrap();
+
+        assert!(status.success());
+        assert_eq!(stdout, b"done");
+        assert_eq!(stderr.len(), MAX_STDERR_BYTES);
     }
 }

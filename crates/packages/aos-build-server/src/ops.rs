@@ -395,41 +395,78 @@ pub async fn import_nar_reader<R>(reader: &mut R) -> Result<String, OpsError>
 where
     R: AsyncRead + Unpin,
 {
-    let mut child = Command::new("nix-store")
+    const MAX_IMPORT_STDOUT_BYTES: usize = 64 * 1024;
+    const MAX_IMPORT_STDERR_BYTES: usize = 256 * 1024;
+
+    let mut command = Command::new("nix-store");
+    command
         .envs(aos_nix_env())
         .arg("--import")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| {
-            tracing::error!(%error, "failed to spawn nix-store --import");
-            OpsError::Internal(format!("spawning nix-store --import: {error}"))
-        })?;
+        .stderr(Stdio::piped());
 
-    if let Some(mut stdin) = child.stdin.take() {
-        tokio::io::copy(reader, &mut stdin).await.map_err(|error| {
-            tracing::error!(%error, "failed to write NAR to nix-store");
-            OpsError::Internal(format!("writing NAR to nix-store: {error}"))
-        })?;
-        drop(stdin);
-    }
+    let mut guard = aos_proc::AsyncProcessGroupGuard::spawn(&mut command).map_err(|error| {
+        tracing::error!(%error, "failed to spawn nix-store --import");
+        OpsError::Internal(format!("spawning nix-store --import: {error}"))
+    })?;
 
-    let output = child.wait_with_output().await.map_err(|error| {
+    let stdin = guard.take_stdin();
+    let stdout = guard
+        .take_stdout()
+        .ok_or_else(|| OpsError::Internal("nix-store --import stdout unavailable".to_string()))?;
+    let stderr = guard
+        .take_stderr()
+        .ok_or_else(|| OpsError::Internal("nix-store --import stderr unavailable".to_string()))?;
+
+    // Stream stdin, drain bounded stdout/stderr, and wait for exit concurrently
+    // so full stdout/stderr pipes can never deadlock the stdin copy.
+    let write_stdin = async {
+        let Some(mut pipe) = stdin else {
+            return Ok::<(), std::io::Error>(());
+        };
+        let copy_res = tokio::io::copy(reader, &mut pipe).await;
+        drop(pipe);
+        match copy_res {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            Err(error) => Err(error),
+        }
+    };
+    let read_stdout = aos_proc::read_async_bounded_draining(stdout, MAX_IMPORT_STDOUT_BYTES);
+    let read_stderr = aos_proc::read_async_bounded_draining(stderr, MAX_IMPORT_STDERR_BYTES);
+    let wait_child = guard.wait();
+
+    let (write_res, stdout_res, stderr_res, status_res) =
+        tokio::join!(write_stdin, read_stdout, read_stderr, wait_child);
+
+    let status = status_res.map_err(|error| {
         tracing::error!(%error, "failed waiting for nix-store --import");
         OpsError::Internal(format!("waiting for nix-store --import: {error}"))
     })?;
+    let (stdout_bytes, _stdout_truncated) = stdout_res.map_err(|error| {
+        tracing::error!(%error, "failed reading nix-store --import stdout");
+        OpsError::Internal(format!("reading nix-store --import stdout: {error}"))
+    })?;
+    let (stderr_bytes, _stderr_truncated) = stderr_res.map_err(|error| {
+        tracing::error!(%error, "failed reading nix-store --import stderr");
+        OpsError::Internal(format!("reading nix-store --import stderr: {error}"))
+    })?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         tracing::error!(%stderr, "nix-store --import failed");
         return Err(OpsError::InvalidArgument(format!(
             "nix-store --import failed: {stderr}"
         )));
     }
 
-    let imported = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    write_res.map_err(|error| {
+        tracing::error!(%error, "failed to write NAR to nix-store");
+        OpsError::Internal(format!("writing NAR to nix-store: {error}"))
+    })?;
+
+    let imported = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
 
     if let Err(reason) = pack::validate_imported_path(&imported).await {
         tracing::warn!(path = %imported, %reason, "imported path rejected");

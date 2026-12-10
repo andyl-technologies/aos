@@ -20,6 +20,7 @@ aos-fs.workspace = true
 aos-http.workspace = true
 aos-nix.workspace = true
 aos-package-maintenance.workspace = true
+aos-proc.workspace = true
 aos-sshsig.workspace = true
 base64.workspace = true
 clap = { workspace = true, optional = true }
