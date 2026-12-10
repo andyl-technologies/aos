@@ -45,7 +45,8 @@ let
       message = "configured";
     };
   };
-  rejects = packages: !(builtins.tryEval (builtins.deepSeq (evaluate packages).config true)).success;
+  helpers = import ../../lib/testing/helpers.nix;
+  rejects = packages: helpers.rejects (evaluate packages).config;
   expected = {
     enable = true;
     message = "configured";

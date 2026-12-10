@@ -9,7 +9,8 @@ let
     })
     .config
     .value;
-  rejects = type: values: !(builtins.tryEval (builtins.deepSeq (evaluate type values) true)).success;
+  helpers = import ../../lib/testing/helpers.nix;
+  rejects = type: values: helpers.rejects (evaluate type values);
   variant = name:
     lib.types.submodule {
       _module.strict = true;

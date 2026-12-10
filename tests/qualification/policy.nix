@@ -308,7 +308,8 @@ in
   assert lib.hasInfix "cat scenario-report.json" (containerReport true);
   assert !(lib.hasInfix "release step qualification respond" (containerReport true));
   assert lib.hasInfix "release step qualification respond" (containerReport false);
-  assert lib.hasInfix "lifecycle_cycles" (containerReport true);
+  assert lib.hasInfix "AOS_QUALIFICATION_LIFECYCLE_CYCLES=" (containerReport true);
+  assert lib.hasInfix "lifecycle_cycles" (builtins.readFile ../../lib/testing/qualification-container.bash);
   assert !(fixture ? deferred_platforms);
   assert deferredFixture == defer ["aarch64-linux"] fixture;
   assert (contract.deferred_platforms or []) == builtins.sort builtins.lessThan deferredPlatforms;

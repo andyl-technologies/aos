@@ -8,19 +8,10 @@
 ##! owns only the vocabulary, validation, implication rules, and platform
 ##! filtering so both sides agree on what each token means.
 ##!
-##! Self-contained (no lib dependency) so it can be imported from both
-##! lib/derivations.nix and the stdenv without fixpoint concerns.
+##! Uses only `lib/lists.nix` (pure, no fixpoint dependency) so it can be
+##! imported from both `lib/derivations.nix` and the stdenv cleanly.
 let
-  optional = cond: elem:
-    if cond
-    then [elem]
-    else [];
-
-  # Order-preserving dedup.
-  unique = builtins.foldl' (acc: x:
-    if builtins.elem x acc
-    then acc
-    else acc ++ [x]) [];
+  inherit (import ./lists.nix) optional unique;
 
   # Every token the wrapper knows how to emit. Unknown tokens in
   # hardeningEnable / hardeningDisable are evaluation errors.

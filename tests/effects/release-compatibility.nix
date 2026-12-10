@@ -34,7 +34,7 @@ let
     packageVersion = range;
   };
   requester = dependency: signed (consumer // {moduleDeps = [dependency];});
-  rejects = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
+  inherit (import ../../lib/testing/helpers.nix) rejects;
   evaluate = packages:
     lib.evalPackageModules {
       scope = ["test" "release-compatibility"];
