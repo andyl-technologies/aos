@@ -25,6 +25,9 @@ use crate::reference::PlatformSelector;
 const LAYOUT_VERSION: &str = "1.0.0";
 pub(crate) const OCI_LAYOUT_MARKER: &[u8] = br#"{"imageLayoutVersion":"1.0.0"}"#;
 pub(crate) const MAX_INDEX_DEPTH: usize = 8;
+/// Maximum uncompressed bytes permitted for a single OCI layer during DiffID
+/// verification or Docker archive export (64 GiB).
+pub(crate) const MAX_UNCOMPRESSED_LAYER_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 struct SecureLayout {
     root: File,
@@ -403,19 +406,32 @@ fn verify_file_descriptor(file: &mut File, descriptor: &Descriptor) -> Result<()
     Ok(())
 }
 
-fn uncompressed_digest(file: File, media_type: MediaType) -> Result<(Sha256Digest, u64)> {
-    let file = BufReader::new(file);
+fn layer_codec(media_type: MediaType) -> Result<aos_archive::Codec> {
     match media_type {
-        MediaType::OciLayerTar | MediaType::DockerLayerTar => digest_reader(file),
-        MediaType::OciLayerGzip | MediaType::DockerLayerGzip => {
-            digest_reader(flate2::read::MultiGzDecoder::new(file))
-        }
-        MediaType::OciLayerZstd => {
-            let decoder = zstd::stream::read::Decoder::new(file).context("opening zstd layer")?;
-            digest_reader(decoder)
-        }
+        MediaType::OciLayerTar | MediaType::DockerLayerTar => Ok(aos_archive::Codec::None),
+        MediaType::OciLayerGzip | MediaType::DockerLayerGzip => Ok(aos_archive::Codec::MultiGzip),
+        MediaType::OciLayerZstd => Ok(aos_archive::Codec::Zstd),
         _ => bail!("unsupported runnable layer media type {media_type}"),
     }
+}
+
+fn uncompressed_digest(file: File, media_type: MediaType) -> Result<(Sha256Digest, u64)> {
+    uncompressed_digest_with_limit(file, media_type, MAX_UNCOMPRESSED_LAYER_BYTES)
+}
+
+fn uncompressed_digest_with_limit(
+    file: File,
+    media_type: MediaType,
+    max_bytes: u64,
+) -> Result<(Sha256Digest, u64)> {
+    let codec = layer_codec(media_type)?;
+    let (digest, size) = aos_archive::hash_decompressed(
+        BufReader::new(file),
+        codec,
+        aos_archive::DecodeLimits::new(max_bytes).reject_trailing(true),
+    )
+    .context("decompressing OCI layer for DiffID verification")?;
+    Ok((Sha256Digest::from_bytes(*digest.as_bytes()), size))
 }
 
 fn digest_reader(mut reader: impl Read) -> Result<(Sha256Digest, u64)> {
@@ -444,23 +460,23 @@ pub(crate) fn copy_uncompressed_layer(
     media_type: MediaType,
     writer: &mut impl io::Write,
 ) -> Result<u64> {
-    let file = BufReader::new(file);
-    let size = match media_type {
-        MediaType::OciLayerTar | MediaType::DockerLayerTar => {
-            io::copy(&mut file.take(u64::MAX), writer)
-        }
-        MediaType::OciLayerGzip | MediaType::DockerLayerGzip => {
-            io::copy(&mut flate2::read::MultiGzDecoder::new(file), writer)
-        }
-        MediaType::OciLayerZstd => {
-            let mut decoder =
-                zstd::stream::read::Decoder::new(file).context("opening zstd layer")?;
-            io::copy(&mut decoder, writer)
-        }
-        _ => bail!("unsupported runnable layer media type {media_type}"),
-    }
-    .context("decompressing OCI layer")?;
-    Ok(size)
+    copy_uncompressed_layer_with_limit(file, media_type, writer, MAX_UNCOMPRESSED_LAYER_BYTES)
+}
+
+fn copy_uncompressed_layer_with_limit(
+    file: File,
+    media_type: MediaType,
+    writer: &mut impl io::Write,
+    max_bytes: u64,
+) -> Result<u64> {
+    let codec = layer_codec(media_type)?;
+    aos_archive::decompress_to_writer(
+        BufReader::new(file),
+        writer,
+        codec,
+        aos_archive::DecodeLimits::new(max_bytes).reject_trailing(true),
+    )
+    .context("decompressing OCI layer")
 }
 
 /// Opens one descriptor blob through retained no-follow directory handles.
@@ -593,5 +609,61 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn compressed_layers_reject_decompression_bombs_exceeding_limit() {
+        let bomb_payload = vec![0_u8; 256 * 1024];
+
+        let mut gzip_encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gzip_encoder.write_all(&bomb_payload).expect("gzip bomb");
+        let gzip_bytes = gzip_encoder.finish().expect("finish gzip bomb");
+        let mut gzip_file = tempfile::NamedTempFile::new().expect("gzip bomb file");
+        gzip_file.write_all(&gzip_bytes).expect("write gzip bomb");
+
+        assert!(
+            uncompressed_digest_with_limit(
+                gzip_file.reopen().expect("reopen gzip bomb"),
+                MediaType::OciLayerGzip,
+                4096,
+            )
+            .is_err()
+        );
+        let mut gzip_out = Vec::new();
+        assert!(
+            copy_uncompressed_layer_with_limit(
+                gzip_file.reopen().expect("reopen gzip bomb"),
+                MediaType::OciLayerGzip,
+                &mut gzip_out,
+                4096,
+            )
+            .is_err()
+        );
+        assert!(gzip_out.len() <= 4096);
+
+        let zstd_bytes = zstd::stream::encode_all(bomb_payload.as_slice(), 3).expect("zstd bomb");
+        let mut zstd_file = tempfile::NamedTempFile::new().expect("zstd bomb file");
+        zstd_file.write_all(&zstd_bytes).expect("write zstd bomb");
+
+        assert!(
+            uncompressed_digest_with_limit(
+                zstd_file.reopen().expect("reopen zstd bomb"),
+                MediaType::OciLayerZstd,
+                4096,
+            )
+            .is_err()
+        );
+        let mut zstd_out = Vec::new();
+        assert!(
+            copy_uncompressed_layer_with_limit(
+                zstd_file.reopen().expect("reopen zstd bomb"),
+                MediaType::OciLayerZstd,
+                &mut zstd_out,
+                4096,
+            )
+            .is_err()
+        );
+        assert!(zstd_out.len() <= 4096);
     }
 }

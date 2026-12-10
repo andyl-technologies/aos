@@ -8,10 +8,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use aos_archive::DeterministicTarBuilder;
+use aos_fs::{Durability, OverwritePolicy};
 use aos_oci_types::limits::MAX_JSON_BYTES;
 use aos_oci_types::{
     Annotations, CONTAINER_DSSE_SIGNATURE_NAMESPACE, CONTAINER_RELEASE_SCHEMA_VERSION,
@@ -22,7 +23,6 @@ use aos_oci_types::{
 };
 use base64::Engine as _;
 use serde_json::Value;
-use tar::{Builder, EntryType, Header};
 
 use crate::layout::{OCI_LAYOUT_MARKER, open_verified_blob, read_root_file, read_verified_blob};
 
@@ -625,83 +625,40 @@ fn write_complete_archive(layout: &Path, output: &Path) -> Result<()> {
         .collect::<std::io::Result<Vec<_>>>()?;
     blobs.sort();
 
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)
+    let mut builder = DeterministicTarBuilder::create_staged(output, 0o644)
         .with_context(|| format!("creating finalized OCI archive {}", output.display()))?;
-    {
-        let mut builder = Builder::new(&mut file);
-        builder.mode(tar::HeaderMode::Deterministic);
-        append_directory(&mut builder, Path::new("blobs"))?;
-        append_directory(&mut builder, Path::new("blobs/sha256"))?;
-        for blob in blobs {
-            let metadata = fs::symlink_metadata(&blob)?;
+    builder.append_directory(Path::new("blobs"), 0o755)?;
+    builder.append_directory(Path::new("blobs/sha256"), 0o755)?;
+    for blob in blobs {
+        let metadata = fs::symlink_metadata(&blob)?;
+        ensure!(
+            metadata.is_file(),
+            "finalized OCI archive encountered a non-file blob"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
             ensure!(
-                metadata.is_file(),
-                "finalized OCI archive encountered a non-file blob"
+                metadata.nlink() == 1,
+                "finalized OCI blob must not be hard-linked"
             );
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt as _;
-                ensure!(
-                    metadata.nlink() == 1,
-                    "finalized OCI blob must not be hard-linked"
-                );
-            }
-            let mut source = File::open(&blob)?;
-            let name = blob
-                .file_name()
-                .context("finalized OCI blob lost its name")?;
-            append_reader(
-                &mut builder,
-                &Path::new("blobs/sha256").join(name),
-                &mut source,
-                metadata.len(),
-            )?;
         }
-        append_bytes(&mut builder, Path::new("index.json"), &index)?;
-        append_bytes(&mut builder, Path::new("oci-layout"), &marker)?;
-        builder
-            .finish()
-            .context("finishing finalized OCI archive")?;
+        let mut source = File::open(&blob)?;
+        let name = blob
+            .file_name()
+            .context("finalized OCI blob lost its name")?;
+        builder.append_reader(
+            &Path::new("blobs/sha256").join(name),
+            &mut source,
+            metadata.len(),
+            0o644,
+        )?;
     }
-    file.sync_all().context("syncing finalized OCI archive")
-}
-
-fn append_directory(builder: &mut Builder<&mut File>, path: &Path) -> Result<()> {
-    let mut header = normalized_header(0, 0o755, EntryType::Directory)?;
-    builder.append_data(&mut header, path, std::io::empty())?;
-    Ok(())
-}
-
-fn append_bytes(builder: &mut Builder<&mut File>, path: &Path, bytes: &[u8]) -> Result<()> {
-    append_reader(builder, path, &mut &bytes[..], bytes.len() as u64)
-}
-
-fn append_reader(
-    builder: &mut Builder<&mut File>,
-    path: &Path,
-    reader: &mut impl Read,
-    size: u64,
-) -> Result<()> {
-    let mut header = normalized_header(size, 0o644, EntryType::Regular)?;
-    builder.append_data(&mut header, path, reader)?;
-    Ok(())
-}
-
-fn normalized_header(size: u64, mode: u32, entry_type: EntryType) -> Result<Header> {
-    let mut header = Header::new_gnu();
-    header.set_size(size);
-    header.set_mode(mode);
-    header.set_uid(0);
-    header.set_gid(0);
-    header.set_mtime(1);
-    header.set_entry_type(entry_type);
-    header.set_username("")?;
-    header.set_groupname("")?;
-    header.set_cksum();
-    Ok(header)
+    builder.append_bytes(Path::new("index.json"), &index, 0o644)?;
+    builder.append_bytes(Path::new("oci-layout"), &marker, 0o644)?;
+    builder
+        .finish_atomic(OverwritePolicy::FailIfExists, Durability::Full)
+        .with_context(|| format!("persisting finalized OCI archive {}", output.display()))
 }
 
 fn exact_signer_key(signer: &str) -> Result<aos_sshsig::TrustedEd25519Key> {

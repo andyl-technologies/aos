@@ -322,14 +322,19 @@ fn decompress_and_verify_disk(
         .create_new(true)
         .open(&raw_path)?;
     let input = File::open(&request.source)?;
-    let mut decoder = zstd::stream::read::Decoder::new(input)?;
     let limit = integer(logical, "size_bytes")?;
-    let written = io::copy(
-        &mut decoder
-            .by_ref()
-            .take(limit.checked_add(1).context("logical size overflow")?),
+    let written = aos_archive::decompress_to_writer(
+        input,
         &mut raw,
-    )?;
+        aos_archive::Codec::Zstd,
+        aos_archive::DecodeLimits::new(limit),
+    )
+    .map_err(|error| match error {
+        aos_archive::ArchiveError::ExceedsOutputLimit { .. } => {
+            anyhow::anyhow!("raw delivery expands to another length")
+        }
+        other => anyhow::Error::new(other),
+    })?;
     ensure!(written == limit, "raw delivery expands to another length");
     raw.sync_all()?;
     verify_path(&raw_path, limit, string(logical, "sha256")?)?;

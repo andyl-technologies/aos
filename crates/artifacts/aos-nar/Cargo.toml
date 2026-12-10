@@ -7,12 +7,12 @@ description = "Nix archive formats, binary-cache metadata, and content signing"
 
 [features]
 default = []
-compression = ["dep:thiserror", "dep:zstd"]
+compression = ["dep:aos-archive", "dep:thiserror"]
 
 [dependencies]
+aos-archive = { workspace = true, features = ["zstd"], optional = true }
 aos-core.workspace = true
 thiserror = { workspace = true, optional = true }
-zstd = { workspace = true, optional = true }
 anyhow.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
@@ -22,6 +22,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+zstd.workspace = true
 
 [lints]
 workspace = true

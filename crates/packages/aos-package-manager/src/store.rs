@@ -56,6 +56,7 @@ pub async fn import_nar(nar_path: &Path, info: &NarInfo) -> Result<String> {
             &info.references,
             info.deriver.as_deref(),
             &info.compression,
+            info.nar_size,
         )
         .await;
     }
@@ -119,16 +120,28 @@ async fn stage_import_cache(nar_path: &Path, info: &NarInfo) -> Result<tempfile:
     Ok(cache)
 }
 
+fn parse_privileged_nar_codec(compression: &str) -> Result<aos_archive::Codec> {
+    match compression {
+        "none" => Ok(aos_archive::Codec::None),
+        "zstd" => Ok(aos_archive::Codec::Zstd),
+        "xz" => Ok(aos_archive::Codec::Xz),
+        other => bail!("unsupported NAR compression '{other}'"),
+    }
+}
+
 /// Streams a (possibly compressed) NAR file plus its Nix export framing and
-/// trailer into `writer`.
+/// trailer into `writer`, bounding decompressed output to `max_nar_bytes` and
+/// bounding XZ decoder memory through `aos-archive`.
 fn stream_privileged_nar_export(
     nar_path: &Path,
     compression: &str,
+    max_nar_bytes: u64,
     trailer: &ExportTrailer,
     writer: &mut impl std::io::Write,
 ) -> Result<()> {
     use std::io::BufReader;
 
+    let codec = parse_privileged_nar_codec(compression)?;
     let file = std::fs::File::open(nar_path)
         .with_context(|| format!("opening NAR {}", nar_path.display()))?;
     let buffered = BufReader::new(file);
@@ -138,25 +151,13 @@ fn stream_privileged_nar_export(
         .write_all(&1u64.to_le_bytes())
         .context("writing import path marker")?;
 
-    match compression {
-        "none" => {
-            let mut reader = buffered;
-            std::io::copy(&mut reader, writer)
-                .with_context(|| format!("streaming uncompressed NAR {}", nar_path.display()))?;
-        }
-        "zstd" => {
-            let mut decoder = zstd::stream::read::Decoder::new(buffered)
-                .with_context(|| format!("initializing zstd decoder for {}", nar_path.display()))?;
-            std::io::copy(&mut decoder, writer)
-                .with_context(|| format!("decompressing zstd NAR {}", nar_path.display()))?;
-        }
-        "xz" => {
-            let mut decoder = xz2::read::XzDecoder::new(buffered);
-            std::io::copy(&mut decoder, writer)
-                .with_context(|| format!("decompressing xz NAR {}", nar_path.display()))?;
-        }
-        other => bail!("unsupported NAR compression '{other}'"),
-    }
+    aos_archive::decompress_to_writer(
+        buffered,
+        writer,
+        codec,
+        aos_archive::DecodeLimits::new(max_nar_bytes),
+    )
+    .with_context(|| format!("decompressing {compression} NAR {}", nar_path.display()))?;
 
     trailer.write_to(writer)?;
     // End-of-stream marker expected by `nix-store --import`.
@@ -173,11 +174,9 @@ async fn import_privileged_nar(
     references: &[String],
     deriver: Option<&str>,
     compression: &str,
+    expected_nar_size: u64,
 ) -> Result<String> {
-    ensure!(
-        matches!(compression, "none" | "zstd" | "xz"),
-        "unsupported NAR compression '{compression}'"
-    );
+    parse_privileged_nar_codec(compression)?;
 
     // Resolve the store directory references are rooted under, so bare
     // basenames from the narinfo become full paths in the export trailer.
@@ -215,6 +214,7 @@ async fn import_privileged_nar(
                 stream_privileged_nar_export(
                     &nar_path_owned,
                     &compression_owned,
+                    expected_nar_size,
                     &trailer,
                     &mut stdin,
                 )
@@ -1148,13 +1148,19 @@ mod tests {
         let mut expected = Vec::new();
         trailer.write_import_stream(&mut expected, payload).unwrap();
 
-        // xz
+        let limit = payload.len() as u64;
+
+        // xz (including concatenated xz streams)
         let xz_path = dir.path().join("demo.nar.xz");
         let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 1);
-        encoder.write_all(payload).unwrap();
-        std::fs::write(&xz_path, encoder.finish().unwrap()).unwrap();
+        encoder.write_all(&payload[..10]).unwrap();
+        let mut combined_xz = encoder.finish().unwrap();
+        let mut encoder2 = xz2::write::XzEncoder::new(Vec::new(), 1);
+        encoder2.write_all(&payload[10..]).unwrap();
+        combined_xz.extend_from_slice(&encoder2.finish().unwrap());
+        std::fs::write(&xz_path, combined_xz).unwrap();
         let mut xz_out = Vec::new();
-        stream_privileged_nar_export(&xz_path, "xz", &trailer, &mut xz_out).unwrap();
+        stream_privileged_nar_export(&xz_path, "xz", limit, &trailer, &mut xz_out).unwrap();
         assert_eq!(xz_out, expected);
 
         // zstd
@@ -1162,18 +1168,33 @@ mod tests {
         let compressed = zstd::stream::encode_all(&payload[..], 1).unwrap();
         std::fs::write(&zst_path, compressed).unwrap();
         let mut zst_out = Vec::new();
-        stream_privileged_nar_export(&zst_path, "zstd", &trailer, &mut zst_out).unwrap();
+        stream_privileged_nar_export(&zst_path, "zstd", limit, &trailer, &mut zst_out).unwrap();
         assert_eq!(zst_out, expected);
 
         // none
         let raw_path = dir.path().join("demo.nar");
         std::fs::write(&raw_path, payload).unwrap();
         let mut raw_out = Vec::new();
-        stream_privileged_nar_export(&raw_path, "none", &trailer, &mut raw_out).unwrap();
+        stream_privileged_nar_export(&raw_path, "none", limit, &trailer, &mut raw_out).unwrap();
         assert_eq!(raw_out, expected);
+
+        // output cap rejects decompression bombs for zstd and xz
+        let mut bomb_out = Vec::new();
+        assert!(
+            stream_privileged_nar_export(&zst_path, "zstd", limit - 1, &trailer, &mut bomb_out)
+                .is_err()
+        );
+        let mut xz_bomb_out = Vec::new();
+        assert!(
+            stream_privileged_nar_export(&xz_path, "xz", limit - 1, &trailer, &mut xz_bomb_out)
+                .is_err()
+        );
 
         // unsupported
         let mut bad_out = Vec::new();
-        assert!(stream_privileged_nar_export(&raw_path, "bzip2", &trailer, &mut bad_out).is_err());
+        assert!(
+            stream_privileged_nar_export(&raw_path, "bzip2", limit, &trailer, &mut bad_out)
+                .is_err()
+        );
     }
 }

@@ -15,6 +15,7 @@ PACKAGE = aos_rust_package(
 
 COMMON_DEPS = [
     "//crates/artifacts/aos-nar:aos_nar",
+    "//crates/core/aos-archive:aos_archive_zstd",
     "//crates/core/aos-core:aos_core",
     "//crates/core/aos-fs:aos_fs",
     "//crates/core/aos-sshsig:aos_sshsig",
@@ -42,7 +43,6 @@ COMMON_DEPS = [
     "@aos_crates//:tokio",
     "@aos_crates//:toml",
     "@aos_crates//:url",
-    "@aos_crates//:zstd",
 ]
 
 rust_library(
@@ -78,4 +78,7 @@ rust_test(
     name = "aos_registry_client_test",
     crate = ":aos_registry_client",
     env = {"PATH": TEST_TOOLS_PATH},
+    deps = [
+        "@aos_crates//:zstd",
+    ],
 )

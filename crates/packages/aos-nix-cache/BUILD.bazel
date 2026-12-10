@@ -28,6 +28,7 @@ rust_library(
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = [
         "//crates/artifacts/aos-nar:aos_nar",
+        "//crates/core/aos-archive:aos_archive_codecs",
         "//crates/core/aos-core:aos_core",
         "//crates/core/aos-fs:aos_fs",
         "//crates/hub/aos-hub-api:aos_hub_api",
@@ -44,14 +45,16 @@ rust_library(
         "@aos_crates//:tempfile",
         "@aos_crates//:tokio",
         "@aos_crates//:url",
-        "@aos_crates//:xz2",
-        "@aos_crates//:zstd",
     ],
 )
 
 rust_test(
     name = "aos_nix_cache_test",
     crate = ":aos_nix_cache",
+    deps = [
+        "@aos_crates//:xz2",
+        "@aos_crates//:zstd",
+    ],
 )
 
 aos_rust_integration_test(

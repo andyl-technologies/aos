@@ -15,6 +15,7 @@ aos-nix.workspace = true
 aos-cli-ui.workspace = true
 aos-module-format = { workspace = true }
 aos-activation = { workspace = true }
+aos-archive = { workspace = true, features = ["zstd", "xz"] }
 aos-core = { workspace = true }
 aos-fs = { workspace = true }
 aos-proc = { workspace = true }
@@ -33,8 +34,6 @@ hex = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true }
 semver = { workspace = true }
-zstd = { workspace = true }
-xz2 = { workspace = true }
 url = { workspace = true }
 tempfile = { workspace = true }
 libc = { workspace = true }
@@ -47,6 +46,8 @@ aos-registry-authoring = { workspace = true, features = ["test-support"] }
 aos-registry-client = { workspace = true, features = ["test-support"] }
 ed25519-dalek = { workspace = true }
 ssh-key = { workspace = true }
+xz2 = { workspace = true }
+zstd = { workspace = true }
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }
