@@ -3,23 +3,16 @@
 //! Every child runs with a cleared environment (`env_clear()`), in its own
 //! process group (`process_group(0)`), and with concurrent bounded stdout and
 //! stderr readers so pipes can never deadlock or grow without bound. When the
-//! timeout expires, the entire process group receives `SIGKILL` so grandchildren
-//! cannot keep captured pipes open.
+//! timeout expires — or when the leader exits while orphaned grandchildren
+//! still hold pipes open — the entire process group receives `SIGKILL`.
 
-use std::fs;
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt as _;
-use std::os::unix::process::CommandExt as _;
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::Duration;
 
-use anyhow::{Context as _, Result, ensure};
-use rustix::process::{Pid, Signal, kill_process_group};
+use anyhow::{Context as _, Result};
 
 const DEFAULT_STORE_ROOT: &str = "/nix/store";
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Distinguishes a subprocess deadline expiration from ordinary exit failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,52 +35,8 @@ impl std::error::Error for CommandDeadlineExpired {}
 /// `store_root`, escapes its store package via symlinks, or is not an
 /// executable regular file.
 pub fn validate_store_executable_path(path: &Path, store_root: &Path) -> Result<PathBuf> {
-    ensure!(
-        path.is_absolute() && path.starts_with(store_root),
-        "native executable is outside immutable store"
-    );
-    ensure!(
-        path.components()
-            .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
-        "native executable path is not normalized"
-    );
-
-    let relative = path
-        .strip_prefix(store_root)
-        .context("executable is outside immutable store")?;
-    let mut components = relative.components();
-    let package = components
-        .next()
-        .context("native executable has no store package root")?;
-    ensure!(
-        matches!(package, Component::Normal(_)),
-        "invalid store package root"
-    );
-    ensure!(
-        components.next().is_some(),
-        "native executable must point inside its store package"
-    );
-
-    let package_root = store_root.join(package.as_os_str());
-    let canonical_store = fs::canonicalize(store_root).context("resolving immutable store root")?;
-    let canonical_package =
-        fs::canonicalize(&package_root).context("resolving store package root")?;
-    ensure!(
-        canonical_package.starts_with(&canonical_store),
-        "native executable package escapes immutable store"
-    );
-    let canonical = fs::canonicalize(path).context("resolving native executable")?;
-    ensure!(
-        canonical.starts_with(&canonical_package),
-        "native executable escapes its store artifact"
-    );
-
-    let metadata = fs::metadata(&canonical).context("inspecting native executable")?;
-    ensure!(
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
-        "native executable is not an executable regular file"
-    );
-    Ok(canonical)
+    aos_proc::validate_store_executable_in(path, store_root)
+        .context("validating native store executable")
 }
 
 /// Runs an immutable `/nix/store` executable with cleared environment,
@@ -146,7 +95,6 @@ pub fn run_store_executable_in(
 ///
 /// Returns an error when `timeout_ms == 0`, spawning fails, output exceeds its
 /// bound, or the deadline expires (returning [`CommandDeadlineExpired`]).
-#[allow(clippy::disallowed_methods)]
 pub fn run_command_bounded(
     mut command: Command,
     stdin_bytes: Option<&[u8]>,
@@ -158,109 +106,35 @@ pub fn run_command_bounded(
         return Err(CommandDeadlineExpired.into());
     }
 
-    command
-        .env_clear()
-        .process_group(0)
-        .stdin(if stdin_bytes.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let max_stdout =
+        usize::try_from(max_stdout_bytes).context("command output byte bound overflow")?;
+    let max_stderr =
+        usize::try_from(max_stderr_bytes).context("command output byte bound overflow")?;
 
-    let mut child = command.spawn().context("starting exact native command")?;
+    command.env_clear();
 
-    let stdin_writer = if let Some(bytes) = stdin_bytes {
-        let owned = bytes.to_vec();
-        let mut stdin = child
-            .stdin
-            .take()
-            .context("native command stdin is unavailable")?;
-        Some(thread::spawn(move || -> std::io::Result<()> {
-            match stdin.write_all(&owned) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
-                Err(error) => Err(error),
-            }
-        }))
-    } else {
-        None
-    };
+    let limits = aos_proc::CommandLimits::new()
+        .timeout(Duration::from_millis(timeout_ms))
+        .max_stdout_bytes(max_stdout)
+        .max_stderr_bytes(max_stderr)
+        .reject_on_overflow()
+        .optional_stdin(stdin_bytes);
 
-    let stdout = child
-        .stdout
-        .take()
-        .context("native command stdout is unavailable")?;
-    let stderr = child
-        .stderr
-        .take()
-        .context("native command stderr is unavailable")?;
-    let stdout_reader = thread::spawn(move || read_bounded(stdout, max_stdout_bytes));
-    let stderr_reader = thread::spawn(move || read_bounded(stderr, max_stderr_bytes));
-
-    let deadline = Instant::now()
-        .checked_add(Duration::from_millis(timeout_ms))
-        .context("native command deadline overflow")?;
-
-    let status = loop {
-        if let Some(status) = child.try_wait().context("waiting for native command")? {
-            break status;
+    match aos_proc::run_bounded(command, &limits) {
+        Ok(output) => Ok(output.into_std_output()),
+        Err(aos_proc::ProcError::Timeout { .. }) => Err(CommandDeadlineExpired.into()),
+        Err(aos_proc::ProcError::OutputLimitExceeded { .. }) => {
+            anyhow::bail!("native command output exceeds the bound");
         }
-        if Instant::now() >= deadline {
-            if let Some(pgid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
-                let _ = kill_process_group(pgid, Signal::KILL);
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Some(writer) = stdin_writer {
-                let _ = writer.join();
-            }
-            let _ = join_reader(stdout_reader, "stdout");
-            let _ = join_reader(stderr_reader, "stderr");
-            return Err(CommandDeadlineExpired.into());
-        }
-        thread::sleep(POLL_INTERVAL);
-    };
-
-    if let Some(writer) = stdin_writer {
-        let write_result = writer
-            .join()
-            .map_err(|_| anyhow::anyhow!("native command stdin writer panicked"))?;
-        if status.success() {
-            write_result.context("writing native command stdin")?;
-        }
+        Err(error) => Err(error).context("running exact native command"),
     }
-
-    let stdout = join_reader(stdout_reader, "stdout")?;
-    let stderr = join_reader(stderr_reader, "stderr")?;
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
-fn read_bounded(reader: impl Read, max_bytes: u64) -> Result<Vec<u8>> {
-    let limit = usize::try_from(max_bytes).context("command output byte bound overflow")?;
-    aos_core::io::read_bounded(reader, limit).map_err(|error| match error {
-        aos_core::io::BoundedReadError::ExceedsLimit { .. } => {
-            anyhow::anyhow!("native command output exceeds the bound")
-        }
-        aos_core::io::BoundedReadError::Io(source) => source.into(),
-    })
-}
-
-fn join_reader(reader: thread::JoinHandle<Result<Vec<u8>>>, stream: &str) -> Result<Vec<u8>> {
-    reader
-        .join()
-        .map_err(|_| anyhow::anyhow!("native command {stream} reader panicked"))?
-        .with_context(|| format!("reading native command {stream}"))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::time::Instant;
 
     use tempfile::tempdir;
 
@@ -293,6 +167,22 @@ mod tests {
         let error = run_command_bounded(timeout_cmd, None, 100, 1024, 1024).unwrap_err();
         assert!(error.downcast_ref::<CommandDeadlineExpired>().is_some());
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn leader_exit_does_not_hang_on_orphaned_grandchild() {
+        let (Some(shell), Some(sleep)) = (find_bin("sh"), find_bin("sleep")) else {
+            return;
+        };
+
+        let mut cmd = Command::new(&shell);
+        cmd.args(["-c", &format!("printf ok; ({} 30) &", sleep.display())]);
+        let started = Instant::now();
+        let output = run_command_bounded(cmd, None, 10_000, 1024, 1024).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"ok");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

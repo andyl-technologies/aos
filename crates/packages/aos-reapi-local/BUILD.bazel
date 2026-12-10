@@ -16,6 +16,7 @@ PACKAGE = aos_rust_package(
 
 REAPI_DEPS = [
     "//crates/core/aos-fs:aos_fs",
+    "//crates/core/aos-proc:aos_proc_tokio",
     "@aos_crates//:bytes",
     "@aos_crates//:h2",
     "@aos_crates//:hex",
@@ -48,6 +49,7 @@ rust_binary(
     package = PACKAGE,
     deps = [
         ":aos_reapi_local",
+        "//crates/core/aos-proc:aos_proc_tokio",
         "@aos_crates//:clap",
         "@aos_crates//:tokio",
     ],

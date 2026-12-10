@@ -1,7 +1,7 @@
 //! Candidate patch reconciliation and maintainer-authored Git commits.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use anyhow::{Context as _, Result, bail};
 use aos_core::Sha256Digest;
@@ -92,14 +92,11 @@ pub(super) fn commit_candidate(
     if !index.status.success() {
         bail!("candidate index is not clean before the commit effect");
     }
-    let mut add = Command::new("git");
-    add.arg("-C")
-        .arg(root)
-        .args(["add", "--"])
-        .args(&changed_paths)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    let add_output = add.output().context("staging accepted candidate")?;
+    let mut add = aos_proc::git::noninteractive_git(root);
+    add.args(["add", "--"]).args(&changed_paths);
+    let add_output = aos_proc::run_bounded(add, &aos_proc::CommandLimits::new())
+        .map(aos_proc::CommandOutput::into_std_output)
+        .context("staging accepted candidate")?;
     if !add_output.status.success() {
         bail!(
             "Git could not stage the accepted candidate: {}",
@@ -119,14 +116,12 @@ pub(super) fn commit_candidate(
                 .ok_or_else(|| anyhow::anyhow!("campaign has no cohort identity"))?
         )
     };
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let mut commit_cmd = aos_proc::git::noninteractive_git(root);
+    commit_cmd
         .args(["-c", "core.hooksPath=/dev/null", "commit", "-m"])
-        .arg(&message)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .arg(&message);
+    let output = aos_proc::run_bounded(commit_cmd, &aos_proc::CommandLimits::new())
+        .map(aos_proc::CommandOutput::into_std_output)
         .context("committing accepted candidate")?;
     if !output.status.success() {
         let detail = bounded_git_error(&output);
@@ -163,16 +158,10 @@ fn current_attempt_paths(
 }
 
 fn restore_unstaged_candidate(root: &Path, paths: &[String]) -> Result<()> {
-    let mut reset = Command::new("git");
-    reset
-        .arg("-C")
-        .arg(root)
-        .args(["reset", "--quiet", "HEAD", "--"])
-        .args(paths)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    let output = reset
-        .output()
+    let mut reset = aos_proc::git::noninteractive_git(root);
+    reset.args(["reset", "--quiet", "HEAD", "--"]).args(paths);
+    let output = aos_proc::run_bounded(reset, &aos_proc::CommandLimits::new())
+        .map(aos_proc::CommandOutput::into_std_output)
         .context("restoring the candidate index after a failed commit")?;
     if !output.status.success() {
         bail!(
@@ -278,13 +267,14 @@ fn bounded_git_error(output: &Output) -> String {
     }
 }
 
-fn git(root: &Path, arguments: &[&str]) -> Result<Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(arguments)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+/// Runs a non-interactive Git command inside `root` with process-group
+/// isolation and bounded output capture.
+pub(crate) fn run_git(root: &Path, arguments: &[&str]) -> Result<Output> {
+    aos_proc::run_noninteractive_git_bounded(root, arguments, &aos_proc::CommandLimits::new())
+        .map(aos_proc::CommandOutput::into_std_output)
         .with_context(|| format!("running git {}", arguments.join(" ")))
+}
+
+fn git(root: &Path, arguments: &[&str]) -> Result<Output> {
+    run_git(root, arguments)
 }

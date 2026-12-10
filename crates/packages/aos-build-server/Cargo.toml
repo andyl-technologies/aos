@@ -10,6 +10,7 @@ aos-crypto.workspace = true
 aos-fs = { workspace = true, features = ["sqlite"] }
 aos-nar.workspace = true
 aos-nix.workspace = true
+aos-proc = { workspace = true, features = ["tokio"] }
 aos-build-api = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }

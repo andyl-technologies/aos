@@ -439,15 +439,12 @@ impl NixRunner {
     }
 
     pub(super) fn run_nix_inner(&self, cmd: &str, args: &[String], limit: Option<Duration>) -> Result<Output> {
+        const MAX_NIX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_NIX_STDERR_BYTES: usize = 8 * 1024 * 1024;
+
         if self.verbose >= 3 {
             eprintln!("+ {} {}", cmd, args.join(" "));
         }
-
-        let stderr_behavior = if self.verbose >= 2 {
-            Stdio::inherit()
-        } else {
-            Stdio::piped()
-        };
 
         let mut command = Command::new(cmd);
         command
@@ -457,52 +454,28 @@ impl NixRunner {
                 self.command_environment
                     .iter()
                     .map(|(key, value)| (key, value)),
-            )
-            .stdout(Stdio::piped())
-            .stderr(stderr_behavior);
-        if limit.is_some() {
-            // A Nix evaluator may spawn children. Give this invocation its own
-            // process group so the deadline stops the whole evaluation.
-            command.process_group(0);
-        }
-        let child = command
-            .spawn()
-            .with_context(|| format!("failed to spawn {cmd}"))?;
+            );
 
-        let deadline = if let Some(limit) = limit {
-            let group = i32::try_from(child.id())
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)
-                .context("Nix evaluator has no process group")?;
-            let (completed, receiver) = mpsc::channel();
-            let watcher = thread::spawn(move || {
-                if receiver.recv_timeout(limit).is_ok() {
-                    return false;
-                }
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::TERM);
-                if receiver.recv_timeout(Duration::from_secs(5)).is_err() {
-                    let _ =
-                        rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-                }
-                true
-            });
-            Some((completed, watcher, limit))
-        } else {
-            None
+        let limits = aos_proc::CommandLimits::new()
+            .optional_timeout(limit)
+            .kill_grace(Duration::from_secs(5))
+            .max_stdout_bytes(MAX_NIX_STDOUT_BYTES)
+            .max_stderr_bytes(MAX_NIX_STDERR_BYTES)
+            .inherit_stderr(self.verbose >= 2);
+
+        let output = match aos_proc::run_bounded(command, &limits) {
+            Ok(output) => output.into_std_output(),
+            Err(aos_proc::ProcError::Timeout { timeout }) => {
+                anyhow::bail!("{cmd} exceeded the {timeout:?} evaluation limit");
+            }
+            Err(aos_proc::ProcError::Spawn { source, .. }) => {
+                return Err(source).with_context(|| format!("failed to spawn {cmd}"));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("{cmd} failed"));
+            }
         };
 
-        let output = child.wait_with_output();
-        if let Some((completed, watcher, limit)) = deadline {
-            let _ = completed.send(());
-            let expired = watcher
-                .join()
-                .map_err(|_| anyhow::anyhow!("Nix evaluation deadline watcher panicked"))?;
-            if expired {
-                anyhow::bail!("{cmd} exceeded the {limit:?} evaluation limit");
-            }
-        }
-
-        let output = output.with_context(|| format!("{cmd} failed"))?;
         if !output.status.success() {
             let stderr = if self.verbose >= 2 {
                 String::new()

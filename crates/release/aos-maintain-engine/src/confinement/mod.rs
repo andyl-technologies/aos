@@ -91,11 +91,22 @@ pub fn wait_with_timeout(child: &mut Child, wall_seconds: u64) -> Result<(ExitSt
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(wall_seconds))
         .ok_or_else(|| anyhow::anyhow!("confinement wall-time deadline overflow"))?;
+    let pgid = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .filter(|pid| rustix::process::getpgid(Some(*pid)) == Ok(*pid))
+        .map(|_| child.id());
     loop {
         if let Some(status) = child.try_wait().context("observing confined worker")? {
+            if let Some(pgid) = pgid {
+                aos_proc::terminate_pgid_immediately(pgid);
+            }
             return Ok((status, false));
         }
         if Instant::now() >= deadline {
+            if let Some(pgid) = pgid {
+                aos_proc::terminate_pgid_immediately(pgid);
+            }
             child
                 .kill()
                 .context("terminating timed-out confined worker")?;

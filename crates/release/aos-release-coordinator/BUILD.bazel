@@ -25,6 +25,7 @@ rust_library(
         "//crates/core/aos-crypto:aos_crypto",
         "//crates/core/aos-fs:aos_fs",
         "//crates/core/aos-http:aos_http",
+        "//crates/core/aos-proc:aos_proc_tokio",
         "//crates/packages/aos-nix-cache:aos_nix_cache",
         "//crates/registry/aos-registry-client:aos_registry_client",
         "//crates/registry/aos-registry-format:aos_registry_format",

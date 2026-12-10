@@ -224,12 +224,13 @@ impl PinnedTool {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut child = self.command(arguments, stdin, stdout, stderr)?.spawn()?;
-        match tokio::time::timeout(self.timeout, child.wait()).await {
+        let mut command = self.command(arguments, stdin, stdout, stderr)?;
+        let guard = aos_proc::AsyncProcessGroupGuard::spawn(&mut command)?;
+        match tokio::time::timeout(self.timeout, guard.wait()).await {
             Ok(status) => Ok(status?),
             Err(_) => {
-                child.kill().await?;
-                let _ = child.wait().await;
+                // Dropping `guard` when the timeout expires immediately sends
+                // SIGKILL to the entire process group (and kill_on_drop reaps).
                 bail!("exact tool {} timed out", self.executable.display());
             }
         }

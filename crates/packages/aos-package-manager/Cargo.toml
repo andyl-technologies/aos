@@ -17,6 +17,7 @@ aos-module-format = { workspace = true }
 aos-activation = { workspace = true }
 aos-core = { workspace = true }
 aos-fs = { workspace = true }
+aos-proc = { workspace = true }
 aos-module-docs = { workspace = true }
 aos-transfer = { workspace = true, features = ["transfer"] }
 aos-storage-layout = { workspace = true }

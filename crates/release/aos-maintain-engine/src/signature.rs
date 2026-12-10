@@ -325,6 +325,10 @@ pub(super) fn verify_detached_openpgp(
         command.env("PATH", path);
     }
 
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
     let mut child = command.spawn().context("spawning gpgv")?;
     let stdout = child
         .stdout

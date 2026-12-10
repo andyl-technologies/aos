@@ -673,14 +673,7 @@ fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
 }
 
 fn git(root: &Path, arguments: &[&str]) -> Result<std::process::Output> {
-    Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(arguments)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .with_context(|| format!("running git {}", arguments.join(" ")))
+    crate::git::run_git(root, arguments)
 }
 
 #[cfg(test)]

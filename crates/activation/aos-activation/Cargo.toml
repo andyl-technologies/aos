@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 aos-core.workspace = true
 aos-fs.workspace = true
+aos-proc.workspace = true
 anyhow = { workspace = true }
 aos-module-format.workspace = true
 serde = { workspace = true }
