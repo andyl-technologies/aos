@@ -131,9 +131,8 @@ pub(super) fn verify(command: &NativeDeploymentCommand, number: u32) -> Result<(
             )? == payload.as_bytes(),
             "retained configuration bundle differs from its authorized payload"
         );
-        use base64::Engine as _;
         for (relative, encoded) in bundle.files {
-            let expected = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+            let expected = aos_core::encoding::decode_base64_canonical(&encoded)?;
             ensure!(
                 read_immutable_bounded(
                     &proof

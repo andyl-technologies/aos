@@ -273,6 +273,57 @@ pub fn write_atomic(
     write_atomic_at(&parent_fd, name, bytes, options)
 }
 
+/// Atomically creates a new file at `path` with exact POSIX `mode`, failing if
+/// `path` already exists.
+///
+/// Stages `bytes` in a sibling `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
+/// O_CLOEXEC` temporary file, applies `fchmod(mode)`, syncs file contents,
+/// publishes atomically via `renameat_with(RENAME_NOREPLACE)`, and syncs the
+/// parent directory. If `path` already exists or any write/sync step fails,
+/// the temporary file is removed and no partial destination file is ever
+/// exposed.
+///
+/// # Errors
+///
+/// Returns [`FsError`] if `path` lacks a parent or file name, the parent
+/// directory does not exist or cannot be opened, staging/writing/syncing
+/// fails, or `path` already exists (`FsError::is_already_exists()`).
+pub fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), FsError> {
+    write_atomic(
+        path,
+        bytes,
+        AtomicWriteOptions::new()
+            .mode(mode)
+            .overwrite(OverwritePolicy::FailIfExists),
+    )
+}
+
+/// Atomically creates a new file `name` inside `dir` with exact POSIX `mode`,
+/// failing if `name` already exists.
+///
+/// Equivalent to [`write_new`] operating relative to an open directory file
+/// descriptor.
+///
+/// # Errors
+///
+/// Returns [`FsError`] on staging, writing, syncing, or `AlreadyExists`
+/// publication failures.
+pub fn write_new_at(
+    dir: &impl AsFd,
+    name: &OsStr,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), FsError> {
+    write_atomic_at(
+        dir,
+        name,
+        bytes,
+        AtomicWriteOptions::new()
+            .mode(mode)
+            .overwrite(OverwritePolicy::FailIfExists),
+    )
+}
+
 /// Atomically writes `bytes` to `name` inside the open directory `dir`.
 ///
 /// Stages the payload in a unique `O_CREAT | O_EXCL | O_NOFOLLOW` temporary
@@ -874,6 +925,30 @@ mod tests {
         // Ensure no temporary file leaked behind.
         let entries: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn write_new_creates_with_exact_mode_and_refuses_overwrite() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("sealed.bin");
+
+        write_new(&target, b"sealed-v1", 0o640).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"sealed-v1");
+        assert_eq!(fs::symlink_metadata(&target).unwrap().mode() & 0o7777, 0o640);
+
+        let err = write_new(&target, b"sealed-v2", 0o600).unwrap_err();
+        assert!(err.is_already_exists());
+        assert_eq!(fs::read(&target).unwrap(), b"sealed-v1");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let dir_fd = File::open(dir.path()).unwrap();
+        write_new_at(&dir_fd, OsStr::new("sealed-at.bin"), b"at-v1", 0o600).unwrap();
+        assert_eq!(fs::read(dir.path().join("sealed-at.bin")).unwrap(), b"at-v1");
+        assert!(
+            write_new_at(&dir_fd, OsStr::new("sealed-at.bin"), b"at-v2", 0o600)
+                .unwrap_err()
+                .is_already_exists()
+        );
     }
 
     #[test]

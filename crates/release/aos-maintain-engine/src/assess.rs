@@ -17,7 +17,7 @@ use aos_assessment::evaluator::{AssessmentInput, PackageAssessmentV1, evaluate};
 use aos_assessment::model::{
     AdvisoryObservation, AdvisoryProvider, AdvisoryRecord, AssessmentProfile, ComponentDeclaration,
     ObservationStatus, SecurityIdentity, Severity, SubjectDeclaration, Timestamp,
-    UpstreamObservation, VersionScheme,
+    UpstreamObservation,
 };
 use aos_assessment::policy::{FailOnCondition, FailOnPolicy, evaluate_policy};
 use aos_assessment::providers::{
@@ -27,7 +27,7 @@ use aos_assessment::providers::{
 use aos_cli_ui::output::Printer;
 use aos_nix::NixRunner;
 use aos_package_maintenance::inventory::{
-    DiscoveryProvider, MaintenanceInventoryV1, UpdateUnit, VersionScheme as MaintainVersionScheme,
+    DiscoveryProvider, MaintenanceInventoryV1, UpdateUnit,
 };
 use aos_package_maintenance::presentation::{
     CommandCompletion, CommandData, CommandDisposition, DiagnosticSeverity, PrimaryValue,
@@ -426,11 +426,7 @@ pub(crate) fn project_inventory(units: &[&UpdateUnit]) -> Vec<SubjectDeclaration
                 .map(|(comp_id, comp)| ComponentDeclaration {
                     name: comp_id.as_str().to_owned(),
                     current_version: comp.current.comparison_version.clone(),
-                    version_scheme: match comp.release_policy.version_scheme {
-                        MaintainVersionScheme::Semver => VersionScheme::Semver,
-                        MaintainVersionScheme::Numeric => VersionScheme::Numeric,
-                        MaintainVersionScheme::Provider => VersionScheme::Provider,
-                    },
+                    version_scheme: comp.release_policy.version_scheme,
                     series_major: comp.release_policy.series_major,
                     series_minor: comp.release_policy.series_minor,
                     allow_prerelease: comp.release_policy.allow_prerelease,
@@ -812,6 +808,7 @@ mod tests {
     use aos_assessment::evaluator::DEFAULT_FRESHNESS_TTL_SECONDS;
     use aos_assessment::model::{
         AdvisoryPackage, AffectedRange, ComponentSecurity, CpePart, UpstreamCandidate,
+        VersionScheme,
     };
 
     #[test]

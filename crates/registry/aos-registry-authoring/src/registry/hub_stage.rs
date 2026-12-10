@@ -352,11 +352,8 @@ fn decode_summary(response: hub_types::StagedRelease, registry: &str) -> Result<
     );
     semver::Version::parse(&response.release_id).context("Hub candidate version is invalid")?;
     ensure!(
-        matches!(response.commit.len(), 40 | 64)
-            && response
-                .commit
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        aos_core::digest::is_lower_hex_len(&response.commit, 40)
+            || aos_core::digest::is_lower_hex_len(&response.commit, 64),
         "Hub candidate commit is invalid"
     );
     let digest = response
@@ -364,10 +361,7 @@ fn decode_summary(response: hub_types::StagedRelease, registry: &str) -> Result<
         .strip_prefix("sha256:")
         .context("Hub candidate inventory digest is invalid")?;
     ensure!(
-        digest.len() == 64
-            && digest
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        aos_core::digest::is_lower_hex_len(digest, 64),
         "Hub candidate inventory digest is invalid"
     );
     ensure!(

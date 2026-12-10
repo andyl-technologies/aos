@@ -22,8 +22,7 @@
 //! artifact ids).
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -373,13 +372,8 @@ fn create_parent(path: &Path) -> Result<()> {
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     create_parent(path)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("release bundle collides with {}", path.display()))?;
-    file.write_all(bytes)?;
-    Ok(())
+    aos_fs::write_new(path, bytes, 0o644)
+        .with_context(|| format!("release bundle collides with {}", path.display()))
 }
 
 #[cfg(test)]

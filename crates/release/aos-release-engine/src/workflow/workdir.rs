@@ -894,12 +894,8 @@ pub(super) fn write_new_json<T: Serialize>(path: &Path, value: &T) -> Result<()>
 pub(super) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = parent_of(path);
     fs::create_dir_all(parent)?;
-    aos_fs::write_atomic(
-        path,
-        bytes,
-        aos_fs::AtomicWriteOptions::new().overwrite(aos_fs::OverwritePolicy::FailIfExists),
-    )
-    .with_context(|| format!("installing new file {}", path.display()))
+    aos_fs::write_new(path, bytes, 0o600)
+        .with_context(|| format!("installing new file {}", path.display()))
 }
 
 /// Replaces a file through a synced temporary and an atomic rename.

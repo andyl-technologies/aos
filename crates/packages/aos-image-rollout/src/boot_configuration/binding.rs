@@ -56,11 +56,7 @@ impl MetadataBinding {
             "metadata binding differs from the native initrd scope"
         );
         ensure!(
-            self.effect.len() == 64
-                && self
-                    .effect
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+            aos_core::digest::is_lower_hex_len(&self.effect, 64),
             "metadata binding has an invalid effect identity"
         );
         ensure!(

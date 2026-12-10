@@ -565,9 +565,7 @@ fn parse_info_packs(content: &str) -> Vec<String> {
         .filter(|name| {
             name.strip_prefix("pack-")
                 .and_then(|hash| hash.strip_suffix(".pack"))
-                .is_some_and(|hash| {
-                    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
+                .is_some_and(|hash| aos_core::digest::is_lower_hex_len(hash, 64))
         })
         .map(ToString::to_string)
         .collect()

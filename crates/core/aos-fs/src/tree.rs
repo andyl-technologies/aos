@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, fchmod, fstat, fsync, mkdirat, openat, readlinkat,
-    unlinkat,
+    statat, unlinkat,
 };
 
 use crate::atomic::{
@@ -203,6 +203,49 @@ impl WalkOptions {
     }
 }
 
+/// Options controlling recursive directory-tree synchronization via
+/// [`sync_directory_tree_options`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SyncTreeOptions {
+    /// When `true`, `fsync` every regular file before syncing its containing
+    /// directory.
+    pub sync_files: bool,
+    /// Policy governing how symlinks encountered beneath `root` are handled
+    /// (default [`SymlinkPolicy::Reject`]).
+    pub symlinks: SymlinkPolicy,
+    /// When `true`, skip overlayfs character-device `0:0` whiteout entries
+    /// without failing closed (default `false`). All other device nodes,
+    /// FIFOs, and sockets remain rejected.
+    pub allow_overlay_whiteouts: bool,
+}
+
+impl SyncTreeOptions {
+    /// Creates default synchronization options (reject symlinks and all device
+    /// nodes).
+    #[must_use]
+    pub const fn new(sync_files: bool) -> Self {
+        Self {
+            sync_files,
+            symlinks: SymlinkPolicy::Reject,
+            allow_overlay_whiteouts: false,
+        }
+    }
+
+    /// Sets how symlinks encountered during tree synchronization are handled.
+    #[must_use]
+    pub const fn symlinks(mut self, policy: SymlinkPolicy) -> Self {
+        self.symlinks = policy;
+        self
+    }
+
+    /// Controls whether overlayfs `0:0` character-device whiteouts are skipped.
+    #[must_use]
+    pub const fn allow_overlay_whiteouts(mut self, allow: bool) -> Self {
+        self.allow_overlay_whiteouts = allow;
+        self
+    }
+}
+
 /// Durably synchronizes a directory tree in post-order DFS, rejecting symlinks
 /// and non-regular special files.
 ///
@@ -236,15 +279,25 @@ pub fn sync_directory_tree_with(
     sync_files: bool,
     symlinks: SymlinkPolicy,
 ) -> Result<(), FsError> {
+    sync_directory_tree_options(root, SyncTreeOptions::new(sync_files).symlinks(symlinks))
+}
+
+/// Durably synchronizes a directory tree in post-order DFS according to
+/// `options`.
+///
+/// # Errors
+///
+/// Returns [`FsError::UnsupportedEntry`] if `root` or any descendant violates
+/// `options`, or [`FsError::Io`] on OS errors.
+pub fn sync_directory_tree_options(root: &Path, options: SyncTreeOptions) -> Result<(), FsError> {
     let root_fd = open_dir_nofollow(&CWD, root.as_os_str(), root)?;
-    sync_dir_fd(&root_fd, root, sync_files, symlinks)
+    sync_dir_fd(&root_fd, root, options)
 }
 
 fn sync_dir_fd(
     dir_fd: &OwnedFd,
     display_path: &Path,
-    sync_files: bool,
-    symlinks: SymlinkPolicy,
+    options: SyncTreeOptions,
 ) -> Result<(), FsError> {
     let names = sorted_dir_entries(dir_fd)?;
     for name in names {
@@ -260,14 +313,16 @@ fn sync_dir_fd(
                     fstat(&child_fd).map_err(|error| io_err("statting tree entry", error))?;
                 match FileType::from_raw_mode(stat.st_mode) {
                     FileType::Directory => {
-                        sync_dir_fd(&child_fd, &child_display, sync_files, symlinks)?;
+                        sync_dir_fd(&child_fd, &child_display, options)?;
                     }
                     FileType::RegularFile => {
-                        if sync_files {
+                        if options.sync_files {
                             fsync(&child_fd)
                                 .map_err(|error| io_err("syncing regular file in tree", error))?;
                         }
                     }
+                    FileType::CharacterDevice
+                        if options.allow_overlay_whiteouts && stat.st_rdev == 0 => {}
                     other => {
                         return Err(FsError::UnsupportedEntry {
                             path: child_display.display().to_string(),
@@ -276,7 +331,7 @@ fn sync_dir_fd(
                     }
                 }
             }
-            Err(rustix::io::Errno::LOOP) => match symlinks {
+            Err(rustix::io::Errno::LOOP) => match options.symlinks {
                 SymlinkPolicy::Reject => {
                     return Err(FsError::UnsupportedEntry {
                         path: child_display.display().to_string(),
@@ -285,6 +340,20 @@ fn sync_dir_fd(
                 }
                 SymlinkPolicy::Preserve | SymlinkPolicy::Skip => {}
             },
+            Err(error @ (rustix::io::Errno::NXIO | rustix::io::Errno::NODEV))
+                if options.allow_overlay_whiteouts =>
+            {
+                let stat = statat(dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|_| io_err("opening entry in directory tree", error))?;
+                if !(FileType::from_raw_mode(stat.st_mode) == FileType::CharacterDevice
+                    && stat.st_rdev == 0)
+                {
+                    return Err(FsError::UnsupportedEntry {
+                        path: child_display.display().to_string(),
+                        kind: file_type_label(FileType::from_raw_mode(stat.st_mode)),
+                    });
+                }
+            }
             Err(error) => return Err(io_err("opening entry in directory tree", error)),
         }
     }
@@ -824,12 +893,7 @@ pub fn persist_tree_at(
         }
 
         if durability == Durability::Full {
-            sync_dir_fd(
-                &staged_fd,
-                Path::new(&staged_name),
-                false,
-                SymlinkPolicy::Reject,
-            )?;
+            sync_dir_fd(&staged_fd, Path::new(&staged_name), SyncTreeOptions::new(false))?;
         }
 
         drop(staged_fd);

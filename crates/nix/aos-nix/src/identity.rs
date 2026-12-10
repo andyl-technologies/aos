@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_core::Sha256Digest;
 use aos_proc::ProcessGroupGuard;
-use sha2::{Digest as _, Sha256};
 
 const ERROR_LIMIT: usize = 64 * 1024;
 
@@ -130,21 +129,8 @@ pub fn hash_nar_command(mut command: Command, timeout: Duration) -> Result<(Sha2
     digest
 }
 
-fn hash_stream(mut reader: impl Read) -> Result<(Sha256Digest, u64)> {
-    let mut hasher = Sha256::new();
-    let mut size = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        size = size
-            .checked_add(count as u64)
-            .context("NAR size overflow")?;
-        hasher.update(&buffer[..count]);
-    }
-    Ok((Sha256Digest::from_bytes(hasher.finalize().into()), size))
+fn hash_stream(reader: impl Read) -> Result<(Sha256Digest, u64)> {
+    aos_core::io::hash_reader(reader).context("hashing NAR stream")
 }
 
 fn error_stream(mut reader: impl Read) -> Result<Vec<u8>> {

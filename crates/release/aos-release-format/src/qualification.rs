@@ -213,7 +213,7 @@ pub struct QualificationRequirement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_operation_spec: Option<crate::release_tests::NativeOperationQualificationSpec>,
     /// Restricts a native ability obligation to production-tier destinations.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "aos_core::serde_helpers::is_false")]
     pub production_only: bool,
     /// Hold point that requires the result.
     pub phase: QualificationPhase,
@@ -825,8 +825,4 @@ fn unique<'a>(values: impl Iterator<Item = &'a str>, label: &str) -> Result<()> 
         }
     }
     Ok(())
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }

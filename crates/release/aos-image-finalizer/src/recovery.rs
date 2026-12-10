@@ -10,7 +10,6 @@ use aos_release_format::signing::{
     SignatureAlgorithm, SignatureResponse, SignerRole, SigningContext, SigningOperation,
     verify_response_binding,
 };
-use base64::Engine as _;
 use serde::Serialize;
 
 use crate::assembly::UnsignedImageAssemblyV1;
@@ -173,8 +172,7 @@ pub async fn finalize_recovery(
     {
         bail!("recovery signer response differs from the db certificate");
     }
-    let signature = base64::engine::general_purpose::STANDARD
-        .decode(&response.signature_base64)
+    let signature = aos_core::encoding::decode_base64_canonical(&response.signature_base64)
         .context("decoding recovery manifest signature")?;
     if signature.is_empty() || signature.len() > MAX_SIGNATURE_BYTES {
         bail!("recovery manifest signature is empty or oversized");

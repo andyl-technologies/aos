@@ -27,7 +27,6 @@ use aos_release_format::signing::{
     SignatureResponse, SigningRequest, TrustedEd25519Key, verify_ed25519_response,
     verify_response_binding,
 };
-use base64::Engine as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 
@@ -251,9 +250,9 @@ impl ExternalSigner {
         if response.verification_material_digest != Sha256Digest::of_bytes(trusted_key.as_bytes()) {
             bail!("external SSHSIG signer returned the wrong public verification material digest");
         }
-        let signature_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&response.signature_base64)
-            .context("decoding external SSHSIG armor")?;
+        let signature_bytes =
+            aos_core::encoding::decode_base64_canonical(&response.signature_base64)
+                .context("decoding external SSHSIG armor")?;
         let signature = String::from_utf8(signature_bytes)
             .context("external SSHSIG armor is not valid UTF-8")?;
         if !aos_registry_client::security::verify_payload_signature(
@@ -528,7 +527,7 @@ impl ExternalSigner {
         let input_file = tokio::fs::File::from_std(input_capture.file.try_clone()?);
         let output_file = temporary
             .as_ref()
-            .map(tempfile::NamedTempFile::reopen)
+            .map(|staged| staged.as_file().try_clone())
             .transpose()?
             .map(tokio::fs::File::from_std);
 
@@ -665,30 +664,18 @@ impl CapturedInput {
     }
 }
 
-fn new_output_temporary(path: &Path) -> Result<tempfile::NamedTempFile> {
+fn new_output_temporary(path: &Path) -> Result<aos_fs::StagedFile> {
     if path.symlink_metadata().is_ok() {
         bail!("signer output already exists");
     }
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    tempfile::NamedTempFile::new_in(parent)
+    aos_fs::StagedFile::new(path, aos_fs::AtomicWriteOptions::new().mode(0o644))
         .with_context(|| format!("creating signer output beside {}", path.display()))
 }
 
-fn persist_output(temporary: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    temporary.as_file().sync_all()?;
+fn persist_output(temporary: aos_fs::StagedFile, path: &Path) -> Result<()> {
     temporary
-        .persist_noclobber(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("installing signer output {}", path.display()))?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    File::open(parent)?.sync_all()?;
-    Ok(())
+        .persist(aos_fs::OverwritePolicy::FailIfExists, aos_fs::Durability::Full)
+        .with_context(|| format!("installing signer output {}", path.display()))
 }
 
 async fn write_single_exchange(

@@ -503,8 +503,12 @@ fn remove_missing_cache_entries_from_package(
     path: &Path,
     missing_store_paths: &HashSet<String>,
 ) -> Result<usize> {
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("reading package metadata {}", path.display()))?;
+    const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
+    let content = aos_fs::read_regular_to_string(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_PACKAGE_TOML_BYTES),
+    )
+    .with_context(|| format!("reading package metadata {}", path.display()))?;
     let mut toml_val: toml::Value =
         toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
     let mut removed = 0usize;
@@ -582,8 +586,13 @@ fn remove_missing_cache_entries_from_package(
         if remove_package {
             fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
         } else {
-            fs::write(path, toml::to_string_pretty(&toml_val)?)
-                .with_context(|| format!("writing {}", path.display()))?;
+            let rendered = toml::to_string_pretty(&toml_val)?;
+            aos_fs::write_atomic(
+                path,
+                rendered.as_bytes(),
+                aos_fs::AtomicWriteOptions::new().mode(0o644),
+            )
+            .with_context(|| format!("writing {}", path.display()))?;
         }
     }
 

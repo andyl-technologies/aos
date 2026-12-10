@@ -93,7 +93,7 @@ pub(super) fn build_override_template_bytes(args: &ReleaseTemplateOverrideArgs) 
 
     let approved_at = match &args.approved_at {
         Some(time) => {
-            if !time.ends_with('Z') || humantime::parse_rfc3339(time).is_err() {
+            if !aos_core::time::is_valid_utc_rfc3339(time) {
                 bail!("--approved-at must be an RFC 3339 UTC timestamp (ending in Z)");
             }
             time.clone()

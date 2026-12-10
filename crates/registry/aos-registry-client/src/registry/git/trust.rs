@@ -1,9 +1,6 @@
 //! Trust-set assembly, signature verification, roster loading, and fast-forward enforcement.
 
 use std::collections::BTreeSet;
-use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -15,52 +12,20 @@ use crate::types::RegistryConfig;
 
 pub(super) fn remove_release_trust_receipt(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
-        Ok(()) => {
-            let parent = path
-                .parent()
-                .with_context(|| format!("{} has no parent", path.display()))?;
-            File::open(parent)
-                .with_context(|| format!("opening {}", parent.display()))?
-                .sync_all()
-                .with_context(|| format!("syncing {}", parent.display()))
-        }
+        Ok(()) => aos_fs::sync_parent(path)
+            .with_context(|| format!("syncing parent of {}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
     }
 }
 
 pub(super) fn write_release_trust_receipt(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .with_context(|| format!("{} has no parent", path.display()))?;
-    let temporary = parent.join(format!(
-        ".release-trust.pending.{}.{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)
-            .with_context(|| format!("opening {}", temporary.display()))?;
-        file.write_all(bytes)
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing {}", temporary.display()))?;
-        std::fs::rename(&temporary, path)
-            .with_context(|| format!("publishing {}", path.display()))?;
-        File::open(parent)
-            .with_context(|| format!("opening {}", parent.display()))?
-            .sync_all()
-            .with_context(|| format!("syncing {}", parent.display()))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    aos_fs::write_atomic(
+        path,
+        bytes,
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("publishing {}", path.display()))
 }
 
 // Trust helpers

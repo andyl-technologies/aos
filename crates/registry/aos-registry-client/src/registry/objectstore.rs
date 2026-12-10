@@ -33,10 +33,10 @@ pub fn release_object_dir(version: &semver::Version) -> PathBuf {
 ///
 /// # Errors
 ///
-/// Returns an error when `oid` is not exactly 64 ASCII hex characters.
+/// Returns an error when `oid` is not exactly 64 lowercase hexadecimal characters.
 pub fn loose_object_path(oid: &str) -> Result<PathBuf> {
-    if oid.len() != 64 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("expected 64-character sha256 object id, got '{oid}'");
+    if !aos_core::digest::is_lower_hex_len(oid, 64) {
+        bail!("expected 64-character lowercase sha256 object id, got '{oid}'");
     }
     Ok(PathBuf::from(&oid[..2]).join(&oid[2..]))
 }
