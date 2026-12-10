@@ -3,89 +3,53 @@
 use super::*;
 
 pub(super) fn write_private_record<T: Serialize>(
-    directory: &Path,
+    _directory: &Path,
     destination: &Path,
     value: &T,
 ) -> Result<()> {
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary = destination.with_extension(format!("{}.{}.tmp", std::process::id(), sequence));
     let bytes = aos_core::json::to_vec(value)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .context("creating provider record temporary file")?;
-    let result = (|| -> Result<()> {
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&temporary, destination)?;
-        File::open(directory)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    aos_fs::write_atomic(
+        destination,
+        &bytes,
+        aos_fs::AtomicWriteOptions::new().mode(0o600),
+    )
+    .context("writing provider record atomically")
 }
 
 pub(super) fn read_private_record<T: for<'de> Deserialize<'de>>(
     path: &Path,
     label: &str,
 ) -> Result<Option<T>> {
-    let descriptor = match openat(
-        rustix::fs::CWD,
+    let max_bytes = usize::try_from(ABILITY_LIMITS_V1.max_document_bytes).unwrap_or(usize::MAX);
+    let Some(bytes) = aos_fs::read_regular_optional(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(descriptor) => descriptor,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("opening {label}")),
+        aos_fs::RegularReadOptions::nofollow(max_bytes).require_single_link(),
+    )
+    .map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile => anyhow::anyhow!("{label} is not a regular file"),
+        aos_fs::FsError::MultipleHardLinks { .. } => anyhow::anyhow!("{label} is hard-linked"),
+        aos_fs::FsError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("{label} exceeds the ability document bound")
+        }
+        other => anyhow::Error::new(other).context(format!("reading {label}")),
+    })?
+    else {
+        return Ok(None);
     };
-    let metadata = fstat(&descriptor).with_context(|| format!("inspecting {label}"))?;
-    ensure!(
-        rustix::fs::FileType::from_raw_mode(metadata.st_mode) == rustix::fs::FileType::RegularFile,
-        "{label} is not a regular file"
-    );
-    ensure!(metadata.st_nlink == 1, "{label} is hard-linked");
-
-    let mut bytes = Vec::new();
-    File::from(descriptor)
-        .take(ABILITY_LIMITS_V1.max_document_bytes + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading {label}"))?;
-    ensure!(
-        u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= ABILITY_LIMITS_V1.max_document_bytes,
-        "{label} exceeds the ability document bound"
-    );
     serde_json::from_slice(&bytes)
         .with_context(|| format!("decoding {label}"))
         .map(Some)
 }
 
 pub(super) fn sync_parent(path: &Path) -> Result<()> {
-    let parent = path.parent().context("storage path has no parent")?;
-    File::open(parent)
-        .context("opening storage parent for synchronization")?
-        .sync_all()
-        .context("synchronizing storage parent")
+    aos_fs::sync_parent(path).context("synchronizing storage parent")
 }
 
 pub(super) fn open_regular_nofollow(path: &Path) -> Result<File> {
-    let descriptor = openat(
-        rustix::fs::CWD,
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .context("opening filesystem entry file")?;
-    let metadata = fstat(&descriptor).context("inspecting filesystem entry file")?;
-    ensure!(
-        rustix::fs::FileType::from_raw_mode(metadata.st_mode) == rustix::fs::FileType::RegularFile,
-        "filesystem entry is not a regular file"
-    );
-    Ok(File::from(descriptor))
+    aos_fs::open_regular_nofollow(path, false).map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile => anyhow::anyhow!("filesystem entry is not a regular file"),
+        other => anyhow::Error::new(other).context("opening filesystem entry file"),
+    })
 }
 
 pub(super) fn inspect_regular_file_nofollow(

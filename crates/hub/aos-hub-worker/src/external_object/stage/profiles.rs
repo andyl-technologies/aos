@@ -4,7 +4,7 @@
 //! helper resolves no client coordinates and exposes no secrets/global history.
 //! Configuration remains a provider qualification prerequisite, not its proof.
 
-use std::{collections::BTreeSet, io};
+use std::collections::BTreeSet;
 
 use anyhow::{ensure, Result};
 use aos_hub_db::direct_upload::DirectExternalProfileSelector;
@@ -96,7 +96,7 @@ pub(crate) async fn resolve_external_profiles(
         };
         profile.validate()?;
         profiles.push(profile);
-        serde_json::to_writer(&mut ProfileSizeBudget(0), &profiles)
+        serde_json::to_writer(&mut aos_core::io::LimitedWriter::counting(64 * 1024), &profiles)
             .map_err(|_| anyhow::anyhow!("external profiles exceed reply bound"))?;
     }
     // All awaits, material parsing and profile hashing finish before this cheap
@@ -109,23 +109,4 @@ pub(crate) async fn resolve_external_profiles(
         "external binding expired during profile resolution"
     );
     Ok(profiles)
-}
-
-// Counts encoded bytes without allocating a complete public reply. The core
-// challenge encoder separately bounds its request/profile envelope before copy.
-struct ProfileSizeBudget(usize);
-
-impl io::Write for ProfileSizeBudget {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_add(bytes.len())
-            .filter(|size| *size <= 64 * 1024)
-            .ok_or_else(|| io::Error::other("external profiles exceed reply bound"))?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }

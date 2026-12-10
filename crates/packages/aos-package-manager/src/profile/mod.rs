@@ -283,22 +283,16 @@ impl Profile {
     /// Returns an error if the symlink cannot be created or renamed into
     /// place, or if `state.json` cannot be updated.
     pub fn switch_to(&self, generation: &Generation) -> Result<()> {
-        use std::os::unix::fs::symlink;
-
         let current = self.current_path();
         let target_name = format!("gen-{}", generation.number);
 
-        // Create a temp symlink next to `current`.
-        let tmp_path = self
-            .path
-            .join(format!(".current.tmp.{}", std::process::id()));
-        let _ = std::fs::remove_file(&tmp_path);
-
-        symlink(&target_name, &tmp_path)
-            .with_context(|| format!("creating temp symlink {}", tmp_path.display()))?;
-
-        std::fs::rename(&tmp_path, &current)
-            .with_context(|| format!("renaming {} -> {}", tmp_path.display(), current.display()))?;
+        aos_fs::atomic_symlink(
+            Path::new(&target_name),
+            &current,
+            aos_fs::OverwritePolicy::Replace,
+            aos_fs::Durability::Full,
+        )
+        .with_context(|| format!("switching {} -> {target_name}", current.display()))?;
 
         // Update state to reflect the new current generation.
         let mut state = self.state()?;

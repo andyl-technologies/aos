@@ -15,7 +15,6 @@
 //! through the staged lifecycle instead.
 
 use std::collections::BTreeSet;
-use std::io;
 
 use base64::Engine as _;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -164,10 +163,11 @@ impl DirectInlineBatch {
 /// # Errors
 /// Returns a value-free error for serialization failure or an oversized body.
 pub fn encode_direct_inline_control<T: Serialize>(value: &T) -> DirectUploadResult<Vec<u8>> {
-    let mut output = InlineWriter(Vec::new());
+    let mut output =
+        aos_core::io::LimitedWriter::new(Vec::new(), MAX_DIRECT_INLINE_CONTROL_BYTES as u64);
     serde_json::to_writer(&mut output, value)
         .map_err(|_| DirectUploadError("inline control encoding exceeds limit or is invalid"))?;
-    Ok(output.0)
+    Ok(output.into_inner())
 }
 
 /// Decodes a closed inline control after checking its raw size.
@@ -181,27 +181,6 @@ pub fn decode_direct_inline_control<T: DeserializeOwned>(bytes: &[u8]) -> Direct
         "inline control exceeds limit",
     )?;
     serde_json::from_slice(bytes).map_err(|_| DirectUploadError("invalid inline control"))
-}
-
-struct InlineWriter(Vec<u8>);
-
-impl io::Write for InlineWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self
-            .0
-            .len()
-            .checked_add(bytes.len())
-            .is_none_or(|length| length > MAX_DIRECT_INLINE_CONTROL_BYTES)
-        {
-            return Err(io::Error::other("inline control exceeds limit"));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 #[cfg(test)]

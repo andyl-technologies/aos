@@ -216,44 +216,20 @@ pub fn render_osv_report_bytes(findings: &[AdvisoryScanFinding]) -> Result<Vec<u
 // HTTP client safety and helpers.
 
 pub(super) fn validate_api_base_url(raw: &str, label: &str) -> Result<Url> {
-    let mut normalized = raw.trim().to_string();
-    if !normalized.ends_with('/') {
-        normalized.push('/');
-    }
-    let url = Url::parse(&normalized).with_context(|| format!("parsing {label} API URL"))?;
-    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
-    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
-        bail!("{label} API URL must use HTTPS (or loopback HTTP for local testing): {raw:?}");
-    }
-    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
-        bail!("{label} API URL must not include credentials or fragments");
-    }
-    Ok(url)
+    let normalized = aos_http::url::ensure_trailing_slash(raw.trim());
+    aos_http::url::validate_base_url(&normalized, true)
+        .with_context(|| format!("invalid {label} API URL"))
 }
 
 pub(super) fn build_api_client(base_url: &Url) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let same_origin = attempt.previous().first().is_none_or(|initial| {
-                initial.scheme() == attempt.url().scheme()
-                    && initial.host_str() == attempt.url().host_str()
-                    && initial.port_or_known_default() == attempt.url().port_or_known_default()
-            });
-            if attempt.previous().len() >= 3 || !same_origin {
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }));
-    if matches!(
-        base_url.host_str(),
-        Some("127.0.0.1" | "localhost" | "[::1]")
-    ) {
-        builder = builder.no_proxy();
+    let mut config = aos_http::client::HttpClientConfig::default()
+        .with_connect_timeout(CONNECT_TIMEOUT)
+        .with_timeout(Some(REQUEST_TIMEOUT))
+        .with_redirect_policy(aos_http::client::RedirectPolicy::SameOrigin { max_hops: 3 });
+    if aos_http::url::is_loopback_url(base_url) {
+        config = config.with_no_proxy(true);
     }
-    builder.build().context("constructing advisory HTTP client")
+    aos_http::client::build_client(&config).context("constructing advisory HTTP client")
 }
 
 pub(super) fn read_optional_token(env_name: &str) -> Result<Option<String>> {

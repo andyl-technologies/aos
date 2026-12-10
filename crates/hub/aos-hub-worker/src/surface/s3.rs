@@ -617,14 +617,8 @@ impl OriginFetch for WorkerOriginFetch {
 ///
 /// Returns `None` for an unsatisfiable (`bytes */TOTAL`) or malformed value.
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
-    let rest = value.trim().strip_prefix("bytes ")?;
-    let (range, total) = rest.split_once('/')?;
-    let (start, end) = range.split_once('-')?;
-    Some((
-        start.trim().parse().ok()?,
-        end.trim().parse().ok()?,
-        total.trim().parse().ok()?,
-    ))
+    let range = aos_core::net::parse_content_range(value)?;
+    Some((range.start, range.end, range.total?))
 }
 
 /// A [`SurfaceWriteProvider`] that writes every registry into one R2 bucket, or

@@ -34,53 +34,11 @@ pub(in crate::registry_ops) fn nix_command(program: &str) -> Result<Command> {
 ///
 /// Format: `/nix/store/{hash}-{name}-{version}`
 pub(in crate::registry_ops) fn parse_store_path(store_path: &str) -> (String, String) {
-    let basename = store_path.rsplit('/').next().unwrap_or(store_path);
-    // Skip the hash prefix (32 chars + dash).
-    let name_version = if basename.len() >= 33 {
-        &basename[33..]
-    } else {
-        basename
-    };
-
-    // Split into name and version. The version is the last segment that
-    // starts with a digit.
-    let parts: Vec<&str> = name_version.split('-').collect();
-    let mut name_parts = Vec::new();
-    let mut version_parts = Vec::new();
-    let mut in_version = false;
-
-    for part in &parts {
-        if !in_version
-            && part
-                .chars()
-                .next()
-                .map(|c| c.is_ascii_digit())
-                .unwrap_or(false)
-        {
-            in_version = true;
-        }
-        if in_version {
-            version_parts.push(*part);
-        } else {
-            name_parts.push(*part);
-        }
-    }
-
-    let name = if name_parts.is_empty() {
-        name_version.to_string()
-    } else {
-        name_parts.join("-")
-    };
-    let version = version_parts.join("-");
-
-    (
-        name,
-        if version.is_empty() {
-            "0.0.0".into()
-        } else {
-            version
-        },
-    )
+    let name_version = aos_core::store_path::split_entry_unvalidated(store_path)
+        .map(|(_, name)| name)
+        .unwrap_or_else(|| aos_core::store_path::basename(store_path));
+    let (name, version) = aos_core::store_path::split_name_version(name_version);
+    (name.to_string(), version.unwrap_or("0.0.0").to_string())
 }
 
 /// Get the first letter of a name for directory bucketing.
@@ -175,13 +133,9 @@ pub(in crate::registry_ops) fn local_deriver(
 
 /// Return the store directory portion of a Nix store path.
 pub(in crate::registry_ops) fn store_dir_from_store_path(path: &str) -> Option<&str> {
-    let (dir, name) = path.trim_end_matches('/').rsplit_once('/')?;
-    let (hash, _) = name.split_once('-')?;
-    if hash.len() == 32 && hash.chars().all(|ch| ch.is_ascii_alphanumeric()) {
-        Some(dir)
-    } else {
-        None
-    }
+    aos_core::store_path::StorePathRef::parse_any_dir(path.trim_end_matches('/'))
+        .ok()
+        .map(|parsed| parsed.store_dir)
 }
 
 /// Metadata returned by `nix-store --query` for a single store path.

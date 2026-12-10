@@ -1,10 +1,6 @@
 //! Bounded selected report reads and protected reviewer-key custody.
 
-use std::{
-    fs::File,
-    io::{Read, Write},
-    path::Path,
-};
+use std::{fs::File, io::Read, path::Path};
 
 use anyhow::{ensure, Result};
 use serde::de::DeserializeOwned;
@@ -17,38 +13,25 @@ const OBSERVATION_LIMIT: u64 = 64 * 1024 * 1024;
 const INSTALLED_FILE_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
 
 fn open_regular(path: &Path) -> Result<File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(
-            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-        );
-    }
-    let file = options
-        .open(path)
-        .map_err(|_| anyhow::anyhow!("review input cannot be opened"))?;
-    ensure!(
-        file.metadata()
-            .map_err(|_| anyhow::anyhow!("review input metadata unavailable"))?
-            .is_file(),
-        "review input must be a regular file"
-    );
-    Ok(file)
+    aos_fs::open_regular(path, aos_fs::OpenRegularOptions::nofollow()).map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile => anyhow::anyhow!("review input must be a regular file"),
+        _ => anyhow::anyhow!("review input cannot be opened"),
+    })
 }
 
 pub(super) fn read_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    open_regular(path)?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| anyhow::anyhow!("review input cannot be read"))?;
-    ensure!(
-        u64::try_from(bytes.len())? <= limit,
-        "review input exceeds its bound"
-    );
-    Ok(bytes)
+    let max_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+    aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(max_bytes)).map_err(|error| {
+        match error {
+            aos_fs::FsError::NotRegularFile => {
+                anyhow::anyhow!("review input must be a regular file")
+            }
+            aos_fs::FsError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("review input exceeds its bound")
+            }
+            _ => anyhow::anyhow!("review input cannot be read"),
+        }
+    })
 }
 
 pub(super) fn digest(bytes: &[u8]) -> String {
@@ -124,21 +107,13 @@ pub(super) fn public_key(bytes: &[u8]) -> Result<String> {
 }
 
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|_| anyhow::anyhow!("review output cannot be created"))?;
-    temporary
-        .write_all(bytes)
-        .map_err(|_| anyhow::anyhow!("review output cannot be written"))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|_| anyhow::anyhow!("review output cannot be synchronized"))?;
-    temporary
-        .persist_noclobber(path)
-        .map_err(|_| anyhow::anyhow!("review output already exists or cannot be installed"))?;
+    aos_fs::write_atomic(
+        path,
+        bytes,
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o600)
+            .overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .map_err(|_| anyhow::anyhow!("review output already exists or cannot be installed"))?;
     Ok(())
 }

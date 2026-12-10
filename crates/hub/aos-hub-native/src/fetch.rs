@@ -16,12 +16,13 @@
 //! registry *stale* (surface unreachable) rather than *failed* (surface
 //! invalid) when the underlying error is a fetch error.
 
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
+use aos_http::ssrf::ValidatingResolver;
 use async_trait::async_trait;
 
 // The pure SSRF/path guards moved to the runtime-agnostic core crate so the
@@ -110,44 +111,26 @@ fn local_fs_structural_error(message: impl Into<String>) -> anyhow::Error {
 /// Returns a [`FetchError`] when the declared length exceeds `cap`, the
 /// accumulated body exceeds `cap`, or a chunk read fails.
 pub async fn read_body_capped(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     cap: u64,
     what: &str,
 ) -> Result<Vec<u8>> {
-    let declared = response
-        .headers()
-        .get(reqwest::header::CONTENT_LENGTH)
-        .map(|value| {
-            value
-                .to_str()
-                .context("response Content-Length is not ASCII")?
-                .parse::<u64>()
-                .context("response Content-Length is not an integer")
+    aos_http::body::read_body_capped(response, cap)
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized {
+                limit,
+                declared: Some(declared),
+            } => fetch_err(format!("{what}: response is {declared} bytes (cap {limit})")),
+            aos_http::body::BodyReadError::Oversized {
+                limit,
+                declared: None,
+            } => fetch_err(format!("{what}: response exceeds the {limit}-byte cap")),
+            aos_http::body::BodyReadError::Transport(err) => {
+                fetch_err(format!("reading {what}: {err}"))
+            }
+            other => fetch_err(format!("{what}: {other}")),
         })
-        .transpose()
-        .map_err(|error| fetch_err(format!("{what}: {error:#}")))?
-        .or_else(|| response.content_length());
-    if let Some(declared) = declared
-        && declared > cap {
-            return Err(fetch_err(format!(
-                "{what}: response is {declared} bytes (cap {cap})"
-            )));
-        }
-    let mut body: Vec<u8> = Vec::new();
-    loop {
-        let chunk = response
-            .chunk()
-            .await
-            .map_err(|err| fetch_err(format!("reading {what}: {err}")))?;
-        let Some(chunk) = chunk else { break };
-        if body.len() as u64 + chunk.len() as u64 > cap {
-            return Err(fetch_err(format!(
-                "{what}: response exceeds the {cap}-byte cap"
-            )));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
 }
 
 /// Read a response body as UTF-8 text, rejecting anything past `cap` bytes.
@@ -207,75 +190,24 @@ pub async fn read_text_capped(response: reqwest::Response, cap: u64, what: &str)
 /// an IP. The `AOS_HUB_ALLOW_LOCAL_REMOTES` debug hatch
 /// relaxes both consistently.
 pub async fn hardened_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10))
+    let config = aos_http::client::HttpClientConfig::default()
+        .with_timeout(Some(Duration::from_secs(30)))
+        .with_connect_timeout(Duration::from_secs(10))
         // Environment-configured proxies would move the actual origin
         // connection outside this process and defeat connect-time DNS pinning.
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::new(ValidatingResolver))
-        .build()
-        .unwrap_or_else(|error| {
-            tracing::error!(%error, "hardened outbound HTTP client initialization failed");
-            // Continuing with reqwest's defaults would silently re-enable
-            // redirects and remove connect-time DNS-rebinding protection.
-            // This process cannot safely serve requests without that boundary.
-            std::process::abort()
-        })
-}
+        .with_no_proxy(true)
+        .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+        .with_dns_resolver(Arc::new(ValidatingResolver::with_allow_private(
+            url_guard::allow_local_remotes,
+        )));
 
-/// A reqwest DNS resolver that refuses to resolve a name to any
-/// local/internal address.
-///
-/// Installed on [`hardened_client`] so the SSRF address check runs at the
-/// moment of connection rather than only at the earlier, separate
-/// [`is_safe_remote_url`] resolve. Standard resolution is performed (the
-/// blocking `getaddrinfo` is run on a blocking thread), then every returned
-/// [`SocketAddr`] is checked with [`is_global_ip`]; if *any* address is
-/// local/internal the whole resolution fails, so a name that flips from a
-/// public answer at validation time to an internal answer at connect time
-/// (DNS rebinding) cannot be reached.
-///
-/// The test/dev escape hatch (`url_guard::allow_local_remotes`) relaxes the
-/// address check here exactly as it does in [`is_safe_remote_url`], so
-/// integration tests that point the client at `127.0.0.1` upstreams still
-/// connect when running in a debug build.
-struct ValidatingResolver;
-
-impl reqwest::dns::Resolve for ValidatingResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            // Port 0 is a placeholder: reqwest overrides it with the URL's
-            // port (or the scheme default) after resolution, so it does not
-            // affect which host we look up or the addresses we validate.
-            let lookup = tokio::task::spawn_blocking(move || {
-                (host.as_str(), 0u16)
-                    .to_socket_addrs()
-                    .map(|addrs| addrs.collect::<Vec<SocketAddr>>())
-                    .map_err(|err| format!("resolving '{host}': {err}"))
-            })
-            .await
-            .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> {
-                format!("DNS resolution task failed: {err}").into()
-            })?;
-
-            let addrs =
-                lookup.map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.into() })?;
-
-            if !url_guard::allow_local_remotes() {
-                let addresses = addrs.iter().map(|address| address.ip()).collect::<Vec<_>>();
-                url_guard::validate_resolved_addresses(&addresses).map_err(
-                    |error| -> Box<dyn std::error::Error + Send + Sync> {
-                        format!("refusing to connect: {error:#}").into()
-                    },
-                )?;
-            }
-
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
+    aos_http::client::build_client(&config).unwrap_or_else(|error| {
+        tracing::error!(%error, "hardened outbound HTTP client initialization failed");
+        // Continuing with reqwest's defaults would silently re-enable
+        // redirects and remove connect-time DNS-rebinding protection.
+        // This process cannot safely serve requests without that boundary.
+        std::process::abort()
+    })
 }
 
 /// Read access to a registry surface by relative path.

@@ -20,6 +20,7 @@ rust_library(
     package = PACKAGE,
     deps = [
         "//crates/artifacts/aos-nar:aos_nar",
+        "//crates/core/aos-http:aos_http",
         "//crates/nix/aos-nix:aos_nix",
         "//crates/packages/aos-build-api:aos_build_api",
         "//crates/transfer/aos-transfer:aos_transfer",

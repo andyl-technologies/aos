@@ -42,57 +42,24 @@ impl std::fmt::Display for HttpStatusError {
 impl std::error::Error for HttpStatusError {}
 
 /// Limits unsuccessful reads independently of the remote's response size.
-async fn bounded_error_body(mut response: reqwest::Response, maximum_bytes: Option<u64>) -> String {
-    let limit = maximum_bytes.unwrap_or(8192).min(8192) as usize;
-    let mut bytes = Vec::with_capacity(limit);
-    while bytes.len() < limit {
-        let chunk = match response.chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) | Err(_) => break,
-        };
-        let count = chunk.len().min(limit - bytes.len());
-        bytes.extend_from_slice(&chunk[..count]);
-    }
-
-    // Invalid UTF-8 can expand during decoding; keep the rendered diagnostic
-    // within the same byte bound without cutting through a UTF-8 sequence.
-    let mut body = String::from_utf8_lossy(&bytes).into_owned();
-    if body.len() > limit {
-        let mut end = limit;
-        while !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        body.truncate(end);
-    }
-    body
+async fn bounded_error_body(response: reqwest::Response, maximum_bytes: Option<u64>) -> String {
+    let limit = maximum_bytes.unwrap_or(8192).min(8192);
+    aos_http::body::read_error_body_capped(response, limit).await
 }
 
 async fn bounded_response_body(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     maximum_bytes: Option<u64>,
 ) -> Result<Vec<u8>> {
     let maximum = maximum_bytes.unwrap_or(u64::MAX);
-    if response
-        .content_length()
-        .is_some_and(|content_length| content_length > maximum)
-    {
-        anyhow::bail!("response exceeds the {maximum} byte limit");
-    }
-
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.context("reading response body")? {
-        let next = (bytes.len() as u64)
-            .checked_add(chunk.len() as u64)
-            .context("response body size overflow")?;
-        if next > maximum {
-            anyhow::bail!("response exceeds the {maximum} byte limit");
-        }
-        bytes
-            .try_reserve(chunk.len())
-            .context("reserving response body storage")?;
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    aos_http::body::read_body_capped(response, maximum)
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("response exceeds the {maximum} byte limit")
+            }
+            other => anyhow::Error::new(other).context("reading response body"),
+        })
 }
 
 /// HTTP/HTTPS protocol handler.
@@ -147,17 +114,17 @@ impl HttpProtocol {
         follow_redirects: bool,
     ) -> Result<Self> {
         let redirect_policy = if follow_redirects {
-            crate::http_client::RedirectPolicy::Follow
+            crate::http_client::RedirectPolicy::follow_default()
         } else {
             crate::http_client::RedirectPolicy::None
         };
-        let http_config = crate::http_client::HttpClientConfig::default()
-            .with_pool_config(config)
-            .with_redirect_policy(redirect_policy)
-            // Streamed downloads and long-lived cache transfers manage their own
-            // retry/timeout cadence; keep read_timeout unconstrained on the
-            // pooled transfer client to avoid aborting slow server streams.
-            .with_read_timeout(None);
+        let http_config =
+            crate::http_client::config_with_pool(crate::http_client::HttpClientConfig::default(), config)
+                .with_redirect_policy(redirect_policy)
+                // Streamed downloads and long-lived cache transfers manage their own
+                // retry/timeout cadence; keep read_timeout unconstrained on the
+                // pooled transfer client to avoid aborting slow server streams.
+                .with_read_timeout(None);
         let client = crate::http_client::build_client(&http_config)?;
         Ok(Self { client: Ok(client) })
     }
@@ -438,8 +405,7 @@ impl HttpProtocol {
         // Stream the response body.
         match &request.output {
             TransferOutput::Memory => {
-                let bytes = response
-                    .bytes()
+                let bytes = bounded_response_body(response, request.maximum_bytes)
                     .await
                     .with_context(|| format!("reading body from {}", request.url))?;
                 let bytes_transferred = bytes.len() as u64;
@@ -449,7 +415,7 @@ impl HttpProtocol {
                     headers: response_headers,
                     bytes_transferred,
                     content_length,
-                    body: Some(bytes.to_vec()),
+                    body: Some(bytes),
                     hash: None,
                     resumed,
                 })

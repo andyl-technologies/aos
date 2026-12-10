@@ -87,6 +87,22 @@ impl JsonLimits {
         validate_value(value, self, 1, &mut items, label)
     }
 
+    /// Validates encoded byte length and structural limits while parsing one
+    /// strict JSON value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `bytes` exceeds [`Self::max_bytes`], any
+    /// structural limit is exceeded, or the JSON is malformed, ambiguous, or
+    /// contains floating-point numbers.
+    pub fn parse_value(&self, bytes: &[u8], label: &str) -> Result<Value> {
+        if bytes.len() > self.max_bytes {
+            bail!("{label} exceeds the {} byte limit", self.max_bytes);
+        }
+
+        json::parse_json_bounded(bytes, self, label)
+    }
+
     /// Validates and decodes one strict JSON document.
     ///
     /// # Errors
@@ -97,11 +113,7 @@ impl JsonLimits {
     where
         T: DeserializeOwned,
     {
-        if bytes.len() > self.max_bytes {
-            bail!("{label} exceeds the {} byte limit", self.max_bytes);
-        }
-
-        let value = json::parse_json_bounded(bytes, self, label)?;
+        let value = self.parse_value(bytes, label)?;
         serde_json::from_value(value)
             .map_err(|error| anyhow::anyhow!("invalid {label} schema: {error}"))
     }

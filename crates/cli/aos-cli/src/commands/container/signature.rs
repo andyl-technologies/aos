@@ -1,9 +1,8 @@
 //! Offline OCI container release signature preparation and finalization.
 
-use std::fs::{self, File};
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use aos_cli_ui::output::Printer;
 use aos_oci_types::{ContainerRelease, ContainerSignatureInput, Sha256Digest};
 use serde_json::json;
@@ -69,20 +68,7 @@ pub(super) fn finalize_signature(
 
 
 pub(super) fn read_release_sidecar(path: &Path) -> Result<Vec<u8>> {
-    let metadata = fs::metadata(path)
-        .with_context(|| format!("reading signed release sidecar metadata {}", path.display()))?;
-    ensure!(metadata.is_file(), "signed release sidecar is not a file");
-    ensure!(
-        metadata.len() <= 4 * 1024 * 1024,
-        "signed release sidecar exceeds the 4 MiB limit"
-    );
-    let bytes = fs::read(path)
-        .with_context(|| format!("reading signed release sidecar {}", path.display()))?;
-    ensure!(
-        bytes.len() <= 4 * 1024 * 1024,
-        "signed release sidecar grew beyond the 4 MiB limit"
-    );
-    Ok(bytes)
+    read_bounded_json_file_with_limit(path, "signed release sidecar", 4 * 1024 * 1024)
 }
 
 pub(super) fn validate_signature_input(path: &Path, release: &ContainerRelease) -> Result<()> {
@@ -103,23 +89,16 @@ pub(super) fn read_bounded_json_file_with_limit(
     label: &str,
     maximum_bytes: u64,
 ) -> Result<Vec<u8>> {
-    use std::io::Read as _;
-    let metadata = fs::metadata(path)
-        .with_context(|| format!("reading {label} metadata {}", path.display()))?;
-    ensure!(metadata.is_file(), "{label} is not a file");
-    ensure!(
-        metadata.len() <= maximum_bytes,
-        "{label} exceeds the {maximum_bytes}-byte limit"
-    );
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(maximum_bytes + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading {label} {}", path.display()))?;
-    ensure!(
-        u64::try_from(bytes.len())? <= maximum_bytes,
-        "{label} grew beyond the {maximum_bytes}-byte limit"
-    );
-    Ok(bytes)
+    let max_bytes = usize::try_from(maximum_bytes).unwrap_or(usize::MAX);
+    aos_fs::read_regular(path, aos_fs::RegularReadOptions::follow(max_bytes)).map_err(|error| {
+        match error {
+            aos_fs::FsError::NotRegularFile => anyhow::anyhow!("{label} is not a file"),
+            aos_fs::FsError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("{label} exceeds the {maximum_bytes}-byte limit")
+            }
+            other => anyhow::Error::new(other)
+                .context(format!("reading {label} {}", path.display())),
+        }
+    })
 }
 

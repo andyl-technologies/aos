@@ -17,6 +17,7 @@ PACKAGE = aos_rust_package(
 COMMON_DEPS = [
     "//crates/activation/aos-activation:aos_activation",
     "//crates/core/aos-core:aos_core",
+    "//crates/core/aos-fs:aos_fs",
     "//crates/linux/aos-systemd-client:aos_systemd_client",
     "//crates/modules/aos-module-format:aos_module_format",
     "//crates/nix/aos-nix:aos_nix",

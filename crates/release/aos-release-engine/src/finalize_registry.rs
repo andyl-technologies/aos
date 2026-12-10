@@ -371,12 +371,9 @@ fn signer_requirement<'a>(
 }
 
 fn read_key_spec(spec: &str, role: &str) -> Result<(String, String)> {
-    let (key_id, path) = spec
-        .split_once('=')
-        .with_context(|| format!("{role} key must use KEY_ID=PATH"))?;
-    if key_id.is_empty() || path.is_empty() {
-        bail!("{role} key must use nonempty KEY_ID=PATH");
-    }
+    let parsed = aos_crypto::key_spec::parse_key_spec(spec)
+        .with_context(|| format!("{role} key must use nonempty KEY_ID=PATH"))?;
+    let (key_id, path) = (parsed.key_id, parsed.path);
     let bytes = capture::control_file(Path::new(path), &format!("{role} public key"))?;
     let trust_line = std::str::from_utf8(&bytes)
         .with_context(|| format!("{role} public key is not UTF-8"))?
@@ -402,13 +399,8 @@ struct ReleaseRegistrySigner<'a> {
 
 impl ReleaseRegistrySigner<'_> {
     fn fresh_nonce(&mut self) -> Result<String> {
-        for _ in 0..8 {
-            let nonce = hex::encode(rand::random::<[u8; 32]>());
-            if self.seen_nonces.insert(nonce.clone()) {
-                return Ok(nonce);
-            }
-        }
-        bail!("could not allocate a unique registry signer nonce")
+        aos_crypto::nonce::try_unique_random_hex::<32>(&mut self.seen_nonces)
+            .context("could not allocate a unique registry signer nonce")
     }
 
     fn request(

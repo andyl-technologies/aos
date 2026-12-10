@@ -1,5 +1,7 @@
 //! Incremental source verification under actual frame and byte bounds.
 
+use sha2::{Digest as _, Sha256};
+
 use super::*;
 
 fn nar(encoded: &[u8], plain: &[u8]) -> MirrorVerification {

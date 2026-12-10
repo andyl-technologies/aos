@@ -10,7 +10,6 @@
 //! ```
 
 use anyhow::{ensure, Result};
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use super::{MirrorAcceptanceArtifact, MirrorAcceptanceExecution};
@@ -260,22 +259,15 @@ impl MirrorLiveAcceptanceArtifact {
         mirror.verify(public_hex, now)?;
         self.validate_unsigned(mirror, now)?;
         ensure!(
-            self.execution == MirrorAcceptanceExecution::Hosted
-                && valid_direct_digest(public_hex)
-                && self.signature.len() == 128
-                && self
-                    .signature
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            self.execution == MirrorAcceptanceExecution::Hosted,
             "controlled or foreign live review cannot authorize production"
         );
-        let public: [u8; 32] = hex::decode(public_hex)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("live reviewer key malformed"))?;
-        let signature = Signature::from_slice(&hex::decode(&self.signature)?)?;
-        VerifyingKey::from_bytes(&public)?
-            .verify_strict(&self.signing_bytes()?, &signature)
-            .map_err(|_| anyhow::anyhow!("live review signature invalid"))?;
+        aos_crypto::ed25519::verify_strict_hex(
+            public_hex,
+            &self.signing_bytes()?,
+            &self.signature,
+        )
+        .map_err(|_| anyhow::anyhow!("live review signature invalid"))?;
         Ok(())
     }
 }

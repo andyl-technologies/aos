@@ -13,7 +13,6 @@
 //! ```
 
 use anyhow::{ensure, Result};
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::direct_upload::DirectPrivateStagePolicyRef;
@@ -432,18 +431,15 @@ impl ExternalOciAcceptance {
                 && self.deployment_id == deployment
                 && self.source_digest == source
                 && self.script_version == script
-                && &self.profile == profile
-                && digest_string(trusted_public_hex)
-                && self.signature.len() == 128,
+                && &self.profile == profile,
             "external OCI acceptance purpose/runtime/profile differs"
         );
-        let public: [u8; 32] = hex::decode(trusted_public_hex)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("external OCI reviewer key malformed"))?;
-        let signature = Signature::from_slice(&hex::decode(&self.signature)?)?;
-        VerifyingKey::from_bytes(&public)?
-            .verify_strict(&self.signing_bytes()?, &signature)
-            .map_err(|_| anyhow::anyhow!("external OCI acceptance signature invalid"))
+        aos_crypto::ed25519::verify_strict_hex(
+            trusted_public_hex,
+            &self.signing_bytes()?,
+            &self.signature,
+        )
+        .map_err(|_| anyhow::anyhow!("external OCI acceptance signature invalid"))
     }
 
     /// Rechecks the immutable review cutoff after any asynchronous capacity wait.

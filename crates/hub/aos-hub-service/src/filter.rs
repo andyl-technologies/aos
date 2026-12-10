@@ -596,40 +596,7 @@ fn matches_ordering(op: Op, ordering: std::cmp::Ordering) -> bool {
 /// (optionally `b`, `ib`, e.g. `10MB`, `512KiB`). Decimal and binary suffixes
 /// are treated identically (powers of 1024), which is adequate for a filter.
 fn parse_size(value: &str) -> Option<u64> {
-    let trimmed = value.trim();
-    let digits_end = trimmed
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(trimmed.len());
-    let (number, suffix) = trimmed.split_at(digits_end);
-    let multiplier: u128 = match suffix.trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1024,
-        "m" | "mb" | "mib" => 1024 * 1024,
-        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
-        "t" | "tb" | "tib" => 1024 * 1024 * 1024 * 1024,
-        _ => return None,
-    };
-    let (whole_str, frac_str) = match number.split_once('.') {
-        Some((whole, frac)) if !frac.contains('.') => (whole, frac),
-        Some(_) => return None,
-        None => (number, ""),
-    };
-    if whole_str.is_empty() && frac_str.is_empty() {
-        return None;
-    }
-    let whole: u128 = if whole_str.is_empty() {
-        0
-    } else {
-        whole_str.parse().ok()?
-    };
-    let mut total = whole.checked_mul(multiplier)?;
-    if !frac_str.is_empty() {
-        let capped = &frac_str[..frac_str.len().min(9)];
-        let frac: u128 = capped.parse().ok()?;
-        let denom = 10_u128.pow(u32::try_from(capped.len()).ok()?);
-        total = total.checked_add(frac.checked_mul(multiplier)? / denom)?;
-    }
-    u64::try_from(total).ok()
+    aos_core::fmt::parse_bytes(value, aos_core::fmt::SizeUnitPolicy::BinaryAll).ok()
 }
 
 #[cfg(test)]

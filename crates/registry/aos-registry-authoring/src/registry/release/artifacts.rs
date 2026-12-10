@@ -202,12 +202,16 @@ fn install_immutable(source: &Path, destination: &Path, staging: &Path) -> Resul
         }
         return Ok(());
     }
-    let temporary = tempfile::NamedTempFile::new_in(staging)?;
-    fs::copy(source, temporary.path())?;
-    temporary.as_file().sync_all()?;
-    temporary.persist_noclobber(destination)?;
-    if let Some(parent) = destination.parent() {
-        File::open(parent)?.sync_all()?;
-    }
+    let mut staged = aos_fs::StagedFile::new_in(
+        staging,
+        destination,
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )?;
+    let mut reader = File::open(source)?;
+    std::io::copy(&mut reader, staged.as_file_mut())?;
+    staged.persist(
+        aos_fs::OverwritePolicy::FailIfExists,
+        aos_fs::Durability::Full,
+    )?;
     Ok(())
 }

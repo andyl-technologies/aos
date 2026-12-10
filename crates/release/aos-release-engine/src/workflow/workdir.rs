@@ -648,14 +648,13 @@ impl WorkDir {
     /// Points `journal.jsonl` at the latest journal.
     fn refresh_journal_link(&self, relative: &str) -> Result<()> {
         let link = self.join(JOURNAL_LINK);
-        let temporary = self.join(format!(".{JOURNAL_LINK}.tmp"));
-        if temporary.symlink_metadata().is_ok() {
-            fs::remove_file(&temporary)?;
-        }
-        std::os::unix::fs::symlink(relative, &temporary)
-            .with_context(|| format!("linking {JOURNAL_LINK} to {relative}"))?;
-        fs::rename(&temporary, &link).with_context(|| format!("installing {}", link.display()))?;
-        Ok(())
+        aos_fs::atomic_symlink(
+            Path::new(relative),
+            &link,
+            aos_fs::OverwritePolicy::Replace,
+            aos_fs::Durability::Full,
+        )
+        .with_context(|| format!("installing {}", link.display()))
     }
 
     /// Returns every journal a leaf command or abort operation may have written.

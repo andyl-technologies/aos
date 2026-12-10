@@ -114,14 +114,16 @@ pub(super) async fn run(selection_fd: u32, credentials_fd: u32, output: &Path) -
     let credentials: Credentials = serde_json::from_slice(&credential_bytes)
         .map_err(|_| anyhow::anyhow!("credential descriptor schema differs"))?;
     credentials.validate()?;
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .retry(reqwest::retry::never())
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|_| anyhow::anyhow!("verified HTTPS client unavailable"))?;
+    let client = aos_http::client::build_client(
+        &aos_http::client::HttpClientConfig::default()
+            .with_https_only(true)
+            .with_no_proxy(true)
+            .with_disable_reqwest_retry(true)
+            .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+            .with_connect_timeout(std::time::Duration::from_secs(10))
+            .with_read_timeout(None),
+    )
+    .map_err(|_| anyhow::anyhow!("verified HTTPS client unavailable"))?;
     let requests = transport::requests(
         &selection,
         &credentials,

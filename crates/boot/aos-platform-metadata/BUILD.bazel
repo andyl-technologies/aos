@@ -28,6 +28,7 @@ rust_library(
         "//crates/activation/aos-activation:aos_activation",
         "//crates/boot/aos-storage-layout:aos_storage_layout",
         "//crates/core/aos-core:aos_core",
+        "//crates/core/aos-fs:aos_fs",
         "//crates/core/aos-sshsig:aos_sshsig",
         "//crates/modules/aos-module-format:aos_module_format",
         "//crates/nix/aos-nix:aos_nix",

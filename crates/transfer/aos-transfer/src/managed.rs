@@ -545,11 +545,20 @@ async fn read_checkpoint(path: &Path) -> Result<Option<DownloadCheckpoint>> {
 
 /// Atomically writes one checkpoint beside its partial file.
 async fn write_checkpoint(path: &Path, checkpoint: &DownloadCheckpoint) -> Result<()> {
-    let temporary = sibling_path(path, ".tmp")?;
+    let target = path.to_path_buf();
     let bytes = serde_json::to_vec(checkpoint)?;
-    tokio::fs::write(&temporary, bytes).await?;
-    tokio::fs::rename(&temporary, path).await?;
-    Ok(())
+    tokio::task::spawn_blocking(move || {
+        aos_fs::write_atomic(
+            &target,
+            &bytes,
+            aos_fs::AtomicWriteOptions::new()
+                .mode(0o600)
+                .durability(aos_fs::Durability::None),
+        )
+    })
+    .await
+    .context("joining transfer checkpoint write task")?
+    .with_context(|| format!("writing transfer checkpoint {}", path.display()))
 }
 
 /// Removes both sides of a partial/checkpoint pair.

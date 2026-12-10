@@ -1,9 +1,8 @@
 //! Bounded private evidence custody, installed byte hashing and new outputs.
 
 use std::{
-    fs::File,
-    io::{Read, Write},
-    path::{Component, Path},
+    io::Read,
+    path::Path,
     process::{Command, Stdio},
 };
 
@@ -192,88 +191,19 @@ pub(crate) fn public_key(bytes: &[u8]) -> Result<String> {
 // Open every ancestor without following links; a root sticky /tmp is allowed,
 // while the final parent must be owner-private and is retained by descriptor.
 fn output_parent(path: &Path) -> Result<(std::os::fd::OwnedFd, &std::ffi::OsStr)> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("OCI output has no filename"))?;
-    let flags = rustix::fs::OFlags::RDONLY
-        | rustix::fs::OFlags::DIRECTORY
-        | rustix::fs::OFlags::CLOEXEC
-        | rustix::fs::OFlags::NOFOLLOW;
-    let mut descriptor = rustix::fs::openat(
-        rustix::fs::CWD,
-        if parent.is_absolute() {
-            Path::new("/")
-        } else {
-            Path::new(".")
-        },
-        flags,
-        rustix::fs::Mode::empty(),
-    )?;
-    let inspect = |fd: &std::os::fd::OwnedFd, final_parent: bool| -> Result<()> {
-        let metadata = rustix::fs::fstat(fd)?;
-        let mode = metadata.st_mode;
-        ensure!(
-            (metadata.st_uid == 0 || metadata.st_uid == rustix::process::geteuid().as_raw())
-                && if final_parent {
-                    mode & 0o077 == 0
-                } else {
-                    mode & 0o022 == 0 || metadata.st_uid == 0 && mode & 0o1000 != 0
-                },
-            "OCI output ancestor custody differs"
-        );
-        Ok(())
-    };
-    inspect(&descriptor, false)?;
-    for component in parent.components() {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(part) => {
-                descriptor =
-                    rustix::fs::openat(&descriptor, part, flags, rustix::fs::Mode::empty())?;
-                inspect(&descriptor, false)?;
-            }
-            _ => anyhow::bail!("OCI output path traversal differs"),
-        }
-    }
-    inspect(&descriptor, true)?;
-    Ok((descriptor, name))
+    aos_fs::open_private_parent(path, aos_fs::CustodyPolicy::system_or_user_private())
+        .map_err(|error| anyhow::Error::new(error).context("OCI output ancestor custody differs"))
 }
 
 pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let (parent, name) = output_parent(path)?;
-    let temporary = format!(".oci-review-{}.tmp", uuid::Uuid::new_v4().simple());
-    let descriptor = rustix::fs::openat(
+    aos_fs::write_atomic_at(
         &parent,
-        &temporary,
-        rustix::fs::OFlags::WRONLY
-            | rustix::fs::OFlags::CREATE
-            | rustix::fs::OFlags::EXCL
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-    )?;
-    let mut file = File::from(descriptor);
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        rustix::fs::renameat_with(
-            &parent,
-            &temporary,
-            &parent,
-            name,
-            rustix::fs::RenameFlags::NOREPLACE,
-        )?;
-        rustix::fs::fsync(&parent)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = rustix::fs::unlinkat(&parent, &temporary, rustix::fs::AtFlags::empty());
-    }
-    result.map_err(|_: anyhow::Error| {
-        anyhow::anyhow!("OCI output already exists or custody/write failed")
-    })
+        name,
+        bytes,
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o600)
+            .overwrite(aos_fs::OverwritePolicy::FailIfExists),
+    )
+    .map_err(|_| anyhow::anyhow!("OCI output already exists or custody/write failed"))
 }

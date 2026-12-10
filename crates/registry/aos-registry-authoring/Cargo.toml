@@ -15,6 +15,7 @@ ssh-key.workspace = true
 rayon.workspace = true
 aos-core = { workspace = true }
 aos-fs = { workspace = true }
+aos-http = { workspace = true }
 aos-registry-client = { workspace = true, features = ["signing"] }
 aos-deployment-format.workspace = true
 aos-deployment.workspace = true

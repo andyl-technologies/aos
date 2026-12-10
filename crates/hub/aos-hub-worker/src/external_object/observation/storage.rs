@@ -1,7 +1,6 @@
 //! Actual addressed DO transactions for compact observation slots and receipts.
 
 use anyhow::{ensure, Result};
-use rand::TryRngCore as _;
 use worker::{Method, Request as HttpRequest, Response, Storage};
 
 use super::super::{
@@ -96,16 +95,14 @@ impl ExternalObjectGuard {
                     return Ok(Reply::Historical { receipt });
                 }
                 stage::verify_observable_destination(&self.env, &storage, &prior, &config).await?;
-                let mut nonce = [0_u8; 32];
-                rand::rngs::OsRng
-                    .try_fill_bytes(&mut nonce)
+                let nonce = aos_crypto::nonce::try_random_hex_fixed::<32>()
                     .map_err(|_| anyhow::anyhow!("observation randomness unavailable"))?;
                 let (next, turn) = state::begin(
                     &prior,
                     &config,
                     intent.clone(),
                     lease.as_bytes(),
-                    hex::encode(nonce),
+                    nonce,
                     config.clock(),
                 )?;
                 commit(

@@ -21,7 +21,6 @@ use aos_hub_db::storage_authority::lease::LeaseEffect;
 use aos_hub_db::storage_work::StorageWorkKey;
 use base64::Engine as _;
 use md5::Digest as _;
-use rand::TryRngCore as _;
 use worker::{Env, Headers, Method, Request, RequestInit, Response};
 
 use super::super::{
@@ -431,11 +430,9 @@ pub(super) async fn effect<R: 'static>(
     )?;
     journal.retain_floor(validated.next_floor).await?;
     provider.current()?;
-    let mut random = [0_u8; 32];
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut random)
+    let nonce = aos_crypto::nonce::try_random_hex_fixed::<32>()
         .map_err(|_| anyhow::anyhow!("OCI dispatch randomness unavailable"))?;
-    journal.begin(effect, hex::encode(random)).await?;
+    journal.begin(effect, nonce).await?;
     let object = provider.object.clone();
     let cohort = provider.profile.write_cohort.clone();
     let floor = journal.head.floor.clone();

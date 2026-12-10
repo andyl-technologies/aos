@@ -13,8 +13,6 @@ use aos_release_format::artifact::{
 use aos_release_format::build::BuildReportV1;
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::signing::TrustedEd25519Key;
-use base64::Engine as _;
-use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
 
 use super::{ArtifactAttributes, PayloadBuilder};
 
@@ -351,12 +349,9 @@ fn verify_signature(info: &NarInfo, key: &TrustedEd25519Key) -> Result<()> {
     if key_id != key.key_id || encoded.contains(':') {
         bail!("narinfo signature key differs from the release plan");
     }
-    let signature_bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .context("decoding narinfo signature")?;
-    let signature = Signature::from_slice(&signature_bytes)
-        .context("narinfo signature is not an Ed25519 signature")?;
-    let public_key = VerifyingKey::from_bytes(&key.public_key)
+    let signature = aos_crypto::ed25519::parse_signature_base64(encoded)
+        .context("decoding narinfo Ed25519 signature")?;
+    let public_key = aos_crypto::ed25519::parse_verifying_key_bytes(&key.public_key)
         .context("cache public key is not a valid Ed25519 key")?;
     let store = Path::new(&info.store_path)
         .parent()
@@ -373,8 +368,7 @@ fn verify_signature(info: &NarInfo, key: &TrustedEd25519Key) -> Result<()> {
         i64::try_from(info.nar_size)?,
         &references,
     );
-    public_key
-        .verify(fingerprint.as_bytes(), &signature)
+    aos_crypto::ed25519::verify_strict(&public_key, fingerprint.as_bytes(), &signature)
         .context("narinfo signature verification failed")
 }
 
@@ -456,6 +450,7 @@ mod tests {
     use std::io::Write as _;
 
     use aos_release_format::build::BUILD_REPORT_V1;
+    use base64::Engine as _;
 
     use super::*;
 

@@ -733,9 +733,7 @@ fn dsse_pae(payload: &[u8]) -> Vec<u8> {
 }
 
 fn read_regular_bounded(path: &Path, label: &str, limit: usize) -> Result<Vec<u8>> {
-    let mut file = aos_fs::open_regular_nofollow(path, false)
-        .with_context(|| format!("opening {label} {}", path.display()))?;
-    aos_fs::read_bounded(&mut file, limit)
+    aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(limit))
         .with_context(|| format!("reading {label} {}", path.display()))
 }
 

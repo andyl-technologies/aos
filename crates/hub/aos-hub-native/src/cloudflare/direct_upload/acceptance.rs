@@ -59,16 +59,8 @@ impl HybridDirectUploadTrustConfig {
     }
 
     pub(in crate::cloudflare) fn validate_public_key(&self) -> Result<()> {
-        ensure!(
-            aos_hub_db::direct_upload::valid_direct_digest(&self.public_key),
-            "direct acceptance verifier invalid"
-        );
-        let public: [u8; 32] = hex::decode(&self.public_key)
-            .ok()
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or_else(|| anyhow::anyhow!("direct acceptance verifier malformed"))?;
-        ed25519_dalek::VerifyingKey::from_bytes(&public)
-            .map_err(|_| anyhow::anyhow!("direct acceptance verifier malformed"))?;
+        aos_crypto::ed25519::parse_verifying_key_hex(&self.public_key)
+            .map_err(|_| anyhow::anyhow!("direct acceptance verifier invalid"))?;
         Ok(())
     }
 

@@ -12,9 +12,7 @@ mod unit;
 pub use unit::render_resource_groups;
 mod watchdog;
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
 use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -48,15 +46,10 @@ pub async fn execute(
     );
 
     private_directory(Path::new(STATE_ROOT))?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(Path::new(STATE_ROOT).join(".lock"))?;
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+    let _lock = aos_fs::FileLock::open_private(
+        &Path::new(STATE_ROOT).join(".lock"),
+        aos_fs::LockMode::Exclusive,
+    )?;
 
     let result = match (ability.as_str(), operation.as_str()) {
         ("credential", "deliver") => credential::execute(invocation, action, creds),
@@ -130,48 +123,36 @@ fn reject_symlink_ancestors(path: &Path) -> Result<()> {
 
 fn read_regular(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     reject_symlink_ancestors(path)?;
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("cannot open owned regular file"),
-    };
-    ensure!(file.metadata()?.is_file(), "resource is not a regular file");
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(limit + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= limit, "resource exceeds byte limit");
-    Ok(Some(bytes))
+    let max_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+    aos_fs::read_regular_optional(path, aos_fs::RegularReadOptions::nofollow(max_bytes)).map_err(
+        |error| match error {
+            aos_fs::FsError::NotRegularFile => anyhow::anyhow!("resource is not a regular file"),
+            aos_fs::FsError::ExceedsLimit { .. } => anyhow::anyhow!("resource exceeds byte limit"),
+            other => anyhow::Error::new(other).context("cannot open owned regular file"),
+        },
+    )
 }
 
 fn private_directory(path: &Path) -> Result<()> {
-    reject_symlink_ancestors(path)?;
-    fs::create_dir_all(path)?;
-    let metadata = fs::symlink_metadata(path)?;
+    let fd = aos_fs::open_private_dir(
+        path,
+        aos_fs::CustodyPolicy::system_or_user_private()
+            .require_absolute(true)
+            .create_missing(true)
+            .enforce_leaf_mode(true),
+    )
+    .context("ensuring root-private state directory")?;
     ensure!(
-        metadata.is_dir() && !metadata.file_type().is_symlink() && metadata.uid() == 0,
+        rustix::fs::fstat(&fd)?.st_uid == 0,
         "private state directory is not owned by root"
     );
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     reject_symlink_ancestors(path)?;
-    let parent = path.parent().context("resource has no parent")?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    aos_fs::write_atomic(path, bytes, aos_fs::AtomicWriteOptions::new().mode(mode))
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 fn state_path(invocation: &Invocation, kind: &str) -> std::path::PathBuf {

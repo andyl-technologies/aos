@@ -500,14 +500,14 @@ pub(super) fn validate_registry_identity(value: &str) -> Result<()> {
 }
 
 pub(super) fn require_git_oid(value: &str) -> Result<()> {
-    if value.len() != 64 || !value.bytes().all(is_lower_hex) {
+    if !aos_core::digest::is_lower_hex_len(value, 64) {
         bail!("canonical registry base commit must be a lowercase SHA-256 Git oid");
     }
     Ok(())
 }
 
 pub(super) const fn is_lower_hex(byte: u8) -> bool {
-    byte.is_ascii_digit() || (byte >= b'a' && byte <= b'f')
+    aos_core::digest::is_lower_hex_byte(byte)
 }
 
 pub(super) const fn is_identifier_byte(byte: u8) -> bool {

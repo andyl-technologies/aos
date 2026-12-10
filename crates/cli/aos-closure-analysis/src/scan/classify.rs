@@ -141,11 +141,7 @@ impl RefLocus {
 /// assert_eq!(name, "jq-1.7");
 /// ```
 pub fn split_store_path(path: &str) -> Option<(&str, &str)> {
-    let base = path.rsplit('/').next().unwrap_or(path);
-    if base.len() < 33 || base.as_bytes().get(32) != Some(&b'-') {
-        return None;
-    }
-    Some((&base[..32], &base[33..]))
+    aos_core::store_path::split_entry_unvalidated(path)
 }
 
 /// Returns the 32-character store hash of `path`, if present.
@@ -160,7 +156,7 @@ pub fn store_hash(path: &str) -> Option<&str> {
 pub fn store_name(path: &str) -> &str {
     split_store_path(path)
         .map(|(_, n)| n)
-        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
+        .unwrap_or_else(|| aos_core::store_path::basename(path))
 }
 
 /// Classifies a file by its store-relative path and a small content

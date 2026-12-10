@@ -74,14 +74,11 @@ fn build_request(
     inspection: Option<super::super::inspection::selection::Selection>,
     operation: Operation,
 ) -> Result<source_protocol::Request> {
-    use rand::TryRngCore as _;
-    let mut nonce = [0_u8; 32];
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut nonce)
+    let nonce = aos_crypto::nonce::try_random_hex_fixed::<32>()
         .map_err(|_| anyhow::anyhow!("protected source correlation unavailable"))?;
     let value = source_protocol::Request {
         domain: source_protocol::DOMAIN.into(),
-        nonce: hex::encode(nonce),
+        nonce,
         profile_digest,
         expires_at: LeaseInteger::new(plan.expires_at)?,
         scope,

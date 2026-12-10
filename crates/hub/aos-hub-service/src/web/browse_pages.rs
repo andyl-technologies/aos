@@ -290,8 +290,9 @@ impl RegistrySetup {
 
 /// The store hash of a store path: the basename text before the first `-`.
 fn store_hash(store_path: &str) -> Option<&str> {
-    let basename = store_path.rsplit('/').next().unwrap_or(store_path);
-    basename.split_once('-').map(|(hash, _)| hash)
+    aos_core::store_path::basename(store_path)
+        .split_once('-')
+        .map(|(hash, _)| hash)
 }
 
 /// Parse a partition bucket from user input: decimal first, then hex

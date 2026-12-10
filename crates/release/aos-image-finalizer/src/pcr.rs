@@ -387,18 +387,8 @@ fn ready_pcr11(calculation: &CalculationDocument) -> Result<Sha256Digest> {
 }
 
 fn decode_hex_32(value: &str) -> Result<[u8; 32]> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        bail!("PCR policy digest must be 64 lowercase hexadecimal digits");
-    }
-    let mut decoded = [0_u8; 32];
-    for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        decoded[index] = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
-    }
-    Ok(decoded)
+    aos_core::digest::decode_lower_hex_array::<32>(value)
+        .map_err(|_| anyhow::anyhow!("PCR policy digest must be 64 lowercase hexadecimal digits"))
 }
 
 fn path_text(path: &Path) -> Result<&str> {

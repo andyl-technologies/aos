@@ -9,7 +9,6 @@ use std::io::{Cursor, Write};
 use anyhow::{ensure, Context as _, Result};
 use aos_hub_db::mirror_work::MirrorVerification;
 use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
-use sha2::{Digest as _, Sha256};
 
 #[cfg(test)]
 mod tests;
@@ -20,48 +19,37 @@ const MAX_PENDING: usize = MAX_BLOCK + 32;
 const INPUT_SLICE: usize = 64 * 1024;
 
 struct MeasuredHash {
-    hash: Sha256,
-    bytes: u64,
-    maximum: u64,
+    inner: aos_core::io::LimitedWriter<aos_core::io::Sha256Writer<std::io::Sink>>,
 }
 
 impl MeasuredHash {
     fn new(maximum: u64) -> Self {
         Self {
-            hash: Sha256::new(),
-            bytes: 0,
-            maximum,
+            inner: aos_core::io::LimitedWriter::new(aos_core::io::Sha256Writer::sink(), maximum),
         }
     }
 
     fn update(&mut self, bytes: &[u8]) -> Result<()> {
-        let next = self
-            .bytes
-            .checked_add(bytes.len() as u64)
-            .context("mirror hash byte count overflowed")?;
-        ensure!(
-            next <= self.maximum,
-            "mirror source exceeds its original byte bound"
-        );
-        self.hash.update(bytes);
-        self.bytes = next;
-        Ok(())
+        self.inner
+            .write_all(bytes)
+            .map_err(|_| anyhow::anyhow!("mirror source exceeds its original byte bound"))
     }
 
     fn finish(self) -> (u64, String) {
-        (self.bytes, hex::encode(self.hash.finalize()))
+        let (_, digest, bytes) = self.inner.into_inner().finalize();
+        (bytes, digest.hex())
     }
 }
 
 impl Write for MeasuredHash {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.update(bytes)
-            .map_err(|_| std::io::Error::other("mirror decoded bytes exceed original bound"))?;
-        Ok(bytes.len())
+        self.inner
+            .write(bytes)
+            .map_err(|_| std::io::Error::other("mirror decoded bytes exceed original bound"))
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        self.inner.flush()
     }
 }
 

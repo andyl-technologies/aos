@@ -615,11 +615,7 @@ fn cache_key(specification: &str, plan: &ReleasePlan) -> Result<TrustedEd25519Ke
     super::finalize_cache::load_cache_public_key(&key_id, &path)
 }
 
-fn read_canonical(path: &Path, label: &str) -> Result<Vec<u8>> {
-    let bytes = capture::control_file(path, label)?;
-    canonical::require_canonical(&bytes, label)?;
-    Ok(bytes)
-}
+use crate::read_canonical;
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;

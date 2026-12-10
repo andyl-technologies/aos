@@ -101,7 +101,8 @@ pub async fn stage_queued_credential(
     let now = aos_hub_model::clock::now_unix_secs();
     let request = StorageCredentialCustodyProbe {
         version: 1,
-        nonce: hex::encode(rand::random::<[u8; 32]>()),
+        nonce: aos_crypto::nonce::try_random_hex_fixed::<32>()
+            .context("generating credential probe nonce")?,
         issued_at: now,
         expires_at: now.checked_add(30).context("stage deadline overflowed")?,
         operation_id: original.operation.operation_id.clone(),

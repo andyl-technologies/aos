@@ -341,15 +341,7 @@ fn sign(key: &[u8], domain: &[u8], append: impl FnOnce(&mut Vec<u8>)) -> Result<
 fn verify_encoded(expected: &str, supplied: &str) -> Result<()> {
     let expected = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(expected)?;
     let supplied = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(supplied)?;
-    if expected.len() != supplied.len()
-        || !expected
-            .iter()
-            .zip(&supplied)
-            .fold(0_u8, |difference, (left, right)| {
-                difference | (left ^ right)
-            })
-            .eq(&0)
-    {
+    if !aos_core::crypto::constant_time_eq(&expected, &supplied) {
         bail!("hardened-egress evidence signature mismatch");
     }
     Ok(())

@@ -26,7 +26,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{Connection, OpenFlags, Transaction};
+use rusqlite::{Connection, Transaction};
 
 use super::DirectClientError;
 use filesystem::PrivateFile;
@@ -81,11 +81,8 @@ impl SqliteDirectCheckpoints {
         let namespace = namespace.to_owned();
         tokio::task::spawn_blocking(move || {
             let file = PrivateFile::admit(&path, create)?;
-            let mut connection = Connection::open_with_flags(
-                file.path(),
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(|_| DirectClientError::Checkpoint)?;
+            let mut connection = aos_fs::sqlite::open_unconfigured(file.path(), false)
+                .map_err(|_| DirectClientError::Checkpoint)?;
             sqlite::limits(&connection)?;
             file.verify()?;
             let run_id = if create {

@@ -6,9 +6,6 @@
 //! the assertion is bound to the exact method, authority, and path-and-query,
 //! and its verification key is explicit deployment configuration.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
-use hmac::{Hmac, Mac as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -22,8 +19,6 @@ pub const DELIVERY_ATTESTATION_HEADER: &str = "x-aos-delivery-attestation";
 const MAX_LIFETIME_SECONDS: i64 = 30;
 /// Small allowance for clocks that are not perfectly synchronized.
 const FUTURE_SKEW_SECONDS: i64 = 5;
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Returns the current Unix timestamp in the active runtime.
 #[must_use]
@@ -181,27 +176,21 @@ impl IngressAssertionVerifier {
         path_and_query: &str,
         now: i64,
     ) -> Result<VerifiedIngressAssertion, IngressAssertionError> {
-        let (payload_text, signature_text) = compact
-            .split_once('.')
-            .filter(|(_, signature)| !signature.contains('.'))
-            .ok_or(IngressAssertionError::Malformed)?;
-        let payload = URL_SAFE_NO_PAD
-            .decode(payload_text)
-            .map_err(|_| IngressAssertionError::Malformed)?;
-        let signature = URL_SAFE_NO_PAD
-            .decode(signature_text)
-            .map_err(|_| IngressAssertionError::Malformed)?;
-        if URL_SAFE_NO_PAD.encode(&payload) != payload_text
-            || URL_SAFE_NO_PAD.encode(&signature) != signature_text
-            || signature.len() != 32
-        {
-            return Err(IngressAssertionError::Malformed);
-        }
-        let mut mac =
-            HmacSha256::new_from_slice(&self.key).map_err(|_| IngressAssertionError::WeakKey)?;
-        mac.update(payload_text.as_bytes());
-        mac.verify_slice(&signature)
-            .map_err(|_| IngressAssertionError::InvalidSignature)?;
+        let payload =
+            aos_crypto::envelope::verify_hmac_sha256_compact(&self.key, compact).map_err(|err| {
+                match err {
+                    aos_crypto::EnvelopeError::InvalidKey => IngressAssertionError::WeakKey,
+                    aos_crypto::EnvelopeError::InvalidSignature => {
+                        IngressAssertionError::InvalidSignature
+                    }
+                    aos_crypto::EnvelopeError::InvalidFormat
+                    | aos_crypto::EnvelopeError::InvalidEncoding
+                    | aos_crypto::EnvelopeError::InvalidMacLength { .. }
+                    | aos_crypto::EnvelopeError::PayloadTooLarge { .. } => {
+                        IngressAssertionError::Malformed
+                    }
+                }
+            })?;
         let assertion: IngressAssertion =
             serde_json::from_slice(&payload).map_err(|_| IngressAssertionError::Malformed)?;
         if assertion.version != 1
@@ -282,11 +271,7 @@ impl IngressAssertionVerifier {
     #[cfg(test)]
     fn sign(&self, assertion: &IngressAssertion) -> String {
         let payload = serde_json::to_vec(assertion).unwrap();
-        let payload = URL_SAFE_NO_PAD.encode(payload);
-        let mut mac = HmacSha256::new_from_slice(&self.key).unwrap();
-        mac.update(payload.as_bytes());
-        let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-        format!("{payload}.{signature}")
+        aos_crypto::envelope::sign_hmac_sha256_compact(&self.key, &payload).unwrap()
     }
 }
 

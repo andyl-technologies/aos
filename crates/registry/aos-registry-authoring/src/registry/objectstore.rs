@@ -256,12 +256,15 @@ fn write_loose_object_file(path: &Path, kind: git2::ObjectType, data: &[u8]) -> 
         return Ok(());
     }
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, &compressed).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("installing {}", path.display()))?;
+    aos_fs::write_atomic(
+        path,
+        &compressed,
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o644)
+            .create_parents(true)
+            .durability(aos_fs::Durability::None),
+    )
+    .with_context(|| format!("installing {}", path.display()))?;
     Ok(())
 }
 

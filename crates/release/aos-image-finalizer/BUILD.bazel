@@ -25,6 +25,7 @@ rust_library(
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = [
         "//crates/boot/aos-boot-identity:aos_boot_identity",
+        "//crates/core/aos-core:aos_core",
         "//crates/core/aos-fs:aos_fs",
         "//crates/packages/aos-deployment-format:aos_deployment_format",
         "//crates/release/aos-release-format:aos_release_format",

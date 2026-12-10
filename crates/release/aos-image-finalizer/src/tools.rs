@@ -3,14 +3,12 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{Read as _, Seek as _};
-use std::os::unix::fs::MetadataExt as _;
+use std::io::Seek as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use rustix::fs::{Mode, OFlags, open};
 use tokio::process::Command;
 
 use crate::input::VerifiedTool;
@@ -285,25 +283,21 @@ fn read_bounded(mut file: File, maximum: u64, label: &str) -> Result<Vec<u8>> {
         bail!("{label} exceeds its byte limit");
     }
     file.rewind()?;
-    let mut bytes = Vec::with_capacity(usize::try_from(length)?);
-    file.read_to_end(&mut bytes)
-        .with_context(|| format!("reading {label}"))?;
-    Ok(bytes)
+    let max_bytes = usize::try_from(maximum).unwrap_or(usize::MAX);
+    aos_fs::read_bounded(&mut file, max_bytes).map_err(|error| match error {
+        aos_fs::FsError::ExceedsLimit { .. } => anyhow::anyhow!("{label} exceeds its byte limit"),
+        other => anyhow::Error::new(other).context(format!("reading {label}")),
+    })
 }
 
 fn open_regular_nofollow(path: &Path) -> Result<File> {
-    let descriptor = open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .with_context(|| format!("opening exact-tool input {}", path.display()))?;
-    let file = File::from(descriptor);
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.nlink() != 1 {
-        bail!("exact-tool input must be a single-link regular file");
-    }
-    Ok(file)
+    aos_fs::open_regular_nofollow(path, true).map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile | aos_fs::FsError::MultipleHardLinks { .. } => {
+            anyhow::anyhow!("exact-tool input must be a single-link regular file")
+        }
+        other => anyhow::Error::new(other)
+            .context(format!("opening exact-tool input {}", path.display())),
+    })
 }
 
 #[cfg(test)]

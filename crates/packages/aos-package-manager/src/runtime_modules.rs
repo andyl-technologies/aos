@@ -425,13 +425,7 @@ fn copy_regular_file(source: OwnedFd, destination: &Path, expected_size: u64) ->
 }
 
 fn sync_directory_tree(root: &Path) -> Result<()> {
-    for entry in std::fs::read_dir(root)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            sync_directory_tree(&path)?;
-        }
-    }
-    File::open(root)?.sync_all()?;
+    aos_fs::tree::sync_directory_tree(root, false)?;
     Ok(())
 }
 

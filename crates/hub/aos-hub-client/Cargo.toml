@@ -6,7 +6,10 @@ license.workspace = true
 description = "Typed Hub Connect-JSON client and OAuth login flows"
 
 [dependencies]
+aos-core.workspace = true
 tokio-stream.workspace = true
+aos-crypto.workspace = true
+aos-http.workspace = true
 aos-transfer = { workspace = true, features = ["direct-upload"] }
 async-trait.workspace = true
 futures-util.workspace = true

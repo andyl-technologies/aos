@@ -23,6 +23,7 @@ rust_library(
         "//crates/artifacts/aos-oci-types:aos_oci_types",
         "//crates/core/aos-core:aos_core",
         "//crates/core/aos-fs:aos_fs",
+        "//crates/core/aos-http:aos_http",
         "//crates/core/aos-sshsig:aos_sshsig",
         "//crates/hub/aos-hub-api:aos_hub_api",
         "//crates/hub/aos-hub-client:aos_hub_client",

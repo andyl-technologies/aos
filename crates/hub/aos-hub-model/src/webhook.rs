@@ -444,10 +444,12 @@ pub fn sign_body_bytes(secret: &[u8], body: &[u8]) -> String {
 /// retry (after attempt 1) waits 20s.
 #[must_use]
 pub fn backoff_secs(attempts: i64) -> i64 {
-    let shift = attempts.clamp(0, 16) as u32;
-    BASE_BACKOFF_SECS
-        .saturating_mul(1_i64.checked_shl(shift).unwrap_or(i64::MAX))
-        .min(MAX_BACKOFF_SECS)
+    let backoff = aos_core::retry::ExponentialBackoff::new(
+        std::time::Duration::from_secs(BASE_BACKOFF_SECS as u64),
+        std::time::Duration::from_secs(MAX_BACKOFF_SECS as u64),
+    );
+    let attempt = u32::try_from(attempts.max(0)).unwrap_or(u32::MAX);
+    i64::try_from(backoff.delay_for_attempt(attempt).as_secs()).unwrap_or(MAX_BACKOFF_SECS)
 }
 
 #[cfg(test)]

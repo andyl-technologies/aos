@@ -522,9 +522,7 @@ pub fn reconcile_image_gc_roots(
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
-    std::fs::File::open(path)
-        .with_context(|| format!("opening directory {} for sync", path.display()))?
-        .sync_all()
+    aos_fs::sync_directory(path)
         .with_context(|| format!("syncing directory {}", path.display()))
 }
 
@@ -534,40 +532,20 @@ fn sync_directory(path: &Path) -> Result<()> {
 /// already exists we need to replace it.  We create a temporary symlink next
 /// to the target and rename over.
 fn atomic_symlink(target: &str, link_path: &Path) -> Result<()> {
-    use std::os::unix::fs::symlink;
-
     // If the symlink already points to the correct target, nothing to do.
     if let Ok(existing) = std::fs::read_link(link_path)
-        && existing.to_string_lossy() == target {
-            return Ok(());
-        }
+        && existing.to_string_lossy() == target
+    {
+        return Ok(());
+    }
 
-    // Build a temp path next to the final link location.
-    let parent = link_path
-        .parent()
-        .context("symlink has no parent directory")?;
-    let file_name = link_path
-        .file_name()
-        .context("symlink has no file name")?
-        .to_string_lossy();
-    let tmp_name = format!(".{file_name}.tmp.{}", std::process::id());
-    let tmp_path = parent.join(&tmp_name);
-
-    // Remove stale temp file if it exists.  There is a brief window between
-    // this removal and the symlink creation below where another process with
-    // the same PID could race; however, the subsequent `rename` is atomic on
-    // POSIX filesystems, so the final link path is always either the old
-    // target or the new target — never a partially-written state.
-    let _ = std::fs::remove_file(&tmp_path);
-
-    // Create temp symlink and atomically rename over the final path.
-    symlink(target, &tmp_path)
-        .with_context(|| format!("creating temp symlink {}", tmp_path.display()))?;
-    std::fs::rename(&tmp_path, link_path)
-        .with_context(|| format!("renaming {} -> {}", tmp_path.display(), link_path.display()))?;
-    sync_directory(parent)?;
-
-    Ok(())
+    aos_fs::atomic_symlink(
+        Path::new(target),
+        link_path,
+        aos_fs::OverwritePolicy::Replace,
+        aos_fs::Durability::Full,
+    )
+    .with_context(|| format!("atomically linking {} -> {target}", link_path.display()))
 }
 
 // Store closure queries

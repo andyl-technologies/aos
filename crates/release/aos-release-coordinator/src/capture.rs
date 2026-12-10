@@ -12,7 +12,6 @@ use aos_release_format::artifact::BundlePath;
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::verify::CapturedFile;
 use rustix::fs::{Dir, Mode, OFlags, open, openat};
-use sha2::{Digest as _, Sha256};
 
 const MAX_DEPTH: usize = 32;
 const MAX_ENTRIES: usize = 65_536;
@@ -569,12 +568,12 @@ fn stage_immutable_regular(
     if !is_read_only(snapshot.mode) || !state.identities.insert(snapshot.identity) {
         bail!("release payload contains a writable or aliased file: {relative}");
     }
-    let mut digest = Sha256::new();
-    let copied = std::io::copy(&mut source, &mut DigestWriter(&mut digest))?;
+    let mut hasher = aos_core::io::Sha256Writer::sink();
+    let copied = std::io::copy(&mut source, &mut hasher)?;
     if copied != snapshot.size || FileSnapshot::of(&source)? != snapshot {
         bail!("release payload file changed during staging: {relative}");
     }
-    let sha256 = Sha256Digest::parse(&format!("sha256:{:x}", digest.finalize()))?;
+    let sha256 = hasher.finalize_digest();
     link_or_copy(source_path, target)?;
 
     let after = FileSnapshot::of(&source)?;
@@ -611,14 +610,9 @@ fn copy_payload_regular(
         .write(true)
         .create_new(true)
         .open(target)?;
-    let mut digest = Sha256::new();
-    let copied = std::io::copy(
-        &mut source,
-        &mut CopyDigestWriter {
-            destination: &mut destination,
-            digest: &mut digest,
-        },
-    )?;
+    let mut hasher = aos_core::io::Sha256Writer::new(&mut destination);
+    let copied = std::io::copy(&mut source, &mut hasher)?;
+    let sha256 = hasher.finalize_digest();
     if durable {
         destination.sync_all()?;
     }
@@ -628,26 +622,9 @@ fn copy_payload_regular(
     state.files.push(CapturedFile {
         path: BundlePath::parse(relative)?,
         size_bytes: snapshot.size,
-        sha256: Sha256Digest::parse(&format!("sha256:{:x}", digest.finalize()))?,
+        sha256,
     });
     Ok(())
-}
-
-struct CopyDigestWriter<'a> {
-    destination: &'a mut File,
-    digest: &'a mut Sha256,
-}
-
-impl std::io::Write for CopyDigestWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let written = self.destination.write(bytes)?;
-        self.digest.update(&bytes[..written]);
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.destination.flush()
-    }
 }
 
 #[derive(Default)]
@@ -728,12 +705,12 @@ fn capture_regular(handle: OwnedFd, relative: &str, state: &mut CaptureState) ->
         bail!("bundle aliases one file through multiple paths: {relative}");
     }
 
-    let mut digest = Sha256::new();
-    let copied = std::io::copy(&mut file, &mut DigestWriter(&mut digest))?;
+    let mut hasher = aos_core::io::Sha256Writer::sink();
+    let copied = std::io::copy(&mut file, &mut hasher)?;
     if copied != snapshot.size || FileSnapshot::of(&file)? != snapshot {
         bail!("bundle file changed during capture: {relative}");
     }
-    let sha256 = Sha256Digest::parse(&format!("sha256:{:x}", digest.finalize()))?;
+    let sha256 = hasher.finalize_digest();
     if matches!(relative, "release-plan.json" | "release-manifest.json") {
         if snapshot.size > MAX_CONTROL_FILE_BYTES {
             bail!("release control file exceeds {MAX_CONTROL_FILE_BYTES} bytes");
@@ -757,19 +734,6 @@ fn capture_regular(handle: OwnedFd, relative: &str, state: &mut CaptureState) ->
         sha256,
     });
     Ok(())
-}
-
-struct DigestWriter<'a>(&'a mut Sha256);
-
-impl std::io::Write for DigestWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 fn directory_entries(directory: &OwnedFd) -> Result<Vec<String>> {

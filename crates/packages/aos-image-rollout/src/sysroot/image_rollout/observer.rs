@@ -61,41 +61,43 @@ pub fn run_from_process() -> Result<()> {
     Ok(())
 }
 
-fn read_bounded(path: &Path) -> Result<Vec<u8>> {
-    let mut file = aos_fs::open_regular_nofollow(path, false)?;
-    aos_fs::read_bounded(&mut file, 1024 * 1024).map_err(Into::into)
+fn read_optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    aos_fs::read_regular_optional(path, aos_fs::RegularReadOptions::nofollow(1024 * 1024))
+        .map_err(Into::into)
 }
 
 fn read_optional_digest(path: &Path) -> Result<Option<Sha256Digest>> {
-    match read_bounded(path) {
-        Ok(bytes) => Ok(Some(Sha256Digest::of_bytes(&bytes))),
-        Err(error)
-            if error
-                .downcast_ref::<aos_fs::FsError>()
-                .is_some_and(|fs_error| {
-                    matches!(
-                        fs_error,
-                        aos_fs::FsError::Io { source, .. }
-                            if source.kind() == io::ErrorKind::NotFound
-                    )
-                }) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
+    Ok(read_optional_bytes(path)?.map(|bytes| Sha256Digest::of_bytes(&bytes)))
 }
 
 fn read_optional_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
-    match read_bounded(path) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-        Err(error)
-            if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error),
+    read_optional_bytes(path)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+        .transpose()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn read_optional_json_returns_none_when_missing_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("state.json");
+        let absent: Option<serde_json::Value> = read_optional_json(&missing).unwrap();
+        assert!(absent.is_none());
+
+        let present = dir.path().join("present.json");
+        fs::write(&present, br#"{"ok":true}"#).unwrap();
+        let loaded: Option<serde_json::Value> = read_optional_json(&present).unwrap();
+        assert_eq!(loaded, Some(serde_json::json!({ "ok": true })));
+
+        let alias = dir.path().join("alias.json");
+        symlink(&present, &alias).unwrap();
+        assert!(read_optional_json::<serde_json::Value>(&alias).is_err());
     }
 }

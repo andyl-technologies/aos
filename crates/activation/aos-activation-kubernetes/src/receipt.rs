@@ -191,12 +191,13 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), KubernetesPr
 }
 
 pub(crate) fn read_bounded(path: &Path, maximum: u64) -> Result<Vec<u8>, KubernetesProviderError> {
-    let mut file = fs::File::open(path)?;
     let max_bytes = usize::try_from(maximum).unwrap_or(usize::MAX);
-    aos_fs::read_bounded(&mut file, max_bytes).map_err(|error| match error {
-        aos_fs::FsError::ExceedsLimit { .. } => invalid("file exceeds its declared byte bound"),
-        aos_fs::FsError::Io { source, .. } => KubernetesProviderError::Io(source),
-        other => invalid(other.to_string()),
+    aos_fs::read_regular(path, aos_fs::RegularReadOptions::follow(max_bytes)).map_err(|error| {
+        match error {
+            aos_fs::FsError::ExceedsLimit { .. } => invalid("file exceeds its declared byte bound"),
+            aos_fs::FsError::Io { source, .. } => KubernetesProviderError::Io(source),
+            other => invalid(other.to_string()),
+        }
     })
 }
 

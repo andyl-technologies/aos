@@ -236,52 +236,20 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     // The private restored tree cannot change underneath this copy. Discovery
     // checks the same names/object kinds used by the normal snapshot boundary.
     crate::runtime_modules::list_entrypoints(source)?;
-    copy_directory(source, destination, 0, &mut CopyLimits::default())
-}
-
-#[derive(Default)]
-struct CopyLimits {
-    files: usize,
-    bytes: u64,
-}
-
-fn copy_directory(
-    source: &Path,
-    destination: &Path,
-    depth: usize,
-    limits: &mut CopyLimits,
-) -> Result<()> {
-    ensure!(
-        depth <= crate::runtime_modules::MAX_DEPTH,
-        "runtime authoring exceeds source depth limit"
-    );
     empty_tree(destination)?;
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let target = destination.join(entry.file_name());
-        if kind.is_dir() {
-            copy_directory(&entry.path(), &target, depth + 1, limits)?;
-        } else {
-            ensure!(
-                kind.is_file(),
-                "retained runtime source contains an unsupported object"
-            );
-            let size = entry.metadata()?.len();
-            limits.files += 1;
-            limits.bytes += size;
-            ensure!(
-                size <= crate::runtime_modules::MAX_FILE_BYTES
-                    && limits.files <= crate::runtime_modules::MAX_FILES
-                    && limits.bytes <= crate::runtime_modules::MAX_TOTAL_BYTES,
-                "runtime authoring exceeds snapshot size limits"
-            );
-            fs::copy(entry.path(), &target)?;
-            fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
-            fs::File::open(&target)?.sync_all()?;
-        }
-    }
-    fs::File::open(destination)?.sync_all()?;
+    aos_fs::tree::copy_tree(
+        source,
+        destination,
+        aos_fs::tree::CopyTreeOptions::new()
+            .max_depth(crate::runtime_modules::MAX_DEPTH)
+            .max_files(crate::runtime_modules::MAX_FILES)
+            .max_bytes(crate::runtime_modules::MAX_TOTAL_BYTES)
+            .max_file_bytes(crate::runtime_modules::MAX_FILE_BYTES)
+            .symlinks(aos_fs::tree::SymlinkPolicy::Reject)
+            .file_mode(aos_fs::tree::FileModePolicy::Fixed(0o600))
+            .durability(aos_fs::Durability::Full),
+    )
+    .context("copying runtime authoring tree")?;
     Ok(())
 }
 

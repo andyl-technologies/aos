@@ -18,12 +18,11 @@
 //!   `/sys/firmware/qemu_fw_cfg/by_name/<name>/raw`.
 
 use std::fs::OpenOptions;
-use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use super::fetcher::{Facts, PlatformFetcher, UserData};
@@ -67,51 +66,63 @@ fn read_opt(
     budget: &ReadBudget,
     policy: FilePolicy,
 ) -> Result<Option<Vec<u8>>> {
-    let path_metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("inspecting {}", path.display())),
+    let max_bytes =
+        usize::try_from(maximum_bytes).context("offline metadata size does not fit memory")?;
+    let bytes = match policy {
+        FilePolicy::Regular => {
+            let Some(bytes) =
+                aos_fs::read_regular_optional(path, aos_fs::RegularReadOptions::nofollow(max_bytes))
+                    .map_err(|error| match error {
+                        aos_fs::FsError::NotRegularFile => anyhow::anyhow!(
+                            "offline metadata is not a regular file: {}",
+                            path.display()
+                        ),
+                        aos_fs::FsError::Io { source, .. }
+                            if source.raw_os_error().is_some_and(|code| {
+                                code == rustix::io::Errno::LOOP.raw_os_error()
+                                    || code == rustix::io::Errno::NXIO.raw_os_error()
+                            }) =>
+                        {
+                            anyhow::anyhow!(
+                                "offline metadata is not a regular file: {}",
+                                path.display()
+                            )
+                        }
+                        aos_fs::FsError::ExceedsLimit { .. } => anyhow::anyhow!(
+                            "offline metadata {} exceeds {maximum_bytes} byte limit",
+                            path.display()
+                        ),
+                        other => anyhow::Error::new(other)
+                            .context(format!("reading {}", path.display())),
+                    })?
+            else {
+                return Ok(None);
+            };
+            bytes
+        }
+        FilePolicy::FwCfgSysfs => {
+            let mut file = match OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+                )
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(error).with_context(|| format!("opening {}", path.display()));
+                }
+            };
+            aos_fs::read_bounded(&mut file, max_bytes).map_err(|error| match error {
+                aos_fs::FsError::ExceedsLimit { .. } => anyhow::anyhow!(
+                    "offline metadata {} exceeds {maximum_bytes} byte limit",
+                    path.display()
+                ),
+                other => anyhow::Error::new(other).context(format!("reading {}", path.display())),
+            })?
+        }
     };
-    if matches!(policy, FilePolicy::Regular) && !path_metadata.file_type().is_file() {
-        bail!("offline metadata is not a regular file: {}", path.display());
-    }
-    if path_metadata.len() > maximum_bytes && matches!(policy, FilePolicy::Regular) {
-        bail!(
-            "offline metadata {} exceeds {maximum_bytes} byte limit",
-            path.display()
-        );
-    }
-
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    let opened_metadata = file
-        .metadata()
-        .with_context(|| format!("inspecting opened {}", path.display()))?;
-    if matches!(policy, FilePolicy::Regular) && !opened_metadata.file_type().is_file() {
-        bail!("offline metadata is not a regular file: {}", path.display());
-    }
-
-    let read_limit = maximum_bytes
-        .checked_add(1)
-        .context("offline metadata byte limit overflow")?;
-    let mut bytes = Vec::new();
-    let reserve = usize::try_from(opened_metadata.len().min(maximum_bytes))
-        .context("offline metadata size does not fit memory")?;
-    bytes
-        .try_reserve(reserve)
-        .context("reserving offline metadata storage")?;
-    file.by_ref()
-        .take(read_limit)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading {}", path.display()))?;
-    ensure!(
-        bytes.len() as u64 <= maximum_bytes,
-        "offline metadata {} exceeds {maximum_bytes} byte limit",
-        path.display()
-    );
     budget.charge(bytes.len() as u64)?;
     Ok(Some(bytes))
 }

@@ -22,6 +22,7 @@ use aos_release_format::signing::{
 use base64::Engine as _;
 
 use crate::options::ReleaseFinalizeCacheArgs;
+use crate::read_canonical;
 
 use super::capture;
 use aos_release_coordinator::signer::ExternalSigner;
@@ -249,13 +250,9 @@ async fn sign_narinfos(
 }
 
 pub(super) fn parse_key_spec(value: &str) -> Result<(String, PathBuf)> {
-    let (key_id, path) = value
-        .split_once('=')
-        .context("cache key must use KEY_ID=PATH")?;
-    if key_id.is_empty() || path.is_empty() {
-        bail!("cache key must use nonempty KEY_ID=PATH");
-    }
-    Ok((key_id.to_string(), PathBuf::from(path)))
+    let spec = aos_crypto::key_spec::parse_key_spec(value)
+        .context("cache key must use nonempty KEY_ID=PATH")?;
+    Ok((spec.key_id.to_owned(), PathBuf::from(spec.path)))
 }
 
 pub(super) fn load_cache_public_key(key_id: &str, path: &Path) -> Result<TrustedEd25519Key> {
@@ -276,19 +273,8 @@ pub(super) fn load_cache_public_key(key_id: &str, path: &Path) -> Result<Trusted
 }
 
 fn fresh_nonce(seen: &mut BTreeSet<String>) -> Result<String> {
-    for _ in 0..8 {
-        let nonce = hex::encode(rand::random::<[u8; 32]>());
-        if seen.insert(nonce.clone()) {
-            return Ok(nonce);
-        }
-    }
-    bail!("could not allocate a unique narinfo signer nonce")
-}
-
-fn read_canonical(path: &Path, label: &str) -> Result<Vec<u8>> {
-    let bytes = capture::control_file(path, label)?;
-    canonical::require_canonical(&bytes, label)?;
-    Ok(bytes)
+    aos_crypto::nonce::try_unique_random_hex::<32>(seen)
+        .context("could not allocate a unique narinfo signer nonce")
 }
 
 #[cfg(test)]

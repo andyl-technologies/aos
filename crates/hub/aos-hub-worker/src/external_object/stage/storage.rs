@@ -21,7 +21,6 @@ use aos_hub_db::storage_authority::external_object::stage::ExternalStageOutcome;
 use aos_hub_db::storage_authority::lease::EpochLeaseFloor;
 use aos_hub_db::storage_authority::lease::LeaseEffect;
 use aos_hub_db::storage_authority::lease::LeaseInteger;
-use rand::TryRngCore as _;
 use worker::{Method, Request, Response, Storage};
 
 use super::super::{
@@ -309,11 +308,8 @@ impl ExternalObjectGuard {
                 let nonce = if let Some(closed) = &closed {
                     state::recovery_read(&head, &object, &config, &intent, closed)?.dispatch_nonce
                 } else {
-                    let mut nonce = [0_u8; 32];
-                    rand::rngs::OsRng
-                        .try_fill_bytes(&mut nonce)
-                        .map_err(|_| anyhow::anyhow!("stage dispatch randomness unavailable"))?;
-                    hex::encode(nonce)
+                    aos_crypto::nonce::try_random_hex_fixed::<32>()
+                        .map_err(|_| anyhow::anyhow!("stage dispatch randomness unavailable"))?
                 };
                 // All part/receipt storage awaits precede this clock observation.
                 let (mut next, turn) = state::begin(

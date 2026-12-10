@@ -22,6 +22,7 @@ use aos_release_format::state::{JournalEntry, ReleaseState, parse_journal};
 use aos_release_format::verify::CapturedFile;
 
 use crate::options::ReleaseFinalizeArgs;
+use crate::read_canonical;
 
 use super::capture;
 use super::sign_share;
@@ -272,12 +273,6 @@ pub(super) async fn run(
     Ok(())
 }
 
-fn read_canonical(path: &Path, label: &str) -> Result<Vec<u8>> {
-    let bytes = capture::control_file(path, label)?;
-    canonical::require_canonical(&bytes, label)?;
-    Ok(bytes)
-}
-
 fn require_manifest_closure(manifest: &ReleaseManifestV1, files: &[CapturedFile]) -> Result<()> {
     let captured = files
         .iter()
@@ -366,13 +361,8 @@ fn is_signing_only_dir(path: &Path) -> Result<bool> {
 }
 
 fn fresh_nonce(seen: &mut BTreeSet<String>) -> Result<String> {
-    for _ in 0..8 {
-        let nonce = hex::encode(rand::random::<[u8; 32]>());
-        if seen.insert(nonce.clone()) {
-            return Ok(nonce);
-        }
-    }
-    bail!("could not allocate a unique manifest signer nonce")
+    aos_crypto::nonce::try_unique_random_hex::<32>(seen)
+        .context("could not allocate a unique manifest signer nonce")
 }
 
 fn append_finalized_journal(

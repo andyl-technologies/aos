@@ -75,10 +75,8 @@ fn validate_filename(filename: &str) -> Result<()> {
 
 /// Validate and parse the base URL. Returns the parsed URI.
 pub(crate) fn validate_base_url(base_url: &str) -> Result<Uri> {
-    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-        bail!("base_url must start with http:// or https://");
-    }
-    base_url.parse().context("invalid base URL")
+    let url = aos_http::url::validate_base_url(base_url, false).context("invalid base URL")?;
+    url.as_str().parse().context("invalid base URL")
 }
 
 /// Build an `HttpClient` appropriate for the given URL scheme.

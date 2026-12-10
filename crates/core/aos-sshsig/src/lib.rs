@@ -329,13 +329,7 @@ impl TrustedEd25519Key {
     #[must_use]
     pub fn fingerprint_hex8(&self) -> String {
         let digest = Sha256::digest(&self.wire_blob);
-        let mut out = String::with_capacity(8);
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        for &byte in &digest[..4] {
-            out.push(char::from(DIGITS[usize::from(byte >> 4)]));
-            out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-        }
-        out
+        aos_core::digest::encode_hex(&digest[..4])
     }
 }
 

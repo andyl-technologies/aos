@@ -60,7 +60,8 @@ impl DirectUploadOptions {
                 .and_then(|value| value.to_str())
                 .filter(|value| !value.is_empty() && value.len() <= 90)
                 .ok_or(DirectClientError::Checkpoint)?;
-            let nonce = hex::encode(rand::random::<[u8; 16]>());
+            let nonce = aos_crypto::nonce::try_random_hex_fixed::<16>()
+                .map_err(|_| DirectClientError::Checkpoint)?;
             journal = parent.join(format!("{name}.{nonce}"));
         }
         let parent = journal.parent().ok_or(DirectClientError::Checkpoint)?;
@@ -152,10 +153,9 @@ impl DirectUploadOptions {
                 .and_then(|name| name.to_str())
                 .filter(|name| name.len() <= 90)
                 .ok_or(DirectClientError::Checkpoint)?;
-            journal = journal.with_file_name(format!(
-                "{name}.{}",
-                hex::encode(rand::random::<[u8; 16]>())
-            ));
+            let nonce = aos_crypto::nonce::try_random_hex_fixed::<16>()
+                .map_err(|_| DirectClientError::Checkpoint)?;
+            journal = journal.with_file_name(format!("{name}.{nonce}"));
         }
         ensure_private_checkpoint_directory(
             journal.parent().ok_or(DirectClientError::Checkpoint)?,

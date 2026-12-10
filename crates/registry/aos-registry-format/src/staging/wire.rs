@@ -10,9 +10,8 @@
 //! revision_gzip: gzip(canonical StageRevision JSON)
 //! ```
 
-use std::io::Read as _;
-
 use anyhow::{Context as _, Result, ensure};
+use aos_core::io::{BoundedReadError, LimitedWriter, read_bounded};
 
 use super::StageRevision;
 
@@ -36,18 +35,15 @@ pub fn encode_revision(revision: &StageRevision) -> Result<Vec<u8>> {
     revision.validate()?;
 
     let mut gzip = flate2::write::GzEncoder::new(
-        BoundedWriter::new(MAX_COMPRESSED_REVISION_BYTES),
+        LimitedWriter::new(Vec::new(), MAX_COMPRESSED_REVISION_BYTES as u64),
         flate2::Compression::default(),
     );
-    let mut json = BoundedJsonWriter {
-        gzip: &mut gzip,
-        written: 0,
-    };
+    let mut json = LimitedWriter::new(&mut gzip, MAX_DECODED_REVISION_BYTES as u64);
     serde_json::to_writer(&mut json, revision).context("encoding candidate revision JSON")?;
     Ok(gzip
         .finish()
         .context("finishing candidate revision gzip")?
-        .bytes)
+        .into_inner())
 }
 
 /// Decodes exactly one bounded plain JSON or gzip candidate representation.
@@ -75,15 +71,16 @@ pub fn decode_revision(revision_json: &str, revision_gzip: &[u8]) -> Result<Stag
             "candidate revision gzip exceeds the wire limit"
         );
         let mut decoder = flate2::bufread::GzDecoder::new(revision_gzip);
-        let mut bytes = Vec::new();
-        (&mut decoder)
-            .take(u64::try_from(MAX_DECODED_REVISION_BYTES)? + 1)
-            .read_to_end(&mut bytes)
-            .context("inflating candidate revision gzip")?;
-        ensure!(
-            bytes.len() <= MAX_DECODED_REVISION_BYTES,
-            "candidate revision gzip exceeds the decoded limit"
-        );
+        let bytes = read_bounded(&mut decoder, MAX_DECODED_REVISION_BYTES).map_err(|error| {
+            match error {
+                BoundedReadError::ExceedsLimit { .. } => {
+                    anyhow::anyhow!("candidate revision gzip exceeds the decoded limit")
+                }
+                BoundedReadError::Io(source) => {
+                    anyhow::Error::new(source).context("inflating candidate revision gzip")
+                }
+            }
+        })?;
         ensure!(
             decoder.get_ref().is_empty(),
             "candidate revision gzip contains trailing compressed data"
@@ -99,68 +96,12 @@ pub fn decode_revision(revision_json: &str, revision_gzip: &[u8]) -> Result<Stag
     Ok(revision)
 }
 
-/// Streams bounded canonical JSON into gzip without retaining the raw document.
-struct BoundedJsonWriter<'a> {
-    gzip: &'a mut flate2::write::GzEncoder<BoundedWriter>,
-    written: usize,
-}
-
-impl std::io::Write for BoundedJsonWriter<'_> {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        if buffer.len() > MAX_DECODED_REVISION_BYTES.saturating_sub(self.written) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "candidate revision exceeds its decoded byte limit",
-            ));
-        }
-        self.gzip.write_all(buffer)?;
-        self.written += buffer.len();
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.gzip.flush()
-    }
-}
-
 fn validate_inventory_limit(revision: &StageRevision) -> Result<()> {
     ensure!(
         revision.inventory.len() <= MAX_REVISION_OBJECTS,
         "candidate inventory exceeds the object limit"
     );
     Ok(())
-}
-
-/// Bounds serialization and compression output as each buffer is written.
-struct BoundedWriter {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-
-impl BoundedWriter {
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            limit,
-        }
-    }
-}
-
-impl std::io::Write for BoundedWriter {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        if buffer.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "candidate revision exceeds its encoded byte limit",
-            ));
-        }
-        self.bytes.extend_from_slice(buffer);
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 #[cfg(test)]

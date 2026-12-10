@@ -20,9 +20,10 @@ pub use oci_manifest::{
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
+#[cfg(test)]
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+#[cfg(test)]
 use base64::Engine as _;
-use hmac::{Hmac, Mac as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -116,7 +117,16 @@ pub struct HybridOriginRequest;
 const MAX_LIFETIME_SECONDS: i64 = 30;
 const FUTURE_SKEW_SECONDS: i64 = 5;
 
-type HmacSha256 = Hmac<Sha256>;
+fn map_envelope_error(err: aos_crypto::EnvelopeError) -> HybridIngressError {
+    match err {
+        aos_crypto::EnvelopeError::InvalidKey => HybridIngressError::WeakKey,
+        aos_crypto::EnvelopeError::InvalidSignature => HybridIngressError::InvalidSignature,
+        aos_crypto::EnvelopeError::InvalidFormat
+        | aos_crypto::EnvelopeError::InvalidEncoding
+        | aos_crypto::EnvelopeError::InvalidMacLength { .. }
+        | aos_crypto::EnvelopeError::PayloadTooLarge { .. } => HybridIngressError::Malformed,
+    }
+}
 
 /// The public request facts attested by the Worker ingress.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -556,12 +566,8 @@ impl HybridIngressKey {
     pub fn sign(&self, assertion: &HybridIngressAssertion) -> Result<String, HybridIngressError> {
         validate_assertion(assertion)?;
         let payload = serde_json::to_vec(assertion).map_err(|_| HybridIngressError::Malformed)?;
-        let payload_text = URL_SAFE_NO_PAD.encode(payload);
-        let mut mac =
-            HmacSha256::new_from_slice(&self.bytes).map_err(|_| HybridIngressError::WeakKey)?;
-        mac.update(payload_text.as_bytes());
-        let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-        Ok(format!("{payload_text}.{signature}"))
+        aos_crypto::envelope::sign_hmac_sha256_compact(&self.bytes, &payload)
+            .map_err(map_envelope_error)
     }
 
     /// Verifies a signed assertion against the received origin request.
@@ -608,13 +614,9 @@ impl HybridIngressKey {
         path_and_query: &str,
         now: i64,
     ) -> Result<HybridIngressAssertion, HybridIngressError> {
-        let (payload_text, payload, signature) = decode_compact_frame(compact, 16 * 1024)?;
-
-        let mut mac =
-            HmacSha256::new_from_slice(&self.bytes).map_err(|_| HybridIngressError::WeakKey)?;
-        mac.update(payload_text.as_bytes());
-        mac.verify_slice(&signature)
-            .map_err(|_| HybridIngressError::InvalidSignature)?;
+        let payload =
+            aos_crypto::envelope::verify_hmac_sha256_compact_bounded(&self.bytes, compact, 16 * 1024)
+                .map_err(map_envelope_error)?;
 
         let assertion: HybridIngressAssertion =
             serde_json::from_slice(&payload).map_err(|_| HybridIngressError::Malformed)?;
@@ -658,13 +660,12 @@ impl HybridIngressKey {
             target,
         };
         let payload = serde_json::to_vec(&grant).map_err(|_| HybridIngressError::Malformed)?;
-        let payload_text = URL_SAFE_NO_PAD.encode(payload);
-        let mut mac =
-            HmacSha256::new_from_slice(&self.bytes).map_err(|_| HybridIngressError::WeakKey)?;
-        mac.update(b"aos-hybrid-delivery-v1\0");
-        mac.update(payload_text.as_bytes());
-        let signature = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-        Ok(format!("{payload_text}.{signature}"))
+        aos_crypto::envelope::sign_hmac_sha256_compact_domain(
+            &self.bytes,
+            b"aos-hybrid-delivery-v1\0",
+            &payload,
+        )
+        .map_err(map_envelope_error)
     }
 
     /// Verifies a Native delivery grant against this exact Worker request.
@@ -681,29 +682,14 @@ impl HybridIngressKey {
         if !matches!(assertion.method.as_str(), "GET" | "HEAD") {
             return Err(HybridIngressError::RequestMismatch);
         }
-        let (payload_text, signature_text) = compact
-            .split_once('.')
-            .filter(|(_, signature)| !signature.contains('.'))
-            .ok_or(HybridIngressError::Malformed)?;
-        let payload = URL_SAFE_NO_PAD
-            .decode(payload_text)
-            .map_err(|_| HybridIngressError::Malformed)?;
-        let signature = URL_SAFE_NO_PAD
-            .decode(signature_text)
-            .map_err(|_| HybridIngressError::Malformed)?;
-        if URL_SAFE_NO_PAD.encode(&payload) != payload_text
-            || URL_SAFE_NO_PAD.encode(&signature) != signature_text
-            || signature.len() != 32
-            || payload.len() > 4096
-        {
-            return Err(HybridIngressError::Malformed);
-        }
-        let mut mac =
-            HmacSha256::new_from_slice(&self.bytes).map_err(|_| HybridIngressError::WeakKey)?;
-        mac.update(b"aos-hybrid-delivery-v1\0");
-        mac.update(payload_text.as_bytes());
-        mac.verify_slice(&signature)
-            .map_err(|_| HybridIngressError::InvalidSignature)?;
+        let payload = aos_crypto::envelope::verify_hmac_sha256_compact_domain_bounded(
+            &self.bytes,
+            b"aos-hybrid-delivery-v1\0",
+            compact,
+            None,
+            Some(4096),
+        )
+        .map_err(map_envelope_error)?;
 
         let grant: HybridDeliveryGrant =
             serde_json::from_slice(&payload).map_err(|_| HybridIngressError::Malformed)?;
@@ -880,27 +866,10 @@ fn validate_intrinsic_lifetime(request: &HybridIngressAssertion) -> Result<(), H
 fn decode_compact_frame(
     compact: &str,
     maximum: usize,
-) -> Result<(&str, Vec<u8>, Vec<u8>), HybridIngressError> {
-    if compact.len() > maximum {
-        return Err(HybridIngressError::Malformed);
-    }
-    let (payload, signature) = compact
-        .split_once('.')
-        .filter(|(_, signature)| !signature.contains('.'))
-        .ok_or(HybridIngressError::Malformed)?;
-    let bytes = URL_SAFE_NO_PAD
-        .decode(payload)
-        .map_err(|_| HybridIngressError::Malformed)?;
-    let signature_bytes = URL_SAFE_NO_PAD
-        .decode(signature)
-        .map_err(|_| HybridIngressError::Malformed)?;
-    if URL_SAFE_NO_PAD.encode(&bytes) != payload
-        || URL_SAFE_NO_PAD.encode(&signature_bytes) != signature
-        || signature_bytes.len() != 32
-    {
-        return Err(HybridIngressError::Malformed);
-    }
-    Ok((payload, bytes, signature_bytes))
+) -> Result<(&str, Vec<u8>, [u8; 32]), HybridIngressError> {
+    let parts = aos_crypto::envelope::decode_compact_unverified(compact, Some(maximum))
+        .map_err(map_envelope_error)?;
+    Ok((parts.payload_encoded, parts.payload, parts.mac))
 }
 
 #[cfg(test)]

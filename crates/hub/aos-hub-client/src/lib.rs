@@ -26,12 +26,8 @@ pub use login::{
 };
 
 /// Preserves the HTTP URL syntax accepted by existing Hub clients.
-fn validate_base_url(base_url: &str) -> anyhow::Result<http::Uri> {
-    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-        anyhow::bail!("base_url must start with http:// or https://");
-    }
-
-    base_url.parse().context("invalid base URL")
+fn validate_base_url(base_url: &str) -> anyhow::Result<url::Url> {
+    aos_http::url::validate_base_url(base_url, false).context("invalid base URL")
 }
 
 #[cfg(test)]

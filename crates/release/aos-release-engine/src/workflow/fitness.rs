@@ -351,16 +351,7 @@ pub(super) const fn is_fresh(age: u64, max_age: u64) -> bool {
 
 /// Formats seconds as the largest two units, such as `3d 4h` or `12m`.
 pub(super) fn format_age(seconds: u64) -> String {
-    let (days, hours, minutes) = (
-        seconds / 86_400,
-        seconds % 86_400 / 3_600,
-        seconds % 3_600 / 60,
-    );
-    match (days, hours, minutes) {
-        (0, 0, minutes) => format!("{minutes}m"),
-        (0, hours, minutes) => format!("{hours}h {minutes}m"),
-        (days, hours, _) => format!("{days}d {hours}h"),
-    }
+    aos_core::fmt::format_age_coarse(seconds)
 }
 
 /// Returns the live bindings of the configured surface for `role`.

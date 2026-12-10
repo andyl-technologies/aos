@@ -11,7 +11,6 @@
 //! ```
 
 use anyhow::{ensure, Result};
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::direct_upload::direct_qualification_digest;
@@ -166,27 +165,12 @@ impl OciSdkEmulationArtifact {
         latest_now: u64,
     ) -> Result<()> {
         self.validate_unsigned(deployment, origin, latest_now)?;
-        ensure!(
-            valid_direct_digest(trusted_public_hex)
-                && self.signature.len() == 128
-                && self
-                    .signature
-                    .bytes()
-                    .all(|byte| { byte.is_ascii_digit() || matches!(byte, b'a'..=b'f') }),
-            "OCI SDK reviewer key or signature is malformed"
-        );
-        let public: [u8; 32] = hex::decode(trusted_public_hex)
-            .ok()
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or_else(|| anyhow::anyhow!("OCI SDK reviewer key is malformed"))?;
-        let signature = hex::decode(&self.signature)
-            .ok()
-            .and_then(|bytes| Signature::from_slice(&bytes).ok())
-            .ok_or_else(|| anyhow::anyhow!("OCI SDK signature is malformed"))?;
-        VerifyingKey::from_bytes(&public)
-            .map_err(|_| anyhow::anyhow!("OCI SDK reviewer key is malformed"))?
-            .verify_strict(&self.signing_bytes()?, &signature)
-            .map_err(|_| anyhow::anyhow!("OCI SDK acceptance signature is invalid"))
+        aos_crypto::ed25519::verify_strict_hex(
+            trusted_public_hex,
+            &self.signing_bytes()?,
+            &self.signature,
+        )
+        .map_err(|_| anyhow::anyhow!("OCI SDK acceptance signature is invalid"))
     }
 
     /// Encodes the domain-separated identity for an independent reviewer.

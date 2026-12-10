@@ -177,15 +177,11 @@ fn print_image_details(image: &SystemImage, printer: &Printer) {
 
 
 pub(super) fn human_bytes(bytes: u64) -> String {
-    aos_cli_ui::output::format_size(bytes)
+    aos_core::fmt::format_bytes_iec(bytes)
 }
 
 pub(super) fn format_duration(duration: Duration) -> String {
-    if duration < Duration::from_secs(1) {
-        format!("{}ms", duration.as_millis())
-    } else {
-        format!("{:.1}s", duration.as_secs_f64())
-    }
+    aos_core::fmt::format_duration_compact(duration)
 }
 
 /// Descriptor-relative destination state for resumable, atomic downloads.

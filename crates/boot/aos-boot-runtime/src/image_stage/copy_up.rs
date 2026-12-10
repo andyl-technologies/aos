@@ -6,8 +6,8 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -130,7 +130,7 @@ fn copy_verified(nix_store: &Path, source: &Path, upper: &Path) -> Result<()> {
             );
             verify_modes(source, &destination)?;
             sync_tree(&destination)?;
-            File::open(upper)?.sync_all()?;
+            aos_fs::sync_directory(upper)?;
             return Ok(());
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -142,12 +142,10 @@ fn copy_verified(nix_store: &Path, source: &Path, upper: &Path) -> Result<()> {
         .tempdir_in(upper)?;
     let staging = Staging(staging.keep());
     let temporary = &staging.0;
-    if fs::symlink_metadata(source)?.is_dir() {
-        copy_directory(source, temporary)?;
-    } else {
+    if !fs::symlink_metadata(source)?.is_dir() {
         fs::remove_dir(temporary)?;
-        copy_tree(source, temporary).context("copying physical artifact tree")?;
     }
+    copy_tree(source, temporary).context("copying physical artifact tree")?;
     ensure!(
         nar_identity(nix_store, temporary)? == expected,
         "physical copy differs from admitted NAR"
@@ -155,15 +153,8 @@ fn copy_verified(nix_store: &Path, source: &Path, upper: &Path) -> Result<()> {
     verify_modes(source, temporary)?;
     sync_tree(temporary).context("syncing physical artifact tree")?;
     // Never replace an independently created physical store object.
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        temporary,
-        rustix::fs::CWD,
-        &destination,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .context("publishing physical artifact without replacement")?;
-    File::open(upper)?.sync_all()?;
+    aos_fs::publish_dir_noreplace(temporary, &destination, aos_fs::Durability::Full)
+        .context("publishing physical artifact without replacement")?;
     Ok(())
 }
 
@@ -210,40 +201,25 @@ impl Drop for Staging {
 }
 
 fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(source)?;
-    if metadata.file_type().is_symlink() {
-        symlink(fs::read_link(source)?, destination)?;
-    } else if metadata.is_dir() {
-        fs::create_dir(destination)?;
-        copy_directory(source, destination)?;
-    } else if metadata.is_file() {
-        let mut output = File::create_new(destination)?;
-        std::io::copy(&mut File::open(source)?, &mut output)?;
-        output.flush()?;
-        fs::set_permissions(destination, metadata.permissions())?;
-    } else {
-        anyhow::bail!("immutable artifact contains an unsupported file type");
-    }
-    Ok(())
-}
-
-fn copy_directory(source: &Path, destination: &Path) -> Result<()> {
-    let mut children = fs::read_dir(source)?.collect::<std::io::Result<Vec<_>>>()?;
-    children.sort_by_key(|entry| entry.file_name());
-    for child in children {
-        copy_tree(&child.path(), &destination.join(child.file_name()))?;
-    }
-    fs::set_permissions(destination, fs::symlink_metadata(source)?.permissions())?;
+    aos_fs::tree::copy_tree(
+        source,
+        destination,
+        aos_fs::tree::CopyTreeOptions::new()
+            .symlinks(aos_fs::tree::SymlinkPolicy::Preserve)
+            .file_mode(aos_fs::tree::FileModePolicy::Preserve)
+            .durability(aos_fs::Durability::None),
+    )?;
     Ok(())
 }
 
 fn sync_tree(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.is_dir() {
-        for child in fs::read_dir(path)? {
-            sync_tree(&child?.path())?;
-        }
-        File::open(path)?.sync_all()?;
+        aos_fs::tree::sync_directory_tree_with(
+            path,
+            true,
+            aos_fs::tree::SymlinkPolicy::Skip,
+        )?;
     } else if metadata.is_file() {
         File::open(path)?.sync_all()?;
     }
@@ -253,7 +229,7 @@ fn sync_tree(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn nix_store() -> PathBuf {
         let path = std::env::var_os("AOS_NIX_STORE")

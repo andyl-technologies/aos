@@ -4,8 +4,8 @@
 //! boot entries need ESP space; keeping their authenticated sources here also
 //! lets selection replay preserve or explicitly reset consumed boot counts.
 
-use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -129,25 +129,22 @@ pub(crate) fn private_directory(parent: &Path, name: &str) -> Result<PathBuf> {
         "image payload parent traverses an alias"
     );
     let directory = parent.join(name);
-    match fs::create_dir(&directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error).context("creating image payload directory"),
-    }
-    ensure!(
-        fs::symlink_metadata(&directory)?.is_dir(),
-        "image payload directory is not a real directory"
-    );
-    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
-    File::open(&directory)?.sync_all()?;
-    File::open(parent)?.sync_all()?;
+    let fd = aos_fs::open_private_dir(
+        &directory,
+        aos_fs::CustodyPolicy::system_or_user_private()
+            .create_missing(true)
+            .enforce_leaf_mode(true),
+    )
+    .context("creating image payload directory")?;
+    rustix::fs::fsync(&fd)?;
+    aos_fs::sync_directory(parent)?;
     Ok(directory)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     #[test]
     fn missing_sidecars_require_an_unmeasured_uki_and_partial_pairs_refuse() {

@@ -359,10 +359,10 @@ pub(super) fn apply_edits(source: &str, mut edits: Vec<(usize, usize, String)>) 
 }
 
 pub(super) fn nix_string(value: &str) -> Result<String> {
-    if value.len() > 4096 || value.bytes().any(|byte| byte == 0) {
-        bail!("generated Nix literal is oversized or contains NUL");
+    if value.len() > 4096 {
+        bail!("generated Nix literal is oversized");
     }
-    let json = serde_json::to_string(value)?;
-    Ok(json.replace("${", "\\${"))
+    aos_core::text::escape_nix_string(value)
+        .map_err(|_| anyhow::anyhow!("generated Nix literal contains NUL"))
 }
 

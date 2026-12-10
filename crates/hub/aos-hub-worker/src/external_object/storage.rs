@@ -14,7 +14,6 @@ use std::sync::Arc;
 use anyhow::{ensure, Result};
 use aos_hub_db::storage_work::StorageWorkKey;
 use futures_util::lock::Mutex;
-use rand::TryRngCore as _;
 use worker::{
     durable_object, DurableObject, Env, Method, Request, Response, State, Storage, Transaction,
 };
@@ -233,15 +232,13 @@ impl ExternalObjectGuard {
                 } else {
                     // Clock is observed after all storage awaits. Provider-side
                     // final validation follows the durable begin response.
-                    let mut nonce = [0_u8; 32];
-                    rand::rngs::OsRng
-                        .try_fill_bytes(&mut nonce)
+                    let nonce = aos_crypto::nonce::try_random_hex_fixed::<32>()
                         .map_err(|_| anyhow::anyhow!("dispatch randomness unavailable"))?;
                     head.begin(
                         &config,
                         intent.clone(),
                         lease.as_bytes(),
-                        hex::encode(nonce),
+                        nonce,
                         config.clock(),
                     )?
                 };

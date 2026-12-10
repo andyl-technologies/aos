@@ -12,6 +12,7 @@ test-support = []
 
 [dependencies]
 aos-core.workspace = true
+aos-crypto.workspace = true
 aos-module-format = { workspace = true }
 aos-registry-format = { workspace = true }
 anyhow = { workspace = true }

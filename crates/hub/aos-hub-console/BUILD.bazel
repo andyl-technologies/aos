@@ -26,6 +26,7 @@ filegroup(
 )
 
 CONSOLE_DEPS = [
+    "//crates/core/aos-core:aos_core",
     "//crates/hub/aos-hub-api:aos_hub_api",
     "//crates/hub/aos-hub-ui:aos_hub_ui",
     "//crates/registry/aos-registry-format:aos_registry_format",

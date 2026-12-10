@@ -146,13 +146,15 @@ impl DirectHubControl {
         {
             return Err(DirectClientError::Invalid);
         }
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(CONTROL_TIMEOUT)
-            .build()
-            .map_err(|_| DirectClientError::ControlUnavailable)?;
+        let http = aos_http::client::build_client(
+            &aos_http::client::HttpClientConfig::default()
+                .with_no_proxy(true)
+                .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+                .with_connect_timeout(Duration::from_secs(10))
+                .with_read_timeout(None)
+                .with_timeout(Some(CONTROL_TIMEOUT)),
+        )
+        .map_err(|_| DirectClientError::ControlUnavailable)?;
         Ok(Self {
             http,
             base: hub.base.clone(),
@@ -307,7 +309,7 @@ impl DirectHubControl {
 
         self.metrics.record_control_attempt(kind);
         let started = std::time::Instant::now();
-        let mut response = request
+        let response = request
             .send()
             .await
             .map_err(|error| control_transport_failure(kind, "response", started, &error))?;
@@ -326,28 +328,14 @@ impl DirectHubControl {
             }
             _ => return Err(DirectClientError::Invalid),
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > maximum_reply as u64)
-        {
-            return Err(DirectClientError::Invalid);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        aos_http::body::read_body_capped(response, maximum_reply as u64)
             .await
-            .map_err(|error| control_transport_failure(kind, "body", started, &error))?
-        {
-            if bytes
-                .len()
-                .checked_add(chunk.len())
-                .is_none_or(|length| length > maximum_reply)
-            {
-                return Err(DirectClientError::Invalid);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes)
+            .map_err(|error| match error {
+                aos_http::body::BodyReadError::Transport(transport) => {
+                    control_transport_failure(kind, "body", started, &transport)
+                }
+                _ => DirectClientError::Invalid,
+            })
     }
 }
 

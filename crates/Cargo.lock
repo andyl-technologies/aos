@@ -212,6 +212,7 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
+ "aos-fs",
  "aos-module-format",
  "rustix",
  "serde",
@@ -255,6 +256,7 @@ dependencies = [
  "aos-activation",
  "aos-artifact-evidence",
  "aos-core",
+ "aos-fs",
  "aos-module-format",
  "libc",
  "serde",
@@ -298,6 +300,7 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
+ "aos-fs",
  "aos-module-format",
  "aos-nix",
  "aos-systemd-client",
@@ -318,6 +321,7 @@ dependencies = [
  "aos-cli-ui",
  "aos-core",
  "aos-fs",
+ "aos-http",
  "aos-package-maintenance",
  "aos-release-format",
  "clap",
@@ -362,6 +366,9 @@ dependencies = [
 [[package]]
 name = "aos-boot-identity"
 version = "0.1.0"
+dependencies = [
+ "aos-fs",
+]
 
 [[package]]
 name = "aos-boot-media"
@@ -406,6 +413,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-build-api",
+ "aos-http",
  "aos-nar",
  "aos-nix",
  "aos-transfer",
@@ -426,6 +434,7 @@ dependencies = [
  "aos-build-api",
  "aos-build-client",
  "aos-core",
+ "aos-crypto",
  "aos-fs",
  "aos-nar",
  "aos-nix",
@@ -475,6 +484,7 @@ dependencies = [
  "aos-deployment",
  "aos-deployment-format",
  "aos-fs",
+ "aos-http",
  "aos-hub-api",
  "aos-hub-client",
  "aos-hub-db",
@@ -544,6 +554,7 @@ dependencies = [
 name = "aos-cli-ui"
 version = "0.1.0"
 dependencies = [
+ "aos-core",
  "aos-transfer",
  "console",
  "indicatif",
@@ -557,6 +568,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-cli-ui",
+ "aos-core",
  "aos-nix",
  "serde",
  "tempfile",
@@ -570,6 +582,7 @@ dependencies = [
  "aos-activation",
  "aos-boot-media",
  "aos-core",
+ "aos-fs",
  "base64 0.22.1",
  "rustix",
  "serde",
@@ -582,10 +595,26 @@ name = "aos-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "aos-crypto"
+version = "0.1.0"
+dependencies = [
+ "aos-core",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "hmac 0.12.1",
+ "rand 0.9.4",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "zeroize",
 ]
 
 [[package]]
@@ -635,9 +664,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-http"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aos-core",
+ "futures-util",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "webpki-roots",
+]
+
+[[package]]
 name = "aos-hub-api"
 version = "0.1.0"
 dependencies = [
+ "aos-core",
  "base64 0.22.1",
  "hex",
  "pbjson",
@@ -656,6 +706,9 @@ name = "aos-hub-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-core",
+ "aos-crypto",
+ "aos-http",
  "aos-hub-api",
  "aos-transfer",
  "async-trait",
@@ -678,6 +731,7 @@ dependencies = [
 name = "aos-hub-console"
 version = "0.1.0"
 dependencies = [
+ "aos-core",
  "aos-hub-api",
  "aos-hub-ui",
  "aos-registry-format",
@@ -707,6 +761,7 @@ dependencies = [
  "anyhow",
  "aos-assessment",
  "aos-core",
+ "aos-crypto",
  "aos-hub-api",
  "aos-hub-model",
  "aos-module-docs",
@@ -744,6 +799,8 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "aos-core",
+ "aos-crypto",
  "aos-hub-api",
  "aos-module-docs",
  "aos-oci-types",
@@ -778,6 +835,9 @@ dependencies = [
  "anyhow",
  "aos-assessment",
  "aos-core",
+ "aos-crypto",
+ "aos-fs",
+ "aos-http",
  "aos-hub-api",
  "aos-hub-client",
  "aos-hub-db",
@@ -843,6 +903,7 @@ dependencies = [
  "anyhow",
  "aos-assessment",
  "aos-core",
+ "aos-crypto",
  "aos-hub-api",
  "aos-hub-db",
  "aos-hub-model",
@@ -864,7 +925,6 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "hmac 0.12.1",
- "humantime",
  "js-sys",
  "jwt-rustcrypto",
  "md-5 0.11.0",
@@ -904,6 +964,8 @@ name = "aos-hub-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-core",
+ "aos-crypto",
  "aos-hub-api",
  "aos-hub-db",
  "aos-hub-model",
@@ -949,6 +1011,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-boot-identity",
+ "aos-core",
  "aos-deployment-format",
  "aos-fs",
  "aos-release-format",
@@ -1000,6 +1063,7 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-boot-media",
+ "aos-core",
  "aos-module-format",
  "aos-storage-layout",
  "serde",
@@ -1043,7 +1107,9 @@ dependencies = [
  "aos-assessment",
  "aos-cli-ui",
  "aos-core",
+ "aos-crypto",
  "aos-fs",
+ "aos-http",
  "aos-nix",
  "aos-package-maintenance",
  "aos-sshsig",
@@ -1134,6 +1200,7 @@ name = "aos-nix-cache"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-core",
  "aos-fs",
  "aos-hub-api",
  "aos-hub-client",
@@ -1176,6 +1243,7 @@ dependencies = [
  "anyhow",
  "aos-core",
  "aos-fs",
+ "aos-http",
  "aos-hub-api",
  "aos-hub-client",
  "aos-oci-types",
@@ -1237,6 +1305,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-cli-ui",
+ "aos-core",
  "aos-deployment",
  "aos-deployment-format",
  "aos-hub-api",
@@ -1317,6 +1386,7 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
+ "aos-fs",
  "aos-module-format",
  "aos-nix",
  "aos-sshsig",
@@ -1370,6 +1440,7 @@ dependencies = [
  "aos-deployment",
  "aos-deployment-format",
  "aos-fs",
+ "aos-http",
  "aos-hub-api",
  "aos-hub-client",
  "aos-module-docs",
@@ -1470,6 +1541,7 @@ name = "aos-registry-web"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-core",
  "aos-registry-format",
  "ed25519-dalek",
  "gloo-net",
@@ -1486,7 +1558,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-core",
+ "aos-crypto",
  "aos-fs",
+ "aos-http",
  "aos-image-finalizer",
  "aos-nar",
  "aos-nix-cache",
@@ -1515,7 +1589,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-cli-ui",
+ "aos-core",
+ "aos-crypto",
  "aos-fs",
+ "aos-http",
  "aos-hub-api",
  "aos-hub-client",
  "aos-image-finalizer",
@@ -1555,6 +1632,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-core",
+ "aos-crypto",
  "aos-module-format",
  "aos-registry-format",
  "base64 0.22.1",
@@ -1614,6 +1692,7 @@ dependencies = [
 name = "aos-sshsig"
 version = "0.1.0"
 dependencies = [
+ "aos-core",
  "base64 0.22.1",
  "ed25519-dalek",
  "sha2 0.10.9",
@@ -1649,7 +1728,9 @@ name = "aos-transfer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-core",
  "aos-fs",
+ "aos-http",
  "aos-hub-api",
  "async-trait",
  "aws-config",
@@ -1666,8 +1747,6 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rustix",
- "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1677,7 +1756,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
- "webpki-roots",
  "zeroize",
 ]
 

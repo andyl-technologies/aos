@@ -96,7 +96,7 @@ pub fn unix_secs_to_datetime_local(value: i64) -> String {
     }
     let days = value.div_euclid(86_400);
     let secs_of_day = value.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
+    let (year, month, day) = aos_core::time::civil_from_days(days);
     let hour = secs_of_day / 3_600;
     let minute = (secs_of_day % 3_600) / 60;
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}")
@@ -109,13 +109,7 @@ pub fn format_utc_timestamp(value: i64, missing: &str) -> String {
     if value <= 0 {
         return missing.to_string();
     }
-    let days = value.div_euclid(86_400);
-    let secs_of_day = value.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    let second = secs_of_day % 60;
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+    aos_core::time::format_utc_datetime(value)
 }
 
 /// Parses an HTML `datetime-local` string (`YYYY-MM-DDTHH:MM` or
@@ -157,7 +151,7 @@ pub fn parse_datetime_local_to_unix_secs(input: &str) -> Result<i64, String> {
     if date_parts.next().is_some() || !(1..=12).contains(&month) || day == 0 {
         return Err("Invalid calendar date in timestamp".to_string());
     }
-    let max_day = days_in_month(year, month);
+    let max_day = aos_core::time::days_in_month(year, month);
     if day > max_day {
         return Err("Day out of range for selected month".to_string());
     }
@@ -187,7 +181,7 @@ pub fn parse_datetime_local_to_unix_secs(input: &str) -> Result<i64, String> {
         return Err("Invalid time of day in timestamp".to_string());
     }
 
-    let days = days_from_civil(year, month, day);
+    let days = aos_core::time::days_from_civil(year, month, day);
     let total = days
         .checked_mul(86_400)
         .and_then(|secs| secs.checked_add(hour * 3_600 + minute * 60 + second))
@@ -196,48 +190,6 @@ pub fn parse_datetime_local_to_unix_secs(input: &str) -> Result<i64, String> {
         return Err("Timestamp must be after 1970-01-01T00:00 UTC".to_string());
     }
     Ok(total)
-}
-
-/// Converts days since 1970-01-01 into `(year, month, day)` using Howard
-/// Hinnant's civil-from-days algorithm.
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
-}
-
-/// Converts `(year, month, day)` into days since 1970-01-01.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = u64::from(month);
-    let d = u64::from(day);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
-}
-
-fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap_year(year) => 29,
-        2 => 28,
-        _ => 0,
-    }
 }
 
 /// One structured mapping row between an OIDC claim value and an AOS Hub role.
@@ -299,23 +251,10 @@ pub fn display_or(value: &str, fallback: &str) -> String {
     }
 }
 
-/// Formats a byte count using binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
+/// Formats a byte count using binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`, `PiB`).
 #[must_use]
 pub fn format_bytes(bytes: u64) -> String {
-    const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut divisor: u128 = 1;
-    let mut unit = 0;
-    let value = u128::from(bytes);
-    while value >= divisor * 1024 && unit + 1 < UNITS.len() {
-        divisor *= 1024;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        let tenths = (value * 10 + divisor / 2) / divisor;
-        format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
-    }
+    aos_core::fmt::format_bytes_iec(bytes)
 }
 
 /// Trims `value` and returns `Some` only when non-empty.

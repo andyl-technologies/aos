@@ -275,7 +275,7 @@ pub(crate) async fn oauth_token(
             let secret = headers
                 .get(header::AUTHORIZATION)
                 .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.strip_prefix("Bearer "));
+                .and_then(aos_core::net::extract_bearer_token);
             let Some(secret) = secret else {
                 return oauth_error(
                     StatusCode::UNAUTHORIZED,

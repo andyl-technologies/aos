@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use ed25519_dalek::{Signer as _, Verifier as _};
+use ed25519_dalek::Signer as _;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
@@ -515,25 +515,11 @@ impl SignedManifestRouteObservationProvider {
             URL_SAFE_NO_PAD.encode(&payload) == envelope.payload,
             "publication manifest payload is not canonical base64url"
         );
-        let signature_bytes = URL_SAFE_NO_PAD
-            .decode(&envelope.signature)
-            .context("publication manifest signature is not base64url")?;
-        anyhow::ensure!(
-            URL_SAFE_NO_PAD.encode(&signature_bytes) == envelope.signature,
-            "publication manifest signature is not canonical base64url"
-        );
-        let public_key: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(verifying_key)
-            .context("publication manifest public key is not base64url")?
-            .try_into()
-            .map_err(|_| {
-                anyhow::anyhow!("publication manifest public key must contain 32 bytes")
-            })?;
-        let signature = ed25519_dalek::Signature::from_slice(&signature_bytes)
-            .context("publication manifest signature must contain 64 bytes")?;
-        ed25519_dalek::VerifyingKey::from_bytes(&public_key)
-            .context("publication manifest public key is invalid")?
-            .verify(&payload, &signature)
+        let signature = aos_crypto::ed25519::parse_signature_base64url(&envelope.signature)
+            .context("publication manifest signature is malformed or non-canonical base64url")?;
+        let public_key = aos_crypto::ed25519::parse_verifying_key_base64url(verifying_key)
+            .context("publication manifest public key is invalid")?;
+        aos_crypto::ed25519::verify_strict(&public_key, &payload, &signature)
             .context("publication manifest signature is invalid")?;
         let manifest: PublicationManifestSet =
             serde_json::from_slice(&payload).context("decoding publication manifest payload")?;
@@ -1238,34 +1224,19 @@ impl DomainTlsProbeVerifier {
     ) -> Result<TlsProbeStatement> {
         let envelope: SignedTlsProbeResponse = serde_json::from_slice(response)
             .context("decoding signed domain TLS proof envelope")?;
-        let payload = URL_SAFE_NO_PAD
-            .decode(&envelope.payload)
-            .context("decoding domain TLS proof payload")?;
-        let signature = URL_SAFE_NO_PAD
-            .decode(&envelope.signature)
-            .context("decoding domain TLS proof signature")?;
-        anyhow::ensure!(
-            URL_SAFE_NO_PAD.encode(&payload) == envelope.payload
-                && URL_SAFE_NO_PAD.encode(&signature) == envelope.signature,
-            "domain TLS proof is not canonically encoded"
-        );
+        let payload = aos_core::encoding::decode_base64url_canonical(&envelope.payload)
+            .context("domain TLS proof payload is not canonically encoded")?;
+        let signature = aos_crypto::ed25519::parse_signature_base64url(&envelope.signature)
+            .context("domain TLS proof signature is malformed or non-canonical")?;
         let statement: TlsProbeStatement =
             serde_json::from_slice(&payload).context("decoding signed domain TLS proof")?;
         anyhow::ensure!(
             serde_json::to_vec(&statement)? == payload,
             "domain TLS proof payload is not canonical"
         );
-        let public_key: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(&identity.public_key)
-            .context("decoding endpoint probe public key")?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("endpoint probe public key must contain 32 bytes"))?;
-        let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&public_key)
+        let verifying_key = aos_crypto::ed25519::parse_verifying_key_base64url(&identity.public_key)
             .context("endpoint probe public key is invalid")?;
-        let signature = ed25519_dalek::Signature::from_slice(&signature)
-            .context("domain TLS proof signature is malformed")?;
-        verifying_key
-            .verify(&payload, &signature)
+        aos_crypto::ed25519::verify_strict(&verifying_key, &payload, &signature)
             .map_err(|_| anyhow::anyhow!("domain TLS proof signature is invalid"))?;
         anyhow::ensure!(
             statement.version == 2,

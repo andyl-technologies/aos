@@ -346,22 +346,9 @@ pub fn render_refs(
 }
 
 /// Formats a byte count as a human-readable size with binary units.
+#[must_use]
 pub fn human(bytes: u64) -> String {
-    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let mut divisor: u128 = 1024;
-    let mut unit = 1;
-    let bytes128 = u128::from(bytes);
-    while unit + 1 < UNITS.len() && bytes128 >= divisor * 1024 {
-        divisor *= 1024;
-        unit += 1;
-    }
-    let scaled_tenths = (bytes128 * 10 + divisor / 2) / divisor;
-    let whole = scaled_tenths / 10;
-    let tenths = scaled_tenths % 10;
-    format!("{whole}.{tenths} {}", UNITS[unit])
+    aos_core::fmt::format_bytes_iec(bytes)
 }
 
 #[cfg(test)]

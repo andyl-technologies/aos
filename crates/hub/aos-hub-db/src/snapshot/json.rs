@@ -415,7 +415,7 @@ pub(super) fn validate_idp_locator(raw: &str) -> Result<()> {
     let legacy_loopback = locator.scheme() == "http"
         && locator
             .host_str()
-            .is_some_and(|host| matches!(host, "127.0.0.1" | "::1" | "[::1]" | "localhost"));
+            .is_some_and(aos_core::net::is_loopback_host_str);
     ensure!(
         (locator.scheme() == "https" || legacy_loopback)
             && locator.host_str().is_some()

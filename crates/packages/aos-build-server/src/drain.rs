@@ -152,21 +152,18 @@ impl BuildState {
     /// state cannot be serialized, or any filesystem step (write, sync,
     /// rename) fails.
     pub fn save(&self, root: &std::path::Path) -> anyhow::Result<()> {
-        use std::io::Write;
-
         let builds_dir = root.join("views").join(&self.view).join("builds");
-        std::fs::create_dir_all(&builds_dir)?;
-
         let drv_hash = self.drv.rsplit('/').next().unwrap_or("unknown");
         let path = builds_dir.join(format!("{drv_hash}.json"));
-        let tmp = builds_dir.join(format!(".{drv_hash}.json.tmp"));
-
         let data = serde_json::to_string_pretty(self)?;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(data.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &path)?;
 
+        aos_fs::write_atomic(
+            &path,
+            data.as_bytes(),
+            aos_fs::AtomicWriteOptions::new()
+                .mode(0o644)
+                .create_parents(true),
+        )?;
         Ok(())
     }
 

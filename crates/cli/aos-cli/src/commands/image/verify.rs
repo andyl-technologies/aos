@@ -645,12 +645,9 @@ pub(super) fn validate_download_url(value: &str) -> Result<reqwest::Url> {
 
 pub(super) fn validate_cache_url(value: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(value).context("Hub returned an invalid image cache URL")?;
-    let loopback = match url.host() {
-        Some(url::Host::Ipv4(address)) => address.is_loopback(),
-        Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        Some(url::Host::Domain(_)) | None => false,
-    };
-    if (url.scheme() != "https" && !(url.scheme() == "http" && loopback))
+    let allowed_scheme = url.scheme() == "https"
+        || (url.scheme() == "http" && aos_http::url::is_loopback_ip_url(&url));
+    if !allowed_scheme
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
@@ -661,11 +658,7 @@ pub(super) fn validate_cache_url(value: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-pub(super) fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
-    left.scheme() == right.scheme()
-        && left.host_str() == right.host_str()
-        && left.port_or_known_default() == right.port_or_known_default()
-}
+pub(super) use aos_http::url::same_origin;
 
 pub(super) fn reject_insecure_bearer(hub: &str, token: Option<&str>) -> Result<()> {
     let url = reqwest::Url::parse(hub)
@@ -675,15 +668,12 @@ pub(super) fn reject_insecure_bearer(hub: &str, token: Option<&str>) -> Result<(
             "invalid Hub URL '{hub}': expected an http(s) URL with a host"
         )));
     }
-    let loopback = match url.host() {
-        Some(url::Host::Ipv4(address)) => address.is_loopback(),
-        Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        Some(url::Host::Domain(_)) | None => false,
-    };
-    if token.is_some() && url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
-        return Err(CliError::invalid_argument(
-            "refusing to send an image bearer token over non-HTTPS, non-loopback Hub transport",
-        ));
+    if token.is_some() {
+        aos_http::url::reject_insecure_bearer(&url).map_err(|_| {
+            CliError::invalid_argument(
+                "refusing to send an image bearer token over non-HTTPS, non-loopback Hub transport",
+            )
+        })?;
     }
     Ok(())
 }

@@ -679,7 +679,7 @@ fn refinements_are_compatible(option_type: &OptionType) -> bool {
 }
 
 fn option_type_as_value_schema(option_type: &OptionType) -> Option<ValueSchema> {
-    const MAX_EXACT_INTEGER: i64 = 9_007_199_254_740_991;
+    const MAX_EXACT_INTEGER: i64 = aos_core::json::MAX_EXACT_INTEGER as i64;
     const MAX_STRING_LENGTH: u64 = 1_048_576;
     const MAX_COLLECTION_ITEMS: u64 = 2_000_000;
 

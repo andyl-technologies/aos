@@ -144,10 +144,8 @@ impl ClockRecoveryPolicy {
     }
 
     fn verifier(&self) -> Result<ed25519_dalek::VerifyingKey> {
-        let bytes: [u8; 32] = hex::decode(&self.reviewer_public_key)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid reviewer verification key"))?;
-        Ok(ed25519_dalek::VerifyingKey::from_bytes(&bytes)?)
+        aos_crypto::ed25519::parse_verifying_key_hex(&self.reviewer_public_key)
+            .map_err(|_| anyhow::anyhow!("invalid reviewer verification key"))
     }
 }
 

@@ -27,8 +27,7 @@
 //! ```
 
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -164,35 +163,20 @@ pub fn save_state(path: &Path, state: &RegistryState) -> Result<()> {
     persist_state_replacement(path, temporary)
 }
 
-fn prepare_state_replacement(path: &Path, contents: &[u8]) -> Result<tempfile::NamedTempFile> {
-    let parent = path
-        .parent()
-        .with_context(|| format!("{} has no parent directory", path.display()))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("creating temporary state in {}", parent.display()))?;
-    temporary
+fn prepare_state_replacement(path: &Path, contents: &[u8]) -> Result<aos_fs::StagedFile> {
+    let mut staged =
+        aos_fs::StagedFile::new(path, aos_fs::AtomicWriteOptions::new().mode(0o644))
+            .with_context(|| format!("creating temporary state for {}", path.display()))?;
+    staged
         .write_all(contents)
         .with_context(|| format!("writing temporary state for {}", path.display()))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .with_context(|| format!("synchronizing temporary state for {}", path.display()))?;
-
-    Ok(temporary)
+    Ok(staged)
 }
 
-fn persist_state_replacement(path: &Path, temporary: tempfile::NamedTempFile) -> Result<()> {
-    let parent = path
-        .parent()
-        .with_context(|| format!("{} has no parent directory", path.display()))?;
+fn persist_state_replacement(path: &Path, temporary: aos_fs::StagedFile) -> Result<()> {
     temporary
-        .persist(path)
-        .with_context(|| format!("replacing {}", path.display()))?;
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .with_context(|| format!("synchronizing {}", parent.display()))?;
-
-    Ok(())
+        .persist(aos_fs::OverwritePolicy::Replace, aos_fs::Durability::Full)
+        .with_context(|| format!("replacing {}", path.display()))
 }
 
 /// Record a signing-key source in the `[registry.signing_keys]` section.

@@ -1196,17 +1196,11 @@ pub trait SurfaceProvider: BackendBounds {
 /// Parses an HTTP `Content-Range` header of the form `bytes start-end/total`.
 ///
 /// Returns `(start, end, total)` when all three components are valid unsigned
-/// 64-bit integers.
+/// 64-bit integers and satisfy `start <= end < total`.
 #[must_use]
 pub fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
-    let rest = value.trim().strip_prefix("bytes ")?;
-    let (range, total) = rest.split_once('/')?;
-    let (start, end) = range.split_once('-')?;
-    Some((
-        start.trim().parse().ok()?,
-        end.trim().parse().ok()?,
-        total.trim().parse().ok()?,
-    ))
+    let range = aos_core::net::parse_content_range(value)?;
+    Some((range.start, range.end, range.total?))
 }
 
 #[cfg(test)]

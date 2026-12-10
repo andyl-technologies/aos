@@ -1,7 +1,8 @@
 //! Bounded control encoding and batch shape checks shared by all runtimes.
 
-use std::{collections::BTreeSet, io};
+use std::collections::BTreeSet;
 
+use aos_core::io::LimitedWriter;
 use serde::{de::DeserializeOwned, Serialize};
 
 use super::validation::require;
@@ -13,11 +14,11 @@ use super::*;
 /// Returns a value-free error for serialization failure or encoded size above
 /// 256 KiB. Validation of the operation's semantic shape remains separate.
 pub fn encode_direct_control<T: Serialize>(value: &T) -> DirectUploadResult<Vec<u8>> {
-    let mut output = LimitedWriter(Vec::new());
+    let mut output = LimitedWriter::new(Vec::new(), MAX_DIRECT_CONTROL_BYTES as u64);
     serde_json::to_writer(&mut output, value).map_err(|_| {
         DirectUploadError("direct-upload control encoding exceeds limit or is invalid")
     })?;
-    Ok(output.0)
+    Ok(output.into_inner())
 }
 
 /// Decodes a closed typed control after checking raw size before parsing.
@@ -58,27 +59,6 @@ pub fn decode_direct_public_request(
     };
     request.validate()?;
     Ok(request)
-}
-
-struct LimitedWriter(Vec<u8>);
-
-impl io::Write for LimitedWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self
-            .0
-            .len()
-            .checked_add(bytes.len())
-            .is_none_or(|length| length > MAX_DIRECT_CONTROL_BYTES)
-        {
-            return Err(io::Error::other("direct-upload control exceeds limit"));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 impl DirectSessionRef {

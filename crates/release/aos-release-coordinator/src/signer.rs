@@ -28,7 +28,6 @@ use aos_release_format::signing::{
     verify_response_binding,
 };
 use base64::Engine as _;
-use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
 
@@ -297,14 +296,11 @@ impl ExternalSigner {
             canonical::from_slice(&response_bytes, "external payload-signature response")?;
         verify_response_binding(request, &response)?;
         verify_public_identity(&response, trusted_key, expected_verification_identity)?;
-        let signature_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&response.signature_base64)
-            .context("decoding raw Ed25519 payload signature")?;
-        let signature = Signature::from_slice(&signature_bytes)
+        let signature = aos_crypto::ed25519::parse_signature_base64(&response.signature_base64)
             .context("parsing raw Ed25519 payload signature")?;
-        let key = VerifyingKey::from_bytes(&trusted_key.public_key)
+        let key = aos_crypto::ed25519::parse_verifying_key_bytes(&trusted_key.public_key)
             .context("parsing trusted payload-signing key")?;
-        key.verify(payload, &signature)
+        aos_crypto::ed25519::verify_strict(&key, payload, &signature)
             .context("verifying raw Ed25519 payload signature")?;
         Ok(response)
     }
@@ -354,7 +350,7 @@ impl ExternalSigner {
             );
         }
 
-        let verifying_key = VerifyingKey::from_bytes(&trusted_key.public_key)
+        let verifying_key = aos_crypto::ed25519::parse_verifying_key_bytes(&trusted_key.public_key)
             .context("parsing trusted payload-signing key")?;
         let mut verified = Vec::with_capacity(items.len());
         for (index, (response_bytes, (request, payload))) in
@@ -367,13 +363,10 @@ impl ExternalSigner {
                 .with_context(|| format!("checking batch response binding {index}"))?;
             verify_public_identity(&response, trusted_key, expected_verification_identity)
                 .with_context(|| format!("checking batch verification identity {index}"))?;
-            let signature_bytes = base64::engine::general_purpose::STANDARD
-                .decode(&response.signature_base64)
-                .with_context(|| format!("decoding raw Ed25519 batch signature {index}"))?;
-            let signature = Signature::from_slice(&signature_bytes)
-                .with_context(|| format!("parsing raw Ed25519 batch signature {index}"))?;
-            verifying_key
-                .verify(payload, &signature)
+            let signature =
+                aos_crypto::ed25519::parse_signature_base64(&response.signature_base64)
+                    .with_context(|| format!("parsing raw Ed25519 batch signature {index}"))?;
+            aos_crypto::ed25519::verify_strict(&verifying_key, payload, &signature)
                 .with_context(|| format!("verifying raw Ed25519 batch signature {index}"))?;
             verified.push(response);
         }

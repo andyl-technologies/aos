@@ -13,6 +13,10 @@ use serde_json::Value;
 
 use crate::limits::JsonLimits;
 
+/// Maximum exact non-negative integer representable in I-JSON / IEEE 754
+/// binary64 (`2^53 - 1`, `9_007_199_254_740_991`).
+pub const MAX_EXACT_INTEGER: u64 = 9_007_199_254_740_991;
+
 /// Parses one strict JSON value without accepting duplicate members or floats.
 ///
 /// # Errors
@@ -133,7 +137,6 @@ fn write_canonical(value: &Value, output: &mut Vec<u8>) -> Result<()> {
 fn reject_non_i_json_numbers(value: &Value, path: &str) -> Result<()> {
     match value {
         Value::Number(number) => {
-            const MAX_EXACT_INTEGER: u64 = 9_007_199_254_740_991;
             let exact = number
                 .as_i64()
                 .map(|integer| integer.unsigned_abs() <= MAX_EXACT_INTEGER)
@@ -251,11 +254,13 @@ impl<'de> Visitor<'de> for UniqueValueVisitor {
 /// Parses one strict JSON value while enforcing [`JsonLimits`] during
 /// deserialization so oversized strings, item counts, or deep nesting fail
 /// before materializing an unbounded `serde_json::Value` tree.
-pub(crate) fn parse_json_bounded(
-    bytes: &[u8],
-    limits: &JsonLimits,
-    label: &str,
-) -> Result<Value> {
+///
+/// # Errors
+///
+/// Returns an error when `bytes` is invalid JSON, exceeds a structural limit
+/// in `limits`, contains duplicate members or floating-point numbers, or has
+/// trailing data.
+pub fn parse_json_bounded(bytes: &[u8], limits: &JsonLimits, label: &str) -> Result<Value> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let mut items = 0_usize;
     let seed = BoundedValueSeed {

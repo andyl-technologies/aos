@@ -63,8 +63,6 @@ use aos_registry_format::sshsig;
 use aos_registry_format::tag::{parse_signed_tag, verify_signed_tag, SignedTag};
 use aos_registry_format::tagobject::{verify_name_binding, TagTarget};
 use axum::body::to_bytes;
-use base64::Engine as _;
-use ed25519_dalek::VerifyingKey;
 use futures_util::{future::try_join_all, TryStreamExt as _};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -1966,8 +1964,7 @@ fn release_snapshot_artifacts(
 }
 
 fn store_hash_component(path: &str) -> String {
-    let base = path.rsplit('/').next().unwrap_or(path);
-    base.split('-').next().unwrap_or(base).to_string()
+    aos_core::store_path::extract_store_hash_unvalidated(path).to_string()
 }
 
 /// A roster public-key → key-id map for resolving a commit signer to a roster
@@ -3195,13 +3192,7 @@ async fn append_signing_usage_key(
         return Ok(false);
     };
     let key_name = key.name.clone();
-    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(&key.public_key)
-        .context("typed signing usage contains invalid public-key base64")?;
-    let bytes: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("typed signing usage public key is not 32 bytes"))?;
-    let key = VerifyingKey::from_bytes(&bytes)
+    let key = aos_crypto::ed25519::parse_verifying_key_base64_unpadded(&key.public_key)
         .context("typed signing usage public key is not valid Ed25519")?;
     let line = sshsig::trusted_key_line(&key_name, &key);
     if !trusted.contains(&line) {
@@ -3406,6 +3397,7 @@ mod tests {
     use crate::fetch::SurfaceFetch;
     use crate::fetch::SurfaceObjectEvidence;
     use aos_hub_db::db::Database;
+    use base64::Engine as _;
     use aos_oci_types::{
         to_canonical_json, Annotations, ContainerDsseSignature, ContainerNixProvenance,
         ContainerOciRelease, ContainerReferrers, ContainerReleaseIdentity, ContainerSignatureInput,

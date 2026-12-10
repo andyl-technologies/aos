@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
-use aos_nix::StoreHash;
+use aos_core::store_path::{StoreHash, StorePathRef};
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// Metadata about a store path from the Nix SQLite DB.
@@ -258,24 +258,14 @@ impl NixStore {
 /// hash. Returns `None` when the input does not meet those requirements.
 fn store_hash_from_path_or_hash(path_or_hash: &str) -> Option<StoreHash> {
     if path_or_hash.contains('/') {
-        let path = std::path::Path::new(path_or_hash);
-        if !path.is_absolute()
-            || path.components().any(|component| {
-                matches!(
-                    component,
-                    std::path::Component::ParentDir | std::path::Component::CurDir
-                )
-            })
-        {
-            return None;
-        }
+        let parsed = StorePathRef::parse_any_dir(path_or_hash).ok()?;
+        return parsed.hash.parse().ok();
     }
 
-    let basename = path_or_hash.rsplit('/').next()?;
-    if basename.contains('-') {
+    if path_or_hash.contains('-') {
         StoreHash::from_store_path(path_or_hash).ok()
     } else {
-        basename.parse().ok()
+        path_or_hash.parse().ok()
     }
 }
 

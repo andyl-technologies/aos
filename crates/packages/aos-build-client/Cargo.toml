@@ -6,6 +6,7 @@ license.workspace = true
 description = "Typed client for AOS build server, Nix cache, garbage collection, and authentication"
 
 [dependencies]
+aos-http.workspace = true
 aos-nar.workspace = true
 aos-nix.workspace = true
 aos-build-api = { workspace = true }

@@ -4,7 +4,7 @@
 //! offsets. Binary extraction preserves payload bytes; boot identity text adds
 //! required-section, size, UTF-8 and NUL checks without reading the whole UKI.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -116,7 +116,7 @@ pub fn section_range<R: Read + Seek>(
 /// Returns an error for non-regular input, invalid PE sections, inaccessible
 /// files, an existing output, or input truncated during copying.
 pub fn copy_section(image: &Path, name: &str, output: &Path) -> io::Result<()> {
-    let mut input = open_regular(image)?;
+    let mut input = open_regular(image, aos_fs::OpenRegularOptions::follow())?;
     let range = section_range(&mut input, name)?;
     let mut extracted = OpenOptions::new()
         .write(true)
@@ -132,12 +132,14 @@ pub fn copy_section(image: &Path, name: &str, output: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn open_regular(path: &Path) -> io::Result<File> {
-    let input = File::open(path)?;
-    if !input.metadata()?.file_type().is_file() {
-        return Err(invalid("PE section input changed to a non-regular file"));
-    }
-    Ok(input)
+fn open_regular(path: &Path, options: aos_fs::OpenRegularOptions) -> io::Result<File> {
+    aos_fs::open_regular(path, options).map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile => {
+            invalid("PE section input changed to a non-regular file")
+        }
+        aos_fs::FsError::Io { source, .. } => source,
+        other => invalid(other.to_string()),
+    })
 }
 
 /// Reads one required `cmdline` or `osrel` boot identity section.
@@ -153,10 +155,7 @@ pub fn read_uki_text(image: &Path, section: &str) -> io::Result<String> {
     if !matches!(section, "cmdline" | "osrel") {
         return Err(invalid("boot identity section must be cmdline or osrel"));
     }
-    if !fs::symlink_metadata(image)?.file_type().is_file() {
-        return Err(invalid("UKI identity input is not a regular file"));
-    }
-    let mut input = open_regular(image)?;
+    let mut input = open_regular(image, aos_fs::OpenRegularOptions::nofollow())?;
     let range = section_range(&mut input, section)?
         .ok_or_else(|| invalid(format!("required UKI section .{section} is missing")))?;
     if range.length == 0 || range.length > MAX_IDENTITY_TEXT_BYTES {

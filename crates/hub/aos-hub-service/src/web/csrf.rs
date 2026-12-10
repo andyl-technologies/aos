@@ -59,18 +59,7 @@ pub fn mint_csrf_token(session_secret: &str) -> String {
 #[must_use]
 pub fn verify_csrf_token(session_secret: &str, token: &str) -> bool {
     let expected = mint_csrf_token(session_secret);
-    constant_time_eq(expected.as_bytes(), token.as_bytes())
-}
-
-fn constant_time_eq(expected: &[u8], supplied: &[u8]) -> bool {
-    if expected.len() != supplied.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (&lhs, &rhs) in expected.iter().zip(supplied.iter()) {
-        diff |= lhs ^ rhs;
-    }
-    std::hint::black_box(diff) == 0
+    aos_core::crypto::constant_time_eq(expected.as_bytes(), token.as_bytes())
 }
 
 #[cfg(test)]
