@@ -422,6 +422,17 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
   # directory walk, skipping default.nix and _-prefixed files/directories.
   discoverPackageEntries = let
     root = (builtins.toString ./.) + "/";
+
+    mergeDisjoint = left: right: let
+      collisions = builtins.filter (name: left ? ${name}) (builtins.attrNames right);
+    in
+      if collisions != []
+      then let
+        name = builtins.head collisions;
+      in
+        throw "Duplicate package recipe '${name}': '${left.${name}.owner}' collides with '${right.${name}.owner}'."
+      else left // right;
+
     walk = dir: let
       entries = builtins.readDir dir;
       names = builtins.attrNames entries;
@@ -460,11 +471,11 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
 
       subdirEntries =
         builtins.foldl' (
-          acc: subdir: acc // walk (dir + "/${subdir}")
+          acc: subdir: mergeDisjoint acc (walk (dir + "/${subdir}"))
         ) {}
         subdirs;
     in
-      fileEntries // subdirEntries;
+      mergeDisjoint fileEntries subdirEntries;
   in
     walk;
 
