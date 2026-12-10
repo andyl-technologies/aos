@@ -464,18 +464,18 @@ class HubSettingsSmoke:
 
     def review_delivery_destination(self):
         """Plans a fixture CDN destination and verifies stale-review invalidation."""
-        probe = json.dumps({
-            "provider": "native_file",
-            "signerSecretRef": "fixture-probe-key",
-            "publicKey": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
-        }, separators=(",", ":"))
         values = (
             ("Endpoint", "new"),
             ("Public hostname", "cdn.browser.example.test"),
             ("Provider listener", "listener:local-e2e"),
             ("TLS provider", "external"),
             ("TLS certificate", "secret:fixture"),
-            ("Provider probe", probe),
+            ("Probe signer provider", "native_file"),
+            ("Signer secret reference", "fixture-probe-key"),
+            (
+                "Probe Ed25519 public key (base64url)",
+                "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+            ),
             ("CDN URL prefix", "/cdn"),
         )
         for label, value in values:

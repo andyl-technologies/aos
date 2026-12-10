@@ -40,11 +40,13 @@ fn Placements(client: ApiClient, surface: aos_hub_api::SurfaceRef) -> impl IntoV
     let can_manage = client.allows("placement.manage");
     let can_evict = client.allows("cache.gc.execute");
     let can_explain = client.allows("route.read");
+    let refresh_tick = RwSignal::new(0_u64);
     let list_client = client.clone();
     let list_surface = surface.clone();
     let placements = LocalResource::new(move || {
         let client = list_client.clone();
         let surface = list_surface.clone();
+        let _tick = refresh_tick.get();
         async move {
             client
                 .collect_pages::<_, aos_hub_api::ListPlacementsResponse, _, _, _>(
@@ -69,7 +71,23 @@ fn Placements(client: ApiClient, surface: aos_hub_api::SurfaceRef) -> impl IntoV
     view! {
         <div class="workflow-stack">
             <section class="panel resource-panel">
-                <div class="section-heading"><div><p class="section-kicker">"Effective storage"</p><div class="section-title"><h2>"Storage & replicas"</h2><HelpTooltip term="Placements" summary="Each placement connects this surface to a storage binding. Effective reads and writes depend on current controller evidence."/></div><p>"See where clients read and writes land. Expand a location to inspect its configuration, move write authority, or review retirement."</p></div></div>
+                <div class="section-heading">
+                    <div>
+                        <p class="section-kicker">"Effective storage"</p>
+                        <div class="section-title">
+                            <h2>"Storage & replicas"</h2>
+                            <HelpTooltip term="Placements" summary="Each placement connects this surface to a storage binding. Effective reads and writes depend on current controller evidence."/>
+                        </div>
+                        <p>"See where clients read and writes land. Expand a location to inspect its configuration, move write authority, or review retirement."</p>
+                    </div>
+                    <button
+                        class="secondary-button"
+                        type="button"
+                        on:click=move |_| refresh_tick.update(|tick| *tick = tick.wrapping_add(1))
+                    >
+                        "Refresh"
+                    </button>
+                </div>
                 <Suspense fallback=move || view! { <p class="loading-row">"Loading storage locations…"</p> }>
                     {move || {
                         let client = view_client.clone();
@@ -84,7 +102,7 @@ fn Placements(client: ApiClient, surface: aos_hub_api::SurfaceRef) -> impl IntoV
                     }}
                 </Suspense>
             </section>
-            <WriteAuthorityPanel client=client surface=authority_surface/>
+            <WriteAuthorityPanel client=client surface=authority_surface refresh_tick=refresh_tick/>
             <section class="panel resource-panel">
                 <h2>"Storage actions"</h2>
                 <div class="editor-form"><label><span>"Choose a task"</span><select prop:value=move || action.get() on:change=move |event| action.set(event_target_value(&event))>
@@ -273,7 +291,23 @@ fn PlacementCreate(
         );
 
     view! {
-        <section class="panel editor-panel"><h2>"Add a storage location"</h2><p>"Connect existing storage to this surface. New locations become usable only when their controller evidence is ready."</p><form class="editor-form" on:submit=on_plan><label><span>"Name"</span><input required prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event))/></label><label><span>"Binding"</span><select required prop:value=move || binding.get() on:change=move |event| binding.set(event_target_value(&event))>{bindings.iter().map(|choice| view! { <option value=choice.stable_id.clone()>{binding_option_label(choice)}</option> }).collect_view()}</select>{bindings.is_empty().then(|| view! { <small>"No compatible bindings are owned by or explicitly granted to this surface's owner scope."</small> })}</label><label><span>"Object prefix"</span><input required prop:value=move || prefix.get() on:input=move |event| prefix.set(event_target_value(&event))/><small>"Routes map this binding-relative prefix to an explicitly configured delivery URL."</small></label><label><span>"Kind"</span><select prop:value=move || kind.get() on:change=move |event| kind.set(event_target_value(&event))><option value="complete">"Complete"</option><option value="shard">"Shard"</option><option value="archive">"Archive"</option></select></label><label><span>"Desired state"</span><select prop:value=move || state.get() on:change=move |event| state.set(event_target_value(&event))><option value="active">"Active"</option><option value="draining">"Draining"</option><option value="offline">"Offline"</option></select></label><label><span>"Read order"</span><input required type="number" prop:value=move || read_order.get() on:input=move |event| read_order.set(event_target_value(&event))/></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || read_enabled.get() on:change=move |event| read_enabled.set(event_target_checked(&event))/><span>"Enable reads"</span></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || conditional_writes.get() on:change=move |event| conditional_writes.set(event_target_checked(&event))/><span>"Require conditional writes"</span></label>{move || (kind.get() == "shard").then(|| view! { <label><span>"Hash range start"</span><input required type="number" min="0" max="65535" prop:value=move || range_start.get() on:input=move |event| range_start.set(event_target_value(&event))/></label><label><span>"Hash range end"</span><input required type="number" min="1" max="65536" prop:value=move || range_end.get() on:input=move |event| range_end.set(event_target_value(&event))/></label> })}<div class="form-actions"><button class="button" type="submit" disabled=move || busy.get() || binding.get().is_empty()>"Review placement"</button></div></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section>
+        <section class="panel editor-panel">
+            <h2>"Add a storage location"</h2>
+            <p>"Connect existing storage to this surface. New locations become usable only when their controller evidence is ready."</p>
+            <form class="editor-form" on:submit=on_plan>
+                <label><span>"Name"</span><input required prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event))/></label>
+                <label><span>"Binding"</span><select required prop:value=move || binding.get() on:change=move |event| binding.set(event_target_value(&event))>{bindings.iter().map(|choice| view! { <option value=choice.stable_id.clone()>{binding_option_label(choice)}</option> }).collect_view()}</select>{bindings.is_empty().then(|| view! { <small>"No compatible bindings are owned by or explicitly granted to this surface's owner scope."</small> })}</label>
+                <label><span>"Object prefix"</span><input required prop:value=move || prefix.get() on:input=move |event| prefix.set(event_target_value(&event))/><small>"Routes map this binding-relative prefix to an explicitly configured delivery URL."</small></label>
+                <label><span>"Kind"</span><select prop:value=move || kind.get() on:change=move |event| kind.set(event_target_value(&event))><option value="complete">"Complete"</option><option value="shard">"Shard"</option><option value="archive">"Archive"</option></select></label>
+                <label><span>"Desired state"</span><select prop:value=move || state.get() on:change=move |event| state.set(event_target_value(&event))>{crate::topology_models::PLACEMENT_MUTABLE_STATE_OPTIONS.iter().map(|(value, label)| view! { <option value=*value>{*label}</option> }).collect_view()}</select></label>
+                <label><span>"Read order"</span><input required type="number" prop:value=move || read_order.get() on:input=move |event| read_order.set(event_target_value(&event))/></label>
+                <label class="checkbox-field"><input type="checkbox" prop:checked=move || read_enabled.get() on:change=move |event| read_enabled.set(event_target_checked(&event))/><span>"Enable reads"</span></label>
+                <label class="checkbox-field"><input type="checkbox" prop:checked=move || conditional_writes.get() on:change=move |event| conditional_writes.set(event_target_checked(&event))/><span>"Require conditional writes"</span></label>
+                {move || (kind.get() == "shard").then(|| view! { <label><span>"Hash range start"</span><input required type="number" min="0" max="65535" prop:value=move || range_start.get() on:input=move |event| range_start.set(event_target_value(&event))/></label><label><span>"Hash range end"</span><input required type="number" min="1" max="65536" prop:value=move || range_end.get() on:input=move |event| range_end.set(event_target_value(&event))/></label> })}
+                <div class="form-actions"><button class="button" type="submit" disabled=move || busy.get() || binding.get().is_empty()>"Review placement"</button></div>
+            </form>
+            <PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
+        </section>
     }
 }
 
@@ -287,8 +321,12 @@ fn PlacementCard(
 ) -> impl IntoView {
     let spec = placement.spec.clone().unwrap_or_default();
     let observation = placement.observation.clone().unwrap_or_default();
+    let (badge_state, badge_positive) =
+        crate::topology_models::placement_observed_badge(placement.observation.as_ref());
     let status = placement.status.clone().unwrap_or_default();
-    let state = RwSignal::new(spec.desired_state.clone());
+    let current_desired_state = spec.desired_state.clone();
+    let is_currently_draining = current_desired_state == "draining";
+    let state = RwSignal::new(current_desired_state.clone());
     let read_enabled = RwSignal::new(spec.desired_read_enabled);
     let read_order = RwSignal::new(spec.read_order.to_string());
     let pending = RwSignal::new(None::<PendingPlan>);
@@ -304,6 +342,7 @@ fn PlacementCard(
     let plan_client = client.clone();
     let update_surface = surface.clone();
     let update_placement = placement.clone();
+    let update_current_state = current_desired_state;
     let on_update = move |event: SubmitEvent| {
         event.prevent_default();
         pending.set(None);
@@ -314,19 +353,18 @@ fn PlacementCard(
                 return;
             }
         };
+        let selected_state = state.get_untracked();
+        let update_mask =
+            crate::topology_models::placement_update_mask(&update_current_state, &selected_state);
         let idempotency_key = idempotency_key("placement-update");
         let request = aos_hub_api::PlanUpdatePlacementRequest {
             surface: Some(update_surface.clone()),
             name: update_placement.name.clone(),
             expected_resource_version: update_placement.resource_version.clone(),
-            desired_state: state.get_untracked(),
+            desired_state: selected_state,
             desired_read_enabled: Some(read_enabled.get_untracked()),
             read_order: Some(order),
-            update_mask: vec![
-                "desired_state".to_string(),
-                "desired_read_enabled".to_string(),
-                "read_order".to_string(),
-            ],
+            update_mask,
             idempotency_key: idempotency_key.clone(),
         };
         PlanState::from_signals(pending, error, busy).begin(
@@ -344,7 +382,53 @@ fn PlacementCard(
         );
 
     view! {
-        <details class="binding-card"><summary><div><span class="resource-kind">{status.derived_role.clone()}</span><h3>{placement.name.clone()}</h3><code>{format!("{}:{}", placement.binding_name, placement.prefix)}</code><p>{format!("Reads: {} · Writes: {}", yes_no(status.effective_read_enabled), yes_no(status.effective_write_enabled))}</p></div><StatusBadge state=observation.state.clone() positive=observation.state == "ready"/></summary><div class="binding-details"><div class="resource-identity"><div><span>"Kind"</span><strong>{spec.kind}</strong></div><div><span>"Desired state"</span><strong>{spec.desired_state}</strong></div><div><span>"Observed completeness"</span><strong>{observation.completeness}</strong></div><div><span>"Effective read"</span><strong>{yes_no(status.effective_read_enabled)}</strong></div><div><span>"Effective write"</span><strong>{yes_no(status.effective_write_enabled)}</strong></div><div><span>"Version"</span><code>{placement.resource_version.clone()}</code></div></div><div class="subworkflow-grid">{can_manage.then(|| view! { <section class="subworkflow"><h4>"Desired placement state"</h4><form class="stacked-form" on:submit=on_update><label><span>"State"</span><select prop:value=move || state.get() on:change=move |event| state.set(event_target_value(&event))><option value="active">"Active"</option><option value="draining">"Draining"</option><option value="offline">"Offline"</option></select></label><label><span>"Read order"</span><input type="number" prop:value=move || read_order.get() on:input=move |event| read_order.set(event_target_value(&event))/></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || read_enabled.get() on:change=move |event| read_enabled.set(event_target_checked(&event))/><span>"Enable reads"</span></label><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review update"</button></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section> })}{(can_manage || can_evict).then(|| view! { <PlacementActions client=client.clone() surface=surface.clone() placement=placement.clone() can_manage=can_manage can_evict=can_evict/> })}</div>{can_manage.then(|| view! { <PlacementOperations client=client surface=surface placement=placement/> })}</div></details>
+        <details class="binding-card">
+            <summary>
+                <div>
+                    <span class="resource-kind">{status.derived_role.clone()}</span>
+                    <h3>{placement.name.clone()}</h3>
+                    <code>{format!("{}:{}", placement.binding_name, placement.prefix)}</code>
+                    <p>{format!("Reads: {} · Writes: {}", yes_no(status.effective_read_enabled), yes_no(status.effective_write_enabled))}</p>
+                </div>
+                <StatusBadge state=badge_state positive=badge_positive/>
+            </summary>
+            <div class="binding-details">
+                <div class="resource-identity">
+                    <div><span>"Kind"</span><strong>{spec.kind}</strong></div>
+                    <div><span>"Desired state"</span><strong>{spec.desired_state}</strong></div>
+                    <div><span>"Observed completeness"</span><strong>{crate::topology_models::display_state(&observation.completeness)}</strong></div>
+                    <div><span>"Effective read"</span><strong>{yes_no(status.effective_read_enabled)}</strong></div>
+                    <div><span>"Effective write"</span><strong>{yes_no(status.effective_write_enabled)}</strong></div>
+                    <div><span>"Version"</span><code>{placement.resource_version.clone()}</code></div>
+                </div>
+                <div class="subworkflow-grid">
+                    {can_manage.then(|| view! {
+                        <section class="subworkflow">
+                            <h4>"Desired placement state"</h4>
+                            <form class="stacked-form" on:submit=on_update>
+                                <label>
+                                    <span>"State"</span>
+                                    <select prop:value=move || state.get() on:change=move |event| state.set(event_target_value(&event))>
+                                        {is_currently_draining.then(|| view! {
+                                            <option value="draining" disabled>"Draining (use Cancel drain to return to active)"</option>
+                                        })}
+                                        {crate::topology_models::PLACEMENT_MUTABLE_STATE_OPTIONS.iter().map(|(value, label)| view! {
+                                            <option value=*value>{*label}</option>
+                                        }).collect_view()}
+                                    </select>
+                                </label>
+                                <label><span>"Read order"</span><input type="number" prop:value=move || read_order.get() on:input=move |event| read_order.set(event_target_value(&event))/></label>
+                                <label class="checkbox-field"><input type="checkbox" prop:checked=move || read_enabled.get() on:change=move |event| read_enabled.set(event_target_checked(&event))/><span>"Enable reads"</span></label>
+                                <button class="secondary-button" type="submit" disabled=move || busy.get()>"Review update"</button>
+                            </form>
+                            <PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
+                        </section>
+                    })}
+                    {(can_manage || can_evict).then(|| view! { <PlacementActions client=client.clone() surface=surface.clone() placement=placement.clone() can_manage=can_manage can_evict=can_evict/> })}
+                </div>
+                {can_manage.then(|| view! { <PlacementOperations client=client surface=surface placement=placement/> })}
+            </div>
+        </details>
     }
 }
 
@@ -425,21 +509,46 @@ fn PlacementActions(
         let Some(reviewed) = pending.get_untracked() else {
             return;
         };
-        let path = match action.get_untracked().as_str() {
-            "promote" => aos_hub_api::TOPOLOGY_SERVICE_PROMOTE_PLACEMENT_PATH,
-            "drain" => aos_hub_api::TOPOLOGY_SERVICE_DRAIN_PLACEMENT_PATH,
-            "cancel-drain" => aos_hub_api::TOPOLOGY_SERVICE_CANCEL_PLACEMENT_DRAIN_PATH,
-            "delete" => aos_hub_api::TOPOLOGY_SERVICE_DELETE_PLACEMENT_PATH,
-            _ => return,
-        };
+        let selected_action = action.get_untracked();
         let client = apply_client.clone();
         busy.set(true);
         spawn_local(async move {
-            match client
-                .call::<_, serde_json::Value>(path, &reviewed.topology_apply())
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
+            let outcome = match selected_action.as_str() {
+                "promote" => client
+                    .call::<_, aos_hub_api::GetWriteAuthorityResponse>(
+                        aos_hub_api::TOPOLOGY_SERVICE_PROMOTE_PLACEMENT_PATH,
+                        &reviewed.topology_apply(),
+                    )
+                    .await
+                    .map(|_| ()),
+                "drain" => client
+                    .call::<_, aos_hub_api::OperationResponse>(
+                        aos_hub_api::TOPOLOGY_SERVICE_DRAIN_PLACEMENT_PATH,
+                        &reviewed.topology_apply(),
+                    )
+                    .await
+                    .map(|_| ()),
+                "cancel-drain" => client
+                    .call::<_, aos_hub_api::PlacementResponse>(
+                        aos_hub_api::TOPOLOGY_SERVICE_CANCEL_PLACEMENT_DRAIN_PATH,
+                        &reviewed.topology_apply(),
+                    )
+                    .await
+                    .map(|_| ()),
+                "delete" => client
+                    .call::<_, aos_hub_api::DeleteTopologyResourceResponse>(
+                        aos_hub_api::TOPOLOGY_SERVICE_DELETE_PLACEMENT_PATH,
+                        &reviewed.topology_apply(),
+                    )
+                    .await
+                    .map(|_| ()),
+                _ => {
+                    busy.set(false);
+                    return;
+                }
+            };
+            match outcome {
+                Ok(()) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -550,7 +659,14 @@ fn SurfaceDiagnostics(
                     <form class="stacked-form" on:submit=on_explain>
                         <label><span>"Absolute URL"</span><input required type="url" placeholder="https://cache.example/nar/object.nar.zst" prop:value=move || url.get() on:input=move |event| url.set(event_target_value(&event))/></label>
                         <label><span>"Machine path override (optional)"</span><input placeholder="/nar/object.nar.zst" prop:value=move || machine_path.get() on:input=move |event| machine_path.set(event_target_value(&event))/></label>
-                        <label><span>"Access class"</span><select prop:value=move || access_class.get() on:change=move |event| access_class.set(event_target_value(&event))><option value="web">"Web"</option><option value="git">"Git"</option><option value="nix_cache">"Nix cache"</option></select></label>
+                        <label>
+                            <span>"Access class"</span>
+                            <select prop:value=move || access_class.get() on:change=move |event| access_class.set(event_target_value(&event))>
+                                {crate::topology_models::EXPLAIN_ACCESS_CLASS_OPTIONS.iter().map(|(value, label)| view! {
+                                    <option value=*value>{*label}</option>
+                                }).collect_view()}
+                            </select>
+                        </label>
                         <button class="secondary-button" type="submit" disabled=move || explain_busy.get()>"Explain request"</button>
                     </form>
                     {move || explain_error.get().map(|detail| view! { <InlineError detail=detail/> })}
@@ -568,12 +684,17 @@ fn SurfaceDiagnostics(
 }
 
 #[component]
-fn WriteAuthorityPanel(client: ApiClient, surface: aos_hub_api::SurfaceRef) -> impl IntoView {
+fn WriteAuthorityPanel(
+    client: ApiClient,
+    surface: aos_hub_api::SurfaceRef,
+    refresh_tick: RwSignal<u64>,
+) -> impl IntoView {
     let read_client = client.clone();
     let read_surface = surface.clone();
     let authority = LocalResource::new(move || {
         let client = read_client.clone();
         let surface = read_surface.clone();
+        let _tick = refresh_tick.get();
         async move {
             client
                 .call::<_, aos_hub_api::GetWriteAuthorityResponse>(
@@ -603,6 +724,8 @@ fn WriteAuthorityState(
     let busy = RwSignal::new(false);
     let action = RwSignal::new(String::new());
     let current = authority.clone().unwrap_or_default();
+    let (reconciliation_state, reconciliation_positive) =
+        crate::topology_models::write_authority_badge(&current.reconciliation_state);
     let request_version = authority
         .as_ref()
         .map(|value| value.resource_version.clone());
@@ -633,19 +756,32 @@ fn WriteAuthorityState(
         let Some(reviewed) = pending.get_untracked() else {
             return;
         };
-        let path = match action.get_untracked().as_str() {
-            "cancel" => aos_hub_api::TOPOLOGY_SERVICE_CANCEL_PLACEMENT_PROMOTION_PATH,
-            "remove" => aos_hub_api::TOPOLOGY_SERVICE_REMOVE_WRITE_AUTHORITY_PATH,
-            _ => return,
-        };
+        let selected_action = action.get_untracked();
         let client = client.clone();
         busy.set(true);
         spawn_local(async move {
-            match client
-                .call::<_, serde_json::Value>(path, &reviewed.topology_apply())
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
+            let outcome = match selected_action.as_str() {
+                "cancel" => client
+                    .call::<_, aos_hub_api::GetWriteAuthorityResponse>(
+                        aos_hub_api::TOPOLOGY_SERVICE_CANCEL_PLACEMENT_PROMOTION_PATH,
+                        &reviewed.topology_apply(),
+                    )
+                    .await
+                    .map(|_| ()),
+                "remove" => client
+                    .call::<_, aos_hub_api::RemoveWriteAuthorityResponse>(
+                        aos_hub_api::TOPOLOGY_SERVICE_REMOVE_WRITE_AUTHORITY_PATH,
+                        &reviewed.topology_apply(),
+                    )
+                    .await
+                    .map(|_| ()),
+                _ => {
+                    busy.set(false);
+                    return;
+                }
+            };
+            match outcome {
+                Ok(()) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -659,7 +795,7 @@ fn WriteAuthorityState(
         exists && current.desired_placement_name != current.observed_placement_name;
 
     view! {
-        {if exists { view! { <div class="resource-identity"><div><span>"Mode"</span><strong>{current.mode}</strong></div><div><span>"Desired writer"</span><code>{current.desired_placement_name}</code></div><div><span>"Observed writer"</span><code>{current.observed_placement_name}</code></div><div><span>"Desired generation"</span><strong>{current.desired_generation}</strong></div><div><span>"Observed generation"</span><strong>{current.observed_generation}</strong></div><div><span>"Reconciliation"</span><StatusBadge state=current.reconciliation_state.clone() positive=current.reconciliation_state == "ready"/></div><div><span>"Incarnation"</span><code>{current.incarnation_id}</code></div></div>{can_manage.then(|| view! { <div class="form-actions">{promotion_pending.then(|| view! { <button class="secondary-button" type="button" disabled=move || busy.get() on:click=cancel>"Review promotion cancellation"</button> })}<button class="danger-button" type="button" disabled=move || busy.get() on:click=remove>"Review read-only transition"</button></div> })} }.into_any() } else { view! { <p class="muted">"This surface is explicitly read-only and has no write-authority incarnation."</p> }.into_any() }}<PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
+        {if exists { view! { <div class="resource-identity"><div><span>"Mode"</span><strong>{current.mode}</strong></div><div><span>"Desired writer"</span><code>{current.desired_placement_name}</code></div><div><span>"Observed writer"</span><code>{current.observed_placement_name}</code></div><div><span>"Desired generation"</span><strong>{current.desired_generation}</strong></div><div><span>"Observed generation"</span><strong>{current.observed_generation}</strong></div><div><span>"Reconciliation"</span><StatusBadge state=reconciliation_state positive=reconciliation_positive/></div><div><span>"Incarnation"</span><code>{current.incarnation_id}</code></div></div>{can_manage.then(|| view! { <div class="form-actions">{promotion_pending.then(|| view! { <button class="secondary-button" type="button" disabled=move || busy.get() on:click=cancel>"Review promotion cancellation"</button> })}<button class="danger-button" type="button" disabled=move || busy.get() on:click=remove>"Review read-only transition"</button></div> })} }.into_any() } else { view! { <p class="muted">"This surface is explicitly read-only and has no write-authority incarnation."</p> }.into_any() }}<PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
     }
 }
 
@@ -769,12 +905,11 @@ fn ReplicationForm(
     surface: aos_hub_api::SurfaceRef,
     placements: Vec<aos_hub_api::Placement>,
 ) -> impl IntoView {
-    let initial = placements
-        .first()
-        .map(|value| value.name.clone())
-        .unwrap_or_default();
-    let source = RwSignal::new(initial.clone());
-    let destination = RwSignal::new(initial);
+    let (initial_source, initial_destination) =
+        crate::topology_models::distinct_placement_pair_defaults(&placements);
+    let source = RwSignal::new(initial_source);
+    let destination = RwSignal::new(initial_destination);
+    let needs_more_placements = placements.len() < 2;
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
@@ -829,7 +964,15 @@ fn ReplicationForm(
         );
 
     view! {
-        <form class="editor-form" on:submit=on_plan><label><span>"Source"</span><select prop:value=move || source.get() on:change=move |event| source.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{placement.name.clone()}</option> }).collect_view()}</select></label><label><span>"Destination"</span><select prop:value=move || destination.get() on:change=move |event| destination.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{placement.name.clone()}</option> }).collect_view()}</select></label><div class="form-actions"><button class="button" type="submit" disabled=move || busy.get() || placements.len() < 2>"Review replication"</button></div></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
+        {needs_more_placements.then(|| view! {
+            <p class="muted">"At least two storage locations are required before copying data to a replica. Add another storage location first."</p>
+        })}
+        <form class="editor-form" on:submit=on_plan>
+            <label><span>"Source"</span><select prop:value=move || source.get() on:change=move |event| source.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{placement.name.clone()}</option> }).collect_view()}</select></label>
+            <label><span>"Destination"</span><select prop:value=move || destination.get() on:change=move |event| destination.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{placement.name.clone()}</option> }).collect_view()}</select></label>
+            <div class="form-actions"><button class="button" type="submit" disabled=move || busy.get() || needs_more_placements>"Review replication"</button></div>
+        </form>
+        <PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
     }
 }
 

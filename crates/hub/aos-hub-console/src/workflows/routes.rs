@@ -9,14 +9,11 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{HelpTooltip, InlineError, PlanReview, StatusBadge};
-use crate::formatting::required;
 use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 use aos_hub_ui::{ConsoleRoute, ConsoleScope, delivery_setup_access, route_selection_for_audience};
 
-use super::access_policy::{
-    AccessPolicyFields, AccessPolicySignals, access_policy_name, canonical_path,
-};
+use super::access_policy::{AccessPolicyFields, AccessPolicySignals, access_policy_name};
 use super::cache_integrations::CacheIntegrationWorkflow;
 use super::delivery_workflow::DeliveryDestinationWorkflows;
 use super::gateways::{endpoint_option_label, gateway_option_label};
@@ -42,12 +39,14 @@ pub(super) fn RouteWorkflow(route: ConsoleRoute, client: ApiClient) -> impl Into
 pub(super) fn Routes(client: ApiClient, surface: aos_hub_api::SurfaceRef) -> impl IntoView {
     let can_manage = client.allows("route.manage");
     let setup_access = delivery_setup_access(&client.session().route_permissions);
+    let refresh_tick = RwSignal::new(0_u64);
     let choices_requested = RwSignal::new(false);
     let topology_client = client.clone();
     let topology_surface = surface.clone();
     let topology = LocalResource::new(move || {
         let client = topology_client.clone();
         let surface = topology_surface.clone();
+        let _tick = refresh_tick.get();
         async move {
             client
                 .call::<_, aos_hub_api::GetSurfaceTopologyResponse>(
@@ -95,7 +94,22 @@ pub(super) fn Routes(client: ApiClient, surface: aos_hub_api::SurfaceRef) -> imp
                                 <DeliverySummary topology=response.clone()/>
                                 <DeliveryDestinationWorkflows client=client.clone() surface=surface.clone() choices=choices choices_requested=choices_requested access=setup_access/>
                                 <section class="panel resource-panel">
-                                    <div class="section-heading"><div><p class="section-kicker">"Simultaneous delivery paths"</p><div class="section-title"><h2>"Routes"</h2><HelpTooltip term="Routes" summary="Multiple Hub-proxied, redirected, CDN-fronted, and direct routes can serve the same logical surface concurrently."/></div></div></div>
+                                    <div class="section-heading">
+                                        <div>
+                                            <p class="section-kicker">"Simultaneous delivery paths"</p>
+                                            <div class="section-title">
+                                                <h2>"Routes"</h2>
+                                                <HelpTooltip term="Routes" summary="Multiple Hub-proxied, redirected, CDN-fronted, and direct routes can serve the same logical surface concurrently."/>
+                                            </div>
+                                        </div>
+                                        <button
+                                            class="secondary-button"
+                                            type="button"
+                                            on:click=move |_| refresh_tick.update(|tick| *tick = tick.wrapping_add(1))
+                                        >
+                                            "Refresh"
+                                        </button>
+                                    </div>
                                     {if response.routes.is_empty() {
                                         view! { <p class="muted">"No routes for this surface."</p> }.into_any()
                                     } else {
@@ -303,7 +317,8 @@ fn RouteFields(
     let selected_endpoints = choices.endpoints;
     let placements = choices.placements.clone();
     let policies = choices.policies.clone();
-    let selected_placements = choices.placements;
+    let selected_placements = choices.placements.clone();
+    let mode_placements = choices.placements;
     let selected_policies = choices.policies;
     let gateways = choices.gateways;
     let boundaries = choices.boundaries;
@@ -316,6 +331,18 @@ fn RouteFields(
             .map(|endpoint| endpoint.desired_generation)
             .unwrap_or_default();
         signals.endpoint_generation.set(generation.to_string());
+    };
+    let on_mode_change = move |event| {
+        let value = event_target_value(&event);
+        if value == "direct" {
+            signals.target_kind.set("placement".to_string());
+            let next_target = crate::topology_models::direct_mode_placement_default(
+                &signals.target_ref.get_untracked(),
+                &mode_placements,
+            );
+            signals.target_ref.set(next_target);
+        }
+        signals.mode.set(value);
     };
     let on_target_kind_change = Callback::new(move |value: String| {
         signals.target_kind.set(value.clone());
@@ -331,7 +358,20 @@ fn RouteFields(
         signals.target_ref.set(target.unwrap_or_default());
     });
     view! {
-        {if immutable_identity { view! { <label><span>"Endpoint"</span><select disabled aria-disabled="true" prop:value=move || signals.endpoint_id.get()>{endpoints.iter().map(|endpoint| view! { <option value=endpoint.stable_id.clone()>{endpoint_option_label(endpoint)}</option> }).collect_view()}</select></label> }.into_any() } else { view! { <label><span>"Endpoint"</span><select required prop:value=move || signals.endpoint_id.get() on:change=on_endpoint_change>{endpoints.iter().map(|endpoint| view! { <option value=endpoint.stable_id.clone()>{endpoint_option_label(endpoint)}</option> }).collect_view()}</select></label><label><span>"Base path"</span><input required prop:value=move || signals.base_path.get() on:input=move |event| signals.base_path.set(event_target_value(&event))/></label> }.into_any() }}
+        {if immutable_identity {
+            view! {
+                <label><span>"Endpoint"</span><select disabled aria-disabled="true" prop:value=move || signals.endpoint_id.get()>{endpoints.iter().map(|endpoint| view! { <option value=endpoint.stable_id.clone()>{endpoint_option_label(endpoint)}</option> }).collect_view()}</select></label>
+            }.into_any()
+        } else {
+            view! {
+                <label><span>"Endpoint"</span><select required prop:value=move || signals.endpoint_id.get() on:change=on_endpoint_change>{endpoints.iter().map(|endpoint| view! { <option value=endpoint.stable_id.clone()>{endpoint_option_label(endpoint)}</option> }).collect_view()}</select></label>
+                {move || if signals.mode.get() == "direct" {
+                    view! { <p class="field-note full-field">"Base path is derived automatically from the selected gateway client base path and placement prefix."</p> }.into_any()
+                } else {
+                    view! { <label><span>"Base path"</span><input required prop:value=move || signals.base_path.get() on:input=move |event| signals.base_path.set(event_target_value(&event))/></label> }.into_any()
+                }}
+            }.into_any()
+        }}
         <label>
             <span>"Endpoint generation"</span>
             <select
@@ -358,7 +398,7 @@ fn RouteFields(
                 }}
             </select>
         </label>
-        <label><span>"Delivery mode"</span><select prop:value=move || signals.mode.get() on:change=move |event| signals.mode.set(event_target_value(&event))><option value="hub-proxy">"Hub proxy"</option><option value="hub-redirect">"Hub redirect"</option><option value="direct">"Direct gateway"</option></select></label>
+        <label><span>"Delivery mode"</span><select prop:value=move || signals.mode.get() on:change=on_mode_change><option value="hub-proxy">"Hub proxy"</option><option value="hub-redirect">"Hub redirect"</option><option value="direct">"Direct gateway"</option></select></label>
         {move || if signals.mode.get() == "direct" { view! { <label><span>"Placement"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{format!("{} · {}", placement.name, placement.binding_name)}</option> }).collect_view()}</select></label><label><span>"Gateway"</span><select required prop:value=move || signals.gateway_ref.get() on:change=move |event| signals.gateway_ref.set(event_target_value(&event))>{gateways.iter().map(|gateway| view! { <option value=format!("{}@{}", gateway.stable_id, gateway.desired_generation)>{gateway_option_label(gateway)}</option> }).collect_view()}</select></label> }.into_any() } else { let boundaries = boundaries.clone(); let on_target_kind_change = on_target_kind_change.clone(); let policies = policies.clone(); let placements = placements.clone(); view! { <label><span>"Target kind"</span><select prop:value=move || signals.target_kind.get() on:change=move |event| on_target_kind_change.run(event_target_value(&event))><option value="placement">"Placement"</option><option value="policy">"Placement policy revision"</option></select></label>{move || { let policies = policies.clone(); let placements = placements.clone(); if signals.target_kind.get() == "policy" { view! { <label><span>"Placement policy"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{policies.iter().map(|policy| view! { <option value=format!("{}@{}", policy.name, policy.current_revision)>{format!("{} · revision {}", policy.name, policy.current_revision)}</option> }).collect_view()}</select></label> }.into_any() } else { view! { <label><span>"Placement"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{placements.iter().map(|placement| view! { <option value=placement.name.clone()>{format!("{} · {}", placement.name, placement.binding_name)}</option> }).collect_view()}</select></label> }.into_any() }}}<AccessPolicyFields signals=signals.access allow_hub_auth=true boundaries=boundaries/> }.into_any() }}
         <label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_git.get() on:change=move |event| signals.serves_git.set(event_target_checked(&event))/><span>"Serve Git"</span></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_cache.get() on:change=move |event| signals.serves_cache.set(event_target_checked(&event))/><span>"Serve Nix cache"</span></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_web.get() on:change=move |event| signals.serves_web.set(event_target_checked(&event))/><span>"Serve Web"</span></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_oci.get() on:change=move |event| signals.serves_oci.set(event_target_checked(&event))/><span>"Serve OCI"</span></label>
     }
@@ -528,6 +568,7 @@ fn RouteCreateForm(
     let endpoint_choices = choices.endpoints.clone();
     let selected_endpoints = choices.endpoints;
     let direct_placement_choices = choices.placements.clone();
+    let mode_placements = choices.placements.clone();
     let hub_placement_choices = choices.placements;
     let policy_choices = choices.policies.clone();
     let selected_placements = hub_placement_choices.clone();
@@ -555,6 +596,18 @@ fn RouteCreateForm(
             ));
         }
     };
+    let on_mode_change = move |event| {
+        let value = event_target_value(&event);
+        if value == "direct" {
+            signals.target_kind.set("placement".to_string());
+            let next_target = crate::topology_models::direct_mode_placement_default(
+                &signals.target_ref.get_untracked(),
+                &mode_placements,
+            );
+            signals.target_ref.set(next_target);
+        }
+        signals.mode.set(value);
+    };
     let on_target_kind_change = Callback::new(move |value: String| {
         signals.target_kind.set(value.clone());
         let target = if value == "policy" {
@@ -571,7 +624,7 @@ fn RouteCreateForm(
     let plan_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
-        let spec = match build_spec(surface.clone(), signals) {
+        let spec = match build_spec(surface.clone(), signals, false) {
             Ok(value) => value,
             Err(detail) => {
                 error.set(Some(detail));
@@ -600,7 +653,66 @@ fn RouteCreateForm(
             aos_hub_api::ROUTE_SERVICE_CREATE_ROUTE_PATH,
             PendingPlan::route_apply,
         );
-    view! { <section class="panel editor-panel"><div class="section-heading"><div><p class="section-kicker">"Guided setup"</p><h2>"Create route"<HelpTooltip term="Create route" summary="Choose named topology resources; exact stable IDs and generations are pinned automatically."/></h2></div></div><form class="editor-form" on:submit=on_plan><label><span>"Route name"</span><input prop:value=move || stable_id.get() on:input=move |event| stable_id.set(event_target_value(&event))/></label><label><span>"Endpoint"</span><select required prop:value=move || signals.endpoint_id.get() on:change=on_endpoint_change>{endpoint_choices.iter().map(|endpoint| view! { <option value=endpoint.stable_id.clone()>{endpoint_option_label(endpoint)}</option> }).collect_view()}</select>{endpoint_choices.is_empty().then(|| view! { <small>"No endpoints are available in this surface's owner scope."</small> })}</label><label><span>"Endpoint generation"</span><input readonly aria-readonly="true" prop:value=move || signals.endpoint_generation.get()/></label><label><span>"Base path"</span><input required prop:value=move || signals.base_path.get() on:input=move |event| signals.base_path.set(event_target_value(&event))/></label><label><span>"Delivery mode"</span><select prop:value=move || signals.mode.get() on:change=move |event| signals.mode.set(event_target_value(&event))><option value="hub-proxy">"Hub proxy"</option><option value="hub-redirect">"Hub redirect"</option><option value="direct">"Direct gateway"</option></select></label>{move || if signals.mode.get() == "direct" { view! { <label><span>"Placement"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{direct_placement_choices.iter().map(|placement| view! { <option value=placement.name.clone()>{format!("{} · {}", placement.name, placement.binding_name)}</option> }).collect_view()}</select></label><label><span>"Gateway"</span><select required prop:value=move || signals.gateway_ref.get() on:change=move |event| signals.gateway_ref.set(event_target_value(&event))>{gateway_choices.iter().map(|gateway| view! { <option value=format!("{}@{}", gateway.stable_id, gateway.desired_generation)>{gateway_option_label(gateway)}</option> }).collect_view()}</select>{gateway_choices.is_empty().then(|| view! { <small>"No gateways are available. Create one from Settings or the owning organization first."</small> })}</label> }.into_any() } else { let on_target_kind_change = on_target_kind_change.clone(); let policy_choices = policy_choices.clone(); let hub_placement_choices = hub_placement_choices.clone(); let boundaries = boundaries.clone(); view! { <label><span>"Target kind"</span><select prop:value=move || signals.target_kind.get() on:change=move |event| on_target_kind_change.run(event_target_value(&event))><option value="placement">"Placement"</option><option value="policy">"Placement policy revision"</option></select></label>{move || { let policy_choices = policy_choices.clone(); let hub_placement_choices = hub_placement_choices.clone(); if signals.target_kind.get() == "policy" { view! { <label><span>"Placement policy"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{policy_choices.iter().map(|policy| view! { <option value=format!("{}@{}", policy.name, policy.current_revision)>{format!("{} · revision {}", policy.name, policy.current_revision)}</option> }).collect_view()}</select></label> }.into_any() } else { view! { <label><span>"Placement"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{hub_placement_choices.iter().map(|placement| view! { <option value=placement.name.clone()>{format!("{} · {}", placement.name, placement.binding_name)}</option> }).collect_view()}</select></label> }.into_any() }}}<AccessPolicyFields signals=signals.access allow_hub_auth=true boundaries=boundaries/> }.into_any() }}<label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_git.get() on:change=move |event| signals.serves_git.set(event_target_checked(&event))/><span>"Serve Git"</span></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_cache.get() on:change=move |event| signals.serves_cache.set(event_target_checked(&event))/><span>"Serve Nix cache"</span></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_web.get() on:change=move |event| signals.serves_web.set(event_target_checked(&event))/><span>"Serve Web"</span></label><label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_oci.get() on:change=move |event| signals.serves_oci.set(event_target_checked(&event))/><span>"Serve OCI"</span></label><div class="form-actions"><button class="button" type="submit" disabled=move || busy.get() || signals.endpoint_id.get().is_empty() || signals.target_ref.get().is_empty()>"Review route"</button></div></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section> }
+    view! {
+        <section class="panel editor-panel">
+            <div class="section-heading"><div><p class="section-kicker">"Guided setup"</p><h2>"Create route"<HelpTooltip term="Create route" summary="Choose named topology resources; exact stable IDs and generations are pinned automatically."/></h2></div></div>
+            <form class="editor-form" on:submit=on_plan>
+                <label><span>"Route name"</span><input required prop:value=move || stable_id.get() on:input=move |event| stable_id.set(event_target_value(&event))/></label>
+                <label><span>"Endpoint"</span><select required prop:value=move || signals.endpoint_id.get() on:change=on_endpoint_change>{endpoint_choices.iter().map(|endpoint| view! { <option value=endpoint.stable_id.clone()>{endpoint_option_label(endpoint)}</option> }).collect_view()}</select>{endpoint_choices.is_empty().then(|| view! { <small>"No endpoints are available in this surface's owner scope."</small> })}</label>
+                <label><span>"Endpoint generation"</span><input readonly aria-readonly="true" prop:value=move || signals.endpoint_generation.get()/></label>
+                {move || if signals.mode.get() == "direct" {
+                    view! { <p class="field-note full-field">"Base path is derived automatically from the selected gateway client base path and placement prefix."</p> }.into_any()
+                } else {
+                    view! { <label><span>"Base path"</span><input required prop:value=move || signals.base_path.get() on:input=move |event| signals.base_path.set(event_target_value(&event))/></label> }.into_any()
+                }}
+                <label><span>"Delivery mode"</span><select prop:value=move || signals.mode.get() on:change=on_mode_change><option value="hub-proxy">"Hub proxy"</option><option value="hub-redirect">"Hub redirect"</option><option value="direct">"Direct gateway"</option></select></label>
+                {move || if signals.mode.get() == "direct" {
+                    view! {
+                        <label><span>"Placement"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{direct_placement_choices.iter().map(|placement| view! { <option value=placement.name.clone()>{format!("{} · {}", placement.name, placement.binding_name)}</option> }).collect_view()}</select></label>
+                        <label><span>"Gateway"</span><select required prop:value=move || signals.gateway_ref.get() on:change=move |event| signals.gateway_ref.set(event_target_value(&event))>{gateway_choices.iter().map(|gateway| view! { <option value=format!("{}@{}", gateway.stable_id, gateway.desired_generation)>{gateway_option_label(gateway)}</option> }).collect_view()}</select>{gateway_choices.is_empty().then(|| view! { <small>"No gateways are available. Create one from Settings or the owning organization first."</small> })}</label>
+                    }.into_any()
+                } else {
+                    let on_target_kind_change = on_target_kind_change.clone();
+                    let policy_choices = policy_choices.clone();
+                    let hub_placement_choices = hub_placement_choices.clone();
+                    let boundaries = boundaries.clone();
+                    view! {
+                        <label><span>"Target kind"</span><select prop:value=move || signals.target_kind.get() on:change=move |event| on_target_kind_change.run(event_target_value(&event))><option value="placement">"Placement"</option><option value="policy">"Placement policy revision"</option></select></label>
+                        {move || {
+                            let policy_choices = policy_choices.clone();
+                            let hub_placement_choices = hub_placement_choices.clone();
+                            if signals.target_kind.get() == "policy" {
+                                view! { <label><span>"Placement policy"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{policy_choices.iter().map(|policy| view! { <option value=format!("{}@{}", policy.name, policy.current_revision)>{format!("{} · revision {}", policy.name, policy.current_revision)}</option> }).collect_view()}</select></label> }.into_any()
+                            } else {
+                                view! { <label><span>"Placement"</span><select required prop:value=move || signals.target_ref.get() on:change=move |event| signals.target_ref.set(event_target_value(&event))>{hub_placement_choices.iter().map(|placement| view! { <option value=placement.name.clone()>{format!("{} · {}", placement.name, placement.binding_name)}</option> }).collect_view()}</select></label> }.into_any()
+                            }
+                        }}
+                        <AccessPolicyFields signals=signals.access allow_hub_auth=true boundaries=boundaries/>
+                    }.into_any()
+                }}
+                <label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_git.get() on:change=move |event| signals.serves_git.set(event_target_checked(&event))/><span>"Serve Git"</span></label>
+                <label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_cache.get() on:change=move |event| signals.serves_cache.set(event_target_checked(&event))/><span>"Serve Nix cache"</span></label>
+                <label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_web.get() on:change=move |event| signals.serves_web.set(event_target_checked(&event))/><span>"Serve Web"</span></label>
+                <label class="checkbox-field"><input type="checkbox" prop:checked=move || signals.serves_oci.get() on:change=move |event| signals.serves_oci.set(event_target_checked(&event))/><span>"Serve OCI"</span></label>
+                <div class="form-actions">
+                    <button
+                        class="button"
+                        type="submit"
+                        disabled=move || crate::topology_models::route_create_submit_disabled(
+                            busy.get(),
+                            &signals.endpoint_id.get(),
+                            &signals.target_ref.get(),
+                            &signals.mode.get(),
+                            &signals.gateway_ref.get(),
+                        )
+                    >
+                        "Review route"
+                    </button>
+                </div>
+            </form>
+            <PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
+        </section>
+    }
 }
 
 #[component]
@@ -614,10 +726,12 @@ fn RouteCard(
 ) -> impl IntoView {
     let spec = route.spec.clone().unwrap_or_default();
     let observation = route.observation.clone().unwrap_or_default();
+    let (badge_state, badge_positive) =
+        crate::topology_models::route_observed_badge(route.observation.as_ref());
     let mode = route_mode(&spec);
     view! {
         <details class="binding-card">
-            <summary><div><span class="resource-kind">{mode}</span><h3>{route.canonical_rendered_url.clone()}</h3><code>{route.stable_id.clone()}</code></div><StatusBadge state=observation.state.clone() positive=observation.state == "healthy"/></summary>
+            <summary><div><span class="resource-kind">{mode}</span><h3>{route.canonical_rendered_url.clone()}</h3><code>{route.stable_id.clone()}</code></div><StatusBadge state=badge_state positive=badge_positive/></summary>
             <div class="binding-details">
                 <div class="topology-path" aria-label="Effective route topology">
                     <span><small>"Endpoint"</small><code>{format!("{}@{}", spec.endpoint_id, spec.endpoint_generation)}</code></span>
@@ -679,7 +793,7 @@ fn RouteUpdate(
     let plan_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
-        let spec = match build_spec(surface.clone(), signals) {
+        let spec = match build_spec(surface.clone(), signals, true) {
             Ok(value) => value,
             Err(detail) => {
                 error.set(Some(detail));
@@ -752,20 +866,36 @@ fn RouteLifecycle(client: ApiClient, route: aos_hub_api::Route) -> impl IntoView
         let Some(reviewed) = pending.get_untracked() else {
             return;
         };
-        let path = match action.get_untracked().as_str() {
-            "enable" => aos_hub_api::ROUTE_SERVICE_ENABLE_ROUTE_PATH,
-            "disable" => aos_hub_api::ROUTE_SERVICE_DISABLE_ROUTE_PATH,
-            "delete" => aos_hub_api::ROUTE_SERVICE_DELETE_ROUTE_PATH,
-            _ => return,
-        };
+        let selected = action.get_untracked();
         let client = client.clone();
         busy.set(true);
         spawn_local(async move {
-            match client
-                .call::<_, serde_json::Value>(path, &reviewed.delete_apply())
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
+            let result = match selected.as_str() {
+                "enable" => client
+                    .call::<_, aos_hub_api::RouteResponse>(
+                        aos_hub_api::ROUTE_SERVICE_ENABLE_ROUTE_PATH,
+                        &reviewed.delete_apply(),
+                    )
+                    .await
+                    .map(|_| ()),
+                "disable" => client
+                    .call::<_, aos_hub_api::RouteResponse>(
+                        aos_hub_api::ROUTE_SERVICE_DISABLE_ROUTE_PATH,
+                        &reviewed.delete_apply(),
+                    )
+                    .await
+                    .map(|_| ()),
+                "delete" => client
+                    .call::<_, aos_hub_api::DeleteTopologyResourceResponse>(
+                        aos_hub_api::ROUTE_SERVICE_DELETE_ROUTE_PATH,
+                        &reviewed.delete_apply(),
+                    )
+                    .await
+                    .map(|_| ()),
+                _ => return,
+            };
+            match result {
+                Ok(()) => crate::app::refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -774,7 +904,29 @@ fn RouteLifecycle(client: ApiClient, route: aos_hub_api::Route) -> impl IntoView
     let state_action = on_action.clone();
     let state = move |_| state_action.run(if enabled { "disable" } else { "enable" });
     let delete = move |_| on_action.run("delete");
-    view! { <section class="subworkflow"><h4>"Lifecycle"</h4><div class="form-actions"><button class="secondary-button" type="button" disabled=move || busy.get() on:click=state>{if enabled { "Review disable" } else { "Review enable" }}</button><button class="danger-button" type="button" disabled=move || busy.get() on:click=delete>"Review deletion"</button></div><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section> }
+    view! {
+        <section class="subworkflow">
+            <h4>"Lifecycle"</h4>
+            <div class="form-actions">
+                <button class="secondary-button" type="button" disabled=move || busy.get() on:click=state>
+                    {if enabled { "Review disable" } else { "Review enable" }}
+                </button>
+                <button
+                    class="danger-button"
+                    type="button"
+                    disabled=move || crate::topology_models::lifecycle_delete_disabled(busy.get(), enabled)
+                    title=enabled.then_some("Disable this route before deleting it.")
+                    on:click=delete
+                >
+                    "Review deletion"
+                </button>
+            </div>
+            {enabled.then(|| view! {
+                <p class="muted">"Disable this route before deleting it."</p>
+            })}
+            <PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
+        </section>
+    }
 }
 
 #[component]
@@ -809,7 +961,7 @@ fn RouteExplain(client: ApiClient, route: aos_hub_api::Route) -> impl IntoView {
             busy.set(false);
         });
     };
-    view! { <section class="subworkflow"><h4>"Explain request"</h4><form class="editor-form" on:submit=on_explain><label><span>"Machine path"</span><input required prop:value=move || path.get() on:input=move |event| path.set(event_target_value(&event))/></label><label><span>"Capability"</span><select prop:value=move || access_class.get() on:change=move |event| access_class.set(event_target_value(&event))><option value="git">"Git"</option><option value="nix_cache">"Nix cache"</option><option value="web">"Web"</option></select></label><button class="secondary-button" type="submit" disabled=move || busy.get()>"Explain"</button></form>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || result.get().map(|value| view! { <div class="resource-identity"><div><span>"Normalized URL"</span><code>{value.normalized_url}</code></div><div><span>"Decisions"</span><span>{value.decisions.join(" · ")}</span></div><div><span>"Rejections"</span><span>{value.rejection_reasons.join(" · ")}</span></div></div> })}</section> }
+    view! { <section class="subworkflow"><h4>"Explain request"</h4><form class="editor-form" on:submit=on_explain><label><span>"Machine path"</span><input required prop:value=move || path.get() on:input=move |event| path.set(event_target_value(&event))/></label><label><span>"Capability"</span><select prop:value=move || access_class.get() on:change=move |event| access_class.set(event_target_value(&event))>{crate::topology_models::EXPLAIN_ACCESS_CLASS_OPTIONS.iter().map(|(value, label)| view! { <option value=*value>{*label}</option> }).collect_view()}</select></label><button class="secondary-button" type="submit" disabled=move || busy.get()>"Explain"</button></form>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || result.get().map(|value| view! { <div class="resource-identity"><div><span>"Normalized URL"</span><code>{value.normalized_url}</code></div><div><span>"Decisions"</span><span>{value.decisions.join(" · ")}</span></div><div><span>"Rejections"</span><span>{value.rejection_reasons.join(" · ")}</span></div></div> })}</section> }
 }
 
 #[component]
@@ -838,7 +990,7 @@ fn RouteReplace(
     let plan_client = client.clone();
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
-        let spec = match build_spec(surface.clone(), signals) {
+        let spec = match build_spec(surface.clone(), signals, false) {
             Ok(value) => value,
             Err(detail) => {
                 error.set(Some(detail));
@@ -867,7 +1019,7 @@ fn RouteReplace(
             aos_hub_api::ROUTE_SERVICE_REPLACE_ROUTE_PATH,
             PendingPlan::route_apply,
         );
-    view! { <section class="subworkflow danger-subworkflow"><h4>"Replace route identity"</h4><p>"Endpoint or URL-path identity changes create a distinct disabled successor; they never mutate the live route in place."</p><form class="editor-form" on:submit=on_plan><label><span>"Successor name"</span><input prop:value=move || successor_id.get() on:input=move |event| successor_id.set(event_target_value(&event))/></label><RouteFields signals=signals immutable_identity=false choices=choices/><button class="danger-button" type="submit" disabled=move || busy.get()>"Review replacement"</button></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section> }
+    view! { <section class="subworkflow danger-subworkflow"><h4>"Replace route identity"</h4><p>"Endpoint or URL-path identity changes create a distinct disabled successor; they never mutate the live route in place."</p><form class="editor-form" on:submit=on_plan><label><span>"Successor name"</span><input required prop:value=move || successor_id.get() on:input=move |event| successor_id.set(event_target_value(&event))/></label><RouteFields signals=signals immutable_identity=false choices=choices/><button class="danger-button" type="submit" disabled=move || busy.get()>"Review replacement"</button></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/></section> }
 }
 
 #[component]
@@ -887,6 +1039,7 @@ fn RouteAdvertisements(
         .filter(|value| value.spec.as_ref().is_some_and(|spec| spec.enabled))
         .map(|value| value.stable_id.clone())
         .collect::<Vec<_>>();
+    let has_enabled_routes = !enabled_route_ids.is_empty();
     let advertisement_choices = canonical
         .iter()
         .map(|value| (value.audience.clone(), value.route_id.clone()))
@@ -939,83 +1092,99 @@ fn RouteAdvertisements(
         aos_hub_api::ROUTE_SERVICE_SET_ROUTE_ADVERTISEMENT_PATH,
         PendingPlan::route_advertisement_apply,
     );
-    view! { <section class="panel editor-panel"><div class="section-heading"><div><p class="section-kicker">"Audience defaults"</p><div class="section-title"><h2>"Route advertisements"</h2><HelpTooltip term="Route advertisements" summary="Each audience resolves to one enabled route while alternate routes remain simultaneously available."/></div></div></div><div class="compact-list">{canonical.into_iter().map(|value| view! { <div class="compact-list-row"><div><strong>{value.audience}</strong><code>{value.route_id}</code></div></div> }).collect_view()}</div>{can_manage.then(|| view! { <form class="editor-form" on:submit=on_plan><label><span>"Audience"</span><select prop:value=move || audience.get() on:change=move |event| { let selected = event_target_value(&event); audience.set(selected.clone()); route_id.set(route_selection_for_audience(&selected, &selected_advertisements, &selected_enabled_routes)); }><option value="git">"Git"</option><option value="nix_cache">"Nix cache"</option><option value="web">"Web"</option></select></label><label><span>"Enabled route"</span><select prop:value=move || route_id.get() on:change=move |event| route_id.set(event_target_value(&event))>{routes.iter().filter(|route| route.spec.as_ref().is_some_and(|spec| spec.enabled)).map(|route| view! { <option value=route.stable_id.clone()>{route.canonical_rendered_url.clone()}</option> }).collect_view()}</select></label><div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review canonical selection"</button></div></form><PlanReview pending=pending error=error busy=busy on_apply=on_apply/> })}</section> }
+    view! {
+        <section class="panel editor-panel">
+            <div class="section-heading">
+                <div>
+                    <p class="section-kicker">"Audience defaults"</p>
+                    <div class="section-title">
+                        <h2>"Route advertisements"</h2>
+                        <HelpTooltip term="Route advertisements" summary="Each audience resolves to one enabled route while alternate routes remain simultaneously available."/>
+                    </div>
+                </div>
+            </div>
+            <div class="compact-list">
+                {canonical.into_iter().map(|value| view! { <div class="compact-list-row"><div><strong>{value.audience}</strong><code>{value.route_id}</code></div></div> }).collect_view()}
+            </div>
+            {can_manage.then(|| view! {
+                {(!has_enabled_routes).then(|| view! {
+                    <p class="muted">"No enabled routes exist for this surface. Enable a route before setting a canonical audience advertisement."</p>
+                })}
+                <form class="editor-form" on:submit=on_plan>
+                    <label>
+                        <span>"Audience"</span>
+                        <select
+                            prop:value=move || audience.get()
+                            on:change=move |event| {
+                                let selected = event_target_value(&event);
+                                audience.set(selected.clone());
+                                route_id.set(route_selection_for_audience(&selected, &selected_advertisements, &selected_enabled_routes));
+                            }
+                        >
+                            <option value="git">"Git"</option>
+                            <option value="nix_cache">"Nix cache"</option>
+                            <option value="web">"Web"</option>
+                        </select>
+                    </label>
+                    <label>
+                        <span>"Enabled route"</span>
+                        <select
+                            disabled=!has_enabled_routes
+                            prop:value=move || route_id.get()
+                            on:change=move |event| route_id.set(event_target_value(&event))
+                        >
+                            {routes.iter().filter(|route| route.spec.as_ref().is_some_and(|spec| spec.enabled)).map(|route| view! { <option value=route.stable_id.clone()>{route.canonical_rendered_url.clone()}</option> }).collect_view()}
+                        </select>
+                    </label>
+                    <div class="form-actions">
+                        <button
+                            class="secondary-button"
+                            type="submit"
+                            disabled=move || busy.get() || !has_enabled_routes || route_id.get().trim().is_empty()
+                        >
+                            "Review canonical selection"
+                        </button>
+                    </div>
+                </form>
+                <PlanReview pending=pending error=error busy=busy on_apply=on_apply/>
+            })}
+        </section>
+    }
 }
 
 fn build_spec(
     surface: aos_hub_api::SurfaceRef,
     signals: RouteSignals,
+    preserve_direct_base_path: bool,
 ) -> Result<aos_hub_api::RouteSpec, String> {
-    use aos_hub_api::route_target::Target;
-    let endpoint_generation = positive_generation(
-        &signals.endpoint_generation.get_untracked(),
-        "Endpoint generation",
-    )?;
-    let endpoint_id = required(signals.endpoint_id.get_untracked(), "Endpoint stable ID")?;
-    let capabilities = aos_hub_api::RouteCapabilities {
-        serves_git: signals.serves_git.get_untracked(),
-        serves_cache: signals.serves_cache.get_untracked(),
-        serves_web: signals.serves_web.get_untracked(),
-        serves_oci: signals.serves_oci.get_untracked(),
-    };
-    if !capabilities.serves_git
-        && !capabilities.serves_cache
-        && !capabilities.serves_web
-        && !capabilities.serves_oci
-    {
-        return Err("Select at least one served capability".to_string());
-    }
     let mode = signals.mode.get_untracked();
-    let (base_path, target, access_policy) = if mode == "direct" {
-        let (gateway_id, gateway_generation) =
-            generation_ref(&signals.gateway_ref.get_untracked(), "Gateway")?;
-        (
-            String::new(),
-            Target::DirectGatewayPlacement(aos_hub_api::DirectGatewayPlacementTarget {
-                placement_name: required(signals.target_ref.get_untracked(), "Placement")?,
-                gateway_id,
-                gateway_generation,
-            }),
-            None,
-        )
+    let access_policy = if mode == "direct" {
+        None
     } else {
-        let delivery_kind = match mode.as_str() {
-            "hub-proxy" => aos_hub_api::HubDeliveryKind::Proxy as i32,
-            "hub-redirect" => aos_hub_api::HubDeliveryKind::Redirect as i32,
-            _ => return Err("Unsupported route mode".to_string()),
-        };
-        let target = if signals.target_kind.get_untracked() == "policy" {
-            let (policy_name, revision) =
-                generation_ref(&signals.target_ref.get_untracked(), "Placement policy")?;
-            Target::HubPolicyRevision(aos_hub_api::HubPolicyRevisionTarget {
-                policy_name,
-                revision,
-                delivery_kind,
-            })
-        } else {
-            Target::HubPlacement(aos_hub_api::HubPlacementTarget {
-                placement_name: required(signals.target_ref.get_untracked(), "Placement")?,
-                delivery_kind,
-            })
-        };
-        (
-            canonical_path(&signals.base_path.get_untracked(), "Base path")?,
-            target,
-            Some(signals.access.build_for_route()?),
-        )
+        Some(signals.access.build_for_route()?)
     };
-    Ok(aos_hub_api::RouteSpec {
-        surface: Some(surface),
-        endpoint_id,
-        endpoint_generation,
-        base_path,
-        target: Some(aos_hub_api::RouteTarget {
-            target: Some(target),
-        }),
-        access_policy,
-        capabilities: Some(capabilities),
+    let draft = crate::topology_models::RouteSpecDraft {
+        endpoint_id: signals.endpoint_id.get_untracked(),
+        endpoint_generation: signals.endpoint_generation.get_untracked(),
+        base_path: signals.base_path.get_untracked(),
+        mode,
+        target_kind: signals.target_kind.get_untracked(),
+        target_ref: signals.target_ref.get_untracked(),
+        gateway_ref: signals.gateway_ref.get_untracked(),
+        capabilities: aos_hub_api::RouteCapabilities {
+            serves_git: signals.serves_git.get_untracked(),
+            serves_cache: signals.serves_cache.get_untracked(),
+            serves_web: signals.serves_web.get_untracked(),
+            serves_oci: signals.serves_oci.get_untracked(),
+        },
         enabled: signals.enabled.get_untracked(),
-    })
+    };
+    crate::topology_models::build_route_spec(
+        surface,
+        &draft,
+        access_policy,
+        preserve_direct_base_path,
+    )
 }
 
 fn route_mode(spec: &aos_hub_api::RouteSpec) -> &'static str {
@@ -1048,28 +1217,6 @@ fn target_name(spec: &aos_hub_api::RouteSpec) -> String {
             value.placement_name, value.gateway_id, value.gateway_generation
         ),
         None => "unknown".to_string(),
-    }
-}
-fn generation_ref(value: &str, field: &str) -> Result<(String, i64), String> {
-    let (id, generation) = value
-        .trim()
-        .rsplit_once('@')
-        .ok_or_else(|| format!("{field} uses stable-id@generation"))?;
-    let generation = positive_generation(generation, field)?;
-    if id.is_empty() {
-        return Err(format!("{field} stable ID is required"));
-    }
-    Ok((id.to_string(), generation))
-}
-fn positive_generation(value: &str, field: &str) -> Result<i64, String> {
-    let generation = value
-        .trim()
-        .parse::<i64>()
-        .map_err(|_| format!("{field} must be a positive integer"))?;
-    if generation <= 0 {
-        Err(format!("{field} must be a positive integer"))
-    } else {
-        Ok(generation)
     }
 }
 

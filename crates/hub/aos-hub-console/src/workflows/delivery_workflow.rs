@@ -11,12 +11,12 @@ use leptos::prelude::*;
 use crate::components::{
     CopyButton, HelpTooltip, InlineError, ProviderProbeEditor, ReviewedPlanCard, StatusBadge,
 };
-use crate::mutation::{idempotency_key, watch_draft, PendingPlan};
-use aos_hub_ui::{
-    delivery_draft_prerequisites, delivery_public_path, delivery_workflow_action,
-    DeliverySetupAccess, DeliveryWorkflowAction,
-};
+use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
+use aos_hub_ui::{
+    DeliverySetupAccess, DeliveryWorkflowAction, delivery_draft_prerequisites,
+    delivery_public_path, delivery_workflow_action,
+};
 
 use super::access_policy::{AccessPolicyFields, AccessPolicySignals};
 use super::gateways::endpoint_option_label;
@@ -54,7 +54,8 @@ pub(super) fn DeliveryDestinationWorkflows(
                 .await;
             if let Ok(list) = &result {
                 has_active.set(list.iter().any(|wf| {
-                    matches!(wf.state.as_str(), "preparing" | "awaiting_verification")
+                    wf.state == "preparing"
+                        || crate::topology_models::is_delivery_waiting_for_verification(&wf.state)
                 }));
             }
             result
@@ -71,6 +72,7 @@ pub(super) fn DeliveryDestinationWorkflows(
         on_cleanup(move || handle.clear());
     }
     let list_view_client = client.clone();
+    let domains_href = crate::topology_models::delivery_domains_href(&surface);
 
     view! {
         <section class="panel delivery-workflows" aria-labelledby="delivery-workflows-title">
@@ -93,10 +95,11 @@ pub(super) fn DeliveryDestinationWorkflows(
             <Suspense fallback=move || view! { <p class="loading-row">"Loading delivery progress…"</p> }>
                 {move || {
                     let client = list_view_client.clone();
+                    let domains_href = domains_href.clone();
                     Suspend::new(async move {
                         match workflows.await.as_ref() {
                             Ok(workflows) if workflows.is_empty() => view! { <p class="muted">"No delivery setup is in progress."</p> }.into_any(),
-                            Ok(workflows) => view! { <div class="binding-list">{workflows.iter().cloned().map(|workflow| view! { <DeliveryWorkflowCard client=client.clone() workflow=workflow can_manage=can_manage access=access/> }).collect_view()}</div> }.into_any(),
+                            Ok(workflows) => view! { <div class="binding-list">{workflows.iter().cloned().map(|workflow| view! { <DeliveryWorkflowCard client=client.clone() workflow=workflow can_manage=can_manage access=access domains_href=domains_href.clone()/> }).collect_view()}</div> }.into_any(),
                             Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any(),
                         }
                     })
@@ -184,7 +187,6 @@ fn DeliveryDestinationForm(
     let advertise_git = RwSignal::new(surface_is_registry(&surface));
     let advertise_cache = RwSignal::new(surface_is_cache(&surface));
     let advertise_web = RwSignal::new(surface_is_registry(&surface));
-    let advertise_oci = RwSignal::new(false);
     let access = AccessPolicySignals::public();
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
@@ -210,7 +212,6 @@ fn DeliveryDestinationForm(
                 advertise_git,
                 advertise_cache,
                 advertise_web,
-                advertise_oci,
                 access,
             );
         },
@@ -262,7 +263,6 @@ fn DeliveryDestinationForm(
             advertise_git,
             advertise_cache,
             advertise_web,
-            advertise_oci,
             access,
         ) {
             Ok(intent) => intent,
@@ -355,10 +355,167 @@ fn DeliveryDestinationForm(
                 <label><span>"CDN URL prefix"</span><input required prop:value=move || client_base_path.get() on:input=move |event| client_base_path.set(event_target_value(&event))/><small>"The selected placement's storage prefix is appended to this path for the final public URL."</small></label>
                 <div class="field-note"><span>"Final public path"</span><code>{move || { let placement_prefix = preview_placements.iter().find(|placement| placement.name == placement_name.get()).map(|placement| placement.prefix.as_str()).unwrap_or_default(); delivery_public_path(&client_base_path.get(), placement_prefix) }}</code></div>
                 <AccessPolicyFields signals=access allow_hub_auth=false boundaries=boundaries_for_access/>
-                <fieldset class="choice-field"><legend>"Capabilities"</legend><label class="choice-row"><input type="checkbox" prop:checked=move || serves_git.get() on:change=move |event| serves_git.set(event_target_checked(&event))/><span>"Git"</span></label><label class="choice-row"><input type="checkbox" prop:checked=move || serves_cache.get() on:change=move |event| serves_cache.set(event_target_checked(&event))/><span>"Nix cache"</span></label><label class="choice-row"><input type="checkbox" prop:checked=move || serves_web.get() on:change=move |event| serves_web.set(event_target_checked(&event))/><span>"Web"</span></label><label class="choice-row"><input type="checkbox" prop:checked=move || serves_oci.get() on:change=move |event| serves_oci.set(event_target_checked(&event))/><span>"OCI"</span></label></fieldset>
-                <fieldset class="choice-field"><legend>"Make canonical for"</legend><label class="choice-row"><input type="checkbox" prop:checked=move || advertise_git.get() on:change=move |event| advertise_git.set(event_target_checked(&event))/><span>"Git clients"</span></label><label class="choice-row"><input type="checkbox" prop:checked=move || advertise_cache.get() on:change=move |event| advertise_cache.set(event_target_checked(&event))/><span>"Nix clients"</span></label><label class="choice-row"><input type="checkbox" prop:checked=move || advertise_web.get() on:change=move |event| advertise_web.set(event_target_checked(&event))/><span>"Web clients"</span></label><label class="choice-row"><input type="checkbox" prop:checked=move || advertise_oci.get() on:change=move |event| advertise_oci.set(event_target_checked(&event))/><span>"OCI clients"</span></label></fieldset>
-                <DeliveryPrerequisites endpoint_mode=endpoint_mode endpoint_id=endpoint_id hostname=hostname domain_id=domain_id network_policy_id=network_policy_id listener_ref=listener_ref tls_provider=tls_provider certificate_ref=certificate_ref probe_ref=probe_ref placement_name=placement_name/>
-                <div class="form-actions"><button class="button" type="submit" disabled=move || { let mode = endpoint_mode.get(); busy.get() || !delivery_draft_prerequisites( !placement_name.get().is_empty(), !endpoint_id.get().is_empty(), mode != "existing", if mode == "domain" { !domain_id.get().is_empty() } else { !hostname.get().is_empty() }, !network_policy_id.get().is_empty(), !listener_ref.get().is_empty() && !tls_provider.get().is_empty() && !certificate_ref.get().is_empty() && !probe_ref.get().is_empty()).is_empty() }>"Review destination"</button></div>
+                <fieldset class="choice-field">
+                    <legend>"Capabilities"</legend>
+                    <label class="choice-row">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || serves_git.get()
+                            on:change=move |event| {
+                                let checked = event_target_checked(&event);
+                                serves_git.set(checked);
+                                if !checked {
+                                    advertise_git.set(false);
+                                }
+                            }
+                        />
+                        <span>"Git"</span>
+                    </label>
+                    <label class="choice-row">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || serves_cache.get()
+                            on:change=move |event| {
+                                let checked = event_target_checked(&event);
+                                serves_cache.set(checked);
+                                if !checked {
+                                    advertise_cache.set(false);
+                                }
+                            }
+                        />
+                        <span>"Nix cache"</span>
+                    </label>
+                    <label class="choice-row">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || serves_web.get()
+                            on:change=move |event| {
+                                let checked = event_target_checked(&event);
+                                serves_web.set(checked);
+                                if !checked {
+                                    advertise_web.set(false);
+                                }
+                            }
+                        />
+                        <span>"Web"</span>
+                    </label>
+                    <label class="choice-row">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || serves_oci.get()
+                            on:change=move |event| serves_oci.set(event_target_checked(&event))
+                        />
+                        <span>"OCI"</span>
+                    </label>
+                </fieldset>
+                <fieldset class="choice-field">
+                    <legend>"Make canonical for"</legend>
+                    <label class="choice-row">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || advertise_git.get()
+                            on:change=move |event| {
+                                let checked = event_target_checked(&event);
+                                advertise_git.set(checked);
+                                if checked {
+                                    serves_git.set(true);
+                                }
+                            }
+                        />
+                        <span>"Git clients"</span>
+                    </label>
+                    <label class="choice-row">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || advertise_cache.get()
+                            on:change=move |event| {
+                                let checked = event_target_checked(&event);
+                                advertise_cache.set(checked);
+                                if checked {
+                                    serves_cache.set(true);
+                                }
+                            }
+                        />
+                        <span>"Nix clients"</span>
+                    </label>
+                    <label class="choice-row">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || advertise_web.get()
+                            on:change=move |event| {
+                                let checked = event_target_checked(&event);
+                                advertise_web.set(checked);
+                                if checked {
+                                    serves_web.set(true);
+                                }
+                            }
+                        />
+                        <span>"Web clients"</span>
+                    </label>
+                    <small>"Select at least one canonical audience. OCI clients do not use canonical audience advertisements; they connect directly to /v2 on any enabled route with the OCI capability."</small>
+                </fieldset>
+                <DeliveryPrerequisites
+                    endpoint_mode=endpoint_mode
+                    endpoint_id=endpoint_id
+                    hostname=hostname
+                    domain_id=domain_id
+                    network_policy_id=network_policy_id
+                    listener_ref=listener_ref
+                    tls_provider=tls_provider
+                    certificate_ref=certificate_ref
+                    probe_ref=probe_ref
+                    placement_name=placement_name
+                    serves_git=serves_git
+                    serves_cache=serves_cache
+                    serves_web=serves_web
+                    serves_oci=serves_oci
+                    advertise_git=advertise_git
+                    advertise_cache=advertise_cache
+                    advertise_web=advertise_web
+                />
+                <div class="form-actions">
+                    <button
+                        class="button"
+                        type="submit"
+                        disabled=move || {
+                            let mode = endpoint_mode.get();
+                            let capabilities = aos_hub_api::RouteCapabilities {
+                                serves_git: serves_git.get(),
+                                serves_cache: serves_cache.get(),
+                                serves_web: serves_web.get(),
+                                serves_oci: serves_oci.get(),
+                            };
+                            let audience_error =
+                                crate::topology_models::validate_delivery_capabilities_and_audiences(
+                                    &capabilities,
+                                    advertise_git.get(),
+                                    advertise_cache.get(),
+                                    advertise_web.get(),
+                                )
+                                .is_err();
+                            busy.get()
+                                || audience_error
+                                || !delivery_draft_prerequisites(
+                                    !placement_name.get().is_empty(),
+                                    !endpoint_id.get().is_empty(),
+                                    mode != "existing",
+                                    if mode == "domain" {
+                                        !domain_id.get().is_empty()
+                                    } else {
+                                        !hostname.get().is_empty()
+                                    },
+                                    !network_policy_id.get().is_empty(),
+                                    !listener_ref.get().is_empty()
+                                        && !tls_provider.get().is_empty()
+                                        && !certificate_ref.get().is_empty()
+                                        && !probe_ref.get().is_empty(),
+                                )
+                                .is_empty()
+                        }
+                    >
+                        "Review destination"
+                    </button>
+                </div>
             </form>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
             {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
@@ -378,10 +535,17 @@ fn DeliveryPrerequisites(
     certificate_ref: RwSignal<String>,
     probe_ref: RwSignal<String>,
     placement_name: RwSignal<String>,
+    serves_git: RwSignal<bool>,
+    serves_cache: RwSignal<bool>,
+    serves_web: RwSignal<bool>,
+    serves_oci: RwSignal<bool>,
+    advertise_git: RwSignal<bool>,
+    advertise_cache: RwSignal<bool>,
+    advertise_web: RwSignal<bool>,
 ) -> impl IntoView {
     move || {
         let mode = endpoint_mode.get();
-        let missing = delivery_draft_prerequisites(
+        let mut missing = delivery_draft_prerequisites(
             !placement_name.get().is_empty(),
             !endpoint_id.get().is_empty(),
             mode != "existing",
@@ -395,7 +559,24 @@ fn DeliveryPrerequisites(
                 && !tls_provider.get().is_empty()
                 && !certificate_ref.get().is_empty()
                 && !probe_ref.get().is_empty(),
-        );
+        )
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        let capabilities = aos_hub_api::RouteCapabilities {
+            serves_git: serves_git.get(),
+            serves_cache: serves_cache.get(),
+            serves_web: serves_web.get(),
+            serves_oci: serves_oci.get(),
+        };
+        if let Err(detail) = crate::topology_models::validate_delivery_capabilities_and_audiences(
+            &capabilities,
+            advertise_git.get(),
+            advertise_cache.get(),
+            advertise_web.get(),
+        ) {
+            missing.push(detail);
+        }
         (!missing.is_empty()).then(|| view! {
             <div class="workflow-prerequisites" role="status"><strong>"Before review"</strong><ul>{missing.into_iter().map(|message| view! { <li>{message}</li> }).collect_view()}</ul></div>
         })
@@ -427,7 +608,6 @@ fn build_delivery_intent(
     advertise_git: RwSignal<bool>,
     advertise_cache: RwSignal<bool>,
     advertise_web: RwSignal<bool>,
-    advertise_oci: RwSignal<bool>,
     access: AccessPolicySignals,
 ) -> Result<aos_hub_api::DeliveryDestinationIntent, String> {
     use aos_hub_api::delivery_destination_intent::Endpoint;
@@ -499,26 +679,12 @@ fn build_delivery_intent(
         serves_web: serves_web.get_untracked(),
         serves_oci: serves_oci.get_untracked(),
     };
-    if !capabilities.serves_git
-        && !capabilities.serves_cache
-        && !capabilities.serves_web
-        && !capabilities.serves_oci
-    {
-        return Err("Select at least one capability for this destination.".to_string());
-    }
-    let mut audiences = Vec::new();
-    if advertise_git.get_untracked() {
-        audiences.push("git".to_string());
-    }
-    if advertise_cache.get_untracked() {
-        audiences.push("nix_cache".to_string());
-    }
-    if advertise_web.get_untracked() {
-        audiences.push("web".to_string());
-    }
-    if advertise_oci.get_untracked() {
-        audiences.push("oci".to_string());
-    }
+    let audiences = crate::topology_models::validate_delivery_capabilities_and_audiences(
+        &capabilities,
+        advertise_git.get_untracked(),
+        advertise_cache.get_untracked(),
+        advertise_web.get_untracked(),
+    )?;
 
     Ok(aos_hub_api::DeliveryDestinationIntent {
         surface: Some(surface),
@@ -552,7 +718,6 @@ fn delivery_draft_key(
     advertise_git: RwSignal<bool>,
     advertise_cache: RwSignal<bool>,
     advertise_web: RwSignal<bool>,
-    advertise_oci: RwSignal<bool>,
     access: AccessPolicySignals,
 ) -> String {
     [
@@ -574,7 +739,6 @@ fn delivery_draft_key(
         advertise_git.get().to_string(),
         advertise_cache.get().to_string(),
         advertise_web.get().to_string(),
-        advertise_oci.get().to_string(),
         access.draft_key(),
     ]
     .join("\u{1f}")
@@ -586,13 +750,12 @@ fn DeliveryWorkflowCard(
     workflow: aos_hub_api::DeliveryWorkflow,
     can_manage: bool,
     access: DeliverySetupAccess,
+    domains_href: String,
 ) -> impl IntoView {
-    let state = if workflow.state.is_empty() {
-        "unknown".to_string()
-    } else {
-        workflow.state.clone()
-    };
+    let state = crate::topology_models::display_state(&workflow.state).to_string();
     let positive = state == "ready" || state == "active";
+    let waiting_for_verification =
+        crate::topology_models::is_delivery_waiting_for_verification(&state);
     let action = delivery_workflow_action(&state);
     let resumes_new_endpoint = workflow.intent.as_ref().is_some_and(|intent| {
         matches!(
@@ -728,6 +891,16 @@ fn DeliveryWorkflowCard(
         <article class="workflow-card">
             <div class="workflow-card-heading"><div><span class="resource-kind">"Delivery workflow"</span><h3>{workflow.canonical_url.clone().is_empty().then(|| "Pending destination".to_string()).unwrap_or_else(|| workflow.canonical_url.clone())}</h3><code>{workflow.workflow_id.clone()}</code></div><StatusBadge state=state positive=positive/></div>
             <ol class="workflow-steps">{workflow.steps.into_iter().map(|step| { let operation = step.operation; view! { <li class=format!("workflow-step {}", step.state)><strong>{step.label}</strong><span>{step.detail}</span>{operation.map(|operation| view! { <span class="workflow-operation">{format!("{} · {}", operation.kind, operation.state)}</span> })}</li> } }).collect_view()}</ol>
+            {waiting_for_verification.then(|| view! {
+                <div class="workflow-prerequisites" role="status">
+                    <strong>"Domain verification required"</strong>
+                    <p>
+                        "Verify DNS ownership and TLS certificate readiness in the "
+                        <a href=domains_href.clone()>"Domains"</a>
+                        " workflow, then return here and select Check and continue."
+                    </p>
+                </div>
+            })}
             {(!workflow.blockers.is_empty()).then(|| view! { <div class="workflow-blockers"><strong>"Waiting on"</strong><ul>{workflow.blockers.into_iter().map(|blocker| view! { <li>{blocker}</li> }).collect_view()}</ul></div> })}
             {(!workflow.next_actions.is_empty()).then(|| view! {
                 <div class="workflow-next-actions">
