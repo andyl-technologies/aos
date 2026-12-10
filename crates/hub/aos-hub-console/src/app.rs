@@ -58,9 +58,15 @@ pub fn App() -> impl IntoView {
         }
     });
     on_cleanup(move || popstate.remove());
-    let navigation_open = RwSignal::new(settings_navigation_starts_open(viewport_width()));
+    let initial_is_desktop = settings_navigation_starts_open(viewport_width());
+    let navigation_open = RwSignal::new(initial_is_desktop);
+    let last_is_desktop = RwSignal::new(initial_is_desktop);
     let navigation_resize = window_event_listener(ev::resize, move |_| {
-        navigation_open.set(settings_navigation_starts_open(viewport_width()));
+        let is_desktop = settings_navigation_starts_open(viewport_width());
+        if is_desktop != last_is_desktop.get_untracked() {
+            last_is_desktop.set(is_desktop);
+            navigation_open.set(is_desktop);
+        }
     });
     on_cleanup(move || navigation_resize.remove());
     let csrf = shell_meta("aos-session-csrf").unwrap_or_default();
@@ -72,10 +78,11 @@ pub fn App() -> impl IntoView {
     let session = LocalResource::new(move || {
         // Browser-session tokens carry permissions for one exact management
         // scope. Sibling settings pages share one permission set, so changing
-        // only the page must not invalidate the session and replace the shell
-        // with its loading fallback. Crossing a resource root still exchanges
-        // a token for the new authorization scope.
+        // only the page does not invalidate the session. Crossing a resource
+        // root or explicitly refreshing the workflow re-exchanges a token so
+        // updated grants take effect immediately.
         let _ = session_scope.get();
+        let _ = workflow_revision.get();
         let route = route
             .get_untracked()
             .map(|route| route.href(route.page))
@@ -105,6 +112,10 @@ pub fn App() -> impl IntoView {
                     <p class="eyebrow">"AOS Hub"</p>
                     <h1>"Unknown management route"</h1>
                     <p>"This path is not part of the closed control-plane route registry."</p>
+                    <div class="form-actions">
+                        <a class="button" href="/">"Return to registries"</a>
+                        <a class="secondary-button" href="/-/orgs">"Organizations"</a>
+                    </div>
                 </main>
         })}
     }
@@ -250,7 +261,7 @@ fn ManagementShell(
                 </details>
                 <main id="main-content" class="settings-body">
                     <ScopeHeader route=route.clone()/>
-                    <ContextRail route=context_route.clone()/>
+                    <ContextRail route=context_route.clone() session=session/>
                     <For
                         each=move || vec![workflow_revision.get()]
                         key=|revision| *revision
@@ -310,16 +321,37 @@ fn ScopeHeader(route: ConsoleRoute) -> impl IntoView {
 }
 
 #[component]
-fn ContextRail(route: ConsoleRoute) -> impl IntoView {
+fn ContextRail(
+    route: ConsoleRoute,
+    session: LocalResource<Result<ApiClient, crate::transport::TransportError>>,
+) -> impl IntoView {
     let visible = matches!(route.page.group, "Infrastructure" | "Topology")
         || matches!(route.page.key, "integrations" | "retention" | "gc");
-    visible.then(|| {
-        let edges = related_settings(&route);
+    visible.then(move || {
         view! {
-            <details class="topology-context">
-                <summary>"Related settings"</summary>
-                <ContextEdges label="Configuration areas" edges=edges/>
-            </details>
+            <Transition fallback=|| ()>
+                {move || {
+                    let route = route.clone();
+                    Suspend::new(async move {
+                        let resolved = session.await;
+                        let Ok(client) = resolved.as_ref() else {
+                            return ().into_any();
+                        };
+                        let permissions = client.session().route_permissions;
+                        let edges = related_settings(&route, &permissions);
+                        if edges.is_empty() {
+                            return ().into_any();
+                        }
+                        view! {
+                            <details class="topology-context">
+                                <summary>"Related settings"</summary>
+                                <ContextEdges label="Configuration areas" edges=edges/>
+                            </details>
+                        }
+                        .into_any()
+                    })
+                }}
+            </Transition>
         }
     })
 }
@@ -340,9 +372,10 @@ fn ContextEdges(label: &'static str, edges: Vec<(&'static str, String)>) -> impl
     }
 }
 
-fn related_settings(route: &ConsoleRoute) -> Vec<(&'static str, String)> {
+fn related_settings(route: &ConsoleRoute, permissions: &[String]) -> Vec<(&'static str, String)> {
     let sibling = |suffix: &str| format!("{}/{suffix}", route.base_path);
-    match &route.scope {
+    let current_href = route.href(route.page);
+    let candidates = match &route.scope {
         ConsoleScope::Registry { .. } => vec![
             ("Placements", sibling("placements")),
             ("Delivery", sibling("delivery")),
@@ -367,7 +400,20 @@ fn related_settings(route: &ConsoleRoute) -> Vec<(&'static str, String)> {
             ("Organizations", "/-/orgs".to_string()),
         ],
         ConsoleScope::Caches | ConsoleScope::Organizations => Vec::new(),
-    }
+    };
+    candidates
+        .into_iter()
+        .filter(|(_, href)| {
+            if *href == current_href {
+                return false;
+            }
+            ConsoleRoute::resolve(href).is_some_and(|target| {
+                permissions
+                    .iter()
+                    .any(|permission| permission == target.page.navigation_permission())
+            })
+        })
+        .collect()
 }
 
 #[component]
@@ -397,24 +443,40 @@ fn Navigation(route: ConsoleRoute, client: ApiClient) -> impl IntoView {
 
 #[component]
 fn FailureShell(route: ConsoleRoute, detail: String) -> impl IntoView {
+    let login_href = crate::transport::login_redirect_href();
     view! {
         <section class="workflow-message">
             <p class="eyebrow">{scope_title(&route.scope)}</p>
             <h1>"Management session unavailable"</h1>
             <p>{detail}</p>
-            <a class="button" href="/login">"Sign in again"</a>
+            <a class="button" href=login_href>"Sign in again"</a>
         </section>
     }
 }
 
 #[component]
 fn PermissionDenied(route: ConsoleRoute) -> impl IntoView {
+    let on_overview = route.href(route.page) == route.base_path;
     view! {
         <section class="workflow-message">
             <p class="eyebrow">{scope_title(&route.scope)}</p>
             <h1>"Permission required"</h1>
             <p>"Your current live grants do not permit this management page."</p>
-            <a class="button" href=route.base_path>"Return to overview"</a>
+            <div class="form-actions">
+                {if on_overview {
+                    view! {
+                        <a class="button" href="/">"Return to registries"</a>
+                        <a class="secondary-button" href="/-/orgs">"Organizations"</a>
+                    }
+                    .into_any()
+                } else {
+                    view! {
+                        <a class="button" href=route.base_path>"Return to overview"</a>
+                        <a class="secondary-button" href="/">"Return to registries"</a>
+                    }
+                    .into_any()
+                }}
+            </div>
         </section>
     }
 }
@@ -454,6 +516,10 @@ pub(crate) fn navigate(path: &str) {
     let Some(window) = leptos::web_sys::window() else {
         return;
     };
+    if window.location().pathname().ok().as_deref() == Some(path) {
+        refresh();
+        return;
+    }
     let pushed = window
         .history()
         .and_then(|history| history.push_state_with_url(&JsValue::NULL, "", Some(path)))
@@ -594,16 +660,36 @@ mod tests {
 
     #[test]
     fn related_settings_use_canonical_links_without_claiming_resource_relationships() {
+        let permissions = vec![
+            "read".to_string(),
+            "placement.read".to_string(),
+            "route.read".to_string(),
+        ];
         let registry = ConsoleRoute::resolve("/acme/main/-/settings/placements")
             .expect("registry topology route");
-        let registry_links = related_settings(&registry);
-        assert_eq!(registry_links[0].1, "/acme/main/-/settings/placements");
-        assert_eq!(registry_links[2].1, "/acme/main/-/settings/caches");
+        let registry_links = related_settings(&registry, &permissions);
+        assert_eq!(registry_links[0].1, "/acme/main/-/settings/delivery");
+        assert_eq!(registry_links[1].1, "/acme/main/-/settings/caches");
+        assert!(
+            !registry_links
+                .iter()
+                .any(|(_, href)| href == "/acme/main/-/settings/placements")
+        );
 
         let cache = ConsoleRoute::resolve("/-/org/acme/caches/build/delivery")
             .expect("cache topology route");
-        let cache_links = related_settings(&cache);
-        assert_eq!(cache_links[2].1, "/-/org/acme/caches/build/integrations");
+        let cache_links = related_settings(&cache, &permissions);
+        assert_eq!(cache_links[0].1, "/-/org/acme/caches/build/placements");
+        assert_eq!(cache_links[1].1, "/-/org/acme/caches/build/integrations");
+        assert!(
+            !cache_links
+                .iter()
+                .any(|(_, href)| href == "/-/org/acme/caches/build/delivery")
+        );
+
+        let read_only_links = related_settings(&registry, &["read".to_string()]);
+        assert_eq!(read_only_links.len(), 1);
+        assert_eq!(read_only_links[0].1, "/acme/main/-/settings/caches");
     }
 
     #[test]

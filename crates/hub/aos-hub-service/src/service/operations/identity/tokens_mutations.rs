@@ -162,7 +162,21 @@ impl RpcService {
         req: pb::ApplyTopologyPlanRequest,
     ) -> Result<pb::AccessTokenRetirementResponse, RpcError> {
         const PLAN_KIND: &str = "retire_access_token";
-        self.require_control_plan_permission(auth, &req.plan_id, Permission::TokensManage)
+        let claims = self.require_claims(auth)?;
+        let plan_record = self
+            .db
+            .topology_plan(&req.plan_id)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| RpcError::not_found("topology plan"))?;
+        if plan_record.plan_kind != PLAN_KIND || !Self::plan_actor_matches(&plan_record, &claims) {
+            return Err(RpcError::FailedPrecondition(
+                "plan is expired, consumed, or belongs to another actor/operation".into(),
+            ));
+        }
+        let planned_input: AccessTokenRetirementPlanInput =
+            serde_json::from_str(&plan_record.input_versions_json).map_err(RpcError::internal)?;
+        self.authorize_access_token_retire(&claims, &planned_input.token_id, &plan_record.scope)
             .await?;
         if let Some(response) = self
             .replayed_control_result(
@@ -207,5 +221,212 @@ impl RpcService {
         self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tokens_self_holder_can_retire_own_token_and_cannot_retire_others() {
+        let (service, db) = crate::service::cache_upload_tests::delivery_test_service().await;
+        let org_id = db
+            .create_org("token-self-retire", "Token self retire")
+            .await
+            .unwrap();
+        let org_scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+
+        let admin_id = db
+            .create_user("admin-self@example.test", None)
+            .await
+            .unwrap();
+        let alice_id = db
+            .create_user("alice-self@example.test", None)
+            .await
+            .unwrap();
+        let bob_id = db.create_user("bob-self@example.test", None).await.unwrap();
+        db.grant_membership("user", admin_id, &org_scope, Role::Owner.as_str())
+            .await
+            .unwrap();
+        db.grant_membership("user", alice_id, &org_scope, Role::Developer.as_str())
+            .await
+            .unwrap();
+        db.grant_membership("user", bob_id, &org_scope, Role::Viewer.as_str())
+            .await
+            .unwrap();
+
+        let sa_id = db.create_service_account(org_id, "ci-bot").await.unwrap();
+        db.grant_membership("service_account", sa_id, &org_scope, Role::Viewer.as_str())
+            .await
+            .unwrap();
+
+        let (alice_target_id, _) = db
+            .create_token(
+                Principal::user(alice_id),
+                &org_scope,
+                &[Permission::Read],
+                Some("alice target"),
+                None,
+            )
+            .await
+            .unwrap();
+        let (bob_target_id, _) = db
+            .create_token(
+                Principal::user(bob_id),
+                &org_scope,
+                &[Permission::Read],
+                Some("bob target"),
+                None,
+            )
+            .await
+            .unwrap();
+        let (sa_target_id, _) = db
+            .create_token(
+                Principal::service_account(sa_id),
+                &org_scope,
+                &[Permission::Read],
+                Some("sa target"),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let alice_auth_token = crate::service::authentication::browser_test_auth(
+            &db,
+            alice_id,
+            vec![Permission::Read, Permission::TokensSelf],
+        )
+        .await;
+        let alice_bearer = format!(
+            "Bearer {}",
+            service
+                .jwt_keys
+                .mint_browser_session(&alice_auth_token, 300)
+                .unwrap()
+        );
+
+        let admin_auth_token = crate::service::authentication::browser_test_auth(
+            &db,
+            admin_id,
+            vec![Permission::Read, Permission::TokensManage],
+        )
+        .await;
+        let admin_auth = format!(
+            "Bearer {}",
+            service
+                .jwt_keys
+                .mint_browser_session(&admin_auth_token, 300)
+                .unwrap()
+        );
+
+        // Alice can plan and apply retirement of her own token with `tokens.self`.
+        let plan = service
+            .plan_retire_access_token(
+                Some(&alice_bearer),
+                pb::PlanRetireAccessTokenRequest {
+                    token_id: alice_target_id.clone(),
+                    expected_resource_version: "active".into(),
+                    idempotency_key: "plan-self-retire-alice".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .plan
+            .unwrap();
+
+        service
+            .apply_retire_access_token(
+                Some(&alice_bearer),
+                pb::ApplyTopologyPlanRequest {
+                    plan_id: plan.plan_id,
+                    idempotency_key: "apply-self-retire-alice".into(),
+                    confirmation_hash: plan.confirmation_hash,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.token_lifecycle_version(&alice_target_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("retired")
+        );
+
+        // Alice is rejected with 403 PermissionDenied when trying to retire Bob's token.
+        let cross_user_err = service
+            .plan_retire_access_token(
+                Some(&alice_bearer),
+                pb::PlanRetireAccessTokenRequest {
+                    token_id: bob_target_id.clone(),
+                    expected_resource_version: "active".into(),
+                    idempotency_key: "plan-cross-user-retire".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cross_user_err, RpcError::PermissionDenied(_)),
+            "expected PermissionDenied, got {cross_user_err:?}"
+        );
+        assert_eq!(
+            db.token_lifecycle_version(&bob_target_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("active")
+        );
+
+        // Alice is also rejected with 403 PermissionDenied for a service account's token.
+        let sa_err = service
+            .plan_retire_access_token(
+                Some(&alice_bearer),
+                pb::PlanRetireAccessTokenRequest {
+                    token_id: sa_target_id.clone(),
+                    expected_resource_version: "active".into(),
+                    idempotency_key: "plan-sa-retire-by-self".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(sa_err, RpcError::PermissionDenied(_)),
+            "expected PermissionDenied, got {sa_err:?}"
+        );
+
+        // Admin holding `tokens.manage` can still retire Bob's token.
+        let admin_plan = service
+            .plan_retire_access_token(
+                Some(&admin_auth),
+                pb::PlanRetireAccessTokenRequest {
+                    token_id: bob_target_id.clone(),
+                    expected_resource_version: "active".into(),
+                    idempotency_key: "plan-admin-retire-bob".into(),
+                },
+            )
+            .await
+            .unwrap()
+            .plan
+            .unwrap();
+        service
+            .apply_retire_access_token(
+                Some(&admin_auth),
+                pb::ApplyTopologyPlanRequest {
+                    plan_id: admin_plan.plan_id,
+                    idempotency_key: "apply-admin-retire-bob".into(),
+                    confirmation_hash: admin_plan.confirmation_hash,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            db.token_lifecycle_version(&bob_target_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("retired")
+        );
     }
 }

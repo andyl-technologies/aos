@@ -354,6 +354,10 @@ const PERMISSION_GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "Infrastructure & delivery",
         &[
+            (
+                "storage.manage",
+                "Manage storage & placements (storage.manage)",
+            ),
             ("binding.read", "Read bindings (binding.read)"),
             ("binding.manage", "Manage bindings (binding.manage)"),
             ("binding.grant", "Grant bindings (binding.grant)"),
@@ -379,8 +383,54 @@ const PERMISSION_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("gateway.grant", "Grant gateways (gateway.grant)"),
             ("placement.read", "Read placements (placement.read)"),
             ("placement.manage", "Manage placements (placement.manage)"),
+            (
+                "placement_policy.read",
+                "Read placement policies (placement_policy.read)",
+            ),
+            (
+                "placement_policy.manage",
+                "Manage placement policies (placement_policy.manage)",
+            ),
             ("route.read", "Read routes (route.read)"),
             ("route.manage", "Manage routes (route.manage)"),
+            (
+                "topology.reconcile",
+                "Reconcile topology controllers (topology.reconcile)",
+            ),
+        ],
+    ),
+    (
+        "Binary cache policy & GC",
+        &[
+            (
+                "cache.retention.manage",
+                "Manage retention rules (cache.retention.manage)",
+            ),
+            ("cache.gc.plan", "Plan cache GC (cache.gc.plan)"),
+            ("cache.gc.execute", "Execute cache GC (cache.gc.execute)"),
+            (
+                "cache.lease.self",
+                "Manage own cache leases (cache.lease.self)",
+            ),
+        ],
+    ),
+    (
+        "Assessments",
+        &[
+            ("assessment.read", "Read assessments (assessment.read)"),
+            ("assessment.scan", "Trigger scans (assessment.scan)"),
+            (
+                "assessment.schedule.manage",
+                "Manage scan schedules (assessment.schedule.manage)",
+            ),
+            (
+                "assessment.alert.acknowledge",
+                "Acknowledge alerts (assessment.alert.acknowledge)",
+            ),
+            (
+                "assessment.disposition.review",
+                "Review dispositions (assessment.disposition.review)",
+            ),
         ],
     ),
     (
@@ -453,7 +503,7 @@ fn IssueAccessToken(client: ApiClient, scope: String, default_owner: String) -> 
             ));
             return;
         }
-        if owner.starts_with("user:") && owner != authenticated_owner {
+        if owner.starts_with("user:") && !owner.eq_ignore_ascii_case(&authenticated_owner) {
             error.set(Some(
                 "Human access tokens can only be issued for your own account".to_string(),
             ));
@@ -520,10 +570,12 @@ fn IssueAccessToken(client: ApiClient, scope: String, default_owner: String) -> 
                     <span>"Owner"</span>
                     <input
                         required
+                        placeholder="user:EMAIL or service_account:ORG/NAME"
                         prop:value=move || owner.get()
                         readonly=!can_choose_owner
                         on:input=move |event| owner.set(event_target_value(&event))
                     />
+                    <small>"Use user:EMAIL for your own account or service_account:ORG/NAME for a machine identity."</small>
                 </label>
                 <div class="full-field">
                     <span class="field-label">"Permissions"</span>

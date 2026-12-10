@@ -46,14 +46,19 @@ pub(super) fn ResourceAccessWorkflow(
         async move { resolve_access_context(&client, surface).await }
     });
 
+    let view_client = client;
+
     view! {
         <Suspense fallback=move || view! { <p class="loading-row">"Resolving access topology…"</p> }>
-            {move || Suspend::new(async move {
-                match context.await.as_ref() {
-                    Ok(context) => view! { <AccessOverview context=context.clone()/> }.into_any(),
-                    Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
-                }
-            })}
+            {move || {
+                let client = view_client.clone();
+                Suspend::new(async move {
+                    match context.await.as_ref() {
+                        Ok(context) => view! { <AccessOverview client=client context=context.clone()/> }.into_any(),
+                        Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
+                    }
+                })
+            }}
         </Suspense>
     }
 }
@@ -74,11 +79,10 @@ async fn resolve_access_context(
             let registry = response
                 .registry
                 .ok_or_else(|| "the Hub omitted the registry".to_string())?;
-            let organization = path
-                .split('/')
-                .next()
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| "the registry path omitted its organization".to_string())?;
+            let members_href = path
+                .split_once('/')
+                .filter(|(org, _)| !org.is_empty())
+                .map(|(organization, _)| format!("/-/org/{organization}/members"));
             let base = format!("/{path}/-/settings");
             AccessContext {
                 kind: "Registry",
@@ -89,7 +93,7 @@ async fn resolve_access_context(
                 overview_href: base.clone(),
                 signing_href: format!("{base}/signing-keys"),
                 tokens_href: format!("{base}/tokens"),
-                members_href: Some(format!("/-/org/{organization}/members")),
+                members_href,
             }
         }
         ResourceAccessSurface::Cache(cache_id) => {
@@ -132,8 +136,11 @@ async fn resolve_access_context(
 }
 
 #[component]
-fn AccessOverview(context: AccessContext) -> impl IntoView {
+fn AccessOverview(client: ApiClient, context: AccessContext) -> impl IntoView {
     let public = context.visibility == "public";
+    let can_manage_members = client.allows("members.manage");
+    let can_manage_tokens = client.allows("tokens.self") || client.allows("tokens.manage");
+    let can_manage_keys = client.allows("keys.manage");
     view! {
         <div class="workflow-stack">
             <section class="panel resource-panel">
@@ -162,17 +169,21 @@ fn AccessOverview(context: AccessContext) -> impl IntoView {
                 </p>
             </section>
             <section class="resource-grid">
-                {context.members_href.map(|href| view! {
+                {context.members_href.filter(|_| can_manage_members).map(|href| view! {
                     <a class="resource-card" href=href>
                         <div><span class="resource-kind">"People & services"</span><h3>"Organization memberships"</h3><p>"Manage roles in the owning organization. Select this resource's authorization scope when granting access."</p></div>
                     </a>
                 })}
-                <a class="resource-card" href=context.tokens_href>
-                    <div><span class="resource-kind">"Credentials"</span><h3>"Access tokens"</h3><p>"Create or revoke API credentials for this resource."</p></div>
-                </a>
-                <a class="resource-card" href=context.signing_href>
-                    <div><span class="resource-kind">"Trust"</span><h3>"Signing keys"</h3><p>"Manage public verification keys and see where each key is used."</p></div>
-                </a>
+                {can_manage_tokens.then(|| view! {
+                    <a class="resource-card" href=context.tokens_href>
+                        <div><span class="resource-kind">"Credentials"</span><h3>"Access tokens"</h3><p>"Create or revoke API credentials for this resource."</p></div>
+                    </a>
+                })}
+                {can_manage_keys.then(|| view! {
+                    <a class="resource-card" href=context.signing_href>
+                        <div><span class="resource-kind">"Trust"</span><h3>"Signing keys"</h3><p>"Manage public verification keys and see where each key is used."</p></div>
+                    </a>
+                })}
                 <a class="resource-card" href=context.overview_href>
                     <div><span class="resource-kind">"Policy"</span><h3>"Visibility"</h3><p>"Change public or private visibility in this resource's overview settings."</p></div>
                 </a>

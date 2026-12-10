@@ -3,7 +3,7 @@
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::app::navigate;
+use crate::app::{navigate, refresh};
 use crate::components::{EmptyState, HelpTooltip, InlineError, ReviewedPlanCard};
 use crate::mutation::{
     PendingPlan, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
@@ -215,9 +215,14 @@ pub(super) fn OrganizationOverview(client: ApiClient, slug: String) -> impl Into
                 let client = client.clone();
                 Suspend::new(async move {
                     let can_setup = client.allows("registry.configure");
+                    let can_read_bindings = client.allows("binding.read");
                     match snapshot.await.as_ref() {
                         Ok(snapshot) => view! {
-                            <OrganizationSnapshotView snapshot=snapshot.clone() can_setup=can_setup/>
+                            <OrganizationSnapshotView
+                                snapshot=snapshot.clone()
+                                can_setup=can_setup
+                                can_read_bindings=can_read_bindings
+                            />
                             <OrganizationEditor client=client organization=snapshot.organization.clone()/>
                         }.into_any(),
                         Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
@@ -319,7 +324,11 @@ async fn load_organization_snapshot(
 }
 
 #[component]
-fn OrganizationSnapshotView(snapshot: OrganizationSnapshot, can_setup: bool) -> impl IntoView {
+fn OrganizationSnapshotView(
+    snapshot: OrganizationSnapshot,
+    can_setup: bool,
+    can_read_bindings: bool,
+) -> impl IntoView {
     let slug = snapshot.organization.slug.clone();
     let healthy_bindings = snapshot.bindings.as_ref().map(|bindings| {
         bindings
@@ -358,7 +367,9 @@ fn OrganizationSnapshotView(snapshot: OrganizationSnapshot, can_setup: bool) -> 
                 <a class="resource-card" href=format!("/-/org/{slug}/projects")><div><span class="resource-kind">"Logical resources"</span><h3>"Projects"</h3><p>"Organize registry paths and ownership."</p></div><span class="card-arrow">"→"</span></a>
                 <a class="resource-card" href=format!("/-/org/{slug}/registries")><div><span class="resource-kind">"Content"</span><h3>"Registries"</h3><p>"Package, documentation, and container surfaces."</p></div><span class="card-arrow">"→"</span></a>
                 <a class="resource-card" href=format!("/-/org/{slug}/caches")><div><span class="resource-kind">"Shared cache"</span><h3>"Binary caches"</h3><p>"Independent cache resources used by registry stacks."</p></div><span class="card-arrow">"→"</span></a>
-                <a class="resource-card" href=format!("/-/org/{slug}/bindings")><div><span class="resource-kind">"Infrastructure"</span><h3>"Storage and delivery"</h3><p>"Bindings, domains, network policies, endpoints, and gateways."</p></div><span class="card-arrow">"→"</span></a>
+                {can_read_bindings.then(|| view! {
+                    <a class="resource-card" href=format!("/-/org/{slug}/bindings")><div><span class="resource-kind">"Infrastructure"</span><h3>"Storage and delivery"</h3><p>"Bindings, domains, network policies, endpoints, and gateways."</p></div><span class="card-arrow">"→"</span></a>
+                })}
             </div>
         </section>
     }
@@ -418,13 +429,11 @@ fn OrganizationEditor(client: ApiClient, organization: aos_hub_api::Organization
     };
 
     let apply_client = client;
-    let destination = format!("/-/org/{slug}");
     let on_apply = Callback::new(move |()| {
         let Some(reviewed) = pending.get_untracked() else {
             return;
         };
         let client = apply_client.clone();
-        let destination = destination.clone();
         busy.set(true);
         spawn_local(async move {
             match client
@@ -434,7 +443,7 @@ fn OrganizationEditor(client: ApiClient, organization: aos_hub_api::Organization
                 )
                 .await
             {
-                Ok(_) => navigate(&destination),
+                Ok(_) => refresh(),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -517,7 +526,7 @@ fn OrganizationDelete(client: ApiClient, organization: aos_hub_api::Organization
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
         pending.set(None);
-        if confirmation.get_untracked() != required {
+        if confirmation.get_untracked().trim() != required {
             error.set(Some("Type the exact organization slug to continue".into()));
             return;
         }
@@ -571,5 +580,5 @@ fn OrganizationDelete(client: ApiClient, organization: aos_hub_api::Organization
             busy.set(false);
         });
     });
-    view! { <section class="panel danger-panel"><p class="section-kicker">"Destructive operation"</p><h2>"Delete organization"</h2><p>"The plan will fail closed while owned projects, registries, caches, grants, or other resources remain."</p><form class="editor-form" on:submit=on_plan><label class="full-field"><span>"Type "<code>{slug}</code>" to continue"</span><input autocomplete="off" prop:value=move || confirmation.get() on:input=move |event| confirmation.set(event_target_value(&event))/></label><div class="form-actions"><button class="danger-button" type="submit" disabled=move || busy.get() || confirmation.get() != confirmation_target>"Review deletion"</button></div></form>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
+    view! { <section class="panel danger-panel"><p class="section-kicker">"Destructive operation"</p><h2>"Delete organization"</h2><p>"The plan will fail closed while owned projects, registries, caches, grants, or other resources remain."</p><form class="editor-form" on:submit=on_plan><label class="full-field"><span>"Type "<code>{slug}</code>" to continue"</span><input autocomplete="off" prop:value=move || confirmation.get() on:input=move |event| confirmation.set(event_target_value(&event))/></label><div class="form-actions"><button class="danger-button" type="submit" disabled=move || busy.get() || confirmation.get().trim() != confirmation_target>"Review deletion"</button></div></form>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
 }

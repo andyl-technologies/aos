@@ -58,21 +58,47 @@ pub fn decode_provider_probe(raw: &str) -> Option<ProviderProbeDraft> {
     serde_json::from_str::<ProviderProbeDraft>(trimmed).ok()
 }
 
-/// Computes the canonical unpadded base64 key and lowercase hex SHA-256
-/// fingerprint for a pasted Ed25519 public key.
+/// Maximum character count retained when sanitizing an HTTP error detail.
+pub const MAX_ERROR_DETAIL_CHARS: usize = 16 * 1024;
+
+/// Parses a pasted Ed25519 public key into `(optional_name, canonical_base64, sha256_hex)`.
 ///
-/// Accepts standard base64 (padded or unpadded).
+/// Accepts both raw standard base64 (padded or unpadded) and the named
+/// `name:Ed25519:base64` format used by AOS trust anchors.
 ///
 /// # Errors
 ///
-/// Returns an error when the input is not valid base64 or does not decode to
-/// 32 raw Ed25519 public-key bytes.
-pub fn compute_ed25519_fingerprint(raw_public_key: &str) -> Result<(String, String), String> {
-    let trimmed = raw_public_key.trim();
+/// Returns an error when the input is blank, malformed, specifies an
+/// unsupported algorithm, is not valid base64, or does not decode to 32 raw
+/// Ed25519 public-key bytes.
+pub fn parse_ed25519_public_key(input: &str) -> Result<(Option<String>, String, String), String> {
+    let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("Public key is required".to_string());
     }
-    let unpadded = trimmed.trim_end_matches('=');
+
+    let (parsed_name, raw_key) = if trimmed.contains(':') {
+        let mut parts = trimmed.split(':');
+        let name = parts.next().unwrap_or_default().trim();
+        let algorithm = parts.next().unwrap_or_default().trim();
+        let key = parts.next().unwrap_or_default().trim();
+        if parts.next().is_some() || key.is_empty() {
+            return Err("Public key must be raw base64 or name:Ed25519:base64".to_string());
+        }
+        if name.is_empty() {
+            return Err("Key name before ':Ed25519:' cannot be empty".to_string());
+        }
+        if !algorithm.eq_ignore_ascii_case("ed25519") {
+            return Err(format!(
+                "Unsupported key algorithm '{algorithm}'; expected Ed25519"
+            ));
+        }
+        (Some(name.to_string()), key)
+    } else {
+        (None, trimmed)
+    };
+
+    let unpadded = raw_key.trim_end_matches('=');
     let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
         .decode(unpadded)
         .map_err(|_| "Public key must be valid base64".to_string())?;
@@ -84,7 +110,252 @@ pub fn compute_ed25519_fingerprint(raw_public_key: &str) -> Result<(String, Stri
     }
     let canonical_key = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&bytes);
     let fingerprint = hex::encode(Sha256::digest(&bytes));
+    Ok((parsed_name, canonical_key, fingerprint))
+}
+
+/// Computes the canonical unpadded base64 key and lowercase hex SHA-256
+/// fingerprint for a pasted Ed25519 public key.
+///
+/// Accepts standard base64 (padded or unpadded) and `name:Ed25519:base64`.
+///
+/// # Errors
+///
+/// Returns an error when the input is malformed, specifies a non-Ed25519
+/// algorithm, is not valid base64, or does not decode to 32 raw Ed25519
+/// public-key bytes.
+pub fn compute_ed25519_fingerprint(raw_public_key: &str) -> Result<(String, String), String> {
+    let (_, canonical_key, fingerprint) = parse_ed25519_public_key(raw_public_key)?;
     Ok((canonical_key, fingerprint))
+}
+
+/// Sanitizes an arbitrary response body into a single-line bounded error string.
+///
+/// Replaces line breaks and tabs with spaces so words remain separated, strips
+/// other control characters, and falls back to `"request rejected"` when empty.
+#[must_use]
+pub fn sanitize_error_detail(body: &str) -> String {
+    let mut detail = String::new();
+    let mut prev_space = false;
+
+    for ch in body.chars() {
+        if detail.chars().count() >= MAX_ERROR_DETAIL_CHARS {
+            break;
+        }
+        if matches!(ch, '\n' | '\r' | '\t' | ' ') {
+            if !detail.is_empty() && !prev_space {
+                detail.push(' ');
+                prev_space = true;
+            }
+        } else if !ch.is_control() {
+            detail.push(ch);
+            prev_space = false;
+        }
+    }
+
+    let trimmed = detail.trim_end();
+    if trimmed.is_empty() {
+        "request rejected".to_string()
+    } else if trimmed.len() == detail.len() {
+        detail
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Extracts a human-readable message from a Connect-JSON error envelope.
+///
+/// Connect errors include `code`, `message`, and optional `details[].debug`
+/// metadata alongside a base64 protobuf `value` blob. This helper extracts the
+/// readable message, optional debug reason, and retry hint without exposing
+/// raw JSON or base64 protobuf bytes. Non-JSON responses fall back to
+/// [`sanitize_error_detail`].
+#[must_use]
+pub fn parse_connect_error_detail(body: &str, retry_after: Option<&str>) -> String {
+    let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+    let Some(object) = parsed.as_ref().and_then(serde_json::Value::as_object) else {
+        return append_retry_hint(sanitize_error_detail(body), retry_after, None);
+    };
+
+    let raw_message = object
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .map(sanitize_error_detail)
+        .filter(|value| value != "request rejected");
+    let raw_code = object
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .map(sanitize_error_detail)
+        .filter(|value| value != "request rejected");
+
+    if raw_message.is_none() && raw_code.is_none() {
+        return append_retry_hint(sanitize_error_detail(body), retry_after, None);
+    }
+
+    let mut debug_reason: Option<String> = None;
+    let mut debug_retry_secs: Option<u64> = None;
+    if let Some(details) = object.get("details").and_then(serde_json::Value::as_array) {
+        for entry in details {
+            let Some(debug) = entry.get("debug").and_then(serde_json::Value::as_object) else {
+                continue;
+            };
+            if debug_reason.is_none() {
+                debug_reason = debug
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(sanitize_error_detail)
+                    .filter(|value| value != "request rejected");
+            }
+            if debug_retry_secs.is_none() {
+                debug_retry_secs = debug
+                    .get("retryAfterSeconds")
+                    .or_else(|| debug.get("retry_after_seconds"))
+                    .and_then(|value| {
+                        value
+                            .as_u64()
+                            .or_else(|| value.as_str().and_then(|raw| raw.parse::<u64>().ok()))
+                    })
+                    .filter(|secs| *secs > 0);
+            }
+        }
+    }
+
+    let mut base = match (raw_message, raw_code) {
+        (Some(message), _) => message,
+        (None, Some(code)) => code.replace('_', " "),
+        (None, None) => "request rejected".to_string(),
+    };
+
+    if let Some(reason) = debug_reason {
+        if !base.contains(&reason) {
+            base.push_str(" (");
+            base.push_str(&reason);
+            base.push(')');
+        }
+    }
+
+    append_retry_hint(base, retry_after, debug_retry_secs)
+}
+
+fn append_retry_hint(
+    mut detail: String,
+    retry_after_header: Option<&str>,
+    debug_retry_secs: Option<u64>,
+) -> String {
+    let header_value = retry_after_header
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let retry_label = match header_value {
+        Some(raw) if raw.bytes().all(|byte| byte.is_ascii_digit()) => Some(format!("{raw}s")),
+        Some(raw) => Some(sanitize_error_detail(raw)),
+        None => debug_retry_secs.map(|secs| format!("{secs}s")),
+    };
+    if let Some(retry) = retry_label {
+        if !detail.to_ascii_lowercase().contains("retry") {
+            detail.push_str(" (retry after ");
+            detail.push_str(&retry);
+            detail.push(')');
+        }
+    }
+    detail
+}
+
+/// Validates a cache upload URL against the current browser origin.
+///
+/// Returns `Ok((same_origin, expects_part_receipt))`. Cross-origin HTTP(S)
+/// presigned URLs return `Ok((false, false))` so no Hub bearer is attached.
+/// Same-origin URLs MUST target either `/aos.hub.v1.BinaryCacheService/UploadObject/<id>`
+/// or `/aos.hub.v1.BinaryCacheService/UploadPart/<id>` without a query string;
+/// any other same-origin path fails closed to prevent arbitrary same-origin `PUT`s.
+///
+/// # Errors
+///
+/// Returns an error when the URL is malformed, uses a non-HTTP(S) scheme,
+/// carries credentials or a fragment, or targets a non-upload same-origin path.
+pub fn validate_cache_upload_url_against_origin(
+    upload_url: &str,
+    origin: &str,
+) -> Result<(bool, bool), &'static str> {
+    let parsed = url::Url::parse(upload_url).map_err(|_| "malformed upload URL")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("invalid upload URL scheme or authority");
+    }
+
+    let normalized_origin = origin.trim_end_matches('/');
+    if parsed.origin().ascii_serialization() != normalized_origin {
+        return Ok((false, false));
+    }
+
+    let path = parsed.path();
+    let object_prefix = "/aos.hub.v1.BinaryCacheService/UploadObject/";
+    let part_prefix = "/aos.hub.v1.BinaryCacheService/UploadPart/";
+    let valid_suffix = |suffix: &str| {
+        !suffix.is_empty()
+            && !suffix.contains("//")
+            && !suffix
+                .split('/')
+                .any(|segment| matches!(segment, "." | ".."))
+    };
+    let is_object = path.strip_prefix(object_prefix).is_some_and(valid_suffix);
+    let is_part = path.strip_prefix(part_prefix).is_some_and(valid_suffix);
+    if !(is_object || is_part) || parsed.query().is_some() {
+        return Err("same-origin upload URL escapes typed binary-cache upload routes");
+    }
+
+    Ok((true, is_part))
+}
+
+/// Pure representation of a Hub-authenticated route access policy draft.
+///
+/// Keeps `allow_anonymous_metadata` intact across policy round-trips so editing
+/// unrelated route fields never silently clears anonymous metadata reads.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HubAuthDraft {
+    /// Newline-separated allowed principals.
+    pub principals: String,
+    /// Newline-separated allowed client classes.
+    pub client_classes: String,
+    /// Whether anonymous clients may still read metadata endpoints.
+    pub allow_anonymous_metadata: bool,
+}
+
+impl HubAuthDraft {
+    /// Projects a protocol [`aos_hub_api::HubAuthPolicy`] into editable fields.
+    #[must_use]
+    pub fn from_policy(policy: &aos_hub_api::HubAuthPolicy) -> Self {
+        Self {
+            principals: policy.principals.join("\n"),
+            client_classes: policy.client_classes.join("\n"),
+            allow_anonymous_metadata: policy.allow_anonymous_metadata,
+        }
+    }
+
+    /// Converts editable fields back into a canonical [`aos_hub_api::HubAuthPolicy`].
+    #[must_use]
+    pub fn into_policy(self) -> aos_hub_api::HubAuthPolicy {
+        aos_hub_api::HubAuthPolicy {
+            principals: normalized_sorted_lines(&self.principals),
+            client_classes: normalized_sorted_lines(&self.client_classes),
+            allow_anonymous_metadata: self.allow_anonymous_metadata,
+        }
+    }
+}
+
+/// Splits multi-line text into trimmed, sorted, deduplicated non-empty lines.
+#[must_use]
+pub fn normalized_sorted_lines(value: &str) -> Vec<String> {
+    let mut values = value
+        .lines()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    values.sort();
+    values.dedup();
+    values
 }
 
 /// Formats a positive Unix timestamp in seconds as a UTC `YYYY-MM-DDTHH:MM`
@@ -306,14 +577,129 @@ mod tests {
     }
 
     #[test]
-    fn ed25519_fingerprint_normalizes_padding_and_computes_sha256() {
+    fn ed25519_fingerprint_normalizes_padding_and_accepts_named_format() {
         let raw = [7_u8; 32];
         let padded = base64::engine::general_purpose::STANDARD.encode(raw);
         let unpadded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(raw);
-        let (canonical, fp) = compute_ed25519_fingerprint(&padded).unwrap();
+        let expected_fp = hex::encode(Sha256::digest(raw));
+
+        let (name, canonical, fp) = parse_ed25519_public_key(&padded).unwrap();
+        assert_eq!(name, None);
         assert_eq!(canonical, unpadded);
-        assert_eq!(fp, hex::encode(Sha256::digest(raw)));
-        assert!(compute_ed25519_fingerprint("not-valid").is_err());
+        assert_eq!(fp, expected_fp);
+
+        let named_input = format!("release-key-1:Ed25519:{padded}");
+        let (name, canonical, fp) = parse_ed25519_public_key(&named_input).unwrap();
+        assert_eq!(name.as_deref(), Some("release-key-1"));
+        assert_eq!(canonical, unpadded);
+        assert_eq!(fp, expected_fp);
+
+        let (canonical_fp_key, fp2) = compute_ed25519_fingerprint(&named_input).unwrap();
+        assert_eq!(canonical_fp_key, unpadded);
+        assert_eq!(fp2, expected_fp);
+
+        assert!(parse_ed25519_public_key("not-valid").is_err());
+        assert!(parse_ed25519_public_key(":Ed25519:AAAA").is_err());
+        assert!(parse_ed25519_public_key(&format!("k:RSA:{unpadded}")).is_err());
+        assert!(parse_ed25519_public_key(&format!("k:Ed25519:{unpadded}:extra")).is_err());
+    }
+
+    #[test]
+    fn connect_error_parser_extracts_clean_message_and_retry_hint() {
+        let envelope = r#"{
+            "code": "failed_precondition",
+            "message": "access token resource version is stale",
+            "details": [{
+                "type": "aos.hub.v1.ErrorDetail",
+                "value": "Cg9TVEFMRV9WRVJTSU9O",
+                "debug": { "reason": "stale_resource_version" }
+            }]
+        }"#;
+        let parsed = parse_connect_error_detail(envelope, None);
+        assert_eq!(
+            parsed,
+            "access token resource version is stale (stale_resource_version)"
+        );
+        assert!(!parsed.contains("Cg9TVEFMRV9WRVJTSU9O"));
+
+        let rate_limited = r#"{
+            "code": "resource_exhausted",
+            "message": "rate limit exceeded",
+            "details": [{
+                "type": "aos.hub.v1.ErrorDetail",
+                "value": "AAA",
+                "debug": { "retryAfterSeconds": 45 }
+            }]
+        }"#;
+        assert_eq!(
+            parse_connect_error_detail(rate_limited, Some("30")),
+            "rate limit exceeded (retry after 30s)"
+        );
+        assert_eq!(
+            parse_connect_error_detail(rate_limited, None),
+            "rate limit exceeded (retry after 45s)"
+        );
+
+        assert_eq!(sanitize_error_detail("bad\nrequest"), "bad request");
+        assert_eq!(sanitize_error_detail(" \n\r\t "), "request rejected");
+        assert_eq!(
+            sanitize_error_detail(&"x".repeat(20_000)).len(),
+            MAX_ERROR_DETAIL_CHARS
+        );
+    }
+
+    #[test]
+    fn cache_upload_url_validator_rejects_arbitrary_same_origin_paths() {
+        let origin = "https://hub.example.test";
+        assert_eq!(
+            validate_cache_upload_url_against_origin(
+                "https://hub.example.test/aos.hub.v1.BinaryCacheService/UploadObject/abc123",
+                origin,
+            ),
+            Ok((true, false))
+        );
+        assert_eq!(
+            validate_cache_upload_url_against_origin(
+                "https://hub.example.test/aos.hub.v1.BinaryCacheService/UploadPart/abc123/1",
+                origin,
+            ),
+            Ok((true, true))
+        );
+        assert_eq!(
+            validate_cache_upload_url_against_origin(
+                "https://s3.external.test/bucket/object?X-Amz-Signature=deadbeef",
+                origin,
+            ),
+            Ok((false, false))
+        );
+
+        for rejected in [
+            "https://hub.example.test/arbitrary/path",
+            "https://hub.example.test/-/auth/session-token",
+            "https://hub.example.test/aos.hub.v1.BinaryCacheService/UploadObject/",
+            "https://hub.example.test/aos.hub.v1.BinaryCacheService/UploadObject/abc?extra=1",
+            "https://hub.example.test/aos.hub.v1.BinaryCacheService/UploadObject/../evil",
+            "https://user:pass@hub.example.test/aos.hub.v1.BinaryCacheService/UploadObject/abc",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                validate_cache_upload_url_against_origin(rejected, origin).is_err(),
+                "unexpectedly accepted {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn hub_auth_draft_preserves_allow_anonymous_metadata() {
+        let original = aos_hub_api::HubAuthPolicy {
+            principals: vec!["user:alice@example.test".to_string()],
+            client_classes: vec!["nix".to_string()],
+            allow_anonymous_metadata: true,
+        };
+        let draft = HubAuthDraft::from_policy(&original);
+        assert!(draft.allow_anonymous_metadata);
+        let round_tripped = draft.into_policy();
+        assert_eq!(round_tripped, original);
     }
 
     #[test]
