@@ -1230,6 +1230,7 @@ dependencies = [
  "aos-hub-client",
  "aos-nar",
  "aos-nix",
+ "aos-proc",
  "aos-transfer",
  "async-trait",
  "base64 0.22.1",

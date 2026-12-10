@@ -18,7 +18,6 @@
 //! `/nix/store` is re-rooted onto the requested store dir so the published
 //! narinfos describe the paths consumers will actually install.
 
-
 mod closure_discovery;
 mod generate;
 mod static_gc;
@@ -135,7 +134,6 @@ pub(super) struct CachePathInfo {
     pub(super) deriver: Option<String>,
 }
 
-
 /// Upload a generated static cache directory to one destination.
 ///
 /// Pushes `nix-cache-info`, every top-level `*.narinfo`, and the canonical NAR
@@ -162,7 +160,9 @@ pub async fn upload_static_cache(
     let nars = referenced_nar_files(output_dir, &narinfos)?;
 
     #[cfg(unix)]
-    if let Some(coordinator) = cache.direct_coordinator(32, 0).await? {
+    if let Some(hub) = cache.as_hub_upload()
+        && let Some(coordinator) = hub.direct_coordinator(32, 0).await?
+    {
         use aos_hub_api::direct_upload::{
             DirectCapabilitiesTarget, DirectDependencyPhase, DirectUploadTarget,
         };
@@ -270,7 +270,9 @@ pub async fn upload_static_cache(
         .with_context(|| format!("reading {}", cache_info_path.display()))?;
     cache.put_cache_info(&cache_info).await?;
     #[cfg(unix)]
-    cache.finish_direct_uploads().await?;
+    if let Some(hub) = cache.as_hub_upload() {
+        hub.finish_direct_uploads().await?;
+    }
 
     printer.success(&format!("Uploaded static cache files to {upload_url}"));
     Ok(())
@@ -289,7 +291,6 @@ where
         .await
         .map(|_| ())
 }
-
 
 /// Upload a generated static cache to every destination URL.
 ///
@@ -415,7 +416,6 @@ fn cache_stack_contains_endpoint(value: &TomlValue, expected: &str) -> bool {
 fn cache_endpoints_match(left: &str, right: &str) -> bool {
     left.trim_end_matches('/') == right.trim_end_matches('/')
 }
-
 
 #[cfg(test)]
 mod tests;

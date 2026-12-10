@@ -14,6 +14,7 @@ use anyhow::{Context, Result, ensure};
 use aos_archive::DeterministicTarBuilder;
 use aos_fs::{Durability, OverwritePolicy};
 use aos_oci_types::limits::MAX_JSON_BYTES;
+use aos_oci_types::release::dsse_pae;
 use aos_oci_types::{
     Annotations, CONTAINER_DSSE_SIGNATURE_NAMESPACE, CONTAINER_RELEASE_SCHEMA_VERSION,
     CONTAINER_RELEASE_SIDECAR_PATH, CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE,
@@ -58,7 +59,10 @@ pub struct FinalizedContainerPublication {
 /// unsupported schema, is non-canonical, or missing any exact descriptor in its bounded OCI graph.
 pub fn container_signature_pae(inputs: &Path) -> Result<Vec<u8>> {
     let validated = validate_publication_inputs(inputs)?;
-    Ok(dsse_pae(&validated.signature_input_bytes))
+    Ok(dsse_pae(
+        CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE,
+        &validated.signature_input_bytes,
+    ))
 }
 
 /// Writes exact external-signing bytes without overwriting an existing path.
@@ -119,7 +123,10 @@ pub fn finalize_container_publication(
     let signer_key = exact_signer_key(signer)?;
     let signature_bytes = read_regular_bounded(signature, "armored SSHSIG", MAX_SIGNATURE_BYTES)?;
     let armored = std::str::from_utf8(&signature_bytes).context("armored SSHSIG is not UTF-8")?;
-    let pae = dsse_pae(&validated.signature_input_bytes);
+    let pae = dsse_pae(
+        CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE,
+        &validated.signature_input_bytes,
+    );
     let verified = aos_sshsig::verify_armored_namespace(
         armored,
         &pae,
@@ -666,29 +673,6 @@ fn exact_signer_key(signer: &str) -> Result<aos_sshsig::TrustedEd25519Key> {
         .context("--signer must be name:Ed25519:<base64 SSH public-key blob>")
 }
 
-fn dsse_pae(payload: &[u8]) -> Vec<u8> {
-    let mut pae = Vec::with_capacity(
-        payload
-            .len()
-            .saturating_add(CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE.len())
-            .saturating_add(64),
-    );
-    pae.extend_from_slice(b"DSSEv1 ");
-    pae.extend_from_slice(
-        CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE
-            .len()
-            .to_string()
-            .as_bytes(),
-    );
-    pae.push(b' ');
-    pae.extend_from_slice(CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE.as_bytes());
-    pae.push(b' ');
-    pae.extend_from_slice(payload.len().to_string().as_bytes());
-    pae.push(b' ');
-    pae.extend_from_slice(payload);
-    pae
-}
-
 fn read_regular_bounded(path: &Path, label: &str, limit: usize) -> Result<Vec<u8>> {
     aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(limit))
         .with_context(|| format!("reading {label} {}", path.display()))
@@ -706,8 +690,7 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
-    aos_fs::sync_directory(path)
-        .with_context(|| format!("syncing directory {}", path.display()))
+    aos_fs::sync_directory(path).with_context(|| format!("syncing directory {}", path.display()))
 }
 
 fn output_parent(path: &Path) -> &Path {
@@ -732,7 +715,10 @@ mod tests {
         .into_bytes();
         let mut expected = expected;
         expected.extend_from_slice(payload);
-        assert_eq!(dsse_pae(payload), expected);
+        assert_eq!(
+            dsse_pae(CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE, payload),
+            expected
+        );
     }
 
     #[test]
@@ -837,11 +823,8 @@ mod tests {
         let subject = descriptor(MediaType::OciImageIndex, &root_index_bytes, None);
 
         // Valid evidence manifest pointing at subject with matching artifact_type.
-        let good_evidence = make_manifest_descriptor(
-            layout,
-            Some(MediaType::DsseEnvelope),
-            Some(subject.clone()),
-        );
+        let good_evidence =
+            make_manifest_descriptor(layout, Some(MediaType::DsseEnvelope), Some(subject.clone()));
         validate_graph(layout, &[subject.clone(), good_evidence.clone()], &subject)
             .expect("valid graph must pass");
 
@@ -853,7 +836,10 @@ mod tests {
         );
         let err = validate_graph(layout, &[subject.clone(), wrong_subject_evidence], &subject)
             .expect_err("wrong evidence subject must fail");
-        assert!(err.to_string().contains("evidence manifest subject differs"));
+        assert!(
+            err.to_string()
+                .contains("evidence manifest subject differs")
+        );
 
         // Evidence manifest with artifact_type mismatch against its root descriptor must fail.
         let mut wrong_type_desc = good_evidence.clone();
@@ -874,10 +860,7 @@ mod tests {
             &subject,
         )
         .expect_err("conflicting descriptor for same digest must fail");
-        assert!(
-            err.to_string()
-                .contains("conflicting descriptor identity")
-        );
+        assert!(err.to_string().contains("conflicting descriptor identity"));
 
         // Missing blob for an unstored descriptor must fail.
         let missing = descriptor(MediaType::OciLayerTar, b"not-written-to-disk", None);
@@ -902,7 +885,8 @@ mod tests {
         let _ = write_blob(layout, &root_index_bytes);
         let index_desc = descriptor(MediaType::OciImageIndex, &root_index_bytes, None);
 
-        let ev = |at: MediaType| make_manifest_descriptor(layout, Some(at), Some(index_desc.clone()));
+        let ev =
+            |at: MediaType| make_manifest_descriptor(layout, Some(at), Some(index_desc.clone()));
         let sig = ev(MediaType::DsseEnvelope);
         let release = ContainerRelease {
             schema_version: CONTAINER_RELEASE_SCHEMA_VERSION,
@@ -920,8 +904,8 @@ mod tests {
             nix: aos_oci_types::ContainerNixProvenance {
                 definition: aos_oci_types::NixDefinitionIdentity {
                     attribute: "containerImages.demo".to_string(),
-                    derivation_path:
-                        "/nix/store/00000000000000000000000000000000-demo.drv".to_string(),
+                    derivation_path: "/nix/store/00000000000000000000000000000000-demo.drv"
+                        .to_string(),
                 },
                 output: aos_oci_types::NixOutputIdentity {
                     name: "out".to_string(),

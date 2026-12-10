@@ -17,11 +17,12 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::pin::Pin;
-use std::process::{Child, ChildStdout, Stdio};
+use std::process::{ChildStdout, Stdio};
 use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context as _, Result};
 use aos_nix::aos_nix_env;
+use aos_proc::ProcessGroupGuard;
 use axum::body::{Body, Bytes};
 use futures_util::Stream;
 use sha2::{Digest, Sha256};
@@ -68,40 +69,19 @@ impl Compression {
     }
 }
 
-/// Guards a synchronous [`std::process::Child`] so it is always killed and
-/// reaped if dropped before being awaited.
-struct SyncChildGuard(Option<Child>);
-
-impl SyncChildGuard {
-    fn new(child: Child) -> Self {
-        Self(Some(child))
+fn wait_checked(guard: ProcessGroupGuard, label: &'static str) -> std::io::Result<()> {
+    let status = guard.wait()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "{label} exited with status {status}"
+        )));
     }
-
-    fn wait_checked(mut self, label: &'static str) -> std::io::Result<()> {
-        let Some(mut child) = self.0.take() else {
-            return Ok(());
-        };
-        let status = child.wait()?;
-        if !status.success() {
-            return Err(std::io::Error::other(format!(
-                "{label} exited with status {status}"
-            )));
-        }
-        Ok(())
-    }
-}
-
-impl Drop for SyncChildGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            terminate_child(&mut child);
-        }
-    }
+    Ok(())
 }
 
 struct ManagedNarReading {
     reader: ReaderStream<TokioChildStdout>,
-    dump_child: Option<SyncChildGuard>,
+    dump_child: Option<ProcessGroupGuard>,
     main_child: Option<TokioChild>,
     main_label: &'static str,
 }
@@ -124,14 +104,14 @@ struct ManagedNarStream {
 impl ManagedNarStream {
     fn new(
         stdout: TokioChildStdout,
-        dump_child: Option<Child>,
+        dump_child: Option<ProcessGroupGuard>,
         main_child: TokioChild,
         main_label: &'static str,
     ) -> Self {
         Self {
             state: ManagedNarState::Reading(Box::new(ManagedNarReading {
                 reader: ReaderStream::new(stdout),
-                dump_child: dump_child.map(SyncChildGuard::new),
+                dump_child,
                 main_child: Some(main_child),
                 main_label,
             })),
@@ -158,49 +138,51 @@ impl Stream for ManagedNarStream {
         let this = self.get_mut();
         loop {
             match &mut this.state {
-                ManagedNarState::Reading(reading) => match Pin::new(&mut reading.reader).poll_next(cx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Some(Ok(bytes))) => return Poll::Ready(Some(Ok(bytes))),
-                    Poll::Ready(Some(Err(err))) => {
-                        if let Some(mut child) = reading.main_child.take() {
-                            let _ = child.start_kill();
-                            let _ = child.try_wait();
+                ManagedNarState::Reading(reading) => {
+                    match Pin::new(&mut reading.reader).poll_next(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Some(Ok(bytes))) => return Poll::Ready(Some(Ok(bytes))),
+                        Poll::Ready(Some(Err(err))) => {
+                            if let Some(mut child) = reading.main_child.take() {
+                                let _ = child.start_kill();
+                                let _ = child.try_wait();
+                            }
+                            drop(reading.dump_child.take());
+                            this.state = ManagedNarState::Done;
+                            return Poll::Ready(Some(Err(err)));
                         }
-                        drop(reading.dump_child.take());
-                        this.state = ManagedNarState::Done;
-                        return Poll::Ready(Some(Err(err)));
-                    }
-                    Poll::Ready(None) => {
-                        let mut taken_main = reading.main_child.take();
-                        let taken_dump = reading.dump_child.take();
-                        let label = reading.main_label;
-                        let wait_fut = Box::pin(async move {
-                            if let Some(child) = taken_main.as_mut() {
-                                let status = child.wait().await?;
-                                if !status.success() {
-                                    // Kill/reap upstream dump process on downstream failure.
-                                    drop(taken_dump);
-                                    return Err(std::io::Error::other(format!(
-                                        "{label} exited with status {status}"
-                                    )));
+                        Poll::Ready(None) => {
+                            let mut taken_main = reading.main_child.take();
+                            let taken_dump = reading.dump_child.take();
+                            let label = reading.main_label;
+                            let wait_fut = Box::pin(async move {
+                                if let Some(child) = taken_main.as_mut() {
+                                    let status = child.wait().await?;
+                                    if !status.success() {
+                                        // Kill/reap upstream dump process on downstream failure.
+                                        drop(taken_dump);
+                                        return Err(std::io::Error::other(format!(
+                                            "{label} exited with status {status}"
+                                        )));
+                                    }
                                 }
-                            }
-                            if let Some(dump_guard) = taken_dump {
-                                tokio::task::spawn_blocking(move || {
-                                    dump_guard.wait_checked("nix-store --dump")
-                                })
-                                .await
-                                .map_err(|err| {
-                                    std::io::Error::other(format!(
-                                        "waiting for nix-store --dump task failed: {err}"
-                                    ))
-                                })??;
-                            }
-                            Ok(())
-                        });
-                        this.state = ManagedNarState::Waiting { wait_fut };
+                                if let Some(dump_guard) = taken_dump {
+                                    tokio::task::spawn_blocking(move || {
+                                        wait_checked(dump_guard, "nix-store --dump")
+                                    })
+                                    .await
+                                    .map_err(|err| {
+                                        std::io::Error::other(format!(
+                                            "waiting for nix-store --dump task failed: {err}"
+                                        ))
+                                    })??;
+                                }
+                                Ok(())
+                            });
+                            this.state = ManagedNarState::Waiting { wait_fut };
+                        }
                     }
-                },
+                }
                 ManagedNarState::Waiting { wait_fut } => match wait_fut.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Ok(())) => {
@@ -252,30 +234,26 @@ pub async fn nar_stream(store_path: &str, compression: Compression) -> Result<Bo
             Ok(Body::from_stream(stream))
         }
         Compression::Zstd { level } => {
-            // Use std::process for the dump command so we can pipe its
-            // ChildStdout directly into the zstd process as Stdio.
-            let mut dump = std::process::Command::new("nix-store")
+            // Use std::process + ProcessGroupGuard for the dump command so we
+            // can pipe its ChildStdout directly into zstd as Stdio while still
+            // guaranteeing process-group cleanup on any early return.
+            let mut dump_cmd = std::process::Command::new("nix-store");
+            dump_cmd
                 .envs(aos_nix_env())
                 .args(["--dump", store_path])
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
+                .stderr(Stdio::null());
+            let mut dump = ProcessGroupGuard::spawn(&mut dump_cmd)
                 .context("spawning nix-store --dump")
                 .map_err(|e| {
                     tracing::error!(store_path = %store_path, error = %e, "NAR dump failed to spawn");
                     e
                 })?;
 
-            let dump_stdout: Stdio = match dump.stdout.take() {
-                Some(stdout) => stdout.into(),
-                None => {
-                    terminate_child(&mut dump);
-                    anyhow::bail!("no stdout");
-                }
-            };
+            let dump_stdout: Stdio = dump.take_stdout().context("no stdout")?.into();
 
             let level_arg = format!("-{level}");
-            let mut zstd_child = match Command::new("zstd")
+            let mut zstd_child = Command::new("zstd")
                 .args(["-c", &level_arg])
                 .stdin(dump_stdout)
                 .stdout(Stdio::piped())
@@ -283,20 +261,15 @@ pub async fn nar_stream(store_path: &str, compression: Compression) -> Result<Bo
                 .kill_on_drop(true)
                 .spawn()
                 .context("spawning zstd compressor")
-            {
-                Ok(child) => child,
-                Err(e) => {
-                    terminate_child(&mut dump);
+                .map_err(|e| {
                     tracing::error!(store_path = %store_path, error = %e, "zstd compressor failed to spawn");
-                    return Err(e);
-                }
-            };
+                    e
+                })?;
 
             let zstd_stdout = match zstd_child.stdout.take() {
                 Some(stdout) => stdout,
                 None => {
                     let _ = zstd_child.start_kill();
-                    terminate_child(&mut dump);
                     anyhow::bail!("no stdout from zstd");
                 }
             };
@@ -304,28 +277,23 @@ pub async fn nar_stream(store_path: &str, compression: Compression) -> Result<Bo
             Ok(Body::from_stream(stream))
         }
         Compression::Xz { level } => {
-            let mut dump = std::process::Command::new("nix-store")
+            let mut dump_cmd = std::process::Command::new("nix-store");
+            dump_cmd
                 .envs(aos_nix_env())
                 .args(["--dump", store_path])
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
+                .stderr(Stdio::null());
+            let mut dump = ProcessGroupGuard::spawn(&mut dump_cmd)
                 .context("spawning nix-store --dump")
                 .map_err(|e| {
                     tracing::error!(store_path = %store_path, error = %e, "NAR dump failed to spawn");
                     e
                 })?;
 
-            let dump_stdout: Stdio = match dump.stdout.take() {
-                Some(stdout) => stdout.into(),
-                None => {
-                    terminate_child(&mut dump);
-                    anyhow::bail!("no stdout");
-                }
-            };
+            let dump_stdout: Stdio = dump.take_stdout().context("no stdout")?.into();
 
             let level_arg = format!("-{level}");
-            let mut xz_child = match Command::new("xz")
+            let mut xz_child = Command::new("xz")
                 .args(["-c", "-T0", &level_arg])
                 .stdin(dump_stdout)
                 .stdout(Stdio::piped())
@@ -333,20 +301,15 @@ pub async fn nar_stream(store_path: &str, compression: Compression) -> Result<Bo
                 .kill_on_drop(true)
                 .spawn()
                 .context("spawning xz compressor")
-            {
-                Ok(child) => child,
-                Err(e) => {
-                    terminate_child(&mut dump);
+                .map_err(|e| {
                     tracing::error!(store_path = %store_path, error = %e, "xz compressor failed to spawn");
-                    return Err(e);
-                }
-            };
+                    e
+                })?;
 
             let xz_stdout = match xz_child.stdout.take() {
                 Some(stdout) => stdout,
                 None => {
                     let _ = xz_child.start_kill();
-                    terminate_child(&mut dump);
                     anyhow::bail!("no stdout from xz");
                 }
             };
@@ -472,83 +435,63 @@ fn consume_bounded(
 }
 
 struct CompressionPipeline {
-    dump: Child,
-    compressor: Option<Child>,
     output: ChildStdout,
-}
-
-impl Drop for CompressionPipeline {
-    fn drop(&mut self) {
-        if let Some(compressor) = &mut self.compressor {
-            let _ = compressor.kill();
-            let _ = compressor.wait();
-        }
-        let _ = self.dump.kill();
-        let _ = self.dump.wait();
-    }
+    compressor: Option<ProcessGroupGuard>,
+    dump: Option<ProcessGroupGuard>,
 }
 
 impl CompressionPipeline {
     fn spawn(store_path: &str, compression: Compression) -> Result<Self> {
         use std::process::Command as StdCommand;
 
-        let mut dump = StdCommand::new("nix-store")
+        let mut dump_cmd = StdCommand::new("nix-store");
+        dump_cmd
             .envs(aos_nix_env())
             .args(["--dump", store_path])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        let mut dump = ProcessGroupGuard::spawn(&mut dump_cmd)
             .with_context(|| format!("spawning nix-store --dump {store_path}"))?;
-        let dump_stdout = match dump.stdout.take() {
-            Some(output) => output,
-            None => {
-                terminate_child(&mut dump);
-                anyhow::bail!("no stdout from nix-store --dump")
-            }
-        };
+        let dump_stdout = dump
+            .take_stdout()
+            .context("no stdout from nix-store --dump")?;
 
-        let pipeline = match compression {
-            Compression::None => Ok((None, dump_stdout)),
-            Compression::Zstd { level } => (|| {
+        let (compressor, output) = match compression {
+            Compression::None => (None, dump_stdout),
+            Compression::Zstd { level } => {
                 let level = format!("-{level}");
-                let child = StdCommand::new("zstd")
-                    .args(["-c", &level])
+                let mut cmd = StdCommand::new("zstd");
+                cmd.args(["-c", &level])
                     .stdin(Stdio::from(dump_stdout))
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .context("spawning zstd")?;
-                compressor_output(child, "zstd").map(|(child, output)| (Some(child), output))
-            })(),
-            Compression::Xz { level } => (|| {
+                    .stderr(Stdio::null());
+                let mut child = ProcessGroupGuard::spawn(&mut cmd).context("spawning zstd")?;
+                let output = child.take_stdout().context("no stdout from zstd")?;
+                (Some(child), output)
+            }
+            Compression::Xz { level } => {
                 let level = format!("-{level}");
-                let child = StdCommand::new("xz")
-                    .args(["-c", "-T0", &level])
+                let mut cmd = StdCommand::new("xz");
+                cmd.args(["-c", "-T0", &level])
                     .stdin(Stdio::from(dump_stdout))
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .context("spawning xz")?;
-                compressor_output(child, "xz").map(|(child, output)| (Some(child), output))
-            })(),
-        };
-        let (compressor, output) = match pipeline {
-            Ok(pipeline) => pipeline,
-            Err(error) => {
-                terminate_child(&mut dump);
-                return Err(error);
+                    .stderr(Stdio::null());
+                let mut child = ProcessGroupGuard::spawn(&mut cmd).context("spawning xz")?;
+                let output = child.take_stdout().context("no stdout from xz")?;
+                (Some(child), output)
             }
         };
 
         Ok(Self {
-            dump,
-            compressor,
             output,
+            compressor,
+            dump: Some(dump),
         })
     }
 
-    fn wait(&mut self, store_path: &str) -> Result<()> {
-        if let Some(compressor) = &mut self.compressor {
+    fn wait(mut self, store_path: &str) -> Result<()> {
+        drop(self.output);
+        if let Some(compressor) = self.compressor.take() {
             let status = compressor.wait().context("waiting for NAR compressor")?;
             anyhow::ensure!(
                 status.success(),
@@ -556,25 +499,12 @@ impl CompressionPipeline {
             );
         }
 
-        let status = self.dump.wait().context("waiting for nix-store --dump")?;
-        anyhow::ensure!(status.success(), "NAR dump failed for {store_path}");
+        if let Some(dump) = self.dump.take() {
+            let status = dump.wait().context("waiting for nix-store --dump")?;
+            anyhow::ensure!(status.success(), "NAR dump failed for {store_path}");
+        }
         Ok(())
     }
-}
-
-fn compressor_output(mut child: Child, name: &str) -> Result<(Child, ChildStdout)> {
-    match child.stdout.take() {
-        Some(output) => Ok((child, output)),
-        None => {
-            terminate_child(&mut child);
-            anyhow::bail!("no stdout from {name}")
-        }
-    }
-}
-
-fn terminate_child(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[cfg(test)]

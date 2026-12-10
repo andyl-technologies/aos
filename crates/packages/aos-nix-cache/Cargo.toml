@@ -10,6 +10,7 @@ aos-core.workspace = true
 aos-fs.workspace = true
 aos-nar.workspace = true
 aos-nix.workspace = true
+aos-proc.workspace = true
 aos-transfer = { workspace = true, features = ["transfer", "direct-upload"] }
 aos-hub-api = { workspace = true }
 aos-hub-client.workspace = true
