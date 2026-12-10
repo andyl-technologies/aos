@@ -19,7 +19,6 @@ use aos_hub_db::storage_work::StorageWorkPlan;
 use aos_hub_db::storage_work::StorageWorkResult;
 use aos_hub_service::s3surface::Method as S3Method;
 use aos_hub_service::s3surface::S3Surface;
-use rand::TryRngCore as _;
 use worker::{Env, Fetch, Headers, Method, Request, RequestInit, RequestRedirect};
 
 use super::super::{
@@ -133,13 +132,11 @@ pub(crate) async fn execute(
     )
     .await?;
     fresh_publication()?;
-    let mut nonce = [0_u8; 32];
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut nonce)
+    let nonce = aos_crypto::nonce::try_random_hex_fixed::<32>()
         .map_err(|_| anyhow::anyhow!("external read correlation unavailable"))?;
     let request = read_control::Request {
         domain: read_control::DOMAIN.into(),
-        nonce: hex::encode(nonce),
+        nonce,
         profile_digest: domain.commitment()?,
         scope: scope.clone(),
         cohort_digest: digest(cohort)?,

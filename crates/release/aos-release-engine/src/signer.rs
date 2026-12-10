@@ -68,13 +68,9 @@ async fn invoke(
 }
 
 fn parse_key_spec(value: &str) -> Result<(&str, &Path)> {
-    let (key_id, path) = value
-        .split_once('=')
-        .context("trusted signer key must use KEY_ID=PATH")?;
-    if key_id.is_empty() || path.is_empty() {
-        bail!("trusted signer key must use nonempty KEY_ID=PATH");
-    }
-    Ok((key_id, Path::new(path)))
+    let spec = aos_crypto::key_spec::parse_key_spec(value)
+        .context("trusted signer key must use nonempty KEY_ID=PATH")?;
+    Ok((spec.key_id, Path::new(spec.path)))
 }
 
 fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {

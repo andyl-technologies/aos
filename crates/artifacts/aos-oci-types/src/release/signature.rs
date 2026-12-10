@@ -6,7 +6,7 @@
 //! the strict wire shape and DSSE v1 pre-authentication encoding (PAE) shared
 //! across native and Worker verification paths.
 
-use base64::Engine as _;
+use aos_core::encoding::{EncodingError, decode_base64_canonical};
 use serde::{Deserialize, Serialize};
 
 use crate::canonical::{parse_bounded, to_canonical_json};
@@ -279,14 +279,12 @@ impl ContainerDsseSignature {
 }
 
 fn decode_canonical_base64(value: &str, field: &'static str) -> Result<Vec<u8>> {
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(value.as_bytes())
-        .map_err(|error| Error::invalid(field, format!("invalid base64: {error}")))?;
-    if base64::engine::general_purpose::STANDARD.encode(&decoded) != value {
-        return Err(Error::invalid(
-            field,
-            "base64 must use canonical padded encoding",
-        ));
-    }
-    Ok(decoded)
+    decode_base64_canonical(value).map_err(|error| match error {
+        EncodingError::NonCanonicalBase64 => {
+            Error::invalid(field, "base64 must use canonical padded encoding")
+        }
+        EncodingError::InvalidBase64 | EncodingError::InvalidLength { .. } => {
+            Error::invalid(field, format!("invalid base64: {error}"))
+        }
+    })
 }

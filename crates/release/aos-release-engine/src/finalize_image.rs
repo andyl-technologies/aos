@@ -193,17 +193,12 @@ impl<'a> PlanImageAuthorizer<'a> {
     }
 
     fn fresh_nonce(&self) -> Result<String> {
-        for _ in 0..8 {
-            let nonce = hex::encode(rand::random::<[u8; 32]>());
-            let mut seen = self
-                .nonces
-                .lock()
-                .map_err(|_| anyhow::anyhow!("image signer nonce state is unavailable"))?;
-            if seen.insert(nonce.clone()) {
-                return Ok(nonce);
-            }
-        }
-        bail!("could not allocate a unique image signer nonce")
+        let mut seen = self
+            .nonces
+            .lock()
+            .map_err(|_| anyhow::anyhow!("image signer nonce state is unavailable"))?;
+        aos_crypto::nonce::try_unique_random_hex::<32>(&mut seen)
+            .context("could not allocate a unique image signer nonce")
     }
 }
 

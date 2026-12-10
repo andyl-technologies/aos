@@ -287,7 +287,8 @@ impl Date {
         let year = number(&text[0..4])?;
         let month = u8::try_from(number(&text[5..7])?).ok()?;
         let day = u8::try_from(number(&text[8..10])?).ok()?;
-        if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        let max_day = aos_core::time::days_in_month(year, u32::from(month));
+        if !(1..=12).contains(&month) || day == 0 || u32::from(day) > max_day {
             return None;
         }
         Some(Self { year, month, day })
@@ -299,62 +300,27 @@ impl Date {
         Self::from_days(secs.div_euclid(86_400))
     }
 
-    /// Converts days since 1970-01-01 to a calendar date using Howard
-    /// Hinnant's civil-from-days algorithm.
+    /// Converts days since 1970-01-01 to a calendar date.
     #[must_use]
     pub fn from_days(days: i64) -> Self {
-        let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let y = if m <= 2 { y + 1 } else { y };
+        let (year, month, day) = aos_core::time::civil_from_days(days);
         Self {
-            year: y,
-            month: m as u8,
-            day: d as u8,
+            year: i64::from(year),
+            month: month as u8,
+            day: day as u8,
         }
     }
 
     /// Days since 1970-01-01 (negative before the epoch).
     #[must_use]
     pub fn days(self) -> i64 {
-        let y = if self.month <= 2 {
-            self.year - 1
-        } else {
-            self.year
-        };
-        let era = y.div_euclid(400);
-        let yoe = y - era * 400;
-        let m = i64::from(self.month);
-        let mp = if m > 2 { m - 3 } else { m + 9 };
-        let doy = (153 * mp + 2) / 5 + i64::from(self.day) - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146_097 + doe - 719_468
+        aos_core::time::days_from_civil(self.year, u32::from(self.month), u32::from(self.day))
     }
 }
 
 impl fmt::Display for Date {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
-    }
-}
-
-fn days_in_month(year: i64, month: u8) -> u8 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        _ => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
-                29
-            } else {
-                28
-            }
-        }
     }
 }
 

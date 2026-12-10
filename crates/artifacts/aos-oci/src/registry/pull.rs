@@ -15,7 +15,6 @@ use futures_util::StreamExt as _;
 use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, HeaderMap, HeaderValue, RANGE};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
-use sha2::Digest as _;
 
 use super::{
     PullOptions, RegistryClient, TransferEvent, build_headers, check_response, emit,
@@ -639,25 +638,11 @@ fn verify_regular_file(file: &mut File, descriptor: &Descriptor) -> Result<()> {
     let metadata = file.metadata()?;
     ensure!(metadata.len() == descriptor.size, "OCI blob size mismatch");
     file.seek(SeekFrom::Start(0))?;
-    let mut hasher = sha2::Sha256::new();
-    std::io::copy(file, &mut DigestWriter(&mut hasher)).context("hashing OCI blob")?;
-    let actual = Sha256Digest::from_bytes(hasher.finalize().into());
+    let mut hasher = aos_core::io::Sha256Writer::sink();
+    std::io::copy(file, &mut hasher).context("hashing OCI blob")?;
+    let actual = Sha256Digest::from_bytes(*hasher.finalize_digest().as_bytes());
     ensure!(actual == descriptor.digest, "OCI blob digest mismatch");
     Ok(())
-}
-
-struct DigestWriter<'a>(&'a mut sha2::Sha256);
-
-impl std::io::Write for DigestWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        use sha2::Digest as _;
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 fn validate_content_range(value: Option<&HeaderValue>, offset: u64, total: u64) -> Result<()> {
@@ -665,35 +650,22 @@ fn validate_content_range(value: Option<&HeaderValue>, offset: u64, total: u64) 
         .context("resumed blob response lacks Content-Range")?
         .to_str()
         .context("blob Content-Range is not ASCII")?;
-    let spec = value
-        .strip_prefix("bytes ")
-        .context("blob Content-Range must use bytes unit")?;
-    let (range, total_str) = spec
-        .split_once('/')
-        .context("blob Content-Range missing '/' total separator")?;
-    let (start_str, end_str) = range
-        .split_once('-')
-        .context("blob Content-Range missing '-' range separator")?;
-    let start: u64 = start_str
-        .parse()
-        .context("blob Content-Range start byte is not a valid integer")?;
-    let end: u64 = end_str
-        .parse()
-        .context("blob Content-Range end byte is not a valid integer")?;
-    let parsed_total: u64 = total_str
-        .parse()
-        .context("blob Content-Range total size is not a valid integer")?;
+    let range = aos_core::net::parse_content_range(value)
+        .context("blob Content-Range is malformed")?;
+    let parsed_total = range
+        .total
+        .context("blob Content-Range must include a total byte size")?;
 
     ensure!(
         parsed_total == total && total > 0,
         "blob Content-Range has the wrong total size"
     );
     ensure!(
-        start == offset,
+        range.start == offset,
         "blob Content-Range starts at the wrong offset"
     );
     ensure!(
-        end == total - 1 && start <= end,
+        range.end == total - 1 && range.start <= range.end,
         "blob Content-Range ends at the wrong byte"
     );
     Ok(())

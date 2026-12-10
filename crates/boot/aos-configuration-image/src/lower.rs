@@ -494,9 +494,7 @@ fn sync_file(path: &Path) -> Result<()> {
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
-    std::fs::File::open(path)
-        .with_context(|| format!("opening directory {} for sync", path.display()))?
-        .sync_all()
+    aos_fs::sync_directory(path)
         .with_context(|| format!("syncing directory {}", path.display()))
 }
 

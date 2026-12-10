@@ -105,7 +105,8 @@ pub(super) async fn sign_request_share(
     let payload_bytes = request.decode_payload()?;
     let request_digest = request.digest()?;
 
-    let nonce = hex::encode(rand::random::<[u8; 32]>());
+    let nonce = aos_crypto::nonce::try_random_hex_fixed::<32>()
+        .context("generating share signing nonce")?;
     let request_id = format!("{}-{}", request.artifact_kind.as_str(), &nonce[..20]);
     let signer_request = request.build_signer_request(key_id, request_id, nonce)?;
 

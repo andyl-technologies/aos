@@ -17,6 +17,7 @@ COMMON_DEPS = [
     "//crates/cli/aos-cli-ui:aos_cli_ui",
     "//crates/core/aos-core:aos_core",
     "//crates/core/aos-fs:aos_fs",
+    "//crates/core/aos-http:aos_http",
     "//crates/release/aos-package-maintenance:aos_package_maintenance",
     "@aos_crates//:anyhow",
     "@aos_crates//:clap",

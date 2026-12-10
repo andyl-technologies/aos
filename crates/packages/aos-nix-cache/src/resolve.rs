@@ -119,7 +119,8 @@ fn resolve_aos_root() -> String {
 /// so unit tests don't have to mutate process env (which is global and
 /// order-dependent under cargo's parallel test runner).
 fn is_direct_store_path_in_root(installable: &str, aos_root: &str) -> bool {
-    if installable.starts_with("/nix/store/") {
+    let default_prefix = format!("{}/", aos_core::store_path::DEFAULT_STORE_DIR);
+    if installable.starts_with(&default_prefix) {
         return true;
     }
     let store_prefix = format!("{}/store/", aos_root.trim_end_matches('/'));

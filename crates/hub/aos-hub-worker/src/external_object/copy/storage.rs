@@ -24,7 +24,6 @@ use aos_hub_db::storage_authority::external_object::copy::ExternalCopyOriginal;
 use aos_hub_db::storage_authority::lease::EpochLeaseFloor;
 use aos_hub_db::storage_authority::lease::LeaseEffect;
 use aos_hub_db::storage_authority::lease::LeaseInteger;
-use rand::TryRngCore as _;
 use worker::{Method, Request as HttpRequest, Response, Storage};
 
 use super::super::{
@@ -344,11 +343,9 @@ impl ExternalObjectGuard {
                     object.clock(),
                 )?;
                 head.floor = validated.next_floor;
-                let mut nonce = [0_u8; 32];
-                rand::rngs::OsRng
-                    .try_fill_bytes(&mut nonce)
+                let nonce = aos_crypto::nonce::try_random_hex_fixed::<32>()
                     .map_err(|_| anyhow::anyhow!("copy dispatch randomness unavailable"))?;
-                let turn = session.begin(&message.original, action, hex::encode(nonce))?;
+                let turn = session.begin(&message.original, action, nonce)?;
                 head.copy = Some(Owner::new(&message.original, domain.commitment()?)?);
                 let source_state = if matches!(turn.action, CopyAction::Part { .. }) {
                     Some(session.source_continuation_for(&turn)?)

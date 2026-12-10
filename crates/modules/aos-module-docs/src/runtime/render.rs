@@ -186,9 +186,7 @@ pub(super) fn plain(source: &Source) -> String {
 }
 
 fn escape(value: &str) -> String {
-    let mut escaped = String::new();
-    crate::escape_html_into(value, &mut escaped);
-    escaped
+    aos_core::text::escape_html(value)
 }
 
 fn scoped_anchor(namespace: &str, kind: &str, key: &str) -> String {

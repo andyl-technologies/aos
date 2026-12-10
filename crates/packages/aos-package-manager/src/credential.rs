@@ -5,9 +5,8 @@
 //! signed-PCR credential sealing depends on target/runtime key material.
 
 use std::ffi::OsStr;
-use std::fs::{OpenOptions, Permissions};
-use std::io::Read;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -156,25 +155,21 @@ fn selected_provider(override_path: Option<&OsStr>, locator: &Path) -> Result<Pa
         return checked_provider_path(path);
     }
 
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(locator)
-        .context("the selected credential encryption provider is unavailable")?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file() && metadata.len() <= MAX_PROVIDER_PATH_BYTES + 1,
-        "credential encryption provider locator must be a bounded regular file"
-    );
-
-    let mut content = String::new();
-    file.take(MAX_PROVIDER_PATH_BYTES + 2)
-        .read_to_string(&mut content)
-        .context("reading the selected credential encryption provider locator")?;
-    ensure!(
-        content.len() as u64 <= MAX_PROVIDER_PATH_BYTES + 1,
-        "credential encryption provider locator exceeds its byte bound"
-    );
+    let max_bytes = usize::try_from(MAX_PROVIDER_PATH_BYTES + 1).unwrap_or(usize::MAX);
+    let content =
+        aos_fs::read_regular_to_string(locator, aos_fs::RegularReadOptions::nofollow(max_bytes))
+            .map_err(|error| match error {
+                aos_fs::FsError::NotRegularFile => anyhow::anyhow!(
+                    "credential encryption provider locator must be a bounded regular file"
+                ),
+                aos_fs::FsError::ExceedsLimit { .. } => anyhow::anyhow!(
+                    "credential encryption provider locator exceeds its byte bound"
+                ),
+                aos_fs::FsError::InvalidUtf8 { source, .. } => anyhow::Error::new(source)
+                    .context("reading the selected credential encryption provider locator"),
+                other => anyhow::Error::new(other)
+                    .context("the selected credential encryption provider is unavailable"),
+            })?;
     let path = content.strip_suffix('\n').unwrap_or(&content);
     checked_provider_path(OsStr::new(path))
 }

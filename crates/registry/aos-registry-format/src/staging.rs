@@ -10,7 +10,6 @@
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 pub mod wire;
 
@@ -203,24 +202,12 @@ pub struct StageRecord {
 ///
 /// Returns an error when JSON encoding fails.
 pub fn inventory_digest(inventory: &[StageObject]) -> Result<String> {
-    let mut digest = Sha256::new();
-    digest.update(b"aos.registry-stage-inventory/v1\0");
-    serde_json::to_writer(InventoryDigestWriter(&mut digest), inventory)?;
-    Ok(format!("sha256:{}", hex::encode(digest.finalize())))
-}
+    use std::io::Write as _;
 
-/// Preserves canonical JSON hashing without retaining a second full inventory.
-struct InventoryDigestWriter<'a>(&'a mut Sha256);
-
-impl std::io::Write for InventoryDigestWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    let mut writer = aos_core::io::Sha256Writer::sink();
+    writer.write_all(b"aos.registry-stage-inventory/v1\0")?;
+    serde_json::to_writer(&mut writer, inventory)?;
+    Ok(writer.finalize_digest().to_string())
 }
 
 /// Validates a stage identifier before using it as a storage component.

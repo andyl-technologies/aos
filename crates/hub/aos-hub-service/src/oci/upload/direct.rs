@@ -244,7 +244,7 @@ impl RpcService {
         let bearer = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
+            .and_then(aos_core::net::extract_bearer_token)
             .ok_or_else(direct_unauthorized)?;
         let claims = self
             .jwt_keys

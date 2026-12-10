@@ -424,23 +424,19 @@ pub async fn export_registry_surface(
     copy_tree(&root, dest_dir)
 }
 
-/// Recursively copy every file under `src` into `dest`, returning the count.
+/// Recursively copy every file under `src` into `dest`, rejecting symlinks
+/// and returning the copied file count.
 fn copy_tree(src: &Path, dest: &Path) -> Result<usize> {
-    let mut copied = 0;
-    for entry in std::fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = dest.join(entry.file_name());
-        if from.is_dir() {
-            std::fs::create_dir_all(&to).with_context(|| format!("creating {}", to.display()))?;
-            copied += copy_tree(&from, &to)?;
-        } else {
-            std::fs::copy(&from, &to)
-                .with_context(|| format!("copying {} -> {}", from.display(), to.display()))?;
-            copied += 1;
-        }
-    }
-    Ok(copied)
+    let stats = aos_fs::tree::copy_tree(
+        src,
+        dest,
+        aos_fs::tree::CopyTreeOptions::new()
+            .symlinks(aos_fs::tree::SymlinkPolicy::Reject)
+            .file_mode(aos_fs::tree::FileModePolicy::Default)
+            .durability(aos_fs::Durability::None),
+    )
+    .with_context(|| format!("copying {} -> {}", src.display(), dest.display()))?;
+    Ok(stats.files)
 }
 
 /// Hard-delete every org whose offboarding grace window has elapsed by `now`.
@@ -460,8 +456,5 @@ pub use aos_hub_service::maintenance::purge_expired_orgs;
 
 /// Current Unix time in seconds.
 fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    aos_hub_model::clock::now_unix_secs()
 }

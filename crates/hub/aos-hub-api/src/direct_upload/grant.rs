@@ -181,42 +181,10 @@ impl DirectPartGrant {
 }
 
 fn sigv4_timestamp(value: &str) -> DirectUploadResult<u64> {
-    let bytes = value.as_bytes();
-    require(
-        bytes.len() == 16
-            && bytes[8] == b'T'
-            && bytes[15] == b'Z'
-            && bytes
-                .iter()
-                .enumerate()
-                .all(|(i, b)| i == 8 || i == 15 || b.is_ascii_digit()),
-        "invalid direct-upload signing timestamp",
-    )?;
-    let number = |start: usize, end: usize| {
-        value[start..end]
-            .parse::<i64>()
-            .map_err(|_| DirectUploadError("invalid direct-upload signing timestamp"))
-    };
-    let (year, month, day) = (number(0, 4)?, number(4, 6)?, number(6, 8)?);
-    let (hour, minute, second) = (number(9, 11)?, number(11, 13)?, number(13, 15)?);
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = match month {
-        2 if leap => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        _ => 0,
-    };
-    require(
-        year >= 1970 && day > 0 && day <= days && hour < 24 && minute < 60 && second < 60,
-        "invalid direct-upload signing timestamp",
-    )?;
-    let y = year - i64::from(month <= 2);
-    let era = y / 400;
-    let yoe = y - era * 400;
-    let m = month + if month > 2 { -3 } else { 9 };
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * m + 2) / 5 + day - 1;
-    let unix_days = era * 146097 + doe - 719468;
-    u64::try_from(unix_days * 86400 + hour * 3600 + minute * 60 + second)
-        .map_err(|_| DirectUploadError("direct-upload signing timestamp overflow"))
+    aos_core::time::parse_amz_date_utc_secs(value).map_err(|err| match err {
+        aos_core::time::TimeError::Overflow => {
+            DirectUploadError("direct-upload signing timestamp overflow")
+        }
+        _ => DirectUploadError("invalid direct-upload signing timestamp"),
+    })
 }

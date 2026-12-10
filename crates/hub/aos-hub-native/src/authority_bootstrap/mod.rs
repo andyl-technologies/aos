@@ -335,14 +335,8 @@ impl Bootstrap {
             !self.issuer_key_id.is_empty() && self.issuer_key_id.len() <= 128,
             "bootstrap issuer key identity invalid"
         );
-        let key: [u8; 32] = hex::decode(&self.issuer_public_key)?
-            .try_into()
+        aos_crypto::ed25519::parse_verifying_key_hex(&self.issuer_public_key)
             .map_err(|_| anyhow::anyhow!("bootstrap public verifier invalid"))?;
-        ed25519_dalek::VerifyingKey::from_bytes(&key)?;
-        ensure!(
-            hex::encode(key) == self.issuer_public_key,
-            "bootstrap public verifier is not canonical"
-        );
         self.binding_snapshot
             .validate(&self.deployment_id, self.binding_snapshot.issued_at)?;
         ensure!(

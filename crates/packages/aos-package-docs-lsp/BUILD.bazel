@@ -14,6 +14,7 @@ PACKAGE = aos_rust_package(
 
 COMMON_DEPS = [
     "//crates/cli/aos-cli-ui:aos_cli_ui",
+    "//crates/core/aos-core:aos_core",
     "//crates/hub/aos-hub-api:aos_hub_api",
     "//crates/hub/aos-hub-client:aos_hub_client",
     "//crates/modules/aos-module-docs:aos_module_docs",

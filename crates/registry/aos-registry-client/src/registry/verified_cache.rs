@@ -180,13 +180,16 @@ pub(super) fn save(repo_dir: &Path, database: String, verified: &HashSet<git2::O
         objects,
     };
     let checksum = format!("{:x}", Sha256::digest(serde_json::to_vec(&proof)?));
-    let mut temporary = tempfile::NamedTempFile::new_in(repo_dir)?;
+    let mut staged = aos_fs::StagedFile::new(
+        &repo_dir.join(RECEIPT),
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )?;
     {
-        let mut writer = BufWriter::new(temporary.as_file_mut());
+        let mut writer = BufWriter::new(staged.as_file_mut());
         serde_json::to_writer(&mut writer, &Receipt { proof, checksum })?;
         writer.flush()?;
     }
-    temporary.persist(repo_dir.join(RECEIPT))?;
+    staged.persist(aos_fs::OverwritePolicy::Replace, aos_fs::Durability::Full)?;
     Ok(())
 }
 

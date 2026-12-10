@@ -49,6 +49,7 @@ rust_library(
     package = PACKAGE,
     deps = [
         ":build_script",
+        "//crates/core/aos-core:aos_core",
     ] + aos_crates_deps([
         "base64",
         "hex",

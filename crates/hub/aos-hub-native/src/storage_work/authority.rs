@@ -17,7 +17,6 @@ use aos_hub_db::storage_authority::control::STORAGE_AUTHORITY_CONTROL_PATH;
 use aos_hub_db::storage_authority::PhysicalStorageAuthorityId;
 use aos_hub_db::storage_authority::StorageAuthorityRemoteWatermark;
 use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
-use rand::TryRngCore as _;
 
 use super::RemoteStorageWorkClient;
 
@@ -99,15 +98,13 @@ impl RemoteStorageWorkClient {
         operation: StorageAuthorityOperation,
     ) -> Result<StorageAuthorityResponse> {
         let now = aos_hub_model::clock::now_unix_secs();
-        let mut nonce = [0_u8; 32];
-        rand::rngs::OsRng
-            .try_fill_bytes(&mut nonce)
+        let nonce = aos_crypto::nonce::try_random_hex_fixed::<32>()
             .map_err(|_| anyhow::anyhow!("authority nonce generation failed"))?;
         let request = StorageAuthorityRequest {
             version: 1,
             deployment_id: self.deployment_id.clone(),
             guard_namespace_id,
-            nonce: hex::encode(nonce),
+            nonce,
             issued_at: now,
             expires_at: now
                 .checked_add(30)
@@ -130,7 +127,7 @@ impl RemoteStorageWorkClient {
             crate::outbound_inventory::Image::Nonsecret(&body),
             None,
         );
-        let mut response = self
+        let response = self
             .http
             .post(endpoint.as_str())
             .header("content-type", "application/json")
@@ -151,15 +148,18 @@ impl RemoteStorageWorkClient {
             .context("authority response signature is missing")?
             .to_str()?
             .to_owned();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            outbound.exposed(&chunk);
-            ensure!(
-                chunk.len() <= MAX_AUTHORITY_CONTROL_BYTES.saturating_sub(bytes.len()),
-                "authority response exceeds its wire bound"
-            );
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = aos_http::body::read_body_capped_observed(
+            response,
+            MAX_AUTHORITY_CONTROL_BYTES as u64,
+            |chunk| outbound.exposed(chunk),
+        )
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("authority response exceeds its wire bound")
+            }
+            other => anyhow::Error::new(other),
+        })?;
         outbound.eof();
         verify_authority_message(&self.key, true, &signature, &bytes)?;
         let reply: StorageAuthorityResponse = serde_json::from_slice(&bytes)?;

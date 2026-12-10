@@ -11,7 +11,10 @@ clap = ["dep:clap"]
 [dependencies]
 anyhow.workspace = true
 aos-cli-ui.workspace = true
+aos-core.workspace = true
+aos-crypto.workspace = true
 aos-fs.workspace = true
+aos-http.workspace = true
 aos-hub-api.workspace = true
 aos-hub-client.workspace = true
 aos-image-finalizer.workspace = true

@@ -1265,12 +1265,13 @@ const ADMIN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// Redirects are disabled so the `x-hub-seal` header is never forwarded to
 /// another origin, and explicit connect/request timeouts bound hung peers.
 fn admin_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .connect_timeout(ADMIN_CONNECT_TIMEOUT)
-        .timeout(ADMIN_REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("building Worker admin HTTP client")
+    aos_http::client::build_client(
+        &aos_http::client::HttpClientConfig::default()
+            .with_connect_timeout(ADMIN_CONNECT_TIMEOUT)
+            .with_timeout(Some(ADMIN_REQUEST_TIMEOUT))
+            .with_redirect_policy(aos_http::client::RedirectPolicy::None),
+    )
+    .context("building Worker admin HTTP client")
 }
 
 /// Idempotent — re-running resets the root password.
@@ -1978,28 +1979,26 @@ async fn stage_deploy(assets: &Assets, cfg: &DeployConfig, dir: &Path) -> Result
 /// Returns an error if any directory cannot be created or any entry cannot be
 /// read or copied.
 async fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
-    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
-    while let Some((from, to)) = stack.pop() {
-        tokio::fs::create_dir_all(&to)
-            .await
-            .with_context(|| format!("creating {}", to.display()))?;
-        let mut entries = tokio::fs::read_dir(&from)
-            .await
-            .with_context(|| format!("reading {}", from.display()))?;
-        while let Some(entry) = entries.next_entry().await? {
-            let kind = entry.file_type().await?;
-            let child_from = entry.path();
-            let child_to = to.join(entry.file_name());
-            if kind.is_dir() {
-                stack.push((child_from, child_to));
-            } else {
-                tokio::fs::copy(&child_from, &child_to)
-                    .await
-                    .with_context(|| format!("copying {}", child_from.display()))?;
-            }
+    let src = src.to_path_buf();
+    let dst = dst.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
         }
-    }
-    Ok(())
+        aos_fs::tree::copy_tree(
+            &src,
+            &dst,
+            aos_fs::tree::CopyTreeOptions::new()
+                .symlinks(aos_fs::tree::SymlinkPolicy::Reject)
+                .file_mode(aos_fs::tree::FileModePolicy::Default)
+                .durability(aos_fs::Durability::None),
+        )
+        .with_context(|| format!("copying {} -> {}", src.display(), dst.display()))?;
+        Ok(())
+    })
+    .await
+    .context("joining directory copy task")?
 }
 
 /// Deploys the staged dist and applies the runtime secrets.

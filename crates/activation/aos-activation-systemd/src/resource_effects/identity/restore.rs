@@ -62,21 +62,28 @@ pub fn restore(bytes: &[u8], shells: Option<(&str, &str)>) -> Result<()> {
     result
 }
 
-fn lock(root: &Path, filename: &str) -> Result<fs::File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(root.join(filename))?;
+enum RestoreLock {
+    Pwd { _file: fs::File },
+    Flock { _lock: aos_fs::FileLock },
+}
+
+fn lock(root: &Path, filename: &str) -> Result<RestoreLock> {
+    let path = root.join(filename);
     if filename == ".pwd.lock" {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)?;
         rustix::fs::fcntl_lock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+        Ok(RestoreLock::Pwd { _file: file })
     } else {
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+        let guard = aos_fs::FileLock::open_private(&path, aos_fs::LockMode::Exclusive)?;
+        Ok(RestoreLock::Flock { _lock: guard })
     }
-    Ok(file)
 }
 
 fn batch_limits() -> aos_core::limits::JsonLimits {

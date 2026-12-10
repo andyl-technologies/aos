@@ -20,7 +20,7 @@ pub(super) struct Request {
 pub(super) struct Exchange {
     index: usize,
     intent: Intent,
-    response: reqwest::Response,
+    response: Option<reqwest::Response>,
     secrets: Vec<zeroize::Zeroizing<String>>,
 }
 
@@ -81,7 +81,7 @@ pub(super) async fn dispatch(
     Ok(Exchange {
         index,
         intent,
-        response,
+        response: Some(response),
         secrets: loaded.receipt_secrets(),
     })
 }
@@ -121,13 +121,17 @@ impl Exchange {
         maximum: u64,
         retain_body: bool,
     ) -> Result<(Self, Response)> {
-        let status = self.response.status().as_u16();
-        let etag = header(&self.response, "etag", &self.secrets)?;
-        let version = header(&self.response, "x-amz-version-id", &self.secrets)?;
-        let request_id = header(&self.response, "x-amz-request-id", &self.secrets)?;
-        let content_range = header(&self.response, "content-range", &self.secrets)?;
-        let checksum_sha256 = header(&self.response, "x-amz-checksum-sha256", &self.secrets)?;
-        let content_length = header(&self.response, "content-length", &self.secrets)?
+        let mut raw_response = self
+            .response
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("provider response already consumed"))?;
+        let status = raw_response.status().as_u16();
+        let etag = header(&raw_response, "etag", &self.secrets)?;
+        let version = header(&raw_response, "x-amz-version-id", &self.secrets)?;
+        let request_id = header(&raw_response, "x-amz-request-id", &self.secrets)?;
+        let content_range = header(&raw_response, "content-range", &self.secrets)?;
+        let checksum_sha256 = header(&raw_response, "x-amz-checksum-sha256", &self.secrets)?;
+        let content_length = header(&raw_response, "content-length", &self.secrets)?
             .map(|value| {
                 value
                     .parse::<u64>()
@@ -139,27 +143,43 @@ impl Exchange {
             !retain_body || content_length.is_none_or(|size| size <= maximum),
             "provider response exceeds its admitted body bound"
         );
-        let mut body = Vec::new();
-        let mut bytes = 0u64;
         let mut hash = Sha256::new();
-        while let Some(chunk) = self
-            .response
-            .chunk()
+        let (body, bytes) = if retain_body {
+            let body = aos_http::body::read_body_capped_observed(
+                raw_response,
+                maximum,
+                |chunk| hash.update(chunk),
+            )
             .await
-            .map_err(super::transport_failure::response_error)?
-        {
-            bytes = bytes
-                .checked_add(chunk.len() as u64)
-                .ok_or_else(|| anyhow::anyhow!("provider response size overflowed"))?;
-            ensure!(
-                bytes <= maximum,
-                "provider response exceeds its admitted body bound"
-            );
-            hash.update(&chunk);
-            if retain_body {
-                body.extend_from_slice(&chunk);
+            .map_err(|error| match error {
+                aos_http::body::BodyReadError::Transport(transport) => {
+                    super::transport_failure::response_error(transport)
+                }
+                aos_http::body::BodyReadError::Oversized { .. } => {
+                    anyhow::anyhow!("provider response exceeds its admitted body bound")
+                }
+                other => anyhow::Error::new(other),
+            })?;
+            let bytes = body.len() as u64;
+            (body, bytes)
+        } else {
+            let mut bytes = 0_u64;
+            while let Some(chunk) = raw_response
+                .chunk()
+                .await
+                .map_err(super::transport_failure::response_error)?
+            {
+                bytes = bytes
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| anyhow::anyhow!("provider response size overflowed"))?;
+                ensure!(
+                    bytes <= maximum,
+                    "provider response exceeds its admitted body bound"
+                );
+                hash.update(&chunk);
             }
-        }
+            (Vec::new(), bytes)
+        };
         let response = Response {
             status,
             body,

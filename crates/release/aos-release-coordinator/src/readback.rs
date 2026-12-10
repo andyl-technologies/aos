@@ -53,15 +53,16 @@ pub const SURFACE_IDENTITY_PATH: &str = ".aos-surface";
 ///
 /// Returns an error when the anonymous HTTP client cannot be constructed.
 pub fn public_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(15))
-        // A stalled response fails after this long without a byte; the
-        // whole-request deadline is per request so large objects can finish.
-        .read_timeout(Duration::from_secs(BASE_REQUEST_SECS))
-        .timeout(Duration::from_secs(BASE_REQUEST_SECS))
-        .build()
-        .context("building public read-back client")
+    aos_http::client::build_client(
+        &aos_http::client::HttpClientConfig::default()
+            .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+            .with_connect_timeout(Duration::from_secs(15))
+            // A stalled response fails after this long without a byte; the
+            // whole-request deadline is per request so large objects can finish.
+            .with_read_timeout(Some(Duration::from_secs(BASE_REQUEST_SECS)))
+            .with_timeout(Some(Duration::from_secs(BASE_REQUEST_SECS))),
+    )
+    .context("building public read-back client")
 }
 
 /// Requires a Hub to identify as `expected` in both header and body.
@@ -80,10 +81,14 @@ pub async fn verify_deployment(client: &reqwest::Client, hub: &str, expected: &s
         .to_str()
         .context("Hub deployment identity header is not ASCII")?
         .to_owned();
-    let bytes = response.bytes().await?;
-    if bytes.len() > MAX_DEPLOYMENT_ID_BYTES {
-        bail!("Hub deployment identity response is oversized");
-    }
+    let bytes = aos_http::body::read_body_capped(response, MAX_DEPLOYMENT_ID_BYTES as u64)
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("Hub deployment identity response is oversized")
+            }
+            other => anyhow::Error::new(other),
+        })?;
     let body = std::str::from_utf8(&bytes)
         .context("Hub deployment identity is not UTF-8")?
         .trim();
@@ -194,14 +199,14 @@ pub async fn fetch_small(
         return Ok(None);
     }
     let response = response.error_for_status()?;
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        bytes.extend_from_slice(&chunk?);
-        if bytes.len() > maximum {
-            bail!("public object {path} exceeds {maximum} bytes");
-        }
-    }
+    let bytes = aos_http::body::read_body_capped(response, u64::try_from(maximum)?)
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("public object {path} exceeds {maximum} bytes")
+            }
+            other => anyhow::Error::new(other),
+        })?;
     Ok(Some(bytes))
 }
 
@@ -353,8 +358,15 @@ async fn verify_range(
     {
         bail!("origin returned a mismatched content-range header");
     }
-    let bytes = response.bytes().await?;
-    if bytes.as_ref() != expected {
+    let bytes = aos_http::body::read_body_capped(response, u64::try_from(expected.len())?)
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("byte-range read-back differs from the full object")
+            }
+            other => anyhow::Error::new(other),
+        })?;
+    if bytes.as_slice() != expected {
         bail!("byte-range read-back differs from the full object");
     }
     Ok(())

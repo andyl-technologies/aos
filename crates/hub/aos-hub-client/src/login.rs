@@ -23,6 +23,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use crate::validate_base_url;
+use aos_http::url::ensure_trailing_slash;
 
 /// Per-request timeout for the login exchange.
 const LOGIN_TIMEOUT_SECS: u64 = 30;
@@ -98,7 +99,7 @@ pub async fn exchange_token(base_url: &str, provisioning_secret: &str) -> Result
     // Reuse the shared base-URL validation (http(s) scheme, parseable) so a
     // typo fails fast with the same message as the ConnectRPC clients.
     let base = validate_base_url(base_url)?;
-    let url = format!("{}oauth2/token", ensure_trailing_slash(&base.to_string()));
+    let url = format!("{}oauth2/token", ensure_trailing_slash(base.as_str()));
 
     let client = oauth_client()?;
 
@@ -128,7 +129,7 @@ pub async fn start_device_authorization(
     let base = validate_base_url(base_url)?;
     let url = format!(
         "{}oauth2/device_authorization",
-        ensure_trailing_slash(&base.to_string())
+        ensure_trailing_slash(base.as_str())
     );
     let client = oauth_client()?;
     let permission = permissions.join(" ");
@@ -155,7 +156,7 @@ pub async fn start_device_authorization(
 /// expired grant, unsupported response, or malformed token response.
 pub async fn poll_device_token(base_url: &str, device_code: &str) -> Result<DeviceTokenPoll> {
     let base = validate_base_url(base_url)?;
-    let url = format!("{}oauth2/token", ensure_trailing_slash(&base.to_string()));
+    let url = format!("{}oauth2/token", ensure_trailing_slash(base.as_str()));
     let response = oauth_client()?
         .post(&url)
         .form(&[
@@ -200,7 +201,7 @@ pub async fn poll_device_token(base_url: &str, device_code: &str) -> Result<Devi
 /// replayed refresh credential, or malformed token response.
 pub async fn refresh_token(base_url: &str, refresh_token: &str) -> Result<TokenGrant> {
     let base = validate_base_url(base_url)?;
-    let url = format!("{}oauth2/token", ensure_trailing_slash(&base.to_string()));
+    let url = format!("{}oauth2/token", ensure_trailing_slash(base.as_str()));
     let response = oauth_client()?
         .post(&url)
         .form(&[
@@ -223,7 +224,7 @@ pub async fn refresh_token(base_url: &str, refresh_token: &str) -> Result<TokenG
 /// revocation request.
 pub async fn revoke_refresh_token(base_url: &str, refresh_token: &str) -> Result<()> {
     let base = validate_base_url(base_url)?;
-    let url = format!("{}oauth2/revoke", ensure_trailing_slash(&base.to_string()));
+    let url = format!("{}oauth2/revoke", ensure_trailing_slash(base.as_str()));
     let response = oauth_client()?
         .post(&url)
         .form(&[
@@ -239,30 +240,23 @@ pub async fn revoke_refresh_token(base_url: &str, refresh_token: &str) -> Result
 }
 
 fn oauth_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(LOGIN_TIMEOUT_SECS))
-        .build()
-        .context("building the login HTTP client")
+    aos_http::client::build_client(
+        &aos_http::client::HttpClientConfig::default()
+            .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+            .with_timeout(Some(std::time::Duration::from_secs(LOGIN_TIMEOUT_SECS))),
+    )
+    .context("building the login HTTP client")
 }
 
-async fn read_bounded_body(mut response: reqwest::Response, label: &str) -> Result<Vec<u8>> {
-    if let Some(length) = response.content_length()
-        && length > MAX_LOGIN_RESPONSE_BYTES as u64
-    {
-        anyhow::bail!("{label} exceeds {MAX_LOGIN_RESPONSE_BYTES}-byte limit");
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+async fn read_bounded_body(response: reqwest::Response, label: &str) -> Result<Vec<u8>> {
+    aos_http::body::read_body_capped(response, MAX_LOGIN_RESPONSE_BYTES as u64)
         .await
-        .with_context(|| format!("reading {label}"))?
-    {
-        if body.len().saturating_add(chunk.len()) > MAX_LOGIN_RESPONSE_BYTES {
-            anyhow::bail!("{label} exceeds {MAX_LOGIN_RESPONSE_BYTES}-byte limit");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("{label} exceeds {MAX_LOGIN_RESPONSE_BYTES}-byte limit")
+            }
+            other => anyhow::Error::new(other).context(format!("reading {label}")),
+        })
 }
 
 async fn require_success_body(response: reqwest::Response, operation: &str) -> Result<Vec<u8>> {
@@ -291,14 +285,4 @@ async fn require_success(
             format!(": {detail}")
         }
     )
-}
-
-/// Returns `s` with a single trailing slash so `format!("{base}oauth2/token")`
-/// joins cleanly whether or not the caller's URL already ended in `/`.
-fn ensure_trailing_slash(s: &str) -> String {
-    if s.ends_with('/') {
-        s.to_string()
-    } else {
-        format!("{s}/")
-    }
 }

@@ -268,11 +268,11 @@ fn string_literal(node: &rnix::SyntaxNode) -> Option<String> {
 }
 
 fn nix_string(value: &str) -> Result<String> {
-    if value.len() > 4096 || value.bytes().any(|byte| byte == 0) {
-        bail!("replacement literal is oversized or contains NUL");
+    if value.len() > 4096 {
+        bail!("replacement literal is oversized");
     }
-    let json = serde_json::to_string(value)?;
-    Ok(json.replace("${", "\\${"))
+    aos_core::text::escape_nix_string(value)
+        .map_err(|_| anyhow::anyhow!("replacement literal contains NUL"))
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
 //! Tests for package event log, quote, and enrollment handling.
 
+use std::os::unix::fs::PermissionsExt;
+
 use super::*;
 use aos_deployment_format::inventory::{InstalledPackageRecord, PackageInventoryDetails};
 use aos_registry_format::consumer::{

@@ -253,16 +253,10 @@ pub fn browser_binding_digest(binding: &str) -> Result<String> {
 }
 
 fn validate_opaque_256(value: &str, label: &str) -> Result<Vec<u8>> {
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(value)
-        .with_context(|| format!("{label} is not canonical base64url"))?;
-    anyhow::ensure!(
-        bytes.len() == 32
-            && base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes) == value,
-        "{label} is not a canonical 256-bit value"
-    );
+    let bytes = aos_core::encoding::decode_base64url_canonical_exact::<32>(value)
+        .with_context(|| format!("{label} is not a canonical 256-bit value"))?;
 
-    Ok(bytes)
+    Ok(bytes.to_vec())
 }
 
 /// The redirect URI the IdP returns to, derived from the hub's external URL.
@@ -633,17 +627,10 @@ async fn verify_id_token(
     // The JWK carries the modulus/exponent as base64url; jwt-rustcrypto's
     // `from_rsa_components` takes the raw big-endian bytes and builds the key via
     // the pure-Rust `rsa` crate (no C, so it compiles to wasm32).
-    let n_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(n)
-        .context("decoding JWK modulus (n)")?;
-    let e_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(e)
-        .context("decoding JWK exponent (e)")?;
-    anyhow::ensure!(
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&n_bytes) == *n
-            && base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&e_bytes) == *e,
-        "RSA JWK components are not canonical base64url"
-    );
+    let n_bytes = aos_core::encoding::decode_base64url_canonical(n)
+        .context("RSA JWK modulus (n) is not canonical base64url")?;
+    let e_bytes = aos_core::encoding::decode_base64url_canonical(e)
+        .context("RSA JWK exponent (e) is not canonical base64url")?;
     anyhow::ensure!(
         n_bytes.first().is_some_and(|byte| *byte != 0)
             && e_bytes.first().is_some_and(|byte| *byte != 0),
@@ -726,19 +713,11 @@ fn validate_jwt_components(token: &str) -> Result<()> {
         .enumerate()
     {
         anyhow::ensure!(!component.is_empty(), "id_token component {index} is empty");
-        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(component)
-            .with_context(|| format!("id_token component {index} is not base64url"))?;
+        let decoded = aos_core::encoding::decode_base64url_canonical(component)
+            .with_context(|| format!("id_token component {index} is not canonically encoded"))?;
         anyhow::ensure!(
             decoded.len() <= decoded_limit,
             "id_token component {index} is too large"
-        );
-        anyhow::ensure!(
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(&decoded)
-                .as_str()
-                == *component,
-            "id_token component {index} is not canonically encoded"
         );
     }
     Ok(())

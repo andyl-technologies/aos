@@ -14,6 +14,7 @@ anyhow.workspace = true
 aos-cli-ui.workspace = true
 aos-core.workspace = true
 aos-fs.workspace = true
+aos-http.workspace = true
 aos-package-maintenance.workspace = true
 aos-release-format.workspace = true
 clap.workspace = true

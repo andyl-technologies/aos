@@ -14,7 +14,6 @@ use aos_release_format::artifact::BundlePath;
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::platform::Platform;
-use rustix::fs::{Mode, OFlags, open};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
@@ -460,13 +459,8 @@ fn capture_regular_file(path: &Path) -> Result<(u64, Sha256Digest)> {
 }
 
 fn open_regular_nofollow(path: &Path) -> Result<File> {
-    let descriptor = open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .with_context(|| format!("opening assembly input {}", path.display()))?;
-    Ok(File::from(descriptor))
+    aos_fs::open_regular_nofollow(path, false)
+        .with_context(|| format!("opening assembly input {}", path.display()))
 }
 
 #[cfg(test)]

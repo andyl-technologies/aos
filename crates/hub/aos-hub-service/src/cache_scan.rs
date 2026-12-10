@@ -10,7 +10,6 @@
 use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{bail, Context, Result};
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1810,75 +1809,27 @@ fn reusable_inventory_evidence(
 
 fn canonical_sha256_digest(hash: &str) -> Option<[u8; 32]> {
     let hash = hash.trim();
-    let bytes = if let Some(encoded) = hash.strip_prefix("sha256-") {
-        base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .ok()?
-    } else {
-        let encoded = hash.strip_prefix("sha256:").unwrap_or(hash);
-        match encoded.len() {
-            64 if encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
-                hex::decode(encoded).ok()?
-            }
-            52 => decode_nix_base32(encoded)?,
-            _ => return None,
-        }
-    };
-    bytes.try_into().ok()
+    if let Ok(digest) = aos_core::Sha256Digest::parse_nix_hash(hash) {
+        return Some(*digest.as_bytes());
+    }
+    if hash.len() == 64 {
+        return aos_core::Sha256Digest::parse_nix_hash(&format!("sha256:{hash}"))
+            .ok()
+            .map(|digest| *digest.as_bytes());
+    }
+    aos_core::Sha256Digest::parse_nix32(hash)
+        .ok()
+        .map(|digest| *digest.as_bytes())
 }
 
 pub(crate) fn sha256_hash_matches(expected: &str, digest: &[u8; 32]) -> bool {
-    if expected.len() == 64 && expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return expected.eq_ignore_ascii_case(&hex::encode(digest));
+    let target = aos_core::Sha256Digest::from_bytes(*digest);
+    if let Ok(parsed) = aos_core::Sha256Digest::parse_nix_hash(expected) {
+        return parsed == target;
     }
-    if let Some(encoded) = expected.strip_prefix("sha256:") {
-        if encoded.len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return encoded.eq_ignore_ascii_case(&hex::encode(digest));
-        }
-        return encoded == encode_nix_base32(digest);
-    }
-    expected
-        .strip_prefix("sha256-")
-        .is_some_and(|encoded| encoded == base64::engine::general_purpose::STANDARD.encode(digest))
-}
-
-const NIX_BASE32: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
-
-fn decode_nix_base32(encoded: &str) -> Option<Vec<u8>> {
-    let len = encoded.len() * 5 / 8;
-    let mut out = vec![0u8; len];
-    for (n, character) in encoded.chars().rev().enumerate() {
-        let digit = NIX_BASE32
-            .iter()
-            .position(|byte| char::from(*byte) == character)? as u16;
-        let bit = n * 5;
-        let index = bit / 8;
-        let shift = bit % 8;
-        *out.get_mut(index)? |= (digit << shift) as u8;
-        let carry = digit >> (8 - shift);
-        match out.get_mut(index + 1) {
-            Some(next) => *next |= carry as u8,
-            None if carry != 0 => return None,
-            None => {}
-        }
-    }
-    Some(out)
-}
-
-fn encode_nix_base32(bytes: &[u8]) -> String {
-    let len = (bytes.len() * 8).div_ceil(5);
-    let mut out = String::with_capacity(len);
-    for n in (0..len).rev() {
-        let bit = n * 5;
-        let index = bit / 8;
-        let shift = bit % 8;
-        let mut chunk = (bytes[index] >> shift) as u16;
-        if index + 1 < bytes.len() {
-            chunk |= (bytes[index + 1] as u16) << (8 - shift);
-        }
-        out.push(NIX_BASE32[(chunk & 0x1f) as usize] as char);
-    }
-    out
+    expected.len() == 64
+        && expected.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && expected.eq_ignore_ascii_case(&target.hex())
 }
 
 #[derive(Debug, Clone)]
@@ -2278,18 +2229,18 @@ mod tests {
             &digest
         ));
         assert_eq!(
-            canonical_sha256_digest(&format!("sha256:{}", encode_nix_base32(&digest))),
+            canonical_sha256_digest(&format!(
+                "sha256:{}",
+                aos_core::nix_base32::encode_nix_base32(&digest)
+            )),
             Some(digest)
         );
         assert!(sha256_hash_matches(
-            &format!("sha256:{}", encode_nix_base32(&digest)),
+            &format!("sha256:{}", aos_core::nix_base32::encode_nix_base32(&digest)),
             &digest
         ));
         assert!(sha256_hash_matches(
-            &format!(
-                "sha256-{}",
-                base64::engine::general_purpose::STANDARD.encode(digest)
-            ),
+            &format!("sha256-{}", aos_core::encoding::encode_base64(&digest)),
             &digest
         ));
     }
@@ -2439,7 +2390,7 @@ mod tests {
         let nar_sha256: [u8; 32] = Sha256::digest(&nar_bytes).into();
         let nar_key = format!("nar/{store_hash}.nar.zst");
         let narinfo_key = format!("{store_hash}.narinfo");
-        let file_hash_b32 = encode_nix_base32(&nar_sha256);
+        let file_hash_b32 = aos_core::nix_base32::encode_nix_base32(&nar_sha256);
         let narinfo = format!(
             "StorePath: /nix/store/{store_hash}-pkg-{index}\n\
              URL: {nar_key}\n\

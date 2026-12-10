@@ -23,9 +23,6 @@ const MAX_NAR_DECOMPRESSION_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 /// Returns an error when the trusted-key set is empty, the narinfo cannot be
 /// parsed, it has no signature, or no signature verifies with a trusted key.
 pub fn verify_narinfo_signature(narinfo: &str, trusted_keys: &[String]) -> Result<()> {
-    use base64::Engine as _;
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-
     if trusted_keys.is_empty() {
         anyhow::bail!("cannot verify narinfo signature: trusted key set is empty");
     }
@@ -63,12 +60,7 @@ pub fn verify_narinfo_signature(narinfo: &str, trusted_keys: &[String]) -> Resul
         let Some((signature_name, signature_base64)) = signature_line.split_once(':') else {
             continue;
         };
-        let Ok(signature_bytes) =
-            base64::engine::general_purpose::STANDARD.decode(signature_base64)
-        else {
-            continue;
-        };
-        let Ok(signature) = Signature::from_slice(&signature_bytes) else {
+        let Ok(signature) = aos_crypto::ed25519::parse_signature_base64(signature_base64) else {
             continue;
         };
 
@@ -82,11 +74,10 @@ pub fn verify_narinfo_signature(narinfo: &str, trusted_keys: &[String]) -> Resul
                 continue;
             }
 
-            let Ok(verifying_key) = VerifyingKey::from_bytes(&raw_key) else {
+            let Ok(verifying_key) = aos_crypto::ed25519::parse_verifying_key_bytes(&raw_key) else {
                 continue;
             };
-            if verifying_key
-                .verify(fingerprint.as_bytes(), &signature)
+            if aos_crypto::ed25519::verify_strict(&verifying_key, fingerprint.as_bytes(), &signature)
                 .is_ok()
             {
                 return Ok(());
@@ -212,53 +203,23 @@ fn decompress_nar_bounded(
 }
 
 fn read_to_end_bounded<R: std::io::Read>(reader: R, size_limit: usize) -> Result<Vec<u8>> {
-    use std::io::Read as _;
-
-    let mut output = Vec::new();
-    reader
-        .take((size_limit as u64).saturating_add(1))
-        .read_to_end(&mut output)
-        .context("decompressing NAR")?;
-    if output.len() > size_limit {
-        anyhow::bail!("decompressed NAR exceeds the {size_limit}-byte size limit");
-    }
-
-    Ok(output)
+    aos_core::io::read_bounded(reader, size_limit).map_err(|error| match error {
+        aos_core::io::BoundedReadError::ExceedsLimit { limit } => {
+            anyhow::anyhow!("decompressed NAR exceeds the {limit}-byte size limit")
+        }
+        aos_core::io::BoundedReadError::Io(source) => {
+            anyhow::Error::new(source).context("decompressing NAR")
+        }
+    })
 }
 
 fn sha256_hash_matches(declared: &str, digest: &[u8]) -> Option<bool> {
-    if let Some(encoded) = declared.strip_prefix("sha256:") {
-        if encoded.len() == 64 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Some(encoded.eq_ignore_ascii_case(&hex::encode(digest)));
-        }
-        return Some(encoded == encode_nix_base32(digest));
+    if !declared.starts_with("sha256:") && !declared.starts_with("sha256-") {
+        return None;
     }
-    if let Some(encoded) = declared.strip_prefix("sha256-") {
-        use base64::Engine as _;
-
-        return Some(encoded == base64::engine::general_purpose::STANDARD.encode(digest));
-    }
-    None
-}
-
-const NIX_BASE32: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
-
-fn encode_nix_base32(bytes: &[u8]) -> String {
-    let length = (bytes.len() * 8).div_ceil(5);
-    let mut encoded = String::with_capacity(length);
-
-    for digit in (0..length).rev() {
-        let bit = digit * 5;
-        let byte_index = bit / 8;
-        let shift = bit % 8;
-        let mut value = (bytes[byte_index] >> shift) as u16;
-        if byte_index + 1 < bytes.len() {
-            value |= (bytes[byte_index + 1] as u16) << (8 - shift);
-        }
-        encoded.push(NIX_BASE32[(value & 0x1f) as usize] as char);
-    }
-
-    encoded
+    let bytes: [u8; 32] = digest.try_into().ok()?;
+    let target = aos_core::Sha256Digest::from_bytes(bytes);
+    Some(aos_core::Sha256Digest::parse_nix_hash(declared).is_ok_and(|parsed| parsed == target))
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 aos-core.workspace = true
+aos-crypto.workspace = true
 aos-fs = { workspace = true, features = ["sqlite"] }
 aos-nar.workspace = true
 aos-nix.workspace = true

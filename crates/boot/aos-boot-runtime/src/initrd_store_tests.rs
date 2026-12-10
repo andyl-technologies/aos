@@ -327,16 +327,13 @@ fn empty_delta_does_not_dispatch_nix_and_aliases_cannot_own_transport() {
 
 #[test]
 fn limited_writer_refuses_excess_without_partial_extra_bytes() {
-    let mut writer = LimitedWriter {
-        output: Vec::new(),
-        remaining: 3,
-    };
+    let mut writer = aos_core::io::LimitedWriter::new(Vec::new(), 3);
     writer.write_all(b"ab").unwrap();
     assert!(writer.write_all(b"cd").is_err());
-    assert_eq!(writer.output, b"ab");
-    assert_eq!(writer.remaining, 1);
+    assert_eq!(writer.inner(), b"ab");
+    assert_eq!(writer.remaining(), 1);
     writer.write_all(b"c").unwrap();
-    assert_eq!(writer.output, b"abc");
+    assert_eq!(writer.into_inner(), b"abc");
 }
 
 #[test]

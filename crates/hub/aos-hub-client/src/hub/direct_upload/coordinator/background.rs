@@ -76,9 +76,8 @@ impl Default for Backoff {
 
 impl Backoff {
     fn delay(self, attempts: u32) -> Duration {
-        self.initial
-            .saturating_mul(1u32 << attempts.min(16))
-            .min(self.maximum)
+        aos_core::retry::ExponentialBackoff::new(self.initial, self.maximum)
+            .delay_for_attempt(attempts)
     }
 }
 

@@ -309,16 +309,11 @@ pub(super) fn validate_retention(
 }
 
 pub(super) fn remove_inactive_payload(rollout: &RolloutRequest, retained: &RetentionManifest) -> Result<()> {
-    let lock = rustix::fs::open(
-        Path::new(IMAGE_PROFILE).join("candidate-stage.lock"),
-        rustix::fs::OFlags::RDWR
-            | rustix::fs::OFlags::CREATE
-            | rustix::fs::OFlags::NOFOLLOW
-            | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::from_raw_mode(0o600),
-    )?;
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-        .context("another physical image mutation is active")?;
+    let _lock = aos_fs::FileLock::open_private(
+        &Path::new(IMAGE_PROFILE).join("candidate-stage.lock"),
+        aos_fs::LockMode::TryExclusive,
+    )
+    .context("another physical image mutation is active")?;
     let state = image_state()?;
     let candidate = generation_for(&state, &rollout.candidate)?;
     let predecessor = generation_for(&state, &rollout.predecessor)?;

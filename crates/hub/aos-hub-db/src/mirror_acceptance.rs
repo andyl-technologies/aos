@@ -12,7 +12,6 @@
 //! ```
 
 use anyhow::{ensure, Result};
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -327,25 +326,12 @@ impl MirrorAcceptanceArtifact {
     /// Returns an error for invalid evidence, foreign purposes or signatures.
     pub fn verify(&self, trusted_public_hex: &str, now: u64) -> Result<()> {
         self.validate_unsigned(now)?;
-        ensure!(
-            valid_direct_digest(trusted_public_hex),
-            "mirror reviewer key malformed"
-        );
-        let public: [u8; 32] = hex::decode(trusted_public_hex)?
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("mirror reviewer key malformed"))?;
-        ensure!(
-            self.signature.len() == 128
-                && self
-                    .signature
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
-            "mirror signature malformed"
-        );
-        let signature = Signature::from_slice(&hex::decode(&self.signature)?)?;
-        VerifyingKey::from_bytes(&public)?
-            .verify_strict(&self.signing_bytes()?, &signature)
-            .map_err(|_| anyhow::anyhow!("mirror acceptance signature invalid"))?;
+        aos_crypto::ed25519::verify_strict_hex(
+            trusted_public_hex,
+            &self.signing_bytes()?,
+            &self.signature,
+        )
+        .map_err(|_| anyhow::anyhow!("mirror acceptance signature invalid"))?;
         Ok(())
     }
 

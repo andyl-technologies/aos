@@ -19,6 +19,7 @@ rust_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = [
+        "//crates/core/aos-core:aos_core",
         "//crates/transfer/aos-transfer:aos_transfer",
         "@aos_crates//:console",
         "@aos_crates//:indicatif",

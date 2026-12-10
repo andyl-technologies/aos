@@ -30,7 +30,6 @@ use aos_hub_db::storage_authority::lease::LeaseInteger;
 use aos_hub_db::storage_work::StorageCredentialSelector;
 use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
-use rand::TryRngCore as _;
 use worker::{Env, Headers, Method, Request, RequestInit};
 
 use super::super::{
@@ -657,9 +656,7 @@ async fn issue_lease(
     renewal_key: &StorageWorkKey,
     window: Window,
 ) -> Result<VerifiedLease> {
-    let mut nonce = [0_u8; 32];
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut nonce)
+    let nonce = aos_crypto::nonce::try_random_hex_fixed::<32>()
         .map_err(|_| anyhow::anyhow!("lease correlation randomness unavailable"))?;
     let now = window.issued_at;
     let authentication = window.for_issuer(
@@ -669,7 +666,7 @@ async fn issue_lease(
     let request = IssuerRequest {
         protocol_version: 1,
         installation: installation.clone(),
-        nonce: hex::encode(nonce),
+        nonce,
         issued_at: LeaseInteger::new(authentication.issued_at)?,
         expires_at: LeaseInteger::new(authentication.expires_at)?,
         operation: IssuerOperation::Issue {

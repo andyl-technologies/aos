@@ -5,9 +5,9 @@
 //! permission, the installed List cohort and the addressed permanent floor.
 
 use anyhow::{ensure, Result};
+use aos_core::encoding::{decode_base64url_canonical, encode_base64url};
 use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_model::storage::WORKER_MAX_SURFACE_LIST_CURSOR_BYTES;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 
 const DOMAIN: &[u8] = b"aos.external-copy-list-cursor.v1\0";
@@ -40,8 +40,9 @@ pub(super) fn open(
     );
     let (body, signature) = token
         .split_once('.')
+        .filter(|(_, signature)| !signature.contains('.'))
         .ok_or_else(|| anyhow::anyhow!("external listing cursor envelope absent"))?;
-    let body = URL_SAFE_NO_PAD.decode(body)?;
+    let body = decode_base64url_canonical(body)?;
     key.verify_body(signature, &[DOMAIN, &body].concat())?;
     let cursor: Cursor = serde_json::from_slice(&body)?;
     ensure!(
@@ -80,7 +81,7 @@ pub(super) fn seal(
         provider,
     })?;
     let signature = key.sign_body(&[DOMAIN, &body].concat())?;
-    let token = format!("{}.{signature}", URL_SAFE_NO_PAD.encode(&body));
+    let token = format!("{}.{signature}", encode_base64url(&body));
     ensure!(
         token.len() <= WORKER_MAX_SURFACE_LIST_CURSOR_BYTES,
         "external provider continuation exceeds signed public cursor bound"

@@ -1,10 +1,9 @@
 //! Offline release verification and the verified-bundle context shared by
 //! every effectful step.
 
-use std::collections::BTreeSet;
 use std::path::Path;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use aos_cli_ui::output::Printer;
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
@@ -137,18 +136,12 @@ fn verify_bundle_journal(
 }
 
 pub(super) fn load_trusted_keys(specifications: &[String]) -> Result<Vec<TrustedEd25519Key>> {
-    let mut ids = BTreeSet::new();
-    specifications
-        .iter()
-        .map(|specification| {
-            let (key_id, path) = specification
-                .split_once('=')
-                .ok_or_else(|| anyhow!("trusted key must use KEY_ID=PATH"))?;
-            if !ids.insert(key_id) {
-                bail!("duplicate trusted key id: {key_id}");
-            }
-            let bytes = capture::control_file(path.as_ref(), "trusted public key")?;
-            TrustedEd25519Key::from_encoded(key_id, &bytes)
+    aos_crypto::key_spec::parse_key_specs(specifications)
+        .context("parsing trusted key specifications")?
+        .into_iter()
+        .map(|spec| {
+            let bytes = capture::control_file(spec.path.as_ref(), "trusted public key")?;
+            TrustedEd25519Key::from_encoded(spec.key_id, &bytes)
         })
         .collect()
 }
@@ -244,5 +237,21 @@ mod tests {
         // A pre-finalization journal with no manifest digest must be rejected.
         assert!(verify_bundle_journal(&plan_a, manifest_a, &matching[..2]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn load_trusted_keys_rejects_empty_key_id_empty_path_and_duplicates() {
+        assert!(super::load_trusted_keys(&["=/tmp/key.pub".to_owned()]).is_err());
+        assert!(super::load_trusted_keys(&["   =/tmp/key.pub".to_owned()]).is_err());
+        assert!(super::load_trusted_keys(&["release-key=".to_owned()]).is_err());
+        assert!(super::load_trusted_keys(&["release-key=   ".to_owned()]).is_err());
+        assert!(super::load_trusted_keys(&["missing-separator".to_owned()]).is_err());
+        assert!(
+            super::load_trusted_keys(&[
+                "dup=/nonexistent/a.pub".to_owned(),
+                "dup=/nonexistent/b.pub".to_owned(),
+            ])
+            .is_err()
+        );
     }
 }

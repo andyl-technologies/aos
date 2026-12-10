@@ -16,11 +16,9 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-use sha2::{Digest as _, Sha256};
-
 /// Computes the exact payload digest used by transport pins and source wrappers.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    aos_core::digest::sha256_hex(bytes)
 }
 
 /// Maximum encoded bundle size, also applied by the HTTP transport.

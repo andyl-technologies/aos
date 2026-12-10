@@ -305,34 +305,7 @@ pub fn extract_regular_file_nar_with_compression(
     Ok(())
 }
 
-struct CountingReader<R> {
-    inner: R,
-    bytes_read: u64,
-}
-
-impl<R> CountingReader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            bytes_read: 0,
-        }
-    }
-
-    fn bytes_read(&self) -> u64 {
-        self.bytes_read
-    }
-}
-
-impl<R: Read> Read for CountingReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let count = self.inner.read(buffer)?;
-        self.bytes_read = self
-            .bytes_read
-            .checked_add(count as u64)
-            .ok_or_else(|| std::io::Error::other("NAR byte count overflow"))?;
-        Ok(count)
-    }
-}
+use aos_core::io::CountingReader;
 
 #[cfg(test)]
 #[allow(

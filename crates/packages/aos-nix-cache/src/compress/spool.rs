@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
 use std::io::{Seek as _, Write as _};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     Arc,
@@ -17,7 +17,8 @@ use std::sync::{
 };
 
 use anyhow::{Context as _, Result};
-use aos_nix::{StoreHash, aos_nix_env, store_dir};
+use aos_core::store_path::StorePathRef;
+use aos_nix::{aos_nix_env, store_dir};
 use sha2::{Digest as _, Sha256};
 
 const COPY_BYTES: usize = 64 * 1024;
@@ -100,37 +101,15 @@ impl Drop for CancelOnDrop {
 /// embedded NUL bytes.
 fn validate_store_path_with_dir(store_path: &str, configured_store_dir: &str) -> Result<()> {
     anyhow::ensure!(
-        !store_path.is_empty()
-            && store_path.len() <= 4096
-            && !store_path.contains('\0')
-            && store_path.starts_with('/')
-            && !store_path.ends_with('/')
-            && !store_path.contains("//"),
+        store_path.len() <= 4096,
         "invalid cache compression source"
     );
 
-    let path = Path::new(store_path);
-    anyhow::ensure!(
-        path.components()
-            .all(|component| matches!(component, Component::RootDir | Component::Normal(_))),
-        "invalid cache compression source"
-    );
-
-    let Some((parent, basename)) = store_path.rsplit_once('/') else {
-        anyhow::bail!("invalid cache compression source");
-    };
     let configured = configured_store_dir.trim_end_matches('/');
-    let admitted_dir = parent == CANONICAL_NIX_STORE_DIR
-        || parent == CANONICAL_AOS_STORE_DIR
-        || (!configured.is_empty() && configured.starts_with('/') && parent == configured);
-    anyhow::ensure!(
-        admitted_dir
-            && !basename.is_empty()
-            && basename != "."
-            && basename != ".."
-            && StoreHash::from_store_path(store_path).is_ok(),
-        "invalid cache compression source"
-    );
+    let valid = StorePathRef::parse_in_dir(store_path, CANONICAL_NIX_STORE_DIR).is_ok()
+        || StorePathRef::parse_in_dir(store_path, CANONICAL_AOS_STORE_DIR).is_ok()
+        || (!configured.is_empty() && StorePathRef::parse_in_dir(store_path, configured).is_ok());
+    anyhow::ensure!(valid, "invalid cache compression source");
 
     Ok(())
 }

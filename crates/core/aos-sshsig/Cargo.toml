@@ -6,6 +6,7 @@ license.workspace = true
 description = "Strict pure-Rust, wasm32-clean Ed25519 OpenSSH SSHSIG parsing, signing, and verification"
 
 [dependencies]
+aos-core.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
 sha2.workspace = true

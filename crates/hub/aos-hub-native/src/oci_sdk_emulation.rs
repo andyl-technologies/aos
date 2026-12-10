@@ -11,11 +11,9 @@
 use std::{collections::BTreeMap, io::Read as _, path::Path};
 
 use anyhow::{ensure, Context as _, Result};
-use aos_hub_db::direct_upload::valid_direct_digest;
 use aos_hub_db::mirror_guard::MirrorGuardIssuer;
 use aos_hub_db::oci_sdk_emulation::OciSdkEmulationArtifact;
 use aos_hub_db::oci_sdk_emulation::MAX_OCI_SDK_EMULATION_ARTIFACT_BYTES;
-use ed25519_dalek::VerifyingKey;
 use sha2::{Digest as _, Sha256};
 
 /// Retains one verified OCI-only emulator acceptance and its independent reviewer.
@@ -81,14 +79,10 @@ impl NativeOciSdkEmulation {
             ensure!(
                 !identity.is_empty()
                     && identity.len() <= 256
-                    && !identity.chars().any(char::is_control)
-                    && valid_direct_digest(key),
+                    && !identity.chars().any(char::is_control),
                 "OCI SDK reviewer identity or key is invalid"
             );
-            let public: [u8; 32] = hex::decode(key)?
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("OCI SDK reviewer key is invalid"))?;
-            VerifyingKey::from_bytes(&public)
+            aos_crypto::ed25519::parse_verifying_key_hex(key)
                 .map_err(|_| anyhow::anyhow!("OCI SDK reviewer key is invalid"))?;
         }
         let reviewer = reviewers

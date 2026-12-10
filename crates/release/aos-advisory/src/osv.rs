@@ -26,7 +26,6 @@
 //! ```
 
 use anyhow::{Context as _, Result, bail};
-use futures_util::StreamExt as _;
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -447,22 +446,14 @@ pub(crate) async fn read_bounded_http_body(
     max_bytes: usize,
     label: &str,
 ) -> Result<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|size| size > u64::try_from(max_bytes).unwrap_or(u64::MAX))
-    {
-        bail!("{label} response exceeds {max_bytes} bytes");
-    }
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.with_context(|| format!("reading {label} response body"))?;
-        if body.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("{label} response exceeds {max_bytes} bytes");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+    aos_http::body::read_body_capped(response, u64::try_from(max_bytes).unwrap_or(u64::MAX))
+        .await
+        .map_err(|error| match error {
+            aos_http::body::BodyReadError::Oversized { .. } => {
+                anyhow::anyhow!("{label} response exceeds {max_bytes} bytes")
+            }
+            other => anyhow::Error::new(other).context(format!("reading {label} response body")),
+        })
 }
 
 #[cfg(test)]

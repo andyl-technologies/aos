@@ -78,12 +78,7 @@ fn field(xml: &str, name: &str) -> Result<String> {
 
 /// Escapes a retained provider ETag as XML text without changing its value.
 pub(super) fn xml_text(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    aos_core::text::escape_xml(value)
 }
 
 #[cfg(test)]

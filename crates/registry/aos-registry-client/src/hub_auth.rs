@@ -6,8 +6,7 @@
 //! here at process startup.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -125,10 +124,9 @@ static ACTIVE_PROFILE: Mutex<Option<ResolvedProfile>> = Mutex::new(None);
 
 /// Exclusive cross-process advisory file lock guarding `hub-profiles.json`.
 ///
-/// Releasing the file descriptor automatically drops the `flock` lock even if
-/// the process exits abnormally.
+/// Explicitly unlocks and releases the `flock` lock when dropped.
 struct ProfileFileLock {
-    _file: fs::File,
+    _lock: aos_fs::FileLock,
 }
 
 impl ProfileFileLock {
@@ -138,23 +136,9 @@ impl ProfileFileLock {
             .context("Hub profile path has no parent")?;
         create_private_dir(parent)?;
         let lock_path = parent.join("hub-profiles.lock");
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let file = options
-            .open(&lock_path)
-            .with_context(|| format!("opening {}", lock_path.display()))?;
-        #[cfg(unix)]
-        {
-            set_private_file_permissions(&lock_path)?;
-            rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
-                .with_context(|| format!("locking {}", lock_path.display()))?;
-        }
-        Ok(Self { _file: file })
+        let lock = aos_fs::FileLock::open_private(&lock_path, aos_fs::LockMode::Exclusive)
+            .with_context(|| format!("locking {}", lock_path.display()))?;
+        Ok(Self { _lock: lock })
     }
 }
 
@@ -678,34 +662,10 @@ fn load_store(path: &Path) -> Result<ProfileStore> {
 fn save_store(path: &Path, store: &ProfileStore) -> Result<()> {
     let parent = path.parent().context("Hub profile path has no parent")?;
     create_private_dir(parent)?;
-    let bytes = serde_json::to_vec_pretty(store)?;
-    let temp = parent.join(format!(
-        ".hub-profiles.{}.{:016x}.tmp",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temp)
-        .with_context(|| format!("creating {}", temp.display()))?;
-    let write_result = (|| -> Result<()> {
-        file.write_all(&bytes)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        fs::rename(&temp, path)?;
-        set_private_file_permissions(path)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    write_result.with_context(|| format!("writing {}", path.display()))
+    let mut bytes = serde_json::to_vec_pretty(store)?;
+    bytes.push(b'\n');
+    aos_fs::write_atomic(path, &bytes, aos_fs::AtomicWriteOptions::new().mode(0o600))
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 fn create_private_dir(path: &Path) -> Result<()> {
@@ -722,20 +682,8 @@ fn create_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn set_private_file_permissions(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
-
 fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
+    i64::try_from(aos_core::time::unix_now_secs()).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

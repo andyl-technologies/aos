@@ -5,7 +5,7 @@
 //! beside storage and returns a bounded semantic result. SQL decisions remain
 //! with Native.
 
-use hmac::{Hmac, Mac as _};
+use aos_core::digest::encode_hex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -914,11 +914,12 @@ impl StorageWorkKey {
         if body.len() > MAX_PLAN_BYTES {
             return Err(StorageWorkError::InvalidPlan);
         }
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.bytes).map_err(|_| StorageWorkError::WeakKey)?;
-        mac.update(b"aos-storage-work-v1\0");
-        mac.update(body);
-        Ok(hex::encode(mac.finalize().into_bytes()))
+        let tag = aos_crypto::envelope::hmac_sha256_parts(
+            &self.bytes,
+            &[b"aos-storage-work-v1\0", body],
+        )
+        .map_err(|_| StorageWorkError::WeakKey)?;
+        Ok(encode_hex(&tag))
     }
 
     /// Verifies the exact body and parses one bounded storage plan.
@@ -951,15 +952,15 @@ impl StorageWorkKey {
             return Err(StorageWorkError::InvalidPlan);
         }
         let signature = hex::decode(signature).map_err(|_| StorageWorkError::InvalidSignature)?;
-        if signature.len() != 32 {
-            return Err(StorageWorkError::InvalidSignature);
-        }
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.bytes).map_err(|_| StorageWorkError::WeakKey)?;
-        mac.update(b"aos-storage-work-v1\0");
-        mac.update(body);
-        mac.verify_slice(&signature)
-            .map_err(|_| StorageWorkError::InvalidSignature)
+        aos_crypto::envelope::verify_hmac_sha256_parts(
+            &self.bytes,
+            &[b"aos-storage-work-v1\0", body],
+            &signature,
+        )
+        .map_err(|err| match err {
+            aos_crypto::EnvelopeError::InvalidKey => StorageWorkError::WeakKey,
+            _ => StorageWorkError::InvalidSignature,
+        })
     }
 }
 
@@ -1526,10 +1527,7 @@ fn admitted_tuf_metadata_path(path: &str) -> bool {
 #[must_use]
 pub fn admitted_narinfo_path(path: &str) -> bool {
     path.strip_suffix(".narinfo").is_some_and(|hash| {
-        hash.len() >= 2
-            && hash
-                .bytes()
-                .all(|byte| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&byte))
+        hash.len() >= 2 && hash.bytes().all(aos_core::nix_base32::is_nix_base32_byte)
     })
 }
 
@@ -1537,12 +1535,7 @@ pub fn admitted_narinfo_path(path: &str) -> bool {
 #[must_use]
 pub fn admitted_oci_blob_path(path: &str) -> bool {
     path.strip_prefix("oci/blobs/sha256/")
-        .is_some_and(|digest| {
-            digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
+        .is_some_and(|digest| aos_core::digest::is_lower_hex_len(digest, 64))
 }
 
 /// Returns whether a path is an exact service-owned conditional-delete probe key.
@@ -1603,10 +1596,7 @@ fn valid_git_oid(oid: &str) -> bool {
 }
 
 fn valid_sha256_hex(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    aos_core::digest::is_lower_hex_len(digest, 64)
 }
 
 /// Returns whether an opaque provider upload version fits the wire contract.

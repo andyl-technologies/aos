@@ -247,14 +247,13 @@ pub fn from_path_info(params: &PathInfoParams<'_>) -> NarInfo {
 /// E.g. `/nix/store/abc123-foo-1.0` -> `abc123`, and
 /// `abc123-foo-1.0` -> `abc123`.
 pub fn store_hash(path: &str) -> &str {
-    let name = basename(path);
-    name.split('-').next().unwrap_or(name)
+    aos_core::store_path::extract_store_hash_unvalidated(path)
 }
 
 /// Extracts the basename (last `/`-separated component) from a store
 /// path; returns the input unchanged when it contains no `/`.
 pub fn basename(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+    aos_core::store_path::basename(path)
 }
 
 #[cfg(test)]

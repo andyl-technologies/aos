@@ -341,21 +341,21 @@ fn self_contained_uki(id: &str, source: &EfiSource) -> Result<UkiMetadata> {
 }
 
 fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let mut file = aos_fs::open_regular_nofollow(path, false)
-        .context("opening metadata input without following symlinks")?;
-    let expected_len = file.metadata()?.len();
-    ensure!(
-        expected_len <= limit,
-        "metadata input is not a bounded regular file"
-    );
     let max_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
-    let bytes = aos_fs::read_bounded(&mut file, max_bytes)
-        .context("reading bounded metadata input")?;
-    ensure!(
-        bytes.len() as u64 == expected_len,
-        "metadata input changed during reading"
-    );
-    Ok(bytes)
+    aos_fs::read_regular(
+        path,
+        aos_fs::RegularReadOptions::nofollow(max_bytes).require_unchanged(),
+    )
+    .map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile | aos_fs::FsError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("metadata input is not a bounded regular file")
+        }
+        aos_fs::FsError::ChangedDuringRead { .. } => {
+            anyhow::anyhow!("metadata input changed during reading")
+        }
+        other => anyhow::Error::new(other)
+            .context("reading bounded metadata input without following symlinks"),
+    })
 }
 
 fn verify_partition(

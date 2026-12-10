@@ -5,10 +5,8 @@
 //! (Phase 2) and the registry add command (Phase 6D).  It does not wire
 //! any CLI commands itself.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use aos_sshsig::TrustedEd25519Key;
@@ -491,40 +489,12 @@ impl KeyStore {
 
 /// Atomically publishes one writable trust file and syncs its directory entry.
 fn write_trust_file(path: &Path, content: &str) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("trust file has no parent: {}", path.display()))?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| anyhow::anyhow!("trust file name is not valid UTF-8: {}", path.display()))?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let temporary = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
-
-    let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .with_context(|| format!("creating {}", temporary.display()))?;
-        file.write_all(content.as_bytes())
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing {}", temporary.display()))?;
-        fs::rename(&temporary, path).with_context(|| format!("publishing {}", path.display()))?;
-        fs::File::open(parent)
-            .with_context(|| format!("opening {}", parent.display()))?
-            .sync_all()
-            .with_context(|| format!("syncing {}", parent.display()))
-    })();
-
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    aos_fs::write_atomic(
+        path,
+        content.as_bytes(),
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("publishing {}", path.display()))
 }
 
 /// Read canonical trusted-key lines for `registry` from `path`.

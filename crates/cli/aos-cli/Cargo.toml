@@ -68,6 +68,7 @@ aos-module-format = { workspace = true, optional = true }
 aos-activation = { workspace = true }
 aos-core = { workspace = true }
 aos-fs = { workspace = true }
+aos-http = { workspace = true }
 aos-transfer = { workspace = true, features = ["direct-upload", "transfer"] }
 aos-oci = { workspace = true }
 aos-oci-types = { workspace = true }

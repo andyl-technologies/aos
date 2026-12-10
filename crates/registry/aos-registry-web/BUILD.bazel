@@ -20,6 +20,7 @@ LIB_SRCS = glob(
 )
 
 WEB_DEPS = [
+    "//crates/core/aos-core:aos_core",
     "//crates/registry/aos-registry-format:aos_registry_format",
 ] + aos_crates_deps([
     "anyhow",

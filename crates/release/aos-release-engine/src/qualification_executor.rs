@@ -457,12 +457,14 @@ async fn execute(args: &ReleaseQualificationExecuteArgs) -> Result<()> {
             )?;
         }
 
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(args.timeout_seconds))
-            .build()?;
+        let client = aos_http::client::build_client(
+            &aos_http::client::HttpClientConfig::default()
+                .with_https_only(true)
+                .with_no_proxy(true)
+                .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+                .with_read_timeout(None)
+                .with_timeout(Some(Duration::from_secs(args.timeout_seconds))),
+        )?;
         let resumed_artifact = resumed_artifact(&request)?;
         let mut objects = BTreeMap::new();
         for object in &request.objects {

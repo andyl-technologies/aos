@@ -12,7 +12,6 @@
 //! ```
 
 use anyhow::{ensure, Result};
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -204,29 +203,12 @@ impl DirectWorkerQualificationArtifact {
     }
 
     fn verify_signature(&self, trusted_public_hex: &str) -> Result<()> {
-        ensure!(
-            valid_direct_digest(trusted_public_hex)
-                && self.signature.len() == 128
-                && self
-                    .signature
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
-            "direct acceptance verifier or signature malformed"
-        );
-        let public: [u8; 32] = hex::decode(trusted_public_hex)
-            .ok()
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or_else(|| anyhow::anyhow!("direct acceptance verifier malformed"))?;
-        let signature = hex::decode(&self.signature)
-            .ok()
-            .and_then(|bytes| Signature::from_slice(&bytes).ok())
-            .ok_or_else(|| anyhow::anyhow!("direct acceptance signature malformed"))?;
-        VerifyingKey::from_bytes(&public)
-            .map_err(|_| anyhow::anyhow!("direct acceptance verifier malformed"))?
-            .verify_strict(&self.signing_bytes()?, &signature)
-            .map_err(|_| anyhow::anyhow!("direct acceptance signature invalid"))?;
-
-        Ok(())
+        aos_crypto::ed25519::verify_strict_hex(
+            trusted_public_hex,
+            &self.signing_bytes()?,
+            &self.signature,
+        )
+        .map_err(|_| anyhow::anyhow!("direct acceptance signature invalid"))
     }
 
     /// Encodes the domain-separated identity accepted by an independent reviewer.

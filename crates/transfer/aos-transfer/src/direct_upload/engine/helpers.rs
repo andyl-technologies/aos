@@ -36,9 +36,11 @@ const CONTROL_RETRY_MAXIMUM_DELAY: std::time::Duration = std::time::Duration::fr
 
 /// Returns the pause before replay `attempt`, counting the first replay as 1.
 fn control_retry_delay(attempt: u32) -> std::time::Duration {
-    CONTROL_RETRY_INITIAL_DELAY
-        .saturating_mul(1u32 << attempt.saturating_sub(1).min(16))
-        .min(CONTROL_RETRY_MAXIMUM_DELAY)
+    aos_core::retry::ExponentialBackoff::new(
+        CONTROL_RETRY_INITIAL_DELAY,
+        CONTROL_RETRY_MAXIMUM_DELAY,
+    )
+    .delay_for_attempt(attempt.saturating_sub(1))
 }
 
 pub(super) async fn control<C: DirectUploadControl>(

@@ -228,15 +228,14 @@ fn decompress_nar_bounded(data: &[u8], compression: &str, max_bytes: usize) -> R
 }
 
 fn read_to_end_bounded<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>> {
-    let mut decompressed = Vec::new();
-    reader
-        .take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut decompressed)
-        .context("decompressing NAR")?;
-    if decompressed.len() > max_bytes {
-        anyhow::bail!("decompressed NAR exceeds the {max_bytes}-byte decompression limit");
-    }
-    Ok(decompressed)
+    aos_core::io::read_bounded(reader, max_bytes).map_err(|error| match error {
+        aos_core::io::BoundedReadError::ExceedsLimit { limit } => {
+            anyhow::anyhow!("decompressed NAR exceeds the {limit}-byte decompression limit")
+        }
+        aos_core::io::BoundedReadError::Io(source) => {
+            anyhow::Error::new(source).context("decompressing NAR")
+        }
+    })
 }
 
 /// Returns the value to write into the narinfo `Compression` field for a

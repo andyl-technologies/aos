@@ -1217,8 +1217,7 @@ fn enrich_packages_from_store(
 }
 
 fn store_hash_component(path: &str) -> &str {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.split('-').next().unwrap_or(name)
+    aos_core::store_path::extract_store_hash_unvalidated(path)
 }
 
 fn parse_committed_package(name: &str, content: &str) -> Result<PackageToml> {

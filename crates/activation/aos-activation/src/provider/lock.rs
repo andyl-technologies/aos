@@ -9,15 +9,12 @@
 use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
-use rustix::fs::{FileType, FlockOperation, Mode, OFlags, fchmod, flock, fstat, mkdirat, openat};
-use rustix::io::Errno;
+use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
 
 const DEFAULT_LOCK_FILE: &str = ".lock";
-const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Selects how [`StateDirLock`] handles lock contention.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,9 +29,9 @@ pub enum LockMode {
 
 /// Exclusive `flock` guard over a provider's private state directory.
 ///
-/// The lock is released automatically when this guard is dropped.
+/// The lock is explicitly unlocked and released when this guard is dropped.
 pub struct StateDirLock {
-    _file: File,
+    _lock: aos_fs::FileLock,
 }
 
 impl StateDirLock {
@@ -69,7 +66,6 @@ impl StateDirLock {
     /// Returns an error when `root` is unsafe, `lock_name` is not a single
     /// normal filename, the lock file is a symlink or hard-linked, or lock
     /// acquisition fails or times out.
-    #[allow(clippy::disallowed_methods)]
     pub fn acquire_with(root: &Path, lock_name: &str, mode: LockMode) -> Result<Self> {
         validate_lock_name(lock_name)?;
         let dir_fd = ensure_private_state_dir(root)?;
@@ -89,86 +85,28 @@ impl StateDirLock {
         ensure!(stat.st_nlink == 1, "state lock is hard-linked");
 
         let file = File::from(lock_fd);
-        match mode {
-            LockMode::Blocking => {
-                flock(&file, FlockOperation::LockExclusive)
-                    .with_context(|| format!("locking state directory {}", root.display()))?;
-            }
-            LockMode::NonBlocking => {
-                flock(&file, FlockOperation::NonBlockingLockExclusive)
-                    .with_context(|| format!("locking state directory {}", root.display()))?;
-            }
-            LockMode::Timeout(timeout) => {
-                let deadline = Instant::now()
-                    .checked_add(timeout)
-                    .context("state lock deadline overflow")?;
-                loop {
-                    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-                        Ok(()) => break,
-                        Err(Errno::WOULDBLOCK) if Instant::now() < deadline => {
-                            thread::sleep(LOCK_RETRY_INTERVAL);
-                        }
-                        Err(error) => {
-                            return Err(error).with_context(|| {
-                                format!("locking state directory {}", root.display())
-                            });
-                        }
-                    }
-                }
-            }
+        let lock = match mode {
+            LockMode::Blocking => aos_fs::FileLock::lock_exclusive(file),
+            LockMode::NonBlocking => aos_fs::FileLock::try_lock_exclusive(file),
+            LockMode::Timeout(timeout) => aos_fs::FileLock::lock_exclusive_timeout(file, timeout),
         }
+        .with_context(|| format!("locking state directory {}", root.display()))?;
 
-        Ok(Self { _file: file })
+        Ok(Self { _lock: lock })
     }
 }
 
 /// Traverses `root` component-by-component with `O_NOFOLLOW | O_DIRECTORY`,
 /// creating missing components and enforcing `0o700` on the leaf directory.
 fn ensure_private_state_dir(root: &Path) -> Result<OwnedFd> {
-    ensure!(root.is_absolute(), "state root must be an absolute path");
-    let mut components = root.components();
-    ensure!(
-        matches!(components.next(), Some(Component::RootDir)),
-        "state root must start at /"
-    );
-
-    let mut current = openat(
-        rustix::fs::CWD,
-        "/",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
+    aos_fs::open_private_dir(
+        root,
+        aos_fs::CustodyPolicy::system_or_user_private()
+            .require_absolute(true)
+            .create_missing(true)
+            .enforce_leaf_mode(true),
     )
-    .context("opening filesystem root")?;
-
-    let mut has_component = false;
-    for component in components {
-        let Component::Normal(segment) = component else {
-            anyhow::bail!("state root path is not normalized: {}", root.display());
-        };
-        has_component = true;
-        current = open_or_create_dir_nofollow(&current, segment)
-            .with_context(|| format!("opening state root component {:?}", segment))?;
-    }
-    ensure!(has_component, "state root cannot be /");
-
-    fchmod(&current, Mode::from_raw_mode(0o700))
-        .with_context(|| format!("setting 0700 permissions on {}", root.display()))?;
-    Ok(current)
-}
-
-fn open_or_create_dir_nofollow(parent: &OwnedFd, segment: &std::ffi::OsStr) -> Result<OwnedFd> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    match openat(parent, segment, flags, Mode::empty()) {
-        Ok(fd) => Ok(fd),
-        Err(Errno::NOENT) => {
-            match mkdirat(parent, segment, Mode::from_raw_mode(0o700)) {
-                Ok(()) | Err(Errno::EXIST) => {}
-                Err(error) => return Err(error.into()),
-            }
-            openat(parent, segment, flags, Mode::empty()).map_err(Into::into)
-        }
-        Err(error) => Err(error.into()),
-    }
+    .with_context(|| format!("ensuring private state directory {}", root.display()))
 }
 
 fn validate_lock_name(name: &str) -> Result<()> {

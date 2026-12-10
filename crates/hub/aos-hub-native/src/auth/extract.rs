@@ -104,7 +104,7 @@ impl FromRequestParts<Arc<AuthState>> for BearerAuth {
             .ok_or_else(|| {
                 (StatusCode::UNAUTHORIZED, "missing Authorization header").into_response()
             })?;
-        let token = header.strip_prefix("Bearer ").ok_or_else(|| {
+        let token = aos_core::net::extract_bearer_token(header).ok_or_else(|| {
             (
                 StatusCode::UNAUTHORIZED,
                 "Authorization header must start with Bearer",

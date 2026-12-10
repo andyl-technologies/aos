@@ -396,12 +396,7 @@ fn native_option_view(
 }
 
 fn is_sha256_digest(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
+    aos_core::Sha256Digest::parse_strict(value).is_ok()
 }
 
 /// Slice one page out of `items` using an opaque versioned offset token.
@@ -622,19 +617,11 @@ fn render_nix_cache_info(want_mass_query: bool, priority: i64) -> String {
 /// malformed, multi-range, or suffix (`bytes=-N`) header — the caller then
 /// serves the whole object.
 pub fn parse_byte_range(header: Option<&str>) -> Option<(u64, u64)> {
-    let spec = header?.trim().strip_prefix("bytes=")?;
-    if spec.contains(',') {
-        return None;
+    match aos_hub_model::delivery_http::SingleByteRange::parse(header?).ok()? {
+        aos_hub_model::delivery_http::SingleByteRange::Closed { start, end } => Some((start, end)),
+        aos_hub_model::delivery_http::SingleByteRange::From { start } => Some((start, u64::MAX)),
+        aos_hub_model::delivery_http::SingleByteRange::Suffix { .. } => None,
     }
-    let (start, end) = spec.split_once('-')?;
-    let start: u64 = start.trim().parse().ok()?;
-    let end = end.trim();
-    let end: u64 = if end.is_empty() {
-        u64::MAX
-    } else {
-        end.parse().ok()?
-    };
-    (start <= end).then_some((start, end))
 }
 
 /// Wraps one placement body with an exact signed byte-count contract.
@@ -1894,20 +1881,11 @@ fn normalize_signing_key_mutation(
             "custody must be 'external'; secret-provider custody requires immutable provider-resolution proof",
         ));
     }
-    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
-        .decode(&request.public_key)
-        .map_err(|_| RpcError::invalid("public_key must be canonical unpadded base64"))?;
-    let bytes: [u8; 32] = bytes
-        .try_into()
-        .map_err(|_| RpcError::invalid("Ed25519 public_key must contain 32 bytes"))?;
-    ed25519_dalek::VerifyingKey::from_bytes(&bytes)
-        .map_err(|_| RpcError::invalid("public_key is not a valid Ed25519 key"))?;
-    if base64::engine::general_purpose::STANDARD_NO_PAD.encode(bytes) != request.public_key {
-        return Err(RpcError::invalid(
-            "public_key must use canonical unpadded base64",
-        ));
-    }
-    let expected_fingerprint = hex::encode(Sha256::digest(bytes));
+    let verifying_key =
+        aos_crypto::ed25519::parse_verifying_key_base64_unpadded(&request.public_key).map_err(
+            |_| RpcError::invalid("public_key must be a valid canonical unpadded base64 Ed25519 key"),
+        )?;
+    let expected_fingerprint = hex::encode(Sha256::digest(verifying_key.as_bytes()));
     if request.public_key_fingerprint != expected_fingerprint {
         return Err(RpcError::invalid(
             "public_key_fingerprint does not match public_key",

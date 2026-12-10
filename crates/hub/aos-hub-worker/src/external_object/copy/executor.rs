@@ -32,7 +32,6 @@ use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use aos_hub_service::s3surface;
 use aos_hub_service::s3surface::S3Surface;
 use base64::Engine as _;
-use rand::TryRngCore as _;
 use worker::{Env, Fetch, Headers, Method, Request, RequestInit, RequestRedirect, Response};
 
 use super::super::{
@@ -501,11 +500,8 @@ fn message(
 }
 
 fn nonce() -> Result<String> {
-    let mut nonce = [0_u8; 32];
-    rand::rngs::OsRng
-        .try_fill_bytes(&mut nonce)
-        .map_err(|_| anyhow::anyhow!("copy correlation randomness unavailable"))?;
-    Ok(hex::encode(nonce))
+    aos_crypto::nonce::try_random_hex_fixed::<32>()
+        .map_err(|_| anyhow::anyhow!("copy correlation randomness unavailable"))
 }
 
 fn effect(action: &CopyAction) -> LeaseEffect {

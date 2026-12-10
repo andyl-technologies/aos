@@ -219,29 +219,9 @@ pub use aos_core::nix_base32::{NIX_BASE32, decode_nix_base32, encode_nix_base32}
 /// returned unchanged so callers (signing fingerprints, `store/` graph
 /// comparisons) degrade gracefully rather than failing.
 pub fn normalize_sha256_nix32(hash: &str) -> String {
-    if let Some(encoded) = hash.strip_prefix("sha256-") {
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded)
-            && bytes.len() == 32
-        {
-            return format!("sha256:{}", encode_nix_base32(&bytes));
-        }
-        return hash.to_string();
-    }
-
-    let Some(encoded) = hash.strip_prefix("sha256:") else {
-        return hash.to_string();
-    };
-    if encoded.len() == 64
-        && encoded
-            .as_bytes()
-            .iter()
-            .all(|byte| byte.is_ascii_hexdigit())
-        && let Ok(bytes) = hex::decode(encoded)
-        && bytes.len() == 32
-    {
-        return format!("sha256:{}", encode_nix_base32(&bytes));
-    }
-    hash.to_string()
+    aos_core::Sha256Digest::parse_nix_hash(hash)
+        .map(|digest| digest.to_nix32_prefixed())
+        .unwrap_or_else(|_| hash.to_string())
 }
 
 /// Splits and decodes a `name:base64-secret` key string into its name
@@ -273,36 +253,9 @@ fn parse_key_data(content: &str) -> Result<(String, Zeroizing<Vec<u8>>)> {
 /// Returns an error if `hash` is not a supported, well-formed SHA-256 hash.
 pub fn canonical_sha256_hex(hash: &str) -> Result<String> {
     let hash = hash.trim();
-    if let Some(encoded) = hash.strip_prefix("sha256-") {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .with_context(|| format!("decoding SRI SHA-256 hash '{hash}'"))?;
-        if bytes.len() != 32 {
-            bail!(
-                "SRI SHA-256 hash '{hash}' decoded to {} bytes, expected 32",
-                bytes.len()
-            );
-        }
-        return Ok(hex::encode(bytes));
-    }
-
-    let encoded = hash
-        .strip_prefix("sha256:")
-        .ok_or_else(|| anyhow::anyhow!("SHA-256 hash must use a sha256: or sha256- prefix"))?;
-    let bytes = match encoded.len() {
-        64 if encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) => hex::decode(encoded)
-            .with_context(|| format!("decoding hexadecimal SHA-256 hash '{hash}'"))?,
-        52 => decode_nix_base32(encoded)
-            .ok_or_else(|| anyhow::anyhow!("invalid nixbase32 SHA-256 hash '{hash}'"))?,
-        _ => bail!("invalid SHA-256 hash '{hash}'"),
-    };
-    if bytes.len() != 32 {
-        bail!(
-            "SHA-256 hash '{hash}' decoded to {} bytes, expected 32",
-            bytes.len()
-        );
-    }
-    Ok(hex::encode(bytes))
+    aos_core::Sha256Digest::parse_nix_hash(hash)
+        .map(|digest| digest.hex())
+        .with_context(|| format!("invalid SHA-256 hash '{hash}'"))
 }
 
 /// Builds the cache-relative `URL:` path for a static NAR, e.g.

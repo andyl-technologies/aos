@@ -267,7 +267,7 @@ pub(super) fn verify_detached_ed25519(
     }
 
     for key in &parsed_keys {
-        if key.verifying_key.verify_strict(payload, &signature).is_ok() {
+        if aos_crypto::ed25519::verify_strict(&key.verifying_key, payload, &signature).is_ok() {
             return Ok(());
         }
     }
@@ -455,7 +455,7 @@ fn parse_sha256sums_line(line: &str) -> Option<(&str, &str)> {
 }
 
 fn is_hex_sha256(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    value.len() == 64 && aos_core::Sha256Digest::parse_nix_hash(&format!("sha256:{value}")).is_ok()
 }
 
 // Pinned Ed25519 key and signature parsing.
@@ -467,28 +467,21 @@ struct PinnedEd25519Key {
 fn parse_pinned_ed25519_key(raw: &str) -> Result<PinnedEd25519Key> {
     let trimmed = raw.trim();
     if trimmed.starts_with("ssh-ed25519 ") {
-        let trusted = aos_sshsig::TrustedEd25519Key::parse_openssh(trimmed)
+        let verifying_key = aos_crypto::ed25519::parse_verifying_key_openssh(trimmed)
             .context("parsing ssh-ed25519 public key")?;
-        let verifying_key = trusted
-            .verifying_key()
-            .context("parsing Ed25519 public key point")?;
         return Ok(PinnedEd25519Key { verifying_key });
     }
 
     if let Some(encoded) = trimmed.strip_prefix("ed25519:") {
         let encoded = encoded.trim();
-        let bytes = if encoded.len() == 64 && encoded.bytes().all(|b| b.is_ascii_hexdigit()) {
-            hex::decode(encoded).context("decoding hex ed25519 public key")?
-        } else {
-            base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .context("decoding base64 ed25519 public key")?
-        };
-        let key_bytes: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("ed25519 public key must decode to exactly 32 bytes"))?;
         let verifying_key =
-            VerifyingKey::from_bytes(&key_bytes).context("parsing Ed25519 public key point")?;
+            if encoded.len() == 64 && encoded.bytes().all(|b| b.is_ascii_hexdigit()) {
+                aos_crypto::ed25519::parse_verifying_key_hex_ascii(encoded)
+                    .context("decoding hex ed25519 public key")?
+            } else {
+                aos_crypto::ed25519::parse_verifying_key_base64(encoded)
+                    .context("decoding base64 ed25519 public key")?
+            };
         return Ok(PinnedEd25519Key { verifying_key });
     }
 
@@ -497,26 +490,20 @@ fn parse_pinned_ed25519_key(raw: &str) -> Result<PinnedEd25519Key> {
 
 fn parse_ed25519_signature(bytes: &[u8]) -> Result<Signature> {
     if bytes.len() == 64 {
-        let raw: [u8; 64] = bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid 64-byte Ed25519 signature"))?;
-        return Ok(Signature::from_bytes(&raw));
+        return aos_crypto::ed25519::parse_signature_bytes(bytes)
+            .context("invalid 64-byte Ed25519 signature");
     }
 
     let text = std::str::from_utf8(bytes)
         .context("detached Ed25519 signature is neither 64 raw bytes nor UTF-8 text")?
         .trim();
-    let decoded = if text.len() == 128 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        hex::decode(text).context("decoding hex detached Ed25519 signature")?
+    if text.len() == 128 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        aos_crypto::ed25519::parse_signature_hex_ascii(text)
+            .context("decoding hex detached Ed25519 signature")
     } else {
-        base64::engine::general_purpose::STANDARD
-            .decode(text)
-            .context("decoding base64 detached Ed25519 signature")?
-    };
-    let raw: [u8; 64] = decoded
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("detached Ed25519 signature must decode to 64 bytes"))?;
-    Ok(Signature::from_bytes(&raw))
+        aos_crypto::ed25519::parse_signature_base64(text)
+            .context("decoding base64 detached Ed25519 signature")
+    }
 }
 
 // OpenPGP ASCII-armor dearmoring (RFC 4880 Section 6) and keyring resolution.

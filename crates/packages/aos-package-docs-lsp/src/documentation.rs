@@ -200,12 +200,7 @@ fn http_response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
 }
 
 fn html_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+    aos_core::text::escape_html(value)
 }
 
 fn write_bytes(bytes: &[u8], output: Option<&Path>) -> Result<()> {

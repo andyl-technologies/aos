@@ -285,7 +285,7 @@ async fn bearer_allows(
     else {
         return false;
     };
-    let Some(token) = value.strip_prefix("Bearer ") else {
+    let Some(token) = aos_core::net::extract_bearer_token(value) else {
         return false;
     };
     match svc.jwt_keys.verify(token) {

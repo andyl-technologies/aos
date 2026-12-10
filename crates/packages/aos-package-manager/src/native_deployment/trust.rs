@@ -260,10 +260,6 @@ pub(super) fn persist_receipt(directory: &Path, receipt: &ImageCatalogDocument) 
     );
     let bytes = serde_json::to_vec(receipt)?;
     let path = directory.join(format!("{}.json", Sha256Digest::of_bytes(&bytes).hex()));
-    let temporary = directory.join(format!(".receipt-{}", std::process::id()));
-    fs::write(&temporary, bytes)?;
-    fs::File::open(&temporary)?.sync_all()?;
-    fs::rename(&temporary, path)?;
-    fs::File::open(directory)?.sync_all()?;
+    aos_fs::write_atomic(&path, &bytes, aos_fs::AtomicWriteOptions::new().mode(0o600))?;
     Ok(())
 }
