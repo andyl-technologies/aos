@@ -651,79 +651,18 @@ fn OperationAction(
     }
 }
 
-fn prefixed_target(prefix: &str, id: &str) -> String {
-    if id.contains(':') {
-        id.to_string()
-    } else {
-        format!("{prefix}:{id}")
-    }
-}
-
 fn target_label(target: &aos_hub_api::OperationTarget) -> String {
-    use aos_hub_api::operation_target::Target;
-
-    match target.target.as_ref() {
-        Some(Target::RegistryId(id)) => prefixed_target("registry", id),
-        Some(Target::BinaryCacheId(id)) => prefixed_target("cache", id),
-        Some(Target::PlacementId(id)) => prefixed_target("placement", id),
-        Some(Target::DomainId(id)) => prefixed_target("domain", id),
-        Some(Target::NetworkPolicyId(id)) => prefixed_target("boundary", id),
-        Some(Target::EndpointId(id)) => prefixed_target("endpoint", id),
-        Some(Target::GatewayId(id)) => prefixed_target("gateway", id),
-        Some(Target::RouteId(id)) => prefixed_target("route", id),
-        Some(Target::PlacementPolicyId(id)) => prefixed_target("policy", id),
-        Some(Target::RetentionSubscriptionId(id)) => prefixed_target("retention", id),
-        Some(Target::PopulationTargetId(id)) => prefixed_target("population", id),
-        Some(Target::CacheGcGenerationId(id)) => prefixed_target("gc-generation", id),
-        Some(Target::BindingId(id)) => prefixed_target("storage-binding", id),
-        None => "unknown target".to_string(),
-    }
+    crate::console_models::operation_target_label(target)
 }
 
 fn generation_label(target: &aos_hub_api::OperationTarget) -> String {
-    match (target.generation_key, target.configuration_digest.as_str()) {
-        (0, "") => "current identity".to_string(),
-        (generation, "") => format!("generation {generation}"),
-        (generation, digest) => format!("generation {generation} · {}", short_digest(digest)),
-    }
+    crate::console_models::operation_generation_label(target)
 }
 
 fn humanize_kind(kind: &str) -> String {
     kind.replace('_', " ")
 }
 
-fn short_digest(digest: &str) -> &str {
-    digest.get(..12).unwrap_or(digest)
-}
-
 fn timestamp(value: i64) -> String {
     crate::components::format_timestamp(value, "Not recorded")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn target_labels_cover_the_closed_target_set() {
-        let target = aos_hub_api::OperationTarget {
-            role: "primary".to_string(),
-            target: Some(aos_hub_api::operation_target::Target::BinaryCacheId(
-                "cache:abc".to_string(),
-            )),
-            generation_key: 4,
-            configuration_digest: "0123456789abcdef".to_string(),
-        };
-        assert_eq!(target_label(&target), "cache:abc");
-        let bare_target = aos_hub_api::OperationTarget {
-            role: "primary".to_string(),
-            target: Some(aos_hub_api::operation_target::Target::BinaryCacheId(
-                "abc".to_string(),
-            )),
-            generation_key: 4,
-            configuration_digest: "0123456789abcdef".to_string(),
-        };
-        assert_eq!(target_label(&bare_target), "cache:abc");
-        assert_eq!(generation_label(&target), "generation 4 · 0123456789ab");
-    }
 }

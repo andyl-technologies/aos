@@ -16,6 +16,7 @@ use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
+use super::instance_oci_routes::InstanceOciRoutesSection;
 use super::organization_identity::OrganizationIdentityWorkflow;
 
 /// Renders instance-setting workflows and delegates unrelated pages onward.
@@ -123,7 +124,9 @@ fn InstanceOverview(
     settings: aos_hub_api::InstanceSettings,
     version: String,
 ) -> impl IntoView {
+    let can_manage_oci_routes = client.allows("iam.admin");
     let can_trigger_maintenance = client.allows("iam.admin") || client.allows("storage.manage");
+    let oci_client = client.clone();
     view! {
         <div class="workflow-stack">
             <section class="panel resource-panel">
@@ -154,6 +157,9 @@ fn InstanceOverview(
                     <a class="resource-card" href="/-/instance/topology-defaults"><div><span class="resource-kind">"Defaults"</span><h3>"Topology defaults"</h3><p>"Starting choices for future storage and delivery plans."</p></div></a>
                 </div>
             </section>
+            {can_manage_oci_routes.then(|| view! {
+                <InstanceOciRoutesSection client=oci_client/>
+            })}
             {can_trigger_maintenance.then(|| view! {
                 <InstanceMaintenance client=client/>
             })}

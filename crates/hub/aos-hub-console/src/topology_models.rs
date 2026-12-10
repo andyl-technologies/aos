@@ -908,6 +908,306 @@ fn parse_positive_generation(value: &str, field: &str) -> Result<i64, String> {
     }
 }
 
+/// Computes the label and positive state for an instance OCI route badge.
+#[must_use]
+pub(crate) fn instance_oci_route_ready_badge(
+    route: &aos_hub_api::InstanceOciRoute,
+) -> (&'static str, bool) {
+    let enabled = route.spec.as_ref().is_some_and(|spec| spec.enabled);
+    if !enabled {
+        ("disabled", false)
+    } else if route.ready {
+        ("ready", true)
+    } else {
+        ("not ready", false)
+    }
+}
+
+/// Validates and builds the delivery access policy allowed on an instance OCI route.
+///
+/// The control plane accepts only `public` and `hub-auth` policies on instance
+/// OCI routes.
+///
+/// # Errors
+///
+/// Returns an error if `kind` is neither `"public"` nor `"hub-auth"`.
+pub(crate) fn build_instance_oci_access_policy(
+    kind: &str,
+    hub_principals: &str,
+    hub_client_classes: &str,
+    hub_allow_anonymous_metadata: bool,
+) -> Result<aos_hub_api::DeliveryAccessPolicy, String> {
+    use aos_hub_api::delivery_access_policy::Policy;
+
+    let policy = match kind.trim() {
+        "public" => Policy::Public(true),
+        "hub-auth" => Policy::HubAuth(
+            crate::formatting::HubAuthDraft {
+                principals: hub_principals.to_string(),
+                client_classes: hub_client_classes.to_string(),
+                allow_anonymous_metadata: hub_allow_anonymous_metadata,
+            }
+            .into_policy(),
+        ),
+        _ => {
+            return Err(
+                "An instance OCI route access policy must be public or hub-auth".to_string(),
+            );
+        }
+    };
+    Ok(aos_hub_api::DeliveryAccessPolicy {
+        policy: Some(policy),
+    })
+}
+
+/// Builds a `PlanCreateInstanceOciRoute` request with empty `expected_resource_version`
+/// and `update_mask`.
+///
+/// # Errors
+///
+/// Returns an error when `stable_id` or `endpoint_id` is empty, or
+/// `endpoint_generation` is not a positive integer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_create_instance_oci_route_request(
+    stable_id: &str,
+    endpoint_id: &str,
+    endpoint_generation: &str,
+    access_policy: aos_hub_api::DeliveryAccessPolicy,
+    default_registry: &str,
+    enabled: bool,
+    bind_existing_reservation: bool,
+    idempotency_key: String,
+) -> Result<aos_hub_api::PlanInstanceOciRouteMutationRequest, String> {
+    let stable_id = stable_id.trim();
+    if stable_id.is_empty() {
+        return Err("Instance OCI route stable ID is required".to_string());
+    }
+    let endpoint_id = endpoint_id.trim();
+    if endpoint_id.is_empty() {
+        return Err("Endpoint ID is required".to_string());
+    }
+    let endpoint_generation =
+        parse_positive_generation(endpoint_generation, "Endpoint generation")?;
+    Ok(aos_hub_api::PlanInstanceOciRouteMutationRequest {
+        stable_id: stable_id.to_string(),
+        spec: Some(aos_hub_api::InstanceOciRouteSpec {
+            endpoint_id: endpoint_id.to_string(),
+            endpoint_generation,
+            access_policy: Some(access_policy),
+            default_registry: default_registry.trim().to_string(),
+            enabled,
+        }),
+        expected_resource_version: String::new(),
+        idempotency_key,
+        update_mask: Vec::new(),
+        bind_existing_reservation,
+    })
+}
+
+/// Builds a `PlanUpdateInstanceOciRoute` request with an explicit mutable field mask.
+///
+/// Only fields that actually differ from `current` are placed in `update_mask`.
+///
+/// # Errors
+///
+/// Returns an error when the route lacks a current `resource_version`,
+/// `endpoint_generation` is invalid, or no mutable fields changed.
+pub(crate) fn plan_update_instance_oci_route_request(
+    current: &aos_hub_api::InstanceOciRoute,
+    endpoint_generation: &str,
+    access_policy: aos_hub_api::DeliveryAccessPolicy,
+    default_registry: &str,
+    enabled: bool,
+    idempotency_key: String,
+) -> Result<aos_hub_api::PlanInstanceOciRouteMutationRequest, String> {
+    if current.resource_version.trim().is_empty() {
+        return Err("Instance OCI route resource version is missing".to_string());
+    }
+    let current_spec = current.spec.as_ref().cloned().unwrap_or_default();
+    let desired_generation = parse_positive_generation(endpoint_generation, "Endpoint generation")?;
+    let desired_default_registry = default_registry.trim().to_string();
+
+    let mut update_mask = Vec::new();
+    if desired_generation != current_spec.endpoint_generation {
+        update_mask.push("spec.endpoint_generation".to_string());
+    }
+    if Some(&access_policy) != current_spec.access_policy.as_ref() {
+        update_mask.push("spec.access_policy".to_string());
+    }
+    if desired_default_registry != current_spec.default_registry {
+        update_mask.push("spec.default_registry".to_string());
+    }
+    if enabled != current_spec.enabled {
+        update_mask.push("spec.enabled".to_string());
+    }
+    if update_mask.is_empty() {
+        return Err("No instance OCI route settings changed".to_string());
+    }
+
+    Ok(aos_hub_api::PlanInstanceOciRouteMutationRequest {
+        stable_id: current.stable_id.clone(),
+        spec: Some(aos_hub_api::InstanceOciRouteSpec {
+            endpoint_id: current_spec.endpoint_id,
+            endpoint_generation: desired_generation,
+            access_policy: Some(access_policy),
+            default_registry: desired_default_registry,
+            enabled,
+        }),
+        expected_resource_version: current.resource_version.clone(),
+        idempotency_key,
+        update_mask,
+        bind_existing_reservation: false,
+    })
+}
+
+/// Builds a `PlanDeleteInstanceOciRoute` request for a disabled instance OCI route.
+///
+/// # Errors
+///
+/// Returns an error when the route is still enabled or lacks a `resource_version`.
+pub(crate) fn plan_delete_instance_oci_route_request(
+    current: &aos_hub_api::InstanceOciRoute,
+    idempotency_key: String,
+) -> Result<aos_hub_api::PlanDeleteTopologyResourceRequest, String> {
+    if current.spec.as_ref().is_some_and(|spec| spec.enabled) {
+        return Err("Disable the instance OCI route before deleting it".to_string());
+    }
+    if current.resource_version.trim().is_empty() {
+        return Err("Instance OCI route resource version is missing".to_string());
+    }
+    Ok(aos_hub_api::PlanDeleteTopologyResourceRequest {
+        stable_id: current.stable_id.clone(),
+        expected_resource_version: Some(current.resource_version.clone()),
+        idempotency_key,
+    })
+}
+
+/// Builds a `PlanConvertRouteToInstanceOciRoute` request.
+///
+/// # Errors
+///
+/// Returns an error when `route_id` is empty or `expected_resource_version` is
+/// not a positive integer.
+pub(crate) fn plan_convert_route_to_instance_oci_route_request(
+    route_id: &str,
+    expected_resource_version: &str,
+    stable_id: &str,
+    idempotency_key: String,
+) -> Result<aos_hub_api::PlanConvertRouteToInstanceOciRouteRequest, String> {
+    let route_id = route_id.trim();
+    if route_id.is_empty() {
+        return Err("Registry OCI route ID is required".to_string());
+    }
+    let version = parse_positive_generation(expected_resource_version, "Route resource version")?;
+    Ok(aos_hub_api::PlanConvertRouteToInstanceOciRouteRequest {
+        route_id: route_id.to_string(),
+        expected_resource_version: version.to_string(),
+        stable_id: stable_id.trim().to_string(),
+        idempotency_key,
+    })
+}
+
+/// Derives default TLS provider and certificate references from a managed domain.
+#[must_use]
+pub(crate) fn domain_tls_defaults(domain: &aos_hub_api::Domain) -> (String, String) {
+    use aos_hub_api::certificate_configuration::Configuration;
+
+    match domain
+        .desired
+        .as_ref()
+        .and_then(|desired| desired.certificate_configuration.as_ref())
+        .and_then(|certificate| certificate.configuration.as_ref())
+    {
+        Some(Configuration::HubManaged(configuration)) => {
+            (configuration.issuer.clone(), domain.stable_id.clone())
+        }
+        Some(Configuration::External(configuration)) => (
+            "external".to_string(),
+            configuration.certificate_secret_ref.clone(),
+        ),
+        None => ("external".to_string(), domain.stable_id.clone()),
+    }
+}
+
+/// Formats the actual IP origin or a managed-domain reference without inventing a hostname.
+#[must_use]
+pub(crate) fn endpoint_identity(endpoint: &aos_hub_api::Endpoint) -> String {
+    let Some(host) = endpoint.host.as_ref().and_then(|value| value.host.as_ref()) else {
+        return "Unknown endpoint host".to_string();
+    };
+
+    match host {
+        aos_hub_api::endpoint_host::Host::DomainId(value) => {
+            format!("Managed domain {value}")
+        }
+        aos_hub_api::endpoint_host::Host::Ipv4(bytes) => {
+            let host = bytes
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(".");
+            format!("{}://{}:{}", endpoint.scheme, host, endpoint.effective_port)
+        }
+        aos_hub_api::endpoint_host::Host::Ipv6(bytes) => {
+            match <[u8; 16]>::try_from(bytes.as_slice()) {
+                Ok(bytes) => format!(
+                    "{}://[{}]:{}",
+                    endpoint.scheme,
+                    std::net::Ipv6Addr::from(bytes),
+                    endpoint.effective_port
+                ),
+                Err(_) => "Invalid IPv6 endpoint".to_string(),
+            }
+        }
+    }
+}
+
+/// Extracts human-facing display rows for a storage binding provider specification.
+#[must_use]
+pub(crate) fn storage_provider_details(
+    spec: &aos_hub_api::BindingSpec,
+) -> Option<Vec<(&'static str, String)>> {
+    use aos_hub_api::binding_spec::Provider;
+
+    let details = match spec.provider.as_ref()? {
+        Provider::LocalFilesystem(provider) => {
+            vec![("Root path", provider.root_path.clone())]
+        }
+        Provider::S3(provider) => object_storage_details(
+            provider.bucket.clone(),
+            provider.prefix.clone(),
+            provider.access_mode.clone(),
+        ),
+        Provider::R2(provider) => object_storage_details(
+            provider.bucket.clone(),
+            provider.prefix.clone(),
+            provider.access_mode.clone(),
+        ),
+        // The Worker runtime stores the physical R2 bucket name in this field.
+        // Calling it a deployment bucket prevents operators from mistaking it
+        // for the Worker's JavaScript binding identifier.
+        Provider::DeploymentR2(provider) => {
+            vec![("Runtime attachment", provider.bucket_binding.clone())]
+        }
+    };
+    Some(details)
+}
+
+fn object_storage_details(
+    bucket: String,
+    prefix: String,
+    access_mode: String,
+) -> Vec<(&'static str, String)> {
+    let mut details = vec![("Bucket", bucket)];
+    if !prefix.is_empty() {
+        details.push(("Object prefix", prefix));
+    }
+    if !access_mode.is_empty() {
+        details.push(("Access", access_mode));
+    }
+    details
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1451,6 +1751,206 @@ mod tests {
                 ))
             }),
             "/-/instance/domains"
+        );
+    }
+
+    #[test]
+    fn instance_oci_route_builders_enforce_backend_contract() {
+        let public = build_instance_oci_access_policy("public", "", "", false)
+            .expect("public access policy");
+        assert!(build_instance_oci_access_policy("private-network", "", "", false).is_err());
+
+        let create = plan_create_instance_oci_route_request(
+            " instance-oci:main ",
+            " ep:oci ",
+            "2",
+            public.clone(),
+            " acme/core ",
+            true,
+            true,
+            "k-create".to_string(),
+        )
+        .expect("create request");
+        assert_eq!(create.stable_id, "instance-oci:main");
+        assert!(create.expected_resource_version.is_empty());
+        assert!(create.update_mask.is_empty());
+        assert!(create.bind_existing_reservation);
+        let spec = create.spec.as_ref().expect("spec");
+        assert_eq!(spec.endpoint_id, "ep:oci");
+        assert_eq!(spec.endpoint_generation, 2);
+        assert_eq!(spec.default_registry, "acme/core");
+        assert!(spec.enabled);
+
+        assert!(
+            plan_create_instance_oci_route_request(
+                "",
+                "ep:oci",
+                "1",
+                public.clone(),
+                "",
+                true,
+                false,
+                "k".to_string()
+            )
+            .is_err()
+        );
+
+        let route = aos_hub_api::InstanceOciRoute {
+            stable_id: "instance-oci:main".to_string(),
+            spec: create.spec.clone(),
+            canonical_rendered_url: "https://oci.example.test".to_string(),
+            ready: true,
+            resource_version: "4".to_string(),
+            created_at: 10,
+            updated_at: 20,
+        };
+        assert_eq!(instance_oci_route_ready_badge(&route), ("ready", true));
+        assert!(plan_delete_instance_oci_route_request(&route, "k-del".to_string()).is_err());
+
+        assert!(
+            plan_update_instance_oci_route_request(
+                &route,
+                "2",
+                public.clone(),
+                "acme/core",
+                true,
+                "k-noop".to_string(),
+            )
+            .is_err()
+        );
+
+        let update = plan_update_instance_oci_route_request(
+            &route,
+            "3",
+            build_instance_oci_access_policy("hub-auth", "user:1", "oci", true)
+                .expect("hub-auth policy"),
+            "",
+            false,
+            "k-upd".to_string(),
+        )
+        .expect("update request");
+        assert_eq!(update.expected_resource_version, "4");
+        assert!(!update.bind_existing_reservation);
+        assert_eq!(
+            update.update_mask,
+            vec![
+                "spec.endpoint_generation",
+                "spec.access_policy",
+                "spec.default_registry",
+                "spec.enabled",
+            ]
+        );
+
+        let mut disabled = route;
+        disabled.spec.as_mut().expect("spec").enabled = false;
+        assert_eq!(
+            instance_oci_route_ready_badge(&disabled),
+            ("disabled", false)
+        );
+        let delete = plan_delete_instance_oci_route_request(&disabled, "k-del".to_string())
+            .expect("delete disabled route");
+        assert_eq!(delete.stable_id, "instance-oci:main");
+        assert_eq!(delete.expected_resource_version.as_deref(), Some("4"));
+
+        let convert = plan_convert_route_to_instance_oci_route_request(
+            " route:oci-root ",
+            "7",
+            " instance-oci:migrated ",
+            "k-conv".to_string(),
+        )
+        .expect("convert request");
+        assert_eq!(convert.route_id, "route:oci-root");
+        assert_eq!(convert.expected_resource_version, "7");
+        assert_eq!(convert.stable_id, "instance-oci:migrated");
+        assert!(
+            plan_convert_route_to_instance_oci_route_request(
+                "route:oci-root",
+                "0",
+                "",
+                "k".to_string()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn http_endpoint_revision_omits_tls_configuration() {
+        let revision = build_endpoint_revision(
+            "http",
+            "3",
+            "external",
+            "listener:cdn",
+            "ignored",
+            "ignored",
+            true,
+            "",
+        )
+        .expect("HTTP endpoint revision");
+        assert_eq!(revision.boundary_revision, 3);
+        assert!(revision.tls.is_none());
+    }
+
+    #[test]
+    fn https_endpoint_revision_requires_tls_identity() {
+        let error =
+            build_endpoint_revision("https", "1", "external", "listener:cdn", "", "", false, "")
+                .expect_err("missing HTTPS TLS identity must fail");
+        assert!(error.contains("TLS provider"));
+    }
+
+    #[test]
+    fn external_domain_supplies_endpoint_tls_defaults() {
+        let domain = aos_hub_api::Domain {
+            stable_id: "domain:cdn".to_string(),
+            desired: Some(aos_hub_api::DomainDesiredState {
+                certificate_configuration: Some(aos_hub_api::CertificateConfiguration {
+                    configuration: Some(
+                        aos_hub_api::certificate_configuration::Configuration::External(
+                            aos_hub_api::ExternalCertificateConfiguration {
+                                certificate_secret_ref: "secret:cdn-cert".to_string(),
+                            },
+                        ),
+                    ),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            domain_tls_defaults(&domain),
+            ("external".to_string(), "secret:cdn-cert".to_string())
+        );
+    }
+
+    #[test]
+    fn managed_domain_identity_is_not_rendered_as_a_hostname() {
+        let endpoint = aos_hub_api::Endpoint {
+            scheme: "https".to_string(),
+            effective_port: 443,
+            host: Some(aos_hub_api::EndpointHost {
+                host: Some(aos_hub_api::endpoint_host::Host::DomainId(
+                    "domain:cdn".to_string(),
+                )),
+            }),
+            ..Default::default()
+        };
+
+        assert_eq!(endpoint_identity(&endpoint), "Managed domain domain:cdn");
+    }
+
+    #[test]
+    fn deployment_binding_displays_runtime_attachment() {
+        let spec = aos_hub_api::BindingSpec {
+            name: "default".to_string(),
+            provider: Some(aos_hub_api::binding_spec::Provider::DeploymentR2(
+                aos_hub_api::DeploymentR2StorageProvider {
+                    bucket_binding: "REGISTRY_BUCKET".to_string(),
+                },
+            )),
+        };
+        assert_eq!(
+            storage_provider_details(&spec),
+            Some(vec![("Runtime attachment", "REGISTRY_BUCKET".to_string())])
         );
     }
 }

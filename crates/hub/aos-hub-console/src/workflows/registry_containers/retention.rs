@@ -181,20 +181,5 @@ fn RetentionEditor(
 }
 
 fn parse_u64(value: &str, label: &str) -> Result<u64, String> {
-    value
-        .trim()
-        .parse::<u64>()
-        .map_err(|_| format!("{label} must be a non-negative integer."))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn retention_numbers_reject_negative_or_non_numeric_values() {
-        assert_eq!(parse_u64("42", "Grace"), Ok(42));
-        assert!(parse_u64("-1", "Grace").is_err());
-        assert!(parse_u64("forever", "Grace").is_err());
-    }
+    crate::console_models::parse_non_negative_u64(value, label)
 }

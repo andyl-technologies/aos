@@ -363,21 +363,7 @@ fn RegistryEditor(
     </label><div class="form-actions"><button class="button" type="submit" disabled=move || busy.get()>"Review update"</button></div></form> }.into_any() } else { view! { <p class="muted">"You have read-only access to this registry."</p> }.into_any() }}{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</details></div> }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum LlmsMode {
-    Automatic,
-    Custom,
-}
-
-pub(super) fn llms_override(mode: LlmsMode, body: &str) -> Result<String, String> {
-    match mode {
-        LlmsMode::Automatic => Ok(String::new()),
-        LlmsMode::Custom if body.trim().is_empty() => {
-            Err("Enter a custom llms.txt body or select automatic generation".to_string())
-        }
-        LlmsMode::Custom => Ok(body.to_string()),
-    }
-}
+use crate::console_models::{LlmsMode, llms_override};
 
 #[component]
 pub(super) fn RegistryDanger(client: ApiClient, slug: String) -> impl IntoView {

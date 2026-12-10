@@ -1036,7 +1036,7 @@ fn StepStorageAndPlacement(
         promote_error.set(None);
         spawn_local(async move {
             match client
-                .call::<_, serde_json::Value>(
+                .call::<_, aos_hub_api::GetWriteAuthorityResponse>(
                     aos_hub_api::TOPOLOGY_SERVICE_PROMOTE_PLACEMENT_PATH,
                     &reviewed.topology_apply(),
                 )

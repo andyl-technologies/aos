@@ -677,43 +677,13 @@ fn IssuedToken(token: aos_hub_api::AccessTokenResponse) -> impl IntoView {
 }
 
 fn parse_permissions(value: &str) -> Result<Vec<String>, String> {
-    let mut permissions = value
-        .split(|character: char| character == ',' || character.is_whitespace())
-        .map(str::trim)
-        .filter(|permission| !permission.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    permissions.sort();
-    permissions.dedup();
-    if permissions.is_empty() {
-        return Err("At least one permission verb is required".to_string());
-    }
-    Ok(permissions)
+    crate::console_models::parse_permissions(value)
 }
 
 fn parse_ttl(value: &str) -> Result<i64, String> {
-    value
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .filter(|ttl| *ttl >= 0)
-        .ok_or_else(|| "Token lifetime must be a non-negative number".to_string())
+    crate::console_models::parse_ttl(value)
 }
 
 fn display_timestamp(value: i64, fallback: &str) -> String {
     crate::components::format_timestamp(value, fallback)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn permission_editor_canonicalizes_repeated_separators() {
-        assert_eq!(
-            parse_permissions("write, read\nwrite"),
-            Ok(vec!["read".to_string(), "write".to_string()])
-        );
-        assert!(parse_permissions(" , \n").is_err());
-    }
 }
