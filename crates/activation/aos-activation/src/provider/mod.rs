@@ -7,6 +7,7 @@
 //!
 //! - [`stdio`] implements [`NativeProvider`] and [`run_stdio_provider`] with
 //!   uniform bounded stdin/stdout framing and exit codes.
+//! - [`deadline`] implements [`Deadline`] for bounded monotonic timeout budgets.
 //! - [`lock`] implements [`StateDirLock`] using component-by-component
 //!   `O_NOFOLLOW` traversal, private `0o700` directory permissions, and `flock`.
 //! - [`process`] implements [`run_store_executable`] and
@@ -14,6 +15,7 @@
 //!   environments, process-group timeout termination, and concurrent bounded
 //!   output capture.
 
+pub mod deadline;
 pub mod lock;
 pub mod marker;
 pub mod process;
@@ -24,6 +26,8 @@ use serde::Deserialize;
 
 use crate::activation::Action;
 
+pub use crate::activation::Observation;
+pub use deadline::Deadline;
 pub use lock::{LockMode, StateDirLock};
 pub use marker::{JsonMarkerEncoding, JsonMarkerStore};
 pub use process::{
@@ -94,4 +98,34 @@ pub fn validate_purpose_action(purpose: &str, action: Action) -> Result<()> {
         "process action differs from invocation"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::Observation;
+
+    #[test]
+    fn observation_wire_json_matches_handler_protocol() {
+        let outputs = json!({"path": "/etc/example"});
+        let current = Observation::Current(outputs.clone());
+        assert_eq!(
+            current.to_wire_json(),
+            json!({"status": "current", "outputs": outputs})
+        );
+        assert_eq!(
+            current.into_wire_json(),
+            json!({"status": "current", "outputs": {"path": "/etc/example"}})
+        );
+        assert_eq!(Observation::Absent.to_wire_json(), json!({"status": "absent"}));
+        assert_eq!(
+            Observation::RetrySafe.to_wire_json(),
+            json!({"status": "retry-safe"})
+        );
+        assert_eq!(
+            Observation::Indeterminate.to_wire_json(),
+            json!({"status": "indeterminate"})
+        );
+    }
 }

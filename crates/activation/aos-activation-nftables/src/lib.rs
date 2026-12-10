@@ -8,16 +8,14 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
 use aos_activation::provider::{
-    JsonMarkerEncoding, JsonMarkerStore, LockMode, NativeProvider, StateDirLock,
-    run_command_bounded, validate_purpose_action,
+    Deadline, JsonMarkerEncoding, JsonMarkerStore, LockMode, NativeProvider, Observation,
+    StateDirLock, run_command_bounded, validate_purpose_action,
 };
 use aos_core::Sha256Digest;
 use serde::{Deserialize, Serialize};
@@ -122,7 +120,6 @@ impl NetworkRulesetProvider {
     /// # Errors
     /// Returns an error for invalid input, conflicting ownership, drift, malformed
     /// retained state, a concurrent invocation, or a failed nftables transaction.
-    #[allow(clippy::disallowed_methods)]
     pub fn handle(&self, purpose: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         let invocation: Invocation = serde_json::from_slice(bytes)?;
         validate_purpose_action(purpose, invocation.action)?;
@@ -139,12 +136,11 @@ impl NetworkRulesetProvider {
         let _lock = StateDirLock::acquire_with(&self.state_root, "lock", LockMode::NonBlocking)
             .context("locking the host ruleset")?;
 
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(invocation.effect.timeout_ms))
-            .context("nftables invocation deadline overflow")?;
+        let deadline = Deadline::from_timeout_ms(invocation.effect.timeout_ms)
+            .context("nftables invocation deadline")?;
         let marker = self.read_marker()?;
         let observed = self.observed_digest(deadline)?;
-        let status = classify_receipt(
+        let observation = classify_receipt(
             invocation.action,
             &invocation.id,
             &invocation.revision,
@@ -157,16 +153,13 @@ impl NetworkRulesetProvider {
         );
 
         let result = match purpose {
-            "observe" => {
-                if status == "current" {
-                    json!({"status": status, "outputs": outputs()})
-                } else {
-                    json!({"status": status})
-                }
-            }
+            "observe" => observation.into_wire_json(),
             "apply" => {
                 ensure!(
-                    matches!(status, "current" | "retry-safe"),
+                    matches!(
+                        observation,
+                        Observation::Current(_) | Observation::RetrySafe
+                    ),
                     "ruleset is unclaimed, conflicted, or drifted"
                 );
                 self.write_marker(&StateMarker {
@@ -186,14 +179,13 @@ impl NetworkRulesetProvider {
                 outputs()
             }
             "remove" => {
-                if status != "absent" {
+                if !matches!(observation, Observation::Absent) {
                     ensure!(
-                        status == "retry-safe",
+                        matches!(observation, Observation::RetrySafe),
                         "refusing to remove a conflicted or drifted table"
                     );
                     self.remove_table_if_present(deadline)?;
-                    fs::remove_file(self.state_root.join("claim.json"))?;
-                    fs::File::open(&self.state_root)?.sync_all()?;
+                    self.marker_store().remove("claim.json")?;
                 }
                 json!({})
             }
@@ -202,7 +194,7 @@ impl NetworkRulesetProvider {
         serde_json::to_vec(&result).context("encoding native ruleset result")
     }
 
-    fn apply(&self, desired: &RulesetRequest, deadline: Instant) -> Result<()> {
+    fn apply(&self, desired: &RulesetRequest, deadline: Deadline) -> Result<()> {
         let replacement = render_replacement(desired, self.table_exists(deadline)?);
         let output = self
             .run_nft(&["--file", "-"], Some(replacement.into_bytes()), deadline)
@@ -215,7 +207,7 @@ impl NetworkRulesetProvider {
         Ok(())
     }
 
-    fn observed_digest(&self, deadline: Instant) -> Result<Option<Sha256Digest>> {
+    fn observed_digest(&self, deadline: Deadline) -> Result<Option<Sha256Digest>> {
         if !self.table_exists(deadline)? {
             return Ok(None);
         }
@@ -239,7 +231,7 @@ impl NetworkRulesetProvider {
         )?))
     }
 
-    fn table_exists(&self, deadline: Instant) -> Result<bool> {
+    fn table_exists(&self, deadline: Deadline) -> Result<bool> {
         let output = self
             .run_nft(&["-j", "list", "tables"], None, deadline)
             .context("listing nftables tables")?;
@@ -262,7 +254,7 @@ impl NetworkRulesetProvider {
         }))
     }
 
-    fn remove_table_if_present(&self, deadline: Instant) -> Result<()> {
+    fn remove_table_if_present(&self, deadline: Deadline) -> Result<()> {
         if !self.table_exists(deadline)? {
             return Ok(());
         }
@@ -281,18 +273,15 @@ impl NetworkRulesetProvider {
         Ok(())
     }
 
-    #[allow(clippy::disallowed_methods)]
     fn run_nft(
         &self,
         args: &[&str],
         stdin_bytes: Option<Vec<u8>>,
-        deadline: Instant,
+        deadline: Deadline,
     ) -> Result<Output> {
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
+        let timeout_ms = deadline
+            .remaining_ms()
             .context("nftables command deadline expired")?;
-        let timeout_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
-        ensure!(timeout_ms > 0, "nftables command deadline expired");
 
         let mut command = Command::new(&self.nft);
         command.args(args);
@@ -335,33 +324,33 @@ fn classify_receipt(
     previous_revision: Option<&str>,
     marker: Option<&StateMarker>,
     observed: Option<Sha256Digest>,
-) -> &'static str {
+) -> Observation {
     let Some(marker) = marker else {
         return if observed.is_none() {
             if action == Action::Remove {
-                "absent"
+                Observation::Absent
             } else {
-                "retry-safe"
+                Observation::RetrySafe
             }
         } else {
-            "indeterminate"
+            Observation::Indeterminate
         };
     };
     let compatible_revision = marker.revision == revision
         || (action == Action::Apply && previous_revision == Some(marker.revision.as_str()));
     if marker.id != id || !compatible_revision {
-        return "indeterminate";
+        return Observation::Indeterminate;
     }
     if observed.is_none() {
-        return "retry-safe";
+        return Observation::RetrySafe;
     }
     if marker.observed_digest.is_none() || marker.observed_digest != observed {
-        return "indeterminate";
+        return Observation::Indeterminate;
     }
     if action == Action::Apply && marker.revision == revision {
-        "current"
+        Observation::Current(outputs())
     } else {
-        "retry-safe"
+        Observation::RetrySafe
     }
 }
 
@@ -567,7 +556,7 @@ mod tests {
                 Some(&marker),
                 Some(digest)
             ),
-            "current"
+            Observation::Current(outputs())
         );
         assert_eq!(
             classify_receipt(
@@ -578,7 +567,7 @@ mod tests {
                 Some(&marker),
                 Some(digest)
             ),
-            "retry-safe"
+            Observation::RetrySafe
         );
         assert_eq!(
             classify_receipt(
@@ -589,7 +578,7 @@ mod tests {
                 Some(&marker),
                 Some(digest)
             ),
-            "indeterminate"
+            Observation::Indeterminate
         );
         assert_eq!(
             classify_receipt(
@@ -600,11 +589,11 @@ mod tests {
                 Some(&marker),
                 Some(digest)
             ),
-            "indeterminate"
+            Observation::Indeterminate
         );
         assert_eq!(
             classify_receipt(Action::Apply, "owned", "old", None, None, Some(digest)),
-            "indeterminate"
+            Observation::Indeterminate
         );
         marker.observed_digest = None;
         assert_eq!(
@@ -616,20 +605,22 @@ mod tests {
                 Some(&marker),
                 Some(digest)
             ),
-            "indeterminate"
+            Observation::Indeterminate
         );
         assert_eq!(
             classify_receipt(Action::Remove, "owned", "old", None, Some(&marker), None),
-            "retry-safe"
+            Observation::RetrySafe
         );
         assert_eq!(
             classify_receipt(Action::Remove, "owned", "old", None, None, None),
-            "absent"
+            Observation::Absent
         );
     }
 
     #[test]
     fn marker_read_rejects_symlinks_and_write_uses_unique_temporaries() {
+        use std::fs;
+
         let dir = tempfile::tempdir().unwrap();
         let provider = NetworkRulesetProvider {
             nft: PathBuf::from("/nonexistent/nft"),
@@ -653,6 +644,8 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn run_nft_enforces_deadline_and_clears_environment() {
+        use std::time::{Duration, Instant};
+
         let find_bin = |name: &str| {
             std::env::var_os("PATH").and_then(|paths| {
                 std::env::split_paths(&paths)
@@ -669,7 +662,7 @@ mod tests {
             state_root: dir.path().to_path_buf(),
         };
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Deadline::from_timeout_ms(5_000).unwrap();
         let env_output = provider
             .run_nft(&["-c", "printf '%s' \"${HOME-}\""], None, deadline)
             .unwrap();
@@ -681,7 +674,7 @@ mod tests {
         );
 
         let started = Instant::now();
-        let short_deadline = Instant::now() + Duration::from_millis(100);
+        let short_deadline = Deadline::from_timeout_ms(100).unwrap();
         let script = format!("({} 30) & wait", sleep.display());
         assert!(
             provider

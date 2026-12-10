@@ -9,7 +9,7 @@ use std::path::{Component, Path};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
-use aos_activation::provider::validate_purpose_action;
+use aos_activation::provider::{Observation, validate_purpose_action};
 use aos_core::limits::JsonLimits;
 use serde::Deserialize;
 use serde_json::json;
@@ -49,13 +49,14 @@ pub fn handle(operation: &str, bytes: &[u8]) -> Result<Vec<u8>> {
                 Err(error) => return Err(error).context("inspecting boot storage directory"),
             };
             if operation == "observe" {
-                if invocation.action == Action::Remove {
-                    json!({"status": "absent"})
+                let observation = if invocation.action == Action::Remove {
+                    Observation::Absent
                 } else if ready {
-                    json!({"status": "current", "outputs": {"path": desired.path}})
+                    Observation::Current(json!({"path": desired.path}))
                 } else {
-                    json!({"status": "indeterminate"})
-                }
+                    Observation::Indeterminate
+                };
+                observation.into_wire_json()
             } else {
                 ensure!(
                     ready,

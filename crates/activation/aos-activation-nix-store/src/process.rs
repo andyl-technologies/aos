@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result, ensure};
-use aos_activation::provider::run_command_bounded;
+use aos_activation::provider::{Deadline, run_command_bounded};
 
 use crate::artifact::ArtifactStoreCommands;
-use crate::handler::{Executable, RegistrationRecord, StoreCommands, deadline, parse_registration, remaining};
+use crate::handler::{Executable, RegistrationRecord, StoreCommands, parse_registration};
 
 const MAX_COMMAND_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ARGUMENT_BYTES: usize = 96 * 1024;
@@ -33,18 +33,28 @@ impl StoreCommands for ProcessStoreCommands {
         expected: &BTreeMap<String, RegistrationRecord>,
         remaining_millis: u64,
     ) -> Result<bool> {
-        let deadline = deadline(remaining_millis)?;
+        let deadline = Deadline::from_timeout_ms(remaining_millis)?;
         for paths in argument_batches(expected.keys().map(String::as_str)) {
             let mut validity_arguments = vec!["--check-validity", "--print-invalid"];
             validity_arguments.extend(paths.iter().copied());
-            let invalid = run_command(executable, &validity_arguments, &[], remaining(deadline)?)?;
+            let invalid = run_command(
+                executable,
+                &validity_arguments,
+                &[],
+                deadline.remaining_ms()?,
+            )?;
             if !invalid.is_empty() {
                 return Ok(false);
             }
 
             let mut dump_arguments = vec!["--dump-db"];
             dump_arguments.extend(paths.iter().copied());
-            let current = run_command(executable, &dump_arguments, &[], remaining(deadline)?)?;
+            let current = run_command(
+                executable,
+                &dump_arguments,
+                &[],
+                deadline.remaining_ms()?,
+            )?;
             let current = parse_registration(&current)?;
             for path in paths {
                 if current.get(path) != expected.get(path) {

@@ -14,7 +14,8 @@ use std::process::Command;
 
 use aos_activation::activation::{Action, Invocation};
 use aos_activation::provider::{
-    ProviderLimits, run_command_bounded, run_stdio_provider, validate_purpose_action,
+    Observation as ProviderObservation, ProviderLimits, run_command_bounded, run_stdio_provider,
+    validate_purpose_action,
 };
 use aos_core::Sha256Digest;
 use serde::{Deserialize, Serialize};
@@ -188,27 +189,27 @@ fn invoke(invocation: &Invocation, operation: &str) -> Result<Value, KubernetesP
     let observation = observe("aos.kubernetes.objects/v1", &capability, &desired, &owner)?;
 
     if operation == "observe" {
-        let status = if observation
+        let observation = if observation
             .objects
             .values()
             .any(|object| object.state == "foreign")
         {
-            "indeterminate"
+            ProviderObservation::Indeterminate
         } else if invocation.action == Action::Remove
             && (observation.state == "absent" || observation.objects.is_empty())
         {
-            "absent"
+            ProviderObservation::Absent
         } else if invocation.action == Action::Apply
             && observation.state == "current"
             && receipt
                 .as_ref()
                 .is_some_and(|receipt| receipt.revision == invocation.revision)
         {
-            return Ok(serde_json::json!({"status":"current", "outputs": outputs(&capability)}));
+            ProviderObservation::Current(outputs(&capability))
         } else {
-            "retry-safe"
+            ProviderObservation::RetrySafe
         };
-        return Ok(serde_json::json!({"status":status}));
+        return Ok(observation.into_wire_json());
     }
 
     if operation == "apply" {

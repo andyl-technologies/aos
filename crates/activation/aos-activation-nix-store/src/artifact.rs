@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::{Deadline, Observation};
 use aos_artifact_evidence::{
     ArtifactClosureMemberInput, ArtifactReference, artifact_closure_identity,
     artifact_content_identity,
@@ -22,7 +23,6 @@ use aos_module_format::LocalKey;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::handler::remaining;
 use crate::process::ProcessStoreCommands;
 
 const MAX_CONTENT_BYTES: u64 = 1024 * 1024;
@@ -92,16 +92,17 @@ impl ContentArtifactProvider {
         if purpose == "apply" {
             return ready_outputs(&inspection);
         }
-        Ok(match (invocation.action, inspection) {
-            (_, Inspection::Absent) => json!({"status":"absent"}),
+        let observation = match (invocation.action, inspection) {
+            (_, Inspection::Absent) => Observation::Absent,
             (Action::Apply, Inspection::Ready(stored)) => {
-                json!({"status":"current","outputs":ready_outputs(&Inspection::Ready(stored))?})
+                Observation::Current(ready_outputs(&Inspection::Ready(stored))?)
             }
             (Action::Remove, Inspection::Ready(_)) | (_, Inspection::Drifted) => {
-                json!({"status":"retry-safe"})
+                Observation::RetrySafe
             }
-            (_, Inspection::Unknown) => json!({"status":"indeterminate"}),
-        })
+            (_, Inspection::Unknown) => Observation::Indeterminate,
+        };
+        Ok(observation.into_wire_json())
     }
 
     fn executable(&self) -> Result<PathBuf> {
@@ -216,11 +217,11 @@ impl ContentArtifactProvider {
             tempfile::NamedTempFile::new().context("creating private content-object input")?;
         source.as_file().write_all(content)?;
         source.as_file().sync_all()?;
-        let deadline = crate::handler::deadline(remaining_millis)?;
+        let deadline = Deadline::from_timeout_ms(remaining_millis)?;
         let store_path =
             self.commands
-                .add_fixed(executable, source.path(), remaining(deadline)?)?;
-        let stored = self.describe_artifact(executable, &store_path, remaining(deadline)?)?;
+                .add_fixed(executable, source.path(), deadline.remaining_ms()?)?;
+        let stored = self.describe_artifact(executable, &store_path, deadline.remaining_ms()?)?;
         ensure!(
             stored.content_sha256 == desired.content_sha256,
             "stored object differs from its exact native content input"
@@ -241,10 +242,10 @@ impl ContentArtifactProvider {
         remaining_millis: u64,
     ) -> Result<StoredArtifact> {
         validate_store_path(store_path, &self.store_directory)?;
-        let deadline = crate::handler::deadline(remaining_millis)?;
+        let deadline = Deadline::from_timeout_ms(remaining_millis)?;
         let references = self
             .commands
-            .references(executable, store_path, remaining(deadline)?)?;
+            .references(executable, store_path, deadline.remaining_ms()?)?;
         ensure!(
             references.is_empty(),
             "content-addressed flat object unexpectedly carries store references"
@@ -252,7 +253,7 @@ impl ContentArtifactProvider {
         let bytes = read_bounded_regular(store_path)?;
         let nar = self
             .commands
-            .dump(executable, store_path, remaining(deadline)?)?;
+            .dump(executable, store_path, deadline.remaining_ms()?)?;
         let nar_hash = Sha256Digest::of_bytes(&nar);
         let store_path_text = store_path
             .to_str()

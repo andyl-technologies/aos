@@ -1,9 +1,9 @@
 //! Bounded `systemd-repart`, `lsblk`, and `udevadm` execution helpers.
 
 use std::path::Path;
-use std::time::Instant;
 
 use anyhow::{Context as _, Result, ensure};
+use aos_activation::provider::Deadline;
 use aos_storage_layout::normalize_marker_uuid;
 use serde_json::Value;
 
@@ -11,19 +11,19 @@ use crate::process::{CommandDeadlineExpired, run_native};
 use crate::resolve_root_disk;
 
 use super::plan::RenderedTarget;
-use super::{Context, operation_deadline, remaining, run_success};
+use super::{Context, run_success};
 
 /// Checks a timed-out write without ever dispatching that write again.
 pub(super) fn apply_repart(
-    deadline: Instant,
+    deadline: Deadline,
     mut execute: impl FnMut(bool, bool, u64) -> Result<Value>,
 ) -> Result<()> {
     // A completed partition write can stall while notifying the kernel.
     // Only a deadline expiry permits the original bounded read-only check.
-    match execute(false, false, remaining(deadline)?.min(30_000)) {
+    match execute(false, false, deadline.remaining_ms()?.min(30_000)) {
         Ok(_) => Ok(()),
         Err(error) if error.is::<CommandDeadlineExpired>() => {
-            let observed = execute(true, true, remaining(deadline)?.min(15_000))?;
+            let observed = execute(true, true, deadline.remaining_ms()?.min(15_000))?;
             ensure!(
                 all_unchanged(&observed)?,
                 "timed-out repart layout is incomplete"
@@ -41,7 +41,7 @@ pub(super) fn run_repart(
     json_output: bool,
     remaining_millis: u64,
 ) -> Result<Value> {
-    let deadline = operation_deadline(remaining_millis)?;
+    let deadline = Deadline::from_timeout_ms(remaining_millis)?;
     let seed = inspect_value(
         &context.blkid,
         &["-p", "-s", "PTUUID", "-o", "value", "--"],
@@ -67,7 +67,7 @@ pub(super) fn run_repart(
     }
     arguments.push("--");
     arguments.push(&target.device);
-    let output = run_native(&context.systemd_repart, &arguments, remaining(deadline)?)?;
+    let output = run_native(&context.systemd_repart, &arguments, deadline.remaining_ms()?)?;
     ensure!(
         output.status.success(),
         "systemd-repart failed: {}",
@@ -93,20 +93,20 @@ pub(super) fn all_unchanged(value: &Value) -> Result<bool> {
         }))
 }
 
-pub(super) fn root_disk(lsblk: &Path, root_device: &str, deadline: Instant) -> Result<String> {
-    resolve_root_disk(lsblk, root_device, remaining(deadline)?.min(5_000))
+pub(super) fn root_disk(lsblk: &Path, root_device: &str, deadline: Deadline) -> Result<String> {
+    resolve_root_disk(lsblk, root_device, deadline.remaining_ms()?.min(5_000))
 }
 
 pub(super) fn inspect_value(
     executable: &Path,
     prefix: &[&str],
     path: &Path,
-    deadline: Instant,
+    deadline: Deadline,
 ) -> Result<String> {
     let path = path.to_string_lossy();
     let mut arguments = prefix.to_vec();
     arguments.push(&path);
-    let output = run_native(executable, &arguments, remaining(deadline)?.min(5_000))?;
+    let output = run_native(executable, &arguments, deadline.remaining_ms()?.min(5_000))?;
     ensure!(
         output.status.success(),
         "storage inspection failed: {}",

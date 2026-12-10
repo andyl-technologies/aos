@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
 use aos_activation::activation::{Action, Invocation};
-use aos_activation::provider::validate_purpose_action;
+use aos_activation::provider::{Observation, validate_purpose_action};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -73,9 +73,12 @@ pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         return Ok(serde_json::to_vec(&json!({}))?);
     }
     if action == "observe" && invocation.action == Action::Remove {
-        return Ok(serde_json::to_vec(
-            &json!({"status": if receipt.is_none() {"absent"} else {"retry-safe"}}),
-        )?);
+        let observation = if receipt.is_none() {
+            Observation::Absent
+        } else {
+            Observation::RetrySafe
+        };
+        return Ok(serde_json::to_vec(&observation.into_wire_json())?);
     }
 
     let source = fs::canonicalize(&input.source)
@@ -92,11 +95,12 @@ pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     );
     let outputs = json!({"path": input.source, "resource": invocation.id});
     if action == "observe" {
-        return Ok(serde_json::to_vec(&if current {
-            json!({"status":"current", "outputs": outputs})
+        let observation = if current {
+            Observation::Current(outputs)
         } else {
-            json!({"status":"retry-safe"})
-        })?);
+            Observation::RetrySafe
+        };
+        return Ok(serde_json::to_vec(&observation.into_wire_json())?);
     }
     if current {
         return Ok(serde_json::to_vec(&outputs)?);

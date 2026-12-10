@@ -4,12 +4,13 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
+use aos_activation::provider::Deadline;
 
 use super::repart::inspect_value;
-use super::{Context, Desired, SENTINEL_TYPE_GUID, label_path, monotonic_now, remaining};
+use super::{Context, Desired, SENTINEL_TYPE_GUID, label_path};
 
 pub(super) struct CheckedMarker {
     pub(super) device: PathBuf,
@@ -22,7 +23,7 @@ pub(super) fn checked_marker(
     context: &Context,
     device: &Path,
     disk: &str,
-    deadline: Instant,
+    deadline: Deadline,
     for_mutation: bool,
 ) -> Result<CheckedMarker> {
     let metadata = fs::metadata(device)?;
@@ -85,7 +86,7 @@ pub(super) fn publish_marker(
     marker: &CheckedMarker,
     disk: &str,
     label: &str,
-    deadline: Instant,
+    deadline: Deadline,
     mut execute: impl FnMut(&Path, &[&str], u64, &str) -> Result<()>,
 ) -> Result<()> {
     // The immutable root may already hold another partition on this disk.
@@ -100,7 +101,7 @@ pub(super) fn publish_marker(
             &marker.partition,
             label,
         ],
-        remaining(deadline)?.min(5_000),
+        deadline.remaining_ms()?.min(5_000),
         "relabeling provisioning marker",
     )?;
 
@@ -124,12 +125,12 @@ pub(super) fn publish_marker(
             "--",
             device,
         ],
-        remaining(deadline)?.min(5_000),
+        deadline.remaining_ms()?.min(5_000),
         "refreshing provisioning marker observation",
     )
 }
 
-pub(super) fn wait_for_label(label: &str, deadline: Instant) -> Result<PathBuf> {
+pub(super) fn wait_for_label(label: &str, deadline: Deadline) -> Result<PathBuf> {
     let path = label_path(label);
     let _ = writeln!(
         std::io::stderr(),
@@ -142,7 +143,7 @@ pub(super) fn wait_for_label(label: &str, deadline: Instant) -> Result<PathBuf> 
                 .with_context(|| format!("resolving provisioning label {label}"));
         }
         ensure!(
-            monotonic_now() < deadline,
+            !deadline.is_expired(),
             "provisioning marker did not materialize"
         );
         std::thread::sleep(Duration::from_millis(50));

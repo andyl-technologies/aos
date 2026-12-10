@@ -79,7 +79,7 @@ pub struct PreviousState {
 }
 
 /// Reports what an implementation can establish about a retained invocation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Observation {
     /// The requested state exists, with these checked results.
     Current(Value),
@@ -89,6 +89,50 @@ pub enum Observation {
     RetrySafe,
     /// Available evidence cannot establish a safe continuation.
     Indeterminate,
+}
+
+impl Observation {
+    /// Encodes this observation into the handler process wire JSON envelope.
+    ///
+    /// ```text
+    /// {"status": "current", "outputs": {...}}
+    /// {"status": "absent"}
+    /// {"status": "retry-safe"}
+    /// {"status": "indeterminate"}
+    /// ```
+    #[must_use]
+    pub fn to_wire_json(&self) -> Value {
+        match self {
+            Self::Current(outputs) => serde_json::json!({
+                "status": "current",
+                "outputs": outputs,
+            }),
+            Self::Absent => serde_json::json!({"status": "absent"}),
+            Self::RetrySafe => serde_json::json!({"status": "retry-safe"}),
+            Self::Indeterminate => serde_json::json!({"status": "indeterminate"}),
+        }
+    }
+
+    /// Consumes this observation and encodes it into the handler process wire JSON envelope.
+    ///
+    /// ```text
+    /// {"status": "current", "outputs": {...}}
+    /// {"status": "absent"}
+    /// {"status": "retry-safe"}
+    /// {"status": "indeterminate"}
+    /// ```
+    #[must_use]
+    pub fn into_wire_json(self) -> Value {
+        match self {
+            Self::Current(outputs) => serde_json::json!({
+                "status": "current",
+                "outputs": outputs,
+            }),
+            Self::Absent => serde_json::json!({"status": "absent"}),
+            Self::RetrySafe => serde_json::json!({"status": "retry-safe"}),
+            Self::Indeterminate => serde_json::json!({"status": "indeterminate"}),
+        }
+    }
 }
 
 /// Implements authenticated, bounded operations against the actual host.

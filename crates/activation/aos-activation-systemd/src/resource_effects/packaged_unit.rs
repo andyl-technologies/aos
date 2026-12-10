@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::Observation;
 use aos_systemd_client::PinnedSystemdManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -199,23 +200,19 @@ pub(super) async fn execute(invocation: &Invocation, action: &str) -> Result<Val
         );
     }
     if action == "observe" {
-        let status = match &previous {
-            None if invocation.action == Action::Remove => "absent",
+        let observation = match &previous {
+            None if invocation.action == Action::Remove => Observation::Absent,
             Some(owned_state)
                 if invocation.action == Action::Apply
                     && owned_state.complete
                     && owned_state.desired == desired
                     && check(owned_state)? =>
             {
-                "current"
+                Observation::Current(json!({"resource": desired.unit}))
             }
-            _ => "retry-safe",
+            _ => Observation::RetrySafe,
         };
-        return Ok(if status == "current" {
-            json!({"status":status,"outputs":{"resource":desired.unit}})
-        } else {
-            json!({"status":status})
-        });
+        return Ok(observation.into_wire_json());
     }
     let manager = PinnedSystemdManager::connect().await?;
     if action == "remove" {

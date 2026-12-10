@@ -1524,6 +1524,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-archive",
+ "aos-cli-ui",
  "aos-core",
  "aos-fs",
  "aos-hub-client",
@@ -1532,6 +1533,7 @@ dependencies = [
  "aos-sshsig",
  "aos-transfer",
  "base64 0.22.1",
+ "clap",
  "ed25519-dalek",
  "flate2",
  "futures-util",

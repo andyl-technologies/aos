@@ -21,27 +21,22 @@ pub async fn aos_main() {
     let cli = Cli::parse();
     let (progress, color) = maintenance_output_policy(&cli);
     let daemon_default = matches!(&cli.command, Commands::Serve { .. });
-    crate::logging::try_init(crate::logging::LogConfig::for_cli(
-        cli.verbose,
-        cli.quiet,
-        cli.json,
-        color,
-        daemon_default,
-    ));
     // Replay reserves stdout for exact transaction bytes, including on error.
     // Keep diagnostics on stderr even when global JSON output was requested.
     let native_replay = matches!(
         &cli.command,
         Commands::Ability { command } if matches!(command.as_ref(), AbilityCommand::Evaluate(_))
     );
-    let printer = printer(
+    let session = CliSession::init(
         cli.verbose,
         cli.quiet,
+        cli.json,
         cli.json && !native_replay,
         progress,
         color,
+        daemon_default,
     );
-    let exit_code = dispatch_aos(&cli, &printer).await;
+    let exit_code = dispatch_aos(&cli, session.printer()).await;
     process::exit(exit_code);
 }
 
@@ -351,77 +346,126 @@ fn maintenance_output_policy(cli: &Cli) -> (ProgressChoice, ColorChoice) {
     (cli.progress, cli.color)
 }
 
-/// Parses and runs the `apm` package-consumer CLI.
-pub async fn apm_main() {
-    install_panic_hook("apm");
-    let args = std::env::args_os().collect::<Vec<_>>();
-    if matches!(selected_package_surface(&args), Some(true)) {
-        exit_surface_error("apm", "internal package runtime command");
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PackageSurface {
+    Public,
+    RuntimeInternal,
+}
+
+impl PackageSurface {
+    const fn program_name(self) -> &'static str {
+        match self {
+            Self::Public => "apm",
+            Self::RuntimeInternal => "aos-package-runtime",
+        }
     }
 
-    let cli = ApmCli::parse_from(args);
-    if cli.command.is_runtime_internal() {
-        exit_surface_error("apm", "internal package runtime command");
-    }
-    let command = match &cli.command {
-        ApmCommand::Completions { shell } => {
-            commands::completions::apm_completions(*shell);
-            return;
+    const fn rejected_label(self) -> &'static str {
+        match self {
+            Self::Public => "internal package runtime command",
+            Self::RuntimeInternal => "public package-consumer command",
         }
-        ApmCommand::Package(command) => command,
-    };
-    crate::logging::try_init(crate::logging::LogConfig::for_cli(
-        cli.verbose,
-        cli.quiet,
-        cli.json,
-        cli.color,
-        false,
-    ));
-    let printer = printer(cli.verbose, cli.quiet, cli.json, cli.progress, cli.color);
-    let result = if let Some(result) =
-        aos_package_docs_lsp::try_run_package_command(command, &printer).await
-    {
-        result
-    } else {
-        aos_image_rollout::run_package_command(command, cli.dry_run, cli.yes, &printer).await
-    };
-    exit_with_result(result, &printer);
+    }
+
+    const fn expects_internal(self) -> bool {
+        matches!(self, Self::RuntimeInternal)
+    }
+}
+
+/// Initializes process logging and terminal printing for one CLI invocation.
+struct CliSession {
+    printer: Printer,
+}
+
+impl CliSession {
+    fn init(
+        verbose: u8,
+        quiet: bool,
+        log_json: bool,
+        printer_json: bool,
+        progress: ProgressChoice,
+        color: ColorChoice,
+        daemon_default: bool,
+    ) -> Self {
+        crate::logging::try_init(crate::logging::LogConfig::for_cli(
+            verbose,
+            quiet,
+            log_json,
+            color,
+            daemon_default,
+        ));
+        Self {
+            printer: printer(verbose, quiet, printer_json, progress, color),
+        }
+    }
+
+    fn printer(&self) -> &Printer {
+        &self.printer
+    }
+
+    fn exit(self, result: Result<()>) -> ! {
+        exit_with_result(result, &self.printer)
+    }
+}
+
+/// Parses and runs the `apm` package-consumer CLI.
+pub async fn apm_main() {
+    run_package_surface(PackageSurface::Public).await;
 }
 
 /// Parses and runs the private on-host package lifecycle helper.
 pub async fn package_runtime_main() {
-    install_panic_hook("aos-package-runtime");
+    run_package_surface(PackageSurface::RuntimeInternal).await;
+}
+
+/// Shared startup, boundary enforcement, and dispatch for `apm` and `aos-package-runtime`.
+async fn run_package_surface(surface: PackageSurface) {
+    install_panic_hook(surface.program_name());
     let mut args = std::env::args_os().collect::<Vec<_>>();
-    if let Some(program) = args.first_mut() {
+    if surface.expects_internal()
+        && let Some(program) = args.first_mut()
+    {
         *program = OsString::from("apm");
     }
-    if matches!(selected_package_surface(&args), Some(false)) {
-        exit_surface_error("aos-package-runtime", "public package-consumer command");
+    if selected_package_surface(&args)
+        .is_some_and(|internal| internal != surface.expects_internal())
+    {
+        exit_surface_error(surface.program_name(), surface.rejected_label());
     }
 
     let cli = ApmCli::parse_from(args);
-    if !cli.command.is_runtime_internal() {
-        exit_surface_error("aos-package-runtime", "public package-consumer command");
+    if cli.command.is_runtime_internal() != surface.expects_internal() {
+        exit_surface_error(surface.program_name(), surface.rejected_label());
     }
-    let ApmCommand::Package(command) = &cli.command else {
-        exit_surface_error("aos-package-runtime", "public package-consumer command");
+    let command = match &cli.command {
+        ApmCommand::Completions { shell } if !surface.expects_internal() => {
+            commands::completions::apm_completions(*shell);
+            return;
+        }
+        ApmCommand::Completions { .. } => {
+            exit_surface_error(surface.program_name(), surface.rejected_label());
+        }
+        ApmCommand::Package(command) => command,
     };
-    crate::logging::try_init(crate::logging::LogConfig::for_cli(
+
+    let session = CliSession::init(
         cli.verbose,
         cli.quiet,
         cli.json,
+        cli.json,
+        cli.progress,
         cli.color,
         false,
-    ));
-    let printer = printer(cli.verbose, cli.quiet, cli.json, cli.progress, cli.color);
+    );
     let result = if let Some(result) =
-        aos_package_docs_lsp::try_run_package_command(command, &printer).await
+        aos_package_docs_lsp::try_run_package_command(command, session.printer()).await
     {
         result
     } else {
-        aos_image_rollout::run_package_command(command, cli.dry_run, cli.yes, &printer).await
+        aos_image_rollout::run_package_command(command, cli.dry_run, cli.yes, session.printer())
+            .await
     };
-    exit_with_result(result, &printer);
+    session.exit(result);
 }
 
 /// Runs authenticated host metadata adoption or initrd receipt handoff.
@@ -465,18 +509,17 @@ pub async fn apr_main() {
         }
         AprCommand::Registry(command) => command,
     };
-    crate::logging::try_init(crate::logging::LogConfig::for_cli(
+    let session = CliSession::init(
         cli.verbose,
         cli.quiet,
         cli.json,
+        cli.json,
+        cli.progress,
         cli.color,
         false,
-    ));
-    let printer = printer(cli.verbose, cli.quiet, cli.json, cli.progress, cli.color);
-    exit_with_result(
-        run_apr(command, cli.system, cli.dry_run, &printer).await,
-        &printer,
     );
+    let result = run_apr(command, cli.system, cli.dry_run, session.printer()).await;
+    session.exit(result);
 }
 
 /// Dispatches an `apr` registry workspace or authoring command after applying
