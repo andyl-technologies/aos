@@ -342,6 +342,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-archive"
+version = "0.1.0"
+dependencies = [
+ "aos-core",
+ "aos-fs",
+ "flate2",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.18",
+ "xz2",
+ "zstd",
+]
+
+[[package]]
 name = "aos-artifact-evidence"
 version = "0.1.0"
 dependencies = [
@@ -381,6 +395,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-activation",
+ "aos-archive",
  "aos-boot-identity",
  "aos-boot-media",
  "aos-core",
@@ -1175,6 +1190,7 @@ name = "aos-nar"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-archive",
  "aos-core",
  "base64 0.22.1",
  "ed25519-dalek",
@@ -1207,6 +1223,7 @@ name = "aos-nix-cache"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-archive",
  "aos-core",
  "aos-fs",
  "aos-hub-api",
@@ -1248,6 +1265,7 @@ name = "aos-oci"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-archive",
  "aos-core",
  "aos-fs",
  "aos-http",
@@ -1348,6 +1366,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "aos-activation",
+ "aos-archive",
  "aos-cli-ui",
  "aos-core",
  "aos-deployment",
@@ -1504,6 +1523,7 @@ name = "aos-registry-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-archive",
  "aos-core",
  "aos-fs",
  "aos-hub-client",
@@ -1539,6 +1559,7 @@ name = "aos-registry-format"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aos-archive",
  "aos-core",
  "aos-oci-types",
  "aos-sshsig",

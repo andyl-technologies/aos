@@ -35,6 +35,7 @@ members = [
     "cli/aos-closure-analysis",
     "cli/aos-nix-docs",
 
+    "core/aos-archive",
     "core/aos-core",
     "core/aos-crypto",
     "core/aos-fs",
@@ -324,6 +325,7 @@ aos-linux-project-quota = { path = "linux/aos-linux-project-quota" }
 aos-linux-seccomp = { path = "linux/aos-linux-seccomp" }
 crucible-store-s3 = { path = "crucible/crucible-store-s3" }
 crucible-campaign = { path = "crucible/crucible-campaign" }
+aos-archive = { path = "core/aos-archive" }
 aos-core = { path = "core/aos-core" }
 aos-crypto = { path = "core/aos-crypto" }
 aos-fs = { path = "core/aos-fs" }

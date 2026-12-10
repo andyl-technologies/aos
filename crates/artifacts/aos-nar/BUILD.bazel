@@ -37,8 +37,8 @@ rust_library(
     ]) + select({
         "@platforms//cpu:wasm32": [],
         "//conditions:default": [
+            "//crates/core/aos-archive:aos_archive_zstd",
             "@aos_crates//:thiserror",
-            "@aos_crates//:zstd",
         ],
     }),
 )
@@ -48,6 +48,7 @@ rust_test(
     crate = ":aos_nar",
     deps = [
         "@aos_crates//:tempfile",
+        "@aos_crates//:zstd",
     ],
 )
 

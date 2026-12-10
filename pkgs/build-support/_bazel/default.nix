@@ -318,6 +318,7 @@
       "artifacts/aos-artifact-evidence"
       "artifacts/aos-nar"
       "artifacts/aos-oci-types"
+      "core/aos-archive"
       "core/aos-core"
       "core/aos-crypto"
       "core/aos-sshsig"

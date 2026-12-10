@@ -41,6 +41,7 @@ in rec {
     pname = "aos-bazel-rust-workspace-tests";
     workspace = rustWorkspace;
     targets = [
+      "//crates/core/aos-archive:aos_archive_test"
       "//crates/core/aos-core:aos_core_test"
       "//crates/core/aos-crypto:aos_crypto_test"
       "//crates/core/aos-proc:aos_proc_test"

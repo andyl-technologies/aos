@@ -161,7 +161,7 @@ the exception.
 
 ## Inventory
 
-The workspace has 125 member packages. Packages inherit the workspace
+The workspace has 126 member packages. Packages inherit the workspace
 `Apache-2.0` license unless the table lists another one.
 
 | Package | Directory | Responsibility |
@@ -194,6 +194,7 @@ The workspace has 125 member packages. Packages inherit the workspace
 | `aos-cli-ui` | [cli/aos-cli-ui](../../crates/cli/aos-cli-ui/Cargo.toml) | Terminal presentation, structured results, progress, and command hints |
 | `aos-closure-analysis` | [cli/aos-closure-analysis](../../crates/cli/aos-closure-analysis/Cargo.toml) | Image and closure profiler for AOS production artifacts |
 | `aos-nix-docs` | [cli/aos-nix-docs](../../crates/cli/aos-nix-docs/Cargo.toml) | Nix package and module documentation discovery and browsing |
+| `aos-archive` | [core/aos-archive](../../crates/core/aos-archive/Cargo.toml) | Feature-gated bounded streaming decompression codecs (WASM-safe base + `flate2`), deterministic tar builders, and safe tar extraction |
 | `aos-core` | [core/aos-core](../../crates/core/aos-core/Cargo.toml) | Portable primitives (`crypto`, `diagnostic`, `digest`, `encoding`, `fmt`, `identity`, `io`, `json`, `limits`, `net`, `nix_base32`, `retry`, `store_path`, `text`, `time`) |
 | `aos-crypto` | [core/aos-crypto](../../crates/core/aos-crypto/Cargo.toml) | Portable, wasm32-clean HMAC-SHA256 envelopes, strict Ed25519 parsing/verification, key specs, and CSPRNG nonces |
 | `aos-fs` | [core/aos-fs](../../crates/core/aos-fs/Cargo.toml) | Host-side durable I/O primitives (`atomic`, `lock`, `private`, `read`, `sqlite`, `tree`) |

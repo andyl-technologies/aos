@@ -15,9 +15,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Read;
 
 use anyhow::{Context, Result, bail};
+use aos_archive::{ArchiveError, Codec, DecodeLimits};
 use sha2::{Digest, Sha256};
 
 /// A SHA-256 git object id (64 hex characters).
@@ -200,17 +200,13 @@ pub fn decode_loose_with_limit(
     expected: Option<Oid>,
     limit: u64,
 ) -> Result<(ObjectKind, Vec<u8>)> {
-    // Read at most limit + 1 bytes: landing past the limit proves the
-    // stream inflates beyond the cap without materializing the rest.
-    let decoder = flate2::read::ZlibDecoder::new(compressed);
-    let mut raw = Vec::new();
-    decoder
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut raw)
-        .context("inflating loose object")?;
-    if raw.len() as u64 > limit {
-        bail!("loose object inflates past the {limit}-byte cap");
-    }
+    let raw = aos_archive::decompress_to_vec(compressed, Codec::Zlib, DecodeLimits::new(limit))
+        .map_err(|error| match error {
+            ArchiveError::ExceedsOutputLimit { limit } => {
+                anyhow::anyhow!("loose object inflates past the {limit}-byte cap")
+            }
+            other => anyhow::Error::new(other).context("inflating loose object"),
+        })?;
 
     let nul = raw
         .iter()
