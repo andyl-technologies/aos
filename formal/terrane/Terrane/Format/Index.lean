@@ -132,17 +132,32 @@ abbrev fileId (bytes : Bytes) : Digest :=
 theorem fileId_length (bytes : Bytes) : (fileId bytes).bytes.length = 32 :=
   Ident.fileId_length bytes
 
-/-- Two files with the same sealed-file id either have the same bytes or
-constructively exhibit a `Blake3Collision`. -/
-theorem fileId_injective {a b : Bytes} (same : fileId a = fileId b) :
-    a = b ∨ Blake3Collision :=
-  Ident.fileId_injective same
+/-- Under any injective hash function `h`, two files with the same
+`Ident.fileIdWith h` have identical bytes. -/
+theorem fileIdWith_injective {h : Bytes → Bytes} (inj : Blake3.HashInjective h) {a b : Bytes}
+    (same : Ident.fileIdWith h a = Ident.fileIdWith h b) : a = b :=
+  Ident.fileIdWith_injective inj same
 
-/-- A sealed-file id is distinct from every chunk, manifest, node, commit, pack,
-or token id, or constructively exhibits a `Blake3Collision`. -/
-theorem fileId_ne_id (kind : Kind) (file object : Bytes) :
-    fileId file ≠ Ident.id kind object ∨ Blake3Collision :=
-  Ident.fileId_ne_id kind file object
+/-- Under any injective hash function `h`, a sealed-file id is distinct from
+every chunk, manifest, node, commit, pack, or token id. -/
+theorem fileIdWith_ne_idWith {h : Bytes → Bytes} (inj : Blake3.HashInjective h)
+    (kind : Kind) (file object : Bytes) : Ident.fileIdWith h file ≠ Ident.idWith h kind object :=
+  Ident.fileIdWith_ne_idWith inj kind file object
+
+/-- Concrete pair-collision dichotomy: two files with the same sealed-file id
+either have equal bytes or their exact `Ident.filePreimage`s collide under
+`Blake3.hash256`. -/
+theorem fileId_eq_or_collides {a b : Bytes} (same : fileId a = fileId b) :
+    a = b ∨ Blake3.Collides Blake3.hash256 (Ident.filePreimage a) (Ident.filePreimage b) :=
+  Ident.fileId_eq_or_collides same
+
+/-- Concrete pair-collision dichotomy: a sealed-file id is distinct from every
+chunk, manifest, node, commit, pack, or token id unless their exact preimages
+collide under `Blake3.hash256`. -/
+theorem fileId_ne_id_or_collides (kind : Kind) (file object : Bytes) :
+    fileId file ≠ Ident.id kind object ∨
+      Blake3.Collides Blake3.hash256 (Ident.filePreimage file) (Ident.preimage kind object) :=
+  Ident.fileId_ne_id_or_collides kind file object
 
 /-! ## Entries -/
 

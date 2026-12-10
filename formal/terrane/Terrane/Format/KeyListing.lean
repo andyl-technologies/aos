@@ -423,7 +423,8 @@ theorem list_domain_catalog {key : CatalogKey} {d : Domain} (valid : key.valid =
 manifests and `_latest` hint. -/
 theorem list_manifests {key : CatalogKey} {d : Domain} (valid : key.valid = true)
     (named : domainValid d = true) :
-    manifestsPrefix d <+: key.render ↔ (∃ seq, key = .manifest d seq) ∨ key = .manifestLatest d := by
+    manifestsPrefix d <+: key.render ↔
+      (∃ epoch seq, key = .manifest d epoch seq) ∨ key = .manifestLatest d := by
   have hPre : manifestsPrefix d = listPrefix (domainParts d ++ [manifestsPart]) := rfl
   have clean : NoSlash (domainParts d ++ [manifestsPart]) :=
     (domainParts_noSlash named).append (.cons (by decide) .nil)
@@ -434,7 +435,7 @@ theorem list_manifests {key : CatalogKey} {d : Domain} (valid : key.valid = true
     obtain ⟨hd, hRel⟩ := domainParts_append_inj parts
     cases key <;> simp only [CatalogKey.domain] at hd <;> subst hd <;>
       simp only [CatalogKey.relParts, List.cons_append, List.nil_append, List.cons.injEq] at hRel
-    · exact .inl ⟨_, rfl⟩
+    · exact .inl ⟨_, _, rfl⟩
     · exact .inr rfl
     · exact absurd hRel.1 (by decide)
     · exact absurd hRel.1 (by decide)
@@ -443,8 +444,8 @@ theorem list_manifests {key : CatalogKey} {d : Domain} (valid : key.valid = true
     · exact absurd hRel.1 (by decide)
     · exact absurd hRel.1 (by decide)
     · exact absurd hRel.1 (by decide)
-  · rintro (⟨seq, rfl⟩ | rfl)
-    · exact ⟨[seqText seq ++ manifestSuffix], by simp,
+  · rintro (⟨epoch, seq, rfl⟩ | rfl)
+    · exact ⟨[seqText epoch ++ [0x2D] ++ seqText seq ++ manifestSuffix], by simp,
         by simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts]⟩
     · exact ⟨[latestPart], by simp,
         by simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts]⟩

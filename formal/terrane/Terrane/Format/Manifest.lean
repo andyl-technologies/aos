@@ -322,22 +322,37 @@ theorem manifest_encode_le_maxDecompressed {m : Content.Manifest} (ok : Represen
   have hOuter : (Cbor.head 4 2).length = 1 := rfl
   omega
 
-/-! ## The concrete file store -/
+/-! ## Parameterized and concrete file store -/
+
+/-- A file's stored form under an arbitrary `Hash`, the production chunker
+profile, and the manifest encoding. -/
+def storeWith (hash : Hash) (bytes : Bytes) : ContentRef × List Content.Object :=
+  Content.store Gear.profile hash codec bytes
+
+/-- Reads a file from a source of bodies under an arbitrary `Hash`, verifying
+everything fetched. -/
+def readWith (hash : Hash) (fetch : Content.Fetch) (ref : ContentRef) : Option Bytes :=
+  Content.read Gear.profile hash codec fetch ref
+
+/-- Reads `length` bytes of a file from `offset` under an arbitrary `Hash`,
+fetching only the chunks that overlap the range. -/
+def readRangeWith (hash : Hash) (fetch : Content.Fetch) (ref : ContentRef)
+    (offset length : Nat) : Option Bytes :=
+  Content.readRange Gear.profile hash codec fetch ref offset length
 
 /-- A file's stored form in a real store: its reference and the objects that
-must exist for it to be readable. This is `Content.store` with the real
-hash, the production chunker profile, and the manifest encoding. -/
+must exist for it to be readable. This is `storeWith Ident.id`. -/
 def store (bytes : Bytes) : ContentRef × List Content.Object :=
-  Content.store Gear.profile Ident.id codec bytes
+  storeWith Ident.id bytes
 
 /-- Reads a file from a source of bodies, verifying everything fetched. -/
 def read (fetch : Content.Fetch) (ref : ContentRef) : Option Bytes :=
-  Content.read Gear.profile Ident.id codec fetch ref
+  readWith Ident.id fetch ref
 
 /-- Reads `length` bytes of a file from `offset`, fetching only the chunks
 that overlap the range. -/
 def readRange (fetch : Content.Fetch) (ref : ContentRef) (offset length : Nat) : Option Bytes :=
-  Content.readRange Gear.profile Ident.id codec fetch ref offset length
+  readRangeWith Ident.id fetch ref offset length
 
 /-- The manifest encoding is lawful for the manifests it can hold. Every
 theorem of `Terrane.Content` therefore holds for the stored format, for
@@ -364,7 +379,7 @@ file of at most `maxFileSize` bytes fits within `Pack.maxDecompressed o.kind`. -
 theorem store_objects_fit_pack_limit {bytes : Bytes} (small : bytes.length ≤ maxFileSize) :
     ∀ o ∈ (store bytes).2, o.body.length ≤ Pack.maxDecompressed o.kind := by
   intro o ho
-  simp only [store, Content.store] at ho
+  simp only [store, storeWith, Content.store] at ho
   split at ho
   · next hInline =>
     simp only [List.mem_singleton] at ho
@@ -405,29 +420,40 @@ theorem read_length {fetch : Content.Fetch} {ref : ContentRef} {out : Bytes}
     simp only [Cbor.limit]
     omega
 
-private theorem ident_collisionFree_of_no_collision (hNo : ¬ Blake3Collision) :
-    CollisionFree Ident.id := fun _ _ _ _ same =>
-  (Ident.collisionFree same).elim id (fun hColl => absurd hColl hNo)
+/-- Reading what was stored under `hash` returns the bytes from any source that
+holds the objects `storeWith hash` wrote. -/
+theorem readWith_store {hash : Hash} {bytes : Bytes}
+    (ok : Gear.profile.min < bytes.length →
+      Representable (Content.Manifest.of hash (chunk Gear.profile bytes)))
+    {fetch : Content.Fetch} (holds : ∀ o ∈ (storeWith hash bytes).2, fetch o.id = some o.body) :
+    readWith hash fetch (storeWith hash bytes).1 = some bytes :=
+  Content.read_store Gear.profile Gear.profile_wellFormed hash lawful bytes holds ok
 
-/-- Files of at most `maxFileSize` bytes with equal references are equal, or
-a `Blake3Collision` exists. -/
-theorem store_ref_injective {a b : Bytes}
-    (smallA : a.length ≤ maxFileSize) (smallB : b.length ≤ maxFileSize)
-    (same : (store a).1 = (store b).1) : a = b ∨ Blake3Collision := by
-  by_cases hColl : Blake3Collision
-  · exact .inr hColl
-  · exact .inl (Content.store_ref_injective (ident_collisionFree_of_no_collision hColl)
-      lawful same (fits smallA) (fits smallB))
+/-- A reference that reads successfully under `hash` is the reference
+`storeWith hash` gives the bytes read. -/
+theorem readWith_canonical {hash : Hash} {fetch : Content.Fetch} {ref : ContentRef} {out : Bytes}
+    (h : readWith hash fetch ref = some out) : (storeWith hash out).1 = ref :=
+  Content.read_canonical lawful h
 
-/-- Reading a stored reference never returns wrong data without a BLAKE3
-collision: whatever the source answers for any identifier, the read returns
-the stored bytes, returns nothing, or a `Blake3Collision` exists. -/
-theorem read_sound {fetch : Content.Fetch} {bytes out : Bytes}
-    (small : bytes.length ≤ maxFileSize) (h : read fetch (store bytes).1 = some out) :
-    out = bytes ∨ Blake3Collision := by
-  by_cases hColl : Blake3Collision
-  · exact .inr hColl
-  · exact .inl (Content.read_sound (ident_collisionFree_of_no_collision hColl) lawful h (fits small))
+/-- Under any collision-free hash function `hash` (inhabited by
+`Store.plain_collisionFree`), equal references imply equal files. -/
+theorem storeWith_ref_injective {hash : Hash} (free : CollisionFree hash) {a b : Bytes}
+    (okA : Gear.profile.min < a.length →
+      Representable (Content.Manifest.of hash (chunk Gear.profile a)))
+    (okB : Gear.profile.min < b.length →
+      Representable (Content.Manifest.of hash (chunk Gear.profile b)))
+    (same : (storeWith hash a).1 = (storeWith hash b).1) : a = b :=
+  Content.store_ref_injective free lawful same okA okB
+
+/-- Under any collision-free hash function `hash`, reading a stored reference
+never returns wrong data: whatever the source answers for any identifier, the
+read returns the stored bytes or nothing. -/
+theorem readWith_sound {hash : Hash} (free : CollisionFree hash) {fetch : Content.Fetch}
+    {bytes out : Bytes}
+    (ok : Gear.profile.min < bytes.length →
+      Representable (Content.Manifest.of hash (chunk Gear.profile bytes)))
+    (h : readWith hash fetch (storeWith hash bytes).1 = some out) : out = bytes :=
+  Content.read_sound free lawful h ok
 
 /-- Any canonical CBOR manifest payload whose chunk array has more than
 `maxChunks` entries fails `decode` (returns `none`). -/
@@ -447,16 +473,16 @@ theorem decode_encode_rejects_over_maxChunks (size : Nat) (chunks : List (Digest
   decode_rejects_over_maxChunks (Cbor.decode_encode (layout.toValue ⟨size, chunks⟩) wf)
     (by simp [over])
 
-/-- A ranged read of a stored reference never returns wrong data without a
-BLAKE3 collision: it returns the matching slice of the stored bytes, returns
-nothing, or a `Blake3Collision` exists. -/
-theorem readRange_sound {fetch : Content.Fetch}
-    {bytes out : Bytes} {offset length : Nat} (small : bytes.length ≤ maxFileSize)
-    (h : readRange fetch (store bytes).1 offset length = some out) :
-    out = slice offset length bytes ∨ Blake3Collision := by
-  by_cases hColl : Blake3Collision
-  · exact .inr hColl
-  · exact .inl (Content.readRange_sound (ident_collisionFree_of_no_collision hColl) lawful h (fits small))
+/-- Under any collision-free hash function `hash`, a ranged read of a stored
+reference never returns wrong data: it returns the matching slice of the stored
+bytes or nothing. -/
+theorem readRangeWith_sound {hash : Hash} (free : CollisionFree hash) {fetch : Content.Fetch}
+    {bytes out : Bytes} {offset length : Nat}
+    (ok : Gear.profile.min < bytes.length →
+      Representable (Content.Manifest.of hash (chunk Gear.profile bytes)))
+    (h : readRangeWith hash fetch (storeWith hash bytes).1 offset length = some out) :
+    out = slice offset length bytes :=
+  Content.readRange_sound free lawful h ok
 
 end Manifest
 

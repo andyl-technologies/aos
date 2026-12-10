@@ -1845,10 +1845,19 @@ def multimapRootDomain : Bytes := ascii "terrane-multimap-root-v1"
 
 theorem multimapRootDomain_no_zero : (0 : UInt8) ∉ multimapRootDomain := by decide
 
+/-- Domain-separated preimage committed by `multimapRoot`. -/
+def multimapRootPreimage (m : Multimap) : Bytes :=
+  multimapRootDomain ++ 0x00 :: Cbor.encode (.array (m.map recordLayout.toValue))
+
+/-- Canonical commitment over a `Multimap` under an arbitrary byte-string hash
+function `h`. -/
+def multimapRootWith (h : Bytes → Bytes) (m : Multimap) : Digest :=
+  ⟨h (multimapRootPreimage m)⟩
+
 /-- Canonical BLAKE3 Merkle commitment over a `Multimap`, replacing any
 unconstrained `l1Root` oracle across all catalog read/verify entrypoints. -/
 def multimapRoot (m : Multimap) : Digest :=
-  ⟨Blake3.hash256 (multimapRootDomain ++ 0x00 :: Cbor.encode (.array (m.map recordLayout.toValue)))⟩
+  multimapRootWith Blake3.hash256 m
 
 private theorem map_recordLayout_wf {m : Multimap} (hLen : m.length < Cbor.limit)
     (hValid : ∀ r ∈ m, recordLayout.Valid r) :
@@ -1903,29 +1912,36 @@ theorem isValid_iff {m : Multimap} :
     isValid m = true ↔ m.length < Cbor.limit ∧ ∀ r ∈ m, recordLayout.Valid r := by
   simp [isValid, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, recordValid_iff]
 
-/-- **Constructive Collision Extractor for `multimapRoot`:**
-Two valid multimaps producing the same `multimapRoot` are either IDENTICAL or
-constructively exhibit a `Blake3Collision` — an attacker cannot substitute a
-forged L1 multimap under a signed `Manifest.treeRoot` without breaking BLAKE3! -/
-theorem multimapRoot_injective {a b : Multimap}
-    (haLen : a.length < Cbor.limit) (hbLen : b.length < Cbor.limit)
+/-- Under any injective hash function `h`, two valid multimaps producing the same
+`multimapRootWith h` are strictly identical. -/
+theorem multimapRootWith_injective {h : Bytes → Bytes} (inj : Blake3.HashInjective h)
+    {a b : Multimap} (haLen : a.length < Cbor.limit) (hbLen : b.length < Cbor.limit)
     (va : ∀ r ∈ a, recordLayout.Valid r) (vb : ∀ r ∈ b, recordLayout.Valid r)
-    (same : multimapRoot a = multimapRoot b) : a = b ∨ Blake3Collision := by
-  unfold multimapRoot at same
-  rcases Blake3.eq_or_collision (Digest.mk.inj same) with hPre | hColl
-  · obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective
-      multimapRootDomain_no_zero multimapRootDomain_no_zero hPre
-    have hVal := Cbor.encode_injective (map_recordLayout_wf haLen va) (map_recordLayout_wf hbLen vb) hEnc
-    exact .inl (map_recordLayout_inj va vb (Cbor.Value.array.inj hVal))
-  · exact .inr hColl
+    (same : multimapRootWith h a = multimapRootWith h b) : a = b := by
+  have hPre := inj (Digest.mk.inj same)
+  obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective
+    multimapRootDomain_no_zero multimapRootDomain_no_zero hPre
+  have hVal := Cbor.encode_injective (map_recordLayout_wf haLen va) (map_recordLayout_wf hbLen vb) hEnc
+  exact map_recordLayout_inj va vb (Cbor.Value.array.inj hVal)
 
-/-- Direct corollary of `multimapRoot_injective` discharged by executable `isValid`. -/
-theorem multimapRoot_injective_of_isValid {a b : Multimap}
-    (va : isValid a = true) (vb : isValid b = true)
-    (same : multimapRoot a = multimapRoot b) : a = b ∨ Blake3Collision := by
+/-- Direct corollary of `multimapRootWith_injective` discharged by executable `isValid`. -/
+theorem multimapRootWith_injective_of_isValid {h : Bytes → Bytes} (inj : Blake3.HashInjective h)
+    {a b : Multimap} (va : isValid a = true) (vb : isValid b = true)
+    (same : multimapRootWith h a = multimapRootWith h b) : a = b := by
   have ⟨haLen, haRecs⟩ := isValid_iff.mp va
   have ⟨hbLen, hbRecs⟩ := isValid_iff.mp vb
-  exact multimapRoot_injective haLen hbLen haRecs hbRecs same
+  exact multimapRootWith_injective inj haLen hbLen haRecs hbRecs same
+
+/-- Concrete pair-collision dichotomy for `multimapRoot`: two `isValid`
+multimaps with equal BLAKE3 root are identical unless their exact
+`multimapRootPreimage`s collide under `Blake3.hash256`. -/
+theorem multimapRoot_eq_or_collides {a b : Multimap}
+    (va : isValid a = true) (vb : isValid b = true)
+    (same : multimapRoot a = multimapRoot b) :
+    a = b ∨ Blake3.Collides Blake3.hash256 (multimapRootPreimage a) (multimapRootPreimage b) := by
+  by_cases hPre : multimapRootPreimage a = multimapRootPreimage b
+  · exact .inl (multimapRootWith_injective_of_isValid Blake3.hashInjective_id va vb (congrArg Digest.mk hPre))
+  · exact .inr ⟨hPre, congrArg Digest.bytes same⟩
 
 /-- Concrete canonical CBOR `Format.Layout` for `PackLocation`:
 - `.main domain packId nonce`: `[0, domain, packId(32B), nonce(16B)]`

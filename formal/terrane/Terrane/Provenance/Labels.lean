@@ -31,7 +31,7 @@ trust scopes** (`TrustScope`):
   authority block an issuer actually signed (no writer, attenuation block, or
   endorser can forge an `origin.*` label).
 * `endorsementPreimage_injective` & `endorsement_digest_bound`: under
-  `Ed25519Strict.binding`, a signature minted for `(domain₁, ns₁, key₁,
+  `Format.Commit.Scheme.Binding`, a signature minted for `(domain₁, ns₁, key₁,
   contentId₁)` CANNOT verify for any different `contentId₂ ≠ contentId₁` or
   different domain!
 * `quorum_requires_distinct_signers`: a $t$-of-$n$ quorum rule emits an
@@ -86,23 +86,23 @@ theorem trust_scopes_disjoint {a b : ScopedLabel} (diff : a.scope ≠ b.scope) :
 
 /-- Derives `origin.*` labels strictly from the issuer-signed root claims of a
 cryptographically validated `Wal.PulledSegment` (`Wal.validateSegment`)
-containing `entry` in `(expectedStoreId, domain)`. Never trusts an
+containing `entry` in `(expectedCatalogId, domain)`. Never trusts an
 unauthenticated boolean flag! -/
 def deriveOriginLabels (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
-    (issuers : List Authz.Key) (budget : Wal.Budget) (expectedStoreId : Bytes) (domain : Domain)
+    (issuers : List Authz.Key) (budget : Wal.Budget) (expectedCatalogId : Bytes) (domain : Domain)
     (epochs : Domain → Path → Nat) (ps : Wal.PulledSegment) (entry : Wal.WalEntry) :
     List ScopedLabel :=
-  if Wal.validateSegment sigScheme authScheme issuers budget expectedStoreId domain epochs ps &&
+  if Wal.validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps &&
      decide (entry ∈ ps.segment.entries) then
     ps.segment.header.token.root.claims.map fun kv => ⟨.origin, kv.1, kv.2⟩
   else []
 
 /-- Immutable target bound by a positive endorsement (zero-copy promotion).
-Structurally requires `storeId` (16B from `STORE`), `domain`, and
+Structurally requires `catalogId` (16B from `STORE`), `domain`, and
 `contentId : Digest`, preventing cross-store replay, cross-domain replay, and
 endorsements over bare mutable `(ns, key)`. -/
 structure DigestTarget where
-  storeId : Bytes
+  catalogId : Bytes
   domain : Domain
   ns : Bytes
   key : Bytes
@@ -127,7 +127,7 @@ structure Endorsement where
 /-- Canonical CBOR encoding of an endorsement's signed payload. -/
 def endorsementValue (e : Endorsement) : Cbor.Value :=
   .array [
-    .bytes e.target.storeId,
+    .bytes e.target.catalogId,
     Format.Token.domainValue e.target.domain,
     .bytes e.target.ns,
     .bytes e.target.key,
@@ -150,11 +150,11 @@ def endorsementPreimage (e : Endorsement) : Bytes :=
 theorem endorsementDomain_no_zero : (0 : UInt8) ∉ endorsementDomain := by decide
 
 /-- Well-formedness of an endorsement's signed payload (for CBOR `< Cbor.limit`
-injectivity, 16B `storeId`, valid UTF-8 `0x00`-free labels, 32B digests, and
+injectivity, 16B `catalogId`, valid UTF-8 `0x00`-free labels, 32B digests, and
 strict Ed25519 sizing). -/
 def Endorsement.wellFormed (e : Endorsement) : Bool :=
   (endorsementValue e).wellFormed &&
-    (e.target.storeId.length == Wal.storeIdBytes) &&
+    (e.target.catalogId.length == Wal.catalogIdBytes) &&
     Format.Token.domainValid e.target.domain &&
     Wal.validCatalogNamespace e.target.ns &&
     validUtf8Name e.labelKey &&
@@ -280,13 +280,13 @@ cryptographic `Wal.validateSegment`, `endorsed.*` from digest-bound quorum
 endorsements derived strictly from `(domain, entry, closureDigest)`, and
 `local.*` from reader policy). -/
 def effectiveLabels (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
-    (issuers : List Authz.Key) (budget : Wal.Budget) (expectedStoreId : Bytes) (domain : Domain)
+    (issuers : List Authz.Key) (budget : Wal.Budget) (expectedCatalogId : Bytes) (domain : Domain)
     (epochs : Domain → Path → Nat) (now : Nat)
     (policies : List QuorumPolicy) (localLabels : List (Bytes × Bytes))
     (ps : Wal.PulledSegment) (entry : Wal.WalEntry)
     (closureDigest : Option Digest) (endorsements : List Endorsement) : List ScopedLabel :=
-  let target : DigestTarget := ⟨expectedStoreId, domain, entry.ns, entry.key, entry.contentId, closureDigest⟩
-  deriveOriginLabels sigScheme authScheme issuers budget expectedStoreId domain epochs ps entry ++
+  let target : DigestTarget := ⟨expectedCatalogId, domain, entry.ns, entry.key, entry.contentId, closureDigest⟩
+  deriveOriginLabels sigScheme authScheme issuers budget expectedCatalogId domain epochs ps entry ++
     deriveEndorsedLabels sigScheme now policies target endorsements ++
     localLabels.map fun kv => ⟨.localPolicy, kv.1, kv.2⟩
 
@@ -303,17 +303,17 @@ theorem origin_only_from_issuer_root
     (unforgeable : ∀ key ∈ issuers, ∀ message signature,
       authScheme.verify key message signature = true →
         ∃ block, issued block ∧ formed (.root block) ∧ message = authScheme.encode (.root block))
-    {budget : Wal.Budget} {expectedStoreId : Bytes} {domain : Domain}
+    {budget : Wal.Budget} {expectedCatalogId : Bytes} {domain : Domain}
     {epochs : Domain → Path → Nat} {now : Nat}
     {policies : List QuorumPolicy} {localLabels : List (Bytes × Bytes)}
     {ps : Wal.PulledSegment} {entry : Wal.WalEntry}
     (rootFormed : formed (.root ps.segment.header.token.root))
     {closureDigest : Option Digest} {endorsements : List Endorsement} {k v : Bytes}
     (mem : ScopedLabel.mk .origin k v ∈
-      effectiveLabels sigScheme authScheme issuers budget expectedStoreId domain epochs now policies
+      effectiveLabels sigScheme authScheme issuers budget expectedCatalogId domain epochs now policies
         localLabels ps entry closureDigest endorsements) :
     issued ps.segment.header.token.root ∧
-      Wal.validateSegment sigScheme authScheme issuers budget expectedStoreId domain epochs ps = true ∧
+      Wal.validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps = true ∧
       entry ∈ ps.segment.entries ∧
       (k, v) ∈ ps.segment.header.token.root.claims := by
   simp only [effectiveLabels, List.mem_append, List.mem_map] at mem
@@ -341,18 +341,18 @@ theorem origin_only_from_issuer_root
   · cases hLoc
 
 /-- **Cryptographic Digest Binding of Endorsements:**
-Under `Ed25519Strict.binding`, a signature created by `endorser` over a
+Under `Format.Commit.Scheme.Binding`, a signature created by `endorser` over a
 well-formed endorsement `e₁` targeting `(domain₁, ns₁, key₁, contentId₁)`
 CANNOT verify for ANY well-formed endorsement `e₂` with a different
 `contentId₂ ≠ contentId₁` (or different `domain`, `ns`, `key`, or `closureDigest`). -/
 theorem endorsement_digest_bound {sigScheme : Format.Commit.Scheme}
-    (strict : sigScheme.Ed25519Strict) {e₁ e₂ : Endorsement}
+    (binding : sigScheme.Binding) {e₁ e₂ : Endorsement}
     (w₁ : e₁.wellFormed = true) (w₂ : e₂.wellFormed = true)
     (v₁ : sigScheme.verify e₁.endorser (endorsementPreimage e₁) e₁.signature = true)
     (v₂ : sigScheme.verify e₁.endorser (endorsementPreimage e₂) e₁.signature = true) :
     e₁.target = e₂.target ∧ e₁.labelKey = e₂.labelKey ∧ e₁.labelValue = e₂.labelValue ∧
       e₁.expiresAt = e₂.expiresAt := by
-  have hPre := strict.binding e₁.endorser _ _ e₁.signature v₁ v₂
+  have hPre := binding e₁.endorser _ _ e₁.signature v₁ v₂
   have hInj := endorsementPreimage_injective w₁ w₂ hPre
   exact ⟨hInj.1, hInj.2.1, hInj.2.2.1, hInj.2.2.2.1⟩
 
@@ -446,7 +446,7 @@ def endorsementLayout : Format.Layout Endorsement where
   fromValue
     | .array [.array [.bytes sid, domV, .bytes ns, .bytes key, cidV, closV, .bytes lk, .bytes lv,
         expV, .bytes endorser], .bytes sig] =>
-      if sid.length == Wal.storeIdBytes then
+      if sid.length == Wal.catalogIdBytes then
         match Format.Token.domainOf domV, Format.readDigest cidV,
             readOptDigest closV, readOptNat expV with
         | some dom, some cid, some clos, some exp =>

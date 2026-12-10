@@ -29,18 +29,20 @@ open Terrane.Ident (ascii hexEncode)
 
 private def utf8 (s : String) : Bytes := s.toUTF8.toList
 
-/-- Reads an optional typed field from a JSON object, returning `default` ONLY
-when the key is absent and failing closed with `Except.error` on any JSON type
-mismatch. -/
-private def optFieldAs? {α : Type} [FromJson α] (j : Json) (key : String) (default : α) : Except String α :=
+/-- Reads an optional typed field from a JSON object, failing closed on non-object
+JSON inputs and returning `default` ONLY when the key is absent (and failing closed
+with `Except.error` on any JSON type mismatch). -/
+private def optFieldAs? {α : Type} [FromJson α] (j : Json) (key : String) (default : α) : Except String α := do
+  let _ ← j.getObj?
   match j.getObjVal? key with
   | .error _ => pure default
   | .ok val => fromJson? val
 
-/-- Reads an optional typed field from a JSON object as `Option α`, returning
-`none` ONLY when the key is absent or `null` and failing closed with
-`Except.error` on any JSON type mismatch. -/
-private def optField? {α : Type} [FromJson α] (j : Json) (key : String) : Except String (Option α) :=
+/-- Reads an optional typed field from a JSON object as `Option α`, failing closed
+on non-object JSON inputs and returning `none` ONLY when the key is absent or `null`
+(and failing closed with `Except.error` on any JSON type mismatch). -/
+private def optField? {α : Type} [FromJson α] (j : Json) (key : String) : Except String (Option α) := do
+  let _ ← j.getObj?
   match j.getObjVal? key with
   | .error _ => pure none
   | .ok .null => pure none
@@ -51,8 +53,8 @@ private def toText (b : Bytes) : String :=
   | some s => s
   | none => String.ofList (b.map fun c => Char.ofNat c.toNat)
 
-private def defaultStoreId : Bytes := List.replicate 16 0x42
-private def foreignStoreId : Bytes := List.replicate 16 0x99
+private def defaultCatalogId : Bytes := List.replicate 16 0x42
+private def foreignCatalogId : Bytes := List.replicate 16 0x99
 private def defaultNonce16 : Bytes := utf8 "0123456789abcdef"
 
 private def mkDigest (s : String) : Digest :=
@@ -169,21 +171,21 @@ private def mkSignedSnapshotForManifest (m : Multimap.Manifest)
 
 private def mkSignedSnapshot (domain : Domain) (seq : Nat) (root : Digest)
     (recalls : Provenance.RecallSet) (signerSecret : String) (tamperSig : Bool := false)
-    (storeId : Bytes := defaultStoreId) :
+    (catalogId : Bytes := defaultCatalogId) :
     Provenance.Snapshot :=
   let pk := symbolicSigScheme.publicKey (utf8 signerSecret)
   let canonRecalls : Provenance.RecallSet := ⟨Provenance.canonicalizeRecalls recalls.entries⟩
   let manHash := mkDigest s!"manifest-{seq}"
-  let base : Provenance.Snapshot := ⟨storeId, domain, seq, root, canonRecalls, canonRecalls.root, manHash, pk, []⟩
+  let base : Provenance.Snapshot := ⟨catalogId, domain, seq, root, canonRecalls, canonRecalls.root, manHash, pk, []⟩
   let sig := if tamperSig then List.replicate 64 0xEE else symbolicSign pk base.preimage
   { base with signature := sig }
 
 private def mkSignedTimestamp (domain : Domain) (seq : Nat) (snapHash : Digest)
     (issuedAt expiresAt : Nat) (signerSecret : String) (tamperSig : Bool := false)
-    (storeId : Bytes := defaultStoreId) :
+    (catalogId : Bytes := defaultCatalogId) :
     Provenance.Timestamp :=
   let pk := symbolicSigScheme.publicKey (utf8 signerSecret)
-  let base : Provenance.Timestamp := ⟨storeId, domain, seq, snapHash, issuedAt, expiresAt, pk, []⟩
+  let base : Provenance.Timestamp := ⟨catalogId, domain, seq, snapHash, issuedAt, expiresAt, pk, []⟩
   let sig := if tamperSig then List.replicate 64 0xDD else symbolicSign pk base.preimage
   { base with signature := sig }
 
@@ -236,11 +238,11 @@ private def mkReaderToken (issuerSecret readerSecret : String) (reader : Bytes)
 
 private def mkSignedWalSegment (domain : Domain) (writer : Bytes) (seq : Nat)
     (prevHash : Digest) (tok : Authz.Token) (writerSecret : String)
-    (entries : List Wal.WalEntry) (storeId : Bytes := defaultStoreId)
+    (entries : List Wal.WalEntry) (catalogId : Bytes := defaultCatalogId)
     (deltaPacks : List (Digest × Bytes) := []) (baseL1Epoch : Nat := 1) : Wal.Segment :=
   let writerPk := symbolicSigScheme.publicKey (utf8 writerSecret)
   let hdr : Wal.SegmentHeader := {
-    storeId := storeId, domain := domain, writerId := writer, seq := seq, prevWalHash := prevHash,
+    catalogId := catalogId, domain := domain, writerId := writer, seq := seq, prevWalHash := prevHash,
     baseL1Epoch := baseL1Epoch, token := tok, segmentMerkleRoot := Wal.merkleRoot entries,
     deltaPacks := deltaPacks, filterSummary := utf8 "f", signer := writerPk, signature := []
   }
@@ -345,7 +347,7 @@ private def runWal (j : Json) : Except String Json := do
       let effectivePrev :=
         if breakPrevHashSeq? == some seq then mkDigest s!"broken-prev-{seq}" else prevHash
       let unsigned : Wal.SegmentHeader := {
-        storeId := defaultStoreId
+        catalogId := defaultCatalogId
         domain := .public
         writerId := writer
         seq := seq
@@ -429,13 +431,13 @@ private def runWal (j : Json) : Except String Json := do
         contentId := mkDigest "c1",
         metadata := utf8 "ok", attestedAt := attestedAt
       }
-      let segStoreId := if foreignStore then foreignStoreId else defaultStoreId
+      let segStoreId := if foreignStore then foreignCatalogId else defaultCatalogId
       let deltas : List (Digest × Bytes) :=
         if duplicateDeltaPacks then
           [(mkDigest "dup-pack", defaultNonce16), (mkDigest "dup-pack", utf8 "fedcba9876543210")]
         else []
       let hdr : Wal.SegmentHeader := {
-        storeId := segStoreId, domain := .public, writerId := writer, seq := 1, prevWalHash := Wal.genesisHash,
+        catalogId := segStoreId, domain := .public, writerId := writer, seq := 1, prevWalHash := Wal.genesisHash,
         baseL1Epoch := 1, token := tok, segmentMerkleRoot := Wal.merkleRoot [entry],
         deltaPacks := deltas, filterSummary := utf8 "f", signer := writerPk, signature := []
       }
@@ -443,7 +445,7 @@ private def runWal (j : Json) : Except String Json := do
       let keySeq := if keySeqMismatch then 2 else 1
       let ps : Wal.PulledSegment := ⟨⟨{ hdr with signature := sig }, [entry]⟩, keySeq, serverCreatedAt⟩
       let accepted := Wal.validateSegment symbolicSigScheme symbolicAuthScheme [issuerPk]
-        Wal.Budget.standard defaultStoreId .public (fun _ _ => 0) ps
+        Wal.Budget.standard defaultCatalogId .public (fun _ _ => 0) ps
       results := results ++ [Json.mkObj [
         ("label", Json.str label),
         ("accepted", Json.bool accepted),
@@ -494,15 +496,15 @@ private def runWal (j : Json) : Except String Json := do
     let seg2 := mkSignedWalSegment domain writer 2 (Wal.segmentHash seg1) wTok "w-secret" [entry2]
     let corruptThenValid : List Wal.ListedWalObject := [⟨1, none⟩, ⟨2, some ⟨seg2, 2, now + 1⟩⟩]
     let slotsCorrupt := Wal.pullWriterSlots symbolicSigScheme symbolicAuthScheme [issuerPk]
-      Wal.Budget.standard defaultStoreId domain writer (fun _ _ => 0) corruptThenValid
+      Wal.Budget.standard defaultCatalogId domain writer (fun _ _ => 0) corruptThenValid
     let corruptScan := Wal.scanWriterSlots writer Wal.Watermark.empty slotsCorrupt
     let wm1 : Wal.Watermark := ⟨1, Wal.segmentHash seg1⟩
     let wmEquivObjs : List Wal.ListedWalObject := [⟨1, some ⟨seg1Alt, 1, now⟩⟩]
     let slotsEquiv := Wal.pullWriterSlots symbolicSigScheme symbolicAuthScheme [issuerPk]
-      Wal.Budget.standard defaultStoreId domain writer (fun _ _ => 0) wmEquivObjs
+      Wal.Budget.standard defaultCatalogId domain writer (fun _ _ => 0) wmEquivObjs
     let wmEquivScan := Wal.scanWriterSlots writer wm1 slotsEquiv
     let slotsWmCorrupt := Wal.pullWriterSlots symbolicSigScheme symbolicAuthScheme [issuerPk]
-      Wal.Budget.standard defaultStoreId domain writer (fun _ _ => 0) [⟨1, none⟩]
+      Wal.Budget.standard defaultCatalogId domain writer (fun _ _ => 0) [⟨1, none⟩]
     let wmCorruptScan := Wal.scanWriterSlots writer wm1 slotsWmCorrupt
     let tinyBudget : Wal.Budget := { Wal.Budget.standard with maxSegmentBytes := 8 }
     let oversizedRejected := (Wal.decodeSegment (Wal.encodeSegment seg1) tinyBudget).isNone
@@ -633,7 +635,9 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
     let isEvictable (v : Provenance.Variant) : Bool :=
       decide (v.attestedAt + tm.variantTtl ≤ s.storeNow) || Provenance.isRecalled effRec v
     decide (s.latestSeq d < newM.manifest.seq) &&
-      (s.manifests.all fun m => m.manifest.domain != d || m.manifest.seq != newM.manifest.seq) &&
+      (s.manifests.all fun m =>
+        m.manifest.domain != d || m.manifest.compactorEpoch != newM.manifest.compactorEpoch ||
+          m.manifest.seq != newM.manifest.seq) &&
       decide (s.compactorEpoch d ≤ newM.manifest.compactorEpoch) &&
       (newM.createdAt == s.storeNow) &&
       (newM.manifest.recallRoot == effRec.root) &&
@@ -665,8 +669,11 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
     decide (0 < s.latestSeq d) &&
       decide (0 < zombieM.manifest.compactorEpoch) &&
       decide (zombieM.manifest.compactorEpoch < s.compactorEpoch d) &&
+      decide (0 < zombieM.manifest.seq) &&
       (zombieM.createdAt == s.storeNow) &&
-      (s.manifests.all fun m => m.manifest.domain != d || decide (m.manifest.seq < zombieM.manifest.seq)) &&
+      (s.manifests.all fun m =>
+        m.manifest.domain != d || m.manifest.compactorEpoch != zombieM.manifest.compactorEpoch ||
+          m.manifest.seq != zombieM.manifest.seq) &&
       (newPacks.all fun p =>
         p.tombstone.isNone && (p.born == s.storeNow) && s.packs.all fun old => old.id != p.id)
   | .mark epoch mk =>
@@ -719,35 +726,25 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
                 p.members.all fun o =>
                   if mk.live.contains o then resolvableInBool packDomain (packDomain p.id) s.packs o else true
             else true
-  | .deleteManifest epoch domain seq =>
+  | .deleteManifest epoch domain compactorEpoch seq =>
     let acc := Collect.Catalog.acceptedManifestsIn s domain
     let maxEp := Collect.Catalog.maxEpochIn s domain
-    let oldestInDomain := s.manifests.all fun z =>
-      if z.manifest.domain == domain then !decide (z.manifest.seq < seq) else true
     (epoch == s.lease) &&
       match s.mark with
       | none => false
       | some mk =>
         !mk.liveEpochs.contains (domain, seq) &&
-          ((oldestInDomain &&
+          (((compactorEpoch == maxEp) &&
+            (acc.all fun z => !decide (z.manifest.seq < seq)) &&
             acc.any fun m' =>
               decide (m'.createdAt + tm.listLag < mk.taken) &&
                 decide (seq < m'.manifest.seq) &&
-                decide (m'.createdAt + tm.grace ≤ mk.taken) &&
-                s.manifests.all fun z =>
-                  if z.manifest.domain == domain && decide (z.manifest.compactorEpoch < maxEp) then
-                    !decide (z.manifest.seq < m'.manifest.seq)
-                  else true) ||
-           ((s.manifests.all fun m =>
-              if m.manifest.domain == domain && m.manifest.seq == seq then
-                decide (m.manifest.compactorEpoch < maxEp) &&
-                  decide (m.createdAt + tm.grace ≤ mk.taken) &&
-                  s.manifests.all fun z =>
-                    if z.manifest.domain == domain && decide (z.manifest.compactorEpoch < maxEp) then
-                      !decide (z.manifest.compactorEpoch < m.manifest.compactorEpoch) &&
-                        (!(z.manifest.compactorEpoch == m.manifest.compactorEpoch) ||
-                          !decide (z.manifest.seq < m.manifest.seq))
-                    else true
+                decide (m'.createdAt + tm.grace ≤ mk.taken)) ||
+           (decide (compactorEpoch < maxEp) &&
+            (s.manifests.all fun m =>
+              if m.manifest.domain == domain && m.manifest.compactorEpoch == compactorEpoch &&
+                 m.manifest.seq == seq then
+                decide (m.createdAt + tm.grace ≤ mk.taken)
               else true) &&
             (acc.any fun m' =>
               decide (m'.createdAt + tm.listLag < mk.taken) &&
@@ -825,7 +822,7 @@ private def runMultimap (j : Json) : Except String Json := do
     let treeRoot := Multimap.multimapRoot tree
     let (hc0, shards) := Multimap.buildHotcacheWithShards treeRoot tree bloomBits shardSize
     let manifest : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := .public, seq := 1, treeRoot := treeRoot,
+      catalogId := defaultCatalogId, domain := .public, seq := 1, treeRoot := treeRoot,
       packDirRoot := mkDigest "pd-1", watermarks := [],
       recallRoot := mkDigest "rec-1",
       hotcacheHash := Multimap.hotcacheDigest hc0,
@@ -857,9 +854,9 @@ private def runMultimap (j : Json) : Except String Json := do
       ("queries", Json.arr rows.toArray)
     ]
   | "compaction" =>
-    let storeId := List.replicate 16 0x42
+    let catalogId := List.replicate 16 0x42
     let foreignStore ← optFieldAs? (α := Bool) j "foreignStore" false
-    let callerStoreId := if foreignStore then List.replicate 16 0x99 else storeId
+    let callerStoreId := if foreignStore then List.replicate 16 0x99 else catalogId
     let holder := utf8 (← j.getObjValAs? String "holder")
     let expiresAt ← j.getObjValAs? Nat "expiresAt"
     let margin ← optFieldAs? (α := Nat) j "margin" 30
@@ -870,11 +867,11 @@ private def runMultimap (j : Json) : Except String Json := do
     let newHolder := utf8 (← j.getObjValAs? String "newHolder")
     let newTerm ← j.getObjValAs? Nat "newTerm"
     let lowerSeqZombie ← optFieldAs? (α := Bool) j "lowerSeqZombie" false
-    let lease : Multimap.CompactLease := ⟨storeId, holder, epoch, expiresAt, margin⟩
+    let lease : Multimap.CompactLease := ⟨catalogId, holder, epoch, expiresAt, margin⟩
     let nextLease := Multimap.takeoverLease callerStoreId (some lease) newHolder storeNow newTerm margin 0
     let mkM (seq ep : Nat) (wms : List (Bytes × Wal.Watermark) := [])
         (prevSeq : Nat := 0) (prevHash : Digest := Wal.genesisHash) : Multimap.Manifest := {
-      storeId := storeId, domain := .public, seq := seq,
+      catalogId := catalogId, domain := .public, seq := seq,
       prevSeq := prevSeq, prevManifestHash := prevHash,
       treeRoot := mkDigest s!"r-{seq}-{ep}",
       packDirRoot := mkDigest s!"pd-{seq}", watermarks := wms,
@@ -891,9 +888,9 @@ private def runMultimap (j : Json) : Except String Json := do
         mkM 4 epoch [(utf8 "w1", ⟨20, mkDigest "live-20"⟩)] 2 (Multimap.manifestHash currentM)
       else
         mkM 3 (epoch + 1) [] 2 (Multimap.manifestHash currentM)
-    let resolved := Multimap.resolveLatestManifest storeId .public (fun _ => true) (some currentM)
+    let resolved := Multimap.resolveLatestManifest catalogId .public (fun _ => true) (some currentM)
       [currentM, zombieM, validNextM]
-    let resolvedZombieOnly := Multimap.resolveLatestManifest storeId .public (fun _ => true) (some currentM)
+    let resolvedZombieOnly := Multimap.resolveLatestManifest catalogId .public (fun _ => true) (some currentM)
       [zombieM]
     return Json.mkObj [
       ("leaseExpired", Json.bool (lease.expired storeNow)),
@@ -905,7 +902,7 @@ private def runMultimap (j : Json) : Except String Json := do
       ("resolvedSkipsZombieSeq", match resolvedZombieOnly with | some m => toJson m.seq | none => Json.null)
     ]
   | "compactionEdge" =>
-    let storeId := defaultStoreId
+    let catalogId := defaultCatalogId
     let observedMaxEpoch ← j.getObjValAs? Nat "observedMaxEpoch"
     let newHolder := utf8 (← j.getObjValAs? String "newHolder")
     let storeNow ← j.getObjValAs? Nat "storeNow"
@@ -914,10 +911,10 @@ private def runMultimap (j : Json) : Except String Json := do
     let crossEpochEquiv ← optFieldAs? (α := Bool) j "crossEpochEquivocation" false
     let foreignManifestStore ← optFieldAs? (α := Bool) j "foreignManifestStore" false
     let restoredLease :=
-      Multimap.takeoverLease storeId none newHolder storeNow newTerm margin observedMaxEpoch
-    let mStoreId := if foreignManifestStore then foreignStoreId else storeId
+      Multimap.takeoverLease catalogId none newHolder storeNow newTerm margin observedMaxEpoch
+    let mStoreId := if foreignManifestStore then foreignCatalogId else catalogId
     let m1 : Multimap.Manifest := {
-      storeId := mStoreId, domain := .public, seq := 5,
+      catalogId := mStoreId, domain := .public, seq := 5,
       prevSeq := 4, prevManifestHash := mkDigest "prev-4",
       treeRoot := mkDigest "equiv-A",
       packDirRoot := mkDigest "pd-5", watermarks := [],
@@ -928,8 +925,8 @@ private def runMultimap (j : Json) : Except String Json := do
         { m1 with treeRoot := mkDigest "equiv-B", compactorEpoch := observedMaxEpoch - 1 }
       else
         { m1 with treeRoot := mkDigest "equiv-B" }
-    let resolvedEquiv := Multimap.resolveLatestManifest storeId .public (fun _ => true) none [m1, m2]
-    let resolvedDup := Multimap.resolveLatestManifest storeId .public (fun _ => true) none [m1, m1]
+    let resolvedEquiv := Multimap.resolveLatestManifest catalogId .public (fun _ => true) none [m1, m2]
+    let resolvedDup := Multimap.resolveLatestManifest catalogId .public (fun _ => true) none [m1, m1]
     return Json.mkObj [
       ("restoredTakeoverEpoch", match restoredLease with | some l => toJson l.epoch | none => Json.null),
       ("equivocationRejected", Json.bool resolvedEquiv.isNone),
@@ -962,6 +959,7 @@ private def runMultimap (j : Json) : Except String Json := do
     ]
   | "catalogKeys" =>
     let domain ← parseDomainStr (← j.getObjValAs? String "domain")
+    let epoch ← optFieldAs? (α := Nat) j "epoch" 1
     let seq ← j.getObjValAs? Nat "seq"
     let d1 := mkDigest "hotcache-1"
     let d2 := mkDigest "shard-1"
@@ -969,7 +967,7 @@ private def runMultimap (j : Json) : Except String Json := do
     let d4 := mkDigest "target-1"
     let d5 := mkDigest "endorse-1"
     let allKeys : List (String × Format.Keys.CatalogKey) := [
-      ("manifest", .manifest domain seq),
+      ("manifest", .manifest domain epoch seq),
       ("manifestLatest", .manifestLatest domain),
       ("hotcache", .hotcache domain d1),
       ("hotcacheShard", .hotcacheShard domain d2),
@@ -998,7 +996,7 @@ private def runMultimap (j : Json) : Except String Json := do
         ("rejected", Json.bool (Format.Keys.CatalogKey.parse (utf8 raw)).isNone)
       ]
     let leaseKey := Format.Keys.compactLeaseKey domain
-    let keepKey := (Format.Keys.CatalogKey.manifest domain seq).render
+    let keepKey := (Format.Keys.CatalogKey.manifest domain epoch seq).render
     let b0 : Store.Bucket Bytes Bytes := ⟨fun _ => none, 0, 0⟩
     let b1 := (b0.apply (.create leaseKey (utf8 "lease-bytes"))).2
     let b2 := (b1.apply (.create keepKey (utf8 "manifest-bytes"))).2
@@ -1019,7 +1017,7 @@ private def runMultimap (j : Json) : Except String Json := do
     let recallUnsignedInSrc ← optFieldAs? (α := Bool) j "recallUnsignedPayloadInSrc" false
     let recallTokenInSrc ← optFieldAs? (α := Bool) j "recallTokenInSrc" false
     let copyClosureToDst ← optFieldAs? (α := Bool) j "copyClosureToDst" true
-    let foreignStoreId ← optFieldAs? (α := Bool) j "foreignStoreId" false
+    let foreignCatalogId ← optFieldAs? (α := Bool) j "foreignStoreId" false
     let unauthorizedPromoter ← optFieldAs? (α := Bool) j "unauthorizedPromoter" false
     let extraWalEntry ← optFieldAs? (α := Bool) j "extraWalEntry" false
     let omitDeltaPackHeader ← optFieldAs? (α := Bool) j "omitDeltaPackHeader" false
@@ -1053,11 +1051,13 @@ private def runMultimap (j : Json) : Except String Json := do
     }
     let srcSeg := mkSignedWalSegment srcDom (utf8 "src-w1") 1 Wal.genesisHash srcTok
       "src-writer-secret" [srcEntry]
+    let extraClosureRoots ← optFieldAs? j "extraClosureRoots" ([] : List String)
+    let closureRoots : List String := ["obj-1"] ++ extraClosureRoots
     let srcPack : Store.Pack String String := ⟨"p-src", ["obj-1"], 0, none⟩
-    let dstPack : Store.Pack String String := ⟨"p-dst", ["obj-1"], now, none⟩
+    let dstPack : Store.Pack String String := ⟨"p-dst", closureRoots, now, none⟩
     let copiedPacks : List (Store.Pack String String × Bytes) :=
       if copyClosureToDst then [(dstPack, defaultNonce16)] else []
-    let segStoreId := if foreignStoreId then List.replicate 16 0x99 else defaultStoreId
+    let segStoreId := if foreignCatalogId then List.replicate 16 0x99 else defaultCatalogId
     let segEntries := if extraWalEntry then [srcEntry, extraEntry] else [srcEntry]
     let segDeltaHdr := if omitDeltaPackHeader then [] else copiedPacks.map fun pn => (mkDigest pn.1.id, pn.2)
     let dstSeg := mkSignedWalSegment dstDom promoterWriter 1 Wal.genesisHash promoterTok
@@ -1080,8 +1080,6 @@ private def runMultimap (j : Json) : Except String Json := do
     let tm := Collect.Catalog.CatalogTiming.standard
     let variantObjects (v : Provenance.Variant) : List String :=
       if v.contentId == srcEntry.contentId then ["obj-1"] else []
-    let extraClosureRoots ← optFieldAs? j "extraClosureRoots" ([] : List String)
-    let closureRoots : List String := ["obj-1"] ++ extraClosureRoots
     let nominalDigestOf (roots : List String) : Option Digest :=
       Domains.CatalogPromote.closureDigestOf ⟨fun _ => []⟩ (fun rs => rs.length + 1) utf8 roots
     let trustedSecrets ← optFieldAs? (α := (List String)) j "trustedEndorsers" ["endorser-1"]
@@ -1120,7 +1118,7 @@ private def runMultimap (j : Json) : Except String Json := do
           | none => throw "closureDigestOf failed unexpectedly for failClosed"
         | other => throw s!"unknown closureDigestMode {other}"
       let t : Provenance.DigestTarget := {
-        storeId := if wrongStore then List.replicate 16 0x99 else defaultStoreId
+        catalogId := if wrongStore then List.replicate 16 0x99 else defaultCatalogId
         domain := if wrongDom then srcDom else dstDom
         ns := srcEntry.ns
         key := srcEntry.key
@@ -1156,21 +1154,21 @@ private def runMultimap (j : Json) : Except String Json := do
       !Provenance.isRecalled effDst srcVar &&
       !Provenance.isRecalled effDst dstVar
     let segOk :=
-      dstSeg.header.storeId == defaultStoreId &&
+      dstSeg.header.catalogId == defaultCatalogId &&
       dstSeg.header.domain == dstDom &&
       dstSeg.header.writerId == promoterWriter &&
       dstSeg.header.token == promoterTok &&
       (Format.Token.Message.root promoterTok.root).wellFormed &&
       decide (now < promoterTok.root.expiry) &&
       Wal.validateSegment symbolicSigScheme symbolicAuthScheme [issuerPk]
-        Wal.Budget.standard defaultStoreId dstDom (fun _ _ => 0)
+        Wal.Budget.standard defaultCatalogId dstDom (fun _ _ => 0)
         { segment := dstSeg, keySeq := dstSeg.header.seq, serverCreatedAt := now } &&
       dstSeg.entries == [srcEntry] &&
       dstSeg.header.deltaPacks == copiedPacks.map (fun pn => (mkDigest pn.1.id, pn.2))
     let endorsementsOk := req.dstEndorsements.all fun e =>
       e.wellFormed &&
       e.liveAt now &&
-      e.target.storeId == defaultStoreId &&
+      e.target.catalogId == defaultCatalogId &&
       e.target.domain == dstDom &&
       e.target.ns == srcEntry.ns &&
       e.target.key == srcEntry.key &&
@@ -1216,15 +1214,16 @@ private def runMultimap (j : Json) : Except String Json := do
       ("postWalCount", toJson st1.wals.length)
     ]
   | "manifestSeqCheck" =>
+    let epoch ← optFieldAs? (α := Nat) j "epoch" 1
     let seq ← j.getObjValAs? Nat "seq"
     let man : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := .public, seq := seq,
+      catalogId := defaultCatalogId, domain := .public, seq := seq,
       prevSeq := if seq > 1 then seq - 1 else 0,
       prevManifestHash := if seq > 1 then mkDigest "prev" else Wal.genesisHash,
       treeRoot := mkDigest "r", packDirRoot := mkDigest "pd", watermarks := [],
-      recallRoot := mkDigest "rec", compactorEpoch := 1, createdAt := 100
+      recallRoot := mkDigest "rec", compactorEpoch := epoch, createdAt := 100
     }
-    let key := Multimap.manifestKey .public seq
+    let key := Multimap.manifestKey .public epoch seq
     return Json.mkObj [
       ("wellFormed", Json.bool man.wellFormed),
       ("parseKeyOk", Json.bool (Multimap.parseManifestKey key).isSome),
@@ -1239,7 +1238,7 @@ private def runMultimap (j : Json) : Except String Json := do
     let tree := Multimap.normalize [rec]
     let (hc, _) := Multimap.buildHotcacheWithShards (Multimap.multimapRoot tree) tree 10 2
     let man : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := domain, seq := 7,
+      catalogId := defaultCatalogId, domain := domain, seq := 7,
       prevSeq := 6, prevManifestHash := mkDigest "prev-6",
       treeRoot := Multimap.multimapRoot tree,
       packDirRoot := mkDigest "pd-7",
@@ -1390,7 +1389,7 @@ private def runMultimap (j : Json) : Except String Json := do
           let activeBaseEp := (st.writers.find? fun w => w.domain == evDom && w.writerId == wid).map (·.baseL1Epoch) |>.getD (st.latestSeq evDom)
           let baseEp ← optFieldAs? (α := Nat) ej "baseL1Epoch" activeBaseEp
           let hdr : Wal.SegmentHeader := {
-            storeId := defaultStoreId, domain := evDom, writerId := wid, seq := seq,
+            catalogId := defaultCatalogId, domain := evDom, writerId := wid, seq := seq,
             prevWalHash := Wal.genesisHash, baseL1Epoch := baseEp,
             token := tok,
             segmentMerkleRoot := Wal.genesisHash, deltaPacks := [], filterSummary := [],
@@ -1428,7 +1427,7 @@ private def runMultimap (j : Json) : Except String Json := do
                 else (seq - 1, Wal.genesisHash)
               | none => (seq - 1, Wal.genesisHash)
           let man : Multimap.Manifest := {
-            storeId := defaultStoreId, domain := evDom, seq := seq,
+            catalogId := defaultCatalogId, domain := evDom, seq := seq,
             prevSeq := prevSeq, prevManifestHash := prevHash,
             treeRoot := mkDigest s!"m-{seq}",
             packDirRoot := mkDigest s!"pd-{seq}", watermarks := wms,
@@ -1469,8 +1468,9 @@ private def runMultimap (j : Json) : Except String Json := do
           pure (.deletePack ep pid)
         | "deleteManifest" =>
           let ep ← optFieldAs? (α := Nat) ej "epoch" st.lease
+          let compEp ← optFieldAs? (α := Nat) ej "compactorEpoch" (Collect.Catalog.maxEpochIn st evDom)
           let seq ← ej.getObjValAs? Nat "seq"
-          pure (.deleteManifest ep evDom seq)
+          pure (.deleteManifest ep evDom compEp seq)
         | "addRecall" =>
           let entryJ ← ej.getObjVal? "entry"
           let recRaw ← parseRecallEntry entryJ
@@ -1544,7 +1544,7 @@ private def runMultimap (j : Json) : Except String Json := do
     let writer := utf8 "w1"
     let mkM (seq ep wmSeq : Nat) (wmHashTag : String)
         (prevSeq : Nat := 0) (prevHash : Digest := Wal.genesisHash) : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := domain, seq := seq,
+      catalogId := defaultCatalogId, domain := domain, seq := seq,
       prevSeq := prevSeq, prevManifestHash := prevHash,
       treeRoot := mkDigest s!"tree-{seq}-{ep}", packDirRoot := mkDigest s!"pd-{seq}",
       watermarks := [(writer, ⟨wmSeq, mkDigest wmHashTag⟩)],
@@ -1554,57 +1554,56 @@ private def runMultimap (j : Json) : Except String Json := do
     let mPrev := mkM 1 1 10 "wal-h10" 0 Wal.genesisHash
     let mCrossSeqRollback := mkM 2 2 5 "wal-h5" 1 (Multimap.manifestHash mPrev)
     let mCrossHashFlip := mkM 2 2 10 "wal-h10-fork" 1 (Multimap.manifestHash mPrev)
-    let mCrossForgedPrevHash := mkM 2 2 10 "wal-h10" 1 (mkDigest "forged-prev-hash")
     let mValidHandoff := mkM 2 2 10 "wal-h10" 1 (Multimap.manifestHash mPrev)
+    let mEquivHandoff := mkM 2 2 11 "wal-h11" 1 (Multimap.manifestHash mPrev)
     let mForkMid := mkM 2 1 5 "wal-h5" 1 (Multimap.manifestHash mPrev)
     let mForkTip := mkM 3 1 20 "wal-h20" 2 (Multimap.manifestHash mForkMid)
     let mPostHandoffZombie := mkM 3 1 99 "wal-h99" 1 (Multimap.manifestHash mPrev)
     let mPostHandoffLive := mkM 4 2 15 "wal-h15" 2 (Multimap.manifestHash mValidHandoff)
-    let crossSeqRes := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
+    -- Delayed pre-handoff zombies landing on a GC-vacated seq (< min accepted) or same seq as accepted:
+    let mVacatedSeqZombie := mkM 1 1 9 "wal-h9" 0 Wal.genesisHash
+    let mSameSeqZombie := mkM 2 1 12 "wal-h12" 1 (Multimap.manifestHash mPrev)
+    let crossSeqRes := Multimap.resolveLatestManifest defaultCatalogId domain (fun _ => true)
       none [mPrev, mCrossSeqRollback]
-    let crossHashRes := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
+    let crossHashRes := Multimap.resolveLatestManifest defaultCatalogId domain (fun _ => true)
       none [mPrev, mCrossHashFlip]
-    let crossForgedPrevHashRes := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
-      none [mPrev, mCrossForgedPrevHash]
-    let sameEpForkRes := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
+    let sameEpForkRes := Multimap.resolveLatestManifest defaultCatalogId domain (fun _ => true)
       none [mPrev, mForkMid, mForkTip]
-    let validHandoffRes := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
+    let sameEpEquivRes := Multimap.resolveLatestManifest defaultCatalogId domain (fun _ => true)
+      none [mValidHandoff, mEquivHandoff]
+    let validHandoffRes := Multimap.resolveLatestManifest defaultCatalogId domain (fun _ => true)
       none [mPrev, mValidHandoff]
-    let zombieIgnoredRes := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
+    let zombieIgnoredRes := Multimap.resolveLatestManifest defaultCatalogId domain (fun _ => true)
       (some mValidHandoff) [mPostHandoffZombie, mPostHandoffLive]
-    -- P0-1: after m1 is GC'd, rogue epoch-2 manifests with stale prevSeq=1 or forged genesis seq=1
-    -- fail closed when lower-epoch mEp1Next (ep=1, seq=2) still exists
-    let mEp1Next := mkM 2 1 20 "wal-h20" 1 (Multimap.manifestHash mPrev)
-    let mPostGcStalePrev := mkM 101 2 1 "wal-h1" 1 (mkDigest "gc-prev-1")
-    let postGcStalePrevRes := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
-      none [mEp1Next, mPostGcStalePrev]
-    let mForgedGenesis := mkM 1 2 1 "wal-h1" 0 Wal.genesisHash
-    let forgedGenesisRes := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
-      none [mEp1Next, mForgedGenesis]
-    -- P0-2: ordered GC deletes lower-epoch zombie (ep=1, seq=3) BEFORE trimming accepted m2 (ep=2, seq=2)
+    let vacatedSeqZombieRes := Multimap.resolveLatestManifest defaultCatalogId domain (fun _ => true)
+      (some mValidHandoff) [mVacatedSeqZombie, mPostHandoffLive]
+    let sameSeqZombieRes := Multimap.resolveLatestManifest defaultCatalogId domain (fun _ => true)
+      (some mValidHandoff) [mSameSeqZombie, mPostHandoffLive]
+    -- GC under (compactorEpoch, seq)-keyed manifests:
+    -- 1. Accepted oldest-seq-first trimming is NOT starved by a delayed lower-epoch zombie on a vacated seq.
+    -- 2. Vacated-seq and post-handoff lower-epoch zombies are cleanly reclaimed once aged past grace.
     let gcTiming : Collect.Catalog.CatalogTiming := {
       listLag := 10, writerTtl := 50, readerTtl := 50, grace := 100
     }
     let mkStored (m : Multimap.Manifest) (createdAt : Nat) : Collect.Catalog.StoredManifest String String :=
       { manifest := m, packs := [], objects := [], variants := [], createdAt := createdAt }
-    let gcInit : Collect.Catalog.CatalogState String String := {
+    let gcAllow := catalogAllowedBool gcTiming (fun _ => domain) (fun _ => [])
+    let gcVacInit : Collect.Catalog.CatalogState String String := {
       packs := [], refs := [], refWriters := [], writers := [], wals := [], readers := []
-      manifests := [mkStored mPostHandoffLive 400, mkStored mPostHandoffZombie 300, mkStored mValidHandoff 200]
+      manifests := [mkStored mPostHandoffLive 400, mkStored mValidHandoff 200, mkStored mVacatedSeqZombie 300]
       compactorEpoch := fun d => if d == domain then 2 else 0
       latestSeq := fun d => if d == domain then 4 else 0
       globalRecalls := ⟨[]⟩, domainRecalls := fun _ => ⟨[]⟩
       mark := some { taken := 600, live := [], liveDeltaPacks := [], liveEpochs := [(domain, 4)] }
       markStarted := none, probes := [], lease := 1, storeNow := 600
     }
-    let gcAllow := catalogAllowedBool gcTiming (fun _ => domain) (fun _ => [])
-    let gcRefusesAcceptedBeforeZombie := !gcAllow gcInit (.deleteManifest 1 domain 2)
-    let gcAllowsZombieFirst := gcAllow gcInit (.deleteManifest 1 domain 3)
-    let gcAfterZombie := Collect.Catalog.catalogApply gcTiming gcInit (.deleteManifest 1 domain 3)
-    let gcAllowsAcceptedAfterZombie := gcAllow gcAfterZombie (.deleteManifest 1 domain 2)
-    let gcAfterTrim := Collect.Catalog.catalogApply gcTiming gcAfterZombie (.deleteManifest 1 domain 2)
-    let orderedGcRes := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
-      none (gcAfterTrim.manifests.map (·.manifest))
-    -- P0-1 (3-epoch handoff + stale zombie): [m2(ep=2, seq=2), z(ep=1, seq=3), m3(ep=3, seq=4, prevSeq=2)]
+    let gcAllowsAcceptedNotStarved := gcAllow gcVacInit (.deleteManifest 1 domain 2 2)
+    let gcAfterAccTrim := Collect.Catalog.catalogApply gcTiming gcVacInit (.deleteManifest 1 domain 2 2)
+    let gcAllowsVacatedZombie := gcAllow gcAfterAccTrim (.deleteManifest 1 domain 1 1)
+    let gcAfterVacReclaim := Collect.Catalog.catalogApply gcTiming gcAfterAccTrim (.deleteManifest 1 domain 1 1)
+    let gcVacPostReclaimRes := Multimap.resolveLatestManifest defaultCatalogId domain (fun _ => true)
+      none (gcAfterVacReclaim.manifests.map (·.manifest))
+    -- 3-epoch handoff + stale zombie: [mEp3Live(3,4), z(1,3), mValidHandoff(2,2)]
     let mEp3Live := mkM 4 3 15 "wal-h15" 2 (Multimap.manifestHash mValidHandoff)
     let gc3EpInit : Collect.Catalog.CatalogState String String := {
       packs := [], refs := [], refWriters := [], writers := [], wals := [], readers := []
@@ -1615,55 +1614,49 @@ private def runMultimap (j : Json) : Except String Json := do
       mark := some { taken := 600, live := [], liveDeltaPacks := [], liveEpochs := [(domain, 4)] }
       markStarted := none, probes := [], lease := 1, storeNow := 600
     }
-    let gc3EpRefusesEp2BeforeEp1Zombie := !gcAllow gc3EpInit (.deleteManifest 1 domain 2)
-    let gc3EpAllowsEp1ZombieFirst := gcAllow gc3EpInit (.deleteManifest 1 domain 3)
-    let gc3EpAfterZombie := Collect.Catalog.catalogApply gcTiming gc3EpInit (.deleteManifest 1 domain 3)
-    let gc3EpHealthyAfterZombie := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
+    let gc3EpAllowsEp1Zombie := gcAllow gc3EpInit (.deleteManifest 1 domain 1 3)
+    let gc3EpAfterZombie := Collect.Catalog.catalogApply gcTiming gc3EpInit (.deleteManifest 1 domain 1 3)
+    let gc3EpHealthyAfterZombie := Multimap.resolveLatestManifest defaultCatalogId domain (fun _ => true)
       none (gc3EpAfterZombie.manifests.map (·.manifest))
-    let gc3EpAllowsEp2AfterZombie := gcAllow gc3EpAfterZombie (.deleteManifest 1 domain 2)
-    let gc3EpAfterEp2 := Collect.Catalog.catalogApply gcTiming gc3EpAfterZombie (.deleteManifest 1 domain 2)
-    let gc3EpHealthyAfterEp2 := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
+    let gc3EpAllowsEp2 := gcAllow gc3EpAfterZombie (.deleteManifest 1 domain 2 2)
+    let gc3EpAfterEp2 := Collect.Catalog.catalogApply gcTiming gc3EpAfterZombie (.deleteManifest 1 domain 2 2)
+    let gc3EpHealthyAfterEp2 := Multimap.resolveLatestManifest defaultCatalogId domain (fun _ => true)
       none (gc3EpAfterEp2.manifests.map (·.manifest))
-    -- P0-1: phantom prevSeq skip (ep=2, seq=3, prevSeq=2, wm=1) strictly above earlier-epoch mPrev (ep=1, seq=1, wm=10)
-    let mPhantomSkip := mkM 3 2 1 "wal-h1" 2 (mkDigest "phantom-2")
-    let phantomSkipRes := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
-      none [mPrev, mPhantomSkip]
-    -- P0-2: cross-epoch rollback to stale ancestor mPrev (ep=1, seq=1) bypassing mEp1Next (ep=1, seq=2)
-    let mStaleAncestor := mkM 3 2 10 "wal-h10" 1 (Multimap.manifestHash mPrev)
-    let staleAncestorRes := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
-      none [mPrev, mEp1Next, mStaleAncestor]
-    -- P0-2: hidden lower-epoch fork mForkMid (ep=1, seq=2) bypassed by mStaleAncestor (ep=2, seq=3, prevSeq=1)
-    let hiddenForkRes := Multimap.resolveLatestManifest defaultStoreId domain (fun _ => true)
-      none [mPrev, mForkMid, mStaleAncestor]
-    let badKeyRes := Multimap.resolveLatestManifestKeyed defaultStoreId domain (fun _ => true)
-      none [(Multimap.manifestKey domain 99, mPrev)]
-    let goodKeyRes := Multimap.resolveLatestManifestKeyed defaultStoreId domain (fun _ => true)
-      none [(Multimap.manifestKey domain 1, mPrev), (Multimap.manifestKey domain 2, mValidHandoff)]
+    -- Keyed manifest binding: both keyEpoch and keySeq must match manifest fields
+    let badKeyEpochRes := Multimap.resolveLatestManifestKeyed defaultCatalogId domain (fun _ => true)
+      none [(Multimap.manifestKey domain 99 1, mPrev)]
+    let badKeySeqRes := Multimap.resolveLatestManifestKeyed defaultCatalogId domain (fun _ => true)
+      none [(Multimap.manifestKey domain 1 99, mPrev)]
+    let goodKeyRes := Multimap.resolveLatestManifestKeyed defaultCatalogId domain (fun _ => true)
+      none [(Multimap.manifestKey domain 1 1, mPrev), (Multimap.manifestKey domain 2 2, mValidHandoff)]
+    -- Authoritative cross-epoch seq rollback defense: Snapshot floor rejects rolled-back seq=1 when localFloorSeq=2
+    let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
+    let mRolledBack := mkM 1 2 1 "wal-h1" 0 Wal.genesisHash
+    let snapRolledBack := mkSignedSnapshotForManifest mRolledBack ⟨[]⟩ "snap-authority"
+    let floorBlocksRollback := !Provenance.checkFreshness symbolicSigScheme [snapKey] []
+      defaultCatalogId domain .monotonic 2 1000 snapRolledBack none
     let seqOpt (r : Option Multimap.Manifest) : Json :=
       match r with | some m => toJson m.seq | none => Json.null
     return Json.mkObj [
       ("crossEpochSeqRollbackRejected", Json.bool crossSeqRes.isNone),
       ("crossEpochHashFlipRejected", Json.bool crossHashRes.isNone),
-      ("crossEpochForgedPrevHashRejected", Json.bool crossForgedPrevHashRes.isNone),
       ("sameEpochForkFailedClosed", Json.bool sameEpForkRes.isNone),
+      ("sameEpochEquivocationFailedClosed", Json.bool sameEpEquivRes.isNone),
       ("validCrossEpochHandoffSeq", seqOpt validHandoffRes),
       ("postHandoffZombieIgnoredSeq", seqOpt zombieIgnoredRes),
-      ("postGcStalePrevSeqRejected", Json.bool postGcStalePrevRes.isNone),
-      ("forgedGenesisAfterGcRejected", Json.bool forgedGenesisRes.isNone),
-      ("gcRefusesAcceptedBeforeZombie", Json.bool gcRefusesAcceptedBeforeZombie),
-      ("gcAllowsZombieFirst", Json.bool gcAllowsZombieFirst),
-      ("gcAllowsAcceptedAfterZombie", Json.bool gcAllowsAcceptedAfterZombie),
-      ("orderedGcPostZombieSeq", seqOpt orderedGcRes),
-      ("gc3EpRefusesEp2BeforeEp1Zombie", Json.bool gc3EpRefusesEp2BeforeEp1Zombie),
-      ("gc3EpAllowsEp1ZombieFirst", Json.bool gc3EpAllowsEp1ZombieFirst),
+      ("vacatedSeqZombieIgnoredSeq", seqOpt vacatedSeqZombieRes),
+      ("sameSeqLowerEpochZombieIgnoredSeq", seqOpt sameSeqZombieRes),
+      ("gcAllowsAcceptedNotStarvedByZombie", Json.bool gcAllowsAcceptedNotStarved),
+      ("gcAllowsVacatedSeqZombieReclaim", Json.bool gcAllowsVacatedZombie),
+      ("gcPostVacatedZombieSeq", seqOpt gcVacPostReclaimRes),
+      ("gc3EpAllowsEp1Zombie", Json.bool gc3EpAllowsEp1Zombie),
       ("gc3EpHealthyAfterZombieSeq", seqOpt gc3EpHealthyAfterZombie),
-      ("gc3EpAllowsEp2AfterZombie", Json.bool gc3EpAllowsEp2AfterZombie),
+      ("gc3EpAllowsEp2", Json.bool gc3EpAllowsEp2),
       ("gc3EpHealthyAfterEp2Seq", seqOpt gc3EpHealthyAfterEp2),
-      ("phantomPrevSeqSkipRejected", Json.bool phantomSkipRes.isNone),
-      ("staleAncestorRollbackRejected", Json.bool staleAncestorRes.isNone),
-      ("hiddenLowerEpochForkRejected", Json.bool hiddenForkRes.isNone),
-      ("mismatchedKeySeqRejected", Json.bool badKeyRes.isNone),
-      ("validKeyedResolutionSeq", seqOpt goodKeyRes)
+      ("mismatchedKeyEpochRejected", Json.bool badKeyEpochRes.isNone),
+      ("mismatchedKeySeqRejected", Json.bool badKeySeqRes.isNone),
+      ("validKeyedResolutionSeq", seqOpt goodKeyRes),
+      ("snapshotFloorBlocksCrossEpochRollback", Json.bool floorBlocksRollback)
     ]
   | other => throw s!"unknown multimap op {other}"
 
@@ -1676,7 +1669,7 @@ private def runProvenance (j : Json) : Except String Json := do
     let domain ← parseDomainStr (← optFieldAs? (α := String) j "domain" "public")
     let now ← optFieldAs? (α := Nat) j "now" 1000
     let target : Provenance.DigestTarget := {
-      storeId := defaultStoreId
+      catalogId := defaultCatalogId
       domain := domain
       ns := utf8 (← j.getObjValAs? String "ns")
       key := utf8 (← j.getObjValAs? String "key")
@@ -1716,7 +1709,7 @@ private def runProvenance (j : Json) : Except String Json := do
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
     let tsKey := symbolicSigScheme.publicKey (utf8 "ts-authority")
     let env : Provenance.RouterEnv := {
-      storeId := defaultStoreId
+      catalogId := defaultCatalogId
       domain := domain
       sigScheme := symbolicSigScheme
       authScheme := symbolicAuthScheme
@@ -1743,7 +1736,7 @@ private def runProvenance (j : Json) : Except String Json := do
     let snapSigner ← optFieldAs? (α := String) j "snapshotSigner" "snap-authority"
     let snapTamper ← optFieldAs? (α := Bool) j "tamperSnapshot" false
     let foreignStore ← optFieldAs? (α := Bool) j "foreignStore" false
-    let snapStoreId := if foreignStore then foreignStoreId else defaultStoreId
+    let snapStoreId := if foreignStore then foreignCatalogId else defaultCatalogId
     let snap := mkSignedSnapshot domain snapSeq (mkDigest "cat-root") ⟨recalls⟩ snapSigner snapTamper snapStoreId
     let tsOpt : Option Provenance.Timestamp ←
       match ← optField? (α := Json) j "timestamp" with
@@ -1763,7 +1756,7 @@ private def runProvenance (j : Json) : Except String Json := do
     let picked := Provenance.select env snap tsOpt variants sel qNs qKey
     let freshOk :=
       Provenance.freshnessPolicyAllowed env.minFreshness sel.freshness &&
-        Provenance.checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+        Provenance.checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
           sel.freshness sel.localFloorSeq env.now snap tsOpt
     return Json.mkObj [
       ("freshOk", Json.bool freshOk),
@@ -1778,7 +1771,7 @@ private def runProvenance (j : Json) : Except String Json := do
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
     let tsKey := symbolicSigScheme.publicKey (utf8 "ts-authority")
     let env : Provenance.RouterEnv := {
-      storeId := defaultStoreId
+      catalogId := defaultCatalogId
       domain := domain
       sigScheme := symbolicSigScheme
       authScheme := symbolicAuthScheme
@@ -1821,7 +1814,7 @@ private def runProvenance (j : Json) : Except String Json := do
     let recalls ← (← optFieldAs? (α := (List Json)) j "recalls" []).mapM parseRecallEntry
     let rs : Provenance.RecallSet := ⟨recalls⟩
     let manifest : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := domain, seq := 1, treeRoot := Multimap.multimapRoot l1,
+      catalogId := defaultCatalogId, domain := domain, seq := 1, treeRoot := Multimap.multimapRoot l1,
       packDirRoot := mkDigest "pd-1", watermarks := [],
       recallRoot := rs.root, compactorEpoch := 1, createdAt := 100
     }
@@ -1870,7 +1863,7 @@ private def runProvenance (j : Json) : Except String Json := do
       let tKey := utf8 (← optFieldAs? ej "key" (toText walEntryA.key))
       let tContent := mkDigest (← optFieldAs? ej "content" "wal-a")
       let target : Provenance.DigestTarget :=
-        ⟨defaultStoreId, domain, tNs, tKey, tContent, none⟩
+        ⟨defaultCatalogId, domain, tNs, tKey, tContent, none⟩
       let base : Provenance.Endorsement := ⟨target, lk, lv, exp?, pk, []⟩
       let sig := symbolicSign pk (Provenance.endorsementPreimage base)
       return { base with signature := sig }
@@ -1880,7 +1873,11 @@ private def runProvenance (j : Json) : Except String Json := do
     let picked := Provenance.authorizedSelect symbolicHash env tok poss manifest l1
       Wal.Budget.standard pulledByWriter snap tsOpt policies (fun _ => localPairs) endorsements
       (fun _ => none) sel qNs qKey
+    let authzOk := Authz.authorize env.authScheme env.issuers env.now env.epochs tok
+      ⟨env.domain, some (Provenance.catalogRefPath qNs), .read⟩ poss
     return Json.mkObj [
+      ("queryNsValid", Json.bool (Wal.validCatalogNamespace qNs)),
+      ("authzAllowed", Json.bool authzOk),
       ("tokenAdmittedSelector", Json.bool (Provenance.selectorAdmittedByToken tok sel)),
       ("freshnessPolicyOk", Json.bool (Provenance.freshnessPolicyAllowed env.minFreshness sel.freshness)),
       ("writersDistinct", Json.bool (Provenance.writersDistinct pulledByWriter)),
@@ -1893,7 +1890,7 @@ private def runProvenance (j : Json) : Except String Json := do
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
     let tsKey := symbolicSigScheme.publicKey (utf8 "ts-authority")
     let env : Provenance.RouterEnv := {
-      storeId := defaultStoreId, domain := domain, sigScheme := symbolicSigScheme,
+      catalogId := defaultCatalogId, domain := domain, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
       tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
     }
@@ -1912,7 +1909,7 @@ private def runProvenance (j : Json) : Except String Json := do
     let forgedHc : Multimap.Hotcache := { hc with bloom := List.replicate 64 false }
     let rs : Provenance.RecallSet := ⟨[]⟩
     let manifest : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := domain, seq := 1, treeRoot := Multimap.multimapRoot l1,
+      catalogId := defaultCatalogId, domain := domain, seq := 1, treeRoot := Multimap.multimapRoot l1,
       packDirRoot := mkDigest "pd-1", watermarks := [], recallRoot := rs.root,
       hotcacheHash := Multimap.hotcacheDigest hc, compactorEpoch := 1, createdAt := 100
     }
@@ -1984,7 +1981,7 @@ private def runProvenance (j : Json) : Except String Json := do
     let domain ← parseDomainStr (← j.getObjValAs? String "domain")
     let pk := symbolicSigScheme.publicKey (utf8 "end-secret")
     let target : Provenance.DigestTarget :=
-      ⟨defaultStoreId, domain, ascii "nix", utf8 "pkg", mkDigest "cid-1", some (mkDigest "clos-1")⟩
+      ⟨defaultCatalogId, domain, ascii "nix", utf8 "pkg", mkDigest "cid-1", some (mkDigest "clos-1")⟩
     let baseEnd : Provenance.Endorsement :=
       ⟨target, ascii "promoted", ascii "prod", some 9999, pk, []⟩
     let endors : Provenance.Endorsement :=
@@ -2008,7 +2005,7 @@ private def runProvenance (j : Json) : Except String Json := do
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
     let tsKey := symbolicSigScheme.publicKey (utf8 "ts-authority")
     let env : Provenance.RouterEnv := {
-      storeId := defaultStoreId, domain := domain, sigScheme := symbolicSigScheme,
+      catalogId := defaultCatalogId, domain := domain, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
       tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
     }
@@ -2021,7 +2018,7 @@ private def runProvenance (j : Json) : Except String Json := do
     let l1 : Multimap.Multimap := []
     let rs : Provenance.RecallSet := ⟨[]⟩
     let manifest : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := domain, seq := 1, treeRoot := Multimap.multimapRoot l1,
+      catalogId := defaultCatalogId, domain := domain, seq := 1, treeRoot := Multimap.multimapRoot l1,
       packDirRoot := mkDigest "pd-nondos", watermarks := [],
       recallRoot := rs.root, compactorEpoch := 1, createdAt := 100
     }
@@ -2099,7 +2096,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
     let tsKey := symbolicSigScheme.publicKey (utf8 "ts-authority")
     let env : Provenance.RouterEnv := {
-      storeId := defaultStoreId, domain := .public, sigScheme := symbolicSigScheme,
+      catalogId := defaultCatalogId, domain := .public, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [], snapshotKeys := [snapKey], tsKeys := [tsKey],
       epochs := fun _ _ => 0, now := 1000
     }
@@ -2188,7 +2185,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
     let tsKey := symbolicSigScheme.publicKey (utf8 "ts-authority")
     let env : Provenance.RouterEnv := {
-      storeId := defaultStoreId, domain := .public, sigScheme := symbolicSigScheme,
+      catalogId := defaultCatalogId, domain := .public, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
       tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
     }
@@ -2210,7 +2207,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let l1 := Multimap.normalize [recItem]
     let rs : Provenance.RecallSet := ⟨[]⟩
     let manifest : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1,
+      catalogId := defaultCatalogId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1,
       packDirRoot := mkDigest "pd-nix", watermarks := [],
       recallRoot := rs.root, compactorEpoch := 1, createdAt := 100
     }
@@ -2251,7 +2248,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
     let tsKey := symbolicSigScheme.publicKey (utf8 "ts-authority")
     let env : Provenance.RouterEnv := {
-      storeId := defaultStoreId, domain := .public, sigScheme := symbolicSigScheme,
+      catalogId := defaultCatalogId, domain := .public, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
       tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
     }
@@ -2293,7 +2290,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let forgedHc : Multimap.Hotcache := { hc with bloom := List.replicate 64 false }
     let rs : Provenance.RecallSet := ⟨[]⟩
     let manifest : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1,
+      catalogId := defaultCatalogId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1,
       packDirRoot := mkDigest "pd-nix", watermarks := [], recallRoot := rs.root,
       hotcacheHash := Multimap.hotcacheDigest hc, compactorEpoch := 1, createdAt := 100
     }
@@ -2354,7 +2351,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
     let tsKey := symbolicSigScheme.publicKey (utf8 "ts-authority")
     let env : Provenance.RouterEnv := {
-      storeId := defaultStoreId, domain := .public, sigScheme := symbolicSigScheme,
+      catalogId := defaultCatalogId, domain := .public, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
       tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
     }
@@ -2393,7 +2390,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let forgedHc : Multimap.Hotcache := { hc with bloom := List.replicate 64 false }
     let rs : Provenance.RecallSet := ⟨[]⟩
     let manifest : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1,
+      catalogId := defaultCatalogId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1,
       packDirRoot := mkDigest "pd-reapi", watermarks := [], recallRoot := rs.root,
       hotcacheHash := Multimap.hotcacheDigest hc, compactorEpoch := 1, createdAt := 100
     }
@@ -2433,7 +2430,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
     let tsKey := symbolicSigScheme.publicKey (utf8 "ts-authority")
     let env : Provenance.RouterEnv := {
-      storeId := defaultStoreId, domain := .public, sigScheme := symbolicSigScheme,
+      catalogId := defaultCatalogId, domain := .public, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [], snapshotKeys := [snapKey], tsKeys := [tsKey],
       epochs := fun _ _ => 0, now := 1000
     }
@@ -2511,7 +2508,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
     let tsKey := symbolicSigScheme.publicKey (utf8 "ts-authority")
     let env : Provenance.RouterEnv := {
-      storeId := defaultStoreId, domain := .public, sigScheme := symbolicSigScheme,
+      catalogId := defaultCatalogId, domain := .public, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
       tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
     }
@@ -2542,7 +2539,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let l1 := Multimap.normalize [recItem]
     let rs : Provenance.RecallSet := ⟨[]⟩
     let manifest : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1,
+      catalogId := defaultCatalogId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1,
       packDirRoot := mkDigest "pd-reapi", watermarks := [],
       recallRoot := rs.root, compactorEpoch := 1, createdAt := 100
     }
@@ -2564,7 +2561,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
     let tsKey := symbolicSigScheme.publicKey (utf8 "ts-authority")
     let env : Provenance.RouterEnv := {
-      storeId := defaultStoreId, domain := .public, sigScheme := symbolicSigScheme,
+      catalogId := defaultCatalogId, domain := .public, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
       tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
     }
@@ -2590,7 +2587,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let (hcNix, shardsNix) := Multimap.buildHotcacheWithShards (Multimap.multimapRoot l1Nix) l1Nix 64 2
     let rsNix : Provenance.RecallSet := ⟨[⟨.contentDigest libDig1, utf8 "cve-t1", 500⟩]⟩
     let manNix : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1Nix,
+      catalogId := defaultCatalogId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1Nix,
       packDirRoot := mkDigest "pd-nix-scrub", watermarks := [], recallRoot := rsNix.root,
       hotcacheHash := Multimap.hotcacheDigest hcNix, compactorEpoch := 1, createdAt := 100
     }
@@ -2618,7 +2615,7 @@ private def runCatalog (j : Json) : Except String Json := do
        ⟨appDig, appDig, mkDigest "tok-t1", appMeta, [(ascii "builder", ascii "official")], 300⟩⟩
     let l1Pin := Multimap.normalize [recApp, recNixT1Scrubbed, recNixT2Good]
     let manPin : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1Pin,
+      catalogId := defaultCatalogId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1Pin,
       packDirRoot := mkDigest "pd-nix-pin", watermarks := [], recallRoot := rsNix.root,
       compactorEpoch := 1, createdAt := 100
     }
@@ -2657,7 +2654,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let (hcReapi, shardsReapi) := Multimap.buildHotcacheWithShards (Multimap.multimapRoot l1Reapi) l1Reapi 64 2
     let rsReapi : Provenance.RecallSet := ⟨[⟨.contentDigest cidT1, utf8 "cve-ac-t1", 500⟩]⟩
     let manReapi : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1Reapi,
+      catalogId := defaultCatalogId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1Reapi,
       packDirRoot := mkDigest "pd-reapi-scrub", watermarks := [], recallRoot := rsReapi.root,
       hotcacheHash := Multimap.hotcacheDigest hcReapi, compactorEpoch := 1, createdAt := 100
     }
@@ -2717,7 +2714,7 @@ private def runCatalog (j : Json) : Except String Json := do
        ⟨libDigLive, libDigLive, mkDigest "tok-t1", libMetaLive, [(ascii "builder", ascii "official")], 250⟩⟩
     let l1Mono := Multimap.normalize [recApp, recNixT1Scrubbed, recNixT1Live, recNixT2Good]
     let manMono : Multimap.Manifest := {
-      storeId := defaultStoreId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1Mono,
+      catalogId := defaultCatalogId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1Mono,
       packDirRoot := mkDigest "pd-nix-mono", watermarks := [], recallRoot := rsNix.root,
       compactorEpoch := 1, createdAt := 100
     }

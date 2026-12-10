@@ -111,7 +111,7 @@ so any endorsement carrying `e.target.closureDigest = some d` MUST match
 closure digest computation returns `none`). -/
 def PromotionAllowed [DecidableEq ι] (hash : Hash) (sigScheme : Format.Commit.Scheme)
     (authScheme : Authz.Scheme) (issuers : List Authz.Key) (trustedEndorsers : List Bytes)
-    (budget : Wal.Budget) (storeId : Bytes) (epochs : Domain → Path → Nat)
+    (budget : Wal.Budget) (catalogId : Bytes) (epochs : Domain → Path → Nat)
     (tm : CatalogTiming) (packDomain : ι → Domain) (packDigest : ι → Digest)
     (g : Graph α) (variantObjects : Variant → List α)
     (computeClosureDigest : List α → Option Digest)
@@ -132,21 +132,21 @@ def PromotionAllowed [DecidableEq ι] (hash : Hash) (sigScheme : Format.Commit.S
     isRecalled (effectiveRecalls s req.dstDomain) req.srcVariant = false ∧
     isRecalled (effectiveRecalls s req.dstDomain) dstVar = false ∧
   -- 4. Authentic single-entry signed `dstDomain` WAL segment + unexpired root token + exact deltaPacks
-    req.dstSegment.header.storeId = storeId ∧
+    req.dstSegment.header.catalogId = catalogId ∧
     req.dstSegment.header.domain = req.dstDomain ∧
     req.dstSegment.header.writerId = req.promoterWriterId ∧
     req.dstSegment.header.token = req.promoterToken ∧
     (Format.Token.Message.root req.promoterToken.root).wellFormed = true ∧
     s.storeNow < req.promoterToken.root.expiry ∧
-    Wal.validateSegment sigScheme authScheme issuers budget storeId req.dstDomain
+    Wal.validateSegment sigScheme authScheme issuers budget catalogId req.dstDomain
       epochs { segment := req.dstSegment, keySeq := req.dstSegment.header.seq, serverCreatedAt := s.storeNow } = true ∧
     req.dstSegment.entries = [req.srcEntry] ∧
     req.dstSegment.header.deltaPacks = req.copiedDeltaPacks.map (fun pn => (packDigest pn.1.id, pn.2)) ∧
-  -- 5. Optional endorsements are strictly authenticated and bound to `(storeId, dstDomain, ns, key, contentId, computeClosureDigest req.closureRoots)`
+  -- 5. Optional endorsements are strictly authenticated and bound to `(catalogId, dstDomain, ns, key, contentId, computeClosureDigest req.closureRoots)`
     (∀ e ∈ req.dstEndorsements,
       e.wellFormed = true ∧
       e.liveAt s.storeNow = true ∧
-      e.target.storeId = storeId ∧
+      e.target.catalogId = catalogId ∧
       e.target.domain = req.dstDomain ∧
       e.target.ns = req.srcEntry.ns ∧
       e.target.key = req.srcEntry.key ∧
@@ -185,11 +185,11 @@ def promoteApply [DecidableEq ι] (hash : Hash) (authScheme : Authz.Scheme)
 unified multi-domain Ref + Catalog GC protocol. -/
 theorem promote_is_catalogStep [DecidableEq ι] {hash : Hash} {sigScheme : Format.Commit.Scheme}
     {authScheme : Authz.Scheme} {issuers : List Authz.Key} {trustedEndorsers : List Bytes}
-    {budget : Wal.Budget} {storeId : Bytes} {epochs : Domain → Path → Nat}
+    {budget : Wal.Budget} {catalogId : Bytes} {epochs : Domain → Path → Nat}
     {tm : CatalogTiming} {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α}
-    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget storeId epochs tm
+    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
       packDomain packDigest g variantObjects computeClosureDigest s req) :
     CatalogStep hash authScheme tm packDomain g variantObjects s
       (promoteApply hash authScheme tm s req) := by
@@ -220,12 +220,12 @@ theorem promote_is_catalogStep [DecidableEq ι] {hash : Hash} {sigScheme : Forma
 `dstDomain` preserves the full unified Ref + Catalog GC inductive invariant. -/
 theorem promote_preserves_catalogInv [DecidableEq ι] {hash : Hash} {sigScheme : Format.Commit.Scheme}
     {authScheme : Authz.Scheme} {issuers : List Authz.Key} {trustedEndorsers : List Bytes}
-    {budget : Wal.Budget} {storeId : Bytes} {epochs : Domain → Path → Nat}
+    {budget : Wal.Budget} {catalogId : Bytes} {epochs : Domain → Path → Nat}
     {tm : CatalogTiming} (valid : tm.Valid) {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α}
     (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
-    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget storeId epochs tm
+    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
       packDomain packDigest g variantObjects computeClosureDigest s req) :
     CatalogInv hash authScheme tm packDomain g variantObjects
       (promoteApply hash authScheme tm s req) :=
@@ -238,13 +238,13 @@ object in `variantObjects req.srcVariant` and `req.closureRoots` — is readable
 exclusively from `.public` packs, NEVER from a private pack! -/
 theorem promote_preserves_public_closed [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {storeId : Bytes}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
     {epochs : Domain → Path → Nat} {tm : CatalogTiming} (valid : tm.Valid)
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α}
     (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
-    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget storeId epochs tm
+    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
       packDomain packDigest g variantObjects computeClosureDigest s req)
     (hPublic : req.dstDomain = .public) :
     (∀ o, CatalogRootedIn tm g (promoteApply hash authScheme tm s req) .public o →
@@ -288,7 +288,7 @@ ANY `.contentDigest` recall on `req.srcVariant.contentId` in `srcDomain`!) OR in
 `effectiveRecalls s req.dstDomain`, promotion is unconditionally refused! -/
 theorem promote_blocks_recalled_content [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {storeId : Bytes}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
     {epochs : Domain → Path → Nat} {tm : CatalogTiming}
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
@@ -296,7 +296,7 @@ theorem promote_blocks_recalled_content [DecidableEq ι] {hash : Hash}
     (hRecalled :
       isRecalled (effectiveRecalls s req.srcDomain) req.srcVariant = true ∨
       isRecalled (effectiveRecalls s req.dstDomain) req.srcVariant = true) :
-    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget storeId epochs tm
+    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
       packDomain packDigest g variantObjects computeClosureDigest s req := by
   intro hAllow
   obtain ⟨_, _, _, _, _, _, _, hNotSrc, hNotDst, _⟩ := hAllow
@@ -311,7 +311,7 @@ target domain is unconditionally refused (binding `req.srcVariant.unsignedPayloa
 cryptographically so a forged `srcVariant` cannot evade the recall)! -/
 theorem promote_blocks_recalled_unsigned_payload [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {storeId : Bytes}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
     {epochs : Domain → Path → Nat} {tm : CatalogTiming}
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
@@ -319,7 +319,7 @@ theorem promote_blocks_recalled_unsigned_payload [DecidableEq ι] {hash : Hash}
     {r : RecallEntry}
     (hr : r ∈ (effectiveRecalls s req.srcDomain).entries)
     (hTarget : r.target = .unsignedPayload (Wal.computeUnsignedPayloadHash req.srcDomain req.srcEntry)) :
-    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget storeId epochs tm
+    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
       packDomain packDigest g variantObjects computeClosureDigest s req := by
   intro hAllow
   obtain ⟨_, _, _, _, _, hUph, _, hNotSrc, _⟩ := hAllow
@@ -333,7 +333,7 @@ If the source domain has a `.tokenId` recall targeting `req.srcVariant.writerTok
 promotion into ANY target domain is unconditionally refused! -/
 theorem promote_blocks_recalled_token [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {storeId : Bytes}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
     {epochs : Domain → Path → Nat} {tm : CatalogTiming}
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
@@ -341,7 +341,7 @@ theorem promote_blocks_recalled_token [DecidableEq ι] {hash : Hash}
     {r : RecallEntry} {exp : Nat}
     (hr : r ∈ (effectiveRecalls s req.srcDomain).entries)
     (hTarget : r.target = .tokenId req.srcVariant.writerTokenId exp) :
-    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget storeId epochs tm
+    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
       packDomain packDigest g variantObjects computeClosureDigest s req := by
   intro hAllow
   obtain ⟨_, _, _, _, _, _, _, hNotSrc, _⟩ := hAllow
@@ -357,9 +357,8 @@ theorem promote_blocks_recalled_token [DecidableEq ι] {hash : Hash}
    produces the SAME digest (so reordering, duplicating, or listing redundant
    reachable objects cannot perturb the digest);
 2. **Exact closure binding:** whenever two root lists both produce `some d`,
-   they either have the exact same reachable object set under `g` or
-   constructively exhibit a `Blake3Collision` (ruling out degenerate or
-   constant digest functions). -/
+   they have the exact same reachable object set under `g` (ruling out constant
+   or degenerate digest functions: `closureDigestSound_rejects_constant`). -/
 def ClosureDigestSound (g : Graph α) (computeClosureDigest : List α → Option Digest) : Prop :=
   (∀ (r₁ r₂ : List α) (d₁ d₂ : Digest),
     computeClosureDigest r₁ = some d₁ →
@@ -369,7 +368,19 @@ def ClosureDigestSound (g : Graph α) (computeClosureDigest : List α → Option
   (∀ (r₁ r₂ : List α) (d : Digest),
     computeClosureDigest r₁ = some d →
     computeClosureDigest r₂ = some d →
-      (∀ o, Reachable g r₁ o ↔ Reachable g r₂ o) ∨ Blake3Collision)
+      ∀ o, Reachable g r₁ o ↔ Reachable g r₂ o)
+
+/-- Non-vacuity sanity check: no constant function satisfies
+`ClosureDigestSound` on any graph with two root lists of differing reachability. -/
+theorem closureDigestSound_rejects_constant (d : Digest) :
+    ¬ ClosureDigestSound (⟨fun (_ : Nat) => []⟩ : Graph Nat) (fun _ => some d) := by
+  intro hSound
+  have hSame := hSound.2 [] [0] d rfl rfl
+  have hIn : Reachable (⟨fun (_ : Nat) => []⟩ : Graph Nat) [0] 0 := .root List.mem_cons_self
+  have hEmpty : Reachable (⟨fun (_ : Nat) => []⟩ : Graph Nat) [] 0 := (hSame 0).mpr hIn
+  cases hEmpty with
+  | root hm => cases hm
+  | ref _ hEdge => cases hEdge
 
 /-- Domain separation tag for canonical closure digests, disjoint from all
 existing `Terrane.*` domain tags. -/
@@ -482,31 +493,30 @@ where `members` is sorted strictly ascending and deduplicated. -/
 def closurePreimage (members : List Bytes) : Bytes :=
   closureDigestDomain ++ [0x00] ++ Cbor.encode (.array (members.map .bytes))
 
-/-- Fail-closed canonical BLAKE3-256 closure digest:
-computes the reachable closure via `Store.closure? g (fuel roots) roots`,
-encodes each reachable object with `enc`, sorts and deduplicates the byte
-strings strictly ascending, frames them as a canonical CBOR byte-string array
-under domain tag `"terrane-closure-v1"`, and hashes with `Blake3.hash256`.
-Returns `none` (failing closed rather than aliasing to `roots = []`) whenever
-`Store.closure?` runs out of fuel, the closure cardinality reaches `Cbor.limit`,
-or any encoded member length reaches `Cbor.limit`. -/
-def closureDigestOf [DecidableEq α] (g : Graph α) (fuel : List α → Nat) (enc : α → Bytes)
-    (roots : List α) : Option Digest :=
+/-- Fail-closed canonical closure digest under an arbitrary byte-string hash
+function `h`. -/
+def closureDigestOfWith [DecidableEq α] (h : Bytes → Bytes) (g : Graph α) (fuel : List α → Nat)
+    (enc : α → Bytes) (roots : List α) : Option Digest :=
   match Store.closure? g (fuel roots) roots with
   | none => none
   | some cl =>
     let members := sortDedupBytes (cl.map enc)
     if decide (members.length < Cbor.limit) &&
         members.all (fun b => decide (b.length < Cbor.limit)) then
-      some ⟨Blake3.hash256 (closurePreimage members)⟩
+      some ⟨h (closurePreimage members)⟩
     else none
+
+/-- Fail-closed canonical BLAKE3-256 closure digest (`closureDigestOfWith Blake3.hash256`). -/
+def closureDigestOf [DecidableEq α] (g : Graph α) (fuel : List α → Nat) (enc : α → Bytes)
+    (roots : List α) : Option Digest :=
+  closureDigestOfWith Blake3.hash256 g fuel enc roots
 
 /-- Out-of-fuel closure computation fails closed with `none` (never aliasing
 an uncomputed closure to the empty closure `roots = []`). -/
 theorem closureDigestOf_none_of_closure_none [DecidableEq α] (g : Graph α) (fuel : List α → Nat)
     (enc : α → Bytes) (roots : List α) (hNone : Store.closure? g (fuel roots) roots = none) :
     closureDigestOf g fuel enc roots = none := by
-  simp [closureDigestOf, hNone]
+  simp [closureDigestOf, closureDigestOfWith, hNone]
 
 private theorem cbor_array_bytes_wellFormed {ms : List Bytes}
     (hLen : ms.length < Cbor.limit)
@@ -525,29 +535,28 @@ private theorem cbor_array_bytes_wellFormed {ms : List Bytes}
   simp only [Cbor.Value.wellFormed, List.length_map, Bool.and_eq_true, decide_eq_true_eq]
   exact ⟨hLen, hItems ms hElemLen⟩
 
-/-- **Constructive BLAKE3 Closure-Digest Soundness (`closureDigestOf_sound`):**
-With zero axioms and ZERO universal finiteness/cardinality hypotheses on the
-ambient type `α`, any two root lists for which `closureDigestOf` succeeds
-(`some d₁`, `some d₂`) satisfy both closure-digest soundness laws:
+/-- **Non-Vacuous Closure-Digest Soundness (`closureDigestOfWith_sound`):**
+Under any injective byte-string hash `h` (`Blake3.HashInjective h`, inhabited
+by `Blake3.hashInjective_id`) and any injective encoding `enc`, `closureDigestOfWith h`
+satisfies both closure-digest soundness laws with ZERO pigeonhole vacuities:
 1. Reachable-set equivalence (`∀ o, Reachable g r₁ o ↔ Reachable g r₂ o`)
    implies identical digests `d₁ = d₂` (independent of root ordering,
    duplicates, or fuel choice);
-2. Equal digests `d₁ = d₂` under any injective `enc` either prove identical
-   reachable sets or constructively exhibit a `Blake3Collision`! -/
-theorem closureDigestOf_sound [DecidableEq α] (g : Graph α) (enc : α → Bytes)
-    (hEncInj : ∀ a b, enc a = enc b → a = b) :
+2. Equal digests `d₁ = d₂` imply identical reachable sets! -/
+theorem closureDigestOfWith_sound [DecidableEq α] {h : Bytes → Bytes} (hinj : Blake3.HashInjective h)
+    (g : Graph α) (enc : α → Bytes) (hEncInj : ∀ a b, enc a = enc b → a = b) :
     (∀ (fuel₁ fuel₂ : List α → Nat) (r₁ r₂ : List α) (d₁ d₂ : Digest),
-      closureDigestOf g fuel₁ enc r₁ = some d₁ →
-      closureDigestOf g fuel₂ enc r₂ = some d₂ →
+      closureDigestOfWith h g fuel₁ enc r₁ = some d₁ →
+      closureDigestOfWith h g fuel₂ enc r₂ = some d₂ →
       (∀ o, Reachable g r₁ o ↔ Reachable g r₂ o) →
         d₁ = d₂) ∧
     (∀ (fuel₁ fuel₂ : List α → Nat) (r₁ r₂ : List α) (d : Digest),
-      closureDigestOf g fuel₁ enc r₁ = some d →
-      closureDigestOf g fuel₂ enc r₂ = some d →
-        (∀ o, Reachable g r₁ o ↔ Reachable g r₂ o) ∨ Blake3Collision) := by
+      closureDigestOfWith h g fuel₁ enc r₁ = some d →
+      closureDigestOfWith h g fuel₂ enc r₂ = some d →
+        (∀ o, Reachable g r₁ o ↔ Reachable g r₂ o)) := by
   constructor
   · intro fuel₁ fuel₂ r₁ r₂ d₁ d₂ h1 h2 hSameReach
-    unfold closureDigestOf at h1 h2
+    unfold closureDigestOfWith at h1 h2
     cases hCl₁ : Store.closure? g (fuel₁ r₁) r₁ with
     | none => simp [hCl₁] at h1
     | some cl₁ =>
@@ -575,7 +584,7 @@ theorem closureDigestOf_sound [DecidableEq α] (g : Graph α) (enc : α → Byte
           · cases h2
         · cases h1
   · intro fuel₁ fuel₂ r₁ r₂ d h1 h2
-    unfold closureDigestOf at h1 h2
+    unfold closureDigestOfWith at h1 h2
     cases hCl₁ : Store.closure? g (fuel₁ r₁) r₁ with
     | none => simp [hCl₁] at h1
     | some cl₁ =>
@@ -594,81 +603,129 @@ theorem closureDigestOf_sound [DecidableEq α] (g : Graph α) (enc : α → Byte
             have hSpec₂ := Store.closure?_spec hCl₂
             let ms₁ := sortDedupBytes (cl₁.map enc)
             let ms₂ := sortDedupBytes (cl₂.map enc)
-            have hHashEq : Blake3.hash256 (closurePreimage ms₁) = Blake3.hash256 (closurePreimage ms₂) := by
-              have hEq : (⟨Blake3.hash256 (closurePreimage ms₁)⟩ : Digest) =
-                  ⟨Blake3.hash256 (closurePreimage ms₂)⟩ := h1.trans h2.symm
+            have hHashEq : h (closurePreimage ms₁) = h (closurePreimage ms₂) := by
+              have hEq : (⟨h (closurePreimage ms₁)⟩ : Digest) =
+                  ⟨h (closurePreimage ms₂)⟩ := h1.trans h2.symm
               exact congrArg Digest.bytes hEq
-            rcases Blake3.eq_or_collision hHashEq with hPreEq | hColl
-            · refine .inl fun o => ?_
-              have hCborEq : Cbor.encode (.array (ms₁.map .bytes)) =
-                  Cbor.encode (.array (ms₂.map .bytes)) := by
-                simpa [closurePreimage] using hPreEq
-              have hValEq := Cbor.encode_injective
-                (cbor_array_bytes_wellFormed hOk₁.1 hOk₁.2)
-                (cbor_array_bytes_wellFormed hOk₂.1 hOk₂.2) hCborEq
-              have hMapEq : ms₁.map Cbor.Value.bytes = ms₂.map Cbor.Value.bytes :=
-                Cbor.Value.array.inj hValEq
-              have hMsEq : ms₁ = ms₂ := by
-                have hInj : ∀ (a b : List Bytes), a.map Cbor.Value.bytes = b.map Cbor.Value.bytes → a = b := by
-                  intro a
-                  induction a with
-                  | nil => intro b hb; cases b <;> simp_all
-                  | cons x xs ih =>
-                    intro b hb
-                    cases b with
-                    | nil => simp at hb
-                    | cons y ys =>
-                      simp only [List.map_cons, List.cons.injEq, Cbor.Value.bytes.injEq] at hb
-                      rw [hb.1, ih ys hb.2]
-                exact hInj ms₁ ms₂ hMapEq
-              constructor
-              · intro hR₁
-                have hIn₁ : enc o ∈ ms₁ :=
-                  (mem_sortDedupBytes _ _).mpr (List.mem_map.mpr ⟨o, (hSpec₁ o).mpr hR₁, rfl⟩)
-                have hIn₂ : enc o ∈ ms₂ := hMsEq ▸ hIn₁
-                obtain ⟨o', ho', hEncEq⟩ := List.mem_map.mp ((mem_sortDedupBytes _ _).mp hIn₂)
-                have hoEq : o' = o := hEncInj o' o hEncEq
-                exact (hSpec₂ o).mp (hoEq ▸ ho')
-              · intro hR₂
-                have hIn₂ : enc o ∈ ms₂ :=
-                  (mem_sortDedupBytes _ _).mpr (List.mem_map.mpr ⟨o, (hSpec₂ o).mpr hR₂, rfl⟩)
-                have hIn₁ : enc o ∈ ms₁ := hMsEq.symm ▸ hIn₂
-                obtain ⟨o', ho', hEncEq⟩ := List.mem_map.mp ((mem_sortDedupBytes _ _).mp hIn₁)
-                have hoEq : o' = o := hEncInj o' o hEncEq
-                exact (hSpec₁ o).mp (hoEq ▸ ho')
-            · exact .inr hColl
+            have hPreEq : closurePreimage ms₁ = closurePreimage ms₂ := hinj hHashEq
+            intro o
+            have hCborEq : Cbor.encode (.array (ms₁.map .bytes)) =
+                Cbor.encode (.array (ms₂.map .bytes)) := by
+              simpa [closurePreimage] using hPreEq
+            have hValEq := Cbor.encode_injective
+              (cbor_array_bytes_wellFormed hOk₁.1 hOk₁.2)
+              (cbor_array_bytes_wellFormed hOk₂.1 hOk₂.2) hCborEq
+            have hMapEq : ms₁.map Cbor.Value.bytes = ms₂.map Cbor.Value.bytes :=
+              Cbor.Value.array.inj hValEq
+            have hMsEq : ms₁ = ms₂ := by
+              have hInj : ∀ (a b : List Bytes), a.map Cbor.Value.bytes = b.map Cbor.Value.bytes → a = b := by
+                intro a
+                induction a with
+                | nil => intro b hb; cases b <;> simp_all
+                | cons x xs ih =>
+                  intro b hb
+                  cases b with
+                  | nil => simp at hb
+                  | cons y ys =>
+                    simp only [List.map_cons, List.cons.injEq, Cbor.Value.bytes.injEq] at hb
+                    rw [hb.1, ih ys hb.2]
+              exact hInj ms₁ ms₂ hMapEq
+            constructor
+            · intro hR₁
+              have hIn₁ : enc o ∈ ms₁ :=
+                (mem_sortDedupBytes _ _).mpr (List.mem_map.mpr ⟨o, (hSpec₁ o).mpr hR₁, rfl⟩)
+              have hIn₂ : enc o ∈ ms₂ := hMsEq ▸ hIn₁
+              obtain ⟨o', ho', hEncEq⟩ := List.mem_map.mp ((mem_sortDedupBytes _ _).mp hIn₂)
+              have hoEq : o' = o := hEncInj o' o hEncEq
+              exact (hSpec₂ o).mp (hoEq ▸ ho')
+            · intro hR₂
+              have hIn₂ : enc o ∈ ms₂ :=
+                (mem_sortDedupBytes _ _).mpr (List.mem_map.mpr ⟨o, (hSpec₂ o).mpr hR₂, rfl⟩)
+              have hIn₁ : enc o ∈ ms₁ := hMsEq.symm ▸ hIn₂
+              obtain ⟨o', ho', hEncEq⟩ := List.mem_map.mp ((mem_sortDedupBytes _ _).mp hIn₁)
+              have hoEq : o' = o := hEncInj o' o hEncEq
+              exact (hSpec₁ o).mp (hoEq ▸ ho')
           · cases h2
         · cases h1
 
-/-- Non-vacuous specialization of `closureDigestOf_sound` directly to `α := Digest`
-with `enc := Digest.bytes`, discharging injectivity unconditionally with zero
-axioms or universal cardinality assumptions. -/
-theorem closureDigestOf_digest_sound (g : Graph Digest) :
+/-- Non-vacuous specialization of `closureDigestOfWith_sound` directly to `α := Digest`
+with `enc := Digest.bytes`. -/
+theorem closureDigestOfWith_digest_sound {h : Bytes → Bytes} (hinj : Blake3.HashInjective h)
+    (g : Graph Digest) :
     (∀ (fuel₁ fuel₂ : List Digest → Nat) (r₁ r₂ : List Digest) (d₁ d₂ : Digest),
-      closureDigestOf g fuel₁ Digest.bytes r₁ = some d₁ →
-      closureDigestOf g fuel₂ Digest.bytes r₂ = some d₂ →
+      closureDigestOfWith h g fuel₁ Digest.bytes r₁ = some d₁ →
+      closureDigestOfWith h g fuel₂ Digest.bytes r₂ = some d₂ →
       (∀ o, Reachable g r₁ o ↔ Reachable g r₂ o) →
         d₁ = d₂) ∧
     (∀ (fuel₁ fuel₂ : List Digest → Nat) (r₁ r₂ : List Digest) (d : Digest),
-      closureDigestOf g fuel₁ Digest.bytes r₁ = some d →
-      closureDigestOf g fuel₂ Digest.bytes r₂ = some d →
-        (∀ o, Reachable g r₁ o ↔ Reachable g r₂ o) ∨ Blake3Collision) :=
-  closureDigestOf_sound g Digest.bytes fun a b h => by cases a; cases b; cases h; rfl
+      closureDigestOfWith h g fuel₁ Digest.bytes r₁ = some d →
+      closureDigestOfWith h g fuel₂ Digest.bytes r₂ = some d →
+        (∀ o, Reachable g r₁ o ↔ Reachable g r₂ o)) :=
+  closureDigestOfWith_sound hinj g Digest.bytes fun a b hEq => by cases a; cases b; cases hEq; rfl
 
-/-- `closureDigestOf g fuel enc` directly inhabits `ClosureDigestSound` for any
-injective encoding `enc` with zero axioms or universal finiteness hypotheses. -/
-theorem closureDigestOf_sound_contract [DecidableEq α] (g : Graph α) (fuel : List α → Nat)
+/-- `closureDigestOfWith h g fuel enc` directly inhabits `ClosureDigestSound` for any
+injective byte-string hash `h` and injective encoding `enc`. -/
+theorem closureDigestOfWith_sound_contract [DecidableEq α] {h : Bytes → Bytes}
+    (hinj : Blake3.HashInjective h) (g : Graph α) (fuel : List α → Nat)
     (enc : α → Bytes) (hEncInj : ∀ a b, enc a = enc b → a = b) :
-    ClosureDigestSound g (closureDigestOf g fuel enc) :=
-  let ⟨hInv, hBind⟩ := closureDigestOf_sound g enc hEncInj
+    ClosureDigestSound g (closureDigestOfWith h g fuel enc) :=
+  let ⟨hInv, hBind⟩ := closureDigestOfWith_sound hinj g enc hEncInj
   ⟨fun r₁ r₂ d₁ d₂ h1 h2 hReach => hInv fuel fuel r₁ r₂ d₁ d₂ h1 h2 hReach,
    fun r₁ r₂ d h1 h2 => hBind fuel fuel r₁ r₂ d h1 h2⟩
 
-/-- Non-vacuous specialization of `closureDigestOf_sound_contract` directly to
+/-- Non-vacuous specialization of `closureDigestOfWith_sound_contract` directly to
 `α := Digest` with `enc := Digest.bytes`. -/
-theorem closureDigestOf_digest_sound_contract (g : Graph Digest) (fuel : List Digest → Nat) :
-    ClosureDigestSound g (closureDigestOf g fuel Digest.bytes) :=
-  closureDigestOf_sound_contract g fuel Digest.bytes fun a b h => by cases a; cases b; cases h; rfl
+theorem closureDigestOfWith_digest_sound_contract {h : Bytes → Bytes}
+    (hinj : Blake3.HashInjective h) (g : Graph Digest) (fuel : List Digest → Nat) :
+    ClosureDigestSound g (closureDigestOfWith h g fuel Digest.bytes) :=
+  closureDigestOfWith_sound_contract hinj g fuel Digest.bytes fun a b hEq => by
+    cases a; cases b; cases hEq; rfl
+
+/-- Concrete uninhabited-hypothesis sanity witness: `closureDigestOfWith id` unconditionally
+inhabits `ClosureDigestSound` for every graph `g` and fuel function `fuel`. -/
+theorem closureDigestOfWith_id_digest_sound_contract (g : Graph Digest) (fuel : List Digest → Nat) :
+    ClosureDigestSound g (closureDigestOfWith id g fuel Digest.bytes) :=
+  closureDigestOfWith_digest_sound_contract Blake3.hashInjective_id g fuel
+
+/-- Exact-preimage collision corollary for concrete BLAKE3 `closureDigestOf`:
+equal closure digests either prove identical reachable sets or yield an explicit
+BLAKE3 collision between the two exact canonical closure preimages. -/
+theorem closureDigestOf_eq_or_collides [DecidableEq α] (g : Graph α) (enc : α → Bytes)
+    (hEncInj : ∀ a b, enc a = enc b → a = b)
+    {fuel₁ fuel₂ : List α → Nat} {r₁ r₂ : List α} {cl₁ cl₂ : List α} {d : Digest}
+    (hCl₁ : Store.closure? g (fuel₁ r₁) r₁ = some cl₁)
+    (hCl₂ : Store.closure? g (fuel₂ r₂) r₂ = some cl₂)
+    (h1 : closureDigestOf g fuel₁ enc r₁ = some d)
+    (h2 : closureDigestOf g fuel₂ enc r₂ = some d) :
+    (∀ o, Reachable g r₁ o ↔ Reachable g r₂ o) ∨
+      Blake3.Collides Blake3.hash256
+        (closurePreimage (sortDedupBytes (cl₁.map enc)))
+        (closurePreimage (sortDedupBytes (cl₂.map enc))) := by
+  unfold closureDigestOf closureDigestOfWith at h1 h2
+  rw [hCl₁] at h1; rw [hCl₂] at h2
+  simp only at h1 h2
+  split at h1
+  · next hOk₁ =>
+    split at h2
+    · next hOk₂ =>
+      simp only [Option.some.injEq] at h1 h2
+      have hHashEq : Blake3.hash256 (closurePreimage (sortDedupBytes (cl₁.map enc))) =
+          Blake3.hash256 (closurePreimage (sortDedupBytes (cl₂.map enc))) :=
+        congrArg Digest.bytes (h1.trans h2.symm)
+      by_cases hPre : closurePreimage (sortDedupBytes (cl₁.map enc)) =
+          closurePreimage (sortDedupBytes (cl₂.map enc))
+      · refine .inl fun o => ?_
+        have hId1 : closureDigestOfWith id g fuel₁ enc r₁ =
+            some ⟨closurePreimage (sortDedupBytes (cl₁.map enc))⟩ := by
+          simp [closureDigestOfWith, hCl₁, hOk₁]
+        have hId2 : closureDigestOfWith id g fuel₂ enc r₂ =
+            some ⟨closurePreimage (sortDedupBytes (cl₁.map enc))⟩ := by
+          simp [closureDigestOfWith, hCl₂, hOk₂, hPre]
+        exact (closureDigestOfWith_sound Blake3.hashInjective_id g enc hEncInj).2
+          fuel₁ fuel₂ r₁ r₂ _ hId1 hId2 o
+      · exact .inr ⟨hPre, hHashEq⟩
+    · cases h2
+  · cases h1
 
 /-- **Canonical Closure Digest Under Reachable-Set Equivalence:**
 Under `ClosureDigestSound g computeClosureDigest`, whenever an allowed
@@ -679,13 +736,13 @@ succeed), AND every attached endorsement carrying `e.target.closureDigest =
 some dEnd` has `dEnd = d` and agrees with both canonical digests. -/
 theorem promote_closure_digest_canonical [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {storeId : Bytes}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
     {epochs : Domain → Path → Nat} {tm : CatalogTiming}
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α} {d : Digest}
     (hSound : ClosureDigestSound g computeClosureDigest)
-    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget storeId epochs tm
+    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
       packDomain packDigest g variantObjects computeClosureDigest s req)
     (hDig : computeClosureDigest req.closureRoots = some d) :
     let dstVar := promotedVariant hash authScheme req s.storeNow
@@ -718,10 +775,10 @@ Under `ClosureDigestSound g computeClosureDigest`, if any attached endorsement
 `e ∈ req.dstEndorsements` pins `e.target.closureDigest = some dOther` where
 `computeClosureDigest otherRoots = some dOther` and `otherRoots` does NOT have
 the same reachable closure under `g` as `variantObjects req.srcVariant`, then
-either promotion is refused or a `Blake3Collision` is constructively exhibited! -/
+promotion is unconditionally refused! -/
 theorem promote_rejects_different_reachable_closure [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {storeId : Bytes}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
     {epochs : Domain → Path → Nat} {tm : CatalogTiming}
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
@@ -732,21 +789,18 @@ theorem promote_rejects_different_reachable_closure [DecidableEq ι] {hash : Has
     (hOther : computeClosureDigest otherRoots = some dOther)
     (hDig : e.target.closureDigest = some dOther)
     (hDiffClosure : ¬ ∀ o, Reachable g otherRoots o ↔ Reachable g (variantObjects req.srcVariant) o) :
-    (¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget storeId epochs tm
-      packDomain packDigest g variantObjects computeClosureDigest s req) ∨ Blake3Collision := by
-  by_cases hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget
-      storeId epochs tm packDomain packDigest g variantObjects computeClosureDigest s req
-  · obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEnds, hWriter, _, _, _⟩ := hAllow
-    have hReqDig : computeClosureDigest req.closureRoots = some dOther :=
-      (hEnds e he).2.2.2.2.2.2.2.1 dOther hDig
-    cases hFind : s.writers.find? fun w => w.domain == req.dstDomain && w.writerId == req.promoterWriterId with
-    | none => rw [hFind] at hWriter; exact False.elim hWriter
-    | some w =>
-      rw [hFind] at hWriter
-      rcases hSound.2 otherRoots req.closureRoots dOther hOther hReqDig with hSame | hColl
-      · exact absurd (fun o => (hSame o).trans (hWriter.2.2.2.1 o)) hDiffClosure
-      · exact .inr hColl
-  · exact .inl hAllow
+    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
+      packDomain packDigest g variantObjects computeClosureDigest s req := by
+  intro hAllow
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEnds, hWriter, _, _, _⟩ := hAllow
+  have hReqDig : computeClosureDigest req.closureRoots = some dOther :=
+    (hEnds e he).2.2.2.2.2.2.2.1 dOther hDig
+  cases hFind : s.writers.find? fun w => w.domain == req.dstDomain && w.writerId == req.promoterWriterId with
+  | none => rw [hFind] at hWriter; exact False.elim hWriter
+  | some w =>
+    rw [hFind] at hWriter
+    have hSame := hSound.2 otherRoots req.closureRoots dOther hOther hReqDig
+    exact hDiffClosure fun o => (hSame o).trans (hWriter.2.2.2.1 o)
 
 /-- **Closure-Digest Binding & Fail-Closed Refusal on Promotion Endorsements:**
 If any attached endorsement `e ∈ req.dstEndorsements` binds
@@ -755,7 +809,7 @@ some d` (either a mismatched digest OR fail-closed `none`), promotion is
 unconditionally refused! -/
 theorem promote_rejects_mismatched_closure_digest [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {storeId : Bytes}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
     {epochs : Domain → Path → Nat} {tm : CatalogTiming}
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
@@ -764,7 +818,7 @@ theorem promote_rejects_mismatched_closure_digest [DecidableEq ι] {hash : Hash}
     (he : e ∈ req.dstEndorsements)
     (hDig : e.target.closureDigest = some d)
     (hMismatch : computeClosureDigest req.closureRoots ≠ some d) :
-    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget storeId epochs tm
+    ¬ PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
       packDomain packDigest g variantObjects computeClosureDigest s req := by
   intro hAllow
   obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hEnds, _⟩ := hAllow
@@ -883,12 +937,12 @@ from `variantObjects req.srcVariant`) is readable in `req.dstDomain` in the
 post-promotion store! -/
 theorem promote_preserves_content_equivalence [DecidableEq ι] {hash : Hash}
     {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {storeId : Bytes}
+    {trustedEndorsers : List Bytes} {budget : Wal.Budget} {catalogId : Bytes}
     {epochs : Domain → Path → Nat} {tm : CatalogTiming}
     {packDomain : ι → Domain} {packDigest : ι → Digest}
     {g : Graph α} {variantObjects : Variant → List α} {computeClosureDigest : List α → Option Digest}
     {s : CatalogState ι α} {req : PromotionRequest ι α}
-    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget storeId epochs tm
+    (hAllow : PromotionAllowed hash sigScheme authScheme issuers trustedEndorsers budget catalogId epochs tm
       packDomain packDigest g variantObjects computeClosureDigest s req) :
     let dstVar := promotedVariant hash authScheme req s.storeNow
     dstVar.ns = req.srcVariant.ns ∧

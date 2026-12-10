@@ -1,5 +1,7 @@
 {
+  "authzAllowed": true,
   "freshnessPolicyOk": false,
+  "queryNsValid": true,
   "selectedMetadata": null,
   "tokenAdmittedSelector": true,
   "writersDistinct": true

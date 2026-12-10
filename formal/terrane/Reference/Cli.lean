@@ -140,7 +140,7 @@ input:  {"tiers": [{"kind": "directory" | "shared" | "bucket" | "gateway",
          "ipcDir": STRING | null,
          "catalogTiming": null | {"writerTtl": N, "readerTtl": N,
                                   "listLag": N, "grace": N},
-         "catalog": null | {"storeId": HEX, "snapshotKeys": [HEX, ...],
+         "catalog": null | {"catalogId": HEX, "snapshotKeys": [HEX, ...],
                             "tsKeys": [HEX, ...], "compactLeaseTerm": N,
                             "compactLeaseMargin": N, "minFreshness": N | null,
                             "quorumRules": [{"labelKey": STRING, "labelValue": STRING,
@@ -186,7 +186,7 @@ def exposureAllowedKeys : List String :=
 def timingAllowedKeys : List String := ["window", "grace", "delay", "skew", "listLag"]
 def catalogTimingAllowedKeys : List String := ["writerTtl", "readerTtl", "listLag", "grace"]
 def catalogAllowedKeys : List String :=
-  ["storeId", "snapshotKeys", "tsKeys", "compactLeaseTerm", "compactLeaseMargin",
+  ["catalogId", "snapshotKeys", "tsKeys", "compactLeaseTerm", "compactLeaseMargin",
     "minFreshness", "quorumRules", "routes"]
 def quorumRuleAllowedKeys : List String :=
   ["labelKey", "labelValue", "authorizedEndorsers", "threshold"]
@@ -344,7 +344,7 @@ def routeFromJson (j : Json) : Except String (Store.Route Cli.Text Cli.Text) := 
 /-- Reads the optional `[catalog]` block. -/
 def catalogFromJson (j : Json) : Except String Config.CatalogConfig := do
   checkKnownKeys catalogAllowedKeys j
-  let storeId ← hexBytesFromJson (← j.getObjValAs? String "storeId")
+  let catalogId ← hexBytesFromJson (← j.getObjValAs? String "catalogId")
   let snapshotKeys ← (← j.getObjValAs? (List String) "snapshotKeys").mapM hexBytesFromJson
   let tsKeys ← (← j.getObjValAs? (List String) "tsKeys").mapM hexBytesFromJson
   let compactLeaseTerm ← j.getObjValAs? Nat "compactLeaseTerm"
@@ -359,7 +359,7 @@ def catalogFromJson (j : Json) : Except String Config.CatalogConfig := do
     | .error _ | .ok .null => pure []
     | .ok arr => (← arr.getArr?).toList.mapM routeFromJson
   return {
-    storeId
+    catalogId
     snapshotKeys
     tsKeys
     compactLeaseTerm
@@ -608,7 +608,14 @@ def procedure (j : Json) : Except String Json := do
       | some domain =>
         pure (domain, ← Reference.Tree.digestFromJson (← item.getObjVal? "pack"), nonce)
       | none => throw s!"not a domain: {name}"
-    let requests := Procedure.restore ⟨uuid⟩ (← command.getObjValAs? Nat "tag") tombstones
+    let catalogId? ← match command.getObjVal? "catalogId" with
+      | .error _ | .ok .null => pure none
+      | .ok val =>
+        let hex ← val.getStr?
+        match Ident.hexDecode (Reference.Tree.utf8 hex) with
+        | some bytes => pure (some bytes)
+        | none => throw "catalogId is not lowercase hexadecimal"
+    let requests := Procedure.restore ⟨uuid, catalogId?⟩ (← command.getObjValAs? Nat "tag") tombstones
     return Json.mkObj [("requests", Json.arr (requests.filterMap fun
       | .swap key tag value =>
         some (Json.mkObj [("request", "swap"), ("key", nameToJson (Format.Keys.render key)),

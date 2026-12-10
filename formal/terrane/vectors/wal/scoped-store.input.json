@@ -27,12 +27,12 @@
       "value": "cross-writer"
     },
     {
-      "key": "public/manifests/00000000000000000001.manifest",
+      "key": "public/manifests/00000000000000000001-00000000000000000001.manifest",
       "kind": "create",
       "value": "m1"
     },
     {
-      "key": "public/manifests/00000000000000000001.manifest",
+      "key": "public/manifests/00000000000000000001-00000000000000000001.manifest",
       "kind": "get"
     }
   ],

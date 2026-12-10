@@ -428,7 +428,7 @@ the given holding may act afterwards under the lease the bucket held before
 the restore (false when it held none). -/
 def records (j : Json) : Except String Json := do
   if let some described := optional j "restore" then
-    let fresh : Records.StoreRecord := ⟨← unhex (← described.getObjValAs? String "fresh")⟩
+    let freshUuid ← unhex (← described.getObjValAs? String "fresh")
     let rawItems ← (← described.getObjValAs? (List Json) "bucket").mapM fun item => do
       let text ← item.getObjValAs? String "key"
       let rawKey := utf8 text
@@ -447,6 +447,10 @@ def records (j : Json) : Except String Json := do
     let current ← match rawBucket.entries (Keys.render .store) with
       | some entry => pure entry
       | none => throw "the bucket has no STORE"
+    let old ← match Records.decodeStore current.value with
+      | some rec => pure rec
+      | none => throw "the bucket STORE record is invalid"
+    let fresh : Records.StoreRecord := old.forRestore freshUuid
     let tombstones := rawItems.filterMap fun (_, key?, _, _) =>
       match key? with
       | some (.tombstone domain id nonce) => some (domain, id, nonce)
@@ -483,7 +487,13 @@ def records (j : Json) : Except String Json := do
   if let some described := optional j "encode" then
     match ← described.getObjValAs? String "type" with
     | "store" =>
-      return written Records.storeLayout ⟨← unhex (← described.getObjValAs? String "uuid")⟩
+      let uuid ← unhex (← described.getObjValAs? String "uuid")
+      let catalogId? ← match optional described "catalogId" with
+        | none => pure none
+        | some v =>
+          if v.isNull then pure none
+          else pure (some (← unhex (← v.getStr?)))
+      return written Records.storeLayout { uuid, catalogId? }
     | "lease" => return written Records.leaseLayout (← leaseFromJson described)
     | "tombstone" =>
       return written Records.tombstoneLayout
@@ -491,7 +501,7 @@ def records (j : Json) : Except String Json := do
     | "log" => return written Records.logLayout (← logFromJson described)
     | other => throw s!"unknown record type: {other}"
   if let some described := optional j "collector" then
-    let store : Records.StoreRecord := ⟨← unhex (← described.getObjValAs? String "store")⟩
+    let store : Records.StoreRecord := { uuid := ← unhex (← described.getObjValAs? String "store") }
     let lease ← (optional described "lease").mapM leaseFromJson
     let holding ← described.getObjVal? "holding"
     let mine : Records.Holding :=
@@ -509,7 +519,11 @@ def records (j : Json) : Except String Json := do
   let bytes ← unhex (← j.getObjValAs? String "decode")
   match ← j.getObjValAs? String "type" with
   | "store" =>
-    return read (fun r => Json.mkObj [("type", "store"), ("uuid", hex r.uuid)])
+    return read (fun r =>
+      let base := [("type", Json.str "store"), ("uuid", Json.str (hex r.uuid))]
+      match r.catalogId? with
+      | none => Json.mkObj base
+      | some cid => Json.mkObj (base ++ [("catalogId", Json.str (hex cid))]))
       (Records.decodeStore bytes)
   | "lease" =>
     return read (fun r => Json.mkObj (("type", Json.str "lease") :: leaseFields r))

@@ -1,5 +1,5 @@
 {
   "duplicateIdenticalAccepted": true,
-  "equivocationRejected": true,
+  "equivocationRejected": false,
   "restoredTakeoverEpoch": 5
 }

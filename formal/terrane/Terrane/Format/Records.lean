@@ -124,15 +124,100 @@ def format : Nat := 1
 
 /-- The value under `STORE`. -/
 structure StoreRecord where
-  /-- The store's UUID: 16 bytes, chosen at random when the store is made. -/
+  /-- The store's UUID: 16 bytes, chosen at random when the store is made or
+  restored. Used to scope host caches, GC leases, and compaction leases. -/
   uuid : Bytes
+  /-- Optional logical catalog identity: `none` on freshly initialized stores
+  (where the catalog identity equals `uuid`), or `some cid` (16 bytes,
+  `cid ≠ uuid`) after a DR bucket-copy restore preserves the copied catalog's
+  cryptographic identity while rotating `uuid` to fence pre-restore leases. -/
+  catalogId? : Option Bytes := none
   deriving DecidableEq, Repr
 
-/-- How a store record is written: `[uuid, 1]`. -/
+/-- The effective logical catalog identity of a store: `catalogId?` when present
+(post-DR-restore), otherwise `uuid` (freshly initialized store). -/
+def StoreRecord.catalogId (r : StoreRecord) : Bytes :=
+  r.catalogId?.getD r.uuid
+
+/-- Whether a `StoreRecord` is canonically wire-valid: `uuid` is 16 bytes, and
+if `catalogId? = some cid`, `cid` is 16 bytes and `cid ≠ uuid` (canonical
+omission when equal). -/
+def StoreRecord.wellFormed (r : StoreRecord) : Bool :=
+  (r.uuid.length == 16) &&
+    match r.catalogId? with
+    | none => true
+    | some cid => (cid.length == 16) && (cid != r.uuid)
+
+/-- Builds the fresh `StoreRecord` for a DR bucket-copy restore from `old` with
+fresh instance UUID `freshUuid`: preserves `old.catalogId` in `catalogId?`
+(omitting it if `freshUuid == old.catalogId` to remain canonical). -/
+def StoreRecord.forRestore (old : StoreRecord) (freshUuid : Bytes) : StoreRecord :=
+  { uuid := freshUuid
+    catalogId? := if freshUuid == old.catalogId then none else some old.catalogId }
+
+/-- `StoreRecord.forRestore` produces a well-formed record with `uuid = freshUuid`
+and `catalogId = old.catalogId`. -/
+theorem StoreRecord.forRestore_spec {old : StoreRecord} {freshUuid : Bytes}
+    (hOld : old.wellFormed = true) (hFresh : freshUuid.length = 16) :
+    (old.forRestore freshUuid).wellFormed = true ∧
+      (old.forRestore freshUuid).uuid = freshUuid ∧
+      (old.forRestore freshUuid).catalogId = old.catalogId := by
+  have hOldCidLen : old.catalogId.length = 16 := by
+    simp only [StoreRecord.wellFormed, Bool.and_eq_true, beq_iff_eq] at hOld
+    unfold StoreRecord.catalogId
+    cases hCid : old.catalogId? with
+    | none => simpa using hOld.1
+    | some cid =>
+      rw [hCid] at hOld
+      simp only [Bool.and_eq_true, beq_iff_eq] at hOld
+      simpa using hOld.2.1
+  unfold StoreRecord.forRestore
+  refine ⟨?_, rfl, ?_⟩
+  · unfold StoreRecord.wellFormed
+    split
+    · simp [hFresh]
+    · next hNe =>
+      simp only [beq_iff_eq] at hNe
+      simp only [hFresh, beq_self_eq_true, hOldCidLen, bne_iff_ne, ne_eq, Bool.true_and]
+      exact Ne.symm hNe
+  · unfold StoreRecord.catalogId
+    split
+    · next hEq =>
+      simp only [beq_iff_eq] at hEq
+      simpa using hEq
+    · rfl
+
+/-- Restoring an already-restored bucket composes cleanly: `forRestore` always
+preserves the original logical `catalogId` without nesting. -/
+theorem StoreRecord.forRestore_compose (old : StoreRecord) (u₁ u₂ : Bytes) :
+    (old.forRestore u₁).forRestore u₂ = old.forRestore u₂ := by
+  have hCid : (old.forRestore u₁).catalogId = old.catalogId := by
+    unfold StoreRecord.forRestore StoreRecord.catalogId
+    split
+    · next hEq => simp only [beq_iff_eq] at hEq; simpa using hEq
+    · rfl
+  change StoreRecord.mk u₂
+      (if u₂ == (old.forRestore u₁).catalogId then none else some (old.forRestore u₁).catalogId) =
+    StoreRecord.mk u₂
+      (if u₂ == old.catalogId then none else some old.catalogId)
+  rw [hCid]
+
+/-- How a store record is written:
+* `[uuid, 1]` when `catalogId? = none` (freshly initialized stores, backward-compatible);
+* `[uuid, 1, catalogId]` when `catalogId? = some catalogId` (DR-restored stores,
+  requiring `catalogId.length = 16 ∧ catalogId ≠ uuid`). -/
 def storeLayout : Layout StoreRecord where
-  toValue r := .array [.bytes r.uuid, .uint format]
+  toValue r :=
+    match r.catalogId? with
+    | none => .array [.bytes r.uuid, .uint format]
+    | some cid => .array [.bytes r.uuid, .uint format, .bytes cid]
   fromValue
-    | .array [.bytes uuid, .uint n] => if n = format ∧ uuid.length = 16 then some ⟨uuid⟩ else none
+    | .array [.bytes uuid, .uint n] =>
+      if n = format ∧ uuid.length = 16 then some ⟨uuid, none⟩ else none
+    | .array [.bytes uuid, .uint n, .bytes cid] =>
+      if n = format ∧ uuid.length = 16 ∧ cid.length = 16 ∧ cid ≠ uuid then
+        some ⟨uuid, some cid⟩
+      else none
     | _ => none
 
 /-- The store record's reader accepts only what its writer writes. -/
@@ -145,31 +230,59 @@ theorem storeLayout_exact : storeLayout.Exact := by
       cases read
       simp [ok.1]
     · cases read
+  · split at read
+    · rename_i ok
+      cases read
+      simp [ok.1]
+    · cases read
   · cases read
 
-/-- A store record is valid exactly when its UUID is 16 bytes. -/
-theorem storeLayout_valid_iff (r : StoreRecord) : storeLayout.Valid r ↔ r.uuid.length = 16 := by
-  constructor
-  · intro valid
-    simpa [storeLayout, format] using valid.2
-  · intro whole
-    constructor
-    · simp [storeLayout, Value.wellFormed, Cbor.wellFormedItems, Cbor.limit, format, whole]
-    · simp [storeLayout, whole]
+/-- A store record is valid exactly when `r.wellFormed = true`. -/
+theorem storeLayout_valid_iff (r : StoreRecord) :
+    storeLayout.Valid r ↔ r.wellFormed = true := by
+  cases r with
+  | mk uuid catalogId? =>
+    cases catalogId? with
+    | none =>
+      simp only [StoreRecord.wellFormed, Bool.and_true, beq_iff_eq]
+      constructor
+      · intro valid
+        have hBack := valid.2
+        simp only [storeLayout] at hBack
+        split at hBack
+        · rename_i ok; exact ok.2
+        · cases hBack
+      · intro whole
+        constructor
+        · simp [storeLayout, Value.wellFormed, Cbor.wellFormedItems, Cbor.limit, format, whole]
+        · simp [storeLayout, whole]
+    | some cid =>
+      simp only [StoreRecord.wellFormed, Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq]
+      constructor
+      · intro valid
+        have hBack := valid.2
+        simp only [storeLayout] at hBack
+        split at hBack
+        · rename_i ok; exact ⟨ok.2.1, ok.2.2.1, ok.2.2.2⟩
+        · cases hBack
+      · rintro ⟨hUuid, hCidLen, hNe⟩
+        constructor
+        · simp [storeLayout, Value.wellFormed, Cbor.wellFormedItems, Cbor.limit, format,
+            hUuid, hCidLen]
+        · simp [storeLayout, hUuid, hCidLen, hNe]
 
 /-- The bytes of a store record. -/
 def encodeStore (r : StoreRecord) : Bytes :=
   storeLayout.encode r
 
 /-- The store record a byte string holds. Refuses a UUID that is not 16
-bytes and a format number other than 1. -/
+bytes, a format number other than 1, or a non-canonical/invalid `catalogId`. -/
 def decodeStore (bytes : Bytes) : Option StoreRecord :=
   storeLayout.decode bytes
 
-/-- `decodeStore` accepts exactly the encodings of store records with a
-16-byte UUID. -/
+/-- `decodeStore` accepts exactly the encodings of well-formed store records. -/
 theorem decodeStore_eq_some_iff (bytes : Bytes) (r : StoreRecord) :
-    decodeStore bytes = some r ↔ r.uuid.length = 16 ∧ encodeStore r = bytes := by
+    decodeStore bytes = some r ↔ r.wellFormed = true ∧ encodeStore r = bytes := by
   rw [← storeLayout_valid_iff]
   exact Layout.decode_eq_some_iff storeLayout_exact bytes r
 
@@ -693,6 +806,17 @@ def restoreRaw (fresh : StoreRecord) (tag : Nat)
   (restore fresh tag tombstones walTombstones).map renderRequest ++
     compactLeaseDomains.map fun d => .delete (Keys.compactLeaseKey d)
 
+/-- DR bucket-copy restore starting from a decoded pre-restore `old : StoreRecord`
+and a fresh 16-byte instance UUID `freshUuid`: preserves `old.catalogId` in the
+new `STORE` record (`old.forRestore freshUuid`) while rotating `uuid` to fence
+all pre-restore leases and clearing `gc/lease`, tombstones, and compaction leases. -/
+def restoreRawFrom (old : StoreRecord) (freshUuid : Bytes) (tag : Nat)
+    (tombstones : List (Domains.Domain × Digest × Bytes))
+    (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
+    (compactLeaseDomains : List Domains.Domain := []) :
+    List (Store.Request Bytes Bytes) :=
+  restoreRaw (old.forRestore freshUuid) tag tombstones walTombstones compactLeaseDomains
+
 /-- The bucket after a list of requests. -/
 def run (bucket : Bucket) (requests : List (Store.Request Keys.Key Bytes)) : Bucket :=
   requests.foldl (fun b request => (b.apply request).2) bucket
@@ -762,11 +886,11 @@ theorem restore_entries {bucket : Bucket} {current : Store.Entry Bytes}
 /-- After a restore the bucket holds the fresh store record. -/
 theorem restore_store {bucket : Bucket} {current : Store.Entry Bytes}
     (read : bucket.entries .store = some current) {fresh : StoreRecord}
-    (whole : fresh.uuid.length = 16) (tombstones : List (Domains.Domain × Digest × Bytes))
+    (ok : fresh.wellFormed = true) (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := []) :
     ((run bucket (restore fresh current.tag tombstones walTombstones)).entries .store).bind
       (fun entry => decodeStore entry.value) = some fresh := by
-  have record := (decodeStore_eq_some_iff _ fresh).mpr ⟨whole, rfl⟩
+  have record := (decodeStore_eq_some_iff _ fresh).mpr ⟨ok, rfl⟩
   rw [restore_entries read fresh tombstones walTombstones]
   simp [tombstoneKeys, walTombstoneKeys, record]
 
@@ -874,14 +998,14 @@ private theorem render_store_ne_compactLease (d : Domains.Domain) :
 /-- After `restoreRaw`, the raw bucket holds the fresh `STORE` record. -/
 theorem restoreRaw_store {bucket : RawBucket} {current : Store.Entry Bytes}
     (read : bucket.entries (Keys.render .store) = some current) {fresh : StoreRecord}
-    (whole : fresh.uuid.length = 16)
+    (ok : fresh.wellFormed = true)
     (tombstones : List (Domains.Domain × Digest × Bytes))
     (walTombstones : List (Domains.Domain × Bytes × Digest × Bytes) := [])
     (compactLeaseDomains : List Domains.Domain := []) :
     ((runRaw bucket (restoreRaw fresh current.tag tombstones walTombstones
       compactLeaseDomains)).entries (Keys.render .store)).bind
       (fun entry => decodeStore entry.value) = some fresh := by
-  have record := (decodeStore_eq_some_iff _ fresh).mpr ⟨whole, rfl⟩
+  have record := (decodeStore_eq_some_iff _ fresh).mpr ⟨ok, rfl⟩
   rw [restoreRaw_entries read fresh tombstones walTombstones compactLeaseDomains]
   have hNotDel : Keys.render .store ∉ (Keys.render .lease ::
       ((tombstoneKeys tombstones ++ walTombstoneKeys walTombstones).map Keys.render) ++
