@@ -7,6 +7,7 @@
 
 mod gc;
 mod inspection;
+mod namespace;
 mod publications;
 mod retention;
 mod tags;
@@ -14,7 +15,6 @@ mod tags;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::app::refresh;
 use crate::components::{CopyableCommand, EmptyState, InlineError, ReviewedPlanCard, StatusBadge};
 pub(super) use crate::formatting::{display_or, format_bytes};
 use crate::mutation::{PendingPlan, idempotency_key, scoped_workflow_tasks, watch_draft};
@@ -22,6 +22,7 @@ use crate::transport::ApiClient;
 
 use self::gc::ContainerGc;
 use self::inspection::ContainerGraphInspector;
+use self::namespace::ContainerNamespacePanel;
 use self::publications::ContainerPublications;
 use self::retention::ContainerRetention;
 use self::tags::ContainerTags;
@@ -32,9 +33,14 @@ pub(super) fn RegistryContainers(client: ApiClient, registry_id: String) -> impl
     let prefix = RwSignal::new(String::new());
     let lifecycle = RwSignal::new(String::new());
     let selected = RwSignal::new(None::<String>);
+    let list_refresh = RwSignal::new(0_u64);
+    let on_list_refresh = Callback::new(move |()| {
+        list_refresh.update(|tick| *tick = tick.wrapping_add(1));
+    });
     let list_client = client.clone();
     let list_registry = registry_id.clone();
     let repositories = LocalResource::new(move || {
+        let _tick = list_refresh.get();
         let client = list_client.clone();
         let registry = list_registry.clone();
         let repository_prefix = prefix.get().trim().to_string();
@@ -101,7 +107,11 @@ pub(super) fn RegistryContainers(client: ApiClient, registry_id: String) -> impl
                 {can_manage.then(|| view! {
                     <details class="advanced-controls">
                         <summary>"Create container repository"</summary>
-                        <CreateContainerRepositoryForm client=client.clone() registry=registry_id.clone()/>
+                        <CreateContainerRepositoryForm
+                            client=client.clone()
+                            registry=registry_id.clone()
+                            on_created=on_list_refresh
+                        />
                     </details>
                 })}
             </section>
@@ -109,11 +119,21 @@ pub(super) fn RegistryContainers(client: ApiClient, registry_id: String) -> impl
                 each=move || selected.get().into_iter()
                 key=|repository| repository.clone()
                 children=move |repository| view! {
-                    <RepositoryWorkspace client=workspace_client.clone() registry=workspace_registry.clone() repository=repository/>
+                    <RepositoryWorkspace
+                        client=workspace_client.clone()
+                        registry=workspace_registry.clone()
+                        repository=repository
+                        on_list_refresh=on_list_refresh
+                        on_deleted=Callback::new(move |()| {
+                            selected.set(None);
+                            on_list_refresh.run(());
+                        })
+                    />
                 }
             />
+            <ContainerNamespacePanel client=client.clone() registry=registry_id.clone()/>
             <ContainerRetention client=client.clone() registry=registry_id.clone()/>
-            {gc_enabled.then(|| view! {
+            {(can_manage && gc_enabled).then(|| view! {
                 <details class="panel advanced-controls" on:toggle=move |_| gc_requested.set(true)>
                     <summary>"Garbage collection & provider reconciliation"</summary>
                     {move || gc_requested.get().then(|| view! {
@@ -121,7 +141,7 @@ pub(super) fn RegistryContainers(client: ApiClient, registry_id: String) -> impl
                     })}
                 </details>
             })}
-            {(!gc_enabled).then(|| view! {
+            {(can_manage && !gc_enabled).then(|| view! {
                 <section class="panel resource-panel">
                     <div class="section-heading"><div><p class="section-kicker">"Maintenance availability"</p><h2>"Garbage collection & provider reconciliation"</h2><p>"Container garbage collection is not enabled on this Hub. You can still inspect repositories and configure retention."</p></div></div>
                 </section>
@@ -131,11 +151,26 @@ pub(super) fn RegistryContainers(client: ApiClient, registry_id: String) -> impl
 }
 
 #[component]
-fn RepositoryWorkspace(client: ApiClient, registry: String, repository: String) -> impl IntoView {
+fn RepositoryWorkspace(
+    client: ApiClient,
+    registry: String,
+    repository: String,
+    on_list_refresh: Callback<()>,
+    on_deleted: Callback<()>,
+) -> impl IntoView {
+    let repo_refresh = RwSignal::new(0_u64);
+    let inspect_digest = RwSignal::new(String::new());
+    let inspect_release = RwSignal::new(String::new());
+    let can_publish = client.allows("publish");
+    let on_repo_refresh = Callback::new(move |()| {
+        repo_refresh.update(|tick| *tick = tick.wrapping_add(1));
+        on_list_refresh.run(());
+    });
     let read_client = client.clone();
     let read_registry = registry.clone();
     let read_repository = repository.clone();
     let detail = LocalResource::new(move || {
+        let _tick = repo_refresh.get();
         let client = read_client.clone();
         let registry = read_registry.clone();
         let repository = read_repository.clone();
@@ -161,14 +196,42 @@ fn RepositoryWorkspace(client: ApiClient, registry: String, repository: String) 
                 Suspend::new(async move {
                     match detail.await.as_ref() {
                         Ok(response) => match response.repository.clone() {
-                            Some(value) => view! {
-                                <div class="workflow-stack container-workspace">
-                                    <RepositoryDetail client=client.clone() repository=value/>
-                                    <ContainerTags client=client.clone() registry=registry.clone() repository=repository.clone()/>
-                                    <ContainerGraphInspector client=client.clone() registry=registry.clone() repository=repository.clone()/>
-                                    <ContainerPublications client=client registry=registry repository=repository/>
-                                </div>
-                            }.into_any(),
+                            Some(value) => {
+                                let distribution_reference = value.distribution_reference.clone();
+                                view! {
+                                    <div class="workflow-stack container-workspace">
+                                        <RepositoryDetail
+                                            client=client.clone()
+                                            repository=value
+                                            on_updated=on_repo_refresh
+                                            on_deleted=on_deleted
+                                        />
+                                        <ContainerTags
+                                            client=client.clone()
+                                            registry=registry.clone()
+                                            repository=repository.clone()
+                                            distribution_reference=distribution_reference
+                                            inspect_digest=inspect_digest
+                                            inspect_release=inspect_release
+                                            on_refresh=on_repo_refresh
+                                        />
+                                        <ContainerGraphInspector
+                                            client=client.clone()
+                                            registry=registry.clone()
+                                            repository=repository.clone()
+                                            digest=inspect_digest
+                                            release=inspect_release
+                                        />
+                                        {can_publish.then(|| view! {
+                                            <ContainerPublications
+                                                client=client.clone()
+                                                registry=registry.clone()
+                                                repository=repository.clone()
+                                            />
+                                        })}
+                                    </div>
+                                }.into_any()
+                            }
                             None => view! { <InlineError detail="The Hub omitted the repository detail.".to_string()/> }.into_any(),
                         },
                         Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any(),
@@ -180,7 +243,11 @@ fn RepositoryWorkspace(client: ApiClient, registry: String, repository: String) 
 }
 
 #[component]
-fn CreateContainerRepositoryForm(client: ApiClient, registry: String) -> impl IntoView {
+fn CreateContainerRepositoryForm(
+    client: ApiClient,
+    registry: String,
+    on_created: Callback<()>,
+) -> impl IntoView {
     let task_scope = scoped_workflow_tasks();
     let repository = RwSignal::new(String::new());
     let description = RwSignal::new(String::new());
@@ -251,7 +318,12 @@ fn CreateContainerRepositoryForm(client: ApiClient, registry: String) -> impl In
                 )
                 .await
             {
-                Ok(_) => refresh(),
+                Ok(_) => {
+                    pending.set(None);
+                    repository.set(String::new());
+                    description.set(String::new());
+                    on_created.run(());
+                }
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -283,6 +355,8 @@ fn CreateContainerRepositoryForm(client: ApiClient, registry: String) -> impl In
 fn RepositoryDetail(
     client: ApiClient,
     repository: aos_hub_api::ContainerRepository,
+    on_updated: Callback<()>,
+    on_deleted: Callback<()>,
 ) -> impl IntoView {
     let task_scope = scoped_workflow_tasks();
     let description = RwSignal::new(repository.description.clone());
@@ -356,7 +430,10 @@ fn RepositoryDetail(
                 )
                 .await
             {
-                Ok(_) => refresh(),
+                Ok(_) => {
+                    pending.set(None);
+                    on_updated.run(());
+                }
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -376,7 +453,13 @@ fn RepositoryDetail(
             {can_manage.then(|| view! {
                 <details class="advanced-controls danger-subworkflow">
                     <summary>"Delete repository"</summary>
-                    <DeleteContainerRepositoryForm client=delete_client registry=registry repository=name version=version/>
+                    <DeleteContainerRepositoryForm
+                        client=delete_client
+                        registry=registry
+                        repository=name
+                        version=version
+                        on_deleted=on_deleted
+                    />
                 </details>
             })}
         </section>
@@ -389,6 +472,7 @@ fn DeleteContainerRepositoryForm(
     registry: String,
     repository: String,
     version: String,
+    on_deleted: Callback<()>,
 ) -> impl IntoView {
     let task_scope = scoped_workflow_tasks();
     let confirmation = RwSignal::new(String::new());
@@ -460,7 +544,10 @@ fn DeleteContainerRepositoryForm(
                 )
                 .await
             {
-                Ok(_) => refresh(),
+                Ok(_) => {
+                    pending.set(None);
+                    on_deleted.run(());
+                }
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);

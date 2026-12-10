@@ -5,15 +5,18 @@
 //! every declared object. Failed sessions can be inspected and aborted without
 //! exposing a slug-based storage bypass.
 
-use crate::formatting::display_or;
+use crate::formatting::{display_or, format_bytes, format_utc_timestamp};
 use crate::mutation::spawn_workflow_task as spawn_local;
+use crate::registry_models::{
+    publication_can_abort, publication_can_commit, publication_object_upload_available,
+};
 use leptos::ev::{Event, SubmitEvent};
 use leptos::prelude::*;
 
 use crate::components::{HashValue, HelpTooltip, InlineError, StatusBadge};
 use crate::transport::ApiClient;
 
-mod direct;
+pub(super) mod direct;
 
 /// Renders registry publication begin, resume, upload, commit, and abort flows.
 #[component]
@@ -110,8 +113,11 @@ fn PublicationHistory(
     registry_id: String,
     publication: RwSignal<Option<aos_hub_api::RegistryPublication>>,
 ) -> impl IntoView {
+    let inspect_error = RwSignal::new(None::<String>);
+    let inspecting_id = RwSignal::new(None::<String>);
+    let list_client = client.clone();
     let history = LocalResource::new(move || {
-        let client = client.clone();
+        let client = list_client.clone();
         let registry = registry_id.clone();
         async move {
             client
@@ -137,42 +143,86 @@ fn PublicationHistory(
                     <h2>"Publish history"<HelpTooltip term="Publish history" summary="Track publication progress, inspect failures, and resume interrupted uploads."/></h2>
                 </div>
             </div>
+            {move || inspect_error.get().map(|detail| view! { <InlineError detail=detail/> })}
             <Suspense fallback=move || view! { <p class="loading-row">"Loading publication history…"</p> }>
-                {move || Suspend::new(async move {
-                    match history.await.as_ref() {
-                        Ok(records) if records.is_empty() => view! {
-                            <p class="muted">"No publication sessions have been created."</p>
-                        }.into_any(),
-                        Ok(records) => view! {
-                            <div class="binding-list">
-                                {records.iter().cloned().map(|record| {
-                                    let selected = record.clone();
-                                    view! {
-                                        <article class="revision-card">
-                                            <div class="compact-list-row">
-                                                <div>
-                                                    <strong>{record.generation}</strong>
-                                                    <code>{record.publication_id}</code>
+                {move || {
+                    let inspect_client = client.clone();
+                    Suspend::new(async move {
+                        match history.await.as_ref() {
+                            Ok(records) if records.is_empty() => view! {
+                                <p class="muted">"No publication sessions have been created."</p>
+                            }.into_any(),
+                            Ok(records) => view! {
+                                <div class="binding-list">
+                                    {records.iter().cloned().map(|record| {
+                                        let pub_id = record.publication_id.clone();
+                                        let btn_pub_id = record.publication_id.clone();
+                                        let label_pub_id = record.publication_id.clone();
+                                        let row_client = inspect_client.clone();
+                                        let objects_label = if record.objects.is_empty() {
+                                            "Inspect to view".to_string()
+                                        } else {
+                                            record.objects.len().to_string()
+                                        };
+                                        let on_inspect = move |_| {
+                                            let client = row_client.clone();
+                                            let publication_id = pub_id.clone();
+                                            inspect_error.set(None);
+                                            inspecting_id.set(Some(publication_id.clone()));
+                                            spawn_local(async move {
+                                                match client
+                                                    .call::<_, aos_hub_api::RegistryPublication>(
+                                                        aos_hub_api::PUBLISH_SERVICE_GET_REGISTRY_PUBLICATION_PATH,
+                                                        &aos_hub_api::GetRegistryPublicationRequest {
+                                                            publication_id,
+                                                        },
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(full) => publication.set(Some(full)),
+                                                    Err(failure) => {
+                                                        inspect_error.set(Some(failure.to_string()));
+                                                    }
+                                                }
+                                                inspecting_id.set(None);
+                                            });
+                                        };
+                                        view! {
+                                            <article class="revision-card">
+                                                <div class="compact-list-row">
+                                                    <div>
+                                                        <strong>{record.generation}</strong>
+                                                        <code>{record.publication_id}</code>
+                                                    </div>
+                                                    <StatusBadge state=record.state.clone() positive=record.state == "ready"/>
                                                 </div>
-                                                <StatusBadge state=record.state.clone() positive=record.state == "ready"/>
-                                            </div>
-                                            <div class="resource-identity">
-                                                <div><span>"Ordinal"</span><strong>{record.ordinal}</strong></div>
-                                                <div><span>"Created"</span><strong>{record.created_at}</strong></div>
-                                                <div><span>"Objects"</span><strong>{record.objects.len()}</strong></div>
-                                                <div><span>"Placements"</span><strong>{record.placements.len()}</strong></div>
-                                            </div>
-                                            <button class="secondary-button" type="button" on:click=move |_| publication.set(Some(selected.clone()))>
-                                                "Inspect publication"
-                                            </button>
-                                        </article>
-                                    }
-                                }).collect_view()}
-                            </div>
-                        }.into_any(),
-                        Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
-                    }
-                })}
+                                                <div class="resource-identity">
+                                                    <div><span>"Ordinal"</span><strong>{record.ordinal}</strong></div>
+                                                    <div><span>"Created"</span><strong>{format_utc_timestamp(record.created_at, "Unknown")}</strong></div>
+                                                    <div><span>"Objects"</span><strong>{objects_label}</strong></div>
+                                                    <div><span>"Placements"</span><strong>{record.placements.len()}</strong></div>
+                                                </div>
+                                                <button
+                                                    class="secondary-button"
+                                                    type="button"
+                                                    disabled=move || inspecting_id.get().as_deref() == Some(btn_pub_id.as_str())
+                                                    on:click=on_inspect
+                                                >
+                                                    {move || if inspecting_id.get().as_deref() == Some(label_pub_id.as_str()) {
+                                                        "Loading…"
+                                                    } else {
+                                                        "Inspect publication"
+                                                    }}
+                                                </button>
+                                            </article>
+                                        }
+                                    }).collect_view()}
+                                </div>
+                            }.into_any(),
+                            Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
+                        }
+                    })
+                }}
             </Suspense>
         </section>
     }
@@ -226,9 +276,7 @@ fn PublicationObjectUpload(
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
     let expected_size = object.byte_size;
-    let upload_available = !object.verified
-        && (object.kind == "immutable" && owner.state == "preparing"
-            || object.kind == "mutable_pointer" && owner.state == "writing_pointers");
+    let upload_available = publication_object_upload_available(&owner, &object);
     let selected_object = object.clone();
     let on_file = move |event: Event| {
         let input = event_target::<leptos::web_sys::HtmlInputElement>(&event);
@@ -272,24 +320,25 @@ fn PublicationObjectUpload(
                 <StatusBadge state=object.kind.clone() positive=object.kind == "immutable"/>
             </div>
             <div class="resource-identity">
-                <div><span>"Bytes"</span><strong>{object.byte_size}</strong></div>
+                <div><span>"Size"</span><strong>{format_bytes(object.byte_size.max(0) as u64)}</strong></div>
                 <div><span>"Media type"</span><code>{object.media_type}</code></div>
                 <div><span>"Object ID"</span><strong>{object.object_id}</strong></div>
+                <div><span>"Verification"</span><StatusBadge state=if object.verified { "verified".to_string() } else { "pending".to_string() } positive=object.verified/></div>
             </div>
             <input type="file" disabled=move || !upload_available || busy.get() on:change=on_file/>
-            {(object.kind == "mutable_pointer").then(|| view! { <p class="muted">"Upload this only after every immutable object. The Hub rejects out-of-order pointer bytes."</p> })}
+            {(object.kind == "mutable_pointer").then(|| view! { <p class="muted">"Upload mutable pointers after every immutable object is verified. Uploading the first pointer advances the publication to writing_pointers."</p> })}
             {move || progress.get().map(|current| {
                 let percent = current.percent();
                 view! {
                     <div class="upload-progress" role="status" aria-live="polite">
                         <p class="field-note">
                             {format!(
-                                "{}: {} / {} parts · {} / {} bytes ({}%)",
+                                "{}: {} / {} parts · {} / {} ({}%)",
                                 current.phase,
                                 current.parts_completed,
                                 current.parts_total,
-                                current.bytes_uploaded,
-                                current.bytes_total,
+                                format_bytes(current.bytes_uploaded),
+                                format_bytes(current.bytes_total),
                                 percent,
                             )}
                         </p>
@@ -311,14 +360,17 @@ fn PublicationLifecycle(
 ) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
-    let can_commit = value.state == "writing_pointers";
-    let can_abort = matches!(value.state.as_str(), "preparing" | "writing_pointers");
+    let confirming_abort = RwSignal::new(false);
+    let can_commit = publication_can_commit(&value);
+    let can_abort = publication_can_abort(&value.state);
+    let is_writing_pointers = value.state == "writing_pointers";
     let commit_client = client.clone();
     let commit_id = value.publication_id.clone();
     let on_commit = move |_| {
         let client = commit_client.clone();
         let publication_id = commit_id.clone();
         error.set(None);
+        confirming_abort.set(false);
         busy.set(true);
         spawn_local(async move {
             match client
@@ -339,6 +391,7 @@ fn PublicationLifecycle(
         let client = client.clone();
         let publication_id = abort_id.clone();
         error.set(None);
+        confirming_abort.set(false);
         busy.set(true);
         spawn_local(async move {
             match client
@@ -357,8 +410,26 @@ fn PublicationLifecycle(
     view! {
         <div class="form-actions">
             <button class="button" type="button" disabled=move || busy.get() || !can_commit on:click=on_commit>"Commit verified publication"</button>
-            <button class="danger-button" type="button" disabled=move || busy.get() || !can_abort on:click=on_abort>"Abort publication"</button>
+            {move || if confirming_abort.get() {
+                view! {
+                    <button class="danger-button" type="button" disabled=move || busy.get() on:click=on_abort.clone()>"Confirm abort"</button>
+                    <button class="secondary-button" type="button" disabled=move || busy.get() on:click=move |_| confirming_abort.set(false)>"Keep publication"</button>
+                }.into_any()
+            } else {
+                view! {
+                    <button class="danger-button" type="button" disabled=move || busy.get() || !can_abort on:click=move |_| confirming_abort.set(true)>"Abort publication"</button>
+                }.into_any()
+            }}
         </div>
+        {move || confirming_abort.get().then(|| view! {
+            <p class="warning-list" role="alert">
+                {if is_writing_pointers {
+                    "This publication is already writing mutable pointers. Aborting discards the transaction and requires starting or resuming publication recovery."
+                } else {
+                    "Confirm aborting this publication session. Incomplete work will be marked failed."
+                }}
+            </p>
+        })}
         {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
     }
 }

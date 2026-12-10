@@ -212,13 +212,51 @@ fn GitDiffInspector(client: ApiClient, registry_id: String) -> impl IntoView {
                 </button>
             </form>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || diff.get().map(|value| view! { <pre class="diff-view">{value}</pre> })}
+            {move || diff.get().map(|value| {
+                if value.trim().is_empty() {
+                    view! { <p class="muted">"No differences."</p> }.into_any()
+                } else {
+                    view! { <pre class="diff-view">{value}</pre> }.into_any()
+                }
+            })}
         </section>
     }
 }
 
 #[component]
 fn Changesets(client: ApiClient, registry_id: String) -> impl IntoView {
+    let inspect_change_id = RwSignal::new(String::new());
+    let inspect_result = RwSignal::new(None::<aos_hub_api::GetChangesetResponse>);
+    let inspect_error = RwSignal::new(None::<String>);
+    let inspect_busy = RwSignal::new(false);
+    let inspect_client = client.clone();
+    let on_inspect = Callback::new(move |id: String| {
+        let id = id.trim().to_string();
+        inspect_change_id.set(id.clone());
+        if id.is_empty() {
+            inspect_error.set(Some("Change ID is required".to_string()));
+            return;
+        }
+        let client = inspect_client.clone();
+        inspect_error.set(None);
+        inspect_result.set(None);
+        inspect_busy.set(true);
+        spawn_local(async move {
+            let request = aos_hub_api::GetChangesetRequest { change_id: id };
+            match client
+                .call::<_, aos_hub_api::GetChangesetResponse>(
+                    aos_hub_api::REGISTRY_CONFIGURATION_SERVICE_GET_CHANGESET_PATH,
+                    &request,
+                )
+                .await
+            {
+                Ok(response) => inspect_result.set(Some(response)),
+                Err(failure) => inspect_error.set(Some(failure.to_string())),
+            }
+            inspect_busy.set(false);
+        });
+    });
+
     let list_client = client.clone();
     let changesets = LocalResource::new(move || {
         let client = list_client.clone();
@@ -277,7 +315,7 @@ fn Changesets(client: ApiClient, registry_id: String) -> impl IntoView {
                                     .iter()
                                     .cloned()
                                     .map(|changeset| view! {
-                                        <ChangesetSummary changeset=changeset/>
+                                        <ChangesetSummary changeset=changeset on_inspect=on_inspect/>
                                     })
                                     .collect_view()}
                             </div>
@@ -290,13 +328,23 @@ fn Changesets(client: ApiClient, registry_id: String) -> impl IntoView {
                     }
                 })}
             </Suspense>
-            <ChangesetInspector client=client/>
+            <ChangesetInspector
+                change_id=inspect_change_id
+                result=inspect_result
+                error=inspect_error
+                busy=inspect_busy
+                on_inspect=on_inspect
+            />
         </section>
     }
 }
 
 #[component]
-fn ChangesetSummary(changeset: aos_hub_api::Changeset) -> impl IntoView {
+fn ChangesetSummary(
+    changeset: aos_hub_api::Changeset,
+    on_inspect: Callback<String>,
+) -> impl IntoView {
+    let inspect_id = changeset.change_id.clone();
     view! {
         <article class="revision-card">
             <div class="compact-list-row">
@@ -327,50 +375,33 @@ fn ChangesetSummary(changeset: aos_hub_api::Changeset) -> impl IntoView {
                     <strong>{changeset.applied_at}</strong>
                 </div>
             </div>
+            <div class="form-actions">
+                <button
+                    class="secondary-button"
+                    type="button"
+                    on:click=move |_| on_inspect.run(inspect_id.clone())
+                >"Inspect changeset"</button>
+            </div>
         </article>
     }
 }
 
 #[component]
-fn ChangesetInspector(client: ApiClient) -> impl IntoView {
-    let change_id = RwSignal::new(String::new());
-    let result = RwSignal::new(None::<aos_hub_api::GetChangesetResponse>);
-    let error = RwSignal::new(None::<String>);
-    let busy = RwSignal::new(false);
-
+fn ChangesetInspector(
+    change_id: RwSignal<String>,
+    result: RwSignal<Option<aos_hub_api::GetChangesetResponse>>,
+    error: RwSignal<Option<String>>,
+    busy: RwSignal<bool>,
+    on_inspect: Callback<String>,
+) -> impl IntoView {
     let on_submit = move |event: SubmitEvent| {
         event.prevent_default();
-
-        let id = change_id.get_untracked().trim().to_string();
-        if id.is_empty() {
-            error.set(Some("Change ID is required".to_string()));
-            return;
-        }
-
-        let client = client.clone();
-        error.set(None);
-        result.set(None);
-        busy.set(true);
-
-        spawn_local(async move {
-            let request = aos_hub_api::GetChangesetRequest { change_id: id };
-            match client
-                .call::<_, aos_hub_api::GetChangesetResponse>(
-                    aos_hub_api::REGISTRY_CONFIGURATION_SERVICE_GET_CHANGESET_PATH,
-                    &request,
-                )
-                .await
-            {
-                Ok(response) => result.set(Some(response)),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
+        on_inspect.run(change_id.get_untracked());
     };
 
     view! {
-        <details class="advanced-controls">
-            <summary>"Find a change by ID"</summary>
+        <div class="subworkflow">
+            <h3>"Inspect changeset"</h3>
             <form class="editor-form" on:submit=on_submit>
                 <label>
                     <span>"Change ID"</span>
@@ -386,7 +417,7 @@ fn ChangesetInspector(client: ApiClient) -> impl IntoView {
             </form>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
             {move || result.get().map(|result| view! { <ChangesetDetail result=result/> })}
-        </details>
+        </div>
     }
 }
 

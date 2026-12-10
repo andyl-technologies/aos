@@ -14,10 +14,10 @@ use leptos::prelude::*;
 use crate::app::navigate;
 use crate::components::{CopyButton, InlineError, ReviewedPlanCard, StatusBadge};
 use crate::mutation::{
-    idempotency_key, spawn_workflow_task as spawn_local, watch_draft, PendingPlan,
+    PendingPlan, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
 };
 use crate::registry_deletion::{
-    blocker_rows, deletion_progress, placement_state_label, verdict_label, DeletionProgress,
+    DeletionProgress, blocker_rows, deletion_progress, placement_state_label, verdict_label,
 };
 use crate::transport::ApiClient;
 
@@ -55,21 +55,13 @@ pub(super) fn RegistryDelete(
     let plan_client = client.clone();
     let required_stable = stable_id.clone();
     let required_slug = human_target.clone();
-    let on_plan = move |event: SubmitEvent| {
-        event.prevent_default();
-        let typed = confirmation.get_untracked();
-        let typed = typed.trim();
-        if typed != required_slug && typed != required_stable {
-            error.set(Some(format!(
-                "Type '{required_slug}' (or '{required_stable}') to continue"
-            )));
-            return;
-        }
+    let plan_version = resource_version.clone();
+    let run_readiness_plan = Callback::new(move |()| {
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("registry-delete");
         let request = aos_hub_api::PlanDeleteTopologyResourceRequest {
             stable_id: required_stable.clone(),
-            expected_resource_version: Some(resource_version.clone()),
+            expected_resource_version: Some(plan_version.clone()),
             idempotency_key: idempotency_key.clone(),
         };
         let planned_epoch = draft_epoch.get_untracked();
@@ -101,6 +93,19 @@ pub(super) fn RegistryDelete(
             }
             busy.set(false);
         });
+    });
+
+    let on_plan = move |event: SubmitEvent| {
+        event.prevent_default();
+        let typed = confirmation.get_untracked();
+        let typed = typed.trim();
+        if typed != required_slug && typed != stable_id {
+            error.set(Some(format!(
+                "Type '{required_slug}' (or '{stable_id}') to continue"
+            )));
+            return;
+        }
+        run_readiness_plan.run(());
     };
 
     let on_apply = Callback::new(move |()| {
@@ -119,10 +124,21 @@ pub(super) fn RegistryDelete(
                 )
                 .await;
             let operation_id = match started {
-                Ok(response) => response
+                Ok(response) => match response
                     .operation
                     .map(|operation| operation.operation_id)
-                    .unwrap_or_default(),
+                    .filter(|id| !id.trim().is_empty())
+                {
+                    Some(id) => id,
+                    None => {
+                        error.set(Some(
+                            "The Hub did not return a deletion operation ID; refresh readiness to check status."
+                                .to_string(),
+                        ));
+                        busy.set(false);
+                        return;
+                    }
+                },
                 Err(failure) => {
                     error.set(Some(failure.to_string()));
                     busy.set(false);
@@ -135,6 +151,7 @@ pub(super) fn RegistryDelete(
         });
     });
 
+    let copy_stable = confirmation_stable.clone();
     view! {
         <section class="panel danger-panel">
             <p class="section-kicker">"Destructive operation"</p>
@@ -144,8 +161,8 @@ pub(super) fn RegistryDelete(
                 <div><span>"Registry"</span><strong>{human_target.clone()}</strong></div>
                 <div class="copy-row">
                     <span>"Stable ID"</span>
-                    <code>{stable_id.clone()}</code>
-                    <CopyButton value=stable_id label="Copy ID" aria_label="Copy registry stable ID"/>
+                    <code>{copy_stable.clone()}</code>
+                    <CopyButton value=copy_stable label="Copy ID" aria_label="Copy registry stable ID"/>
                 </div>
             </div>
             <form class="editor-form" on:submit=on_plan>
@@ -167,26 +184,43 @@ pub(super) fn RegistryDelete(
             </form>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
             {move || progress.get().map(|(operation, detail)| view! { <DeletionProgressPanel operation=operation detail=detail/> })}
+            {move || readiness.get().map(|current_readiness| {
+                let is_blocked = current_readiness.verdict == "blocked";
+                view! {
+                    <ReadinessPanel readiness=current_readiness/>
+                    <div class="form-actions">
+                        <button
+                            class="secondary-button"
+                            type="button"
+                            disabled=move || busy.get()
+                            on:click=move |_| run_readiness_plan.run(())
+                        >"Refresh readiness"</button>
+                        {is_blocked.then(|| view! {
+                            <p>"The Hub refuses this deletion until the blocking conditions are resolved."</p>
+                        })}
+                    </div>
+                }
+            })}
             {move || {
-                let current = readiness.get();
-                pending.get().map(|reviewed| {
-                    let blocked = current.as_ref().is_some_and(|readiness| readiness.verdict == "blocked");
-                    view! {
-                        {current.map(|readiness| view! { <ReadinessPanel readiness=readiness/> })}
-                        {if blocked {
+                let blocked = readiness
+                    .get()
+                    .as_ref()
+                    .is_some_and(|current| current.verdict == "blocked");
+                (!blocked)
+                    .then(|| {
+                        pending.get().map(|reviewed| {
                             view! {
-                                <div class="form-actions">
-                                    <p>"The Hub refuses this deletion until the blocking conditions are resolved."</p>
-                                    <button class="secondary-button" type="button" on:click=move |_| pending.set(None)>"Back"</button>
-                                </div>
-                            }.into_any()
-                        } else {
-                            view! {
-                                <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None)) action_label="Delete registry"/>
-                            }.into_any()
-                        }}
-                    }
-                })
+                                <ReviewedPlanCard
+                                    plan=reviewed.plan
+                                    applying=busy.get()
+                                    on_apply=on_apply
+                                    on_cancel=Callback::new(move |()| pending.set(None))
+                                    action_label="Delete registry"
+                                />
+                            }
+                        })
+                    })
+                    .flatten()
             }}
         </section>
     }

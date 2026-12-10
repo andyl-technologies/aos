@@ -6,9 +6,9 @@
 use std::collections::BTreeSet;
 
 use aos_hub_api::direct_upload::{
-    encode_direct_control, valid_direct_digest, valid_direct_identity, valid_direct_path,
-    DirectDependencyPhase, DirectUploadTarget, WireInteger, MAX_DIRECT_CONTROL_BYTES,
-    MAX_DIRECT_OBJECT_BYTES,
+    DirectDependencyPhase, DirectUploadTarget, MAX_DIRECT_CONTROL_BYTES, MAX_DIRECT_OBJECT_BYTES,
+    WireInteger, encode_direct_control, valid_direct_digest, valid_direct_identity,
+    valid_direct_path,
 };
 use aos_hub_api::{
     AppendRegistryPublicationManifestRequest, BeginRegistryPublicationManifestRequest,
@@ -19,6 +19,27 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::direct_upload_model::CheckpointRecord;
+use crate::registry_models::all_immutable_objects_verified;
+
+/// Retained active manifest lease metadata persisted alongside [`AdmissionHead`].
+///
+/// Persisting the lease token, expiry, and admitted progress allows the same
+/// browser session to resume manifest admission within the 15-minute lease
+/// window without colliding with its own unexpired server lease.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AdmissionLease {
+    /// Active server-issued manifest lease token.
+    pub lease_token: String,
+    /// Unix timestamp in seconds when the server lease expires.
+    pub lease_expires_at: i64,
+    /// Number of manifest objects durably admitted by the Hub.
+    pub admitted_object_count: u32,
+    /// Next expected manifest chunk index.
+    pub next_chunk_index: u32,
+    /// Observed manifest session state (`accepting` or `sealed`).
+    pub state: String,
+}
 
 /// Original admission metadata, before the first server mutation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -32,6 +53,9 @@ pub(crate) struct AdmissionHead {
     pub begin: BeginRegistryPublicationManifestRequest,
     /// First positively observed server owner; later replies cannot replace it.
     pub publication_id: Option<String>,
+    /// Most recent observed manifest lease and progress for same-session resume.
+    #[serde(default)]
+    pub active_lease: Option<AdmissionLease>,
 }
 
 impl CheckpointRecord for AdmissionHead {
@@ -52,6 +76,20 @@ impl CheckpointRecord for AdmissionHead {
                     return Err("The original publication owner changed".into());
                 }
                 self.publication_id = Some(owner);
+            }
+            if let Some(old_lease) = old.active_lease {
+                match &self.active_lease {
+                    None => self.active_lease = Some(old_lease),
+                    Some(new_lease)
+                        if new_lease.lease_token == old_lease.lease_token
+                            && (new_lease.admitted_object_count
+                                < old_lease.admitted_object_count
+                                || new_lease.next_chunk_index < old_lease.next_chunk_index) =>
+                    {
+                        self.active_lease = Some(old_lease);
+                    }
+                    Some(_) => {}
+                }
             }
         }
         Ok(self)
@@ -162,6 +200,45 @@ pub(crate) fn inventory_digest(
 }
 
 impl AdmissionHead {
+    /// Persists the server-issued lease token, expiry, and admitted cursor.
+    pub(crate) fn record_session(&mut self, session: &RegistryPublicationManifestSession) {
+        self.publication_id = Some(session.publication_id.clone());
+        self.active_lease = Some(AdmissionLease {
+            lease_token: session.lease_token.clone(),
+            lease_expires_at: session.lease_expires_at,
+            admitted_object_count: session.admitted_object_count,
+            next_chunk_index: session.next_chunk_index,
+            state: session.state.clone(),
+        });
+    }
+
+    /// Reconstructs a live retained session when this browser still holds an
+    /// unexpired manifest lease from its own checkpoint.
+    #[must_use]
+    pub(crate) fn retained_session(
+        &self,
+        now_secs: i64,
+    ) -> Option<RegistryPublicationManifestSession> {
+        let publication_id = self.publication_id.as_ref()?;
+        let lease = self.active_lease.as_ref()?;
+        let live = lease.state == "sealed"
+            || (lease.state == "accepting" && lease.lease_expires_at > now_secs);
+        if !live || !valid_direct_identity(&lease.lease_token) {
+            return None;
+        }
+        let session = RegistryPublicationManifestSession {
+            publication_id: publication_id.clone(),
+            lease_token: lease.lease_token.clone(),
+            manifest_digest: self.begin.manifest_digest.clone(),
+            object_count: self.begin.object_count,
+            admitted_object_count: lease.admitted_object_count,
+            next_chunk_index: lease.next_chunk_index,
+            state: lease.state.clone(),
+            lease_expires_at: lease.lease_expires_at,
+        };
+        self.validate_session(&session).ok().map(|()| session)
+    }
+
     /// Checks server progress against the retained complete original declaration.
     ///
     /// # Errors
@@ -285,7 +362,12 @@ pub(crate) fn publication_target(
     }
     let phase = match object.kind.as_str() {
         "immutable" if value.state == "preparing" => DirectDependencyPhase::Content,
-        "mutable_pointer" if value.state == "writing_pointers" => DirectDependencyPhase::Visibility,
+        "mutable_pointer"
+            if value.state == "writing_pointers"
+                || (value.state == "preparing" && all_immutable_objects_verified(value)) =>
+        {
+            DirectDependencyPhase::Visibility
+        }
         _ => return Err("Publication dependencies are not verified for this upload".into()),
     };
     let target = DirectUploadTarget::PublicationObject {
@@ -373,11 +455,11 @@ pub(crate) fn validate_progress(
 
 #[cfg(test)]
 mod tests {
-    use aos_hub_api::direct_upload::DirectCapabilitiesTarget;
     use aos_hub_api::WhoAmIResponse;
+    use aos_hub_api::direct_upload::DirectCapabilitiesTarget;
 
     use super::*;
-    use crate::direct_upload_model::{capability_target, InitialUploadPolicy};
+    use crate::direct_upload_model::{InitialUploadPolicy, capability_target};
 
     fn object(number: i64, kind: &str) -> RegistryPublicationObject {
         RegistryPublicationObject {
@@ -414,6 +496,7 @@ mod tests {
                 ..Default::default()
             },
             publication_id: Some("publication".into()),
+            active_lease: None,
         }
     }
 
@@ -496,12 +579,14 @@ mod tests {
                 .objects,
             inputs[..64]
         );
-        assert!(next_chunk(
-            &original,
-            &session,
-            &ValidatedInventory::new(selected).unwrap()
-        )
-        .is_err());
+        assert!(
+            next_chunk(
+                &original,
+                &session,
+                &ValidatedInventory::new(selected).unwrap()
+            )
+            .is_err()
+        );
         assert!(ValidatedInventory::new(vec![input(0), input(0)]).is_err());
     }
 
@@ -630,26 +715,87 @@ mod tests {
             Some(("deployment", identity.principal_id.as_str()))
         );
         let effects = std::cell::Cell::new(0);
-        assert!(policy
-            .dispatch_with("bearer", "https://hub.test", 100, true, |_| effects.set(1))
-            .is_err());
+        assert!(
+            policy
+                .dispatch_with("bearer", "https://hub.test", 100, true, |_| effects.set(1))
+                .is_err()
+        );
         assert_eq!(effects.get(), 0);
         policy
             .dispatch_with("bearer", "https://hub.test", 100, false, |_| effects.set(1))
             .unwrap();
         assert_eq!(effects.get(), 1);
-        assert!(policy
-            .dispatch_with("refreshed", "https://hub.test", 100, false, |_| effects
-                .set(2))
-            .is_err());
+        assert!(
+            policy
+                .dispatch_with("refreshed", "https://hub.test", 100, false, |_| effects
+                    .set(2))
+                .is_err()
+        );
         let mut unknown = identity;
         unknown.transfer_mode = "unsupported".into();
-        assert!(InitialUploadPolicy::from_authenticated(
-            "bearer",
-            "https://hub.test",
-            &unknown,
-            100
-        )
-        .is_err());
+        assert!(
+            InitialUploadPolicy::from_authenticated("bearer", "https://hub.test", &unknown, 100)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn mutable_pointer_unlocks_in_preparing_once_immutable_objects_are_verified() {
+        let mut content = object(1, "immutable");
+        let pointer = object(2, "mutable_pointer");
+        let mut value = RegistryPublication {
+            publication_id: "publication".into(),
+            registry: "registry".into(),
+            state: "preparing".into(),
+            objects: vec![content.clone(), pointer.clone()],
+            ..Default::default()
+        };
+        assert!(publication_target(&value, &pointer).is_err());
+
+        content.verified = true;
+        value.objects[0] = content;
+        let (_, phase, _) = publication_target(&value, &pointer).unwrap();
+        assert_eq!(phase, DirectDependencyPhase::Visibility);
+
+        let pointer_only = RegistryPublication {
+            publication_id: "publication-pointer-only".into(),
+            registry: "registry".into(),
+            state: "preparing".into(),
+            objects: vec![pointer.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            publication_target(&pointer_only, &pointer).unwrap().1,
+            DirectDependencyPhase::Visibility
+        );
+    }
+
+    #[test]
+    fn admission_head_retains_active_lease_for_same_session_resume() {
+        let inputs = vec![input(0), input(1)];
+        let mut head = head(&inputs);
+        let mut current = session(&head);
+        current.lease_expires_at = 2_000;
+        current.admitted_object_count = 1;
+        current.next_chunk_index = 1;
+        head.record_session(&current);
+
+        assert_eq!(head.retained_session(1_500), Some(current.clone()));
+        assert_eq!(head.retained_session(2_000), None);
+
+        // Merging a fresh head without active_lease preserves the persisted lease.
+        let mut fresh = head.clone();
+        fresh.active_lease = None;
+        let merged = fresh.merge(Some(head.clone())).unwrap();
+        assert_eq!(merged.active_lease, head.active_lease);
+
+        // Merging a regressed progress snapshot on the same lease keeps higher progress.
+        let mut regressed = head.clone();
+        if let Some(lease) = regressed.active_lease.as_mut() {
+            lease.admitted_object_count = 0;
+            lease.next_chunk_index = 0;
+        }
+        let merged = regressed.merge(Some(head.clone())).unwrap();
+        assert_eq!(merged.active_lease, head.active_lease);
     }
 }

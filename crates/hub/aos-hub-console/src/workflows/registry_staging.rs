@@ -12,18 +12,37 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::components::{CopyableCommand, HashValue, InlineError, StatusBadge};
+use crate::formatting::format_bytes;
 use crate::mutation::spawn_workflow_task as spawn_local;
+use crate::publication_upload_model::publication_target;
+use crate::registry_models::{
+    stage_finalize_blocker_reason, stage_is_active, stage_missing_oci_blobs,
+};
 use crate::staging::{
     can_edit, can_finalize, progress_percent, resume_command, review_revision, review_stage,
 };
 use crate::transport::ApiClient;
 
+use super::registry_publication;
 use super::registry_stage_inventory::StageInventory;
 
 /// Renders private release drafts for a registry with live Publish permission.
 #[component]
 pub(super) fn RegistryStaging(client: ApiClient, registry: String) -> impl IntoView {
     let selected = RwSignal::new(None::<aos_hub_api::StagedRelease>);
+    let local_registry = RwSignal::new(String::new());
+    let inventory_query = RwSignal::new(String::new());
+    let inventory_page = RwSignal::new(0_usize);
+    let last_stage_key = RwSignal::new(None::<(String, u64)>);
+    Effect::new(move |_| {
+        let next_key = selected
+            .get()
+            .map(|stage| (stage.stage_id.clone(), stage.revision));
+        if last_stage_key.get_untracked() != next_key {
+            last_stage_key.set(next_key);
+            inventory_page.set(0);
+        }
+    });
     let refresh = RwSignal::new(0_u64);
     let has_active = RwSignal::new(false);
     let list_client = client.clone();
@@ -45,9 +64,7 @@ pub(super) fn RegistryStaging(client: ApiClient, registry: String) -> impl IntoV
                 )
                 .await;
             if let Ok(records) = &result {
-                has_active.set(records.iter().any(|stage| {
-                    matches!(stage.state.as_str(), "staging" | "uploading" | "releasing")
-                }));
+                has_active.set(records.iter().any(|stage| stage_is_active(&stage.state)));
             }
             result
         }
@@ -96,7 +113,15 @@ pub(super) fn RegistryStaging(client: ApiClient, registry: String) -> impl IntoV
                 </Suspense>
             </section>
             {move || selected.get().map(|stage| view! {
-                <StageDetail client=client.clone() stage=stage selected=selected refresh=refresh/>
+                <StageDetail
+                    client=client.clone()
+                    stage=stage
+                    selected=selected
+                    refresh=refresh
+                    local_registry=local_registry
+                    inventory_query=inventory_query
+                    inventory_page=inventory_page
+                />
             })}
             <details class="panel advanced-controls">
                 <summary>"Add a prepared candidate"</summary>
@@ -151,7 +176,7 @@ fn StageCard(
             </div>
             <div class="resource-identity">
                 <div><span>"Revision"</span><strong>{revision_number}</strong></div>
-                <div><span>"Uploaded"</span><strong>{format!("{} / {} bytes ({progress}%)", stage.uploaded_bytes, stage.total_bytes)}</strong></div>
+                <div><span>"Uploaded"</span><strong>{format!("{} / {} ({progress}%)", format_bytes(stage.uploaded_bytes), format_bytes(stage.total_bytes))}</strong></div>
                 <div><span>"Objects"</span><strong>{stage.object_count}</strong></div>
                 <div><span>"Remaining objects"</span><strong>{stage.missing_object_count}</strong></div>
             </div>
@@ -167,6 +192,9 @@ fn StageDetail(
     stage: aos_hub_api::StagedRelease,
     selected: RwSignal<Option<aos_hub_api::StagedRelease>>,
     refresh: RwSignal<u64>,
+    local_registry: RwSignal<String>,
+    inventory_query: RwSignal<String>,
+    inventory_page: RwSignal<usize>,
 ) -> impl IntoView {
     let revision = match review_stage(&stage) {
         Ok(value) => value,
@@ -188,7 +216,6 @@ fn StageDetail(
             progress_error,
         );
     });
-    let local_registry = RwSignal::new(String::new());
     let resume_revision = revision.clone();
     let uploads_client = client.clone();
     let publication_id = stage.publication_id.clone();
@@ -199,17 +226,19 @@ fn StageDetail(
             if publication_id.is_empty() {
                 return Ok(None);
             }
+            let direct_required = client.publication_actor().await.ok().flatten().is_some();
             client
                 .call::<_, aos_hub_api::RegistryPublication>(
                     aos_hub_api::PUBLISH_SERVICE_GET_REGISTRY_PUBLICATION_PATH,
                     &aos_hub_api::GetRegistryPublicationRequest { publication_id },
                 )
                 .await
-                .map(Some)
+                .map(|publication| Some((publication, direct_required)))
         }
     });
     let upload_view_client = client.clone();
     let upload_paths = stage.missing_paths.iter().cloned().collect::<BTreeSet<_>>();
+    let missing_paths_for_oci = stage.missing_paths.clone();
     let update_registry = stage.registry.clone();
     let update_revision = revision.clone();
 
@@ -225,12 +254,17 @@ fn StageDetail(
                 <div><span>"Exact commit"</span><HashValue value=revision.commit.clone()/></div>
                 <div><span>"Inventory"</span><HashValue value=revision.inventory_digest.clone()/></div>
             </div>
-            <p>{format!("{} / {} bytes uploaded · {} bytes verified · {} objects remaining", stage.uploaded_bytes, stage.total_bytes, stage.verified_bytes, stage.missing_object_count)}</p>
+            <p>{format!("{} / {} uploaded · {} verified · {} objects remaining", format_bytes(stage.uploaded_bytes), format_bytes(stage.total_bytes), format_bytes(stage.verified_bytes), stage.missing_object_count)}</p>
             <progress class="stage-progress" value=progress max="100" aria-label="Candidate upload progress">{format!("{progress}%")}</progress>
             <div class="form-actions"><button class="secondary-button" type="button" on:click=move |_| on_refresh.run(())>"Refresh progress"</button><button class="secondary-button" type="button" on:click=move |_| selected.set(None)>"Close review"</button></div>
             {move || progress_error.get().map(|detail| view! { <InlineError detail=detail/> })}
             <h3>"Exact artifact inventory"</h3>
-            <StageInventory inventory=revision.inventory.clone() missing_paths=stage.missing_paths.clone()/>
+            <StageInventory
+                inventory=revision.inventory.clone()
+                missing_paths=stage.missing_paths.clone()
+                query=inventory_query
+                page=inventory_page
+            />
             {(!stage.missing_paths.is_empty() && edit).then(|| view! {
                 <section class="subworkflow">
                     <h3>"Finish uploads"</h3>
@@ -238,19 +272,46 @@ fn StageDetail(
                     <label><span>"Local registry name"</span><input placeholder="YOUR-CONFIGURED-REGISTRY" prop:value=move || local_registry.get() on:input=move |event| local_registry.set(event_target_value(&event))/></label>
                     <p class="muted">"Use the registry name in your local apr configuration that points to this Hub registry. Replace YOUR-CONFIGURED-REGISTRY before running the command."</p>
                     {move || view! { <CopyableCommand client="apr" action="resume command" command=resume_command(&resume_revision, &local_registry.get())/> }}
-                    <p>"For an individual missing object, select its exact file below. Larger objects use the resume command."</p>
+                    <p>"For an individual missing object, select its exact file below. Larger objects or OCI container blobs use the resume command."</p>
                     <p class="muted">"Individual file controls show up to 50 missing objects. The resume command handles the full inventory."</p>
                     <Suspense fallback=move || view! { <p class="loading-row">"Loading upload destinations…"</p> }>
                         {move || {
                             let client = upload_view_client.clone();
                             let paths = upload_paths.clone();
+                            let missing_for_oci = missing_paths_for_oci.clone();
                             Suspend::new(async move {
                                 match uploads.await.as_ref() {
-                                    Ok(Some(publication)) => view! {
-                                        <div class="binding-list">{publication.objects.iter().filter(|object| paths.contains(&object.path) && object.kind == "immutable").take(crate::staging::INVENTORY_PAGE_SIZE).cloned().map(|object| view! {
-                                            <StageObjectUpload client=client.clone() object=object on_uploaded=on_refresh/>
-                                        }).collect_view()}</div>
-                                    }.into_any(),
+                                    Ok(Some((publication, direct_required))) => {
+                                        let missing_oci = stage_missing_oci_blobs(&missing_for_oci, &publication.objects);
+                                        let uploadable = publication
+                                            .objects
+                                            .iter()
+                                            .filter(|object| paths.contains(&object.path) && object.kind == "immutable")
+                                            .take(crate::staging::INVENTORY_PAGE_SIZE)
+                                            .cloned()
+                                            .collect::<Vec<_>>();
+                                        view! {
+                                            {(!missing_oci.is_empty()).then(|| view! {
+                                                <div class="notice warning" role="status">
+                                                    <strong>{format!("{} missing OCI blob(s) require CLI resume", missing_oci.len())}</strong>
+                                                    <p>"OCI container blobs are pushed through the Distribution endpoint and cannot be uploaded from this per-object browser list. Run the `apr release ... --resume` command above to finish pushing them."</p>
+                                                </div>
+                                            })}
+                                            {(!uploadable.is_empty()).then(|| view! {
+                                                <div class="binding-list">
+                                                    {uploadable.into_iter().map(|object| view! {
+                                                        <StageObjectUpload
+                                                            client=client.clone()
+                                                            publication=publication.clone()
+                                                            object=object
+                                                            direct_required=*direct_required
+                                                            on_uploaded=on_refresh
+                                                        />
+                                                    }).collect_view()}
+                                                </div>
+                                            })}
+                                        }.into_any()
+                                    }
                                     Ok(None) => view! { <p class="muted">"Resume with apr to create the upload session."</p> }.into_any(),
                                     Err(error) => view! { <InlineError detail=error.to_string()/> }.into_any(),
                                 }
@@ -300,15 +361,22 @@ fn refresh_stage(
 #[component]
 fn StageObjectUpload(
     client: ApiClient,
+    publication: aos_hub_api::RegistryPublication,
     object: aos_hub_api::RegistryPublicationObject,
+    direct_required: bool,
     on_uploaded: Callback<()>,
 ) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
+    let progress = RwSignal::new(None::<crate::workflows::cache_objects::direct::UploadProgress>);
     let busy = RwSignal::new(false);
-    let available = !object.upload_url.is_empty();
+    let available = if direct_required {
+        publication_target(&publication, &object).is_ok()
+    } else {
+        !object.upload_url.is_empty()
+    };
     let expected_size = object.byte_size;
     let upload_label = format!("Upload exact file for {}", object.path);
-    let upload_url = object.upload_url.clone();
+    let selected_object = object.clone();
     let on_file = move |event: Event| {
         let input = event_target::<leptos::web_sys::HtmlInputElement>(&event);
         let Some(file) = input.files().and_then(|files| files.get(0)) else {
@@ -323,14 +391,25 @@ fn StageObjectUpload(
             return;
         }
         let client = client.clone();
-        let upload_url = upload_url.clone();
+        let publication = publication.clone();
+        let object = selected_object.clone();
         error.set(None);
+        progress.set(None);
         busy.set(true);
         spawn_local(async move {
-            match client.put_publication_object(&upload_url, &file).await {
-                Ok(()) => on_uploaded.run(()),
-                Err(failure) => error.set(Some(failure.to_string())),
+            match registry_publication::direct::upload(
+                &client,
+                &publication,
+                &object,
+                file,
+                Some(progress),
+            )
+            .await
+            {
+                Ok(_) => on_uploaded.run(()),
+                Err(failure) => error.set(Some(failure)),
             }
+            progress.set(None);
             busy.set(false);
         });
     };
@@ -338,10 +417,29 @@ fn StageObjectUpload(
     view! {
         <article class="revision-card">
             <strong><code>{object.path}</code></strong>
-            <p>{format!("{} bytes", object.byte_size)}</p>
+            <p>{format_bytes(object.byte_size.max(0) as u64)}</p>
             <input type="file" aria-label=upload_label disabled=move || !available || busy.get() on:change=on_file/>
-            {(!available).then(|| view! { <p class="muted">"Use the resume command for this large object."</p> })}
-            {move || busy.get().then(|| view! { <p role="status">"Uploading and verifying…"</p> })}
+            {(!available).then(|| view! { <p class="muted">"Use the resume command for this object."</p> })}
+            {move || progress.get().map(|current| {
+                let percent = current.percent();
+                view! {
+                    <div class="upload-progress" role="status" aria-live="polite">
+                        <p class="field-note">
+                            {format!(
+                                "{}: {} / {} parts · {} / {} ({}%)",
+                                current.phase,
+                                current.parts_completed,
+                                current.parts_total,
+                                format_bytes(current.bytes_uploaded),
+                                format_bytes(current.bytes_total),
+                                percent,
+                            )}
+                        </p>
+                        <progress value=percent.to_string() max="100"></progress>
+                    </div>
+                }
+            })}
+            {move || (busy.get() && progress.get().is_none()).then(|| view! { <p role="status">"Uploading and verifying…"</p> })}
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
         </article>
     }
@@ -473,6 +571,7 @@ fn StageLifecycle(
     let confirmed = RwSignal::new(false);
     let editable = can_edit(&stage);
     let publishable = can_finalize(&stage);
+    let blocker_reason = stage_finalize_blocker_reason(&stage);
     let releasing = stage.state == "releasing";
     let release_href = format!("/{}/-/releases/{}", stage.registry, revision.release_id);
     let channel_href = format!("/{}/-/channels", stage.registry);
@@ -552,7 +651,7 @@ fn StageLifecycle(
             } else {
                 view! {
                     <p>"Publishing freezes this revision and makes its signed release available to consumers. Channel assignments are managed separately."</p>
-                    {(!publishable).then(|| view! { <p class="muted">"Complete the candidate uploads and refresh progress before publishing."</p> })}
+                    {blocker_reason.map(|reason| view! { <p class="muted">{reason}</p> })}
                     {releasing.then(|| view! { <p role="status">"Publication has started. Refresh progress or continue publication to confirm completion."</p> })}
                     {(!releasing).then(|| view! { <label class="checkbox-field"><input type="checkbox" prop:checked=move || confirmed.get() on:change=move |event| confirmed.set(event_target_checked(&event))/><span>"I reviewed this exact commit and artifact inventory."</span></label> })}
                     <button class="button" type="button" disabled=move || busy.get() || !publishable || (!releasing && !confirmed.get()) on:click=publish>{if releasing { "Continue publication" } else { "Publish reviewed release" }}</button>

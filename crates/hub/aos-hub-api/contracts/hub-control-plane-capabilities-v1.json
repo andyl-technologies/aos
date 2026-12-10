@@ -810,22 +810,6 @@
           "reason": "ListContainerLayers returns the complete root-specific layer records rendered by the browser workflow."
         },
         {
-          "method": "RequeueContainerGcPlacementAction",
-          "reason": "Failed-action requeue is an explicit operator maintenance command; the browser renders exact action evidence but does not mutate provider work."
-        },
-        {
-          "method": "GetContainerNamespace",
-          "reason": "Registry OCI namespace exposure is a reviewed CLI administration setting tied to instance OCI routes; the browser renders the resulting image references but does not change exposure."
-        },
-        {
-          "method": "PlanSetContainerNamespace",
-          "reason": "Registry OCI namespace exposure is a reviewed CLI administration setting tied to instance OCI routes; the browser renders the resulting image references but does not change exposure."
-        },
-        {
-          "method": "SetContainerNamespace",
-          "reason": "Registry OCI namespace exposure is a reviewed CLI administration setting tied to instance OCI routes; the browser renders the resulting image references but does not change exposure."
-        },
-        {
           "method": "BeginContainerPublication",
           "reason": "Verified container publication is currently initiated by the CLI; the browser workflow does not yet admit a signed release declaration."
         },
