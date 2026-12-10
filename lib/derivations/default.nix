@@ -27,21 +27,14 @@
     platformIsCompatible
     constraintsCompatible
     ;
+  lists = import ../lists.nix;
+  inherit (lists) unique;
   hardening = import ../hardening.nix;
   artifactLib = import ../packages/artifacts.nix {};
   packagePlatform = import ../package-platform.nix {
-    lists = import ../lists.nix;
+    inherit lists;
     platform = import ../platform.nix;
   };
-
-  unique = values:
-    builtins.foldl' (
-      accumulated: value:
-        if builtins.elem value accumulated
-        then accumulated
-        else accumulated ++ [value]
-    ) []
-    values;
 
   # Attach evaluation-only fixed-output identity without changing the
   # derivation's builder environment or store identity.

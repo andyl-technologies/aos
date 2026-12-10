@@ -27,7 +27,7 @@
       inherit (evaluation) config;
     };
   producer = evaluation: evaluation.config.aos.abilities.serviceManagement.operations.resourceGroup.effects.nginx;
-  rejects = value: !(builtins.tryEval (builtins.deepSeq value true)).success;
+  inherit (import ../../lib/testing/helpers.nix) rejects;
   alteredReference = change: {config, ...}: {
     aos.services.nginx.resources.resource_group = lib.mkForce (change (producer {inherit config;}).outputs.name);
   };

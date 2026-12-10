@@ -57,7 +57,8 @@
       };
     })
   ];
-  rejects = evaluated: !(builtins.tryEval (builtins.deepSeq evaluated.deployment true)).success;
+  helpers = import ./helpers.nix;
+  rejects = evaluated: helpers.rejects evaluated.deployment;
   byInstance = evaluated: name:
     builtins.head (builtins.filter
       (node: lib.last node.identity == name)
@@ -148,37 +149,15 @@
   };
   mkCheck = name: valid:
     assert valid;
-      pkgs.mkDerivation {
+      helpers.mkPassCheck pkgs {
         pname = "config-provenance-${name}-check";
-        version = "0";
-        src = null;
-        phases = [
-          {
-            name = "check";
-            script = ''
-              mkdir -p "$out"
-              echo PASS > "$out/result"
-            '';
-          }
-        ];
       };
   suites = lib.mapAttrs mkCheck (checks // loginPathChecks);
 in {
   inherit suites;
   checks = checks // loginPathChecks;
-  all = pkgs.mkDerivation {
+  all = helpers.mkPassCheck pkgs {
     pname = "config-provenance-check";
-    version = "0";
-    src = null;
     buildDeps = builtins.attrValues suites;
-    phases = [
-      {
-        name = "check";
-        script = ''
-          mkdir -p "$out"
-          echo PASS > "$out/result"
-        '';
-      }
-    ];
   };
 }
