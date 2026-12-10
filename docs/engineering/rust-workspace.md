@@ -161,7 +161,7 @@ the exception.
 
 ## Inventory
 
-The workspace has 124 member packages. Packages inherit the workspace
+The workspace has 125 member packages. Packages inherit the workspace
 `Apache-2.0` license unless the table lists another one.
 
 | Package | Directory | Responsibility |
@@ -198,6 +198,7 @@ The workspace has 124 member packages. Packages inherit the workspace
 | `aos-crypto` | [core/aos-crypto](../../crates/core/aos-crypto/Cargo.toml) | Portable, wasm32-clean HMAC-SHA256 envelopes, strict Ed25519 parsing/verification, key specs, and CSPRNG nonces |
 | `aos-fs` | [core/aos-fs](../../crates/core/aos-fs/Cargo.toml) | Host-side durable I/O primitives (`atomic`, `lock`, `private`, `read`, `sqlite`, `tree`) |
 | `aos-http` | [core/aos-http](../../crates/core/aos-http/Cargo.toml) | Unified native HTTP/TLS client construction, SSRF DNS pinning, bounded response readers, and retry classification |
+| `aos-proc` | [core/aos-proc](../../crates/core/aos-proc/Cargo.toml) | Native bounded subprocess execution, process-group isolation, executable validation, hermetic Git, and shutdown signals |
 | `aos-sshsig` | [core/aos-sshsig](../../crates/core/aos-sshsig/Cargo.toml) | Pure-Rust, wasm32-clean Ed25519 OpenSSH SSHSIG parsing, signing, and verification |
 | `crucible-campaign` | [crucible/crucible-campaign](../../crates/crucible/crucible-campaign/Cargo.toml) | Canonical campaign identities, facts, planning state, and component contracts |
 | `crucible-cli` | [crucible/crucible-cli](../../crates/crucible/crucible-cli/Cargo.toml) | The `crucible` program: command parsing and presentation for the control plane |
