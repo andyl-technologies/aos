@@ -149,9 +149,9 @@ pub(super) async fn publish(
 ) -> Result<PullRequestPublicationV2> {
     validate_environment_name(token_environment)?;
     let token = secret_from_environment(token_environment)?;
-    verify_candidate(run, draft, token_environment)?;
+    verify_candidate(run, draft, token_environment).await?;
 
-    let actual_remote_head = remote_head(coordinates, &run.branch, &token)?;
+    let actual_remote_head = remote_head(coordinates, &run.branch, &token).await?;
     let already_published = actual_remote_head.as_deref() == Some(draft.head.as_str());
     if !already_published && actual_remote_head.as_deref() != expected_remote_head {
         bail!(
@@ -159,9 +159,10 @@ pub(super) async fn publish(
         );
     }
     if !already_published && let Some(previous) = &actual_remote_head {
-        let output = sanitized_git(Path::new(&run.worktree))?
+        let output = tokio::process::Command::from(sanitized_git(Path::new(&run.worktree))?)
             .args(["merge-base", "--is-ancestor", previous, &draft.head])
             .output()
+            .await
             .context("verifying publication is fast-forward")?;
         if !output.status.success() {
             bail!("candidate is not a fast-forward of the expected remote branch");
@@ -174,11 +175,11 @@ pub(super) async fn publish(
             None => format!("--force-with-lease=refs/heads/{}:", run.branch),
         };
         let refspec = format!("{}:refs/heads/{}", draft.head, run.branch);
-        let output = authenticated_git(
+        let output = tokio::process::Command::from(authenticated_git(
             Path::new(&run.worktree),
             &coordinates.canonical_remote,
             &token,
-        )?
+        )?)
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -188,6 +189,7 @@ pub(super) async fn publish(
             &refspec,
         ])
         .output()
+        .await
         .context("publishing exact candidate branch")?;
         if !output.status.success() {
             bail!(
@@ -196,7 +198,11 @@ pub(super) async fn publish(
             );
         }
     }
-    if remote_head(coordinates, &run.branch, &token)?.as_deref() != Some(draft.head.as_str()) {
+    if remote_head(coordinates, &run.branch, &token)
+        .await?
+        .as_deref()
+        != Some(draft.head.as_str())
+    {
         bail!("remote branch does not contain the exact candidate after push");
     }
 
@@ -354,43 +360,49 @@ fn latest_review_counts(reviews: Vec<ReviewResponse>) -> Result<(u32, u32)> {
     Ok((approvals, changes_requested))
 }
 
-fn verify_candidate(
+async fn verify_candidate(
     run: &PackageUpdateRunV1,
     draft: &PullRequestDraft,
     _token_environment: &str,
 ) -> Result<()> {
     let root = Path::new(&run.worktree);
-    let output = sanitized_git(root)?
+    let output = tokio::process::Command::from(sanitized_git(root)?)
         .args(["status", "--porcelain=v2", "-z"])
         .output()
+        .await
         .context("checking candidate worktree cleanliness")?;
     if !output.status.success() || !output.stdout.is_empty() {
         bail!("candidate worktree is not clean");
     }
-    let head = git_text_without(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-    let branch = git_text_without(root, &["branch", "--show-current"])?;
+    let head = git_text_without(root, &["rev-parse", "--verify", "HEAD^{commit}"]).await?;
+    let branch = git_text_without(root, &["branch", "--show-current"]).await?;
     if head != draft.head || branch != run.branch || draft.branch != run.branch {
         bail!("publication draft no longer matches the exact candidate branch");
     }
     Ok(())
 }
 
-fn remote_head(
+async fn remote_head(
     coordinates: &RepositoryCoordinates,
     branch: &str,
     token: &str,
 ) -> Result<Option<String>> {
     validate_ref_component(branch, "source branch")?;
     let reference = format!("refs/heads/{branch}");
-    let output = authenticated_git(&coordinates.root, &coordinates.canonical_remote, token)?
-        .args([
-            "ls-remote",
-            "--heads",
-            &coordinates.canonical_remote,
-            &reference,
-        ])
-        .output()
-        .context("querying exact remote branch")?;
+    let output = tokio::process::Command::from(authenticated_git(
+        &coordinates.root,
+        &coordinates.canonical_remote,
+        token,
+    )?)
+    .args([
+        "ls-remote",
+        "--heads",
+        &coordinates.canonical_remote,
+        &reference,
+    ])
+    .output()
+    .await
+    .context("querying exact remote branch")?;
     if !output.status.success() {
         bail!(
             "Git could not query the exact remote branch: {}",
@@ -428,10 +440,11 @@ fn sanitized_git_stderr(stderr: &[u8], secret: Option<&str>) -> String {
     }
 }
 
-fn git_text_without(root: &Path, arguments: &[&str]) -> Result<String> {
-    let output = sanitized_git(root)?
+async fn git_text_without(root: &Path, arguments: &[&str]) -> Result<String> {
+    let output = tokio::process::Command::from(sanitized_git(root)?)
         .args(arguments)
         .output()
+        .await
         .with_context(|| format!("running git {}", arguments.join(" ")))?;
     if !output.status.success() {
         bail!("Git command failed: git {}", arguments.join(" "));

@@ -45,7 +45,6 @@ url = { workspace = true }
 futures-util = { workspace = true }
 async-trait = { workspace = true }
 tempfile = { workspace = true }
-libc = { workspace = true }
 git2 = { workspace = true }
 flate2 = { workspace = true }
 rustix = { workspace = true, features = ["event", "net", "process"] }

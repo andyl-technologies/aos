@@ -31,7 +31,6 @@ COMMON_DEPS = [
     "@aos_crates//:libc",
     "@aos_crates//:rand",
     "@aos_crates//:reqwest",
-    "@aos_crates//:rustix",
     "@aos_crates//:semver",
     "@aos_crates//:serde",
     "@aos_crates//:serde_json",

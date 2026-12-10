@@ -482,7 +482,7 @@ fn print_download_result(
     ));
     printer.plain(&format!(
         "  Verified release · sha256:{}...",
-        &image.sha256[..12]
+        aos_core::text::truncate_chars(&image.sha256, 12)
     ));
     println!("{}", path.display());
     Ok(())

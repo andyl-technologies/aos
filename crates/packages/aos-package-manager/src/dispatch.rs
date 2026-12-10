@@ -110,86 +110,96 @@ pub async fn run(
 ) -> Result<()> {
     prepare_command_environment(command)?;
 
-    if let PackageCommand::ContainerStartup(arguments) = command {
-        let cancellation = cancellation::AbilityCancellationGuard::install()?;
-        return container_runtime::run(arguments, cancellation.token());
-    }
-    if let PackageCommand::ApplyDeployment(arguments) = command {
-        let cancellation = cancellation::AbilityCancellationGuard::install()?;
-        return native_deployment::apply(&arguments.command()?, cancellation.token());
-    }
-    if let PackageCommand::VerifyDeployment(arguments) = command {
-        return native_deployment::verify(&arguments.command()?);
-    }
-    if let PackageCommand::DeploymentCurrent {
-        profile,
-        committed_during_recovery,
-    } = command
-    {
-        let generation = profile::deployment::current_committed_generation(profile)?;
-        if !*committed_during_recovery
-            && let Some(generation) = generation {
+    let load_config =
+        || config::ApmConfig::load(runtime_boundary::profile_scope(command.is_system()));
+
+    match command {
+        PackageCommand::ContainerStartup(arguments) => {
+            let cancellation = cancellation::AbilityCancellationGuard::install()?;
+            container_runtime::run(arguments, cancellation.token())
+        }
+        PackageCommand::ApplyDeployment(arguments) => {
+            let cancellation = cancellation::AbilityCancellationGuard::install()?;
+            native_deployment::apply(&arguments.command()?, cancellation.token())
+        }
+        PackageCommand::VerifyDeployment(arguments) => {
+            native_deployment::verify(&arguments.command()?)
+        }
+        PackageCommand::DeploymentCurrent {
+            profile,
+            committed_during_recovery,
+        } => {
+            let generation = profile::deployment::current_committed_generation(profile)?;
+            if !*committed_during_recovery
+                && let Some(generation) = generation
+            {
                 profile::deployment::committed_generation(profile, generation)?;
             }
-        println!("{}", serde_json::json!({"generation": generation}));
-        return Ok(());
-    }
-    if let PackageCommand::DeploymentRetainedEffects { profile } = command {
-        let bytes = deployment::retained::export(profile)?;
-        println!("{}", std::str::from_utf8(&bytes)?);
-        return Ok(());
-    }
-    if let PackageCommand::DeploymentResult {
-        profile,
-        generation,
-        effect,
-        committed_during_recovery,
-    } = command
-    {
-        let result = if *committed_during_recovery {
-            profile::deployment::committed_generation_during_recovery(profile, *generation)?
-                .outputs
-                .get(effect)
-                .cloned()
-                .context("selected effect has no committed result")?
-        } else {
-            profile::deployment::committed_result(profile, *generation, effect)?
-        };
-        println!("{}", serde_json::to_string(&result)?);
-        return Ok(());
-    }
-
-    if let PackageCommand::Config { command } = command {
-        return run_runtime_config_command(command, dry_run, printer).await;
-    }
-
-    if let PackageCommand::Switch {
-        worktree,
-        eval_root,
-        dry_run: switch_dry_run,
-    } = command
-    {
-        return apply_runtime_worktree(
+            println!("{}", serde_json::json!({"generation": generation}));
+            Ok(())
+        }
+        PackageCommand::DeploymentRetainedEffects { profile } => {
+            let bytes = deployment::retained::export(profile)?;
+            println!("{}", std::str::from_utf8(&bytes)?);
+            Ok(())
+        }
+        PackageCommand::DeploymentResult {
+            profile,
+            generation,
+            effect,
+            committed_during_recovery,
+        } => {
+            let result = if *committed_during_recovery {
+                profile::deployment::committed_generation_during_recovery(profile, *generation)?
+                    .outputs
+                    .get(effect)
+                    .cloned()
+                    .context("selected effect has no committed result")?
+            } else {
+                profile::deployment::committed_result(profile, *generation, effect)?
+            };
+            println!("{}", serde_json::to_string(&result)?);
+            Ok(())
+        }
+        PackageCommand::Config { command } => {
+            run_runtime_config_command(command, dry_run, printer).await
+        }
+        PackageCommand::Switch {
             worktree,
             eval_root,
-            false,
-            dry_run || *switch_dry_run,
-            printer,
-        )
-        .await;
-    }
-
-    // TPM quoting and verifier enrollment use explicit inputs. Neither needs
-    // mutable registry state, which may not exist on a verifier-only machine.
-    if let PackageCommand::Attest { command } = command {
-        match command {
+            dry_run: switch_dry_run,
+        } => {
+            apply_runtime_worktree(
+                worktree,
+                eval_root,
+                false,
+                dry_run || *switch_dry_run,
+                printer,
+            )
+            .await
+        }
+        // Documentation commands are owned by `aos-package-docs-lsp` so this
+        // crate stays free of Hub API/client dependencies.
+        PackageCommand::Docs { .. }
+        | PackageCommand::Options { .. }
+        | PackageCommand::Schema { .. } => {
+            bail!("documentation commands must be dispatched through aos-package-docs-lsp")
+        }
+        PackageCommand::Image { .. } => {
+            validate_system_transition_options(command)?;
+            bail!("image rollout commands must be dispatched through aos-image-rollout")
+        }
+        PackageCommand::Attest { command } => match command {
+            // TPM quoting and verifier enrollment use explicit inputs. Neither
+            // needs mutable registry state, which may not exist on a
+            // verifier-only machine.
             AttestCommand::Quote {
                 nonce,
                 nonce_file,
                 output_dir,
             } => {
                 let nonce = read_attestation_nonce(nonce, nonce_file)?;
-                return run_produce_package_attestation_quote(&nonce, output_dir, printer);
+                run_produce_package_attestation_quote(&nonce, output_dir, printer)
             }
             AttestCommand::Enroll {
                 quote_dir,
@@ -197,41 +207,65 @@ pub async fn run(
                 method,
                 evidence_file,
                 catalog_file,
+            } => run_enroll_package_attestation_quote(
+                quote_dir,
+                catalog_file,
+                label,
+                *method,
+                evidence_file,
+                printer,
+            ),
+            AttestCommand::Verify {
+                event_log,
+                pcr15,
+                quote_dir,
+                nonce,
+                nonce_file,
+                quote_identity_files,
+                catalog_files,
+                pcr15_baseline,
+                pcr15_baseline_file,
+                result_file,
+                generation_attestation,
+                generation_policy_file,
+                ..
             } => {
-                return run_enroll_package_attestation_quote(
+                let config = load_config()?;
+                if let Some(path) = result_file.as_deref() {
+                    clear_attestation_result(path)?;
+                }
+                let pcr15_baseline = match (pcr15_baseline, pcr15_baseline_file) {
+                    (Some(value), None) => Some(value.clone()),
+                    (None, Some(path)) => Some(read_attestation_baseline(path)?),
+                    (None, None) => None,
+                    (Some(_), Some(_)) => {
+                        bail!("inline and file-backed PCR 15 baselines are mutually exclusive")
+                    }
+                };
+                let measurement = read_attestation_measurement(
+                    pcr15,
                     quote_dir,
-                    catalog_file,
-                    label,
-                    *method,
-                    evidence_file,
+                    nonce,
+                    nonce_file,
+                    quote_identity_files,
+                )?;
+                run_verify_package_attestation(
+                    &config,
+                    event_log,
+                    measurement,
+                    catalog_files,
+                    &pcr15_baseline,
+                    generation_attestation.as_deref(),
+                    generation_policy_file.as_deref(),
+                    result_file.as_deref(),
                     printer,
-                );
+                )
             }
-            AttestCommand::Verify { .. } | AttestCommand::Catalog { .. } => {}
-        }
-    }
-
-    // Documentation commands are owned by `aos-package-docs-lsp` so this crate
-    // stays free of Hub API/client dependencies.
-    if matches!(
-        command,
-        PackageCommand::Docs { .. }
-            | PackageCommand::Options { .. }
-            | PackageCommand::Schema { .. }
-    ) {
-        bail!("documentation commands must be dispatched through aos-package-docs-lsp");
-    }
-
-    validate_system_transition_options(command)?;
-
-    let scope = runtime_boundary::profile_scope(command.is_system());
-
-    let config = config::ApmConfig::load(scope)?;
-
-    match command {
-        PackageCommand::Image { .. } => {
-            bail!("image rollout commands must be dispatched through aos-image-rollout")
-        }
+            AttestCommand::Catalog { catalog_files, .. } => {
+                let config = load_config()?;
+                run_package_attestation_catalog(&config, catalog_files, printer)
+            }
+        },
         PackageCommand::Install {
             packages,
             registry,
@@ -241,6 +275,7 @@ pub async fn run(
             ignore_sysroot_lock,
             ..
         } => {
+            let config = load_config()?;
             let ignore = sysroot_lock::IgnoreSysrootLock::parse(ignore_sysroot_lock.as_deref());
             install::run(
                 &config,
@@ -260,6 +295,7 @@ pub async fn run(
             .await
         }
         PackageCommand::Apply { from, .. } => {
+            let config = load_config()?;
             desired::reconcile_from_file(&config, from, dry_run, yes, printer).await
         }
         PackageCommand::Remove {
@@ -267,6 +303,7 @@ pub async fn run(
             autoremove,
             ..
         } => {
+            let config = load_config()?;
             let auto_remove = *autoremove || config.settings.auto_autoremove;
             let outcome =
                 remove::run(&config, packages, auto_remove, dry_run, yes, printer).await?;
@@ -276,6 +313,7 @@ pub async fn run(
             Ok(())
         }
         PackageCommand::Autoremove { .. } => {
+            let config = load_config()?;
             let outcome = remove::run_autoremove(&config, dry_run, yes, printer).await?;
             if config.settings.auto_gc && !dry_run && outcome.orphan_count > 0 {
                 clean::run_gc_after_mutation(config.scope, printer).await?;
@@ -287,6 +325,7 @@ pub async fn run(
             ignore_sysroot_lock,
             ..
         } => {
+            let config = load_config()?;
             let ignore = sysroot_lock::IgnoreSysrootLock::parse(ignore_sysroot_lock.as_deref());
             install::run(
                 &config,
@@ -304,6 +343,7 @@ pub async fn run(
             .await
         }
         PackageCommand::Update { registry, .. } => {
+            let config = load_config()?;
             update::run(&config, registry.as_deref(), printer).await
         }
         PackageCommand::Upgrade {
@@ -312,10 +352,12 @@ pub async fn run(
             ignore_sysroot_lock,
             ..
         } => {
+            let config = load_config()?;
             let ignore = sysroot_lock::IgnoreSysrootLock::parse(ignore_sysroot_lock.as_deref());
             upgrade::run(&config, packages, exclude, dry_run, yes, &ignore, printer).await
         }
         PackageCommand::FullUpgrade { .. } => {
+            let config = load_config()?;
             let ignore = sysroot_lock::IgnoreSysrootLock::Enforce;
             upgrade::run(&config, &[], &[], dry_run, yes, &ignore, printer).await
         }
@@ -326,6 +368,7 @@ pub async fn run(
             registry,
             ..
         } => {
+            let config = load_config()?;
             query::search(
                 &config,
                 pattern,
@@ -338,7 +381,10 @@ pub async fn run(
         }
         PackageCommand::Show {
             package, registry, ..
-        } => query::show(&config, package, registry.as_deref(), printer).await,
+        } => {
+            let config = load_config()?;
+            query::show(&config, package, registry.as_deref(), printer).await
+        }
         PackageCommand::List {
             installed,
             upgradable,
@@ -346,6 +392,7 @@ pub async fn run(
             registry,
             ..
         } => {
+            let config = load_config()?;
             query::list(
                 &config,
                 *installed,
@@ -356,76 +403,50 @@ pub async fn run(
             )
             .await
         }
-        PackageCommand::Depends { package, .. } => deps::depends(&config, package, printer).await,
-        PackageCommand::Rdepends { package, .. } => deps::rdepends(&config, package, printer).await,
-        PackageCommand::Policy { package, .. } => deps::policy(&config, package, printer).await,
-        PackageCommand::Files { package, .. } => deps::files(&config, package, printer).await,
-        PackageCommand::Attest {
-            command:
-                AttestCommand::Verify {
-                    event_log,
-                    pcr15,
-                    quote_dir,
-                    nonce,
-                    nonce_file,
-                    quote_identity_files,
-                    catalog_files,
-                    pcr15_baseline,
-                    pcr15_baseline_file,
-                    result_file,
-                    generation_attestation,
-                    generation_policy_file,
-                    ..
-                },
-        } => {
-            if let Some(path) = result_file.as_deref() {
-                clear_attestation_result(path)?;
-            }
-            let pcr15_baseline = match (pcr15_baseline, pcr15_baseline_file) {
-                (Some(value), None) => Some(value.clone()),
-                (None, Some(path)) => Some(read_attestation_baseline(path)?),
-                (None, None) => None,
-                (Some(_), Some(_)) => {
-                    bail!("inline and file-backed PCR 15 baselines are mutually exclusive")
-                }
-            };
-            let measurement = read_attestation_measurement(
-                pcr15,
-                quote_dir,
-                nonce,
-                nonce_file,
-                quote_identity_files,
-            )?;
-            run_verify_package_attestation(
-                &config,
-                event_log,
-                measurement,
-                catalog_files,
-                &pcr15_baseline,
-                generation_attestation.as_deref(),
-                generation_policy_file.as_deref(),
-                result_file.as_deref(),
-                printer,
-            )
+        PackageCommand::Depends { package, .. } => {
+            let config = load_config()?;
+            deps::depends(&config, package, printer).await
         }
-        PackageCommand::Attest {
-            command: AttestCommand::Catalog { catalog_files, .. },
-        } => run_package_attestation_catalog(&config, catalog_files, printer),
-        PackageCommand::Attest {
-            command: AttestCommand::Quote { .. },
-        } => unreachable!("AttestCommand::Quote is handled before ApmConfig::load"),
-        PackageCommand::Attest {
-            command: AttestCommand::Enroll { .. },
-        } => unreachable!("AttestCommand::Enroll is handled before ApmConfig::load"),
-        PackageCommand::Hold { package, .. } => hold::run_hold(&config, package, printer).await,
-        PackageCommand::Unhold { package, .. } => hold::run_unhold(&config, package, printer).await,
-        PackageCommand::Held { .. } => hold::run_held(&config, printer).await,
-        PackageCommand::Orphans { .. } => query::orphans(&config, printer).await,
+        PackageCommand::Rdepends { package, .. } => {
+            let config = load_config()?;
+            deps::rdepends(&config, package, printer).await
+        }
+        PackageCommand::Policy { package, .. } => {
+            let config = load_config()?;
+            deps::policy(&config, package, printer).await
+        }
+        PackageCommand::Files { package, .. } => {
+            let config = load_config()?;
+            deps::files(&config, package, printer).await
+        }
+        PackageCommand::Hold { package, .. } => {
+            let config = load_config()?;
+            hold::run_hold(&config, package, printer).await
+        }
+        PackageCommand::Unhold { package, .. } => {
+            let config = load_config()?;
+            hold::run_unhold(&config, package, printer).await
+        }
+        PackageCommand::Held { .. } => {
+            let config = load_config()?;
+            hold::run_held(&config, printer).await
+        }
+        PackageCommand::Orphans { .. } => {
+            let config = load_config()?;
+            query::orphans(&config, printer).await
+        }
         PackageCommand::Clean {
             generations, keep, ..
-        } => clean::run(&config, *generations, *keep, printer).await,
-        PackageCommand::Gc { .. } => clean::run_gc(config.scope, printer).await,
+        } => {
+            let config = load_config()?;
+            clean::run(&config, *generations, *keep, printer).await
+        }
+        PackageCommand::Gc { .. } => {
+            let config = load_config()?;
+            clean::run_gc(config.scope, printer).await
+        }
         PackageCommand::Verify { package, .. } => {
+            let config = load_config()?;
             source::run_verify(&config, package, printer).await
         }
         PackageCommand::Source {
@@ -434,11 +455,15 @@ pub async fn run(
             fetch,
             verify,
             ..
-        } => source::run_source(&config, package, *show_drv, *fetch, *verify, printer).await,
+        } => {
+            let config = load_config()?;
+            source::run_source(&config, package, *show_drv, *fetch, *verify, printer).await
+        }
         PackageCommand::Credential(command) => credential::run(command, printer),
         PackageCommand::Rollback {
             generation, list, ..
         } => {
+            let config = load_config()?;
             if *list {
                 rollback::list(&config, printer).await
             } else {
@@ -446,32 +471,8 @@ pub async fn run(
             }
         }
         PackageCommand::Registry { command, .. } => {
+            let config = load_config()?;
             run_apm_registry(&config, command, printer).await
-        }
-
-        PackageCommand::ContainerStartup(..)
-        | PackageCommand::ApplyDeployment(..)
-        | PackageCommand::VerifyDeployment(..)
-        | PackageCommand::DeploymentCurrent { .. }
-        | PackageCommand::DeploymentRetainedEffects { .. }
-        | PackageCommand::DeploymentResult { .. } => {
-            unreachable!("Native deployment is handled before ApmConfig::load")
-        }
-
-        PackageCommand::Switch { .. } => {
-            unreachable!("Switch is handled before ApmConfig::load")
-        }
-        PackageCommand::Config { .. } => {
-            unreachable!("Config is handled before ApmConfig::load")
-        }
-        PackageCommand::Docs { .. } => {
-            unreachable!("Docs is handled before ApmConfig::load")
-        }
-        PackageCommand::Options { .. } => {
-            unreachable!("Options is handled before ApmConfig::load")
-        }
-        PackageCommand::Schema { .. } => {
-            unreachable!("Schema is handled before ApmConfig::load")
         }
     }
 }

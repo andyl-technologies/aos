@@ -770,29 +770,26 @@ fn gc_keeps_nars_referenced_by_recent_or_unreadable_metadata() {
 
 #[cfg(unix)]
 fn set_mtime_days_ago(path: &Path, days: u64) {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let timestamp = SystemTime::now()
+    let seconds = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
         .as_secs()
-        .saturating_sub(days * 24 * 60 * 60) as libc::time_t;
-    let times = [
-        libc::timespec {
-            tv_sec: timestamp,
-            tv_nsec: 0,
-        },
-        libc::timespec {
-            tv_sec: timestamp,
-            tv_nsec: 0,
-        },
-    ];
-    let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: `c_path` is NUL-terminated and `times` points to two valid
-    // timespec values for atime and mtime.
-    let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
-    assert_eq!(rc, 0, "utimensat failed for {}", path.display());
+        .saturating_sub(days * 24 * 60 * 60);
+    let ts = rustix::fs::Timespec {
+        tv_sec: i64::try_from(seconds).unwrap(),
+        tv_nsec: 0,
+    };
+    let timestamps = rustix::fs::Timestamps {
+        last_access: ts,
+        last_modification: ts,
+    };
+    rustix::fs::utimensat(
+        rustix::fs::CWD,
+        path,
+        &timestamps,
+        rustix::fs::AtFlags::empty(),
+    )
+    .unwrap_or_else(|err| panic!("utimensat failed for {}: {err}", path.display()));
 }
 
 #[cfg(not(unix))]
