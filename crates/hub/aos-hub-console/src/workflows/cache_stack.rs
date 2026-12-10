@@ -4,20 +4,26 @@
 //! Stack entries may reference shared managed caches or external HTTP origins.
 //! Every mutation carries the exact stack version through immutable plan/apply.
 
+use crate::cache_models::{
+    cache_root_href, nix_substituter_hint, summarize_population_target,
+    summarize_retention_subscription, validate_external_cache_url,
+};
+use crate::components::{
+    CopyableCommand, HashValue, HelpTooltip, InlineError, PlanReview, StatusBadge,
+};
 use crate::formatting::display_or;
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
+use crate::transport::ApiClient;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{HashValue, HelpTooltip, InlineError, PlanReview, StatusBadge};
-use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
-use crate::transport::ApiClient;
-
-/// Renders a registry's ordered consumer-cache stack and validation result.
+/// Renders a registry's ordered consumer-cache stack, cache integrations, and validation result.
 #[component]
 pub(super) fn RegistryCacheStack(client: ApiClient, registry_id: String) -> impl IntoView {
     let can_create_cache = client.allows("registry.configure");
     let stack = stack_resource(client.clone(), registry_id.clone());
     let validation = validation_resource(client.clone(), registry_id.clone());
+    let integrations = registry_integrations_resource(client.clone(), registry_id.clone());
     let caches = cache_resource(client.clone());
     let create_href = can_create_cache
         .then(|| {
@@ -32,6 +38,7 @@ pub(super) fn RegistryCacheStack(client: ApiClient, registry_id: String) -> impl
     view! {
         <div class="workflow-stack">
             <ManagedCaches caches=caches create_href=create_href/>
+            <RegistryCacheIntegrations integrations=integrations/>
             <section class="panel resource-panel">
                 <div class="section-heading">
                     <div>
@@ -68,6 +75,9 @@ pub(super) fn RegistryCacheStack(client: ApiClient, registry_id: String) -> impl
 type CacheInventory =
     LocalResource<Result<Vec<aos_hub_api::BinaryCache>, crate::transport::TransportError>>;
 
+type RegistryIntegrationsInventory =
+    LocalResource<Result<Vec<aos_hub_api::CacheIntegration>, crate::transport::TransportError>>;
+
 fn cache_resource(client: ApiClient) -> CacheInventory {
     LocalResource::new(move || {
         let client = client.clone();
@@ -87,6 +97,87 @@ fn cache_resource(client: ApiClient) -> CacheInventory {
     })
 }
 
+fn registry_integrations_resource(
+    client: ApiClient,
+    registry_id: String,
+) -> RegistryIntegrationsInventory {
+    LocalResource::new(move || {
+        let client = client.clone();
+        let registry_id = registry_id.clone();
+        async move {
+            client
+                .collect_pages::<_, aos_hub_api::ListCacheIntegrationsResponse, _, _, _>(
+                    aos_hub_api::CACHE_INTEGRATION_SERVICE_LIST_REGISTRY_CACHE_INTEGRATIONS_PATH,
+                    move |page_token| aos_hub_api::ListRegistryCacheIntegrationsRequest {
+                        registry_id: registry_id.clone(),
+                        page_size: 100,
+                        page_token,
+                    },
+                    |response| (response.integrations, response.next_page_token),
+                )
+                .await
+        }
+    })
+}
+
+#[component]
+fn RegistryCacheIntegrations(integrations: RegistryIntegrationsInventory) -> impl IntoView {
+    view! {
+        <section class="panel resource-panel">
+            <div class="section-heading">
+                <div>
+                    <p class="section-kicker">"Connected binary caches"</p>
+                    <h2>"Cache integrations"<HelpTooltip term="Cache integrations" summary="Shows every managed cache that publishes, retains, or proactively populates this registry's artifacts. Retention and population are configured on each cache."/></h2>
+                </div>
+            </div>
+            <Suspense fallback=move || view! { <p class="loading-row">"Loading registry cache integrations…"</p> }>
+                {move || Suspend::new(async move {
+                    match integrations.await.as_ref() {
+                        Ok(items) if items.is_empty() => view! {
+                            <p class="muted">"No managed caches currently publish, retain, or populate this registry."</p>
+                        }
+                        .into_any(),
+                        Ok(items) => view! {
+                            <div class="binding-list">
+                                {items.iter().cloned().map(|integration| {
+                                    let href = cache_root_href(&integration.cache_id);
+                                    let published = !integration.publications.is_empty();
+                                    let retention = summarize_retention_subscription(integration.retention.as_ref());
+                                    let population = summarize_population_target(integration.population.as_ref());
+                                    view! {
+                                        <article class="revision-card">
+                                            <div class="compact-list-row">
+                                                <div>
+                                                    <a href=href.clone()><strong>{integration.cache_id}</strong></a>
+                                                </div>
+                                                <StatusBadge
+                                                    state=if published { "published" } else { "not published" }.to_string()
+                                                    positive=published
+                                                />
+                                            </div>
+                                            <div class="resource-identity">
+                                                <div><span>"Client stack entries"</span><strong>{integration.publications.len()}</strong></div>
+                                                <div><span>"Retention roots"</span><strong>{retention}</strong></div>
+                                                <div><span>"Population"</span><strong>{population}</strong></div>
+                                            </div>
+                                            <div class="form-actions">
+                                                <a class="table-action" href=format!("{href}/integrations")>"Integrations"</a>
+                                                <a class="table-action" href=format!("{href}/retention")>"Retention"</a>
+                                            </div>
+                                        </article>
+                                    }
+                                }).collect_view()}
+                            </div>
+                        }
+                        .into_any(),
+                        Err(failure) => view! { <InlineError detail=format!("Could not load registry cache integrations: {failure}")/> }.into_any(),
+                    }
+                })}
+            </Suspense>
+        </section>
+    }
+}
+
 #[component]
 fn ManagedCaches(caches: CacheInventory, create_href: Option<String>) -> impl IntoView {
     view! {
@@ -103,9 +194,14 @@ fn ManagedCaches(caches: CacheInventory, create_href: Option<String>) -> impl In
                     match caches.await.as_ref() {
                         Ok(caches) if caches.is_empty() => view! { <p class="muted">"No managed caches yet. Create one, or add an external cache URL below."</p> }.into_any(),
                         Ok(caches) => view! { <div class="binding-list">{caches.iter().map(|cache| {
-                            let href = cache_href(&cache.slug);
+                            let href = cache_root_href(&cache.slug);
+                            let placement_label = format!(
+                                "{} storage placement{}",
+                                cache.placement_count,
+                                if cache.placement_count == 1 { "" } else { "s" }
+                            );
                             view! { <article class="revision-card">
-                                <div class="compact-list-row"><div><strong>{cache.name.clone()}</strong><code>{cache.slug.clone()}</code><span>{format!("{} objects · {} storage placements", cache.object_count, cache.placement_count)}</span></div></div>
+                                <div class="compact-list-row"><div><strong>{cache.name.clone()}</strong><code>{cache.slug.clone()}</code><span>{placement_label}</span></div></div>
                                 <div class="form-actions">
                                     <a class="table-action" href=href.clone()>"Cache settings"</a>
                                     <a class="table-action" href=format!("{href}/placements")>"Storage"</a>
@@ -147,8 +243,9 @@ fn EntrySelect(
     selected: RwSignal<String>,
     entries: Vec<aos_hub_api::ConsumerCacheStackEntry>,
     empty_label: &'static str,
+    #[prop(default = false)] disabled: bool,
 ) -> impl IntoView {
-    view! { <select prop:value=move || selected.get() on:change=move |event| selected.set(event_target_value(&event))>
+    view! { <select disabled=disabled prop:value=move || selected.get() on:change=move |event| selected.set(event_target_value(&event))>
         <option value="">{empty_label}</option>
         {entries.into_iter().map(|entry| { let label = source_name(&entry); view! { <option value=entry.entry_id>{label}</option> } }).collect_view()}
     </select> }
@@ -157,13 +254,6 @@ fn EntrySelect(
 #[component]
 fn ChangeResult(completed: RwSignal<Option<String>>, href: String) -> impl IntoView {
     view! { {move || completed.get().map(|message| view! { <div role="status"><p>{message}</p><a href=href.clone()>"Review and merge change requests"</a></div> })} }
-}
-
-fn cache_href(slug: &str) -> String {
-    match slug.split_once('/') {
-        Some((organization, cache)) => format!("/-/org/{organization}/caches/{cache}"),
-        None => format!("/-/caches/{slug}"),
-    }
 }
 
 fn stack_resource(
@@ -316,6 +406,13 @@ fn CacheStackEntry(
         .into_iter()
         .filter(|choice| choice.entry_id != entry.entry_id)
         .collect::<Vec<_>>();
+    let can_reorder = !move_choices.is_empty();
+    let external_url = match entry.source.as_ref() {
+        Some(aos_hub_api::consumer_cache_stack_entry::Source::External(external)) => {
+            Some(external.url.clone())
+        }
+        _ => None,
+    };
     let on_action = Callback::new(move |operation: &'static str| {
         let change = aos_hub_api::ConsumerCacheChange {
             operation: operation.to_string(),
@@ -365,12 +462,27 @@ fn CacheStackEntry(
                     "Review removal"
                 </button>
             </div>
+            {external_url.map(|url| view! {
+                <CopyableCommand
+                    client="nix.conf"
+                    command=nix_substituter_hint(&url)
+                    action="Nix substituter setting"
+                />
+            })}
             <div class="form-actions">
-                <label><span>"Move before"</span><EntrySelect selected=before entries=move_choices empty_label="Last source"/></label>
+                <label>
+                    <span>"Move before"</span>
+                    <EntrySelect
+                        selected=before
+                        entries=move_choices
+                        empty_label="Last source"
+                        disabled=!can_reorder || !can_manage
+                    />
+                </label>
                 <button
                     class="table-action"
                     type="button"
-                    disabled=move || busy.get() || !can_manage
+                    disabled=move || busy.get() || !can_manage || !can_reorder
                     on:click=move |_| move_action.run("move")
                 >
                     "Review move"
@@ -500,30 +612,10 @@ fn cache_source(
             aos_hub_api::consumer_cache_stack_entry::Source::BinaryCacheId(value.to_string()),
         );
     }
-    let url = validate_external_url(value)?;
+    let url = validate_external_cache_url(value)?;
     Ok(aos_hub_api::consumer_cache_stack_entry::Source::External(
         aos_hub_api::ExternalConsumerCache { url },
     ))
-}
-
-fn validate_external_url(value: &str) -> Result<String, String> {
-    let url = leptos::web_sys::Url::new(value)
-        .map_err(|_| "External cache URL is malformed".to_string())?;
-    if !matches!(url.protocol().as_str(), "http:" | "https:") {
-        return Err("External cache URLs must use HTTP or HTTPS".to_string());
-    }
-    if url.host().is_empty()
-        || !url.username().is_empty()
-        || !url.password().is_empty()
-        || !url.search().is_empty()
-        || !url.hash().is_empty()
-    {
-        return Err(
-            "External cache URLs need a host and cannot contain credentials, query, or fragment"
-                .to_string(),
-        );
-    }
-    Ok(url.href())
 }
 
 fn begin_plan(
@@ -578,19 +670,5 @@ fn source_name(entry: &aos_hub_api::ConsumerCacheStackEntry) -> String {
             format!("External cache · {}", external.url)
         }
         None => "Invalid cache source".to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn external_cache_urls_reject_credentials_and_varying_suffixes() {
-        assert!(validate_external_url("https://cache.example.test/nix").is_ok());
-        assert!(validate_external_url("ftp://cache.example.test").is_err());
-        assert!(validate_external_url("https://user@cache.example.test").is_err());
-        assert!(validate_external_url("https://cache.example.test?q=one").is_err());
-        assert!(validate_external_url("https://cache.example.test#part").is_err());
     }
 }

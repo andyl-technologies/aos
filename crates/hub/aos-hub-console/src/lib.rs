@@ -12,6 +12,7 @@
 //! management leaves the browser through the canonical API; there is no
 //! server-rendered management fallback.
 
+pub mod cache_models;
 pub mod formatting;
 #[cfg(any(target_arch = "wasm32", test))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]

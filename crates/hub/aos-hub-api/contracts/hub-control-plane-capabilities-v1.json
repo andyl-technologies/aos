@@ -1111,10 +1111,6 @@
       ],
       "web_method_exceptions": [
         {
-          "method": "ListRegistryCacheIntegrations",
-          "reason": "The registry browser uses GetConsumerCacheStack, while cache-owned inventory uses ListCacheRegistryIntegrations."
-        },
-        {
           "method": "GetCacheRegistryIntegration",
           "reason": "ListCacheRegistryIntegrations returns the complete integration rows rendered by the cache workflow."
         },
