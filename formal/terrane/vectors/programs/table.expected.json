@@ -111,6 +111,7 @@
     "Terrane.Wal.Overlay",
     "Terrane.Multimap.Core",
     "Terrane.Multimap.Manifest",
+    "Terrane.Multimap.Retention",
     "Terrane.Provenance.Labels",
     "Terrane.Provenance.Recall",
     "Terrane.Provenance.Router"
@@ -237,6 +238,7 @@
     "Terrane.Wal.Overlay",
     "Terrane.Multimap.Core",
     "Terrane.Multimap.Manifest",
+    "Terrane.Multimap.Retention",
     "Terrane.Provenance.Labels",
     "Terrane.Provenance.Recall",
     "Terrane.Provenance.Router"
@@ -299,6 +301,7 @@
     "Terrane.Wal.Overlay",
     "Terrane.Multimap.Core",
     "Terrane.Multimap.Manifest",
+    "Terrane.Multimap.Retention",
     "Terrane.Provenance.Labels",
     "Terrane.Provenance.Recall"
    ],
@@ -343,6 +346,7 @@
     "Terrane.Wal.Overlay",
     "Terrane.Multimap.Core",
     "Terrane.Multimap.Manifest",
+    "Terrane.Multimap.Retention",
     "Terrane.Provenance.Labels",
     "Terrane.Provenance.Recall",
     "Terrane.Provenance.Router"
@@ -620,6 +624,7 @@
   "Terrane.Mount",
   "Terrane.Multimap.Core",
   "Terrane.Multimap.Manifest",
+  "Terrane.Multimap.Retention",
   "Terrane.Nar",
   "Terrane.Nix.Base32",
   "Terrane.Nix.Cache",

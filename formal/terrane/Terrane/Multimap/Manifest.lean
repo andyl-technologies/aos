@@ -8,7 +8,7 @@ import Terrane.Format.Keys
 Compacted L1 state is published as immutable, sequentially numbered manifests:
 
 ```text
-<domain>/manifests/<20-digit-seq>.manifest            immutable L1 manifest (create-if-absent)
+<domain>/manifests/<epoch20>-<seq20>.manifest         immutable L1 manifest (create-if-absent)
 <domain>/manifests/_latest                            best-effort hint pointer (never required)
 <domain>/catalog/hotcache/<digest64>.cbor             bundled Hotcache metadata + Bloom
 <domain>/catalog/shards/<nodeId64>.cbor               external multimap shard
@@ -62,7 +62,7 @@ def watermarksSorted : List (Bytes × Wal.Watermark) → Bool
   | [_] => true
   | a :: b :: rest => decide (a.1 < b.1) && watermarksSorted (b :: rest)
 
-/-- One immutable numbered L1 manifest (`manifests/<zero-padded-seq>.manifest`). -/
+/-- One immutable numbered L1 manifest (`manifests/<epoch20>-<seq20>.manifest`). -/
 structure Manifest where
   /-- 16-byte store identity from `STORE`, preventing cross-store manifest
   replay after bucket copy + `restore`. -/
@@ -1813,6 +1813,166 @@ theorem hotcache_lookup_equiv (manifest : Manifest) (m : Multimap)
       isCanonical_iff.mpr (lookup_canonical (isCanonical_iff.mp hCan) ns key)
     simp [hCanLookup, fullTreeLookup, lookup, p]
 
+/-- Whether a zone shard `[z.minKey, z.maxKey]` overlaps the `(ns, keyPrefix)`
+composite-key prefix range: `z.maxKey ≥ compositeKey ns keyPrefix` AND
+(`z.minKey < compositeKey ns keyPrefix` OR `compositeKey ns keyPrefix` is a
+prefix of `z.minKey`). Shards completely before or completely after the prefix
+range are skipped without fetching! -/
+def ZoneShardMeta.overlapsPrefix (z : ZoneShardMeta) (ns keyPrefix : Bytes) : Bool :=
+  let pref := compositeKey ns keyPrefix
+  !decide (z.maxKey < pref) && (decide (z.minKey < pref) || Store.bytesPrefix pref z.minKey)
+
+/-- External content-addressed Hotcache prefix scan: verifies
+`hc.root == manifest.treeRoot`, `hotcacheDigest hc == manifest.hotcacheHash`,
+and `hotcacheWellFormed hc`, fetches ONLY zone shards satisfying
+`ZoneShardMeta.overlapsPrefix ns keyPrefix` (verifying `isValid` and
+`shardDigest` on each fetched shard), and filters to matching `(ns, keyPrefix)`
+records in canonical order! -/
+def hotcachePrefixScan (manifest : Manifest) (hc : Hotcache)
+    (fetchShard : Digest → Option (List Record)) (ns keyPrefix : Bytes) :
+    Option (List Record) :=
+  if hc.root != manifest.treeRoot || hotcacheDigest hc != manifest.hotcacheHash ||
+     !hotcacheWellFormed hc || hc.bloomBits == 0 || hc.bloom.length != hc.bloomBits then none
+  else
+    let matching := hc.shards.filter fun z => z.overlapsPrefix ns keyPrefix
+    match fetchMatchingShards fetchShard
+        (fun r => r.rkey.ns == ns && Store.bytesPrefix keyPrefix r.rkey.key) matching with
+    | none => none
+    | some recs => if isCanonical recs then some recs else none
+
+/-- **External Hotcache Prefix-Scan Equivalence (`hotcachePrefixScan_exact`):**
+For ANY canonical, valid multimap `m`, ANY `bloomBits > 0`, ANY `shardSize`,
+ANY wire-valid built Hotcache committed in `manifest.hotcacheHash`, ANY faithful
+external `fetchShard` serving every `(nid, chunk)` produced by
+`buildHotcacheWithShards`, and ANY `(ns, keyPrefix)`:
+`hotcachePrefixScan manifest hc fetchShard ns keyPrefix = some (prefixScan m ns keyPrefix)`! -/
+theorem hotcachePrefixScan_exact (manifest : Manifest) (m : Multimap)
+    (hCan : isCanonical m = true)
+    (hValid : isValid m = true)
+    {bloomBits : Nat} (pos : 0 < bloomBits) (shardSize : Nat)
+    (hHcValid : hotcacheLayout.Valid (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).1)
+    (hHcHash : hotcacheDigest (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).1 =
+      manifest.hotcacheHash)
+    {fetchShard : Digest → Option (List Record)}
+    (hStore : ∀ p ∈ (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).2,
+      fetchShard p.1 = some p.2)
+    (ns keyPrefix : Bytes) :
+    hotcachePrefixScan manifest (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).1
+        fetchShard ns keyPrefix =
+      some (prefixScan m ns keyPrefix) := by
+  have ⟨hMLen, hMRecs⟩ := isValid_iff.mp hValid
+  have hLenB : (buildBloom bloomBits m).length = bloomBits := buildBloom_length bloomBits m
+  have hNe0 : (bloomBits == 0) = false := beq_false_of_ne (by omega)
+  have hHcWf : hotcacheWellFormed (buildHotcacheWithShards manifest.treeRoot m bloomBits shardSize).1 = true :=
+    (hotcacheWellFormed_iff _).mpr ⟨hHcValid,
+      buildHotcacheWithShards_shardsOrdered manifest.treeRoot hCan hValid bloomBits shardSize⟩
+  unfold hotcachePrefixScan
+  rw [hHcHash, hHcWf]
+  unfold buildHotcacheWithShards
+  simp only [bne_self_eq_false, hNe0, hLenB, Bool.not_true, Bool.or_self,
+    Bool.false_eq_true, ite_false]
+  let p : Record → Bool := fun r => r.rkey.ns == ns && Store.bytesPrefix keyPrefix r.rkey.key
+  have hCoversOverlaps : ∀ (z : ZoneShardMeta) (r : Record),
+      p r = true → z.contains (compositeKey r.rkey.ns r.rkey.key) = true →
+      z.overlapsPrefix ns keyPrefix = true := by
+    intro z r hpr hCov
+    simp only [p, Bool.and_eq_true, beq_iff_eq] at hpr
+    obtain ⟨hNsEq, hPre⟩ := hpr
+    obtain ⟨tail, hKeyEq⟩ := (Store.bytesPrefix_iff _ _).mp hPre
+    have hCkEq : compositeKey r.rkey.ns r.rkey.key = compositeKey ns keyPrefix ++ tail := by
+      simp [compositeKey, hNsEq, hKeyEq, List.append_assoc]
+    simp only [ZoneShardMeta.contains, Bool.and_eq_true, decide_eq_true_eq] at hCov
+    obtain ⟨hMinLe, hMaxGe⟩ := hCov
+    have hPrefLeCk : ¬ (compositeKey r.rkey.ns r.rkey.key < compositeKey ns keyPrefix) := by
+      rw [hCkEq]; exact not_append_lt_prefix _ _
+    have hMaxNotLt : ¬ (z.maxKey < compositeKey ns keyPrefix) := by
+      intro hLt
+      by_cases hEq : compositeKey r.rkey.ns r.rkey.key = compositeKey ns keyPrefix
+      · rw [hEq] at hMaxGe; exact hMaxGe hLt
+      · have hPrefLtCk : compositeKey ns keyPrefix < compositeKey r.rkey.ns r.rkey.key := by
+          rw [hCkEq] at hEq ⊢
+          cases tail with
+          | nil => simp at hEq
+          | cons b bs =>
+            have auxLt : ∀ (u : Bytes), u < u ++ (b :: bs) := by
+              intro u
+              induction u with
+              | nil => simp
+              | cons x xs ih => exact List.cons_lt_cons_iff.mpr (.inr ⟨rfl, ih⟩)
+            exact auxLt (compositeKey ns keyPrefix)
+        exact hMaxGe (List.lt_trans hLt hPrefLtCk)
+    have hMinCase : z.minKey < compositeKey ns keyPrefix ∨
+        Store.bytesPrefix (compositeKey ns keyPrefix) z.minKey = true := by
+      by_cases hLt : z.minKey < compositeKey ns keyPrefix
+      · exact .inl hLt
+      · refine .inr (bytesPrefix_of_between (a := compositeKey ns keyPrefix)
+          (c := compositeKey r.rkey.ns r.rkey.key) ?_ ?_ hLt hMinLe)
+        · exact (Store.bytesPrefix_iff _ _).mpr ⟨[], by simp⟩
+        · exact (Store.bytesPrefix_iff _ _).mpr ⟨tail, hCkEq⟩
+    simp only [ZoneShardMeta.overlapsPrefix, Bool.and_eq_true, Bool.not_eq_true',
+      Bool.or_eq_true, decide_eq_false_iff_not, decide_eq_true_eq]
+    exact ⟨hMaxNotLt, hMinCase⟩
+  have aux : ∀ (pairs : List (ZoneShardMeta × List Record)),
+      (∀ pair ∈ pairs,
+        fetchShard pair.1.nodeId = some pair.2 ∧
+        isValid pair.2 = true ∧
+        shardDigest pair.2 = pair.1.nodeId ∧
+        ∀ r ∈ pair.2, pair.1.contains (compositeKey r.rkey.ns r.rkey.key) = true) →
+      fetchMatchingShards fetchShard p
+        ((pairs.map Prod.fst).filter fun z => z.overlapsPrefix ns keyPrefix) =
+      some ((pairs.map Prod.snd).flatten.filter p) := by
+    intro pairs
+    induction pairs with
+    | nil => intro _; simp [fetchMatchingShards]
+    | cons pair rest ih =>
+      intro hAll
+      have ⟨hFetch, hValP, hDig, hCov⟩ := hAll pair List.mem_cons_self
+      have hRest := ih fun q hq => hAll q (List.mem_cons_of_mem _ hq)
+      simp only [List.map_cons, List.filter_cons, List.flatten_cons, List.filter_append]
+      by_cases hC : pair.1.overlapsPrefix ns keyPrefix = true
+      · simp only [hC, ite_true, fetchMatchingShards, hFetch, hRest, hValP, hDig,
+          beq_self_eq_true, Bool.and_self]
+      · have hEmpty : pair.2.filter p = [] := by
+          apply List.filter_eq_nil_iff.mpr
+          intro r hr
+          cases hp : p r with
+          | false => exact Bool.false_ne_true
+          | true => exact absurd (hCoversOverlaps pair.1 r hp (hCov r hr)) hC
+        simp only [hC, hEmpty, List.nil_append]
+        exact hRest
+  have hPairsOk : ∀ pair ∈ (chunkList shardSize m).filterMap makeZoneShardPair,
+      fetchShard pair.1.nodeId = some pair.2 ∧
+      isValid pair.2 = true ∧
+      shardDigest pair.2 = pair.1.nodeId ∧
+      ∀ r ∈ pair.2, pair.1.contains (compositeKey r.rkey.ns r.rkey.key) = true := by
+    intro pair hPair
+    obtain ⟨chunk, hChunkMem, hMake⟩ := List.mem_filterMap.mp hPair
+    have hF : fetchShard pair.1.nodeId = some pair.2 :=
+      hStore (pair.1.nodeId, pair.2) (List.mem_map.mpr ⟨pair, hPair, rfl⟩)
+    cases chunk with
+    | nil => cases hMake
+    | cons hd tl =>
+      have hBase := makeZoneShardPair_covers hMake List.mem_cons_self
+      have hPairVal : isValid pair.2 = true := by
+        rw [hBase.2.2]
+        refine isValid_iff.mpr ⟨?_, fun r hr => ?_⟩
+        · have hLenLe : (hd :: tl).length ≤ (chunkList shardSize m).flatten.length :=
+            list_len_le_flatten hChunkMem
+          rw [chunkList_flatten] at hLenLe
+          omega
+        · have hInFlat : r ∈ (chunkList shardSize m).flatten :=
+            List.mem_flatten.mpr ⟨hd :: tl, hChunkMem, hr⟩
+          rw [chunkList_flatten] at hInFlat
+          exact hMRecs r hInFlat
+      refine ⟨hF, hPairVal, ?_, fun r hr => ?_⟩
+      · rw [hBase.2.2]; exact hBase.2.1.symm
+      · rw [hBase.2.2] at hr
+        exact (makeZoneShardPair_covers hMake hr).1
+  rw [aux _ hPairsOk, filterMap_makeZoneShardPair_flatten, chunkList_flatten]
+  have hCanScan : isCanonical (m.filter p) = true :=
+    isCanonical_iff.mpr (prefixScan_canonical (isCanonical_iff.mp hCan) ns keyPrefix)
+  simp [hCanScan, prefixScan, p]
+
 /-! ## Server-Time Compaction Lease (`leases/compact`) & Bootstrappable Non-Deleting Ops -/
 
 /-- Compaction daemon lease stored at `leases/compact`, aligned with
@@ -2358,6 +2518,88 @@ theorem lookup_overlayAttributed_eq (hash : Hash) (authScheme : Authz.Scheme)
         (ae.entry.ns == ns && ae.entry.key == key) := rfl
     rw [hPred]
     split <;> simp [ih]
+
+/-- **Lazy Prefix-Scan `overlayAttributed` Equivalence:** Scanning `(ns, keyPrefix)`
+in `overlayAttributed hash authScheme l1 l0Entries` equals merging ONLY
+`prefixScan l1 ns keyPrefix` with the normalized L0 WAL entries matching
+`(ns, keyPrefix)`! -/
+theorem prefixScan_overlayAttributed_eq (hash : Hash) (authScheme : Authz.Scheme)
+    {l1 : Multimap} (cl1 : Canonical l1) (l0Entries : List Wal.AttributedEntry) (ns keyPrefix : Bytes) :
+    prefixScan (overlayAttributed hash authScheme l1 l0Entries) ns keyPrefix =
+      merge (prefixScan l1 ns keyPrefix)
+        (normalize ((l0Entries.filter fun ae =>
+          ae.entry.ns == ns && Store.bytesPrefix keyPrefix ae.entry.key).map
+            (recordOfAttributed hash authScheme))) := by
+  unfold overlayAttributed
+  rw [prefixScan_merge_eq cl1 (normalize_canonical _) ns keyPrefix, prefixScan_normalize_eq]
+  congr 2
+  induction l0Entries with
+  | nil => rfl
+  | cons ae rest ih =>
+    simp only [List.map_cons, List.filter_cons]
+    have hPred : ((recordOfAttributed hash authScheme ae).rkey.ns == ns &&
+        Store.bytesPrefix keyPrefix (recordOfAttributed hash authScheme ae).rkey.key) =
+        (ae.entry.ns == ns && Store.bytesPrefix keyPrefix ae.entry.key) := rfl
+    rw [hPred]
+    split <;> simp [ih]
+
+/-- Builds a sequential chain of single-entry `PulledSegment`s (one per entry in
+`entries`), starting at `(startSeq, prevHash)` at server time `serverCreatedAt`. -/
+def singleEntrySegments (sigScheme : Format.Commit.Scheme)
+    (catalogId : Bytes) (domain : Domain) (writerId : Bytes)
+    (startSeq : Nat) (prevHash : Digest) (baseL1Epoch : Nat)
+    (token : Authz.Token) (secret : Bytes) (serverCreatedAt : Nat) :
+    List Wal.WalEntry → List Wal.PulledSegment
+  | [] => []
+  | e :: rest =>
+    let mb : Wal.MicroBatch := ⟨[e], [], 1, 1⟩
+    let seg := mb.flushSegment sigScheme catalogId domain writerId
+      startSeq prevHash baseL1Epoch token secret []
+    let ps : Wal.PulledSegment := ⟨seg, startSeq, serverCreatedAt⟩
+    ps :: singleEntrySegments sigScheme catalogId domain writerId
+      (startSeq + 1) (Wal.segmentHash seg) baseL1Epoch token secret serverCreatedAt rest
+
+/-- **Micro-Batch Overlay Equivalence (`microBatch_overlay_equiv`):**
+Flushing `mb.entries` as ONE micro-batched `Wal.Segment` (1 S3 PUT, 1 Ed25519
+signature) produces the EXACT same `overlayAttributed` multimap as flushing
+`mb.entries` as `N` separate single-entry chained WAL segments at the same
+`serverCreatedAt`! -/
+theorem microBatch_overlay_equiv (hash : Hash) (authScheme : Authz.Scheme)
+    (sigScheme : Format.Commit.Scheme) (l1 : Multimap)
+    (mb : Wal.MicroBatch) (catalogId : Bytes) (domain : Domain) (writerId : Bytes)
+    (startSeq : Nat) (prevHash : Digest) (baseL1Epoch : Nat)
+    (token : Authz.Token) (secret : Bytes) (serverCreatedAt : Nat) :
+    let batchedSeg := mb.flushSegment sigScheme catalogId domain writerId
+      startSeq prevHash baseL1Epoch token secret []
+    let batchedEntries := Wal.attributeSegment ⟨batchedSeg, startSeq, serverCreatedAt⟩
+    let singleEntries := (singleEntrySegments sigScheme catalogId domain writerId
+      startSeq prevHash baseL1Epoch token secret serverCreatedAt mb.entries).flatMap
+        Wal.attributeSegment
+    overlayAttributed hash authScheme l1 batchedEntries =
+      overlayAttributed hash authScheme l1 singleEntries := by
+  have hMapEq : ∀ (es : List Wal.WalEntry) (seq0 : Nat) (h0 : Digest),
+      (es.map fun e =>
+        recordOfAttributed hash authScheme
+          ⟨domain, writerId, startSeq, Wal.segmentHash (mb.flushSegment sigScheme catalogId domain
+              writerId startSeq prevHash baseL1Epoch token secret []),
+            serverCreatedAt, token, sigScheme.publicKey secret, e,
+            Wal.effectiveAttestedAt e serverCreatedAt⟩) =
+      ((singleEntrySegments sigScheme catalogId domain writerId
+          seq0 h0 baseL1Epoch token secret serverCreatedAt es).flatMap
+          Wal.attributeSegment).map (recordOfAttributed hash authScheme) := by
+    intro es
+    induction es with
+    | nil => intro _ _; rfl
+    | cons e rest ih =>
+      intro seq0 h0
+      simp only [List.map_cons, singleEntrySegments, List.flatMap_cons,
+        Wal.attributeSegment, Wal.MicroBatch.flushSegment, List.map_nil, List.singleton_append]
+      congr 1
+      exact ih (seq0 + 1) _
+  dsimp only [overlayAttributed]
+  congr 2
+  rw [Wal.attributeSegment, List.map_map]
+  exact hMapEq mb.entries startSeq prevHash
 
 /-- **Compaction Is Not a Liveness Dependency (Connected to `Wal.scanWriterChain`):**
 1. When the maintenance/compaction daemon is completely down, a writer

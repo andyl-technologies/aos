@@ -116,22 +116,8 @@ def Space.parse (text : Bytes) : Option Space :=
   else if text = Space.jobs.text then some .jobs
   else none
 
-/-- Puts a byte in front of the first component. -/
-def pushFront (b : UInt8) : List Bytes → List Bytes
-  | [] => [[b]]
-  | first :: rest => (b :: first) :: rest
-
-/-- Splits text at every `/` (0x2F). The result is never empty, and empty
-components are kept, so that no malformed text is silently repaired. -/
-def split : Bytes → List Bytes
-  | [] => [[]]
-  | b :: rest => if b = 0x2F then [] :: split rest else pushFront b (split rest)
-
-/-- Joins components with `/`. -/
-def join : List Bytes → Bytes
-  | [] => []
-  | [last] => last
-  | first :: second :: rest => first ++ 0x2F :: join (second :: rest)
+export SlashPath (pushFront split join split_ne_nil split_of_no_slash split_append split_join join_split)
+export Terrane (validName_no_slash validUtf8Name_no_slash)
 
 /-- The text form of a name, as used in store keys and URLs. -/
 def Name.render (name : Name) : Bytes :=
@@ -149,52 +135,6 @@ def Name.parse (text : Bytes) : Option Name :=
 def validRefName (text : Bytes) : Bool :=
   (Name.parse text).isSome
 
-theorem split_ne_nil : ∀ (text : Bytes), split text ≠ []
-  | [] => by simp [split]
-  | b :: rest => by
-    rw [split]
-    split
-    · simp
-    · cases h : split rest <;> simp [pushFront]
-
-theorem split_of_no_slash : ∀ {c : Bytes}, 0x2F ∉ c → split c = [c]
-  | [], _ => rfl
-  | b :: c, free => by
-    have ⟨ne, free'⟩ : ¬(0x2F = b) ∧ 0x2F ∉ c := by simpa using free
-    have ne' : ¬b = 0x2F := fun eq => ne eq.symm
-    simp [split, ne', split_of_no_slash free', pushFront]
-
-theorem split_append : ∀ {c : Bytes} (rest : Bytes), 0x2F ∉ c →
-    split (c ++ 0x2F :: rest) = c :: split rest
-  | [], rest, _ => by simp [split]
-  | b :: c, rest, free => by
-    have ⟨ne, free'⟩ : ¬(0x2F = b) ∧ 0x2F ∉ c := by simpa using free
-    have ne' : ¬b = 0x2F := fun eq => ne eq.symm
-    simp [split, ne', split_append rest free', pushFront]
-
-/-- Splitting inverts joining for components that contain no `/`. -/
-theorem split_join : ∀ {parts : List Bytes}, parts ≠ [] → (∀ c ∈ parts, 0x2F ∉ c) →
-    split (join parts) = parts
-  | [], nonempty, _ => absurd rfl nonempty
-  | [last], _, free => split_of_no_slash (free last (by simp))
-  | first :: second :: rest, _, free => by
-    rw [join, split_append _ (free first (by simp)),
-      split_join (by simp) (fun c mem => free c (List.mem_cons_of_mem _ mem))]
-
-/-- Joining inverts splitting: text has one decomposition. -/
-theorem join_split : ∀ (text : Bytes), join (split text) = text
-  | [] => rfl
-  | b :: rest => by
-    have ih := join_split rest
-    rw [split]
-    cases parts : split rest with
-    | nil => exact absurd parts (split_ne_nil rest)
-    | cons first more =>
-      rw [parts] at ih
-      split
-      · next slash => rw [join, List.nil_append, ih, slash]
-      · cases more <;> simp_all [pushFront, join]
-
 theorem Space.parse_text (space : Space) : Space.parse space.text = some space := by
   cases space <;> decide
 
@@ -211,14 +151,6 @@ theorem Space.text_of_parse {text : Bytes} {space : Space} (parsed : Space.parse
 
 theorem Space.no_slash (space : Space) : 0x2F ∉ space.text := by
   cases space <;> decide
-
-theorem validName_no_slash {name : Bytes} (valid : validName name = true) : 0x2F ∉ name := by
-  simp only [validName, Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem,
-    decide_eq_false_iff_not] at valid
-  exact valid.1.1.1.2
-
-theorem validUtf8Name_no_slash {name : Bytes} (valid : validUtf8Name name = true) : 0x2F ∉ name :=
-  validName_no_slash (validName_of_validUtf8Name valid)
 
 /-- Parsing the text of a valid name gives the name back, so different valid
 names have different texts. -/

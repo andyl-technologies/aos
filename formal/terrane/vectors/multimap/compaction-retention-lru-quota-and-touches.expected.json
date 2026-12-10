@@ -1,0 +1,9 @@
+{"withinQuota": true,
+ "touchRoundtripOk": true,
+ "survivingTouchCount": 1,
+ "survivingMetadata": ["protected", "touched"],
+ "survivingBytes": 200,
+ "noOrphanTouches": true,
+ "lostTouchSafeOk": true,
+ "evictedMetadata": ["recalled", "oldest", "mid"],
+ "accessNamespaceValid": true}

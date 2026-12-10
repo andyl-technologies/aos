@@ -134,7 +134,7 @@ def Budget.standard : Budget where
   maxDeltaPacks := 64
   maxFilterBytes := 65536
   maxNsBytes := 255
-  maxKeyBytes := 1024
+  maxKeyBytes := 2048
   maxMetadataBytes := 65536
   maxTokenLinks := Format.Token.maxLinks
   maxSegmentBytes := maxStandardSegmentBytes
@@ -1114,5 +1114,132 @@ theorem per_writer_isolation_scoped {credId bucketId : Type} [DecidableEq bucket
       rw [hTargetWri] at hEq
       exact absurd hEq distinct
   exact Store.ScopedStore.confined store (Format.Keys.walPrefix domain badWriter) badConfined hOutside
+
+/-! ## Gateway/Writer WAL Micro-Batching (`MicroBatch`) -/
+
+/-- Deduplicates nonce-qualified delta pack references by pack digest (`Prod.fst`),
+preserving the first occurrence so `deltaPacksDistinct` always holds. -/
+def dedupDeltaPacks : List (Digest × Bytes) → List (Digest × Bytes)
+  | [] => []
+  | p :: rest => p :: (dedupDeltaPacks rest).filter fun q => q.1 != p.1
+
+/-- `dedupDeltaPacks` always satisfies `deltaPacksDistinct`. -/
+theorem dedupDeltaPacks_distinct : ∀ (dps : List (Digest × Bytes)),
+    deltaPacksDistinct (dedupDeltaPacks dps) = true
+  | [] => rfl
+  | hd :: tl => by
+    rw [deltaPacksDistinct_iff]
+    simp only [dedupDeltaPacks, List.map_cons, List.nodup_cons]
+    refine ⟨?_, ?_⟩
+    · intro hIn
+      obtain ⟨q, hq, hEq⟩ := List.mem_map.mp hIn
+      have hNe := (List.mem_filter.mp hq).2
+      simp [hEq] at hNe
+    · have hTl : ((dedupDeltaPacks tl).map Prod.fst).Nodup :=
+        (deltaPacksDistinct_iff _).mp (dedupDeltaPacks_distinct tl)
+      have hEqMap : ((dedupDeltaPacks tl).filter (fun q => q.1 != hd.1)).map Prod.fst =
+          ((dedupDeltaPacks tl).map Prod.fst).filter (fun d => d != hd.1) := by
+        induction dedupDeltaPacks tl with
+        | nil => rfl
+        | cons x xs ih =>
+          simp only [List.filter_cons, List.map_cons]
+          split <;> simp [ih]
+      rw [hEqMap]
+      exact hTl.filter _
+
+/-- In-memory micro-batch buffer for gateways and high-throughput writers:
+accumulates multiple `WalEntry` records and their supporting `deltaPacks`, then
+flushes them as a SINGLE signed `Wal.Segment` (1 S3 `PUT`, 1 Ed25519 signature)
+while preserving exact per-entry ordering and hash-chain continuity. -/
+structure MicroBatch where
+  /-- Buffered entries in insertion order. -/
+  entries : List WalEntry
+  /-- Supporting delta packs referenced by the buffered entries. -/
+  deltaPacks : List (Digest × Bytes)
+  /-- Entry-count flush threshold (`> 0`). -/
+  maxEntries : Nat
+  /-- Byte-size flush threshold (`> 0`). -/
+  maxBytes : Nat
+  deriving DecidableEq, Repr
+
+/-- Creates an empty micro-batch buffer with the given entry and byte thresholds. -/
+def MicroBatch.empty (maxEntries maxBytes : Nat) : MicroBatch :=
+  ⟨[], [], maxEntries, maxBytes⟩
+
+/-- Approximate encoded byte weight of one `WalEntry` for micro-batch flushing. -/
+def entryApproxBytes (e : WalEntry) : Nat :=
+  e.ns.length + e.key.length + e.contentId.bytes.length + e.metadata.length
+
+/-- Total buffered byte weight across all staged entries. -/
+def MicroBatch.bufferedBytes (mb : MicroBatch) : Nat :=
+  mb.entries.foldl (fun acc e => acc + entryApproxBytes e) 0
+
+/-- Appends one entry and its optional supporting delta packs to the micro-batch
+(preserving FIFO entry order). -/
+def MicroBatch.stageEntry (mb : MicroBatch) (entry : WalEntry)
+    (packs : List (Digest × Bytes) := []) : MicroBatch :=
+  { mb with
+    entries := mb.entries ++ [entry]
+    deltaPacks := mb.deltaPacks ++ packs }
+
+/-- Whether the micro-batch has reached its entry count or byte-size threshold. -/
+def MicroBatch.shouldFlush (mb : MicroBatch) : Bool :=
+  !mb.entries.isEmpty &&
+    (decide (mb.maxEntries ≤ mb.entries.length) || decide (mb.maxBytes ≤ mb.bufferedBytes))
+
+/-- Flushes a micro-batch into a SINGLE signed `Wal.Segment` at sequence `seq`
+chained to `prevWalHash`, with `segmentMerkleRoot := merkleRoot mb.entries` and
+deduplicated `deltaPacks`. -/
+def MicroBatch.flushSegment (mb : MicroBatch) (sigScheme : Format.Commit.Scheme)
+    (catalogId : Bytes) (domain : Domain) (writerId : Bytes)
+    (seq : Nat) (prevWalHash : Digest) (baseL1Epoch : Nat)
+    (token : Authz.Token) (secret : Bytes) (filterSummary : Bytes := []) : Segment :=
+  let signer := sigScheme.publicKey secret
+  let dps := dedupDeltaPacks mb.deltaPacks
+  let unsigned : SegmentHeader := {
+    catalogId := catalogId
+    domain := domain
+    writerId := writerId
+    seq := seq
+    prevWalHash := prevWalHash
+    baseL1Epoch := baseL1Epoch
+    token := token
+    segmentMerkleRoot := merkleRoot mb.entries
+    deltaPacks := dps
+    filterSummary := filterSummary
+    signer := signer
+    signature := []
+  }
+  let sig := sigScheme.sign secret (segmentPreimage unsigned)
+  { header := { unsigned with signature := sig }, entries := mb.entries }
+
+/-- Flushing a micro-batch preserves EVERY staged entry in exact insertion order. -/
+theorem flushSegment_entries_exact (mb : MicroBatch) (sigScheme : Format.Commit.Scheme)
+    (catalogId : Bytes) (domain : Domain) (writerId : Bytes)
+    (seq : Nat) (prevWalHash : Digest) (baseL1Epoch : Nat)
+    (token : Authz.Token) (secret : Bytes) (filterSummary : Bytes := []) :
+    (mb.flushSegment sigScheme catalogId domain writerId seq prevWalHash baseL1Epoch
+      token secret filterSummary).entries = mb.entries := rfl
+
+/-- Flushing a micro-batch produces a properly chained, Merkle-committed,
+deduplicated-delta-pack segment (`seq`, `prevWalHash`, `segmentMerkleRoot`,
+`deltaPacksDistinct`, and `signer` all match). -/
+theorem flushSegment_preserves_chain (mb : MicroBatch) (sigScheme : Format.Commit.Scheme)
+    (catalogId : Bytes) (domain : Domain) (writerId : Bytes)
+    (seq : Nat) (prevWalHash : Digest) (baseL1Epoch : Nat)
+    (token : Authz.Token) (secret : Bytes) (filterSummary : Bytes := []) :
+    let seg := mb.flushSegment sigScheme catalogId domain writerId seq prevWalHash baseL1Epoch
+      token secret filterSummary
+    seg.header.catalogId = catalogId ∧
+      seg.header.domain = domain ∧
+      seg.header.writerId = writerId ∧
+      seg.header.seq = seq ∧
+      seg.header.prevWalHash = prevWalHash ∧
+      seg.header.baseL1Epoch = baseL1Epoch ∧
+      seg.header.token = token ∧
+      seg.header.signer = sigScheme.publicKey secret ∧
+      seg.header.segmentMerkleRoot = merkleRoot seg.entries ∧
+      deltaPacksDistinct seg.header.deltaPacks = true :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, dedupDeltaPacks_distinct mb.deltaPacks⟩
 
 end Terrane.Wal

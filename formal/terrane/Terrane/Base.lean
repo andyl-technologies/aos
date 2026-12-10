@@ -96,7 +96,86 @@ theorem validName_of_validUtf8Name {name : Bytes} (h : validUtf8Name name = true
   simp only [validUtf8Name, Bool.and_eq_true] at h
   exact h.1.1
 
+/-- A valid entry name contains no `/` (`0x2F`). -/
+theorem validName_no_slash {name : Bytes} (valid : validName name = true) : 0x2F ∉ name := by
+  simp only [validName, Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem,
+    decide_eq_false_iff_not] at valid
+  exact valid.1.1.1.2
+
+/-- A valid protocol-level name contains no `/` (`0x2F`). -/
+theorem validUtf8Name_no_slash {name : Bytes} (valid : validUtf8Name name = true) : 0x2F ∉ name :=
+  validName_no_slash (validName_of_validUtf8Name valid)
+
 /-- A path: entry names from the root down. The empty path is the root. -/
 abbrev Path := List Bytes
+
+/-! ## Slash-separated byte paths -/
+
+namespace SlashPath
+
+/-- Puts a byte in front of the first component. -/
+def pushFront (b : UInt8) : List Bytes → List Bytes
+  | [] => [[b]]
+  | first :: rest => (b :: first) :: rest
+
+/-- Splits text at every `/` (`0x2F`). The result is never empty, and empty
+components are kept, so that no malformed text is silently repaired. -/
+def split : Bytes → List Bytes
+  | [] => [[]]
+  | b :: rest => if b = 0x2F then [] :: split rest else pushFront b (split rest)
+
+/-- Joins components with `/` (`0x2F`). -/
+def join : List Bytes → Bytes
+  | [] => []
+  | [last] => last
+  | first :: second :: rest => first ++ 0x2F :: join (second :: rest)
+
+theorem split_ne_nil : ∀ (text : Bytes), split text ≠ []
+  | [] => by simp [split]
+  | b :: rest => by
+    rw [split]
+    split
+    · simp
+    · cases h : split rest <;> simp [pushFront]
+
+theorem split_of_no_slash : ∀ {c : Bytes}, 0x2F ∉ c → split c = [c]
+  | [], _ => rfl
+  | b :: c, free => by
+    have ⟨ne, free'⟩ : ¬(0x2F = b) ∧ 0x2F ∉ c := by simpa using free
+    have ne' : ¬b = 0x2F := fun eq => ne eq.symm
+    simp [split, ne', split_of_no_slash free', pushFront]
+
+theorem split_append : ∀ {c : Bytes} (rest : Bytes), 0x2F ∉ c →
+    split (c ++ 0x2F :: rest) = c :: split rest
+  | [], rest, _ => by simp [split]
+  | b :: c, rest, free => by
+    have ⟨ne, free'⟩ : ¬(0x2F = b) ∧ 0x2F ∉ c := by simpa using free
+    have ne' : ¬b = 0x2F := fun eq => ne eq.symm
+    simp [split, ne', split_append rest free', pushFront]
+
+/-- Splitting inverts joining for components that contain no `/`. -/
+theorem split_join : ∀ {parts : List Bytes}, parts ≠ [] → (∀ c ∈ parts, 0x2F ∉ c) →
+    split (join parts) = parts
+  | [], nonempty, _ => absurd rfl nonempty
+  | [last], _, free => split_of_no_slash (free last (by simp))
+  | first :: second :: rest, _, free => by
+    rw [join, split_append _ (free first (by simp)),
+      split_join (by simp) (fun c mem => free c (List.mem_cons_of_mem _ mem))]
+
+/-- Joining inverts splitting: text has one decomposition. -/
+theorem join_split : ∀ (text : Bytes), join (split text) = text
+  | [] => rfl
+  | b :: rest => by
+    have ih := join_split rest
+    rw [split]
+    cases parts : split rest with
+    | nil => exact absurd parts (split_ne_nil rest)
+    | cons first more =>
+      rw [parts] at ih
+      split
+      · next slash => rw [join, List.nil_append, ih, slash]
+      · cases more <;> simp_all [pushFront, join]
+
+end SlashPath
 
 end Terrane
