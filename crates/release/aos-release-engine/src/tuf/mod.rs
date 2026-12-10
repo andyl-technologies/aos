@@ -9,8 +9,7 @@ mod keys;
 mod multiparty;
 mod signing;
 
-use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::fs::{self, File};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -280,10 +279,8 @@ pub(super) fn persist_set(output: &Path, root_bytes: &[u8], set: &ImmutableTufSe
 }
 
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    aos_fs::write_new(path, bytes, 0o644)
+        .with_context(|| format!("writing new TUF file {}", path.display()))
 }
 
 fn read_tuf_root(path: &Path, label: &str) -> Result<TufEnvelopeV1<RootMetadataV1>> {
@@ -291,8 +288,5 @@ fn read_tuf_root(path: &Path, label: &str) -> Result<TufEnvelopeV1<RootMetadataV
 }
 
 pub(super) fn parse_utc(value: &str, label: &str) -> Result<SystemTime> {
-    if !value.ends_with('Z') {
-        bail!("{label} must be RFC 3339 UTC");
-    }
-    humantime::parse_rfc3339(value).with_context(|| format!("parsing {label}"))
+    aos_release_format::validation::parse_utc_rfc3339(value, label)
 }

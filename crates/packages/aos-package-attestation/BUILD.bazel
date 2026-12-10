@@ -43,6 +43,7 @@ rust_binary(
     package = PACKAGE,
     deps = [
         ":aos_package_attestation",
+        "//crates/core/aos-fs:aos_fs",
         "@aos_crates//:anyhow",
         "@aos_crates//:serde_json",
     ],

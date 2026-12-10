@@ -82,13 +82,15 @@ pub fn validate_channel_name(name: &str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error when `hash` is not exactly 40 or 64 ASCII hex digits.
+/// Returns an error when `hash` is not exactly 40 or 64 lowercase hexadecimal digits.
 pub fn validate_commit_hash(hash: &str) -> Result<()> {
-    if (hash.len() == 40 || hash.len() == 64) && hash.chars().all(|ch| ch.is_ascii_hexdigit()) {
+    if aos_core::digest::is_lower_hex_len(hash, 40)
+        || aos_core::digest::is_lower_hex_len(hash, 64)
+    {
         return Ok(());
     }
 
-    bail!("invalid commit hash '{hash}': expected 40 or 64 ASCII hex digits")
+    bail!("invalid commit hash '{hash}': expected 40 or 64 lowercase hexadecimal digits")
 }
 
 fn validate_git_ref_shorthand(name: &str, kind: &str, allow_slash: bool) -> Result<()> {

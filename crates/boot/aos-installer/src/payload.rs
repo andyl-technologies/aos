@@ -33,7 +33,6 @@
 //! and the metadata must agree with the signed logical-disk identity.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -248,33 +247,14 @@ fn verify_exact_directory(
 ) -> Result<()> {
     let mut expected = components
         .values()
-        .map(|entry| entry.path.clone())
+        .map(|entry| std::ffi::OsString::from(&entry.path))
         .collect::<BTreeSet<_>>();
-    expected.insert(MANIFEST.to_owned());
-    expected.insert(SIGNATURE.to_owned());
+    expected.insert(std::ffi::OsString::from(MANIFEST));
+    expected.insert(std::ffi::OsString::from(SIGNATURE));
 
-    let mut actual = BTreeSet::new();
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name
-            .to_str()
-            .context("installer payload contains a non-UTF-8 file name")?;
-        // mkfs.ext4 creates lost+found; it is the only tolerated extra entry.
-        if name == "lost+found" && entry.file_type()?.is_dir() {
-            continue;
-        }
-        ensure!(
-            entry.file_type()?.is_file(),
-            "installer payload contains a symlink, directory, or special node: {name}"
-        );
-        actual.insert(name.to_owned());
-    }
-    ensure!(
-        actual == expected,
-        "installer payload has missing or unaccounted files"
-    );
-    Ok(())
+    // mkfs.ext4 creates lost+found; it is the only tolerated extra entry.
+    aos_boot_media::directory::verify_exact_directory(directory, &expected, true)
+        .context("installer payload directory verification failed")
 }
 
 fn check_metadata(

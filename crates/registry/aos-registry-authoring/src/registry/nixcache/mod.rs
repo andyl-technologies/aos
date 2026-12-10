@@ -343,9 +343,13 @@ pub async fn upload_static_cache_to_all(
 /// Returns an error when `registry.toml` cannot be read, parsed, or
 /// rewritten, or when its `[caches]` value is malformed.
 pub fn upsert_registry_cache(registry_dir: &Path, cache_url: &str, _priority: u32) -> Result<bool> {
+    const MAX_REGISTRY_TOML_BYTES: usize = 4 * 1024 * 1024;
     let path = registry_dir.join("registry.toml");
-    let content =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let content = aos_fs::read_regular_to_string(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_REGISTRY_TOML_BYTES),
+    )
+    .with_context(|| format!("reading {}", path.display()))?;
     let mut value: TomlValue =
         toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
 
@@ -382,8 +386,13 @@ pub fn upsert_registry_cache(registry_dir: &Path, cache_url: &str, _priority: u3
     }
 
     if changed {
-        std::fs::write(&path, toml::to_string_pretty(&value)?)
-            .with_context(|| format!("writing {}", path.display()))?;
+        let rendered = toml::to_string_pretty(&value)?;
+        aos_fs::write_atomic(
+            &path,
+            rendered.as_bytes(),
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(changed)
 }

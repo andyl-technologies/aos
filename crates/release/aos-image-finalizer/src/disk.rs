@@ -502,13 +502,8 @@ fn copy_new(source: &Path, destination: &Path) -> Result<()> {
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    aos_fs::write_new(path, bytes, 0o644)
+        .with_context(|| format!("writing disk artifact {}", path.display()))
 }
 
 fn require_exact_size(path: &Path, expected: u64, label: &str) -> Result<()> {

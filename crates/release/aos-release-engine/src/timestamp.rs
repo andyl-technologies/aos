@@ -29,7 +29,6 @@ use aos_release_format::tuf::{
     verify_prior_timestamp_for_continuity, verify_root_envelope, verify_snapshot_envelope,
     verify_timestamp, verify_timestamp_succession,
 };
-use base64::Engine as _;
 
 use crate::options::{
     ReleaseTimestampCommand, ReleaseTimestampPublishArgs, ReleaseTimestampRefreshArgs,
@@ -428,9 +427,9 @@ fn timestamp_signing_keys(
             .iter()
             .find(|key| key.key_id == key_id)
             .context("timestamp role references an absent root key")?;
-        let declared_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&declared.public_key_base64)
-            .context("decoding root timestamp public key")?;
+        let declared_bytes =
+            aos_core::encoding::decode_base64_canonical(&declared.public_key_base64)
+                .context("decoding root timestamp public key")?;
         let trusted = TrustedEd25519Key::from_encoded(
             key_id,
             &capture::control_file(&path, "timestamp public key")?,
@@ -466,10 +465,7 @@ fn read_canonical<T: serde::de::DeserializeOwned>(path: &Path, label: &str) -> R
 }
 
 fn parse_utc(value: &str, label: &str) -> Result<std::time::SystemTime> {
-    if !value.ends_with('Z') {
-        bail!("{label} must be RFC 3339 UTC");
-    }
-    humantime::parse_rfc3339(value).with_context(|| format!("parsing {label}"))
+    aos_release_format::validation::parse_utc_rfc3339(value, label)
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -478,11 +474,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    aos_fs::write_atomic(
-        path,
-        bytes,
-        aos_fs::AtomicWriteOptions::new().overwrite(aos_fs::OverwritePolicy::FailIfExists),
-    )?;
+    aos_fs::write_new(path, bytes, 0o600)?;
     Ok(())
 }
 

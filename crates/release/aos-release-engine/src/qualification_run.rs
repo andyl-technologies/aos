@@ -527,7 +527,9 @@ async fn sign_receipt(
     destination: &PlannedDestination,
     mut receipt: StagingTestApproval,
 ) -> Result<(StagingTestApproval, Vec<u8>, Vec<u8>)> {
-    let (key_id, key_path) = parse_pair(&args.authority_key, "qualification authority key")?;
+    let key_spec = aos_crypto::key_spec::parse_key_spec(&args.authority_key)
+        .context("qualification authority key must use nonempty KEY_ID=PATH")?;
+    let (key_id, key_path) = (key_spec.key_id, key_spec.path);
     let requirement = plan
         .signers
         .iter()
@@ -650,11 +652,7 @@ fn parse_pair<'a>(value: &'a str, label: &str) -> Result<(&'a str, &'a str)> {
 }
 
 fn validate_nonce(value: &str, label: &str) -> Result<()> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if !aos_core::digest::is_lower_hex_len(value, 64) {
         bail!("{label} must be 32 bytes of lowercase hexadecimal");
     }
     Ok(())

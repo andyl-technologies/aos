@@ -5,7 +5,6 @@
 //! initrd authorization phase.
 
 use anyhow::{Context, Result};
-use base64::Engine;
 
 use super::fetcher::{Facts, PlatformFetcher, StaticNetwork, UserData};
 use super::http::{
@@ -153,8 +152,9 @@ impl PlatformFetcher for AzureFetcher {
         let Some(encoded) = response.into_ok_body() else {
             return Ok(None);
         };
-        let payload = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
+        let encoded_str =
+            std::str::from_utf8(&encoded).context("Azure base64 user-data is not UTF-8")?;
+        let payload = aos_core::encoding::decode_base64_canonical(encoded_str)
             .context("decoding Azure base64 user-data")?;
         anyhow::ensure!(
             payload.len() as u64 <= MAX_USER_DATA_BYTES,

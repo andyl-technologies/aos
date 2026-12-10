@@ -201,9 +201,15 @@ impl RegistryTransport {
                     .with_context(|| format!("downloading registry object {relative}"));
             }
         };
+        std::fs::File::open(&temporary)
+            .with_context(|| format!("opening downloaded temporary {}", temporary.display()))?
+            .sync_all()
+            .with_context(|| format!("syncing downloaded temporary {}", temporary.display()))?;
         temporary
             .persist(destination)
             .map_err(|error| anyhow::anyhow!("installing registry download: {error}"))?;
+        aos_fs::sync_parent(destination)
+            .with_context(|| format!("syncing parent of {}", destination.display()))?;
         Ok(true)
     }
 }

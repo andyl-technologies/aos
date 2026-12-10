@@ -1,7 +1,5 @@
 //! Deterministic dm-verity reconstruction and command-line binding.
 
-use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -147,24 +145,15 @@ fn verify_dump(bytes: &[u8], layout: &ImageLayoutV1) -> Result<()> {
 }
 
 fn require_root_hash(value: &str) -> Result<()> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if !aos_core::digest::is_lower_hex_len(value, 64) {
         bail!("dm-verity root hash must be 64 lowercase hexadecimal digits");
     }
     Ok(())
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    aos_fs::write_new(path, bytes, 0o644)
+        .with_context(|| format!("writing dm-verity file {}", path.display()))
 }
 
 fn path_text(path: &Path) -> Result<&str> {

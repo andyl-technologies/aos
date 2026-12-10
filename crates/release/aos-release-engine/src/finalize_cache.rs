@@ -232,7 +232,7 @@ async fn sign_narinfos(
     let mut operations = Vec::with_capacity(pending.len());
     for (item, response) in pending.into_iter().zip(responses) {
         let signature =
-            base64::engine::general_purpose::STANDARD.decode(&response.signature_base64)?;
+            aos_core::encoding::decode_base64_canonical(&response.signature_base64)?;
         if signature.len() != 64 {
             bail!("cache provider returned a non-Ed25519 signature length");
         }

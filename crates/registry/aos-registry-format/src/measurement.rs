@@ -47,10 +47,11 @@ pub fn package_measurement_digest(
         if let Some(digest) = value
             .strip_prefix("sha256:")
             .or_else(|| value.strip_prefix("sha256-"))
-            && digest.len() == 64
-            && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
-            return format!("sha256:{}", digest.to_ascii_lowercase());
+            let lower = digest.to_ascii_lowercase();
+            if aos_core::digest::is_lower_hex_len(&lower, 64) {
+                return format!("sha256:{lower}");
+            }
         }
         value.to_owned()
     }

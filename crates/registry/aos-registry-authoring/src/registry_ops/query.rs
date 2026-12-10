@@ -104,7 +104,11 @@ pub async fn unpublish(
         printer.info(&format!("Removed package '{package}' entirely."));
     } else {
         // Parse and selectively remove.
-        let content = std::fs::read_to_string(&toml_path)?;
+        const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
+        let content = aos_fs::read_regular_to_string(
+            &toml_path,
+            aos_fs::RegularReadOptions::nofollow(MAX_PACKAGE_TOML_BYTES),
+        )?;
         let mut toml_val: toml::Value = toml::from_str(&content)?;
 
         if let Some(versions) = toml_val.get_mut("versions").and_then(|v| v.as_array_mut()) {
@@ -173,7 +177,12 @@ pub async fn unpublish(
                     "Removed package '{package}' (no versions remaining)."
                 ));
             } else {
-                std::fs::write(&toml_path, toml::to_string_pretty(&toml_val)?)?;
+                let rendered = toml::to_string_pretty(&toml_val)?;
+                aos_fs::write_atomic(
+                    &toml_path,
+                    rendered.as_bytes(),
+                    aos_fs::AtomicWriteOptions::new().mode(0o644),
+                )?;
                 printer.info(&format!("Updated package '{package}'."));
             }
         }

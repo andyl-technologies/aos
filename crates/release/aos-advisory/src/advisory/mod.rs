@@ -34,7 +34,7 @@ pub const ADVISORY_CLI_SCHEMA: &str = "aos.maintain.advisory/v1";
 pub(crate) const SNAPSHOT_SCHEMA: &str = "aos.advisory-snapshot/v1";
 pub(crate) const EXCEPTIONS_SCHEMA: &str = "aos.advisory-exceptions/v1";
 pub(crate) const NATIVE_INVENTORY_SCHEMA: &str = "aos.native-advisory-inventory/v1";
-pub(crate) const ADVISORY_DISPOSITION_V1: &str = "aos.release.advisory-disposition/v1";
+pub(crate) use aos_release_format::advisory::ADVISORY_DISPOSITION_V1;
 
 /// Maximum lifetime in calendar days permitted for any advisory exception.
 pub const MAX_EXCEPTION_DAYS: i64 = 90;

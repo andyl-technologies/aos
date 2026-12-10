@@ -147,22 +147,11 @@ pub(super) fn verify_exact_directory(
         .collect::<BTreeSet<_>>();
     expected.insert(OsStr::new("recovery-bundle.json").to_owned());
     expected.insert(OsStr::new("recovery-bundle.json.sig").to_owned());
-    let mut actual = BTreeSet::new();
-    for entry in fs::read_dir(BUNDLE_DIR)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            return Err(RestoreError::Manifest(
-                "bundle contains a symlink, directory, or special node".into(),
-            ));
-        }
-        actual.insert(entry.file_name());
-    }
-    if actual != expected {
-        return Err(RestoreError::Manifest(
-            "bundle has missing or trailing unaccounted files".into(),
-        ));
-    }
-    Ok(())
+    aos_boot_media::directory::verify_exact_directory(Path::new(BUNDLE_DIR), &expected, false)
+        .map_err(|error| match error {
+            aos_boot_media::MediaError::Io(io_err) => RestoreError::Io(io_err),
+            other => RestoreError::Manifest(other.to_string()),
+        })
 }
 
 pub(super) fn verify_component(id: &str, component: &Component) -> Result<(), RestoreError> {

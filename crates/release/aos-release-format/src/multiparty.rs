@@ -555,7 +555,7 @@ impl SignatureShareV1 {
                 self.schema_version
             );
         }
-        require_utc(&self.signed_at, "signature share signed_at")?;
+        crate::validation::require_utc_rfc3339(&self.signed_at, "signature share signed_at")?;
         require_identifier(&self.key_id, "signature share key id")?;
         require_identifier(
             &self.verification_identity,
@@ -792,10 +792,6 @@ fn delegated_role_matches(role: SignerRole, metadata_role: &str) -> bool {
             | (SignerRole::TufCandidate, "candidate")
             | (SignerRole::TufEdge, "edge")
     )
-}
-
-fn require_utc(value: &str, label: &str) -> Result<()> {
-    crate::validation::require_utc_rfc3339(value, label)
 }
 
 #[cfg(test)]

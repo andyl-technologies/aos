@@ -26,8 +26,8 @@ pub(crate) fn require_schema(actual: &str, expected: &str, label: &str) -> Resul
 /// # Errors
 ///
 /// Returns an error when `value` does not end in `Z` or fails RFC 3339 parsing.
-pub(crate) fn parse_utc_rfc3339(value: &str, label: &str) -> Result<SystemTime> {
-    if !value.ends_with('Z') {
+pub fn parse_utc_rfc3339(value: &str, label: &str) -> Result<SystemTime> {
+    if !aos_core::time::is_valid_utc_rfc3339(value) {
         bail!("{label} must be RFC 3339 UTC");
     }
     humantime::parse_rfc3339(value).with_context(|| format!("parsing {label}"))
@@ -38,8 +38,10 @@ pub(crate) fn parse_utc_rfc3339(value: &str, label: &str) -> Result<SystemTime> 
 /// # Errors
 ///
 /// Returns an error when `value` is not valid RFC 3339 UTC.
-pub(crate) fn require_utc_rfc3339(value: &str, label: &str) -> Result<()> {
-    let _ = parse_utc_rfc3339(value, label)?;
+pub fn require_utc_rfc3339(value: &str, label: &str) -> Result<()> {
+    if !aos_core::time::is_valid_utc_rfc3339(value) {
+        bail!("{label} must be RFC 3339 UTC");
+    }
     Ok(())
 }
 
