@@ -59,6 +59,7 @@ crates/
   packages/   package consumption and deployment
   registry/   registry formats, clients, authoring, and static web application
   release/    release formats, coordination, image finalization, and signing
+  sandbox/    local isolated sandbox runtime, domain model, and policy
   terrane/    Terrane content-addressed tree store primitives, formats, and conformance
   transfer/   transfer protocols and progress reporting
 ```
@@ -98,11 +99,22 @@ the [license map](../legal/licensing.md).
 
 ## Portable data and native effects
 
-`aos-core` is deliberately small and portable: strict JSON (`json`), content
-digests (`digest`), decoding limits (`limits`), and bounded scoped names
-(`identity`). Shared code is classified by capability rather than accumulated
-into a universal core. `aos-nar` owns NAR, narinfo, and cache signing;
-`aos-nix` owns native Nix execution; `aos-cli-ui` owns terminal presentation.
+`aos-core` is deliberately small and portable, providing I/O-free primitives
+shared by native and WebAssembly targets: constant-time comparisons (`crypto`),
+stable error codes (`diagnostic`), typed content digests (`digest`), canonical
+base64/base64url codecs (`encoding`), integer byte-size and duration formatting
+(`fmt`), bounded scoped names and relative paths (`identity`), bounded `std::io`
+stream adapters (`io`), strict canonical JSON (`json`), decoding limits
+(`limits`), IP/URL/header helpers (`net`), Nix base32 (`nix_base32`), integer
+backoff schedules (`retry`), canonical Nix store paths (`store_path`), text
+escaping (`text`), and UTC timestamps (`time`). Shared code is classified by
+capability rather than accumulated into a universal core: `aos-crypto` owns
+portable cryptographic envelopes, Ed25519 verification, key specs, and nonces;
+`aos-http` owns native HTTP/TLS client construction, SSRF DNS pinning, bounded
+body reading, and retry classification (which `aos-transfer` layers its
+multi-protocol transfer engine on top of); `aos-nar` owns NAR, narinfo, and
+cache signing; `aos-nix` owns native Nix execution; `aos-cli-ui` owns terminal
+presentation.
 OCI JSON keeps its own dialect in the OCI crates because its accepted inputs
 differ from strict canonical AOS JSON; exact validation behavior is part of the
 format contract.
@@ -149,7 +161,7 @@ the exception.
 
 ## Inventory
 
-The workspace has 122 member packages. Packages inherit the workspace
+The workspace has 124 member packages. Packages inherit the workspace
 `Apache-2.0` license unless the table lists another one.
 
 | Package | Directory | Responsibility |
@@ -182,8 +194,10 @@ The workspace has 122 member packages. Packages inherit the workspace
 | `aos-cli-ui` | [cli/aos-cli-ui](../../crates/cli/aos-cli-ui/Cargo.toml) | Terminal presentation, structured results, progress, and command hints |
 | `aos-closure-analysis` | [cli/aos-closure-analysis](../../crates/cli/aos-closure-analysis/Cargo.toml) | Image and closure profiler for AOS production artifacts |
 | `aos-nix-docs` | [cli/aos-nix-docs](../../crates/cli/aos-nix-docs/Cargo.toml) | Nix package and module documentation discovery and browsing |
-| `aos-core` | [core/aos-core](../../crates/core/aos-core/Cargo.toml) | Portable strict JSON, content identities, decoding limits, and scoped names |
-| `aos-fs` | [core/aos-fs](../../crates/core/aos-fs/Cargo.toml) | Host-side atomic filesystem, bounded reading, and SQLite hardening primitives |
+| `aos-core` | [core/aos-core](../../crates/core/aos-core/Cargo.toml) | Portable primitives (`crypto`, `diagnostic`, `digest`, `encoding`, `fmt`, `identity`, `io`, `json`, `limits`, `net`, `nix_base32`, `retry`, `store_path`, `text`, `time`) |
+| `aos-crypto` | [core/aos-crypto](../../crates/core/aos-crypto/Cargo.toml) | Portable, wasm32-clean HMAC-SHA256 envelopes, strict Ed25519 parsing/verification, key specs, and CSPRNG nonces |
+| `aos-fs` | [core/aos-fs](../../crates/core/aos-fs/Cargo.toml) | Host-side durable I/O primitives (`atomic`, `lock`, `private`, `read`, `sqlite`, `tree`) |
+| `aos-http` | [core/aos-http](../../crates/core/aos-http/Cargo.toml) | Unified native HTTP/TLS client construction, SSRF DNS pinning, bounded response readers, and retry classification |
 | `aos-sshsig` | [core/aos-sshsig](../../crates/core/aos-sshsig/Cargo.toml) | Pure-Rust, wasm32-clean Ed25519 OpenSSH SSHSIG parsing, signing, and verification |
 | `crucible-campaign` | [crucible/crucible-campaign](../../crates/crucible/crucible-campaign/Cargo.toml) | Canonical campaign identities, facts, planning state, and component contracts |
 | `crucible-cli` | [crucible/crucible-cli](../../crates/crucible/crucible-cli/Cargo.toml) | The `crucible` program: command parsing and presentation for the control plane |
@@ -231,6 +245,7 @@ The workspace has 122 member packages. Packages inherit the workspace
 | `aos-image-rollout` | [packages/aos-image-rollout](../../crates/packages/aos-image-rollout/Cargo.toml) | A/B system image rollout, boot configuration adoption, and rollout handlers |
 | `aos-nix-cache` | [packages/aos-nix-cache](../../crates/packages/aos-nix-cache/Cargo.toml) | Native Nix binary-cache queries, acquisition, and upload |
 | `aos-package-attestation` | [packages/aos-package-attestation](../../crates/packages/aos-package-attestation/Cargo.toml) | Runtime TPM PCR 15 package-set measurement, CEL logging, and quote verification |
+| `aos-package-docs-lsp` | [packages/aos-package-docs-lsp](../../crates/packages/aos-package-docs-lsp/Cargo.toml) | Native installed and Hub package documentation commands, schema export, and read-only LSP server |
 | `aos-package-manager` | [packages/aos-package-manager](../../crates/packages/aos-package-manager/Cargo.toml) | Package installation, profiles, native admission, and APM/APR adapters |
 | `aos-reapi-local` | [packages/aos-reapi-local](../../crates/packages/aos-reapi-local/Cargo.toml) | Local REAPI v2 Unix-domain-socket cache and isolated execution daemon |
 | `aos-registry-authoring` | [registry/aos-registry-authoring](../../crates/registry/aos-registry-authoring/Cargo.toml) | Registry authoring, signed release transactions, staging, and static publication |
@@ -277,4 +292,4 @@ The workspace has 122 member packages. Packages inherit the workspace
 | `terrane-trust` | [terrane/terrane-trust](../../crates/terrane/terrane-trust/Cargo.toml) | Disclosure domain isolation, commit trust selectors, verified commit stores, and filtered tree views for Terrane |
 | `terrane-wire` | [terrane/terrane-wire](../../crates/terrane/terrane-wire/Cargo.toml) | HTTP routes, status and error codecs, canonical wire bodies, pure gateway semantics, and edge reader semantics for Terrane |
 | `terraned` | [terrane/terraned](../../crates/terrane/terraned/Cargo.toml) | Terrane HTTP gateway daemon wrapping raw-URI wire protocol handling and Nix/REAPI/OCI/Actions surfaces |
-| `aos-transfer` | [transfer/aos-transfer](../../crates/transfer/aos-transfer/Cargo.toml) | Reusable HTTP, streaming transfer, and transport utilities |
+| `aos-transfer` | [transfer/aos-transfer](../../crates/transfer/aos-transfer/Cargo.toml) | Connection-pooled resumable downloads, multipart uploads, progress reporting, and HTTP/S3/SFTP/file transports layered over `aos-http` |

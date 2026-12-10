@@ -14,7 +14,7 @@ and [CLI](../../users/aos-hub/cli.md#read-published-native-documentation).
 
 ## Generation
 
-`nativeArtifactsFor` in `pkgs/default.nix` evaluates the package's modules with
+`nativeArtifactsFor` in `pkgs/build-support/_companions.nix` evaluates the package's modules with
 `evalPackageModules` (`lib/packages/evaluate.nix`) in a package-only scope and
 takes the resulting `documentation` value. It writes the JSON to a store object
 `<package>-documentation` whose root is a directory containing `options.json`,
@@ -89,8 +89,8 @@ content.
 
 | Surface | Implementation |
 |---|---|
-| `apm docs search`, `show`, `schema`, `man`, `serve` | `aos-package-manager/src/documentation/`, over installed packages or a Hub |
-| `apm docs lsp`, `aos language-server` | `aos-package-manager/src/documentation_lsp/`: completion, hover, diagnostics, and schema over LSP stdio; buffers are never evaluated |
+| `apm docs search`, `show`, `schema`, `man`, `serve` | `crates/packages/aos-package-docs-lsp/src/documentation/`, over installed packages or a Hub |
+| `apm docs lsp`, `aos language-server` | `crates/packages/aos-package-docs-lsp/src/documentation_lsp/`: completion, hover, diagnostics, and schema over LSP stdio; buffers are never evaluated |
 | `aos hub docs` | Hub documentation RPCs from the CLI |
 | `aos docs runtime` | Local rendering of a documentation or transaction file |
 | Hub browse pages and Connect API | `aos-hub-service` web and documentation services |
