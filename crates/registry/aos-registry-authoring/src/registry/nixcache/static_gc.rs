@@ -1,10 +1,6 @@
 //! Static binary-cache staging garbage collection and reference tracking.
 
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(unix)]
-use std::ffi::CString;
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -244,15 +240,22 @@ pub(super) fn older_than(path: &Path, cutoff: SystemTime) -> Result<bool> {
 pub(super) fn touch_path(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        let c_path = CString::new(path.as_os_str().as_bytes())
-            .with_context(|| format!("path contains NUL byte: {}", path.display()))?;
-        // SAFETY: `c_path` is a valid, NUL-terminated pathname and a null
-        // times pointer asks the OS to set atime/mtime to the current time.
-        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), std::ptr::null(), 0) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("touching {}", path.display()));
-        }
+        let now = rustix::fs::Timespec {
+            tv_sec: 0,
+            tv_nsec: rustix::fs::UTIME_NOW,
+        };
+        let timestamps = rustix::fs::Timestamps {
+            last_access: now,
+            last_modification: now,
+        };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            path,
+            &timestamps,
+            rustix::fs::AtFlags::empty(),
+        )
+        .map_err(std::io::Error::from)
+        .with_context(|| format!("touching {}", path.display()))?;
         Ok(())
     }
     #[cfg(not(unix))]

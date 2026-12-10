@@ -68,7 +68,6 @@ pub struct DirectUploadArgs {
 impl DirectUploadArgs {
     /// Converts explicit CLI custody/reachability flags into direct-upload options.
     #[cfg(unix)]
-    #[allow(dead_code)]
     pub fn options(&self) -> aos_hub_client::DirectUploadOptions {
         aos_hub_client::DirectUploadOptions {
             journal: self.direct_upload_journal.clone(),
@@ -93,6 +92,7 @@ pub enum CompletionCommand {
     AosSandbox,
 }
 
+/// Selects how CLI progress updates are rendered to standard error.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub enum ProgressChoice {
     /// Select terminal or stable-line rendering automatically.
@@ -106,6 +106,7 @@ pub enum ProgressChoice {
     Off,
 }
 
+/// Selects when ANSI terminal color output is enabled on standard error.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub enum ColorChoice {
     /// Use color only when standard error is an interactive terminal.

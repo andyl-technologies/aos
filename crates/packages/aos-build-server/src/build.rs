@@ -794,114 +794,110 @@ async fn run_build(
     const MAX_DAEMON_RETRIES: u32 = 3;
     let mut log_tail = LogTail::default();
 
-    let status = 'build: {
-        for attempt in 1..=MAX_DAEMON_RETRIES {
-            let mut child = match nix_store_command()
-                .args(["--realise", drv_path])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(e) if attempt < MAX_DAEMON_RETRIES => {
-                    tracing::warn!(view = %view, drv = %drv_path, attempt, max_attempts = MAX_DAEMON_RETRIES, error = %e, "daemon unavailable, retrying");
-                    handle.emit(BuildEventKind::DaemonUnavailable {
-                        attempt,
-                        max_attempts: MAX_DAEMON_RETRIES,
-                        message: format!("failed to spawn nix-store: {e}"),
-                    });
-                    tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt))).await;
-                    continue;
-                }
-                Err(e) => {
-                    tracing::error!(view = %view, drv = %drv_path, error = %e, "build failed after all daemon retries");
-                    handle.emit(BuildEventKind::Error {
-                        drv: drv_path.to_string(),
-                        exit_code: None,
-                        log_tail: format!(
-                            "failed to spawn nix-store after {MAX_DAEMON_RETRIES} attempts: {e}"
-                        ),
-                    });
-                    build_cleanup!(build_state, &root, mgr, state, "failed");
-                    handle.done.notify_waiters();
-                    schedule_cleanup(mgr, drv_path);
-                    return;
-                }
-            };
-
-            // Stream stderr as log events while draining stdout concurrently so
-            // large output lists cannot fill the 64 KiB OS pipe buffer and deadlock.
-            let Some(stderr) = child.stderr.take() else {
-                tracing::error!(view = %view, drv = %drv_path, "failed to capture stderr from nix-store");
-                handle.emit(BuildEventKind::Error {
-                    drv: drv_path.to_string(),
-                    exit_code: None,
-                    log_tail: "failed to capture stderr from nix-store".to_string(),
-                });
-                build_cleanup!(build_state, &root, mgr, state, "failed");
-                handle.done.notify_waiters();
-                schedule_cleanup(mgr, drv_path);
-                return;
-            };
-            let stdout = child.stdout.take();
-            log_tail.clear();
-
-            let drain_stdout = async {
-                if let Some(mut stdout) = stdout {
-                    let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
-                }
-                Ok::<(), std::io::Error>(())
-            };
-
-            if let Err(e) =
-                tokio::try_join!(stream_build_stderr(stderr, handle, &mut log_tail), drain_stdout)
-            {
-                tracing::error!(view = %view, drv = %drv_path, error = %e, "failed reading nix-store output");
-                handle.emit(BuildEventKind::Error {
-                    drv: drv_path.to_string(),
-                    exit_code: None,
-                    log_tail: format!("reading nix-store output: {e}"),
-                });
-                build_cleanup!(build_state, &root, mgr, state, "failed");
-                handle.done.notify_waiters();
-                schedule_cleanup(mgr, drv_path);
-                return;
-            }
-
-            let exit = match child.wait().await {
-                Ok(s) => s,
-                Err(e) => {
-                    handle.emit(BuildEventKind::Error {
-                        drv: drv_path.to_string(),
-                        exit_code: None,
-                        log_tail: format!("waiting for nix-store: {e}"),
-                    });
-                    build_cleanup!(build_state, &root, mgr, state, "failed");
-                    handle.done.notify_waiters();
-                    schedule_cleanup(mgr, drv_path);
-                    return;
-                }
-            };
-
-            // Check for daemon connection errors (exit code 1 + stderr mentions connection).
-            if !exit.success() && log_tail.is_daemon_error() && attempt < MAX_DAEMON_RETRIES {
-                tracing::warn!(view = %view, drv = %drv_path, attempt, "daemon connection error, retrying");
+    let mut attempt = 1;
+    let status = loop {
+        let mut child = match nix_store_command()
+            .args(["--realise", drv_path])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) if attempt < MAX_DAEMON_RETRIES => {
+                tracing::warn!(view = %view, drv = %drv_path, attempt, max_attempts = MAX_DAEMON_RETRIES, error = %e, "daemon unavailable, retrying");
                 handle.emit(BuildEventKind::DaemonUnavailable {
                     attempt,
                     max_attempts: MAX_DAEMON_RETRIES,
-                    message: format!("daemon unavailable, retrying in {}s", 2u64.pow(attempt)),
+                    message: format!("failed to spawn nix-store: {e}"),
                 });
                 tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt))).await;
+                attempt += 1;
                 continue;
             }
+            Err(e) => {
+                tracing::error!(view = %view, drv = %drv_path, error = %e, "build failed after all daemon retries");
+                handle.emit(BuildEventKind::Error {
+                    drv: drv_path.to_string(),
+                    exit_code: None,
+                    log_tail: format!(
+                        "failed to spawn nix-store after {MAX_DAEMON_RETRIES} attempts: {e}"
+                    ),
+                });
+                build_cleanup!(build_state, &root, mgr, state, "failed");
+                handle.done.notify_waiters();
+                schedule_cleanup(mgr, drv_path);
+                return;
+            }
+        };
 
-            break 'build exit;
+        // Stream stderr as log events while draining stdout concurrently so
+        // large output lists cannot fill the 64 KiB OS pipe buffer and deadlock.
+        let Some(stderr) = child.stderr.take() else {
+            tracing::error!(view = %view, drv = %drv_path, "failed to capture stderr from nix-store");
+            handle.emit(BuildEventKind::Error {
+                drv: drv_path.to_string(),
+                exit_code: None,
+                log_tail: "failed to capture stderr from nix-store".to_string(),
+            });
+            build_cleanup!(build_state, &root, mgr, state, "failed");
+            handle.done.notify_waiters();
+            schedule_cleanup(mgr, drv_path);
+            return;
+        };
+        let stdout = child.stdout.take();
+        log_tail.clear();
+
+        let drain_stdout = async {
+            if let Some(mut stdout) = stdout {
+                let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+
+        if let Err(e) =
+            tokio::try_join!(stream_build_stderr(stderr, handle, &mut log_tail), drain_stdout)
+        {
+            tracing::error!(view = %view, drv = %drv_path, error = %e, "failed reading nix-store output");
+            handle.emit(BuildEventKind::Error {
+                drv: drv_path.to_string(),
+                exit_code: None,
+                log_tail: format!("reading nix-store output: {e}"),
+            });
+            build_cleanup!(build_state, &root, mgr, state, "failed");
+            handle.done.notify_waiters();
+            schedule_cleanup(mgr, drv_path);
+            return;
         }
 
-        // Every iteration of the loop either `continue`s (retry) or `break 'build exit`s.
-        // The final iteration (attempt == MAX_DAEMON_RETRIES) always breaks or returns,
-        // so this point is structurally unreachable.
-        unreachable!("all loop iterations break or return")
+        let exit = match child.wait().await {
+            Ok(s) => s,
+            Err(e) => {
+                handle.emit(BuildEventKind::Error {
+                    drv: drv_path.to_string(),
+                    exit_code: None,
+                    log_tail: format!("waiting for nix-store: {e}"),
+                });
+                build_cleanup!(build_state, &root, mgr, state, "failed");
+                handle.done.notify_waiters();
+                schedule_cleanup(mgr, drv_path);
+                return;
+            }
+        };
+
+        // Check for daemon connection errors (exit code 1 + stderr mentions connection).
+        if !exit.success() && log_tail.is_daemon_error() && attempt < MAX_DAEMON_RETRIES {
+            tracing::warn!(view = %view, drv = %drv_path, attempt, "daemon connection error, retrying");
+            handle.emit(BuildEventKind::DaemonUnavailable {
+                attempt,
+                max_attempts: MAX_DAEMON_RETRIES,
+                message: format!("daemon unavailable, retrying in {}s", 2u64.pow(attempt)),
+            });
+            tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt))).await;
+            attempt += 1;
+            continue;
+        }
+
+        break exit;
     };
 
     let duration_secs = start.elapsed().as_secs();

@@ -709,11 +709,7 @@ fn summarize_item(value: &serde_json::Value) -> String {
 
 fn format_compact_cell(value: &serde_json::Value) -> String {
     let text = format_scalar(value);
-    if text.len() > 64 {
-        format!("{}...", &text[..61])
-    } else {
-        text
-    }
+    aos_core::text::truncate_with_ellipsis(&text, 64)
 }
 
 fn format_scalar(value: &serde_json::Value) -> String {
@@ -884,5 +880,31 @@ mod tests {
         assert!(record_text.contains("Organization:"));
         assert!(record_text.contains("slug: acme"));
         assert!(!record_text.contains('{'));
+    }
+
+    #[test]
+    fn format_compact_cell_truncates_multibyte_utf8_without_panicking() {
+        // Place multi-byte UTF-8 sequences across byte 61 and char 64 so any
+        // byte-indexed slice would panic on a non-char boundary.
+        let em_dash = format!("{}—{}", "a".repeat(60), "b".repeat(20));
+        let truncated_em_dash = format_compact_cell(&serde_json::Value::String(em_dash));
+        assert_eq!(truncated_em_dash.chars().count(), 64);
+        assert!(truncated_em_dash.ends_with('…'));
+
+        let cjk = "日本語のパッケージ説明".repeat(10);
+        let truncated_cjk = format_compact_cell(&serde_json::Value::String(cjk));
+        assert_eq!(truncated_cjk.chars().count(), 64);
+        assert!(truncated_cjk.ends_with('…'));
+
+        let emoji = format!("{}🦀🚀✨", "x".repeat(62));
+        let truncated_emoji = format_compact_cell(&serde_json::Value::String(emoji));
+        assert_eq!(truncated_emoji.chars().count(), 64);
+        assert!(truncated_emoji.ends_with('…'));
+
+        let short = "短い説明—ok🦀";
+        assert_eq!(
+            format_compact_cell(&serde_json::Value::String(short.to_string())),
+            short
+        );
     }
 }

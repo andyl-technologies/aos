@@ -68,19 +68,6 @@ impl Compression {
     }
 }
 
-/// Spawns `nix-store --dump <store_path>` and streams the (optionally
-/// compressed) NAR as an axum response [`Body`].
-///
-/// For [`Compression::Zstd`] and [`Compression::Xz`], the dump's stdout is
-/// connected directly to the compressor's stdin so nothing is buffered in
-/// the server process. Note that errors from the subprocesses *after* a
-/// successful spawn surface as stream errors in the body, not as an `Err`
-/// from this function.
-///
-/// # Errors
-///
-/// Returns an error if `nix-store` or the compressor process cannot be
-/// spawned, or if a child's stdout pipe is unavailable.
 /// Guards a synchronous [`std::process::Child`] so it is always killed and
 /// reaped if dropped before being awaited.
 struct SyncChildGuard(Option<Child>);
@@ -231,12 +218,19 @@ impl Stream for ManagedNarStream {
     }
 }
 
-/// Streams a `nix-store --dump` NAR for `store_path` with the requested `compression`.
+/// Spawns `nix-store --dump <store_path>` and streams the (optionally
+/// compressed) NAR as an axum response [`Body`].
+///
+/// For [`Compression::Zstd`] and [`Compression::Xz`], the dump's stdout is
+/// connected directly to the compressor's stdin so nothing is buffered in
+/// the server process. Note that errors from the subprocesses *after* a
+/// successful spawn surface as stream errors in the body, not as an `Err`
+/// from this function.
 ///
 /// # Errors
 ///
 /// Returns an error if spawning `nix-store` or the compressor subprocess fails,
-/// or if child standard I/O pipes cannot be attached.
+/// or if a child's standard I/O pipe is unavailable.
 pub async fn nar_stream(store_path: &str, compression: Compression) -> Result<Body> {
     match compression {
         Compression::None => {

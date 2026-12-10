@@ -41,62 +41,260 @@ pub async fn aos_main() {
         progress,
         color,
     );
-    if let Commands::Sandbox { args } = &cli.command {
-        let code = aos_sandbox::cli_app::run_cli_with_options(
-            "aos sandbox",
-            args,
-            aos_sandbox::cli_app::CliRunOptions { json: cli.json },
-        );
-        process::exit(code);
+    let exit_code = dispatch_aos(&cli, &printer).await;
+    process::exit(exit_code);
+}
+
+/// Dispatches `aos` commands to their owning handlers and returns a process exit code.
+///
+/// `sandbox`, `terrane`, and `maintain` produce custom exit codes (and install
+/// signal handling for `maintain`) directly; all other commands return a
+/// `Result<()>` mapped through [`exit_code_for_result`].
+async fn dispatch_aos(cli: &Cli, printer: &Printer) -> i32 {
+    if !matches!(
+        &cli.command,
+        Commands::Sandbox { .. } | Commands::Terrane { .. } | Commands::Maintain(_)
+    ) && let Err(err) = validate_container_runtime(&cli.command)
+    {
+        return handle_error(printer, err);
     }
-    if let Commands::Terrane { args } = &cli.command {
-        let mut forwarded = args.clone();
-        if cli.json && !forwarded.iter().any(|a| a == "--json") {
-            forwarded.push("--json".to_string());
+
+    let nix = || NixRunner::new(cli.verbose, cli.quiet);
+
+    let result = match &cli.command {
+        Commands::Sandbox { args } => {
+            return aos_sandbox::cli_app::run_cli_with_options(
+                "aos sandbox",
+                args,
+                aos_sandbox::cli_app::CliRunOptions { json: cli.json },
+            );
         }
-        let status = process::Command::new("terrane").args(&forwarded).status();
-        match status {
-            Ok(st) => process::exit(st.code().unwrap_or(1)),
-            Err(err) => {
-                eprintln!("aos terrane: failed to execute `terrane`: {err}");
-                process::exit(127);
+        Commands::Terrane { args } => {
+            let mut forwarded = args.clone();
+            if cli.json && !forwarded.iter().any(|a| a == "--json") {
+                forwarded.push("--json".to_string());
             }
+            let status = process::Command::new("terrane").args(&forwarded).status();
+            return match status {
+                Ok(st) => st.code().unwrap_or(1),
+                Err(err) => {
+                    eprintln!("aos terrane: failed to execute `terrane`: {err}");
+                    127
+                }
+            };
         }
-    }
-    if let Commands::Maintain(args) = &cli.command {
-        if let Some(MaintainCommand::Release { command }) = &args.command {
+        Commands::Maintain(args) => {
+            if let Some(MaintainCommand::Release { command }) = &args.command {
+                let result = tokio::select! {
+                    result = run_release(cli, command, printer) => result,
+                    signal = tokio::signal::ctrl_c() => match signal {
+                        Ok(()) => Err(CliError::Interrupted {
+                            message: "release interrupted; retained outputs can be resumed".to_string(),
+                        }
+                        .into()),
+                        Err(error) => Err(error.into()),
+                    },
+                };
+                return exit_code_for_result(result, printer);
+            }
             let result = tokio::select! {
-                result = run_release(&cli, command, &printer) => result,
+                result = commands::maintain::run(cli, args, printer) => result,
                 signal = tokio::signal::ctrl_c() => match signal {
-                    Ok(()) => Err(CliError::Interrupted {
-                        message: "release interrupted; retained outputs can be resumed".to_string(),
-                    }
-                    .into()),
+                    Ok(()) => commands::maintain::interrupted("maintain"),
                     Err(error) => Err(error.into()),
                 },
             };
-            exit_with_result(result, &printer);
-        }
-        let result = tokio::select! {
-            result = commands::maintain::run(&cli, args, &printer) => result,
-            signal = tokio::signal::ctrl_c() => match signal {
-                Ok(()) => commands::maintain::interrupted("maintain"),
-                Err(error) => Err(error.into()),
-            },
-        };
-        let exit_code = match result {
-            Ok(completion) => {
-                let exit_code = i32::from(completion.exit_code());
-                if let Err(error) = commands::maintain::render(&cli, args, &completion, &printer) {
-                    exit_with_result(Err(error), &printer);
+            return match result {
+                Ok(completion) => {
+                    let exit_code = i32::from(completion.exit_code());
+                    if let Err(error) = commands::maintain::render(cli, args, &completion, printer)
+                    {
+                        return handle_error(printer, error);
+                    }
+                    exit_code
                 }
-                exit_code
+                Err(error) => handle_error(printer, error),
+            };
+        }
+        Commands::Completions { shell, command } => {
+            commands::completions::run(*shell, *command);
+            Ok(())
+        }
+        Commands::Ability { command } => commands::ability::run(command, printer).await,
+        Commands::Serve { config } => commands::serve::run(printer, config).await,
+        Commands::Fmt {
+            check,
+            nix: fmt_nix,
+            rust,
+            all,
+            files,
+        } => commands::fmt::run(printer, *check, *fmt_nix, *rust, *all, files),
+        Commands::Token(args) => match commands::token::resolve_socket_path(
+            args.socket.as_deref(),
+            args.config.as_deref(),
+        ) {
+            Ok(socket_path) => commands::token::run(printer, &args.command, &socket_path).await,
+            Err(error) => Err(error),
+        },
+        Commands::LanguageServer { system, documents } => {
+            let package_command = aos_package_manager::PackageCommand::Docs {
+                command: aos_package_manager::DocumentationCommand::Lsp {
+                    system: *system,
+                    documents: documents.clone(),
+                },
+            };
+            aos_package_docs_lsp::run_package_command(&package_command, printer).await
+        }
+        Commands::Cache { command } => commands::cache::run(printer, command).await,
+        Commands::Hub { command } => commands::hub::run(printer, command).await,
+        Commands::Image { command } => commands::image::run(command, printer).await,
+        Commands::Container { command } => commands::container::run(command, cli.verbose, printer).await,
+        Commands::Vm { command } => commands::vm::run(command, printer),
+        Commands::Doc { command } => match command.as_ref() {
+            DocCmd::Repo {
+                source,
+                path,
+                search,
+                list,
+                rebuild,
+            } => match nix() {
+                Ok(nix) => aos_nix_docs::run(&nix, printer, source, path, search, list, *rebuild).await,
+                Err(error) => Err(error),
+            },
+            DocCmd::Runtime {
+                path,
+                format,
+                output,
+            } => commands::runtime_docs::run(path, *format, output.as_deref(), printer),
+            DocCmd::Package { .. } | DocCmd::Hub { .. } => {
+                run_package_or_hub_doc(cli, printer).await
             }
-            Err(error) => handle_error(&printer, error),
-        };
-        process::exit(exit_code);
+        },
+        Commands::Gc { command } => match command.as_ref() {
+            GcCmd::Remote {
+                remote,
+                view,
+                token,
+                collect,
+                dry_run,
+                max_size,
+            } => {
+                commands::gc::run_remote(
+                    printer,
+                    remote,
+                    view,
+                    token.as_deref(),
+                    *collect,
+                    *dry_run,
+                    max_size.as_deref(),
+                )
+                .await
+            }
+            GcCmd::Host { .. } | GcCmd::Generations | GcCmd::View { .. } => match nix() {
+                Ok(nix) => commands::gc::run_local(&nix, printer, command).await,
+                Err(error) => Err(error),
+            },
+        },
+        Commands::Build {
+            package,
+            all,
+            target,
+            remote,
+            view,
+            token,
+        } => match nix() {
+            Ok(nix) => {
+                if let Some(url) = remote {
+                    commands::build::run_remote(
+                        &nix,
+                        printer,
+                        package.as_deref(),
+                        target.as_deref(),
+                        url,
+                        view,
+                        token.as_deref(),
+                    )
+                    .await
+                } else {
+                    commands::build::run(&nix, printer, package.as_deref(), *all, target.as_deref())
+                }
+            }
+            Err(error) => Err(error),
+        },
+        Commands::Show { package } => nix().and_then(|nix| {
+            if let Some(package) = package {
+                commands::show::run(&nix, printer, package)
+            } else {
+                commands::show::run_repo_summary(&nix, printer)
+            }
+        }),
+        Commands::Graph { package, dot } => {
+            nix().and_then(|nix| commands::graph::run(&nix, printer, package, *dot))
+        }
+        Commands::Lint { package } => {
+            nix().and_then(|nix| commands::lint::run(&nix, printer, package.as_deref()))
+        }
+        Commands::Test { command, jobs } => {
+            nix().and_then(|nix| commands::test::run(&nix, printer, command, *jobs))
+        }
+        Commands::Repl => nix().and_then(|nix| commands::repl::run(&nix, printer)),
+        Commands::WhyDepends {
+            package,
+            dependency,
+        } => nix().and_then(|nix| commands::why_depends::run(&nix, printer, package, dependency)),
+        Commands::Profile { command } => {
+            nix().and_then(|nix| commands::profile::run(&nix, printer, command))
+        }
+        Commands::Prefetch {
+            package,
+            all,
+            update,
+            jobs,
+            connect_timeout,
+            min_speed,
+        } => {
+            // Validate prefetch arguments before requiring a local repository checkout.
+            match commands::prefetch::validate_args(package, *all, *jobs).and_then(|()| nix()) {
+                Ok(nix) => {
+                    commands::prefetch::run(
+                        &nix,
+                        printer,
+                        package,
+                        *all,
+                        *update,
+                        *jobs,
+                        *connect_timeout,
+                        *min_speed,
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            }
+        }
+    };
+
+    exit_code_for_result(result, printer)
+}
+
+/// Dispatches `aos doc package` and `aos doc hub` through `aos-package-docs-lsp`.
+async fn run_package_or_hub_doc(cli: &Cli, printer: &Printer) -> Result<()> {
+    let mut command = cli
+        .command
+        .documentation_command()
+        .map_err(|err| CliError::invalid_argument(format!("{err:#}")))?
+        .ok_or_else(|| {
+            CliError::invalid_argument("missing package or Hub documentation selector")
+        })?;
+    if let aos_package_manager::DocumentationCommand::Search {
+        hub: Some(_),
+        ref mut token,
+        ..
+    } = command
+    {
+        *token = commands::auth::resolve_hub_token(token.as_deref());
     }
-    exit_with_result(run(&cli, &printer).await, &printer);
+    let package_command = aos_package_manager::PackageCommand::Docs { command };
+    aos_package_docs_lsp::run_package_command(&package_command, printer).await
 }
 
 /// Dispatches canonical releases independently of package maintenance state.
@@ -165,12 +363,12 @@ pub async fn apm_main() {
     if cli.command.is_runtime_internal() {
         exit_surface_error("apm", "internal package runtime command");
     }
-    if let ApmCommand::Completions { shell } = &cli.command {
-        commands::completions::apm_completions(*shell);
-        return;
-    }
-    let ApmCommand::Package(command) = &cli.command else {
-        unreachable!();
+    let command = match &cli.command {
+        ApmCommand::Completions { shell } => {
+            commands::completions::apm_completions(*shell);
+            return;
+        }
+        ApmCommand::Package(command) => command,
     };
     crate::logging::try_init(crate::logging::LogConfig::for_cli(
         cli.verbose,
@@ -260,12 +458,12 @@ fn selected_package_surface(args: &[OsString]) -> Option<bool> {
 pub async fn apr_main() {
     install_panic_hook("apr");
     let cli = AprCli::parse();
-    if let AprCommand::Completions { shell } = &cli.command {
-        commands::completions::apr_completions(*shell);
-        return;
-    }
-    let AprCommand::Registry(command) = &cli.command else {
-        unreachable!();
+    let command = match &cli.command {
+        AprCommand::Completions { shell } => {
+            commands::completions::apr_completions(*shell);
+            return;
+        }
+        AprCommand::Registry(command) => command,
     };
     crate::logging::try_init(crate::logging::LogConfig::for_cli(
         cli.verbose,
@@ -335,14 +533,17 @@ fn exit_surface_error(program: &str, rejected: &str) -> ! {
     process::exit(2);
 }
 
-/// Terminates with the exit status represented by a command result.
-fn exit_with_result(result: Result<()>, printer: &Printer) -> ! {
-    let exit_code = match result {
+/// Maps a command result to its process exit status, printing errors via `printer`.
+fn exit_code_for_result(result: Result<()>, printer: &Printer) -> i32 {
+    match result {
         Ok(()) => 0,
         Err(err) => handle_error(printer, err),
-    };
+    }
+}
 
-    process::exit(exit_code);
+/// Terminates with the exit status represented by a command result.
+fn exit_with_result(result: Result<()>, printer: &Printer) -> ! {
+    process::exit(exit_code_for_result(result, printer));
 }
 
 /// Constructs a printer and applies the shared color/progress policy.
@@ -369,237 +570,6 @@ fn printer(
     };
 
     Printer::new(verbose, quiet, json).with_progress_mode(progress_mode)
-}
-
-/// Dispatch the parsed CLI to the matching command implementation.
-///
-/// Commands that need no Nix installation (`completions`, `serve`, `token`,
-/// `package`, `cache`) are handled before the [`NixRunner`] is constructed, so
-/// they work even when `nix` is absent or the working directory is not a repo
-/// root.
-async fn run(cli: &Cli, printer: &Printer) -> Result<()> {
-    validate_container_runtime(&cli.command)?;
-    // Shell completions can be generated without a Nix installation or
-    // project root, so handle them before constructing the NixRunner.
-    if let Commands::Completions { shell, command } = &cli.command {
-        commands::completions::run(*shell, *command);
-        return Ok(());
-    }
-
-    // Ability commands do not require a repository-rooted NixRunner. Pure
-    // source replay selects its store tool explicitly; inspection needs none.
-    if let Commands::Ability { command } = &cli.command {
-        return commands::ability::run(command, printer).await;
-    }
-
-    // The server command doesn't need NixRunner, handle it before construction.
-    if let Commands::Serve { config } = &cli.command {
-        return commands::serve::run(printer, config).await;
-    }
-
-    // Formatting uses embedded alejandra / cargo fmt and needs no nix-build on PATH.
-    if let Commands::Fmt {
-        check,
-        nix,
-        rust,
-        all,
-        files,
-    } = &cli.command
-    {
-        return commands::fmt::run(printer, *check, *nix, *rust, *all, files);
-    }
-
-    // Token management connects to the bootstrap socket -- no NixRunner needed.
-    if let Commands::Token(args) = &cli.command {
-        let socket_path =
-            commands::token::resolve_socket_path(args.socket.as_deref(), args.config.as_deref())?;
-        return commands::token::run(printer, &args.command, &socket_path).await;
-    }
-
-    // Remote GC talks directly to a build server -- no local repository or Nix needed.
-    if let Commands::Gc { command } = &cli.command
-        && let GcCmd::Remote {
-            remote,
-            view,
-            token,
-            collect,
-            dry_run,
-            max_size,
-        } = command.as_ref()
-    {
-        return commands::gc::run_remote(
-            printer,
-            remote,
-            view,
-            token.as_deref(),
-            *collect,
-            *dry_run,
-            max_size.as_deref(),
-        )
-        .await;
-    }
-
-    if let Commands::LanguageServer { system, documents } = &cli.command {
-        let package_command = aos_package_manager::PackageCommand::Docs {
-            command: aos_package_manager::DocumentationCommand::Lsp {
-                system: *system,
-                documents: documents.clone(),
-            },
-        };
-        return aos_package_docs_lsp::run_package_command(&package_command, printer).await;
-    }
-
-    if let Some(mut command) = cli
-        .command
-        .documentation_command()
-        .map_err(|err| CliError::invalid_argument(format!("{err:#}")))?
-    {
-        if let aos_package_manager::DocumentationCommand::Search {
-            hub: Some(_),
-            ref mut token,
-            ..
-        } = command
-        {
-            *token = commands::auth::resolve_hub_token(token.as_deref());
-        }
-        let package_command = aos_package_manager::PackageCommand::Docs { command };
-        return aos_package_docs_lsp::run_package_command(&package_command, printer).await;
-    }
-
-    if let Commands::Doc { command } = &cli.command
-        && let DocCmd::Runtime {
-            path,
-            format,
-            output,
-        } = command.as_ref()
-    {
-        return commands::runtime_docs::run(path, *format, output.as_deref(), printer);
-    }
-
-    // Cache commands use NixCli (classic nix commands), not NixRunner.
-    if let Commands::Cache { command } = &cli.command {
-        return commands::cache::run(printer, command).await;
-    }
-
-    // Hub commands talk to the public API and do not need NixRunner.
-    if let Commands::Hub { command } = &cli.command {
-        return commands::hub::run(printer, command).await;
-    }
-
-    // Signed image discovery and downloads use only the Hub API.
-    if let Commands::Image { command } = &cli.command {
-        return commands::image::run(command, printer).await;
-    }
-
-    // Container transfers and local inspection are daemon-free. The handler
-    // constructs Nix lazily only for definition list/show/build operations.
-    if let Commands::Container { command } = &cli.command {
-        return commands::container::run(command, cli.verbose, printer).await;
-    }
-
-    // Local VM runs use downloaded artifacts and host-side QEMU tools.
-    if let Commands::Vm { command } = &cli.command {
-        return commands::vm::run(command, printer);
-    }
-
-    // Validate prefetch arguments before requiring a local repository checkout.
-    if let Commands::Prefetch {
-        package, all, jobs, ..
-    } = &cli.command
-    {
-        commands::prefetch::validate_args(package, *all, *jobs)?;
-    }
-
-    let nix = NixRunner::new(cli.verbose, cli.quiet)?;
-
-    match &cli.command {
-        Commands::Build {
-            package,
-            all,
-            target,
-            remote,
-            view,
-            token,
-        } => {
-            if let Some(url) = remote {
-                return commands::build::run_remote(
-                    &nix,
-                    printer,
-                    package.as_deref(),
-                    target.as_deref(),
-                    url,
-                    view,
-                    token.as_deref(),
-                )
-                .await;
-            }
-            commands::build::run(&nix, printer, package.as_deref(), *all, target.as_deref())
-        }
-        Commands::Show { package } => {
-            if let Some(package) = package {
-                commands::show::run(&nix, printer, package)
-            } else {
-                commands::show::run_repo_summary(&nix, printer)
-            }
-        }
-        Commands::Graph { package, dot } => commands::graph::run(&nix, printer, package, *dot),
-        Commands::Lint { package } => commands::lint::run(&nix, printer, package.as_deref()),
-        Commands::Test { command, jobs } => commands::test::run(&nix, printer, command, *jobs),
-        Commands::Repl => commands::repl::run(&nix, printer),
-        Commands::Gc { command } => commands::gc::run_local(&nix, printer, command).await,
-        Commands::WhyDepends {
-            package,
-            dependency,
-        } => commands::why_depends::run(&nix, printer, package, dependency),
-        Commands::Profile { command } => commands::profile::run(&nix, printer, command),
-        Commands::Prefetch {
-            package,
-            all,
-            update,
-            jobs,
-            connect_timeout,
-            min_speed,
-        } => {
-            commands::prefetch::run(
-                &nix,
-                printer,
-                package,
-                *all,
-                *update,
-                *jobs,
-                *connect_timeout,
-                *min_speed,
-            )
-            .await
-        }
-        Commands::Maintain(_) => unreachable!(),
-        Commands::Doc { command } => match command.as_ref() {
-            DocCmd::Repo {
-                source,
-                path,
-                search,
-                list,
-                rebuild,
-            } => aos_nix_docs::run(&nix, printer, source, path, search, list, *rebuild).await,
-            _ => unreachable!(),
-        },
-        // These commands are handled in the early-return block above (before
-        // NixRunner construction) and will never reach this match arm. The
-        // arms exist only to satisfy exhaustiveness checking.
-        Commands::Fmt { .. } => unreachable!(),
-        Commands::Completions { .. } => unreachable!(),
-        Commands::Serve { .. } => unreachable!(),
-        Commands::Token { .. } => unreachable!(),
-        Commands::Cache { .. } => unreachable!(),
-        Commands::Hub { .. } => unreachable!(),
-        Commands::Image { .. } => unreachable!(),
-        Commands::Container { .. } => unreachable!(),
-        Commands::Vm { .. } | Commands::Sandbox { .. } | Commands::Terrane { .. } => {
-            unreachable!()
-        }
-        Commands::LanguageServer { .. } => unreachable!(),
-        Commands::Ability { .. } => unreachable!(),
-    }
 }
 
 /// Rejects entrypoints that necessarily operate on host boot or device state.

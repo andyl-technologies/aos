@@ -10,16 +10,17 @@
 //!   publish markers atomically via `0o600` tempfiles with file and directory
 //!   `fsync`.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::marker::PhantomData;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
 use aos_core::Sha256Digest;
 use aos_fs::{
-    AtomicWriteOptions, FsError, open_regular_nofollow, read_bounded, sync_directory, write_atomic,
+    AtomicWriteOptions, CustodyPolicy, FsError, open_private_dir, open_regular_nofollow,
+    read_bounded, sync_directory, write_atomic_at,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -144,18 +145,13 @@ impl<T: Serialize> JsonMarkerStore<T> {
     /// Returns an error when the state root is a symlink, cannot be created or
     /// hardened, encoding fails, or atomic publication fails.
     pub fn write(&self, file_name: &str, value: &T) -> Result<()> {
-        fs::create_dir_all(&self.root)
-            .with_context(|| format!("creating {} state root", self.label))?;
-        ensure!(
-            !fs::symlink_metadata(&self.root)
-                .with_context(|| format!("inspecting {} state root", self.label))?
-                .file_type()
-                .is_symlink(),
-            "{} state root is a symlink",
-            self.label
-        );
-        fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("setting {} state root permissions", self.label))?;
+        let name = validate_marker_file_name(file_name, self.label)?;
+        let policy = CustodyPolicy::system_or_user_private()
+            .create_missing(true)
+            .enforce_leaf_mode(true)
+            .leaf_mode(0o700);
+        let dir = open_private_dir(&self.root, policy)
+            .with_context(|| format!("preparing {} state root", self.label))?;
 
         let bytes = match self.encoding {
             JsonMarkerEncoding::Canonical => {
@@ -164,13 +160,19 @@ impl<T: Serialize> JsonMarkerStore<T> {
             JsonMarkerEncoding::Standard => serde_json::to_vec(value)?,
         };
 
-        write_atomic(
-            &self.path(file_name),
-            &bytes,
-            AtomicWriteOptions::new().mode(0o600),
-        )
-        .with_context(|| format!("writing {}", self.label))
+        write_atomic_at(&dir, name, &bytes, AtomicWriteOptions::new().mode(0o600))
+            .with_context(|| format!("writing {}", self.label))
     }
+}
+
+fn validate_marker_file_name<'a>(file_name: &'a str, label: &str) -> Result<&'a OsStr> {
+    let mut components = Path::new(file_name).components();
+    let name = match (components.next(), components.next()) {
+        (Some(Component::Normal(name)), None) => name,
+        _ => anyhow::bail!("{label} file name must be a single path component"),
+    };
+    ensure!(!name.is_empty(), "{label} file name must not be empty");
+    Ok(name)
 }
 
 #[cfg(test)]
@@ -213,5 +215,26 @@ mod tests {
         store.remove("a").unwrap();
         assert_eq!(store.read("a").unwrap(), None);
         store.remove("a").unwrap();
+    }
+
+    #[test]
+    fn write_rejects_symlinked_state_root_and_symlinked_ancestors() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("real-target");
+        fs::create_dir(&target).unwrap();
+
+        let marker = SampleMarker {
+            revision: "rev-2".to_string(),
+            active: false,
+        };
+
+        let symlink_root = dir.path().join("root-link");
+        symlink(&target, &symlink_root).unwrap();
+        let root_store = JsonMarkerStore::<SampleMarker>::new(&symlink_root, 128, "sample");
+        assert!(root_store.write("a", &marker).is_err());
+
+        let nested_store =
+            JsonMarkerStore::<SampleMarker>::new(symlink_root.join("nested"), 128, "sample");
+        assert!(nested_store.write("a", &marker).is_err());
     }
 }

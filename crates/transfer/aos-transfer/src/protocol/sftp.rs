@@ -36,10 +36,16 @@ use ssh2::Session;
 use super::conditional::{WritePrecondition, LOCK_WAIT};
 use super::{ByteStream, Protocol};
 use crate::auth::Credential;
-use crate::types::{Method, TransferBody, TransferOutput, TransferRequest, TransferResult};
+use crate::types::{
+    Method, TransferBody, TransferOutput, TransferRequest, TransferResult, TransferSink,
+};
 
 /// Size of read/write chunks for SFTP I/O.
 const SFTP_CHUNK_SIZE: usize = 32 * 1024; // 32KB
+
+/// Bounded channel capacity (in 32 KiB chunks) between blocking SFTP readers
+/// and async consumers, capping in-flight stream memory at 512 KiB.
+const SFTP_STREAM_CHANNEL_CAPACITY: usize = 16;
 
 /// Default TCP connect timeout for SFTP connections.
 const DEFAULT_SFTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -81,7 +87,7 @@ struct CachedSession {
 /// synchronous, all remote I/O runs on the Tokio blocking thread pool.
 pub struct SftpProtocol {
     /// Cached sessions keyed by `(host, port, user, cred_fingerprint)`.
-    sessions: Mutex<BTreeMap<SessionKey, CachedSession>>,
+    sessions: Arc<Mutex<BTreeMap<SessionKey, CachedSession>>>,
     /// Idle timeout for cached sessions.
     idle_timeout: Duration,
     /// TCP connection timeout.
@@ -97,7 +103,7 @@ impl SftpProtocol {
     /// and strict `known_hosts` verification.
     pub fn new() -> Self {
         Self {
-            sessions: Mutex::new(BTreeMap::new()),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
             idle_timeout: Duration::from_secs(90),
             connect_timeout: DEFAULT_SFTP_CONNECT_TIMEOUT,
             io_timeout: DEFAULT_SFTP_IO_TIMEOUT,
@@ -134,11 +140,14 @@ impl SftpProtocol {
     /// Fails if the URL is malformed, has no host, or has an empty
     /// (`""` or `"/"`) path.
     fn parse_url(url: &str) -> Result<(String, u16, Option<String>, String)> {
-        let parsed = url::Url::parse(url).with_context(|| format!("invalid SFTP URL: {url}"))?;
+        let parsed = url::Url::parse(url)
+            .with_context(|| format!("invalid SFTP URL: {}", aos_http::url::redact_url(url)))?;
 
         let host = parsed
             .host_str()
-            .ok_or_else(|| anyhow::anyhow!("SFTP URL must have host: {url}"))?
+            .ok_or_else(|| {
+                anyhow::anyhow!("SFTP URL must have host: {}", aos_http::url::redact_url(url))
+            })?
             .to_string();
 
         let port = parsed.port().unwrap_or(22);
@@ -151,7 +160,10 @@ impl SftpProtocol {
 
         let path = parsed.path().to_string();
         if path.is_empty() || path == "/" {
-            anyhow::bail!("SFTP URL must have a path: {url}");
+            anyhow::bail!(
+                "SFTP URL must have a path: {}",
+                aos_http::url::redact_url(url)
+            );
         }
 
         Ok((host, port, username, path))
@@ -211,9 +223,50 @@ impl SftpProtocol {
         }
     }
 
-    /// Get or create an SSH session for the given host, evicting idle sessions.
-    fn get_session(
+    /// Get or create an SSH session for the given host off the Tokio async
+    /// worker pool, evicting idle sessions.
+    async fn get_session_async(
         &self,
+        host: &str,
+        port: u16,
+        username: Option<&str>,
+        auth: Option<&Credential>,
+    ) -> Result<Arc<Mutex<Session>>> {
+        let sessions = Arc::clone(&self.sessions);
+        let idle_timeout = self.idle_timeout;
+        let connect_timeout = self.connect_timeout;
+        let io_timeout = self.io_timeout;
+        let host_key_policy = self.host_key_policy;
+        let host = host.to_owned();
+        let username = username.map(str::to_owned);
+        let auth = auth.cloned();
+
+        tokio::task::spawn_blocking(move || {
+            Self::get_or_create_session(
+                &sessions,
+                idle_timeout,
+                connect_timeout,
+                io_timeout,
+                host_key_policy,
+                &host,
+                port,
+                username.as_deref(),
+                auth.as_ref(),
+            )
+        })
+        .await
+        .context("SFTP session task panicked")?
+    }
+
+    /// Synchronous helper executed on the blocking pool to fetch or establish
+    /// a cached SSH session.
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_create_session(
+        sessions_cache: &Mutex<BTreeMap<SessionKey, CachedSession>>,
+        idle_timeout: Duration,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        host_key_policy: HostKeyPolicy,
         host: &str,
         port: u16,
         username: Option<&str>,
@@ -223,13 +276,12 @@ impl SftpProtocol {
         let now = Instant::now();
 
         {
-            let mut sessions = self
-                .sessions
+            let mut sessions = sessions_cache
                 .lock()
                 .map_err(|e| anyhow::anyhow!("SFTP session cache lock poisoned: {e}"))?;
 
             // Evict expired sessions.
-            sessions.retain(|_, cached| now.duration_since(cached.last_used) < self.idle_timeout);
+            sessions.retain(|_, cached| now.duration_since(cached.last_used) < idle_timeout);
 
             if let Some(cached) = sessions.get_mut(&key) {
                 cached.last_used = now;
@@ -243,14 +295,13 @@ impl SftpProtocol {
             port,
             &key.user,
             auth,
-            self.connect_timeout,
-            self.io_timeout,
-            self.host_key_policy,
+            connect_timeout,
+            io_timeout,
+            host_key_policy,
         )?;
         let session = Arc::new(Mutex::new(session));
 
-        let mut sessions = self
-            .sessions
+        let mut sessions = sessions_cache
             .lock()
             .map_err(|e| anyhow::anyhow!("SFTP session cache lock poisoned: {e}"))?;
         sessions.insert(
@@ -527,14 +578,44 @@ impl SftpProtocol {
         Ok(())
     }
 
-    /// Read chunks from SFTP and send them through a channel (for streaming).
+    /// Stream a remote file in 32 KiB chunks directly into a [`TransferSink`].
+    fn sftp_read_to_sink(
+        session: &Mutex<Session>,
+        path: &str,
+        sink: &dyn TransferSink,
+    ) -> Result<u64> {
+        let session = session.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
+        let sftp = session.sftp().context("opening SFTP channel")?;
+        let mut file = sftp
+            .open(Path::new(path))
+            .with_context(|| format!("opening {path}"))?;
+
+        let mut bytes_read: u64 = 0;
+        let mut buf = vec![0u8; SFTP_CHUNK_SIZE];
+
+        loop {
+            let n = file
+                .read(&mut buf)
+                .with_context(|| format!("reading {path}"))?;
+            if n == 0 {
+                break;
+            }
+            sink.write(&buf[..n])?;
+            bytes_read += n as u64;
+        }
+
+        sink.flush()?;
+        Ok(bytes_read)
+    }
+
+    /// Read chunks from SFTP and send them through a bounded Tokio channel.
     ///
-    /// Runs on a blocking thread; stops early (without error) if the
-    /// receiving end of the channel is dropped.
+    /// Runs on a blocking thread with backpressure; stops early (without error)
+    /// if the receiving end of the channel is dropped.
     fn sftp_read_to_channel(
         session: &Mutex<Session>,
         path: &str,
-        tx: std::sync::mpsc::Sender<Result<Bytes>>,
+        tx: &tokio::sync::mpsc::Sender<Result<Bytes>>,
     ) -> Result<u64> {
         let session = session.lock().map_err(|e| anyhow::anyhow!("lock: {e}"))?;
         let sftp = session.sftp().context("opening SFTP channel")?;
@@ -553,7 +634,7 @@ impl SftpProtocol {
                 break;
             }
             bytes_read += n as u64;
-            if tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
+            if tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
                 break; // Receiver dropped.
             }
         }
@@ -599,7 +680,9 @@ impl Protocol for SftpProtocol {
     ) -> Result<TransferResult> {
         let (host, port, username, remote_path) = Self::parse_url(&request.url)?;
 
-        let session = self.get_session(&host, port, username.as_deref(), auth)?;
+        let session = self
+            .get_session_async(&host, port, username.as_deref(), auth)
+            .await?;
 
         if request.method == Method::Put
             && let Some(precondition) = WritePrecondition::from_headers(&request.headers)?
@@ -671,21 +754,24 @@ impl Protocol for SftpProtocol {
                         })
                     }
                     TransferOutput::Callback(cb) => {
-                        // For callback output, read to memory in chunks then call back.
+                        let (tx, mut rx) =
+                            tokio::sync::mpsc::channel::<Result<Bytes>>(SFTP_STREAM_CHANNEL_CAPACITY);
                         let session_clone = Arc::clone(&session);
                         let path = remote_path.clone();
 
-                        let data = tokio::task::spawn_blocking(move || {
-                            Self::sftp_read_to_memory(&session_clone, &path)
-                        })
-                        .await
-                        .context("SFTP read task panicked")??;
+                        let reader = tokio::task::spawn_blocking(move || {
+                            if let Err(err) = Self::sftp_read_to_channel(&session_clone, &path, &tx) {
+                                let _ = tx.blocking_send(Err(err));
+                            }
+                        });
 
-                        // Deliver in chunks.
-                        let bytes_transferred = data.len() as u64;
-                        for chunk in data.chunks(SFTP_CHUNK_SIZE) {
-                            cb(chunk)?;
+                        let mut bytes_transferred: u64 = 0;
+                        while let Some(chunk) = rx.recv().await {
+                            let chunk = chunk?;
+                            cb(&chunk)?;
+                            bytes_transferred += chunk.len() as u64;
                         }
+                        reader.await.context("SFTP read task panicked")?;
 
                         Ok(TransferResult {
                             status: 200,
@@ -700,17 +786,14 @@ impl Protocol for SftpProtocol {
                     TransferOutput::Sink(sink) => {
                         let session_clone = Arc::clone(&session);
                         let path = remote_path.clone();
-                        let data = tokio::task::spawn_blocking(move || {
-                            Self::sftp_read_to_memory(&session_clone, &path)
+                        let sink_clone = Arc::clone(sink);
+
+                        let bytes_transferred = tokio::task::spawn_blocking(move || {
+                            Self::sftp_read_to_sink(&session_clone, &path, sink_clone.as_ref())
                         })
                         .await
                         .context("SFTP read task panicked")??;
 
-                        let bytes_transferred = data.len() as u64;
-                        for chunk in data.chunks(SFTP_CHUNK_SIZE) {
-                            sink.write(chunk)?;
-                        }
-                        sink.flush()?;
                         Ok(TransferResult {
                             status: 200,
                             headers: Vec::new(),
@@ -861,7 +944,9 @@ impl Protocol for SftpProtocol {
         }
 
         let (host, port, username, remote_path) = Self::parse_url(&request.url)?;
-        let session = self.get_session(&host, port, username.as_deref(), auth)?;
+        let session = self
+            .get_session_async(&host, port, username.as_deref(), auth)
+            .await?;
 
         // Get file size for content_length.
         let session_stat = Arc::clone(&session);
@@ -880,22 +965,20 @@ impl Protocol for SftpProtocol {
             resumed: false,
         };
 
-        // Create a channel-based stream: spawn_blocking reads SFTP chunks
-        // and sends them through a std channel, which we convert to an async stream.
-        let (tx, rx) = std::sync::mpsc::channel::<Result<Bytes>>();
+        // Stream SFTP chunks through a bounded async channel so slow consumers
+        // apply backpressure without blocking Tokio worker threads.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes>>(SFTP_STREAM_CHANNEL_CAPACITY);
         let session_clone = Arc::clone(&session);
         let path = remote_path.clone();
 
         tokio::task::spawn_blocking(move || {
-            let _ = Self::sftp_read_to_channel(&session_clone, &path, tx);
+            if let Err(err) = Self::sftp_read_to_channel(&session_clone, &path, &tx) {
+                let _ = tx.blocking_send(Err(err));
+            }
         });
 
-        let stream: ByteStream = Box::pin(futures_util::stream::unfold(rx, |rx| async move {
-            // Try to receive from the blocking reader.
-            match rx.recv() {
-                Ok(item) => Some((item, rx)),
-                Err(_) => None, // Channel closed = EOF.
-            }
+        let stream: ByteStream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
         }));
 
         Ok((result, stream))
@@ -946,6 +1029,22 @@ mod tests {
     #[test]
     fn test_parse_url_no_path() {
         assert!(SftpProtocol::parse_url("sftp://host.com/").is_err());
+    }
+
+    #[test]
+    fn test_parse_url_redacts_credentials_in_errors() {
+        let secret = "s3cr3t-password";
+        for bad_url in [
+            format!("sftp://alice:{secret}@host.example/"),
+            format!("sftp://alice:{secret}@:badport/file.txt"),
+        ] {
+            let err = SftpProtocol::parse_url(&bad_url).unwrap_err();
+            let rendered = format!("{err:#}");
+            assert!(
+                !rendered.contains(secret),
+                "SFTP error leaked credential: {rendered}"
+            );
+        }
     }
 
     #[test]

@@ -5,8 +5,9 @@ use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use aos_core::Sha256Digest;
+use aos_fs::{FsError, RegularReadOptions, read_regular};
 
 use crate::image_profile::{BOOT_ROOT, IMAGE_PROFILE, PayloadSource, validate_measurement_sidecars};
 use crate::recovery::{RecoveryEntry, RecoveryPayload};
@@ -207,8 +208,17 @@ pub(super) fn prepare_counted_payload(
                 stable_entry(&name)? == stable,
                 "counted entry name is malformed"
             );
+            let existing = match read_regular(&entry.path(), RegularReadOptions::nofollow(bytes.len())) {
+                Ok(existing) => existing,
+                Err(FsError::ExceedsLimit { .. } | FsError::NotRegularFile) => {
+                    bail!("existing counted payload differs from authenticated candidate");
+                }
+                Err(error) => {
+                    return Err(error).context("reading existing counted payload");
+                }
+            };
             ensure!(
-                entry.file_type()?.is_file() && fs::read(entry.path())? == bytes,
+                existing == bytes,
                 "existing counted payload differs from authenticated candidate"
             );
             matches.push(entry.path());
@@ -228,5 +238,37 @@ pub(super) fn prepare_counted_payload(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn prepare_counted_payload_rejects_symlinks_and_oversized_files() {
+        let dir = TempDir::new().unwrap();
+        let expected = b"authenticated-uki";
+
+        // Matching regular counted entry is preserved when reset is false.
+        let counted = dir.path().join("aos-test+3-0.efi");
+        fs::write(&counted, expected).unwrap();
+        assert!(!prepare_counted_payload(dir.path(), "aos-test.efi", expected, false).unwrap());
+
+        // Oversized entry fails closed without matching.
+        fs::write(&counted, vec![b'x'; expected.len() + 64]).unwrap();
+        assert!(prepare_counted_payload(dir.path(), "aos-test.efi", expected, false).is_err());
+
+        // Symlinked entry is rejected without following the target.
+        fs::remove_file(&counted).unwrap();
+        let target = dir.path().join("outside.bin");
+        fs::write(&target, expected).unwrap();
+        symlink(&target, &counted).unwrap();
+        assert!(prepare_counted_payload(dir.path(), "aos-test.efi", expected, false).is_err());
+    }
 }
 

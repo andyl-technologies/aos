@@ -38,7 +38,6 @@ COMMON_DEPS = [
     "@aos_crates//:futures-util",
     "@aos_crates//:git2",
     "@aos_crates//:hex",
-    "@aos_crates//:libc",
     "@aos_crates//:rayon",
     "@aos_crates//:reqwest",
     "@aos_crates//:rusqlite",

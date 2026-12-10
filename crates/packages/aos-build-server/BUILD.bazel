@@ -34,7 +34,6 @@ rust_library(
         "@aos_crates//:humantime-serde",
         "@aos_crates//:jsonwebtoken",
         "@aos_crates//:libc",
-        "@aos_crates//:rand",
         "@aos_crates//:rcgen",
         "@aos_crates//:rusqlite",
         "@aos_crates//:rustls",
