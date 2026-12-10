@@ -194,13 +194,24 @@ def sealedPathOf (bytes : Bytes) : String :=
 theorem sealedIdHex_length (bytes : Bytes) : (sealedIdHex bytes).length = 64 := by
   simp only [sealedIdHex, Ident.hexEncode_length, Ident.fileId_length]
 
-/-- Two files with the same 64-hex sealed id either have the same bytes or
-constructively exhibit a `Blake3Collision`. -/
-theorem sealedIdHex_injective {a b : Bytes} (same : sealedIdHex a = sealedIdHex b) :
-    a = b ∨ Blake3Collision := by
+/-- Under any injective hash function `h`, hex-encoded `Ident.fileIdWith h`
+uniquely determines the file's bytes. -/
+theorem sealedIdHexWith_injective {h : Bytes → Bytes} (inj : Blake3.HashInjective h) {a b : Bytes}
+    (same : Ident.hexEncode (Ident.fileIdWith h a).bytes = Ident.hexEncode (Ident.fileIdWith h b).bytes) :
+    a = b := by
+  have hd := congrArg Ident.hexDecode same
+  simp only [Ident.hexDecode_hexEncode, Option.some.injEq] at hd
+  exact Ident.fileIdWith_injective inj
+    (by cases ha : Ident.fileIdWith h a; cases hb : Ident.fileIdWith h b; simp_all)
+
+/-- Concrete pair-collision dichotomy: two files with the same 64-hex sealed id
+either have equal bytes or their exact `Ident.filePreimage`s collide under
+`Blake3.hash256`. -/
+theorem sealedIdHex_eq_or_collides {a b : Bytes} (same : sealedIdHex a = sealedIdHex b) :
+    a = b ∨ Blake3.Collides Blake3.hash256 (Ident.filePreimage a) (Ident.filePreimage b) := by
   have h := congrArg Ident.hexDecode same
   simp only [sealedIdHex, Ident.hexDecode_hexEncode, Option.some.injEq] at h
-  exact Ident.fileId_injective (by cases ha : Ident.fileId a; cases hb : Ident.fileId b; simp_all)
+  exact Ident.fileId_eq_or_collides (by cases ha : Ident.fileId a; cases hb : Ident.fileId b; simp_all)
 
 /-- Path of a chunk body: `chunks/<aa>/<hex>` for the chunk id's hex digits. -/
 def chunkPath (hex : String) : String :=

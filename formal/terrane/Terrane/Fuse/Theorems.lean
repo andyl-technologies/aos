@@ -1379,34 +1379,39 @@ theorem obtained_measures {env : Env} (sound : env.Sound) {lease descriptor : Na
   obtain ⟨file, present, good⟩ := sound.inv id descriptor (sound.sealed lease id descriptor obtained)
   simp [Env.bytes, present, good.2.2.2.2]
 
-/-- READ returns exactly the file's bytes (or constructively exhibits a
-`Blake3Collision`): when `bytes` are the file's bytes, so that the index
-records their sealed-file id, the descriptor OPEN obtained reads `bytes`. -/
-theorem read_exact {env : Env} (sound : env.Sound) {lease descriptor : Nat} {id : Digest}
-    {bytes : Bytes} (recorded : Format.Index.fileId bytes = id)
-    (obtained : env.obtain lease id = some descriptor) :
-    env.bytes descriptor = bytes ∨ Blake3Collision :=
-  Format.Index.fileId_injective ((obtained_measures sound obtained).trans recorded.symm)
+/-- READ returns exactly the file's bytes whenever the opened sealed file's
+preimage does not collide with `bytes`'s preimage under `Blake3.hash256`. -/
+theorem read_exact_of_no_pair_collision {env : Env} (sound : env.Sound) {lease descriptor : Nat}
+    {id : Digest} {bytes : Bytes} (recorded : Format.Index.fileId bytes = id)
+    (obtained : env.obtain lease id = some descriptor)
+    (noColl : ¬ Blake3.Collides Blake3.hash256
+      (Ident.filePreimage (env.bytes descriptor)) (Ident.filePreimage bytes)) :
+    env.bytes descriptor = bytes := by
+  rcases Format.Index.fileId_eq_or_collides ((obtained_measures sound obtained).trans recorded.symm) with
+    same | hColl
+  · exact same
+  · exact absurd hColl noColl
 
 /-- A read of an open file delivers the requested range of the file's bytes
-whether or not the OPEN reply named a backing id (or constructively exhibits a
-`Blake3Collision`): the kernel's read of the registered backing file and the
-server's READ reply are the same range of the same sealed file. -/
-theorem delivered_exact (index : Index) (config : Config) {env : Env} (sound : env.Sound)
-    {state : State} {ino handle descriptor backingId : Nat} {passthrough : Bool} {path : Path}
-    {id : Digest} {bytes : Bytes} (offset size : Nat)
-    (recorded : Format.Index.fileId bytes = id) (obtained : env.obtain config.lease id = some descriptor)
+whether or not the OPEN reply named a backing id, whenever the opened sealed
+file's preimage does not collide with `bytes`'s preimage under `Blake3.hash256`. -/
+theorem delivered_exact_of_no_pair_collision (index : Index) (config : Config) {env : Env}
+    (sound : env.Sound) {state : State} {ino handle descriptor backingId : Nat}
+    {passthrough : Bool} {path : Path} {id : Digest} {bytes : Bytes} (offset size : Nat)
+    (recorded : Format.Index.fileId bytes = id)
+    (obtained : env.obtain config.lease id = some descriptor)
     (named : state.path ino = some path)
     (opened : state.handles.lookup handle = some (.file ino descriptor passthrough))
-    (backed : config.passthrough = true → state.backingDescriptor backingId = some descriptor) :
-    delivered index config env state ino handle offset size (if config.passthrough then some backingId else none) =
-      some (Content.slice offset size bytes) ∨ Blake3Collision := by
-  rcases read_exact sound recorded obtained with same | hColl
-  · refine .inl ?_
-    cases pass : config.passthrough
-    · simp [delivered, read_reply index config env named opened, same]
-    · simp [delivered, backed pass, Env.read, same]
-  · exact .inr hColl
+    (backed : config.passthrough = true → state.backingDescriptor backingId = some descriptor)
+    (noColl : ¬ Blake3.Collides Blake3.hash256
+      (Ident.filePreimage (env.bytes descriptor)) (Ident.filePreimage bytes)) :
+    delivered index config env state ino handle offset size
+        (if config.passthrough then some backingId else none) =
+      some (Content.slice offset size bytes) := by
+  have same := read_exact_of_no_pair_collision sound recorded obtained noColl
+  cases pass : config.passthrough
+  · simp [delivered, read_reply index config env named opened, same]
+  · simp [delivered, backed pass, Env.read, same]
 
 /-- In READDIRPLUS, `.` and `..` are never children of a valid canonical
 tree, so they carry `fuse_dirent.ino = unknownIno` and `none`

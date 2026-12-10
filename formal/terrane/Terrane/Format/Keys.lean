@@ -789,7 +789,7 @@ def compactLeaseKey (domain : Domain) : Bytes :=
 and per-domain compaction-lease artifacts:
 
 ```text
-<domain>/manifests/<seq20>.manifest                   immutable L1 manifest (0 < seq < seqLimit)
+<domain>/manifests/<epoch20>-<seq20>.manifest         immutable L1 manifest (0 < epoch, seq < seqLimit)
 <domain>/manifests/_latest                            best-effort latest manifest hint (swap)
 <domain>/catalog/hotcache/<digest64>.cbor             bundled Hotcache metadata + Bloom (immutable)
 <domain>/catalog/shards/<nodeId64>.cbor               external multimap shard (immutable)
@@ -801,7 +801,7 @@ and per-domain compaction-lease artifacts:
 ```
 -/
 inductive CatalogKey where
-  | manifest (domain : Domain) (seq : Nat)
+  | manifest (domain : Domain) (epoch : Nat) (seq : Nat)
   | manifestLatest (domain : Domain)
   | hotcache (domain : Domain) (digest : Digest)
   | hotcacheShard (domain : Domain) (nodeId : Digest)
@@ -814,13 +814,16 @@ inductive CatalogKey where
 
 /-- The disclosure domain owning a catalog or provenance key. -/
 def CatalogKey.domain : CatalogKey → Domain
-  | .manifest d _ | .manifestLatest d | .hotcache d _ | .hotcacheShard d _
+  | .manifest d _ _ | .manifestLatest d | .hotcache d _ | .hotcacheShard d _
   | .packDir d _ | .snapshot d _ | .timestamp d | .endorsement d _ _
   | .compactLease d => d
 
 /-- Whether a `CatalogKey` is well-formed and writable. -/
 def CatalogKey.valid : CatalogKey → Bool
-  | .manifest d seq | .snapshot d seq =>
+  | .manifest d epoch seq =>
+    domainValid d && decide (0 < epoch) && decide (epoch < seqLimit) &&
+      decide (0 < seq) && decide (seq < seqLimit)
+  | .snapshot d seq =>
     domainValid d && decide (0 < seq) && decide (seq < seqLimit)
   | .manifestLatest d | .timestamp d | .compactLease d =>
     domainValid d
@@ -831,13 +834,13 @@ def CatalogKey.valid : CatalogKey → Bool
 
 /-- Request discipline (`Terrane.Store.KeyClass`) of each catalog/provenance key. -/
 def CatalogKey.keyClass : CatalogKey → Store.KeyClass
-  | .manifest _ _ | .hotcache _ _ | .hotcacheShard _ _ | .packDir _ _
+  | .manifest _ _ _ | .hotcache _ _ | .hotcacheShard _ _ | .packDir _ _
   | .snapshot _ _ | .endorsement _ _ _ => .immutable
   | .manifestLatest _ | .timestamp _ | .compactLease _ => .swap
 
 /-- Relative path components of a `CatalogKey` under `<domain>/`. -/
 def CatalogKey.relParts : CatalogKey → List Bytes
-  | .manifest _ seq => [manifestsPart, seqText seq ++ manifestSuffix]
+  | .manifest _ epoch seq => [manifestsPart, seqText epoch ++ [0x2D] ++ seqText seq ++ manifestSuffix]
   | .manifestLatest _ => [manifestsPart, latestPart]
   | .hotcache _ dig => [catalogPart, hotcachePart, hexId dig ++ cborSuffix]
   | .hotcacheShard _ nid => [catalogPart, shardsPart, hexId nid ++ cborSuffix]
@@ -876,6 +879,33 @@ private theorem parseSeq20_seqText {seq : Nat} (small : seq < seqLimit) :
     number_digits (Nat.lt_trans small seqLimit_lt_pow)
   simp [parseSeq20, hLen, hNum]
 
+private def parseEpochSeq41 (stem : Bytes) : Option (Nat × Nat) :=
+  if stem.length == 2 * seqWidth + 1 then
+    match stem.drop seqWidth with
+    | 0x2D :: rest =>
+      match parseSeq20 (stem.take seqWidth), parseSeq20 rest with
+      | some epoch, some seq => some (epoch, seq)
+      | _, _ => none
+    | _ => none
+  else none
+
+private theorem parseEpochSeq41_epochSeqText {epoch seq : Nat}
+    (hEp : epoch < seqLimit) (hSeq : seq < seqLimit) :
+    parseEpochSeq41 (seqText epoch ++ [0x2D] ++ seqText seq) = some (epoch, seq) := by
+  have hLenEp : (seqText epoch).length = seqWidth := digits_length seqWidth epoch
+  have hLenSeq : (seqText seq).length = seqWidth := digits_length seqWidth seq
+  have hTotLen : (seqText epoch ++ [0x2D] ++ seqText seq).length = 2 * seqWidth + 1 := by
+    simp [hLenEp, hLenSeq]; omega
+  have hTake : (seqText epoch ++ [0x2D] ++ seqText seq).take seqWidth = seqText epoch := by
+    rw [List.append_assoc]
+    exact List.take_left' hLenEp
+  have hDrop : (seqText epoch ++ [0x2D] ++ seqText seq).drop seqWidth = 0x2D :: seqText seq := by
+    rw [List.append_assoc]
+    simpa using List.drop_left' hLenEp
+  unfold parseEpochSeq41
+  rw [hTotLen, beq_self_eq_true]
+  simp only [↓reduceIte, hDrop, hTake, parseSeq20_seqText hEp, parseSeq20_seqText hSeq]
+
 private def parseDigest64 (stem : Bytes) : Option Digest :=
   if stem.length == 64 then digest? stem else none
 
@@ -894,7 +924,8 @@ def CatalogKey.candidate (parts : List Bytes) : Option CatalogKey :=
       match rest with
       | [file] =>
         if file == latestPart then some (.manifestLatest d)
-        else (stripKeySuffix file manifestSuffix >>= parseSeq20).map (.manifest d)
+        else (stripKeySuffix file manifestSuffix >>= parseEpochSeq41).map fun (ep, s) =>
+          .manifest d ep s
       | _ => none
     else if area == catalogPart then
       match rest with
@@ -950,10 +981,12 @@ private theorem append_no_slash {a b : Bytes} (ha : (0x2F : UInt8) ∉ a) (hb : 
 
 theorem CatalogKey.parts_noSlash {k : CatalogKey} (valid : k.valid = true) : NoSlash k.parts := by
   cases k with
-  | manifest d seq =>
+  | manifest d epoch seq =>
     simp only [CatalogKey.valid, Bool.and_eq_true] at valid
-    exact (domainParts_noSlash valid.1.1).append
-      (.cons (by decide) (.cons (append_no_slash (digits_no_slash _ _) (by decide)) .nil))
+    exact (domainParts_noSlash valid.1.1.1.1).append
+      (.cons (by decide) (.cons
+        (append_no_slash (append_no_slash (append_no_slash (digits_no_slash _ _) (by decide))
+          (digits_no_slash _ _)) (by decide)) .nil))
   | manifestLatest d =>
     exact (domainParts_noSlash valid).append (.cons (by decide) (.cons (by decide) .nil))
   | hotcache d dig =>
@@ -986,11 +1019,13 @@ theorem CatalogKey.split_render {k : CatalogKey} (valid : k.valid = true) :
     Refs.split k.render = k.parts :=
   Refs.split_join (parts_ne_nil k) (parts_noSlash valid)
 
-private theorem seqManifest_ne_latest (seq : Nat) : seqText seq ++ manifestSuffix ≠ latestPart := by
+private theorem epochSeqManifest_ne_latest (epoch seq : Nat) :
+    seqText epoch ++ [0x2D] ++ seqText seq ++ manifestSuffix ≠ latestPart := by
   intro h
   have hLen := congrArg List.length h
-  have hd : (seqText seq).length = seqWidth := digits_length seqWidth seq
-  rw [List.length_append, hd] at hLen
+  have hde : (seqText epoch).length = seqWidth := digits_length seqWidth epoch
+  have hds : (seqText seq).length = seqWidth := digits_length seqWidth seq
+  simp only [List.length_append, List.length_singleton, hde, hds] at hLen
   have hm : manifestSuffix.length = 9 := by decide
   have hl : latestPart.length = 7 := by decide
   have hw : seqWidth = 20 := rfl
@@ -999,13 +1034,16 @@ private theorem seqManifest_ne_latest (seq : Nat) : seqText seq ++ manifestSuffi
 private theorem CatalogKey.candidate_parts {k : CatalogKey} (valid : k.valid = true) :
     CatalogKey.candidate k.parts = some k := by
   cases k with
-  | manifest d seq =>
+  | manifest d epoch seq =>
     simp only [CatalogKey.valid, Bool.and_eq_true, decide_eq_true_eq] at valid
     unfold CatalogKey.candidate
     simp only [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts, domain?_parts]
-    have hNe : (seqText seq ++ manifestSuffix == latestPart) = false :=
-      beq_false_of_ne (seqManifest_ne_latest seq)
-    simp [hNe, stripKeySuffix_append, parseSeq20_seqText valid.2]
+    have hNe : (seqText epoch ++ [0x2D] ++ seqText seq ++ manifestSuffix == latestPart) = false :=
+      beq_false_of_ne (epochSeqManifest_ne_latest epoch seq)
+    rw [hNe]
+    simp only [beq_self_eq_true, ↓reduceIte, Bool.false_eq_true, Option.bind_eq_bind,
+      stripKeySuffix_append, Option.bind_some,
+      parseEpochSeq41_epochSeqText valid.1.1.2 valid.2, Option.map_some]
   | manifestLatest d =>
     unfold CatalogKey.candidate
     simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts, domain?_parts]
@@ -1080,6 +1118,92 @@ theorem CatalogKey.render_injective {a b : CatalogKey} (va : a.valid = true) (vb
   have h := parse_render va
   rw [same, parse_render vb] at h
   exact (Option.some.inj h).symm
+
+private theorem list_lt_append_left {p a b : Bytes} : p ++ a < p ++ b ↔ a < b := by
+  induction p with
+  | nil => simp
+  | cons x xs ih =>
+    constructor
+    · intro h
+      cases h with
+      | rel hlt => exact absurd hlt (UInt8.lt_irrefl x)
+      | cons h => exact ih.mp h
+    · intro h
+      exact List.Lex.cons (ih.mpr h)
+
+private theorem list_lt_append_eq_len {a₁ a₂ b₁ b₂ : Bytes} (hLen : a₁.length = a₂.length) :
+    a₁ ++ b₁ < a₂ ++ b₂ ↔ a₁ < a₂ ∨ (a₁ = a₂ ∧ b₁ < b₂) := by
+  induction a₁ generalizing a₂ with
+  | nil =>
+    cases a₂ with
+    | nil => simp [List.lt_irrefl]
+    | cons _ _ => simp at hLen
+  | cons x xs ih =>
+    cases a₂ with
+    | nil => simp at hLen
+    | cons y ys =>
+      simp only [List.length_cons, Nat.add_right_cancel_iff] at hLen
+      simp only [List.cons_append]
+      constructor
+      · intro h
+        cases h with
+        | rel hlt => exact .inl (List.Lex.rel hlt)
+        | cons htail =>
+          rcases (ih hLen).mp htail with hlt | ⟨rfl, hblt⟩
+          · exact .inl (List.Lex.cons hlt)
+          · exact .inr ⟨rfl, hblt⟩
+      · rintro (hlt | ⟨heq, hblt⟩)
+        · cases hlt with
+          | rel hxy => exact List.Lex.rel hxy
+          | cons htail => exact List.Lex.cons ((ih hLen).mpr (.inl htail))
+        · simp only [List.cons.injEq] at heq
+          rcases heq with ⟨rfl, rfl⟩
+          exact List.Lex.cons ((ih hLen).mpr (.inr ⟨rfl, hblt⟩))
+
+/-- **Lexicographic Manifest Key Order (`manifest_lex_order`):**
+Within a domain, two rendered manifest keys `<domain>/manifests/<epoch20>-<seq20>.manifest`
+sort lexicographically by UTF-8 byte order if and only if their `(epoch, seq)` pairs
+sort lexicographically (`e₁ < e₂ ∨ (e₁ = e₂ ∧ s₁ < s₂)`). -/
+theorem CatalogKey.manifest_lex_order (d : Domain) {e₁ e₂ s₁ s₂ : Nat}
+    (he₁ : e₁ < seqLimit) (he₂ : e₂ < seqLimit)
+    (hs₁ : s₁ < seqLimit) (hs₂ : s₂ < seqLimit) :
+    (CatalogKey.manifest d e₁ s₁).render < (CatalogKey.manifest d e₂ s₂).render ↔
+      e₁ < e₂ ∨ (e₁ = e₂ ∧ s₁ < s₂) := by
+  have hRender : ∀ e s, (CatalogKey.manifest d e s).render =
+      manifestsPrefix d ++ (seqText e ++ (0x2D :: (seqText s ++ manifestSuffix))) := by
+    intro e s
+    match d with
+    | .public =>
+      simp [CatalogKey.render, CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts,
+        manifestsPrefix, domainParts, Refs.join, List.append_assoc]
+    | .private name =>
+      simp [CatalogKey.render, CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts,
+        manifestsPrefix, domainParts, Refs.join, List.append_assoc]
+  rw [hRender e₁ s₁, hRender e₂ s₂, list_lt_append_left]
+  have hLenE : (seqText e₁).length = (seqText e₂).length := by
+    simp only [seqText, digits_length]
+  have hLenS : (seqText s₁).length = (seqText s₂).length := by
+    simp only [seqText, digits_length]
+  rw [list_lt_append_eq_len hLenE]
+  have hCons : ∀ (c : UInt8) (x y : Bytes), (c :: x) < (c :: y) ↔ x < y := by
+    intro c x y
+    constructor
+    · intro h
+      cases h with
+      | rel hlt => exact absurd hlt (UInt8.lt_irrefl c)
+      | cons h => exact h
+    · exact List.Lex.cons
+  rw [hCons 0x2D, list_lt_append_eq_len hLenS]
+  have hSufIrrefl : ¬ (manifestSuffix < manifestSuffix) := List.lt_irrefl _
+  simp only [hSufIrrefl, and_false, or_false, seq_order he₁ he₂, seq_order hs₁ hs₂]
+  have hEqE : seqText e₁ = seqText e₂ ↔ e₁ = e₂ := by
+    constructor
+    · intro h
+      have h1 := parseSeq20_seqText he₁
+      rw [h, parseSeq20_seqText he₂] at h1
+      exact Option.some.inj h1.symm
+    · intro h; rw [h]
+  rw [hEqE]
 
 /-- Every valid `CatalogKey` is strictly disjoint from every valid main-store
 `Format.Keys.Key` (`manifests`, `catalog`, `provenance`, `leases` never collide

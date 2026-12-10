@@ -35,13 +35,13 @@
       "answer": "created",
       "bucket": "bucket-main",
       "cred": "cred-compact",
-      "key": "public/manifests/00000000000000000001.manifest"
+      "key": "public/manifests/00000000000000000001-00000000000000000001.manifest"
     },
     {
       "answer": "found:m1",
       "bucket": "bucket-main",
       "cred": "cred-compact",
-      "key": "public/manifests/00000000000000000001.manifest"
+      "key": "public/manifests/00000000000000000001-00000000000000000001.manifest"
     }
   ]
 }

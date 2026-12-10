@@ -269,29 +269,150 @@ theorem hash256_eq_take (input : Bytes) {outLen : Nat} (le : 32 ≤ outLen) :
     hash256 input = (hash input outLen).take 32 :=
   hash_take input le
 
-/-- A concrete BLAKE3-256 collision: two distinct byte strings with identical
-32-byte `hash256` output. Theorems across Terrane state collision-resistance
-properties as constructive disjunctions `P ∨ Blake3.Collision` rather than
-assuming global injectivity of `hash256` (which is unsatisfiable by pigeonhole
-because `Bytes` is infinite and `hash256` produces 32 bytes). -/
-def Collision : Prop :=
-  ∃ x y : Bytes, x ≠ y ∧ hash256 x = hash256 y
+/-- An explicit collision pair for hash function `h`: two concrete distinct byte
+strings `x` and `y` with `h x = h y`. Because `x` and `y` are named explicitly
+(never existentially quantified), `Collides hash256 x y` is a concrete property
+of the exact preimages in scope rather than a pigeonhole tautology. -/
+def Collides (h : Bytes → Bytes) (x y : Bytes) : Prop :=
+  x ≠ y ∧ h x = h y
 
-/-- Constructive dichotomy for `hash256`: two inputs with equal digests are
-either equal or directly exhibit a `Blake3.Collision`. -/
-theorem eq_or_collision {x y : Bytes} (same : hash256 x = hash256 y) :
-    x = y ∨ Collision :=
-  if h : x = y then .inl h else .inr ⟨x, y, h, same⟩
+/-- Idealized collision-resistance hypothesis for an abstract byte-string hash
+function `h`: distinct inputs produce distinct digests. Satisfied by
+unbounded-output models (`hashInjective_id`, `selfDelimitingHash_injective`) so
+every structural theorem parameterized over `HashInjective h` is genuinely
+non-vacuous. -/
+def HashInjective (h : Bytes → Bytes) : Prop :=
+  Function.Injective h
+
+/-- The identity function inhabits `HashInjective`. -/
+theorem hashInjective_id : HashInjective id :=
+  fun _ _ h => h
+
+private def escapeByte (c : UInt8) : Bytes :=
+  if c == 0 then [1, 1] else if c == 1 then [1, 2] else [c]
+
+private def escapeBytes (b : Bytes) : Bytes :=
+  b.flatMap escapeByte
+
+private theorem escapeByte_no_zero (c : UInt8) : (0 : UInt8) ∉ escapeByte c := by
+  unfold escapeByte
+  by_cases h0 : c = 0
+  · subst h0; decide
+  · have h0b : (c == 0) = false := beq_false_of_ne h0
+    simp only [h0b, Bool.false_eq_true, ↓reduceIte]
+    by_cases h1 : c = 1
+    · subst h1; decide
+    · have h1b : (c == 1) = false := beq_false_of_ne h1
+      simp only [h1b, Bool.false_eq_true, ↓reduceIte, List.mem_singleton]
+      exact Ne.symm h0
+
+private theorem escapeBytes_no_zero : ∀ b : Bytes, (0 : UInt8) ∉ escapeBytes b
+  | [] => by simp [escapeBytes]
+  | c :: rest => by
+    simp only [escapeBytes, List.flatMap_cons, List.mem_append, not_or]
+    exact ⟨escapeByte_no_zero c, escapeBytes_no_zero rest⟩
+
+private theorem zero_split : ∀ {p q x y : Bytes}, (0 : UInt8) ∉ p → (0 : UInt8) ∉ q →
+    p ++ 0 :: x = q ++ 0 :: y → p = q ∧ x = y
+  | [], [], _, _, _, _, same => by simpa using same
+  | [], b :: q, _, _, _, hq, same => by
+    simp only [List.nil_append, List.cons_append, List.cons.injEq] at same
+    exact absurd (same.1 ▸ List.mem_cons_self) hq
+  | a :: p, [], _, _, hp, _, same => by
+    simp only [List.nil_append, List.cons_append, List.cons.injEq] at same
+    exact absurd (same.1 ▸ List.mem_cons_self) hp
+  | a :: p, b :: q, _, _, hp, hq, same => by
+    simp only [List.cons_append, List.cons.injEq] at same
+    have tail := zero_split (fun mem => hp (List.mem_cons_of_mem a mem))
+      (fun mem => hq (List.mem_cons_of_mem b mem)) same.2
+    exact ⟨by rw [same.1, tail.1], tail.2⟩
+
+private theorem escapeBytes_injective : ∀ {a c : Bytes}, escapeBytes a = escapeBytes c → a = c
+  | [], [], _ => rfl
+  | [], y :: ys, h => by
+    simp only [escapeBytes, List.flatMap_nil, List.flatMap_cons, escapeByte] at h
+    split at h
+    · cases h
+    · split at h <;> cases h
+  | x :: xs, [], h => by
+    simp only [escapeBytes, List.flatMap_nil, List.flatMap_cons, escapeByte] at h
+    split at h
+    · cases h
+    · split at h <;> cases h
+  | x :: xs, y :: ys, h => by
+    simp only [escapeBytes, List.flatMap_cons, escapeByte] at h
+    by_cases hx0 : x = 0 <;> by_cases hy0 : y = 0
+    · subst hx0; subst hy0
+      simp only [beq_self_eq_true, ↓reduceIte, List.cons_append, List.nil_append,
+        List.cons.injEq, true_and] at h
+      exact congrArg _ (escapeBytes_injective h)
+    · subst hx0
+      have hy0b : (y == 0) = false := beq_false_of_ne hy0
+      simp only [beq_self_eq_true, hy0b, Bool.false_eq_true, ↓reduceIte] at h
+      by_cases hy1 : y = 1
+      · subst hy1; simp at h
+      · have hy1b : (y == 1) = false := beq_false_of_ne hy1
+        simp only [hy1b, Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append,
+          List.cons.injEq] at h
+        exact absurd h.1.symm hy1
+    · subst hy0
+      have hx0b : (x == 0) = false := beq_false_of_ne hx0
+      simp only [beq_self_eq_true, hx0b, Bool.false_eq_true, ↓reduceIte] at h
+      by_cases hx1 : x = 1
+      · subst hx1; simp at h
+      · have hx1b : (x == 1) = false := beq_false_of_ne hx1
+        simp only [hx1b, Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append,
+          List.cons.injEq] at h
+        exact absurd h.1 hx1
+    · have hx0b : (x == 0) = false := beq_false_of_ne hx0
+      have hy0b : (y == 0) = false := beq_false_of_ne hy0
+      simp only [hx0b, hy0b, Bool.false_eq_true, ↓reduceIte] at h
+      by_cases hx1 : x = 1 <;> by_cases hy1 : y = 1
+      · subst hx1; subst hy1
+        simp only [beq_self_eq_true, ↓reduceIte, List.cons_append, List.nil_append,
+          List.cons.injEq, true_and] at h
+        exact congrArg _ (escapeBytes_injective h)
+      · subst hx1
+        have hy1b : (y == 1) = false := beq_false_of_ne hy1
+        simp only [beq_self_eq_true, hy1b, Bool.false_eq_true, ↓reduceIte, List.cons_append,
+          List.nil_append, List.cons.injEq] at h
+        exact absurd h.1.symm hy1
+      · subst hy1
+        have hx1b : (x == 1) = false := beq_false_of_ne hx1
+        simp only [beq_self_eq_true, hx1b, Bool.false_eq_true, ↓reduceIte, List.cons_append,
+          List.nil_append, List.cons.injEq] at h
+        exact absurd h.1 hx1
+      · have hx1b : (x == 1) = false := beq_false_of_ne hx1
+        have hy1b : (y == 1) = false := beq_false_of_ne hy1
+        simp only [hx1b, hy1b, Bool.false_eq_true, ↓reduceIte, List.cons_append,
+          List.nil_append, List.cons.injEq] at h
+        rw [h.1, escapeBytes_injective h.2]
+
+/-- A concrete injective, prefix-free byte-string hash function used to inhabit
+abstract Merkle-tree soundness hypotheses (`HashInjective` + prefix-free
+concatenation splitting). -/
+def selfDelimitingHash (b : Bytes) : Bytes :=
+  escapeBytes b ++ [0]
+
+/-- `selfDelimitingHash` is injective (`HashInjective`). -/
+theorem selfDelimitingHash_injective : HashInjective selfDelimitingHash := by
+  intro a c h
+  unfold selfDelimitingHash at h
+  have hEsc := List.append_cancel_right h
+  exact escapeBytes_injective hEsc
+
+/-- `selfDelimitingHash` is prefix-free: concatenating a `selfDelimitingHash`
+digest with arbitrary trailing bytes uniquely determines both pieces. -/
+theorem selfDelimitingHash_prefixFree (a b c d : Bytes)
+    (h : selfDelimitingHash a ++ b = selfDelimitingHash c ++ d) :
+    selfDelimitingHash a = selfDelimitingHash c ∧ b = d := by
+  unfold selfDelimitingHash at h ⊢
+  simp only [List.append_assoc, List.cons_append, List.nil_append] at h
+  obtain ⟨hEsc, hTail⟩ := zero_split (escapeBytes_no_zero a) (escapeBytes_no_zero c) h
+  exact ⟨congrArg (· ++ [0]) hEsc, hTail⟩
 
 /- A proof never needs to run the hash. Keeping it opaque to the elaborator
 stops a definitional-equality check from trying. -/
 attribute [irreducible] hash
 
 end Terrane.Blake3
-
-namespace Terrane
-
-/-- Convenient top-level alias for `Blake3.Collision`. -/
-abbrev Blake3Collision : Prop := Blake3.Collision
-
-end Terrane

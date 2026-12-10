@@ -83,12 +83,23 @@ def nixBindingMetadataValue (storePath : StorePath) (narinfo : Bytes)
     .array (refs.map fun r => .array [.bytes r.1.hash, .bytes r.1.name, .bytes r.2.bytes])
   ]
 
+/-- Domain-separated preimage committed by `nixBindingMetadataDigest`. -/
+def nixBindingMetadataPreimage (storePath : StorePath) (narinfo : Bytes)
+    (refs : List (StorePath × Digest)) : Bytes :=
+  nixBindingMetaDomain ++ 0x00 :: Cbor.encode (nixBindingMetadataValue storePath narinfo refs)
+
+/-- Canonical CBOR digest binding `(storePath, narinfo, refs)` under an
+arbitrary byte-string hash function `h`. -/
+def nixBindingMetadataDigestWith (h : Bytes → Bytes) (storePath : StorePath) (narinfo : Bytes)
+    (refs : List (StorePath × Digest)) : Bytes :=
+  h (nixBindingMetadataPreimage storePath narinfo refs)
+
 /-- Canonical CBOR digest binding `(storePath, narinfo, refs)` into a variant's
 `metadata` field so identical variants cannot carry differing `narinfo` or
 `refs`. -/
 def nixBindingMetadataDigest (storePath : StorePath) (narinfo : Bytes)
     (refs : List (StorePath × Digest)) : Bytes :=
-  Blake3.hash256 (nixBindingMetaDomain ++ 0x00 :: Cbor.encode (nixBindingMetadataValue storePath narinfo refs))
+  nixBindingMetadataDigestWith Blake3.hash256 storePath narinfo refs
 
 private theorem map_nixRef_inj : ∀ {xs ys : List (StorePath × Digest)},
     xs.map (fun r => Cbor.Value.array [.bytes r.1.hash, .bytes r.1.name, .bytes r.2.bytes]) =
@@ -102,28 +113,43 @@ private theorem map_nixRef_inj : ∀ {xs ys : List (StorePath × Digest)},
     obtain ⟨⟨rfl, rfl, rfl, _⟩, hRest⟩ := h
     rw [map_nixRef_inj hRest]
 
-/-- **Constructive Collision Extractor for `nixBindingMetadataDigest`:**
-Two CBOR-well-formed `(storePath, narinfo, refs)` triples producing the same
-`nixBindingMetadataDigest` are either identical or constructively exhibit a
-`Blake3Collision`! -/
-theorem nixBindingMetadataDigest_injective
+/-- Under any injective hash function `h`, two CBOR-well-formed
+`(storePath, narinfo, refs)` triples producing the same
+`nixBindingMetadataDigestWith h` are identical. -/
+theorem nixBindingMetadataDigestWith_injective {h : Bytes → Bytes} (inj : Blake3.HashInjective h)
+    {sp₁ sp₂ : StorePath} {ni₁ ni₂ : Bytes} {refs₁ refs₂ : List (StorePath × Digest)}
+    (wf₁ : (nixBindingMetadataValue sp₁ ni₁ refs₁).wellFormed = true)
+    (wf₂ : (nixBindingMetadataValue sp₂ ni₂ refs₂).wellFormed = true)
+    (same : nixBindingMetadataDigestWith h sp₁ ni₁ refs₁ =
+      nixBindingMetadataDigestWith h sp₂ ni₂ refs₂) :
+    sp₁ = sp₂ ∧ ni₁ = ni₂ ∧ refs₁ = refs₂ := by
+  have hPre := inj same
+  obtain ⟨_, hEnc⟩ :=
+    Ident.zero_terminated_injective nixBindingMetaDomain_no_zero nixBindingMetaDomain_no_zero hPre
+  have hVal := Cbor.encode_injective wf₁ wf₂ hEnc
+  unfold nixBindingMetadataValue at hVal
+  simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.bytes.injEq] at hVal
+  obtain ⟨hH, hN, hNi, hRefs, _⟩ := hVal
+  cases sp₁; cases sp₂
+  simp only at hH hN
+  subst hH; subst hN; subst hNi
+  exact ⟨rfl, rfl, map_nixRef_inj hRefs⟩
+
+/-- Concrete pair-collision dichotomy for `nixBindingMetadataDigest`: equal
+digests imply identical `(storePath, narinfo, refs)` unless the two exact
+`nixBindingMetadataPreimage`s collide under `Blake3.hash256`. -/
+theorem nixBindingMetadataDigest_eq_or_collides
     {sp₁ sp₂ : StorePath} {ni₁ ni₂ : Bytes} {refs₁ refs₂ : List (StorePath × Digest)}
     (wf₁ : (nixBindingMetadataValue sp₁ ni₁ refs₁).wellFormed = true)
     (wf₂ : (nixBindingMetadataValue sp₂ ni₂ refs₂).wellFormed = true)
     (same : nixBindingMetadataDigest sp₁ ni₁ refs₁ = nixBindingMetadataDigest sp₂ ni₂ refs₂) :
-    (sp₁ = sp₂ ∧ ni₁ = ni₂ ∧ refs₁ = refs₂) ∨ Blake3Collision := by
-  rcases Blake3.eq_or_collision same with hPre | hColl
-  · obtain ⟨_, hEnc⟩ :=
-      Ident.zero_terminated_injective nixBindingMetaDomain_no_zero nixBindingMetaDomain_no_zero hPre
-    have hVal := Cbor.encode_injective wf₁ wf₂ hEnc
-    unfold nixBindingMetadataValue at hVal
-    simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.bytes.injEq] at hVal
-    obtain ⟨hH, hN, hNi, hRefs, _⟩ := hVal
-    cases sp₁; cases sp₂
-    simp only at hH hN
-    subst hH; subst hN; subst hNi
-    exact .inl ⟨rfl, rfl, map_nixRef_inj hRefs⟩
-  · exact .inr hColl
+    (sp₁ = sp₂ ∧ ni₁ = ni₂ ∧ refs₁ = refs₂) ∨
+      Blake3.Collides Blake3.hash256
+        (nixBindingMetadataPreimage sp₁ ni₁ refs₁)
+        (nixBindingMetadataPreimage sp₂ ni₂ refs₂) := by
+  by_cases hPre : nixBindingMetadataPreimage sp₁ ni₁ refs₁ = nixBindingMetadataPreimage sp₂ ni₂ refs₂
+  · exact .inl (nixBindingMetadataDigestWith_injective Blake3.hashInjective_id wf₁ wf₂ hPre)
+  · exact .inr ⟨hPre, same⟩
 
 /-- One content-pinned Nix realization binding stored in the labeled multimap. -/
 structure NixBinding where
@@ -300,7 +326,7 @@ def selectBindingWithVariants (cfg : Cache.Config) (env : RouterEnv) (snap : Sna
     Option NixBinding :=
   if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     none
-  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
       sel.freshness sel.localFloorSeq env.now snap ts then
     none
   else
@@ -563,7 +589,7 @@ def canonicalizeClosureWithVariants (cfg : Cache.Config) (env : RouterEnv) (snap
     (sel : Selector) (fuel : Nat) (roots : List Bytes) : Except ClosureError CanonicalClosure :=
   if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     .error .unauthorized
-  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
       sel.freshness sel.localFloorSeq env.now snap ts then
     .error .unauthorized
   else
@@ -585,7 +611,7 @@ Composes full token wire well-formedness (`Format.Token.wellFormed` +
 `ref = none`), `selectorAdmittedByToken`, `freshnessPolicyAllowed`, direct
 store-bound `checkFreshness` (enforced BEFORE walking `roots` so `roots = []`
 can NEVER bypass freshness!), full `Manifest` ↔ `Snapshot` ↔ `l1` binding
-(including `storeId` equality) against canonical `Multimap.multimapRoot l1`,
+(including `catalogId` equality) against canonical `Multimap.multimapRoot l1`,
 `collectValidatedWalEntries`, `Multimap.overlayAttributed`, and
 `variantOfRecord` (with per-record `localLabels`) with
 `canonicalizeClosureWithVariants`! Passes ALL unfiltered overlaid `Variant`s so
@@ -614,13 +640,13 @@ def authorizedCanonicalizeClosure (hash : Hash) (cfg : Cache.Config) (env : Rout
     .error .unauthorized
   else if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     .error .unauthorized
-  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts then
     .error .unauthorized
   else if !manifest.wellFormed ||
-          manifest.storeId != env.storeId ||
+          manifest.catalogId != env.catalogId ||
           manifest.domain != env.domain ||
-          snap.storeId != env.storeId ||
+          snap.catalogId != env.catalogId ||
           snap.domain != env.domain ||
           snap.manifestSeq != manifest.seq ||
           snap.catalogRoot != manifest.treeRoot ||
@@ -632,7 +658,7 @@ def authorizedCanonicalizeClosure (hash : Hash) (cfg : Cache.Config) (env : Rout
     .error .unauthorized
   else
     match collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-        budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+        budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
     | none => .error .unauthorized
     | some l0Entries =>
       let overlaid := Multimap.overlayAttributed hash env.authScheme l1 l0Entries
@@ -827,7 +853,7 @@ private theorem canonicalizeClosureWithVariants_ok_inv {cfg : Cache.Config} {env
     {closure : CanonicalClosure}
     (ok : canonicalizeClosureWithVariants cfg env snap ts allVariants bindings sel fuel roots = .ok closure) :
     freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
-      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts = true ∧
       canonicalizeLoop (selectBindingWithVariants cfg env snap ts allVariants bindings sel) fuel []
         (roots.map fun r => (r, none)) = .ok closure := by
@@ -990,7 +1016,7 @@ theorem canonicalize_checks_freshness_empty_roots {cfg : Cache.Config} {env : Ro
     {snap : Snapshot} {ts : Option Timestamp} {bindings : List NixBinding}
     {sel : Selector} {fuel : Nat}
     (stale : freshnessPolicyAllowed env.minFreshness sel.freshness = false ∨
-      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts = false) :
     canonicalizeClosure cfg env snap ts bindings sel fuel [] = .error .unauthorized := by
   unfold canonicalizeClosure canonicalizeClosureWithVariants
@@ -1012,7 +1038,7 @@ theorem authorizedCanonicalizeClosure_checks_freshness {hash : Hash} {cfg : Cach
     {closureOf : Multimap.Record → Option Digest}
     {decodeNix : Multimap.Record → Variant → Option NixBinding}
     {sel : Selector} {fuel : Nat} {roots : List Bytes} {reloadedAfterGap : Bool}
-    (stale : checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+    (stale : checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
       sel.freshness sel.localFloorSeq env.now snap ts = false) :
     authorizedCanonicalizeClosure hash cfg env token possession manifest l1 budget
       pulledByWriter snap ts policies localLabels endorsements closureOf decodeNix sel fuel roots
@@ -1029,7 +1055,7 @@ Any closure returned by `authorizedCanonicalizeClosure` satisfies full token
 wire well-formedness, `some ["catalog", "nix"]` authorization,
 `Caveat.provenance` admission, freshness policy AND direct store-bound
 `checkFreshness` (even for `roots = []`), canonical `Manifest` ↔ `Snapshot` ↔
-`Multimap.multimapRoot l1` binding (including `storeId`), unique realizations,
+`Multimap.multimapRoot l1` binding (including `catalogId`), unique realizations,
 full `StorePath` + `narHash` content pinning, and non-recalled admission for
 every entry! -/
 theorem authorizedCanonicalizeClosure_sound {hash : Hash} {cfg : Cache.Config} {env : RouterEnv}
@@ -1054,11 +1080,11 @@ theorem authorizedCanonicalizeClosure_sound {hash : Hash} {cfg : Cache.Config} {
         ⟨env.domain, some (catalogRefPath nixNamespace), .read⟩ possession = true ∧
       selectorAdmittedByToken token sel = true ∧
       freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
-      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts = true ∧
       manifest.wellFormed = true ∧
-      manifest.storeId = env.storeId ∧
-      snap.storeId = env.storeId ∧
+      manifest.catalogId = env.catalogId ∧
+      snap.catalogId = env.catalogId ∧
       snap.manifestHash = Multimap.manifestHash manifest ∧
       Multimap.multimapRoot l1 = manifest.treeRoot ∧
       Multimap.isCanonical l1 = true ∧
@@ -1082,7 +1108,7 @@ theorem authorizedCanonicalizeClosure_sound {hash : Hash} {cfg : Cache.Config} {
   split at ok; · cases ok
   rename_i hBind
   cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-      budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+      budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
   | none => rw [hWal] at ok; cases ok
   | some l0Entries =>
     rw [hWal] at ok
@@ -1575,7 +1601,7 @@ theorem canonicalize_pinned_coexistence {cfg : Cache.Config} {env : RouterEnv}
     (hVal : BindingValid cfg bOld = true)
     (hHash : bOld.storePath.hash = h)
     (hPol : freshnessPolicyAllowed env.minFreshness sel.freshness = true)
-    (hFresh : checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+    (hFresh : checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
       sel.freshness sel.localFloorSeq env.now snap ts = true)
     (hNotRec : isRecalled snap.recalls bOld.variant = false)
     (tier : Tier) (hTier : tier ∈ sel.tiers)
@@ -1743,13 +1769,13 @@ def hotcacheAuthorizedCanonicalizeClosure (hash : Hash) (cfg : Cache.Config) (en
     .error .unauthorized
   else if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     .error .unauthorized
-  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts then
     .error .unauthorized
   else if !manifest.wellFormed ||
-          manifest.storeId != env.storeId ||
+          manifest.catalogId != env.catalogId ||
           manifest.domain != env.domain ||
-          snap.storeId != env.storeId ||
+          snap.catalogId != env.catalogId ||
           snap.domain != env.domain ||
           snap.manifestSeq != manifest.seq ||
           snap.catalogRoot != manifest.treeRoot ||
@@ -1763,7 +1789,7 @@ def hotcacheAuthorizedCanonicalizeClosure (hash : Hash) (cfg : Cache.Config) (en
     .error .unauthorized
   else
     match collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-        budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+        budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
     | none => .error .unauthorized
     | some l0Entries =>
       let resolveLazy (storeHash : Bytes) (pinned? : Option (StorePath × Digest)) :
@@ -1977,7 +2003,7 @@ theorem hotcacheAuthorizedCanonicalizeClosure_equiv
             split
             · rfl
             · cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-                  budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+                  budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
               | none => rfl
               | some l0Entries =>
                 dsimp only [canonicalizeClosureWithVariants]
@@ -2055,7 +2081,7 @@ theorem single_bad_writer_cannot_dos_nix_catalog {hash : Hash} {cfg : Cache.Conf
     (hFreshWriter : badWriter ∉ (left ++ right).map Prod.fst) :
     (∀ seq reason,
       Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
-        (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.storeId env.domain
+        (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.catalogId env.domain
           badWriter env.epochs badObjs) = .corruptChain badWriter seq reason →
       ∀ reloaded : Bool,
         authorizedCanonicalizeClosure hash cfg env token possession manifest l1 budget
@@ -2066,7 +2092,7 @@ theorem single_bad_writer_cannot_dos_nix_catalog {hash : Hash} {cfg : Cache.Conf
           closureOf decodeNix sel fuel roots reloaded) ∧
     (∀ expected,
       Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
-        (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.storeId env.domain
+        (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.catalogId env.domain
           badWriter env.epochs badObjs) = .gapDetected badWriter expected →
       authorizedCanonicalizeClosure hash cfg env token possession manifest l1 budget
         (left ++ (badWriter, badObjs) :: right) snap ts policies localLabels endorsements
@@ -2078,12 +2104,12 @@ theorem single_bad_writer_cannot_dos_nix_catalog {hash : Hash} {cfg : Cache.Conf
   · intro seq reason hCorrupt reloaded
     unfold authorizedCanonicalizeClosure
     rw [collectValidatedWalEntries_insert_bad env.sigScheme env.authScheme env.issuers budget
-      env.storeId env.domain env.epochs manifest reloaded left right badWriter badObjs
+      env.catalogId env.domain env.epochs manifest reloaded left right badWriter badObjs
       hFreshWriter (.inl ⟨seq, reason, hCorrupt⟩)]
   · intro expected hGap
     unfold authorizedCanonicalizeClosure
     rw [collectValidatedWalEntries_insert_bad env.sigScheme env.authScheme env.issuers budget
-      env.storeId env.domain env.epochs manifest true left right badWriter badObjs
+      env.catalogId env.domain env.epochs manifest true left right badWriter badObjs
       hFreshWriter (.inr ⟨rfl, expected, hGap⟩)]
 
 end Terrane.Nix.Catalog

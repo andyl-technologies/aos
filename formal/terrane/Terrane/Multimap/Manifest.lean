@@ -66,7 +66,7 @@ def watermarksSorted : List (Bytes × Wal.Watermark) → Bool
 structure Manifest where
   /-- 16-byte store identity from `STORE`, preventing cross-store manifest
   replay after bucket copy + `restore`. -/
-  storeId : Bytes
+  catalogId : Bytes
   /-- Disclosure domain owning this manifest. -/
   domain : Domain
   /-- Strictly increasing L1 manifest sequence number (epoch). -/
@@ -100,11 +100,11 @@ distinct from `Ident.Kind.manifest`'s `"terrane-manifest-v1"`). -/
 def manifestDomain : Bytes := ascii "terrane-catalog-manifest-v1"
 
 /-- Canonical CBOR encoding of a `Manifest` committing to ALL fields including
-`storeId`, `prevSeq`, `prevManifestHash`, `watermarks`, `packDirRoot`,
+`catalogId`, `prevSeq`, `prevManifestHash`, `watermarks`, `packDirRoot`,
 `hotcacheHash`, `compactorEpoch`, and `createdAt`. -/
 def manifestValue (m : Manifest) : Cbor.Value :=
   .array [
-    .bytes m.storeId,
+    .bytes m.catalogId,
     Format.Token.domainValue m.domain,
     .uint m.seq,
     .uint m.prevSeq,
@@ -139,15 +139,18 @@ def manifestPrevLinkValid (seq prevSeq : Nat) (prevHash : Digest) : Bool :=
 
 /-- Canonical well-formedness check on `Manifest`: CBOR `< Cbor.limit` bounds on
 all `Nat` fields, `0 < m.seq < seqLimit` (reserving `seq = 0` strictly as the
-empty-store sentinel), valid `(prevSeq, prevManifestHash)` chain link, 16-byte
-`storeId`, valid domain, sorted unique watermarks (each passing
-`watermarkWellFormed`), and 32-byte digests. -/
+empty-store sentinel), `0 < m.compactorEpoch < seqLimit` (matching the 20-digit
+epoch prefix in `<domain>/manifests/<epoch20>-<seq20>.manifest`), valid
+`(prevSeq, prevManifestHash)` chain link, 16-byte `catalogId`, valid domain,
+sorted unique watermarks (each passing `watermarkWellFormed`), and 32-byte digests. -/
 def Manifest.wellFormed (m : Manifest) : Bool :=
   (manifestValue m).wellFormed &&
-    (m.storeId.length == Wal.storeIdBytes) &&
+    (m.catalogId.length == Wal.catalogIdBytes) &&
     Format.Token.domainValid m.domain &&
     decide (0 < m.seq) &&
     decide (m.seq < seqLimit) &&
+    decide (0 < m.compactorEpoch) &&
+    decide (m.compactorEpoch < seqLimit) &&
     manifestPrevLinkValid m.seq m.prevSeq m.prevManifestHash &&
     watermarksSorted m.watermarks &&
     (m.treeRoot.bytes.length == 32) &&
@@ -164,7 +167,7 @@ private theorem manifestWellFormed_prevSeq_lt {m : Manifest} (hWf : m.wellFormed
     m.prevSeq < m.seq := by
   simp only [Manifest.wellFormed, manifestPrevLinkValid, Bool.and_eq_true, decide_eq_true_eq,
     beq_iff_eq] at hWf
-  have hPos : 0 < m.seq := hWf.1.1.1.1.1.1.1.1.2
+  have hPos : 0 < m.seq := hWf.1.1.1.1.1.1.1.1.1.1.2
   have hLink := hWf.1.1.1.1.1.1.2
   split at hLink
   · rename_i hSeq1
@@ -192,15 +195,15 @@ theorem manifestValue_encode_injective {a b : Manifest}
     (wa : a.wellFormed = true) (wb : b.wellFormed = true)
     (same : Cbor.encode (manifestValue a) = Cbor.encode (manifestValue b)) : a = b := by
   simp only [Manifest.wellFormed, Bool.and_eq_true] at wa wb
-  have hVal := Cbor.encode_injective wa.1.1.1.1.1.1.1.1.1.1.1 wb.1.1.1.1.1.1.1.1.1.1.1 same
+  have hVal := Cbor.encode_injective wa.1.1.1.1.1.1.1.1.1.1.1.1.1 wb.1.1.1.1.1.1.1.1.1.1.1.1.1 same
   unfold manifestValue at hVal
   simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.uint.injEq,
     Cbor.Value.bytes.injEq] at hVal
   obtain ⟨hStore, hDom, hSeq, hPrevSeq, hPrevHash, hTree, hPack, hWm, hRec, hHc, hEp, hCr, _⟩ := hVal
   have hDomEq : a.domain = b.domain := by
     have h := congrArg Format.Token.domainOf hDom
-    rw [Format.Token.domain_roundtrip wa.1.1.1.1.1.1.1.1.1.2,
-      Format.Token.domain_roundtrip wb.1.1.1.1.1.1.1.1.1.2] at h
+    rw [Format.Token.domain_roundtrip wa.1.1.1.1.1.1.1.1.1.1.1.2,
+      Format.Token.domain_roundtrip wb.1.1.1.1.1.1.1.1.1.1.1.2] at h
     exact Option.some.inj h
   have hWmEq : a.watermarks = b.watermarks := watermarks_map_inj hWm
   cases a with | mk sid₁ d₁ s₁ ps₁ ph₁ t₁ p₁ w₁ r₁ hc₁ e₁ c₁ =>
@@ -211,35 +214,42 @@ theorem manifestValue_encode_injective {a b : Manifest}
   subst hTree; subst hPack; subst hWmEq; subst hRec; subst hHc; subst hEp; subst hCr
   rfl
 
-/-- Renders `<domain>/manifests/<20-digit-seq>.manifest`. -/
-def manifestKey (domain : Domain) (seq : Nat) : Bytes :=
-  manifestsPrefix domain ++ seqText seq ++ manifestSuffix
+/-- Renders `<domain>/manifests/<20-digit-epoch>-<20-digit-seq>.manifest`. -/
+def manifestKey (domain : Domain) (epoch seq : Nat) : Bytes :=
+  manifestsPrefix domain ++ seqText epoch ++ [0x2D] ++ seqText seq ++ manifestSuffix
 
 /-- Renders best-effort hint `<domain>/manifests/_latest`. -/
 def latestHintKey (domain : Domain) : Bytes :=
   manifestsPrefix domain ++ latestPart
 
-/-- Numbered manifest keys sort lexicographically in numeric `seq` order. -/
-theorem manifestKey_seq_order {domain : Domain} {a b : Nat}
-    (ha : a < seqLimit) (hb : b < seqLimit) (lt : a < b) :
-    manifestKey domain a < manifestKey domain b := by
-  unfold manifestKey
-  rw [List.append_assoc, List.append_assoc]
-  refine append_lt_append _ ?_
-  refine append_lt_of_lt _ _ ((digits_length _ _).trans (digits_length _ _).symm) ?_
-  exact (seq_order ha hb).mpr lt
+/-- `manifestKey domain epoch seq` agrees with `(CatalogKey.manifest domain epoch seq).render`. -/
+theorem manifestKey_eq_render (domain : Domain) (epoch seq : Nat) :
+    manifestKey domain epoch seq = (CatalogKey.manifest domain epoch seq).render := by
+  unfold manifestKey manifestsPrefix CatalogKey.render CatalogKey.parts CatalogKey.domain
+    CatalogKey.relParts
+  cases domain <;> simp [domainParts, Refs.join, List.append_assoc]
 
-/-- Create-if-absent commit of `manifests/<seq>.manifest`. -/
-def commitManifest (bucket : Store.Bucket Bytes Bytes) (domain : Domain) (seq : Nat)
+/-- `(epoch, seq)`-keyed manifest keys sort lexicographically in `(epoch, seq)` order. -/
+theorem manifestKey_order {domain : Domain} {e₁ e₂ s₁ s₂ : Nat}
+    (he₁ : e₁ < seqLimit) (he₂ : e₂ < seqLimit)
+    (hs₁ : s₁ < seqLimit) (hs₂ : s₂ < seqLimit) :
+    manifestKey domain e₁ s₁ < manifestKey domain e₂ s₂ ↔
+      e₁ < e₂ ∨ (e₁ = e₂ ∧ s₁ < s₂) := by
+  rw [manifestKey_eq_render, manifestKey_eq_render]
+  exact CatalogKey.manifest_lex_order domain he₁ he₂ hs₁ hs₂
+
+/-- Create-if-absent commit of `manifests/<epoch>-<seq>.manifest`. -/
+def commitManifest (bucket : Store.Bucket Bytes Bytes) (domain : Domain) (epoch seq : Nat)
     (payload : Bytes) : Store.Answer Bytes × Store.Bucket Bytes Bytes :=
-  bucket.apply (.create (manifestKey domain seq) payload)
+  bucket.apply (.create (manifestKey domain epoch seq) payload)
 
-/-- Once `manifests/<seq>.manifest` is created, no concurrent compactor can
+/-- Once `manifests/<epoch>-<seq>.manifest` is created, no concurrent compactor can
 overwrite it. -/
-theorem manifest_create_once {bucket : Store.Bucket Bytes Bytes} {domain : Domain} {seq : Nat}
-    {existing : Store.Entry Bytes} (taken : bucket.entries (manifestKey domain seq) = some existing)
+theorem manifest_create_once {bucket : Store.Bucket Bytes Bytes} {domain : Domain}
+    {epoch seq : Nat} {existing : Store.Entry Bytes}
+    (taken : bucket.entries (manifestKey domain epoch seq) = some existing)
     (payload : Bytes) :
-    commitManifest bucket domain seq payload = (.taken, bucket) :=
+    commitManifest bucket domain epoch seq payload = (.taken, bucket) :=
   Store.create_once payload taken
 
 /-- Looks up a writer's compacted watermark inside a manifest (defaulting to
@@ -252,7 +262,7 @@ def Manifest.watermarkOf (m : Manifest) (writer : Bytes) : Wal.Watermark :=
 /-- Zombie-compactor / chain-link / regression guard: a candidate successor
 manifest `cand` is accepted over `prev` ONLY when:
 1. `cand.wellFormed = true` (including `watermarksSorted` and `manifestPrevLinkValid`),
-2. `cand.storeId = prev.storeId` and `cand.domain = prev.domain`,
+2. `cand.catalogId = prev.catalogId` and `cand.domain = prev.domain`,
 3. `prev.seq < cand.seq`,
 4. `cand.prevSeq = prev.seq` and `cand.prevManifestHash = manifestHash prev`
    (cryptographic chain linkage to the exact direct predecessor),
@@ -264,7 +274,7 @@ def acceptManifest (prev : Option Manifest) (cand : Manifest) : Bool :=
     match prev with
     | none => true
     | some p =>
-      decide (cand.storeId = p.storeId) &&
+      decide (cand.catalogId = p.catalogId) &&
         decide (cand.domain = p.domain) &&
         decide (p.seq < cand.seq) &&
         (cand.prevSeq == p.seq) &&
@@ -347,522 +357,233 @@ private theorem filter_length_lt_of_mem_false {α : Type} {p : α → Bool} {xs 
       · simp only [List.length_cons]; omega
       · omega
 
-/-- Recursively resolves a non-equivocating list of trusted manifests using
-explicit `(prevSeq, prevManifestHash)` chain linkage:
-1. Finds `maxEp := maxCompactorEpoch trusted` and sorts the `maxEp` manifests
-   ascending by `seq` (`firstTop :: restTop`).
-2. Looks for a cross-epoch direct predecessor `pred ∈ trusted` with
-   `pred.compactorEpoch < maxEp && pred.seq == firstTop.prevSeq`:
-   - If NO such `pred` exists in `trusted`:
-     - Fails closed (`none`) if EITHER:
-       - `firstTop.seq == 1` while ANY lower-epoch manifest (`m.compactorEpoch < maxEp`)
-         exists in `trusted` (rejecting forged genesis after GC), OR
-       - ANY lower-epoch manifest exists strictly below `firstTop.seq`
-         (`m.compactorEpoch < maxEp && m.seq < firstTop.seq`), blocking phantom-`prevSeq`
-         skips and post-GC stale-`prevSeq` rollbacks (`[mLower(ep=1, seq=2), evil(ep=2,
-         seq=101, prevSeq=1)]`). Combined with
-         `Collect.Catalog.deleteManifest_oldest_seq_first` and
-         `Collect.Catalog.deleteManifest_lower_epoch_lex_first` (which delete
-         lower-epoch manifests in lexicographic `(compactorEpoch, seq)` order
-         before trimming accepted manifests above them), clean post-GC states
-         remain live.
-     - Otherwise, folds `firstTop :: restTop` with fail-closed `foldAccept none` —
-       higher-`seq` post-handoff zombies (`zombie.seq > firstTop.seq`) are skipped cleanly.
-   - If such a `pred` DOES exist in `trusted`, recursively validates the full
-     earlier-epoch prefix strictly below `firstTop.seq`
-     (`trusted.filter (fun m => m.compactorEpoch < maxEp && m.seq < firstTop.seq)`),
-     verifies that chain resolves to `some pred` (rejecting both cross-epoch
-     rollbacks to a stale ancestor and hidden lower-epoch forks in
-     `(pred.seq, firstTop.seq)`!), and folds `firstTop :: restTop` starting from
-     `some pred` (enforcing `firstTop.prevManifestHash == manifestHash pred` and
-     watermark monotonicity!).
+/-- Flat, non-recursive manifest resolution over `(compactorEpoch, seq)`-keyed
+trusted manifests:
+1. Finds the highest compactor epoch `maxEp := maxCompactorEpoch trusted` and
+   filters `topRaw := trusted.filter (·.compactorEpoch == maxEp)`.
+2. Fails closed (`none`) on ANY same-epoch equivocation (`hasSeqEquivocation topRaw`:
+   two distinct trusted manifests at the same `(maxEp, seq)`). Lower-epoch
+   manifests from superseded compactors NEVER trigger equivocation even if a
+   delayed pre-handoff zombie lands on an active or GC-vacated `seq`!
+3. Sorts `topRaw` ascending by `seq` (`firstTop :: restTop`).
+4. Optionally looks up the exact hash-linked lower-epoch direct predecessor:
+   `m.compactorEpoch < maxEp ∧ m.seq == firstTop.prevSeq ∧ manifestHash m == firstTop.prevManifestHash`.
+   If present, `foldAccept (some pred) (firstTop :: restTop)` verifies full
+   cross-epoch watermark and `walHash` monotonicity (`resolveLatestManifest_no_cross_epoch_rollback`).
+   If absent (e.g., already GC'd), folds from `none` without letting delayed
+   lower-epoch zombies at ANY `seq` brick resolution (`resolveLatest_ignores_lower_epoch_zombie_any_seq`).
 
-**Information-theoretic trust boundary (bucket listing alone):**
-Note that a rogue `seq = 1` genesis alongside any lower-epoch manifest
-(`{ evil=(ep=2, seq=1), mLower=(ep=1, seq=2) }`) IS rejected by
-`resolveFromTrusted` (`firstTop.seq == 1 && trusted.any (m.compactorEpoch < maxEp)`).
-From bucket listing alone without client state, however, a rogue higher-epoch
-manifest placed at a GC-vacated sequence `2 ≤ evil.seq < mLower.seq` (e.g.,
-`{ evil=(ep=2, seq=2, prevSeq=1), mLower=(ep=1, seq=3) }`) is observationally
-indistinguishable from a legitimate handoff followed by a post-handoff zombie
-(`{ curr=(ep=2, seq=2, prevSeq=1), postHandoffZombie=(ep=1, seq=3) }`).
-Cross-epoch `seq` rollback to ANY `evil.seq < localFloorSeq` (including any
-GC-vacated `2 ≤ evil.seq < mLower.seq`) is closed at the client/authority layer
-by `Provenance.checkFreshness` + `localFloorSeq`
-(`snapshot_floor_blocks_cross_epoch_seq_rollback`) and Snapshot-authority
-monotonic `manifestSeq` signing. -/
+**Authoritative cross-epoch rollback defense:** Bucket listing alone cannot
+distinguish a delayed lower-epoch zombie from a rolled-back higher-epoch head
+after GC trims older manifests. Cross-epoch `seq` rollback defense is enforced
+authoritatively at the client/authority layer by `Provenance.checkFreshness` +
+`localFloorSeq` (`Provenance.snapshot_floor_blocks_cross_epoch_seq_rollback`)
+and Snapshot-authority monotonic `manifestSeq` signing. -/
 def resolveFromTrusted (trusted : List Manifest) : Option Manifest :=
   if trusted.isEmpty then none
   else
     let maxEp := maxCompactorEpoch trusted
     let topRaw := trusted.filter fun m => m.compactorEpoch == maxEp
-    match hTop : sortManifestsBySeq topRaw with
-    | [] => none
-    | firstTop :: restTop =>
-      let preds := trusted.filter fun m =>
-        decide (m.compactorEpoch < maxEp) && (m.seq == firstTop.prevSeq)
-      match preds with
-      | [] =>
-        if (firstTop.seq == 1 && trusted.any fun m => decide (m.compactorEpoch < maxEp)) ||
-            trusted.any fun m =>
-              decide (m.compactorEpoch < maxEp) && decide (m.seq < firstTop.seq) then
-          none
-        else
-          foldAccept none (firstTop :: restTop)
-      | pred :: _ =>
-        let earlierP : Manifest → Bool := fun m =>
-          decide (m.compactorEpoch < maxEp) && decide (m.seq < firstTop.seq)
-        let earlier := trusted.filter earlierP
-        have hLt : earlier.length < trusted.length := by
-          have hInTop : firstTop ∈ topRaw :=
-            mem_sortManifestsBySeq (by rw [hTop]; exact List.mem_cons_self)
-          have ⟨hInTrusted, hEpEq⟩ := List.mem_filter.mp hInTop
-          simp only [beq_iff_eq] at hEpEq
-          have hPFalse : earlierP firstTop = false := by
-            simp [earlierP, hEpEq]
-          exact filter_length_lt_of_mem_false hInTrusted hPFalse
-        match resolveFromTrusted earlier with
-        | some p =>
-          if p == pred then foldAccept (some pred) (firstTop :: restTop)
-          else none
-        | none => none
-termination_by trusted.length
-decreasing_by exact hLt
+    if hasSeqEquivocation topRaw then none
+    else
+      match sortManifestsBySeq topRaw with
+      | [] => none
+      | firstTop :: restTop =>
+        let linkedPred? := trusted.find? fun m =>
+          decide (m.compactorEpoch < maxEp) &&
+          (m.seq == firstTop.prevSeq) &&
+          (manifestHash m == firstTop.prevManifestHash)
+        foldAccept linkedPred? (firstTop :: restTop)
 
-private theorem resolveFromTrusted_step {trusted : List Manifest} {firstTop : Manifest}
-    {restTop : List Manifest}
-    (hNonEmpty : trusted.isEmpty = false)
-    (hTop : sortManifestsBySeq (trusted.filter fun m => m.compactorEpoch == maxCompactorEpoch trusted) =
-      firstTop :: restTop) :
-    resolveFromTrusted trusted =
-      let maxEp := maxCompactorEpoch trusted
-      let preds := trusted.filter fun m =>
-        decide (m.compactorEpoch < maxEp) && (m.seq == firstTop.prevSeq)
-      match preds with
-      | [] =>
-        if (firstTop.seq == 1 && trusted.any fun m => decide (m.compactorEpoch < maxEp)) ||
-            trusted.any fun m =>
-              decide (m.compactorEpoch < maxEp) && decide (m.seq < firstTop.seq) then
-          none
-        else
-          foldAccept none (firstTop :: restTop)
-      | pred :: _ =>
-        let earlier := trusted.filter fun m =>
-          decide (m.compactorEpoch < maxEp) && decide (m.seq < firstTop.seq)
-        match resolveFromTrusted earlier with
-        | some p =>
-          if p == pred then foldAccept (some pred) (firstTop :: restTop)
-          else none
-        | none => none := by
-  conv => lhs; rw [resolveFromTrusted]
-  simp only [hNonEmpty, Bool.false_eq_true, ↓reduceIte]
-  split
-  · rename_i hEq; rw [hTop] at hEq; cases hEq
-  · rename_i f r hEq; rw [hTop] at hEq; cases hEq; rfl
-
-/-- Zombie-safe, store-bound, chain-linked, equivocation-failing-closed
+/-- Zombie-safe, catalog-bound, chain-linked, equivocation-failing-closed
 manifest resolution:
 1. Combines `_latest` hint with `LIST manifests/`, filtering strictly to
-   `expectedStoreId`, `domain`, `wellFormed`, and caller-supplied authentication
+   `expectedCatalogId`, `domain`, `wellFormed`, and caller-supplied authentication
    `isTrusted`.
-2. Fails closed (`none`) if ANY two distinct trusted manifests exist at the same
-   `seq` — checked across ALL epochs (`hasSeqEquivocation trusted`)!
-3. Runs `resolveFromTrusted`: follows explicit `(prevSeq, prevManifestHash)`
-   chain links across compactor epochs, ignores post-handoff stale-epoch zombies
-   (even after GC trims earlier `maxEp` manifests!), and fails closed (`none`)
-   on ANY same-epoch fork, cross-epoch chain/hash/watermark rollback, or
-   equivocation! -/
-def resolveLatestManifest (expectedStoreId : Bytes) (domain : Domain) (isTrusted : Manifest → Bool)
+2. Delegates to `resolveFromTrusted`: selects the highest `compactorEpoch`,
+   fails closed on any same-epoch `seq` equivocation or same-epoch fork,
+   verifies exact hash-linked cross-epoch predecessors when present, and
+   cleanly ignores delayed lower-epoch zombies at ANY `seq`. -/
+def resolveLatestManifest (expectedCatalogId : Bytes) (domain : Domain) (isTrusted : Manifest → Bool)
     (latestHint : Option Manifest) (listed : List Manifest) : Option Manifest :=
   let all := match latestHint with | some h => h :: listed | none => listed
   let trusted := all.filter fun m =>
-    decide (m.storeId = expectedStoreId) && decide (m.domain = domain) && m.wellFormed && isTrusted m
-  if hasSeqEquivocation trusted then none
-  else resolveFromTrusted trusted
+    decide (m.catalogId = expectedCatalogId) && decide (m.domain = domain) && m.wellFormed && isTrusted m
+  resolveFromTrusted trusted
 
-/-- **Same-`seq` Equivocation Fails Closed (Same-Epoch AND Cross-Epoch):**
-If two distinct valid trusted manifests for `(expectedStoreId, domain)` exist
-at the same `seq` — even across DIFFERENT `compactorEpoch`s! —
-`resolveLatestManifest` ALWAYS returns `none`! -/
-theorem resolveLatest_rejects_same_seq_equivocation {expectedStoreId : Bytes} {domain : Domain}
+/-- **Same-Epoch Equivocation Fails Closed:**
+If two distinct valid trusted manifests for `(expectedCatalogId, domain)` exist
+at the same `(compactorEpoch, seq)`, `resolveLatestManifest` ALWAYS returns `none`! -/
+theorem resolveLatest_rejects_same_epoch_equivocation {expectedCatalogId : Bytes} {domain : Domain}
     {isTrusted : Manifest → Bool} {m₁ m₂ : Manifest}
-    (h1Store : m₁.storeId = expectedStoreId) (h1Dom : m₁.domain = domain)
+    (h1Store : m₁.catalogId = expectedCatalogId) (h1Dom : m₁.domain = domain)
     (h1Wf : m₁.wellFormed = true) (h1Trust : isTrusted m₁ = true)
-    (h2Store : m₂.storeId = expectedStoreId) (h2Dom : m₂.domain = domain)
+    (h2Store : m₂.catalogId = expectedCatalogId) (h2Dom : m₂.domain = domain)
     (h2Wf : m₂.wellFormed = true) (h2Trust : isTrusted m₂ = true)
+    (hSameEp : m₁.compactorEpoch = m₂.compactorEpoch)
     (hSameSeq : m₁.seq = m₂.seq) (hDiff : m₁ ≠ m₂) :
-    resolveLatestManifest expectedStoreId domain isTrusted (some m₁) [m₂] = none := by
+    resolveLatestManifest expectedCatalogId domain isTrusted (some m₁) [m₂] = none := by
   have hNe : (m₁ != m₂) = true := bne_iff_ne.mpr hDiff
-  simp [resolveLatestManifest, hasSeqEquivocation,
-    h1Store, h1Dom, h1Wf, h1Trust, h2Store, h2Dom, h2Wf, h2Trust, hSameSeq, hNe]
+  have hMax : maxCompactorEpoch [m₁, m₂] = m₁.compactorEpoch := by
+    simp [maxCompactorEpoch, ← hSameEp]
+  simp [resolveLatestManifest, resolveFromTrusted, h1Store, h1Dom, h1Wf, h1Trust,
+    h2Store, h2Dom, h2Wf, h2Trust, hMax, ← hSameEp, hasSeqEquivocation, hSameSeq, hNe]
 
-/-- **Post-Handoff Stale-Epoch Zombie Ignored:** Once `handoff` (`2 ≤ handoff.seq`)
-establishes `live.compactorEpoch` at `handoff.seq < zombie.seq < live.seq`, a
-stale-epoch zombie manifest `zombie` (`zombie.compactorEpoch < handoff.compactorEpoch`)
-with arbitrary watermarks is safely ignored and `resolveLatestManifest` returns
-`some live`! -/
-theorem resolveLatest_ignores_lower_seq_zombie {expectedStoreId : Bytes} {domain : Domain}
-    {isTrusted : Manifest → Bool} {handoff zombie live : Manifest}
-    (hhStore : handoff.storeId = expectedStoreId) (hhDom : handoff.domain = domain)
+/-- **Delayed Lower-Epoch Zombie Ignored at ANY `seq`:**
+Once `handoff` and `live` establish `handoff.compactorEpoch = live.compactorEpoch`
+with `handoff.seq < live.seq` and `acceptManifest (some handoff) live = true`, a
+delayed stale-epoch zombie manifest `zombie` (`zombie.compactorEpoch < handoff.compactorEpoch`)
+at **ANY** `zombie.seq` — GC-vacated (`< handoff.seq`), colliding (`= handoff.seq`
+or `= live.seq`), sandwiched (`handoff.seq < zombie.seq < live.seq`), or ahead
+(`> live.seq`) — NEVER bricks resolution as long as it is not `handoff`'s exact
+hash-linked predecessor: `resolveLatestManifest` ALWAYS returns `some live`! -/
+theorem resolveLatest_ignores_lower_epoch_zombie_any_seq {expectedCatalogId : Bytes}
+    {domain : Domain} {isTrusted : Manifest → Bool} {handoff zombie live : Manifest}
+    (hhStore : handoff.catalogId = expectedCatalogId) (hhDom : handoff.domain = domain)
     (hhWf : handoff.wellFormed = true) (hhTrust : isTrusted handoff = true)
-    (hzStore : zombie.storeId = expectedStoreId) (hzDom : zombie.domain = domain)
+    (hzStore : zombie.catalogId = expectedCatalogId) (hzDom : zombie.domain = domain)
     (hzWf : zombie.wellFormed = true) (hzTrust : isTrusted zombie = true)
-    (hlStore : live.storeId = expectedStoreId) (hlDom : live.domain = domain)
+    (hlStore : live.catalogId = expectedCatalogId) (hlDom : live.domain = domain)
     (hlWf : live.wellFormed = true) (hlTrust : isTrusted live = true)
     (hSameEp : handoff.compactorEpoch = live.compactorEpoch)
     (hZombieEpoch : zombie.compactorEpoch < handoff.compactorEpoch)
-    (hHandoffNotGenesis : 2 ≤ handoff.seq)
-    (hSeq1 : handoff.seq < zombie.seq) (hSeq2 : zombie.seq < live.seq)
+    (hSeqHL : handoff.seq < live.seq)
+    (hNotLinkedPred : zombie.seq ≠ handoff.prevSeq ∨ manifestHash zombie ≠ handoff.prevManifestHash)
     (hAccept : acceptManifest (some handoff) live = true) :
-    resolveLatestManifest expectedStoreId domain isTrusted (some handoff) [zombie, live] = some live := by
+    resolveLatestManifest expectedCatalogId domain isTrusted (some handoff) [zombie, live] =
+      some live := by
   have hMax1 : max handoff.compactorEpoch zombie.compactorEpoch = handoff.compactorEpoch := by omega
   have hMax2 : max handoff.compactorEpoch live.compactorEpoch = handoff.compactorEpoch := by omega
   have hZNe : (zombie.compactorEpoch == handoff.compactorEpoch) = false := beq_false_of_ne (by omega)
-  have hS12 : (handoff.seq == zombie.seq) = false := beq_false_of_ne (by omega)
-  have hS21 : (zombie.seq == handoff.seq) = false := beq_false_of_ne (by omega)
   have hS13 : (handoff.seq == live.seq) = false := beq_false_of_ne (by omega)
   have hS31 : (live.seq == handoff.seq) = false := beq_false_of_ne (by omega)
-  have hS23 : (zombie.seq == live.seq) = false := beq_false_of_ne (by omega)
-  have hS32 : (live.seq == zombie.seq) = false := beq_false_of_ne (by omega)
-  have hHNe1 : (handoff.seq == 1) = false := beq_false_of_ne (by omega)
-  have hSeq13 : handoff.seq < live.seq := by omega
-  have hPrevLt := manifestWellFormed_prevSeq_lt hhWf
-  have hZNotPrev : (zombie.seq == handoff.prevSeq) = false := beq_false_of_ne (by omega)
-  have hZNotBelowH : ¬ (zombie.seq < handoff.seq) := by omega
   have hInit : acceptManifest none handoff = true := by simp [acceptManifest, hhWf]
   have hTop : sortManifestsBySeq [handoff, live] = [handoff, live] := by
-    simp [sortManifestsBySeq, insertManifestBySeq, hSeq13]
+    simp [sortManifestsBySeq, insertManifestBySeq, hSeqHL]
   have hTrusted : ([handoff, zombie, live].filter fun m =>
-      decide (m.storeId = expectedStoreId) && decide (m.domain = domain) && m.wellFormed && isTrusted m) =
+      decide (m.catalogId = expectedCatalogId) && decide (m.domain = domain) && m.wellFormed && isTrusted m) =
       [handoff, zombie, live] := by
     simp [hhStore, hhDom, hhWf, hhTrust, hzStore, hzDom, hzWf, hzTrust, hlStore, hlDom, hlWf, hlTrust]
-  have hNoEq : hasSeqEquivocation [handoff, zombie, live] = false := by
-    simp [hasSeqEquivocation, hS12, hS21, hS13, hS31, hS23, hS32]
   have hMaxEp : maxCompactorEpoch [handoff, zombie, live] = handoff.compactorEpoch := by
     simp [maxCompactorEpoch, hMax1, hMax2]
-  have hStep : resolveFromTrusted [handoff, zombie, live] = some live := by
-    rw [resolveFromTrusted_step (firstTop := handoff) (restTop := [live]) rfl
-      (by simp [hMaxEp, hZNe, ← hSameEp, hTop])]
-    simp [hMaxEp, ← hSameEp, hHNe1, hZNotPrev, hZNotBelowH, foldAccept, hInit, hAccept]
+  have hZNotPred : (decide (zombie.compactorEpoch < handoff.compactorEpoch) &&
+      (zombie.seq == handoff.prevSeq) &&
+      (manifestHash zombie == handoff.prevManifestHash)) = false := by
+    rcases hNotLinkedPred with hSeqNe | hHashNe
+    · simp [beq_false_of_ne hSeqNe]
+    · simp [beq_false_of_ne hHashNe]
   unfold resolveLatestManifest
   dsimp only
-  rw [hTrusted, hNoEq]
-  exact hStep
+  rw [hTrusted]
+  unfold resolveFromTrusted
+  simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, hMaxEp, List.filter_cons,
+    List.filter_nil, beq_self_eq_true, bne_self_eq_false, Bool.and_false, hZNe, ← hSameEp,
+    hasSeqEquivocation, hS13, hS31, List.any_cons, List.any_nil, Bool.false_and, Bool.or_false,
+    hTop, List.find?_cons, List.find?_nil, Nat.lt_irrefl, decide_false, hZNotPred,
+    foldAccept, hInit, hAccept]
 
-/-- **Post-GC Stale `prevSeq` Rollback Rejected (P0-1):**
-After `m₁ (seq = 1)` is GC'd leaving a lower-epoch manifest `mLower` (`mLower.seq < evil.seq`,
-`mLower.compactorEpoch < evil.compactorEpoch`), a rogue higher-epoch manifest `evil`
-pointing its `prevSeq` to a GC'd sequence (`evil.prevSeq ≠ mLower.seq`, e.g.,
-`mLower (ep=1, seq=2)` + `evil (ep=2, seq=101, prevSeq=1)`) cannot skip past `mLower`
-and wipe out the domain: `resolveLatestManifest` fails closed (`none`)!
-Combined with `Collect.Catalog.deleteManifest_oldest_seq_first` and
-`Collect.Catalog.deleteManifest_lower_epoch_lex_first` (which delete
-lower-epoch manifests in lexicographic `(compactorEpoch, seq)` order before
-trimming accepted manifests above them), clean post-GC states remain live while
-stale-`prevSeq` attacks always fail closed. -/
-theorem resolveLatestManifest_rejects_post_gc_stale_prevSeq {expectedStoreId : Bytes}
-    {domain : Domain} {isTrusted : Manifest → Bool} {mLower evil : Manifest}
-    (hlStore : mLower.storeId = expectedStoreId) (hlDom : mLower.domain = domain)
-    (hlWf : mLower.wellFormed = true) (hlTrust : isTrusted mLower = true)
-    (heStore : evil.storeId = expectedStoreId) (heDom : evil.domain = domain)
-    (heWf : evil.wellFormed = true) (heTrust : isTrusted evil = true)
-    (hEpLt : mLower.compactorEpoch < evil.compactorEpoch)
-    (hSeqLt : mLower.seq < evil.seq)
-    (hNotPred : mLower.seq ≠ evil.prevSeq) :
-    resolveLatestManifest expectedStoreId domain isTrusted none [mLower, evil] = none := by
-  have hMax : max mLower.compactorEpoch evil.compactorEpoch = evil.compactorEpoch := by omega
-  have hEpNe : (mLower.compactorEpoch == evil.compactorEpoch) = false := beq_false_of_ne (by omega)
-  have hS12 : (mLower.seq == evil.seq) = false := beq_false_of_ne (by omega)
-  have hS21 : (evil.seq == mLower.seq) = false := beq_false_of_ne (by omega)
-  have hNotPrev : (mLower.seq == evil.prevSeq) = false := beq_false_of_ne hNotPred
-  have hTrusted : ([mLower, evil].filter fun m =>
-      decide (m.storeId = expectedStoreId) && decide (m.domain = domain) && m.wellFormed && isTrusted m) =
-      [mLower, evil] := by
-    simp [hlStore, hlDom, hlWf, hlTrust, heStore, heDom, heWf, heTrust]
-  have hNoEq : hasSeqEquivocation [mLower, evil] = false := by
-    simp [hasSeqEquivocation, hS12, hS21]
-  have hMaxEp : maxCompactorEpoch [mLower, evil] = evil.compactorEpoch := by
-    simp [maxCompactorEpoch, hMax]
-  have hStep : resolveFromTrusted [mLower, evil] = none := by
-    rw [resolveFromTrusted_step (firstTop := evil) (restTop := []) rfl
-      (by simp [hMaxEp, hEpNe, sortManifestsBySeq, insertManifestBySeq])]
-    simp [hMaxEp, hEpLt, hNotPrev, hSeqLt]
-  unfold resolveLatestManifest
-  dsimp only
-  rw [hTrusted, hNoEq]
-  exact hStep
-
-/-- **Forged Genesis After GC Rejected (P0-1):**
-After `m₁ (seq = 1)` is GC'd leaving a lower-epoch manifest `mLower` (`mLower.seq ≥ 2`,
-`mLower.compactorEpoch < evil.compactorEpoch`), a rogue higher-epoch manifest `evil`
-forging a fresh genesis (`evil.seq = 1`, `evil.prevSeq = 0`) cannot hijack the domain
-and wipe out `mLower`: `resolveLatestManifest` fails closed (`none`)! -/
-theorem resolveLatestManifest_rejects_forged_genesis_after_gc {expectedStoreId : Bytes}
-    {domain : Domain} {isTrusted : Manifest → Bool} {mLower evil : Manifest}
-    (hlStore : mLower.storeId = expectedStoreId) (hlDom : mLower.domain = domain)
-    (hlWf : mLower.wellFormed = true) (hlTrust : isTrusted mLower = true)
-    (heStore : evil.storeId = expectedStoreId) (heDom : evil.domain = domain)
-    (heWf : evil.wellFormed = true) (heTrust : isTrusted evil = true)
-    (hEpLt : mLower.compactorEpoch < evil.compactorEpoch)
-    (hGenesis : evil.seq = 1)
-    (hLowerAbove : 2 ≤ mLower.seq) :
-    resolveLatestManifest expectedStoreId domain isTrusted none [mLower, evil] = none := by
-  have hPrevLt := manifestWellFormed_prevSeq_lt heWf
-  have hMax : max mLower.compactorEpoch evil.compactorEpoch = evil.compactorEpoch := by omega
-  have hEpNe : (mLower.compactorEpoch == evil.compactorEpoch) = false := beq_false_of_ne (by omega)
-  have hS12 : (mLower.seq == evil.seq) = false := beq_false_of_ne (by omega)
-  have hS21 : (evil.seq == mLower.seq) = false := beq_false_of_ne (by omega)
-  have hNotPrev : (mLower.seq == evil.prevSeq) = false := beq_false_of_ne (by omega)
-  have hTrusted : ([mLower, evil].filter fun m =>
-      decide (m.storeId = expectedStoreId) && decide (m.domain = domain) && m.wellFormed && isTrusted m) =
-      [mLower, evil] := by
-    simp [hlStore, hlDom, hlWf, hlTrust, heStore, heDom, heWf, heTrust]
-  have hNoEq : hasSeqEquivocation [mLower, evil] = false := by
-    simp [hasSeqEquivocation, hS12, hS21]
-  have hMaxEp : maxCompactorEpoch [mLower, evil] = evil.compactorEpoch := by
-    simp [maxCompactorEpoch, hMax]
-  have hStep : resolveFromTrusted [mLower, evil] = none := by
-    rw [resolveFromTrusted_step (firstTop := evil) (restTop := []) rfl
-      (by simp [hMaxEp, hEpNe, sortManifestsBySeq, insertManifestBySeq])]
-    simp [hMaxEp, hEpLt, hGenesis, hNotPrev]
-  unfold resolveLatestManifest
-  dsimp only
-  rw [hTrusted, hNoEq]
-  exact hStep
+/-- **Post-Handoff Sandwiched Zombie Ignored:** Corollary of
+`resolveLatest_ignores_lower_epoch_zombie_any_seq` for `handoff.seq < zombie.seq < live.seq`. -/
+theorem resolveLatest_ignores_lower_seq_zombie {expectedCatalogId : Bytes} {domain : Domain}
+    {isTrusted : Manifest → Bool} {handoff zombie live : Manifest}
+    (hhStore : handoff.catalogId = expectedCatalogId) (hhDom : handoff.domain = domain)
+    (hhWf : handoff.wellFormed = true) (hhTrust : isTrusted handoff = true)
+    (hzStore : zombie.catalogId = expectedCatalogId) (hzDom : zombie.domain = domain)
+    (hzWf : zombie.wellFormed = true) (hzTrust : isTrusted zombie = true)
+    (hlStore : live.catalogId = expectedCatalogId) (hlDom : live.domain = domain)
+    (hlWf : live.wellFormed = true) (hlTrust : isTrusted live = true)
+    (hSameEp : handoff.compactorEpoch = live.compactorEpoch)
+    (hZombieEpoch : zombie.compactorEpoch < handoff.compactorEpoch)
+    (hSeq1 : handoff.seq < zombie.seq) (hSeq2 : zombie.seq < live.seq)
+    (hAccept : acceptManifest (some handoff) live = true) :
+    resolveLatestManifest expectedCatalogId domain isTrusted (some handoff) [zombie, live] =
+      some live := by
+  have hPrevLt := manifestWellFormed_prevSeq_lt hhWf
+  exact resolveLatest_ignores_lower_epoch_zombie_any_seq hhStore hhDom hhWf hhTrust
+    hzStore hzDom hzWf hzTrust hlStore hlDom hlWf hlTrust hSameEp hZombieEpoch (by omega)
+    (.inl (by omega)) hAccept
 
 /-- **Higher-`seq` Zombie Compactor Rejection:** If an authentic manifest `curr`
-(`2 ≤ curr.seq`) is followed by a zombie manifest `zombie` at higher `seq` whose
+is followed by a zombie manifest `zombie` at higher `seq` whose
 `compactorEpoch < curr.compactorEpoch`, `resolveLatestManifest` skips `zombie`
 and returns `some curr`! -/
-theorem resolveLatest_rejects_zombie {expectedStoreId : Bytes} {domain : Domain}
+theorem resolveLatest_rejects_zombie {expectedCatalogId : Bytes} {domain : Domain}
     {isTrusted : Manifest → Bool} {curr zombie : Manifest}
-    (hcStore : curr.storeId = expectedStoreId) (hcDom : curr.domain = domain)
+    (hcStore : curr.catalogId = expectedCatalogId) (hcDom : curr.domain = domain)
     (hcWf : curr.wellFormed = true) (hcTrust : isTrusted curr = true)
-    (hzStore : zombie.storeId = expectedStoreId) (hzDom : zombie.domain = domain)
+    (hzStore : zombie.catalogId = expectedCatalogId) (hzDom : zombie.domain = domain)
     (hzWf : zombie.wellFormed = true) (hzTrust : isTrusted zombie = true)
-    (hCurrNotGenesis : 2 ≤ curr.seq)
     (hSeqLt : curr.seq < zombie.seq)
     (hZombieEpoch : zombie.compactorEpoch < curr.compactorEpoch) :
-    resolveLatestManifest expectedStoreId domain isTrusted (some curr) [zombie] = some curr := by
+    resolveLatestManifest expectedCatalogId domain isTrusted (some curr) [zombie] = some curr := by
   have hMax : max curr.compactorEpoch zombie.compactorEpoch = curr.compactorEpoch := by omega
   have hNe : (zombie.compactorEpoch == curr.compactorEpoch) = false := beq_false_of_ne (by omega)
-  have hSeqNe1 : (curr.seq == zombie.seq) = false := beq_false_of_ne (by omega)
-  have hSeqNe2 : (zombie.seq == curr.seq) = false := beq_false_of_ne (by omega)
-  have hCNe1 : (curr.seq == 1) = false := beq_false_of_ne (by omega)
   have hPrevLt := manifestWellFormed_prevSeq_lt hcWf
   have hNotPrev : (zombie.seq == curr.prevSeq) = false := beq_false_of_ne (by omega)
-  have hNotBelowCurr : ¬ (zombie.seq < curr.seq) := by omega
   have hInit : acceptManifest none curr = true := by simp [acceptManifest, hcWf]
   have hTrusted : ([curr, zombie].filter fun m =>
-      decide (m.storeId = expectedStoreId) && decide (m.domain = domain) && m.wellFormed && isTrusted m) =
+      decide (m.catalogId = expectedCatalogId) && decide (m.domain = domain) && m.wellFormed && isTrusted m) =
       [curr, zombie] := by
     simp [hcStore, hcDom, hcWf, hcTrust, hzStore, hzDom, hzWf, hzTrust]
-  have hNoEq : hasSeqEquivocation [curr, zombie] = false := by
-    simp [hasSeqEquivocation, hSeqNe1, hSeqNe2]
   have hMaxEp : maxCompactorEpoch [curr, zombie] = curr.compactorEpoch := by
     simp [maxCompactorEpoch, hMax]
-  have hStep : resolveFromTrusted [curr, zombie] = some curr := by
-    rw [resolveFromTrusted_step (firstTop := curr) (restTop := []) rfl
-      (by simp [hMaxEp, hNe, sortManifestsBySeq, insertManifestBySeq])]
-    simp [hMaxEp, hCNe1, hNotPrev, hNotBelowCurr, foldAccept, hInit]
   unfold resolveLatestManifest
   dsimp only
-  rw [hTrusted, hNoEq]
-  exact hStep
+  rw [hTrusted]
+  unfold resolveFromTrusted
+  simp [hMaxEp, hNe, hasSeqEquivocation, sortManifestsBySeq, insertManifestBySeq, hNotPrev,
+    foldAccept, hInit]
 
-/-- **Phantom `prevSeq` Unlinked Cross-Epoch Skip Rejected (P0-1):**
-A rogue higher-epoch manifest `next` pointing its `prevSeq` at a non-existent
-phantom sequence strictly above a still-present earlier-epoch manifest `mPrev`
-(`mPrev.compactorEpoch < next.compactorEpoch` and `mPrev.seq < next.prevSeq`)
-cannot bypass `mPrev`'s watermarks or `treeRoot`: `resolveLatestManifest` fails
-closed (`none`)! -/
-theorem resolveLatestManifest_rejects_phantom_prevSeq_skip {expectedStoreId : Bytes}
-    {domain : Domain} {isTrusted : Manifest → Bool} {mPrev next : Manifest}
-    (hpStore : mPrev.storeId = expectedStoreId) (hpDom : mPrev.domain = domain)
-    (hpWf : mPrev.wellFormed = true) (hpTrust : isTrusted mPrev = true)
-    (hnStore : next.storeId = expectedStoreId) (hnDom : next.domain = domain)
-    (hnWf : next.wellFormed = true) (hnTrust : isTrusted next = true)
-    (hEpLt : mPrev.compactorEpoch < next.compactorEpoch)
-    (hBelowPrev : mPrev.seq < next.prevSeq) :
-    resolveLatestManifest expectedStoreId domain isTrusted none [mPrev, next] = none := by
-  have hPrevLt := manifestWellFormed_prevSeq_lt hnWf
-  exact resolveLatestManifest_rejects_post_gc_stale_prevSeq
-    hpStore hpDom hpWf hpTrust hnStore hnDom hnWf hnTrust hEpLt (by omega) (by omega)
-
-/-- **Cross-Epoch Rollback to Stale Ancestor Rejected (P0-2):**
-If earlier-epoch manifests `m₁ → m₂` form a valid chain (`m₁.seq < m₂.seq`,
-`acceptManifest (some m₁) m₂ = true`) and a higher-epoch manifest `m₃`
-(`m₃.seq > m₂.seq`, `m₃.compactorEpoch > m₁.compactorEpoch = m₂.compactorEpoch`)
-links back to stale ancestor `m₃.prevSeq = m₁.seq` to wipe out `m₂`,
-`resolveLatestManifest` fails closed (`none`)! -/
-theorem resolveLatestManifest_rejects_stale_ancestor_rollback {expectedStoreId : Bytes}
-    {domain : Domain} {isTrusted : Manifest → Bool} {m₁ m₂ m₃ : Manifest}
-    (h1Store : m₁.storeId = expectedStoreId) (h1Dom : m₁.domain = domain)
-    (h1Wf : m₁.wellFormed = true) (h1Trust : isTrusted m₁ = true)
-    (h2Store : m₂.storeId = expectedStoreId) (h2Dom : m₂.domain = domain)
-    (h2Wf : m₂.wellFormed = true) (h2Trust : isTrusted m₂ = true)
-    (h3Store : m₃.storeId = expectedStoreId) (h3Dom : m₃.domain = domain)
-    (h3Wf : m₃.wellFormed = true) (h3Trust : isTrusted m₃ = true)
-    (hEp12 : m₁.compactorEpoch = m₂.compactorEpoch)
-    (hEpLt : m₁.compactorEpoch < m₃.compactorEpoch)
-    (hSeq12 : m₁.seq < m₂.seq) (hSeq23 : m₂.seq < m₃.seq)
-    (hLinkStale : m₃.prevSeq = m₁.seq)
-    (hChain12 : acceptManifest (some m₁) m₂ = true) :
-    resolveLatestManifest expectedStoreId domain isTrusted none [m₁, m₂, m₃] = none := by
-  have hSeq13 : m₁.seq < m₃.seq := by omega
-  have hEp2Lt : m₂.compactorEpoch < m₃.compactorEpoch := by omega
-  have hEp1Ne : (m₁.compactorEpoch == m₃.compactorEpoch) = false := beq_false_of_ne (by omega)
-  have hEp2Ne : (m₂.compactorEpoch == m₃.compactorEpoch) = false := beq_false_of_ne (by omega)
-  have hS12 : (m₁.seq == m₂.seq) = false := beq_false_of_ne (by omega)
-  have hS21 : (m₂.seq == m₁.seq) = false := beq_false_of_ne (by omega)
-  have hS13 : (m₁.seq == m₃.seq) = false := beq_false_of_ne (by omega)
-  have hS31 : (m₃.seq == m₁.seq) = false := beq_false_of_ne (by omega)
-  have hS23 : (m₂.seq == m₃.seq) = false := beq_false_of_ne (by omega)
-  have hS32 : (m₃.seq == m₂.seq) = false := beq_false_of_ne (by omega)
-  have hM2NeM1 : (m₂ == m₁) = false := beq_false_of_ne (fun h => by rw [h] at hSeq12; omega)
-  have hInit1 : acceptManifest none m₁ = true := by simp [acceptManifest, h1Wf]
-  have hEarlierRes : resolveFromTrusted [m₁, m₂] = some m₂ := by
-    have hM12 : maxCompactorEpoch [m₁, m₂] = m₁.compactorEpoch := by
-      simp [maxCompactorEpoch, ← hEp12]
-    rw [resolveFromTrusted_step (firstTop := m₁) (restTop := [m₂]) rfl
-      (by simp [hM12, ← hEp12, sortManifestsBySeq, insertManifestBySeq, hSeq12])]
-    simp [hM12, ← hEp12, foldAccept, hInit1, hChain12]
-  have hTrusted : ([m₁, m₂, m₃].filter fun m =>
-      decide (m.storeId = expectedStoreId) && decide (m.domain = domain) && m.wellFormed && isTrusted m) =
-      [m₁, m₂, m₃] := by
-    simp [h1Store, h1Dom, h1Wf, h1Trust, h2Store, h2Dom, h2Wf, h2Trust, h3Store, h3Dom, h3Wf, h3Trust]
-  have hNoEq : hasSeqEquivocation [m₁, m₂, m₃] = false := by
-    simp [hasSeqEquivocation, hS12, hS21, hS13, hS31, hS23, hS32]
-  have hMaxEp : maxCompactorEpoch [m₁, m₂, m₃] = m₃.compactorEpoch := by
-    simp only [maxCompactorEpoch, List.foldl_cons, List.foldl_nil]
-    omega
-  have hStep : resolveFromTrusted [m₁, m₂, m₃] = none := by
-    rw [resolveFromTrusted_step (firstTop := m₃) (restTop := []) rfl
-      (by simp [hMaxEp, hEp1Ne, hEp2Ne, sortManifestsBySeq, insertManifestBySeq])]
-    simp [hMaxEp, hEpLt, hEp2Lt, hLinkStale, hS21, hSeq13, hSeq23, hEarlierRes, hM2NeM1]
-  unfold resolveLatestManifest
-  dsimp only
-  rw [hTrusted, hNoEq]
-  exact hStep
-
-/-- **Hidden Lower-Epoch Fork Rejected (P0-2):**
-If an earlier-epoch fork manifest `m₂` sits between `m₁` and `m₃`
-(`m₁.seq < m₂.seq < m₃.seq`, `acceptManifest (some m₁) m₂ = false`) and a
-higher-epoch manifest `m₃` links to `m₃.prevSeq = m₁.seq`, `earlier` still
-includes `m₂`, `resolveFromTrusted [m₁, m₂] = none`, and `resolveLatestManifest`
-fails closed (`none`) instead of silently hiding the fork! -/
-theorem resolveLatestManifest_rejects_hidden_lower_epoch_fork {expectedStoreId : Bytes}
-    {domain : Domain} {isTrusted : Manifest → Bool} {m₁ m₂ m₃ : Manifest}
-    (h1Store : m₁.storeId = expectedStoreId) (h1Dom : m₁.domain = domain)
-    (h1Wf : m₁.wellFormed = true) (h1Trust : isTrusted m₁ = true)
-    (h2Store : m₂.storeId = expectedStoreId) (h2Dom : m₂.domain = domain)
-    (h2Wf : m₂.wellFormed = true) (h2Trust : isTrusted m₂ = true)
-    (h3Store : m₃.storeId = expectedStoreId) (h3Dom : m₃.domain = domain)
-    (h3Wf : m₃.wellFormed = true) (h3Trust : isTrusted m₃ = true)
-    (hEp12 : m₁.compactorEpoch = m₂.compactorEpoch)
-    (hEpLt : m₁.compactorEpoch < m₃.compactorEpoch)
-    (hSeq12 : m₁.seq < m₂.seq) (hSeq23 : m₂.seq < m₃.seq)
-    (hLinkStale : m₃.prevSeq = m₁.seq)
-    (hFork12 : acceptManifest (some m₁) m₂ = false) :
-    resolveLatestManifest expectedStoreId domain isTrusted none [m₁, m₂, m₃] = none := by
-  have hSeq13 : m₁.seq < m₃.seq := by omega
-  have hEp2Lt : m₂.compactorEpoch < m₃.compactorEpoch := by omega
-  have hEp1Ne : (m₁.compactorEpoch == m₃.compactorEpoch) = false := beq_false_of_ne (by omega)
-  have hEp2Ne : (m₂.compactorEpoch == m₃.compactorEpoch) = false := beq_false_of_ne (by omega)
-  have hS12 : (m₁.seq == m₂.seq) = false := beq_false_of_ne (by omega)
-  have hS21 : (m₂.seq == m₁.seq) = false := beq_false_of_ne (by omega)
-  have hS13 : (m₁.seq == m₃.seq) = false := beq_false_of_ne (by omega)
-  have hS31 : (m₃.seq == m₁.seq) = false := beq_false_of_ne (by omega)
-  have hS23 : (m₂.seq == m₃.seq) = false := beq_false_of_ne (by omega)
-  have hS32 : (m₃.seq == m₂.seq) = false := beq_false_of_ne (by omega)
-  have hInit1 : acceptManifest none m₁ = true := by simp [acceptManifest, h1Wf]
-  have hEarlierRes : resolveFromTrusted [m₁, m₂] = none := by
-    have hM12 : maxCompactorEpoch [m₁, m₂] = m₁.compactorEpoch := by
-      simp [maxCompactorEpoch, ← hEp12]
-    rw [resolveFromTrusted_step (firstTop := m₁) (restTop := [m₂]) rfl
-      (by simp [hM12, ← hEp12, sortManifestsBySeq, insertManifestBySeq, hSeq12])]
-    simp [hM12, ← hEp12, foldAccept, hInit1, hFork12]
-  have hTrusted : ([m₁, m₂, m₃].filter fun m =>
-      decide (m.storeId = expectedStoreId) && decide (m.domain = domain) && m.wellFormed && isTrusted m) =
-      [m₁, m₂, m₃] := by
-    simp [h1Store, h1Dom, h1Wf, h1Trust, h2Store, h2Dom, h2Wf, h2Trust, h3Store, h3Dom, h3Wf, h3Trust]
-  have hNoEq : hasSeqEquivocation [m₁, m₂, m₃] = false := by
-    simp [hasSeqEquivocation, hS12, hS21, hS13, hS31, hS23, hS32]
-  have hMaxEp : maxCompactorEpoch [m₁, m₂, m₃] = m₃.compactorEpoch := by
-    simp only [maxCompactorEpoch, List.foldl_cons, List.foldl_nil]
-    omega
-  have hStep : resolveFromTrusted [m₁, m₂, m₃] = none := by
-    rw [resolveFromTrusted_step (firstTop := m₃) (restTop := []) rfl
-      (by simp [hMaxEp, hEp1Ne, hEp2Ne, sortManifestsBySeq, insertManifestBySeq])]
-    simp [hMaxEp, hEpLt, hEp2Lt, hLinkStale, hS21, hSeq13, hSeq23, hEarlierRes]
-  unfold resolveLatestManifest
-  dsimp only
-  rw [hTrusted, hNoEq]
-  exact hStep
-
-/-- **Cross-Epoch Watermark / `walHash` / `prevManifestHash` Rollback Rejected:**
+/-- **Cross-Epoch Watermark / `walHash` Rollback Rejected:**
 If earlier-epoch manifest `prev` (`prev.compactorEpoch < next.compactorEpoch`,
-`next.prevSeq = prev.seq`) is followed by a new-epoch manifest `next` that
-violates `acceptManifest (some prev) next` (e.g., regresses a writer's watermark
-`seq`, flips `walHash` at equal `seq`, or carries a forged `prevManifestHash ≠
-manifestHash prev`), `resolveLatestManifest` fails closed (`none`)! -/
-theorem resolveLatestManifest_no_cross_epoch_rollback {expectedStoreId : Bytes} {domain : Domain}
+`next.prevSeq = prev.seq`, `next.prevManifestHash = manifestHash prev`) is
+followed by a new-epoch manifest `next` that violates `acceptManifest (some prev) next`
+(e.g., regresses a writer's watermark `seq` or flips `walHash` at equal `seq`),
+`resolveLatestManifest` fails closed (`none`)! -/
+theorem resolveLatestManifest_no_cross_epoch_rollback {expectedCatalogId : Bytes} {domain : Domain}
     {isTrusted : Manifest → Bool} {prev next : Manifest}
-    (hpStore : prev.storeId = expectedStoreId) (hpDom : prev.domain = domain)
+    (hpStore : prev.catalogId = expectedCatalogId) (hpDom : prev.domain = domain)
     (hpWf : prev.wellFormed = true) (hpTrust : isTrusted prev = true)
-    (hnStore : next.storeId = expectedStoreId) (hnDom : next.domain = domain)
+    (hnStore : next.catalogId = expectedCatalogId) (hnDom : next.domain = domain)
     (hnWf : next.wellFormed = true) (hnTrust : isTrusted next = true)
     (hEpLt : prev.compactorEpoch < next.compactorEpoch)
     (hPrevLink : next.prevSeq = prev.seq)
+    (hPrevHash : next.prevManifestHash = manifestHash prev)
     (hReject : acceptManifest (some prev) next = false) :
-    resolveLatestManifest expectedStoreId domain isTrusted none [prev, next] = none := by
-  have hSeqLt : prev.seq < next.seq := by
-    have := manifestWellFormed_prevSeq_lt hnWf; omega
+    resolveLatestManifest expectedCatalogId domain isTrusted none [prev, next] = none := by
   have hMax : max prev.compactorEpoch next.compactorEpoch = next.compactorEpoch := by omega
   have hEpNe : (prev.compactorEpoch == next.compactorEpoch) = false := beq_false_of_ne (by omega)
-  have hS12 : (prev.seq == next.seq) = false := beq_false_of_ne (by omega)
-  have hS21 : (next.seq == prev.seq) = false := beq_false_of_ne (by omega)
-  have hInitP : acceptManifest none prev = true := by simp [acceptManifest, hpWf]
-  have hEarlierRes : resolveFromTrusted [prev] = some prev := by
-    have hMp : maxCompactorEpoch [prev] = prev.compactorEpoch := by simp [maxCompactorEpoch]
-    rw [resolveFromTrusted_step (firstTop := prev) (restTop := []) rfl
-      (by simp [hMp, sortManifestsBySeq, insertManifestBySeq])]
-    simp [hMp, foldAccept, hInitP]
   have hTrusted : ([prev, next].filter fun m =>
-      decide (m.storeId = expectedStoreId) && decide (m.domain = domain) && m.wellFormed && isTrusted m) =
+      decide (m.catalogId = expectedCatalogId) && decide (m.domain = domain) && m.wellFormed && isTrusted m) =
       [prev, next] := by
     simp [hpStore, hpDom, hpWf, hpTrust, hnStore, hnDom, hnWf, hnTrust]
-  have hNoEq : hasSeqEquivocation [prev, next] = false := by
-    simp [hasSeqEquivocation, hS12, hS21]
   have hMaxEp : maxCompactorEpoch [prev, next] = next.compactorEpoch := by
     simp [maxCompactorEpoch, hMax]
-  have hStep : resolveFromTrusted [prev, next] = none := by
-    rw [resolveFromTrusted_step (firstTop := next) (restTop := []) rfl
-      (by simp [hMaxEp, hEpNe, sortManifestsBySeq, insertManifestBySeq])]
-    simp [hMaxEp, hEpLt, hPrevLink, hSeqLt, hEarlierRes, foldAccept, hReject]
   unfold resolveLatestManifest
   dsimp only
-  rw [hTrusted, hNoEq]
-  exact hStep
+  rw [hTrusted]
+  unfold resolveFromTrusted
+  simp [hMaxEp, hEpNe, hEpLt, hPrevLink, hPrevHash, hasSeqEquivocation, sortManifestsBySeq,
+    insertManifestBySeq, foldAccept, hReject]
 
 /-- **Same-Epoch Fork Fails Closed (No Skipping Forked Manifests):**
 If `m₁`, `m₂`, `m₃` are trusted manifests in the SAME `compactorEpoch` with
 `m₁.seq < m₂.seq < m₃.seq` and `m₂` violates `acceptManifest (some m₁) m₂`
 (e.g., regresses a watermark, flips `walHash`, or breaks `prevSeq`/`prevManifestHash`),
 `resolveLatestManifest` returns `none` — it NEVER skips `m₂` to accept `m₃`! -/
-theorem resolveLatestManifest_fails_closed_on_same_epoch_fork {expectedStoreId : Bytes}
+theorem resolveLatestManifest_fails_closed_on_same_epoch_fork {expectedCatalogId : Bytes}
     {domain : Domain} {isTrusted : Manifest → Bool} {m₁ m₂ m₃ : Manifest}
-    (h1Store : m₁.storeId = expectedStoreId) (h1Dom : m₁.domain = domain)
+    (h1Store : m₁.catalogId = expectedCatalogId) (h1Dom : m₁.domain = domain)
     (h1Wf : m₁.wellFormed = true) (h1Trust : isTrusted m₁ = true)
-    (h2Store : m₂.storeId = expectedStoreId) (h2Dom : m₂.domain = domain)
+    (h2Store : m₂.catalogId = expectedCatalogId) (h2Dom : m₂.domain = domain)
     (h2Wf : m₂.wellFormed = true) (h2Trust : isTrusted m₂ = true)
-    (h3Store : m₃.storeId = expectedStoreId) (h3Dom : m₃.domain = domain)
+    (h3Store : m₃.catalogId = expectedCatalogId) (h3Dom : m₃.domain = domain)
     (h3Wf : m₃.wellFormed = true) (h3Trust : isTrusted m₃ = true)
     (hEp12 : m₁.compactorEpoch = m₂.compactorEpoch)
     (hEp23 : m₂.compactorEpoch = m₃.compactorEpoch)
     (hSeq12 : m₁.seq < m₂.seq) (hSeq23 : m₂.seq < m₃.seq)
     (hFork : acceptManifest (some m₁) m₂ = false) :
-    resolveLatestManifest expectedStoreId domain isTrusted none [m₁, m₂, m₃] = none := by
+    resolveLatestManifest expectedCatalogId domain isTrusted none [m₁, m₂, m₃] = none := by
   have hS12 : (m₁.seq == m₂.seq) = false := beq_false_of_ne (by omega)
   have hS21 : (m₂.seq == m₁.seq) = false := beq_false_of_ne (by omega)
   have hS13 : (m₁.seq == m₃.seq) = false := beq_false_of_ne (by omega)
@@ -873,76 +594,62 @@ theorem resolveLatestManifest_fails_closed_on_same_epoch_fork {expectedStoreId :
   have hSorted : sortManifestsBySeq [m₁, m₂, m₃] = [m₁, m₂, m₃] := by
     simp [sortManifestsBySeq, insertManifestBySeq, hSeq12, hSeq23]
   have hTrusted : ([m₁, m₂, m₃].filter fun m =>
-      decide (m.storeId = expectedStoreId) && decide (m.domain = domain) && m.wellFormed && isTrusted m) =
+      decide (m.catalogId = expectedCatalogId) && decide (m.domain = domain) && m.wellFormed && isTrusted m) =
       [m₁, m₂, m₃] := by
     simp [h1Store, h1Dom, h1Wf, h1Trust, h2Store, h2Dom, h2Wf, h2Trust, h3Store, h3Dom, h3Wf, h3Trust]
-  have hNoEq : hasSeqEquivocation [m₁, m₂, m₃] = false := by
-    simp [hasSeqEquivocation, hS12, hS21, hS13, hS31, hS23, hS32]
   have hMaxEp : maxCompactorEpoch [m₁, m₂, m₃] = m₁.compactorEpoch := by
     simp [maxCompactorEpoch, ← hEp23, ← hEp12]
-  have hStep : resolveFromTrusted [m₁, m₂, m₃] = none := by
-    rw [resolveFromTrusted_step (firstTop := m₁) (restTop := [m₂, m₃]) rfl
-      (by simp [hMaxEp, ← hEp23, ← hEp12, hSorted])]
-    simp [hMaxEp, ← hEp23, ← hEp12, foldAccept, hInit1, hFork]
   unfold resolveLatestManifest
   dsimp only
-  rw [hTrusted, hNoEq]
-  exact hStep
+  rw [hTrusted]
+  unfold resolveFromTrusted
+  simp [hMaxEp, ← hEp23, ← hEp12, hasSeqEquivocation, hS12, hS21, hS13, hS31, hS23, hS32,
+    hSorted, foldAccept, hInit1, hFork]
 
 /-- A stale `_latest` hint is superseded by a valid, trusted, chain-linked
 successor manifest discovered via `LIST manifests/`. -/
-theorem resolveLatest_beats_stale_hint {expectedStoreId : Bytes} {domain : Domain}
+theorem resolveLatest_beats_stale_hint {expectedCatalogId : Bytes} {domain : Domain}
     {isTrusted : Manifest → Bool} {hint newer : Manifest}
-    (hhStore : hint.storeId = expectedStoreId) (hhDom : hint.domain = domain)
+    (hhStore : hint.catalogId = expectedCatalogId) (hhDom : hint.domain = domain)
     (hhWf : hint.wellFormed = true) (hhTrust : isTrusted hint = true)
-    (hnStore : newer.storeId = expectedStoreId) (hnDom : newer.domain = domain)
+    (hnStore : newer.catalogId = expectedCatalogId) (hnDom : newer.domain = domain)
     (hnWf : newer.wellFormed = true) (hnTrust : isTrusted newer = true)
     (hAccept : acceptManifest (some hint) newer = true) :
-    resolveLatestManifest expectedStoreId domain isTrusted (some hint) [newer] = some newer := by
+    resolveLatestManifest expectedCatalogId domain isTrusted (some hint) [newer] = some newer := by
   have hParts : hint.seq < newer.seq ∧ newer.prevSeq = hint.seq ∧
+      newer.prevManifestHash = manifestHash hint ∧
       hint.compactorEpoch ≤ newer.compactorEpoch := by
     simp only [acceptManifest, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hAccept
-    exact ⟨hAccept.2.1.1.1.1.2, hAccept.2.1.1.1.2, hAccept.2.1.2⟩
+    exact ⟨hAccept.2.1.1.1.1.2, hAccept.2.1.1.1.2, hAccept.2.1.1.2, hAccept.2.1.2⟩
   have hMax : max hint.compactorEpoch newer.compactorEpoch = newer.compactorEpoch := by omega
   have hInitH : acceptManifest none hint = true := by simp [acceptManifest, hhWf]
   have hSeqNe1 : (hint.seq == newer.seq) = false := beq_false_of_ne (by omega)
   have hSeqNe2 : (newer.seq == hint.seq) = false := beq_false_of_ne (by omega)
   have hTrusted : ([hint, newer].filter fun m =>
-      decide (m.storeId = expectedStoreId) && decide (m.domain = domain) && m.wellFormed && isTrusted m) =
+      decide (m.catalogId = expectedCatalogId) && decide (m.domain = domain) && m.wellFormed && isTrusted m) =
       [hint, newer] := by
     simp [hhStore, hhDom, hhWf, hhTrust, hnStore, hnDom, hnWf, hnTrust]
-  have hNoEq : hasSeqEquivocation [hint, newer] = false := by
-    simp [hasSeqEquivocation, hSeqNe1, hSeqNe2]
   have hMaxEp : maxCompactorEpoch [hint, newer] = newer.compactorEpoch := by
     simp [maxCompactorEpoch, hMax]
-  have hStep : resolveFromTrusted [hint, newer] = some newer := by
-    by_cases hSameEp : hint.compactorEpoch = newer.compactorEpoch
-    · rw [resolveFromTrusted_step (firstTop := hint) (restTop := [newer]) rfl
-        (by simp [hMaxEp, hSameEp, sortManifestsBySeq, insertManifestBySeq, hParts.1])]
-      simp [hMaxEp, hSameEp, foldAccept, hInitH, hAccept]
-    · have hEpLt : hint.compactorEpoch < newer.compactorEpoch := by omega
-      have hNe : (hint.compactorEpoch == newer.compactorEpoch) = false := beq_false_of_ne hSameEp
-      have hEarlierRes : resolveFromTrusted [hint] = some hint := by
-        have hMh : maxCompactorEpoch [hint] = hint.compactorEpoch := by simp [maxCompactorEpoch]
-        rw [resolveFromTrusted_step (firstTop := hint) (restTop := []) rfl
-          (by simp [hMh, sortManifestsBySeq, insertManifestBySeq])]
-        simp [hMh, foldAccept, hInitH]
-      rw [resolveFromTrusted_step (firstTop := newer) (restTop := []) rfl
-        (by simp [hMaxEp, hNe, sortManifestsBySeq, insertManifestBySeq])]
-      simp [hMaxEp, hEpLt, hParts.2.1, hParts.1, hEarlierRes, foldAccept, hAccept]
   unfold resolveLatestManifest
   dsimp only
-  rw [hTrusted, hNoEq]
-  exact hStep
+  rw [hTrusted]
+  unfold resolveFromTrusted
+  by_cases hSameEp : hint.compactorEpoch = newer.compactorEpoch
+  · simp [hMaxEp, hSameEp, hasSeqEquivocation, hSeqNe1, hSeqNe2, sortManifestsBySeq,
+      insertManifestBySeq, hParts.1, foldAccept, hInitH, hAccept]
+  · have hEpLt : hint.compactorEpoch < newer.compactorEpoch := by omega
+    have hNe : (hint.compactorEpoch == newer.compactorEpoch) = false := beq_false_of_ne hSameEp
+    simp [hMaxEp, hNe, hEpLt, hParts.2.1, hParts.2.2.1, hasSeqEquivocation, sortManifestsBySeq,
+      insertManifestBySeq, foldAccept, hAccept]
 
 /-- Cross-store manifest replay is rejected: manifests carrying a foreign
-`storeId ≠ expectedStoreId` are filtered out before resolution. -/
-theorem resolveLatest_rejects_foreign_store {expectedStoreId : Bytes} {domain : Domain}
+`catalogId ≠ expectedCatalogId` are filtered out before resolution. -/
+theorem resolveLatest_rejects_foreign_store {expectedCatalogId : Bytes} {domain : Domain}
     {isTrusted : Manifest → Bool} {m : Manifest}
-    (wrongStore : m.storeId ≠ expectedStoreId) :
-    resolveLatestManifest expectedStoreId domain isTrusted (some m) [] = none := by
-  have hNil : resolveFromTrusted [] = none := by rw [resolveFromTrusted]; rfl
-  simp [resolveLatestManifest, wrongStore, hasSeqEquivocation, hNil]
+    (wrongStore : m.catalogId ≠ expectedCatalogId) :
+    resolveLatestManifest expectedCatalogId domain isTrusted (some m) [] = none := by
+  simp [resolveLatestManifest, resolveFromTrusted, wrongStore]
 
 /-! ## Concrete Bitset Bloom Filter & External Content-Addressed Hotcache -/
 
@@ -1101,63 +808,80 @@ def shardDomain : Bytes := ascii "terrane-shard-v1"
 
 theorem shardDomain_no_zero : (0 : UInt8) ∉ shardDomain := by decide
 
+/-- Exact preimage bytes hashed for an external multimap shard digest. -/
+def shardPreimage (rs : List Record) : Bytes :=
+  shardDomain ++ 0x00 :: Cbor.encode (shardLayout.toValue rs)
+
+/-- Content-addressed digest of an external multimap shard (`List Record`) under
+an arbitrary byte-string hash `h`. -/
+def shardDigestWith (h : Bytes → Bytes) (rs : List Record) : Digest :=
+  ⟨h (shardPreimage rs)⟩
+
 /-- Content-addressed BLAKE3 digest of an external multimap shard (`List Record`). -/
 def shardDigest (rs : List Record) : Digest :=
-  ⟨Blake3.hash256 (shardDomain ++ 0x00 :: Cbor.encode (shardLayout.toValue rs))⟩
+  shardDigestWith Blake3.hash256 rs
 
-/-- **Constructive Collision Extractor for `shardDigest`:**
-Two `isValid` shards with equal `shardDigest` are either IDENTICAL or
-constructively exhibit a `Blake3Collision` — an attacker cannot substitute a
-forged shard under an authenticated `ZoneShardMeta.nodeId` without breaking
-BLAKE3! -/
-theorem shardDigest_injective_of_isValid {a b : List Record}
-    (va : isValid a = true) (vb : isValid b = true)
-    (same : shardDigest a = shardDigest b) : a = b ∨ Blake3Collision := by
+/-- **Non-Vacuous Injectivity for `shardDigestWith`:**
+Under any injective byte-string hash `h` (`Blake3.HashInjective h`), two
+`isValid` shards with equal `shardDigestWith h` are IDENTICAL — an attacker
+cannot substitute a forged shard under an authenticated `ZoneShardMeta.nodeId`! -/
+theorem shardDigestWith_injective_of_isValid {h : Bytes → Bytes} (hinj : Blake3.HashInjective h)
+    {a b : List Record} (va : isValid a = true) (vb : isValid b = true)
+    (same : shardDigestWith h a = shardDigestWith h b) : a = b := by
   have ⟨haLen, haRecs⟩ := isValid_iff.mp va
   have ⟨hbLen, hbRecs⟩ := isValid_iff.mp vb
-  rcases Blake3.eq_or_collision (Digest.mk.inj same) with hPre | hColl
-  · obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective shardDomain_no_zero shardDomain_no_zero hPre
-    have hWf : ∀ {xs : List Record}, xs.length < Cbor.limit → (∀ r ∈ xs, recordLayout.Valid r) →
-        (shardLayout.toValue xs).wellFormed = true := by
-      intro xs hLen hRs
-      have hItems : ∀ (ys : List Record), (∀ r ∈ ys, (recordLayout.toValue r).wellFormed = true) →
-          Cbor.wellFormedItems (ys.map recordLayout.toValue) = true := by
-        intro ys
-        induction ys with
-        | nil => intro _; rfl
-        | cons hd tl ih =>
-          intro hAll
-          simp only [List.map_cons, Cbor.wellFormedItems, hAll hd List.mem_cons_self, Bool.true_and]
-          exact ih fun r hr => hAll r (List.mem_cons_of_mem _ hr)
-      simp only [shardLayout, Cbor.Value.wellFormed, List.length_map, Bool.and_eq_true,
-        decide_eq_true_eq]
-      exact ⟨hLen, hItems xs fun r hr => (hRs r hr).1⟩
-    have hVal := Cbor.encode_injective (hWf haLen haRecs) (hWf hbLen hbRecs) hEnc
-    have hMapInj : ∀ {xs ys : List Record},
-        (∀ r ∈ xs, recordLayout.Valid r) → (∀ r ∈ ys, recordLayout.Valid r) →
-        xs.map recordLayout.toValue = ys.map recordLayout.toValue → xs = ys := by
-      intro xs
-      induction xs with
-      | nil =>
-        intro ys _ _ h; cases ys with
-        | nil => rfl
-        | cons _ _ => cases h
-      | cons x xs ih =>
-        intro ys vx vy h
-        cases ys with
-        | nil => cases h
-        | cons y ys =>
-          simp only [List.map_cons, List.cons.injEq] at h
-          have hX := (vx x List.mem_cons_self).2
-          have hY := (vy y List.mem_cons_self).2
-          rw [h.1, hY] at hX
-          have hEq : x = y := Option.some.inj hX.symm
-          subst hEq
-          exact congrArg (x :: ·) (ih
-            (fun r hr => vx r (List.mem_cons_of_mem _ hr))
-            (fun r hr => vy r (List.mem_cons_of_mem _ hr)) h.2)
-    exact .inl (hMapInj haRecs hbRecs (Cbor.Value.array.inj hVal))
-  · exact .inr hColl
+  have hPre : shardPreimage a = shardPreimage b := hinj (Digest.mk.inj same)
+  obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective shardDomain_no_zero shardDomain_no_zero hPre
+  have hWf : ∀ {xs : List Record}, xs.length < Cbor.limit → (∀ r ∈ xs, recordLayout.Valid r) →
+      (shardLayout.toValue xs).wellFormed = true := by
+    intro xs hLen hRs
+    have hItems : ∀ (ys : List Record), (∀ r ∈ ys, (recordLayout.toValue r).wellFormed = true) →
+        Cbor.wellFormedItems (ys.map recordLayout.toValue) = true := by
+      intro ys
+      induction ys with
+      | nil => intro _; rfl
+      | cons hd tl ih =>
+        intro hAll
+        simp only [List.map_cons, Cbor.wellFormedItems, hAll hd List.mem_cons_self, Bool.true_and]
+        exact ih fun r hr => hAll r (List.mem_cons_of_mem _ hr)
+    simp only [shardLayout, Cbor.Value.wellFormed, List.length_map, Bool.and_eq_true,
+      decide_eq_true_eq]
+    exact ⟨hLen, hItems xs fun r hr => (hRs r hr).1⟩
+  have hVal := Cbor.encode_injective (hWf haLen haRecs) (hWf hbLen hbRecs) hEnc
+  have hMapInj : ∀ {xs ys : List Record},
+      (∀ r ∈ xs, recordLayout.Valid r) → (∀ r ∈ ys, recordLayout.Valid r) →
+      xs.map recordLayout.toValue = ys.map recordLayout.toValue → xs = ys := by
+    intro xs
+    induction xs with
+    | nil =>
+      intro ys _ _ h; cases ys with
+      | nil => rfl
+      | cons _ _ => cases h
+    | cons x xs ih =>
+      intro ys vx vy h
+      cases ys with
+      | nil => cases h
+      | cons y ys =>
+        simp only [List.map_cons, List.cons.injEq] at h
+        have hX := (vx x List.mem_cons_self).2
+        have hY := (vy y List.mem_cons_self).2
+        rw [h.1, hY] at hX
+        have hEq : x = y := Option.some.inj hX.symm
+        subst hEq
+        exact congrArg (x :: ·) (ih
+          (fun r hr => vx r (List.mem_cons_of_mem _ hr))
+          (fun r hr => vy r (List.mem_cons_of_mem _ hr)) h.2)
+  exact hMapInj haRecs hbRecs (Cbor.Value.array.inj hVal)
+
+/-- Exact-preimage collision corollary for concrete BLAKE3 `shardDigest`. -/
+theorem shardDigest_eq_or_collides {a b : List Record}
+    (va : isValid a = true) (vb : isValid b = true)
+    (same : shardDigest a = shardDigest b) :
+    a = b ∨ Blake3.Collides Blake3.hash256 (shardPreimage a) (shardPreimage b) := by
+  by_cases hPre : shardPreimage a = shardPreimage b
+  · exact .inl (shardDigestWith_injective_of_isValid Blake3.hashInjective_id va vb
+      (congrArg Digest.mk hPre))
+  · exact .inr ⟨hPre, Digest.mk.inj same⟩
 
 /-- Compact zone-map metadata stored inside `Hotcache`: carries ONLY
 `(minKey, maxKey, nodeId)` — NO inline copy of the shard's records! -/
@@ -1440,24 +1164,41 @@ def hotcacheDomain : Bytes := ascii "terrane-hotcache-v1"
 
 theorem hotcacheDomain_no_zero : (0 : UInt8) ∉ hotcacheDomain := by decide
 
+/-- Exact preimage bytes hashed for a canonical `Hotcache` digest. -/
+def hotcachePreimage (hc : Hotcache) : Bytes :=
+  hotcacheDomain ++ 0x00 :: encodeHotcache hc
+
+/-- Canonical digest of a `Hotcache` under an arbitrary byte-string hash `h`. -/
+def hotcacheDigestWith (h : Bytes → Bytes) (hc : Hotcache) : Digest :=
+  ⟨h (hotcachePreimage hc)⟩
+
 /-- Canonical BLAKE3 digest of a `Hotcache` (committed in `Manifest.hotcacheHash`
 to prevent untrusted buckets/MitM from substituting a forged all-false Bloom
 filter!). -/
 def hotcacheDigest (hc : Hotcache) : Digest :=
-  ⟨Blake3.hash256 (hotcacheDomain ++ 0x00 :: encodeHotcache hc)⟩
+  hotcacheDigestWith Blake3.hash256 hc
 
-/-- **Constructive Collision Extractor for `hotcacheDigest`:**
-Any two wire-valid `Hotcache`s (`hotcacheLayout.Valid`) with equal
-`hotcacheDigest` are either identical or constructively exhibit a
-`Blake3Collision`! -/
-theorem hotcacheDigest_injective_of_valid {a b : Hotcache}
+/-- **Non-Vacuous Injectivity for `hotcacheDigestWith`:**
+Under any injective byte-string hash `h` (`Blake3.HashInjective h`), any two
+wire-valid `Hotcache`s (`hotcacheLayout.Valid`) with equal `hotcacheDigestWith h`
+are identical! -/
+theorem hotcacheDigestWith_injective_of_valid {h : Bytes → Bytes} (hinj : Blake3.HashInjective h)
+    {a b : Hotcache} (va : hotcacheLayout.Valid a) (vb : hotcacheLayout.Valid b)
+    (same : hotcacheDigestWith h a = hotcacheDigestWith h b) : a = b := by
+  have hPre : hotcachePreimage a = hotcachePreimage b := hinj (Digest.mk.inj same)
+  obtain ⟨_, hEnc⟩ :=
+    Ident.zero_terminated_injective hotcacheDomain_no_zero hotcacheDomain_no_zero hPre
+  exact hotcacheLayout.encode_injective va vb hEnc
+
+/-- Exact-preimage collision corollary for concrete BLAKE3 `hotcacheDigest`. -/
+theorem hotcacheDigest_eq_or_collides {a b : Hotcache}
     (va : hotcacheLayout.Valid a) (vb : hotcacheLayout.Valid b)
-    (same : hotcacheDigest a = hotcacheDigest b) : a = b ∨ Blake3Collision := by
-  rcases Blake3.eq_or_collision (Digest.mk.inj same) with hPre | hColl
-  · obtain ⟨_, hEnc⟩ :=
-      Ident.zero_terminated_injective hotcacheDomain_no_zero hotcacheDomain_no_zero hPre
-    exact .inl (hotcacheLayout.encode_injective va vb hEnc)
-  · exact .inr hColl
+    (same : hotcacheDigest a = hotcacheDigest b) :
+    a = b ∨ Blake3.Collides Blake3.hash256 (hotcachePreimage a) (hotcachePreimage b) := by
+  by_cases hPre : hotcachePreimage a = hotcachePreimage b
+  · exact .inl (hotcacheDigestWith_injective_of_valid Blake3.hashInjective_id va vb
+      (congrArg Digest.mk hPre))
+  · exact .inr ⟨hPre, Digest.mk.inj same⟩
 
 /-- Whether a `ZoneShardMeta` has non-inverted interval bounds (`minKey ≤ maxKey`)
 and a 32-byte shard digest. -/
@@ -1827,7 +1568,7 @@ private theorem makeZoneShardPair_endpoints {chunk : List Record} {z : ZoneShard
     simp only [ZoneShardMeta.contains, Bool.and_eq_true, decide_eq_true_eq] at hCov
     refine ⟨⟨rMin, hrMin, hEqMin⟩, hMax, ?_⟩
     simp only [ZoneShardMeta.wellFormed, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq,
-      shardDigest, Blake3.hash256_length]
+      shardDigest, shardDigestWith, Blake3.hash256_length]
     exact ⟨by rw [← hEqMin]; exact hCov.2, trivial⟩
 
 private theorem pairwise_flatten_cross {α : Type} {R : α → α → Prop} {xs : List α}
@@ -1939,13 +1680,14 @@ def ManifestHotcacheAuthentic (manifest : Manifest) (l1 : Multimap)
 /-- **No Forged Hotcache Under Snapshot Authenticity:**
 Under `ManifestHotcacheAuthentic`, ANY `hc'` that passes
 `hotcacheLookup manifest hc' fetchShard ns key = some res` is either identical
-to the authentic `hc` or constructively exhibits a `Blake3Collision`! -/
+to the authentic `hc` or yields an explicit BLAKE3 collision between the exact
+wire preimages `hotcachePreimage hc'` and `hotcachePreimage hc`! -/
 theorem hotcacheLookup_no_forged_hotcache {manifest : Manifest} {l1 : Multimap} {hc hc' : Hotcache}
     {externalShards : List (Digest × List Record)} {bloomBits shardSize : Nat}
     (auth : ManifestHotcacheAuthentic manifest l1 hc externalShards bloomBits shardSize)
     {fetchShard : Digest → Option (List Record)} {ns key : Bytes} {res : List Record}
     (ok : hotcacheLookup manifest hc' fetchShard ns key = some res) :
-    hc' = hc ∨ Blake3Collision := by
+    hc' = hc ∨ Blake3.Collides Blake3.hash256 (hotcachePreimage hc') (hotcachePreimage hc) := by
   unfold hotcacheLookup at ok
   split at ok
   · cases ok
@@ -1956,7 +1698,7 @@ theorem hotcacheLookup_no_forged_hotcache {manifest : Manifest} {l1 : Multimap} 
       hNotBad.1.1.1.2.trans auth.2.2.2.2.2.2.2.symm
     have hWf' : hotcacheLayout.Valid hc' :=
       ((hotcacheWellFormed_iff hc').mp hNotBad.1.1.2).1
-    exact hotcacheDigest_injective_of_valid hWf' auth.2.2.2.2.2.2.1 hDigEq
+    exact hotcacheDigest_eq_or_collides hWf' auth.2.2.2.2.2.2.1 hDigEq
 
 /-- **Non-Tautological External Content-Addressed Hotcache Equivalence:**
 For ANY canonical, valid multimap `m`, ANY `bloomBits > 0`, ANY `shardSize`,
@@ -2351,7 +2093,7 @@ inductive CompactorOp where
   | writeSnapshot (domain : Domain) (seq : Nat) (payload : Bytes)
   | createTimestamp (domain : Domain) (payload : Bytes)
   | refreshTimestamp (domain : Domain) (tag : Nat) (payload : Bytes)
-  | commitManifest (domain : Domain) (seq : Nat) (payload : Bytes)
+  | commitManifest (domain : Domain) (epoch seq : Nat) (payload : Bytes)
   | createLatestHint (domain : Domain) (payload : Bytes)
   | updateLatestHint (domain : Domain) (tag : Nat) (payload : Bytes)
   | createLease (domain : Domain) (payload : Bytes)
@@ -2369,7 +2111,7 @@ def CompactorOp.toRequest : CompactorOp → Store.Request Bytes Bytes
   | .writeSnapshot d seq p => .create (CatalogKey.snapshot d seq).render p
   | .createTimestamp d p => .create (CatalogKey.timestamp d).render p
   | .refreshTimestamp d tag p => .swap (CatalogKey.timestamp d).render tag p
-  | .commitManifest d seq p => .create (manifestKey d seq) p
+  | .commitManifest d epoch seq p => .create (manifestKey d epoch seq) p
   | .createLatestHint d p => .create (latestHintKey d) p
   | .updateLatestHint d tag p => .swap (latestHintKey d) tag p
   | .createLease d p => .create (compactLeaseKey d) p
@@ -2385,7 +2127,7 @@ def CompactorOp.writeDomain? : CompactorOp → Option Domain
   | .writeImmutablePack d _ _ _ | .writeImmutablePackIndex d _ _ _
   | .writeHotcache d _ _ | .writeShard d _ _ | .writePackDir d _ _
   | .writeSnapshot d _ _ | .createTimestamp d _ | .refreshTimestamp d _ _
-  | .commitManifest d _ _ | .createLatestHint d _ | .updateLatestHint d _ _
+  | .commitManifest d _ _ _ | .createLatestHint d _ | .updateLatestHint d _ _
   | .createLease d _ | .swapLease d _ _ => some d
 
 private theorem join_domain_prefix (d : Domain) (rest : List Bytes) (hNe : rest ≠ []) :
@@ -2414,12 +2156,13 @@ theorem compactor_op_domain_confined {op : CompactorOp} {d : Domain}
   | createLease d' _ | swapLease d' _ _ =>
     cases hDom
     exact join_domain_prefix d _ (by simp [CatalogKey.relParts])
-  | commitManifest d' seq _ =>
+  | commitManifest d' epoch seq _ =>
     cases hDom
     dsimp only [CompactorOp.toRequest, requestKey, manifestKey, manifestsPrefix]
-    have hEq : (Refs.join (domainParts d ++ [manifestsPart]) ++ [0x2F]) ++ seqText seq ++ manifestSuffix =
+    have hEq : (Refs.join (domainParts d ++ [manifestsPart]) ++ [0x2F]) ++ seqText epoch ++
+        [0x2D] ++ seqText seq ++ manifestSuffix =
         (Refs.join (domainParts d) ++ [0x2F]) ++
-          (manifestsPart ++ [0x2F] ++ seqText seq ++ manifestSuffix) := by
+          (manifestsPart ++ [0x2F] ++ seqText epoch ++ [0x2D] ++ seqText seq ++ manifestSuffix) := by
       cases d <;> simp [domainParts, Refs.join, List.append_assoc]
     rw [hEq]
     exact Store.bytesPrefix_append _ _
@@ -2453,7 +2196,7 @@ theorem compactor_preserves_existing (bucket : Store.Bucket Bytes Bytes) (op : C
     simp only [CompactorOp.toRequest, Store.Bucket.apply]; split <;> exact present
   | writeImmutablePack _ _ _ _ | writeImmutablePackIndex _ _ _ _ | writeHotcache _ _ _
   | writeShard _ _ _ | writePackDir _ _ _ | writeSnapshot _ _ _ | createTimestamp _ _
-  | commitManifest _ _ _ | createLatestHint _ _ | createLease _ _ =>
+  | commitManifest _ _ _ _ | createLatestHint _ _ | createLease _ _ =>
     simp only [CompactorOp.toRequest, Store.Bucket.apply]
     split
     · exact present
@@ -2468,18 +2211,30 @@ theorem compactor_preserves_existing (bucket : Store.Bucket Bytes Bytes) (op : C
 
 /-! ## Bridging `Wal.AttributedEntry` to `Multimap` & `KeyCompatible` Proof -/
 
+/-- Converts a provenance-attributed WAL entry into a canonical `Multimap.Record`,
+parameterized over the byte-string hash `h` used for `variantId`. -/
+def recordOfAttributedWith (h : Bytes → Bytes) (hash : Hash) (authScheme : Authz.Scheme)
+    (ae : Wal.AttributedEntry) : Record :=
+  let tokId := ae.token.id hash authScheme
+  let vid := Wal.computeVariantIdWith h ae.domain tokId ae.entry
+  let uph := Wal.computeUnsignedPayloadHash ae.domain ae.entry
+  ⟨⟨ae.entry.ns, ae.entry.key, vid⟩,
+    ⟨ae.entry.contentId, uph, tokId, ae.entry.metadata,
+      sortLabels ae.token.root.claims, ae.effectiveAttestedAt⟩⟩
+
 /-- Converts a provenance-attributed WAL entry (from `Wal.scanWriterChain`)
 into a canonical `Multimap.Record`, deriving `variantId` and
 `unsignedPayloadHash` deterministically and preserving issuer-signed root
 `originClaims` + bounded `effectiveAttestedAt`. -/
 def recordOfAttributed (hash : Hash) (authScheme : Authz.Scheme) (ae : Wal.AttributedEntry) :
     Record :=
-  let tokId := ae.token.id hash authScheme
-  let vid := Wal.computeVariantId ae.domain tokId ae.entry
-  let uph := Wal.computeUnsignedPayloadHash ae.domain ae.entry
-  ⟨⟨ae.entry.ns, ae.entry.key, vid⟩,
-    ⟨ae.entry.contentId, uph, tokId, ae.entry.metadata,
-      sortLabels ae.token.root.claims, ae.effectiveAttestedAt⟩⟩
+  recordOfAttributedWith Blake3.hash256 hash authScheme ae
+
+/-- Exact `variantId` hash preimage for a provenance-attributed WAL entry. -/
+def variantIdPreimageOf (hash : Hash) (authScheme : Authz.Scheme) (ae : Wal.AttributedEntry) :
+    Bytes :=
+  Wal.variantIdDomain ++ 0x00 :: Cbor.encode (.array [Format.Token.domainValue ae.domain,
+    .bytes (ae.token.id hash authScheme).bytes, Wal.entryValue ae.entry])
 
 private theorem domainValue_wellFormed : {d : Domain} → Format.Token.domainValid d = true →
     (Format.Token.domainValue d).wellFormed = true
@@ -2490,12 +2245,66 @@ private theorem domainValue_wellFormed : {d : Domain} → Format.Token.domainVal
     simp only [Format.Token.domainValue, Cbor.Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq]
     exact ⟨by unfold Cbor.limit; omega, hd.1.2⟩
 
-/-- **Constructive Collision Extractor for `KeyCompatible`:**
-If two attributed WAL entries with valid domains, 32-byte token IDs, and
-well-formed CBOR entry values produce records with the same `RecordKey` (same
-`variantId`), then either their immutable `EntryValue` fields
-`(contentId, unsignedPayloadHash, writerTokenId, metadata)` are identical, or
-they constructively exhibit a `Blake3Collision`! -/
+/-- **Non-Vacuous `KeyCompatible` Under `Blake3.HashInjective h`:**
+Under any injective byte-string hash `h`, if two attributed WAL entries with
+valid domains, representable token IDs, and well-formed CBOR entry values
+produce records with the same `RecordKey`, their immutable `EntryValue` fields
+`(contentId, unsignedPayloadHash, writerTokenId, metadata)` are identical! -/
+theorem recordOfAttributedWith_compatible {h : Bytes → Bytes} (hinj : Blake3.HashInjective h)
+    {hash : Hash} {authScheme : Authz.Scheme} {a b : Wal.AttributedEntry}
+    (da : Format.Token.domainValid a.domain = true) (db : Format.Token.domainValid b.domain = true)
+    (ta : (a.token.id hash authScheme).bytes.length < Cbor.limit)
+    (tb : (b.token.id hash authScheme).bytes.length < Cbor.limit)
+    (ea : (Wal.entryValue a.entry).wellFormed = true) (eb : (Wal.entryValue b.entry).wellFormed = true)
+    (sameKey : (recordOfAttributedWith h hash authScheme a).rkey =
+      (recordOfAttributedWith h hash authScheme b).rkey) :
+    (recordOfAttributedWith h hash authScheme a).val.Compatible
+      (recordOfAttributedWith h hash authScheme b).val := by
+  have hVid : Wal.computeVariantIdWith h a.domain (a.token.id hash authScheme) a.entry =
+      Wal.computeVariantIdWith h b.domain (b.token.id hash authScheme) b.entry :=
+    congrArg RecordKey.variantId sameKey
+  unfold Wal.computeVariantIdWith Wal.domainHashWith at hVid
+  have hPre := hinj (Digest.mk.inj hVid)
+  have hTagNoZero : (0 : UInt8) ∉ Wal.variantIdDomain := by decide
+  obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective hTagNoZero hTagNoZero hPre
+  have hWfA : (Cbor.Value.array [Format.Token.domainValue a.domain,
+      .bytes (a.token.id hash authScheme).bytes, Wal.entryValue a.entry]).wellFormed = true := by
+    simp only [Cbor.Value.wellFormed, Cbor.wellFormedItems, domainValue_wellFormed da, ea,
+      Bool.and_eq_true, decide_eq_true_eq, List.length_cons, List.length_nil]
+    refine ⟨by unfold Cbor.limit; omega, trivial, ta, trivial, trivial⟩
+  have hWfB : (Cbor.Value.array [Format.Token.domainValue b.domain,
+      .bytes (b.token.id hash authScheme).bytes, Wal.entryValue b.entry]).wellFormed = true := by
+    simp only [Cbor.Value.wellFormed, Cbor.wellFormedItems, domainValue_wellFormed db, eb,
+      Bool.and_eq_true, decide_eq_true_eq, List.length_cons, List.length_nil]
+    refine ⟨by unfold Cbor.limit; omega, trivial, tb, trivial, trivial⟩
+  have hVal := Cbor.encode_injective hWfA hWfB hEnc
+  simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.bytes.injEq] at hVal
+  obtain ⟨hDomVal, hTokBytes, hEntVal, _⟩ := hVal
+  have hDomEq : a.domain = b.domain := by
+    have hEq := congrArg Format.Token.domainOf hDomVal
+    rw [Format.Token.domain_roundtrip da, Format.Token.domain_roundtrip db] at hEq
+    exact Option.some.inj hEq
+  have hTokEq : a.token.id hash authScheme = b.token.id hash authScheme := by
+    cases ha : a.token.id hash authScheme; cases hb : b.token.id hash authScheme
+    rw [ha, hb] at hTokBytes; exact congrArg Digest.mk hTokBytes
+  unfold Wal.entryValue at hEntVal
+  simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.bytes.injEq,
+    Cbor.Value.uint.injEq] at hEntVal
+  obtain ⟨hNs, hK, hCidBytes, hMeta, hAtt, _⟩ := hEntVal
+  have hCidEq : a.entry.contentId = b.entry.contentId := by
+    cases ha : a.entry.contentId; cases hb : b.entry.contentId
+    rw [ha, hb] at hCidBytes; exact congrArg Digest.mk hCidBytes
+  have hEntEq : a.entry = b.entry := by
+    cases ha : a.entry; cases hb : b.entry
+    rw [ha, hb] at hNs hK hCidEq hMeta hAtt
+    simp only at hNs hK hCidEq hMeta hAtt
+    subst hNs; subst hK; subst hCidEq; subst hMeta; subst hAtt; rfl
+  refine ⟨hCidEq, ?_, hTokEq, hMeta⟩
+  simp [recordOfAttributedWith, hDomEq, hEntEq]
+
+/-- Exact-preimage collision corollary for concrete BLAKE3 `recordOfAttributed`:
+equal `RecordKey`s either imply `Compatible` values or yield an explicit BLAKE3
+collision between the two exact `variantId` preimages. -/
 theorem recordOfAttributed_compatible {hash : Hash} {authScheme : Authz.Scheme}
     {a b : Wal.AttributedEntry}
     (da : Format.Token.domainValid a.domain = true) (db : Format.Token.domainValid b.domain = true)
@@ -2504,49 +2313,23 @@ theorem recordOfAttributed_compatible {hash : Hash} {authScheme : Authz.Scheme}
     (ea : (Wal.entryValue a.entry).wellFormed = true) (eb : (Wal.entryValue b.entry).wellFormed = true)
     (sameKey : (recordOfAttributed hash authScheme a).rkey = (recordOfAttributed hash authScheme b).rkey) :
     (recordOfAttributed hash authScheme a).val.Compatible (recordOfAttributed hash authScheme b).val ∨
-      Blake3Collision := by
+      Blake3.Collides Blake3.hash256
+        (variantIdPreimageOf hash authScheme a) (variantIdPreimageOf hash authScheme b) := by
   have hVid : Wal.computeVariantId a.domain (a.token.id hash authScheme) a.entry =
       Wal.computeVariantId b.domain (b.token.id hash authScheme) b.entry :=
     congrArg RecordKey.variantId sameKey
-  unfold Wal.computeVariantId Wal.domainHash at hVid
-  rcases Blake3.eq_or_collision (Digest.mk.inj hVid) with hPre | hColl
-  · have hTagNoZero : (0 : UInt8) ∉ Wal.variantIdDomain := by decide
-    obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective hTagNoZero hTagNoZero hPre
-    have hWfA : (Cbor.Value.array [Format.Token.domainValue a.domain,
-        .bytes (a.token.id hash authScheme).bytes, Wal.entryValue a.entry]).wellFormed = true := by
-      simp only [Cbor.Value.wellFormed, Cbor.wellFormedItems, domainValue_wellFormed da, ea,
-        Bool.and_eq_true, decide_eq_true_eq, List.length_cons, List.length_nil]
-      refine ⟨by unfold Cbor.limit; omega, trivial, ta, trivial, trivial⟩
-    have hWfB : (Cbor.Value.array [Format.Token.domainValue b.domain,
-        .bytes (b.token.id hash authScheme).bytes, Wal.entryValue b.entry]).wellFormed = true := by
-      simp only [Cbor.Value.wellFormed, Cbor.wellFormedItems, domainValue_wellFormed db, eb,
-        Bool.and_eq_true, decide_eq_true_eq, List.length_cons, List.length_nil]
-      refine ⟨by unfold Cbor.limit; omega, trivial, tb, trivial, trivial⟩
-    have hVal := Cbor.encode_injective hWfA hWfB hEnc
-    simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.bytes.injEq] at hVal
-    obtain ⟨hDomVal, hTokBytes, hEntVal, _⟩ := hVal
-    have hDomEq : a.domain = b.domain := by
-      have h := congrArg Format.Token.domainOf hDomVal
-      rw [Format.Token.domain_roundtrip da, Format.Token.domain_roundtrip db] at h
-      exact Option.some.inj h
-    have hTokEq : a.token.id hash authScheme = b.token.id hash authScheme := by
-      cases ha : a.token.id hash authScheme; cases hb : b.token.id hash authScheme
-      rw [ha, hb] at hTokBytes; exact congrArg Digest.mk hTokBytes
-    unfold Wal.entryValue at hEntVal
-    simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.bytes.injEq,
-      Cbor.Value.uint.injEq] at hEntVal
-    obtain ⟨hNs, hK, hCidBytes, hMeta, hAtt, _⟩ := hEntVal
-    have hCidEq : a.entry.contentId = b.entry.contentId := by
-      cases ha : a.entry.contentId; cases hb : b.entry.contentId
-      rw [ha, hb] at hCidBytes; exact congrArg Digest.mk hCidBytes
-    have hEntEq : a.entry = b.entry := by
-      cases ha : a.entry; cases hb : b.entry
-      rw [ha, hb] at hNs hK hCidEq hMeta hAtt
-      simp only at hNs hK hCidEq hMeta hAtt
-      subst hNs; subst hK; subst hCidEq; subst hMeta; subst hAtt; rfl
-    refine .inl ⟨hCidEq, ?_, hTokEq, hMeta⟩
-    simp [recordOfAttributed, hDomEq, hEntEq]
-  · exact .inr hColl
+  by_cases hPre : variantIdPreimageOf hash authScheme a = variantIdPreimageOf hash authScheme b
+  · have hKeyId : (recordOfAttributedWith id hash authScheme a).rkey =
+        (recordOfAttributedWith id hash authScheme b).rkey := by
+      have hNs := congrArg RecordKey.ns sameKey
+      have hK := congrArg RecordKey.key sameKey
+      simp only [recordOfAttributed, recordOfAttributedWith] at hNs hK ⊢
+      have hVidId : Wal.computeVariantIdWith id a.domain (a.token.id hash authScheme) a.entry =
+          Wal.computeVariantIdWith id b.domain (b.token.id hash authScheme) b.entry :=
+        congrArg Digest.mk hPre
+      rw [hNs, hK, hVidId]
+    exact .inl (recordOfAttributedWith_compatible Blake3.hashInjective_id da db ta tb ea eb hKeyId)
+  · exact .inr ⟨hPre, Digest.mk.inj hVid⟩
 
 /-- Logical catalog view computed by overlaying provenance-attributed L0 WAL
 entries (from `Wal.scanWriterChain`) onto the compacted L1 multimap `l1`. -/
@@ -2642,7 +2425,7 @@ def manifestLayout : Format.Layout Manifest where
   fromValue
     | .array [.bytes sid, domV, .uint seq, .uint prevSeq, prevHashV, treeV, packV, .array wmVs,
         recV, hcV, .uint ep, .uint cr] =>
-      if sid.length == Wal.storeIdBytes && decide (0 < seq) && decide (seq < seqLimit) then
+      if sid.length == Wal.catalogIdBytes && decide (0 < seq) && decide (seq < seqLimit) then
         match Format.Token.domainOf domV, Format.readDigest prevHashV, Format.readDigest treeV,
             Format.readDigest packV, Format.traverse watermarkFromValue wmVs,
             Format.readDigest recV, Format.readDigest hcV with
@@ -2714,11 +2497,11 @@ theorem decodeCompactLease_eq_some_iff (bs : Bytes) (l : CompactLease) :
 
 /-! ## Manifest & Compaction-Lease Key Parsing and Disjointness -/
 
-/-- Parses `<domain>/manifests/<20-digit-seq>.manifest` into `(domain, seq)`
-via the unified `CatalogKey.parse` grammar. -/
-def parseManifestKey (bs : Bytes) : Option (Domain × Nat) :=
+/-- Parses `<domain>/manifests/<20-digit-epoch>-<20-digit-seq>.manifest` into
+`(domain, compactorEpoch, seq)` via the unified `CatalogKey.parse` grammar. -/
+def parseManifestKey (bs : Bytes) : Option (Domain × Nat × Nat) :=
   match CatalogKey.parse bs with
-  | some (.manifest d seq) => some (d, seq)
+  | some (.manifest d epoch seq) => some (d, epoch, seq)
   | _ => none
 
 /-- Parses `<domain>/manifests/_latest` into `domain` via the unified
@@ -2735,15 +2518,14 @@ def parseCompactLeaseKey (bs : Bytes) : Option Domain :=
   | _ => none
 
 /-- `parseManifestKey` accepts EXACTLY valid rendered manifest keys
-`manifestKey d seq` with `domainValid d` and `0 < seq < seqLimit`. -/
-theorem parseManifestKey_eq_some_iff (bs : Bytes) (d : Domain) (seq : Nat) :
-    parseManifestKey bs = some (d, seq) ↔
-      (Format.Keys.domainValid d = true ∧ 0 < seq ∧ seq < seqLimit) ∧
-        manifestKey d seq = bs := by
-  have hRender : (CatalogKey.manifest d seq).render = manifestKey d seq := by
-    unfold CatalogKey.render CatalogKey.parts CatalogKey.domain CatalogKey.relParts
-      manifestKey manifestsPrefix
-    cases d <;> simp [domainParts, Refs.join, List.append_assoc]
+`manifestKey d epoch seq` with `domainValid d`, `0 < epoch < seqLimit`, and
+`0 < seq < seqLimit`. -/
+theorem parseManifestKey_eq_some_iff (bs : Bytes) (d : Domain) (epoch seq : Nat) :
+    parseManifestKey bs = some (d, epoch, seq) ↔
+      (Format.Keys.domainValid d = true ∧ 0 < epoch ∧ epoch < seqLimit ∧ 0 < seq ∧ seq < seqLimit) ∧
+        manifestKey d epoch seq = bs := by
+  have hRender : (CatalogKey.manifest d epoch seq).render = manifestKey d epoch seq :=
+    (manifestKey_eq_render d epoch seq).symm
   unfold parseManifestKey
   constructor
   · intro h
@@ -2752,16 +2534,16 @@ theorem parseManifestKey_eq_some_iff (bs : Bytes) (d : Domain) (seq : Nat) :
     | some ck =>
       rw [hP] at h
       cases ck with
-      | manifest d' seq' =>
+      | manifest d' ep' seq' =>
         simp only [Option.some.injEq, Prod.mk.injEq] at h
-        obtain ⟨rfl, rfl⟩ := h
-        obtain ⟨hVal, hEq⟩ := (CatalogKey.parse_eq_some_iff bs (.manifest d' seq')).mp hP
+        obtain ⟨rfl, rfl, rfl⟩ := h
+        obtain ⟨hVal, hEq⟩ := (CatalogKey.parse_eq_some_iff bs (.manifest d' ep' seq')).mp hP
         simp only [CatalogKey.valid, Bool.and_eq_true, decide_eq_true_eq] at hVal
-        exact ⟨⟨hVal.1.1, hVal.1.2, hVal.2⟩, hRender.symm.trans hEq⟩
+        exact ⟨⟨hVal.1.1.1.1, hVal.1.1.1.2, hVal.1.1.2, hVal.1.2, hVal.2⟩, hRender.symm.trans hEq⟩
       | _ => cases h
-  · rintro ⟨⟨hd, hPos, hLt⟩, rfl⟩
-    have hVal : (CatalogKey.manifest d seq).valid = true := by
-      simp [CatalogKey.valid, hd, hPos, hLt]
+  · rintro ⟨⟨hd, hEpPos, hEpLt, hPos, hLt⟩, rfl⟩
+    have hVal : (CatalogKey.manifest d epoch seq).valid = true := by
+      simp [CatalogKey.valid, hd, hEpPos, hEpLt, hPos, hLt]
     rw [← hRender, CatalogKey.parse_render hVal]
 
 /-- `parseLatestHintKey` accepts EXACTLY valid rendered `_latest` hint keys
@@ -2792,13 +2574,15 @@ theorem parseLatestHintKey_eq_some_iff (bs : Bytes) (d : Domain) :
     rw [← hRender, CatalogKey.parse_render hVal]
 
 /-- No valid `latestHintKey` ever collides with any valid `manifestKey`. -/
-theorem latestHintKey_disjoint_manifestKey {d₁ d₂ : Domain} {seq : Nat}
+theorem latestHintKey_disjoint_manifestKey {d₁ d₂ : Domain} {epoch seq : Nat}
     (vd₁ : Format.Keys.domainValid d₁ = true) (vd₂ : Format.Keys.domainValid d₂ = true)
+    (hEpPos : 0 < epoch) (hEpLt : epoch < seqLimit)
     (hPos : 0 < seq) (hLt : seq < seqLimit) :
-    latestHintKey d₁ ≠ manifestKey d₂ seq := by
+    latestHintKey d₁ ≠ manifestKey d₂ epoch seq := by
   intro hEq
   have h1 := (parseLatestHintKey_eq_some_iff (latestHintKey d₁) d₁).mpr ⟨vd₁, rfl⟩
-  have h2 := (parseManifestKey_eq_some_iff (manifestKey d₂ seq) d₂ seq).mpr ⟨⟨vd₂, hPos, hLt⟩, rfl⟩
+  have h2 := (parseManifestKey_eq_some_iff (manifestKey d₂ epoch seq) d₂ epoch seq).mpr
+    ⟨⟨vd₂, hEpPos, hEpLt, hPos, hLt⟩, rfl⟩
   rw [← hEq] at h2
   unfold parseLatestHintKey at h1
   unfold parseManifestKey at h2
@@ -2809,94 +2593,105 @@ theorem latestHintKey_disjoint_manifestKey {d₁ d₂ : Domain} {seq : Nat}
     cases ck <;> simp at h1 h2
 
 /-- Key-bound manifest resolution: verifies every listed `(keyBytes, manifest)`
-entry parses via `parseManifestKey` with matching `(domain, keySeq == m.seq)`.
-Fails closed (`none`) if any listed key for `domain` has `keySeq ≠ m.seq` on a
-valid trusted manifest (blocking bucket key-renaming attacks!). -/
-def resolveLatestManifestKeyed (expectedStoreId : Bytes) (domain : Domain)
+entry parses via `parseManifestKey` with matching `(domain, keyEpoch == m.compactorEpoch,
+keySeq == m.seq)`. Fails closed (`none`) if any listed key for `domain` has
+EITHER `keyEpoch ≠ m.compactorEpoch` OR `keySeq ≠ m.seq` on a valid trusted
+manifest (blocking bucket key-renaming attacks!). -/
+def resolveLatestManifestKeyed (expectedCatalogId : Bytes) (domain : Domain)
     (isTrusted : Manifest → Bool)
     (latestHint : Option Manifest) (listed : List (Bytes × Manifest)) : Option Manifest :=
   let hasKeyMismatch := listed.any fun p =>
     match parseManifestKey p.1 with
-    | some (keyDom, keySeq) =>
-      keyDom == domain && keySeq != p.2.seq &&
-        decide (p.2.storeId = expectedStoreId) && decide (p.2.domain = domain) &&
+    | some (keyDom, keyEpoch, keySeq) =>
+      keyDom == domain && ((keyEpoch != p.2.compactorEpoch) || (keySeq != p.2.seq)) &&
+        decide (p.2.catalogId = expectedCatalogId) && decide (p.2.domain = domain) &&
         p.2.wellFormed && isTrusted p.2
     | none => false
   if hasKeyMismatch then none
   else
     let matched := listed.filterMap fun p =>
       match parseManifestKey p.1 with
-      | some (keyDom, keySeq) =>
-        if keyDom == domain && keySeq == p.2.seq then some p.2 else none
+      | some (keyDom, keyEpoch, keySeq) =>
+        if keyDom == domain && keyEpoch == p.2.compactorEpoch && keySeq == p.2.seq then
+          some p.2
+        else none
       | none => none
-    resolveLatestManifest expectedStoreId domain isTrusted latestHint matched
+    resolveLatestManifest expectedCatalogId domain isTrusted latestHint matched
 
-/-- **Key-Seq Mismatch Fails Closed:** If ANY listed `(keyBytes, m)` pair for
-`domain` parses with `keySeq ≠ m.seq` on a valid, trusted manifest for
-`(expectedStoreId, domain)`, `resolveLatestManifestKeyed` returns `none`
-(blocking bucket key-renaming attacks!). -/
-theorem resolveLatestManifestKeyed_rejects_mismatch {expectedStoreId : Bytes} {domain : Domain}
+/-- **Key-`(epoch, seq)` Mismatch Fails Closed:** If ANY listed `(keyBytes, m)`
+pair for `domain` parses with `keyEpoch ≠ m.compactorEpoch` OR `keySeq ≠ m.seq`
+on a valid, trusted manifest for `(expectedCatalogId, domain)`,
+`resolveLatestManifestKeyed` returns `none` (blocking bucket key-renaming attacks!). -/
+theorem resolveLatestManifestKeyed_rejects_mismatch {expectedCatalogId : Bytes} {domain : Domain}
     {isTrusted : Manifest → Bool} {latestHint : Option Manifest}
-    {listed : List (Bytes × Manifest)} {keyBytes : Bytes} {m : Manifest} {keySeq : Nat}
+    {listed : List (Bytes × Manifest)} {keyBytes : Bytes} {m : Manifest} {keyEpoch keySeq : Nat}
     (hMem : (keyBytes, m) ∈ listed)
-    (hParse : parseManifestKey keyBytes = some (domain, keySeq))
-    (hNe : keySeq ≠ m.seq)
-    (hStore : m.storeId = expectedStoreId) (hDom : m.domain = domain)
+    (hParse : parseManifestKey keyBytes = some (domain, keyEpoch, keySeq))
+    (hNe : keyEpoch ≠ m.compactorEpoch ∨ keySeq ≠ m.seq)
+    (hStore : m.catalogId = expectedCatalogId) (hDom : m.domain = domain)
     (hWf : m.wellFormed = true) (hTrust : isTrusted m = true) :
-    resolveLatestManifestKeyed expectedStoreId domain isTrusted latestHint listed = none := by
+    resolveLatestManifestKeyed expectedCatalogId domain isTrusted latestHint listed = none := by
+  have hBad : ((keyEpoch != m.compactorEpoch) || (keySeq != m.seq)) = true := by
+    rcases hNe with hEpNe | hSeqNe
+    · simp [bne_iff_ne.mpr hEpNe]
+    · simp [bne_iff_ne.mpr hSeqNe]
   have hMismatch : (listed.any fun p =>
       match parseManifestKey p.1 with
-      | some (keyDom, ks) =>
-        keyDom == domain && ks != p.2.seq &&
-          decide (p.2.storeId = expectedStoreId) && decide (p.2.domain = domain) &&
+      | some (keyDom, ke, ks) =>
+        keyDom == domain && ((ke != p.2.compactorEpoch) || (ks != p.2.seq)) &&
+          decide (p.2.catalogId = expectedCatalogId) && decide (p.2.domain = domain) &&
           p.2.wellFormed && isTrusted p.2
       | none => false) = true := by
     refine List.any_eq_true.mpr ⟨(keyBytes, m), hMem, ?_⟩
-    simp [hParse, bne_iff_ne.mpr hNe, hStore, hDom, hWf, hTrust]
+    simp [hParse, hBad, hStore, hDom, hWf, hTrust]
   simp [resolveLatestManifestKeyed, hMismatch]
 
 /-- **Keyed Resolution Agrees With `resolveLatestManifest` on Properly Keyed Listings:**
 When every manifest `m ∈ ms` is stored under its own canonical
-`manifestKey domain m.seq` (with `domainValid domain` and `0 < m.seq < seqLimit`),
+`manifestKey domain m.compactorEpoch m.seq` (with `domainValid domain`,
+`0 < m.compactorEpoch < seqLimit`, and `0 < m.seq < seqLimit`),
 `resolveLatestManifestKeyed` produces the EXACT same result as
 `resolveLatestManifest`! -/
-theorem resolveLatestManifestKeyed_eq {expectedStoreId : Bytes} {domain : Domain}
+theorem resolveLatestManifestKeyed_eq {expectedCatalogId : Bytes} {domain : Domain}
     {isTrusted : Manifest → Bool} {latestHint : Option Manifest} {ms : List Manifest}
     (hDomValid : Format.Keys.domainValid domain = true)
-    (hSeqOk : ∀ m ∈ ms, 0 < m.seq ∧ m.seq < seqLimit) :
-    resolveLatestManifestKeyed expectedStoreId domain isTrusted latestHint
-      (ms.map fun m => (manifestKey domain m.seq, m)) =
-    resolveLatestManifest expectedStoreId domain isTrusted latestHint ms := by
-  have hNoMismatch : ((ms.map fun m => (manifestKey domain m.seq, m)).any fun p =>
+    (hKeyOk : ∀ m ∈ ms, 0 < m.compactorEpoch ∧ m.compactorEpoch < seqLimit ∧
+      0 < m.seq ∧ m.seq < seqLimit) :
+    resolveLatestManifestKeyed expectedCatalogId domain isTrusted latestHint
+      (ms.map fun m => (manifestKey domain m.compactorEpoch m.seq, m)) =
+    resolveLatestManifest expectedCatalogId domain isTrusted latestHint ms := by
+  have hNoMismatch : ((ms.map fun m => (manifestKey domain m.compactorEpoch m.seq, m)).any fun p =>
       match parseManifestKey p.1 with
-      | some (keyDom, ks) =>
-        keyDom == domain && ks != p.2.seq &&
-          decide (p.2.storeId = expectedStoreId) && decide (p.2.domain = domain) &&
+      | some (keyDom, ke, ks) =>
+        keyDom == domain && ((ke != p.2.compactorEpoch) || (ks != p.2.seq)) &&
+          decide (p.2.catalogId = expectedCatalogId) && decide (p.2.domain = domain) &&
           p.2.wellFormed && isTrusted p.2
       | none => false) = false := by
     apply List.any_eq_false.mpr
     intro p hp
     obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hp
-    have ⟨hPos, hLt⟩ := hSeqOk m hm
-    have hParse := (parseManifestKey_eq_some_iff (manifestKey domain m.seq) domain m.seq).mpr
-      ⟨⟨hDomValid, hPos, hLt⟩, rfl⟩
+    have ⟨hEpPos, hEpLt, hPos, hLt⟩ := hKeyOk m hm
+    have hParse := (parseManifestKey_eq_some_iff
+      (manifestKey domain m.compactorEpoch m.seq) domain m.compactorEpoch m.seq).mpr
+      ⟨⟨hDomValid, hEpPos, hEpLt, hPos, hLt⟩, rfl⟩
     rw [hParse]
     simp
-  have hMatched : ((ms.map fun m => (manifestKey domain m.seq, m)).filterMap fun p =>
+  have hMatched : ((ms.map fun m => (manifestKey domain m.compactorEpoch m.seq, m)).filterMap fun p =>
       match parseManifestKey p.1 with
-      | some (keyDom, ks) =>
-        if keyDom == domain && ks == p.2.seq then some p.2 else none
+      | some (keyDom, ke, ks) =>
+        if keyDom == domain && ke == p.2.compactorEpoch && ks == p.2.seq then some p.2 else none
       | none => none) = ms := by
     clear hNoMismatch
     induction ms with
     | nil => rfl
     | cons m rest ih =>
-      have ⟨hPos, hLt⟩ := hSeqOk m List.mem_cons_self
-      have hParse := (parseManifestKey_eq_some_iff (manifestKey domain m.seq) domain m.seq).mpr
-        ⟨⟨hDomValid, hPos, hLt⟩, rfl⟩
+      have ⟨hEpPos, hEpLt, hPos, hLt⟩ := hKeyOk m List.mem_cons_self
+      have hParse := (parseManifestKey_eq_some_iff
+        (manifestKey domain m.compactorEpoch m.seq) domain m.compactorEpoch m.seq).mpr
+        ⟨⟨hDomValid, hEpPos, hEpLt, hPos, hLt⟩, rfl⟩
       simp only [List.map_cons, List.filterMap_cons, hParse, beq_self_eq_true, Bool.and_self,
         ↓reduceIte]
-      exact congrArg (m :: ·) (ih fun x hx => hSeqOk x (List.mem_cons_of_mem _ hx))
+      exact congrArg (m :: ·) (ih fun x hx => hKeyOk x (List.mem_cons_of_mem _ hx))
   unfold resolveLatestManifestKeyed
   rw [hNoMismatch, hMatched]
   rfl
@@ -2960,9 +2755,10 @@ private theorem refsPart_eq : refsPart = 0x72 :: [0x65, 0x66, 0x73] := rfl
 private theorem logsPart_eq : logsPart = 0x6C :: [0x6F, 0x67, 0x73] := rfl
 private theorem packsPart_eq : packsPart = 0x70 :: [0x61, 0x63, 0x6B, 0x73] := rfl
 
-private theorem manifestKey_tag_form (d : Domain) (seq : Nat) :
-    manifestKey d seq =
-      Refs.join (domainParts d ++ [0x6D :: (ascii "anifests/" ++ seqText seq ++ manifestSuffix)]) := by
+private theorem manifestKey_tag_form (d : Domain) (epoch seq : Nat) :
+    manifestKey d epoch seq =
+      Refs.join (domainParts d ++
+        [0x6D :: (ascii "anifests/" ++ seqText epoch ++ [0x2D] ++ seqText seq ++ manifestSuffix)]) := by
   unfold manifestKey manifestsPrefix
   cases d <;> simp [domainParts, Refs.join, manifestsPart, ascii, List.append_assoc]
 
@@ -2981,9 +2777,9 @@ theorem compactLeaseKey_disjoint_wal_keys {d : Domain} {k : Wal.WalKey}
   (Wal.disjoint_from_catalog_key (wk := k) (ck := .compactLease d) vk vd).symm
 
 /-- Every `manifestKey` is disjoint from every `Wal.WalKey` (`manifests` ≠ `wal`). -/
-theorem manifestKey_disjoint_wal_keys {d₁ : Domain} {seq : Nat} {wk : Wal.WalKey}
+theorem manifestKey_disjoint_wal_keys {d₁ : Domain} {epoch seq : Nat} {wk : Wal.WalKey}
     (vd₁ : Format.Keys.domainValid d₁ = true) (vd₂ : Format.Keys.domainValid wk.domain = true) :
-    manifestKey d₁ seq ≠ wk.render := by
+    manifestKey d₁ epoch seq ≠ wk.render := by
   rw [manifestKey_tag_form]
   cases wk with
   | segment d₂ w s | deltaPack d₂ w p n | deltaIndex d₂ w p n | probe d₂ w n =>
@@ -2996,10 +2792,10 @@ theorem manifestKey_disjoint_wal_keys {d₁ : Domain} {seq : Nat} {wk : Wal.WalK
 
 /-- Every `manifestKey` is disjoint from every `Format.Keys.Key` (`manifests`
 never equals `refs`, `logs`, `packs`, `STORE`, `gc`, or `PROBE`). -/
-theorem manifestKey_disjoint_format_keys {d₁ : Domain} {seq : Nat} {k : Format.Keys.Key}
+theorem manifestKey_disjoint_format_keys {d₁ : Domain} {epoch seq : Nat} {k : Format.Keys.Key}
     (vd₁ : Format.Keys.domainValid d₁ = true)
     (vd₂ : ∀ d, k.domain? = some d → Format.Keys.domainValid d = true) :
-    manifestKey d₁ seq ≠ Format.Keys.render k := by
+    manifestKey d₁ epoch seq ≠ Format.Keys.render k := by
   cases k with
   | store | lease | probe _ =>
     cases d₁ <;> intro hEq <;> simp [manifestKey_tag_form, Format.Keys.render, Format.Keys.Key.parts,

@@ -3,6 +3,7 @@ import Terrane.Relation
 import Terrane.Multimap.Manifest
 import Terrane.Provenance.Recall
 import Terrane.Format.KeyListing
+import Terrane.Format.Records
 
 /-!
 # Unified Multi-Domain Ref + Catalog Garbage Collection
@@ -273,10 +274,11 @@ structure ActiveWriter (α : Type) where
   deduped : List α
   deriving DecidableEq, Repr
 
-/-- An active reader session in `domain` holding a manifest at epoch
-`manifestSeq` loaded at server time `loadedAt`. -/
+/-- An active reader session in `domain` holding an accepted manifest at
+`(manifestEpoch, manifestSeq)` loaded at server time `loadedAt`. -/
 structure ActiveReader where
   domain : Domains.Domain
+  manifestEpoch : Nat
   manifestSeq : Nat
   loadedAt : Nat
   deriving DecidableEq, Repr
@@ -454,7 +456,7 @@ inductive CatalogEvent (ι α : Type) where
   | restorePack (epoch : Nat) (pid : ι)
   | deleteWal (epoch : Nat) (domain : Domains.Domain) (writer : Bytes) (seq : Nat)
   | deletePack (epoch : Nat) (pid : ι)
-  | deleteManifest (epoch : Nat) (domain : Domains.Domain) (seq : Nat)
+  | deleteManifest (epoch : Nat) (domain : Domains.Domain) (compactorEpoch : Nat) (seq : Nat)
   /-- Add a global (`domain? = none`) or per-domain (`domain? = some d`)
   recall/revocation entry; `.tokenId` entries MUST carry their authentic
   `Authz.RootBlock` proving `root.expiry ≤ tokenExpiry`. -/
@@ -643,7 +645,9 @@ def CatalogAllowed (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTiming
   | .compact newPacks newM =>
     let d := newM.manifest.domain
     s.latestSeq d < newM.manifest.seq ∧
-      (∀ m ∈ s.manifests, m.manifest.domain = d → m.manifest.seq ≠ newM.manifest.seq) ∧
+      (∀ m ∈ s.manifests, m.manifest.domain = d →
+        m.manifest.compactorEpoch = newM.manifest.compactorEpoch →
+        m.manifest.seq ≠ newM.manifest.seq) ∧
       s.compactorEpoch d ≤ newM.manifest.compactorEpoch ∧
       newM.createdAt = s.storeNow ∧
       newM.manifest.recallRoot = (effectiveRecalls s d).root ∧
@@ -670,8 +674,11 @@ def CatalogAllowed (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTiming
     0 < s.latestSeq d ∧
       0 < zombieM.manifest.compactorEpoch ∧
       zombieM.manifest.compactorEpoch < s.compactorEpoch d ∧
+      0 < zombieM.manifest.seq ∧
       zombieM.createdAt = s.storeNow ∧
-      (∀ m ∈ s.manifests, m.manifest.domain = d → m.manifest.seq < zombieM.manifest.seq) ∧
+      (∀ m ∈ s.manifests, m.manifest.domain = d →
+        m.manifest.compactorEpoch = zombieM.manifest.compactorEpoch →
+        m.manifest.seq ≠ zombieM.manifest.seq) ∧
       (∀ p ∈ newPacks, p.tombstone = none ∧ p.born = s.storeNow ∧
         ∀ old ∈ s.packs, old.id ≠ p.id)
   | .mark epoch mk =>
@@ -710,26 +717,20 @@ def CatalogAllowed (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTiming
         ∀ p ∈ s.packs, p.id = pid →
           (∃ t, p.tombstone = some t ∧ t + tm.grace ≤ mk.taken) ∧
             (∀ o ∈ p.members, o ∈ mk.live → ResolvableIn packDomain (packDomain p.id) s.packs o)
-  | .deleteManifest epoch domain seq =>
+  | .deleteManifest epoch domain compactorEpoch seq =>
     epoch = s.lease ∧
       ∃ mk, s.mark = some mk ∧
         (domain, seq) ∉ mk.liveEpochs ∧
-        (((∀ z ∈ s.manifests, z.manifest.domain = domain → ¬ (z.manifest.seq < seq)) ∧
+        ((compactorEpoch = maxEpochIn s domain ∧
+          (∀ z ∈ acceptedManifestsIn s domain, ¬ (z.manifest.seq < seq)) ∧
           ∃ m' ∈ acceptedManifestsIn s domain,
             m'.createdAt + tm.listLag < mk.taken ∧
             seq < m'.manifest.seq ∧
-            m'.createdAt + tm.grace ≤ mk.taken ∧
-            ∀ z ∈ s.manifests, z.manifest.domain = domain →
-              z.manifest.compactorEpoch < maxEpochIn s domain →
-              ¬ (z.manifest.seq < m'.manifest.seq)) ∨
-         ((∀ m ∈ s.manifests, m.manifest.domain = domain → m.manifest.seq = seq →
-             m.manifest.compactorEpoch < maxEpochIn s domain ∧
-             m.createdAt + tm.grace ≤ mk.taken ∧
-             ∀ z ∈ s.manifests, z.manifest.domain = domain →
-               z.manifest.compactorEpoch < maxEpochIn s domain →
-                 ¬ (z.manifest.compactorEpoch < m.manifest.compactorEpoch) ∧
-                 (z.manifest.compactorEpoch = m.manifest.compactorEpoch →
-                   ¬ (z.manifest.seq < m.manifest.seq))) ∧
+            m'.createdAt + tm.grace ≤ mk.taken) ∨
+         (compactorEpoch < maxEpochIn s domain ∧
+          (∀ m ∈ s.manifests, m.manifest.domain = domain →
+            m.manifest.compactorEpoch = compactorEpoch → m.manifest.seq = seq →
+              m.createdAt + tm.grace ≤ mk.taken) ∧
           ∃ m' ∈ acceptedManifestsIn s domain,
             m'.createdAt + tm.listLag < mk.taken ∧
             m'.createdAt + tm.grace ≤ mk.taken))
@@ -834,7 +835,7 @@ def catalogApply [DecidableEq ι] (tm : CatalogTiming) (s : CatalogState ι α) 
   | .writerFinish domain writerId =>
     { s with writers := s.writers.filter fun w => !(w.domain == domain && w.writerId == writerId) }
   | .readerLoad domain manifestSeq =>
-    { s with readers := ⟨domain, manifestSeq, s.storeNow⟩ :: s.readers }
+    { s with readers := ⟨domain, maxEpochIn s domain, manifestSeq, s.storeNow⟩ :: s.readers }
   | .compact newPacks newM =>
     let d := newM.manifest.domain
     { s with
@@ -866,10 +867,11 @@ def catalogApply [DecidableEq ι] (tm : CatalogTiming) (s : CatalogState ι α) 
         !(w.domain == domain && w.writer == writer && w.segment.header.seq == seq) }
   | .deletePack _ pid =>
     { s with packs := s.packs.filter fun p => decide (p.id ≠ pid) }
-  | .deleteManifest _ domain seq =>
+  | .deleteManifest _ domain compactorEpoch seq =>
     { s with
       manifests := s.manifests.filter fun m =>
-        !(m.manifest.domain == domain && m.manifest.seq == seq) }
+        !(m.manifest.domain == domain && m.manifest.compactorEpoch == compactorEpoch &&
+          m.manifest.seq == seq) }
   | .addRecall none entry _ =>
     { s with globalRecalls := ⟨entry :: s.globalRecalls.entries⟩ }
   | .addRecall (some d) entry _ =>
@@ -1138,9 +1140,11 @@ structure CatalogInv (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTimi
       (0 < s.latestSeq d ∧ ∃ m ∈ s.manifests,
         m.manifest.domain = d ∧ m.manifest.seq = s.latestSeq d ∧
         m.manifest.compactorEpoch = s.compactorEpoch d)
-  /-- Distinct manifests in the same domain carry distinct sequence numbers. -/
-  manifests_unique_seq : ∀ m₁ ∈ s.manifests, ∀ m₂ ∈ s.manifests,
+  /-- Distinct manifests carry distinct `(domain, compactorEpoch, seq)` keys
+  (matching S3 `If-None-Match: *` on `<domain>/manifests/<epoch>-<seq>.manifest`). -/
+  manifests_unique_key : ∀ m₁ ∈ s.manifests, ∀ m₂ ∈ s.manifests,
     m₁.manifest.domain = m₂.manifest.domain →
+    m₁.manifest.compactorEpoch = m₂.manifest.compactorEpoch →
     m₁.manifest.seq = m₂.manifest.seq → m₁ = m₂
   /-- Every stored manifest has `compactorEpoch ≤ s.compactorEpoch d`,
   `createdAt ≤ storeNow`, and if accepted (`compactorEpoch = s.compactorEpoch d`),
@@ -1234,7 +1238,9 @@ structure CatalogInv (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTimi
     r.loadedAt ≤ s.storeNow ∧
       r.manifestSeq ≤ s.latestSeq r.domain ∧
       (s.storeNow ≤ r.loadedAt + tm.readerTtl →
-        ∃ m ∈ s.manifests, m.manifest.domain = r.domain ∧ m.manifest.seq = r.manifestSeq ∧
+        ∃ m ∈ s.manifests, m.manifest.domain = r.domain ∧
+          m.manifest.compactorEpoch = r.manifestEpoch ∧
+          m.manifest.seq = r.manifestSeq ∧
           (∀ m' ∈ acceptedManifestsIn s r.domain, r.manifestSeq < m'.manifest.seq →
             r.loadedAt ≤ m'.createdAt + tm.listLag) ∧
           (∀ m' ∈ acceptedManifestsIn s r.domain,
@@ -1331,7 +1337,7 @@ theorem CatalogInv_init (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogT
   refs_wf := fun _ h => nomatch h
   refWriters_wf := fun _ h => nomatch h
   latest_present := fun _ => .inl ⟨rfl, fun _ h => nomatch h⟩
-  manifests_unique_seq := fun _ h => nomatch h
+  manifests_unique_key := fun _ h => nomatch h
   manifests_wf := fun _ h => nomatch h
   manifests_order := fun _ h => nomatch h
   manifest_protected := fun _ h => nomatch h
@@ -1498,202 +1504,132 @@ private theorem acceptedManifests_zombie {hash : Hash} {authScheme : Authz.Schem
     rw [← h] at hIn
     exact (mem_acceptedIn_iff_mem_accepted.mp hIn).1
 
-/-- Helper: under `CatalogInv`, whenever `deleteManifest epoch domain seq` is
-allowed (EITHER superseded accepted-epoch case OR stale-epoch zombie case!),
+/-- Helper: under `CatalogInv`, whenever `deleteManifest epoch domain compactorEpoch seq`
+is allowed (EITHER superseded accepted-epoch case OR stale-epoch zombie case!),
 there exists an accepted manifest `mSup ∈ acceptedManifestsIn s domain` aged
-past `listLag` & `grace`, `seq ≠ s.latestSeq domain`, and `0 < s.latestSeq domain`. -/
+past `listLag` & `grace`, `(compactorEpoch, seq) ≠ (s.compactorEpoch domain, s.latestSeq domain)`,
+and `0 < s.latestSeq domain`. -/
 private theorem deleteManifest_survives_latest {hash : Hash} {authScheme : Authz.Scheme}
     {tm : CatalogTiming} {packDomain : ι → Domains.Domain} {g : Graph α}
     {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
     (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
-    {epoch : Nat} {domain : Domains.Domain} {seq : Nat}
-    (hAllow : CatalogAllowed hash authScheme tm packDomain g variantObjects s (.deleteManifest epoch domain seq)) :
+    {epoch : Nat} {domain : Domains.Domain} {compactorEpoch seq : Nat}
+    (hAllow : CatalogAllowed hash authScheme tm packDomain g variantObjects s
+      (.deleteManifest epoch domain compactorEpoch seq)) :
     ∃ mk mSup,
       s.mark = some mk ∧
       (domain, seq) ∉ mk.liveEpochs ∧
       mSup ∈ acceptedManifestsIn s domain ∧
       mSup.createdAt + tm.listLag < mk.taken ∧
       mSup.createdAt + tm.grace ≤ mk.taken ∧
-      seq ≠ s.latestSeq domain ∧
+      (compactorEpoch ≠ s.compactorEpoch domain ∨ seq ≠ s.latestSeq domain) ∧
       0 < s.latestSeq domain ∧
-      (seq < mSup.manifest.seq ∨
-        (∀ m ∈ s.manifests, m.manifest.domain = domain → m.manifest.seq = seq →
-          m.manifest.compactorEpoch < s.compactorEpoch domain ∧ m.createdAt + tm.grace ≤ mk.taken)) := by
+      ((compactorEpoch = s.compactorEpoch domain ∧ seq < mSup.manifest.seq) ∨
+        (compactorEpoch < s.compactorEpoch domain ∧
+          ∀ m ∈ s.manifests, m.manifest.domain = domain →
+            m.manifest.compactorEpoch = compactorEpoch → m.manifest.seq = seq →
+              m.createdAt + tm.grace ≤ mk.taken)) := by
   obtain ⟨_, mk, hmk, hNotLiveEp, hCase⟩ := hAllow
-  rcases hCase with ⟨_, mSup, hmSupAcc, hListed, hSeqLt, hGrace, _⟩ | ⟨hZombieAll, mSup, hmSupAcc, hListed, hGrace⟩
-  · obtain ⟨hmSup, hDomSup, hEpSup⟩ := inv.mem_acceptedIn_iff.mp hmSupAcc
-    have hWfSup := (inv.manifests_wf mSup hmSup).2.2 (by rw [hDomSup]; exact hEpSup)
-    rw [hDomSup] at hWfSup
-    exact ⟨mk, mSup, hmk, hNotLiveEp, hmSupAcc, hListed, hGrace, by omega, by omega, .inl hSeqLt⟩
+  rcases hCase with ⟨hEpEq, _, mSup, hmSupAcc, hListed, hSeqLt, hGrace⟩ |
+      ⟨hEpLt, hZombieAge, mSup, hmSupAcc, hListed, hGrace⟩
   · obtain ⟨hmSup, hDomSup, hEpSup⟩ := inv.mem_acceptedIn_iff.mp hmSupAcc
     have hWfSup := (inv.manifests_wf mSup hmSup).2.2 (by rw [hDomSup]; exact hEpSup)
     rw [hDomSup] at hWfSup
     have hPos : 0 < s.latestSeq domain := by omega
     have hMaxEq : maxEpochIn s domain = s.compactorEpoch domain := inv.maxEpochIn_eq hPos
-    have hSeqNeLat : seq ≠ s.latestSeq domain := by
-      intro hEq
-      rcases inv.latest_present domain with ⟨hZero, _⟩ | ⟨_, mLat, hmLat, hDomLat, hSeqLat, hEpLat⟩
-      · omega
-      · have hZ := hZombieAll mLat hmLat hDomLat (hSeqLat.trans hEq.symm)
-        rw [hMaxEq] at hZ
-        omega
-    refine ⟨mk, mSup, hmk, hNotLiveEp, hmSupAcc, hListed, hGrace, hSeqNeLat, hPos, .inr ?_⟩
-    intro m hm hDomM hSeqM
-    have hZ := hZombieAll m hm hDomM hSeqM
-    rw [hMaxEq] at hZ
-    exact ⟨hZ.1, hZ.2.1⟩
+    rw [hMaxEq] at hEpEq
+    exact ⟨mk, mSup, hmk, hNotLiveEp, hmSupAcc, hListed, hGrace, .inr (by omega), hPos,
+      .inl ⟨hEpEq, hSeqLt⟩⟩
+  · obtain ⟨hmSup, hDomSup, hEpSup⟩ := inv.mem_acceptedIn_iff.mp hmSupAcc
+    have hWfSup := (inv.manifests_wf mSup hmSup).2.2 (by rw [hDomSup]; exact hEpSup)
+    rw [hDomSup] at hWfSup
+    have hPos : 0 < s.latestSeq domain := by omega
+    have hMaxEq : maxEpochIn s domain = s.compactorEpoch domain := inv.maxEpochIn_eq hPos
+    rw [hMaxEq] at hEpLt
+    exact ⟨mk, mSup, hmk, hNotLiveEp, hmSupAcc, hListed, hGrace, .inl (by omega), hPos,
+      .inr ⟨hEpLt, hZombieAge⟩⟩
 
-/-- **Strict Oldest-`seq`-First & Lexicographic Lower-Epoch Manifest Deletion (`deleteManifest_oldest_seq_first`):**
-Whenever `deleteManifest epoch domain seq` is allowed:
-1. If deleting an accepted manifest `m ∈ acceptedManifestsIn s domain` at `seq`,
-   NO manifest `z ∈ s.manifests` in `domain` has `z.manifest.seq < seq`, AND there
-   is a witnessing accepted manifest `m'` (`seq < m'.manifest.seq`) with NO
-   lower-epoch manifest strictly below `m'.manifest.seq` — preventing post-GC
-   sandwiched-zombie bricking of `resolveLatestManifest`.
-2. If deleting a lower-epoch manifest `m` at `seq`, `m` is lexicographically
-   minimal in `(compactorEpoch, seq)` among all lower-epoch manifests in `domain`:
-   lowest `compactorEpoch` first, and oldest `seq` within that epoch — keeping
-   `resolveLatestManifest` live across arbitrary multi-epoch handoffs with
-   interleaved stale-epoch zombies! -/
+/-- **Oldest-`seq`-First Within Accepted Manifests (`deleteManifest_oldest_seq_first`):**
+Whenever `deleteManifest epoch domain compactorEpoch seq` deletes an accepted-epoch
+manifest (`compactorEpoch = maxEpochIn s domain`), it deletes strictly oldest-`seq`-first
+within `acceptedManifestsIn s domain` (NEVER starved by delayed lower-epoch zombies!),
+witnessed by a strictly newer aged accepted manifest `m'`. -/
 theorem deleteManifest_oldest_seq_first {hash : Hash} {authScheme : Authz.Scheme}
     {tm : CatalogTiming} {packDomain : ι → Domains.Domain} {g : Graph α}
     {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
-    {epoch : Nat} {domain : Domains.Domain} {seq : Nat}
-    (hAllow : CatalogAllowed hash authScheme tm packDomain g variantObjects s (.deleteManifest epoch domain seq)) :
-    (∀ m ∈ acceptedManifestsIn s domain, m.manifest.seq = seq →
-      (∀ z ∈ s.manifests, z.manifest.domain = domain → ¬ (z.manifest.seq < seq)) ∧
-      ∃ m' ∈ acceptedManifestsIn s domain, seq < m'.manifest.seq ∧
-        ∀ z ∈ s.manifests, z.manifest.domain = domain →
-          z.manifest.compactorEpoch < m.manifest.compactorEpoch →
-          ¬ (z.manifest.seq < m'.manifest.seq)) ∧
-    (∀ m ∈ s.manifests, m.manifest.domain = domain → m.manifest.seq = seq →
-      m.manifest.compactorEpoch < maxEpochIn s domain →
-      ∀ z ∈ s.manifests, z.manifest.domain = domain →
-        z.manifest.compactorEpoch < maxEpochIn s domain →
-          ¬ (z.manifest.compactorEpoch < m.manifest.compactorEpoch) ∧
-          (z.manifest.compactorEpoch = m.manifest.compactorEpoch →
-            ¬ (z.manifest.seq < m.manifest.seq))) := by
+    {epoch : Nat} {domain : Domains.Domain} {compactorEpoch seq : Nat}
+    (hAllow : CatalogAllowed hash authScheme tm packDomain g variantObjects s
+      (.deleteManifest epoch domain compactorEpoch seq)) :
+    compactorEpoch = maxEpochIn s domain →
+      (∀ z ∈ acceptedManifestsIn s domain, ¬ (z.manifest.seq < seq)) ∧
+      ∃ m' ∈ acceptedManifestsIn s domain, seq < m'.manifest.seq := by
+  intro hAccEp
   obtain ⟨_, mk, _, _, hCase⟩ := hAllow
-  constructor
-  · intro m hmAcc hSeq
-    obtain ⟨hmIn, hDomEp⟩ := List.mem_filter.mp hmAcc
-    simp only [Bool.and_eq_true, beq_iff_eq] at hDomEp
-    obtain ⟨hDomM, hEpM⟩ := hDomEp
-    rcases hCase with ⟨hOldest, m', hm'Acc, _, hSeqLt, _, hNoSandwiched⟩ | ⟨hZombieAll, _⟩
-    · refine ⟨hOldest, m', hm'Acc, hSeqLt, fun z hz hDomZ hEpZ => ?_⟩
-      rw [hEpM] at hEpZ
-      exact hNoSandwiched z hz hDomZ hEpZ
-    · have hLt := (hZombieAll m hmIn hDomM hSeq).1
-      omega
-  · intro m hm hDomM hSeq hLower
-    rcases hCase with ⟨_, m', _, _, hSeqLt, _, hNoSandwiched⟩ | ⟨hZombieAll, _⟩
-    · have hNotLt := hNoSandwiched m hm hDomM hLower
-      rw [hSeq] at hNotLt
-      exact absurd hSeqLt hNotLt
-    · exact (hZombieAll m hm hDomM hSeq).2.2
+  rcases hCase with ⟨_, hOldest, m', hm'Acc, _, hSeqLt, _⟩ | ⟨hEpLt, _⟩
+  · exact ⟨hOldest, m', hm'Acc, hSeqLt⟩
+  · omega
 
-/-- **3-Epoch Handoff + Stale Zombie Lexicographic GC Ordering (`deleteManifest_lower_epoch_lex_first`):**
-On a multi-epoch state containing a superseded epoch-2 manifest `m₂ (ep=2, seq=2)`,
-a stale epoch-1 zombie `z (ep=1, seq=3)` with higher `seq`, and an accepted epoch-3
-manifest `m₃ (ep=3, seq=4)`, GC REFUSES deleting `m₂` before `z` (which would
-leave `[z(ep=1, seq=3), m₃(ep=3, seq=4)]` and brick `resolveFromTrusted`) and
-ALLOWS deleting `z` first (lowest lower `compactorEpoch` first, then oldest `seq`
-within that epoch)! -/
-theorem deleteManifest_lower_epoch_lex_first {hash : Hash} {authScheme : Authz.Scheme}
-    {tm : CatalogTiming} {packDomain : ι → Domains.Domain} {g : Graph α}
-    {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
-    {domain : Domains.Domain} {mk : CatalogMark ι α}
-    {m₂ z m₃ : StoredManifest ι α}
-    (hMarkEq : s.mark = some mk)
-    (hUniqueSeq : ∀ a ∈ s.manifests, ∀ b ∈ s.manifests,
-      a.manifest.domain = domain → b.manifest.domain = domain →
-      a.manifest.seq = b.manifest.seq → a = b)
-    (hm₂In : m₂ ∈ s.manifests) (hm₂Dom : m₂.manifest.domain = domain)
-    (hzIn : z ∈ s.manifests) (hzDom : z.manifest.domain = domain)
-    (hm₃Acc : m₃ ∈ acceptedManifestsIn s domain)
-    (hm₃List : m₃.createdAt + tm.listLag < mk.taken)
-    (hm₃Grace : m₃.createdAt + tm.grace ≤ mk.taken)
-    (hEpOrder : z.manifest.compactorEpoch < m₂.manifest.compactorEpoch ∧
-      m₂.manifest.compactorEpoch < maxEpochIn s domain)
-    (hzNotLive : (domain, z.manifest.seq) ∉ mk.liveEpochs)
-    (hzGrace : z.createdAt + tm.grace ≤ mk.taken)
-    (hzLexMin : ∀ w ∈ s.manifests, w.manifest.domain = domain →
-      w.manifest.compactorEpoch < maxEpochIn s domain →
-        ¬ (w.manifest.compactorEpoch < z.manifest.compactorEpoch) ∧
-        (w.manifest.compactorEpoch = z.manifest.compactorEpoch →
-          ¬ (w.manifest.seq < z.manifest.seq))) :
-    ¬ CatalogAllowed hash authScheme tm packDomain g variantObjects s
-        (.deleteManifest s.lease domain m₂.manifest.seq) ∧
-      CatalogAllowed hash authScheme tm packDomain g variantObjects s
-        (.deleteManifest s.lease domain z.manifest.seq) := by
-  constructor
-  · intro hAllowM₂
-    have hLex := (deleteManifest_oldest_seq_first hAllowM₂).2 m₂ hm₂In hm₂Dom rfl hEpOrder.2
-      z hzIn hzDom (Nat.lt_trans hEpOrder.1 hEpOrder.2)
-    exact hLex.1 hEpOrder.1
-  · refine ⟨rfl, mk, hMarkEq, hzNotLive, .inr ⟨?_, m₃, hm₃Acc, hm₃List, hm₃Grace⟩⟩
-    intro m hm hDomM hSeqM
-    have hEq := hUniqueSeq m hm z hzIn hDomM hzDom hSeqM
-    subst hEq
-    exact ⟨Nat.lt_trans hEpOrder.1 hEpOrder.2, hzGrace, hzLexMin⟩
-
-/-- **Higher-`seq` Zombies Never Starve Accepted-Manifest GC (`deleteManifest_not_starved_by_higher_seq_zombie`):**
-If `seq` is the oldest manifest sequence in `domain`, is not pinned in `mk.liveEpochs`,
-and is superseded by an accepted manifest `m'` aged past `listLag` and `grace` with
-no lower-epoch manifest strictly below `m'.manifest.seq`, then `deleteManifest s.lease domain seq`
-IS allowed even when arbitrary higher-`seq` lower-epoch zombies (`m'.manifest.seq ≤ z.manifest.seq`)
-are present in `s.manifests`! -/
-theorem deleteManifest_not_starved_by_higher_seq_zombie {hash : Hash} {authScheme : Authz.Scheme}
+/-- **Low-`seq` Lower-Epoch Zombies NEVER Starve Accepted-Manifest GC
+(`deleteManifest_not_starved_by_low_seq_zombie`):**
+Even when a delayed lower-epoch zombie sits at ANY sequence — including a
+GC-vacated `z.seq < seq` strictly below the oldest accepted manifest —
+`deleteManifest s.lease domain (maxEpochIn s domain) seq` IS allowed as soon as
+`seq` is oldest within `acceptedManifestsIn s domain`, not in `mk.liveEpochs`,
+and superseded by an aged accepted manifest `m'`! -/
+theorem deleteManifest_not_starved_by_low_seq_zombie {hash : Hash} {authScheme : Authz.Scheme}
     {tm : CatalogTiming} {packDomain : ι → Domains.Domain} {g : Graph α}
     {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
     {domain : Domains.Domain} {seq : Nat} {mk : CatalogMark ι α} {m' : StoredManifest ι α}
     (hMarkEq : s.mark = some mk)
     (hNotLiveEp : (domain, seq) ∉ mk.liveEpochs)
-    (hOldest : ∀ z ∈ s.manifests, z.manifest.domain = domain → ¬ (z.manifest.seq < seq))
+    (hOldestAcc : ∀ z ∈ acceptedManifestsIn s domain, ¬ (z.manifest.seq < seq))
     (hm'Acc : m' ∈ acceptedManifestsIn s domain)
     (hm'List : m'.createdAt + tm.listLag < mk.taken)
     (hSeqLt : seq < m'.manifest.seq)
-    (hm'Grace : m'.createdAt + tm.grace ≤ mk.taken)
-    (hZombiesAbove : ∀ z ∈ s.manifests, z.manifest.domain = domain →
-      z.manifest.compactorEpoch < maxEpochIn s domain → m'.manifest.seq ≤ z.manifest.seq) :
+    (hm'Grace : m'.createdAt + tm.grace ≤ mk.taken) :
     CatalogAllowed hash authScheme tm packDomain g variantObjects s
-      (.deleteManifest s.lease domain seq) := by
-  refine ⟨rfl, mk, hMarkEq, hNotLiveEp, .inl ⟨hOldest, m', hm'Acc, hm'List, hSeqLt, hm'Grace, ?_⟩⟩
-  intro z hz hDomZ hLower
-  have hGe := hZombiesAbove z hz hDomZ hLower
-  omega
+      (.deleteManifest s.lease domain (maxEpochIn s domain) seq) :=
+  ⟨rfl, mk, hMarkEq, hNotLiveEp, .inl ⟨rfl, hOldestAcc, m', hm'Acc, hm'List, hSeqLt, hm'Grace⟩⟩
 
-/-- **Oracle-Free Manifest Deletion Never Breaks Any Stored WAL's `baseL1Epoch`
-(Across BOTH Superseded Manifests AND Stale-Epoch Zombie Reclamation!):** -/
-theorem deleteManifest_no_live_wal_pin {hash : Hash} {authScheme : Authz.Scheme}
+/-- **Oracle-Free Manifest Deletion Never Breaks Any Stored WAL's Pinned Base Manifest
+(Across BOTH Superseded Accepted Manifests AND Stale-Epoch Zombie Reclamation!):** -/
+theorem deleteManifest_preserves_wal_pin {hash : Hash} {authScheme : Authz.Scheme}
     {tm : CatalogTiming} (valid : tm.Valid)
     {packDomain : ι → Domains.Domain} {g : Graph α}
     {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
     (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
-    {epoch : Nat} {domain : Domains.Domain} {seq : Nat}
-    (hAllow : CatalogAllowed hash authScheme tm packDomain g variantObjects s (.deleteManifest epoch domain seq)) :
-    ∀ w ∈ s.wals, w.domain = domain → w.baseL1Epoch ≠ seq := by
+    {epoch : Nat} {domain : Domains.Domain} {compactorEpoch seq : Nat}
+    (hAllow : CatalogAllowed hash authScheme tm packDomain g variantObjects s
+      (.deleteManifest epoch domain compactorEpoch seq)) :
+    ∀ w ∈ s.wals, w.domain = domain →
+      ∀ m ∈ s.manifests, m.manifest.domain = domain → m.manifest.seq = w.baseL1Epoch →
+        (∀ m' ∈ acceptedManifestsIn s domain,
+          m.manifest.compactorEpoch < m'.manifest.compactorEpoch →
+            w.baseL1Epoch < m'.manifest.seq) →
+        !(m.manifest.domain == domain && m.manifest.compactorEpoch == compactorEpoch &&
+          m.manifest.seq == seq) = true := by
   have hGraceW := valid.grace_exceeds_writer
   obtain ⟨mk, mSup, hmk, hNotLiveEp, hmSupAcc, _, hSupGrace, _, _, hCases⟩ :=
     deleteManifest_survives_latest inv hAllow
   obtain ⟨_, _, hMarkW⟩ := inv.mark_wf mk hmk
   obtain ⟨hmSup, hDomSup, hEpSup⟩ := inv.mem_acceptedIn_iff.mp hmSupAcc
-  intro w hw hDomW hPin
-  have hWf := inv.wals_wf w hw
-  have hBaseLt : w.baseL1Epoch < mSup.manifest.seq := by
-    rcases hCases with hSeqLt | hZombieAll
-    · omega
-    · rcases hWf.2.2.2.2.2 with hZero | ⟨m, hm, hDomM, hSeqM, hEpLtSeq⟩
-      · have hPosSup := ((inv.manifests_wf mSup hmSup).2.2 (by rw [hDomSup]; exact hEpSup)).1
-        omega
-      · have hZ := hZombieAll m hm (hDomM.trans hDomW) (hSeqM.trans hPin)
-        exact hEpLtSeq mSup (hDomW.symm ▸ hmSupAcc) (by omega)
-  have hStartLe : w.writerStartedAt ≤ mSup.createdAt + tm.listLag :=
-    hWf.2.2.2.2.1 mSup (hDomW.symm ▸ hmSupAcc) hBaseLt
-  have hListed : w.createdAt + tm.listLag < mk.taken := by omega
-  have hInLive : (w.domain, w.baseL1Epoch) ∈ mk.liveEpochs := (hMarkW w hw hListed).2.2
-  rw [hDomW, hPin] at hInLive
-  exact hNotLiveEp hInLive
+  intro w hw hDomW m hm hDomM hSeqM hEpLtSeq
+  by_cases hEpEq : m.manifest.compactorEpoch = compactorEpoch
+  · by_cases hSeqEq : m.manifest.seq = seq
+    · exfalso
+      have hWf := inv.wals_wf w hw
+      have hBaseLt : w.baseL1Epoch < mSup.manifest.seq := by
+        rcases hCases with ⟨_, hSeqLt⟩ | ⟨hEpLt, _⟩
+        · omega
+        · exact hEpLtSeq mSup hmSupAcc (by omega)
+      have hStartLe : w.writerStartedAt ≤ mSup.createdAt + tm.listLag :=
+        hWf.2.2.2.2.1 mSup (hDomW.symm ▸ hmSupAcc) hBaseLt
+      have hListed : w.createdAt + tm.listLag < mk.taken := by omega
+      have hInLive : (w.domain, w.baseL1Epoch) ∈ mk.liveEpochs := (hMarkW w hw hListed).2.2
+      rw [hDomW, ← hSeqM, hSeqEq] at hInLive
+      exact hNotLiveEp hInLive
+    · simp [beq_false_of_ne hSeqEq]
+  · simp [beq_false_of_ne hEpEq]
 
 private theorem refs_wf_ease {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTiming}
     {packDomain : ι → Domains.Domain} {g : Graph α} {variantObjects : Provenance.Variant → List α}
@@ -1810,16 +1746,20 @@ private theorem refs_wf_mark {hash : Hash} {authScheme : Authz.Scheme} {tm : Cat
     · obtain ⟨y, hy, _, hyList, hyReach⟩ := hProt
       exact hMarkR y hy hyList o hyReach
 
-private theorem not_and_beq_true {α β : Type} [BEq α] [LawfulBEq α] [BEq β] [LawfulBEq β]
-    {a₁ a₂ : α} {b₁ b₂ : β} (h : a₁ ≠ a₂ ∨ b₁ ≠ b₂) :
-    (!(a₁ == a₂ && b₁ == b₂)) = true := by
-  rcases h with hA | hB
+private theorem not_and3_beq_true {α β γ : Type} [BEq α] [LawfulBEq α] [BEq β] [LawfulBEq β]
+    [BEq γ] [LawfulBEq γ] {a₁ a₂ : α} {b₁ b₂ : β} {c₁ c₂ : γ}
+    (h : a₁ ≠ a₂ ∨ b₁ ≠ b₂ ∨ c₁ ≠ c₂) :
+    (!(a₁ == a₂ && b₁ == b₂ && c₁ == c₂)) = true := by
+  rcases h with hA | hB | hC
   · simp [beq_false_of_ne hA]
   · simp [beq_false_of_ne hB]
+  · simp [beq_false_of_ne hC]
 
 private theorem filter_other_domain (ms : List (StoredManifest ι α))
-    {domain x : Domains.Domain} (seq : Nat) (hNe : x ≠ domain) :
-    (ms.filter fun m => !(m.manifest.domain == domain && m.manifest.seq == seq)).filter
+    {domain x : Domains.Domain} (compactorEpoch seq : Nat) (hNe : x ≠ domain) :
+    (ms.filter fun m =>
+      !(m.manifest.domain == domain && m.manifest.compactorEpoch == compactorEpoch &&
+        m.manifest.seq == seq)).filter
       (fun m => m.manifest.domain == x) =
     ms.filter (fun m => m.manifest.domain == x) := by
   rw [List.filter_filter]
@@ -1855,7 +1795,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := hBoth.1
       refWriters_wf := hBoth.2
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -1887,7 +1827,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := ?_
       refWriters_wf := ?_
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -1938,7 +1878,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := inv.refs_wf
       refWriters_wf := ?_
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -1984,7 +1924,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := inv.refs_wf
       refWriters_wf := ?_
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -2035,7 +1975,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := refs_wf_ease inv hEase
       refWriters_wf := ?_
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := fun m hm hLive o hReach => by
@@ -2111,7 +2051,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := hBoth.1
       refWriters_wf := fun rw' hrw' => hBoth.2 rw' (List.mem_filter.mp hrw').1
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -2133,7 +2073,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := inv.refs_wf
       refWriters_wf := fun rw hrw => inv.refWriters_wf rw (List.mem_filter.mp hrw).1
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -2174,7 +2114,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := inv.refs_wf
       refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -2201,7 +2141,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := inv.refs_wf
       refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -2270,7 +2210,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
         refs_wf := refs_wf_ease inv hEase
         refWriters_wf := refWriters_wf_ease inv hEase
         latest_present := inv.latest_present
-        manifests_unique_seq := inv.manifests_unique_seq
+        manifests_unique_key := inv.manifests_unique_key
         manifests_wf := inv.manifests_wf
         manifests_order := inv.manifests_order
         manifest_protected := ?_
@@ -2358,7 +2298,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := inv.refs_wf
       refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -2386,7 +2326,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := inv.refs_wf
       refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -2404,8 +2344,12 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       markStarted_le := inv.markStarted_le }
     intro r hr
     rcases List.mem_cons.mp hr with rfl | hrOld
-    · exact ⟨Nat.le_refl _, hSeqLe, fun _ =>
-        ⟨m₀, hm₀, hDom₀, hSeq₀, hFresh₀,
+    · have hPosDom : 0 < s.latestSeq domain := by
+        have hWf := (inv.manifests_wf m₀ hm₀).2.2 (by rw [hDom₀]; exact hEp₀)
+        rw [hDom₀] at hWf; omega
+      have hMaxEq : maxEpochIn s domain = s.compactorEpoch domain := inv.maxEpochIn_eq hPosDom
+      exact ⟨Nat.le_refl _, hSeqLe, fun _ =>
+        ⟨m₀, hm₀, hDom₀, hEp₀.trans hMaxEq.symm, hSeq₀, hFresh₀,
           fun m' hm' hEpLt => by
             dsimp only at hm' ⊢
             obtain ⟨_, _, hEp'⟩ := inv.mem_acceptedIn_iff.mp hm'
@@ -2516,12 +2460,12 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
         simp [hLat] at hBad
       | some prev =>
         rw [hFind] at hAcceptPrev
-        obtain ⟨hPrevMem, hPrevDom, _⟩ := inv.mem_acceptedIn_iff.mp (List.mem_of_find?_eq_some hFind)
+        obtain ⟨hPrevMem, hPrevDom, hPrevEp⟩ := inv.mem_acceptedIn_iff.mp (List.mem_of_find?_eq_some hFind)
         have hPrevSeq : prev.manifest.seq = s.latestSeq newM.manifest.domain :=
           beq_iff_eq.mp (by simpa using List.find?_some hFind)
         have hEqPrev : m₀ = prev :=
-          inv.manifests_unique_seq m₀ hm₀ prev hPrevMem (hDom₀.trans hPrevDom.symm)
-            (hLat.trans hPrevSeq.symm)
+          inv.manifests_unique_key m₀ hm₀ prev hPrevMem (hDom₀.trans hPrevDom.symm)
+            (hEp₀.trans hPrevEp.symm) (hLat.trans hPrevSeq.symm)
         subst hEqPrev
         exact fun w => acceptManifest_watermark_mono hAcceptPrev.1 w
     have hOldLiveOfNewLive : ∀ m ∈ acceptedManifests (catalogApply tm s (.compact newPacks newM)),
@@ -2550,7 +2494,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := refs_wf_ease inv hEase
       refWriters_wf := refWriters_wf_ease inv hEase
       latest_present := ?_
-      manifests_unique_seq := ?_
+      manifests_unique_key := ?_
       manifests_wf := ?_
       manifests_order := ?_
       manifest_protected := ?_
@@ -2587,13 +2531,13 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
           · exact fun hEq => hX hEq.symm
           · exact hNone m hmOld
         · exact .inr ⟨hPos, mLat, List.mem_cons_of_mem _ hmLat, hDomLat, hSeqLat, hEpLat⟩
-    · intro m₁ hm₁ m₂ hm₂ hDomEq hEqSeq
+    · intro m₁ hm₁ m₂ hm₂ hDomEq hEpEq hEqSeq
       rcases List.mem_cons.mp hm₁ with rfl | hm₁Old <;>
         rcases List.mem_cons.mp hm₂ with rfl | hm₂Old
       · rfl
-      · exact absurd hEqSeq.symm (hSeqFresh m₂ hm₂Old hDomEq.symm)
-      · exact absurd hEqSeq (hSeqFresh m₁ hm₁Old hDomEq)
-      · exact inv.manifests_unique_seq m₁ hm₁Old m₂ hm₂Old hDomEq hEqSeq
+      · exact absurd hEqSeq.symm (hSeqFresh m₂ hm₂Old hDomEq.symm hEpEq.symm)
+      · exact absurd hEqSeq (hSeqFresh m₁ hm₁Old hDomEq hEpEq)
+      · exact inv.manifests_unique_key m₁ hm₁Old m₂ hm₂Old hDomEq hEpEq hEqSeq
     · intro m hm
       dsimp only [catalogApply]
       rcases List.mem_cons.mp hm with rfl | hmOld
@@ -2756,9 +2700,9 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       · simp only [hDomR, beq_self_eq_true, ↓reduceIte]
         rw [hDomR] at hWf
         refine ⟨hWf.1, by omega, fun hT => ?_⟩
-        obtain ⟨m₀, hm₀, hDom₀, hSeqEq, hFresh, hEpLtSeq, hEpSafe⟩ := hWf.2.2 hT
+        obtain ⟨m₀, hm₀, hDom₀, hEp₀, hSeqEq, hFresh, hEpLtSeq, hEpSafe⟩ := hWf.2.2 hT
         have hm₀Cr : m₀.createdAt ≤ s.storeNow := (inv.manifests_wf m₀ hm₀).2.1
-        refine ⟨m₀, List.mem_cons_of_mem _ hm₀, hDom₀, hSeqEq, ?_, ?_, ?_⟩
+        refine ⟨m₀, List.mem_cons_of_mem _ hm₀, hDom₀, hEp₀, hSeqEq, ?_, ?_, ?_⟩
         · intro m' hm' hLt
           rw [hNewAccInIff newM.manifest.domain m'] at hm'
           simp only [↓reduceIte] at hm'
@@ -2782,8 +2726,8 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       · have hB : (r.domain == newM.manifest.domain) = false := beq_false_of_ne hDomR
         simp only [hB, Bool.false_eq_true, ↓reduceIte]
         refine ⟨hWf.1, hWf.2.1, fun hT => ?_⟩
-        obtain ⟨m₀, hm₀, hDom₀, hSeqEq, hFresh, hEpLtSeq, hEpSafe⟩ := hWf.2.2 hT
-        refine ⟨m₀, List.mem_cons_of_mem _ hm₀, hDom₀, hSeqEq, ?_, ?_, ?_⟩
+        obtain ⟨m₀, hm₀, hDom₀, hEp₀, hSeqEq, hFresh, hEpLtSeq, hEpSafe⟩ := hWf.2.2 hT
+        refine ⟨m₀, List.mem_cons_of_mem _ hm₀, hDom₀, hEp₀, hSeqEq, ?_, ?_, ?_⟩
         · intro m' hm' hLt
           rw [hNewAccInIff r.domain m'] at hm'
           simp only [hDomR, ↓reduceIte] at hm'
@@ -2804,10 +2748,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       · subst hNew; omega
       · exact hMarkM m (hOldAccSub m hm hNew) hOld (hOldLiveOfNewLive m hm hNew hLive)
   | zombieCompact newPacks zombieM =>
-    obtain ⟨hPos, _, hZombieEp, hCreated, hSeqLtAll, hNewPacks⟩ := hAllow
-    have hSeqFresh : ∀ m ∈ s.manifests, m.manifest.domain = zombieM.manifest.domain →
-        m.manifest.seq ≠ zombieM.manifest.seq := fun m hm hDom => by
-      have hLt := hSeqLtAll m hm hDom; omega
+    obtain ⟨hPos, _, hZombieEp, _, hCreated, hSeqFresh, hNewPacks⟩ := hAllow
     have hEase : RefEases s.packs (s.packs ++ newPacks) := RefEases.append s.packs newPacks
     have hAccInEq : ∀ x, acceptedManifestsIn (catalogApply tm s (.zombieCompact newPacks zombieM)) x =
         acceptedManifestsIn s x :=
@@ -2826,7 +2767,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := refs_wf_ease inv hEase
       refWriters_wf := refWriters_wf_ease inv hEase
       latest_present := ?_
-      manifests_unique_seq := ?_
+      manifests_unique_key := ?_
       manifests_wf := ?_
       manifests_order := ?_
       manifest_protected := ?_
@@ -2858,13 +2799,13 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
         · intro hEq; rw [hEq] at hPos; omega
         · exact hNone m hmOld
       · exact .inr ⟨hPosX, mLat, List.mem_cons_of_mem _ hmLat, hDomLat, hSeqLat, hEpLat⟩
-    · intro m₁ hm₁ m₂ hm₂ hDomEq hEqSeq
+    · intro m₁ hm₁ m₂ hm₂ hDomEq hEpEq hEqSeq
       rcases List.mem_cons.mp hm₁ with rfl | hm₁Old <;>
         rcases List.mem_cons.mp hm₂ with rfl | hm₂Old
       · rfl
-      · exact absurd hEqSeq.symm (hSeqFresh m₂ hm₂Old hDomEq.symm)
-      · exact absurd hEqSeq (hSeqFresh m₁ hm₁Old hDomEq)
-      · exact inv.manifests_unique_seq m₁ hm₁Old m₂ hm₂Old hDomEq hEqSeq
+      · exact absurd hEqSeq.symm (hSeqFresh m₂ hm₂Old hDomEq.symm hEpEq.symm)
+      · exact absurd hEqSeq (hSeqFresh m₁ hm₁Old hDomEq hEpEq)
+      · exact inv.manifests_unique_key m₁ hm₁Old m₂ hm₂Old hDomEq hEpEq hEqSeq
     · intro m hm
       dsimp only [catalogApply]
       rcases List.mem_cons.mp hm with rfl | hmOld
@@ -2911,8 +2852,8 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
     · intro r hr
       have hWf := inv.readers_wf r hr
       refine ⟨hWf.1, hWf.2.1, fun hT => ?_⟩
-      obtain ⟨m₀, hm₀, hDom₀, hSeqEq, hFresh, hEpLtSeq, hEpSafe⟩ := hWf.2.2 hT
-      refine ⟨m₀, List.mem_cons_of_mem _ hm₀, hDom₀, hSeqEq, ?_, ?_, ?_⟩
+      obtain ⟨m₀, hm₀, hDom₀, hEp₀, hSeqEq, hFresh, hEpLtSeq, hEpSafe⟩ := hWf.2.2 hT
+      refine ⟨m₀, List.mem_cons_of_mem _ hm₀, hDom₀, hEp₀, hSeqEq, ?_, ?_, ?_⟩
       · simpa [hAccInEq] using hFresh
       · simpa [hAccInEq] using hEpLtSeq
       · rw [hAccInEq]; exact hEpSafe
@@ -2931,7 +2872,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := refs_wf_mark inv (Nat.le_refl _) hComp
       refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -2959,7 +2900,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := inv.refs_wf
       refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -2984,7 +2925,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := refs_wf_mark inv hStartLe hComp
       refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -3012,7 +2953,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := ?_
       refWriters_wf := ?_
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := ?_
@@ -3107,7 +3048,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := refs_wf_ease inv hEase
       refWriters_wf := refWriters_wf_ease inv hEase
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := ?_
@@ -3174,7 +3115,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := inv.refs_wf
       refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := fun m hm hLive o hReach =>
@@ -3213,7 +3154,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := ?_
       refWriters_wf := ?_
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := ?_
@@ -3306,19 +3247,25 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
         · rw [hNone] at ht; cases ht
         · rw [ht'] at ht; cases ht; dsimp only [catalogApply] at hT; omega
       exact ⟨p, List.mem_filter.mpr ⟨hp, by simp [hNe]⟩, hMay, hMem, hProt⟩
-  | deleteManifest epoch domain seq =>
-    obtain ⟨mk, mSup, hmk, hNotLiveEp, hmSupAcc, hSupListed, hSupGrace, hSeqNeLat, hPos, hCases⟩ :=
+  | deleteManifest epoch domain compactorEpoch seq =>
+    obtain ⟨mk, mSup, hmk, hNotLiveEp, hmSupAcc, hSupListed, hSupGrace, hNeLat, hPos, hCases⟩ :=
       deleteManifest_survives_latest inv hAllow
     obtain ⟨hTaken, _, _⟩ := inv.mark_wf mk hmk
     obtain ⟨hmSup, hDomSup, hEpSup⟩ := inv.mem_acceptedIn_iff.mp hmSupAcc
-    have hNoWalPin := deleteManifest_no_live_wal_pin valid inv hAllow
-    have hNewMaxEpochD : maxEpochIn (catalogApply tm s (.deleteManifest epoch domain seq)) domain =
+    have hWalPin := deleteManifest_preserves_wal_pin valid inv hAllow
+    have hNewMaxEpochD :
+        maxEpochIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) domain =
         s.compactorEpoch domain := by
       rcases inv.latest_present domain with ⟨hZero, _⟩ | ⟨_, mLat, hmLat, hDomLat, hSeqLat, hEpLat⟩
       · omega
-      · have hLatSurv : mLat ∈ (catalogApply tm s (.deleteManifest epoch domain seq)).manifests :=
-          List.mem_filter.mpr ⟨hmLat, not_and_beq_true (.inr (by rw [hSeqLat]; exact hSeqNeLat.symm))⟩
-        have hLe : maxEpochIn (catalogApply tm s (.deleteManifest epoch domain seq)) domain ≤
+      · have hLatSurv :
+            mLat ∈ (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)).manifests :=
+          List.mem_filter.mpr ⟨hmLat, not_and3_beq_true (by
+            rcases hNeLat with hEpNe | hSeqNe
+            · exact .inr (.inl (by rw [hEpLat]; exact hEpNe.symm))
+            · exact .inr (.inr (by rw [hSeqLat]; exact hSeqNe.symm)))⟩
+        have hLe :
+            maxEpochIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) domain ≤
             s.compactorEpoch domain :=
           maxCompactorEpoch_le_of_all fun m hm => by
             obtain ⟨sm, hsm, rfl⟩ := List.mem_map.mp hm
@@ -3327,19 +3274,21 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
             rw [← hEqD]
             exact (inv.manifests_wf sm (List.mem_filter.mp hsmIn).1).1
         have hGe : s.compactorEpoch domain ≤
-            maxEpochIn (catalogApply tm s (.deleteManifest epoch domain seq)) domain := by
+            maxEpochIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) domain := by
           rw [← hEpLat]
           exact le_maxCompactorEpoch_of_mem (List.mem_map.mpr
             ⟨mLat, List.mem_filter.mpr ⟨hLatSurv, beq_iff_eq.mpr hDomLat⟩, rfl⟩)
         omega
     have hNewMaxEpochOther : ∀ x, x ≠ domain →
-        maxEpochIn (catalogApply tm s (.deleteManifest epoch domain seq)) x = maxEpochIn s x := by
+        maxEpochIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) x =
+        maxEpochIn s x := by
       intro x hNe
       unfold maxEpochIn
       dsimp only [catalogApply]
-      rw [filter_other_domain s.manifests seq hNe]
+      rw [filter_other_domain s.manifests compactorEpoch seq hNe]
     have hAccInSub : ∀ x m,
-        m ∈ acceptedManifestsIn (catalogApply tm s (.deleteManifest epoch domain seq)) x →
+        m ∈ acceptedManifestsIn
+          (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) x →
         m ∈ acceptedManifestsIn s x := by
       intro x m hm
       by_cases hX : x = domain
@@ -3354,51 +3303,56 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
         simp only [catalogApply, List.mem_filter, Bool.and_eq_true, beq_iff_eq] at hm ⊢
         exact ⟨hm.1.1, hm.2⟩
     have hAccSub : ∀ m,
-        m ∈ acceptedManifests (catalogApply tm s (.deleteManifest epoch domain seq)) →
+        m ∈ acceptedManifests
+          (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) →
         m ∈ acceptedManifests s := fun m hm =>
       (mem_acceptedIn_iff_mem_accepted.mp
         (hAccInSub m.manifest.domain m (mem_acceptedIn_iff_mem_accepted.mpr ⟨hm, rfl⟩))).1
-    have hSupNeSeq : mSup.manifest.seq ≠ seq := by
-      rcases hCases with hSeqLt | hZombieAll
-      · omega
-      · intro hEq
-        have hZ := hZombieAll mSup hmSup hDomSup hEq
-        omega
+    have hSupSurv : !(mSup.manifest.domain == domain &&
+        mSup.manifest.compactorEpoch == compactorEpoch && mSup.manifest.seq == seq) = true :=
+      not_and3_beq_true (by
+        rcases hCases with ⟨_, hSeqLt⟩ | ⟨hEpLt, _⟩
+        · exact .inr (.inr (by omega))
+        · exact .inr (.inl (by omega)))
     have hSupInNewAcc :
-        mSup ∈ acceptedManifestsIn (catalogApply tm s (.deleteManifest epoch domain seq)) domain := by
+        mSup ∈ acceptedManifestsIn
+          (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) domain := by
       unfold acceptedManifestsIn
       rw [hNewMaxEpochD]
-      simp only [catalogApply, List.mem_filter, Bool.and_eq_true, Bool.not_eq_true',
-        Bool.and_eq_false_iff, beq_eq_false_iff_ne, beq_iff_eq]
-      exact ⟨⟨hmSup, .inr hSupNeSeq⟩, hDomSup, hEpSup⟩
+      simp only [catalogApply, List.mem_filter, Bool.and_eq_true, beq_iff_eq]
+      exact ⟨⟨hmSup, hSupSurv⟩, hDomSup, hEpSup⟩
     have hOldLiveOfNewLive : ∀ m,
-        ManifestLive tm (catalogApply tm s (.deleteManifest epoch domain seq)) m →
+        ManifestLive tm (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) m →
         ManifestLive tm s m := by
       intro m hLive
       refine ⟨hAccSub m hLive.1, ?_⟩
       rcases hLive.2 with hAll | hWal
       · refine .inl fun m' hm' hLt => ?_
-        by_cases hDel : m'.manifest.domain = domain ∧ m'.manifest.seq = seq
-        · rcases hCases with hSeqLt | hZombieAll
+        by_cases hDel : m'.manifest.domain = domain ∧ m'.manifest.compactorEpoch = compactorEpoch ∧
+            m'.manifest.seq = seq
+        · rcases hCases with ⟨_, hSeqLt⟩ | ⟨hEpLt, _⟩
           · have hDomM : m.manifest.domain = domain :=
               (inv.mem_acceptedIn_iff.mp hm').2.1.symm.trans hDel.1
             have hLtSup : m.manifest.seq < mSup.manifest.seq := by omega
             have hBad := hAll mSup (hDomM.symm ▸ hSupInNewAcc) hLtSup
             dsimp only [catalogApply] at hBad
             omega
-          · obtain ⟨hm'Mem, _, hEp'⟩ := inv.mem_acceptedIn_iff.mp hm'
-            have hDomM : m.manifest.domain = domain :=
-              (inv.mem_acceptedIn_iff.mp hm').2.1.symm.trans hDel.1
-            have hZ := hZombieAll m' hm'Mem hDel.1 hDel.2
+          · obtain ⟨_, hDom', hEp'⟩ := inv.mem_acceptedIn_iff.mp hm'
+            have hDomM : m.manifest.domain = domain := hDom'.symm.trans hDel.1
             rw [hDomM] at hEp'
             omega
         · have hm'New : m' ∈ acceptedManifestsIn
-              (catalogApply tm s (.deleteManifest epoch domain seq)) m.manifest.domain := by
+              (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq))
+              m.manifest.domain := by
             obtain ⟨hm'Mem, hDom', hEp'⟩ := inv.mem_acceptedIn_iff.mp hm'
-            have hSurv : !(m'.manifest.domain == domain && m'.manifest.seq == seq) = true :=
-              not_and_beq_true (by
+            have hSurv : !(m'.manifest.domain == domain &&
+                m'.manifest.compactorEpoch == compactorEpoch &&
+                m'.manifest.seq == seq) = true :=
+              not_and3_beq_true (by
                 by_cases hD : m'.manifest.domain = domain
-                · exact .inr fun hS => hDel ⟨hD, hS⟩
+                · by_cases hE : m'.manifest.compactorEpoch = compactorEpoch
+                  · exact .inr (.inr fun hS => hDel ⟨hD, hE, hS⟩)
+                  · exact .inr (.inl hE)
                 · exact .inl hD)
             by_cases hDm : m.manifest.domain = domain
             · rw [hDm]
@@ -3421,8 +3375,8 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := inv.refs_wf
       refWriters_wf := inv.refWriters_wf
       latest_present := ?_
-      manifests_unique_seq := fun m₁ hm₁ m₂ hm₂ =>
-        inv.manifests_unique_seq m₁ (List.mem_filter.mp hm₁).1 m₂ (List.mem_filter.mp hm₂).1
+      manifests_unique_key := fun m₁ hm₁ m₂ hm₂ =>
+        inv.manifests_unique_key m₁ (List.mem_filter.mp hm₁).1 m₂ (List.mem_filter.mp hm₂).1
       manifests_wf := fun m hm => inv.manifests_wf m (List.mem_filter.mp hm).1
       manifests_order := fun m₁ hm₁ m₂ hm₂ =>
         inv.manifests_order m₁ (List.mem_filter.mp hm₁).1 m₂ (List.mem_filter.mp hm₂).1
@@ -3446,10 +3400,12 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
     · intro x
       rcases inv.latest_present x with ⟨hZero, hNone⟩ | ⟨hPosX, mLat, hmLat, hDomLat, hSeqLat, hEpLat⟩
       · exact .inl ⟨hZero, fun m hm => hNone m (List.mem_filter.mp hm).1⟩
-      · refine .inr ⟨hPosX, mLat, List.mem_filter.mpr ⟨hmLat, ?_⟩, hDomLat, hSeqLat, hEpLat⟩
-        simp only [Bool.not_eq_true', Bool.and_eq_false_iff, beq_eq_false_iff_ne]
+      · refine .inr ⟨hPosX, mLat, List.mem_filter.mpr ⟨hmLat, not_and3_beq_true ?_⟩,
+          hDomLat, hSeqLat, hEpLat⟩
         by_cases hX : x = domain
-        · exact .inr (by rw [hSeqLat, hX]; exact hSeqNeLat.symm)
+        · rcases hNeLat with hEpNe | hSeqNe
+          · exact .inr (.inl (by rw [hEpLat, hX]; exact hEpNe.symm))
+          · exact .inr (.inr (by rw [hSeqLat, hX]; exact hSeqNe.symm))
         · exact .inl (by rw [hDomLat]; exact hX)
     · intro w hw
       have hWf := inv.wals_wf w hw
@@ -3459,10 +3415,9 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       · exact .inl hZero
       · refine .inr ⟨m, List.mem_filter.mpr ⟨hm, ?_⟩, hDomM, hSeqM,
           fun m' hm' => hEpLtSeq m' (hAccInSub w.domain m' hm')⟩
-        simp only [Bool.not_eq_true', Bool.and_eq_false_iff, beq_eq_false_iff_ne]
         by_cases hDW : w.domain = domain
-        · exact .inr (by rw [hSeqM]; exact hNoWalPin w hw hDW)
-        · exact .inl (by rw [hDomM]; exact hDW)
+        · exact hWalPin w hw hDW m hm (hDomM.trans hDW) hSeqM (hDW ▸ hEpLtSeq)
+        · exact not_and3_beq_true (.inl (by rw [hDomM]; exact hDW))
     · intro wr hwr
       have hWf := inv.writers_wf wr hwr
       refine ⟨hWf.1, hWf.2.1, fun m' hm' => hWf.2.2.1 m' (hAccInSub wr.domain m' hm'),
@@ -3471,40 +3426,44 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       · exact .inl hZero
       · refine .inr ⟨m, List.mem_filter.mpr ⟨hm, ?_⟩, hDomM, hSeqM,
           fun m' hm' => hEpLtSeq m' (hAccInSub wr.domain m' hm')⟩
-        simp only [Bool.not_eq_true', Bool.and_eq_false_iff, beq_eq_false_iff_ne]
         by_cases hDW : wr.domain = domain
-        · right
-          intro hEqSeq
-          have hBaseLt : wr.baseL1Epoch < mSup.manifest.seq := by
-            rcases hCases with hSeqLt | hZombieAll
-            · omega
-            · have hZ := hZombieAll m hm (hDomM.trans hDW) hEqSeq
-              exact hEpLtSeq mSup (hDW.symm ▸ hmSupAcc) (by omega)
-          have hStartLe := hWf.2.2.1 mSup (hDW.symm ▸ hmSupAcc) hBaseLt
-          dsimp only [catalogApply] at hT
-          omega
-        · exact .inl (by rw [hDomM]; exact hDW)
+        · refine not_and3_beq_true (by
+            by_cases hEpEq : m.manifest.compactorEpoch = compactorEpoch
+            · by_cases hSeqEq : m.manifest.seq = seq
+              · exfalso
+                have hBaseLt : wr.baseL1Epoch < mSup.manifest.seq := by
+                  rcases hCases with ⟨_, hSeqLt⟩ | ⟨hEpLt, _⟩
+                  · omega
+                  · exact hEpLtSeq mSup (hDW.symm ▸ hmSupAcc) (by omega)
+                have hStartLe := hWf.2.2.1 mSup (hDW.symm ▸ hmSupAcc) hBaseLt
+                dsimp only [catalogApply] at hT
+                omega
+              · exact .inr (.inr hSeqEq)
+            · exact .inr (.inl hEpEq))
+        · exact not_and3_beq_true (.inl (by rw [hDomM]; exact hDW))
     · intro r hr
       have hWf := inv.readers_wf r hr
       refine ⟨hWf.1, hWf.2.1, fun hT => ?_⟩
-      obtain ⟨m, hm, hDomM, hSeqEq, hFresh, hEpLtSeq, hEpSafe⟩ := hWf.2.2 hT
-      refine ⟨m, List.mem_filter.mpr ⟨hm, ?_⟩, hDomM, hSeqEq,
+      obtain ⟨m, hm, hDomM, hEpM, hSeqEq, hFresh, hEpLtSeq, hEpSafe⟩ := hWf.2.2 hT
+      refine ⟨m, List.mem_filter.mpr ⟨hm, ?_⟩, hDomM, hEpM, hSeqEq,
         fun m' hm' => hFresh m' (hAccInSub r.domain m' hm'),
         fun m' hm' => hEpLtSeq m' (hAccInSub r.domain m' hm'),
         fun m_c hm_c => hEpSafe m_c (hAccInSub r.domain m_c hm_c)⟩
-      simp only [Bool.not_eq_true', Bool.and_eq_false_iff, beq_eq_false_iff_ne]
       by_cases hDR : r.domain = domain
-      · right
-        intro hEqSeq
-        have hLtSup : r.manifestSeq < mSup.manifest.seq := by
-          rcases hCases with hSeqLt | hZombieAll
-          · omega
-          · have hZ := hZombieAll m hm (hDomM.trans hDR) hEqSeq
-            exact (hEpLtSeq mSup (hDR.symm ▸ hmSupAcc) (by omega)).1
-        have hLoadedLe := hFresh mSup (hDR.symm ▸ hmSupAcc) hLtSup
-        dsimp only [catalogApply] at hT
-        omega
-      · exact .inl (by rw [hDomM]; exact hDR)
+      · refine not_and3_beq_true (by
+          by_cases hEpEq : m.manifest.compactorEpoch = compactorEpoch
+          · by_cases hSeqEq' : m.manifest.seq = seq
+            · exfalso
+              have hLtSup : r.manifestSeq < mSup.manifest.seq := by
+                rcases hCases with ⟨_, hSeqLt⟩ | ⟨hEpLt, _⟩
+                · omega
+                · exact (hEpLtSeq mSup (hDR.symm ▸ hmSupAcc) (by omega)).1
+              have hLoadedLe := hFresh mSup (hDR.symm ▸ hmSupAcc) hLtSup
+              dsimp only [catalogApply] at hT
+              omega
+            · exact .inr (.inr hSeqEq')
+          · exact .inr (.inl hEpEq))
+      · exact not_and3_beq_true (.inl (by rw [hDomM]; exact hDR))
   | addRecall domain? entry root? =>
     obtain ⟨hEntWf, hEntAt, hEntCov⟩ := hAllow
     have hNewRecWf : entry.wellFormed = true ∧ entry.recalledAt ≤ s.storeNow ∧
@@ -3526,7 +3485,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
         refs_wf := inv.refs_wf
         refWriters_wf := inv.refWriters_wf
         latest_present := inv.latest_present
-        manifests_unique_seq := inv.manifests_unique_seq
+        manifests_unique_key := inv.manifests_unique_key
         manifests_wf := inv.manifests_wf
         manifests_order := inv.manifests_order
         manifest_protected := inv.manifest_protected
@@ -3553,7 +3512,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
         refs_wf := inv.refs_wf
         refWriters_wf := inv.refWriters_wf
         latest_present := inv.latest_present
-        manifests_unique_seq := inv.manifests_unique_seq
+        manifests_unique_key := inv.manifests_unique_key
         manifests_wf := inv.manifests_wf
         manifests_order := inv.manifests_order
         manifest_protected := inv.manifest_protected
@@ -3589,7 +3548,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
         refs_wf := inv.refs_wf
         refWriters_wf := inv.refWriters_wf
         latest_present := inv.latest_present
-        manifests_unique_seq := inv.manifests_unique_seq
+        manifests_unique_key := inv.manifests_unique_key
         manifests_wf := inv.manifests_wf
         manifests_order := inv.manifests_order
         manifest_protected := inv.manifest_protected
@@ -3614,7 +3573,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
         refs_wf := inv.refs_wf
         refWriters_wf := inv.refWriters_wf
         latest_present := inv.latest_present
-        manifests_unique_seq := inv.manifests_unique_seq
+        manifests_unique_key := inv.manifests_unique_key
         manifests_wf := inv.manifests_wf
         manifests_order := inv.manifests_order
         manifest_protected := inv.manifest_protected
@@ -3646,7 +3605,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := inv.refs_wf
       refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -3671,7 +3630,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := inv.refs_wf
       refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -3697,7 +3656,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
             (fun _ _ _ h => h) (fun _ h => by cases h)⟩
       refWriters_wf := inv.refWriters_wf
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := inv.manifests_wf
       manifests_order := inv.manifests_order
       manifest_protected := inv.manifest_protected
@@ -3728,7 +3687,7 @@ theorem CatalogInv.step [DecidableEq ι] {hash : Hash} {authScheme : Authz.Schem
       refs_wf := ?_
       refWriters_wf := ?_
       latest_present := inv.latest_present
-      manifests_unique_seq := inv.manifests_unique_seq
+      manifests_unique_key := inv.manifests_unique_key
       manifests_wf := ?_
       manifests_order := inv.manifests_order
       manifest_protected := fun m hm hLive o hReach =>
@@ -3953,11 +3912,12 @@ theorem zombie_manifest_cannot_trigger_wal_delete {hash : Hash} {authScheme : Au
   refine ⟨m, hmAcc, fun hEq => hNotAcc (hEq ▸ hmAcc), hListed, hGrace, hLe⟩
 
 /-- **Stale-Epoch Zombie Manifest Reclamation (`zombie_manifest_reclaimable`):**
-Even when a stale-epoch zombie manifest `m_z` squatted a `seq > s.latestSeq d`,
-once `m_z` has aged past `tm.grace` and an accepted manifest `m'` in `d` has
-aged past `listLag` & `grace` (and `(d, m_z.manifest.seq) ∉ mk.liveEpochs`),
-`deleteManifest s.lease d m_z.manifest.seq` IS allowed, removes `m_z` from
-`s'.manifests`, AND preserves `CatalogInv`! -/
+For ANY stale-epoch zombie manifest `m_z` (`m_z.manifest.compactorEpoch < s.compactorEpoch d`),
+at ANY `m_z.manifest.seq` (vacated `< min(accepted)`, colliding, sandwiched, or
+`> latestSeq`), once `m_z` has aged past `tm.grace`, an accepted manifest `m'`
+in `d` has aged past `listLag` & `grace`, and `(d, m_z.manifest.seq) ∉ mk.liveEpochs`,
+`deleteManifest s.lease d m_z.manifest.compactorEpoch m_z.manifest.seq` IS
+allowed, removes `m_z` from `s'.manifests`, AND preserves `CatalogInv`! -/
 theorem zombie_manifest_reclaimable [DecidableEq ι] {hash : Hash} {authScheme : Authz.Scheme}
     {tm : CatalogTiming} (valid : tm.Valid) {packDomain : ι → Domains.Domain}
     {g : Graph α} {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
@@ -3968,15 +3928,11 @@ theorem zombie_manifest_reclaimable [DecidableEq ι] {hash : Hash} {authScheme :
     (hMarkEq : s.mark = some mk)
     (hNotLiveEp : (m_z.manifest.domain, m_z.manifest.seq) ∉ mk.liveEpochs)
     (hZGrace : m_z.createdAt + tm.grace ≤ mk.taken)
-    (hLexMinLower : ∀ z ∈ s.manifests, z.manifest.domain = m_z.manifest.domain →
-      z.manifest.compactorEpoch < s.compactorEpoch m_z.manifest.domain →
-        ¬ (z.manifest.compactorEpoch < m_z.manifest.compactorEpoch) ∧
-        (z.manifest.compactorEpoch = m_z.manifest.compactorEpoch →
-          ¬ (z.manifest.seq < m_z.manifest.seq)))
     (hm'Acc : m' ∈ acceptedManifestsIn s m_z.manifest.domain)
     (hm'List : m'.createdAt + tm.listLag < mk.taken)
     (hm'Grace : m'.createdAt + tm.grace ≤ mk.taken) :
-    let ev := CatalogEvent.deleteManifest s.lease m_z.manifest.domain m_z.manifest.seq
+    let ev := CatalogEvent.deleteManifest s.lease m_z.manifest.domain
+      m_z.manifest.compactorEpoch m_z.manifest.seq
     let s' := catalogApply tm s ev
     CatalogAllowed hash authScheme tm packDomain g variantObjects s ev ∧
       m_z ∉ s'.manifests ∧
@@ -3988,15 +3944,114 @@ theorem zombie_manifest_reclaimable [DecidableEq ι] {hash : Hash} {authScheme :
   have hMaxEq : maxEpochIn s m_z.manifest.domain = s.compactorEpoch m_z.manifest.domain :=
     inv.maxEpochIn_eq hPos
   have hAllow : CatalogAllowed hash authScheme tm packDomain g variantObjects s
-      (.deleteManifest s.lease m_z.manifest.domain m_z.manifest.seq) := by
-    refine ⟨rfl, mk, hMarkEq, hNotLiveEp, .inr ⟨?_, m', hm'Acc, hm'List, hm'Grace⟩⟩
-    intro m hm hDom hSeq
-    have hEq := inv.manifests_unique_seq m hm m_z hZMem hDom hSeq
-    subst hEq
-    rw [hMaxEq]
-    exact ⟨hZStale, hZGrace, hLexMinLower⟩
+      (.deleteManifest s.lease m_z.manifest.domain m_z.manifest.compactorEpoch m_z.manifest.seq) := by
+    refine ⟨rfl, mk, hMarkEq, hNotLiveEp, .inr ⟨?_, ?_, m', hm'Acc, hm'List, hm'Grace⟩⟩
+    · rw [hMaxEq]; exact hZStale
+    · intro m hm hDom hEp hSeq
+      have hEq := inv.manifests_unique_key m hm m_z hZMem hDom hEp hSeq
+      subst hEq
+      exact hZGrace
   refine ⟨hAllow, ?_, inv.step valid ⟨_, hAllow, rfl⟩⟩
   simp [catalogApply]
+
+/-- **Delayed Zombie on GC-Vacated `seq` Is Harmless & Reclaimed (`zombie_on_gc_vacated_seq_reclaimed`):**
+Starting from ANY `CatalogInv` state `s` where `handoff` and `live` are accepted
+manifests in domain `d` (`handoff.manifest.seq < live.manifest.seq`,
+`handoff.manifest.compactorEpoch = live.manifest.compactorEpoch = s.compactorEpoch d`),
+a delayed pre-handoff zombie `zombieM` (`0 < zombieM.manifest.compactorEpoch < s.compactorEpoch d`)
+landing on a **GC-vacated sequence `0 < zombieM.manifest.seq < handoff.manifest.seq`**:
+1. Is admitted by `zombieCompact [] zombieM` (`CatalogAllowed`) and preserves `CatalogInv`;
+2. Does NOT brick `Multimap.resolveLatestManifest` (which still returns `some live.manifest`!);
+3. After `tick tm.grace` and a complete mark `mk` excluding `(d, zombieM.manifest.seq)`,
+   is cleanly reclaimed by `deleteManifest s.lease d zombieM.manifest.compactorEpoch zombieM.manifest.seq`
+   while preserving `CatalogInv`! -/
+theorem zombie_on_gc_vacated_seq_reclaimed [DecidableEq ι] {hash : Hash} {authScheme : Authz.Scheme}
+    {tm : CatalogTiming} (valid : tm.Valid) {packDomain : ι → Domains.Domain}
+    {g : Graph α} {variantObjects : Provenance.Variant → List α} {s : CatalogState ι α}
+    (inv : CatalogInv hash authScheme tm packDomain g variantObjects s)
+    {expectedCatalogId : Bytes} {isTrusted : Manifest → Bool}
+    {handoff live zombieM : StoredManifest ι α}
+    (hHAcc : handoff ∈ acceptedManifestsIn s zombieM.manifest.domain)
+    (hLAcc : live ∈ acceptedManifestsIn s zombieM.manifest.domain)
+    (hHStore : handoff.manifest.catalogId = expectedCatalogId)
+    (hHWf : handoff.manifest.wellFormed = true) (hHTrust : isTrusted handoff.manifest = true)
+    (hLStore : live.manifest.catalogId = expectedCatalogId)
+    (hLWf : live.manifest.wellFormed = true) (hLTrust : isTrusted live.manifest = true)
+    (hZStore : zombieM.manifest.catalogId = expectedCatalogId)
+    (hZWf : zombieM.manifest.wellFormed = true) (hZTrust : isTrusted zombieM.manifest = true)
+    (hZPosEp : 0 < zombieM.manifest.compactorEpoch)
+    (hZStale : zombieM.manifest.compactorEpoch < s.compactorEpoch zombieM.manifest.domain)
+    (hZPosSeq : 0 < zombieM.manifest.seq)
+    (hZVacated : zombieM.manifest.seq < handoff.manifest.seq)
+    (hSeqHL : handoff.manifest.seq < live.manifest.seq)
+    (hZNotPred : zombieM.manifest.seq ≠ handoff.manifest.prevSeq ∨
+      manifestHash zombieM.manifest ≠ handoff.manifest.prevManifestHash)
+    (hZFresh : ∀ m ∈ s.manifests, m.manifest.domain = zombieM.manifest.domain →
+      m.manifest.compactorEpoch = zombieM.manifest.compactorEpoch →
+      m.manifest.seq ≠ zombieM.manifest.seq)
+    (hZCreated : zombieM.createdAt = s.storeNow)
+    (hAcceptHL : acceptManifest (some handoff.manifest) live.manifest = true) :
+    let d := zombieM.manifest.domain
+    let s₁ := catalogApply tm s (.zombieCompact [] zombieM)
+    let s₂ := catalogApply tm s₁ (.tick tm.grace)
+    CatalogAllowed hash authScheme tm packDomain g variantObjects s (.zombieCompact [] zombieM) ∧
+      CatalogInv hash authScheme tm packDomain g variantObjects s₁ ∧
+      resolveLatestManifest expectedCatalogId d isTrusted (some handoff.manifest)
+        [zombieM.manifest, live.manifest] = some live.manifest ∧
+      (∀ mk : CatalogMark ι α,
+        CatalogAllowed hash authScheme tm packDomain g variantObjects s₂ (.mark s₂.lease mk) →
+        (d, zombieM.manifest.seq) ∉ mk.liveEpochs →
+        let s₃ := catalogApply tm s₂ (.mark s₂.lease mk)
+        let delEv := CatalogEvent.deleteManifest s₃.lease d
+          zombieM.manifest.compactorEpoch zombieM.manifest.seq
+        CatalogAllowed hash authScheme tm packDomain g variantObjects s₃ delEv ∧
+          zombieM ∉ (catalogApply tm s₃ delEv).manifests ∧
+          CatalogInv hash authScheme tm packDomain g variantObjects (catalogApply tm s₃ delEv)) := by
+  obtain ⟨hHMem, hHDom, hHEp⟩ := inv.mem_acceptedIn_iff.mp hHAcc
+  obtain ⟨hLMem, hLDom, hLEp⟩ := inv.mem_acceptedIn_iff.mp hLAcc
+  have hPos : 0 < s.latestSeq zombieM.manifest.domain := by
+    have hWf := (inv.manifests_wf handoff hHMem).2.2 (by rw [hHDom]; exact hHEp)
+    rw [hHDom] at hWf; omega
+  have hAllowZ : CatalogAllowed hash authScheme tm packDomain g variantObjects s
+      (.zombieCompact [] zombieM) :=
+    ⟨hPos, hZPosEp, hZStale, hZPosSeq, hZCreated, hZFresh, fun _ h => nomatch h⟩
+  have hInv₁ : CatalogInv hash authScheme tm packDomain g variantObjects
+      (catalogApply tm s (.zombieCompact [] zombieM)) :=
+    inv.step valid ⟨_, hAllowZ, rfl⟩
+  have hRes : resolveLatestManifest expectedCatalogId zombieM.manifest.domain isTrusted
+      (some handoff.manifest) [zombieM.manifest, live.manifest] = some live.manifest :=
+    resolveLatest_ignores_lower_epoch_zombie_any_seq hHStore hHDom hHWf hHTrust
+      hZStore rfl hZWf hZTrust hLStore hLDom hLWf hLTrust (hHEp.trans hLEp.symm)
+      (by omega) hSeqHL hZNotPred hAcceptHL
+  refine ⟨hAllowZ, hInv₁, hRes, ?_⟩
+  intro mk hAllowMk hNotLive
+  let s₂ := catalogApply tm (catalogApply tm s (.zombieCompact [] zombieM)) (.tick tm.grace)
+  have hInv₂ : CatalogInv hash authScheme tm packDomain g variantObjects s₂ :=
+    hInv₁.step valid ⟨.tick tm.grace, trivial, rfl⟩
+  have hInv₃ : CatalogInv hash authScheme tm packDomain g variantObjects
+      (catalogApply tm s₂ (.mark s₂.lease mk)) :=
+    hInv₂.step valid ⟨.mark s₂.lease mk, hAllowMk, rfl⟩
+  have hLAcc₃ : live ∈ acceptedManifestsIn
+      (catalogApply tm s₂ (.mark s₂.lease mk)) zombieM.manifest.domain := by
+    have hAccZ := acceptedManifestsIn_zombie inv (newPacks := []) (z := zombieM) hPos hZStale
+      zombieM.manifest.domain
+    simpa [s₂, catalogApply] using hAccZ.symm ▸ hLAcc
+  have hMkTaken : mk.taken = s.storeNow + tm.grace := by
+    simpa [s₂, catalogApply] using hAllowMk.2.1
+  have hLCrLe : live.createdAt ≤ s.storeNow := (inv.manifests_wf live hLMem).2.1
+  have hLagLtGrace : tm.listLag < tm.grace := by
+    have h1 := valid.grace_exceeds_writer
+    omega
+  exact zombie_manifest_reclaimable valid hInv₃
+    (m_z := zombieM) (m' := live) (mk := mk)
+    (by simp [s₂, catalogApply])
+    (by simpa [s₂, catalogApply] using hZStale)
+    (by simp [s₂, catalogApply])
+    hNotLive
+    (by omega)
+    hLAcc₃
+    (by omega)
+    (by omega)
 
 /-- **Deduplication-vs-GC TOCTOU Freedom (Across Arbitrary `deletePack` Steps):**
 In ANY state satisfying `CatalogInv`, executing an allowed `deletePack` preserves
@@ -4048,14 +4103,21 @@ theorem catalog_gc_no_silent_wal_gap [DecidableEq ι] {hash : Hash} {authScheme 
   obtain ⟨hm_c, hDomMc, hEpMc⟩ := inv.mem_acceptedIn_iff.mp hm_cAcc
   constructor
   · intro r hr hDomR hTtl
-    obtain ⟨m_r, hm_r, hDomMr, hSeqEq, hFresh, _, hEpSafe⟩ := (inv.readers_wf r hr).2.2 hTtl
+    obtain ⟨m_r, hm_r, hDomMr, _, hSeqEq, hFresh, hEpLtSeq, hEpSafe⟩ := (inv.readers_wf r hr).2.2 hTtl
     refine ⟨m_r, hm_r, hDomMr.trans hDomR, hSeqEq, ?_⟩
     by_cases hLt : m_r.manifest.seq < m_c.manifest.seq
     · have hLoadedLe := hFresh m_c (hDomR.symm ▸ hm_cAcc) (by omega)
       omega
     · by_cases hEq : m_r.manifest.seq = m_c.manifest.seq
-      · have hSame := inv.manifests_unique_seq m_r hm_r m_c hm_c
-          ((hDomMr.trans hDomR).trans hDomMc.symm) hEq
+      · have hEpMrLe := (inv.manifests_wf m_r hm_r).1
+        rw [hDomMr, hDomR] at hEpMrLe
+        have hEpMrEq : m_r.manifest.compactorEpoch = m_c.manifest.compactorEpoch := by
+          by_cases hLtEp : m_r.manifest.compactorEpoch < m_c.manifest.compactorEpoch
+          · have hSeqLt := (hEpLtSeq m_c (hDomR.symm ▸ hm_cAcc) hLtEp).1
+            omega
+          · omega
+        have hSame := inv.manifests_unique_key m_r hm_r m_c hm_c
+          ((hDomMr.trans hDomR).trans hDomMc.symm) hEpMrEq hEq
         rw [hSame]; exact hSeqLeMc
       · have hGt : m_c.manifest.seq < m_r.manifest.seq := by omega
         have hEpMr := hEpSafe m_c (hDomR.symm ▸ hm_cAcc) (by omega)
@@ -4343,7 +4405,9 @@ def VariantAccounted (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTimi
         (m₀.createdAt + tm.listLag < s.storeNow ∨ m₀.createdAt ≤ r.recalledAt) ∧
         (seq₀ < m.manifest.seq → seq₀ ≤ m₀.manifest.seq ∧ epoch₀ ≤ m₀.manifest.compactorEpoch)) ∧
     (∀ rd ∈ s.readers, rd.domain = d → s.storeNow ≤ rd.loadedAt + tm.readerTtl →
-      ∀ m ∈ s.manifests, m.manifest.domain = d → m.manifest.seq = rd.manifestSeq → v ∈ m.variants →
+      ∀ m ∈ s.manifests, m.manifest.domain = d →
+        m.manifest.compactorEpoch = rd.manifestEpoch →
+        m.manifest.seq = rd.manifestSeq → v ∈ m.variants →
         ∃ m₀ ∈ s.manifests, m₀.manifest.domain = d ∧ v ∈ m₀.variants ∧
           (m₀.createdAt + tm.listLag < s.storeNow ∨ m₀.createdAt ≤ r.recalledAt))) ∨
   ((∃ root : Authz.RootBlock,
@@ -4352,7 +4416,9 @@ def VariantAccounted (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTimi
       root.expiry ≤ s.storeNow) ∧
     (∀ m ∈ acceptedManifestsIn s d, v ∉ m.variants) ∧
     (∀ rd ∈ s.readers, rd.domain = d → s.storeNow ≤ rd.loadedAt + tm.readerTtl →
-      ∀ m ∈ s.manifests, m.manifest.domain = d → m.manifest.seq = rd.manifestSeq → v ∉ m.variants) ∧
+      ∀ m ∈ s.manifests, m.manifest.domain = d →
+        m.manifest.compactorEpoch = rd.manifestEpoch →
+        m.manifest.seq = rd.manifestSeq → v ∉ m.variants) ∧
     (∀ w ∈ s.wals, w.domain = d → v ∉ w.variants))
 
 /-- **Unconditional Establishment Upon Recall:** Immediately upon recalling `v`
@@ -4382,7 +4448,7 @@ theorem VariantAccounted_of_recall {hash : Hash} {authScheme : Authz.Scheme}
       have hLe := ((inv.manifests_wf m hmMem).2.2 (hDom.symm ▸ hEp)).2
       rw [hDom] at hLe
       exact ⟨m, hmMem, hDom, hvm, .inr (hRecNow ▸ (inv.manifests_wf m hmMem).2.1), fun hGt => by omega⟩,
-    fun _ _ _ _ m hm hDom _ hvm =>
+    fun _ _ _ _ m hm hDom _ _ hvm =>
       ⟨m, hm, hDom, hvm, .inr (hRecNow ▸ (inv.manifests_wf m hm).2.1)⟩⟩
 
 /-- **Unconditional Single-Step Preservation of Two-Phase `VariantAccounted`:**
@@ -4420,27 +4486,32 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
         exact .inl ⟨r, hrMem, seq₀, epoch₀, hrMatch, hSeq₀Le, hEp₀Le, hBump, hPre, hMono, hListAcc, hListRd⟩
     | readerLoad domain manifestSeq =>
       obtain ⟨⟨m₀, hm₀Acc, hSeq₀⟩, _⟩ := hAllow
-      obtain ⟨hm₀Mem, hDom₀, _⟩ := inv.mem_acceptedIn_iff.mp hm₀Acc
+      obtain ⟨hm₀Mem, hDom₀, hEp₀⟩ := inv.mem_acceptedIn_iff.mp hm₀Acc
+      have hPos₀ : 0 < s.latestSeq domain := by
+        have hWf₀ := (inv.manifests_wf m₀ hm₀Mem).2.2 (by rw [hDom₀]; exact hEp₀)
+        rw [hDom₀] at hWf₀; omega
+      have hMaxEq := inv.maxEpochIn_eq hPos₀
       refine .inl ⟨r, hrMem, seq₀, epoch₀, hrMatch, hSeq₀Le, hEp₀Le, hBump, hPre, hMono, hListAcc,
-        fun rd hrd hDomRd hTtl m hm hDomM hSeqM hvm => ?_⟩
+        fun rd hrd hDomRd hTtl m hm hDomM hEpM hSeqM hvm => ?_⟩
       rcases List.mem_cons.mp hrd with rfl | hrdOld
-      · dsimp only at hDomRd hSeqM
+      · dsimp only at hDomRd hEpM hSeqM
         subst hDomRd
-        have hSame := inv.manifests_unique_seq m hm m₀ hm₀Mem (hDomM.trans hDom₀.symm) (hSeqM.trans hSeq₀.symm)
+        have hSame := inv.manifests_unique_key m hm m₀ hm₀Mem (hDomM.trans hDom₀.symm)
+          (hEpM.trans (hMaxEq.trans hEp₀.symm)) (hSeqM.trans hSeq₀.symm)
         rw [hSame] at hvm
         obtain ⟨mw, hmw, hDomW, hvmW, hTimeW, _⟩ := hListAcc m₀ hm₀Acc hvm
         exact ⟨mw, hmw, hDomW, hvmW, hTimeW⟩
-      · exact hListRd rd hrdOld hDomRd hTtl m hm hDomM hSeqM hvm
+      · exact hListRd rd hrdOld hDomRd hTtl m hm hDomM hEpM hSeqM hvm
     | tick elapsed =>
       refine .inl ⟨r, hrMem, seq₀, epoch₀, hrMatch, hSeq₀Le, hEp₀Le, hBump, hPre, hMono,
-        fun m hm hvm => ?_, fun rd hrd hDomRd hTtl m hm hDomM hSeqM hvm => ?_⟩
+        fun m hm hvm => ?_, fun rd hrd hDomRd hTtl m hm hDomM hEpM hSeqM hvm => ?_⟩
       · obtain ⟨m₀, hm₀, hDom₀, hvm₀, hTime, hAnchor⟩ := hListAcc m hm hvm
         refine ⟨m₀, hm₀, hDom₀, hvm₀, ?_, hAnchor⟩
         rcases hTime with hL | hLe
         · exact .inl (by simp [catalogApply]; omega)
         · exact .inr hLe
       · obtain ⟨m₀, hm₀, hDom₀, hvm₀, hTime⟩ :=
-          hListRd rd hrd hDomRd (by simp [catalogApply] at hTtl; omega) m hm hDomM hSeqM hvm
+          hListRd rd hrd hDomRd (by simp [catalogApply] at hTtl; omega) m hm hDomM hEpM hSeqM hvm
         refine ⟨m₀, hm₀, hDom₀, hvm₀, ?_⟩
         rcases hTime with hL | hLe
         · exact .inl (by simp [catalogApply]; omega)
@@ -4542,9 +4613,11 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
             · exact hNoListedM m₀ hm₀ hDom₀ hL hvm₀
             · exact hNoListedM m₀ hm₀ hDom₀ (by omega) hvm₀
           have hNoRd' : ∀ rd ∈ s.readers, rd.domain = d → s.storeNow ≤ rd.loadedAt + tm.readerTtl →
-              ∀ m ∈ s.manifests, m.manifest.domain = d → m.manifest.seq = rd.manifestSeq → v ∉ m.variants := by
-            intro rd hrd hDomRd hTtl m hm hDomM hSeqM hvm
-            obtain ⟨m₀, hm₀, hDom₀, hvm₀, hTime⟩ := hListRd rd hrd hDomRd hTtl m hm hDomM hSeqM hvm
+              ∀ m ∈ s.manifests, m.manifest.domain = d →
+                m.manifest.compactorEpoch = rd.manifestEpoch →
+                m.manifest.seq = rd.manifestSeq → v ∉ m.variants := by
+            intro rd hrd hDomRd hTtl m hm hDomM hEpM hSeqM hvm
+            obtain ⟨m₀, hm₀, hDom₀, hvm₀, hTime⟩ := hListRd rd hrd hDomRd hTtl m hm hDomM hEpM hSeqM hvm
             rcases hTime with hL | hLe
             · exact hNoListedM m₀ hm₀ hDom₀ hL hvm₀
             · exact hNoListedM m₀ hm₀ hDom₀ (by omega) hvm₀
@@ -4559,26 +4632,23 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
           cases domain? <;>
             exact .inr ⟨⟨root, hRootWf, hMatchEq.trans hTokEq, by dsimp [catalogApply]; omega⟩, hNoMan', hNoRd', hNoWal'⟩
     | zombieCompact newPacks zombieM =>
-      obtain ⟨hPos, _, hZombieEp, _, hSeqLtAll, _⟩ := hAllow
-      have hSeqFresh : ∀ m ∈ s.manifests, m.manifest.domain = zombieM.manifest.domain →
-          m.manifest.seq ≠ zombieM.manifest.seq := fun m hm hDom => by
-        have hLt := hSeqLtAll m hm hDom; omega
+      obtain ⟨hPos, _, hZombieEp, _, _, hKeyFresh, _⟩ := hAllow
       have hAccInEq := acceptedManifestsIn_zombie inv (newPacks := newPacks) hPos hZombieEp
       refine .inl ⟨r, hrMem, seq₀, epoch₀, hrMatch, hSeq₀Le, hEp₀Le,
         fun hLt m hm => hBump hLt m (hAccInEq d ▸ hm),
         fun m hm => hPre m (hAccInEq d ▸ hm),
         fun m₁ hm₁ m₂ hm₂ => hMono m₁ (hAccInEq d ▸ hm₁) m₂ (hAccInEq d ▸ hm₂),
-        fun m hm hvm => ?_, fun rd hrd hDomRd hTtl m hm hDomM hSeqM hvm => ?_⟩
+        fun m hm hvm => ?_, fun rd hrd hDomRd hTtl m hm hDomM hEpM hSeqM hvm => ?_⟩
       · obtain ⟨m₀, hm₀, hDom₀, hvm₀, hTime, hAnchor⟩ := hListAcc m (hAccInEq d ▸ hm) hvm
         exact ⟨m₀, List.mem_cons_of_mem _ hm₀, hDom₀, hvm₀, hTime, hAnchor⟩
       · rcases List.mem_cons.mp hm with rfl | hmOld
-        · obtain ⟨m_r, hm_r, hDomMr, hSeqEq, _, _, _⟩ := (inv.readers_wf rd hrd).2.2 hTtl
+        · obtain ⟨m_r, hm_r, hDomMr, hEpMr, hSeqEq, _, _, _⟩ := (inv.readers_wf rd hrd).2.2 hTtl
           exact absurd (hSeqEq.trans hSeqM.symm)
-            (hSeqFresh m_r hm_r ((hDomMr.trans hDomRd).trans hDomM.symm))
-        · obtain ⟨m₀, hm₀, hDom₀, hvm₀, hTime⟩ := hListRd rd hrd hDomRd hTtl m hmOld hDomM hSeqM hvm
+            (hKeyFresh m_r hm_r ((hDomMr.trans hDomRd).trans hDomM.symm) (hEpMr.trans hEpM.symm))
+        · obtain ⟨m₀, hm₀, hDom₀, hvm₀, hTime⟩ := hListRd rd hrd hDomRd hTtl m hmOld hDomM hEpM hSeqM hvm
           exact ⟨m₀, List.mem_cons_of_mem _ hm₀, hDom₀, hvm₀, hTime⟩
     | compact newPacks newM =>
-      obtain ⟨hSeqGt, hSeqFresh, hEpMono, _, _, _, hAcceptPrev, _, _, _⟩ := hAllow
+      obtain ⟨hSeqGt, hKeyFresh, hEpMono, _, _, _, hAcceptPrev, _, _, _⟩ := hAllow
       have hNewMaxEpochD : maxEpochIn (catalogApply tm s (.compact newPacks newM)) newM.manifest.domain =
           newM.manifest.compactorEpoch := by
         have hLe : maxEpochIn (catalogApply tm s (.compact newPacks newM)) newM.manifest.domain ≤
@@ -4598,15 +4668,17 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
             ⟨newM, List.mem_filter.mpr ⟨List.mem_cons_self, beq_iff_eq.mpr rfl⟩, rfl⟩)
         omega
       have hListRd' : ∀ rd ∈ s.readers, rd.domain = d → s.storeNow ≤ rd.loadedAt + tm.readerTtl →
-          ∀ m ∈ newM :: s.manifests, m.manifest.domain = d → m.manifest.seq = rd.manifestSeq → v ∈ m.variants →
+          ∀ m ∈ newM :: s.manifests, m.manifest.domain = d →
+            m.manifest.compactorEpoch = rd.manifestEpoch →
+            m.manifest.seq = rd.manifestSeq → v ∈ m.variants →
             ∃ m₀ ∈ newM :: s.manifests, m₀.manifest.domain = d ∧ v ∈ m₀.variants ∧
               (m₀.createdAt + tm.listLag < s.storeNow ∨ m₀.createdAt ≤ r.recalledAt) := by
-        intro rd hrd hDomRd hTtl m hm hDomM hSeqM hvm
+        intro rd hrd hDomRd hTtl m hm hDomM hEpM hSeqM hvm
         rcases List.mem_cons.mp hm with rfl | hmOld
         · have hLeRd := (inv.readers_wf rd hrd).2.1
           rw [hDomRd, ← hDomM] at hLeRd
           omega
-        · obtain ⟨m₀, hm₀, hDom₀, hvm₀, hTime⟩ := hListRd rd hrd hDomRd hTtl m hmOld hDomM hSeqM hvm
+        · obtain ⟨m₀, hm₀, hDom₀, hvm₀, hTime⟩ := hListRd rd hrd hDomRd hTtl m hmOld hDomM hEpM hSeqM hvm
           exact ⟨m₀, List.mem_cons_of_mem _ hm₀, hDom₀, hvm₀, hTime⟩
       by_cases hDomEq : newM.manifest.domain = d
       · subst hDomEq
@@ -4675,9 +4747,9 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
               have hLe₁ := ((inv.manifests_wf m₁ hm₁In).2.2 (hDom₁.symm ▸ hEp₁)).2
               rw [hDom₁] at hLe₁
               by_cases hEqLat : m₁.manifest.seq = s.latestSeq m₂.manifest.domain
-              · obtain ⟨hPIn, hPDom, _⟩ := inv.mem_acceptedIn_iff.mp hPrevAcc
-                have hSame := inv.manifests_unique_seq m₁ hm₁In prev hPIn (hDom₁.trans hPDom.symm)
-                  (hEqLat.trans hPrevSeq.symm)
+              · obtain ⟨hPIn, hPDom, hPEp⟩ := inv.mem_acceptedIn_iff.mp hPrevAcc
+                have hSame := inv.manifests_unique_key m₁ hm₁In prev hPIn (hDom₁.trans hPDom.symm)
+                  (hEp₁.trans hPEp.symm) (hEqLat.trans hPrevSeq.symm)
                 rw [hSame] at hNot₁; exact hNot₁ hvPrev
               · exact hMono m₁ hm₁Old prev hPrevAcc hGeSeq (by omega) hNot₁ hvPrev
             · exact hMono m₁ hm₁Old m₂ hm₂Old hGeSeq hLt hNot₁ hv₂
@@ -4711,18 +4783,21 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
         rw [hAccOther] at hm
         obtain ⟨m₀, hm₀, hDom₀, hvm₀, hTime, hAnchor⟩ := hListAcc m hm hvm
         exact ⟨m₀, List.mem_cons_of_mem _ hm₀, hDom₀, hvm₀, hTime, hAnchor⟩
-    | deleteManifest epoch domain seq =>
-      obtain ⟨mk, mSup, hmk, _, hmSupAcc, hSupListed, _, hSeqNeLat, hPos, hCases⟩ :=
+    | deleteManifest epoch domain compactorEpoch seq =>
+      obtain ⟨mk, mSup, hmk, _, hmSupAcc, hSupListed, _, hKeyNeLat, hPos, hCases⟩ :=
         deleteManifest_survives_latest inv hAllow
       obtain ⟨hTaken, _, _⟩ := inv.mark_wf mk hmk
       obtain ⟨hmSup, hDomSup, hEpSup⟩ := inv.mem_acceptedIn_iff.mp hmSupAcc
-      have hNewMaxEpochD : maxEpochIn (catalogApply tm s (.deleteManifest epoch domain seq)) domain =
+      have hNewMaxEpochD : maxEpochIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) domain =
           s.compactorEpoch domain := by
         rcases inv.latest_present domain with ⟨hZero, _⟩ | ⟨_, mLat, hmLat, hDomLat, hSeqLat, hEpLat⟩
         · omega
-        · have hLatSurv : mLat ∈ (catalogApply tm s (.deleteManifest epoch domain seq)).manifests :=
-            List.mem_filter.mpr ⟨hmLat, not_and_beq_true (.inr (by rw [hSeqLat]; exact hSeqNeLat.symm))⟩
-          have hLe : maxEpochIn (catalogApply tm s (.deleteManifest epoch domain seq)) domain ≤
+        · have hLatSurv : mLat ∈ (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)).manifests := by
+            refine List.mem_filter.mpr ⟨hmLat, ?_⟩
+            rcases hKeyNeLat with hEpNe | hSeqNe
+            · exact not_and3_beq_true (.inr (.inl (by rw [hEpLat]; exact hEpNe.symm)))
+            · exact not_and3_beq_true (.inr (.inr (by rw [hSeqLat]; exact hSeqNe.symm)))
+          have hLe : maxEpochIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) domain ≤
               s.compactorEpoch domain :=
             maxCompactorEpoch_le_of_all fun x hx => by
               obtain ⟨sm, hsm, rfl⟩ := List.mem_map.mp hx
@@ -4731,19 +4806,19 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
               rw [← hEqD]
               exact (inv.manifests_wf sm (List.mem_filter.mp hsmIn).1).1
           have hGe : s.compactorEpoch domain ≤
-              maxEpochIn (catalogApply tm s (.deleteManifest epoch domain seq)) domain := by
+              maxEpochIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) domain := by
             rw [← hEpLat]
             exact le_maxCompactorEpoch_of_mem (List.mem_map.mpr
               ⟨mLat, List.mem_filter.mpr ⟨hLatSurv, beq_iff_eq.mpr hDomLat⟩, rfl⟩)
           omega
       have hNewMaxEpochOther : ∀ x, x ≠ domain →
-          maxEpochIn (catalogApply tm s (.deleteManifest epoch domain seq)) x = maxEpochIn s x := by
+          maxEpochIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) x = maxEpochIn s x := by
         intro x hNe
         unfold maxEpochIn
         dsimp only [catalogApply]
-        rw [filter_other_domain s.manifests seq hNe]
+        rw [filter_other_domain s.manifests compactorEpoch seq hNe]
       have hAccInSub : ∀ y,
-          y ∈ acceptedManifestsIn (catalogApply tm s (.deleteManifest epoch domain seq)) d →
+          y ∈ acceptedManifestsIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) d →
           y ∈ acceptedManifestsIn s d := by
         intro y hy
         by_cases hX : d = domain
@@ -4757,15 +4832,13 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
           rw [hNewMaxEpochOther d hX] at hy
           simp only [catalogApply, List.mem_filter, Bool.and_eq_true, beq_iff_eq] at hy ⊢
           exact ⟨hy.1.1, hy.2⟩
-      have hSupNe : mSup.manifest.seq ≠ seq := by
-        intro hEq
-        rcases hCases with hLt | hZ
-        · omega
-        · have hZL := (hZ mSup hmSup hDomSup hEq).1
-          omega
-      have hListAcc' : ∀ m ∈ acceptedManifestsIn (catalogApply tm s (.deleteManifest epoch domain seq)) d,
+      have hSupKeep : mSup.manifest.compactorEpoch ≠ compactorEpoch ∨ mSup.manifest.seq ≠ seq := by
+        rcases hCases with ⟨_, hSeqLt⟩ | ⟨hEpLt, _⟩
+        · exact .inr (by omega)
+        · exact .inl (by omega)
+      have hListAcc' : ∀ m ∈ acceptedManifestsIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) d,
           v ∈ m.variants →
-          ∃ m₀ ∈ (catalogApply tm s (.deleteManifest epoch domain seq)).manifests,
+          ∃ m₀ ∈ (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)).manifests,
             m₀.manifest.domain = d ∧ v ∈ m₀.variants ∧
             (m₀.createdAt + tm.listLag < s.storeNow ∨ m₀.createdAt ≤ r.recalledAt) ∧
             (seq₀ < m.manifest.seq → seq₀ ≤ m₀.manifest.seq ∧ epoch₀ ≤ m₀.manifest.compactorEpoch) := by
@@ -4775,71 +4848,70 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
           by_cases hGtSeq₀ : seq₀ < m.manifest.seq
           · obtain ⟨m₀, hm₀, hDom₀, hvm₀, hTime₀, hAnchor₀⟩ := hListAcc m (hAccInSub m hm) hvm
             obtain ⟨hSeq₀M₀, hEp₀M₀⟩ := hAnchor₀ hGtSeq₀
-            by_cases hM₀Ne : m₀.manifest.seq ≠ seq
-            · exact ⟨m₀, List.mem_filter.mpr ⟨hm₀, not_and_beq_true (.inr hM₀Ne)⟩,
+            by_cases hM₀Keep : m₀.manifest.compactorEpoch ≠ compactorEpoch ∨ m₀.manifest.seq ≠ seq
+            · exact ⟨m₀, List.mem_filter.mpr ⟨hm₀, not_and3_beq_true (.inr hM₀Keep)⟩,
                 hDom₀, hvm₀, hTime₀, fun _ => ⟨hSeq₀M₀, hEp₀M₀⟩⟩
-            · have hM₀Eq : m₀.manifest.seq = seq := Classical.not_not.mp hM₀Ne
+            · have hM₀EpEq : m₀.manifest.compactorEpoch = compactorEpoch :=
+                Classical.not_not.mp (fun h => hM₀Keep (.inl h))
+              have hM₀SeqEq : m₀.manifest.seq = seq :=
+                Classical.not_not.mp (fun h => hM₀Keep (.inr h))
               have hSupGeSeq₀ : seq₀ ≤ mSup.manifest.seq := by
-                have hEpM₀Le := (inv.manifests_wf m₀ hm₀).1
-                rw [hDom₀] at hEpM₀Le
-                by_cases hEpM₀Eq : m₀.manifest.compactorEpoch = s.compactorEpoch domain
-                · rcases hCases with hLt | hZ
-                  · omega
-                  · have hZL := (hZ m₀ hm₀ hDom₀ hM₀Eq).1
-                    omega
+                rcases hCases with ⟨_, hSeqLt⟩ | ⟨hEpLt, _⟩
+                · omega
                 · exact Nat.le_of_lt (hBump (by omega) mSup hmSupAcc)
               by_cases hvSup : v ∈ mSup.variants
-              · exact ⟨mSup, List.mem_filter.mpr ⟨hmSup, not_and_beq_true (.inr hSupNe)⟩,
+              · exact ⟨mSup, List.mem_filter.mpr ⟨hmSup, not_and3_beq_true (.inr hSupKeep)⟩,
                   hDomSup, hvSup, .inl (by omega),
                   fun _ => ⟨hSupGeSeq₀, by omega⟩⟩
               · have hmOld := hAccInSub m hm
                 obtain ⟨hmIn, hDomM, hEpM⟩ := inv.mem_acceptedIn_iff.mp hmOld
                 have hNeSeq : m.manifest.seq ≠ mSup.manifest.seq := fun hEq => by
-                  have hSame := inv.manifests_unique_seq m hmIn mSup hmSup (hDomM.trans hDomSup.symm) hEq
+                  have hSame := inv.manifests_unique_key m hmIn mSup hmSup (hDomM.trans hDomSup.symm)
+                    (hEpM.trans hEpSup.symm) hEq
                   rw [hSame] at hvm; exact hvSup hvm
                 have hNotGt : ¬ (mSup.manifest.seq < m.manifest.seq) := fun hGt =>
                   hMono mSup hmSupAcc m hmOld hSupGeSeq₀ hGt hvSup hvm
                 have hLtSup : m.manifest.seq < mSup.manifest.seq := by omega
                 have hCrLe := (inv.manifests_order m hmIn mSup hmSup (hDomM.trans hDomSup.symm)
                   (by rw [hDomM]; exact hEpM) (by rw [hDomSup]; exact hEpSup) hLtSup).1
-                have hmInS' : m ∈ (catalogApply tm s (.deleteManifest epoch domain seq)).manifests :=
+                have hmInS' : m ∈ (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)).manifests :=
                   (List.mem_filter.mp hm).1
                 exact ⟨m, hmInS', hDomM, hvm, .inl (by omega),
                   fun _ => ⟨by omega, by omega⟩⟩
-          · have hmInS' : m ∈ (catalogApply tm s (.deleteManifest epoch domain seq)).manifests :=
+          · have hmInS' : m ∈ (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)).manifests :=
               (List.mem_filter.mp hm).1
             obtain ⟨_, hDomM, _⟩ := inv.mem_acceptedIn_iff.mp (hAccInSub m hm)
             exact ⟨m, hmInS', hDomM, hvm, .inr (hPre m (hAccInSub m hm) (by omega)),
               fun hGt => absurd hGt hGtSeq₀⟩
         · obtain ⟨m₀, hm₀, hDom₀, hvm₀, hTime, hAnchor⟩ := hListAcc m (hAccInSub m hm) hvm
-          exact ⟨m₀, List.mem_filter.mpr ⟨hm₀, not_and_beq_true (.inl (by rw [hDom₀]; exact fun h => hDomEq h.symm))⟩,
+          exact ⟨m₀, List.mem_filter.mpr ⟨hm₀, not_and3_beq_true (.inl (by rw [hDom₀]; exact fun h => hDomEq h.symm))⟩,
             hDom₀, hvm₀, hTime, hAnchor⟩
       refine .inl ⟨r, hrMem, seq₀, epoch₀, hrMatch, hSeq₀Le, hEp₀Le,
         fun hLt m hm => hBump hLt m (hAccInSub m hm),
         fun m hm => hPre m (hAccInSub m hm),
         fun m₁ hm₁ m₂ hm₂ => hMono m₁ (hAccInSub m₁ hm₁) m₂ (hAccInSub m₂ hm₂),
-        hListAcc', fun rd hrd hDomRd hTtl m hm hDomM hSeqM hvm => ?_⟩
+        hListAcc', fun rd hrd hDomRd hTtl m hm hDomM hEpM hSeqM hvm => ?_⟩
       by_cases hDomEq : domain = d
       · subst hDomEq
         have hmOldIn : m ∈ s.manifests := (List.mem_filter.mp hm).1
         have hEpLe := (inv.manifests_wf m hmOldIn).1
         rw [hDomM] at hEpLe
         by_cases hEpEq : m.manifest.compactorEpoch = s.compactorEpoch domain
-        · have hmAccS' : m ∈ acceptedManifestsIn (catalogApply tm s (.deleteManifest epoch domain seq)) domain := by
+        · have hmAccS' : m ∈ acceptedManifestsIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) domain := by
             unfold acceptedManifestsIn
             rw [hNewMaxEpochD]
             exact List.mem_filter.mpr ⟨hm, by simp [hDomM, hEpEq]⟩
           obtain ⟨m₀, hm₀, hDom₀, hvm₀, hTime₀, _⟩ := hListAcc' m hmAccS' hvm
           exact ⟨m₀, hm₀, hDom₀, hvm₀, hTime₀⟩
-        · obtain ⟨m_r, hm_r, hDomMr, hSeqEq, _, hEpLt, _⟩ := (inv.readers_wf rd hrd).2.2 hTtl
-          have hSame := inv.manifests_unique_seq m hmOldIn m_r hm_r
-            (hDomM.trans (hDomMr.trans hDomRd).symm) (hSeqM.trans hSeqEq.symm)
+        · obtain ⟨m_r, hm_r, hDomMr, hEpMr, hSeqEq, _, hEpLt, _⟩ := (inv.readers_wf rd hrd).2.2 hTtl
+          have hSame := inv.manifests_unique_key m hmOldIn m_r hm_r
+            (hDomM.trans (hDomMr.trans hDomRd).symm) (hEpM.trans hEpMr.symm) (hSeqM.trans hSeqEq.symm)
           subst hSame
           have hCrLe := (hEpLt mSup (hDomRd.symm ▸ hmSupAcc) (by omega)).2
           exact ⟨m, hm, hDomM, hvm, .inl (by dsimp [catalogApply]; omega)⟩
       · obtain ⟨m₀, hm₀, hDom₀, hvm₀, hTime⟩ :=
-          hListRd rd hrd hDomRd hTtl m (List.mem_filter.mp hm).1 hDomM hSeqM hvm
-        exact ⟨m₀, List.mem_filter.mpr ⟨hm₀, not_and_beq_true (.inl (by rw [hDom₀]; exact fun h => hDomEq h.symm))⟩,
+          hListRd rd hrd hDomRd hTtl m (List.mem_filter.mp hm).1 hDomM hEpM hSeqM hvm
+        exact ⟨m₀, List.mem_filter.mpr ⟨hm₀, not_and3_beq_true (.inl (by rw [hDom₀]; exact fun h => hDomEq h.symm))⟩,
           hDom₀, hvm₀, hTime⟩
   · -- Phase 2: token cryptographically expired (`root.expiry ≤ s.storeNow`) AND
     -- `v` completely absent from accepted manifests, active readers, and WALs in `d`!
@@ -4860,15 +4932,21 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
         fun w hw => hNoWal w (List.mem_filter.mp hw).1⟩
     | readerLoad domain manifestSeq =>
       obtain ⟨⟨m₀, hm₀Acc, hSeq₀⟩, _⟩ := hAllow
-      obtain ⟨hm₀Mem, hDom₀, _⟩ := inv.mem_acceptedIn_iff.mp hm₀Acc
-      refine .inr ⟨⟨root, hRootWf, hTokEq, hExpLe⟩, hNoMan, fun rd hrd hDomRd hTtl m hm hDomM hSeqM => ?_, hNoWal⟩
+      obtain ⟨hm₀Mem, hDom₀, hEp₀⟩ := inv.mem_acceptedIn_iff.mp hm₀Acc
+      have hPos₀ : 0 < s.latestSeq domain := by
+        have hWf₀ := (inv.manifests_wf m₀ hm₀Mem).2.2 (by rw [hDom₀]; exact hEp₀)
+        rw [hDom₀] at hWf₀; omega
+      have hMaxEq := inv.maxEpochIn_eq hPos₀
+      refine .inr ⟨⟨root, hRootWf, hTokEq, hExpLe⟩, hNoMan,
+        fun rd hrd hDomRd hTtl m hm hDomM hEpM hSeqM => ?_, hNoWal⟩
       rcases List.mem_cons.mp hrd with rfl | hrdOld
-      · dsimp only at hDomRd hSeqM
+      · dsimp only at hDomRd hEpM hSeqM
         subst hDomRd
-        have hSame := inv.manifests_unique_seq m hm m₀ hm₀Mem (hDomM.trans hDom₀.symm) (hSeqM.trans hSeq₀.symm)
+        have hSame := inv.manifests_unique_key m hm m₀ hm₀Mem (hDomM.trans hDom₀.symm)
+          (hEpM.trans (hMaxEq.trans hEp₀.symm)) (hSeqM.trans hSeq₀.symm)
         rw [hSame]
         exact hNoMan m₀ hm₀Acc
-      · exact hNoRd rd hrdOld hDomRd hTtl m hm hDomM hSeqM
+      · exact hNoRd rd hrdOld hDomRd hTtl m hm hDomM hEpM hSeqM
     | writerAppendWal domain writerId seg dps cids variants =>
       obtain ⟨_, _, _, hSegRootWf, hSegExp, hVarTok, _, _⟩ := hAllow
       dsimp only [catalogApply]
@@ -4888,18 +4966,15 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
           omega
         · exact hNoWal wal hOld hDomW
     | zombieCompact newPacks zombieM =>
-      obtain ⟨hPos, _, hZombieEp, _, hSeqLtAll, _⟩ := hAllow
-      have hSeqFresh : ∀ m ∈ s.manifests, m.manifest.domain = zombieM.manifest.domain →
-          m.manifest.seq ≠ zombieM.manifest.seq := fun m hm hDom => by
-        have hLt := hSeqLtAll m hm hDom; omega
+      obtain ⟨hPos, _, hZombieEp, _, _, hKeyFresh, _⟩ := hAllow
       have hAccInEq := acceptedManifestsIn_zombie inv (newPacks := newPacks) hPos hZombieEp
       refine .inr ⟨⟨root, hRootWf, hTokEq, hExpLe⟩, fun m hm => hNoMan m (hAccInEq d ▸ hm),
-        fun rd hrd hDomRd hTtl m hm hDomM hSeqM => ?_, hNoWal⟩
+        fun rd hrd hDomRd hTtl m hm hDomM hEpM hSeqM => ?_, hNoWal⟩
       rcases List.mem_cons.mp hm with rfl | hmOld
-      · obtain ⟨m_r, hm_r, hDomMr, hSeqEq, _, _, _⟩ := (inv.readers_wf rd hrd).2.2 hTtl
+      · obtain ⟨m_r, hm_r, hDomMr, hEpMr, hSeqEq, _, _, _⟩ := (inv.readers_wf rd hrd).2.2 hTtl
         exact absurd (hSeqEq.trans hSeqM.symm)
-          (hSeqFresh m_r hm_r ((hDomMr.trans hDomRd).trans hDomM.symm))
-      · exact hNoRd rd hrd hDomRd hTtl m hmOld hDomM hSeqM
+          (hKeyFresh m_r hm_r ((hDomMr.trans hDomRd).trans hDomM.symm) (hEpMr.trans hEpM.symm))
+      · exact hNoRd rd hrd hDomRd hTtl m hmOld hDomM hEpM hSeqM
     | compact newPacks newM =>
       obtain ⟨hSeqGt, _, hEpMono, _, _, _, hAcceptPrev, _, _, _⟩ := hAllow
       have hNewMaxEpochD : maxEpochIn (catalogApply tm s (.compact newPacks newM)) newM.manifest.domain =
@@ -4921,13 +4996,15 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
             ⟨newM, List.mem_filter.mpr ⟨List.mem_cons_self, beq_iff_eq.mpr rfl⟩, rfl⟩)
         omega
       have hNoRd' : ∀ rd ∈ s.readers, rd.domain = d → s.storeNow ≤ rd.loadedAt + tm.readerTtl →
-          ∀ m ∈ newM :: s.manifests, m.manifest.domain = d → m.manifest.seq = rd.manifestSeq → v ∉ m.variants := by
-        intro rd hrd hDomRd hTtl m hm hDomM hSeqM
+          ∀ m ∈ newM :: s.manifests, m.manifest.domain = d →
+            m.manifest.compactorEpoch = rd.manifestEpoch →
+            m.manifest.seq = rd.manifestSeq → v ∉ m.variants := by
+        intro rd hrd hDomRd hTtl m hm hDomM hEpM hSeqM
         rcases List.mem_cons.mp hm with rfl | hmOld
         · have hLeRd := (inv.readers_wf rd hrd).2.1
           rw [hDomRd, ← hDomM] at hLeRd
           omega
-        · exact hNoRd rd hrd hDomRd hTtl m hmOld hDomM hSeqM
+        · exact hNoRd rd hrd hDomRd hTtl m hmOld hDomM hEpM hSeqM
       by_cases hDomEq : newM.manifest.domain = d
       · subst hDomEq
         have hNotNew : v ∉ newM.variants := by
@@ -4961,16 +5038,19 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
           have hB : (newM.manifest.domain == d) = false := beq_false_of_ne hDomEq
           simp [catalogApply, hB]
         exact .inr ⟨⟨root, hRootWf, hTokEq, hExpLe⟩, by rw [hAccOther]; exact hNoMan, hNoRd', hNoWal⟩
-    | deleteManifest epoch domain seq =>
-      obtain ⟨_, _, _, _, _, _, _, hSeqNeLat, hPos, _⟩ :=
+    | deleteManifest epoch domain compactorEpoch seq =>
+      obtain ⟨_, _, _, _, _, _, _, hKeyNeLat, hPos, _⟩ :=
         deleteManifest_survives_latest inv hAllow
-      have hNewMaxEpochD : maxEpochIn (catalogApply tm s (.deleteManifest epoch domain seq)) domain =
+      have hNewMaxEpochD : maxEpochIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) domain =
           s.compactorEpoch domain := by
         rcases inv.latest_present domain with ⟨hZero, _⟩ | ⟨_, mLat, hmLat, hDomLat, hSeqLat, hEpLat⟩
         · omega
-        · have hLatSurv : mLat ∈ (catalogApply tm s (.deleteManifest epoch domain seq)).manifests :=
-            List.mem_filter.mpr ⟨hmLat, not_and_beq_true (.inr (by rw [hSeqLat]; exact hSeqNeLat.symm))⟩
-          have hLe : maxEpochIn (catalogApply tm s (.deleteManifest epoch domain seq)) domain ≤
+        · have hLatSurv : mLat ∈ (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)).manifests := by
+            refine List.mem_filter.mpr ⟨hmLat, ?_⟩
+            rcases hKeyNeLat with hEpNe | hSeqNe
+            · exact not_and3_beq_true (.inr (.inl (by rw [hEpLat]; exact hEpNe.symm)))
+            · exact not_and3_beq_true (.inr (.inr (by rw [hSeqLat]; exact hSeqNe.symm)))
+          have hLe : maxEpochIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) domain ≤
               s.compactorEpoch domain :=
             maxCompactorEpoch_le_of_all fun x hx => by
               obtain ⟨sm, hsm, rfl⟩ := List.mem_map.mp hx
@@ -4979,17 +5059,17 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
               rw [← hEqD]
               exact (inv.manifests_wf sm (List.mem_filter.mp hsmIn).1).1
           have hGe : s.compactorEpoch domain ≤
-              maxEpochIn (catalogApply tm s (.deleteManifest epoch domain seq)) domain := by
+              maxEpochIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) domain := by
             rw [← hEpLat]
             exact le_maxCompactorEpoch_of_mem (List.mem_map.mpr
               ⟨mLat, List.mem_filter.mpr ⟨hLatSurv, beq_iff_eq.mpr hDomLat⟩, rfl⟩)
           omega
       have hNewMaxEpochOther : ∀ x, x ≠ domain →
-          maxEpochIn (catalogApply tm s (.deleteManifest epoch domain seq)) x = maxEpochIn s x := by
+          maxEpochIn (catalogApply tm s (.deleteManifest epoch domain compactorEpoch seq)) x = maxEpochIn s x := by
         intro x hNe
         unfold maxEpochIn
         dsimp only [catalogApply]
-        rw [filter_other_domain s.manifests seq hNe]
+        rw [filter_other_domain s.manifests compactorEpoch seq hNe]
       refine .inr ⟨⟨root, hRootWf, hTokEq, hExpLe⟩, fun m hm => ?_,
         fun rd hrd hDomRd hTtl m hm => hNoRd rd hrd hDomRd hTtl m (List.mem_filter.mp hm).1, hNoWal⟩
       by_cases hX : d = domain
@@ -5029,7 +5109,9 @@ theorem catalog_anti_resurrection_reach [DecidableEq ι] {hash : Hash} (cf : Col
     Provenance.isRecalled (effectiveRecalls s₁ d) v = true ∨
       ((∀ m ∈ acceptedManifestsIn s₁ d, v ∉ m.variants) ∧
         (∀ rd ∈ s₁.readers, rd.domain = d → s₁.storeNow ≤ rd.loadedAt + tm.readerTtl →
-          ∀ m ∈ s₁.manifests, m.manifest.domain = d → m.manifest.seq = rd.manifestSeq → v ∉ m.variants) ∧
+          ∀ m ∈ s₁.manifests, m.manifest.domain = d →
+            m.manifest.compactorEpoch = rd.manifestEpoch →
+            m.manifest.seq = rd.manifestSeq → v ∉ m.variants) ∧
         (∀ w ∈ s₁.wals, w.domain = d → v ∉ w.variants)) := by
   have hBoth : CatalogInv hash (Format.Token.scheme verify env) tm packDomain g variantObjects s₁ ∧
       VariantAccounted hash (Format.Token.scheme verify env) tm s₁ d v := by
@@ -5280,7 +5362,7 @@ theorem global_recall_propagates_to_next_compact [DecidableEq ι] {hash : Hash}
       | writerStart _ _ _ _ | writerDedup _ _ _ | writerFinish _ _ | readerLoad _ _
       | compact _ _ | zombieCompact _ _ | mark _ _ | markStart _ | markEnd _ _
       | tombstonePack _ _ | restorePack _ _ | deleteWal _ _ _ _ | deletePack _ _
-      | deleteManifest _ _ _ | createProbe _ | deleteProbe _ _ | takeover | tick _ =>
+      | deleteManifest _ _ _ _ | createProbe _ | deleteProbe _ _ | takeover | tick _ =>
         exact ih
       | writerAppendWal domain writerId _ _ _ _ =>
         dsimp only [catalogApply]
@@ -5305,11 +5387,11 @@ at catalog state `s` will NEVER sign a new `Timestamp` at `t.issuedAt ≥ r.reca
 certifying a well-formed, recall-root-consistent `Snapshot` that omits an active
 recall `r ∈ (effectiveRecalls s d).entries`. -/
 def FreshSnapshotRefusesStaleRecalls (sigScheme : Format.Commit.Scheme)
-    (tsKeys : List Bytes) (expectedStoreId : Bytes) (d : Domains.Domain)
+    (tsKeys : List Bytes) (expectedCatalogId : Bytes) (d : Domains.Domain)
     (s : CatalogState ι α) : Prop :=
   ∀ r ∈ (effectiveRecalls s d).entries, ∀ (snap : Provenance.Snapshot) (t : Provenance.Timestamp),
     snap.wellFormed = true → snap.recallRoot = snap.recalls.root →
-    t.wellFormed = true → t.storeId = expectedStoreId → t.domain = d →
+    t.wellFormed = true → t.catalogId = expectedCatalogId → t.domain = d →
     t.signer ∈ tsKeys → sigScheme.verify t.signer t.preimage t.signature = true →
     t.snapshotHash = snap.digest → r.recalledAt ≤ t.issuedAt → r ∈ snap.recalls.entries
 
@@ -5332,21 +5414,21 @@ injectivity assumption on `Blake3.hash256`), an honest signing scheme certifying
 BOTH `snap₀` and `t₀` simultaneously satisfies:
 1. `sigScheme.verify snap₀.signer snap₀.preimage snap₀.signature = true`,
 2. `sigScheme.verify t₀.signer t₀.preimage t₀.signature = true`,
-3. `Provenance.checkFreshness sigScheme [snap₀.signer] [t₀.signer] expectedStoreId d
+3. `Provenance.checkFreshness sigScheme [snap₀.signer] [t₀.signer] expectedCatalogId d
     (.strict maxAge) floor now snap₀ (some t₀) = true`, AND
-4. `FreshSnapshotRefusesStaleRecalls sigScheme [t₀.signer] expectedStoreId d s`! -/
+4. `FreshSnapshotRefusesStaleRecalls sigScheme [t₀.signer] expectedCatalogId d s`! -/
 theorem freshSnapshotRefusesStaleRecalls_satisfiable
-    (expectedStoreId : Bytes) (d : Domains.Domain) (s : CatalogState ι α)
+    (expectedCatalogId : Bytes) (d : Domains.Domain) (s : CatalogState ι α)
     (snap₀ : Provenance.Snapshot) (t₀ : Provenance.Timestamp)
     (maxAge floor now : Nat)
     (hSnapWf : snap₀.wellFormed = true)
-    (hSnapStore : snap₀.storeId = expectedStoreId)
+    (hSnapStore : snap₀.catalogId = expectedCatalogId)
     (hSnapDom : snap₀.domain = d)
     (hSnapRoot : snap₀.recallRoot = snap₀.recalls.root)
     (hFloor : floor ≤ snap₀.manifestSeq)
     (hCovers : ∀ r ∈ (effectiveRecalls s d).entries, r ∈ snap₀.recalls.entries)
     (hTWf : t₀.wellFormed = true)
-    (hTStore : t₀.storeId = expectedStoreId)
+    (hTStore : t₀.catalogId = expectedCatalogId)
     (hTDom : t₀.domain = d)
     (hTSeq : t₀.snapshotSeq = snap₀.manifestSeq)
     (hTHash : t₀.snapshotHash = snap₀.digest)
@@ -5360,9 +5442,9 @@ theorem freshSnapshotRefusesStaleRecalls_satisfiable
     ∃ (sigScheme : Format.Commit.Scheme),
       sigScheme.verify snap₀.signer snap₀.preimage snap₀.signature = true ∧
       sigScheme.verify t₀.signer t₀.preimage t₀.signature = true ∧
-      Provenance.checkFreshness sigScheme [snap₀.signer] [t₀.signer] expectedStoreId d
+      Provenance.checkFreshness sigScheme [snap₀.signer] [t₀.signer] expectedCatalogId d
         (.strict maxAge) floor now snap₀ (some t₀) = true ∧
-      FreshSnapshotRefusesStaleRecalls sigScheme [t₀.signer] expectedStoreId d s := by
+      FreshSnapshotRefusesStaleRecalls sigScheme [t₀.signer] expectedCatalogId d s := by
   let honestScheme : Format.Commit.Scheme := {
     publicKey := fun _ => snap₀.signer
     sign := fun _ msg => if msg = snap₀.preimage then snap₀.signature else t₀.signature
@@ -5374,7 +5456,7 @@ theorem freshSnapshotRefusesStaleRecalls_satisfiable
     simp [honestScheme]
   have hVerTs : honestScheme.verify t₀.signer t₀.preimage t₀.signature = true := by
     simp [honestScheme]
-  have hCheck : Provenance.checkFreshness honestScheme [snap₀.signer] [t₀.signer] expectedStoreId d
+  have hCheck : Provenance.checkFreshness honestScheme [snap₀.signer] [t₀.signer] expectedCatalogId d
       (.strict maxAge) floor now snap₀ (some t₀) = true := by
     simp [Provenance.checkFreshness, hSnapWf, hSnapStore, hSnapDom, hSnapRoot, hFloor,
       hVerSnap, hTWf, hTStore, hTDom, hTSeq, hTHash, hIssued, hNotExp, hFreshAge, hVerTs]
@@ -5392,15 +5474,15 @@ is inhabited by a real state `s₀` with a live recall `r₀ ∈ (effectiveRecal
 well-formed `snap₀` and `t₀`, and `Provenance.checkFreshness = true`! -/
 theorem freshSnapshotRefusesStaleRecalls_concrete_witness :
     ∃ (s₀ : CatalogState Unit Unit) (r₀ : Provenance.RecallEntry)
-      (snap₀ : Provenance.Snapshot) (t₀ : Provenance.Timestamp) (storeId : Bytes),
+      (snap₀ : Provenance.Snapshot) (t₀ : Provenance.Timestamp) (catalogId : Bytes),
       r₀ ∈ (effectiveRecalls s₀ .public).entries ∧
       snap₀.wellFormed = true ∧
-      snap₀.storeId = storeId ∧
+      snap₀.catalogId = catalogId ∧
       snap₀.domain = .public ∧
       snap₀.recallRoot = snap₀.recalls.root ∧
       (∀ r ∈ (effectiveRecalls s₀ .public).entries, r ∈ snap₀.recalls.entries) ∧
       t₀.wellFormed = true ∧
-      t₀.storeId = storeId ∧
+      t₀.catalogId = catalogId ∧
       t₀.domain = .public ∧
       t₀.snapshotSeq = snap₀.manifestSeq ∧
       t₀.snapshotHash = snap₀.digest ∧
@@ -5409,10 +5491,10 @@ theorem freshSnapshotRefusesStaleRecalls_concrete_witness :
           snap.digest = snap₀.digest →
           ∀ r ∈ snap₀.recalls.entries, r ∈ snap.recalls.entries) →
         ∃ sigScheme,
-          Provenance.checkFreshness sigScheme [snap₀.signer] [t₀.signer] storeId .public
+          Provenance.checkFreshness sigScheme [snap₀.signer] [t₀.signer] catalogId .public
             (.strict 60) 1 100 snap₀ (some t₀) = true ∧
-          FreshSnapshotRefusesStaleRecalls sigScheme [t₀.signer] storeId .public s₀) := by
-  let storeId : Bytes := List.replicate 16 0x42
+          FreshSnapshotRefusesStaleRecalls sigScheme [t₀.signer] catalogId .public s₀) := by
+  let catalogId : Bytes := List.replicate 16 0x42
   let d32 : Digest := ⟨List.replicate 32 0x11⟩
   let pk32 : Bytes := List.replicate 32 0x22
   let sig64 : Bytes := List.replicate 64 0x33
@@ -5421,9 +5503,9 @@ theorem freshSnapshotRefusesStaleRecalls_concrete_witness :
   let s₀ : CatalogState Unit Unit :=
     { CatalogState.empty with domainRecalls := fun d => if d == .public then rs else ⟨[]⟩ }
   let snap₀ : Provenance.Snapshot :=
-    ⟨storeId, .public, 1, d32, rs, rs.root, d32, pk32, sig64⟩
+    ⟨catalogId, .public, 1, d32, rs, rs.root, d32, pk32, sig64⟩
   let t₀ : Provenance.Timestamp :=
-    ⟨storeId, .public, 1, snap₀.digest, 90, 150, pk32, sig64⟩
+    ⟨catalogId, .public, 1, snap₀.digest, 90, 150, pk32, sig64⟩
   have hRootLen : rs.root.bytes.length = 32 := Blake3.hash256_length _
   have hDigLen : snap₀.digest.bytes.length = 32 := Blake3.hash256_length _
   have hSnapWf : snap₀.wellFormed = true := by
@@ -5434,13 +5516,13 @@ theorem freshSnapshotRefusesStaleRecalls_concrete_witness :
     simp only [Provenance.Timestamp.wellFormed, Provenance.Timestamp.value, Cbor.Value.wellFormed,
       Cbor.wellFormedItems, hDigLen, t₀]
     decide
-  refine ⟨s₀, r₀, snap₀, t₀, storeId, ?_, hSnapWf, rfl, rfl, rfl, ?_, hTWf, rfl, rfl, rfl, rfl, ?_⟩
+  refine ⟨s₀, r₀, snap₀, t₀, catalogId, ?_, hSnapWf, rfl, rfl, rfl, ?_, hTWf, rfl, rfl, rfl, rfl, ?_⟩
   · simp [effectiveRecalls, s₀, rs, CatalogState.empty]
   · intro r hr
     simpa [effectiveRecalls, s₀, rs, snap₀, CatalogState.empty] using hr
   · intro hNoColl
     obtain ⟨scheme, _, _, hChk, hAuth⟩ :=
-      freshSnapshotRefusesStaleRecalls_satisfiable storeId .public s₀ snap₀ t₀ 60 1 100
+      freshSnapshotRefusesStaleRecalls_satisfiable catalogId .public s₀ snap₀ t₀ 60 1 100
         hSnapWf rfl rfl rfl (by decide)
         (fun r hr => by simpa [effectiveRecalls, s₀, rs, snap₀, CatalogState.empty] using hr)
         hTWf rfl rfl rfl rfl (by decide) (by decide) (by decide) hNoColl
@@ -5456,29 +5538,29 @@ In ANY state `s` where `entry ∈ (effectiveRecalls s domain).entries`:
    older snapshot (`preSnap.manifestSeq < newSeq`) can ever be accepted again. -/
 theorem active_recall_freshness_bound
     (sigScheme : Format.Commit.Scheme) (snapshotKeys tsKeys : List Bytes)
-    (expectedStoreId : Bytes) (domain : Domains.Domain)
+    (expectedCatalogId : Bytes) (domain : Domains.Domain)
     {s : CatalogState ι α} {entry : Provenance.RecallEntry}
     (hInEff : entry ∈ (effectiveRecalls s domain).entries)
-    (hAuth : FreshSnapshotRefusesStaleRecalls sigScheme tsKeys expectedStoreId domain s) :
+    (hAuth : FreshSnapshotRefusesStaleRecalls sigScheme tsKeys expectedCatalogId domain s) :
     (∀ maxAge floor now (snap : Provenance.Snapshot) (ts : Option Provenance.Timestamp),
       entry ∉ snap.recalls.entries →
       entry.recalledAt + maxAge < now →
-      Provenance.checkFreshness sigScheme snapshotKeys tsKeys expectedStoreId domain
+      Provenance.checkFreshness sigScheme snapshotKeys tsKeys expectedCatalogId domain
         (.strict maxAge) floor now snap ts = false) ∧
     (∀ newSeq now (preSnap : Provenance.Snapshot) ts,
       preSnap.manifestSeq < newSeq →
-      Provenance.checkFreshness sigScheme snapshotKeys tsKeys expectedStoreId domain
+      Provenance.checkFreshness sigScheme snapshotKeys tsKeys expectedCatalogId domain
         .monotonic newSeq now preSnap ts = false) := by
   refine ⟨fun maxAge floor now snap ts hMissing hPast => ?_,
     fun newSeq now preSnap ts hOld =>
-      Provenance.freshness_no_rollback sigScheme snapshotKeys tsKeys expectedStoreId
+      Provenance.freshness_no_rollback sigScheme snapshotKeys tsKeys expectedCatalogId
         domain .monotonic newSeq now preSnap ts hOld⟩
   cases ts with
   | none =>
     exact Provenance.strict_missing_timestamp_fails sigScheme snapshotKeys tsKeys
-      expectedStoreId domain maxAge floor now snap
+      expectedCatalogId domain maxAge floor now snap
   | some t =>
-    cases hChk : Provenance.checkFreshness sigScheme snapshotKeys tsKeys expectedStoreId
+    cases hChk : Provenance.checkFreshness sigScheme snapshotKeys tsKeys expectedCatalogId
         domain (.strict maxAge) floor now snap (some t) with
     | false => rfl
     | true =>
@@ -5507,22 +5589,151 @@ theorem global_recall_freshness_bound [DecidableEq ι] {hash : Hash}
     {authScheme : Authz.Scheme} {tm : CatalogTiming} {packDomain : ι → Domains.Domain}
     {g : Graph α} {variantObjects : Provenance.Variant → List α}
     (sigScheme : Format.Commit.Scheme) (snapshotKeys tsKeys : List Bytes)
-    (expectedStoreId : Bytes) (domain : Domains.Domain)
+    (expectedCatalogId : Bytes) (domain : Domains.Domain)
     {s₀ s₁ : CatalogState ι α} {entry : Provenance.RecallEntry}
     (hPermanent : (∃ d, entry.target = .contentDigest d) ∨ (∃ d, entry.target = .unsignedPayload d))
     (hIn₀ : entry ∈ s₀.globalRecalls.entries)
     (hStar : Star (CatalogStep hash authScheme tm packDomain g variantObjects) s₀ s₁)
-    (hAuth : FreshSnapshotRefusesStaleRecalls sigScheme tsKeys expectedStoreId domain s₁) :
+    (hAuth : FreshSnapshotRefusesStaleRecalls sigScheme tsKeys expectedCatalogId domain s₁) :
     (∀ maxAge floor now (snap : Provenance.Snapshot) (ts : Option Provenance.Timestamp),
       entry ∉ snap.recalls.entries →
       entry.recalledAt + maxAge < now →
-      Provenance.checkFreshness sigScheme snapshotKeys tsKeys expectedStoreId domain
+      Provenance.checkFreshness sigScheme snapshotKeys tsKeys expectedCatalogId domain
         (.strict maxAge) floor now snap ts = false) ∧
     (∀ newSeq now (preSnap : Provenance.Snapshot) ts,
       preSnap.manifestSeq < newSeq →
-      Provenance.checkFreshness sigScheme snapshotKeys tsKeys expectedStoreId domain
+      Provenance.checkFreshness sigScheme snapshotKeys tsKeys expectedCatalogId domain
         .monotonic newSeq now preSnap ts = false) :=
-  active_recall_freshness_bound sigScheme snapshotKeys tsKeys expectedStoreId domain
+  active_recall_freshness_bound sigScheme snapshotKeys tsKeys expectedCatalogId domain
     ((global_recall_propagates_to_next_compact hPermanent hIn₀ hStar).1 domain) hAuth
+
+/-! ## DR Bucket-Copy Restore: Lease Fencing & Catalog Continuity -/
+
+/-- **End-to-End DR Bucket-Copy Restore Theorem (`dr_restore_fences_leases_and_preserves_catalog`):**
+When a Terrane bucket with `STORE` record `old` (`old.wellFormed = true`) is
+copied byte-for-byte to a DR bucket and restored via `fresh := old.forRestore freshUuid`
+(`freshUuid.length = 16`, `freshUuid ≠ old.uuid`):
+1. **Store Record Well-Formedness & Identity Separation:**
+   `fresh.wellFormed = true`, `fresh.uuid = freshUuid`, and `fresh.catalogId = old.catalogId`.
+2. **GC Lease Fencing:**
+   Every pre-restore GC collector holding (`mine.store = old.uuid`) is immediately
+   refused (`oldGcLease.permits fresh mine now = false`), and any copied GC lease
+   (`oldGcLease.store = old.uuid`) is immediately vacant (`Format.Records.vacant fresh now (some oldGcLease) = true`).
+3. **Compaction Lease Fencing & Takeover:**
+   Every pre-restore compaction lease (`oldCompact.store = old.uuid`) is immediately
+   vacant (`Multimap.CompactLease.vacant fresh.uuid now (some oldCompact) = true`)
+   and refuses old holders (`oldCompact.permits fresh.uuid holder epoch now = false`);
+   a new compactor taking over against `fresh.uuid` receives a lease bound to
+   `fresh.uuid` with strictly higher epoch `max oldCompact.epoch observedMaxEpoch + 1`.
+4. **Copied Signed Catalog Continuity:**
+   Under `expectedCatalogId := fresh.catalogId`, copied WAL segments
+   (`Wal.validateSegment`), manifests (`Multimap.resolveLatestManifest`),
+   Snapshots + Timestamps (`Provenance.checkFreshness`), and Endorsements
+   (`Provenance.validSignersFor` against target with `catalogId := fresh.catalogId`)
+   evaluate identically to `old.catalogId` — ZERO re-signing required!
+5. **Post-Restore Compaction Chaining:**
+   A new manifest `nextM` produced after restore (`nextM.catalogId = fresh.catalogId`,
+   `acceptManifest (some copiedM) nextM = true`, `nextM.compactorEpoch ≥ copiedM.compactorEpoch`)
+   chains cleanly onto `copiedM` and resolves to `some nextM` under
+   `Multimap.resolveLatestManifest fresh.catalogId domain isTrusted (some copiedM) [nextM]`.
+6. **Foreign Catalog Replay Still Rejected:**
+   Any WAL segment, manifest, or snapshot carrying a foreign `catalogId ≠ old.catalogId`
+   remains rejected under `fresh.catalogId`! -/
+theorem dr_restore_fences_leases_and_preserves_catalog
+    (old : Format.Records.StoreRecord) (freshUuid : Bytes)
+    (hOldWf : old.wellFormed = true) (hFreshLen : freshUuid.length = 16)
+    (hRenamed : freshUuid ≠ old.uuid)
+    (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
+    (issuers : List Authz.Key) (budget : Wal.Budget) (domain : Domains.Domain)
+    (epochs : Domains.Domain → Path → Nat) (now : Nat) :
+    let fresh := old.forRestore freshUuid
+    -- (1) Well-formedness & identity separation
+    fresh.wellFormed = true ∧ fresh.uuid = freshUuid ∧ fresh.catalogId = old.catalogId ∧
+    -- (2) GC lease fencing
+    (∀ (oldLease : Format.Records.Lease) (mine : Format.Records.Holding),
+      oldLease.store = old.uuid → mine.store = old.uuid →
+      oldLease.permits fresh mine now = false ∧
+      Format.Records.vacant fresh now (some oldLease) = true) ∧
+    -- (3) Compaction lease fencing & takeover
+    (∀ (oldCompact : Multimap.CompactLease) (holder : Bytes) (epoch : Nat),
+      oldCompact.store = old.uuid →
+      Multimap.CompactLease.vacant fresh.uuid now (some oldCompact) = true ∧
+      oldCompact.permits fresh.uuid holder epoch now = false) ∧
+    (∀ (oldCompact : Multimap.CompactLease) (newHolder : Bytes)
+      (term margin observedMaxEpoch : Nat),
+      oldCompact.store = old.uuid →
+      validUtf8 newHolder = true → newHolder.length < Cbor.limit →
+      0 < margin → margin < term → now + term < Cbor.limit →
+      max oldCompact.epoch observedMaxEpoch + 1 < Cbor.limit →
+      Multimap.takeoverLease fresh.uuid (some oldCompact) newHolder now term margin observedMaxEpoch =
+        some ⟨fresh.uuid, newHolder, max oldCompact.epoch observedMaxEpoch + 1, now + term, margin⟩) ∧
+    -- (4) Copied signed catalog objects validate identically under `fresh.catalogId`
+    (∀ ps, Wal.validateSegment sigScheme authScheme issuers budget fresh.catalogId domain epochs ps =
+      Wal.validateSegment sigScheme authScheme issuers budget old.catalogId domain epochs ps) ∧
+    (∀ isTrusted hint listed,
+      Multimap.resolveLatestManifest fresh.catalogId domain isTrusted hint listed =
+      Multimap.resolveLatestManifest old.catalogId domain isTrusted hint listed) ∧
+    (∀ snapKeys tsKeys mode floor snap ts,
+      Provenance.checkFreshness sigScheme snapKeys tsKeys fresh.catalogId domain mode floor now snap ts =
+      Provenance.checkFreshness sigScheme snapKeys tsKeys old.catalogId domain mode floor now snap ts) ∧
+    (∀ policy ns key cid clos endorsements,
+      Provenance.validSignersFor sigScheme now policy ⟨fresh.catalogId, domain, ns, key, cid, clos⟩ endorsements =
+      Provenance.validSignersFor sigScheme now policy ⟨old.catalogId, domain, ns, key, cid, clos⟩ endorsements) ∧
+    -- (5) Post-restore compactor chains cleanly onto copied manifest
+    (∀ (isTrusted : Multimap.Manifest → Bool) (copiedM nextM : Multimap.Manifest),
+      copiedM.catalogId = old.catalogId → copiedM.domain = domain →
+      copiedM.wellFormed = true → isTrusted copiedM = true →
+      nextM.catalogId = fresh.catalogId → nextM.domain = domain →
+      nextM.wellFormed = true → isTrusted nextM = true →
+      Multimap.acceptManifest (some copiedM) nextM = true →
+      Multimap.resolveLatestManifest fresh.catalogId domain isTrusted (some copiedM) [nextM] =
+        some nextM) ∧
+    -- (6) Foreign catalog replay still rejected
+    (∀ ps, ps.segment.header.catalogId ≠ old.catalogId →
+      Wal.validateSegment sigScheme authScheme issuers budget fresh.catalogId domain epochs ps = false) ∧
+    (∀ isTrusted m, m.catalogId ≠ old.catalogId →
+      Multimap.resolveLatestManifest fresh.catalogId domain isTrusted none [m] = none) ∧
+    (∀ snapKeys tsKeys mode floor snap ts, snap.catalogId ≠ old.catalogId →
+      Provenance.checkFreshness sigScheme snapKeys tsKeys fresh.catalogId domain mode floor now snap ts = false) := by
+  intro fresh
+  obtain ⟨hFreshWf, hFreshUuid, hFreshCid⟩ := Format.Records.StoreRecord.forRestore_spec hOldWf hFreshLen
+  have hUuidNe : fresh.uuid ≠ old.uuid := hFreshUuid ▸ hRenamed
+  refine ⟨hFreshWf, hFreshUuid, hFreshCid, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro oldLease mine hLeaseStore hMineStore
+    exact ⟨Format.Records.restore_refuses_old hUuidNe hMineStore oldLease now,
+      Format.Records.foreign_lease_vacant (by rw [hLeaseStore]; exact Ne.symm hUuidNe) now⟩
+  · intro oldCompact holder epoch hStore
+    have hNe : oldCompact.store ≠ fresh.uuid := by rw [hStore]; exact Ne.symm hUuidNe
+    refine ⟨?_, ?_⟩
+    · simp [Multimap.CompactLease.vacant, hNe]
+    · simp [Multimap.CompactLease.permits, beq_false_of_ne hNe]
+  · intro oldCompact newHolder term margin observedMaxEpoch hStore hUtf hHlen hMpos hMlt hExp hEpLt
+    have hNe : oldCompact.store ≠ fresh.uuid := by rw [hStore]; exact Ne.symm hUuidNe
+    have hVac : Multimap.CompactLease.vacant fresh.uuid now (some oldCompact) = true := by
+      simp [Multimap.CompactLease.vacant, hNe]
+    have hFLen : fresh.uuid.length = 16 := hFreshUuid ▸ hFreshLen
+    unfold Multimap.takeoverLease
+    have hNotLen : (fresh.uuid.length != 16) = false := by simp [hFLen]
+    have hNotHlen : ¬ (Cbor.limit ≤ newHolder.length) := by omega
+    have hNotM0 : (margin == 0) = false := beq_false_of_ne (by omega)
+    have hNotTm : ¬ (term ≤ margin) := by omega
+    have hNotExp : ¬ (Cbor.limit ≤ now + term) := by omega
+    simp [hNotLen, hUtf, hNotHlen, hNotM0, hNotTm, hNotExp, hVac, hEpLt]
+  · intro ps; rw [hFreshCid]
+  · intro isTrusted hint listed; rw [hFreshCid]
+  · intro snapKeys tsKeys mode floor snap ts; rw [hFreshCid]
+  · intro policy ns key cid clos endorsements; rw [hFreshCid]
+  · intro isTrusted copiedM nextM hCCid hCDom hCWf hCTr hNCid hNDom hNWf hNTr hAcc
+    exact Multimap.resolveLatest_beats_stale_hint (hCCid.trans hFreshCid.symm) hCDom hCWf hCTr
+      hNCid hNDom hNWf hNTr hAcc
+  · intro ps hNe
+    have hNe' : ps.segment.header.catalogId ≠ fresh.catalogId := by rw [hFreshCid]; exact hNe
+    simp [Wal.validateSegment, hNe']
+  · intro isTrusted m hNe
+    have hNe' : m.catalogId ≠ fresh.catalogId := by rw [hFreshCid]; exact hNe
+    simp [Multimap.resolveLatestManifest, Multimap.resolveFromTrusted, hNe']
+  · intro snapKeys tsKeys mode floor snap ts hNe
+    have hNe' : snap.catalogId ≠ fresh.catalogId := by rw [hFreshCid]; exact hNe
+    simp [Provenance.checkFreshness, hNe']
 
 end Terrane.Collect.Catalog

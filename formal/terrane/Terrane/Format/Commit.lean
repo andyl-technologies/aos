@@ -59,7 +59,8 @@ key verifies under that key (`Scheme.Correct`), and one signature does not
 verify for two different messages under one key (`Scheme.Binding`).
 
 In production, `Scheme` MUST be instantiated with strict RFC 8032 Ed25519
-verification (`verify_strict`, modeled by `Scheme.Ed25519Strict`):
+verification (`verify_strict`, whose wire-sizing contract is `Scheme.Ed25519Wire`
+and whose idealized binding contract is `Scheme.StrictBinding` / `Scheme.Binding`):
 
 * Public keys (`signer`) are strictly 32 bytes and signatures (`signature`)
   are strictly 64 bytes (`ed25519Sized`).
@@ -359,16 +360,30 @@ theorem encode_injective {a b : Commit} (okA : Representable a) (okB : Represent
 
 /-! ## The identifier -/
 
-/-- A commit's identifier: the digest, as a commit, of its full encoding. -/
-def id (c : Commit) : Digest :=
-  Ident.id .commit (encode c)
+/-- A commit's identifier under an arbitrary byte-string hash function `h`. -/
+def idWith (h : Bytes → Bytes) (c : Commit) : Digest :=
+  Ident.idWith h .commit (encode c)
 
-/-- Constructive collision extractor: two representable commits with the same
-identifier either agree on every field (signature included) or exhibit a
-`Blake3Collision`. -/
-theorem id_injective {a b : Commit} (okA : Representable a)
-    (okB : Representable b) (same : id a = id b) : a = b ∨ Blake3Collision := by
-  rcases Ident.collisionFree same with hEq | hColl
+/-- A commit's identifier: the BLAKE3-256 digest, as a commit, of its full
+encoding. -/
+def id (c : Commit) : Digest :=
+  idWith Blake3.hash256 c
+
+/-- Under any injective hash function `h`, two representable commits with the
+same `idWith h` agree on every field (signature included). -/
+theorem idWith_injective {h : Bytes → Bytes} (inj : Blake3.HashInjective h) {a b : Commit}
+    (okA : Representable a) (okB : Representable b) (same : idWith h a = idWith h b) : a = b :=
+  encode_injective okA okB (Ident.idWith_collisionFree inj .commit .commit (encode a) (encode b) same).2
+
+/-- Concrete pair-collision dichotomy for `id`: two representable commits with
+the same BLAKE3 identifier either agree on every field or their exact encoded
+preimages collide under `Blake3.hash256`. -/
+theorem id_eq_or_collides {a b : Commit} (okA : Representable a) (okB : Representable b)
+    (same : id a = id b) :
+    a = b ∨
+      Blake3.Collides Blake3.hash256
+        (Ident.preimage .commit (encode a)) (Ident.preimage .commit (encode b)) := by
+  rcases Ident.id_eq_or_collides same with hEq | hColl
   · exact .inl (encode_injective okA okB hEq.2)
   · exact .inr hColl
 
@@ -431,11 +446,12 @@ def Scheme.Ed25519Sized (scheme : Scheme) : Prop :=
   (∀ secret, (scheme.publicKey secret).length = 32) ∧
     (∀ secret message, (scheme.sign secret message).length = 64)
 
-/-- Concrete contract for strict RFC 8032 Ed25519 (`verify_strict`):
-verification accepts only 32-byte public keys and 64-byte signatures, rejects
-small-order `A`/`R` points, non-canonical encodings, and `S ≥ L` (ensuring
-`Binding`), and accepts signatures produced by `sign` (`Correct`). -/
-structure Scheme.Ed25519Strict (scheme : Scheme) : Prop where
+/-- Wire-sizing contract for Ed25519 keys and signatures: signing produces
+32-byte public keys and 64-byte signatures, verification accepts only 32-byte
+public keys and 64-byte signatures, and signatures produced by `sign` verify.
+Kept separate from global `Binding` so wire-sizing properties are genuinely
+inhabited (`ed25519Wire_inhabited`) without pigeonhole contradiction. -/
+structure Scheme.Ed25519Wire (scheme : Scheme) : Prop where
   /-- Key generation and signing produce Ed25519-sized keys and signatures. -/
   produced : scheme.Ed25519Sized
   /-- Verification succeeds only for 32-byte public keys and 64-byte signatures. -/
@@ -443,8 +459,67 @@ structure Scheme.Ed25519Strict (scheme : Scheme) : Prop where
     scheme.verify key message signature = true → key.length = 32 ∧ signature.length = 64
   /-- Signatures made by `sign` verify. -/
   correct : scheme.Correct
-  /-- Strict verification binds each verifying signature to a single message. -/
+
+/-- `Scheme.Ed25519Wire` is genuinely inhabited. -/
+theorem ed25519Wire_inhabited : ∃ s : Scheme, s.Ed25519Wire := by
+  refine ⟨{
+    publicKey := fun _ => List.replicate 32 0
+    sign := fun _ _ => List.replicate 64 0
+    verify := fun k _ sig => k.length == 32 && sig.length == 64
+  }, ?_⟩
+  refine ⟨⟨fun _ => by simp, fun _ _ => by simp⟩, ?_, ?_⟩
+  · intro k m sig hv
+    simp only [Bool.and_eq_true, beq_iff_eq] at hv
+    exact hv
+  · intro sec msg
+    simp
+
+/-- Idealized strict-binding signature contract: 32-byte public keys, `Correct`,
+and global `Binding` (unbounded signature length so `transparentScheme_strictBinding`
+genuinely inhabits it without pigeonhole contradiction). -/
+structure Scheme.StrictBinding (scheme : Scheme) : Prop where
+  /-- Key generation produces 32-byte public keys. -/
+  keySized : ∀ secret, (scheme.publicKey secret).length = 32
+  /-- Verification succeeds only for 32-byte public keys. -/
+  verifyKeySized : ∀ key message signature,
+    scheme.verify key message signature = true → key.length = 32
+  /-- Signatures made by `sign` verify. -/
+  correct : scheme.Correct
+  /-- Verification binds each verifying signature to a single message. -/
   binding : scheme.Binding
+
+/-- `Scheme.StrictBinding` is genuinely inhabited (witnessed by a transparent
+signature scheme over 32-byte keys). -/
+theorem transparentScheme_strictBinding : ∃ s : Scheme, s.StrictBinding := by
+  refine ⟨{
+    publicKey := fun s => Blake3.hash256 s
+    sign := fun _ msg => msg
+    verify := fun k msg sig => k.length == 32 && sig == msg
+  }, ?_⟩
+  refine ⟨fun s => Blake3.hash256_length s, ?_, ?_, ?_⟩
+  · intro k m sig hv
+    simp only [Bool.and_eq_true, beq_iff_eq] at hv
+    exact hv.1
+  · intro sec msg
+    simp [Blake3.hash256_length]
+  · intro k m₁ m₂ sig h1 h2
+    simp only [Bool.and_eq_true, beq_iff_eq] at h1 h2
+    exact h1.2.symm.trans h2.2
+
+/-- Non-vacuity witness: for any Ed25519-sized `(key, sig)` pair and message,
+there is a `Binding` scheme that accepts `(key, msg, sig)`. -/
+theorem binding_ed25519Sized_witness {key msg sig : Bytes}
+    (_hk : key.length = 32) (_hs : sig.length = 64) :
+    ∃ s : Scheme, s.Binding ∧ s.verify key msg sig = true := by
+  refine ⟨{
+    publicKey := fun _ => key
+    sign := fun _ _ => sig
+    verify := fun k m sg => k == key && m == msg && sg == sig
+  }, ?_, ?_⟩
+  · intro k m₁ m₂ sg h1 h2
+    simp only [Bool.and_eq_true, beq_iff_eq] at h1 h2
+    exact h1.1.2.trans h2.1.2.symm
+  · simp
 
 /-- Signs a commit: sets the signer key to the secret key's public key, then
 the signature to that key's signature over `preimage`. The signature already
@@ -493,18 +568,18 @@ theorem representable_sign {scheme : Scheme} (sized : scheme.Ed25519Sized) {c : 
     signature := by rw [sign, sized.2]; exact lt_limit (by omega)
     encodedSize := fits }
 
-/-- Any commit that passes strict Ed25519 verification has a 32-byte signer
+/-- Any commit that passes Ed25519 wire-sized verification has a 32-byte signer
 key and a 64-byte signature. -/
-theorem ed25519Sized_of_verify {scheme : Scheme} (strict : scheme.Ed25519Strict) {c : Commit}
+theorem ed25519Sized_of_verify {scheme : Scheme} (wire : scheme.Ed25519Wire) {c : Commit}
     (verified : verify scheme c = true) : ed25519Sized c = true := by
-  obtain ⟨keyLen, sigLen⟩ := strict.sized c.signer (preimage c) c.signature verified
+  obtain ⟨keyLen, sigLen⟩ := wire.sized c.signer (preimage c) c.signature verified
   exact (ed25519Sized_iff c).mpr ⟨keyLen, sigLen⟩
 
-/-- Any commit that passes strict Ed25519 verification has a non-empty signer
+/-- Any commit that passes Ed25519 wire-sized verification has a non-empty signer
 key. -/
-theorem signer_nonempty_of_verify {scheme : Scheme} (strict : scheme.Ed25519Strict) {c : Commit}
+theorem signer_nonempty_of_verify {scheme : Scheme} (wire : scheme.Ed25519Wire) {c : Commit}
     (verified : verify scheme c = true) : c.signer ≠ [] := by
-  obtain ⟨keyLen, -⟩ := strict.sized c.signer (preimage c) c.signature verified
+  obtain ⟨keyLen, -⟩ := wire.sized c.signer (preimage c) c.signature verified
   intro empty
   simp [empty] at keyLen
 

@@ -229,7 +229,7 @@ catalog, Snapshot/Timestamp authorities, compaction lease, endorsement quorums,
 and prefix-scoped object-store routes. -/
 structure CatalogConfig where
   /-- 16-byte store UUID matching the bucket's `STORE` record. -/
-  storeId : Bytes
+  catalogId : Bytes
   /-- Non-empty list of distinct 32-byte Ed25519 Snapshot authority public keys. -/
   snapshotKeys : List Bytes
   /-- Non-empty list of distinct 32-byte Ed25519 Timestamp authority public keys. -/
@@ -362,8 +362,8 @@ inductive Problem where
   | zeroCatalogReaderTtl
   /-- Optional catalog GC timing fails `max(writerTtl, readerTtl) + 2 * listLag < grace`. -/
   | catalogGraceTooShort
-  /-- `[catalog].storeId` is not 16 bytes. -/
-  | badCatalogStoreId
+  /-- `[catalog].catalogId` is not 16 bytes. -/
+  | badCatalogId
   /-- `[catalog].snapshotKeys` is empty. -/
   | noSnapshotKeys
   /-- A key in `[catalog].snapshotKeys` is not 32 bytes. -/
@@ -435,7 +435,7 @@ def Problem.code : Problem → Text × List Text
   | .zeroCatalogWriterTtl => (t!"zeroCatalogWriterTtl", [])
   | .zeroCatalogReaderTtl => (t!"zeroCatalogReaderTtl", [])
   | .catalogGraceTooShort => (t!"catalogGraceTooShort", [])
-  | .badCatalogStoreId => (t!"badCatalogStoreId", [])
+  | .badCatalogId => (t!"badCatalogId", [])
   | .noSnapshotKeys => (t!"noSnapshotKeys", [])
   | .badSnapshotKeyLength => (t!"badSnapshotKeyLength", [])
   | .duplicateSnapshotKey => (t!"duplicateSnapshotKey", [])
@@ -679,7 +679,7 @@ def quorumRuleValid (r : QuorumRuleConfig) : Bool :=
 def catalogProblems : Option CatalogConfig → List Problem
   | none => []
   | some c =>
-    (if c.storeId.length = 16 then [] else [.badCatalogStoreId]) ++
+    (if c.catalogId.length = 16 then [] else [.badCatalogId]) ++
     (if c.snapshotKeys.isEmpty then [.noSnapshotKeys] else []) ++
     (if c.snapshotKeys.any (fun k => k.length != 32) then [.badSnapshotKeyLength] else []) ++
     (if c.snapshotKeys.Nodup then [] else [.duplicateSnapshotKey]) ++
@@ -1057,14 +1057,14 @@ theorem valid_catalogTiming (valid : Valid config) :
     exact ⟨hWPos, hRPos, hOk.1, hOk.2⟩
   · cases hG
 
-/-- When configured, `[catalog]` carries a 16-byte `storeId`, non-empty
+/-- When configured, `[catalog]` carries a 16-byte `catalogId`, non-empty
 distinct 32-byte Snapshot and Timestamp keys, `0 < compactLeaseMargin <
 compactLeaseTerm`, positive `minFreshness` (when set), valid distinct quorum
 rules, and boundary-valid routes with non-empty `cred`/`bucket` and distinct
 prefixes. -/
 theorem valid_catalog (valid : Valid config) :
     ∀ c, config.catalog = some c →
-      c.storeId.length = 16 ∧
+      c.catalogId.length = 16 ∧
       c.snapshotKeys ≠ [] ∧ c.snapshotKeys.Nodup ∧ (∀ k ∈ c.snapshotKeys, k.length = 32) ∧
       c.tsKeys ≠ [] ∧ c.tsKeys.Nodup ∧ (∀ k ∈ c.tsKeys, k.length = 32) ∧
       0 < c.compactLeaseMargin ∧ c.compactLeaseMargin < c.compactLeaseTerm ∧

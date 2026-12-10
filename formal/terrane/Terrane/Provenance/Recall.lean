@@ -401,45 +401,62 @@ private theorem map_recallEntryValue_injective {xs ys : List RecallEntry}
       exact congrArg (x :: ·) (ih (fun r hr => wxs r (List.mem_cons_of_mem _ hr))
         (fun r hr => wys r (List.mem_cons_of_mem _ hr)) same.2)
 
-/-- **Constructive Collision Extractor for `RecallSet.root`:**
-Two well-formed `RecallSet`s (each within `Cbor.limit` entries) that produce the
-same `RecallSet.root` either contain the exact same set of recall entries or
-constructively exhibit a `Blake3Collision`. -/
-theorem RecallSet.root_mem_iff_of_root_eq {a b : RecallSet}
+/-- Recall-set root preimage before hashing. -/
+def RecallSet.rootPreimage (rs : RecallSet) : Bytes :=
+  recallDomain ++ 0x00 :: Cbor.encode (.array ((canonicalizeRecalls rs.entries).map recallEntryValue))
+
+/-- Canonical recall-set root under an arbitrary byte-string hash function `h`. -/
+def RecallSet.rootWith (h : Bytes → Bytes) (rs : RecallSet) : Digest :=
+  ⟨h rs.rootPreimage⟩
+
+/-- Under any injective hash function `h`, two well-formed `RecallSet`s (each
+within `Cbor.limit` entries) with equal `rootWith h` contain the exact same set
+of recall entries. -/
+theorem RecallSet.rootWith_mem_iff {h : Bytes → Bytes} (inj : Blake3.HashInjective h)
+    {a b : RecallSet}
+    (wa : ∀ r ∈ a.entries, r.wellFormed = true)
+    (wb : ∀ r ∈ b.entries, r.wellFormed = true)
+    (la : a.entries.length < Cbor.limit)
+    (lb : b.entries.length < Cbor.limit)
+    (hRoot : a.rootWith h = b.rootWith h) :
+    ∀ r, r ∈ a.entries ↔ r ∈ b.entries := by
+  have hPre : a.rootPreimage = b.rootPreimage := inj (congrArg Digest.bytes hRoot)
+  obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective recallDomain_no_zero recallDomain_no_zero hPre
+  obtain ⟨wCa, _, mCa⟩ := foldl_insertRecall_inv wa (fun _ h => by cases h) List.Pairwise.nil
+  obtain ⟨wCb, _, mCb⟩ := foldl_insertRecall_inv wb (fun _ h => by cases h) List.Pairwise.nil
+  have hWfA : (Cbor.Value.array ((canonicalizeRecalls a.entries).map recallEntryValue)).wellFormed = true := by
+    simp only [Cbor.Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq, List.length_map]
+    exact ⟨Nat.lt_of_le_of_lt (canonicalizeRecalls_length_le a.entries) la,
+      wellFormedItems_map_recallEntryValue wCa⟩
+  have hWfB : (Cbor.Value.array ((canonicalizeRecalls b.entries).map recallEntryValue)).wellFormed = true := by
+    simp only [Cbor.Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq, List.length_map]
+    exact ⟨Nat.lt_of_le_of_lt (canonicalizeRecalls_length_le b.entries) lb,
+      wellFormedItems_map_recallEntryValue wCb⟩
+  have hVal := Cbor.encode_injective hWfA hWfB hEnc
+  simp only [Cbor.Value.array.injEq] at hVal
+  have hCanEq := map_recallEntryValue_injective wCa wCb hVal
+  intro r
+  have hA : r ∈ List.foldl (fun a r => insertRecall r a) [] a.entries ↔ r ∈ a.entries := by
+    simpa using mCa r
+  have hB : r ∈ List.foldl (fun a r => insertRecall r a) [] b.entries ↔ r ∈ b.entries := by
+    simpa using mCb r
+  rw [← hA, hCanEq, hB]
+
+/-- Concrete pair-collision dichotomy for `RecallSet.root`: equal BLAKE3 roots
+imply identical recall entry sets unless the two exact `rootPreimage`s collide
+under `Blake3.hash256`. -/
+theorem RecallSet.root_mem_iff_or_collides {a b : RecallSet}
     (wa : ∀ r ∈ a.entries, r.wellFormed = true)
     (wb : ∀ r ∈ b.entries, r.wellFormed = true)
     (la : a.entries.length < Cbor.limit)
     (lb : b.entries.length < Cbor.limit)
     (hRoot : a.root = b.root) :
-    (∀ r, r ∈ a.entries ↔ r ∈ b.entries) ∨ Blake3Collision := by
-  unfold RecallSet.root at hRoot
-  have hBytes : Blake3.hash256 (recallDomain ++ 0x00 ::
-      Cbor.encode (.array ((canonicalizeRecalls a.entries).map recallEntryValue))) =
-    Blake3.hash256 (recallDomain ++ 0x00 ::
-      Cbor.encode (.array ((canonicalizeRecalls b.entries).map recallEntryValue))) :=
-    congrArg Digest.bytes hRoot
-  rcases Blake3.eq_or_collision hBytes with hPre | hColl
-  · obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective recallDomain_no_zero recallDomain_no_zero hPre
-    obtain ⟨wCa, _, mCa⟩ := foldl_insertRecall_inv wa (fun _ h => by cases h) List.Pairwise.nil
-    obtain ⟨wCb, _, mCb⟩ := foldl_insertRecall_inv wb (fun _ h => by cases h) List.Pairwise.nil
-    have hWfA : (Cbor.Value.array ((canonicalizeRecalls a.entries).map recallEntryValue)).wellFormed = true := by
-      simp only [Cbor.Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq, List.length_map]
-      exact ⟨Nat.lt_of_le_of_lt (canonicalizeRecalls_length_le a.entries) la,
-        wellFormedItems_map_recallEntryValue wCa⟩
-    have hWfB : (Cbor.Value.array ((canonicalizeRecalls b.entries).map recallEntryValue)).wellFormed = true := by
-      simp only [Cbor.Value.wellFormed, Bool.and_eq_true, decide_eq_true_eq, List.length_map]
-      exact ⟨Nat.lt_of_le_of_lt (canonicalizeRecalls_length_le b.entries) lb,
-        wellFormedItems_map_recallEntryValue wCb⟩
-    have hVal := Cbor.encode_injective hWfA hWfB hEnc
-    simp only [Cbor.Value.array.injEq] at hVal
-    have hCanEq := map_recallEntryValue_injective wCa wCb hVal
-    refine .inl fun r => ?_
-    have hA : r ∈ List.foldl (fun a r => insertRecall r a) [] a.entries ↔ r ∈ a.entries := by
-      simpa using mCa r
-    have hB : r ∈ List.foldl (fun a r => insertRecall r a) [] b.entries ↔ r ∈ b.entries := by
-      simpa using mCb r
-    rw [← hA, hCanEq, hB]
-  · exact .inr hColl
+    (∀ r, r ∈ a.entries ↔ r ∈ b.entries) ∨
+      Blake3.Collides Blake3.hash256 a.rootPreimage b.rootPreimage := by
+  by_cases hPre : a.rootPreimage = b.rootPreimage
+  · exact .inl (RecallSet.rootWith_mem_iff Blake3.hashInjective_id wa wb la lb
+      (congrArg Digest.mk hPre))
+  · exact .inr ⟨hPre, congrArg Digest.bytes hRoot⟩
 
 /-- Whether `v` is recalled, quarantined, or produced by a revoked token in `rs`. -/
 def isRecalled (rs : RecallSet) (v : Variant) : Bool :=
@@ -464,13 +481,13 @@ def timestampDomain : Bytes := ascii "terrane-timestamp-v1"
 theorem snapshotDomain_no_zero : (0 : UInt8) ∉ snapshotDomain := by decide
 theorem timestampDomain_no_zero : (0 : UInt8) ∉ timestampDomain := by decide
 
-/-- Authenticated atomic L1 snapshot committing to `(storeId, domain, manifestSeq,
+/-- Authenticated atomic L1 snapshot committing to `(catalogId, domain, manifestSeq,
 catalogRoot, recallRoot, manifestHash)` and signed under a trusted snapshot
-authority key. Binding `storeId` blocks cross-store replay after bucket copy +
+authority key. Binding `catalogId` blocks cross-store replay after bucket copy +
 `restore`; binding `manifestHash` prevents pairing a signed `Snapshot` with a
 tampered `Manifest` (e.g., forged `watermarks` or `packDirRoot`). -/
 structure Snapshot where
-  storeId : Bytes
+  catalogId : Bytes
   domain : Domain
   manifestSeq : Nat
   catalogRoot : Digest
@@ -478,7 +495,7 @@ structure Snapshot where
   /-- Committed Merkle root; valid snapshots satisfy `recallRoot = recalls.root`. -/
   recallRoot : Digest
   /-- Domain-separated BLAKE3 digest of the full `Multimap.Manifest`
-  (binding `storeId`, `watermarks`, `packDirRoot`, `compactorEpoch`, `createdAt`). -/
+  (binding `catalogId`, `watermarks`, `packDirRoot`, `compactorEpoch`, `createdAt`). -/
   manifestHash : Digest
   /-- Snapshot authority public key (32B Ed25519). -/
   signer : Bytes
@@ -487,17 +504,17 @@ structure Snapshot where
   deriving DecidableEq, Repr
 
 /-- Bridges a `Multimap.Manifest` and `RecallSet` into an authenticated
-`Snapshot` (binding exact `storeId`, `domain`, `manifestSeq`, `treeRoot`,
+`Snapshot` (binding exact `catalogId`, `domain`, `manifestSeq`, `treeRoot`,
 `recallRoot`, and full `Multimap.manifestHash m`). -/
 def Snapshot.ofManifest (m : Multimap.Manifest) (recalls : RecallSet)
     (signer signature : Bytes) : Snapshot :=
-  ⟨m.storeId, m.domain, m.seq, m.treeRoot, recalls, m.recallRoot, Multimap.manifestHash m,
+  ⟨m.catalogId, m.domain, m.seq, m.treeRoot, recalls, m.recallRoot, Multimap.manifestHash m,
     signer, signature⟩
 
 /-- Canonical CBOR value signed by `snap.signer`. -/
 def Snapshot.value (snap : Snapshot) : Cbor.Value :=
   .array [
-    .bytes snap.storeId,
+    .bytes snap.catalogId,
     Format.Token.domainValue snap.domain,
     .uint snap.manifestSeq,
     .bytes snap.catalogRoot.bytes,
@@ -506,19 +523,19 @@ def Snapshot.value (snap : Snapshot) : Cbor.Value :=
     .bytes snap.signer
   ]
 
-/-- Canonical preimage signed by `snap.signer` (binds `storeId`, `domain`, and
+/-- Canonical preimage signed by `snap.signer` (binds `catalogId`, `domain`, and
 full `manifestHash`!). -/
 def Snapshot.preimage (snap : Snapshot) : Bytes :=
   snapshotDomain ++ 0x00 :: Cbor.encode snap.value
 
 /-- Well-formedness of a `Snapshot`: enforces CBOR `< Cbor.limit` bounds on all
-`Nat` fields and byte lengths (closing CBOR `2^64` wrap-around!), 16B `storeId`,
+`Nat` fields and byte lengths (closing CBOR `2^64` wrap-around!), 16B `catalogId`,
 valid domain, `0 < manifestSeq < Format.Keys.seqLimit`, 32-byte digests/signer,
 64-byte signature, well-formed recall entries, and canonical recall-entry ordering
 (`recalls.entries == canonicalizeRecalls recalls.entries`). -/
 def Snapshot.wellFormed (snap : Snapshot) : Bool :=
   snap.value.wellFormed &&
-    (snap.storeId.length == Wal.storeIdBytes) &&
+    (snap.catalogId.length == Wal.catalogIdBytes) &&
     Format.Token.domainValid snap.domain &&
     decide (0 < snap.manifestSeq) &&
     decide (snap.manifestSeq < Format.Keys.seqLimit) &&
@@ -532,12 +549,12 @@ def Snapshot.wellFormed (snap : Snapshot) : Bool :=
     (snap.recalls.entries == canonicalizeRecalls snap.recalls.entries)
 
 /-- Two well-formed `Snapshot`s with the same `Snapshot.preimage` agree on
-`storeId`, `domain`, `manifestSeq`, `catalogRoot`, `recallRoot`, `manifestHash`,
+`catalogId`, `domain`, `manifestSeq`, `catalogRoot`, `recallRoot`, `manifestHash`,
 and `signer`! -/
 theorem Snapshot.preimage_injective {a b : Snapshot}
     (wa : a.wellFormed = true) (wb : b.wellFormed = true)
     (same : a.preimage = b.preimage) :
-    a.storeId = b.storeId ∧ a.domain = b.domain ∧ a.manifestSeq = b.manifestSeq ∧
+    a.catalogId = b.catalogId ∧ a.domain = b.domain ∧ a.manifestSeq = b.manifestSeq ∧
       a.catalogRoot = b.catalogRoot ∧ a.recallRoot = b.recallRoot ∧
       a.manifestHash = b.manifestHash ∧ a.signer = b.signer := by
   simp only [Snapshot.wellFormed, Bool.and_eq_true] at wa wb
@@ -564,15 +581,15 @@ theorem Snapshot.preimage_injective {a b : Snapshot}
     rw [ha, hb] at hMan; exact congrArg Digest.mk hMan
   exact ⟨hStore, hDomEq, hSeq, hCatEq, hRecEq, hManEq, hSig⟩
 
-/-- Canonical digest of an authenticated `Snapshot` (includes `storeId`,
+/-- Canonical digest of an authenticated `Snapshot` (includes `catalogId`,
 `domain`, and full `manifestHash`). -/
 def Snapshot.digest (snap : Snapshot) : Digest :=
   ⟨Blake3.hash256 snap.preimage⟩
 
 /-- Short-TTL signed Timestamp refreshed by the maintenance daemon, binding
-`(storeId, domain, snapshotSeq, snapshotHash, issuedAt, expiresAt)`. -/
+`(catalogId, domain, snapshotSeq, snapshotHash, issuedAt, expiresAt)`. -/
 structure Timestamp where
-  storeId : Bytes
+  catalogId : Bytes
   domain : Domain
   snapshotSeq : Nat
   snapshotHash : Digest
@@ -585,7 +602,7 @@ structure Timestamp where
 /-- Canonical CBOR value signed by the Timestamp authority key. -/
 def Timestamp.value (ts : Timestamp) : Cbor.Value :=
   .array [
-    .bytes ts.storeId,
+    .bytes ts.catalogId,
     Format.Token.domainValue ts.domain,
     .uint ts.snapshotSeq,
     .bytes ts.snapshotHash.bytes,
@@ -594,18 +611,18 @@ def Timestamp.value (ts : Timestamp) : Cbor.Value :=
     .bytes ts.signer
   ]
 
-/-- Canonical preimage signed by the Timestamp authority key (binds `storeId`
+/-- Canonical preimage signed by the Timestamp authority key (binds `catalogId`
 and `domain`!). -/
 def Timestamp.preimage (ts : Timestamp) : Bytes :=
   timestampDomain ++ 0x00 :: Cbor.encode ts.value
 
 /-- Well-formedness of a `Timestamp`: enforces CBOR `< Cbor.limit` bounds on
 `snapshotSeq`, `issuedAt`, `expiresAt` (closing the `2^64` wrap-around exploit!),
-16B `storeId`, valid domain, `0 < snapshotSeq < Format.Keys.seqLimit`, 32-byte
+16B `catalogId`, valid domain, `0 < snapshotSeq < Format.Keys.seqLimit`, 32-byte
 hash/signer, 64-byte signature, and `issuedAt ≤ expiresAt`. -/
 def Timestamp.wellFormed (ts : Timestamp) : Bool :=
   ts.value.wellFormed &&
-    (ts.storeId.length == Wal.storeIdBytes) &&
+    (ts.catalogId.length == Wal.catalogIdBytes) &&
     Format.Token.domainValid ts.domain &&
     decide (0 < ts.snapshotSeq) &&
     decide (ts.snapshotSeq < Format.Keys.seqLimit) &&
@@ -615,12 +632,12 @@ def Timestamp.wellFormed (ts : Timestamp) : Bool :=
     decide (ts.issuedAt ≤ ts.expiresAt)
 
 /-- Two well-formed `Timestamp`s with the same `Timestamp.preimage` agree on
-`storeId`, `domain`, `snapshotSeq`, `snapshotHash`, `issuedAt`, `expiresAt`,
+`catalogId`, `domain`, `snapshotSeq`, `snapshotHash`, `issuedAt`, `expiresAt`,
 and `signer`! -/
 theorem Timestamp.preimage_injective {a b : Timestamp}
     (wa : a.wellFormed = true) (wb : b.wellFormed = true)
     (same : a.preimage = b.preimage) :
-    a.storeId = b.storeId ∧ a.domain = b.domain ∧ a.snapshotSeq = b.snapshotSeq ∧
+    a.catalogId = b.catalogId ∧ a.domain = b.domain ∧ a.snapshotSeq = b.snapshotSeq ∧
       a.snapshotHash = b.snapshotHash ∧ a.issuedAt = b.issuedAt ∧
       a.expiresAt = b.expiresAt ∧ a.signer = b.signer := by
   simp only [Timestamp.wellFormed, Bool.and_eq_true] at wa wb
@@ -653,7 +670,7 @@ inductive FreshnessMode where
 
 /-- Evaluates whether `snap` (paired with optional `ts`) is:
 1. well-formed (`snap.wellFormed`, closing CBOR `2^64` wrap-around!),
-2. bound to `(expectedStoreId, domain)` with exact `snap.recallRoot = snap.recalls.root`,
+2. bound to `(expectedCatalogId, domain)` with exact `snap.recallRoot = snap.recalls.root`,
 3. cryptographically authenticated under `snapshotKeys` (REQUIRED in BOTH
    `strict` and `monotonic` modes!),
 4. at or above the orthogonal rollback floor `localFloorSeq ≤ snap.manifestSeq`
@@ -662,11 +679,11 @@ inductive FreshnessMode where
    store- and domain-bound signed `Timestamp` matching `snap.digest` and
    `snap.manifestSeq`. -/
 def checkFreshness (sigScheme : Format.Commit.Scheme)
-    (snapshotKeys tsKeys : List Bytes) (expectedStoreId : Bytes) (domain : Domain)
+    (snapshotKeys tsKeys : List Bytes) (expectedCatalogId : Bytes) (domain : Domain)
     (mode : FreshnessMode) (localFloorSeq now : Nat)
     (snap : Snapshot) (ts : Option Timestamp) : Bool :=
   snap.wellFormed &&
-    decide (snap.storeId = expectedStoreId) &&
+    decide (snap.catalogId = expectedCatalogId) &&
     decide (snap.domain = domain) &&
     (snap.recallRoot == snap.recalls.root) &&
     decide (snap.signer ∈ snapshotKeys) &&
@@ -678,7 +695,7 @@ def checkFreshness (sigScheme : Format.Commit.Scheme)
       | none => false
       | some t =>
         t.wellFormed &&
-          decide (t.storeId = expectedStoreId) &&
+          decide (t.catalogId = expectedCatalogId) &&
           decide (t.domain = domain) &&
           decide (t.signer ∈ tsKeys) &&
           (t.snapshotSeq == snap.manifestSeq) &&
@@ -690,24 +707,24 @@ def checkFreshness (sigScheme : Format.Commit.Scheme)
     | .monotonic => true
 
 /-- **Cross-Store Snapshot Replay Rejected:** A `Snapshot` signed for a foreign
-store (`snap.storeId ≠ expectedStoreId`, e.g. from a copied bucket before
+store (`snap.catalogId ≠ expectedCatalogId`, e.g. from a copied bucket before
 `restore`) is ALWAYS rejected under BOTH `.strict` and `.monotonic` modes! -/
 theorem cross_store_snapshot_rejected (sigScheme : Format.Commit.Scheme)
-    (snapshotKeys tsKeys : List Bytes) (expectedStoreId : Bytes) (domain : Domain)
+    (snapshotKeys tsKeys : List Bytes) (expectedCatalogId : Bytes) (domain : Domain)
     (mode : FreshnessMode) (floor now : Nat) (snap : Snapshot) (ts : Option Timestamp)
-    (wrongStore : snap.storeId ≠ expectedStoreId) :
-    checkFreshness sigScheme snapshotKeys tsKeys expectedStoreId domain mode floor now snap ts = false := by
+    (wrongStore : snap.catalogId ≠ expectedCatalogId) :
+    checkFreshness sigScheme snapshotKeys tsKeys expectedCatalogId domain mode floor now snap ts = false := by
   simp [checkFreshness, decide_eq_false wrongStore]
 
 /-- **Snapshot Authentication Required in ALL Modes (including `.monotonic`):**
 An unauthenticated, malformed, or forged `Snapshot` is ALWAYS rejected even
 under `.monotonic`! -/
 theorem unauthenticated_snapshot_fails (sigScheme : Format.Commit.Scheme)
-    (snapshotKeys tsKeys : List Bytes) (expectedStoreId : Bytes) (domain : Domain)
+    (snapshotKeys tsKeys : List Bytes) (expectedCatalogId : Bytes) (domain : Domain)
     (mode : FreshnessMode) (floor now : Nat) (snap : Snapshot) (ts : Option Timestamp)
     (forged : snap.wellFormed = false ∨ snap.signer ∉ snapshotKeys ∨
       sigScheme.verify snap.signer snap.preimage snap.signature = false) :
-    checkFreshness sigScheme snapshotKeys tsKeys expectedStoreId domain mode floor now snap ts = false := by
+    checkFreshness sigScheme snapshotKeys tsKeys expectedCatalogId domain mode floor now snap ts = false := by
   rcases forged with hWf | hKey | hSig
   · simp [checkFreshness, hWf]
   · simp [checkFreshness, hKey]
@@ -717,27 +734,27 @@ theorem unauthenticated_snapshot_fails (sigScheme : Format.Commit.Scheme)
 Any snapshot with `snap.manifestSeq < floor` is rejected under BOTH `.strict`
 and `.monotonic`! -/
 theorem freshness_no_rollback (sigScheme : Format.Commit.Scheme)
-    (snapshotKeys tsKeys : List Bytes) (expectedStoreId : Bytes) (domain : Domain)
+    (snapshotKeys tsKeys : List Bytes) (expectedCatalogId : Bytes) (domain : Domain)
     (mode : FreshnessMode) (floor now : Nat) (snap : Snapshot) (ts : Option Timestamp)
     (rolledBack : snap.manifestSeq < floor) :
-    checkFreshness sigScheme snapshotKeys tsKeys expectedStoreId domain mode floor now snap ts = false := by
+    checkFreshness sigScheme snapshotKeys tsKeys expectedCatalogId domain mode floor now snap ts = false := by
   have hF : decide (floor ≤ snap.manifestSeq) = false := by simp; omega
   simp [checkFreshness, hF]
 
 /-- Under `.strict maxAge`, a missing Timestamp ALWAYS fails closed. -/
 theorem strict_missing_timestamp_fails (sigScheme : Format.Commit.Scheme)
-    (snapshotKeys tsKeys : List Bytes) (expectedStoreId : Bytes) (domain : Domain)
+    (snapshotKeys tsKeys : List Bytes) (expectedCatalogId : Bytes) (domain : Domain)
     (maxAge floor now : Nat) (snap : Snapshot) :
-    checkFreshness sigScheme snapshotKeys tsKeys expectedStoreId domain (.strict maxAge) floor now snap none = false := by
+    checkFreshness sigScheme snapshotKeys tsKeys expectedCatalogId domain (.strict maxAge) floor now snap none = false := by
   simp [checkFreshness]
 
 /-- Under `.strict maxAge`, a malformed or stale Timestamp (`t.wellFormed = false`,
 `expiresAt < now`, or `issuedAt + maxAge < now`) ALWAYS fails closed. -/
 theorem strict_stale_timestamp_fails (sigScheme : Format.Commit.Scheme)
-    (snapshotKeys tsKeys : List Bytes) (expectedStoreId : Bytes) (domain : Domain)
+    (snapshotKeys tsKeys : List Bytes) (expectedCatalogId : Bytes) (domain : Domain)
     (maxAge floor now : Nat) (snap : Snapshot) (t : Timestamp)
     (stale : t.wellFormed = false ∨ t.expiresAt < now ∨ t.issuedAt + maxAge < now) :
-    checkFreshness sigScheme snapshotKeys tsKeys expectedStoreId domain (.strict maxAge) floor now snap (some t) = false := by
+    checkFreshness sigScheme snapshotKeys tsKeys expectedCatalogId domain (.strict maxAge) floor now snap (some t) = false := by
   rcases stale with hWf | hExp | hAge
   · simp [checkFreshness, hWf]
   · have h1 : decide (now ≤ t.expiresAt) = false := by simp; omega
@@ -749,16 +766,16 @@ theorem strict_stale_timestamp_fails (sigScheme : Format.Commit.Scheme)
 at or above `floor` is accepted even when the maintenance daemon is offline
 (`ts = none`). -/
 theorem monotonic_authenticated_offline_ok (sigScheme : Format.Commit.Scheme)
-    (snapshotKeys tsKeys : List Bytes) (expectedStoreId : Bytes) (domain : Domain)
+    (snapshotKeys tsKeys : List Bytes) (expectedCatalogId : Bytes) (domain : Domain)
     (floor now : Nat) (snap : Snapshot)
     (hWf : snap.wellFormed = true)
-    (hStore : snap.storeId = expectedStoreId)
+    (hStore : snap.catalogId = expectedCatalogId)
     (hDom : snap.domain = domain)
     (hRoot : snap.recallRoot = snap.recalls.root)
     (hKey : snap.signer ∈ snapshotKeys)
     (hSig : sigScheme.verify snap.signer snap.preimage snap.signature = true)
     (hFloor : floor ≤ snap.manifestSeq) :
-    checkFreshness sigScheme snapshotKeys tsKeys expectedStoreId domain .monotonic floor now snap none = true := by
+    checkFreshness sigScheme snapshotKeys tsKeys expectedCatalogId domain .monotonic floor now snap none = true := by
   simp [checkFreshness, hWf, hStore, hDom, hRoot, hKey, hSig, hFloor]
 
 /-- **Reader `localFloorSeq` Blocks Cross-Epoch Sequence Rollback / Genesis Reset:**
@@ -769,11 +786,11 @@ already observed `localFloorSeq = 10`), ANY `Snapshot` bound to `m`
 (`.strict` and `.monotonic`)! -/
 theorem snapshot_floor_blocks_cross_epoch_seq_rollback
     (sigScheme : Format.Commit.Scheme) (snapshotKeys tsKeys : List Bytes)
-    (expectedStoreId : Bytes) (domain : Domain) (mode : FreshnessMode)
+    (expectedCatalogId : Bytes) (domain : Domain) (mode : FreshnessMode)
     (localFloorSeq now : Nat) (m : Multimap.Manifest) (snap : Snapshot) (ts : Option Timestamp)
     (hBound : snap.manifestSeq = m.seq)
     (hRollback : m.seq < localFloorSeq) :
-    checkFreshness sigScheme snapshotKeys tsKeys expectedStoreId domain mode
+    checkFreshness sigScheme snapshotKeys tsKeys expectedCatalogId domain mode
       localFloorSeq now snap ts = false := by
   have hNotLe : ¬ (localFloorSeq ≤ snap.manifestSeq) := by omega
   simp [checkFreshness, hNotLe]
@@ -1031,7 +1048,7 @@ commitment and `manifestHash`). -/
 def snapshotLayout : Format.Layout Snapshot where
   toValue s :=
     .array [
-      .bytes s.storeId,
+      .bytes s.catalogId,
       Format.Token.domainValue s.domain,
       .uint s.manifestSeq,
       .bytes s.catalogRoot.bytes,
@@ -1044,7 +1061,7 @@ def snapshotLayout : Format.Layout Snapshot where
   fromValue
     | .array [.bytes sid, domV, .uint seq, catV, .array recVs, recRootV, manHashV,
         .bytes signer, .bytes sig] =>
-      if sid.length == Wal.storeIdBytes && decide (0 < seq) && decide (seq < Format.Keys.seqLimit) then
+      if sid.length == Wal.catalogIdBytes && decide (0 < seq) && decide (seq < Format.Keys.seqLimit) then
         match Format.Token.domainOf domV, Format.readDigest catV,
             Format.traverse recallEntryLayout.fromValue recVs,
             Format.readDigest recRootV, Format.readDigest manHashV with
@@ -1092,13 +1109,13 @@ theorem decodeSnapshot_eq_some_iff {bs : Bytes} {s : Snapshot} :
   Format.Layout.decode_eq_some_iff snapshotLayout_exact bs s
 
 /-- Concrete canonical CBOR `Format.Layout` for a signed `Timestamp`
-(`[Timestamp.value, signature]`, enforcing 16B `storeId` and `issuedAt ≤ expiresAt`). -/
+(`[Timestamp.value, signature]`, enforcing 16B `catalogId` and `issuedAt ≤ expiresAt`). -/
 def timestampLayout : Format.Layout Timestamp where
   toValue ts := .array [ts.value, .bytes ts.signature]
   fromValue
     | .array [.array [.bytes sid, domV, .uint seq, hashV, .uint iss, .uint exp, .bytes signer],
         .bytes sig] =>
-      if sid.length == Wal.storeIdBytes && decide (0 < seq) && decide (seq < Format.Keys.seqLimit) then
+      if sid.length == Wal.catalogIdBytes && decide (0 < seq) && decide (seq < Format.Keys.seqLimit) then
         match Format.Token.domainOf domV, Format.readDigest hashV with
         | some dom, some sh =>
           if (signer.length == 32) && (sig.length == 64) && decide (iss ≤ exp) then

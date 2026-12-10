@@ -370,15 +370,92 @@ theorem seal_reachable_kernelVeritySound {measure : Bytes → ι} {fanoutOf : ι
     KernelVeritySound verityMeasure s :=
   Seal.reachable_kernelVerityMatched reach
 
-/-- Satisfiable finite-map filename-to-verity binding: whenever `lookup` maps a
-valid sealed filename `n` to `some expected`, any bytes measuring to `expected`
-under `verityMeasure` measure to `n` under `measure`. Untracked names
-(`lookup n = none`) are not required to have an entry because fail-closed
-`sealedVerdict ... (some lookup)` rejects them. -/
+/-- Scoped finite-map filename-to-verity binding for the sealed files actually
+present on disk in `s`: whenever `n` is a valid sealed filename present in
+`s.sealed` with inode `i` and file `f`, and `lookup n = some expected`, matching
+`verityMeasure f.content = expected` implies `measure f.content = n`.
+Scoping to `s` avoids pigeonhole unsatisfiability over all `Bytes` when
+`verityMeasure` and `measure` are distinct fixed-width hashes. -/
 def VerityBindsName (validName : ι → Bool) (measure : Bytes → ι)
-    (verityMeasure : Bytes → Digest) (lookup : ι → Option Digest) : Prop :=
-  ∀ n expected, validName n = true → lookup n = some expected →
-    ∀ bytes, verityMeasure bytes = expected → measure bytes = n
+    (verityMeasure : Bytes → Digest) (lookup : ι → Option Digest) (s : Seal.Fs ι) : Prop :=
+  ∀ n i f expected,
+    s.sealed n = some i → s.inode i = some f →
+    validName n = true → lookup n = some expected →
+    verityMeasure f.content = expected → measure f.content = n
+
+omit [DecidableEq ι] in
+/-- Every state satisfying `Seal.Inv measure s` automatically satisfies
+`VerityBindsName` for any `verityMeasure` and `lookup`. -/
+theorem verityBindsName_of_inv {validName : ι → Bool} {measure : Bytes → ι}
+    {verityMeasure : Bytes → Digest} {lookup : ι → Option Digest} {s : Seal.Fs ι}
+    (inv : Seal.Inv measure s) :
+    VerityBindsName validName measure verityMeasure lookup s := by
+  intro n i f _ sealed present _ _ _
+  obtain ⟨g, found, good⟩ := inv n i sealed
+  rw [present] at found
+  cases found
+  exact good.2.2.2.2.2
+
+/-- Non-vacuity witness: `VerityBindsName` is genuinely satisfiable for a
+non-empty filesystem `s`, a non-empty `lookup`, and a non-injective 32-byte
+`verityMeasure` distinct from `Ident.fileId`. -/
+theorem verityBindsName_satisfiable_distinct_hashes :
+    ∃ (verityMeasure : Bytes → Digest) (lookup : Digest → Option Digest) (s : Seal.Fs Digest),
+      (∀ bs, (verityMeasure bs).bytes.length = 32) ∧
+      (∃ a b, a ≠ b ∧ verityMeasure a = verityMeasure b) ∧
+      verityMeasure ≠ Ident.fileId ∧
+      (∃ n i, s.sealed n = some i ∧ lookup n ≠ none) ∧
+      VerityBindsName (fun _ => true) Ident.fileId verityMeasure lookup s := by
+  let digA : Digest := ⟨List.replicate 32 0xAA⟩
+  let digB : Digest := ⟨List.replicate 32 0xBB⟩
+  let verityMeasure : Bytes → Digest := fun bs =>
+    if Ident.fileId bs = digA then digB else digA
+  let sampleBytes : Bytes := [1, 2, 3]
+  let sampleName : Digest := Ident.fileId sampleBytes
+  let sampleVerity : Digest := verityMeasure sampleBytes
+  let sampleFile : Seal.File :=
+    { content := sampleBytes, mode := sealedMode, cacheGroup := true,
+      verity := true, verityDigest := some sampleVerity, writers := 0, synced := true }
+  let s : Seal.Fs Digest :=
+    { inode := fun i => if i = 0 then some sampleFile else none
+      staging := fun _ => none
+      sealed := fun n => if n = sampleName then some 0 else none
+      pending := fun _ => none
+      durable := fun n => decide (n = sampleName) }
+  let lookup : Digest → Option Digest := fun n => if n = sampleName then some sampleVerity else none
+  have hAB : digA ≠ digB := by decide
+  refine ⟨verityMeasure, lookup, s, ?_, ?_, ?_, ?_, ?_⟩
+  · intro bs
+    dsimp only [verityMeasure]
+    split <;> simp [digA, digB]
+  · by_cases h0 : Ident.fileId [] = digA
+    · by_cases h1 : Ident.fileId [1] = digA
+      · exact ⟨[], [1], by decide, by simp [verityMeasure, h0, h1]⟩
+      · by_cases h2 : Ident.fileId [2] = digA
+        · exact ⟨[], [2], by decide, by simp [verityMeasure, h0, h2]⟩
+        · exact ⟨[1], [2], by decide, by simp [verityMeasure, h1, h2]⟩
+    · by_cases h1 : Ident.fileId [1] = digA
+      · by_cases h2 : Ident.fileId [2] = digA
+        · exact ⟨[1], [2], by decide, by simp [verityMeasure, h1, h2]⟩
+        · exact ⟨[], [2], by decide, by simp [verityMeasure, h0, h2]⟩
+      · exact ⟨[], [1], by decide, by simp [verityMeasure, h0, h1]⟩
+  · intro hEq
+    have hAt := congrFun hEq []
+    dsimp only [verityMeasure] at hAt
+    split at hAt
+    · next hIs => exact hAB (hIs.symm.trans hAt.symm)
+    · next hNot => exact hNot hAt.symm
+  · exact ⟨sampleName, 0, by simp [s], by simp [lookup]⟩
+  · intro n i f _ hSealed hInode _ _ _
+    simp only [s] at hSealed hInode
+    split at hSealed
+    · next hName =>
+      simp only [Option.some.injEq] at hSealed
+      subst hSealed
+      simp only [↓reduceIte, Option.some.injEq] at hInode
+      subst hInode
+      exact hName.symm
+    · cases hSealed
 
 omit [DecidableEq ι] in
 /-- Fast O(N) metadata startup recovery with fail-closed `some lookup`
@@ -389,7 +466,7 @@ renamed verity files and untracked sealed files without re-hashing bytes). -/
 theorem recoverFs_inv_of_verityDigest {validName : ι → Bool} {measure : Bytes → ι}
     {verityMeasure : Bytes → Digest} {lookup : ι → Option Digest} {s : Seal.Fs ι}
     (kernelSound : KernelVeritySound verityMeasure s)
-    (binds : VerityBindsName validName measure verityMeasure lookup) :
+    (binds : VerityBindsName validName measure verityMeasure lookup s) :
     Seal.Inv measure (recoverFs validName s (some lookup)) ∧
       Seal.VerityBound verityMeasure (recoverFs validName s (some lookup)) := by
   constructor
@@ -402,7 +479,7 @@ theorem recoverFs_inv_of_verityDigest {validName : ι → Bool} {measure : Bytes
     have hKern : f.verityDigest = some (verityMeasure f.content) := kernelSound i f present verity
     have hEq : verityMeasure f.content = expected := Option.some.inj (hKern.symm.trans hDig)
     exact ⟨{ f with writers := 0, synced := true }, by simp [recoverFs, present],
-      verity, mode, grp, rfl, rfl, binds n expected valid hExp f.content hEq⟩
+      verity, mode, grp, rfl, rfl, binds n i f expected sealed.1 present valid hExp hEq⟩
   · intro n i sealed
     simp only [recoverFs, sealedKept, Option.filter_eq_some_iff, Option.isNone_iff_eq_none] at sealed
     obtain ⟨_, f, present, verity, _, _, _⟩ := sealedVerdict_none sealed.2

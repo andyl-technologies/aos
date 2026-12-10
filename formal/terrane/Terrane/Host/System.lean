@@ -665,7 +665,7 @@ inductive Step (measure : Bytes → ι) (fanoutOf : ι → String := fun _ => ""
   /-- A crash, then fail-closed fs-verity digest verified fast recovery. -/
   | restartWithVerity {s : State ι} {fs : Seal.Fs ι} (validName : ι → Bool)
       (lookup : ι → Option Digest)
-      (binds : Recover.VerityBindsName validName measure verityMeasure lookup)
+      (binds : Recover.VerityBindsName validName measure verityMeasure lookup fs)
       (garble : Nat → Bytes) (keep : ι → Bool) (names : List ι)
       (crashed : Seal.apply measure s.fs (.crash garble keep) fanoutOf verityMeasure = some fs)
       (distinct : names.Nodup)
@@ -1595,7 +1595,7 @@ theorem recover_inv_of_verityDigest {measure : Bytes → ι} {verityMeasure : By
     (validName : ι → Bool) (names : List ι) (s : State ι)
     (lookup : ι → Option Digest)
     (kernelSound : Recover.KernelVeritySound verityMeasure s.fs)
-    (binds : Recover.VerityBindsName validName measure verityMeasure lookup)
+    (binds : Recover.VerityBindsName validName measure verityMeasure lookup s.fs)
     (qDistinct : (s.cache.quarantined.map (·.id)).Nodup)
     (qBelow : ∀ q ∈ s.cache.quarantined, q.id < s.cache.nextQuarantine)
     (distinct : names.Nodup)

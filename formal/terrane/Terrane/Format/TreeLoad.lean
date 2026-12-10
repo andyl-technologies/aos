@@ -52,23 +52,27 @@ namespace Terrane.Format.Node
 
 /-! ## What a root node covers -/
 
-/-- `Covers W node items`: the node tree under `node` holds exactly `items`,
-in order, and every node of it satisfies `W`. This is the top-down reading of
-the levels that `levels` builds bottom-up; the proofs about reading go
-through it. -/
-inductive Covers (W : Stored → Prop) : Stored → List Item → Prop where
+/-- `CoversWith hash W node items`: the node tree under `node` (with inner-node
+summaries computed under `hash`) holds exactly `items`, in order, and every node
+of it satisfies `W`. -/
+inductive CoversWith (hash : Hash) (W : Stored → Prop) : Stored → List Item → Prop where
   /-- A leaf covers its own items. -/
-  | leaf (items : List Item) : W (.leaf items) → Covers W (.leaf items) items
+  | leaf (items : List Item) : W (.leaf items) → CoversWith hash W (.leaf items) items
   /-- An inner node covers what its children cover, in order. Its items are
-  its children's summaries. -/
+  its children's summaries under `hash`. -/
   | inner (level : Nat) (parts : List (Stored × List Item)) :
-    W (.inner (level + 1) (parts.map fun p => summary p.1)) →
-    (∀ p ∈ parts, p.1.level = level) → (∀ p ∈ parts, Covers W p.1 p.2) →
-    Covers W (.inner (level + 1) (parts.map fun p => summary p.1)) (parts.map (·.2)).flatten
+    W (.inner (level + 1) (parts.map fun p => summaryWith hash p.1)) →
+    (∀ p ∈ parts, p.1.level = level) → (∀ p ∈ parts, CoversWith hash W p.1 p.2) →
+    CoversWith hash W (.inner (level + 1) (parts.map fun p => summaryWith hash p.1))
+      (parts.map (·.2)).flatten
+
+/-- `Covers W node items`: `CoversWith Ident.id W node items`. -/
+abbrev Covers (W : Stored → Prop) : Stored → List Item → Prop :=
+  CoversWith Ident.id W
 
 /-- The node at the top of a cover satisfies `W`. -/
-theorem Covers.here {W : Stored → Prop} {node : Stored} {items : List Item}
-    (covers : Covers W node items) : W node := by
+theorem CoversWith.here {hash : Hash} {W : Stored → Prop} {node : Stored} {items : List Item}
+    (covers : CoversWith hash W node items) : W node := by
   cases covers with
   | leaf _ ok => exact ok
   | inner _ _ ok _ _ => exact ok
@@ -81,17 +85,17 @@ theorem flatten_groups {α β : Type} (f : α → List β) : ∀ (groups : List 
   | nil => rfl
   | cons g rest ih => simp [ih]
 
-/-- If every node of a level covers its share of the items, the single node
-at the top of the stack covers all of them. -/
-theorem stack_covers {W : Stored → Prop} : ∀ (fuel level : Nat)
+/-- If every node of a level covers its share of the items under `hash`, the
+single node at the top of the stack covers all of them. -/
+theorem stackWith_covers {hash : Hash} {W : Stored → Prop} : ∀ (fuel level : Nat)
     (groups : List (Stored × List Item)),
-    (∀ g ∈ groups, g.1.level = level) → (∀ g ∈ groups, Covers W g.1 g.2) →
-    (∀ l ∈ stack fuel level (groups.map (·.1)), ∀ node ∈ l, W node) →
-    ∀ root, (stack fuel level (groups.map (·.1))).getLast? = some [root] →
-      Covers W root (groups.map (·.2)).flatten := by
+    (∀ g ∈ groups, g.1.level = level) → (∀ g ∈ groups, CoversWith hash W g.1 g.2) →
+    (∀ l ∈ stackWith hash fuel level (groups.map (·.1)), ∀ node ∈ l, W node) →
+    ∀ root, (stackWith hash fuel level (groups.map (·.1))).getLast? = some [root] →
+      CoversWith hash W root (groups.map (·.2)).flatten := by
   have single : ∀ (groups : List (Stored × List Item)) (root : Stored),
-      (∀ g ∈ groups, Covers W g.1 g.2) → groups.map (·.1) = [root] →
-      Covers W root (groups.map (·.2)).flatten := by
+      (∀ g ∈ groups, CoversWith hash W g.1 g.2) → groups.map (·.1) = [root] →
+      CoversWith hash W root (groups.map (·.2)).flatten := by
     intro groups root covers only
     cases groups with
     | nil => cases only
@@ -105,34 +109,36 @@ theorem stack_covers {W : Stored → Prop} : ∀ (fuel level : Nat)
   induction fuel with
   | zero =>
     intro level groups _ covers _ root last
-    simp only [stack, List.getLast?_singleton, Option.some.injEq] at last
+    simp only [stackWith, List.getLast?_singleton, Option.some.injEq] at last
     exact single groups root covers last
   | succ fuel ih =>
     intro level groups levelOk covers allW root last
-    simp only [stack] at last allW
+    simp only [stackWith] at last allW
     split at last
     · simp only [List.getLast?_singleton, Option.some.injEq] at last
       exact single groups root covers last
     · next many =>
       simp only [many, ↓reduceIte] at allW
-      -- The next level, with each new node paired with the items it covers.
-      let ends := fun p : Stored × List Item => profile.ends (level + 1) (summary p.1).lastName
+      let ends := fun p : Stored × List Item => profile.ends (level + 1) (summaryWith hash p.1).lastName
       let next : List (Stored × List Item) := (Prolly.cut profile.limit ends groups).map fun g =>
-        (.inner (level + 1) (g.map fun p => summary p.1), (g.map (·.2)).flatten)
-      have nodes : above level (groups.map (·.1)) = next.map (·.1) := by
-        simp only [above, next, List.map_map]
-        rw [show (fun p : Stored × List Item => summary p.1) = (summary ∘ fun p => p.1) from rfl,
+        (.inner (level + 1) (g.map fun p => summaryWith hash p.1), (g.map (·.2)).flatten)
+      have nodes : aboveWith hash level (groups.map (·.1)) = next.map (·.1) := by
+        simp only [aboveWith, next, List.map_map]
+        rw [show (fun p : Stored × List Item => summaryWith hash p.1) =
+            (summaryWith hash ∘ fun p => p.1) from rfl,
           Prolly.cut_map, List.map_map]
         rfl
       have items : (next.map (·.2)).flatten = (groups.map (·.2)).flatten := by
         simp only [next, List.map_map]
         rw [show ((fun p : Stored × List Item => p.2) ∘ fun g : List (Stored × List Item) =>
-            (Stored.inner (level + 1) (g.map fun p => summary p.1), (g.map (·.2)).flatten)) =
+            (Stored.inner (level + 1) (g.map fun p => summaryWith hash p.1),
+              (g.map (·.2)).flatten)) =
             (fun g => (g.map (·.2)).flatten) from rfl,
           flatten_groups, Prolly.cut_flatten]
-      obtain ⟨tail, headEq⟩ := stack_head fuel (level + 1) (above level (groups.map (·.1)))
+      obtain ⟨tail, headEq⟩ := stackWith_head hash fuel (level + 1)
+        (aboveWith hash level (groups.map (·.1)))
       rw [nodes] at headEq allW last
-      have upper : ∀ g ∈ next, Covers W g.1 g.2 := by
+      have upper : ∀ g ∈ next, CoversWith hash W g.1 g.2 := by
         intro g member
         obtain ⟨group, inCut, rfl⟩ := List.mem_map.mp member
         refine .inner level group ?_ (fun p inGroup => levelOk p (mem_of_cut inCut inGroup))
@@ -150,13 +156,24 @@ theorem stack_covers {W : Stored → Prop} : ∀ (fuel level : Nat)
       rw [headEq] at last ⊢
       simpa using last
 
-/-- The root node of a directory covers the directory's items, with every
-node of every level satisfying `W`. -/
-theorem top_covers {W : Stored → Prop} (items : List Item)
-    (all : ∀ l ∈ levels items, ∀ node ∈ l, W node) : Covers W (top items) items := by
-  obtain ⟨tail, headEq⟩ := stack_head (profile.naturalLevels + items.length) 0 (leaves items)
+/-- If every node of a level covers its share of the items, the single node
+at the top of the stack covers all of them. -/
+theorem stack_covers {W : Stored → Prop} : ∀ (fuel level : Nat)
+    (groups : List (Stored × List Item)),
+    (∀ g ∈ groups, g.1.level = level) → (∀ g ∈ groups, Covers W g.1 g.2) →
+    (∀ l ∈ stack fuel level (groups.map (·.1)), ∀ node ∈ l, W node) →
+    ∀ root, (stack fuel level (groups.map (·.1))).getLast? = some [root] →
+      Covers W root (groups.map (·.2)).flatten :=
+  stackWith_covers (hash := Ident.id)
+
+/-- The root node of a directory under `hash` covers the directory's items,
+with every node of every level satisfying `W`. -/
+theorem topWith_covers {hash : Hash} {W : Stored → Prop} (items : List Item)
+    (all : ∀ l ∈ levelsWith hash items, ∀ node ∈ l, W node) :
+    CoversWith hash W (topWith hash items) items := by
+  obtain ⟨tail, headEq⟩ := stackWith_head hash (profile.naturalLevels + items.length) 0 (leaves items)
   have leafW : ∀ node ∈ leaves items, W node := fun node member =>
-    all (leaves items) (by simp only [levels, headEq]; exact List.mem_cons_self) node member
+    all (leaves items) (by simp only [levelsWith, headEq]; exact List.mem_cons_self) node member
   let groups : List (Stored × List Item) :=
     match items with
     | [] => [(.leaf [], [])]
@@ -182,89 +199,127 @@ theorem top_covers {W : Stored → Prop} (items : List Item)
       simp only [groups, List.mem_map] at member
       obtain ⟨group, _, rfl⟩ := member
       rfl
-  have covered : ∀ g ∈ groups, Covers W g.1 g.2 := by
+  have covered : ∀ g ∈ groups, CoversWith hash W g.1 g.2 := by
     intro g member
     have shape := isLeaf g member
     have ok := leafW g.1 (nodes ▸ List.mem_map_of_mem (f := (·.1)) member)
     rw [shape] at ok ⊢
     exact .leaf g.2 ok
-  have result := stack_covers (W := W) (profile.naturalLevels + items.length) 0 groups
+  have result := stackWith_covers (hash := hash) (W := W)
+    (profile.naturalLevels + items.length) 0 groups
     (fun g member => by rw [isLeaf g member]; rfl) covered
-    (by rw [← nodes]; exact all) (top items) (by rw [← nodes]; exact levels_top items)
+    (by rw [← nodes]; exact all) (topWith hash items) (by rw [← nodes]; exact levelsWith_top hash items)
   rwa [whole] at result
+
+/-- The root node of a directory covers the directory's items, with every
+node of every level satisfying `W`. -/
+theorem top_covers {W : Stored → Prop} (items : List Item)
+    (all : ∀ l ∈ levels items, ∀ node ∈ l, W node) : Covers W (top items) items :=
+  topWith_covers (hash := Ident.id) items all
 
 /-! ## Reading one directory -/
 
-/-- Fetches a node: the body must hash to the identifier asked for and decode
-as exactly one node. -/
-def node (fetch : Content.Fetch) (id : Digest) : Option Stored :=
-  (Content.fetchVerified Ident.id fetch .node id).bind decode
+/-- Fetches a node under `hash`: the body must hash to the identifier asked for
+and decode as exactly one node. -/
+def nodeWith (hash : Hash) (fetch : Content.Fetch) (id : Digest) : Option Stored :=
+  (Content.fetchVerified hash fetch .node id).bind decode
 
-/-- Reads the items beneath one child of a node at `level`. The child's node
-is fetched and verified; it must be one level down, and the parent's item
-must be the child's own summary, so its `lastName` and `count` are checked
-against what the child holds. -/
+/-- Fetches a node (`nodeWith Ident.id`). -/
+def node (fetch : Content.Fetch) (id : Digest) : Option Stored :=
+  nodeWith Ident.id fetch id
+
+/-- Reads the items beneath one child of a node at `level` under `hash`. -/
+def childWith (hash : Hash) (fetch : Content.Fetch) (level : Nat)
+    (beneath : Stored → Option (List Item)) (c : Child) : Option (List Item) :=
+  (nodeWith hash fetch c.id).bind fun found =>
+    if summaryWith hash found = c ∧ found.level + 1 = level then beneath found else none
+
+/-- Reads the items beneath one child of a node at `level` (`childWith Ident.id`). -/
 def child (fetch : Content.Fetch) (level : Nat) (beneath : Stored → Option (List Item))
     (c : Child) : Option (List Item) :=
-  (node fetch c.id).bind fun found =>
-    if summary found = c ∧ found.level + 1 = level then beneath found else none
+  childWith Ident.id fetch level beneath c
 
-/-- The directory entries at or beneath a node, in order. `fuel` is at least
-the node's level; each step down uses one. -/
-def itemsAt (fetch : Content.Fetch) : Nat → Stored → Option (List Item)
+/-- The directory entries at or beneath a node under `hash`, in order. `fuel`
+is at least the node's level; each step down uses one. -/
+def itemsAtWith (hash : Hash) (fetch : Content.Fetch) : Nat → Stored → Option (List Item)
   | _, .leaf items => some items
   | 0, .inner _ _ => none
   | fuel + 1, .inner level children =>
-    (traverse (child fetch level (itemsAt fetch fuel)) children).map List.flatten
+    (traverse (childWith hash fetch level (itemsAtWith hash fetch fuel)) children).map List.flatten
 
-/-- The stored entries of the directory whose root node is `id`. -/
+/-- The directory entries at or beneath a node (`itemsAtWith Ident.id`). -/
+def itemsAt (fetch : Content.Fetch) : Nat → Stored → Option (List Item) :=
+  itemsAtWith Ident.id fetch
+
+/-- The stored entries of the directory whose root node is `id` under `hash`. -/
+def dirItemsWith (hash : Hash) (fetch : Content.Fetch) (id : Digest) : Option (List Item) :=
+  (nodeWith hash fetch id).bind fun root => itemsAtWith hash fetch root.level root
+
+/-- The stored entries of the directory whose root node is `id` (`dirItemsWith Ident.id`). -/
 def dirItems (fetch : Content.Fetch) (id : Digest) : Option (List Item) :=
-  (node fetch id).bind fun root => itemsAt fetch root.level root
+  dirItemsWith Ident.id fetch id
 
-/-- A node that was fetched hashes to the identifier asked for and is
-valid. -/
-theorem node_some {fetch : Content.Fetch} {id : Digest} {found : Stored}
-    (h : node fetch id = some found) : idOf found = id ∧ layout.Valid found := by
-  simp only [node, Option.bind_eq_some_iff] at h
+/-- A node that was fetched under `hash` hashes to the identifier asked for and
+is valid. -/
+theorem nodeWith_some {hash : Hash} {fetch : Content.Fetch} {id : Digest} {found : Stored}
+    (h : nodeWith hash fetch id = some found) : idOfWith hash found = id ∧ layout.Valid found := by
+  simp only [nodeWith, Option.bind_eq_some_iff] at h
   obtain ⟨body, verified, decoded⟩ := h
   have ⟨encoded, valid⟩ := encode_of_decode decoded
-  exact ⟨by rw [idOf, encoded, (Content.fetchVerified_some verified).2], valid⟩
+  exact ⟨by rw [idOfWith, encoded, (Content.fetchVerified_some verified).2], valid⟩
 
-/-- A child that was read is the node its parent's item names, one level
-down, and the item's last name and count are the child's own. -/
-theorem child_some {fetch : Content.Fetch} {level : Nat} {beneath : Stored → Option (List Item)}
-    {c : Child} {items : List Item} (h : child fetch level beneath c = some items) :
-    ∃ found, node fetch c.id = some found ∧ c = summary found ∧ found.level + 1 = level ∧
-      beneath found = some items := by
-  simp only [child, Option.bind_eq_some_iff] at h
+/-- A node that was fetched hashes to the identifier asked for and is valid. -/
+theorem node_some {fetch : Content.Fetch} {id : Digest} {found : Stored}
+    (h : node fetch id = some found) : idOf found = id ∧ layout.Valid found :=
+  nodeWith_some h
+
+/-- A child that was read under `hash` is the node its parent's item names, one
+level down, and the item's last name and count are the child's own. -/
+theorem childWith_some {hash : Hash} {fetch : Content.Fetch} {level : Nat}
+    {beneath : Stored → Option (List Item)} {c : Child} {items : List Item}
+    (h : childWith hash fetch level beneath c = some items) :
+    ∃ found, nodeWith hash fetch c.id = some found ∧ c = summaryWith hash found ∧
+      found.level + 1 = level ∧ beneath found = some items := by
+  simp only [childWith, Option.bind_eq_some_iff] at h
   obtain ⟨found, fetched, checked⟩ := h
   split at checked
   · next ok => exact ⟨found, fetched, ok.1.symm, ok.2, checked⟩
   · cases checked
 
+/-- A child that was read is the node its parent's item names, one level down. -/
+theorem child_some {fetch : Content.Fetch} {level : Nat} {beneath : Stored → Option (List Item)}
+    {c : Child} {items : List Item} (h : child fetch level beneath c = some items) :
+    ∃ found, node fetch c.id = some found ∧ c = summary found ∧ found.level + 1 = level ∧
+      beneath found = some items :=
+  childWith_some h
+
 /-- A source that holds a valid node under its identifier returns it. -/
-theorem node_of {fetch : Content.Fetch} {stored : Stored} (valid : layout.Valid stored)
-    (held : fetch (idOf stored) = some (encode stored)) : node fetch (idOf stored) = some stored := by
-  simp [node, idOf, Content.fetchVerified_of (hash := Ident.id) (kind := .node) held,
+theorem nodeWith_of {hash : Hash} {fetch : Content.Fetch} {stored : Stored}
+    (valid : layout.Valid stored) (held : fetch (idOfWith hash stored) = some (encode stored)) :
+    nodeWith hash fetch (idOfWith hash stored) = some stored := by
+  simp [nodeWith, idOfWith, Content.fetchVerified_of (hash := hash) (kind := .node) held,
     decode_encode valid]
 
-/-- Constructive collision extractor: whatever is fetched under a valid node's
-identifier is that node, or exhibits a `Blake3Collision`. -/
-theorem node_sound {fetch : Content.Fetch} {stored found : Stored}
-    (valid : layout.Valid stored) (h : node fetch (idOf stored) = some found) :
-    found = stored ∨ Blake3Collision := by
-  have ⟨same, validFound⟩ := node_some h
-  rcases Ident.collisionFree same with hEq | hColl
-  · exact .inl (layout.encode_injective validFound valid hEq.2)
-  · exact .inr hColl
+/-- A source that holds a valid node under its identifier returns it. -/
+theorem node_of {fetch : Content.Fetch} {stored : Stored} (valid : layout.Valid stored)
+    (held : fetch (idOf stored) = some (encode stored)) : node fetch (idOf stored) = some stored :=
+  nodeWith_of valid held
 
-private theorem traverse_unique_or {α β γ : Type} {g : α → γ} {f : γ → Option β} {h : α → β} {P : Prop} :
+/-- Under collision-freedom, whatever is fetched under a valid node's identifier
+is that node. -/
+theorem nodeWith_sound {hash : Hash} (free : CollisionFree hash) {fetch : Content.Fetch}
+    {stored found : Stored} (valid : layout.Valid stored)
+    (h : nodeWith hash fetch (idOfWith hash stored) = some found) : found = stored := by
+  have ⟨same, validFound⟩ := nodeWith_some h
+  exact layout.encode_injective validFound valid (free .node .node (encode found) (encode stored) same).2
+
+private theorem traverse_unique {α β γ : Type} {g : α → γ} {f : γ → Option β} {h : α → β} :
     ∀ {xs : List α} {ys : List β}, traverse f (xs.map g) = some ys →
-      (∀ x ∈ xs, ∀ y, f (g x) = some y → y = h x ∨ P) →
-      ys = xs.map h ∨ P
+      (∀ x ∈ xs, ∀ y, f (g x) = some y → y = h x) →
+      ys = xs.map h
   | [], ys, read, _ => by
     simp only [List.map_nil, traverse, Option.some.injEq] at read
-    exact .inl read.symm
+    exact read.symm
   | x :: rest, ys, read, eq => by
     simp only [List.map_cons, traverse] at read
     cases hy : f (g x) with
@@ -275,96 +330,112 @@ private theorem traverse_unique_or {α β γ : Type} {g : α → γ} {f : γ →
       | some zs =>
         simp only [hy, hzs, Option.some.injEq] at read
         subst read
-        rcases eq x List.mem_cons_self y hy with rfl | hP
-        · rcases traverse_unique_or hzs (fun a ha b hb => eq a (List.mem_cons_of_mem _ ha) b hb) with
-            rfl | hP
-          · exact .inl rfl
-          · exact .inr hP
-        · exact .inr hP
+        simp [eq x List.mem_cons_self y hy,
+          traverse_unique hzs (fun a ha b hb => eq a (List.mem_cons_of_mem _ ha) b hb)]
+
+/-- A leaf's items are its own, whatever the fuel. -/
+theorem itemsAtWith_leaf (hash : Hash) (fetch : Content.Fetch) (fuel : Nat) (items : List Item) :
+    itemsAtWith hash fetch fuel (.leaf items) = some items := by
+  cases fuel <;> rfl
 
 /-- A leaf's items are its own, whatever the fuel. -/
 theorem itemsAt_leaf (fetch : Content.Fetch) (fuel : Nat) (items : List Item) :
-    itemsAt fetch fuel (.leaf items) = some items := by
-  cases fuel <;> rfl
+    itemsAt fetch fuel (.leaf items) = some items :=
+  itemsAtWith_leaf Ident.id fetch fuel items
+
+/-- A source that holds every node of a cover reads the covered items. -/
+theorem itemsAtWith_covers {hash : Hash} {W : Stored → Prop} {fetch : Content.Fetch}
+    (held : ∀ stored, W stored → nodeWith hash fetch (idOfWith hash stored) = some stored) :
+    ∀ {stored : Stored} {items : List Item}, CoversWith hash W stored items →
+      itemsAtWith hash fetch stored.level stored = some items := by
+  intro stored items covers
+  induction covers with
+  | leaf items _ => exact itemsAtWith_leaf hash fetch _ items
+  | inner level parts _ levelOk covered ih =>
+    have each : ∀ p ∈ parts,
+        childWith hash fetch (level + 1) (itemsAtWith hash fetch level) (summaryWith hash p.1) =
+          some p.2 := by
+      intro p member
+      have fetched : nodeWith hash fetch (summaryWith hash p.1).id = some p.1 :=
+        held p.1 (covered p member).here
+      have read := ih p member
+      rw [levelOk p member] at read
+      simp [childWith, fetched, levelOk p member, read]
+    simp [itemsAtWith, Stored.level, traverse_map each]
 
 /-- A source that holds every node of a cover reads the covered items. -/
 theorem itemsAt_covers {W : Stored → Prop} {fetch : Content.Fetch}
     (held : ∀ stored, W stored → node fetch (idOf stored) = some stored) :
     ∀ {stored : Stored} {items : List Item}, Covers W stored items →
-      itemsAt fetch stored.level stored = some items := by
-  intro stored items covers
-  induction covers with
-  | leaf items _ => exact itemsAt_leaf fetch _ items
-  | inner level parts _ levelOk covered ih =>
-    have each : ∀ p ∈ parts,
-        child fetch (level + 1) (itemsAt fetch level) (summary p.1) = some p.2 := by
-      intro p member
-      have fetched : node fetch (summary p.1).id = some p.1 := held p.1 (covered p member).here
-      have read := ih p member
-      rw [levelOk p member] at read
-      simp [child, fetched, levelOk p member, read]
-    simp [itemsAt, Stored.level, traverse_map each]
+      itemsAt fetch stored.level stored = some items :=
+  itemsAtWith_covers held
 
-/-- Constructive collision extractor: reading beneath a covering node from any
-source returns the covered items, returns nothing, or exhibits a `Blake3Collision`. -/
-theorem itemsAt_sound {W : Stored → Prop}
+/-- Under collision-freedom, reading beneath a covering node from any source
+returns the covered items or nothing. -/
+theorem itemsAtWith_sound {hash : Hash} (free : CollisionFree hash) {W : Stored → Prop}
     (valid : ∀ stored, W stored → layout.Valid stored) {fetch : Content.Fetch} :
-    ∀ {stored : Stored} {items : List Item}, Covers W stored items →
+    ∀ {stored : Stored} {items : List Item}, CoversWith hash W stored items →
       ∀ (fuel : Nat) (found : List Item),
-        itemsAt fetch fuel stored = some found → found = items ∨ Blake3Collision := by
+        itemsAtWith hash fetch fuel stored = some found → found = items := by
   intro stored items covers
   induction covers with
   | leaf items _ =>
     intro fuel found h
-    rw [itemsAt_leaf] at h
-    exact .inl (Option.some.inj h).symm
+    rw [itemsAtWith_leaf] at h
+    exact (Option.some.inj h).symm
   | inner level parts _ _ covered ih =>
     intro fuel found h
     cases fuel with
     | zero => cases h
     | succ fuel =>
-      simp only [itemsAt, Option.map_eq_some_iff] at h
+      simp only [itemsAtWith, Option.map_eq_some_iff] at h
       obtain ⟨lists, read, rfl⟩ := h
-      have hLists : lists = parts.map Prod.snd ∨ Blake3Collision := by
-        refine traverse_unique_or (h := fun p : Stored × List Item => p.2) read ?_
+      have hLists : lists = parts.map Prod.snd := by
+        refine traverse_unique (h := fun p : Stored × List Item => p.2) read ?_
         intro p member got readChild
-        obtain ⟨fetched, isNode, _, _, beneath⟩ := child_some readChild
-        rcases node_sound (valid p.1 (covered p member).here) isNode with same | hColl
-        · rw [same] at beneath
-          exact ih p member fuel got beneath
-        · exact .inr hColl
-      rcases hLists with rfl | hColl
-      · exact .inl rfl
-      · exact .inr hColl
+        obtain ⟨fetched, isNode, _, _, beneath⟩ := childWith_some readChild
+        have same := nodeWith_sound free (valid p.1 (covered p member).here) isNode
+        rw [same] at beneath
+        exact ih p member fuel got beneath
+      rw [hLists]
+
+/-- A source that holds every node written for a directory's items reads
+them back from the root identifier. -/
+theorem dirItemsWith_written {hash : Hash} {fetch : Content.Fetch} {items : List Item}
+    (valid : ∀ l ∈ levelsWith hash items, ∀ stored ∈ l, layout.Valid stored)
+    (held : ∀ l ∈ levelsWith hash items, ∀ stored ∈ l,
+      fetch (idOfWith hash stored) = some (encode stored)) :
+    dirItemsWith hash fetch (rootOfWith hash items) = some items := by
+  let W (stored : Stored) : Prop :=
+    layout.Valid stored ∧ fetch (idOfWith hash stored) = some (encode stored)
+  have covers : CoversWith hash W (topWith hash items) items :=
+    topWith_covers items fun l member stored inLevel =>
+      ⟨valid l member stored inLevel, held l member stored inLevel⟩
+  have fetchNode : ∀ stored, W stored → nodeWith hash fetch (idOfWith hash stored) = some stored :=
+    fun stored ok => nodeWith_of ok.1 ok.2
+  simp [dirItemsWith, rootOfWith, fetchNode _ covers.here, itemsAtWith_covers fetchNode covers]
 
 /-- A source that holds every node written for a directory's items reads
 them back from the root identifier. -/
 theorem dirItems_written {fetch : Content.Fetch} {items : List Item}
     (valid : ∀ l ∈ levels items, ∀ stored ∈ l, layout.Valid stored)
     (held : ∀ l ∈ levels items, ∀ stored ∈ l, fetch (idOf stored) = some (encode stored)) :
-    dirItems fetch (rootOf items) = some items := by
-  let W (stored : Stored) : Prop :=
-    layout.Valid stored ∧ fetch (idOf stored) = some (encode stored)
-  have covers : Covers W (top items) items :=
-    top_covers items fun l member stored inLevel =>
-      ⟨valid l member stored inLevel, held l member stored inLevel⟩
-  have fetchNode : ∀ stored, W stored → node fetch (idOf stored) = some stored :=
-    fun stored ok => node_of ok.1 ok.2
-  simp [dirItems, rootOf, fetchNode _ covers.here, itemsAt_covers fetchNode covers]
+    dirItems fetch (rootOf items) = some items :=
+  dirItemsWith_written valid held
 
-/-- Constructive collision extractor: reading a directory's root identifier
-from any source returns its items, returns nothing, or exhibits a `Blake3Collision`. -/
-theorem dirItems_sound {fetch : Content.Fetch} {items : List Item}
-    (valid : ∀ l ∈ levels items, ∀ stored ∈ l, layout.Valid stored) {found : List Item}
-    (h : dirItems fetch (rootOf items) = some found) : found = items ∨ Blake3Collision := by
-  have covers : Covers (fun stored => layout.Valid stored) (top items) items :=
-    top_covers items valid
-  simp only [dirItems, Option.bind_eq_some_iff] at h
+/-- Under collision-freedom, reading a directory's root identifier from any
+source returns its items or nothing. -/
+theorem dirItemsWith_sound {hash : Hash} (free : CollisionFree hash) {fetch : Content.Fetch}
+    {items : List Item}
+    (valid : ∀ l ∈ levelsWith hash items, ∀ stored ∈ l, layout.Valid stored) {found : List Item}
+    (h : dirItemsWith hash fetch (rootOfWith hash items) = some found) : found = items := by
+  have covers : CoversWith hash (fun stored => layout.Valid stored) (topWith hash items) items :=
+    topWith_covers items valid
+  simp only [dirItemsWith, Option.bind_eq_some_iff] at h
   obtain ⟨root, fetched, read⟩ := h
-  rcases node_sound covers.here fetched with same | hColl
-  · rw [same] at read
-    exact itemsAt_sound (fun _ ok => ok) covers _ _ read
-  · exact .inr hColl
+  have same := nodeWith_sound free covers.here fetched
+  rw [same] at read
+  exact itemsAtWith_sound free (fun _ ok => ok) covers _ _ read
 
 /-! ## Reading a whole tree -/
 
@@ -404,46 +475,62 @@ def entryNode (beneath : Digest → Option Tree.Entries) : Item → Option (Byte
   | (name, .symlink target) => some (name, .symlink target)
   | (name, .dir root) => (beneath root).map fun entries => (name, .dir entries)
 
-/-- Reads the entries of the directory whose root node is `id`, and of every
-directory beneath it. `fuel` bounds the directory depth. -/
-def assemble (fetch : Content.Fetch) : Nat → Digest → Option Tree.Entries
+/-- Reads the entries of the directory whose root node is `id` under `hash`,
+and of every directory beneath it. `fuel` bounds the directory depth. -/
+def assembleWith (hash : Hash) (fetch : Content.Fetch) : Nat → Digest → Option Tree.Entries
   | 0, _ => none
-  | fuel + 1, id => (dirItems fetch id).bind (traverse (entryNode (assemble fetch fuel)))
+  | fuel + 1, id =>
+    (dirItemsWith hash fetch id).bind (traverse (entryNode (assembleWith hash fetch fuel)))
 
-/-- Reads the directory tree whose root node is `id` from an untrusted
-source. Every node is verified against its identifier and decoded strictly;
-the result must be canonical and representable, and its root identifier must
-be `id`. `fuel` bounds the directory depth and only makes the function
-total: `depth` of the tree is enough. -/
-def load (fetch : Digest → Option Bytes) (id : Digest) (fuel : Nat) : Option Terrane.Node :=
-  (assemble fetch fuel id).bind fun entries =>
+/-- Reads the entries of the directory whose root node is `id` (`assembleWith Ident.id`). -/
+def assemble (fetch : Content.Fetch) : Nat → Digest → Option Tree.Entries :=
+  assembleWith Ident.id fetch
+
+/-- Reads the directory tree whose root node is `id` under `hash` from an
+untrusted source. Every node is verified against its identifier and decoded
+strictly; the result must be canonical and representable, and its root
+identifier under `hash` must be `id`. -/
+def loadWith (hash : Hash) (fetch : Digest → Option Bytes) (id : Digest) (fuel : Nat) :
+    Option Terrane.Node :=
+  (assembleWith hash fetch fuel id).bind fun entries =>
     if Tree.canonical (.dir entries) && representable (.dir entries) &&
-        decide (rootId (.dir entries) = id) then
+        decide (rootIdWith hash (.dir entries) = id) then
       some (.dir entries)
     else none
 
-/-- A source that holds every node written for a representable tree
+/-- Reads the directory tree whose root node is `id` from an untrusted source
+(`loadWith Ident.id`). -/
+def load (fetch : Digest → Option Bytes) (id : Digest) (fuel : Nat) : Option Terrane.Node :=
+  loadWith Ident.id fetch id fuel
+
+/-- A source that holds every node written for a tree whose nodes are wire-valid
 assembles the tree from its root identifier. -/
-theorem assemble_written {fetch : Content.Fetch} : ∀ (tree : Terrane.Node),
-    representable tree = true →
-    (∀ stored ∈ nodesOf tree, fetch (idOf stored) = some (encode stored)) →
+theorem assembleWith_written {hash : Hash} {fetch : Content.Fetch} : ∀ (tree : Terrane.Node),
+    (∀ stored ∈ nodesOfWith hash tree, layout.Valid stored) →
+    (∀ stored ∈ nodesOfWith hash tree, fetch (idOfWith hash stored) = some (encode stored)) →
     ∀ entries, tree = .dir entries → ∀ fuel, depth tree ≤ fuel →
-      assemble fetch fuel (rootOf (itemsOf entries)) = some entries := by
+      assembleWith hash fetch fuel (rootOfWith hash (itemsOfWith hash entries)) = some entries := by
   intro tree
   induction tree using Tree.Node.induct with
   | file => intro _ _ entries h; cases h
   | symlink => intro _ _ entries h; cases h
   | dir es ih =>
-    intro ok held entries h fuel enough
+    intro validNodes held entries h fuel enough
     cases h
     obtain ⟨fuel, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by simp only [depth] at enough; omega⟩
     simp only [depth] at enough
-    have own : ∀ l ∈ levels (itemsOf es), ∀ stored ∈ l,
-        fetch (idOf stored) = some (encode stored) := fun l member stored inLevel =>
-      held stored (by
-        simp only [nodesOf, List.mem_append]
+    have ownValid : ∀ l ∈ levelsWith hash (itemsOfWith hash es), ∀ stored ∈ l,
+        layout.Valid stored := fun l member stored inLevel =>
+      validNodes stored (by
+        simp only [nodesOfWith, List.mem_append]
         exact Or.inr (List.mem_flatten.mpr ⟨l, member, inLevel⟩))
-    have each : ∀ e ∈ es, entryNode (assemble fetch fuel) (e.1, entryOf e.2) = some (id e) := by
+    have ownHeld : ∀ l ∈ levelsWith hash (itemsOfWith hash es), ∀ stored ∈ l,
+        fetch (idOfWith hash stored) = some (encode stored) := fun l member stored inLevel =>
+      held stored (by
+        simp only [nodesOfWith, List.mem_append]
+        exact Or.inr (List.mem_flatten.mpr ⟨l, member, inLevel⟩))
+    have each : ∀ e ∈ es,
+        entryNode (assembleWith hash fetch fuel) (e.1, entryOfWith hash e.2) = some (id e) := by
       intro e member
       obtain ⟨name, child⟩ := e
       cases child with
@@ -451,103 +538,166 @@ theorem assemble_written {fetch : Content.Fetch} : ∀ (tree : Terrane.Node),
       | symlink => rfl
       | dir below =>
         have deep : depth (.dir below) ≤ depthEntries es := depth_le member
-        have read := ih name (.dir below) member (representable_entry ok member)
+        have read := ih name (.dir below) member
+          (fun stored inChild => validNodes stored (by
+            simp only [nodesOfWith, List.mem_append]
+            exact Or.inl (mem_nodesOfEntriesWith.mpr ⟨_, member, inChild⟩)))
           (fun stored inChild => held stored (by
-            simp only [nodesOf, List.mem_append]
-            exact Or.inl (mem_nodesOfEntries.mpr ⟨_, member, inChild⟩)))
+            simp only [nodesOfWith, List.mem_append]
+            exact Or.inl (mem_nodesOfEntriesWith.mpr ⟨_, member, inChild⟩)))
           below rfl fuel (by omega)
-        simp [entryNode, entryOf, read]
-    simp only [assemble, dirItems_written (levels_valid_of ok) own, Option.bind_some]
-    rw [itemsOf_eq_map, traverse_map each, List.map_id]
+        simp [entryNode, entryOfWith, read]
+    simp only [assembleWith, dirItemsWith_written ownValid ownHeld, Option.bind_some]
+    rw [itemsOfWith_eq_map, traverse_map each, List.map_id]
 
-/-- Constructive collision extractor: assembling a representable tree's root
-identifier from any source returns its entries, returns nothing, or exhibits a
-`Blake3Collision`. -/
-theorem assemble_sound {fetch : Content.Fetch} :
-    ∀ (tree : Terrane.Node), representable tree = true →
+/-- A source that holds every node written for a representable tree
+assembles the tree from its root identifier. -/
+theorem assemble_written {fetch : Content.Fetch} : ∀ (tree : Terrane.Node),
+    representable tree = true →
+    (∀ stored ∈ nodesOf tree, fetch (idOf stored) = some (encode stored)) →
+    ∀ entries, tree = .dir entries → ∀ fuel, depth tree ≤ fuel →
+      assemble fetch fuel (rootOf (itemsOf entries)) = some entries :=
+  fun tree ok held entries h fuel enough =>
+    assembleWith_written tree (nodesOf_valid_of ok) held entries h fuel enough
+
+/-- Under collision-freedom, assembling a valid-node tree's root identifier
+from any source returns its entries or nothing. -/
+theorem assembleWith_sound {hash : Hash} (free : CollisionFree hash) {fetch : Content.Fetch} :
+    ∀ (tree : Terrane.Node),
+    (∀ stored ∈ nodesOfWith hash tree, layout.Valid stored) →
     ∀ entries, tree = .dir entries → ∀ fuel found,
-      assemble fetch fuel (rootOf (itemsOf entries)) = some found →
-        found = entries ∨ Blake3Collision := by
+      assembleWith hash fetch fuel (rootOfWith hash (itemsOfWith hash entries)) = some found →
+        found = entries := by
   intro tree
   induction tree using Tree.Node.induct with
   | file => intro _ entries h; cases h
   | symlink => intro _ entries h; cases h
   | dir es ih =>
-    intro ok entries h fuel found read
+    intro validNodes entries h fuel found read
     cases h
     cases fuel with
     | zero => cases read
     | succ fuel =>
-      simp only [assemble, Option.bind_eq_some_iff] at read
+      simp only [assembleWith, Option.bind_eq_some_iff] at read
       obtain ⟨items, readItems, readEntries⟩ := read
-      rcases dirItems_sound (levels_valid_of ok) readItems with same | hColl
-      · rw [same, itemsOf_eq_map] at readEntries
-        have hFound : found = es.map id ∨ Blake3Collision := by
-          refine traverse_unique_or (h := id) readEntries ?_
-          intro e member got readEntry
-          obtain ⟨name, child⟩ := e
-          cases child with
-          | file => exact .inl (Option.some.inj readEntry).symm
-          | symlink => exact .inl (Option.some.inj readEntry).symm
-          | dir below =>
-            simp only [entryOf, entryNode, Option.map_eq_some_iff] at readEntry
-            obtain ⟨entries, readBelow, rfl⟩ := readEntry
-            rcases ih name (.dir below) member (representable_entry ok member) below rfl fuel
-              entries readBelow with rfl | hColl
-            · exact .inl rfl
-            · exact .inr hColl
-        rcases hFound with hEq | hColl
-        · exact .inl (by simpa [List.map_id] using hEq)
-        · exact .inr hColl
-      · exact .inr hColl
+      have ownValid : ∀ l ∈ levelsWith hash (itemsOfWith hash es), ∀ stored ∈ l,
+          layout.Valid stored := fun l member stored inLevel =>
+        validNodes stored (by
+          simp only [nodesOfWith, List.mem_append]
+          exact Or.inr (List.mem_flatten.mpr ⟨l, member, inLevel⟩))
+      have same := dirItemsWith_sound free ownValid readItems
+      rw [same, itemsOfWith_eq_map] at readEntries
+      have hFound : found = es.map id := by
+        refine traverse_unique (h := id) readEntries ?_
+        intro e member got readEntry
+        obtain ⟨name, child⟩ := e
+        cases child with
+        | file => exact (Option.some.inj readEntry).symm
+        | symlink => exact (Option.some.inj readEntry).symm
+        | dir below =>
+          simp only [entryOfWith, entryNode, Option.map_eq_some_iff] at readEntry
+          obtain ⟨entries, readBelow, rfl⟩ := readEntry
+          have childValid : ∀ stored ∈ nodesOfWith hash (.dir below), layout.Valid stored :=
+            fun stored inChild => validNodes stored (by
+              simp only [nodesOfWith, List.mem_append]
+              exact Or.inl (mem_nodesOfEntriesWith.mpr ⟨_, member, inChild⟩))
+          simp [ih name (.dir below) member childValid below rfl fuel entries readBelow]
+      simpa [List.map_id] using hFound
 
-/-- A source that holds exactly the given nodes, each under its
-identifier. -/
+/-- A source that holds exactly the given nodes, each under its identifier under `hash`. -/
+def sourceOfWith (hash : Hash) (nodes : List Stored) : Content.Fetch :=
+  fun id => (nodes.find? fun stored => idOfWith hash stored == id).map encode
+
+/-- A source that holds exactly the given nodes (`sourceOfWith Ident.id`). -/
 def sourceOf (nodes : List Stored) : Content.Fetch :=
-  fun id => (nodes.find? fun stored => idOf stored == id).map encode
+  sourceOfWith Ident.id nodes
 
-/-- Constructive collision extractor: `sourceOf` holds each of its nodes, or
-two nodes in `nodes` collide under BLAKE3. -/
-theorem sourceOf_holds {nodes : List Stored} {stored : Stored}
-    (member : stored ∈ nodes) :
-    sourceOf nodes (idOf stored) = some (encode stored) ∨ Blake3Collision := by
-  unfold sourceOf
-  cases found : nodes.find? fun other => idOf other == idOf stored with
+/-- Under collision-freedom, `sourceOfWith hash` holds each of its nodes under its
+identifier. -/
+theorem sourceOfWith_holds {hash : Hash} (free : CollisionFree hash)
+    {nodes : List Stored} {stored : Stored} (member : stored ∈ nodes) :
+    sourceOfWith hash nodes (idOfWith hash stored) = some (encode stored) := by
+  unfold sourceOfWith
+  cases found : nodes.find? fun other => idOfWith hash other == idOfWith hash stored with
   | none =>
     have absent := List.find?_eq_none.mp found stored member
     simp at absent
   | some other =>
-    have same : idOf other = idOf stored := by simpa using List.find?_some found
-    rcases Ident.collisionFree same with hEq | hColl
-    · exact .inl (by simp [hEq.2])
-    · exact .inr hColl
+    have same : idOfWith hash other = idOfWith hash stored := by simpa using List.find?_some found
+    simp [(free .node .node (encode other) (encode stored) same).2]
 
 /-! ## The theorems an implementation relies on -/
 
-/-- Merkle soundness (constructive collision extractor). Two representable
-directories with the same root identifier are either the same directory at
-every depth, or constructively exhibit a `Blake3Collision`. An implementation
-may therefore treat equal identifiers as equal subtrees: diff and merge skip
-them without reading them. -/
-theorem rootId_injective {a b : Tree.Entries}
-    (okA : representable (.dir a) = true) (okB : representable (.dir b) = true)
-    (same : rootId (.dir a) = rootId (.dir b)) : a = b ∨ Blake3Collision := by
-  let nodes := nodesOf (.dir a)
-  cases hAll : nodes.all (fun stored => sourceOf nodes (idOf stored) == some (encode stored)) with
-  | false =>
-    obtain ⟨stored, member, hBad⟩ := List.all_eq_false.mp hAll
-    rcases sourceOf_holds (nodes := nodes) member with hOk | hColl
-    · simp [hOk] at hBad
-    · exact .inr hColl
-  | true =>
-    have hHeld : ∀ stored ∈ nodes, sourceOf nodes (idOf stored) = some (encode stored) := by
-      intro stored member
-      exact beq_iff_eq.mp (List.all_eq_true.mp hAll stored member)
-    have read := assemble_written (fetch := sourceOf nodes) (.dir a) okA hHeld a rfl _
-      (Nat.le_refl _)
-    have shared : rootOf (itemsOf a) = rootOf (itemsOf b) := same
-    rw [shared] at read
-    exact assemble_sound (.dir b) okB b rfl _ a read
+/-- **Non-Vacuous Merkle Soundness (`rootIdWith_injective`):**
+Under any collision-free hash (`CollisionFree hash`, inhabited by
+`Store.plain_collisionFree`), two wire-valid directories with the same root
+identifier are equal at every depth. An implementation may therefore treat equal
+identifiers as equal subtrees: diff and merge skip them without reading them. -/
+theorem rootIdWith_injective {hash : Hash} (free : CollisionFree hash) {a b : Tree.Entries}
+    (validA : ∀ stored ∈ nodesOfWith hash (.dir a), layout.Valid stored)
+    (validB : ∀ stored ∈ nodesOfWith hash (.dir b), layout.Valid stored)
+    (same : rootIdWith hash (.dir a) = rootIdWith hash (.dir b)) : a = b := by
+  let nodes := nodesOfWith hash (.dir a)
+  have hHeld : ∀ stored ∈ nodes, sourceOfWith hash nodes (idOfWith hash stored) = some (encode stored) :=
+    fun _ member => sourceOfWith_holds free member
+  have read := assembleWith_written (hash := hash) (fetch := sourceOfWith hash nodes)
+    (.dir a) validA hHeld a rfl _ (Nat.le_refl _)
+  have shared : rootOfWith hash (itemsOfWith hash a) = rootOfWith hash (itemsOfWith hash b) := same
+  rw [shared] at read
+  exact assembleWith_sound free (.dir b) validB b rfl _ a read
+
+/-- Non-vacuity witness: `rootIdWith_injective` is directly inhabited under
+`Store.plain_collisionFree` on flat single-leaf directories (zero 32-byte hash
+restriction required). -/
+theorem rootIdWith_plain_witness :
+    let d₁ : Tree.Entries := []
+    let d₂ : Tree.Entries := [([0x61], .symlink [0x62])]
+    (∀ stored ∈ nodesOfWith Store.plain (.dir d₁), layout.Valid stored) ∧
+    (∀ stored ∈ nodesOfWith Store.plain (.dir d₂), layout.Valid stored) ∧
+    rootIdWith Store.plain (.dir d₁) ≠ rootIdWith Store.plain (.dir d₂) := by
+  have hNodes1 : nodesOfWith Store.plain (.dir []) = [.leaf []] := rfl
+  have hNodes2 : nodesOfWith Store.plain (.dir [([0x61], .symlink [0x62])]) =
+      [.leaf [([0x61], .symlink [0x62])]] := by
+    have hCut : Prolly.cut profile.limit (fun item : Item => profile.ends 0 item.1)
+        [([0x61], .symlink [0x62])] = [[([0x61], .symlink [0x62])]] := by
+      simp only [Prolly.cut, Prolly.cutFrom, Prolly.closed, Prolly.residue, Prolly.lastNode]
+      cases Prolly.cuts profile.limit (fun item : Item => profile.ends 0 item.1) []
+          ([0x61], .symlink [0x62]) <;> rfl
+    simp only [nodesOfWith, nodesOfEntriesWith, itemsOfWith, entryOfWith, levelsWith, leaves,
+      hCut, List.nil_append, List.map_cons, List.map_nil]
+    rfl
+  have hValid1 : ∀ stored ∈ nodesOfWith Store.plain (.dir []), layout.Valid stored := by
+    intro stored hMem
+    rw [hNodes1, List.mem_singleton] at hMem
+    subst hMem
+    exact valid_of ⟨by simp [Cbor.limit], fun _ h => nomatch h⟩
+  have hValid2 : ∀ stored ∈ nodesOfWith Store.plain (.dir [([0x61], .symlink [0x62])]),
+      layout.Valid stored := by
+    intro stored hMem
+    rw [hNodes2, List.mem_singleton] at hMem
+    subst hMem
+    refine valid_of ⟨by simp [Cbor.limit], fun item h => ?_⟩
+    simp only [List.mem_singleton] at h
+    subst h
+    exact ⟨by simp [Cbor.limit], by simp [Entry.Representable, maxSymlinkTarget]⟩
+  refine ⟨hValid1, hValid2, fun hEq => ?_⟩
+  have hSame := rootIdWith_injective Store.plain_collisionFree hValid1 hValid2 hEq
+  cases hSame
+
+/-- Reading a tree back under `hash` from a source that holds its written nodes
+returns the tree. -/
+theorem loadWith_written {hash : Hash} {fetch : Digest → Option Bytes} {entries : Tree.Entries}
+    (canon : Tree.Canonical (.dir entries)) (ok : representable (.dir entries) = true)
+    (validNodes : ∀ stored ∈ nodesOfWith hash (.dir entries), layout.Valid stored)
+    (holds : ∀ o ∈ writtenWith hash (.dir entries), fetch o.id = some o.body) {fuel : Nat}
+    (enough : depth (.dir entries) ≤ fuel) :
+    loadWith hash fetch (rootIdWith hash (.dir entries)) fuel = some (.dir entries) := by
+  have read := assembleWith_written (hash := hash) (fetch := fetch) (.dir entries) validNodes
+    (fun stored member => holds (objectWith hash stored) (List.mem_map_of_mem member))
+    entries rfl fuel enough
+  have canonical := (Tree.canonical_iff _).mpr canon
+  simp only [loadWith, rootIdWith, read, Option.bind_some, canonical, ok, Bool.and_self, decide_true,
+    ↓reduceIte]
 
 /-- Reading a tree back from a source that holds its written nodes returns
 the tree. -/
@@ -555,20 +705,15 @@ theorem load_written {fetch : Digest → Option Bytes} {entries : Tree.Entries}
     (canon : Tree.Canonical (.dir entries)) (ok : representable (.dir entries) = true)
     (holds : ∀ o ∈ written (.dir entries), fetch o.id = some o.body) {fuel : Nat}
     (enough : depth (.dir entries) ≤ fuel) :
-    load fetch (rootId (.dir entries)) fuel = some (.dir entries) := by
-  have read := assemble_written (fetch := fetch) (.dir entries) ok
-    (fun stored member => holds (object stored) (List.mem_map_of_mem member)) entries rfl fuel enough
-  have canonical := (Tree.canonical_iff _).mpr canon
-  simp only [load, rootId, read, Option.bind_some, canonical, ok, Bool.and_self, decide_true,
-    ↓reduceIte]
+    load fetch (rootId (.dir entries)) fuel = some (.dir entries) :=
+  loadWith_written canon ok (nodesOf_valid_of ok) holds enough
 
-/-- Whatever `load` returns is a canonical, representable directory whose
-root identifier is the identifier asked for. A source cannot make `load`
-return a tree under an identifier that is not that tree's. -/
-theorem load_exact {fetch : Digest → Option Bytes} {id : Digest} {fuel : Nat} {tree : Terrane.Node}
-    (h : load fetch id fuel = some tree) :
-    Tree.Canonical tree ∧ representable tree = true ∧ rootId tree = id := by
-  simp only [load, Option.bind_eq_some_iff] at h
+/-- Whatever `loadWith` returns is a canonical, representable directory whose
+root identifier under `hash` is the identifier asked for. -/
+theorem loadWith_exact {hash : Hash} {fetch : Digest → Option Bytes} {id : Digest} {fuel : Nat}
+    {tree : Terrane.Node} (h : loadWith hash fetch id fuel = some tree) :
+    Tree.Canonical tree ∧ representable tree = true ∧ rootIdWith hash tree = id := by
+  simp only [loadWith, Option.bind_eq_some_iff] at h
   obtain ⟨entries, _, checked⟩ := h
   split at checked
   · next ok =>
@@ -577,20 +722,26 @@ theorem load_exact {fetch : Digest → Option Bytes} {id : Digest} {fuel : Nat} 
     exact ⟨(Tree.canonical_iff _).mp ok.1.1, ok.1.2, ok.2⟩
   · cases checked
 
-/-- Constructive collision extractor: loading a representable tree's root
-identifier from any source, honest or not, returns that tree, returns nothing,
-or exhibits a `Blake3Collision`. -/
-theorem load_sound {fetch : Digest → Option Bytes}
-    {entries : Tree.Entries} (ok : representable (.dir entries) = true) {fuel : Nat}
-    {tree : Terrane.Node} (h : load fetch (rootId (.dir entries)) fuel = some tree) :
-    tree = .dir entries ∨ Blake3Collision := by
-  simp only [load, Option.bind_eq_some_iff] at h
+/-- Whatever `load` returns is a canonical, representable directory whose
+root identifier is the identifier asked for. -/
+theorem load_exact {fetch : Digest → Option Bytes} {id : Digest} {fuel : Nat} {tree : Terrane.Node}
+    (h : load fetch id fuel = some tree) :
+    Tree.Canonical tree ∧ representable tree = true ∧ rootId tree = id :=
+  loadWith_exact h
+
+/-- Under collision-freedom, loading a tree's root identifier from any source,
+honest or not, returns that tree or nothing. -/
+theorem loadWith_sound {hash : Hash} (free : CollisionFree hash) {fetch : Digest → Option Bytes}
+    {entries : Tree.Entries}
+    (validNodes : ∀ stored ∈ nodesOfWith hash (.dir entries), layout.Valid stored)
+    {fuel : Nat} {tree : Terrane.Node}
+    (h : loadWith hash fetch (rootIdWith hash (.dir entries)) fuel = some tree) :
+    tree = .dir entries := by
+  simp only [loadWith, Option.bind_eq_some_iff] at h
   obtain ⟨found, read, checked⟩ := h
   split at checked
   · cases checked
-    rcases assemble_sound (.dir entries) ok entries rfl fuel found read with hEq | hColl
-    · exact .inl (congrArg Terrane.Node.dir hEq)
-    · exact .inr hColl
+    exact congrArg Terrane.Node.dir (assembleWith_sound free (.dir entries) validNodes entries rfl fuel found read)
   · cases checked
 
 /-! ## Content-size verification on load -/
@@ -725,11 +876,17 @@ def verifySizesEntries (contentSize : ContentRef → Option Nat) : Tree.Entries 
 
 end
 
+/-- Loads a directory tree with `loadWith hash` and additionally requires every
+file node's declared `size` to match `contentSize`. -/
+def loadWithSizesWith (hash : Hash) (fetch : Digest → Option Bytes)
+    (contentSize : ContentRef → Option Nat) (id : Digest) (fuel : Nat) : Option Terrane.Node :=
+  (loadWith hash fetch id fuel).filter (verifySizes contentSize)
+
 /-- Loads a directory tree with `load` and additionally requires every file
-node's declared `size` to match `contentSize`. -/
+node's declared `size` to match `contentSize` (`loadWithSizesWith Ident.id`). -/
 def loadWithSizes (fetch : Digest → Option Bytes) (contentSize : ContentRef → Option Nat)
     (id : Digest) (fuel : Nat) : Option Terrane.Node :=
-  (load fetch id fuel).filter (verifySizes contentSize)
+  loadWithSizesWith Ident.id fetch contentSize id fuel
 
 /-- `verifySizes` decides `Tree.SizeConsistent`. -/
 theorem verifySizes_iff (contentSize : ContentRef → Option Nat) (tree : Terrane.Node) :
@@ -764,31 +921,39 @@ theorem verifySizes_iff (contentSize : ContentRef → Option Nat) (tree : Terran
     · intro all; exact .dir es all
     · intro ok; cases ok with | dir _ nodes => exact nodes
 
+/-- Whatever `loadWithSizesWith` returns is canonical, representable, has root
+identifier `id` under `hash`, and is `Tree.SizeConsistent contentSize`. -/
+theorem loadWithSizesWith_exact {hash : Hash} {fetch : Digest → Option Bytes}
+    {contentSize : ContentRef → Option Nat} {id : Digest} {fuel : Nat} {tree : Terrane.Node}
+    (h : loadWithSizesWith hash fetch contentSize id fuel = some tree) :
+    Tree.Canonical tree ∧ representable tree = true ∧ rootIdWith hash tree = id ∧
+      Tree.SizeConsistent contentSize tree := by
+  simp only [loadWithSizesWith, Option.filter_eq_some_iff] at h
+  obtain ⟨loaded, verified⟩ := h
+  obtain ⟨canon, rep, root⟩ := loadWith_exact loaded
+  exact ⟨canon, rep, root, (verifySizes_iff contentSize tree).mp verified⟩
+
 /-- Whatever `loadWithSizes` returns is canonical, representable, has root
 identifier `id`, and is `Tree.SizeConsistent contentSize`. -/
 theorem loadWithSizes_exact {fetch : Digest → Option Bytes}
     {contentSize : ContentRef → Option Nat} {id : Digest} {fuel : Nat} {tree : Terrane.Node}
     (h : loadWithSizes fetch contentSize id fuel = some tree) :
     Tree.Canonical tree ∧ representable tree = true ∧ rootId tree = id ∧
-      Tree.SizeConsistent contentSize tree := by
-  simp only [loadWithSizes, Option.filter_eq_some_iff] at h
-  obtain ⟨loaded, verified⟩ := h
-  obtain ⟨canon, rep, root⟩ := load_exact loaded
-  exact ⟨canon, rep, root, (verifySizes_iff contentSize tree).mp verified⟩
+      Tree.SizeConsistent contentSize tree :=
+  loadWithSizesWith_exact h
 
-/-- Constructive collision extractor: `loadWithSizes` on a representable tree's
-root identifier returns that tree (verified to be `SizeConsistent`), returns
-nothing, or exhibits a `Blake3Collision`. -/
-theorem loadWithSizes_sound {fetch : Digest → Option Bytes}
-    {contentSize : ContentRef → Option Nat} {entries : Tree.Entries}
-    (ok : representable (.dir entries) = true) {fuel : Nat} {tree : Terrane.Node}
-    (h : loadWithSizes fetch contentSize (rootId (.dir entries)) fuel = some tree) :
-    (tree = .dir entries ∧ Tree.SizeConsistent contentSize tree) ∨ Blake3Collision := by
-  simp only [loadWithSizes, Option.filter_eq_some_iff] at h
+/-- Under collision-freedom, `loadWithSizesWith hash` on a valid-node tree's
+root identifier returns that tree (verified to be `SizeConsistent`) or nothing. -/
+theorem loadWithSizesWith_sound {hash : Hash} (free : CollisionFree hash)
+    {fetch : Digest → Option Bytes} {contentSize : ContentRef → Option Nat}
+    {entries : Tree.Entries}
+    (validNodes : ∀ stored ∈ nodesOfWith hash (.dir entries), layout.Valid stored)
+    {fuel : Nat} {tree : Terrane.Node}
+    (h : loadWithSizesWith hash fetch contentSize (rootIdWith hash (.dir entries)) fuel = some tree) :
+    tree = .dir entries ∧ Tree.SizeConsistent contentSize tree := by
+  simp only [loadWithSizesWith, Option.filter_eq_some_iff] at h
   obtain ⟨loaded, verified⟩ := h
-  rcases load_sound ok loaded with hEq | hColl
-  · exact .inl ⟨hEq, (verifySizes_iff contentSize tree).mp verified⟩
-  · exact .inr hColl
+  exact ⟨loadWith_sound free validNodes loaded, (verifySizes_iff contentSize tree).mp verified⟩
 
 /-- `loadWithSizes` rejects any tree containing a file whose declared `size`
 disagrees with `contentSize content`. -/

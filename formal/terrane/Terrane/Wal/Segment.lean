@@ -28,7 +28,7 @@ is signed **once per segment** under `token.holder` with domain separation
 2. **RFC 6962 binary Merkle commitment (`merkleRoot`)**: domain-separated
    leaves (`0x00`) and internal nodes (`0x01`) committed in
    `header.segmentMerkleRoot`.
-3. **Strict RFC 8032 Ed25519 signature** (`Format.Commit.Scheme.Ed25519Strict`):
+3. **Strict RFC 8032 Ed25519 signature** (`Format.Commit.Scheme.Binding` / `Ed25519Wire`):
    32-byte public key, 64-byte signature over `segmentPreimage`.
 4. **Server-time token validity (no pull-time expiry bricking)**: validates
    `token.authorizesWriter` against the object store's server-observed creation
@@ -46,8 +46,8 @@ is signed **once per segment** under `token.holder` with domain separation
 * `segmentPreimage_ne_hash`: signature preimages and segment identity hashes
   live in disjoint domains.
 * `unsignedHeaderValue_injective` & `validateSegment_binds_header`: under
-  `Ed25519Strict`, a verified signature cryptographically binds EVERY unsigned
-  field of `SegmentHeader` (domain, writerId, seq, prevWalHash, baseL1Epoch,
+  `Format.Commit.Scheme.Binding`, a verified signature cryptographically binds
+  EVERY unsigned field of `SegmentHeader` (domain, writerId, seq, prevWalHash, baseL1Epoch,
   deltaPacks, token, segmentMerkleRoot, filterSummary, signer) and rests on an
   issuer-signed authority block (`Authz.authorize_issued` pattern).
 * `invalid_segment_skipped`, `per_writer_isolation_scoped`: pull validation
@@ -140,15 +140,15 @@ def Budget.standard : Budget where
   maxSegmentBytes := maxStandardSegmentBytes
 
 /-- Byte length of the store identity (`STORE` `id` field: 16 random bytes). -/
-def storeIdBytes : Nat := 16
+def catalogIdBytes : Nat := 16
 
 /-- The signed header of one immutable WAL segment. Every security-critical
-field — including `storeId`, `domain`, and nonce-qualified `deltaPacks` — is
+field — including `catalogId`, `domain`, and nonce-qualified `deltaPacks` — is
 inside `SegmentHeader` and signed directly under `signer = token.holder`. -/
 structure SegmentHeader where
   /-- 16-byte store identity from `STORE`, blocking cross-store replay after
   bucket copy + `restore`. -/
-  storeId : Bytes
+  catalogId : Bytes
   /-- Disclosure domain (`public` or `private/<name>`) this segment belongs to. -/
   domain : Domain
   /-- Writer inbox identifier under `<domain>/wal/<writerId>/`. -/
@@ -234,13 +234,22 @@ theorem computeUnsignedPayloadHash_attestedAt_invariant (domain : Domain) (e : W
     computeUnsignedPayloadHash domain { e with attestedAt := t } =
       computeUnsignedPayloadHash domain e := rfl
 
+/-- Domain-separated digest under an arbitrary byte-string hash function `h`. -/
+def domainHashWith (h : Bytes → Bytes) (tag body : Bytes) : Digest :=
+  ⟨h (tag ++ 0x00 :: body)⟩
+
+/-- Deterministic `variantId` under an arbitrary byte-string hash function `h`. -/
+def computeVariantIdWith (h : Bytes → Bytes) (domain : Domain) (writerTokenId : Digest)
+    (e : WalEntry) : Digest :=
+  domainHashWith h variantIdDomain
+    (Cbor.encode (.array [Format.Token.domainValue domain, .bytes writerTokenId.bytes,
+      entryValue e]))
+
 /-- Deterministic `variantId` derived from `(domain, writerTokenId, entry)` so
 re-applying the same entry from the same token always produces the exact same
 `variantId` while distinct realizations produce distinct `variantId`s. -/
 def computeVariantId (domain : Domain) (writerTokenId : Digest) (e : WalEntry) : Digest :=
-  domainHash variantIdDomain
-    (Cbor.encode (.array [Format.Token.domainValue domain, .bytes writerTokenId.bytes,
-      entryValue e]))
+  computeVariantIdWith Blake3.hash256 domain writerTokenId e
 
 /-- Effective attestation timestamp bounded by object-store `serverCreatedAt`:
 prevents a writer with a fast clock from setting `attestedAt = 2^64 - 1`. -/
@@ -249,51 +258,75 @@ def effectiveAttestedAt (e : WalEntry) (serverCreatedAt : Nat) : Nat :=
 
 /-! ## RFC 6962 Binary Merkle Tree -/
 
+/-- RFC 6962 leaf hash under an arbitrary byte-string hash function `h`. -/
+def merkleLeafHashWith (h : Bytes → Bytes) (e : WalEntry) : Digest :=
+  domainHashWith h merkleLeafDomain (0x00 :: Cbor.encode (entryValue e))
+
+/-- RFC 6962 internal node hash under an arbitrary byte-string hash function `h`. -/
+def merkleNodeHashWith (h : Bytes → Bytes) (left right : Digest) : Digest :=
+  domainHashWith h merkleLeafDomain (0x01 :: (left.bytes ++ right.bytes))
+
+/-- RFC 6962 empty-tree sentinel hash under an arbitrary byte-string hash function `h`. -/
+def merkleEmptyHashWith (h : Bytes → Bytes) : Digest :=
+  domainHashWith h merkleLeafDomain [0x02]
+
+/-- Combines adjacent pairs in one Merkle level under `h`. -/
+def merkleStepWith (h : Bytes → Bytes) : List Digest → List Digest
+  | [] => []
+  | [x] => [x]
+  | a :: b :: rest => merkleNodeHashWith h a b :: merkleStepWith h rest
+
+private theorem merkleStepWith_length_lt (h : Bytes → Bytes) :
+    ∀ (a b : Digest) (rest : List Digest),
+      (merkleStepWith h (a :: b :: rest)).length < (a :: b :: rest).length
+  | _, _, [] => by simp [merkleStepWith]
+  | _, _, [c] => by simp [merkleStepWith]
+  | _, _, c :: d :: tl => by
+    have ih := merkleStepWith_length_lt h c d tl
+    simp only [merkleStepWith, List.length_cons] at ih ⊢
+    omega
+
+/-- Reduces a list of digests pairwise up to the single binary Merkle root
+under `h` (`merkleEmptyHashWith h` when empty). -/
+def merkleReduceWith (h : Bytes → Bytes) : List Digest → Digest
+  | [] => merkleEmptyHashWith h
+  | [r] => r
+  | a :: b :: rest =>
+    have _ : (merkleStepWith h (a :: b :: rest)).length < (a :: b :: rest).length :=
+      merkleStepWith_length_lt h a b rest
+    merkleReduceWith h (merkleStepWith h (a :: b :: rest))
+termination_by xs => xs.length
+
+/-- Deterministic RFC 6962 binary Merkle root over `entries` under `h`. -/
+def merkleRootWith (h : Bytes → Bytes) (entries : List WalEntry) : Digest :=
+  merkleReduceWith h (entries.map (merkleLeafHashWith h))
+
 /-- RFC 6962 leaf hash: `BLAKE3(merkleLeafDomain || 0x00 || 0x00 || CBOR(entry))`. -/
 def merkleLeafHash (e : WalEntry) : Digest :=
-  domainHash merkleLeafDomain (0x00 :: Cbor.encode (entryValue e))
+  merkleLeafHashWith Blake3.hash256 e
 
 /-- RFC 6962 internal node hash: `BLAKE3(merkleLeafDomain || 0x00 || 0x01 || left || right)`. -/
 def merkleNodeHash (left right : Digest) : Digest :=
-  domainHash merkleLeafDomain (0x01 :: (left.bytes ++ right.bytes))
+  merkleNodeHashWith Blake3.hash256 left right
+
+/-- RFC 6962 empty-tree sentinel hash: `BLAKE3(merkleLeafDomain || 0x00 || 0x02)`. -/
+def merkleEmptyHash : Digest :=
+  merkleEmptyHashWith Blake3.hash256
 
 /-- Combines adjacent pairs in one Merkle level; an odd trailing node is
 promoted unchanged to the next level. -/
-def merkleStep : List Digest → List Digest
-  | [] => []
-  | [x] => [x]
-  | a :: b :: rest => merkleNodeHash a b :: merkleStep rest
-
-private theorem merkleStep_length_lt : ∀ (a b : Digest) (rest : List Digest),
-    (merkleStep (a :: b :: rest)).length < (a :: b :: rest).length
-  | _, _, [] => by simp [merkleStep]
-  | _, _, [c] => by simp [merkleStep]
-  | _, _, c :: d :: tl => by
-    have ih := merkleStep_length_lt c d tl
-    simp only [merkleStep, List.length_cons] at ih ⊢
-    omega
-
-/-- RFC 6962 empty-tree sentinel hash: `BLAKE3(merkleLeafDomain || 0x00 || 0x02)`.
-Domain-separated from leaves (`0x00`) and internal nodes (`0x01`) so `merkleRoot`
-is collision-free injective across all entry lists (including `[]`). -/
-def merkleEmptyHash : Digest :=
-  domainHash merkleLeafDomain [0x02]
+def merkleStep : List Digest → List Digest :=
+  merkleStepWith Blake3.hash256
 
 /-- Reduces a list of digests pairwise up to the single binary Merkle root
 (`merkleEmptyHash` when empty). -/
-def merkleReduce : List Digest → Digest
-  | [] => merkleEmptyHash
-  | [r] => r
-  | a :: b :: rest =>
-    have _ : (merkleStep (a :: b :: rest)).length < (a :: b :: rest).length :=
-      merkleStep_length_lt a b rest
-    merkleReduce (merkleStep (a :: b :: rest))
-termination_by xs => xs.length
+def merkleReduce : List Digest → Digest :=
+  merkleReduceWith Blake3.hash256
 
 /-- Deterministic RFC 6962 binary Merkle root over `entries` (`merkleEmptyHash`
 when empty). -/
 def merkleRoot (entries : List WalEntry) : Digest :=
-  merkleReduce (entries.map merkleLeafHash)
+  merkleRootWith Blake3.hash256 entries
 
 private inductive MerkleTree where
   | empty
@@ -305,14 +338,23 @@ private def MerkleTree.leaves : MerkleTree → List WalEntry
   | .leaf e => [e]
   | .node l r => l.leaves ++ r.leaves
 
-private def MerkleTree.hash : MerkleTree → Digest
-  | .empty => merkleEmptyHash
-  | .leaf e => merkleLeafHash e
-  | .node l r => merkleNodeHash l.hash r.hash
+private def MerkleTree.preimage (h : Bytes → Bytes) : MerkleTree → Bytes
+  | .empty => merkleLeafDomain ++ 0x00 :: [0x02]
+  | .leaf e => merkleLeafDomain ++ 0x00 :: 0x00 :: Cbor.encode (entryValue e)
+  | .node l r => merkleLeafDomain ++ 0x00 :: 0x01 :: ((h (l.preimage h)) ++ (h (r.preimage h)))
 
-private theorem MerkleTree.hash_length (t : MerkleTree) : t.hash.bytes.length = 32 := by
-  cases t <;> simp [MerkleTree.hash, merkleEmptyHash, merkleLeafHash, merkleNodeHash,
-    domainHash, Blake3.hash256_length]
+private def MerkleTree.hashWith (h : Bytes → Bytes) : MerkleTree → Digest
+  | .empty => merkleEmptyHashWith h
+  | .leaf e => merkleLeafHashWith h e
+  | .node l r => merkleNodeHashWith h (l.hashWith h) (r.hashWith h)
+
+private theorem MerkleTree.hashWith_eq (h : Bytes → Bytes) (t : MerkleTree) :
+    (t.hashWith h).bytes = h (t.preimage h) := by
+  induction t with
+  | empty => rfl
+  | leaf e => rfl
+  | node l r ihl ihr =>
+    simp only [MerkleTree.hashWith, merkleNodeHashWith, domainHashWith, MerkleTree.preimage, ihl, ihr]
 
 private def MerkleTree.wellFormed : MerkleTree → Prop
   | .empty => True
@@ -333,12 +375,13 @@ private theorem merkleStepTree_length_lt : ∀ (a b : MerkleTree) (rest : List M
     simp only [merkleStepTree, List.length_cons] at ih ⊢
     omega
 
-private theorem merkleStepTree_map_hash : ∀ (ts : List MerkleTree),
-    (merkleStepTree ts).map MerkleTree.hash = merkleStep (ts.map MerkleTree.hash)
+private theorem merkleStepTree_map_hashWith (h : Bytes → Bytes) : ∀ (ts : List MerkleTree),
+    (merkleStepTree ts).map (MerkleTree.hashWith h) = merkleStepWith h (ts.map (MerkleTree.hashWith h))
   | [] => rfl
   | [_] => rfl
   | a :: b :: rest => by
-    simp only [merkleStepTree, List.map_cons, merkleStep, MerkleTree.hash, merkleStepTree_map_hash rest]
+    simp only [merkleStepTree, List.map_cons, merkleStepWith, MerkleTree.hashWith,
+      merkleStepTree_map_hashWith h rest]
 
 private theorem merkleStepTree_leaves : ∀ (ts : List MerkleTree),
     (merkleStepTree ts).flatMap MerkleTree.leaves = ts.flatMap MerkleTree.leaves
@@ -369,17 +412,17 @@ private def merkleReduceTree : List MerkleTree → MerkleTree
     merkleReduceTree (merkleStepTree (a :: b :: rest))
 termination_by ts => ts.length
 
-private theorem merkleReduceTree_hash : ∀ (ts : List MerkleTree),
-    (merkleReduceTree ts).hash = merkleReduce (ts.map MerkleTree.hash)
-  | [] => by simp [merkleReduceTree, merkleReduce, MerkleTree.hash]
-  | [t] => by simp [merkleReduceTree, merkleReduce]
+private theorem merkleReduceTree_hashWith (h : Bytes → Bytes) : ∀ (ts : List MerkleTree),
+    (merkleReduceTree ts).hashWith h = merkleReduceWith h (ts.map (MerkleTree.hashWith h))
+  | [] => by simp [merkleReduceTree, merkleReduceWith, MerkleTree.hashWith]
+  | [t] => by simp [merkleReduceTree, merkleReduceWith]
   | a :: b :: rest => by
     have _ : (merkleStepTree (a :: b :: rest)).length < (a :: b :: rest).length :=
       merkleStepTree_length_lt a b rest
-    rw [merkleReduceTree, merkleReduceTree_hash (merkleStepTree (a :: b :: rest)),
-      merkleStepTree_map_hash]
+    rw [merkleReduceTree, merkleReduceTree_hashWith h (merkleStepTree (a :: b :: rest)),
+      merkleStepTree_map_hashWith h]
     simp only [List.map_cons]
-    rw [merkleReduce]
+    rw [merkleReduceWith]
 termination_by ts => ts.length
 
 private theorem merkleReduceTree_leaves : ∀ (ts : List MerkleTree),
@@ -419,81 +462,81 @@ private theorem entryValue_injective {a b : WalEntry} (h : entryValue a = entryV
   obtain ⟨rfl, rfl, rfl, rfl, rfl, _⟩ := h
   rfl
 
-private theorem merkleTree_hash_injective :
-    ∀ {t₁ t₂ : MerkleTree}, t₁.wellFormed → t₂.wellFormed → t₁.hash = t₂.hash →
-      t₁ = t₂ ∨ Blake3Collision
-  | .empty, .empty, _, _, _ => .inl rfl
-  | .empty, .leaf e, _, _, h => by
-    rcases Blake3.eq_or_collision (Digest.mk.inj h) with hPre | hColl
-    · obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
-      cases hBody
-    · exact .inr hColl
-  | .empty, .node l r, _, _, h => by
-    rcases Blake3.eq_or_collision (Digest.mk.inj h) with hPre | hColl
-    · obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
-      cases hBody
-    · exact .inr hColl
-  | .leaf e, .empty, _, _, h => by
-    rcases Blake3.eq_or_collision (Digest.mk.inj h) with hPre | hColl
-    · obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
-      cases hBody
-    · exact .inr hColl
-  | .leaf e₁, .leaf e₂, wf₁, wf₂, h => by
-    rcases Blake3.eq_or_collision (Digest.mk.inj h) with hPre | hColl
-    · obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
-      simp only [List.cons.injEq] at hBody
-      exact .inl (congrArg MerkleTree.leaf (entryValue_injective (Cbor.encode_injective wf₁ wf₂ hBody.2)))
-    · exact .inr hColl
-  | .leaf e, .node l r, _, _, h => by
-    rcases Blake3.eq_or_collision (Digest.mk.inj h) with hPre | hColl
-    · obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
-      cases hBody
-    · exact .inr hColl
-  | .node l r, .empty, _, _, h => by
-    rcases Blake3.eq_or_collision (Digest.mk.inj h) with hPre | hColl
-    · obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
-      cases hBody
-    · exact .inr hColl
-  | .node l r, .leaf e, _, _, h => by
-    rcases Blake3.eq_or_collision (Digest.mk.inj h) with hPre | hColl
-    · obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
-      cases hBody
-    · exact .inr hColl
-  | .node l₁ r₁, .node l₂ r₂, wf₁, wf₂, h => by
-    rcases Blake3.eq_or_collision (Digest.mk.inj h) with hPre | hColl
-    · obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
-      simp only [List.cons.injEq] at hBody
-      have hLen : l₁.hash.bytes.length = l₂.hash.bytes.length := by
-        rw [MerkleTree.hash_length, MerkleTree.hash_length]
-      have hSplit := List.append_inj hBody.2 hLen
-      have hL : l₁.hash = l₂.hash := by
-        cases hl₁ : l₁.hash; cases hl₂ : l₂.hash
-        rw [hl₁, hl₂] at hSplit; exact congrArg Digest.mk hSplit.1
-      have hR : r₁.hash = r₂.hash := by
-        cases hr₁ : r₁.hash; cases hr₂ : r₂.hash
-        rw [hr₁, hr₂] at hSplit; exact congrArg Digest.mk hSplit.2
-      rcases merkleTree_hash_injective wf₁.1 wf₂.1 hL with hEqL | hCollL
-      · rcases merkleTree_hash_injective wf₁.2 wf₂.2 hR with hEqR | hCollR
-        · exact .inl (by rw [hEqL, hEqR])
-        · exact .inr hCollR
-      · exact .inr hCollL
-    · exact .inr hColl
+private theorem merkleTree_hashWith_injective {h : Bytes → Bytes}
+    (inj : Blake3.HashInjective h)
+    (prefixFree : ∀ a b c d, h a ++ b = h c ++ d → h a = h c ∧ b = d) :
+    ∀ {t₁ t₂ : MerkleTree}, t₁.wellFormed → t₂.wellFormed → t₁.hashWith h = t₂.hashWith h →
+      t₁ = t₂
+  | .empty, .empty, _, _, _ => rfl
+  | .empty, .leaf e, _, _, eq => by
+    have hPre := inj (Digest.mk.inj eq)
+    obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
+    cases hBody
+  | .empty, .node l r, _, _, eq => by
+    have hPre := inj (Digest.mk.inj eq)
+    obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
+    cases hBody
+  | .leaf e, .empty, _, _, eq => by
+    have hPre := inj (Digest.mk.inj eq)
+    obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
+    cases hBody
+  | .leaf e₁, .leaf e₂, wf₁, wf₂, eq => by
+    have hPre := inj (Digest.mk.inj eq)
+    obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
+    simp only [List.cons.injEq] at hBody
+    exact congrArg MerkleTree.leaf (entryValue_injective (Cbor.encode_injective wf₁ wf₂ hBody.2))
+  | .leaf e, .node l r, _, _, eq => by
+    have hPre := inj (Digest.mk.inj eq)
+    obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
+    cases hBody
+  | .node l r, .empty, _, _, eq => by
+    have hPre := inj (Digest.mk.inj eq)
+    obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
+    cases hBody
+  | .node l r, .leaf e, _, _, eq => by
+    have hPre := inj (Digest.mk.inj eq)
+    obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
+    cases hBody
+  | .node l₁ r₁, .node l₂ r₂, wf₁, wf₂, eq => by
+    have hPre := inj (Digest.mk.inj eq)
+    obtain ⟨_, hBody⟩ := Ident.zero_terminated_injective merkleLeafDomain_no_zero merkleLeafDomain_no_zero hPre
+    simp only [List.cons.injEq] at hBody
+    have hCat := hBody.2
+    rw [MerkleTree.hashWith_eq h l₁, MerkleTree.hashWith_eq h r₁,
+        MerkleTree.hashWith_eq h l₂, MerkleTree.hashWith_eq h r₂] at hCat
+    obtain ⟨hLBytes, hRBytes⟩ := prefixFree _ _ _ _ hCat
+    have hL : l₁.hashWith h = l₂.hashWith h := by
+      cases hl₁ : l₁.hashWith h; cases hl₂ : l₂.hashWith h
+      have e₁ := MerkleTree.hashWith_eq h l₁; rw [hl₁] at e₁
+      have e₂ := MerkleTree.hashWith_eq h l₂; rw [hl₂] at e₂
+      exact congrArg Digest.mk (e₁.trans (hLBytes.trans e₂.symm))
+    have hR : r₁.hashWith h = r₂.hashWith h := by
+      cases hr₁ : r₁.hashWith h; cases hr₂ : r₂.hashWith h
+      have e₁ := MerkleTree.hashWith_eq h r₁; rw [hr₁] at e₁
+      have e₂ := MerkleTree.hashWith_eq h r₂; rw [hr₂] at e₂
+      exact congrArg Digest.mk (e₁.trans (hRBytes.trans e₂.symm))
+    rw [merkleTree_hashWith_injective inj prefixFree wf₁.1 wf₂.1 hL,
+        merkleTree_hashWith_injective inj prefixFree wf₁.2 wf₂.2 hR]
 
-/-- **Constructive Collision Extractor for `merkleRoot`:**
-Any two lists of CBOR-well-formed `WalEntry`s with equal `merkleRoot`
-(including empty vs. non-empty and odd vs. even lengths) are either strictly
-equal or constructively exhibit a `Blake3Collision`! -/
-theorem merkleRoot_injective {xs ys : List WalEntry}
+/-- **Injectivity of RFC 6962 Binary Merkle Roots (`merkleRootWith_injective`):**
+Under any injective, prefix-free hash function `h` (genuinely inhabited by
+`Blake3.selfDelimitingHash`), any two lists of CBOR-well-formed `WalEntry`s
+with equal `merkleRootWith h` (including empty vs. non-empty and odd vs. even
+lengths) are strictly equal! -/
+theorem merkleRootWith_injective {h : Bytes → Bytes}
+    (inj : Blake3.HashInjective h)
+    (prefixFree : ∀ a b c d, h a ++ b = h c ++ d → h a = h c ∧ b = d)
+    {xs ys : List WalEntry}
     (wxs : ∀ e ∈ xs, (entryValue e).wellFormed = true)
     (wys : ∀ e ∈ ys, (entryValue e).wellFormed = true)
-    (same : merkleRoot xs = merkleRoot ys) : xs = ys ∨ Blake3Collision := by
-  have hMapX : (xs.map MerkleTree.leaf).map MerkleTree.hash = xs.map merkleLeafHash := by
-    simp [List.map_map, Function.comp_def, MerkleTree.hash]
-  have hMapY : (ys.map MerkleTree.leaf).map MerkleTree.hash = ys.map merkleLeafHash := by
-    simp [List.map_map, Function.comp_def, MerkleTree.hash]
-  have hTreeHash : (merkleReduceTree (xs.map MerkleTree.leaf)).hash =
-      (merkleReduceTree (ys.map MerkleTree.leaf)).hash := by
-    rw [merkleReduceTree_hash, merkleReduceTree_hash, hMapX, hMapY]
+    (same : merkleRootWith h xs = merkleRootWith h ys) : xs = ys := by
+  have hMapX : (xs.map MerkleTree.leaf).map (MerkleTree.hashWith h) = xs.map (merkleLeafHashWith h) := by
+    simp [List.map_map, Function.comp_def, MerkleTree.hashWith]
+  have hMapY : (ys.map MerkleTree.leaf).map (MerkleTree.hashWith h) = ys.map (merkleLeafHashWith h) := by
+    simp [List.map_map, Function.comp_def, MerkleTree.hashWith]
+  have hTreeHash : (merkleReduceTree (xs.map MerkleTree.leaf)).hashWith h =
+      (merkleReduceTree (ys.map MerkleTree.leaf)).hashWith h := by
+    rw [merkleReduceTree_hashWith h, merkleReduceTree_hashWith h, hMapX, hMapY]
     exact same
   have hWfX : (merkleReduceTree (xs.map MerkleTree.leaf)).wellFormed :=
     merkleReduceTree_wf _ fun t ht => by
@@ -503,16 +546,25 @@ theorem merkleRoot_injective {xs ys : List WalEntry}
     merkleReduceTree_wf _ fun t ht => by
       obtain ⟨e, he, rfl⟩ := List.mem_map.mp ht
       exact wys e he
-  rcases merkleTree_hash_injective hWfX hWfY hTreeHash with hTreeEq | hColl
-  · have hLeaves := congrArg MerkleTree.leaves hTreeEq
-    rw [merkleReduceTree_leaves, merkleReduceTree_leaves] at hLeaves
-    have hFlat : ∀ zs : List WalEntry, (zs.map MerkleTree.leaf).flatMap MerkleTree.leaves = zs := by
-      intro zs; induction zs with
-      | nil => rfl
-      | cons z rest ih => simp [MerkleTree.leaves, ih]
-    rw [hFlat xs, hFlat ys] at hLeaves
-    exact .inl hLeaves
-  · exact .inr hColl
+  have hTreeEq := merkleTree_hashWith_injective inj prefixFree hWfX hWfY hTreeHash
+  have hLeaves := congrArg MerkleTree.leaves hTreeEq
+  rw [merkleReduceTree_leaves, merkleReduceTree_leaves] at hLeaves
+  have hFlat : ∀ zs : List WalEntry, (zs.map MerkleTree.leaf).flatMap MerkleTree.leaves = zs := by
+    intro zs; induction zs with
+    | nil => rfl
+    | cons z rest ih => simp [MerkleTree.leaves, ih]
+  rw [hFlat xs, hFlat ys] at hLeaves
+  exact hLeaves
+
+/-- Non-vacuity specialization of `merkleRootWith_injective` to
+`Blake3.selfDelimitingHash`. -/
+theorem merkleRootWith_selfDelimiting_injective {xs ys : List WalEntry}
+    (wxs : ∀ e ∈ xs, (entryValue e).wellFormed = true)
+    (wys : ∀ e ∈ ys, (entryValue e).wellFormed = true)
+    (same : merkleRootWith Blake3.selfDelimitingHash xs =
+      merkleRootWith Blake3.selfDelimitingHash ys) : xs = ys :=
+  merkleRootWith_injective Blake3.selfDelimitingHash_injective
+    Blake3.selfDelimitingHash_prefixFree wxs wys same
 
 /-! ## Canonical Unsigned Header Preimage vs. Segment Identity Hash -/
 
@@ -542,7 +594,7 @@ theorem deltaPackValue_of_readDeltaPack {v : Cbor.Value} {p : Digest × Bytes}
 /-- Canonical CBOR encoding of all unsigned fields of a `SegmentHeader`. -/
 def unsignedHeaderValue (h : SegmentHeader) : Cbor.Value :=
   .array [
-    .bytes h.storeId,
+    .bytes h.catalogId,
     Format.Token.domainValue h.domain,
     .bytes h.writerId,
     .uint h.seq,
@@ -558,7 +610,7 @@ def unsignedHeaderValue (h : SegmentHeader) : Cbor.Value :=
 /-- Whether two `SegmentHeader`s agree on every unsigned field (everything
 except `signature`). -/
 def SegmentHeader.sameUnsigned (a b : SegmentHeader) : Prop :=
-  a.storeId = b.storeId ∧
+  a.catalogId = b.catalogId ∧
     a.domain = b.domain ∧
     a.writerId = b.writerId ∧
     a.seq = b.seq ∧
@@ -726,7 +778,7 @@ def segmentHeaderLayout : Format.Layout SegmentHeader where
           .array deltaVs, tokV, merkleV, .bytes filt, .bytes signer],
         .bytes sig
       ] =>
-      if sid.length == storeIdBytes && validWriterName wid &&
+      if sid.length == catalogIdBytes && validWriterName wid &&
           decide (0 < seq) && decide (seq < Format.Keys.seqLimit) &&
           signer.length == 32 && sig.length == 64 then
         match Format.Token.domainOf domV, Format.readDigest prevV,
@@ -736,7 +788,7 @@ def segmentHeaderLayout : Format.Layout SegmentHeader where
           if deltaPacksDistinct deltas && Format.Token.wellFormed tok && tokV.wellFormed &&
               (Cbor.encode (Format.Token.tokenValue tok) == Cbor.encode tokV) then
             some {
-              storeId := sid
+              catalogId := sid
               domain := dom
               writerId := wid
               seq := seq
@@ -846,23 +898,23 @@ def withinBudget (budget : Budget) (seg : Segment) : Bool :=
         (entryValue e).wellFormed)
 
 /-- Pull-based cryptographic & budget validation of one `PulledSegment` against
-its expected 16-byte `expectedStoreId`, object-store key sequence `ps.keySeq`,
+its expected 16-byte `expectedCatalogId`, object-store key sequence `ps.keySeq`,
 and authoritative creation time `ps.serverCreatedAt`.
 
 Never trusts the storage layer or writer claims on write, binds
-`seg.header.storeId == expectedStoreId` (blocking cross-store replay after
+`seg.header.catalogId == expectedCatalogId` (blocking cross-store replay after
 bucket copy + `restore`), binds `ps.keySeq == seg.header.seq`, forbids wildcard
 writer IDs and pull-time-bricking `Caveat.epoch` caveats, and validates token
 expiry against `ps.serverCreatedAt` (NOT reader pull-time `now`). -/
 def validateSegment (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
-    (issuers : List Authz.Key) (budget : Budget) (expectedStoreId : Bytes) (domain : Domain)
+    (issuers : List Authz.Key) (budget : Budget) (expectedCatalogId : Bytes) (domain : Domain)
     (epochs : Domain → Path → Nat) (ps : PulledSegment) : Bool :=
   let seg := ps.segment
   withinBudget budget seg &&
     Format.Token.wellFormed seg.header.token &&
     (unsignedHeaderValue seg.header).wellFormed &&
-    (seg.header.storeId.length == storeIdBytes) &&
-    decide (seg.header.storeId = expectedStoreId) &&
+    (seg.header.catalogId.length == catalogIdBytes) &&
+    decide (seg.header.catalogId = expectedCatalogId) &&
     decide (seg.header.domain = domain) &&
     Format.Token.domainValid seg.header.domain &&
     Authz.validWriterId seg.header.writerId &&
@@ -886,7 +938,7 @@ instead of silently erasing unparseable or invalid segments. This allows
 `.corruptChain` (quarantining ONLY the offending writer) rather than
 misclassifying them as a missing-sequence `.gapDetected`! -/
 def pullWriterSlots (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
-    (issuers : List Authz.Key) (budget : Budget) (expectedStoreId : Bytes) (domain : Domain)
+    (issuers : List Authz.Key) (budget : Budget) (expectedCatalogId : Bytes) (domain : Domain)
     (writerId : Bytes) (epochs : Domain → Path → Nat) (raw : List ListedWalObject) :
     List PulledSlot :=
   raw.map fun item =>
@@ -894,7 +946,7 @@ def pullWriterSlots (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Schem
     | none => .corrupt item.keySeq
     | some ps =>
       if ps.keySeq == item.keySeq && ps.segment.header.writerId == writerId &&
-         validateSegment sigScheme authScheme issuers budget expectedStoreId domain epochs ps then
+         validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps then
         .valid ps
       else
         .corrupt item.keySeq
@@ -903,12 +955,12 @@ def pullWriterSlots (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Schem
 passed `validateSegment`. -/
 theorem pullWriterSlots_valid_sound {sigScheme : Format.Commit.Scheme}
     {authScheme : Authz.Scheme} {issuers : List Authz.Key} {budget : Budget}
-    {expectedStoreId : Bytes} {domain : Domain} {writerId : Bytes}
+    {expectedCatalogId : Bytes} {domain : Domain} {writerId : Bytes}
     {epochs : Domain → Path → Nat} {raw : List ListedWalObject} {ps : PulledSegment}
     (mem : PulledSlot.valid ps ∈ pullWriterSlots sigScheme authScheme issuers budget
-      expectedStoreId domain writerId epochs raw) :
+      expectedCatalogId domain writerId epochs raw) :
     ps.segment.header.writerId = writerId ∧
-      validateSegment sigScheme authScheme issuers budget expectedStoreId domain epochs ps = true := by
+      validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps = true := by
   simp only [pullWriterSlots, List.mem_map] at mem
   obtain ⟨item, _, hEq⟩ := mem
   cases hP : item.parsed with
@@ -924,10 +976,10 @@ theorem pullWriterSlots_valid_sound {sigScheme : Format.Commit.Scheme}
     · cases hEq
 
 /-- Pull-based reader filter for a single writer's inbox: filters strictly to
-`expectedStoreId` and `writerId`, checks `validateSegment`, and skips invalid
+`expectedCatalogId` and `writerId`, checks `validateSegment`, and skips invalid
 or malformed (`none`) segments fail-closed. -/
 def pullValidSegments (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
-    (issuers : List Authz.Key) (budget : Budget) (expectedStoreId : Bytes) (domain : Domain)
+    (issuers : List Authz.Key) (budget : Budget) (expectedCatalogId : Bytes) (domain : Domain)
     (writerId : Bytes) (epochs : Domain → Path → Nat) (raw : List (Option PulledSegment)) :
     List PulledSegment :=
   raw.filterMap fun item =>
@@ -935,7 +987,7 @@ def pullValidSegments (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Sch
     | none => none
     | some ps =>
       if ps.segment.header.writerId == writerId &&
-         validateSegment sigScheme authScheme issuers budget expectedStoreId domain epochs ps then
+         validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps then
         some ps
       else none
 
@@ -972,7 +1024,8 @@ theorem appendSegment_never_deletes (bucket : Store.Bucket Bytes Bytes) (domain 
       cases present
     · exact present
 
-/-- **Cryptographic Header Binding + Unforgeability:** Under `Ed25519Strict`:
+/-- **Cryptographic Header Binding + Unforgeability:** Under
+`Format.Commit.Scheme.Binding`:
 1. Any `ps` passing `validateSegment` has exact 32-byte signer, 64-byte
    signature, valid binary Merkle root, bounded `attestedAt`, and verified
    writer authorization at `ps.serverCreatedAt` on `some ["wal", writerId]`.
@@ -981,11 +1034,11 @@ theorem appendSegment_never_deletes (bucket : Store.Bucket Bytes Bytes) (domain 
    signature cryptographically binds `(domain, writerId, seq, prevWalHash,
    baseL1Epoch, deltaPacks, token, segmentMerkleRoot, filterSummary, signer)`. -/
 theorem validateSegment_binds_header {sigScheme : Format.Commit.Scheme}
-    (strict : sigScheme.Ed25519Strict) {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {budget : Budget} {expectedStoreId : Bytes} {domain : Domain} {epochs : Domain → Path → Nat}
+    (binding : sigScheme.Binding) {authScheme : Authz.Scheme} {issuers : List Authz.Key}
+    {budget : Budget} {expectedCatalogId : Bytes} {domain : Domain} {epochs : Domain → Path → Nat}
     {ps₁ ps₂ : PulledSegment}
-    (v₁ : validateSegment sigScheme authScheme issuers budget expectedStoreId domain epochs ps₁ = true)
-    (v₂ : validateSegment sigScheme authScheme issuers budget expectedStoreId domain epochs ps₂ = true)
+    (v₁ : validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps₁ = true)
+    (v₂ : validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps₂ = true)
     (sameSigner : ps₁.segment.header.signer = ps₂.segment.header.signer)
     (sameSig : ps₁.segment.header.signature = ps₂.segment.header.signature) :
     ps₁.segment.header.sameUnsigned ps₂.segment.header ∧
@@ -996,7 +1049,7 @@ theorem validateSegment_binds_header {sigScheme : Format.Commit.Scheme}
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hTokWf₁⟩, hHdrWf₁⟩, _⟩, _⟩, _⟩, hDomV₁⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, hSig₁⟩, hAuth₁⟩, hMerkle₁⟩ := v₁
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hTokWf₂⟩, hHdrWf₂⟩, _⟩, _⟩, _⟩, hDomV₂⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, hSig₂⟩, _⟩, _⟩ := v₂
   have hPreEq : segmentPreimage ps₁.segment.header = segmentPreimage ps₂.segment.header :=
-    strict.binding ps₁.segment.header.signer _ _ ps₁.segment.header.signature hSig₁
+    binding ps₁.segment.header.signer _ _ ps₁.segment.header.signature hSig₁
       (by rw [sameSigner, sameSig]; exact hSig₂)
   simp only [Format.Token.wellFormed, Bool.and_eq_true] at hTokWf₁ hTokWf₂
   have hSame := segmentPreimage_injective hHdrWf₁ hHdrWf₂ hDomV₁ hDomV₂ hTokWf₁.2 hTokWf₂.2 hPreEq
@@ -1004,25 +1057,25 @@ theorem validateSegment_binds_header {sigScheme : Format.Commit.Scheme}
   exact ⟨hSame, hMerkle₁, hSpec.2.2.2.2.2.2.1, hSpec.2.2.2.2.2.2.2⟩
 
 /-- Cross-store replay is rejected: a WAL segment signed for a different store
-`storeId ≠ expectedStoreId` (e.g., copied from another bucket before `restore`)
+`catalogId ≠ expectedCatalogId` (e.g., copied from another bucket before `restore`)
 always fails `validateSegment`. -/
 theorem cross_store_segment_rejected (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
-    (issuers : List Authz.Key) (budget : Budget) (expectedStoreId : Bytes) (domain : Domain)
+    (issuers : List Authz.Key) (budget : Budget) (expectedCatalogId : Bytes) (domain : Domain)
     (epochs : Domain → Path → Nat) (ps : PulledSegment)
-    (wrongStore : ps.segment.header.storeId ≠ expectedStoreId) :
-    validateSegment sigScheme authScheme issuers budget expectedStoreId domain epochs ps = false := by
+    (wrongStore : ps.segment.header.catalogId ≠ expectedCatalogId) :
+    validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps = false := by
   simp [validateSegment, decide_eq_false wrongStore]
 
 /-- Every segment emitted by `pullValidSegments` belongs to `writerId` and
 passed `validateSegment`. -/
 theorem invalid_segment_skipped {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme}
-    {issuers : List Authz.Key} {budget : Budget} {expectedStoreId : Bytes} {domain : Domain}
+    {issuers : List Authz.Key} {budget : Budget} {expectedCatalogId : Bytes} {domain : Domain}
     {writerId : Bytes} {epochs : Domain → Path → Nat} {raw : List (Option PulledSegment)}
     {ps : PulledSegment}
-    (mem : ps ∈ pullValidSegments sigScheme authScheme issuers budget expectedStoreId domain
+    (mem : ps ∈ pullValidSegments sigScheme authScheme issuers budget expectedCatalogId domain
       writerId epochs raw) :
     ps.segment.header.writerId = writerId ∧
-      validateSegment sigScheme authScheme issuers budget expectedStoreId domain epochs ps = true := by
+      validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps = true := by
   simp only [pullValidSegments, List.mem_filterMap] at mem
   obtain ⟨item, _, hSome⟩ := mem
   cases item with

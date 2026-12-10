@@ -79,7 +79,7 @@ structure Selector where
 /-- Evaluation environment for the label router. -/
 structure RouterEnv where
   /-- 16-byte store identity from `STORE`, blocking cross-store replay. -/
-  storeId : Bytes
+  catalogId : Bytes
   domain : Domain
   sigScheme : Format.Commit.Scheme
   authScheme : Authz.Scheme
@@ -215,7 +215,7 @@ def select (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
     (variants : List Variant) (sel : Selector) (ns key : Bytes) : Option Variant :=
   if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     none
-  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
       sel.freshness sel.localFloorSeq env.now snap ts then
     none
   else
@@ -237,7 +237,7 @@ three trust scopes canonically:
 - `origin.*` from `r.val.originClaims` (populated exclusively from issuer-signed
   root token claims via `Multimap.recordOfAttributed`),
 - `endorsed.*` from `deriveEndorsedLabels` over
-  `DigestTarget ⟨env.storeId, env.domain, ns, key, contentId, closureOf r⟩`,
+  `DigestTarget ⟨env.catalogId, env.domain, ns, key, contentId, closureOf r⟩`,
 - `local.*` from per-record reader policy `localLabels r`.
 Never trusts raw caller-supplied `Variant.labels`! -/
 def variantOfRecord (env : RouterEnv) (policies : List QuorumPolicy)
@@ -246,7 +246,7 @@ def variantOfRecord (env : RouterEnv) (policies : List QuorumPolicy)
     (r : Multimap.Record) : Variant :=
   let originLabs := r.val.originClaims.map fun kv => ScopedLabel.mk .origin kv.1 kv.2
   let target : DigestTarget :=
-    ⟨env.storeId, env.domain, r.rkey.ns, r.rkey.key, r.val.contentId, closureOf r⟩
+    ⟨env.catalogId, env.domain, r.rkey.ns, r.rkey.key, r.val.contentId, closureOf r⟩
   let endorsedLabs := deriveEndorsedLabels env.sigScheme env.now policies target endorsements
   let localLabs := (localLabels r).map fun kv => ScopedLabel.mk .localPolicy kv.1 kv.2
   { ns := r.rkey.ns
@@ -284,13 +284,13 @@ theorem writersDistinct_iff_nodup :
 
 private def collectValidatedWalEntriesWithQuarantineGo (sigScheme : Format.Commit.Scheme)
     (authScheme : Authz.Scheme) (issuers : List Authz.Key) (budget : Wal.Budget)
-    (expectedStoreId : Bytes) (domain : Domain) (epochs : Domain → Path → Nat)
+    (expectedCatalogId : Bytes) (domain : Domain) (epochs : Domain → Path → Nat)
     (manifest : Multimap.Manifest) (reloadedAfterGap : Bool) :
     List (Bytes × List Wal.ListedWalObject) → Option (List Wal.AttributedEntry × List Bytes)
   | [] => some ([], [])
   | (writer, rawObjs) :: rest =>
     let slots :=
-      Wal.pullWriterSlots sigScheme authScheme issuers budget expectedStoreId domain writer
+      Wal.pullWriterSlots sigScheme authScheme issuers budget expectedCatalogId domain writer
         epochs rawObjs
     match Wal.scanWriterSlots writer (manifest.watermarkOf writer) slots with
     | .gapDetected _ _ =>
@@ -298,7 +298,7 @@ private def collectValidatedWalEntriesWithQuarantineGo (sigScheme : Format.Commi
         -- Persistent gap after L1 reload: quarantine ONLY this writer and record
         -- it in the returned quarantine list for caller observability/metrics!
         match collectValidatedWalEntriesWithQuarantineGo sigScheme authScheme issuers budget
-            expectedStoreId domain epochs manifest reloadedAfterGap rest with
+            expectedCatalogId domain epochs manifest reloadedAfterGap rest with
         | none => none
         | some (entries, qs) => some (entries, writer :: qs)
       else
@@ -306,12 +306,12 @@ private def collectValidatedWalEntriesWithQuarantineGo (sigScheme : Format.Commi
         none
     | .corruptChain _ _ _ =>
       match collectValidatedWalEntriesWithQuarantineGo sigScheme authScheme issuers budget
-          expectedStoreId domain epochs manifest reloadedAfterGap rest with
+          expectedCatalogId domain epochs manifest reloadedAfterGap rest with
       | none => none
       | some (entries, qs) => some (entries, writer :: qs)
     | .ok entries _ =>
       match collectValidatedWalEntriesWithQuarantineGo sigScheme authScheme issuers budget
-          expectedStoreId domain epochs manifest reloadedAfterGap rest with
+          expectedCatalogId domain epochs manifest reloadedAfterGap rest with
       | none => none
       | some (more, qs) => some (entries ++ more, qs)
 
@@ -328,53 +328,53 @@ watermarks, returning BOTH the verified `AttributedEntry` list AND the explicit
   and records it in `quarantined`. -/
 def collectValidatedWalEntriesWithQuarantine (sigScheme : Format.Commit.Scheme)
     (authScheme : Authz.Scheme) (issuers : List Authz.Key) (budget : Wal.Budget)
-    (expectedStoreId : Bytes) (domain : Domain) (epochs : Domain → Path → Nat)
+    (expectedCatalogId : Bytes) (domain : Domain) (epochs : Domain → Path → Nat)
     (manifest : Multimap.Manifest)
     (pulledByWriter : List (Bytes × List Wal.ListedWalObject))
     (reloadedAfterGap : Bool := false) :
     Option (List Wal.AttributedEntry × List Bytes) :=
   if !writersDistinct pulledByWriter then none
   else collectValidatedWalEntriesWithQuarantineGo sigScheme authScheme issuers budget
-    expectedStoreId domain epochs manifest reloadedAfterGap pulledByWriter
+    expectedCatalogId domain epochs manifest reloadedAfterGap pulledByWriter
 
 private def collectValidatedWalEntriesGo (sigScheme : Format.Commit.Scheme)
     (authScheme : Authz.Scheme) (issuers : List Authz.Key) (budget : Wal.Budget)
-    (expectedStoreId : Bytes) (domain : Domain) (epochs : Domain → Path → Nat)
+    (expectedCatalogId : Bytes) (domain : Domain) (epochs : Domain → Path → Nat)
     (manifest : Multimap.Manifest) (reloadedAfterGap : Bool) :
     List (Bytes × List Wal.ListedWalObject) → Option (List Wal.AttributedEntry)
   | [] => some []
   | (writer, rawObjs) :: rest =>
     let slots :=
-      Wal.pullWriterSlots sigScheme authScheme issuers budget expectedStoreId domain writer
+      Wal.pullWriterSlots sigScheme authScheme issuers budget expectedCatalogId domain writer
         epochs rawObjs
     match Wal.scanWriterSlots writer (manifest.watermarkOf writer) slots with
     | .gapDetected _ _ =>
       if reloadedAfterGap then
         -- Persistent gap after L1 reload: quarantine ONLY this writer so a
         -- single low-privilege gap-skipping writer can NEVER DoS the domain!
-        collectValidatedWalEntriesGo sigScheme authScheme issuers budget expectedStoreId domain
+        collectValidatedWalEntriesGo sigScheme authScheme issuers budget expectedCatalogId domain
           epochs manifest reloadedAfterGap rest
       else
         -- First-pass transient gap: fail closed once so the caller reloads L1.
         none
     | .corruptChain _ _ _ =>
-      collectValidatedWalEntriesGo sigScheme authScheme issuers budget expectedStoreId domain
+      collectValidatedWalEntriesGo sigScheme authScheme issuers budget expectedCatalogId domain
         epochs manifest reloadedAfterGap rest
     | .ok entries _ =>
-      match collectValidatedWalEntriesGo sigScheme authScheme issuers budget expectedStoreId domain
+      match collectValidatedWalEntriesGo sigScheme authScheme issuers budget expectedCatalogId domain
           epochs manifest reloadedAfterGap rest with
       | none => none
       | some more => some (entries ++ more)
 
 private theorem collectValidatedWalEntriesWithQuarantineGo_fst (sigScheme : Format.Commit.Scheme)
     (authScheme : Authz.Scheme) (issuers : List Authz.Key) (budget : Wal.Budget)
-    (expectedStoreId : Bytes) (domain : Domain) (epochs : Domain → Path → Nat)
+    (expectedCatalogId : Bytes) (domain : Domain) (epochs : Domain → Path → Nat)
     (manifest : Multimap.Manifest) (reloadedAfterGap : Bool)
     (pulled : List (Bytes × List Wal.ListedWalObject)) :
     (collectValidatedWalEntriesWithQuarantineGo sigScheme authScheme issuers budget
-      expectedStoreId domain epochs manifest reloadedAfterGap pulled).map Prod.fst =
+      expectedCatalogId domain epochs manifest reloadedAfterGap pulled).map Prod.fst =
     collectValidatedWalEntriesGo sigScheme authScheme issuers budget
-      expectedStoreId domain epochs manifest reloadedAfterGap pulled := by
+      expectedCatalogId domain epochs manifest reloadedAfterGap pulled := by
   induction pulled with
   | nil => rfl
   | cons hd tl ih =>
@@ -383,14 +383,14 @@ private theorem collectValidatedWalEntriesWithQuarantineGo_fst (sigScheme : Form
     split
     · split
       · cases hRec : collectValidatedWalEntriesWithQuarantineGo sigScheme authScheme issuers budget
-            expectedStoreId domain epochs manifest reloadedAfterGap tl <;>
+            expectedCatalogId domain epochs manifest reloadedAfterGap tl <;>
           simp [← ih, hRec]
       · rfl
     · cases hRec : collectValidatedWalEntriesWithQuarantineGo sigScheme authScheme issuers budget
-          expectedStoreId domain epochs manifest reloadedAfterGap tl <;>
+          expectedCatalogId domain epochs manifest reloadedAfterGap tl <;>
         simp [← ih, hRec]
     · cases hRec : collectValidatedWalEntriesWithQuarantineGo sigScheme authScheme issuers budget
-          expectedStoreId domain epochs manifest reloadedAfterGap tl <;>
+          expectedCatalogId domain epochs manifest reloadedAfterGap tl <;>
         simp [← ih, hRec]
 
 /-- Pulls, validates, and scans per-writer L0 WAL slots above `manifest`'s
@@ -400,7 +400,7 @@ watermarks (preserving corrupt-slot presence via `Wal.pullWriterSlots` +
   (`!writersDistinct pulledByWriter`), preventing split-entry equivocation
   bypasses!
 - `.ok entries`: collects verified `AttributedEntry`s (strictly matching
-  `(expectedStoreId, domain)`).
+  `(expectedCatalogId, domain)`).
 - `.corruptChain _ _ _` (including corrupt bytes at `wm.seq + 1`, corrupt bytes
   at `wm.seq`, and equivocation at `wm.seq`): quarantines ONLY that offending
   writer immediately without blocking honest writers or triggering an L1 reload
@@ -410,27 +410,27 @@ watermarks (preserving corrupt-slot presence via `Wal.pullWriterSlots` +
   ONLY the persistently gapped writer so a single bad writer can NEVER DoS the
   domain! -/
 def collectValidatedWalEntries (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
-    (issuers : List Authz.Key) (budget : Wal.Budget) (expectedStoreId : Bytes) (domain : Domain)
+    (issuers : List Authz.Key) (budget : Wal.Budget) (expectedCatalogId : Bytes) (domain : Domain)
     (epochs : Domain → Path → Nat) (manifest : Multimap.Manifest)
     (pulledByWriter : List (Bytes × List Wal.ListedWalObject))
     (reloadedAfterGap : Bool := false) :
     Option (List Wal.AttributedEntry) :=
   if !writersDistinct pulledByWriter then none
-  else collectValidatedWalEntriesGo sigScheme authScheme issuers budget expectedStoreId domain
+  else collectValidatedWalEntriesGo sigScheme authScheme issuers budget expectedCatalogId domain
     epochs manifest reloadedAfterGap pulledByWriter
 
 /-- `collectValidatedWalEntries` agrees entry-for-entry with the first component
 of `collectValidatedWalEntriesWithQuarantine`. -/
 theorem collectValidatedWalEntries_eq_fst (sigScheme : Format.Commit.Scheme)
     (authScheme : Authz.Scheme) (issuers : List Authz.Key) (budget : Wal.Budget)
-    (expectedStoreId : Bytes) (domain : Domain) (epochs : Domain → Path → Nat)
+    (expectedCatalogId : Bytes) (domain : Domain) (epochs : Domain → Path → Nat)
     (manifest : Multimap.Manifest)
     (pulledByWriter : List (Bytes × List Wal.ListedWalObject))
     (reloadedAfterGap : Bool := false) :
     (collectValidatedWalEntriesWithQuarantine sigScheme authScheme issuers budget
-      expectedStoreId domain epochs manifest pulledByWriter reloadedAfterGap).map Prod.fst =
+      expectedCatalogId domain epochs manifest pulledByWriter reloadedAfterGap).map Prod.fst =
     collectValidatedWalEntries sigScheme authScheme issuers budget
-      expectedStoreId domain epochs manifest pulledByWriter reloadedAfterGap := by
+      expectedCatalogId domain epochs manifest pulledByWriter reloadedAfterGap := by
   unfold collectValidatedWalEntriesWithQuarantine collectValidatedWalEntries
   split
   · rfl
@@ -460,8 +460,8 @@ def selectorAdmittedByToken (token : Authz.Token) (sel : Selector) : Bool :=
 3. Enforces `selectorAdmittedByToken token sel` (every `Caveat.provenance`
    narrows every permitted tier without counting `requiredLocal`!),
 4. Enforces `freshnessPolicyAllowed env.minFreshness sel.freshness`,
-5. Verifies `manifest.wellFormed`, `manifest.storeId = env.storeId`,
-   `manifest.domain = env.domain`, `snap.storeId = env.storeId`,
+5. Verifies `manifest.wellFormed`, `manifest.catalogId = env.catalogId`,
+   `manifest.domain = env.domain`, `snap.catalogId = env.catalogId`,
    `snap.domain = env.domain`, `snap.manifestSeq = manifest.seq`,
    `snap.catalogRoot = manifest.treeRoot`, `snap.recallRoot = manifest.recallRoot`,
    `snap.manifestHash = Multimap.manifestHash manifest`,
@@ -499,9 +499,9 @@ def authorizedSelect (hash : Hash) (env : RouterEnv)
   else if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     none
   else if !manifest.wellFormed ||
-          manifest.storeId != env.storeId ||
+          manifest.catalogId != env.catalogId ||
           manifest.domain != env.domain ||
-          snap.storeId != env.storeId ||
+          snap.catalogId != env.catalogId ||
           snap.domain != env.domain ||
           snap.manifestSeq != manifest.seq ||
           snap.catalogRoot != manifest.treeRoot ||
@@ -513,7 +513,7 @@ def authorizedSelect (hash : Hash) (env : RouterEnv)
     none
   else
     match collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-        budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+        budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
     | none => none
     | some l0Entries =>
       let overlaid := Multimap.overlayAttributed hash env.authScheme l1 l0Entries
@@ -748,7 +748,7 @@ theorem freshness_downgrade_blocked {env : RouterEnv} {maxAllowed : Nat}
 /-- **Freshness Enforcement:** If `checkFreshness` fails, `select` returns `none`. -/
 theorem select_respects_freshness {env : RouterEnv} {snap : Snapshot} {ts : Option Timestamp}
     {variants : List Variant} {sel : Selector} {ns key : Bytes}
-    (stale : checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+    (stale : checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
       sel.freshness sel.localFloorSeq env.now snap ts = false) :
     select env snap ts variants sel ns key = none := by
   unfold select
@@ -763,7 +763,7 @@ theorem deny_overrides_all_positive {env : RouterEnv} {snap : Snapshot} {ts : Op
     {variants : List Variant} {sel : Selector} {ns key : Bytes} {v : Variant}
     (picked : select env snap ts variants sel ns key = some v) :
     freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
-      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts = true ∧
       isRecalled snap.recalls v = false ∧ v ∈ variants ∧ v.ns = ns ∧ v.key = key ∧
       ∃ t ∈ sortTiersDesc sel.tiers, v.satisfiesTier sel.requiredLocal t = true := by
@@ -926,16 +926,16 @@ theorem provenance_caveat_monotone (token : Authz.Token) (block : Authz.Block)
 
 private theorem collectValidatedWalEntriesGo_none_of_gap {sigScheme : Format.Commit.Scheme}
     {authScheme : Authz.Scheme} {issuers : List Authz.Key} {budget : Wal.Budget}
-    {expectedStoreId : Bytes} {domain : Domain} {epochs : Domain → Path → Nat}
+    {expectedCatalogId : Bytes} {domain : Domain} {epochs : Domain → Path → Nat}
     {manifest : Multimap.Manifest}
     {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
     {writer : Bytes} {rawObjs : List Wal.ListedWalObject} {wGap : Bytes} {exp : Nat}
     (mem : (writer, rawObjs) ∈ pulledByWriter)
     (gap : Wal.scanWriterSlots writer (manifest.watermarkOf writer)
-      (Wal.pullWriterSlots sigScheme authScheme issuers budget expectedStoreId domain writer
+      (Wal.pullWriterSlots sigScheme authScheme issuers budget expectedCatalogId domain writer
         epochs rawObjs) =
       .gapDetected wGap exp) :
-    collectValidatedWalEntriesGo sigScheme authScheme issuers budget expectedStoreId domain epochs
+    collectValidatedWalEntriesGo sigScheme authScheme issuers budget expectedCatalogId domain epochs
       manifest false pulledByWriter = none := by
   induction pulledByWriter with
   | nil => cases mem
@@ -946,7 +946,7 @@ private theorem collectValidatedWalEntriesGo_none_of_gap {sigScheme : Format.Com
       have hRest := ih hTl
       dsimp only
       cases Wal.scanWriterSlots hd.1 (manifest.watermarkOf hd.1)
-          (Wal.pullWriterSlots sigScheme authScheme issuers budget expectedStoreId domain hd.1
+          (Wal.pullWriterSlots sigScheme authScheme issuers budget expectedCatalogId domain hd.1
             epochs hd.2) with
       | gapDetected _ _ => rfl
       | corruptChain _ _ _ => exact hRest
@@ -954,16 +954,16 @@ private theorem collectValidatedWalEntriesGo_none_of_gap {sigScheme : Format.Com
 
 private theorem collectValidatedWalEntries_none_of_gap {sigScheme : Format.Commit.Scheme}
     {authScheme : Authz.Scheme} {issuers : List Authz.Key} {budget : Wal.Budget}
-    {expectedStoreId : Bytes} {domain : Domain} {epochs : Domain → Path → Nat}
+    {expectedCatalogId : Bytes} {domain : Domain} {epochs : Domain → Path → Nat}
     {manifest : Multimap.Manifest}
     {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
     {writer : Bytes} {rawObjs : List Wal.ListedWalObject} {wGap : Bytes} {exp : Nat}
     (mem : (writer, rawObjs) ∈ pulledByWriter)
     (gap : Wal.scanWriterSlots writer (manifest.watermarkOf writer)
-      (Wal.pullWriterSlots sigScheme authScheme issuers budget expectedStoreId domain writer
+      (Wal.pullWriterSlots sigScheme authScheme issuers budget expectedCatalogId domain writer
         epochs rawObjs) =
       .gapDetected wGap exp) :
-    collectValidatedWalEntries sigScheme authScheme issuers budget expectedStoreId domain epochs
+    collectValidatedWalEntries sigScheme authScheme issuers budget expectedCatalogId domain epochs
       manifest pulledByWriter false = none := by
   unfold collectValidatedWalEntries
   split
@@ -1019,7 +1019,7 @@ theorem authorizedSelect_gap_fails_closed {hash : Hash} {env : RouterEnv}
     {writer : Bytes} {rawObjs : List Wal.ListedWalObject} {wGap : Bytes} {exp : Nat}
     (mem : (writer, rawObjs) ∈ pulledByWriter)
     (gap : Wal.scanWriterSlots writer (manifest.watermarkOf writer)
-      (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.storeId env.domain
+      (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.catalogId env.domain
         writer env.epochs rawObjs) =
       .gapDetected wGap exp) :
     authorizedSelect hash env token possession manifest l1 budget pulledByWriter
@@ -1056,22 +1056,22 @@ private theorem writersDistinct_insert_fresh {left right : List (Bytes × List W
 
 private theorem collectValidatedWalEntriesGo_insert_bad (sigScheme : Format.Commit.Scheme)
     (authScheme : Authz.Scheme) (issuers : List Authz.Key) (budget : Wal.Budget)
-    (expectedStoreId : Bytes) (domain : Domain) (epochs : Domain → Path → Nat)
+    (expectedCatalogId : Bytes) (domain : Domain) (epochs : Domain → Path → Nat)
     (manifest : Multimap.Manifest) (reloadedAfterGap : Bool)
     (left right : List (Bytes × List Wal.ListedWalObject))
     (badWriter : Bytes) (badObjs : List Wal.ListedWalObject)
     (hQuarantined :
       (∃ seq reason,
         Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
-          (Wal.pullWriterSlots sigScheme authScheme issuers budget expectedStoreId domain
+          (Wal.pullWriterSlots sigScheme authScheme issuers budget expectedCatalogId domain
             badWriter epochs badObjs) = .corruptChain badWriter seq reason) ∨
       (reloadedAfterGap = true ∧ ∃ expected,
         Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
-          (Wal.pullWriterSlots sigScheme authScheme issuers budget expectedStoreId domain
+          (Wal.pullWriterSlots sigScheme authScheme issuers budget expectedCatalogId domain
             badWriter epochs badObjs) = .gapDetected badWriter expected)) :
-    collectValidatedWalEntriesGo sigScheme authScheme issuers budget expectedStoreId domain
+    collectValidatedWalEntriesGo sigScheme authScheme issuers budget expectedCatalogId domain
       epochs manifest reloadedAfterGap (left ++ (badWriter, badObjs) :: right) =
-    collectValidatedWalEntriesGo sigScheme authScheme issuers budget expectedStoreId domain
+    collectValidatedWalEntriesGo sigScheme authScheme issuers budget expectedCatalogId domain
       epochs manifest reloadedAfterGap (left ++ right) := by
   induction left with
   | nil =>
@@ -1096,7 +1096,7 @@ unchanged when `badWriter` produces `.corruptChain` (for any `reloadedAfterGap`)
 or `.gapDetected` (when `reloadedAfterGap = true`). -/
 theorem collectValidatedWalEntries_insert_bad (sigScheme : Format.Commit.Scheme)
     (authScheme : Authz.Scheme) (issuers : List Authz.Key) (budget : Wal.Budget)
-    (expectedStoreId : Bytes) (domain : Domain) (epochs : Domain → Path → Nat)
+    (expectedCatalogId : Bytes) (domain : Domain) (epochs : Domain → Path → Nat)
     (manifest : Multimap.Manifest) (reloadedAfterGap : Bool)
     (left right : List (Bytes × List Wal.ListedWalObject))
     (badWriter : Bytes) (badObjs : List Wal.ListedWalObject)
@@ -1104,22 +1104,22 @@ theorem collectValidatedWalEntries_insert_bad (sigScheme : Format.Commit.Scheme)
     (hQuarantined :
       (∃ seq reason,
         Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
-          (Wal.pullWriterSlots sigScheme authScheme issuers budget expectedStoreId domain
+          (Wal.pullWriterSlots sigScheme authScheme issuers budget expectedCatalogId domain
             badWriter epochs badObjs) = .corruptChain badWriter seq reason) ∨
       (reloadedAfterGap = true ∧ ∃ expected,
         Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
-          (Wal.pullWriterSlots sigScheme authScheme issuers budget expectedStoreId domain
+          (Wal.pullWriterSlots sigScheme authScheme issuers budget expectedCatalogId domain
             badWriter epochs badObjs) = .gapDetected badWriter expected)) :
-    collectValidatedWalEntries sigScheme authScheme issuers budget expectedStoreId domain
+    collectValidatedWalEntries sigScheme authScheme issuers budget expectedCatalogId domain
       epochs manifest (left ++ (badWriter, badObjs) :: right) reloadedAfterGap =
-    collectValidatedWalEntries sigScheme authScheme issuers budget expectedStoreId domain
+    collectValidatedWalEntries sigScheme authScheme issuers budget expectedCatalogId domain
       epochs manifest (left ++ right) reloadedAfterGap := by
   unfold collectValidatedWalEntries
   rw [writersDistinct_insert_fresh hFresh]
   split
   · rfl
   · exact collectValidatedWalEntriesGo_insert_bad sigScheme authScheme issuers budget
-      expectedStoreId domain epochs manifest reloadedAfterGap left right badWriter badObjs
+      expectedCatalogId domain epochs manifest reloadedAfterGap left right badWriter badObjs
       hQuarantined
 
 /-- **Single Bad Writer Cannot DoS Domain (Arbitrary List Position):**
@@ -1147,7 +1147,7 @@ theorem single_bad_writer_cannot_dos_domain {hash : Hash} {env : RouterEnv}
     (hFreshWriter : badWriter ∉ (left ++ right).map Prod.fst) :
     (∀ seq reason,
       Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
-        (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.storeId env.domain
+        (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.catalogId env.domain
           badWriter env.epochs badObjs) = .corruptChain badWriter seq reason →
       ∀ reloaded : Bool,
         authorizedSelect hash env token possession manifest l1 budget
@@ -1158,7 +1158,7 @@ theorem single_bad_writer_cannot_dos_domain {hash : Hash} {env : RouterEnv}
           closureOf sel ns key reloaded) ∧
     (∀ expected,
       Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
-        (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.storeId env.domain
+        (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.catalogId env.domain
           badWriter env.epochs badObjs) = .gapDetected badWriter expected →
       authorizedSelect hash env token possession manifest l1 budget
         (left ++ (badWriter, badObjs) :: right) snap ts policies localLabels endorsements
@@ -1170,12 +1170,12 @@ theorem single_bad_writer_cannot_dos_domain {hash : Hash} {env : RouterEnv}
   · intro seq reason hCorrupt reloaded
     unfold authorizedSelect
     rw [collectValidatedWalEntries_insert_bad env.sigScheme env.authScheme env.issuers budget
-      env.storeId env.domain env.epochs manifest reloaded left right badWriter badObjs
+      env.catalogId env.domain env.epochs manifest reloaded left right badWriter badObjs
       hFreshWriter (.inl ⟨seq, reason, hCorrupt⟩)]
   · intro expected hGap
     unfold authorizedSelect
     rw [collectValidatedWalEntries_insert_bad env.sigScheme env.authScheme env.issuers budget
-      env.storeId env.domain env.epochs manifest true left right badWriter badObjs
+      env.catalogId env.domain env.epochs manifest true left right badWriter badObjs
       hFreshWriter (.inr ⟨rfl, expected, hGap⟩)]
 
 /-- **End-to-End `authorizedSelect` Soundness Theorem:**
@@ -1184,7 +1184,7 @@ Every variant returned by `authorizedSelect` is guaranteed to satisfy:
 2. `Authz.authorize` for `(env.domain, some ["catalog", ns], .read)` under `issuers`,
 3. `selectorAdmittedByToken token sel` (without counting `requiredLocal`),
 4. `freshnessPolicyAllowed env.minFreshness sel.freshness` AND `checkFreshness`,
-5. full `Manifest` ↔ `Snapshot` ↔ `l1` ↔ `env.storeId` binding,
+5. full `Manifest` ↔ `Snapshot` ↔ `l1` ↔ `env.catalogId` binding,
 6. `(pulledByWriter.map Prod.fst).Nodup` (no split-entry writer equivocation),
 7. `isRecalled snap.recalls v = false`, and
 8. satisfaction of a permitted tier in `sortTiersDesc sel.tiers`! -/
@@ -1208,12 +1208,12 @@ theorem authorizedSelect_sound {hash : Hash} {env : RouterEnv}
         ⟨env.domain, some (catalogRefPath ns), .read⟩ possession = true ∧
       selectorAdmittedByToken token sel = true ∧
       freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
-      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts = true ∧
       manifest.wellFormed = true ∧
-      manifest.storeId = env.storeId ∧
+      manifest.catalogId = env.catalogId ∧
       manifest.domain = env.domain ∧
-      snap.storeId = env.storeId ∧
+      snap.catalogId = env.catalogId ∧
       snap.domain = env.domain ∧
       snap.manifestSeq = manifest.seq ∧
       snap.catalogRoot = manifest.treeRoot ∧
@@ -1242,7 +1242,7 @@ theorem authorizedSelect_sound {hash : Hash} {env : RouterEnv}
           · cases picked
           · rename_i hBind
             cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-                budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+                budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
             | none => rw [hWal] at picked; cases picked
             | some l0Entries =>
               have hDistinct : (pulledByWriter.map Prod.fst).Nodup := by
@@ -1321,7 +1321,7 @@ theorem authorizedSelect_request_valid {hash : Hash} {env : RouterEnv}
               rw [← hDomEq]
               unfold Multimap.Manifest.wellFormed at hManWf
               simp only [Bool.and_eq_true] at hManWf
-              exact hManWf.1.1.1.1.1.1.1.1.1.2
+              exact hManWf.1.1.1.1.1.1.1.1.1.1.1.2
             simp [Format.Token.requestValid, hDom, catalogRefPath_valid hNs]
 
 /-! ## Hotcache-Accelerated Authorized Selection & Observational Equivalence -/
@@ -1358,9 +1358,9 @@ def hotcacheAuthorizedSelect (hash : Hash) (env : RouterEnv)
   else if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     none
   else if !manifest.wellFormed ||
-          manifest.storeId != env.storeId ||
+          manifest.catalogId != env.catalogId ||
           manifest.domain != env.domain ||
-          snap.storeId != env.storeId ||
+          snap.catalogId != env.catalogId ||
           snap.domain != env.domain ||
           snap.manifestSeq != manifest.seq ||
           snap.catalogRoot != manifest.treeRoot ||
@@ -1371,7 +1371,7 @@ def hotcacheAuthorizedSelect (hash : Hash) (env : RouterEnv)
   else
     match Multimap.hotcacheLookup manifest hc fetchShard ns key,
         collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-          budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+          budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
     | some l1KeyRecs, some l0Entries =>
       let l0KeyRecs := Multimap.normalize
         ((l0Entries.filter fun ae => ae.entry.ns == ns && ae.entry.key == key).map
@@ -1421,7 +1421,7 @@ theorem hotcacheAuthorizedSelect_request_valid {hash : Hash} {env : RouterEnv}
               rw [← hDomEq]
               unfold Multimap.Manifest.wellFormed at hManWf
               simp only [Bool.and_eq_true] at hManWf
-              exact hManWf.1.1.1.1.1.1.1.1.1.2
+              exact hManWf.1.1.1.1.1.1.1.1.1.1.1.2
             simp [Format.Token.requestValid, hDom, catalogRefPath_valid hNs]
 
 /-- **Forged Hotcache Fail-Closed:** If `hotcacheDigest hc ≠ manifest.hotcacheHash`,
@@ -1539,7 +1539,7 @@ theorem hotcacheAuthorizedSelect_equiv (hash : Hash) (env : RouterEnv)
           · rfl
           · rw [hLookup]
             cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-                budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+                budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
             | none => rfl
             | some l0Entries =>
               dsimp only

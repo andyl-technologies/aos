@@ -443,7 +443,7 @@ def selectActionResultWithVariants (env : RouterEnv) (snap : Snapshot) (ts : Opt
     (action : BlobDigest) : Option Bytes :=
   if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     none
-  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
       sel.freshness sel.localFloorSeq env.now snap ts then
     none
   else
@@ -500,7 +500,7 @@ Composes full token wire well-formedness (`Format.Token.wellFormed` +
 `withinLimits`), `Authz.authorize` on `some ["catalog", "reapi-ac"]` (never
 `ref = none`), `selectorAdmittedByToken`, `freshnessPolicyAllowed`, full
 `Manifest` ↔ `Snapshot` ↔ `Multimap.multimapRoot l1` binding (including
-`storeId` equality), `collectValidatedWalEntries`, `Multimap.overlayAttributed`,
+`catalogId` equality), `collectValidatedWalEntries`, `Multimap.overlayAttributed`,
 and `variantOfRecord` (with per-record `localLabels`) with
 `selectActionResultTransitiveWithVariants` (enforcing recall barriers over
 unfiltered overlaid variants before `decodeAction` / `ActionBindingValid`)! -/
@@ -530,9 +530,9 @@ def authorizedSelectActionResultTransitive (hash : Hash) (env : RouterEnv)
   else if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     none
   else if !manifest.wellFormed ||
-          manifest.storeId != env.storeId ||
+          manifest.catalogId != env.catalogId ||
           manifest.domain != env.domain ||
-          snap.storeId != env.storeId ||
+          snap.catalogId != env.catalogId ||
           snap.domain != env.domain ||
           snap.manifestSeq != manifest.seq ||
           snap.catalogRoot != manifest.treeRoot ||
@@ -544,7 +544,7 @@ def authorizedSelectActionResultTransitive (hash : Hash) (env : RouterEnv)
     none
   else
     match collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-        budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+        budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
     | none => none
     | some l0Entries =>
       let overlaid := Multimap.overlayAttributed hash env.authScheme l1 l0Entries
@@ -625,7 +625,7 @@ theorem getActionResultWithVariants_complete {env : RouterEnv} {snap : Snapshot}
     (sound : Reapi.Sound cas) {action : BlobDigest} {resultBytes : Bytes}
     (found : selectActionResultWithVariants env snap ts allVariants bindings sel outputs cas action =
       some resultBytes) :
-    checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+    checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts = true ∧
       (∃ b ∈ bindings, b.resultBytes = resultBytes ∧
         ActionBindingValid action b = true ∧
@@ -680,7 +680,7 @@ theorem getActionResult_complete {env : RouterEnv} {snap : Snapshot} {ts : Optio
     {outputs : Bytes → Option (List BlobDigest)} {cas : Reapi.Store} (sound : Reapi.Sound cas)
     {action : BlobDigest} {resultBytes : Bytes}
     (found : selectActionResult env snap ts bindings sel outputs cas action = some resultBytes) :
-    checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+    checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts = true ∧
       (∃ b ∈ bindings, b.resultBytes = resultBytes ∧
         ActionBindingValid action b = true ∧
@@ -701,7 +701,7 @@ theorem getActionResultTransitiveWithVariants_complete {env : RouterEnv} {snap :
     {action : BlobDigest} {resultBytes : Bytes}
     (found : selectActionResultTransitiveWithVariants env snap ts allVariants bindings sel
       direct parseDir depth cas action = some resultBytes) :
-    checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+    checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts = true ∧
       (∃ b ∈ bindings, b.resultBytes = resultBytes ∧
         ActionBindingValid action b = true ∧
@@ -754,7 +754,7 @@ theorem getActionResult_transitive_complete {env : RouterEnv} {snap : Snapshot}
     {action : BlobDigest} {resultBytes : Bytes}
     (found : selectActionResultTransitive env snap ts bindings sel direct parseDir depth cas action =
       some resultBytes) :
-    checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+    checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts = true ∧
       (∃ b ∈ bindings, b.resultBytes = resultBytes ∧
         ActionBindingValid action b = true ∧
@@ -777,7 +777,7 @@ Any `resultBytes` returned by `authorizedSelectActionResultTransitive` satisfies
 full token wire well-formedness, `some ["catalog", "reapi-ac"]` authorization,
 `Caveat.provenance` admission, freshness policy AND store-bound `checkFreshness`,
 canonical `Manifest` ↔ `Snapshot` ↔ `Multimap.multimapRoot l1` binding
-(including `storeId`), `ActionBindingValid` + non-recalled tier admission,
+(including `catalogId`), `ActionBindingValid` + non-recalled tier admission,
 valid `direct` parse, AND arbitrary-depth transitive CAS completeness for direct
 blobs, directories, and all nested regular files! -/
 theorem authorizedSelectActionResultTransitive_sound {hash : Hash} {env : RouterEnv}
@@ -804,11 +804,11 @@ theorem authorizedSelectActionResultTransitive_sound {hash : Hash} {env : Router
         ⟨env.domain, some (catalogRefPath reapiAcNamespace), .read⟩ possession = true ∧
       selectorAdmittedByToken token sel = true ∧
       freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
-      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts = true ∧
       manifest.wellFormed = true ∧
-      manifest.storeId = env.storeId ∧
-      snap.storeId = env.storeId ∧
+      manifest.catalogId = env.catalogId ∧
+      snap.catalogId = env.catalogId ∧
       snap.manifestHash = Multimap.manifestHash manifest ∧
       Multimap.multimapRoot l1 = manifest.treeRoot ∧
       Multimap.isCanonical l1 = true ∧
@@ -839,7 +839,7 @@ theorem authorizedSelectActionResultTransitive_sound {hash : Hash} {env : Router
   split at found; · cases found
   rename_i hBind
   cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-      budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+      budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
   | none => rw [hWal] at found; cases found
   | some l0Entries =>
     rw [hWal] at found
@@ -932,7 +932,7 @@ theorem incomplete_variant_does_not_dos_complete_sibling {env : RouterEnv} {snap
     (hNotRec : isRecalled snap.recalls bGood.variant = false)
     (hComp : bindingComplete outputs cas bGood = true)
     (hPol : freshnessPolicyAllowed env.minFreshness sel.freshness = true)
-    (hFresh : checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.storeId env.domain
+    (hFresh : checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
       sel.freshness sel.localFloorSeq env.now snap ts = true)
     (hTier : tier ∈ sel.tiers)
     (hSat : Variant.satisfiesTier sel.requiredLocal tier bGood.variant = true)
@@ -1313,9 +1313,9 @@ def hotcacheAuthorizedSelectActionResultTransitive (hash : Hash) (env : RouterEn
   else if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     none
   else if !manifest.wellFormed ||
-          manifest.storeId != env.storeId ||
+          manifest.catalogId != env.catalogId ||
           manifest.domain != env.domain ||
-          snap.storeId != env.storeId ||
+          snap.catalogId != env.catalogId ||
           snap.domain != env.domain ||
           snap.manifestSeq != manifest.seq ||
           snap.catalogRoot != manifest.treeRoot ||
@@ -1327,7 +1327,7 @@ def hotcacheAuthorizedSelectActionResultTransitive (hash : Hash) (env : RouterEn
     let aKey := actionKey action
     match Multimap.hotcacheLookup manifest hc fetchShard reapiAcNamespace aKey,
         collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-          budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+          budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
     | some l1KeyRecs, some l0Entries =>
       let l0KeyRecs := Multimap.normalize
         ((l0Entries.filter fun ae => ae.entry.ns == reapiAcNamespace && ae.entry.key == aKey).map
@@ -1479,7 +1479,7 @@ theorem hotcacheAuthorizedSelectActionResultTransitive_equiv
           · rfl
           · rw [hLookup]
             cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-                budget env.storeId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+                budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
             | none => rfl
             | some l0Entries =>
               dsimp only [selectActionResultTransitiveWithVariants, selectActionResultWithVariants]
@@ -1562,7 +1562,7 @@ theorem single_bad_writer_cannot_dos_reapi_catalog {hash : Hash} {env : RouterEn
     (hFreshWriter : badWriter ∉ (left ++ right).map Prod.fst) :
     (∀ seq reason,
       Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
-        (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.storeId env.domain
+        (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.catalogId env.domain
           badWriter env.epochs badObjs) = .corruptChain badWriter seq reason →
       ∀ reloaded : Bool,
         authorizedSelectActionResultTransitive hash env token possession manifest l1 budget
@@ -1573,7 +1573,7 @@ theorem single_bad_writer_cannot_dos_reapi_catalog {hash : Hash} {env : RouterEn
           closureOf decodeAction sel direct parseDir depth cas action reloaded) ∧
     (∀ expected,
       Wal.scanWriterSlots badWriter (manifest.watermarkOf badWriter)
-        (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.storeId env.domain
+        (Wal.pullWriterSlots env.sigScheme env.authScheme env.issuers budget env.catalogId env.domain
           badWriter env.epochs badObjs) = .gapDetected badWriter expected →
       authorizedSelectActionResultTransitive hash env token possession manifest l1 budget
         (left ++ (badWriter, badObjs) :: right) snap ts policies localLabels endorsements
@@ -1585,12 +1585,12 @@ theorem single_bad_writer_cannot_dos_reapi_catalog {hash : Hash} {env : RouterEn
   · intro seq reason hCorrupt reloaded
     unfold authorizedSelectActionResultTransitive
     rw [collectValidatedWalEntries_insert_bad env.sigScheme env.authScheme env.issuers budget
-      env.storeId env.domain env.epochs manifest reloaded left right badWriter badObjs
+      env.catalogId env.domain env.epochs manifest reloaded left right badWriter badObjs
       hFreshWriter (.inl ⟨seq, reason, hCorrupt⟩)]
   · intro expected hGap
     unfold authorizedSelectActionResultTransitive
     rw [collectValidatedWalEntries_insert_bad env.sigScheme env.authScheme env.issuers budget
-      env.storeId env.domain env.epochs manifest true left right badWriter badObjs
+      env.catalogId env.domain env.epochs manifest true left right badWriter badObjs
       hFreshWriter (.inr ⟨rfl, expected, hGap⟩)]
 
 end Terrane.Cache.ReapiCatalog
