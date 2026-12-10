@@ -159,6 +159,7 @@ pub(super) enum WriteBehavior {
     CreateFailure,
     ProviderFailure,
     MultipartUnsupported,
+    AbortPossiblyCompleted,
 }
 
 struct InjectedWriter {
@@ -206,7 +207,11 @@ impl SurfaceWrite for InjectedWriter {
         _path: &str,
         _upload_id: &str,
     ) -> Result<MultipartAbortOutcome> {
-        Ok(MultipartAbortOutcome::Aborted)
+        if matches!(self.behavior, WriteBehavior::AbortPossiblyCompleted) {
+            Ok(MultipartAbortOutcome::PossiblyCompleted)
+        } else {
+            Ok(MultipartAbortOutcome::Aborted)
+        }
     }
 }
 

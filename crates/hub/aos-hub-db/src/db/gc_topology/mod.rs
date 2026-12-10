@@ -32,6 +32,7 @@ mod tombstones;
 mod types;
 mod write_tickets;
 
+pub use deletion_jobs::CACHE_GC_DELETION_JOB_LEASE_TIMEOUT_SECS;
 #[cfg(any(test, feature = "test-fixtures", feature = "do-e2e-test-support"))]
 pub use test_fixtures::TestWriteTicketSettlement;
 pub use types::{

@@ -621,6 +621,26 @@ pub fn allow(
     })
 }
 
+/// Returns whether `grants` cover every permission implied by `role` at `target`.
+///
+/// This is the permission-subset ceiling check for membership administration:
+/// an actor may grant, modify, or revoke a membership of `role` at `target`
+/// only when the actor already holds every permission verb that `role` confers
+/// via [`role_grants`]. Comparing [`Role::rank`] alone is insufficient because
+/// [`Role::Admin`] and [`Role::Maintainer`] confer incomparable permission sets
+/// (`Admin` lacks `Publish`, `ChannelAdvance`, `KeysManage`, and
+/// `AssessmentDispositionReview`).
+#[must_use]
+pub fn grants_cover_role(
+    grants: &[(Scope, Role)],
+    role: Role,
+    target: &AuthorizationContext,
+) -> bool {
+    role_grants(role)
+        .iter()
+        .all(|permission| allow(grants, *permission, target))
+}
+
 /// Decides whether a JWT's own claims authorize `perm` on `target`.
 ///
 /// Database-free once the caller has loaded the context: the token must be
@@ -1159,6 +1179,72 @@ mod tests {
             &[(old_registry, Role::Owner)],
             Permission::Read,
             &replacement_context,
+        ));
+    }
+
+    #[test]
+    fn grants_cover_role_uses_permission_subset_not_rank() {
+        let org = Scope::parse("org:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let project = Scope::parse("project:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let org_context =
+            AuthorizationContext::try_new(org.clone(), vec![org.clone(), Scope::root()]).unwrap();
+        let project_context = AuthorizationContext::try_new(
+            project.clone(),
+            vec![project.clone(), org.clone(), Scope::root()],
+        )
+        .unwrap();
+
+        // Admin lacks Maintainer's publish/channel/keys/disposition permissions
+        // despite having a higher numeric rank.
+        let admin = [(org.clone(), Role::Admin)];
+        assert!(grants_cover_role(&admin, Role::Viewer, &org_context));
+        assert!(grants_cover_role(&admin, Role::Developer, &org_context));
+        assert!(grants_cover_role(&admin, Role::Admin, &org_context));
+        assert!(!grants_cover_role(&admin, Role::Maintainer, &org_context));
+        assert!(!grants_cover_role(&admin, Role::Owner, &org_context));
+
+        // Maintainer lacks Admin's management permissions.
+        let maintainer = [(org.clone(), Role::Maintainer)];
+        assert!(grants_cover_role(&maintainer, Role::Viewer, &org_context));
+        assert!(grants_cover_role(
+            &maintainer,
+            Role::Developer,
+            &org_context
+        ));
+        assert!(grants_cover_role(
+            &maintainer,
+            Role::Maintainer,
+            &org_context
+        ));
+        assert!(!grants_cover_role(&maintainer, Role::Admin, &org_context));
+        assert!(!grants_cover_role(&maintainer, Role::Owner, &org_context));
+
+        // Owner covers every role, including via ancestor inheritance.
+        let owner = [(Scope::root(), Role::Owner)];
+        for role in [
+            Role::Viewer,
+            Role::Developer,
+            Role::Maintainer,
+            Role::Admin,
+            Role::Owner,
+        ] {
+            assert!(grants_cover_role(&owner, role, &project_context));
+        }
+
+        // Combined covering grants satisfy the union of their permissions at
+        // the descendant scope without reaching Owner.
+        let combined = [(org.clone(), Role::Admin), (project, Role::Maintainer)];
+        assert!(grants_cover_role(
+            &combined,
+            Role::Maintainer,
+            &project_context
+        ));
+        assert!(grants_cover_role(&combined, Role::Admin, &project_context));
+        assert!(!grants_cover_role(&combined, Role::Owner, &project_context));
+        assert!(!grants_cover_role(
+            &combined,
+            Role::Maintainer,
+            &org_context
         ));
     }
 }

@@ -9,7 +9,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash as _, Hasher as _};
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 
 use super::super::{Database, DirectUploadSessionRecord};
 use crate::backend::CheckedStatement;
@@ -56,8 +56,8 @@ impl Database {
         permission: aos_hub_model::domain::Permission,
         now: i64,
     ) -> Result<Vec<CheckedStatement>> {
-        use aos_hub_model::domain::iam::role_grants;
         use aos_hub_model::domain::Role;
+        use aos_hub_model::domain::iam::role_grants;
         let eligibility = self
             .direct_iam_fence(claims, scope, permission, now)
             .await?;
@@ -333,6 +333,40 @@ impl Database {
         Ok(result)
     }
 
+    /// Locks the physical placement and binding rows for post-permit settlement
+    /// or abort without re-asserting mutable placement/binding/credential pins.
+    pub(crate) async fn direct_settlement_topology_locks(
+        &self,
+        placements: &[DirectPlacement],
+    ) -> Result<Vec<CheckedStatement>> {
+        ensure!(
+            !placements.is_empty() && placements.len() <= 64,
+            "direct original placement set is unbounded"
+        );
+        let mut binding_ids = BTreeSet::new();
+        let mut placement_ids = BTreeSet::new();
+        for placement in placements {
+            binding_ids.insert(i64::try_from(placement.binding_id.get())?);
+            ensure!(
+                placement_ids.insert(i64::try_from(placement.placement_id.get())?),
+                "direct original placement is duplicated"
+            );
+        }
+        let mut result = Vec::new();
+        for id in binding_ids {
+            result.push(lock("bindings", "updated_at", "id = ?1", vals![id]));
+        }
+        for id in placement_ids {
+            result.push(lock(
+                "surface_placements",
+                "updated_at",
+                "id = ?1",
+                vals![id],
+            ));
+        }
+        Ok(result)
+    }
+
     pub(crate) fn direct_batch<'a>(
         &'a self,
         record: &'a DirectUploadSessionRecord,
@@ -358,23 +392,42 @@ impl DirectAuthorityBatch<'_> {
         statements: &[CheckedStatement],
     ) -> Result<()> {
         let shared = matches!(self.record.owner, super::super::DirectSqlOwner::Publication);
-        self.run(statements, shared).await
+        self.run(statements, shared, false).await
     }
 
     pub(crate) async fn checked_batch(&self, statements: &[CheckedStatement]) -> Result<()> {
-        self.run(statements, false).await
+        self.run(statements, false, false).await
     }
 
-    async fn run(&self, statements: &[CheckedStatement], shared: bool) -> Result<()> {
+    /// Executes a post-permit commit or abort transaction without re-asserting
+    /// mutable placement/binding/credential version pins.
+    pub(crate) async fn checked_settlement_batch(
+        &self,
+        statements: &[CheckedStatement],
+    ) -> Result<()> {
+        self.run(statements, false, true).await
+    }
+
+    async fn run(
+        &self,
+        statements: &[CheckedStatement],
+        shared: bool,
+        settlement: bool,
+    ) -> Result<()> {
         let mut transaction = DirectTransaction::default();
-        self.plan(statements, shared)
+        self.plan(statements, shared, settlement)
             .await?
             .append_to(&mut transaction);
         self.db.run_direct_plan(&transaction.plan).await
     }
 
     /// Builds this original's authority locks and statements without executing them.
-    async fn plan(&self, statements: &[CheckedStatement], shared: bool) -> Result<DirectPlan> {
+    async fn plan(
+        &self,
+        statements: &[CheckedStatement],
+        shared: bool,
+        settlement: bool,
+    ) -> Result<DirectPlan> {
         let mut locks = self
             .db
             .direct_owner_locks(
@@ -383,11 +436,19 @@ impl DirectAuthorityBatch<'_> {
             )
             .await?;
         locks.extend(self.db.direct_target_parent_locks(self.record).await?);
-        locks.extend(
-            self.db
-                .direct_topology_locks(&self.record.admission.placements)
-                .await?,
-        );
+        if settlement {
+            locks.extend(
+                self.db
+                    .direct_settlement_topology_locks(&self.record.admission.placements)
+                    .await?,
+            );
+        } else {
+            locks.extend(
+                self.db
+                    .direct_topology_locks(&self.record.admission.placements)
+                    .await?,
+            );
+        }
         let barrier = self.pointer_barrier_position(statements)?;
         if barrier.is_some() {
             locks.extend(self.db.direct_target_dependency_locks(self.record).await?);
@@ -592,10 +653,19 @@ impl Database {
         group: &[(&DirectUploadSessionRecord, Vec<CheckedStatement>)],
         shared: bool,
     ) -> Result<Vec<CheckedStatement>> {
+        self.direct_group_plan_inner(group, shared, false).await
+    }
+
+    async fn direct_group_plan_inner(
+        &self,
+        group: &[(&DirectUploadSessionRecord, Vec<CheckedStatement>)],
+        shared: bool,
+        settlement: bool,
+    ) -> Result<Vec<CheckedStatement>> {
         let mut transaction = DirectTransaction::default();
         for (record, statements) in group {
             self.direct_batch(record)
-                .plan(statements, shared)
+                .plan(statements, shared, settlement)
                 .await?
                 .append_to(&mut transaction);
         }
@@ -621,6 +691,16 @@ impl Database {
         shared: bool,
     ) -> Result<()> {
         let plan = self.direct_group_plan(group, shared).await?;
+        self.run_direct_plan(&plan).await
+    }
+
+    /// Commits several post-permit settlement plans in one transaction without
+    /// re-asserting mutable placement/binding/credential pins.
+    pub(crate) async fn checked_direct_settlement_group(
+        &self,
+        group: &[(&DirectUploadSessionRecord, Vec<CheckedStatement>)],
+    ) -> Result<()> {
+        let plan = self.direct_group_plan_inner(group, false, true).await?;
         self.run_direct_plan(&plan).await
     }
 }

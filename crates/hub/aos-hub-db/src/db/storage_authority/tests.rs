@@ -1,9 +1,9 @@
 //! Public database behavior for reviewed physical identity and reconciliation.
 
 use super::*;
+use crate::db::MIGRATIONS;
 use crate::db::NewBindingWriteRevision;
 use crate::db::NewTopologyPlan;
-use crate::db::MIGRATIONS;
 use crate::storage_authority::GuardIncarnation;
 use crate::storage_authority::StorageAuthorityAliasSpec;
 use crate::storage_authority::StorageAuthorityCredentialMember;
@@ -71,10 +71,11 @@ async fn qualification_ceiling_is_required_canonical_and_frozen_in_creation() {
         changed.qualified_managed_prefix = prefix.into();
         let input = StorageAuthorityDecisionInput::Create(changed);
         let decision = review(&db, &input).await;
-        assert!(db
-            .apply_storage_authority_decision(&decision, &input)
-            .await
-            .is_err());
+        assert!(
+            db.apply_storage_authority_decision(&decision, &input)
+                .await
+                .is_err()
+        );
     }
     apply(&db, StorageAuthorityDecisionInput::Create(authority())).await;
     let mut widened = authority();
@@ -85,10 +86,11 @@ async fn qualification_ceiling_is_required_canonical_and_frozen_in_creation() {
     );
     let input = StorageAuthorityDecisionInput::Create(widened);
     let decision = review(&db, &input).await;
-    assert!(db
-        .apply_storage_authority_decision(&decision, &input)
-        .await
-        .is_err());
+    assert!(
+        db.apply_storage_authority_decision(&decision, &input)
+            .await
+            .is_err()
+    );
     assert_eq!(
         db.physical_storage_authority(&authority().authority_id)
             .await
@@ -102,10 +104,11 @@ async fn qualification_ceiling_is_required_canonical_and_frozen_in_creation() {
         "UPDATE physical_storage_authorities SET specification_json = ?2 WHERE authority_id = ?1",
         &vals![authority().authority_id.as_str(), serde_json::to_string(&changed).unwrap()],
     ).await.unwrap();
-    assert!(db
-        .physical_storage_authority(&authority().authority_id)
-        .await
-        .is_err());
+    assert!(
+        db.physical_storage_authority(&authority().authority_id)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -166,15 +169,17 @@ async fn qualified_ceiling_allows_narrowing_and_reopening_without_expansion() {
         expanded.managed_prefix = prefix.into();
         let input = StorageAuthorityDecisionInput::Attest(expanded.clone());
         let decision = review(&db, &input).await;
-        assert!(db
-            .apply_storage_authority_decision(&decision, &input)
-            .await
-            .is_err());
-        assert!(db
-            .storage_authority_attestation(&expanded.attestation_id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.apply_storage_authority_decision(&decision, &input)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.storage_authority_attestation(&expanded.attestation_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
     let restored = Database::open(&restored_path).await.unwrap();
     assert_eq!(
@@ -388,26 +393,29 @@ async fn authority_decision_requires_root_scope_exact_actor_input_and_reservatio
     let decision = review(&db, &input).await;
     let mut other_actor = decision.clone();
     other_actor.actor_id = 8;
-    assert!(db
-        .apply_storage_authority_decision(&other_actor, &input)
-        .await
-        .is_err());
+    assert!(
+        db.apply_storage_authority_decision(&other_actor, &input)
+            .await
+            .is_err()
+    );
 
     let mut wrong_hash = decision.clone();
     wrong_hash.confirmation_hash = "0".repeat(64);
-    assert!(db
-        .apply_storage_authority_decision(&wrong_hash, &input)
-        .await
-        .is_err());
+    assert!(
+        db.apply_storage_authority_decision(&wrong_hash, &input)
+            .await
+            .is_err()
+    );
     let mut changed = authority();
     changed.guard_namespace_id = "another-namespace".into();
-    assert!(db
-        .apply_storage_authority_decision(
+    assert!(
+        db.apply_storage_authority_decision(
             &decision,
             &StorageAuthorityDecisionInput::Create(changed)
         )
         .await
-        .is_err());
+        .is_err()
+    );
 
     db.backend
         .execute(
@@ -416,15 +424,17 @@ async fn authority_decision_requires_root_scope_exact_actor_input_and_reservatio
         )
         .await
         .unwrap();
-    assert!(db
-        .apply_storage_authority_decision(&decision, &input)
-        .await
-        .is_err());
+    assert!(
+        db.apply_storage_authority_decision(&decision, &input)
+            .await
+            .is_err()
+    );
     db.backend.execute("UPDATE topology_plans SET scope = 'instance', apply_idempotency_key = NULL WHERE plan_id = ?1", &vals![decision.plan_id]).await.unwrap();
-    assert!(db
-        .apply_storage_authority_decision(&decision, &input)
-        .await
-        .is_err());
+    assert!(
+        db.apply_storage_authority_decision(&decision, &input)
+            .await
+            .is_err()
+    );
     db.begin_topology_plan_apply(&decision.plan_id, &decision.apply_idempotency_key)
         .await
         .unwrap();
@@ -459,17 +469,19 @@ async fn authority_identity_and_canonical_alias_ownership_are_permanent() {
     changed_authority.guard_namespace_id = "changed-namespace".into();
     let input = StorageAuthorityDecisionInput::Create(changed_authority);
     let decision = review(&db, &input).await;
-    assert!(db
-        .apply_storage_authority_decision(&decision, &input)
-        .await
-        .is_err());
-    assert!(db
-        .topology_plan(&decision.plan_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .applied_at
-        .is_none());
+    assert!(
+        db.apply_storage_authority_decision(&decision, &input)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.topology_plan(&decision.plan_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .applied_at
+            .is_none()
+    );
 
     let mut second_authority = authority();
     second_authority.authority_id =
@@ -493,19 +505,21 @@ async fn authority_identity_and_canonical_alias_ownership_are_permanent() {
     stolen_alias.authority_id = second_authority.authority_id;
     let input = StorageAuthorityDecisionInput::ApproveAlias(stolen_alias);
     let decision = review(&db, &input).await;
-    assert!(db
-        .apply_storage_authority_decision(&decision, &input)
-        .await
-        .is_err());
+    assert!(
+        db.apply_storage_authority_decision(&decision, &input)
+            .await
+            .is_err()
+    );
     assert_eq!(
         db.physical_storage_alias("alias-one").await.unwrap(),
         Some(alias())
     );
-    assert!(db
-        .physical_storage_alias("alias-two")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.physical_storage_alias("alias-two")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let mut noncanonical = alias().spec;
     noncanonical.host = StorageAuthorityHost::Dns("Storage.Example.Invalid".into());
@@ -529,22 +543,25 @@ async fn binding_associations_retain_exact_revision_prefix_and_alias() {
         }
         let input = StorageAuthorityDecisionInput::AssociateBinding(changed.clone());
         let decision = review(&db, &input).await;
-        assert!(db
-            .apply_storage_authority_decision(&decision, &input)
-            .await
-            .is_err());
-        assert!(db
-            .binding_storage_authority_association(&changed.association_id)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(db
-            .topology_plan(&decision.plan_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .applied_at
-            .is_none());
+        assert!(
+            db.apply_storage_authority_decision(&decision, &input)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.binding_storage_authority_association(&changed.association_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.topology_plan(&decision.plan_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .applied_at
+                .is_none()
+        );
     }
 
     db.backend.execute("UPDATE bindings SET resource_version = resource_version + 1, object_prefix = 'next/root' WHERE id = ?1", &vals![association.binding_id]).await.unwrap();
@@ -572,22 +589,25 @@ async fn attestation_binds_initial_qualification_exact_credentials_and_scope() {
         }
         let input = StorageAuthorityDecisionInput::Attest(changed.clone());
         let decision = review(&db, &input).await;
-        assert!(db
-            .apply_storage_authority_decision(&decision, &input)
-            .await
-            .is_err());
-        assert!(db
-            .storage_authority_attestation(&changed.attestation_id)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(db
-            .topology_plan(&decision.plan_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .applied_at
-            .is_none());
+        assert!(
+            db.apply_storage_authority_decision(&decision, &input)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.storage_authority_attestation(&changed.attestation_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.topology_plan(&decision.plan_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .applied_at
+                .is_none()
+        );
     }
     apply(
         &db,
@@ -606,10 +626,11 @@ async fn attestation_binds_initial_qualification_exact_credentials_and_scope() {
 async fn admission_requires_remote_reconciliation_and_monotonic_immutable_namespace() {
     let db = Database::open_in_memory().await.unwrap();
     let remote = admit(&db).await;
-    assert!(db
-        .storage_authority_admission_for_remote(&remote)
-        .await
-        .is_err());
+    assert!(
+        db.storage_authority_admission_for_remote(&remote)
+            .await
+            .is_err()
+    );
     db.reconcile_storage_authority_watermark(&remote)
         .await
         .unwrap();
@@ -624,10 +645,11 @@ async fn admission_requires_remote_reconciliation_and_monotonic_immutable_namesp
     changed.guard_namespace_id = "changed-namespace".into();
     let input = StorageAuthorityDecisionInput::SetAdmission(changed);
     let decision = review(&db, &input).await;
-    assert!(db
-        .apply_storage_authority_decision(&decision, &input)
-        .await
-        .is_err());
+    assert!(
+        db.apply_storage_authority_decision(&decision, &input)
+            .await
+            .is_err()
+    );
 
     let blocked = SetStorageAuthorityAdmission {
         authority_id: authority().authority_id,
@@ -643,20 +665,23 @@ async fn admission_requires_remote_reconciliation_and_monotonic_immutable_namesp
         StorageAuthorityDecisionInput::SetAdmission(blocked.clone()),
     )
     .await;
-    assert!(db
-        .storage_authority_admission_for_remote(&remote)
-        .await
-        .is_err());
-    assert!(db
-        .reconcile_storage_authority_watermark(&remote)
-        .await
-        .is_err());
+    assert!(
+        db.storage_authority_admission_for_remote(&remote)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.reconcile_storage_authority_watermark(&remote)
+            .await
+            .is_err()
+    );
     let input = StorageAuthorityDecisionInput::SetAdmission(blocked);
     let decision = review(&db, &input).await;
-    assert!(db
-        .apply_storage_authority_decision(&decision, &input)
-        .await
-        .is_err());
+    assert!(
+        db.apply_storage_authority_decision(&decision, &input)
+            .await
+            .is_err()
+    );
 
     let current = db
         .desired_storage_authority_admission(&authority().authority_id)
@@ -680,10 +705,11 @@ async fn admission_requires_remote_reconciliation_and_monotonic_immutable_namesp
     resurrect.state = StorageAuthorityAdmissionState::Blocked;
     let input = StorageAuthorityDecisionInput::SetAdmission(resurrect);
     let decision = review(&db, &input).await;
-    assert!(db
-        .apply_storage_authority_decision(&decision, &input)
-        .await
-        .is_err());
+    assert!(
+        db.apply_storage_authority_decision(&decision, &input)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -743,14 +769,18 @@ async fn restored_sql_acknowledgement_cannot_reopen_remote_revocation() {
             .generation,
         1
     );
-    assert!(restored
-        .storage_authority_admission_for_remote(&remote_revoked)
-        .await
-        .is_err());
-    assert!(restored
-        .reconcile_storage_authority_watermark(&remote_revoked)
-        .await
-        .is_err());
+    assert!(
+        restored
+            .storage_authority_admission_for_remote(&remote_revoked)
+            .await
+            .is_err()
+    );
+    assert!(
+        restored
+            .reconcile_storage_authority_watermark(&remote_revoked)
+            .await
+            .is_err()
+    );
 }
 
 #[test]
@@ -866,11 +896,12 @@ async fn association_transaction_rechecks_stable_identity_and_physical_coordinat
             db.backend.checked_batch(&mutations).await.is_err(),
             "drifted {field} was accepted"
         );
-        assert!(db
-            .binding_storage_authority_association(&association.association_id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.binding_storage_authority_association(&association.association_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
@@ -989,17 +1020,19 @@ async fn exact_admission_retry_recovers_commit_during_preparation() {
     assert_eq!(committed.admission_generation, Some(1));
 
     // The same stale input under a different plan retains its CAS failure.
-    assert!(db
-        .apply_storage_authority_decision(&different_plan, &input)
-        .await
-        .is_err());
-    assert!(db
-        .topology_plan(&different_plan.plan_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .applied_at
-        .is_none());
+    assert!(
+        db.apply_storage_authority_decision(&different_plan, &input)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.topology_plan(&different_plan.plan_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .applied_at
+            .is_none()
+    );
     assert_eq!(
         db.desired_storage_authority_admission(&authority().authority_id)
             .await
@@ -1008,6 +1041,65 @@ async fn exact_admission_retry_recovers_commit_during_preparation() {
             .generation,
         1
     );
+}
+
+#[tokio::test]
+async fn admission_cas_rejects_same_generation_digest_mismatch() {
+    let db = Database::open_in_memory().await.unwrap();
+    let remote = admit(&db).await;
+    let current = db
+        .desired_storage_authority_admission(&remote.authority_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let next = SetStorageAuthorityAdmission {
+        authority_id: remote.authority_id.clone(),
+        expected_generation: current.generation,
+        expected_digest: Some(current.digest.clone()),
+        guard_namespace_id: remote.guard_namespace_id.clone(),
+        state: StorageAuthorityAdmissionState::Blocked,
+        attestation_id: None,
+        association_ids: Vec::new(),
+    };
+    let input = StorageAuthorityDecisionInput::SetAdmission(next.clone());
+    let decision = review(&db, &input).await;
+    let plan = db.reviewed_authority_plan(&decision, &input).await.unwrap();
+    let (_, mutations) = db
+        .prepare_admission(&next, &plan, unix_now())
+        .await
+        .unwrap();
+
+    // Mutate the stored revision digest at the same generation between
+    // preparation and execution: the atomic head CAS must compare the digest,
+    // not just desired_generation, and refuse the batch.
+    db.backend
+        .execute(
+            "UPDATE storage_authority_admission_revisions
+             SET specification_digest = ?2
+             WHERE authority_id = ?1 AND generation = ?3",
+            &vals![
+                remote.authority_id.as_str(),
+                "f".repeat(64),
+                current.generation
+            ],
+        )
+        .await
+        .unwrap();
+
+    assert!(db.backend.checked_batch(&mutations).await.is_err());
+    let head_gen: i64 = db
+        .backend
+        .query_opt(
+            "SELECT desired_generation FROM storage_authority_admission_heads WHERE authority_id = ?1",
+            &vals![remote.authority_id.as_str()],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(head_gen, current.generation);
 }
 
 mod publication;

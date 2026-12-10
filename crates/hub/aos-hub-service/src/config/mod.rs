@@ -611,28 +611,62 @@ pub enum MembershipChange {
     Revoke,
 }
 
-/// Returns the highest role rank `actor` effectively holds over `scope`.
+/// Checks the permission-subset membership ceiling for `actor` at `scope`.
 ///
-/// A grant inherits downward (a grant at an ancestor scope covers `scope`),
-/// so this scans every `(grant_scope, role)` the actor holds and takes the
-/// maximum [`Role::rank`] among those present in the target's persisted
-/// ancestor closure.
-/// Returns `None` when the actor holds no covering grant.
-///
-/// # Errors
-///
-/// Returns an error on database failure.
-async fn actor_max_rank(db: &Database, actor: &Principal, scope: &Scope) -> Result<Option<u8>> {
-    let Some(context) = db.authorization_context(scope.as_str()).await? else {
-        return Ok(None);
-    };
-    Ok(db
-        .effective_scopes(*actor)
+/// An actor may grant, replace, or revoke a membership only when it holds
+/// [`aos_hub_model::domain::Permission::MembersManage`] at `scope` and covers
+/// every permission implied by both the target's existing role (if any) and
+/// the requested role.
+async fn require_membership_ceiling(
+    db: &Database,
+    actor: &Principal,
+    scope: &Scope,
+    existing_role: Option<Role>,
+    target_role: Role,
+    change: MembershipChange,
+) -> Result<()> {
+    use aos_hub_model::domain::{iam, Permission};
+
+    let context = db
+        .authorization_context(scope.as_str())
         .await?
-        .into_iter()
-        .filter(|(grant_scope, _)| context.is_covered_by(grant_scope))
-        .map(|(_, role)| role.rank())
-        .max())
+        .with_context(|| format!("authorization scope '{}' not found", scope.as_str()))?;
+    let actor_grants = db.effective_scopes(*actor).await?;
+    if !iam::allow(&actor_grants, Permission::MembersManage, &context) {
+        bail!(
+            "insufficient privilege to manage memberships at scope '{}'",
+            scope.as_str()
+        );
+    }
+    if (existing_role == Some(Role::Owner) || target_role == Role::Owner)
+        && !iam::grants_cover_role(&actor_grants, Role::Owner, &context)
+    {
+        bail!(
+            "only an owner may modify 'owner' at scope '{}'",
+            scope.as_str()
+        );
+    }
+    if let Some(current) = existing_role {
+        if !iam::grants_cover_role(&actor_grants, current, &context) {
+            bail!(
+                "insufficient privilege to modify '{}' at scope '{}'",
+                current.as_str(),
+                scope.as_str()
+            );
+        }
+    }
+    if !iam::grants_cover_role(&actor_grants, target_role, &context) {
+        let verb = match change {
+            MembershipChange::Grant => "grant",
+            MembershipChange::Revoke => "revoke",
+        };
+        bail!(
+            "insufficient privilege to {verb} '{}' at scope '{}'",
+            target_role.as_str(),
+            scope.as_str()
+        );
+    }
+    Ok(())
 }
 
 /// Grants or revokes a membership through a one-revision change-set.
@@ -649,17 +683,15 @@ async fn actor_max_rank(db: &Database, actor: &Principal, scope: &Scope) -> Resu
 ///
 /// # Privilege ceiling
 ///
-/// A `Grant` is refused (returns an error) when it would let `actor` confer
-/// authority it does not itself hold (H1, vertical privilege escalation).
-/// Concretely, over the target `scope`:
+/// Both `Grant` and `Revoke` are refused (return an error) when `actor` would
+/// confer, modify, or revoke authority it does not itself hold over `scope`:
 ///
-/// - the granted role's rank may not exceed the actor's own highest rank;
-/// - only an actor who is [`Role::Owner`] over the scope may create or modify
-///   an `Owner` grant (an instance-root owner qualifies via inheritance);
-/// - an actor may not **raise its own** role above its current rank
-///   (self-promotion), though lateral grants at or below its rank are allowed.
-///
-/// A `Revoke` is not subject to the ceiling.
+/// - `actor` must hold `members.manage` at `scope`;
+/// - `actor`'s effective permissions at `scope` must be a superset of every
+///   permission implied by both the target's existing role (if any) and `role`
+///   (checking [`aos_hub_model::domain::iam::grants_cover_role`], not rank);
+/// - only an actor who is [`Role::Owner`] over `scope` may create, modify, or
+///   revoke an `Owner` grant (an instance-root owner qualifies via inheritance).
 ///
 /// # Errors
 ///
@@ -674,32 +706,11 @@ pub async fn change_membership(
     scope: &Scope,
     role: Role,
 ) -> Result<ChangeId> {
-    if change == MembershipChange::Grant {
-        let actor_rank = actor_max_rank(db, actor, scope).await?.unwrap_or(0);
-        // The granted role may not exceed the actor's own authority.
-        if role.rank() > actor_rank {
-            bail!(
-                "insufficient privilege to grant '{}' at scope '{}'",
-                role.as_str(),
-                scope.as_str()
-            );
-        }
-        // Owner grants are owner-only (an instance-root owner inherits in).
-        if role == Role::Owner && actor_rank < Role::Owner.rank() {
-            bail!(
-                "only an owner may grant 'owner' at scope '{}'",
-                scope.as_str()
-            );
-        }
-        // A principal may not raise its own role above what it already holds.
-        if actor == principal && role.rank() > actor_rank {
-            bail!(
-                "a principal may not promote itself to '{}' at scope '{}'",
-                role.as_str(),
-                scope.as_str()
-            );
-        }
-    }
+    let existing_role = db
+        .membership_snapshot(principal.kind.as_str(), principal.id, scope.as_str())
+        .await?
+        .and_then(|snapshot| Role::parse(&snapshot.role));
+    require_membership_ceiling(db, actor, scope, existing_role, role, change).await?;
     let object_id = format!(
         "{}:{}@{}",
         principal.kind.as_str(),
@@ -899,5 +910,140 @@ mod tests {
         assert_eq!(diffs[0].field, "caches");
         assert_eq!(diffs[0].old.as_deref(), Some(r#"["a"]"#));
         assert_eq!(diffs[0].new.as_deref(), Some(r#"["a","b"]"#));
+    }
+
+    #[tokio::test]
+    async fn change_membership_enforces_permission_subset_ceiling_on_grant_and_revoke() {
+        let db = Database::open_in_memory().await.unwrap();
+        let org_id = db.create_org("ceiling-cfg", "Ceiling Cfg").await.unwrap();
+        let scope_key = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+        let scope = Scope::parse(&scope_key);
+
+        let owner_id = db.create_user("owner@cfg.test", None).await.unwrap();
+        let admin_id = db.create_user("admin@cfg.test", None).await.unwrap();
+        let maint_id = db.create_user("maint@cfg.test", None).await.unwrap();
+        let dev_id = db.create_user("dev@cfg.test", None).await.unwrap();
+
+        db.grant_membership("user", owner_id, &scope_key, "owner")
+            .await
+            .unwrap();
+        db.grant_membership("user", admin_id, &scope_key, "admin")
+            .await
+            .unwrap();
+        db.grant_membership("user", maint_id, &scope_key, "maintainer")
+            .await
+            .unwrap();
+
+        let owner = Principal::user(owner_id);
+        let admin = Principal::user(admin_id);
+        let maint = Principal::user(maint_id);
+        let dev = Principal::user(dev_id);
+
+        // Admin cannot grant Maintainer to another user or themselves.
+        assert!(change_membership(
+            &db,
+            &admin,
+            "admin@cfg.test",
+            MembershipChange::Grant,
+            &dev,
+            &scope,
+            Role::Maintainer,
+        )
+        .await
+        .is_err());
+        assert!(change_membership(
+            &db,
+            &admin,
+            "admin@cfg.test",
+            MembershipChange::Grant,
+            &admin,
+            &scope,
+            Role::Maintainer,
+        )
+        .await
+        .is_err());
+
+        // Admin cannot demote or revoke a Maintainer or Owner.
+        assert!(change_membership(
+            &db,
+            &admin,
+            "admin@cfg.test",
+            MembershipChange::Grant,
+            &maint,
+            &scope,
+            Role::Viewer,
+        )
+        .await
+        .is_err());
+        assert!(change_membership(
+            &db,
+            &admin,
+            "admin@cfg.test",
+            MembershipChange::Revoke,
+            &maint,
+            &scope,
+            Role::Maintainer,
+        )
+        .await
+        .is_err());
+        assert!(change_membership(
+            &db,
+            &admin,
+            "admin@cfg.test",
+            MembershipChange::Revoke,
+            &owner,
+            &scope,
+            Role::Owner,
+        )
+        .await
+        .is_err());
+
+        // Admin can grant and revoke Developer.
+        change_membership(
+            &db,
+            &admin,
+            "admin@cfg.test",
+            MembershipChange::Grant,
+            &dev,
+            &scope,
+            Role::Developer,
+        )
+        .await
+        .unwrap();
+        change_membership(
+            &db,
+            &admin,
+            "admin@cfg.test",
+            MembershipChange::Revoke,
+            &dev,
+            &scope,
+            Role::Developer,
+        )
+        .await
+        .unwrap();
+
+        // Owner can grant and revoke Maintainer.
+        change_membership(
+            &db,
+            &owner,
+            "owner@cfg.test",
+            MembershipChange::Grant,
+            &dev,
+            &scope,
+            Role::Maintainer,
+        )
+        .await
+        .unwrap();
+        change_membership(
+            &db,
+            &owner,
+            "owner@cfg.test",
+            MembershipChange::Revoke,
+            &dev,
+            &scope,
+            Role::Maintainer,
+        )
+        .await
+        .unwrap();
     }
 }

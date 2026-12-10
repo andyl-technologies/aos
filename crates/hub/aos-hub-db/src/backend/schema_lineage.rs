@@ -1,15 +1,18 @@
-//! Serving schema lineage admission for fresh initialization and forward upgrades.
+//! Serving schema lineage admission for fresh initialization, forward upgrades,
+//! and bounded rolling-upgrade serving windows.
 //!
 //! A serving database is admitted when it is empty (fresh initialization) or
-//! bears the exact current [`SCHEMA_IDENTITY`] with `1 <= version <= MIGRATIONS.len()`.
-//! Databases matching [`SCHEMA_IDENTITY`] with `version < MIGRATIONS.len()` are
-//! upgraded forward inside the driver's migration transaction/lock. Incompatible
-//! identities, uninitialized non-empty schemas, and downgrades
-//! (`version > MIGRATIONS.len()`) fail closed before any schema writes.
+//! bears an identity within [`SCHEMA_LINEAGE`] — either the bare lineage prefix
+//! (`"aos-hub/canonical-serving"`) or a backward-compatible version-suffixed
+//! identity (`"aos-hub/canonical-serving/<N>"`) — with a schema version inside
+//! the configured [`ServingVersionWindow`]. Databases in lineage with
+//! `version < MIGRATIONS.len()` are upgraded forward inside the driver's
+//! migration transaction/lock. Incompatible identities, uninitialized
+//! non-empty schemas, out-of-window versions, and unsupported downgrades fail
+//! closed before any schema writes.
 
-use crate::db::MIGRATIONS;
-use crate::db::SCHEMA_IDENTITY;
-use anyhow::{ensure, Result};
+use crate::db::{MIGRATIONS, MIN_SERVING_SCHEMA_VERSION, SCHEMA_LINEAGE};
+use anyhow::{Result, ensure};
 
 /// Bounds SQLite metadata read before serving initialization.
 pub const MAX_SCHEMA_OBJECTS: usize = 4096;
@@ -19,9 +22,99 @@ pub const MAX_SCHEMA_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SCHEMA_DEFINITION_BYTES: usize = 128 * 1024;
 /// Bounds one SQLite identifier.
 pub const MAX_SCHEMA_IDENTIFIER_BYTES: usize = 255;
+/// Bounds one `hub_schema_identity.identity` value read before validation.
+pub const MAX_SCHEMA_IDENTITY_BYTES: usize = 128;
 
 /// Explains the required explicit reset without claiming a catalogue attestation.
 pub const RESET_REQUIRED: &str = "This nonempty Hub schema cannot serve under the current schema identity. Preserve the source database and recovery evidence, then explicitly initialize a new canonical database or use a separately reviewed manual import. Initialization refused before schema bookkeeping writes.";
+
+/// Bounds the schema versions admitted within [`SCHEMA_LINEAGE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServingVersionWindow {
+    /// Lowest schema version eligible for serving or forward migration.
+    pub min_serving_version: usize,
+    /// Target compiled migration version (`MIGRATIONS.len()`).
+    pub target_version: usize,
+    /// Highest additive future schema version tolerated for rolling-upgrade
+    /// serving without re-running migrations (`>= target_version`).
+    pub max_compatible_version: usize,
+}
+
+impl ServingVersionWindow {
+    /// Returns the default strict window for this compiled binary:
+    /// `[MIN_SERVING_SCHEMA_VERSION, MIGRATIONS.len()]` with no future
+    /// rolling-upgrade allowance.
+    #[must_use]
+    pub const fn current() -> Self {
+        Self {
+            min_serving_version: MIN_SERVING_SCHEMA_VERSION,
+            target_version: MIGRATIONS.len(),
+            max_compatible_version: MIGRATIONS.len(),
+        }
+    }
+
+    /// Constructs an explicit serving version window for rolling upgrades or
+    /// minimum-version enforcement.
+    ///
+    /// # Errors
+    /// Returns an error if `min_serving_version == 0`,
+    /// `min_serving_version > target_version`, or
+    /// `target_version > max_compatible_version`.
+    pub fn new(
+        min_serving_version: usize,
+        target_version: usize,
+        max_compatible_version: usize,
+    ) -> Result<Self> {
+        ensure!(
+            min_serving_version >= 1
+                && min_serving_version <= target_version
+                && target_version <= max_compatible_version,
+            "invalid serving version window"
+        );
+        Ok(Self {
+            min_serving_version,
+            target_version,
+            max_compatible_version,
+        })
+    }
+}
+
+/// Parses an identity belonging to [`SCHEMA_LINEAGE`].
+///
+/// Accepts either:
+/// - the version-independent lineage prefix (`"aos-hub/canonical-serving"`,
+///   returning `Some(None)`), or
+/// - a backward-compatible version-suffixed identity
+///   (`"aos-hub/canonical-serving/<N>"` where `<N>` is a canonical positive
+///   decimal integer without leading zeros, returning `Some(Some(N))`).
+///
+/// Returns `None` for any historical, foreign, or malformed identity.
+#[must_use]
+pub fn parse_serving_lineage_identity(identity: &str) -> Option<Option<usize>> {
+    if identity == SCHEMA_LINEAGE {
+        return Some(None);
+    }
+    let suffix = identity.strip_prefix(SCHEMA_LINEAGE)?.strip_prefix('/')?;
+    if suffix.is_empty()
+        || suffix.starts_with('0')
+        || !suffix.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let embedded = suffix.parse::<usize>().ok()?;
+    (embedded >= 1).then_some(Some(embedded))
+}
+
+/// Returns whether `identity` belongs to [`SCHEMA_LINEAGE`] and any embedded
+/// version does not exceed `max_compatible_version`.
+#[must_use]
+pub fn is_compatible_serving_identity(identity: &str, max_compatible_version: usize) -> bool {
+    match parse_serving_lineage_identity(identity) {
+        Some(None) => true,
+        Some(Some(embedded)) => embedded <= max_compatible_version,
+        None => false,
+    }
+}
 
 /// One SQLite metadata row read under the held initialization lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,22 +141,52 @@ pub enum SqliteMigrationLedger {
 /// Admitted serving initialization states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaAdmission {
-    /// Zero for an empty schema; `1..=MIGRATIONS.len()` for an existing
-    /// database bearing [`SCHEMA_IDENTITY`] (reopen or forward upgrade).
+    /// Zero for an empty schema; `min_serving_version..=max_compatible_version`
+    /// for an existing database within [`SCHEMA_LINEAGE`].
     pub applied: usize,
 }
 
+impl SchemaAdmission {
+    /// Returns whether this admitted database requires forward migration to
+    /// reach `target_version`.
+    #[must_use]
+    pub const fn needs_migration(&self, target_version: usize) -> bool {
+        self.applied < target_version
+    }
+}
+
 /// Admits empty initialization, exact-version reopen, or forward upgrade under
-/// the current [`SCHEMA_IDENTITY`].
+/// [`SCHEMA_LINEAGE`] using [`ServingVersionWindow::current`].
 ///
 /// The caller holds the same connection's migration lock and reads these rows
 /// only after detecting the actual metadata tables. Databases bearing a
-/// different identity (such as historical baselines), missing/duplicate markers,
+/// different lineage (such as historical baselines), missing/duplicate markers,
 /// version zero, or a version ahead of [`MIGRATIONS`] (downgrade) fail closed.
 ///
 /// # Errors
 /// Returns explicit reset/import guidance for any incompatible or downgraded state.
 pub fn admit_serving(empty: bool, version: &[i64], identity: &[String]) -> Result<SchemaAdmission> {
+    admit_serving_window(empty, version, identity, ServingVersionWindow::current())
+}
+
+/// Admits empty initialization, forward upgrade, or rolling-upgrade serving
+/// within an explicit [`ServingVersionWindow`].
+///
+/// # Errors
+/// Returns explicit reset/import guidance for unknown/foreign lineages,
+/// malformed markers, or versions outside `[min_serving_version, max_compatible_version]`.
+pub fn admit_serving_window(
+    empty: bool,
+    version: &[i64],
+    identity: &[String],
+    window: ServingVersionWindow,
+) -> Result<SchemaAdmission> {
+    ensure!(
+        window.min_serving_version >= 1
+            && window.min_serving_version <= window.target_version
+            && window.target_version <= window.max_compatible_version,
+        "{RESET_REQUIRED}"
+    );
     if empty {
         ensure!(
             version.is_empty() && identity.is_empty(),
@@ -72,12 +195,14 @@ pub fn admit_serving(empty: bool, version: &[i64], identity: &[String]) -> Resul
         return Ok(SchemaAdmission { applied: 0 });
     }
     ensure!(
-        version.len() == 1 && identity == [SCHEMA_IDENTITY],
+        version.len() == 1
+            && identity.len() == 1
+            && is_compatible_serving_identity(&identity[0], window.max_compatible_version),
         "{RESET_REQUIRED}"
     );
     let current = usize::try_from(version[0]).map_err(|_| anyhow::anyhow!(RESET_REQUIRED))?;
     ensure!(
-        (1..=MIGRATIONS.len()).contains(&current),
+        (window.min_serving_version..=window.max_compatible_version).contains(&current),
         "{RESET_REQUIRED}"
     );
     Ok(SchemaAdmission { applied: current })
@@ -124,4 +249,137 @@ pub fn admit_sqlite(
         ),
     }
     admit_serving(objects.is_empty(), version, identity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{HISTORICAL_SCHEMA_IDENTITY, SCHEMA_IDENTITY};
+
+    #[test]
+    fn parses_lineage_prefix_and_legacy_version_suffixed_identities() {
+        assert_eq!(parse_serving_lineage_identity(SCHEMA_LINEAGE), Some(None));
+        assert_eq!(
+            parse_serving_lineage_identity(SCHEMA_IDENTITY),
+            Some(Some(MIGRATIONS.len()))
+        );
+        assert_eq!(
+            parse_serving_lineage_identity("aos-hub/canonical-serving/28"),
+            Some(Some(28))
+        );
+        assert_eq!(
+            parse_serving_lineage_identity("aos-hub/canonical-serving/8"),
+            Some(Some(8))
+        );
+
+        for invalid in [
+            HISTORICAL_SCHEMA_IDENTITY,
+            "foreign",
+            "",
+            "aos-hub/canonical-serving/",
+            "aos-hub/canonical-serving/0",
+            "aos-hub/canonical-serving/01",
+            "aos-hub/canonical-serving/29/extra",
+            "aos-hub/canonical-serving/-1",
+        ] {
+            assert_eq!(
+                parse_serving_lineage_identity(invalid),
+                None,
+                "must reject {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn admits_lineage_prefix_legacy_versions_and_rolling_upgrade_window() {
+        let target = MIGRATIONS.len();
+
+        // Bare lineage prefix and earlier version-suffixed identities admit for forward upgrade.
+        assert_eq!(
+            admit_serving(false, &[28], &["aos-hub/canonical-serving".into()]).unwrap(),
+            SchemaAdmission { applied: 28 }
+        );
+        assert_eq!(
+            admit_serving(false, &[28], &["aos-hub/canonical-serving/28".into()]).unwrap(),
+            SchemaAdmission { applied: 28 }
+        );
+        assert_eq!(
+            admit_serving(
+                false,
+                &[i64::try_from(target).unwrap()],
+                &[SCHEMA_IDENTITY.into()]
+            )
+            .unwrap(),
+            SchemaAdmission { applied: target }
+        );
+
+        // Default strict window still rejects future versions and historical lineages.
+        assert!(
+            admit_serving(
+                false,
+                &[i64::try_from(target + 1).unwrap()],
+                &[SCHEMA_LINEAGE.into()],
+            )
+            .is_err()
+        );
+        assert!(
+            admit_serving(
+                false,
+                &[i64::try_from(target).unwrap()],
+                &[HISTORICAL_SCHEMA_IDENTITY.into()],
+            )
+            .is_err()
+        );
+
+        // Rolling-upgrade window admits compatible additive future version without migration,
+        // while still rejecting below min_serving_version or above max_compatible_version.
+        let rolling = ServingVersionWindow::new(25, target, target + 1).unwrap();
+        let ahead = admit_serving_window(
+            false,
+            &[i64::try_from(target + 1).unwrap()],
+            &[SCHEMA_LINEAGE.into()],
+            rolling,
+        )
+        .unwrap();
+        assert_eq!(ahead.applied, target + 1);
+        assert!(!ahead.needs_migration(target));
+
+        let behind = admit_serving_window(
+            false,
+            &[25],
+            &["aos-hub/canonical-serving/25".into()],
+            rolling,
+        )
+        .unwrap();
+        assert_eq!(behind.applied, 25);
+        assert!(behind.needs_migration(target));
+
+        assert!(
+            admit_serving_window(
+                false,
+                &[24],
+                &["aos-hub/canonical-serving/24".into()],
+                rolling,
+            )
+            .is_err()
+        );
+        assert!(
+            admit_serving_window(
+                false,
+                &[i64::try_from(target + 2).unwrap()],
+                &[SCHEMA_LINEAGE.into()],
+                rolling,
+            )
+            .is_err()
+        );
+        assert!(
+            admit_serving_window(
+                false,
+                &[i64::try_from(target).unwrap()],
+                &[format!("{SCHEMA_LINEAGE}/{}", target + 2)],
+                rolling,
+            )
+            .is_err()
+        );
+    }
 }

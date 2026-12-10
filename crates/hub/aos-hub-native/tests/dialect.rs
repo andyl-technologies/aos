@@ -100,12 +100,13 @@ async fn exercise_scoped_topology_lists(db: &Database, binding_id: i64) {
             .id,
         "instance:public"
     );
-    assert!(db
-        .list_network_policies_page(&consumer.stable_id, 1, None, false)
-        .await
-        .unwrap()
-        .records
-        .is_empty());
+    assert!(
+        db.list_network_policies_page(&consumer.stable_id, 1, None, false)
+            .await
+            .unwrap()
+            .records
+            .is_empty()
+    );
     let granted_boundaries = db
         .list_network_policies_page(&consumer.stable_id, 1, None, true)
         .await
@@ -113,12 +114,13 @@ async fn exercise_scoped_topology_lists(db: &Database, binding_id: i64) {
     assert_eq!(granted_boundaries.records.len(), 1);
     assert_eq!(granted_boundaries.records[0].id, "instance:public");
     assert!(granted_boundaries.next_cursor.is_none());
-    assert!(db
-        .list_network_policies_page(&consumer.stable_id, 1, Some("instance:public"), true)
-        .await
-        .unwrap()
-        .records
-        .is_empty());
+    assert!(
+        db.list_network_policies_page(&consumer.stable_id, 1, Some("instance:public"), true)
+            .await
+            .unwrap()
+            .records
+            .is_empty()
+    );
 
     for (index, name) in ["a", "b"].into_iter().enumerate() {
         let endpoint_id = format!("endpoint:topology-list-{name}");
@@ -127,7 +129,7 @@ async fn exercise_scoped_topology_lists(db: &Database, binding_id: i64) {
             "instance",
             None,
             "http",
-            &EndpointHostInput::Ipv4([127, 0, 0, 1]),
+            &EndpointHostInput::Ipv4([93, 184, 216, 1]),
             8421 + index as u16,
             "instance:public",
             &EndpointRevisionSpec {
@@ -212,18 +214,20 @@ async fn exercise_scoped_topology_lists(db: &Database, binding_id: i64) {
             2
         );
     }
-    assert!(db
-        .list_endpoints_page(&consumer.stable_id, 10, None, false)
-        .await
-        .unwrap()
-        .records
-        .is_empty());
-    assert!(db
-        .list_gateways_page(&consumer.stable_id, 10, None, false)
-        .await
-        .unwrap()
-        .records
-        .is_empty());
+    assert!(
+        db.list_endpoints_page(&consumer.stable_id, 10, None, false)
+            .await
+            .unwrap()
+            .records
+            .is_empty()
+    );
+    assert!(
+        db.list_gateways_page(&consumer.stable_id, 10, None, false)
+            .await
+            .unwrap()
+            .records
+            .is_empty()
+    );
 
     let first_endpoints = db
         .list_endpoints_page(&consumer.stable_id, 1, None, true)
@@ -276,12 +280,13 @@ async fn exercise_scoped_topology_lists(db: &Database, binding_id: i64) {
     )
     .await
     .unwrap();
-    assert!(db
-        .list_network_policies_page(&consumer.stable_id, 10, None, true)
-        .await
-        .unwrap()
-        .records
-        .is_empty());
+    assert!(
+        db.list_network_policies_page(&consumer.stable_id, 10, None, true)
+            .await
+            .unwrap()
+            .records
+            .is_empty()
+    );
 }
 
 /// Races exact catalog replays at a barrier and proves digest-scoped charging.
@@ -508,10 +513,11 @@ async fn exercise_topology_inventory_and_gc(
     db.begin_cache_inventory_topology(cache_id, 2, 0, owner_token, 10, 100)
         .await
         .unwrap();
-    assert!(db
-        .begin_cache_inventory_topology(cache_id, 2, 0, "dialect-inventory-rival", 11, 130)
-        .await
-        .is_err());
+    assert!(
+        db.begin_cache_inventory_topology(cache_id, 2, 0, "dialect-inventory-rival", 11, 130)
+            .await
+            .is_err()
+    );
     db.heartbeat_cache_inventory_topology(cache_id, 2, owner_token, 12, 140)
         .await
         .unwrap();
@@ -547,11 +553,12 @@ async fn exercise_topology_inventory_and_gc(
         .is_err(),
         "cross-placement metadata drift must roll the publication back"
     );
-    assert!(db
-        .normalized_cache_object(cache_id, "deadbeef")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.normalized_cache_object(cache_id, "deadbeef")
+            .await
+            .unwrap()
+            .is_none()
+    );
     db.fail_cache_inventory_topology(cache_id, 2, owner_token)
         .await
         .unwrap();
@@ -592,9 +599,11 @@ async fn exercise_topology_inventory_and_gc(
             .await
             .unwrap();
         assert_eq!(evidence.len(), 2);
-        assert!(evidence
-            .iter()
-            .all(|object| { object.provider_version.as_deref() == Some("inventory-upload-one") }));
+        assert!(
+            evidence.iter().all(|object| {
+                object.provider_version.as_deref() == Some("inventory-upload-one")
+            })
+        );
     }
 
     let state = db.cache_gc_topology_state(cache_id).await.unwrap().unwrap();
@@ -813,8 +822,8 @@ async fn exercise_topology_multipart(
         .await
         .unwrap();
     assert_eq!(replay.uploaded_size, 3, "exact replay cannot double-charge");
-    assert!(db
-        .admit_cache_write_part(
+    assert!(
+        db.admit_cache_write_part(
             &replay.ticket_id,
             replay.resource_version,
             1,
@@ -822,7 +831,8 @@ async fn exercise_topology_multipart(
             &other_digest,
         )
         .await
-        .is_err());
+        .is_err()
+    );
     db.confirm_cache_write_part(
         &replay.ticket_id,
         replay.resource_version,
@@ -869,7 +879,9 @@ async fn exercise(db: &Database) {
     // local/internal-address rejection (the non-HTTP scheme rejection still
     // applies). Production never sets this.
     // SAFETY: test-only environment mutation serialized by test setup.
-    unsafe { std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", "1"); }
+    unsafe {
+        std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", "1");
+    }
 
     // -- orgs, projects, users -------------------------------------------------
     let org = db.create_org("acme", "Acme, Inc.").await.unwrap();
@@ -979,11 +991,12 @@ async fn exercise(db: &Database) {
     // A fresh registry has no advertised route. PostgreSQL must still prepare
     // the lookup successfully without an unused, untyped cache parameter.
     assert_eq!(db.ready_registry_canonical_url(reg).await.unwrap(), None);
-    assert!(db
-        .route_advertisement(SurfaceTarget::Registry(reg), "git")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.route_advertisement(SurfaceTarget::Registry(reg), "git")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let registry_scope = db.registry_authorization_scope(reg).await.unwrap();
     let registry_placement = common::create_ready_placement(
@@ -1012,11 +1025,12 @@ async fn exercise(db: &Database) {
         .await
         .unwrap();
     assert_eq!(db.ready_cache_canonical_url(cache).await.unwrap(), None);
-    assert!(db
-        .route_advertisement(SurfaceTarget::BinaryCache(cache), "nix_cache")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.route_advertisement(SurfaceTarget::BinaryCache(cache), "nix_cache")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         db.binary_cache_by_slug("acme-cache")
             .await
@@ -1104,8 +1118,8 @@ async fn exercise(db: &Database) {
     .unwrap();
     if touched.lock().unwrap().iter().any(|&r| r) {
         let current = db.registry_by_id(reg).await.unwrap().unwrap();
-        assert!(db
-            .seed_registry_configuration_for_test(
+        assert!(
+            db.seed_registry_configuration_for_test(
                 reg,
                 current.resource_version,
                 "public",
@@ -1118,7 +1132,8 @@ async fn exercise(db: &Database) {
                 "alice@acme.com",
             )
             .await
-            .unwrap());
+            .unwrap()
+        );
     }
     assert_eq!(
         db.registry_by_slug("acme/infra/prod/cdn")

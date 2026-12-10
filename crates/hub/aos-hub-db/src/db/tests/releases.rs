@@ -136,10 +136,11 @@ async fn pointer_advance_accepts_a_raced_retry_for_the_same_publication() {
     })
     .await
     .unwrap();
-    assert!(db
-        .advance_registry_publication(publication_id, "preparing", "writing_pointers", 2)
-        .await
-        .unwrap());
+    assert!(
+        db.advance_registry_publication(publication_id, "preparing", "writing_pointers", 2)
+            .await
+            .unwrap()
+    );
 
     let watermark_version = placement.watermark_resource_version.unwrap();
     let advanced = db
@@ -205,7 +206,6 @@ async fn registry_index_mutation_waits_for_an_active_publication() {
     db.mark_index_failed(registry_id, "prior failure")
         .await
         .unwrap();
-    let prior = db.index_status(registry_id).await.unwrap().unwrap();
 
     let publication_id = "publication-index-fence-1";
     db.create_registry_publication(&NewRegistryPublication {
@@ -220,16 +220,49 @@ async fn registry_index_mutation_waits_for_an_active_publication() {
     .await
     .unwrap();
 
-    assert!(db
-        .registry_has_active_publication(registry_id)
+    assert!(
+        db.registry_has_active_publication(registry_id)
+            .await
+            .unwrap()
+    );
+    // PUB-J2: an abandoned or in-flight `preparing` publication has not written
+    // visible pointers, so it must NOT freeze registry indexing.
+    assert!(
+        !db.registry_has_writing_pointers_publication(registry_id)
+            .await
+            .unwrap()
+    );
+    db.mark_index_stale(registry_id, "preparing does not block")
         .await
-        .unwrap());
+        .unwrap();
+    db.mark_index_failed(registry_id, "prior failure")
+        .await
+        .unwrap();
+    let prior = db.index_status(registry_id).await.unwrap().unwrap();
+
+    // Once the publication enters `writing_pointers`, indexing MUST wait.
+    assert!(
+        db.advance_registry_publication(
+            publication_id,
+            "preparing",
+            "writing_pointers",
+            unix_now()
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        db.registry_has_writing_pointers_publication(registry_id)
+            .await
+            .unwrap()
+    );
     assert!(db.mark_index_pending(registry_id).await.is_err());
     assert!(db.mark_index_stale(registry_id, "transient").await.is_err());
-    assert!(db
-        .mark_index_failed(registry_id, "replacement")
-        .await
-        .is_err());
+    assert!(
+        db.mark_index_failed(registry_id, "replacement")
+            .await
+            .is_err()
+    );
     let retained = db.index_status(registry_id).await.unwrap().unwrap();
     assert_eq!(retained.state, prior.state);
     assert_eq!(retained.error, prior.error);
@@ -238,10 +271,11 @@ async fn registry_index_mutation_waits_for_an_active_publication() {
     db.fail_registry_publication(publication_id, unix_now())
         .await
         .unwrap();
-    assert!(!db
-        .registry_has_active_publication(registry_id)
-        .await
-        .unwrap());
+    assert!(
+        !db.registry_has_active_publication(registry_id)
+            .await
+            .unwrap()
+    );
     db.mark_index_pending(registry_id).await.unwrap();
     assert_eq!(
         db.index_status(registry_id).await.unwrap().unwrap().state,
@@ -325,15 +359,17 @@ async fn registry_publication_manifest_is_invisible_and_exact() {
     assert_eq!(selected.surface_object_id, pointer_id);
     assert_eq!(selected.object_kind, "mutable_pointer");
     assert!(!selected.verified);
-    assert!(db
-        .registry_publication_upload_object(publication_id, i64::MAX)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(!db
-        .registry_publication_class_is_complete(publication_id, "immutable")
-        .await
-        .unwrap());
+    assert!(
+        db.registry_publication_upload_object(publication_id, i64::MAX)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !db.registry_publication_class_is_complete(publication_id, "immutable")
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -379,14 +415,16 @@ async fn empty_registry_publication_object_class_is_complete() {
     .await
     .unwrap();
 
-    assert!(db
-        .registry_publication_class_is_complete(publication_id, "immutable")
-        .await
-        .unwrap());
-    assert!(db
-        .registry_publication_class_is_complete(publication_id, "mutable_pointer")
-        .await
-        .unwrap());
+    assert!(
+        db.registry_publication_class_is_complete(publication_id, "immutable")
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.registry_publication_class_is_complete(publication_id, "mutable_pointer")
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -597,10 +635,11 @@ async fn publication_presence_requires_exact_hybrid_placement_fence() {
             .await
             .is_err()
     );
-    assert!(!db
-        .registry_publication_class_is_complete(publication_id, "immutable")
-        .await
-        .unwrap());
+    assert!(
+        !db.registry_publication_class_is_complete(publication_id, "immutable")
+            .await
+            .unwrap()
+    );
     record(placement.resource_version, binding.resource_version)
         .await
         .unwrap();
@@ -618,8 +657,174 @@ async fn publication_presence_requires_exact_hybrid_placement_fence() {
             .await
             .is_err()
     );
-    assert!(db
-        .registry_publication_class_is_complete(publication_id, "immutable")
+    assert!(
+        db.registry_publication_class_is_complete(publication_id, "immutable")
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn confirm_surface_write_authority_blocks_while_registry_publication_active() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("authority-pub-fence", &[], false)
         .await
-        .unwrap());
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding(
+            "deployment_r2",
+            None,
+            Some(aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT),
+        )
+        .await
+        .unwrap();
+    let mut placement_spec = topology_placement(
+        SurfaceTarget::Registry(registry_id),
+        "primary",
+        "authority-pub-fence",
+        1,
+    );
+    placement_spec.binding_id = binding.id;
+    let placement = db.create_surface_placement(&placement_spec).await.unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+    let write_generation =
+        create_valid_write_credential(&db, binding.id, "secret://authority-fence/write/v1").await;
+    let write_rev = db
+        .create_binding_write_revision(&NewBindingWriteRevision {
+            binding_id: binding.id,
+            write_credential_generation: write_generation,
+            writes_supported: true,
+            conditional_writes_supported: true,
+            revision_fingerprint: "auth-pub-fence-rev-1".into(),
+            capability_fingerprint: "auth-pub-fence-cap".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding.id, write_rev.revision, "valid", None, None)
+        .await
+        .unwrap();
+    let write_state = db.binding_write_state(binding.id).await.unwrap().unwrap();
+    let write_state = db
+        .set_current_binding_write_revision(
+            binding.id,
+            write_rev.revision,
+            write_state.resource_version,
+        )
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(placement.id, write_rev.revision)
+        .await
+        .unwrap();
+    let authority = db
+        .create_surface_write_authority(
+            SurfaceTarget::Registry(registry_id),
+            "authority-pub-fence-v1",
+            placement.id,
+            placement.resource_version,
+            placement.write_spec_version,
+            write_rev.revision,
+        )
+        .await
+        .unwrap();
+
+    // Rotate to a second valid write revision so we have a pending promotion to confirm.
+    let rotated_generation =
+        create_valid_write_credential(&db, binding.id, "secret://authority-fence/write/v2").await;
+    let rotated_rev = db
+        .create_binding_write_revision(&NewBindingWriteRevision {
+            binding_id: binding.id,
+            write_credential_generation: rotated_generation,
+            writes_supported: true,
+            conditional_writes_supported: true,
+            revision_fingerprint: "auth-pub-fence-rev-2".into(),
+            capability_fingerprint: "auth-pub-fence-cap".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding.id, rotated_rev.revision, "valid", None, None)
+        .await
+        .unwrap();
+    db.set_current_binding_write_revision(
+        binding.id,
+        rotated_rev.revision,
+        write_state.resource_version,
+    )
+    .await
+    .unwrap();
+    db.bind_surface_placement_write_capability(placement.id, rotated_rev.revision)
+        .await
+        .unwrap();
+    let pending = db
+        .request_surface_write_promotion(
+            authority.id,
+            &authority.incarnation_id,
+            authority.resource_version,
+            placement.id,
+            placement.id,
+            placement.write_spec_version,
+            rotated_rev.revision,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.reconciliation_state, "pending");
+
+    // Open an active `preparing` registry publication on this registry.
+    let publication_id = "auth-fence-pub-001";
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: publication_id.into(),
+        registry_id,
+        generation: "gen-auth-fence-1".into(),
+        manifest_digest: "a".repeat(64),
+        refs_digest: "b".repeat(64),
+        default_commit: None,
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+
+    // PUB-A2/PUB-J1: confirming write authority while a publication is
+    // `preparing` or `writing_pointers` must fail closed.
+    assert!(
+        db.confirm_surface_write_authority(
+            pending.id,
+            pending.resource_version,
+            pending.desired_generation,
+        )
+        .await
+        .is_err()
+    );
+
+    assert!(
+        db.advance_registry_publication(publication_id, "preparing", "writing_pointers", 11)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.confirm_surface_write_authority(
+            pending.id,
+            pending.resource_version,
+            pending.desired_generation,
+        )
+        .await
+        .is_err()
+    );
+
+    // Once the publication is terminal (`failed`), authority confirmation succeeds.
+    db.fail_registry_publication(publication_id, 12)
+        .await
+        .unwrap();
+    let confirmed = db
+        .confirm_surface_write_authority(
+            pending.id,
+            pending.resource_version,
+            pending.desired_generation,
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirmed.reconciliation_state, "ready");
+    assert_eq!(confirmed.observed_placement_id, Some(placement.id));
 }

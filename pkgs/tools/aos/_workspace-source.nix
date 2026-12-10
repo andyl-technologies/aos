@@ -78,6 +78,9 @@ in
         || pathString == "${repoRootString}/tests/abilities/fixtures"
         || lib.hasPrefix "${repoRootString}/tests/abilities/fixtures/" pathString
         || pathString == "${repoRootString}/formal"
+        || pathString == "${repoRootString}/formal/hub"
+        || pathString == "${repoRootString}/formal/hub/vectors"
+        || lib.hasPrefix "${repoRootString}/formal/hub/vectors/" pathString
         || pathString == "${repoRootString}/formal/sandbox"
         || pathString == "${repoRootString}/formal/sandbox/vectors"
         || lib.hasPrefix "${repoRootString}/formal/sandbox/vectors/" pathString;

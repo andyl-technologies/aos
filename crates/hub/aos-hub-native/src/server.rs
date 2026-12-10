@@ -10,11 +10,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use axum::Router;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
 use base64::Engine as _;
 use tower_http::catch_panic::CatchPanicLayer;
 
@@ -349,7 +349,7 @@ async fn verify_hybrid_ingress(
             return observation.response(
                 observed_status_response(StatusCode::UNAUTHORIZED),
                 "envelope_refused",
-            )
+            );
         }
     };
     observation.authenticated_envelope(&assertion);
@@ -365,7 +365,7 @@ async fn verify_hybrid_ingress(
     {
         Ok(limit) => limit,
         Err(status) => {
-            return observation.response(observed_status_response(status), "body_limit_refused")
+            return observation.response(observed_status_response(status), "body_limit_refused");
         }
     };
     let (mut parts, body) = request.into_parts();
@@ -375,13 +375,14 @@ async fn verify_hybrid_ingress(
             "request_body_failed",
         );
     };
+    let now = aos_hub_model::clock::now_unix_secs();
     let assertion = match key.verify(
         &compact,
         &deployment_id,
         &method,
         &path_and_query,
         &body,
-        aos_hub_model::clock::now_unix_secs(),
+        now,
     ) {
         Ok(assertion) => assertion,
         Err(error) => {
@@ -393,6 +394,40 @@ async fn verify_hybrid_ingress(
         }
     };
     observation.authenticated_body();
+
+    if aos_hub_db::hybrid_ingress::is_mutating_method(&assertion.method) {
+        let Some(db) = ingress_db.as_deref() else {
+            tracing::warn!("rejecting mutating hybrid ingress request without replay database");
+            return observation.response(
+                observed_status_response(StatusCode::UNAUTHORIZED),
+                "ingress_replay_db_missing",
+            );
+        };
+        match db.admit_hybrid_ingress_request(&assertion, now).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(
+                    request_id = %assertion.request_id,
+                    method = %assertion.method,
+                    "rejecting replayed mutating hybrid ingress envelope"
+                );
+                return observation.response(
+                    observed_status_response(StatusCode::UNAUTHORIZED),
+                    "ingress_replay_refused",
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "hybrid ingress replay-nonce admission failed"
+                );
+                return observation.response(
+                    observed_status_response(StatusCode::UNAUTHORIZED),
+                    "ingress_replay_check_failed",
+                );
+            }
+        }
+    }
 
     // Browser-supplied forwarding and transport evidence are never proof.
     // Application headers such as x-aos-csrf must reach the shared router.
@@ -719,7 +754,7 @@ async fn router_with_ports(
             }
         },
         (Some(_), None) => {
-            return Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE })
+            return Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
         }
         (None, _) => None,
     };
@@ -1376,12 +1411,12 @@ pub fn console_deps_for_worker_test(
 #[cfg(test)]
 mod hybrid_ingress_tests {
     use super::*;
-    use aos_hub_db::hybrid_ingress::HybridDeliveryTarget;
-    use aos_hub_db::hybrid_ingress::HybridIngressAssertion;
-    use aos_hub_db::hybrid_ingress::HybridIngressKey;
     use aos_hub_db::hybrid_ingress::HYBRID_DELIVERY_HEADER;
     use aos_hub_db::hybrid_ingress::HYBRID_INGRESS_HEADER;
     use aos_hub_db::hybrid_ingress::HYBRID_NATIVE_DURATION_HEADER;
+    use aos_hub_db::hybrid_ingress::HybridDeliveryTarget;
+    use aos_hub_db::hybrid_ingress::HybridIngressAssertion;
+    use aos_hub_db::hybrid_ingress::HybridIngressKey;
     use axum::http::Method;
     use sha2::{Digest as _, Sha256};
     use tower::ServiceExt as _;
@@ -1659,11 +1694,13 @@ mod hybrid_ingress_tests {
         let response = app.clone().oneshot(authenticated).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["x-aos-hybrid-origin"], "1");
-        assert!(response.headers()[HYBRID_NATIVE_DURATION_HEADER]
-            .to_str()
-            .unwrap()
-            .parse::<u64>()
-            .is_ok());
+        assert!(
+            response.headers()[HYBRID_NATIVE_DURATION_HEADER]
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .is_ok()
+        );
 
         let upload_path = "/aos.hub.v1.BinaryCacheService/UploadObject/cache/ticket/bmFyL3g";
         let mut upload_assertion = assertion.clone();
@@ -1784,9 +1821,9 @@ mod hybrid_ingress_tests {
 
     #[tokio::test]
     async fn live_delivery_origin_authenticates_exact_context_and_emits_no_body() {
+        use aos_hub_db::hybrid_ingress::live::HYBRID_LIVE_DELIVERY_HEADER;
         use aos_hub_db::hybrid_ingress::live::HybridLiveDeliveryClass;
         use aos_hub_db::hybrid_ingress::live::HybridLiveDeliveryTarget;
-        use aos_hub_db::hybrid_ingress::live::HYBRID_LIVE_DELIVERY_HEADER;
 
         let key = Arc::new(HybridIngressKey::new([25; 32]).unwrap());
         let target = HybridLiveDeliveryTarget {
@@ -1878,10 +1915,111 @@ mod hybrid_ingress_tests {
             let mut foreign = original.clone();
             foreign.request_id.push('x');
             assert!(key.verify_live_delivery(compact, &foreign, now).is_err());
-            assert!(axum::body::to_bytes(response.into_body(), 1)
-                .await
+            assert!(
+                axum::body::to_bytes(response.into_body(), 1)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hybrid_ingress_rejects_replayed_mutating_envelope_and_allows_safe_reads() {
+        use aos_hub_db::hybrid_ingress::{
+            HYBRID_INGRESS_HEADER, HybridIngressAssertion, HybridIngressKey,
+        };
+        use tower::ServiceExt as _;
+
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let key = Arc::new(HybridIngressKey::new("9".repeat(64)).unwrap());
+        let app = Router::new()
+            .route(
+                "/mutate",
+                axum::routing::post(|| async { StatusCode::NO_CONTENT })
+                    .get(|| async { StatusCode::OK }),
+            )
+            .layer(axum::middleware::from_fn({
+                let key = Arc::clone(&key);
+                let db = Arc::clone(&db);
+                move |request, next| {
+                    let key = Arc::clone(&key);
+                    let db = Arc::clone(&db);
+                    async move {
+                        verify_hybrid_ingress(
+                            key,
+                            "deployment-1".into(),
+                            "https://hub.example.test".into(),
+                            Some(db),
+                            request,
+                            next,
+                        )
+                        .await
+                    }
+                }
+            }));
+
+        let now = aos_hub_model::clock::now_unix_secs();
+        let body = br#"{"action":"create"}"#;
+        let post_assertion = HybridIngressAssertion {
+            version: 1,
+            deployment_id: "deployment-1".into(),
+            issued_at: now,
+            expires_at: now + 30,
+            request_id: "mutating-req-001".into(),
+            scheme: "https".into(),
+            authority: "hub.example.test".into(),
+            method: "POST".into(),
+            path_and_query: "/mutate".into(),
+            body_sha256: aos_hub_db::hybrid_ingress::body_sha256(body),
+            upload_phase: None,
+            client_ip: "192.0.2.8".into(),
+        };
+        let signed_post = key.sign(&post_assertion).unwrap();
+
+        let make_post = |header: &str| {
+            axum::http::Request::builder()
+                .uri("/mutate")
+                .method("POST")
+                .header(HYBRID_INGRESS_HEADER, header)
+                .body(axum::body::Body::from(body.as_slice()))
                 .unwrap()
-                .is_empty());
+        };
+
+        // First mutating request is admitted.
+        let first = app.clone().oneshot(make_post(&signed_post)).await.unwrap();
+        assert_eq!(first.status(), StatusCode::NO_CONTENT);
+
+        // Captured mutating envelope replayed inside the 35s window is rejected.
+        let replay = app.clone().oneshot(make_post(&signed_post)).await.unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+        // A new request_id is admitted cleanly.
+        let mut next_assertion = post_assertion.clone();
+        next_assertion.request_id = "mutating-req-002".into();
+        let signed_next = key.sign(&next_assertion).unwrap();
+        let second = app.clone().oneshot(make_post(&signed_next)).await.unwrap();
+        assert_eq!(second.status(), StatusCode::NO_CONTENT);
+
+        // Safe GET requests are not blocked by mutating replay admission.
+        let get_assertion = HybridIngressAssertion {
+            method: "GET".into(),
+            body_sha256: aos_hub_db::hybrid_ingress::body_sha256(&[]),
+            request_id: "safe-get-001".into(),
+            ..post_assertion
+        };
+        let signed_get = key.sign(&get_assertion).unwrap();
+        for _ in 0..2 {
+            let req = axum::http::Request::builder()
+                .uri("/mutate")
+                .method("GET")
+                .header(HYBRID_INGRESS_HEADER, &signed_get)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::OK
+            );
         }
     }
 }

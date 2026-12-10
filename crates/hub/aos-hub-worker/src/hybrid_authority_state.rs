@@ -12,16 +12,16 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
+use aos_hub_db::storage_authority::PhysicalStorageAuthorityId;
+use aos_hub_db::storage_authority::StorageAuthorityAdmissionState;
+use aos_hub_db::storage_authority::StorageAuthorityRemoteWatermark;
 use aos_hub_db::storage_authority::control::StorageAuthorityControlReceipt;
 use aos_hub_db::storage_authority::control::StorageAuthorityDeniedTransition;
 use aos_hub_db::storage_authority::control::StorageAuthorityOperation;
 use aos_hub_db::storage_authority::control::StorageAuthorityPublication;
 use aos_hub_db::storage_authority::control::StorageAuthorityRequest;
 use aos_hub_db::storage_authority::control::StorageAuthorityResponse;
-use aos_hub_db::storage_authority::PhysicalStorageAuthorityId;
-use aos_hub_db::storage_authority::StorageAuthorityAdmissionState;
-use aos_hub_db::storage_authority::StorageAuthorityRemoteWatermark;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -217,8 +217,10 @@ pub(crate) async fn handle<J: AuthorityJournal>(
                         "denial receipt differs from its publication receipt"
                     );
                 } else {
-                    ensure!(journal.get(&receipt_key).await?.is_none(),
-                        "publication already applied without this denial transition; refetch latest state");
+                    ensure!(
+                        journal.get(&receipt_key).await?.is_none(),
+                        "publication already applied without this denial transition; refetch latest state"
+                    );
                 }
             }
 
@@ -434,6 +436,84 @@ fn fact_key(kind: &str, identity: &str) -> String {
 
 fn digest(value: &impl Serialize) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
+}
+
+/// Reconciles an already-installed issuer's reservation against a ledger
+/// revision that was already written directly through `/control`.
+///
+/// Callers must already have verified that the issuer installation pin is
+/// permanently retained (`retained.is_some()`). When `receipt/{generation}`
+/// already exists in the ledger with the exact matching canonical publication
+/// commitment, this records the missing issuer control receipt idempotently
+/// and returns `Ok(true)` so the issuer advances instead of stalling on a
+/// missing reservation or mismatched denial-CAS predecessor.
+///
+/// Returns `Ok(false)` when the ledger does not yet have a receipt for
+/// `publication.generation`, allowing the caller to proceed with normal
+/// [`handle`].
+///
+/// # Errors
+/// Returns an error if the publication/denial is malformed, if the existing
+/// ledger receipt differs in immutable facts, if the ledger head rolled back,
+/// or if an existing issuer control receipt differs in semantic input.
+pub(crate) async fn reconcile_already_written_issuer_revision<J: AuthorityJournal>(
+    journal: &mut J,
+    publication: &StorageAuthorityPublication,
+    denial: Option<&StorageAuthorityDeniedTransition>,
+    namespace: &str,
+    executor: &str,
+    operation_key: &str,
+    operation_receipt: &Value,
+) -> Result<bool> {
+    publication.validate(namespace, executor)?;
+    if let Some(transition) = denial {
+        transition.validate(namespace, executor)?;
+        ensure!(
+            transition.publication == *publication,
+            "denial transition publication differs"
+        );
+    }
+    let authority_id = &publication.authority.authority_id;
+    let receipt_key = authority_key(authority_id, &format!("receipt/{}", publication.generation));
+    let Some(stored) = journal.get(&receipt_key).await? else {
+        return Ok(false);
+    };
+    let stored: StorageAuthorityControlReceipt = serde_json::from_value(stored)?;
+    let expected_receipt = StorageAuthorityControlReceipt {
+        generation: publication.generation,
+        digest: publication.digest.clone(),
+        publication_digest: digest(publication)?,
+    };
+    ensure!(
+        stored == expected_receipt,
+        "control replay changed immutable facts"
+    );
+    let head_key = authority_key(authority_id, "head");
+    let current: StorageAuthorityPublication = journal
+        .get(&head_key)
+        .await?
+        .map(serde_json::from_value)
+        .transpose()?
+        .context("receipt exists without a durable authority head")?;
+    current.validate(namespace, executor)?;
+    ensure!(
+        current.generation >= stored.generation,
+        "authority head rolled back behind its receipt"
+    );
+    if let Some(existing) = journal.get(operation_key).await? {
+        ensure!(
+            existing == *operation_receipt,
+            "issuer control replay changed semantic input"
+        );
+    } else {
+        journal
+            .put_atomic(BTreeMap::from([(
+                operation_key.to_owned(),
+                operation_receipt.clone(),
+            )]))
+            .await?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

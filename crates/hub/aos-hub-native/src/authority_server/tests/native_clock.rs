@@ -27,9 +27,7 @@ fn initialize_at(file: &Fixture, initial_clock: LeaseClock) -> AuthorityJournal 
         &file.boundary,
         file.marker.clone(),
         current,
-        BoundedLeaseRevocationPolicy {
-            timing_profile: profile(),
-        },
+        BoundedLeaseRevocationPolicy::new(profile()),
         initial_clock,
     )
     .unwrap()
@@ -133,19 +131,21 @@ async fn real_native_issuance_is_immediately_valid_at_actual_consumer_time() {
             uncertainty: 2,
         },
     ] {
-        assert!(server
-            .inner
-            .verifier
-            .validate_lease(
-                token,
-                &cohort(&current.publication),
-                &profile(),
-                &validated.next_floor,
-                full_key,
-                LeaseEffect::Put,
-                invalid,
-            )
-            .is_err());
+        assert!(
+            server
+                .inner
+                .verifier
+                .validate_lease(
+                    token,
+                    &cohort(&current.publication),
+                    &profile(),
+                    &validated.next_floor,
+                    full_key,
+                    LeaseEffect::Put,
+                    invalid,
+                )
+                .is_err()
+        );
     }
 
     let retained = journal.load().unwrap();
@@ -160,8 +160,9 @@ async fn real_native_issuance_is_immediately_valid_at_actual_consumer_time() {
             },
         )
     };
-    assert!(!cutoff(expiry.get() + 1).unwrap().reached);
-    assert!(cutoff(expiry.get() + 2).unwrap().reached);
+    let pause = retained.journal.policy.dispatch_pause_secs;
+    assert!(!cutoff(expiry.get() + pause + 1).unwrap().reached);
+    assert!(cutoff(expiry.get() + pause + 2).unwrap().reached);
     assert!(cutoff(retained.journal.clock_floor.get() - 1).is_err());
     assert_eq!(retained.journal.last_sequence.get(), 1);
 }

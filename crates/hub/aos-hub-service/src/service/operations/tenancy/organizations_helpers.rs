@@ -65,26 +65,48 @@ impl RpcService {
                 "org creation rate limit exceeded; retry after {retry_after}s"
             )));
         }
-        // Per-owner total cap: a user principal may own only so many orgs, so a
-        // slow loop cannot accumulate past the burst the rate limit blunts.
-        if let Some(principal) = claims_principal(&claims)
-            && principal.kind == PrincipalKind::User
-                && self
-                    .db
-                    .count_user_owned_orgs(principal.id)
-                    .await
-                    .map_err(RpcError::internal)?
-                    >= MAX_ORGS_PER_OWNER
-            {
-                return Err(RpcError::ResourceExhausted(format!(
-                    "owned-org limit reached ({MAX_ORGS_PER_OWNER} max); contact an instance admin"
-                )));
-            }
-        let id = self
+        // Enforce the per-owner total cap and auto-grant Owner atomically in
+        // SQL inside the inserting checked batch so concurrent creations cannot
+        // exceed MAX_ORGS_PER_OWNER or leave an ownerless organization.
+        let owner_user_id = claims_principal(&claims)
+            .filter(|principal| principal.kind == PrincipalKind::User)
+            .map(|principal| principal.id);
+        let max_orgs_per_owner = owner_user_id.map(|_| MAX_ORGS_PER_OWNER);
+        let id = match self
             .db
-            .create_org_from_plan(&req.slug, &req.display_name, plan_id)
+            .create_org_from_plan_for_owner(
+                &req.slug,
+                &req.display_name,
+                plan_id,
+                owner_user_id,
+                max_orgs_per_owner,
+            )
             .await
-            .map_err(|e| RpcError::AlreadyExists(format!("{e:#}")))?;
+        {
+            Ok(id) => id,
+            Err(error) => {
+                if error
+                    .downcast_ref::<aos_hub_db::db::OrgOwnerLimitExceeded>()
+                    .is_some()
+                {
+                    return Err(RpcError::ResourceExhausted(format!(
+                        "owned-org limit reached ({MAX_ORGS_PER_OWNER} max); contact an instance admin"
+                    )));
+                }
+                if let Some(user_id) = owner_user_id
+                    && !self
+                        .db
+                        .principal_is_live("user", user_id)
+                        .await
+                        .map_err(RpcError::internal)?
+                {
+                    return Err(RpcError::PermissionDenied(
+                        "creating user is no longer live".into(),
+                    ));
+                }
+                return Err(RpcError::AlreadyExists(format!("{error:#}")));
+            }
+        };
         let org = self
             .db
             .org_by_id(id)
@@ -93,19 +115,6 @@ impl RpcService {
             .ok_or_else(|| {
                 RpcError::internal(anyhow::anyhow!("org {id} vanished after creation"))
             })?;
-        // Auto-grant the creating user Owner on the new org.
-        if let Some(principal) = claims_principal(&claims)
-            && principal.kind == PrincipalKind::User {
-                self.db
-                    .grant_membership(
-                        principal.kind.as_str(),
-                        principal.id,
-                        &org.stable_id,
-                        Role::Owner.as_str(),
-                    )
-                    .await
-                    .map_err(RpcError::internal)?;
-            }
         Ok(pb::OrganizationResponse {
             organization: Some(organization_message(&org)),
         })

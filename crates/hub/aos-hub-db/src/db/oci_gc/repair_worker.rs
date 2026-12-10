@@ -30,6 +30,29 @@ pub struct OciUntrackedRepairClaim {
     pub max_attempts: u32,
 }
 
+impl OciUntrackedRepairClaim {
+    /// Returns the exact physical access fence frozen by this repair plan.
+    #[must_use]
+    pub fn frozen_access(&self) -> aos_hub_model::storage::FrozenSurfaceAccess {
+        aos_hub_model::storage::FrozenSurfaceAccess {
+            registry_id: self.repair.registry_id,
+            placement_id: self.repair.placement_id,
+            placement_name: self.repair.placement_name.clone(),
+            placement_prefix: self.repair.placement_prefix.clone(),
+            placement_resource_version: self.repair.placement_resource_version,
+            placement_write_spec_version: self.repair.placement_write_spec_version,
+            placement_observation_version: self.repair.placement_observation_version,
+            binding_id: self.repair.binding_id,
+            binding_resource_version: self.repair.binding_resource_version,
+            binding_write_revision: self.repair.binding_write_revision,
+            delete_credential_purpose: self.repair.delete_credential_purpose.clone(),
+            delete_credential_generation: self.repair.delete_credential_generation,
+            delete_capability_fingerprint: self.repair.delete_capability_fingerprint.clone(),
+            delete_capability_resource_version: self.repair.delete_capability_resource_version,
+        }
+    }
+}
+
 /// Exact successful provider response for an untracked delete repair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordOciUntrackedRepairSuccess {

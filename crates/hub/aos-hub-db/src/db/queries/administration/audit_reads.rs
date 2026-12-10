@@ -21,7 +21,6 @@ impl Database {
     ///
     /// Returns an error on database failure.
     pub async fn list_audit(&self, scope: &str) -> Result<Vec<AuditRow>> {
-        self.materialize_topology_events().await?;
         let rows = self
             .backend
             .query(

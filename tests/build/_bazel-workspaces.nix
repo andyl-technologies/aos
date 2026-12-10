@@ -180,6 +180,7 @@ in {
     root = ../..;
     sourceDirectories = [
       "api/proto"
+      "formal/hub/vectors"
       "tools/bazel/toolchains"
       "tools/bazel/rules"
       "crates/activation/aos-activation"

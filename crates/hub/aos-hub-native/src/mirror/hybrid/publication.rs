@@ -4,7 +4,7 @@
 //! is sealed before any destination promotion, and pointer eligibility remains
 //! separate from the immutable publication phase.
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::db::Database;
 use aos_hub_db::db::NewRegistryPublication;
 use aos_hub_db::db::RegistryPublicationManifestObject;
@@ -205,27 +205,31 @@ pub(super) async fn finish(
             now(),
         )
         .await?;
-        ensure!(
-            db.advance_registry_publication(
-                &publication.publication_id,
-                "writing_pointers",
-                "ready",
-                now(),
-            )
-            .await?,
-            "mirror publication readiness changed concurrently"
-        );
+        let state = db
+            .registry_publication_state(publication.registry_id)
+            .await?
+            .context("mirror publication state disappeared")?;
+        db.commit_ready_registry_publication(
+            publication.registry_id,
+            &publication.publication_id,
+            state.resource_version,
+            now(),
+        )
+        .await?;
+        return Ok(());
     }
     let state = db
         .registry_publication_state(publication.registry_id)
         .await?
         .context("mirror publication state disappeared")?;
-    db.set_current_registry_publication(
-        publication.registry_id,
-        &publication.publication_id,
-        Some(state.resource_version),
-    )
-    .await?;
+    if state.current_publication_id.as_deref() != Some(publication.publication_id.as_str()) {
+        db.set_current_registry_publication(
+            publication.registry_id,
+            &publication.publication_id,
+            Some(state.resource_version),
+        )
+        .await?;
+    }
     Ok(())
 }
 

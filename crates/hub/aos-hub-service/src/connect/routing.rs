@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+use axum::Router;
 use axum::extract::{Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 #[cfg(not(target_arch = "wasm32"))]
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-#[cfg(not(target_arch = "wasm32"))]
-use axum::Router;
 use unicode_normalization::UnicodeNormalization as _;
 
 use crate::service::{ReadAuthorization, RegistryServeOutcome, RpcError, RpcService};
@@ -16,7 +16,7 @@ use crate::web::host_delivery::HostRoutes;
 
 use super::browse_routes::browse_dispatch;
 use super::instance_oci;
-use super::transport::{auth_header, error_response, from_state, send_bridge, SharedState};
+use super::transport::{SharedState, auth_header, error_response, from_state, send_bridge};
 
 pub(super) const DOMAIN_PROBE_PATH: &str = "/.well-known/aos-domain-probe";
 
@@ -87,6 +87,9 @@ pub struct ResolvedRoute {
     pub audience: DeliveryAudience,
     /// Whether the request carried a verified ingress attestation.
     pub attested: bool,
+    /// Verified private-network boundary `(boundary_id, revision)` asserted
+    /// for this request, used by `local_then_remote` placement policies.
+    pub verified_local_boundary: Option<(String, i64)>,
 }
 
 /// Verifies a configured ingress assertion and replaces any existing evidence.
@@ -129,9 +132,10 @@ pub fn apply_delivery_attestation(
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
     if let (Some(uri), Some(host)) = (uri_authority, host_authority)
-        && uri != host {
-            return Err(StatusCode::UNAUTHORIZED.into_response());
-        }
+        && uri != host
+    {
+        return Err(StatusCode::UNAUTHORIZED.into_response());
+    }
     let authority = uri_authority
         .or(host_authority)
         .ok_or_else(|| StatusCode::UNAUTHORIZED.into_response())?;
@@ -288,9 +292,10 @@ pub(super) fn request_endpoint(
     };
     let (host, port) = parse_authority(authority)?;
     if let (Some(uri), Some(header)) = (uri_authority.as_ref(), host_authority.as_ref())
-        && parse_authority(uri)? != parse_authority(header)? {
-            return Err(());
-        }
+        && parse_authority(uri)? != parse_authority(header)?
+    {
+        return Err(());
+    }
     if evidence.scheme == "https" && evidence.tls_identity.as_ref() != Some(&host) {
         return Err(());
     }
@@ -392,27 +397,23 @@ pub async fn resolve_hybrid_oci_path(
         .map_err(|_| ())
 }
 
-pub(super) fn delivery_audience(surface: aos_hub_db::db::SurfaceTarget, path: &str) -> DeliveryAudience {
-    let nix = path == "nix-cache-info"
-        || path.starts_with("nar/")
-        || path
-            .strip_suffix(".narinfo")
-            .is_some_and(|hash| !hash.is_empty() && !hash.contains('/'));
-    if nix {
-        return DeliveryAudience::NixCache;
+pub(super) fn delivery_audience(
+    surface: aos_hub_db::db::SurfaceTarget,
+    path: &str,
+) -> DeliveryAudience {
+    let surface_kind = match surface {
+        aos_hub_db::db::SurfaceTarget::Registry(_) => {
+            aos_hub_model::delivery::DeliverySurfaceKind::Registry
+        }
+        aos_hub_db::db::SurfaceTarget::BinaryCache(_) => {
+            aos_hub_model::delivery::DeliverySurfaceKind::BinaryCache
+        }
+    };
+    match aos_hub_model::delivery::classify_capability(surface_kind, path) {
+        aos_hub_model::delivery::DeliveryCapability::Git => DeliveryAudience::Git,
+        aos_hub_model::delivery::DeliveryCapability::NixCache => DeliveryAudience::NixCache,
+        aos_hub_model::delivery::DeliveryCapability::Web => DeliveryAudience::Web,
     }
-    if matches!(surface, aos_hub_db::db::SurfaceTarget::Registry(_))
-        && (matches!(path, "HEAD" | "info/refs")
-            || path.starts_with("objects/")
-            || path.starts_with("releases/")
-            || path.starts_with("channels/")
-            || path.starts_with("images/")
-            || path.starts_with("tuf/")
-            || path.starts_with("publication-receipts/"))
-    {
-        return DeliveryAudience::Git;
-    }
-    DeliveryAudience::Web
 }
 
 pub(super) fn is_reserved_control_path(path: &str) -> bool {
@@ -881,20 +882,20 @@ pub async fn rewrite_for_route(
         };
         if let Some(kv) = &svc.kv
             && let Ok(Some(registry)) = svc.db.registry_by_id(registry_id).await
-                && let Err(error) = crate::oci::refresh_oci_route_projection(
-                    kv.as_ref(),
-                    &authority,
-                    &registry.stable_id,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        authority,
-                        registry_id,
-                        error = %format!("{error:#}"),
-                        "OCI route projection write-through failed"
-                    );
-                }
+            && let Err(error) = crate::oci::refresh_oci_route_projection(
+                kv.as_ref(),
+                &authority,
+                &registry.stable_id,
+            )
+            .await
+        {
+            tracing::warn!(
+                authority,
+                registry_id,
+                error = %format!("{error:#}"),
+                "OCI route projection write-through failed"
+            );
+        }
         request
             .extensions_mut()
             .insert(crate::oci::ResolvedOciRoute {
@@ -958,6 +959,9 @@ pub async fn rewrite_for_route(
         .get::<crate::delivery_attestation::VerifiedIngressAssertion>()
         .cloned();
     let attested = attestation.is_some();
+    let verified_local_boundary = attestation
+        .as_ref()
+        .and_then(|value| value.access.boundary.clone());
     // Browser reads apply the registry visibility matrix in `browse_dispatch`:
     // hidden registries deliberately look absent instead of issuing an
     // authentication challenge. Keep transport-attested route boundaries here,
@@ -968,9 +972,10 @@ pub async fn rewrite_for_route(
         && browse_namespace
         && matches!(route.access_policy_kind.as_str(), "public" | "hub_auth");
     if !browse_authorizes_registry
-        && let Err(error) = require_route_access(svc, route, access_headers, attestation).await {
-            return Err(error_response(&error));
-        }
+        && let Err(error) = require_route_access(svc, route, access_headers, attestation).await
+    {
+        return Err(error_response(&error));
+    }
     if route.mode == "direct" {
         return Err(StatusCode::MISDIRECTED_REQUEST.into_response());
     }
@@ -982,6 +987,7 @@ pub async fn rewrite_for_route(
         surface_path: surface_path.to_owned(),
         audience,
         attested,
+        verified_local_boundary,
     });
     let mut rewritten = "/_aos-internal/delivery".to_owned();
     if let Some(query) = request.uri().query() {
@@ -1010,46 +1016,22 @@ pub(super) async fn serve_resolved_delivery(
         (None, Some(secret)) => ReadAuthorization::SessionCookie(secret),
         (None, None) => ReadAuthorization::AuthorizationHeader(None),
     };
+    let placement_selection = aos_hub_db::db::RoutePlacementSelection {
+        placement_id: resolved.route.placement_id,
+        placement_policy_revision_id: resolved.route.placement_policy_revision_id.clone(),
+        verified_local_boundary: resolved.verified_local_boundary.clone(),
+    };
     if resolved.route.mode == "hub_redirect" {
-        if let Err(error) = svc
-            .authorize_delivery_surface_read(authorization, resolved.route.surface)
-            .await
-        {
-            return error_response(&error);
-        }
-        let aos_hub_db::db::SurfaceTarget::BinaryCache(cache_id) = resolved.route.surface else {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        };
-        let Some(placement_id) = resolved.route.placement_id else {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        };
-        let placement = match svc.db.surface_placement(placement_id).await {
-            Ok(Some(placement)) if placement.cache_id == Some(cache_id) => placement,
-            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-            Ok(Some(_)) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
-        let location = match svc
-            .presign_cache_read(
-                &placement,
-                &resolved.surface_path,
-                aos_hub_model::clock::now_unix_secs(),
-            )
-            .await
-        {
-            Ok(Some(location)) => location,
-            Ok(None) | Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
-        return (
-            StatusCode::TEMPORARY_REDIRECT,
-            [
-                (header::LOCATION, location),
-                (header::CACHE_CONTROL, "private, no-store".to_owned()),
-                (header::REFERRER_POLICY, "no-referrer".to_owned()),
-                (header::VARY, "Authorization, Cookie".to_owned()),
-            ],
+        return serve_hub_redirect(
+            svc,
+            method,
+            headers,
+            resolved,
+            query,
+            authorization,
+            &placement_selection,
         )
-            .into_response();
+        .await;
     }
 
     let route_allows_shared_cache =
@@ -1116,6 +1098,7 @@ pub(super) async fn serve_resolved_delivery(
                     &resolved.surface_path,
                     image_request,
                     route_allows_shared_cache,
+                    Some(&placement_selection),
                 )
                 .await
             {
@@ -1139,6 +1122,7 @@ pub(super) async fn serve_resolved_delivery(
                         .get(header::RANGE)
                         .and_then(|value| value.to_str().ok()),
                     route_allows_shared_cache,
+                    Some(&placement_selection),
                 )
                 .await
             {
@@ -1147,6 +1131,305 @@ pub(super) async fn serve_resolved_delivery(
                 Err(error) => error_response(&error),
             }
         }
+    }
+}
+
+/// Evaluates preconditions, boundary confinement, presence, placement policy,
+/// HTTPS scheme, and exact HTTP method scoping for a `hub_redirect` route.
+async fn serve_hub_redirect(
+    svc: Arc<RpcService>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    resolved: ResolvedRoute,
+    query: Option<String>,
+    authorization: ReadAuthorization<'_>,
+    placement_selection: &aos_hub_db::db::RoutePlacementSelection,
+) -> Response {
+    use aos_hub_model::delivery_http::DeliveryMethod;
+
+    // A temporary bearer URL cannot enforce external-provider or unconfined
+    // private-network boundaries after leaving the Hub.
+    if !matches!(
+        resolved.route.access_policy_kind.as_str(),
+        "public" | "hub_auth"
+    ) {
+        return private_control_response(StatusCode::FORBIDDEN.into_response());
+    }
+    if let Err(error) = svc
+        .authorize_delivery_surface_read(authorization, resolved.route.surface)
+        .await
+    {
+        return error_response(&error);
+    }
+    if resolved.audience == DeliveryAudience::Web {
+        let browse_path = resolved
+            .surface_path
+            .strip_prefix("-/")
+            .or_else(|| (resolved.surface_path == "-").then_some(""))
+            .unwrap_or(&resolved.surface_path);
+        let response = browse_dispatch(
+            svc,
+            headers,
+            resolved.route.target_slug,
+            browse_path.to_owned(),
+            query,
+            None,
+        )
+        .await;
+        return private_control_response(response);
+    }
+    let delivery_method = match method {
+        axum::http::Method::GET => DeliveryMethod::Get,
+        axum::http::Method::HEAD => DeliveryMethod::Head,
+        _ => {
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::ALLOW, "GET, HEAD")],
+            )
+                .into_response();
+        }
+    };
+
+    // `nix-cache-info` is hub-generated rather than stored on an S3 origin.
+    if resolved.surface_path == "nix-cache-info"
+        && let aos_hub_db::db::SurfaceTarget::BinaryCache(cache_id) = resolved.route.surface
+    {
+        let cache = match svc.db.binary_cache_by_id(cache_id).await {
+            Ok(Some(cache)) => cache,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+        return match svc
+            .cache_serve_with_cache_policy(
+                authorization,
+                &cache,
+                &resolved.surface_path,
+                None,
+                false,
+                Some(placement_selection),
+            )
+            .await
+        {
+            Ok(Some(response)) => response,
+            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+            Err(error) => error_response(&error),
+        };
+    }
+
+    let requirement =
+        crate::placement_read::requirement_for_path(resolved.route.surface, &resolved.surface_path);
+    let plan = match svc
+        .db
+        .readable_surface_placements_for_route(
+            resolved.route.surface,
+            requirement,
+            Some(&resolved.surface_path),
+            Some(placement_selection),
+        )
+        .await
+    {
+        Ok(plan) => plan,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    if !plan.has_configured_placements {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if plan.candidates.is_empty() {
+        return if plan.miss_is_inconsistent {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        } else {
+            private_control_response(StatusCode::NOT_FOUND.into_response())
+        };
+    }
+
+    let now_secs = aos_hub_model::clock::now_unix_secs();
+    let surface_object = match svc
+        .db
+        .surface_object_named(resolved.route.surface, &resolved.surface_path)
+        .await
+    {
+        Ok(object) => object,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    if let Some(object) = surface_object
+        .as_ref()
+        .filter(|object| object.lifecycle_state == "active")
+        && let Some(terminal) =
+            evaluate_redirect_preconditions(&headers, delivery_method, object, now_secs)
+    {
+        return terminal;
+    }
+
+    for placement in &plan.candidates {
+        let Ok(Some(location)) = svc
+            .presign_surface_read_for_method(
+                placement,
+                &resolved.surface_path,
+                delivery_method,
+                now_secs,
+            )
+            .await
+        else {
+            continue;
+        };
+        let is_https = url::Url::parse(&location).is_ok_and(|parsed| parsed.scheme() == "https");
+        if !is_https {
+            continue;
+        }
+        return (
+            StatusCode::TEMPORARY_REDIRECT,
+            [
+                (header::LOCATION, location),
+                (header::CACHE_CONTROL, "private, no-store".to_owned()),
+                (header::REFERRER_POLICY, "no-referrer".to_owned()),
+                (header::VARY, "Authorization, Cookie".to_owned()),
+            ],
+        )
+            .into_response();
+    }
+    StatusCode::SERVICE_UNAVAILABLE.into_response()
+}
+
+/// Evaluates RFC 9110 conditional and range headers against inventoried object
+/// metadata before issuing a `307` redirect.
+///
+/// Returns `Some(response)` for terminal `304`, `412`, `416`, or `400`
+/// outcomes so the Hub answers them directly without minting a redirect URL.
+fn evaluate_redirect_preconditions(
+    headers: &HeaderMap,
+    method: aos_hub_model::delivery_http::DeliveryMethod,
+    object: &aos_hub_db::db::SurfaceObjectRecord,
+    now_secs: i64,
+) -> Option<Response> {
+    use aos_hub_model::delivery_http::{
+        ContentMutability, EntityTag, EntityTagCondition, HttpTimestamp, IfRangeCondition,
+        LastModifiedValidator, RequestDecision, RequestPreconditions, SingleByteRange,
+        VerifiedRepresentation, evaluate_verified_representation,
+    };
+
+    let size = u64::try_from(object.size?).ok()?;
+    let raw_hash = object.content_hash.as_deref()?;
+    let quoted_etag = if raw_hash.starts_with('"') && raw_hash.ends_with('"') {
+        raw_hash.to_owned()
+    } else {
+        format!("\"{raw_hash}\"")
+    };
+    let etag = EntityTag::parse(&quoted_etag).ok()?;
+    let now = HttpTimestamp::from_unix_seconds(now_secs).ok()?;
+    let mutability = if object.object_kind == "immutable" {
+        ContentMutability::Immutable
+    } else {
+        ContentMutability::Mutable
+    };
+    let last_modified = HttpTimestamp::from_unix_seconds(object.updated_at)
+        .ok()
+        .map(|ts| LastModifiedValidator::new(ts, mutability == ContentMutability::Immutable));
+    let representation = VerifiedRepresentation::new(
+        size,
+        etag.clone(),
+        last_modified,
+        aos_hub_model::keymap::content_type(&object.object_key).to_owned(),
+        mutability,
+    )
+    .ok()?;
+
+    let if_match = match headers
+        .get(header::IF_MATCH)
+        .map(|v| EntityTagCondition::parse_bytes(v.as_bytes()))
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(_) => {
+            return Some(private_control_response(
+                StatusCode::BAD_REQUEST.into_response(),
+            ));
+        }
+    };
+    let if_none_match = match headers
+        .get(header::IF_NONE_MATCH)
+        .map(|v| EntityTagCondition::parse_bytes(v.as_bytes()))
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(_) => {
+            return Some(private_control_response(
+                StatusCode::BAD_REQUEST.into_response(),
+            ));
+        }
+    };
+    let parse_date = |name: header::HeaderName| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| HttpTimestamp::parse_http_date(v, now).ok())
+    };
+    let if_unmodified_since = parse_date(header::IF_UNMODIFIED_SINCE);
+    let if_modified_since = parse_date(header::IF_MODIFIED_SINCE);
+    let (if_range, if_range_valid) = match headers.get(header::IF_RANGE) {
+        None => (None, true),
+        Some(value) => {
+            if let Ok(tag) = EntityTag::parse_bytes(value.as_bytes()) {
+                (Some(IfRangeCondition::EntityTag(tag)), true)
+            } else if let Ok(text) = value.to_str()
+                && let Ok(date) = HttpTimestamp::parse_http_date(text, now)
+            {
+                (Some(IfRangeCondition::Date(date)), true)
+            } else {
+                (None, false)
+            }
+        }
+    };
+    let preconditions = RequestPreconditions::new(
+        if_match,
+        if_unmodified_since,
+        if_none_match,
+        if_modified_since,
+        if_range,
+    )
+    .ok()?;
+    let range = match headers.get(header::RANGE) {
+        None => None,
+        Some(value) => match value
+            .to_str()
+            .ok()
+            .and_then(|text| SingleByteRange::parse(text).ok())
+        {
+            Some(parsed) => Some(parsed),
+            None => {
+                return Some(private_control_response(
+                    StatusCode::BAD_REQUEST.into_response(),
+                ));
+            }
+        },
+    };
+    // RFC 9110 requires an invalid If-Range to make the Range field ineffective.
+    let effective_range = if if_range_valid { range } else { None };
+
+    match evaluate_verified_representation(method, &preconditions, effective_range, &representation)
+    {
+        RequestDecision::NotModified => {
+            let mut response = StatusCode::NOT_MODIFIED.into_response();
+            if let Ok(value) = HeaderValue::from_bytes(&etag.to_header_bytes()) {
+                response.headers_mut().insert(header::ETAG, value);
+            }
+            Some(private_control_response(response))
+        }
+        RequestDecision::PreconditionFailed => Some(private_control_response(
+            StatusCode::PRECONDITION_FAILED.into_response(),
+        )),
+        RequestDecision::RangeNotSatisfiable { complete_length } => {
+            let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            response
+                .headers_mut()
+                .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(value) = HeaderValue::from_str(&format!("bytes */{complete_length}")) {
+                response.headers_mut().insert(header::CONTENT_RANGE, value);
+            }
+            Some(private_control_response(response))
+        }
+        RequestDecision::ServeFull { .. }
+        | RequestDecision::ServePartial { .. }
+        | RequestDecision::NotFound => None,
     }
 }
 

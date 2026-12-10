@@ -8,7 +8,7 @@ mod settlement;
 
 use std::sync::Arc;
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::db::BinaryCache;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::OciUploadRecord;
@@ -786,16 +786,18 @@ impl NativeUploadTargets {
 
     /// Releases the original accounting owner only after provider abort succeeds.
     ///
+    /// Abort settlement intentionally avoids re-asserting mutable placement,
+    /// binding, or actor pins so an in-progress abort can finish cleanly after
+    /// topology or credential rotation.
+    ///
     /// # Errors
-    /// Rejects changed permissions, storage revisions or accounting ownership.
+    /// Rejects missing or inconsistent accounting ownership.
     pub(crate) async fn abort_statements(
         &self,
-        claims: &Claims,
         original: &NativeUploadOriginal,
         now: i64,
     ) -> Result<Vec<aos_hub_db::backend::CheckedStatement>> {
-        self.authorize(claims, original, now).await?;
-        let mut statements = self.authority_statements(claims, original, now).await?;
+        let mut statements = Vec::new();
         match &original.owner {
             NativeTargetOwner::Cache { ticket_id, .. } => {
                 let ticket = self

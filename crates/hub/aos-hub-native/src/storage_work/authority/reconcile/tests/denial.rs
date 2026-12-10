@@ -267,12 +267,14 @@ async fn signed_actual_ledger_denial_response_loss_acknowledges_only_current_gen
             "object/pending".into(),
             serde_json::json!({"operation":"unknown"}),
         );
-        assert!(client
-            .synchronize_storage_authority(&db, &authority_id(), NAMESPACE, EXECUTOR)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("503"));
+        assert!(
+            client
+                .synchronize_storage_authority(&db, &authority_id(), NAMESPACE, EXECUTOR)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("503")
+        );
         assert_eq!(acknowledged(&path), None);
         assert!(acknowledged_outbox(&path).is_empty());
 
@@ -285,9 +287,11 @@ async fn signed_actual_ledger_denial_response_loss_acknowledges_only_current_gen
         let state = journal.lock().await;
         let base = format!("authority/{}/", authority_id().as_str());
         assert!(!state.values.contains_key(&format!("{base}receipt/2")));
-        assert!(state
-            .values
-            .contains_key(&format!("{base}denial-transition/3")));
+        assert!(
+            state
+                .values
+                .contains_key(&format!("{base}denial-transition/3"))
+        );
         assert_eq!(
             state.values["object/pending"],
             serde_json::json!({"operation":"unknown"})
@@ -350,9 +354,11 @@ async fn signed_actual_ledger_expired_undelivered_admission_is_never_published_o
     if wait > 0 {
         tokio::time::sleep(std::time::Duration::from_secs(wait as u64)).await;
     }
-    assert!(undispatched
-        .validate_admission_time(aos_hub_model::clock::now_unix_secs())
-        .is_err());
+    assert!(
+        undispatched
+            .validate_admission_time(aos_hub_model::clock::now_unix_secs())
+            .is_err()
+    );
 
     let result = client
         .synchronize_storage_authority(&db, &authority_id(), NAMESPACE, EXECUTOR)
@@ -364,9 +370,11 @@ async fn signed_actual_ledger_expired_undelivered_admission_is_never_published_o
     let state = journal.lock().await;
     let base = format!("authority/{}/", authority_id().as_str());
     assert!(!state.values.contains_key(&format!("{base}receipt/3")));
-    assert!(state
-        .values
-        .contains_key(&format!("{base}denial-transition/4")));
+    assert!(
+        state
+            .values
+            .contains_key(&format!("{base}denial-transition/4"))
+    );
     let key = format!(
         "attestation/{}",
         hex::encode(sha2::Sha256::digest(renewal.attestation_id.as_bytes()))
@@ -423,12 +431,14 @@ async fn signed_denial_gap_acknowledges_only_current_sql_and_replays_full_bundle
         .await;
 
         if scenario == "response-loss" {
-            assert!(client
-                .synchronize_storage_authority(&db, &authority_id(), NAMESPACE, EXECUTOR)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("503"));
+            assert!(
+                client
+                    .synchronize_storage_authority(&db, &authority_id(), NAMESPACE, EXECUTOR)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("503")
+            );
             assert_eq!(acknowledged(&path), None);
             assert!(acknowledged_outbox(&path).is_empty());
         }
@@ -467,4 +477,193 @@ async fn signed_denial_gap_acknowledges_only_current_sql_and_replays_full_bundle
         );
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn issuer_ordered_denial_reconcile_refuses_sql_ack_until_issuer_confirms() {
+    use aos_hub_db::storage_authority::lease::control::IssuerInstallation;
+    use aos_hub_db::storage_authority::lease::{
+        BoundedLeaseRevocationPolicy, EpochLeaseVerifier, LeaseClock, LeaseInteger,
+        LeaseTimingProfile,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let db_path = directory.path().join("hub.db");
+    let db = database(&db_path).await;
+    let first = db
+        .storage_authority_publication(&authority_id(), NAMESPACE, EXECUTOR)
+        .await
+        .unwrap();
+
+    // Seed the ledger with generation 1.
+    let journal = Arc::new(Mutex::new(Journal::default()));
+    let (client, ledger_server) = actual_client(ActualMock {
+        journal: journal.clone(),
+        lose_response: Arc::new(Mutex::new(false)),
+    })
+    .await;
+    client
+        .publish_storage_authority(first.clone())
+        .await
+        .unwrap();
+
+    // Advance SQL twice so generation 3 is a Blocked denial gap over gen 1.
+    advance(&db).await;
+    advance(&db).await;
+
+    // Set up a real Native AuthorityServer initialized at generation 1.
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let issuer_dir = directory.path().join("issuer");
+    let secrets_dir = directory.path().join("secrets");
+    let hub_root = directory.path().join("hub-root");
+    std::fs::create_dir_all(&issuer_dir).unwrap();
+    std::fs::create_dir_all(&secrets_dir).unwrap();
+    std::fs::create_dir_all(&hub_root).unwrap();
+    std::fs::set_permissions(&issuer_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&secrets_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let write_secret = |name: &str, content: &str| {
+        let p = secrets_dir.join(name);
+        std::fs::write(&p, content).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        p
+    };
+    let publisher_hex = "11".repeat(32);
+    let renewal_hex = "22".repeat(32);
+    let seed_bytes = [0x33u8; 32];
+    let publisher_path = write_secret("publisher.key", &publisher_hex);
+    let renewal_path = write_secret("renewal.key", &renewal_hex);
+    let seed_path = write_secret("seed.key", &hex::encode(seed_bytes));
+
+    let installation = IssuerInstallation {
+        format_version: 1,
+        issuer_resource_id: "issuer-resource-1".into(),
+        runtime_identity: "deployment-1".into(),
+        authority: first.authority.clone(),
+        executor_identity: EXECUTOR.into(),
+    };
+    let policy = BoundedLeaseRevocationPolicy::new(LeaseTimingProfile {
+        profile_id: "test-profile".into(),
+        review_digest: "9".repeat(64),
+        maximum_lifetime: LeaseInteger::new(30).unwrap(),
+        maximum_clock_uncertainty: LeaseInteger::new(2).unwrap(),
+    });
+    let journal_path = issuer_dir.join("authority.sqlite");
+    let now = aos_hub_model::clock::now_unix_secs();
+    let boundary = crate::authority_journal::HubDataBoundary {
+        hub_root,
+        hub_sqlite_file: Some(db_path.clone()),
+    };
+    crate::authority_journal::AuthorityJournal::initialize_fresh(
+        &journal_path,
+        &boundary,
+        installation.clone(),
+        first.clone(),
+        policy.clone(),
+        LeaseClock {
+            observed_at: now,
+            uncertainty: 0,
+        },
+    )
+    .unwrap();
+
+    let authority_config = crate::authority_server::AuthorityConfiguration {
+        format_version: 1,
+        listen: "127.0.0.1:0".parse().unwrap(),
+        journal_file: journal_path.clone(),
+        installation: installation.clone(),
+        hub_root: boundary.hub_root.clone(),
+        hub_sqlite_file: boundary.hub_sqlite_file.clone(),
+        policy,
+        clock_uncertainty: LeaseInteger::new(0).unwrap(),
+        clock_commit_latency: LeaseInteger::new(1).unwrap(),
+        clock_recovery: None,
+        issuance_enabled: false,
+        publisher_key_file: publisher_path,
+        renewal_key_file: renewal_path,
+        signing_seed_file: seed_path,
+        signing_key_id: "test-issuer-key".into(),
+        tls: None,
+    };
+    let authority_server =
+        crate::authority_server::AuthorityServer::open(&authority_config).unwrap();
+    let issuer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer_addr = issuer_listener.local_addr().unwrap();
+    let issuer_task = tokio::spawn(async move {
+        axum::serve(issuer_listener, authority_server.router())
+            .await
+            .unwrap();
+    });
+
+    let public_key = ed25519_dalek::SigningKey::from_bytes(&seed_bytes)
+        .verifying_key()
+        .to_bytes();
+    let verifier = EpochLeaseVerifier::from_bytes("test-issuer-key".into(), &public_key).unwrap();
+
+    // 1. If the issuer refuses authentication (wrong publisher key), the denial
+    //    MUST NOT be acknowledged in SQL even though the ledger accepted it.
+    let bad_issuer = super::StorageAuthorityIssuerTarget {
+        endpoint: format!("http://{issuer_addr}"),
+        installation: installation.clone(),
+        publisher_key: StorageWorkKey::new("44".repeat(32)).unwrap(),
+        verifier: verifier.clone(),
+        clock_uncertainty: LeaseInteger::new(2).unwrap(),
+    };
+    assert!(
+        client
+            .synchronize_storage_authority_with_issuer(
+                &db,
+                &authority_id(),
+                NAMESPACE,
+                EXECUTOR,
+                &bad_issuer,
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(acknowledged(&db_path), None);
+    assert!(acknowledged_outbox(&db_path).is_empty());
+
+    // 2. With valid publisher credentials, the ordered Ledger -> Issuer -> DB
+    //    pipeline records the denial on the live issuer and then acknowledges SQL.
+    let good_issuer = super::StorageAuthorityIssuerTarget {
+        endpoint: format!("http://{issuer_addr}"),
+        installation: installation.clone(),
+        publisher_key: StorageWorkKey::new(publisher_hex).unwrap(),
+        verifier,
+        clock_uncertainty: LeaseInteger::new(2).unwrap(),
+    };
+    let result = client
+        .synchronize_storage_authority_with_issuer(
+            &db,
+            &authority_id(),
+            NAMESPACE,
+            EXECUTOR,
+            &good_issuer,
+        )
+        .await
+        .unwrap();
+    assert!(result.control_synchronized);
+    assert!(result.issuer_synchronized);
+    assert_eq!(result.desired_generation, 3);
+    assert_eq!(acknowledged(&db_path), Some(3));
+    assert_eq!(acknowledged_outbox(&db_path), vec![3]);
+
+    // 3. Re-running after both ledger and issuer have recorded generation 3 is
+    //    idempotent and confirms cleanly.
+    let replay = client
+        .synchronize_storage_authority_with_issuer(
+            &db,
+            &authority_id(),
+            NAMESPACE,
+            EXECUTOR,
+            &good_issuer,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay, result);
+
+    issuer_task.abort();
+    ledger_server.abort();
 }

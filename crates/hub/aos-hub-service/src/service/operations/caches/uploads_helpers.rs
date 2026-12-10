@@ -309,20 +309,6 @@ impl RpcService {
                 },
             )
             .collect::<Vec<_>>();
-        if backends.is_empty() {
-            return Err(RpcError::Internal);
-        }
-        let required = self
-            .prepare_registry_publication_upload_placements(
-                &upload.publication_id,
-                &object.object_kind,
-            )
-            .await?;
-        if required.len() != backends.len() {
-            return Err(RpcError::FailedPrecondition(
-                "publication multipart backend creation is unresolved".into(),
-            ));
-        }
         for backend in backends {
             let placement = self
                 .db
@@ -350,9 +336,31 @@ impl RpcService {
                 aos_hub_model::storage::MultipartAbortOutcome::Aborted
                 | aos_hub_model::storage::MultipartAbortOutcome::Absent => {}
                 aos_hub_model::storage::MultipartAbortOutcome::PossiblyCompleted => {
-                    return Err(RpcError::FailedPrecondition(
-                        "multipart abort could not exclude a completed object".into(),
-                    ));
+                    let fetch = self
+                        .surface
+                        .placement_fetcher(&placement)
+                        .await
+                        .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?;
+                    match fetch
+                        .inventory_evidence(&object.object_key)
+                        .await
+                        .map_err(|error| RpcError::Unavailable(format!("{error:#}")))?
+                    {
+                        None => {}
+                        Some(observed)
+                            if object.object_kind == "immutable"
+                                && observed.size == object.expected_size
+                                && crate::cache_scan::sha256_hash_matches(
+                                    &object.expected_hash,
+                                    &observed.sha256,
+                                ) => {}
+                        Some(_) => {
+                            return Err(RpcError::FailedPrecondition(
+                                "multipart abort observed an unexpected object at target key"
+                                    .into(),
+                            ));
+                        }
+                    }
                 }
             }
         }

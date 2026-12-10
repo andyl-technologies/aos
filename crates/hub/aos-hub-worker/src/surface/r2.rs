@@ -28,7 +28,7 @@ use crate::frozen_surface_access::{
 use crate::keymap;
 use crate::r2_adapter::{R2BucketAdapter, R2Contract, R2HeadObject, R2ListObject, R2ListPage};
 
-use super::s3::{placement_s3_delete_surface, placement_s3_surface, S3SurfaceFetch, S3Write};
+use super::s3::{S3SurfaceFetch, S3Write, placement_s3_delete_surface, placement_s3_surface};
 
 #[derive(Clone)]
 pub(super) struct WorkerR2BucketAdapter {
@@ -48,7 +48,6 @@ pub(super) fn r2_object_version(object: &wasm_bindgen::JsValue, key: &str) -> Re
     );
     Ok(version)
 }
-
 
 #[async_trait(?Send)]
 impl R2BucketAdapter for WorkerR2BucketAdapter {
@@ -794,7 +793,6 @@ pub(crate) async fn hybrid_delivery_head(
     Ok(())
 }
 
-
 pub(crate) async fn hybrid_r2_put(bucket: Bucket, object_key: &str, bytes: &[u8]) -> Result<()> {
     let contract = R2Contract::new(WorkerR2BucketAdapter {
         bucket: bucket.as_ref().clone(),
@@ -1259,6 +1257,7 @@ pub struct R2SurfaceWriteProvider {
     db: Arc<Database>,
     credentials: Arc<dyn StorageCredentialResolver>,
     egress: Arc<WorkerEgressClient>,
+    guard_env: Option<Env>,
 }
 
 impl R2SurfaceWriteProvider {
@@ -1281,7 +1280,19 @@ impl R2SurfaceWriteProvider {
             db,
             credentials,
             egress,
+            guard_env: None,
         }
+    }
+
+    /// Attaches the Worker [`Env`] so claimed conditional deletes on the
+    /// deployment R2 bucket route through the object-scoped
+    /// [`crate::hybrid_object::HybridObjectGuard`] durable object.
+    #[must_use]
+    pub fn with_guard_env(mut self, env: Env) -> Self {
+        if env.durable_object("HYBRID_OBJECT_GUARD").is_ok() {
+            self.guard_env = Some(env);
+        }
+        self
     }
 }
 
@@ -1328,12 +1339,7 @@ impl SurfaceWriteProvider for R2SurfaceWriteProvider {
                 egress: Arc::clone(&self.egress),
             }));
         }
-        Ok(Box::new(R2Write {
-            contract: R2Contract::new(WorkerR2BucketAdapter {
-                bucket: self.bucket.as_ref().clone(),
-            }),
-            prefix: placement.prefix.clone(),
-        }))
+        Ok(Box::new(self.deployment_r2_writer(&placement.prefix)))
     }
 
     async fn placement_deleter(
@@ -1434,6 +1440,7 @@ impl R2SurfaceWriteProvider {
                 bucket: self.bucket.as_ref().clone(),
             }),
             prefix: prefix.to_string(),
+            guard_env: self.guard_env.clone(),
         }
     }
 }
@@ -1449,6 +1456,7 @@ impl R2SurfaceWriteProvider {
 pub(super) struct R2Write {
     pub(super) contract: R2Contract<WorkerR2BucketAdapter>,
     pub(super) prefix: String,
+    pub(super) guard_env: Option<Env>,
 }
 
 #[async_trait(?Send)]
@@ -1484,6 +1492,47 @@ impl SurfaceWrite for R2Write {
         expected: &aos_hub_service::surface_write::SurfaceDeletePrecondition,
     ) -> Result<aos_hub_service::surface_write::SurfaceDeleteOutcome> {
         let key = keymap::r2_key(&self.prefix, path);
+        self.contract.delete_if_matches(&key, expected).await
+    }
+
+    async fn delete_if_matches_claimed(
+        &self,
+        path: &str,
+        expected: &aos_hub_service::surface_write::SurfaceDeletePrecondition,
+        claim_id: &str,
+    ) -> Result<aos_hub_service::surface_write::SurfaceDeleteOutcome> {
+        let key = keymap::r2_key(&self.prefix, path);
+        if let (Some(env), Some(etag), Some(size), Some(version)) = (
+            self.guard_env.as_ref(),
+            expected.etag.as_deref().filter(|value| !value.is_empty()),
+            expected.size.and_then(|value| u64::try_from(value).ok()),
+            expected.expected_provider_version.clone(),
+        ) {
+            let canonical_etag = aos_hub_model::delivery_http::strong_if_match_etag(etag)?;
+            let claim = crate::hybrid_object::DeleteClaim {
+                claim_id: claim_id.to_owned(),
+                expected_etag: canonical_etag,
+                expected_size: size,
+                expected_hash: expected.content_hash.clone(),
+                expected_provider_version: Some(version),
+            };
+            let outcome = crate::hybrid_object::delete_if_matches(env, &key, &claim).await?;
+            return Ok(match outcome {
+                crate::hybrid_object::DeleteOutcome::Deleted { .. } => {
+                    aos_hub_service::surface_write::SurfaceDeleteOutcome::ConditionalDeleteAcknowledged {
+                        etag: etag.to_owned(),
+                    }
+                }
+                crate::hybrid_object::DeleteOutcome::NotFound => {
+                    aos_hub_service::surface_write::SurfaceDeleteOutcome::NotFound
+                }
+                crate::hybrid_object::DeleteOutcome::PreconditionFailed => {
+                    aos_hub_service::surface_write::SurfaceDeleteOutcome::PreconditionFailed {
+                        detail: "backend object identity changed after inventory".to_string(),
+                    }
+                }
+            });
+        }
         self.contract.delete_if_matches(&key, expected).await
     }
 
@@ -1557,4 +1606,3 @@ pub(super) fn js_promise(
         .dyn_into::<js_sys::Promise>()
         .map_err(|e| anyhow::anyhow!("R2 {op} {key}: did not return a promise: {e:?}"))
 }
-

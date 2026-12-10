@@ -1,13 +1,9 @@
 //! Actual private SQLite initialization, restart, CAS and failure regressions.
 
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt as _};
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::sync::{Arc, Barrier};
 
-use aos_hub_db::storage_authority::lease::LeaseCohort;
-use aos_hub_db::storage_authority::lease::LeaseEffect;
-use aos_hub_db::storage_authority::lease::LeasePurpose;
-use aos_hub_db::storage_authority::lease::LeaseTimingProfile;
 use aos_hub_db::storage_authority::ApproveStorageAuthorityAlias;
 use aos_hub_db::storage_authority::AssociateStorageAuthorityBinding;
 use aos_hub_db::storage_authority::AttestStorageAuthorityExclusivity;
@@ -18,6 +14,10 @@ use aos_hub_db::storage_authority::StorageAuthorityAdmissionState;
 use aos_hub_db::storage_authority::StorageAuthorityAliasSpec;
 use aos_hub_db::storage_authority::StorageAuthorityCredentialMember;
 use aos_hub_db::storage_authority::StorageAuthorityHost;
+use aos_hub_db::storage_authority::lease::LeaseCohort;
+use aos_hub_db::storage_authority::lease::LeaseEffect;
+use aos_hub_db::storage_authority::lease::LeasePurpose;
+use aos_hub_db::storage_authority::lease::LeaseTimingProfile;
 
 use super::*;
 
@@ -200,9 +200,7 @@ impl Fixture {
             &self.boundary,
             self.marker.clone(),
             publication(),
-            BoundedLeaseRevocationPolicy {
-                timing_profile: profile(),
-            },
+            BoundedLeaseRevocationPolicy::new(profile()),
             clock(100),
         )
         .unwrap()
@@ -239,17 +237,17 @@ fn serving_never_bootstraps_missing_or_empty_files_and_initialization_never_over
     fs::set_permissions(&fixture.path, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(fixture.reopen().is_err());
     assert_eq!(fs::metadata(&fixture.path).unwrap().len(), 0);
-    assert!(AuthorityJournal::initialize_fresh(
-        &fixture.path,
-        &fixture.boundary,
-        fixture.marker.clone(),
-        publication(),
-        BoundedLeaseRevocationPolicy {
-            timing_profile: profile()
-        },
-        clock(100)
-    )
-    .is_err());
+    assert!(
+        AuthorityJournal::initialize_fresh(
+            &fixture.path,
+            &fixture.boundary,
+            fixture.marker.clone(),
+            publication(),
+            BoundedLeaseRevocationPolicy::new(profile()),
+            clock(100)
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -327,10 +325,12 @@ async fn publication_denial_and_receipt_commit_atomically_preserving_issuance_hi
         adapter.load().unwrap().journal.largest_issued_expiry.get(),
         120
     );
-    assert!(adapter
-        .commit_lease(issuance_from_snapshot(&before))
-        .await
-        .is_err());
+    assert!(
+        adapter
+            .commit_lease(issuance_from_snapshot(&before))
+            .await
+            .is_err()
+    );
 }
 
 fn issuance_from_snapshot(state: &IssuerLiveState) -> IssuerTransition {
@@ -440,13 +440,15 @@ async fn journal_history_publication_and_clock_cannot_be_rewritten_by_lease_cas(
             2 => next.last_sequence = integer(5),
             _ => next.authority.guard_namespace_id = "changed-domain".into(),
         }
-        assert!(adapter
-            .commit_lease(IssuerTransition {
-                expected: expected.clone(),
-                next
-            })
-            .await
-            .is_err());
+        assert!(
+            adapter
+                .commit_lease(IssuerTransition {
+                    expected: expected.clone(),
+                    next
+                })
+                .await
+                .is_err()
+        );
     }
     assert_eq!(fixture.reopen().unwrap().load().unwrap().journal, expected);
 }
@@ -467,24 +469,32 @@ fn marker_binds_version_full_authority_resource_runtime_and_executor_identity() 
         assert!(AuthorityJournal::open_existing(&fixture.path, &fixture.boundary, marker).is_err());
     }
     let connection = rusqlite::Connection::open(&fixture.path).unwrap();
-    assert!(connection
-        .execute("DELETE FROM installation_marker", [])
-        .is_err());
-    assert!(connection
-        .execute("UPDATE installation_marker SET marker = '{}'", [])
-        .is_err());
-    assert!(connection
-        .execute(
-            "INSERT OR REPLACE INTO installation_marker SELECT * FROM installation_marker",
-            []
-        )
-        .is_err());
-    assert!(connection
-        .execute(
-            "INSERT OR REPLACE INTO publication_receipts SELECT * FROM publication_receipts",
-            []
-        )
-        .is_err());
+    assert!(
+        connection
+            .execute("DELETE FROM installation_marker", [])
+            .is_err()
+    );
+    assert!(
+        connection
+            .execute("UPDATE installation_marker SET marker = '{}'", [])
+            .is_err()
+    );
+    assert!(
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO installation_marker SELECT * FROM installation_marker",
+                []
+            )
+            .is_err()
+    );
+    assert!(
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO publication_receipts SELECT * FROM publication_receipts",
+                []
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -560,30 +570,30 @@ fn insecure_file_parent_links_sidecars_and_hub_paths_are_refused() {
     let fixture = Fixture::new();
     let mut boundary = fixture.boundary.clone();
     boundary.hub_root = fixture.path.parent().unwrap().to_owned();
-    assert!(AuthorityJournal::initialize_fresh(
-        &fixture.path,
-        &boundary,
-        fixture.marker.clone(),
-        publication(),
-        BoundedLeaseRevocationPolicy {
-            timing_profile: profile()
-        },
-        clock(100)
-    )
-    .is_err());
+    assert!(
+        AuthorityJournal::initialize_fresh(
+            &fixture.path,
+            &boundary,
+            fixture.marker.clone(),
+            publication(),
+            BoundedLeaseRevocationPolicy::new(profile()),
+            clock(100)
+        )
+        .is_err()
+    );
     boundary = fixture.boundary.clone();
     boundary.hub_sqlite_file = Some(fixture.path.clone());
-    assert!(AuthorityJournal::initialize_fresh(
-        &fixture.path,
-        &boundary,
-        fixture.marker.clone(),
-        publication(),
-        BoundedLeaseRevocationPolicy {
-            timing_profile: profile()
-        },
-        clock(100)
-    )
-    .is_err());
+    assert!(
+        AuthorityJournal::initialize_fresh(
+            &fixture.path,
+            &boundary,
+            fixture.marker.clone(),
+            publication(),
+            BoundedLeaseRevocationPolicy::new(profile()),
+            clock(100)
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -595,9 +605,11 @@ fn opened_adapter_refuses_replaced_inode_and_canonical_encoding_remains_lossless
     journal.last_sequence = integer(9_007_199_254_740_993);
     journal.largest_issued_expiry = integer(9_007_199_254_740_995);
     let bytes = serde_json::to_vec(&journal).unwrap();
-    assert!(std::str::from_utf8(&bytes)
-        .unwrap()
-        .contains("\"last_sequence\":\"9007199254740993\""));
+    assert!(
+        std::str::from_utf8(&bytes)
+            .unwrap()
+            .contains("\"last_sequence\":\"9007199254740993\"")
+    );
     connection
         .execute("UPDATE authority_state SET journal = ?1", [bytes])
         .unwrap();
@@ -707,17 +719,17 @@ async fn concurrent_issuance_and_denial_share_one_real_sqlite_gate() {
 fn initialization_refuses_noninitial_history_and_serving_refuses_foreign_hub_sql() {
     let fixture = Fixture::new();
     let later = next_publication(&publication(), StorageAuthorityAdmissionState::Blocked);
-    assert!(AuthorityJournal::initialize_fresh(
-        &fixture.path,
-        &fixture.boundary,
-        fixture.marker.clone(),
-        later,
-        BoundedLeaseRevocationPolicy {
-            timing_profile: profile()
-        },
-        clock(100)
-    )
-    .is_err());
+    assert!(
+        AuthorityJournal::initialize_fresh(
+            &fixture.path,
+            &fixture.boundary,
+            fixture.marker.clone(),
+            later,
+            BoundedLeaseRevocationPolicy::new(profile()),
+            clock(100)
+        )
+        .is_err()
+    );
     assert!(!fixture.path.exists());
 
     // A normal SQLite database is never adopted as an issuer installation.
@@ -769,30 +781,30 @@ fn journal_directory_cannot_be_shared_with_another_installation_or_foreign_file(
     let fixture = Fixture::new();
     fixture.initialize();
     let other = fixture.path.parent().unwrap().join("other.sqlite");
-    assert!(AuthorityJournal::initialize_fresh(
-        &other,
-        &fixture.boundary,
-        fixture.marker.clone(),
-        publication(),
-        BoundedLeaseRevocationPolicy {
-            timing_profile: profile()
-        },
-        clock(100)
-    )
-    .is_err());
+    assert!(
+        AuthorityJournal::initialize_fresh(
+            &other,
+            &fixture.boundary,
+            fixture.marker.clone(),
+            publication(),
+            BoundedLeaseRevocationPolicy::new(profile()),
+            clock(100)
+        )
+        .is_err()
+    );
     assert!(!other.exists());
     let sidecar_name = fixture.path.with_file_name("authority.sqlite-journal");
-    assert!(AuthorityJournal::initialize_fresh(
-        &sidecar_name,
-        &fixture.boundary,
-        fixture.marker.clone(),
-        publication(),
-        BoundedLeaseRevocationPolicy {
-            timing_profile: profile()
-        },
-        clock(100)
-    )
-    .is_err());
+    assert!(
+        AuthorityJournal::initialize_fresh(
+            &sidecar_name,
+            &fixture.boundary,
+            fixture.marker.clone(),
+            publication(),
+            BoundedLeaseRevocationPolicy::new(profile()),
+            clock(100)
+        )
+        .is_err()
+    );
     fs::write(&other, b"foreign file").unwrap();
     assert!(fixture.reopen().is_err());
 }

@@ -170,17 +170,23 @@ impl Database {
                 "a cache already exists at '{slug}' (slugs are unique across registries and caches)"
             );
         }
-        // Per-org registry-count quota (NULL/unset = unlimited).
-        if let Some(max_registries) = self.org_quota(org_id).await?.max_registries
-            && self.org_registry_count(org_id).await? >= max_registries {
-                bail!("org registry quota of {max_registries} reached");
-            }
         let incarnation = uuid::Uuid::new_v4();
         let id = portable_relational_id(incarnation);
         let stable_id = format!("registry:{}", incarnation.simple());
         let now = unix_now();
-        self.backend
+        // Lock the owning org row and enforce the per-org `max_registries`
+        // quota atomically inside SQL so concurrent registry creations cannot
+        // race past the cap under READ COMMITTED.
+        let batch_result = self
+            .backend
             .checked_batch(&[
+                CheckedStatement::row_lock(
+                    "orgs",
+                    "updated_at",
+                    "id = ?1 AND deleted_at IS NULL",
+                    vals![org_id],
+                    1,
+                ),
                 Statement::new(
                     "INSERT INTO authorization_scopes
                      (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at)
@@ -209,7 +215,16 @@ impl Database {
                      (id, stable_id, slug, trust_keys, require_signatures, created_at,
                       org_id, project_path, visibility, scope_key, owner_scope_key,
                       crawl_policy, creation_plan_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?2, ?10, ?11, ?12)",
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, o.id, ?8, ?9, ?2, ?10, ?11, ?12
+                     FROM orgs o
+                     WHERE o.id = ?7 AND o.deleted_at IS NULL
+                       AND NOT EXISTS (
+                         SELECT 1 FROM org_quotas q
+                         WHERE q.org_id = o.id
+                           AND q.max_registries IS NOT NULL
+                           AND (SELECT COUNT(*) FROM registries r WHERE r.org_id = o.id)
+                               >= q.max_registries
+                       )",
                     vals![
                         id,
                         stable_id,
@@ -232,7 +247,15 @@ impl Database {
                 )
                 .expecting(1),
             ])
-            .await?;
+            .await;
+        if let Err(error) = batch_result {
+            if let Some(max_registries) = self.org_quota(org_id).await?.max_registries
+                && self.org_registry_count(org_id).await? >= max_registries
+            {
+                bail!("org registry quota of {max_registries} reached");
+            }
+            return Err(error);
+        }
         // A freshly-created registry has nothing published yet, so it starts in
         // the terminal `empty` state — not `indexing` (which reads as work in
         // progress). The indexer's transient-error guard protects this state, so

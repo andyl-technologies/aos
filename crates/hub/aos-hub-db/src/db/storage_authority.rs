@@ -9,12 +9,11 @@
 //! both before planning and before applying. This module binds that decision to
 //! the reserved root topology plan, exact actor, input, confirmation, and key.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::CheckedStatement;
 use crate::backend::Statement;
-use crate::storage_authority::canonical_digest;
 use crate::storage_authority::ApproveStorageAuthorityAlias;
 use crate::storage_authority::AssociateStorageAuthorityBinding;
 use crate::storage_authority::AttestStorageAuthorityExclusivity;
@@ -26,8 +25,9 @@ use crate::storage_authority::StorageAuthorityDecisionInput;
 use crate::storage_authority::StorageAuthorityHost;
 use crate::storage_authority::StorageAuthorityRemoteWatermark;
 use crate::storage_authority::StorageAuthorityReviewedPlanInput;
+use crate::storage_authority::canonical_digest;
 
-use super::{unix_now, Database, TopologyPlanRecord, PORTABLE_RELATIONAL_ID_MAX};
+use super::{Database, PORTABLE_RELATIONAL_ID_MAX, TopologyPlanRecord, unix_now};
 
 mod publication;
 
@@ -134,8 +134,9 @@ impl Database {
             }
         };
         let result_json = serde_json::to_string(&result)?;
-        let mut statements = vec![Statement::new(
-            "UPDATE topology_plans SET applied_at = ?2, apply_result_json = ?3
+        let mut statements = vec![
+            Statement::new(
+                "UPDATE topology_plans SET applied_at = ?2, apply_result_json = ?3
              WHERE plan_id = ?1 AND scope = 'instance' AND applied_at IS NULL
                AND apply_idempotency_key = ?4 AND actor_kind = ?5 AND actor_id = ?6
                AND input_versions_json = ?7 AND confirmation_hash = ?8
@@ -146,19 +147,20 @@ impl Database {
                  OR (?5 = 'service_account' AND EXISTS (SELECT 1 FROM service_accounts s
                      JOIN orgs o ON o.id = s.org_id WHERE s.id = ?6
                        AND o.deleted_at IS NULL AND s.principal_incarnation = ?9)))",
-            vals![
-                plan.plan_id,
-                now,
-                result_json,
-                decision.apply_idempotency_key,
-                decision.actor_kind,
-                decision.actor_id,
-                plan.input_versions_json,
-                decision.confirmation_hash,
-                decision.actor_incarnation
-            ],
-        )
-        .expecting(1)];
+                vals![
+                    plan.plan_id,
+                    now,
+                    result_json,
+                    decision.apply_idempotency_key,
+                    decision.actor_kind,
+                    decision.actor_id,
+                    plan.input_versions_json,
+                    decision.confirmation_hash,
+                    decision.actor_incarnation
+                ],
+            )
+            .expecting(1),
+        ];
         statements.extend(mutations);
         if let Err(error) = self.backend.checked_batch(&statements).await {
             // A concurrent exact retry may have completed the same atomic
@@ -721,6 +723,45 @@ impl Database {
             record_id: spec.authority_id.as_str().into(),
             admission_generation: Some(generation),
         };
+        let head_update = if spec.expected_generation == 0 {
+            ensure!(
+                spec.expected_digest.is_none(),
+                "initial admission cannot specify an expected digest"
+            );
+            Statement::new(
+                "UPDATE storage_authority_admission_heads SET desired_generation = ?2,
+                   acknowledged_generation = NULL, acknowledged_digest = NULL,
+                   resource_version = resource_version + 1
+                 WHERE authority_id = ?1 AND desired_generation IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM storage_authority_admission_revisions revision
+                     WHERE revision.authority_id = ?1 AND revision.generation != ?2)",
+                vals![spec.authority_id.as_str(), generation],
+            )
+            .expecting(1)
+        } else {
+            let expected_digest = spec
+                .expected_digest
+                .as_deref()
+                .context("non-initial admission requires expected_digest")?;
+            Statement::new(
+                "UPDATE storage_authority_admission_heads SET desired_generation = ?2,
+                   acknowledged_generation = NULL, acknowledged_digest = NULL,
+                   resource_version = resource_version + 1
+                 WHERE authority_id = ?1 AND desired_generation = ?3
+                   AND EXISTS (SELECT 1 FROM storage_authority_admission_revisions revision
+                     WHERE revision.authority_id = ?1
+                       AND revision.generation = ?3
+                       AND revision.specification_digest = ?4
+                       AND revision.state != 'retired')",
+                vals![
+                    spec.authority_id.as_str(),
+                    generation,
+                    spec.expected_generation,
+                    expected_digest
+                ],
+            )
+            .expecting(1)
+        };
         Ok((result, vec![
             Statement::new(
                 "INSERT INTO storage_authority_admission_revisions
@@ -730,13 +771,7 @@ impl Database {
                 vals![spec.authority_id.as_str(), generation, state, spec.attestation_id,
                     serde_json::to_string(spec)?, digest, plan.plan_id, now],
             ).expecting(1),
-            Statement::new(
-                "UPDATE storage_authority_admission_heads SET desired_generation = ?2,
-                   acknowledged_generation = NULL, acknowledged_digest = NULL,
-                   resource_version = resource_version + 1
-                 WHERE authority_id = ?1 AND COALESCE(desired_generation, 0) = ?3",
-                vals![spec.authority_id.as_str(), generation, spec.expected_generation],
-            ).expecting(1),
+            head_update,
             Statement::new(
                 "INSERT INTO storage_authority_control_requests
                  (authority_id, generation, request_id, specification_digest) VALUES (?1, ?2, ?3, ?4)",

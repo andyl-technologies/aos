@@ -36,16 +36,33 @@ use std::collections::BTreeMap;
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use rand::Rng as _;
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 
 /// Size of the AES-256 instance key, in bytes.
 pub const KEY_LEN: usize = 32;
 
-/// Default key identifier assigned when constructing a single-key sealer.
+/// Legacy key identifier emitted by single-key sealers prior to deterministic
+/// key-fingerprint derivation.
+///
+/// Retained for backward-compatible unsealing of legacy `v1:default:...`
+/// envelopes; new single-key sealers use [`derived_key_id`].
 pub const DEFAULT_KEY_ID: &str = "default";
+
+/// Derives a deterministic, wire-safe key identifier from raw key material
+/// (`"sha256-<16-lowercase-hex>"`).
+///
+/// Two distinct single-key files therefore produce distinct key identifiers
+/// instead of colliding under [`DEFAULT_KEY_ID`], ensuring online secret
+/// rotation never skips rows sealed under an older key.
+#[must_use]
+pub fn derived_key_id(key: &[u8]) -> String {
+    let digest = Sha256::digest(key);
+    format!("sha256-{}", hex::encode(&digest[..8]))
+}
 
 /// Prefix for version 1 key-ID-framed sealed ciphertexts.
 const SEAL_FORMAT_V1: &str = "v1";
@@ -131,14 +148,17 @@ pub struct AesGcmSealer {
 }
 
 impl AesGcmSealer {
-    /// Builds a single-key sealer from a 256-bit instance key using
-    /// [`DEFAULT_KEY_ID`].
+    /// Builds a single-key sealer from a 256-bit instance key using a
+    /// deterministic key fingerprint ([`derived_key_id`]).
+    ///
+    /// Legacy envelopes framed under `v1:default:...` remain readable by
+    /// [`Self::unseal`] for backward compatibility.
     ///
     /// # Errors
     ///
     /// Returns an error if `key` is not exactly 32 bytes.
     pub fn new(key: &[u8]) -> Result<AesGcmSealer> {
-        Self::with_key_id(DEFAULT_KEY_ID, key)
+        Self::with_key_id(derived_key_id(key), key)
     }
 
     /// Builds a single-key sealer with an explicit key identifier.
@@ -235,6 +255,22 @@ impl AesGcmSealer {
             .map_err(|_| anyhow::anyhow!("AES-GCM unseal failed: authentication tag mismatch"))?;
         String::from_utf8(plaintext).context("unsealed secret is not valid UTF-8")
     }
+    fn decrypt_across_keyring(&self, encoded: &str) -> Result<String> {
+        if let Some(active) = self.keys.get(&self.active_key_id)
+            && let Ok(plaintext) = Self::decrypt_payload(active, encoded)
+        {
+            return Ok(plaintext);
+        }
+        for (kid, cipher) in &self.keys {
+            if kid == &self.active_key_id {
+                continue;
+            }
+            if let Ok(plaintext) = Self::decrypt_payload(cipher, encoded) {
+                return Ok(plaintext);
+            }
+        }
+        bail!("AES-GCM unseal failed: authentication tag mismatch")
+    }
 }
 
 impl SecretSealer for AesGcmSealer {
@@ -253,29 +289,21 @@ impl SecretSealer for AesGcmSealer {
                 version == SEAL_FORMAT_V1 && !kid.is_empty() && !encoded.is_empty(),
                 "malformed versioned sealed secret"
             );
-            let cipher = self
-                .keys
-                .get(kid)
-                .ok_or_else(|| anyhow::anyhow!("unknown sealing key id '{kid}'"))?;
-            return Self::decrypt_payload(cipher, encoded);
+            if let Some(cipher) = self.keys.get(kid) {
+                return Self::decrypt_payload(cipher, encoded);
+            }
+            // Backward compatibility: single-key sealers previously framed
+            // envelopes as `v1:default:<payload>`. When no explicit `default`
+            // key is loaded, fall back across the active and retained keys.
+            if kid == DEFAULT_KEY_ID {
+                return self.decrypt_across_keyring(encoded);
+            }
+            bail!("unknown sealing key id '{kid}'");
         }
 
         // Legacy unversioned base64url ciphertext: try the active key first,
         // then fall back across retained keys in the keyring.
-        if let Some(active) = self.keys.get(&self.active_key_id)
-            && let Ok(plaintext) = Self::decrypt_payload(active, sealed)
-        {
-            return Ok(plaintext);
-        }
-        for (kid, cipher) in &self.keys {
-            if kid == &self.active_key_id {
-                continue;
-            }
-            if let Ok(plaintext) = Self::decrypt_payload(cipher, sealed) {
-                return Ok(plaintext);
-            }
-        }
-        bail!("AES-GCM unseal failed: authentication tag mismatch")
+        self.decrypt_across_keyring(sealed)
     }
 
     fn active_key_id(&self) -> Option<&str> {
@@ -427,11 +455,28 @@ mod tests {
     #[test]
     fn seal_unseal_roundtrip() {
         let sealer = AesGcmSealer::new(&KEY).unwrap();
+        let expected_kid = derived_key_id(&KEY);
+        assert!(expected_kid.starts_with("sha256-"));
+        assert_ne!(expected_kid, DEFAULT_KEY_ID);
         let sealed = sealer.seal("super-secret").unwrap();
-        assert!(sealed.starts_with("v1:default:"));
-        assert_eq!(sealed_key_id(&sealed), Some("default"));
-        assert_eq!(sealer.active_key_id(), Some("default"));
+        assert!(sealed.starts_with(&format!("v1:{expected_kid}:")));
+        assert_eq!(sealed_key_id(&sealed), Some(expected_kid.as_str()));
+        assert_eq!(sealer.active_key_id(), Some(expected_kid.as_str()));
         assert_eq!(sealer.unseal(&sealed).unwrap(), "super-secret");
+
+        // Distinct single keys derive distinct key identifiers.
+        let other = AesGcmSealer::new(&[8u8; KEY_LEN]).unwrap();
+        assert_ne!(sealer.active_key_id(), other.active_key_id());
+
+        // Legacy `v1:default:...` envelopes remain readable by single-key sealers.
+        let legacy_sealer = AesGcmSealer::with_key_id(DEFAULT_KEY_ID, &KEY).unwrap();
+        let legacy_sealed = legacy_sealer.seal("legacy-default-secret").unwrap();
+        assert!(legacy_sealed.starts_with("v1:default:"));
+        assert_eq!(
+            sealer.unseal(&legacy_sealed).unwrap(),
+            "legacy-default-secret"
+        );
+        assert!(other.unseal(&legacy_sealed).is_err());
     }
 
     #[test]
@@ -447,8 +492,10 @@ mod tests {
     #[test]
     fn tampering_is_detected() {
         let sealer = AesGcmSealer::new(&KEY).unwrap();
+        let kid = derived_key_id(&KEY);
+        let prefix = format!("v1:{kid}:");
         let sealed = sealer.seal("integrity").unwrap();
-        let payload = sealed.strip_prefix("v1:default:").unwrap();
+        let payload = sealed.strip_prefix(&prefix).unwrap();
         let mut bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(payload)
             .unwrap();
@@ -456,11 +503,11 @@ mod tests {
         let idx = bytes.len() - 1;
         bytes[idx] ^= 0x01;
         let tampered = format!(
-            "v1:default:{}",
+            "{prefix}{}",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes)
         );
         assert!(sealer.unseal(&tampered).is_err());
-        assert!(sealer.unseal("v2:default:abc").is_err());
+        assert!(sealer.unseal(&format!("v2:{kid}:abc")).is_err());
         assert!(sealer.unseal("v1:unknown:abc").is_err());
     }
 
@@ -515,7 +562,8 @@ mod tests {
         assert_eq!(sealer.key_count(), 2);
 
         let single = parse_keyring_or_single_key(k1.as_bytes()).unwrap();
-        assert_eq!(single.active_key_id(), Some("default"));
+        let expected_k1_id = derived_key_id(&[1u8; KEY_LEN]);
+        assert_eq!(single.active_key_id(), Some(expected_k1_id.as_str()));
         assert_eq!(single.key_count(), 1);
 
         let bad = format!(r#"{{"activeKeyId":"missing","keys":{{"k1":"{k1}"}}}}"#);

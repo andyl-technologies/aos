@@ -10,6 +10,26 @@ impl Database {
         indexed_placement_id: Option<i64>,
         image_presence: Option<(&[VerifiedRegistryImageObject], i64)>,
     ) -> Result<()> {
+        self.apply_snapshot_transaction_with_options(
+            registry_id,
+            snapshot,
+            indexed_placement_id,
+            image_presence,
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub(in crate::db) async fn apply_snapshot_transaction_with_options(
+        &self,
+        registry_id: i64,
+        snapshot: &IndexSnapshot,
+        indexed_placement_id: Option<i64>,
+        image_presence: Option<(&[VerifiedRegistryImageObject], i64)>,
+        expected_index_generation: Option<Option<i64>>,
+        roster_version: Option<u64>,
+    ) -> Result<()> {
         match (
             &snapshot.public_catalog_commit,
             &snapshot.public_catalog_release,
@@ -24,6 +44,16 @@ impl Database {
         }
 
         self.assert_registry_index_mutation_source(registry_id, indexed_placement_id)
+            .await?;
+        let existing_index_generation = match expected_index_generation {
+            Some(expected) => expected,
+            None => self
+                .index_status(registry_id)
+                .await?
+                .map(|status| status.generation),
+        };
+        let roster_floor_stmts = self
+            .key_roster_floor_guard_statements(registry_id, &snapshot.roster, roster_version)
             .await?;
         let registry = self
             .registry_by_id(registry_id)
@@ -204,7 +234,10 @@ impl Database {
                         &entry.deployment,
                         &entry.module_documentation,
                         &entry.qualification,
-                    ].into_iter().flatten() {
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
                         catalog_artifacts.push(("output", artifact.store_path.as_str()));
                     }
                     let mut catalog_artifacts_by_identity =
@@ -413,12 +446,12 @@ impl Database {
                             && (existing.object_kind != "immutable"
                                 || existing.content_hash.as_deref() != Some(hash)
                                 || existing.size != Some(size))
-                            {
-                                bail!(
-                                    "signed image object key '{}' conflicts with existing surface identity",
-                                    key
-                                );
-                            }
+                        {
+                            bail!(
+                                "signed image object key '{}' conflicts with existing surface identity",
+                                key
+                            );
+                        }
                         stmts.push(Statement::new(
                             "INSERT INTO surface_objects
                              (registry_id, cache_id, object_key, object_kind,
@@ -759,38 +792,59 @@ impl Database {
             ));
         }
 
-        stmts.push(Statement::new(
-            "INSERT INTO registry_index
-             (registry_id, state, error, last_indexed_commit, name, description, readme,
-              indexed_at, refs_digest, cache_stack, generation, content_digest,
-              documentation_projection_generation, support_json)
-             VALUES (?1, 'fresh', NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, 1, ?10)
-             ON CONFLICT(registry_id) DO UPDATE SET
-                 state = 'fresh', error = NULL,
-                 last_indexed_commit = excluded.last_indexed_commit,
-                 name = excluded.name, description = excluded.description,
-                 readme = excluded.readme,
-                 support_json = excluded.support_json,
-                 indexed_at = excluded.indexed_at,
-                 refs_digest = excluded.refs_digest,
-                 cache_stack = excluded.cache_stack,
-                 generation = registry_index.generation + 1,
-                 content_digest = excluded.content_digest,
-                 documentation_projection_generation = 1",
-            vals![
-                registry_id,
-                snapshot.commit,
-                snapshot.name,
-                snapshot.description,
-                snapshot.readme,
-                indexed_at,
-                snapshot.refs_digest,
-                snapshot.cache_stack,
-                index_digest,
-                snapshot.support,
-            ]
-            .to_vec(),
-        ));
+        // CAS-update `registry_index` against the generation observed before
+        // building this snapshot so a slow indexer cannot overwrite a newer
+        // index commit.
+        let index_cas_stmt = match existing_index_generation {
+            Some(expected_generation) => Statement::new(
+                "UPDATE registry_index
+                 SET state = 'fresh', error = NULL,
+                     last_indexed_commit = ?2,
+                     name = ?3, description = ?4, readme = ?5,
+                     indexed_at = ?6, refs_digest = ?7, cache_stack = ?8,
+                     generation = generation + 1,
+                     content_digest = ?9,
+                     documentation_projection_generation = 1,
+                     support_json = ?10
+                 WHERE registry_id = ?1 AND generation = ?11",
+                vals![
+                    registry_id,
+                    snapshot.commit,
+                    snapshot.name,
+                    snapshot.description,
+                    snapshot.readme,
+                    indexed_at,
+                    snapshot.refs_digest,
+                    snapshot.cache_stack,
+                    index_digest,
+                    snapshot.support,
+                    expected_generation,
+                ]
+                .to_vec(),
+            )
+            .expecting(1),
+            None => Statement::new(
+                "INSERT INTO registry_index
+                 (registry_id, state, error, last_indexed_commit, name, description, readme,
+                  indexed_at, refs_digest, cache_stack, generation, content_digest,
+                  documentation_projection_generation, support_json)
+                 VALUES (?1, 'fresh', NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, 1, ?10)",
+                vals![
+                    registry_id,
+                    snapshot.commit,
+                    snapshot.name,
+                    snapshot.description,
+                    snapshot.readme,
+                    indexed_at,
+                    snapshot.refs_digest,
+                    snapshot.cache_stack,
+                    index_digest,
+                    snapshot.support,
+                ]
+                .to_vec(),
+            )
+            .expecting(1),
+        };
         // Advance cache_gc_state.epoch for any binary cache linked to this
         // registry inside the same transaction so pre-advance GC plans cannot
         // apply and collect objects newly rooted by this index snapshot.
@@ -868,10 +922,11 @@ impl Database {
                 )?);
             }
         }
-        let mut checked_stmts = vec![Self::registry_index_mutation_guard(
-            registry_id,
-            indexed_placement_id,
-        )];
+        let mut checked_stmts = vec![
+            Self::registry_index_mutation_guard(registry_id, indexed_placement_id),
+            index_cas_stmt,
+        ];
+        checked_stmts.extend(roster_floor_stmts);
         checked_stmts.extend(stmts.into_iter().map(Statement::unchecked));
         if had_container_admin_projections || has_container_admin_projections {
             checked_stmts.extend([
@@ -952,8 +1007,11 @@ impl Database {
         registry_id: i64,
         indexed_placement_id: Option<i64>,
     ) -> Result<()> {
-        if self.registry_has_active_publication(registry_id).await? {
-            bail!("registry index mutation is blocked by an active publication");
+        if self
+            .registry_has_writing_pointers_publication(registry_id)
+            .await?
+        {
+            bail!("registry index mutation is blocked by a publication writing pointers");
         }
         let allowed = match indexed_placement_id {
             Some(placement_id) => {
@@ -981,7 +1039,9 @@ impl Database {
         Ok(())
     }
 
-    /// Fences one index transaction against publication and source-topology changes.
+    /// Fences one index transaction against pointer-writing publication and
+    /// source-topology changes. Abandoned `preparing` publications do not
+    /// modify visible pointers and therefore do not freeze indexing.
     pub(in crate::db) fn registry_index_mutation_guard(
         registry_id: i64,
         indexed_placement_id: Option<i64>,
@@ -993,7 +1053,7 @@ impl Database {
                    AND NOT EXISTS (
                      SELECT 1 FROM registry_publications publication
                      WHERE publication.registry_id = registries.id
-                       AND publication.state IN ('preparing', 'writing_pointers'))
+                       AND publication.state = 'writing_pointers')
                    AND EXISTS (
                      SELECT 1 FROM surface_placement_effective selected
                      WHERE selected.id = ?2 AND selected.registry_id = registries.id
@@ -1020,7 +1080,7 @@ impl Database {
                    AND NOT EXISTS (
                      SELECT 1 FROM registry_publications publication
                      WHERE publication.registry_id = registries.id
-                       AND publication.state IN ('preparing', 'writing_pointers'))
+                       AND publication.state = 'writing_pointers')
                    AND (SELECT COUNT(*) FROM surface_placements placement
                         WHERE placement.registry_id = registries.id
                           AND placement.desired_state <> 'offline') <= 1",
@@ -1030,14 +1090,14 @@ impl Database {
         source_predicate.expecting(1)
     }
 
-    /// Fences one index transaction against an in-flight publication.
+    /// Fences one index transaction against an in-flight pointer-writing publication.
     pub(in crate::db) fn registry_index_publication_guard(registry_id: i64) -> CheckedStatement {
         Statement::new(
             "UPDATE registries SET updated_at = updated_at
              WHERE id = ?1 AND NOT EXISTS (
                SELECT 1 FROM registry_publications publication
                WHERE publication.registry_id = registries.id
-                 AND publication.state IN ('preparing', 'writing_pointers'))",
+                 AND publication.state = 'writing_pointers')",
             vals![registry_id],
         )
         .expecting(1)

@@ -58,7 +58,7 @@ use crate::db::{
 };
 use crate::domain::{Permission, Principal, Role, Scope};
 use crate::fetch::LocalFsFetch;
-use crate::surface::object::{encode_loose, encode_tree, hash_object, ObjectKind, Oid, TreeEntry};
+use crate::surface::object::{ObjectKind, Oid, TreeEntry, encode_loose, encode_tree, hash_object};
 use crate::surface::sshsig;
 use aos_hub_service::service::RouteReservationKey;
 
@@ -520,9 +520,80 @@ async fn seed_hub_routes(
     config: &SeedRouteConfig<'_>,
 ) -> Result<()> {
     const ENDPOINT_ID: &str = "seed-hub";
-    let boundary = GrantResource::NetworkPolicy {
-        id: "instance:public",
+    const SEED_LOCAL_BOUNDARY_ID: &str = "boundary:seed-local";
+    let (host, port, is_global) = match config.listen_addr {
+        SocketAddr::V4(address) => (
+            EndpointHostInput::Ipv4(address.ip().octets()),
+            address.port(),
+            aos_hub_model::url_guard::is_global_ip(std::net::IpAddr::V4(*address.ip())),
+        ),
+        SocketAddr::V6(address) => (
+            EndpointHostInput::Ipv6(address.ip().octets()),
+            address.port(),
+            aos_hub_model::url_guard::is_global_ip(std::net::IpAddr::V6(*address.ip())),
+        ),
     };
+    let boundary_id = if is_global {
+        "instance:public"
+    } else {
+        if db.network_policy(SEED_LOCAL_BOUNDARY_ID).await?.is_none() {
+            let cidr = match config.listen_addr.ip() {
+                std::net::IpAddr::V4(v4) => format!("[\"{v4}/32\"]"),
+                std::net::IpAddr::V6(v6) => format!("[\"{v6}/128\"]"),
+            };
+            db.create_network_policy(
+                SEED_LOCAL_BOUNDARY_ID,
+                "instance",
+                None,
+                "seed-local",
+                &aos_hub_db::db::NetworkPolicyIdentitySpec::SourceAllowlist {
+                    logical_id: "seed-local".to_string(),
+                },
+                &aos_hub_db::db::NetworkPolicyRevisionSpec {
+                    protected_transport_required: false,
+                    trusted_ingress_kind: "none".to_string(),
+                    trusted_ingress_configuration: "{}".to_string(),
+                    source_allowlist_cidrs: Some(cidr),
+                    probe_location_configuration: "probe:seed-local".to_string(),
+                },
+                "seed",
+                "seed-local-boundary",
+            )
+            .await?;
+            db.reconcile_network_policy_revision(
+                SEED_LOCAL_BOUNDARY_ID,
+                1,
+                "verified",
+                false,
+                "none",
+                None,
+                1,
+            )
+            .await?;
+            let default_cas = aos_hub_db::db::NetworkPolicyDefaultCas {
+                boundary_resource_version: 1,
+                previous_revision: None,
+                previous_resource_version: None,
+            };
+            db.activate_network_policy_revision(
+                SEED_LOCAL_BOUNDARY_ID,
+                1,
+                "overlap",
+                Some(&default_cas),
+                2,
+                "system",
+                None,
+                "seed",
+                None,
+                &[],
+                &[],
+                &[],
+            )
+            .await?;
+        }
+        SEED_LOCAL_BOUNDARY_ID
+    };
+    let boundary = GrantResource::NetworkPolicy { id: boundary_id };
     if !db
         .list_consumer_scope_grants(boundary)
         .await?
@@ -539,16 +610,6 @@ async fn seed_hub_routes(
         .await?;
     }
 
-    let (host, port) = match config.listen_addr {
-        SocketAddr::V4(address) => (
-            EndpointHostInput::Ipv4(address.ip().octets()),
-            address.port(),
-        ),
-        SocketAddr::V6(address) => (
-            EndpointHostInput::Ipv6(address.ip().octets()),
-            address.port(),
-        ),
-    };
     let scheme = url::Url::parse(config.external_url)
         .context("parsing seeded external URL")?
         .scheme()
@@ -564,7 +625,7 @@ async fn seed_hub_routes(
         &scheme,
         &host,
         port,
-        "instance:public",
+        boundary_id,
         &EndpointRevisionSpec {
             boundary_revision: 1,
             ingress_kind: "hub".to_string(),
@@ -977,9 +1038,9 @@ fn write_signed_surface(root: &Path, key: &SigningKey, trust_key: &str) -> Resul
 
 fn seed_system_images() -> Result<Vec<aos_registry_format::manifest::ImageEntry>> {
     use aos_registry_format::manifest::{
-        immutable_image_contract_object_key, immutable_image_object_key,
         ImageArtifactContractDocumentReference, ImageArtifactContractReference, ImageCompression,
-        ImageDelivery, ImageEntry, ImageTarget,
+        ImageDelivery, ImageEntry, ImageTarget, immutable_image_contract_object_key,
+        immutable_image_object_key,
     };
     use sha2::{Digest as _, Sha256};
 

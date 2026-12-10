@@ -8,14 +8,14 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use crate::authority_journal::tests::{
-    clock, cohort, integer, next_publication, profile, publication, Fixture,
+    Fixture, clock, cohort, integer, next_publication, profile, publication,
 };
-use aos_hub_db::storage_authority::control::StorageAuthorityDeniedTransition;
-use aos_hub_db::storage_authority::lease::control::sign_issuer_request;
-use aos_hub_db::storage_authority::lease::control::verify_issuer_reply;
-use aos_hub_db::storage_authority::lease::LeaseClock;
 use aos_hub_db::storage_authority::StorageAuthorityAdmissionState;
 use aos_hub_db::storage_authority::StorageAuthorityRemoteWatermark;
+use aos_hub_db::storage_authority::control::StorageAuthorityDeniedTransition;
+use aos_hub_db::storage_authority::lease::LeaseClock;
+use aos_hub_db::storage_authority::lease::control::sign_issuer_request;
+use aos_hub_db::storage_authority::lease::control::verify_issuer_reply;
 
 use super::*;
 
@@ -403,7 +403,10 @@ async fn lost_http_reply_retains_sequence_and_expiry_after_actual_server_restart
     let signature = sign_issuer_request(&fixture.server.inner.renewal_key, &bytes).unwrap();
     let host = fixture.address.strip_prefix("http://").unwrap();
     let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
-    let header = format!("POST {ISSUER_CONTROL_PATH} HTTP/1.1\r\nHost: {host}\r\n{ISSUER_SIGNATURE_HEADER}: {signature}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+    let header = format!(
+        "POST {ISSUER_CONTROL_PATH} HTTP/1.1\r\nHost: {host}\r\n{ISSUER_SIGNATURE_HEADER}: {signature}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
     stream.write_all(header.as_bytes()).await.unwrap();
     stream.write_all(&bytes).await.unwrap();
     // Observe actual committed state without ever reading the HTTP response.
@@ -521,9 +524,7 @@ async fn default_disabled_issuance_and_serving_missing_or_changed_files_fail_clo
         installation: fixture.marker.clone(),
         hub_root: fixture.boundary.hub_root.clone(),
         hub_sqlite_file: None,
-        policy: aos_hub_db::storage_authority::lease::BoundedLeaseRevocationPolicy {
-            timing_profile: profile(),
-        },
+        policy: aos_hub_db::storage_authority::lease::BoundedLeaseRevocationPolicy::new(profile()),
         clock_uncertainty: integer(0),
         clock_commit_latency: integer(1),
         clock_recovery: None,
@@ -675,7 +676,10 @@ async fn incomplete_real_http_body_cancellation_never_dispatches_issuance() {
     let signature = sign_issuer_request(&fixture.server.inner.renewal_key, &bytes).unwrap();
     let host = fixture.address.strip_prefix("http://").unwrap();
     let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
-    let header = format!("POST {ISSUER_CONTROL_PATH} HTTP/1.1\r\nHost: {host}\r\n{ISSUER_SIGNATURE_HEADER}: {signature}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+    let header = format!(
+        "POST {ISSUER_CONTROL_PATH} HTTP/1.1\r\nHost: {host}\r\n{ISSUER_SIGNATURE_HEADER}: {signature}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
     stream.write_all(header.as_bytes()).await.unwrap();
     stream.write_all(&bytes[..bytes.len() / 2]).await.unwrap();
     stream.shutdown().await.unwrap();

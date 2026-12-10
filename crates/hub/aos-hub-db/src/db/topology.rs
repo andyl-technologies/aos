@@ -9,16 +9,16 @@
 //! so a route's current configuration pointer can never commit without its
 //! immutable configuration snapshot.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::backend::Statement;
+use crate::backend::{CheckedStatement, Statement};
 use crate::value::Row;
 
-use super::{unix_now, ControllerLeaseFence, Database, SurfaceTarget};
+use super::{ControllerLeaseFence, Database, SurfaceTarget, unix_now};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -632,6 +632,16 @@ fn validate_route_spec(spec: &RouteSpec) -> Result<String> {
     }
     if spec.serves_oci && (!base_path.is_empty() || spec.mode != "hub_proxy") {
         bail!("an OCI route must use the root path and hub-proxy delivery");
+    }
+    if spec.mode == "hub_redirect"
+        && matches!(
+            spec.access_policy_kind.as_str(),
+            "external_provider" | "private_network"
+        )
+    {
+        bail!(
+            "hub-redirect mode cannot enforce external-provider or unconfined private-network boundaries"
+        );
     }
     let policy: serde_json::Value = serde_json::from_str(&spec.access_policy_json)
         .context("route access policy is not valid JSON")?;
@@ -2708,10 +2718,12 @@ impl Database {
         self.backend
             .query(
                 &sql,
-                &[host_value,
+                &[
+                    host_value,
                     crate::value::Value::Int(i64::from(effective_port)),
                     crate::value::Value::Text(scheme.to_owned()),
-                    crate::value::Value::Text(ingress_kind.to_owned())],
+                    crate::value::Value::Text(ingress_kind.to_owned()),
+                ],
             )
             .await?
             .iter()
@@ -2979,11 +2991,9 @@ impl Database {
                         spec.gateway_client_base_path.as_deref().unwrap_or_default(),
                         &placement.prefix,
                     )? != base_path)
-                {
-                    bail!(
-                        "direct route path and binding must derive from its gateway and placement"
-                    );
-                }
+            {
+                bail!("direct route path and binding must derive from its gateway and placement");
+            }
         }
         if let Some(policy_revision_id) = spec.placement_policy_revision_id.as_deref() {
             let policy_revision = self
@@ -3064,27 +3074,66 @@ impl Database {
             ),
             reservation_params,
         );
-        self.backend
-            .checked_batch(&[
-                // Lock the owning surface row while admitting an enabled route
-                // so concurrent visibility narrowing and route creation
-                // serialize on the same row.
-                Statement::new(
-                    "UPDATE registries SET updated_at = updated_at
-                     WHERE id = ?1 AND ?2 = 1",
-                    vals![registry_id, spec.enabled],
-                )
-                .unchecked(),
-                Statement::new(
-                    "UPDATE binary_caches SET updated_at = updated_at
-                     WHERE id = ?1 AND ?2 = 1",
-                    vals![cache_id, spec.enabled],
-                )
-                .unchecked(),
-                reservation_statement.unchecked(),
-                // KEYTEXT64 casts keep nullable route IDs typed in PostgreSQL.
-                Statement::new(
-                    "INSERT INTO routes (id, url_reservation_id, resource_version,
+        let mut statements = vec![
+            // Lock the owning endpoint first so concurrent route creations
+            // targeting the same immutable endpoint identity serialize across
+            // reservation keyring versions before checking `route_url_reservations`.
+            CheckedStatement::row_lock(
+                "endpoints",
+                "updated_at",
+                "id = ?1",
+                vals![spec.endpoint_id],
+                1,
+            ),
+            // Lock the owning surface row while admitting an enabled route
+            // so concurrent visibility narrowing and route creation
+            // serialize on the same row.
+            Statement::new(
+                "UPDATE registries SET updated_at = updated_at
+                 WHERE id = ?1 AND ?2 = 1",
+                vals![registry_id, spec.enabled],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE binary_caches SET updated_at = updated_at
+                 WHERE id = ?1 AND ?2 = 1",
+                vals![cache_id, spec.enabled],
+            )
+            .unchecked(),
+        ];
+        if spec.enabled {
+            // Lock active endpoint and gateway grants before inserting pins so
+            // concurrent revocation cannot race with enabled-route admission.
+            statements.push(CheckedStatement::row_lock(
+                "endpoint_route_scopes",
+                "resource_version",
+                "endpoint_id = ?1 AND endpoint_generation = ?2
+                 AND consumer_scope_key = ?3 AND state = 'active'",
+                vals![
+                    spec.endpoint_id,
+                    spec.endpoint_generation,
+                    spec.consumer_scope_key
+                ],
+                1,
+            ));
+            if let (Some(gateway_id), Some(gateway_generation)) =
+                (&spec.gateway_id, spec.gateway_generation)
+            {
+                statements.push(CheckedStatement::row_lock(
+                    "gateway_revision_route_scopes",
+                    "resource_version",
+                    "gateway_id = ?1 AND generation = ?2
+                     AND consumer_scope_key = ?3 AND state = 'active'",
+                    vals![gateway_id, gateway_generation, spec.consumer_scope_key],
+                    1,
+                ));
+            }
+        }
+        statements.extend([
+            reservation_statement.expecting(1),
+            // KEYTEXT64 casts keep nullable route IDs typed in PostgreSQL.
+            Statement::new(
+                "INSERT INTO routes (id, url_reservation_id, resource_version,
                  endpoint_id, endpoint_generation, endpoint_ingress_kind, consumer_scope_key,
                  gateway_id, gateway_generation, target_binding_id,
                  gateway_client_base_path, target_placement_prefix, base_path, registry_id,
@@ -3118,86 +3167,86 @@ impl Database {
                        SELECT 1 FROM binary_caches surface
                        WHERE surface.id = ?14 AND surface.visibility = 'public'
                          AND surface.deleted_at IS NULL))",
-                    vals![
-                        id,
-                        reservation_id,
-                        spec.endpoint_id,
-                        spec.endpoint_generation,
-                        spec.endpoint_ingress_kind,
-                        spec.consumer_scope_key,
-                        spec.gateway_id,
-                        spec.gateway_generation,
-                        spec.target_binding_id,
-                        spec.gateway_client_base_path,
-                        spec.target_placement_prefix,
-                        base_path,
-                        registry_id,
-                        cache_id,
-                        spec.mode,
-                        spec.access_policy_kind,
-                        spec.access_boundary_id,
-                        spec.access_boundary_revision,
-                        spec.external_provider_kind,
-                        spec.external_provider_resource_id,
-                        spec.external_provider_revision,
-                        spec.access_policy_json,
-                        spec.access_policy_digest,
-                        spec.placement_id,
-                        target_placement_kind,
-                        spec.placement_policy_revision_id,
-                        policy_revision_state,
-                        spec.serves_git,
-                        spec.serves_cache,
-                        spec.serves_web || spec.serves_oci,
-                        spec.enabled,
-                        now,
-                        predecessor.map(|value| value.0),
-                        predecessor.map(|value| value.1),
-                        spec.serves_oci
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO route_oci_capabilities (route_id, serves_web, created_at)
+                vals![
+                    id,
+                    reservation_id,
+                    spec.endpoint_id,
+                    spec.endpoint_generation,
+                    spec.endpoint_ingress_kind,
+                    spec.consumer_scope_key,
+                    spec.gateway_id,
+                    spec.gateway_generation,
+                    spec.target_binding_id,
+                    spec.gateway_client_base_path,
+                    spec.target_placement_prefix,
+                    base_path,
+                    registry_id,
+                    cache_id,
+                    spec.mode,
+                    spec.access_policy_kind,
+                    spec.access_boundary_id,
+                    spec.access_boundary_revision,
+                    spec.external_provider_kind,
+                    spec.external_provider_resource_id,
+                    spec.external_provider_revision,
+                    spec.access_policy_json,
+                    spec.access_policy_digest,
+                    spec.placement_id,
+                    target_placement_kind,
+                    spec.placement_policy_revision_id,
+                    policy_revision_state,
+                    spec.serves_git,
+                    spec.serves_cache,
+                    spec.serves_web || spec.serves_oci,
+                    spec.enabled,
+                    now,
+                    predecessor.map(|value| value.0),
+                    predecessor.map(|value| value.1),
+                    spec.serves_oci
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO route_oci_capabilities (route_id, serves_web, created_at)
                      SELECT ?1, ?2, ?3 WHERE ?4 = 1
                        AND EXISTS (SELECT 1 FROM routes WHERE id = CAST(?1 AS VARCHAR(64)))",
-                    vals![id, spec.serves_web, now, spec.serves_oci],
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO route_replacements
+                vals![id, spec.serves_web, now, spec.serves_oci],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO route_replacements
                      (successor_route_id, predecessor_route_id,
                       predecessor_resource_version, created_at)
                      SELECT ?1, ?2, ?3, ?4 WHERE CAST(?2 AS VARCHAR(64)) IS NOT NULL
                        AND EXISTS (SELECT 1 FROM routes WHERE id = ?1)",
-                    vals![
-                        id,
-                        predecessor.map(|value| value.0),
-                        predecessor.map(|value| value.1),
-                        now
-                    ],
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO route_configurations (route_id, registry_id,
+                vals![
+                    id,
+                    predecessor.map(|value| value.0),
+                    predecessor.map(|value| value.1),
+                    now
+                ],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO route_configurations (route_id, registry_id,
                  cache_id, configuration_generation, configuration_digest,
                  canonical_rendered_url, canonical_configuration_json, created_by, created_at)
                  SELECT ?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8
                  WHERE EXISTS (SELECT 1 FROM routes WHERE id = ?1)",
-                    vals![
-                        id,
-                        registry_id,
-                        cache_id,
-                        configuration_digest,
-                        canonical_rendered_url,
-                        canonical_configuration_json,
-                        actor,
-                        now
-                    ],
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO route_heads
+                vals![
+                    id,
+                    registry_id,
+                    cache_id,
+                    configuration_digest,
+                    canonical_rendered_url,
+                    canonical_configuration_json,
+                    actor,
+                    now
+                ],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO route_heads
                  (route_id, registry_id, cache_id, configuration_generation,
                   configuration_digest, access_policy_digest)
                  SELECT id, registry_id, cache_id, 1, ?2, access_policy_digest
@@ -3205,26 +3254,26 @@ impl Database {
                    AND EXISTS (SELECT 1 FROM route_configurations
                    WHERE route_id = ?1 AND configuration_generation = 1
                      AND configuration_digest = ?2)",
-                    vals![id, configuration_digest],
-                )
-                .unchecked(),
-                Statement::new(
-                    "UPDATE routes SET enabled = ?2, updated_at = ?3
+                vals![id, configuration_digest],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE routes SET enabled = ?2, updated_at = ?3
                      WHERE id = ?1 AND EXISTS (SELECT 1 FROM route_heads
                        WHERE route_id = ?1 AND configuration_generation = 1
                          AND configuration_digest = ?4)",
-                    vals![id, spec.enabled, now, configuration_digest],
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO route_observations (route_id, registry_id,
+                vals![id, spec.enabled, now, configuration_digest],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO route_observations (route_id, registry_id,
                  cache_id, configuration_generation, configuration_digest, state, observed_at)
                  VALUES (?1, ?2, ?3, 1, ?4, 'unknown', ?5)",
-                    vals![id, registry_id, cache_id, configuration_digest, now],
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO endpoint_scope_grant_pins
+                vals![id, registry_id, cache_id, configuration_digest, now],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO endpoint_scope_grant_pins
                      (pin_id, endpoint_id, endpoint_generation, consumer_scope_key,
                       grant_generation, grant_state, target_kind, target_stable_id,
                       target_generation_key, target_configuration_digest,
@@ -3233,20 +3282,20 @@ impl Database {
                        ?5, 1, ?6, 1 FROM endpoint_route_scopes
                      WHERE endpoint_id = ?2 AND endpoint_generation = ?3
                        AND consumer_scope_key = ?4 AND state = 'active' AND ?7 = 1",
-                    vals![
-                        format!("endpoint-pin:{}", Uuid::new_v4().simple()),
-                        spec.endpoint_id,
-                        spec.endpoint_generation,
-                        spec.consumer_scope_key,
-                        id,
-                        configuration_digest,
-                        spec.enabled
-                    ],
-                )
-                .unchecked(),
-                // Absent gateway IDs need an explicit KEYTEXT64 type in PostgreSQL.
-                Statement::new(
-                    "INSERT INTO gateway_scope_grant_pins
+                vals![
+                    format!("endpoint-pin:{}", Uuid::new_v4().simple()),
+                    spec.endpoint_id,
+                    spec.endpoint_generation,
+                    spec.consumer_scope_key,
+                    id,
+                    configuration_digest,
+                    spec.enabled
+                ],
+            )
+            .expecting(u64::from(spec.enabled)),
+            // Absent gateway IDs need an explicit KEYTEXT64 type in PostgreSQL.
+            Statement::new(
+                "INSERT INTO gateway_scope_grant_pins
                      (pin_id, gateway_id, generation, consumer_scope_key,
                       grant_generation, grant_state, target_kind, target_stable_id,
                       target_generation_key, target_configuration_digest,
@@ -3256,19 +3305,19 @@ impl Database {
                      WHERE CAST(?2 AS VARCHAR(64)) IS NOT NULL
                        AND gateway_id = CAST(?2 AS VARCHAR(64)) AND generation = ?3
                        AND consumer_scope_key = ?4 AND state = 'active' AND ?7 = 1",
-                    vals![
-                        format!("gateway-pin:{}", Uuid::new_v4().simple()),
-                        spec.gateway_id,
-                        spec.gateway_generation,
-                        spec.consumer_scope_key,
-                        id,
-                        configuration_digest,
-                        spec.enabled
-                    ],
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO network_policy_serving_pins
+                vals![
+                    format!("gateway-pin:{}", Uuid::new_v4().simple()),
+                    spec.gateway_id,
+                    spec.gateway_generation,
+                    spec.consumer_scope_key,
+                    id,
+                    configuration_digest,
+                    spec.enabled
+                ],
+            )
+            .expecting(u64::from(spec.enabled && spec.gateway_id.is_some())),
+            Statement::new(
+                "INSERT INTO network_policy_serving_pins
                      (pin_id, boundary_id, revision, consumer_scope_key,
                       grant_generation, grant_state, usage_kind, target_kind,
                       target_stable_id, target_generation_key,
@@ -3285,22 +3334,22 @@ impl Database {
                        ON l.boundary_id = er.network_policy_id
                       AND l.revision = er.boundary_revision AND l.state = 'active'
                      WHERE er.endpoint_id = ?7 AND er.generation = ?8 AND ?9 = 1",
-                    vals![
-                        format!("boundary-pin:{}", Uuid::new_v4().simple()),
-                        spec.consumer_scope_key,
-                        id,
-                        configuration_digest,
-                        actor,
-                        now,
-                        spec.endpoint_id,
-                        spec.endpoint_generation,
-                        spec.enabled
-                    ],
-                )
-                .unchecked(),
-                // Public routes have no access boundary, so type that NULL explicitly.
-                Statement::new(
-                    "INSERT INTO network_policy_serving_pins
+                vals![
+                    format!("boundary-pin:{}", Uuid::new_v4().simple()),
+                    spec.consumer_scope_key,
+                    id,
+                    configuration_digest,
+                    actor,
+                    now,
+                    spec.endpoint_id,
+                    spec.endpoint_generation,
+                    spec.enabled
+                ],
+            )
+            .unchecked(),
+            // Public routes have no access boundary, so type that NULL explicitly.
+            Statement::new(
+                "INSERT INTO network_policy_serving_pins
                      (pin_id, boundary_id, revision, consumer_scope_key,
                       grant_generation, grant_state, usage_kind, target_kind,
                       target_stable_id, target_generation_key,
@@ -3315,21 +3364,21 @@ impl Database {
                      WHERE CAST(?2 AS VARCHAR(64)) IS NOT NULL
                        AND s.boundary_id = CAST(?2 AS VARCHAR(64))
                        AND s.consumer_scope_key = ?4 AND s.state = 'active' AND ?9 = 1",
-                    vals![
-                        format!("boundary-pin:{}", Uuid::new_v4().simple()),
-                        spec.access_boundary_id,
-                        spec.access_boundary_revision,
-                        spec.consumer_scope_key,
-                        id,
-                        configuration_digest,
-                        actor,
-                        now,
-                        spec.enabled
-                    ],
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO topology_operations
+                vals![
+                    format!("boundary-pin:{}", Uuid::new_v4().simple()),
+                    spec.access_boundary_id,
+                    spec.access_boundary_revision,
+                    spec.consumer_scope_key,
+                    id,
+                    configuration_digest,
+                    actor,
+                    now,
+                    spec.enabled
+                ],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO topology_operations
                      (operation_id, operation_kind, authorization_scope_key,
                       control_permission, primary_target_kind,
                       primary_target_stable_id, primary_target_generation_key,
@@ -3345,31 +3394,42 @@ impl Database {
                      WHERE r.id = ?4 AND r.enabled = 1
                        AND h.configuration_generation = 1
                        AND h.configuration_digest = ?5",
-                    vals![
-                        probe_operation_id,
-                        probe_detail,
-                        now,
-                        id,
-                        configuration_digest
-                    ],
-                )
-                .unchecked(),
-                Database::topology_event_insert_statement(&crate::db::NewTopologyEvent {
-                    event_id: &topology_event_id,
-                    event_name: "topology.route.created",
-                    owner_scope_key: &endpoint.owner_scope_key,
-                    resource_kind: "route",
-                    resource_stable_id: id,
-                    resource_generation_key: 1,
-                    actor_kind: "key",
-                    actor_id: None,
-                    actor_label: actor,
-                    payload_json: &topology_event_payload,
-                    occurred_at: now,
-                })
-                .unchecked(),
-            ])
-            .await?;
+                vals![
+                    probe_operation_id,
+                    probe_detail,
+                    now,
+                    id,
+                    configuration_digest
+                ],
+            )
+            .unchecked(),
+            Database::topology_event_insert_statement(&crate::db::NewTopologyEvent {
+                event_id: &topology_event_id,
+                event_name: "topology.route.created",
+                owner_scope_key: &endpoint.owner_scope_key,
+                resource_kind: "route",
+                resource_stable_id: id,
+                resource_generation_key: 1,
+                actor_kind: "key",
+                actor_id: None,
+                actor_label: actor,
+                payload_json: &topology_event_payload,
+                occurred_at: now,
+            })
+            .expecting(1),
+            // Enabling an OCI route invalidates in-review retiring OCI GC
+            // plans that froze a disabled exposure state.
+            Statement::new(
+                "UPDATE oci_registry_state
+                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                 WHERE ?3 = 1
+                   AND registry_id = (SELECT r.registry_id FROM routes r
+                     WHERE r.id = ?1 AND r.enabled = 1 AND r.registry_id IS NOT NULL)",
+                vals![id, now, i64::from(spec.serves_oci && spec.enabled)],
+            )
+            .unchecked(),
+        ]);
+        self.backend.checked_batch(&statements).await?;
         self.route(id).await?.context("created route disappeared")
     }
 
@@ -3625,99 +3685,128 @@ impl Database {
             "resource_version": expected_version + 1,
             "enabled": spec.enabled,
         }))?;
-        self.backend
-            .checked_batch(&[
-                // Lock the owning surface row while enabling/updating a route
-                // so concurrent visibility narrowing and route updates
-                // serialize on the same row.
-                Statement::new(
-                    "UPDATE registries SET updated_at = updated_at
-                     WHERE id = ?1 AND ?2 = 1",
-                    vals![registry_id, spec.enabled],
-                )
-                .unchecked(),
-                Statement::new(
-                    "UPDATE binary_caches SET updated_at = updated_at
-                     WHERE id = ?1 AND ?2 = 1",
-                    vals![cache_id, spec.enabled],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM route_oci_capabilities WHERE route_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO route_oci_capabilities (route_id, serves_web, created_at)
+        let mut statements = vec![
+            // Lock the owning surface row while enabling/updating a route
+            // so concurrent visibility narrowing and route updates
+            // serialize on the same row.
+            Statement::new(
+                "UPDATE registries SET updated_at = updated_at
+                 WHERE id = ?1 AND ?2 = 1",
+                vals![registry_id, spec.enabled],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE binary_caches SET updated_at = updated_at
+                 WHERE id = ?1 AND ?2 = 1",
+                vals![cache_id, spec.enabled],
+            )
+            .unchecked(),
+        ];
+        if spec.enabled {
+            // Lock active endpoint and gateway grants before rewriting pins so
+            // concurrent revocation cannot race with enabled-route updates.
+            statements.push(CheckedStatement::row_lock(
+                "endpoint_route_scopes",
+                "resource_version",
+                "endpoint_id = ?1 AND endpoint_generation = ?2
+                 AND consumer_scope_key = ?3 AND state = 'active'",
+                vals![
+                    spec.endpoint_id,
+                    spec.endpoint_generation,
+                    spec.consumer_scope_key
+                ],
+                1,
+            ));
+            if let (Some(gateway_id), Some(gateway_generation)) =
+                (&spec.gateway_id, spec.gateway_generation)
+            {
+                statements.push(CheckedStatement::row_lock(
+                    "gateway_revision_route_scopes",
+                    "resource_version",
+                    "gateway_id = ?1 AND generation = ?2
+                     AND consumer_scope_key = ?3 AND state = 'active'",
+                    vals![gateway_id, gateway_generation, spec.consumer_scope_key],
+                    1,
+                ));
+            }
+        }
+        statements.extend([
+            Statement::new(
+                "DELETE FROM route_oci_capabilities WHERE route_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO route_oci_capabilities (route_id, serves_web, created_at)
                      SELECT ?1, ?2, ?3 WHERE ?4 = 1
                        AND (?5 = 0 OR NOT EXISTS (
                          SELECT 1 FROM routes active
                          JOIN route_oci_capabilities capability
                            ON capability.route_id = active.id
                          WHERE active.registry_id = ?6 AND active.enabled = 1))",
-                    vals![
-                        id,
-                        spec.serves_web,
-                        now,
-                        spec.serves_oci,
-                        spec.enabled,
-                        registry_id
-                    ],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM network_policy_serving_pins
+                vals![
+                    id,
+                    spec.serves_web,
+                    now,
+                    spec.serves_oci,
+                    spec.enabled,
+                    registry_id
+                ],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM network_policy_serving_pins
                      WHERE target_kind = 'route' AND target_stable_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM endpoint_scope_grant_pins
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM endpoint_scope_grant_pins
                      WHERE target_kind = 'route' AND target_stable_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM gateway_scope_grant_pins
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM gateway_scope_grant_pins
                      WHERE target_kind = 'route' AND target_stable_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM direct_route_evidence WHERE route_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM route_access_observations WHERE route_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM route_observations WHERE route_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO route_configurations (route_id, registry_id,
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM direct_route_evidence WHERE route_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM route_access_observations WHERE route_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM route_observations WHERE route_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO route_configurations (route_id, registry_id,
                  cache_id, configuration_generation, configuration_digest, canonical_rendered_url,
                  canonical_configuration_json, created_by, created_at)
                  SELECT id, registry_id, cache_id, ?2, ?3, ?4, ?5, ?6, ?7
                  FROM routes WHERE id = ?1 AND resource_version = ?8",
-                    vals![
-                        id,
-                        next,
-                        digest,
-                        canonical_rendered_url,
-                        canonical_configuration_json,
-                        actor,
-                        now,
-                        expected_version
-                    ],
-                )
-                .unchecked(),
-                Statement::new(
-                    "UPDATE routes SET endpoint_id = ?4, endpoint_generation = ?5,
+                vals![
+                    id,
+                    next,
+                    digest,
+                    canonical_rendered_url,
+                    canonical_configuration_json,
+                    actor,
+                    now,
+                    expected_version
+                ],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE routes SET endpoint_id = ?4, endpoint_generation = ?5,
                  endpoint_ingress_kind = ?6, consumer_scope_key = ?7,
                  gateway_id = ?8, gateway_generation = ?9,
                  target_binding_id = ?10, gateway_client_base_path = ?11,
@@ -3746,64 +3835,64 @@ impl Database {
                    AND EXISTS (
                    SELECT 1 FROM route_configurations WHERE route_id = ?1
                      AND configuration_generation = ?2 AND configuration_digest = ?3)",
-                    vals![
-                        id,
-                        next,
-                        digest,
-                        spec.endpoint_id,
-                        spec.endpoint_generation,
-                        spec.endpoint_ingress_kind,
-                        spec.consumer_scope_key,
-                        spec.gateway_id,
-                        spec.gateway_generation,
-                        spec.target_binding_id,
-                        spec.gateway_client_base_path,
-                        spec.target_placement_prefix,
-                        spec.mode,
-                        spec.access_policy_kind,
-                        spec.access_boundary_id,
-                        spec.access_boundary_revision,
-                        spec.external_provider_kind,
-                        spec.external_provider_resource_id,
-                        spec.external_provider_revision,
-                        spec.access_policy_json,
-                        spec.access_policy_digest,
-                        spec.placement_id,
-                        target_placement_kind,
-                        spec.placement_policy_revision_id,
-                        policy_revision_state,
-                        spec.serves_git,
-                        spec.serves_cache,
-                        spec.serves_web || spec.serves_oci,
-                        spec.enabled,
-                        now,
-                        expected_version,
-                        spec.serves_oci
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE route_heads SET configuration_generation = ?2,
+                vals![
+                    id,
+                    next,
+                    digest,
+                    spec.endpoint_id,
+                    spec.endpoint_generation,
+                    spec.endpoint_ingress_kind,
+                    spec.consumer_scope_key,
+                    spec.gateway_id,
+                    spec.gateway_generation,
+                    spec.target_binding_id,
+                    spec.gateway_client_base_path,
+                    spec.target_placement_prefix,
+                    spec.mode,
+                    spec.access_policy_kind,
+                    spec.access_boundary_id,
+                    spec.access_boundary_revision,
+                    spec.external_provider_kind,
+                    spec.external_provider_resource_id,
+                    spec.external_provider_revision,
+                    spec.access_policy_json,
+                    spec.access_policy_digest,
+                    spec.placement_id,
+                    target_placement_kind,
+                    spec.placement_policy_revision_id,
+                    policy_revision_state,
+                    spec.serves_git,
+                    spec.serves_cache,
+                    spec.serves_web || spec.serves_oci,
+                    spec.enabled,
+                    now,
+                    expected_version,
+                    spec.serves_oci
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE route_heads SET configuration_generation = ?2,
                      configuration_digest = ?3, access_policy_digest = ?4
                      WHERE route_id = ?1 AND EXISTS (
                        SELECT 1 FROM route_configurations
                        WHERE route_id = ?1 AND configuration_generation = ?2
                          AND configuration_digest = ?3)",
-                    vals![id, next, digest, spec.access_policy_digest],
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO route_observations (route_id, registry_id,
+                vals![id, next, digest, spec.access_policy_digest],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO route_observations (route_id, registry_id,
                  cache_id, configuration_generation, configuration_digest, state, observed_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'unknown', ?6)",
-                    {
-                        let (registry_id, cache_id) = existing.surface.ids();
-                        vals![id, registry_id, cache_id, next, digest, now]
-                    },
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO endpoint_scope_grant_pins
+                {
+                    let (registry_id, cache_id) = existing.surface.ids();
+                    vals![id, registry_id, cache_id, next, digest, now]
+                },
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO endpoint_scope_grant_pins
                      (pin_id, endpoint_id, endpoint_generation, consumer_scope_key,
                       grant_generation, grant_state, target_kind, target_stable_id,
                       target_generation_key, target_configuration_digest,
@@ -3818,11 +3907,11 @@ impl Database {
                       AND g.endpoint_generation = r.endpoint_generation
                       AND g.consumer_scope_key = r.consumer_scope_key
                       AND g.state = 'active' WHERE r.id = ?2 AND r.enabled = 1",
-                    vals![format!("endpoint-pin:{}", Uuid::new_v4().simple()), id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO gateway_scope_grant_pins
+                vals![format!("endpoint-pin:{}", Uuid::new_v4().simple()), id],
+            )
+            .expecting(u64::from(spec.enabled)),
+            Statement::new(
+                "INSERT INTO gateway_scope_grant_pins
                      (pin_id, gateway_id, generation, consumer_scope_key,
                       grant_generation, grant_state, target_kind, target_stable_id,
                       target_generation_key, target_configuration_digest,
@@ -3838,11 +3927,11 @@ impl Database {
                       AND g.consumer_scope_key = r.consumer_scope_key
                       AND g.state = 'active' WHERE r.id = ?2 AND r.enabled = 1
                        AND r.gateway_id IS NOT NULL",
-                    vals![format!("gateway-pin:{}", Uuid::new_v4().simple()), id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO network_policy_serving_pins
+                vals![format!("gateway-pin:{}", Uuid::new_v4().simple()), id],
+            )
+            .expecting(u64::from(spec.enabled && spec.gateway_id.is_some())),
+            Statement::new(
+                "INSERT INTO network_policy_serving_pins
                      (pin_id, boundary_id, revision, consumer_scope_key,
                       grant_generation, grant_state, usage_kind, target_kind,
                       target_stable_id, target_generation_key,
@@ -3865,16 +3954,16 @@ impl Database {
                        ON l.boundary_id = er.network_policy_id
                       AND l.revision = er.boundary_revision AND l.state = 'active'
                      WHERE r.id = ?2 AND r.enabled = 1",
-                    vals![
-                        format!("boundary-pin:{}", Uuid::new_v4().simple()),
-                        id,
-                        actor,
-                        now
-                    ],
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO network_policy_serving_pins
+                vals![
+                    format!("boundary-pin:{}", Uuid::new_v4().simple()),
+                    id,
+                    actor,
+                    now
+                ],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO network_policy_serving_pins
                      (pin_id, boundary_id, revision, consumer_scope_key,
                       grant_generation, grant_state, usage_kind, target_kind,
                       target_stable_id, target_generation_key,
@@ -3895,16 +3984,16 @@ impl Database {
                       AND l.revision = r.access_boundary_revision AND l.state = 'active'
                      WHERE r.id = ?2 AND r.enabled = 1
                        AND r.access_boundary_id IS NOT NULL",
-                    vals![
-                        format!("boundary-pin:{}", Uuid::new_v4().simple()),
-                        id,
-                        actor,
-                        now
-                    ],
-                )
-                .unchecked(),
-                Statement::new(
-                    "UPDATE topology_operations
+                vals![
+                    format!("boundary-pin:{}", Uuid::new_v4().simple()),
+                    id,
+                    actor,
+                    now
+                ],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE topology_operations
                      SET state = 'cancelled',
                          started_at = COALESCE(started_at, ?2), finished_at = ?2,
                          error = 'superseded by a route desired-state mutation',
@@ -3917,11 +4006,11 @@ impl Database {
                          WHERE h.route_id = ?1
                            AND h.configuration_generation = ?3
                            AND h.configuration_digest = ?4)",
-                    vals![id, now, next, digest],
-                )
-                .unchecked(),
-                Statement::new(
-                    "INSERT INTO topology_operations
+                vals![id, now, next, digest],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO topology_operations
                      (operation_id, operation_kind, authorization_scope_key,
                       control_permission, primary_target_kind,
                       primary_target_stable_id, primary_target_generation_key,
@@ -3937,25 +4026,36 @@ impl Database {
                      WHERE r.id = ?4 AND r.enabled = 1
                        AND h.configuration_generation = ?5
                        AND h.configuration_digest = ?6",
-                    vals![probe_operation_id, probe_detail, now, id, next, digest],
-                )
-                .unchecked(),
-                Database::topology_event_insert_statement(&crate::db::NewTopologyEvent {
-                    event_id: &topology_event_id,
-                    event_name: "topology.route.revised",
-                    owner_scope_key: &endpoint.owner_scope_key,
-                    resource_kind: "route",
-                    resource_stable_id: id,
-                    resource_generation_key: next,
-                    actor_kind: "key",
-                    actor_id: None,
-                    actor_label: actor,
-                    payload_json: &topology_event_payload,
-                    occurred_at: now,
-                })
-                .unchecked(),
-            ])
-            .await?;
+                vals![probe_operation_id, probe_detail, now, id, next, digest],
+            )
+            .unchecked(),
+            Database::topology_event_insert_statement(&crate::db::NewTopologyEvent {
+                event_id: &topology_event_id,
+                event_name: "topology.route.revised",
+                owner_scope_key: &endpoint.owner_scope_key,
+                resource_kind: "route",
+                resource_stable_id: id,
+                resource_generation_key: next,
+                actor_kind: "key",
+                actor_id: None,
+                actor_label: actor,
+                payload_json: &topology_event_payload,
+                occurred_at: now,
+            })
+            .expecting(1),
+            // Enabling an OCI route invalidates in-review retiring OCI GC
+            // plans that froze a disabled exposure state.
+            Statement::new(
+                "UPDATE oci_registry_state
+                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                 WHERE ?3 = 1
+                   AND registry_id = (SELECT r.registry_id FROM routes r
+                     WHERE r.id = ?1 AND r.enabled = 1 AND r.registry_id IS NOT NULL)",
+                vals![id, now, i64::from(spec.serves_oci && spec.enabled)],
+            )
+            .unchecked(),
+        ]);
+        self.backend.checked_batch(&statements).await?;
         self.route(id).await?.context("updated route disappeared")
     }
 
@@ -4838,12 +4938,12 @@ impl Database {
             .await?;
         if let Some(row) = existing
             && row.get::<i64>(0)? == cache_id
-                && row.get::<String>(1)? == route.route_id
-                && row.get::<i64>(2)? == route.configuration_generation
-                && row.get::<String>(3)? == route.configuration_digest
-            {
-                return Ok(());
-            }
+            && row.get::<String>(1)? == route.route_id
+            && row.get::<i64>(2)? == route.configuration_generation
+            && row.get::<String>(3)? == route.configuration_digest
+        {
+            return Ok(());
+        }
         bail!("managed consumer-cache intent has no exact route advertisement or conflicts")
     }
 
@@ -5015,12 +5115,13 @@ pub(super) mod tests {
             .await
             .unwrap();
         assert_eq!(owned.records.len(), 3);
-        assert!(db
-            .list_gateways_page(&consumer.stable_id, 10, None, false)
-            .await
-            .unwrap()
-            .records
-            .is_empty());
+        assert!(
+            db.list_gateways_page(&consumer.stable_id, 10, None, false)
+                .await
+                .unwrap()
+                .records
+                .is_empty()
+        );
         let first = db
             .list_gateways_page(&consumer.stable_id, 1, None, true)
             .await
@@ -5070,10 +5171,11 @@ pub(super) mod tests {
                 .collect::<Vec<_>>(),
             ["gateway:c"]
         );
-        assert!(db
-            .list_gateways_page("gateway-consumer", 10, None, true)
-            .await
-            .is_err());
+        assert!(
+            db.list_gateways_page("gateway-consumer", 10, None, true)
+                .await
+                .is_err()
+        );
 
         let resource = GrantResource::Gateway {
             id: "gateway:a",
@@ -5126,11 +5228,12 @@ pub(super) mod tests {
             .unwrap_err();
 
         assert!(format!("{error:#}").contains("affected"));
-        assert!(db
-            .gateway("gateway:ineligible-endpoint")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            db.gateway("gateway:ineligible-endpoint")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -5225,8 +5328,8 @@ pub(super) mod tests {
                 .origin_prefix,
             "/objects-v2"
         );
-        assert!(db
-            .delete_gateway(
+        assert!(
+            db.delete_gateway(
                 &gateway.id,
                 revised.resource_version,
                 "user",
@@ -5234,7 +5337,8 @@ pub(super) mod tests {
                 "test",
             )
             .await
-            .unwrap());
+            .unwrap()
+        );
         assert!(db.gateway(&gateway.id).await.unwrap().is_none());
     }
 
@@ -5256,10 +5360,11 @@ pub(super) mod tests {
             )
             .await
             .unwrap();
-        assert!(db
-            .delete_route(&first.id, first.resource_version, "user", Some(1), "test")
-            .await
-            .unwrap());
+        assert!(
+            db.delete_route(&first.id, first.resource_version, "user", Some(1), "test")
+                .await
+                .unwrap()
+        );
         let endpoint = db.endpoint(&spec.endpoint_id).await.unwrap().unwrap();
         let endpoint_digest = hex::decode(endpoint.endpoint_identity_digest).unwrap();
         let version_two_digest = Database::route_reservation_digest(
@@ -5269,8 +5374,8 @@ pub(super) mod tests {
             &url,
         )
         .unwrap();
-        assert!(db
-            .create_route(
+        assert!(
+            db.create_route(
                 "route:reservation-v2",
                 SurfaceTarget::Registry(registry_id),
                 &spec,
@@ -5285,7 +5390,8 @@ pub(super) mod tests {
                 "test",
             )
             .await
-            .is_err());
+            .is_err()
+        );
         assert!(db.route("route:reservation-v2").await.unwrap().is_none());
     }
 
@@ -5368,6 +5474,26 @@ pub(super) mod tests {
         assert!(validate_route_spec(&spec).is_err());
         spec.mode = "hub_proxy".to_string();
         assert_eq!(validate_route_spec(&spec).unwrap(), "");
+
+        // hub_redirect rejects external_provider and unconfined private_network policies.
+        let mut redirect = spec.clone();
+        redirect.serves_oci = false;
+        redirect.serves_cache = true;
+        redirect.mode = "hub_redirect".to_string();
+        assert!(validate_route_spec(&redirect).is_ok());
+
+        let mut external_redirect = redirect.clone();
+        external_redirect.access_policy_kind = "external_provider".to_string();
+        external_redirect.external_provider_kind = Some("cloudflare".to_string());
+        external_redirect.external_provider_resource_id = Some("app-1".to_string());
+        external_redirect.external_provider_revision = Some("rev-1".to_string());
+        assert!(validate_route_spec(&external_redirect).is_err());
+
+        let mut private_redirect = redirect;
+        private_redirect.access_policy_kind = "private_network".to_string();
+        private_redirect.access_boundary_id = Some("boundary:corp".to_string());
+        private_redirect.access_boundary_revision = Some(1);
+        assert!(validate_route_spec(&private_redirect).is_err());
     }
 
     #[tokio::test]
@@ -5425,15 +5551,16 @@ pub(super) mod tests {
         let inbound = inbound.iter().find(|route| route.id == primary.id).unwrap();
         assert!(!inbound.serves_web);
         assert!(inbound.serves_oci);
-        assert!(db
-            .set_route_advertisement(
+        assert!(
+            db.set_route_advertisement(
                 SurfaceTarget::Registry(registry_id),
                 "web",
                 &primary.id,
                 None,
             )
             .await
-            .is_err());
+            .is_err()
+        );
 
         let registry = db.registry_by_id(registry_id).await.unwrap().unwrap();
         let endpoint_spec = crate::db::EndpointRevisionSpec {
@@ -5448,7 +5575,7 @@ pub(super) mod tests {
             &registry.owner_scope_key,
             registry.org_id,
             "https",
-            &crate::db::EndpointHostInput::Ipv4([192, 0, 2, 9]),
+            &crate::db::EndpointHostInput::Ipv4([93, 184, 216, 9]),
             443,
             "instance:public",
             &endpoint_spec,
@@ -5461,9 +5588,9 @@ pub(super) mod tests {
         let secondary_reservation_digest = [8_u8; 32];
         let mut secondary_spec = primary_spec.clone();
         secondary_spec.endpoint_id = "endpoint:oci-secondary".to_string();
-        let secondary_url = "https://192.0.2.9";
-        assert!(db
-            .create_route(
+        let secondary_url = "https://93.184.216.9";
+        assert!(
+            db.create_route(
                 "route:oci-secondary",
                 SurfaceTarget::Registry(registry_id),
                 &secondary_spec,
@@ -5475,7 +5602,8 @@ pub(super) mod tests {
                 "test",
             )
             .await
-            .is_err());
+            .is_err()
+        );
 
         secondary_spec.enabled = false;
         let secondary = db
@@ -5493,8 +5621,8 @@ pub(super) mod tests {
             .await
             .unwrap();
         secondary_spec.enabled = true;
-        assert!(db
-            .update_route(
+        assert!(
+            db.update_route(
                 &secondary.id,
                 &secondary_spec,
                 secondary_url,
@@ -5502,7 +5630,8 @@ pub(super) mod tests {
                 "test",
             )
             .await
-            .is_err());
+            .is_err()
+        );
         let unchanged = db.route(&secondary.id).await.unwrap().unwrap();
         assert_eq!(unchanged.resource_version, secondary.resource_version);
         assert!(!unchanged.enabled);
@@ -5553,8 +5682,8 @@ pub(super) mod tests {
             )
             .await
             .unwrap();
-        assert!(db
-            .delete_route(
+        assert!(
+            db.delete_route(
                 &disabled_secondary.id,
                 disabled_secondary.resource_version,
                 "user",
@@ -5562,16 +5691,18 @@ pub(super) mod tests {
                 "test",
             )
             .await
-            .unwrap());
-        assert!(db
-            .backend
-            .query_opt(
-                "SELECT route_id FROM route_oci_capabilities WHERE route_id = ?1",
-                &vals![secondary.id],
-            )
-            .await
             .unwrap()
-            .is_none());
+        );
+        assert!(
+            db.backend
+                .query_opt(
+                    "SELECT route_id FROM route_oci_capabilities WHERE route_id = ?1",
+                    &vals![secondary.id],
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -5598,8 +5729,8 @@ pub(super) mod tests {
         assert_eq!(operation.primary_target_configuration_digest, digest);
         assert_eq!(operation.state, "pending");
 
-        assert!(db
-            .create_route(
+        assert!(
+            db.create_route(
                 "route:atomic",
                 SurfaceTarget::Registry(registry_id),
                 &spec,
@@ -5611,7 +5742,8 @@ pub(super) mod tests {
                 "test",
             )
             .await
-            .is_err());
+            .is_err()
+        );
         let count = db
             .backend
             .query_opt(
@@ -5870,8 +6002,8 @@ pub(super) mod tests {
             )
             .await
             .unwrap();
-        assert!(db
-            .create_route(
+        assert!(
+            db.create_route(
                 "route:rollback",
                 SurfaceTarget::Registry(registry_id),
                 &spec,
@@ -5883,7 +6015,8 @@ pub(super) mod tests {
                 "test",
             )
             .await
-            .is_err());
+            .is_err()
+        );
         assert!(db.route("route:rollback").await.unwrap().is_none());
     }
 
@@ -5920,8 +6053,8 @@ pub(super) mod tests {
                 .state,
             "cancelled"
         );
-        assert!(db
-            .reconcile_route(
+        assert!(
+            db.reconcile_route(
                 &first.id,
                 1,
                 &first_digest,
@@ -5933,7 +6066,8 @@ pub(super) mod tests {
                 unix_now(),
             )
             .await
-            .is_err());
+            .is_err()
+        );
         let second_digest = second.configuration_digest.clone().unwrap();
         let second_operation =
             automatic_route_probe_operation_id("update", &second.id, 2, &second_digest);
@@ -5959,8 +6093,8 @@ pub(super) mod tests {
                 .state,
             "cancelled"
         );
-        assert!(db
-            .delete_route(
+        assert!(
+            db.delete_route(
                 &disabled.id,
                 disabled.resource_version,
                 "user",
@@ -5968,7 +6102,328 @@ pub(super) mod tests {
                 "test"
             )
             .await
-            .unwrap());
+            .unwrap()
+        );
         assert!(db.route(&disabled.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn enabled_route_create_and_update_require_active_endpoint_grant_pin() {
+        let (db, _owner_registry_id, mut spec, url, reservation_digest) = route_fixture().await;
+
+        // Create a consumer org with its own registry, placement, and an explicit
+        // endpoint grant that has no listener pin and can therefore be revoked.
+        let consumer_org_id = db
+            .create_org("route-consumer", "Route Consumer")
+            .await
+            .unwrap();
+        let consumer_org = db.org_by_id(consumer_org_id).await.unwrap().unwrap();
+        db.grant_consumer_scope(
+            GrantResource::NetworkPolicy {
+                id: "instance:public",
+            },
+            &consumer_org.stable_id,
+            "explicit",
+            "test",
+            "req:consumer-public",
+        )
+        .await
+        .unwrap();
+        let consumer_binding_id = db
+            .create_topology_binding(
+                Some(consumer_org_id),
+                "binding:route-consumer",
+                &consumer_org.stable_id,
+                "route-consumer",
+                "r2",
+                None,
+                Some("route-consumer"),
+                Some("routes"),
+                Some("https"),
+                Some("dns"),
+                Some(b"storage.example.invalid"),
+                Some(443),
+                Some("auto"),
+                Some("private"),
+            )
+            .await
+            .unwrap();
+        let consumer_registry_id = db
+            .create_managed_registry(consumer_org_id, "", "consumer-reg", "public", &[], false)
+            .await
+            .unwrap();
+        let consumer_placement = db
+            .create_surface_placement(&crate::db::NewSurfacePlacementSpec {
+                surface: SurfaceTarget::Registry(consumer_registry_id),
+                name: "primary".to_string(),
+                binding_id: consumer_binding_id,
+                prefix: "consumer-prefix".to_string(),
+                kind: "complete".to_string(),
+                desired_state: "active".to_string(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 0,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        db.grant_consumer_scope(
+            GrantResource::Endpoint {
+                id: &spec.endpoint_id,
+                generation: spec.endpoint_generation,
+            },
+            &consumer_org.stable_id,
+            "explicit",
+            "test",
+            "req:consumer-ep-grant",
+        )
+        .await
+        .unwrap();
+        spec.consumer_scope_key = consumer_org.stable_id.clone();
+        spec.placement_id = Some(consumer_placement.id);
+
+        // Revoke the consumer's endpoint grant before creating an enabled route.
+        let grant = db
+            .load_consumer_scope_grant(
+                GrantResource::Endpoint {
+                    id: &spec.endpoint_id,
+                    generation: spec.endpoint_generation,
+                },
+                &spec.consumer_scope_key,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.backend
+            .execute(
+                "UPDATE endpoint_route_scopes
+                 SET state = 'revoked', revoked_by = 'test', revoked_at = 1,
+                     resource_version = resource_version + 1
+                 WHERE endpoint_id = ?1 AND endpoint_generation = ?2
+                   AND consumer_scope_key = ?3 AND grant_generation = ?4",
+                &vals![
+                    spec.endpoint_id,
+                    spec.endpoint_generation,
+                    spec.consumer_scope_key,
+                    grant.grant_generation
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Creating an enabled route with a revoked endpoint grant must fail atomically.
+        spec.enabled = true;
+        assert!(
+            db.create_route(
+                "route:revoked-grant-enabled",
+                SurfaceTarget::Registry(consumer_registry_id),
+                &spec,
+                &url,
+                1,
+                &reservation_digest,
+                &[(1, reservation_digest.to_vec())],
+                None,
+                "test",
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            db.route("route:revoked-grant-enabled")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Creating a disabled route still succeeds, but enabling it via update_route
+        // while the grant is revoked must fail and leave the route disabled.
+        spec.enabled = false;
+        let disabled = db
+            .create_route(
+                "route:revoked-grant-disabled",
+                SurfaceTarget::Registry(consumer_registry_id),
+                &spec,
+                &url,
+                1,
+                &reservation_digest,
+                &[(1, reservation_digest.to_vec())],
+                None,
+                "test",
+            )
+            .await
+            .unwrap();
+        assert!(!disabled.enabled);
+
+        spec.enabled = true;
+        assert!(
+            db.update_route(&disabled.id, &spec, &url, disabled.resource_version, "test")
+                .await
+                .is_err()
+        );
+        let persisted = db.route(&disabled.id).await.unwrap().unwrap();
+        assert!(!persisted.enabled);
+        assert_eq!(persisted.resource_version, disabled.resource_version);
+    }
+
+    #[tokio::test]
+    async fn concurrent_route_creation_across_keyring_versions_serializes_url_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("route-reservation-race.sqlite");
+        let db = Database::open(&path).await.unwrap();
+        let org_id = db.create_org("race-org", "Race Org").await.unwrap();
+        let org = db.org_by_slug("race-org").await.unwrap().unwrap();
+        db.grant_consumer_scope(
+            GrantResource::NetworkPolicy {
+                id: "instance:public",
+            },
+            &org.stable_id,
+            "explicit",
+            "test",
+            "req:pub",
+        )
+        .await
+        .unwrap();
+        let binding_id = db
+            .create_topology_binding(
+                Some(org_id),
+                "binding:race",
+                &org.stable_id,
+                "race",
+                "r2",
+                None,
+                Some("race"),
+                Some("routes"),
+                Some("https"),
+                Some("dns"),
+                Some(b"storage.example.invalid"),
+                Some(443),
+                Some("auto"),
+                Some("private"),
+            )
+            .await
+            .unwrap();
+        let registry_id = db
+            .create_managed_registry(org_id, "", "race", "public", &[], false)
+            .await
+            .unwrap();
+        let placement = db
+            .create_surface_placement(&crate::db::NewSurfacePlacementSpec {
+                surface: SurfaceTarget::Registry(registry_id),
+                name: "primary".to_string(),
+                binding_id,
+                prefix: "race-prefix".to_string(),
+                kind: "complete".to_string(),
+                desired_state: "active".to_string(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 0,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        let domain = db
+            .create_delivery_domain(
+                &org.stable_id,
+                Some(org_id),
+                "race.example.test",
+                "plan:dom",
+            )
+            .await
+            .unwrap();
+        let endpoint_spec = crate::db::EndpointRevisionSpec {
+            boundary_revision: 1,
+            ingress_kind: "hub".to_string(),
+            listener_configuration: "listener:race".to_string(),
+            tls_configuration: "{\"provider\":\"external\",\"certificate_ref\":\"secret:test\",\"require_client_certificate\":false}".to_string(),
+            probe_configuration: "{\"provider\":\"native_file\",\"signerSecretRef\":\"test-probe-key\",\"publicKey\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}".to_string(),
+        };
+        let endpoint = db
+            .create_endpoint(
+                "endpoint:race",
+                &org.stable_id,
+                Some(org_id),
+                "https",
+                &crate::db::EndpointHostInput::Domain(domain.stable_id),
+                443,
+                "instance:public",
+                &endpoint_spec,
+                None,
+                "test",
+                "req:ep-race",
+            )
+            .await
+            .unwrap();
+        let access_policy_json = "{}".to_string();
+        let spec = RouteSpec {
+            consumer_scope_key: org.stable_id,
+            endpoint_id: endpoint.id.clone(),
+            endpoint_generation: 1,
+            endpoint_ingress_kind: "hub".to_string(),
+            base_path: "/race".to_string(),
+            mode: "hub_proxy".to_string(),
+            access_policy_kind: "public".to_string(),
+            access_policy_digest: sha256_hex(&access_policy_json),
+            access_policy_json,
+            access_boundary_id: None,
+            access_boundary_revision: None,
+            external_provider_kind: None,
+            external_provider_resource_id: None,
+            external_provider_revision: None,
+            gateway_id: None,
+            gateway_generation: None,
+            target_binding_id: None,
+            gateway_client_base_path: None,
+            target_placement_prefix: None,
+            placement_id: Some(placement.id),
+            placement_policy_revision_id: None,
+            serves_git: true,
+            serves_cache: true,
+            serves_web: false,
+            serves_oci: false,
+            enabled: true,
+        };
+        let url = "https://race.example.test/race";
+        let endpoint_digest = hex::decode(&endpoint.endpoint_identity_digest).unwrap();
+        let d1 = Database::route_reservation_digest(&[1_u8; 32], &endpoint_digest, "/race", url)
+            .unwrap();
+        let d2 = Database::route_reservation_digest(&[2_u8; 32], &endpoint_digest, "/race", url)
+            .unwrap();
+        let candidates = vec![(1, d1.to_vec()), (2, d2.to_vec())];
+
+        let (r1, r2) = tokio::join!(
+            db.create_route(
+                "route:race-v1",
+                SurfaceTarget::Registry(registry_id),
+                &spec,
+                url,
+                1,
+                &d1,
+                &candidates,
+                None,
+                "test",
+            ),
+            db.create_route(
+                "route:race-v2",
+                SurfaceTarget::Registry(registry_id),
+                &spec,
+                url,
+                2,
+                &d2,
+                &candidates,
+                None,
+                "test",
+            ),
+        );
+        assert_eq!(usize::from(r1.is_ok()) + usize::from(r2.is_ok()), 1);
+
+        let reservation_count: i64 = db
+            .backend
+            .query_opt("SELECT COUNT(*) FROM route_url_reservations", &[])
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(reservation_count, 1);
     }
 }

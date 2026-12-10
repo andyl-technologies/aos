@@ -40,7 +40,7 @@ impl Database {
                 }
             );
             self.direct_batch(&record)
-                .checked_batch(&[current_guard_with_recovery(&record, now, true)?])
+                .checked_settlement_batch(&[session_identity_guard(&record, now)?])
                 .await?;
             return Ok(record);
         }
@@ -58,8 +58,8 @@ impl Database {
             .checked_add(1)
             .context("direct resource version exhausted")?;
         self.direct_batch(&record)
-            .checked_batch(&[
-                current_guard_with_recovery(&record, now, true)?,
+            .checked_settlement_batch(&[
+                session_identity_guard(&record, now)?,
                 Statement::new(
                     "INSERT INTO direct_upload_abort_intents
                    (deployment_id, session_id, operation_id, expected_resource_version,
@@ -178,7 +178,9 @@ impl Database {
         integer(record.resource_version)?
             .checked_add(1)
             .context("direct resource version exhausted")?;
-        let mut statements = vec![current_guard_with_recovery(record, now, true)?];
+        // Once an abort intent is retained, settlement must remain possible even
+        // after mutable placement/binding versions bump or expiry passes.
+        let mut statements = vec![session_identity_guard(record, now)?];
         statements.extend(target_statements);
         statements.extend([
             Statement::new(
@@ -211,6 +213,8 @@ impl Database {
             )
             .expecting(1),
         ]);
-        self.direct_batch(record).checked_batch(&statements).await
+        self.direct_batch(record)
+            .checked_settlement_batch(&statements)
+            .await
     }
 }

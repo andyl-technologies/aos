@@ -4,28 +4,27 @@ use std::sync::Arc;
 
 use axum::Router;
 use wasm_bindgen::JsCast as _;
-use worker::{Env, Result};
 #[cfg(feature = "do-e2e")]
 use worker::State;
+use worker::{Env, Result};
 
 use aos_hub_db::db::Database;
 use aos_hub_model::auth::jwt::JwtKeys;
 use aos_hub_service::ratelimit::RateLimiter;
 use aos_hub_service::service::RpcService;
-use aos_hub_service::web::console::{console_router, ConsoleDeps};
+use aos_hub_service::web::console::{ConsoleDeps, console_router};
 
 use crate::consoleports::{
-    sealer_from_secret, WorkerCloudflareControlPlaneClient, WorkerHttpClient, WorkerMailer,
-    WorkerStorageCredentialProbeProvider,
+    WorkerCloudflareControlPlaneClient, WorkerHttpClient, WorkerMailer,
+    WorkerStorageCredentialProbeProvider, sealer_from_secret,
 };
 
 use super::{
-    container_rollout, worker_egress, EMAIL_BINDING, HUB_CLOUDFLARE_API_TOKEN,
-    HUB_DELIVERY_ATTESTATION_KEY, HUB_DEPLOYMENT_ID, HUB_DNS_JSON_ENDPOINT,
-    HUB_DOMAIN_PROBE_SIGNER_MANIFEST, HUB_EMAIL_API_TOKEN, HUB_EMAIL_API_URL, HUB_EMAIL_FROM,
-    HUB_EXTERNAL_URL, HUB_JWT_SECRET, HUB_RELEASE_EVIDENCE_CONFIG,
-    HUB_ROUTE_PUBLICATION_MANIFEST, HUB_ROUTE_PUBLICATION_PUBLIC_KEY,
-    HUB_ROUTE_RESERVATION_KEYRING, HUB_SEAL_KEY,
+    EMAIL_BINDING, HUB_CLOUDFLARE_API_TOKEN, HUB_DELIVERY_ATTESTATION_KEY, HUB_DEPLOYMENT_ID,
+    HUB_DNS_JSON_ENDPOINT, HUB_DOMAIN_PROBE_SIGNER_MANIFEST, HUB_EMAIL_API_TOKEN,
+    HUB_EMAIL_API_URL, HUB_EMAIL_FROM, HUB_EXTERNAL_URL, HUB_JWT_SECRET,
+    HUB_RELEASE_EVIDENCE_CONFIG, HUB_ROUTE_PUBLICATION_MANIFEST, HUB_ROUTE_PUBLICATION_PUBLIC_KEY,
+    HUB_ROUTE_RESERVATION_KEYRING, HUB_SEAL_KEY, container_rollout, worker_egress,
 };
 
 #[cfg(feature = "do-e2e")]
@@ -78,9 +77,7 @@ pub(super) async fn router_from_do_e2e(
         lease,
         Arc::new(DoE2eReindexer),
         Arc::new(
-            aos_hub_service::topology_probe::DatabaseTopologyProbeScheduler::new(Arc::clone(
-                &db,
-            )),
+            aos_hub_service::topology_probe::DatabaseTopologyProbeScheduler::new(Arc::clone(&db)),
         ),
         None,
     )
@@ -90,9 +87,7 @@ pub(super) async fn router_from_do_e2e(
             .ok()
             .map(|value| value.to_string()),
     )
-    .map_err(|_| {
-        worker::Error::RustError("configured deployment identity is invalid".into())
-    })?;
+    .map_err(|_| worker::Error::RustError("configured deployment identity is invalid".into()))?;
 
     let service = Arc::new(service);
     let egress = worker_egress(env)?;
@@ -294,9 +289,7 @@ pub(super) async fn router_from(
     let egress = worker_egress(env)?;
     let cloudflare_api_token = env
         .secret(HUB_CLOUDFLARE_API_TOKEN)
-        .map_err(|_| {
-            worker::Error::RustError(format!("{HUB_CLOUDFLARE_API_TOKEN} is required"))
-        })?
+        .map_err(|_| worker::Error::RustError(format!("{HUB_CLOUDFLARE_API_TOKEN} is required")))?
         .to_string();
 
     let dns_endpoint = env.var(HUB_DNS_JSON_ENDPOINT).map_err(|_| {
@@ -328,15 +321,14 @@ pub(super) async fn router_from(
     // accepting verification work that a later queue consumer cannot run.
     let route_http: Arc<dyn aos_hub_service::web::console::ports::HttpClient> =
         Arc::new(WorkerHttpClient::new(Arc::clone(&egress)));
-    let mut domain_probe_readiness =
-        aos_hub_service::topology_probe::DomainProbeController::new(
-            Arc::clone(&db),
-            Arc::clone(&route_http),
-            tls_probe_verifier,
-            dns_endpoint.to_string(),
-            "cloudflare-worker",
-        )
-        .map_err(|error| worker::Error::RustError(format!("domain probes: {error:#}")))?;
+    let mut domain_probe_readiness = aos_hub_service::topology_probe::DomainProbeController::new(
+        Arc::clone(&db),
+        Arc::clone(&route_http),
+        tls_probe_verifier,
+        dns_endpoint.to_string(),
+        "cloudflare-worker",
+    )
+    .map_err(|error| worker::Error::RustError(format!("domain probes: {error:#}")))?;
     let mut route_adapters =
         aos_hub_service::topology_probe::ControllerOwnedRouteObservationProvider::new()
             .with_external(Arc::new(
@@ -374,8 +366,7 @@ pub(super) async fn router_from(
             )));
         }
     }
-    domain_probe_readiness =
-        domain_probe_readiness.with_route_observer(Arc::new(route_adapters));
+    domain_probe_readiness = domain_probe_readiness.with_route_observer(Arc::new(route_adapters));
     drop(domain_probe_readiness);
 
     // Rate limiting uses the **edge-local** Rate Limiting bindings —
@@ -397,13 +388,15 @@ pub(super) async fn router_from(
             Arc::clone(&secret_versions),
             Arc::clone(&egress),
         ));
-    let surface_write: Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider> =
-        Arc::new(crate::surface::R2SurfaceWriteProvider::new(
+    let surface_write: Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider> = Arc::new(
+        crate::surface::R2SurfaceWriteProvider::new(
             env.bucket(crate::handlers::bindings::R2)?,
             Arc::clone(&db),
             Arc::clone(&secret_versions),
             Arc::clone(&egress),
-        ));
+        )
+        .with_guard_env(env.clone()),
+    );
 
     // The cross-isolate publish lease and queued reindexer back the
     // shared facade-write handler on the Worker. The lease lives in the
@@ -429,10 +422,8 @@ pub(super) async fn router_from(
         Arc::clone(&lease),
         Arc::clone(&reindexer),
         Arc::new(
-            aos_hub_service::topology_probe::DatabaseTopologyProbeScheduler::new(Arc::clone(
-                &db,
-            ))
-            .with_wakeup(Arc::new(crate::workerqueue::WorkerQueue::from_env(env)?)),
+            aos_hub_service::topology_probe::DatabaseTopologyProbeScheduler::new(Arc::clone(&db))
+                .with_wakeup(Arc::new(crate::workerqueue::WorkerQueue::from_env(env)?)),
         ),
         Some(Arc::clone(&sealer)),
     )
@@ -468,9 +459,7 @@ pub(super) async fn router_from(
     if let Ok(keys) = env.var("HUB_REGISTRY_CACHE_PUBLIC_KEYS") {
         service = service
             .with_registry_cache_public_keys(serde_json::from_str(&keys.to_string()).map_err(
-                |error| {
-                    worker::Error::RustError(format!("registry cache public keys: {error}"))
-                },
+                |error| worker::Error::RustError(format!("registry cache public keys: {error}")),
             )?)
             .map_err(|error| {
                 worker::Error::RustError(format!("registry cache public keys: {error:#}"))
@@ -510,4 +499,3 @@ pub(super) async fn router_from(
         .merge(console_router(console_deps.clone()));
     Ok((router, service, console_deps, delivery_attestation_verifier))
 }
-

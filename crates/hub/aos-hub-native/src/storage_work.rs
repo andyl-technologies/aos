@@ -9,28 +9,13 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use aos_hub_db::db::BindingCredentialRevisionRecord;
 use aos_hub_db::db::BindingRecord;
 use aos_hub_db::db::BindingWriteRevisionRecord;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::OciUploadChunkRecord;
 use aos_hub_db::db::SurfacePlacementRecord;
-use aos_hub_db::storage_work::StorageBindingAcknowledgement;
-use aos_hub_db::storage_work::StorageBindingControl;
-use aos_hub_db::storage_work::StorageBindingPublication;
-use aos_hub_db::storage_work::StorageBindingSnapshot;
-use aos_hub_db::storage_work::StorageCapabilities;
-use aos_hub_db::storage_work::StorageCredentialMaterial;
-use aos_hub_db::storage_work::StorageCredentialSelector;
-use aos_hub_db::storage_work::StorageGitObjectProjection;
-#[cfg(test)]
-use aos_hub_db::storage_work::StorageOciChunkSource;
-use aos_hub_db::storage_work::StorageWorkKey;
-use aos_hub_db::storage_work::StorageWorkOperation;
-use aos_hub_db::storage_work::StorageWorkOutcome;
-use aos_hub_db::storage_work::StorageWorkPlan;
-use aos_hub_db::storage_work::StorageWorkResult;
 use aos_hub_db::storage_work::MAX_BINDING_CONTROL_BYTES;
 use aos_hub_db::storage_work::MAX_DOCUMENTATION_ROWS;
 use aos_hub_db::storage_work::MAX_GIT_INSPECTION_BATCH;
@@ -46,8 +31,23 @@ use aos_hub_db::storage_work::STORAGE_CAPABILITIES_CHALLENGE;
 use aos_hub_db::storage_work::STORAGE_CAPABILITIES_PATH;
 use aos_hub_db::storage_work::STORAGE_WORK_PATH;
 use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
-use aos_hub_model::secret_version::verify_secret_fingerprint;
+use aos_hub_db::storage_work::StorageBindingAcknowledgement;
+use aos_hub_db::storage_work::StorageBindingControl;
+use aos_hub_db::storage_work::StorageBindingPublication;
+use aos_hub_db::storage_work::StorageBindingSnapshot;
+use aos_hub_db::storage_work::StorageCapabilities;
+use aos_hub_db::storage_work::StorageCredentialMaterial;
+use aos_hub_db::storage_work::StorageCredentialSelector;
+use aos_hub_db::storage_work::StorageGitObjectProjection;
+#[cfg(test)]
+use aos_hub_db::storage_work::StorageOciChunkSource;
+use aos_hub_db::storage_work::StorageWorkKey;
+use aos_hub_db::storage_work::StorageWorkOperation;
+use aos_hub_db::storage_work::StorageWorkOutcome;
+use aos_hub_db::storage_work::StorageWorkPlan;
+use aos_hub_db::storage_work::StorageWorkResult;
 use aos_hub_model::secret_version::SecretVersionResolver;
+use aos_hub_model::secret_version::verify_secret_fingerprint;
 use aos_hub_model::storage::DocumentationInspection;
 use aos_hub_model::storage::FrozenSurfaceAccess;
 use aos_hub_model::storage::MultipartAbortOutcome;
@@ -78,7 +78,7 @@ mod authority;
 mod binding_cohorts;
 mod binding_custody;
 
-pub use authority::StorageAuthorityControlSynchronization;
+pub use authority::{StorageAuthorityControlSynchronization, StorageAuthorityIssuerTarget};
 mod control;
 mod external_delete;
 mod external_oci;
@@ -545,12 +545,12 @@ impl RemoteStorageWorkClient {
             .cloned();
         if let Some(published) = &published
             && published.expires_at > now.saturating_add(60)
-                && published.binding_resource_version == desired.binding_resource_version
-                && published.binding_spec_revision()? == desired.binding_spec_revision()?
-                && published.credentials == desired.credentials
-            {
-                return Ok(());
-            }
+            && published.binding_resource_version == desired.binding_resource_version
+            && published.binding_spec_revision()? == desired.binding_spec_revision()?
+            && published.credentials == desired.credentials
+        {
+            return Ok(());
+        }
 
         // The replay fence uses Unix seconds. A changed binding in the same
         // second needs a fresh issue time before the Worker can admit it.
@@ -1001,10 +1001,12 @@ impl RemoteStorageWorkClient {
                 exchange.finish("invalid_plan");
                 if error == aos_hub_db::storage_work::StorageWorkError::InvalidTime
                     && now > plan.expires_at
-                    && let Some(failure) = last_read_failure.take() {
-                        return Err(anyhow::Error::new(error)
-                            .context(read_retry::ExpiredReadPlan { failure }));
-                    }
+                    && let Some(failure) = last_read_failure.take()
+                {
+                    return Err(
+                        anyhow::Error::new(error).context(read_retry::ExpiredReadPlan { failure })
+                    );
+                }
                 return Err(error.into());
             }
             let mut observed_attempt = execute_observation::AttemptObservation::new(
@@ -2364,11 +2366,12 @@ impl HybridSurfaceFetch {
                     binding.resource_version,
                     &binding.kind,
                 )),
-            ) {
-                commitments.insert("placementStateSha256", placement_digest);
-                commitments.insert("bindingStateSha256", binding_digest);
-                observation.after_sql(commitments);
-            }
+            )
+        {
+            commitments.insert("placementStateSha256", placement_digest);
+            commitments.insert("bindingStateSha256", binding_digest);
+            observation.after_sql(commitments);
+        }
         Ok(result)
     }
 
@@ -2405,23 +2408,23 @@ impl HybridSurfaceFetch {
                 if let Some(registry_id) = self.placement.registry_id
                     && crate::mirror::hybrid::fetch_through(&self.db, &self.work, registry_id, path)
                         .await?
-                    {
-                        let refreshed = self.work.plan_for_placement(
-                            &self.placement,
-                            &self.binding,
-                            StorageWorkOperation::Head { path: path.into() },
-                            aos_hub_model::clock::now_unix_secs(),
-                        )?;
-                        return match self.execute(&refreshed).await?.outcome {
-                            StorageWorkOutcome::Head {
-                                object,
-                                guarded_source,
-                            } => Ok(Some((object, guarded_source))),
-                            _ => anyhow::bail!(
-                                "positive pull-through import has no exact delivery HEAD"
-                            ),
-                        };
-                    }
+                {
+                    let refreshed = self.work.plan_for_placement(
+                        &self.placement,
+                        &self.binding,
+                        StorageWorkOperation::Head { path: path.into() },
+                        aos_hub_model::clock::now_unix_secs(),
+                    )?;
+                    return match self.execute(&refreshed).await?.outcome {
+                        StorageWorkOutcome::Head {
+                            object,
+                            guarded_source,
+                        } => Ok(Some((object, guarded_source))),
+                        _ => {
+                            anyhow::bail!("positive pull-through import has no exact delivery HEAD")
+                        }
+                    };
+                }
                 Ok(None)
             }
             StorageWorkOutcome::Head {
@@ -2581,18 +2584,19 @@ impl SurfaceFetch for HybridSurfaceFetch {
             .cloned()
             .collect();
         if let Some(registry_id) = self.placement.registry_id
-            && !missing_live.is_empty() {
-                let returned = crate::mirror::hybrid::live_metadata_batch(
-                    &self.db,
-                    &self.work,
-                    registry_id,
-                    &missing_live,
-                )
-                .await?;
-                for (path, bytes) in missing_live.into_iter().zip(returned) {
-                    observations.insert(path, bytes);
-                }
+            && !missing_live.is_empty()
+        {
+            let returned = crate::mirror::hybrid::live_metadata_batch(
+                &self.db,
+                &self.work,
+                registry_id,
+                &missing_live,
+            )
+            .await?;
+            for (path, bytes) in missing_live.into_iter().zip(returned) {
+                observations.insert(path, bytes);
             }
+        }
         paths
             .iter()
             .map(|path| {
@@ -3934,23 +3938,29 @@ mod tests {
         .unwrap();
         client.endpoint = format!("http://{address}/");
 
-        assert!(client
-            .execute_prepared_control(&plan, control)
-            .await
-            .is_ok());
+        assert!(
+            client
+                .execute_prepared_control(&plan, control)
+                .await
+                .is_ok()
+        );
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        assert!(client
-            .execute_prepared_control(&plan, b"changed")
-            .await
-            .is_err());
+        assert!(
+            client
+                .execute_prepared_control(&plan, b"changed")
+                .await
+                .is_err()
+        );
         assert!(client.execute(&plan).await.is_err());
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
 
         // A server failure may follow a committed write: no automatic replay.
-        assert!(client
-            .execute_prepared_control(&plan, control)
-            .await
-            .is_err());
+        assert!(
+            client
+                .execute_prepared_control(&plan, control)
+                .await
+                .is_err()
+        );
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         server.abort();
     }
@@ -4108,9 +4118,11 @@ mod tests {
         let operation = || StorageWorkOperation::Head {
             path: "object".into(),
         };
-        assert!(client
-            .plan_for_placement(&placement, &binding, operation(), 101)
-            .is_err());
+        assert!(
+            client
+                .plan_for_placement(&placement, &binding, operation(), 101)
+                .is_err()
+        );
 
         client
             .published_bindings
@@ -4131,21 +4143,25 @@ mod tests {
                 generation: 2,
             }]
         );
-        assert!(client
-            .plan_for_placement(
-                &placement,
-                &binding,
-                StorageWorkOperation::ListPage {
-                    prefix: "".into(),
-                    cursor: None,
-                    limit: 1,
-                },
-                101,
-            )
-            .is_err());
-        assert!(client
-            .plan_for_placement(&placement, &binding, operation(), 201)
-            .is_err());
+        assert!(
+            client
+                .plan_for_placement(
+                    &placement,
+                    &binding,
+                    StorageWorkOperation::ListPage {
+                        prefix: "".into(),
+                        cursor: None,
+                        limit: 1,
+                    },
+                    101,
+                )
+                .is_err()
+        );
+        assert!(
+            client
+                .plan_for_placement(&placement, &binding, operation(), 201)
+                .is_err()
+        );
     }
 
     #[test]
@@ -4199,19 +4215,25 @@ mod tests {
             .unwrap()
             .insert(binding.id, snapshot);
 
-        assert!(client
-            .validate_published_binding_snapshot(&binding, &[credential.clone()], &revision)
-            .is_ok());
+        assert!(
+            client
+                .validate_published_binding_snapshot(&binding, &[credential.clone()], &revision)
+                .is_ok()
+        );
         let mut rotated = credential.clone();
         rotated.generation += 1;
-        assert!(client
-            .validate_published_binding_snapshot(&binding, &[rotated], &revision)
-            .is_err());
+        assert!(
+            client
+                .validate_published_binding_snapshot(&binding, &[rotated], &revision)
+                .is_err()
+        );
         let mut moved = binding.clone();
         moved.object_prefix = Some("other-tenant".into());
-        assert!(client
-            .validate_published_binding_snapshot(&moved, &[credential], &revision)
-            .is_err());
+        assert!(
+            client
+                .validate_published_binding_snapshot(&moved, &[credential], &revision)
+                .is_err()
+        );
     }
 
     #[test]

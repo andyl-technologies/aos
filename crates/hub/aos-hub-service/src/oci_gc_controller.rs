@@ -24,8 +24,11 @@ use crate::surface_write::SurfaceWriteProvider;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::OciGcDeleteOutcome;
 use aos_hub_db::db::OciGcPlacementActionClaim;
+use aos_hub_db::db::OciUntrackedRepairClaim;
 use aos_hub_db::db::RecordOciGcDeletionFailure;
 use aos_hub_db::db::RecordOciGcDeletionSuccess;
+use aos_hub_db::db::RecordOciUntrackedRepairFailure;
+use aos_hub_db::db::RecordOciUntrackedRepairSuccess;
 
 // LocalFS may hash, quarantine, unlink, and fsync one inventory-bounded 1 GiB
 // object. The database's maximum one-hour lease keeps that bounded operation
@@ -334,6 +337,128 @@ fn success_record(
     })
 }
 
+/// Aggregate result of one bounded OCI untracked-repair controller pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OciUntrackedRepairControllerStats {
+    /// Pending delete repairs claimed from durable storage.
+    pub claimed: u64,
+    /// Untracked provider objects durably confirmed absent.
+    pub confirmed_absent: u64,
+    /// Repair attempts durably retained for retry or operator inspection.
+    pub failed: u64,
+}
+
+/// Executes pending reviewed untracked-object deletion repairs.
+pub struct OciUntrackedRepairController {
+    db: Arc<Database>,
+    writes: Arc<dyn SurfaceWriteProvider>,
+}
+
+impl OciUntrackedRepairController {
+    /// Builds an untracked-repair controller over shared database and write ports.
+    #[must_use]
+    pub fn new(db: Arc<Database>, writes: Arc<dyn SurfaceWriteProvider>) -> Self {
+        Self { db, writes }
+    }
+
+    /// Claims and executes at most `limit` pending untracked-object delete repairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid bound or when claiming or persisting a
+    /// repair outcome fails. Provider errors are recorded on the repair plan
+    /// and do not abort the pass.
+    pub async fn run_due(
+        &self,
+        worker_id: &str,
+        now: i64,
+        limit: usize,
+    ) -> Result<OciUntrackedRepairControllerStats> {
+        anyhow::ensure!(
+            now >= 0 && (1..=MAX_ACTIONS_PER_PASS).contains(&limit),
+            "invalid OCI untracked-repair execution bound"
+        );
+        let mut stats = OciUntrackedRepairControllerStats::default();
+        for _ in 0..limit {
+            let claim_now = controller_now(now);
+            let claim_token = uuid::Uuid::new_v4().simple().to_string();
+            let Some(claim) = self
+                .db
+                .claim_oci_untracked_repair(worker_id, &claim_token, claim_now, CLAIM_LEASE_SECONDS)
+                .await?
+            else {
+                break;
+            };
+            stats.claimed = stats.claimed.saturating_add(1);
+
+            match self.perform_repair_delete(&claim).await {
+                Ok(success) => {
+                    let response_idempotency_key = hex::encode(Sha256::digest(
+                        format!(
+                            "aos-oci-untracked-repair-response-v1\0{}\0{}",
+                            claim.repair.id, claim.claim_token
+                        )
+                        .as_bytes(),
+                    ));
+                    self.db
+                        .record_oci_untracked_repair_success(&RecordOciUntrackedRepairSuccess {
+                            plan_id: claim.repair.id.clone(),
+                            claim_token: claim.claim_token.clone(),
+                            response_idempotency_key,
+                            outcome: success.outcome,
+                            conditional_etag: success.conditional_etag,
+                            provider_request_id: None,
+                            confirmed_at: controller_now(claim_now),
+                        })
+                        .await?;
+                    stats.confirmed_absent = stats.confirmed_absent.saturating_add(1);
+                }
+                Err(failure) => {
+                    self.db
+                        .record_oci_untracked_repair_failure(&RecordOciUntrackedRepairFailure {
+                            plan_id: claim.repair.id.clone(),
+                            claim_token: claim.claim_token.clone(),
+                            error: redacted_job_failure(&format!("{:#}", failure.error)),
+                            retryable: failure.retryable,
+                            backoff_seconds: 30,
+                            failed_at: controller_now(claim_now),
+                        })
+                        .await?;
+                    stats.failed = stats.failed.saturating_add(1);
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    async fn perform_repair_delete(
+        &self,
+        claim: &OciUntrackedRepairClaim,
+    ) -> std::result::Result<ProviderSuccess, ProviderFailure> {
+        let access = claim.frozen_access();
+        access.validate().map_err(ProviderFailure::repair)?;
+        let expected_size = i64::try_from(claim.repair.byte_size)
+            .map_err(|error| ProviderFailure::repair(error.into()))?;
+        let deleter = self
+            .writes
+            .frozen_placement_deleter(&access)
+            .await
+            .map_err(ProviderFailure::repair)?;
+        conditional_delete(
+            deleter.as_ref(),
+            &claim.repair.object_key,
+            SurfaceDeletePrecondition {
+                expected_provider_version: None,
+                etag: Some(claim.repair.strong_etag.clone()),
+                content_hash: Some(claim.repair.observed_hash.to_string()),
+                size: Some(expected_size),
+            },
+            &claim.repair.id,
+        )
+        .await
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use std::collections::BTreeMap;
@@ -538,5 +663,306 @@ mod tests {
         .unwrap_err();
         assert!(!failure.retryable);
         assert!(failure.error.to_string().contains("evidence"));
+    }
+
+    #[tokio::test]
+    async fn untracked_repair_controller_claims_and_deletes_pending_repair() {
+        use aos_hub_db::db::{
+            AppendOciProviderInventoryPage, ApplyOciUntrackedRepair, BeginOciProviderInventory,
+            CompleteOciProviderInventory, NewSurfacePlacementSpec, OciProviderInventoryEntryInput,
+            OciUntrackedRepairKind, PlanOciUntrackedRepair, RecordOciConditionalDeleteCapability,
+            SurfaceTarget,
+        };
+        use aos_oci_types::Sha256Digest;
+
+        struct RepairWriteProvider {
+            surface: Arc<MemorySurface>,
+        }
+
+        #[async_trait]
+        impl SurfaceWriteProvider for RepairWriteProvider {
+            async fn placement_writer(
+                &self,
+                _placement: &aos_hub_db::db::SurfacePlacementRecord,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                anyhow::bail!("unused")
+            }
+
+            async fn placement_writer_at_revision(
+                &self,
+                _placement: &aos_hub_db::db::SurfacePlacementRecord,
+                _revision: &aos_hub_db::db::BindingWriteRevisionRecord,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                anyhow::bail!("unused")
+            }
+
+            async fn placement_deleter(
+                &self,
+                _placement: &aos_hub_db::db::SurfacePlacementRecord,
+                _expected_binding_resource_version: i64,
+                _delete_credential_generation: i64,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                anyhow::bail!("unused")
+            }
+
+            async fn frozen_placement_deleter(
+                &self,
+                _access: &aos_hub_model::storage::FrozenSurfaceAccess,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                struct ArcMemorySurface(Arc<MemorySurface>);
+                #[async_trait]
+                impl SurfaceWrite for ArcMemorySurface {
+                    async fn write(&self, path: &str, bytes: &[u8]) -> Result<()> {
+                        self.0.write(path, bytes).await
+                    }
+                    async fn delete(&self, path: &str) -> Result<()> {
+                        self.0.delete(path).await
+                    }
+                    async fn delete_if_matches(
+                        &self,
+                        path: &str,
+                        expected: &SurfaceDeletePrecondition,
+                    ) -> Result<SurfaceDeleteOutcome> {
+                        self.0.delete_if_matches(path, expected).await
+                    }
+                }
+                Ok(Box::new(ArcMemorySurface(Arc::clone(&self.surface))))
+            }
+        }
+
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let org_id = db.create_org("repair-ctrl", "Repair Ctrl").await.unwrap();
+        let org = db.org_by_id(org_id).await.unwrap().unwrap();
+        let registry_id = db
+            .create_managed_registry(org_id, "", "reg", "private", &[], false)
+            .await
+            .unwrap();
+        let binding_id = db
+            .create_topology_binding(
+                Some(org_id),
+                "binding-repair-ctrl",
+                &org.stable_id,
+                "primary",
+                "r2",
+                None,
+                Some("repair-bucket"),
+                Some("objects"),
+                Some("https"),
+                Some("dns"),
+                Some(b"storage.example.invalid"),
+                Some(443),
+                Some("auto"),
+                Some("private"),
+            )
+            .await
+            .unwrap();
+        let write_cred = db
+            .set_binding_credential_revision(
+                binding_id,
+                "write",
+                "secret://repair/write/v1",
+                0,
+                &"2".repeat(64),
+                "test",
+            )
+            .await
+            .unwrap();
+        let write_cred = db
+            .validate_binding_credential_revision(
+                binding_id,
+                "write",
+                write_cred.generation,
+                "valid",
+                None,
+                write_cred.head_resource_version,
+            )
+            .await
+            .unwrap();
+        let write_rev = db
+            .create_binding_write_revision(&aos_hub_db::db::NewBindingWriteRevision {
+                binding_id,
+                write_credential_generation: write_cred.generation,
+                writes_supported: true,
+                conditional_writes_supported: true,
+                revision_fingerprint: "wfp".into(),
+                capability_fingerprint: "cfp".into(),
+            })
+            .await
+            .unwrap();
+        db.observe_binding_write_revision(binding_id, write_rev.revision, "valid", None, None)
+            .await
+            .unwrap();
+        let write_state = db.binding_write_state(binding_id).await.unwrap().unwrap();
+        db.set_current_binding_write_revision(
+            binding_id,
+            write_rev.revision,
+            write_state.resource_version,
+        )
+        .await
+        .unwrap();
+        let delete_cred = db
+            .set_binding_credential_revision(
+                binding_id,
+                "delete",
+                "secret://repair/delete/v1",
+                0,
+                &"3".repeat(64),
+                "test",
+            )
+            .await
+            .unwrap();
+        let delete_cred = db
+            .validate_binding_credential_revision(
+                binding_id,
+                "delete",
+                delete_cred.generation,
+                "valid",
+                None,
+                delete_cred.head_resource_version,
+            )
+            .await
+            .unwrap();
+        let binding = db.binding(binding_id).await.unwrap().unwrap();
+        let now = 1_000_i64;
+        db.record_oci_conditional_delete_capability(&RecordOciConditionalDeleteCapability {
+            binding_id,
+            binding_write_revision: write_rev.revision,
+            binding_resource_version: binding.resource_version,
+            delete_credential_purpose: Some("delete".into()),
+            delete_credential_generation: Some(delete_cred.generation),
+            capability_fingerprint: "r2-conditional-delete".into(),
+            state: "valid".into(),
+            expected_resource_version: None,
+            observed_at: now,
+        })
+        .await
+        .unwrap();
+        let placement = db
+            .create_surface_placement(&NewSurfacePlacementSpec {
+                surface: SurfaceTarget::Registry(registry_id),
+                name: "primary".into(),
+                binding_id,
+                prefix: "reg".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 0,
+                requires_conditional_writes: true,
+            })
+            .await
+            .unwrap();
+        let placement = db
+            .observe_surface_placement(placement.id, "ready", "complete", 1)
+            .await
+            .unwrap();
+
+        let bytes = b"orphaned-provider-blob".to_vec();
+        let digest = Sha256Digest::digest(&bytes);
+        let key = aos_hub_db::db::oci_blob_object_key(digest);
+        let etag = format!("\"{}\"", hex::encode(Sha256::digest(&bytes)));
+
+        let inv_gen = db
+            .begin_oci_provider_inventory(&BeginOciProviderInventory {
+                registry_id,
+                placement_id: placement.id,
+                expected_placement_resource_version: placement.resource_version,
+                expected_placement_observation_version: placement.observation_version.unwrap(),
+                collector_id: "collector".into(),
+                collector_claim_token: "claim-1".into(),
+                collector_lease_seconds: 100,
+                idempotency_key: "inv-repair-ctrl".into(),
+                now,
+            })
+            .await
+            .unwrap();
+        db.append_oci_provider_inventory_page(&AppendOciProviderInventoryPage {
+            generation_id: inv_gen.id.clone(),
+            collector_id: "collector".into(),
+            collector_claim_token: "claim-1".into(),
+            expected_checkpoint_ordinal: 0,
+            expected_provider_cursor: None,
+            next_provider_cursor: None,
+            last_listed_key: Some(key.clone()),
+            entries: vec![OciProviderInventoryEntryInput {
+                provider_version: None,
+                object_key: key.clone(),
+                object_digest: digest,
+                observed_hash: digest,
+                byte_size: u64::try_from(bytes.len()).unwrap(),
+                strong_etag: etag.clone(),
+            }],
+            now: now + 1,
+            lease_seconds: 100,
+        })
+        .await
+        .unwrap();
+        db.complete_oci_provider_inventory(&CompleteOciProviderInventory {
+            generation_id: inv_gen.id,
+            collector_id: "collector".into(),
+            collector_claim_token: "claim-1".into(),
+            expected_checkpoint_ordinal: 1,
+            observed_at: now + 1,
+            now: now + 2,
+        })
+        .await
+        .unwrap();
+
+        let page = db
+            .list_untracked_oci_provider_inventory(registry_id, None, 10)
+            .await
+            .unwrap();
+        let entry = &page.items[0];
+        let plan = db
+            .plan_oci_untracked_repair(&PlanOciUntrackedRepair {
+                registry_id,
+                placement_id: entry.placement_id,
+                inventory_generation_id: entry.inventory_generation_id.clone(),
+                object_key: entry.object_key.clone(),
+                repair_kind: OciUntrackedRepairKind::Delete,
+                adopt_media_type: None,
+                actor_id: "op".into(),
+                idempotency_key: "plan-repair-ctrl".into(),
+                expected_mutation_epoch: page.captured_mutation_epoch,
+                now: now + 3,
+            })
+            .await
+            .unwrap();
+        let applied = db
+            .apply_oci_untracked_repair(&ApplyOciUntrackedRepair {
+                plan_id: plan.id.clone(),
+                actor_id: "op".into(),
+                idempotency_key: "apply-repair-ctrl".into(),
+                confirmation_hash: plan.confirmation_hash,
+                expected_resource_version: plan.resource_version,
+                now: now + 4,
+            })
+            .await
+            .unwrap();
+        assert_eq!(applied.state, "pending");
+
+        let surface = Arc::new(MemorySurface::default());
+        surface.objects.lock().unwrap().insert(key.clone(), bytes);
+        let controller = OciUntrackedRepairController::new(
+            Arc::clone(&db),
+            Arc::new(RepairWriteProvider {
+                surface: Arc::clone(&surface),
+            }),
+        );
+        let stats = controller
+            .run_due("native-oci-untracked-repair", now + 5, 10)
+            .await
+            .unwrap();
+        assert_eq!(stats.claimed, 1);
+        assert_eq!(stats.confirmed_absent, 1);
+        assert_eq!(stats.failed, 0);
+        assert!(!surface.objects.lock().unwrap().contains_key(&key));
+
+        let settled = db
+            .oci_untracked_repair_plan_for_actor(&plan.id, "op")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.state, "confirmed_absent");
     }
 }

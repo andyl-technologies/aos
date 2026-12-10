@@ -1,8 +1,8 @@
 //! Real format 3 transactions, exact replay and format 2 refusal regressions.
 
 use super::*;
-use crate::authority_journal::tests::{clock, cohort, integer, profile, publication, Fixture};
 use crate::authority_journal::AuthorityJournal;
+use crate::authority_journal::tests::{Fixture, clock, cohort, integer, profile, publication};
 use aos_hub_db::storage_authority::lease::BoundedLeaseRevocationPolicy;
 
 pub(crate) fn policy() -> ClockRecoveryPolicy {
@@ -28,9 +28,7 @@ fn initialize(file: &Fixture) -> AuthorityJournal {
         &file.boundary,
         file.marker.clone(),
         publication(),
-        BoundedLeaseRevocationPolicy {
-            timing_profile: profile(),
-        },
+        BoundedLeaseRevocationPolicy::new(profile()),
         clock(100),
         policy(),
     )
@@ -124,9 +122,11 @@ fn changed_review_clock_resource_and_head_refuse_without_a_resolution() {
     assert!(journal.resolve_clock_session(&policy(), &changed).is_err());
     let mut changed_policy = policy();
     changed_policy.clock_qualification_digest = "8".repeat(64);
-    assert!(journal
-        .resolve_clock_session(&changed_policy, &review)
-        .is_err());
+    assert!(
+        journal
+            .resolve_clock_session(&changed_policy, &review)
+            .is_err()
+    );
     let mut changed = plan.clone();
     changed.file.inode = "1".into();
     let changed = ClockRecoveryReview::sign(changed, &policy(), &[37; 32]).unwrap();
@@ -158,12 +158,16 @@ fn changed_review_clock_resource_and_head_refuse_without_a_resolution() {
         })
         .unwrap();
     assert_eq!(count, 0);
-    assert!(connection
-        .execute("UPDATE authority_clock SET session = NULL", [])
-        .is_err());
-    assert!(connection
-        .execute("UPDATE clock_recovery_policy SET policy = X'00'", [])
-        .is_err());
+    assert!(
+        connection
+            .execute("UPDATE authority_clock SET session = NULL", [])
+            .is_err()
+    );
+    assert!(
+        connection
+            .execute("UPDATE clock_recovery_policy SET policy = X'00'", [])
+            .is_err()
+    );
 }
 
 #[test]
@@ -218,13 +222,15 @@ fn copied_format_three_file_refuses_inspection_before_any_review() {
     std::fs::copy(&file.path, &fork.path).unwrap();
     let copied = std::fs::read(&fork.path).unwrap();
     assert!(fork.reopen().is_err());
-    assert!(AuthorityJournal::open_recovery_existing(
-        &fork.path,
-        &fork.boundary,
-        fork.marker.clone(),
-        &policy()
-    )
-    .is_err());
+    assert!(
+        AuthorityJournal::open_recovery_existing(
+            &fork.path,
+            &fork.boundary,
+            fork.marker.clone(),
+            &policy()
+        )
+        .is_err()
+    );
     assert_eq!(std::fs::read(&fork.path).unwrap(), copied);
     assert_eq!(std::fs::read(&file.path).unwrap(), before);
     journal.inspect_clock_session(&policy()).unwrap();
@@ -272,13 +278,15 @@ fn explicit_operator_rebind_admits_migrated_journal_by_uuid() {
     assert!(migrated.reopen().is_err());
 
     // Wrong UUID is refused.
-    assert!(AuthorityJournal::rebind_journal(
-        &migrated.path,
-        &migrated.boundary,
-        migrated.marker.clone(),
-        "00000000-0000-5000-8000-000000000000",
-    )
-    .is_err());
+    assert!(
+        AuthorityJournal::rebind_journal(
+            &migrated.path,
+            &migrated.boundary,
+            migrated.marker.clone(),
+            "00000000-0000-5000-8000-000000000000",
+        )
+        .is_err()
+    );
 
     // Matching deterministic UUID rebinds cleanly and permits opening.
     let expected_uuid = journal_uuid(&migrated.marker).unwrap();
