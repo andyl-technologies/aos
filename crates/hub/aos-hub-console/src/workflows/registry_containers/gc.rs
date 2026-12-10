@@ -7,12 +7,11 @@
 use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::prelude::*;
 
-use crate::app::refresh;
 use crate::components::{InlineError, ReviewedPlanCard, StatusBadge};
 use crate::formatting::format_utc_timestamp;
 use crate::mutation::{
-    container_gc_plan_is_applicable, effective_container_retention_version, idempotency_key,
-    reviewed_plan_resource_version, watch_draft, PendingPlan,
+    PendingPlan, container_gc_plan_is_applicable, effective_container_retention_version,
+    idempotency_key, reviewed_plan_resource_version, watch_draft,
 };
 use crate::transport::ApiClient;
 
@@ -57,9 +56,14 @@ async fn get_registry_purge_fence(
 /// Renders GC planning, blockers, planned impact, and durable run history.
 #[component]
 pub(super) fn ContainerGc(client: ApiClient, registry: String) -> impl IntoView {
+    let refresh_tick = RwSignal::new(0_u64);
+    let on_refresh = Callback::new(move |()| {
+        refresh_tick.update(|tick| *tick = tick.wrapping_add(1));
+    });
     let policy_client = client.clone();
     let policy_registry = registry.clone();
     let policy = LocalResource::new(move || {
+        let _tick = refresh_tick.get();
         let client = policy_client.clone();
         let registry = policy_registry.clone();
         async move {
@@ -84,7 +88,12 @@ pub(super) fn ContainerGc(client: ApiClient, registry: String) -> impl IntoView 
                         match policy.await.as_ref() {
                             Ok(response) => match response.policy.clone() {
                                 Some(policy) => view! {
-                                    <ContainerGcPlanner client=client registry=registry policy_version=effective_container_retention_version(&policy.resource_version)/>
+                                    <ContainerGcPlanner
+                                        client=client
+                                        registry=registry
+                                        policy_version=effective_container_retention_version(&policy.resource_version)
+                                        on_refresh=on_refresh
+                                    />
                                 }.into_any(),
                                 None => view! { <InlineError detail="The Hub omitted the container retention fence.".to_string()/> }.into_any(),
                             },
@@ -95,7 +104,7 @@ pub(super) fn ContainerGc(client: ApiClient, registry: String) -> impl IntoView 
             </Suspense>
             <ContainerUntrackedInventory client=client.clone() registry=registry.clone()/>
             <ContainerRegistryPurgeFencePanel client=client.clone() registry=registry.clone()/>
-            <ContainerGcRuns client=client registry=registry/>
+            <ContainerGcRuns client=client registry=registry refresh_tick=refresh_tick on_refresh=on_refresh/>
         </div>
     }
 }
@@ -455,7 +464,7 @@ fn ContainerUntrackedObjectCard(
                     {repair.evidence.map(|evidence| {
                         let conditional_etag = (!evidence.conditional_etag.is_empty()).then(|| view! { <code>{format!("If-Match {}", evidence.conditional_etag)}</code> });
                         let provider_request_id = (!evidence.provider_request_id.is_empty()).then(|| view! { <code>{format!("Provider request {}", evidence.provider_request_id)}</code> });
-                        view! { <div class="notice success"><strong>{evidence.outcome}</strong>{conditional_etag}{provider_request_id}<span>{format!("Confirmed at {}", evidence.confirmed_at)}</span></div> }
+                        view! { <div class="notice success"><strong>{evidence.outcome}</strong>{conditional_etag}{provider_request_id}<span>{format!("Confirmed at {}", format_utc_timestamp(evidence.confirmed_at, "Unknown"))}</span></div> }
                     })}
                     <button class="secondary-button" type="button" disabled=move || busy.get() on:click=move |_| on_refresh_status.run(())>"Refresh repair status"</button>
                     <p class="muted">"A fresh complete provider inventory is still required before registry purge."</p>
@@ -470,25 +479,33 @@ fn ContainerGcPlanner(
     client: ApiClient,
     registry: String,
     policy_version: String,
+    on_refresh: Callback<()>,
 ) -> impl IntoView {
+    let retire_registry = RwSignal::new(false);
     let pending = RwSignal::new(None::<PendingPlan>);
     let exact = RwSignal::new(None::<aos_hub_api::ContainerGcPlanResponse>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = retire_registry.get();
+        },
+        pending,
+        error,
+    );
     let can_manage = client.allows("registry.configure");
     let plan_client = client.clone();
     let plan_registry = registry.clone();
     let version = policy_version.clone();
     let on_plan = move |_| {
+        let planned_epoch = draft_epoch.get_untracked();
         let client = plan_client.clone();
         let key = idempotency_key("container-gc");
         let request = aos_hub_api::PlanRunContainerGcRequest {
             registry: plan_registry.clone(),
             expected_resource_version: version.clone(),
             idempotency_key: key.clone(),
-            // Catalog retirement is a maintainer CLI operation reviewed
-            // alongside registry deletion; the console only runs ordinary GC.
-            retire_registry: false,
+            retire_registry: retire_registry.get_untracked(),
         };
         pending.set(None);
         exact.set(None);
@@ -502,7 +519,7 @@ fn ContainerGcPlanner(
                 )
                 .await
             {
-                Ok(response) => {
+                Ok(response) if draft_epoch.get_untracked() == planned_epoch => {
                     let applicable = container_gc_plan_is_applicable(&response);
                     exact.set(Some(response.clone()));
                     if applicable {
@@ -523,6 +540,7 @@ fn ContainerGcPlanner(
                         }
                     }
                 }
+                Ok(_) => {}
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -544,7 +562,11 @@ fn ContainerGcPlanner(
                 )
                 .await
             {
-                Ok(_) => refresh(),
+                Ok(_) => {
+                    pending.set(None);
+                    exact.set(None);
+                    on_refresh.run(());
+                }
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -555,7 +577,19 @@ fn ContainerGcPlanner(
         <section class="panel danger-panel">
             <div class="section-heading"><div><p class="section-kicker">"Inventory-bound deletion"</p><h2>"Container garbage collection"</h2><p>"The Hub must prove a complete placement inventory and revalidate the exact epoch before any conditional deletion begins."</p></div></div>
             <div class="compact-list-row"><span>"Retention policy version"</span><code>{policy_version}</code></div>
-            {can_manage.then(|| view! { <button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Create GC plan"</button> })}
+            {can_manage.then(|| view! {
+                <label class="checkbox-field">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || retire_registry.get()
+                        on:change=move |event| retire_registry.set(event_target_checked(&event))
+                    />
+                    <span>"Retire container catalog for registry deletion (collects unreferenced objects regardless of grace periods)"</span>
+                </label>
+                <div class="form-actions">
+                    <button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Create GC plan"</button>
+                </div>
+            })}
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
             {move || exact.get().map(|response| view! { <ContainerGcPlanDetail response=response/> })}
             {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| { pending.set(None); exact.set(None); })/> })}
@@ -587,11 +621,17 @@ fn ContainerGcPlanDetail(response: aos_hub_api::ContainerGcPlanResponse) -> impl
 }
 
 #[component]
-fn ContainerGcRuns(client: ApiClient, registry: String) -> impl IntoView {
+fn ContainerGcRuns(
+    client: ApiClient,
+    registry: String,
+    refresh_tick: RwSignal<u64>,
+    on_refresh: Callback<()>,
+) -> impl IntoView {
     let selected = RwSignal::new(None::<String>);
     let list_client = client.clone();
     let list_registry = registry.clone();
     let runs = LocalResource::new(move || {
+        let _tick = refresh_tick.get();
         let client = list_client.clone();
         let registry = list_registry.clone();
         async move {
@@ -629,7 +669,14 @@ fn ContainerGcRuns(client: ApiClient, registry: String) -> impl IntoView {
                 })}
             </Suspense>
         </section>
-        {move || selected.get().map(|run_id| view! { <ContainerGcRunDetail client=detail_client.clone() registry=detail_registry.clone() run_id=run_id/> })}
+        {move || selected.get().map(|run_id| view! {
+            <ContainerGcRunDetail
+                client=detail_client.clone()
+                registry=detail_registry.clone()
+                run_id=run_id
+                on_refresh=on_refresh
+            />
+        })}
     }
 }
 
@@ -647,11 +694,23 @@ fn run_outcome(state: &str, failure: String) -> Option<AnyView> {
 }
 
 #[component]
-fn ContainerGcRunDetail(client: ApiClient, registry: String, run_id: String) -> impl IntoView {
+fn ContainerGcRunDetail(
+    client: ApiClient,
+    registry: String,
+    run_id: String,
+    on_refresh: Callback<()>,
+) -> impl IntoView {
     let can_manage = client.allows("registry.configure");
+    let detail_tick = RwSignal::new(0_u64);
+    let action_error = RwSignal::new(None::<String>);
+    let requeuing_action = RwSignal::new(None::<String>);
     let cancel_client = client.clone();
     let cancel_registry = registry.clone();
+    let requeue_client = client.clone();
+    let requeue_registry = registry.clone();
+    let requeue_run_id = run_id.clone();
     let detail = LocalResource::new(move || {
+        let _tick = detail_tick.get();
         let client = client.clone();
         let registry = registry.clone();
         let run_id = run_id.clone();
@@ -705,10 +764,14 @@ fn ContainerGcRunDetail(client: ApiClient, registry: String, run_id: String) -> 
     view! {
         <section class="panel resource-panel container-gc-run-detail">
             <div class="section-heading"><div><p class="section-kicker">"Exact deletion evidence"</p><h2>"GC run detail"</h2><p>"Candidate and placement-action previews are bounded to the first 100 records; use the CLI for cursor continuation."</p></div></div>
+            {move || action_error.get().map(|detail| view! { <InlineError detail=detail/> })}
             <Suspense fallback=move || view! { <p class="loading-row">"Loading GC evidence…"</p> }>
                 {move || {
                     let cancel_client = cancel_client.clone();
                     let cancel_registry = cancel_registry.clone();
+                    let requeue_client = requeue_client.clone();
+                    let requeue_registry = requeue_registry.clone();
+                    let requeue_run_id = requeue_run_id.clone();
                     Suspend::new(async move {
                         match detail.await.as_ref() {
                             Ok((run, candidates, blockers, actions)) => {
@@ -719,26 +782,87 @@ fn ContainerGcRunDetail(client: ApiClient, registry: String, run_id: String) -> 
                                 let cancel_run = run.clone();
                                 view! {
                                     <div class="resource-identity"><div><span>"Generation"</span><code>{run.run_id}</code></div><div><span>"State"</span><strong>{run.state}</strong></div><div><span>"Root set"</span><code>{run.root_set_digest}</code></div><div><span>"Inventory"</span><code>{run.placement_inventory_digest}</code></div><div><span>"Topology"</span><code>{run.topology_digest}</code></div></div>
-                                    {cancellable.then(|| view! { <ContainerGcRunCancel client=cancel_client registry=cancel_registry run=cancel_run/> })}
+                                    {cancellable.then(|| view! {
+                                        <ContainerGcRunCancel
+                                            client=cancel_client
+                                            registry=cancel_registry
+                                            run=cancel_run
+                                            on_cancelled=Callback::new(move |()| {
+                                                detail_tick.update(|tick| *tick = tick.wrapping_add(1));
+                                                on_refresh.run(());
+                                            })
+                                        />
+                                    })}
                                     {(!blockers.blockers.is_empty()).then(|| view! { <div class="notice warning"><strong>"Blockers"</strong><ul>{blockers.blockers.iter().cloned().map(|blocker| view! { <li><code>{blocker.kind}</code>" — "{blocker.detail}</li> }).collect_view()}</ul></div> })}
                                     <div class="subworkflow-grid"><div class="subworkflow"><h3>"Candidate preview"</h3><p>{format!("{} loaded{}", candidates.candidates.len(), if candidates.next_page_token.is_empty() { "" } else { " · more available" })}</p><ul>{candidates.candidates.iter().cloned().map(|candidate| view! { <li><code>{candidate.digest}</code>" · "{format_bytes(candidate.byte_size)}</li> }).collect_view()}</ul></div><div class="subworkflow"><h3>"Placement actions"</h3><p>{format!("{} loaded{}", actions.actions.len(), if actions.next_page_token.is_empty() { "" } else { " · more available" })}</p><ul>{actions.actions.iter().cloned().map(|action| {
                                         let object_version = action.expected_provider_version
                                             .filter(|version| !version.is_empty())
                                             .unwrap_or_else(|| "Not recorded".into());
+                                        let attempts = format!("{}/{}", action.attempt_count, action.max_attempts);
+                                        let confirmed_label = (action.confirmed_at > 0).then(|| {
+                                            format!("Confirmed {}", format_utc_timestamp(action.confirmed_at, "Unknown"))
+                                        });
                                         let action_evidence = format!(
-                                            "{} · ETag {} · binding revision {} · credential generation {} · action version {}",
+                                            "{} · ETag {} · binding revision {} · credential generation {} · action version {} · attempts {}",
                                             action.object_key,
                                             action.expected_strong_etag,
                                             action.binding_write_revision,
                                             action.delete_credential_generation,
                                             action.resource_version,
+                                            attempts,
                                         );
+                                        let last_error = action.last_error.clone();
+                                        let can_requeue = can_manage && action.state == "failed";
+                                        let row_client = requeue_client.clone();
+                                        let row_registry = requeue_registry.clone();
+                                        let row_run_id = requeue_run_id.clone();
+                                        let row_action_id = action.action_id.clone();
+                                        let btn_action_id = action.action_id.clone();
+                                        let row_version = action.resource_version.clone();
 
                                         view! {
                                             <li>
-                                                <code>{action.placement_name}</code>" · "{action.state}" · "<code>{action.digest}</code>
-                                                <span class="muted">{action_evidence}</span>
-                                                <span class="muted">"Object version: "<code>{object_version}</code></span>
+                                                <code>{action.placement_name}</code>" · "<StatusBadge state=action.state.clone() positive=action.state == "confirmed"/>" · "<code>{action.digest}</code>
+                                                <div><span class="muted">{action_evidence}</span></div>
+                                                <div><span class="muted">"Object version: "<code>{object_version}</code></span></div>
+                                                {confirmed_label.map(|label| view! { <div><span class="muted">{label}</span></div> })}
+                                                {(!last_error.is_empty()).then(|| view! { <InlineError detail=last_error/> })}
+                                                {can_requeue.then(|| view! {
+                                                    <button
+                                                        class="secondary-button"
+                                                        type="button"
+                                                        disabled=move || requeuing_action.get().as_deref() == Some(btn_action_id.as_str())
+                                                        on:click=move |_| {
+                                                            let client = row_client.clone();
+                                                            let action_id = row_action_id.clone();
+                                                            let request = aos_hub_api::RequeueContainerGcPlacementActionRequest {
+                                                                registry: row_registry.clone(),
+                                                                run_id: row_run_id.clone(),
+                                                                action_id: action_id.clone(),
+                                                                expected_resource_version: row_version.clone(),
+                                                                idempotency_key: idempotency_key("container-gc-action-requeue"),
+                                                            };
+                                                            action_error.set(None);
+                                                            requeuing_action.set(Some(action_id));
+                                                            spawn_local(async move {
+                                                                match client
+                                                                    .call::<_, aos_hub_api::ContainerGcPlacementActionResponse>(
+                                                                        aos_hub_api::CONTAINER_SERVICE_REQUEUE_CONTAINER_GC_PLACEMENT_ACTION_PATH,
+                                                                        &request,
+                                                                    )
+                                                                    .await
+                                                                {
+                                                                    Ok(_) => {
+                                                                        detail_tick.update(|tick| *tick = tick.wrapping_add(1));
+                                                                        on_refresh.run(());
+                                                                    }
+                                                                    Err(failure) => action_error.set(Some(failure.to_string())),
+                                                                }
+                                                                requeuing_action.set(None);
+                                                            });
+                                                        }
+                                                    >"Requeue failed action"</button>
+                                                })}
                                             </li>
                                         }
                                     }).collect_view()}</ul></div></div>
@@ -762,9 +886,11 @@ fn ContainerGcRunCancel(
     client: ApiClient,
     registry: String,
     run: aos_hub_api::ContainerGcRun,
+    on_cancelled: Callback<()>,
 ) -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let confirming = RwSignal::new(false);
     let on_cancel = move |_| {
         let client = client.clone();
         let request = aos_hub_api::CancelContainerGcRunRequest {
@@ -774,6 +900,7 @@ fn ContainerGcRunCancel(
             idempotency_key: idempotency_key("container-gc-cancel"),
         };
         error.set(None);
+        confirming.set(false);
         busy.set(true);
         spawn_local(async move {
             match client
@@ -783,7 +910,7 @@ fn ContainerGcRunCancel(
                 )
                 .await
             {
-                Ok(_) => refresh(),
+                Ok(_) => on_cancelled.run(()),
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -793,7 +920,18 @@ fn ContainerGcRunCancel(
     view! {
         <div class="subworkflow">
             <p>"This plan has not been applied. Cancelling it discards the review, so it no longer blocks registry deletion."</p>
-            <button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_cancel>"Cancel plan"</button>
+            <div class="form-actions">
+                {move || if confirming.get() {
+                    view! {
+                        <button class="danger-button" type="button" disabled=move || busy.get() on:click=on_cancel.clone()>"Confirm cancel plan"</button>
+                        <button class="secondary-button" type="button" disabled=move || busy.get() on:click=move |_| confirming.set(false)>"Keep plan"</button>
+                    }.into_any()
+                } else {
+                    view! {
+                        <button class="secondary-button" type="button" disabled=move || busy.get() on:click=move |_| confirming.set(true)>"Cancel plan"</button>
+                    }.into_any()
+                }}
+            </div>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
         </div>
     }
