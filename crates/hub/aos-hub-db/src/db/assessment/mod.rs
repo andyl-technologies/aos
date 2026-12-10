@@ -19,3 +19,4 @@ pub use records::{
     AssessmentDispositionRecord, AssessmentHeadRecord, AssessmentInventoryRecord,
     AssessmentScanRecord, AssessmentScanState, AssessmentScheduleRecord, KeysetPage,
 };
+pub use scans::DEFAULT_ASSESSMENT_SCAN_LEASE_SECS;

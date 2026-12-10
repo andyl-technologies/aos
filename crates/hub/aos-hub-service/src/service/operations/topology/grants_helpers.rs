@@ -5,13 +5,20 @@ use super::*;
 impl RpcService {
     /// Enforces the membership role ceiling for a currently authenticated actor.
     ///
-    /// Members with `members.manage` may administer grants only when they
-    /// already hold every permission implied by both the existing role (if any)
-    /// and the desired role (if any) at `scope`. Comparing role rank alone is
-    /// insufficient because `admin` lacks `maintainer` publishing and key
-    /// permissions. Only an owner may create, replace, or remove an owner
-    /// grant. The service repeats this check during apply so a sealed plan
-    /// cannot outlive an intervening demotion.
+    /// Matches `Hub.Iam.Ceiling.mayManage`:
+    ///
+    /// - the actor must hold `members.manage` at `scope`;
+    /// - replacing or revoking `current_role` requires the actor to hold a
+    ///   role of at least `current_role.rank()` on `scope`'s ancestor closure
+    ///   ([`iam::grants_cover_rank`]);
+    /// - granting `desired_role` requires both rank coverage and permission
+    ///   containment ([`iam::grants_cover_role`]), so an `admin` can demote or
+    ///   revoke a `maintainer` but cannot grant `maintainer` without also
+    ///   holding every `maintainer` permission;
+    /// - only an owner may create, replace, or remove an owner grant.
+    ///
+    /// The service repeats this check during apply so a sealed plan cannot
+    /// outlive an intervening demotion.
     pub(in crate::service) async fn require_membership_grant_ceiling(
         &self,
         claims: &Claims,
@@ -31,19 +38,27 @@ impl RpcService {
             .effective_scopes(actor)
             .await
             .map_err(RpcError::internal)?;
+        if !iam::allow(&actor_grants, Permission::MembersManage, &context) {
+            return Err(RpcError::PermissionDenied(
+                "insufficient privilege to manage memberships at this scope".into(),
+            ));
+        }
         if (current_role == Some(Role::Owner) || desired_role == Some(Role::Owner))
-            && !iam::grants_cover_role(&actor_grants, Role::Owner, &context)
+            && !iam::grants_cover_rank(&actor_grants, Role::Owner, &context)
         {
             return Err(RpcError::PermissionDenied(
                 "only an owner may modify owner memberships".into(),
             ));
         }
-        if current_role.is_some_and(|role| !iam::grants_cover_role(&actor_grants, role, &context)) {
+        if current_role.is_some_and(|role| !iam::grants_cover_rank(&actor_grants, role, &context)) {
             return Err(RpcError::PermissionDenied(
-                "cannot modify a membership with permissions the actor does not hold".into(),
+                "cannot modify a membership that outranks the actor".into(),
             ));
         }
-        if desired_role.is_some_and(|role| !iam::grants_cover_role(&actor_grants, role, &context)) {
+        if desired_role.is_some_and(|role| {
+            !iam::grants_cover_rank(&actor_grants, role, &context)
+                || !iam::grants_cover_role(&actor_grants, role, &context)
+        }) {
             return Err(RpcError::PermissionDenied(
                 "cannot grant a membership with permissions the actor does not hold".into(),
             ));

@@ -436,14 +436,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            plan_kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, GatewayMutationPlanInput) = self
             .load_control_plan(auth, &req.plan_id, plan_kind, Some(&req.confirmation_hash))
             .await?;
@@ -474,7 +466,7 @@ impl RpcService {
             .await?;
         let revision = Self::gateway_revision_spec(input.request.revision.clone(), binding.id)?;
         let claims = self.require_claims(auth)?;
-        let record = if update {
+        if update {
             self.require_cloaked_delivery_scope(
                 auth,
                 &input.request.owner_scope_key,
@@ -490,6 +482,16 @@ impl RpcService {
                 )
                 .await?;
             }
+        }
+        self.begin_control_plan_apply(
+            auth,
+            &req.plan_id,
+            plan_kind,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+        )
+        .await?;
+        let record = if update {
             let owner = input.owner_grant.ok_or_else(|| {
                 RpcError::internal(anyhow::anyhow!("gateway update plan has no owner grant"))
             })?;

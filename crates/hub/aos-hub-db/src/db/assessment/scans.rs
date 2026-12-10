@@ -3,12 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result, bail};
-use aos_assessment::evaluator::{PackageAssessmentV1, SubjectAssessment};
+use aos_assessment::PACKAGE_ASSESSMENT_V1;
+use aos_assessment::evaluator::{AssessmentSummary, PackageAssessmentV1, SubjectAssessment};
 use aos_assessment::model::{
     AdvisoryProvider, AdvisoryRecord, AssessmentProfile, CoverageState, Severity,
-    SubjectDeclaration,
+    SubjectDeclaration, Timestamp,
 };
 use aos_core::Sha256Digest;
+use serde::Serialize;
 
 use crate::backend::{CheckedStatement, Statement};
 use crate::db::Database;
@@ -21,6 +23,10 @@ use super::records::{
 
 /// Maximum compare-and-swap retry attempts for concurrent assessment mutations.
 const MAX_ASSESSMENT_CAS_RETRIES: usize = 8;
+
+/// Default lease timeout for a `running` assessment scan before it is
+/// considered stale and reclaimed into `failed` (15 minutes).
+pub const DEFAULT_ASSESSMENT_SCAN_LEASE_SECS: i64 = 900;
 
 impl Database {
     /// Admits a canonical subject inventory for a registry, reusing an existing
@@ -231,13 +237,15 @@ impl Database {
         let profiles_json =
             serde_json::to_string(&sorted_profiles).context("serializing scan profiles")?;
 
-        if let Err(error) = self
+        match self
             .backend
             .execute(
                 "INSERT INTO assessment_scans
                     (scan_id, registry_id, inventory_id, profiles_json, state, requested_by,
                      idempotency_key, created_at)
-                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7)",
+                 SELECT ?1, i.registry_id, i.id, ?4, 'queued', ?5, ?6, ?7
+                   FROM assessment_inventories i
+                  WHERE i.id = ?3 AND i.registry_id = ?2",
                 &vals![
                     scan_id,
                     registry_id,
@@ -250,25 +258,33 @@ impl Database {
             )
             .await
         {
-            // A concurrent request with the same `(registry_id, idempotency_key)`
-            // may have committed after our pre-check; return that winner cleanly.
-            if let Some(key) = idempotency_key
-                && let Some(existing) = self
-                    .backend
-                    .query_opt(
-                        "SELECT scan_id, registry_id, inventory_id, profiles_json, state, requested_by,
-                                idempotency_key, assessment_digest, result_json, summary_updates,
-                                summary_vulns, summary_coverage_gaps, error_summary, created_at,
-                                started_at, completed_at
-                         FROM assessment_scans
-                         WHERE registry_id = ?1 AND idempotency_key = ?2",
-                        &vals![registry_id, key],
-                    )
-                    .await?
-            {
-                return Ok((decode_scan_row(&existing)?, false));
+            Ok(1) => {}
+            Ok(_) => {
+                bail!(
+                    "assessment inventory {inventory_id} does not belong to registry {registry_id}"
+                );
             }
-            return Err(error);
+            Err(error) => {
+                // A concurrent request with the same `(registry_id, idempotency_key)`
+                // may have committed after our pre-check; return that winner cleanly.
+                if let Some(key) = idempotency_key
+                    && let Some(existing) = self
+                        .backend
+                        .query_opt(
+                            "SELECT scan_id, registry_id, inventory_id, profiles_json, state, requested_by,
+                                    idempotency_key, assessment_digest, result_json, summary_updates,
+                                    summary_vulns, summary_coverage_gaps, error_summary, created_at,
+                                    started_at, completed_at
+                             FROM assessment_scans
+                             WHERE registry_id = ?1 AND idempotency_key = ?2",
+                            &vals![registry_id, key],
+                        )
+                        .await?
+                {
+                    return Ok((decode_scan_row(&existing)?, false));
+                }
+                return Err(error);
+            }
         }
 
         Ok((
@@ -499,17 +515,63 @@ impl Database {
         Ok(affected == 1)
     }
 
-    /// Atomically commits a completed assessment result, updates `assessment_heads`,
-    /// and reconciles `assessment_alerts` (opening new findings and resolving cleared ones).
-    ///
-    /// Every alert update is guarded by `AND revision = ?` with `.expecting(1)`
-    /// inside a bounded re-read retry loop so concurrent alert acknowledgements
-    /// are never clobbered and revisions remain strictly monotonic.
+    /// Reclaims up to `limit` stale `running` assessment scans whose execution
+    /// lease expired (`COALESCE(started_at, created_at) <= now - lease_secs`)
+    /// into terminal `failed` state so crashed scans terminate cleanly and can
+    /// be retried.
     ///
     /// # Errors
     ///
-    /// Returns an error if the scan is no longer `running`, the checked batch
-    /// fails, or alert CAS contention exhausts the bounded retry budget.
+    /// Returns an error if `lease_secs <= 0` or SQL execution fails.
+    pub async fn reclaim_stale_assessment_scans(
+        &self,
+        now: i64,
+        lease_secs: i64,
+        limit: u32,
+    ) -> Result<u64> {
+        if lease_secs <= 0 {
+            bail!("assessment scan lease_secs must be positive");
+        }
+        let cutoff = now.saturating_sub(lease_secs);
+        let limit = i64::from(limit.clamp(1, 200));
+        self.backend
+            .execute(
+                "UPDATE assessment_scans
+                    SET state = 'failed',
+                        error_summary = 'scan execution lease expired before completion',
+                        completed_at = ?1
+                  WHERE state = 'running'
+                    AND scan_id IN (
+                      SELECT scan_id FROM (
+                        SELECT scan_id FROM assessment_scans
+                         WHERE state = 'running'
+                           AND COALESCE(started_at, created_at) <= ?2
+                         ORDER BY COALESCE(started_at, created_at) ASC, scan_id ASC
+                         LIMIT ?3
+                      ) AS stale_assessment_scans
+                    )",
+                &vals![now, cutoff, limit],
+            )
+            .await
+    }
+
+    /// Atomically commits a completed assessment result, updates `assessment_heads`,
+    /// and reconciles `assessment_alerts` (opening new findings and resolving cleared ones).
+    ///
+    /// Validates that every profile in `assessment` and its materialized heads
+    /// belongs to the scan's requested `profiles_json`, re-verifies every
+    /// applied security disposition against currently active
+    /// `assessment_dispositions` (`revoked_at IS NULL AND expires_at > now`)
+    /// both before and inside the committing transaction so a disposition
+    /// revoked or expired mid-scan cannot suppress a finding or resolve an
+    /// alert, and guards every alert update by `AND revision = ?` with
+    /// `.expecting(1)` inside a bounded re-read retry loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the scan is no longer `running`, `assessment`
+    /// contains unrequested profiles, the checked batch fails, or CAS
+    /// contention exhausts the bounded retry budget.
     pub async fn complete_assessment_scan(
         &self,
         registry_id: i64,
@@ -518,27 +580,74 @@ impl Database {
         freshness_ttl_seconds: i64,
         now: i64,
     ) -> Result<AlertTransitionSummary> {
-        let result_json =
-            serde_json::to_string(assessment).context("serializing PackageAssessmentV1")?;
-        let digest = assessment.assessment_digest.to_string();
+        let scan = self
+            .get_assessment_scan(registry_id, scan_id)
+            .await?
+            .with_context(|| format!("assessment scan '{scan_id}' not found"))?;
+        let allowed_profiles: BTreeSet<AssessmentProfile> = scan.profiles.iter().copied().collect();
+        for profile in &assessment.profiles {
+            if !allowed_profiles.contains(profile) {
+                bail!(
+                    "assessment includes profile '{}' not requested by scan '{}'",
+                    profile.as_str(),
+                    scan_id
+                );
+            }
+        }
+        for subject in &assessment.subjects {
+            for cov in &subject.coverage {
+                if !allowed_profiles.contains(&cov.profile) {
+                    bail!(
+                        "assessment head for '{}' includes profile '{}' not requested by scan '{}'",
+                        subject.subject_ref,
+                        cov.profile.as_str(),
+                        scan_id
+                    );
+                }
+            }
+        }
+
         let evaluated_at = i64::try_from(assessment.evaluated_at.unix_seconds()).unwrap_or(now);
         let expires_at = evaluated_at.saturating_add(freshness_ttl_seconds.max(60));
 
-        // Subjects whose coverage is complete determine which prior alerts can
-        // be resolved when no longer reproduced.
-        let assessed_profiles: BTreeSet<(String, AssessmentProfile)> = assessment
-            .subjects
-            .iter()
-            .flat_map(|subject| {
-                subject
-                    .coverage
-                    .iter()
-                    .filter(|cov| cov.state == CoverageState::Complete)
-                    .map(move |cov| (subject.subject_ref.clone(), cov.profile))
-            })
-            .collect();
-
         for attempt in 0..MAX_ASSESSMENT_CAS_RETRIES {
+            // Re-verify applied dispositions against currently active rows so a
+            // disposition revoked or expired mid-scan cannot suppress a finding
+            // or resolve an alert.
+            let active_disposition_ids: BTreeSet<String> = self
+                .list_assessment_dispositions(registry_id, Some(now))
+                .await?
+                .into_iter()
+                .map(|disp| disp.disposition_id)
+                .collect();
+            let effective = reverify_assessment_dispositions(assessment, &active_disposition_ids)?;
+            let applied_disposition_ids: Vec<String> = effective
+                .subjects
+                .iter()
+                .flat_map(|subject| subject.vulnerabilities.iter())
+                .filter_map(|vuln| vuln.disposition.as_ref().map(|d| d.disposition_id.clone()))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+
+            let result_json =
+                serde_json::to_string(&effective).context("serializing PackageAssessmentV1")?;
+            let digest = effective.assessment_digest.to_string();
+
+            // Subjects whose coverage is complete determine which prior alerts can
+            // be resolved when no longer reproduced.
+            let assessed_profiles: BTreeSet<(String, AssessmentProfile)> = effective
+                .subjects
+                .iter()
+                .flat_map(|subject| {
+                    subject
+                        .coverage
+                        .iter()
+                        .filter(|cov| cov.state == CoverageState::Complete)
+                        .map(move |cov| (subject.subject_ref.clone(), cov.profile))
+                })
+                .collect();
+
             // Load existing alerts for this registry so opened/resolved transitions
             // are reconciled deterministically under exact revision CAS.
             let existing_rows = self
@@ -569,8 +678,7 @@ impl Database {
                 );
             }
 
-            let mut statements: Vec<CheckedStatement> = Vec::new();
-            statements.push(CheckedStatement::exact(
+            let mut scan_sql = String::from(
                 "UPDATE assessment_scans
                  SET state = 'completed',
                      assessment_digest = ?1,
@@ -580,24 +688,40 @@ impl Database {
                      summary_coverage_gaps = ?5,
                      completed_at = ?6
                  WHERE registry_id = ?7 AND scan_id = ?8 AND state = 'running'",
-                vals![
-                    digest,
-                    result_json,
-                    i64::from(assessment.summary.subjects_with_updates),
-                    i64::from(assessment.summary.unresolved_vulnerabilities),
-                    i64::from(assessment.summary.coverage_gaps),
-                    now,
-                    registry_id,
-                    scan_id
-                ],
-                1,
-            ));
+            );
+            let mut scan_params = vals![
+                digest,
+                result_json,
+                i64::from(effective.summary.subjects_with_updates),
+                i64::from(effective.summary.unresolved_vulnerabilities),
+                i64::from(effective.summary.coverage_gaps),
+                now,
+                registry_id,
+                scan_id
+            ]
+            .to_vec();
+            for disp_id in &applied_disposition_ids {
+                let disp_param = scan_params.len() + 1;
+                scan_params.push(crate::value::Value::Text(disp_id.clone()));
+                scan_sql.push_str(&format!(
+                    " AND EXISTS ( \
+                        SELECT 1 FROM assessment_dispositions d \
+                         WHERE d.registry_id = ?7 \
+                           AND d.disposition_id = ?{disp_param} \
+                           AND d.revoked_at IS NULL \
+                           AND d.expires_at > ?6 \
+                      )"
+                ));
+            }
+
+            let mut statements: Vec<CheckedStatement> = Vec::new();
+            statements.push(CheckedStatement::exact(scan_sql, scan_params, 1));
 
             let mut active_finding_keys: BTreeSet<(String, AssessmentProfile, String)> =
                 BTreeSet::new();
             let mut transitions = AlertTransitionSummary::default();
 
-            for subject in &assessment.subjects {
+            for subject in &effective.subjects {
                 append_head_statements(
                     &mut statements,
                     registry_id,
@@ -998,4 +1122,68 @@ fn split_head_token(token: &str) -> Result<(&str, &str)> {
     token
         .split_once('\t')
         .ok_or_else(|| anyhow::anyhow!("malformed status page_token"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CanonicalAssessmentBody<'a> {
+    schema: &'a str,
+    profiles: &'a [AssessmentProfile],
+    evaluated_at: Timestamp,
+    summary: &'a AssessmentSummary,
+    subjects: &'a [SubjectAssessment],
+}
+
+/// Strips any applied disposition that is no longer active at commit time and
+/// recomputes summary counters and canonical digest when changes occur.
+fn reverify_assessment_dispositions(
+    assessment: &PackageAssessmentV1,
+    active_disposition_ids: &BTreeSet<String>,
+) -> Result<PackageAssessmentV1> {
+    let mut effective = assessment.clone();
+    let mut stripped_any = false;
+    for subject in &mut effective.subjects {
+        for vuln in &mut subject.vulnerabilities {
+            if let Some(applied) = &vuln.disposition
+                && !active_disposition_ids.contains(&applied.disposition_id)
+            {
+                vuln.disposition = None;
+                stripped_any = true;
+            }
+        }
+    }
+    if !stripped_any {
+        return Ok(effective);
+    }
+
+    let mut subjects_with_vulnerabilities = 0_u32;
+    let mut unresolved_vulnerabilities = 0_u32;
+    let mut dispositioned_vulnerabilities = 0_u32;
+    for subject in &effective.subjects {
+        let mut subject_unresolved = 0_u32;
+        for vuln in &subject.vulnerabilities {
+            if vuln.is_unresolved() {
+                subject_unresolved = subject_unresolved.saturating_add(1);
+                unresolved_vulnerabilities = unresolved_vulnerabilities.saturating_add(1);
+            } else {
+                dispositioned_vulnerabilities = dispositioned_vulnerabilities.saturating_add(1);
+            }
+        }
+        if subject_unresolved > 0 {
+            subjects_with_vulnerabilities = subjects_with_vulnerabilities.saturating_add(1);
+        }
+    }
+    effective.summary.subjects_with_vulnerabilities = subjects_with_vulnerabilities;
+    effective.summary.unresolved_vulnerabilities = unresolved_vulnerabilities;
+    effective.summary.dispositioned_vulnerabilities = dispositioned_vulnerabilities;
+    let digest_payload = CanonicalAssessmentBody {
+        schema: &effective.schema,
+        profiles: &effective.profiles,
+        evaluated_at: effective.evaluated_at,
+        summary: &effective.summary,
+        subjects: &effective.subjects,
+    };
+    effective.assessment_digest =
+        Sha256Digest::of_canonical(PACKAGE_ASSESSMENT_V1, &digest_payload)?;
+    Ok(effective)
 }

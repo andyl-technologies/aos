@@ -20,7 +20,7 @@ use aos_assessment::model::AssessmentProfile;
 use serde::Serialize;
 use sha2::Digest as _;
 
-use super::{Claims, Permission, RegistryRecord, RpcError, RpcService, Sha256};
+use super::{claims_principal, Claims, Permission, RegistryRecord, RpcError, RpcService, Sha256};
 
 impl RpcService {
     pub(self) async fn authorize_assessment(
@@ -42,6 +42,67 @@ impl RpcService {
         let scope = self.registry_scope(registry).await?;
         self.require_permission(&claims, permission, &scope).await?;
         Ok(claims)
+    }
+
+    pub(self) async fn require_schedule_service_account_org(
+        &self,
+        registry: &RegistryRecord,
+        service_account_id: i64,
+    ) -> Result<(), RpcError> {
+        let Some(org_id) = registry.org_id else {
+            return Err(RpcError::invalid(
+                "service_account_id is only valid for organization-owned registries",
+            ));
+        };
+        let belongs = self
+            .db
+            .list_service_accounts(org_id)
+            .await
+            .map_err(RpcError::internal)?
+            .into_iter()
+            .any(|sa| sa.id == service_account_id);
+        if !belongs {
+            return Err(RpcError::invalid(
+                "service_account_id must belong to the registry's organization",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(self) async fn record_assessment_audit(
+        &self,
+        claims: &Claims,
+        registry: &RegistryRecord,
+        change_id: Option<&str>,
+        action: &str,
+        detail: &str,
+    ) {
+        let scope = match self.registry_scope(registry).await {
+            Ok(scope) => scope.as_str().to_owned(),
+            Err(_) => registry.scope_key.clone(),
+        };
+        let actor_id = claims_principal(claims).map(|principal| principal.id);
+        if let Err(error) = self
+            .db
+            .record_audit(
+                &claims.owner_kind,
+                actor_id,
+                &claims.sub,
+                action,
+                &scope,
+                change_id,
+                None,
+                None,
+                Some(detail),
+            )
+            .await
+        {
+            tracing::warn!(
+                action,
+                error = %format!("{error:#}"),
+                "recording assessment audit"
+            );
+        }
     }
 }
 

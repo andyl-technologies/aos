@@ -1510,3 +1510,99 @@ async fn native_reference_schema_refuses_noncanonical_released_prefixes_without_
         assert_eq!(sha2::Sha256::digest(std::fs::read(&path).unwrap()), before);
     }
 }
+
+#[tokio::test]
+async fn deny_device_withdraws_uncollected_approval_and_revokes_token() {
+    use aos_hub_model::domain::{Permission, Principal, Role, Scope};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let user = db.create_user("withdraw@acme.test", None).await.unwrap();
+    db.grant_membership("user", user, Scope::root().as_str(), Role::Admin.as_str())
+        .await
+        .unwrap();
+    let grants = db.effective_scopes(Principal::user(user)).await.unwrap();
+
+    let (device_code, user_code, _) = db
+        .start_device_authorization("instance", &[Permission::Read])
+        .await
+        .unwrap();
+    assert!(db
+        .approve_device(&user_code, Principal::user(user), &grants)
+        .await
+        .unwrap());
+    let token_id: String = db
+        .backend
+        .query_opt(
+            "SELECT issued_token_id FROM device_codes WHERE user_code = ?1",
+            &vals![user_code],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert!(db.revalidate_token(&token_id).await.unwrap().is_some());
+
+    // Denying before collection withdraws approval and revokes the minted token.
+    assert!(db.deny_device(&user_code).await.unwrap());
+    assert!(matches!(
+        db.poll_device(&device_code).await.unwrap(),
+        DevicePollResult::Denied
+    ));
+    assert!(db.revalidate_token(&token_id).await.unwrap().is_none());
+
+    // Once a device grant has been collected (`delivered_at IS NOT NULL`), deny is a no-op.
+    let (device_code2, user_code2, _) = db
+        .start_device_authorization("instance", &[Permission::Read])
+        .await
+        .unwrap();
+    assert!(db
+        .approve_device(&user_code2, Principal::user(user), &grants)
+        .await
+        .unwrap());
+    assert!(matches!(
+        db.poll_device(&device_code2).await.unwrap(),
+        DevicePollResult::Approved(_)
+    ));
+    assert!(!db.deny_device(&user_code2).await.unwrap());
+}
+
+#[tokio::test]
+async fn rotate_refresh_token_returns_invalid_for_consumed_token_in_revoked_family() {
+    use aos_hub_model::domain::{Permission, Principal, Role, Scope};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let user = db.create_user("revoked-order@acme.test", None).await.unwrap();
+    db.grant_membership("user", user, Scope::root().as_str(), Role::Admin.as_str())
+        .await
+        .unwrap();
+    let grants = db.effective_scopes(Principal::user(user)).await.unwrap();
+    let (device_code, user_code, _) = db
+        .start_device_authorization("instance", &[Permission::Read])
+        .await
+        .unwrap();
+    assert!(db
+        .approve_device(&user_code, Principal::user(user), &grants)
+        .await
+        .unwrap());
+    let DevicePollResult::Approved(grant) = db.poll_device(&device_code).await.unwrap() else {
+        panic!("expected approved device grant");
+    };
+
+    // Consume generation 0 by rotating to generation 1, then explicitly revoke the family.
+    let RefreshTokenResult::Rotated(next) = db
+        .rotate_refresh_token(&grant.refresh_token)
+        .await
+        .unwrap()
+    else {
+        panic!("expected refresh rotation");
+    };
+    assert!(db.revoke_refresh_token(&next.refresh_token).await.unwrap());
+
+    // Presenting the earlier consumed credential on an already-revoked family
+    // must return `Invalid` rather than `Reused` per `Hub.Iam.Refresh.outcome`.
+    assert!(matches!(
+        db.rotate_refresh_token(&grant.refresh_token).await.unwrap(),
+        RefreshTokenResult::Invalid
+    ));
+}
