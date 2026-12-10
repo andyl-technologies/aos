@@ -2552,7 +2552,7 @@ def singleEntrySegments (sigScheme : Format.Commit.Scheme)
     List Wal.WalEntry → List Wal.PulledSegment
   | [] => []
   | e :: rest =>
-    let mb : Wal.MicroBatch := ⟨[e], [], 1, 1⟩
+    let mb : Wal.MicroBatch := { entries := [e], deltaPacks := [], maxEntries := 1, maxBytes := 1 }
     let seg := mb.flushSegment sigScheme catalogId domain writerId
       startSeq prevHash baseL1Epoch token secret []
     let ps : Wal.PulledSegment := ⟨seg, startSeq, serverCreatedAt⟩

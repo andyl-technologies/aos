@@ -332,16 +332,15 @@ def effectiveRecalls (s : CatalogState ι α) (d : Domains.Domain) : Provenance.
 
 /-- Generalized compaction-driven eviction predicate under retention policy `pol`,
 lock-free `ns = "access"` touches `touches`, and domain candidate set
-`candidates`: a variant `v` is eligible for eviction iff it is actively recalled,
-exceeds its namespace idle TTL (`ttlExpired` via `effectiveLastUsed`), OR is
-selected for eviction by `Multimap.Retention.planCompactionRetention` (including
-true-LRU over-quota unprotected eviction). -/
+`candidates`: a variant `v` is eligible for eviction iff it is actively recalled
+OR is evicted by `Multimap.Retention.planCompactionRetention` (which strictly
+respects `protectedByLive`, per-namespace idle TTL via `effectiveLastUsed`, and
+dependency-ranked LRU quota sweeps). -/
 def EvictableWith (pol : Multimap.Retention.RetentionPolicy)
     (touches : List Multimap.Retention.AccessTouch)
     (s : CatalogState ι α) (d : Domains.Domain)
     (candidates : List Provenance.Variant) (v : Provenance.Variant) : Prop :=
   Provenance.isRecalled (effectiveRecalls s d) v = true ∨
-    Multimap.Retention.ttlExpired pol (Multimap.Retention.mergeTouches touches) s.storeNow v = true ∨
     v ∉ (Multimap.Retention.planCompactionRetention pol (effectiveRecalls s d)
       touches s.storeNow candidates).survivingVariants
 
@@ -360,37 +359,10 @@ theorem evictableWith_ttlOnly_iff (tm : CatalogTiming) (s : CatalogState ι α)
     (hv : v ∈ candidates) :
     EvictableWith (Multimap.Retention.ttlOnlyPolicy tm.variantTtl) [] s d candidates v ↔
       Evictable tm s d v := by
-  have hTtl : Multimap.Retention.ttlExpired (Multimap.Retention.ttlOnlyPolicy tm.variantTtl)
-      (Multimap.Retention.mergeTouches []) s.storeNow v =
-      decide (v.attestedAt + tm.variantTtl ≤ s.storeNow) := by
-    simp [Multimap.Retention.ttlExpired, Multimap.Retention.ttlOnlyPolicy,
-      Multimap.Retention.effectiveLastUsed, Multimap.Retention.mergeTouches]
   unfold EvictableWith Evictable
-  rw [hTtl]
-  constructor
-  · rintro (hRec | hExp | hNotSurv)
-    · exact .inr hRec
-    · exact .inl (of_decide_eq_true hExp)
-    · by_cases hRec : Provenance.isRecalled (effectiveRecalls s d) v = true
-      · exact .inr hRec
-      · by_cases hExp : v.attestedAt + tm.variantTtl ≤ s.storeNow
-        · exact .inl hExp
-        · exfalso
-          apply hNotSurv
-          have hRecF : Provenance.isRecalled (effectiveRecalls s d) v = false :=
-            Bool.eq_false_iff.mpr hRec
-          unfold Multimap.Retention.planCompactionRetention
-          dsimp only
-          refine List.mem_filter.mpr ⟨List.mem_filter.mpr
-            ⟨List.mem_filter.mpr ⟨hv, by simp [hRecF]⟩, ?_⟩, ?_⟩
-          · rw [hTtl]; simp [hExp]
-          · simp only [Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not,
-              List.mem_flatMap]
-            rintro ⟨ns, _, hVic⟩
-            simp [Multimap.Retention.selectQuotaVictims, Multimap.Retention.ttlOnlyPolicy] at hVic
-  · rintro (hExp | hRec)
-    · exact .inr (.inl (decide_eq_true hExp))
-    · exact .inl hRec
+  rw [Multimap.Retention.planCompactionRetention_ttlOnly_mem tm.variantTtl
+    (effectiveRecalls s d) s.storeNow hv]
+  cases hRec : Provenance.isRecalled (effectiveRecalls s d) v <;> simp
 
 /-- Empty initial multi-domain unified state (`latestSeq d = 0`, `compactorEpoch d = 0`). -/
 def CatalogState.empty : CatalogState ι α where
@@ -5947,7 +5919,7 @@ theorem retention_evictable_preserves_catalogInv [DecidableEq ι] {hash : Hash}
     by_cases hvIn : v ∈ newM.variants
     · exact .inl hvIn
     · rw [hPlan] at hvIn
-      exact .inr (.inr (.inr hvIn))
+      exact .inr (.inr hvIn)
   have hAllowPol : CatalogAllowedWith
       (fun d' v => EvictableWith pol touches s d' (prevVars ++ walVars) v)
       hash authScheme tm packDomain g variantObjects s (.compact newPacks newM) := by

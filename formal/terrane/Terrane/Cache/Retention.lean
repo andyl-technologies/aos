@@ -15,8 +15,9 @@ beyond `commit` on the cache's ref.
   removed entry can be reclaimed.
 * `Terrane.Cache.Retention.Side`: the side file `.terrane/used`, the times
   it holds, and when an entry is expired.
-* `Terrane.Cache.Retention.Reapi`, `.Oci`, `.Actions`: the three caches'
-  entries and deletes, and the retention commit of each.
+* `Terrane.Cache.Retention.Oci`, `.Actions`: the legacy tree-based OCI and
+  Actions retention commits (REAPI retention runs directly through
+  `Terrane.Cache.Reapi.reapiRetentionPolicy` over `Terrane.Multimap.Retention`).
 
 ## The sweep
 

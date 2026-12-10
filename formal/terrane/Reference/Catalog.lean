@@ -7,7 +7,7 @@ import Terrane.Collect.Catalog
 import Terrane.Domains.CatalogPromote
 import Terrane.Provenance.Router
 import Terrane.Nix.Catalog
-import Terrane.Cache.ReapiCatalog
+import Terrane.Cache.Reapi
 
 /-!
 # Reference executable commands for WAL, Multimap, Provenance, and Catalog projections
@@ -16,7 +16,7 @@ Data-driven translators from JSON conformance vectors under
 `vectors/{wal,multimap,provenance,catalog}/` directly into the definitions of
 `Terrane.Store` (`ScopedStore`), `Terrane.Wal.*`, `Terrane.Multimap.*`,
 `Terrane.Collect.Catalog`, `Terrane.Provenance.*`, `Terrane.Nix.Catalog`, and
-`Terrane.Cache.ReapiCatalog`. Every enum, domain string, required field, and
+`Terrane.Cache.Reapi`. Every enum, domain string, required field, and
 dispatch tag fails closed with `Except.error` on invalid or missing inputs
 (zero silent wildcard defaults).
 -/
@@ -132,7 +132,7 @@ private def parseRecallEntry (j : Json) : Except String Provenance.RecallEntry :
     match kind with
     | "content" => pure (.contentDigest (mkDigest val))
     | "narPayload" => pure (.contentDigest (Nix.Catalog.narContentId (mkSingleFileNar val)))
-    | "actionPayload" => pure (.contentDigest (Cache.ReapiCatalog.actionResultContentId (utf8 val)))
+    | "actionPayload" => pure (.contentDigest (Cache.Reapi.actionResultContentId (utf8 val)))
     | "payload" => pure (.unsignedPayload (mkDigest val))
     | "token" =>
       let exp ← j.getObjValAs? Nat "tokenExpiry"
@@ -1694,9 +1694,14 @@ private def runMultimap (j : Json) : Except String Json := do
     let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM parseTier
     let sel : Provenance.Selector := ⟨tiers, [], .strict 300, 0⟩
     let snap := mkSignedSnapshotForManifest manifest rs "snap-authority"
+    let forgedSnap := mkSignedSnapshotForManifest manifest rs "snap-authority" (tamperSig := true)
     let ts := mkSignedTimestamp domain 1 snap.digest now (now + 100) "ts-authority"
     let scanRes := Provenance.authorizedPrefixScan symbolicHash env tok poss manifest l1
       Wal.Budget.standard [] snap (some ts) [] (fun _ => []) [] (fun _ => none) sel ns keyPrefix
+    let forgedRes := Provenance.authorizedPrefixScan symbolicHash env tok poss manifest l1
+      Wal.Budget.standard [] forgedSnap (some ts) [] (fun _ => []) [] (fun _ => none) sel ns keyPrefix
+    let missingTsRes := Provenance.authorizedPrefixScan symbolicHash env tok poss manifest l1
+      Wal.Budget.standard [] snap none [] (fun _ => []) [] (fun _ => none) sel ns keyPrefix
     let (rowsJson, agreesAll, noRecalled) :=
       match scanRes with
       | none => ([], false, false)
@@ -1717,7 +1722,9 @@ private def runMultimap (j : Json) : Except String Json := do
       ("overlappingShardCount", toJson (hc.shards.filter fun z => Multimap.ZoneShardMeta.overlapsPrefix z ns keyPrefix).length),
       ("authorizedRows", Json.arr rowsJson.toArray),
       ("agreesWithAuthorizedSelect", Json.bool agreesAll),
-      ("noRecalledReturned", Json.bool noRecalled)
+      ("noRecalledReturned", Json.bool noRecalled),
+      ("forgedSnapshotRejected", Json.bool forgedRes.isNone),
+      ("staleTimestampRejected", Json.bool missingTsRes.isNone)
     ]
   | "microBatchEquiv" =>
     let domain ← parseDomainStr (← optFieldAs? (α := String) j "domain" "public")
@@ -1814,6 +1821,23 @@ private def runMultimap (j : Json) : Except String Json := do
     let noOrphanTouches := plan.survivingTouches.all fun t =>
       plan.survivingVariants.any fun v =>
         v.ns == t.targetNs && v.key == t.targetKey && v.variantId == t.targetVariantId
+    -- 2-rank cascading unprotection check: rank-0 referrer ("ac") swept before rank-1 ("cas").
+    let vRefExpired := mkV "ac" "act-old" "v-ref-old" "ref-expired" 100
+    let vRefLive := mkV "ac" "act-live" "v-ref-live" "ref-live" 950
+    let vDepCascaded := mkV "cas" "dep-old" "v-dep-old" "dep-cascaded" 100
+    let vDepLive := mkV "cas" "dep-live" "v-dep-live" "dep-live" 100
+    let cascadePol : Multimap.Retention.RetentionPolicy := {
+      byNs := fun _ => { ttl := some ttl, quotaBytes := none }
+      sizeOf := fun _ => 100
+      protectedByLive := fun live v =>
+        (v.variantId == vDepCascaded.variantId && live.any fun u => u.variantId == vRefExpired.variantId) ||
+        (v.variantId == vDepLive.variantId && live.any fun u => u.variantId == vRefLive.variantId)
+      nsRank := fun ns => if ns == ascii "ac" then 0 else 1
+    }
+    let cascadePlan := Multimap.Retention.planCompactionRetention cascadePol ⟨[]⟩ [] now
+      [vRefExpired, vRefLive, vDepCascaded, vDepLive]
+    let cascadeSurv := cascadePlan.survivingVariants.map fun v => toText v.metadata
+    let cascadeEvict := cascadePlan.evictedVariants.map fun v => toText v.metadata
     return Json.mkObj [
       ("accessNamespaceValid", Json.bool (Wal.validCatalogNamespace Multimap.Retention.accessNamespace)),
       ("touchRoundtripOk", Json.bool touchRoundtripOk),
@@ -1823,7 +1847,10 @@ private def runMultimap (j : Json) : Except String Json := do
       ("survivingBytes", toJson survBytes),
       ("withinQuota", Json.bool (decide (survBytes ≤ quotaBytes))),
       ("survivingTouchCount", toJson plan.survivingTouches.length),
-      ("noOrphanTouches", Json.bool noOrphanTouches)
+      ("noOrphanTouches", Json.bool noOrphanTouches),
+      ("cascadingUnprotectOk", Json.bool (cascadeSurv == ["ref-live", "dep-live"] && cascadeEvict == ["ref-expired", "dep-cascaded"])),
+      ("cascadingSurviving", Json.arr (cascadeSurv.map Json.str).toArray),
+      ("cascadingEvicted", Json.arr (cascadeEvict.map Json.str).toArray)
     ]
   | other => throw s!"unknown multimap op {other}"
 
@@ -2267,7 +2294,7 @@ private def runCatalog (j : Json) : Except String Json := do
       authScheme := symbolicAuthScheme, issuers := [], snapshotKeys := [snapKey], tsKeys := [tsKey],
       epochs := fun _ _ => 0, now := 1000
     }
-    let cfg : Nix.Cache.Config := {
+    let cfg : Nix.Catalog.Config := {
       storeDir := Nix.StorePath.defaultStoreDir, priority := 40, allowDangling := false
     }
     let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM parseTier
@@ -2312,7 +2339,7 @@ private def runCatalog (j : Json) : Except String Json := do
     match Nix.Catalog.canonicalizeClosure cfg env snap none bindings sel fuel roots with
     | .ok closure =>
       let narLookup (d : Digest) : Option Bytes := (narMap.find? fun p => p.1 == d).map Prod.snd
-      let contentStore : Nix.Cache.Content := {
+      let contentStore : Nix.Catalog.Content := {
         write bs := .inline ⟨bs⟩
         read ref :=
           match ref with
@@ -2321,8 +2348,8 @@ private def runCatalog (j : Json) : Except String Json := do
         round _ := rfl
       }
       let built := Nix.Catalog.buildCacheTree cfg contentStore narLookup closure
-      let storeCount := match built with | some tree => (Nix.Cache.storeEntries tree).length | none => 0
-      let infoCount := match built with | some tree => (Nix.Cache.infoEntries tree).length | none => 0
+      let storeCount := match built with | some tree => (Nix.Catalog.storeEntries tree).length | none => 0
+      let infoCount := match built with | some tree => (Nix.Catalog.infoEntries tree).length | none => 0
       let labelOf (vid : Digest) : String :=
         match variantNames.find? fun p => p.1 == vid with
         | some (_, nm) => nm
@@ -2356,7 +2383,7 @@ private def runCatalog (j : Json) : Except String Json := do
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
       tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
     }
-    let cfg : Nix.Cache.Config := {
+    let cfg : Nix.Catalog.Config := {
       storeDir := Nix.StorePath.defaultStoreDir, priority := 40, allowDangling := false
     }
     let (tok, poss) := mkReaderToken "issuer-secret" "reader-secret" (utf8 "nix-reader") (now + 5000)
@@ -2386,7 +2413,7 @@ private def runCatalog (j : Json) : Except String Json := do
     match Nix.Catalog.authorizedCanonicalizeClosure symbolicHash cfg env tok poss manifest l1
         Wal.Budget.standard [] snap none [] (fun _ => []) [] (fun _ => none) decodeNix sel 8 roots with
     | .ok closure =>
-      let contentStore : Nix.Cache.Content := {
+      let contentStore : Nix.Catalog.Content := {
         write bs := .inline ⟨bs⟩
         read | .inline d => some d.bytes | .chunked _ => none
         round _ := rfl
@@ -2419,7 +2446,7 @@ private def runCatalog (j : Json) : Except String Json := do
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
       tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
     }
-    let cfg : Nix.Cache.Config := {
+    let cfg : Nix.Catalog.Config := {
       storeDir := Nix.StorePath.defaultStoreDir, priority := 40, allowDangling := false
     }
     let (tok, poss) := mkReaderToken "issuer-secret" "reader-secret" (utf8 "nix-reader") (now + 5000)
@@ -2523,15 +2550,15 @@ private def runCatalog (j : Json) : Except String Json := do
       tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
     }
     let (tok, poss) := mkReaderToken "issuer-secret" "reader-secret" (utf8 "reapi-reader") (now + 5000)
-      .public Cache.ReapiCatalog.reapiAcNamespace none
+      .public Cache.Reapi.reapiAcNamespace none
     let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM parseTier
     let sel : Provenance.Selector := ⟨tiers, [], .monotonic, 0⟩
     let action := Cache.Reapi.digestOf .blake3 (utf8 "build-action-hc")
     let otherAction := Cache.Reapi.digestOf .blake3 (utf8 "other-action-hc")
     let resBytesL1 := utf8 "action-result-l1-v1"
     let resBytesWal := utf8 "action-result-wal-v2"
-    let resCidL1 := Cache.ReapiCatalog.actionResultContentId resBytesL1
-    let resCidWal := Cache.ReapiCatalog.actionResultContentId resBytesWal
+    let resCidL1 := Cache.Reapi.actionResultContentId resBytesL1
+    let resCidWal := Cache.Reapi.actionResultContentId resBytesWal
     let outFile := utf8 "compiled-hc.o"
     let outDir := utf8 "dir-root-hc"
     let outFileDig := Cache.Reapi.digestOf .blake3 outFile
@@ -2546,10 +2573,10 @@ private def runCatalog (j : Json) : Except String Json := do
     let parseDir (bs : Bytes) : Option (List Cache.Reapi.BlobDigest × List Cache.Reapi.BlobDigest) :=
       if bs == outDir then some ([outFileDig], []) else none
     let recItem1 : Multimap.Record :=
-      ⟨⟨Cache.ReapiCatalog.reapiAcNamespace, Cache.ReapiCatalog.actionKey action, mkDigest "ac-hc-v1"⟩,
+      ⟨⟨Cache.Reapi.reapiAcNamespace, Cache.Reapi.actionKey action, mkDigest "ac-hc-v1"⟩,
        ⟨resCidL1, resCidL1, mkDigest "tok", resBytesL1, [(ascii "builder", ascii "ci")], 100⟩⟩
     let recItem2 : Multimap.Record :=
-      ⟨⟨Cache.ReapiCatalog.reapiAcNamespace, Cache.ReapiCatalog.actionKey otherAction, mkDigest "ac-other"⟩,
+      ⟨⟨Cache.Reapi.reapiAcNamespace, Cache.Reapi.actionKey otherAction, mkDigest "ac-other"⟩,
        ⟨resCidL1, resCidL1, mkDigest "tok", resBytesL1, [(ascii "builder", ascii "ci")], 100⟩⟩
     let l1 := Multimap.normalize [recItem1, recItem2]
     let (hc, extShards) := Multimap.buildHotcacheWithShards (Multimap.multimapRoot l1) l1 64 1
@@ -2566,23 +2593,23 @@ private def runCatalog (j : Json) : Except String Json := do
     let wTok := mkTestToken "issuer-secret" "wreapi-secret" writer (now + 5000) .public
       ⟨[.literal (ascii "wal"), .literal writer], false⟩ [(ascii "builder", ascii "ci")]
     let walEntry : Wal.WalEntry := {
-      ns := Cache.ReapiCatalog.reapiAcNamespace, key := Cache.ReapiCatalog.actionKey action,
+      ns := Cache.Reapi.reapiAcNamespace, key := Cache.Reapi.actionKey action,
       contentId := resCidWal, metadata := resBytesWal, attestedAt := 250
     }
     let seg := mkSignedWalSegment .public writer 1 Wal.genesisHash wTok "wreapi-secret" [walEntry]
     let pulled : List (Bytes × List Wal.ListedWalObject) := [(writer, [⟨1, some ⟨seg, 1, now⟩⟩])]
-    let decodeAction (_ : Multimap.Record) (v : Provenance.Variant) : Option Cache.ReapiCatalog.ActionBinding :=
-      if v.key == Cache.ReapiCatalog.actionKey action then some ⟨action, v.metadata, v⟩ else none
-    let fullRes := Cache.ReapiCatalog.authorizedSelectActionResultTransitive symbolicHash env
+    let decodeAction (_ : Multimap.Record) (v : Provenance.Variant) : Option Cache.Reapi.ActionBinding :=
+      if v.key == Cache.Reapi.actionKey action then some ⟨action, v.metadata, v⟩ else none
+    let fullRes := Cache.Reapi.authorizedSelectActionResultTransitive symbolicHash env
       tok poss manifest l1 Wal.Budget.standard pulled snap none [] (fun _ => []) [] (fun _ => none)
       decodeAction sel (fun _ => some ⟨[], [outDirDig]⟩) parseDir 4 cas action
-    let hcRes := Cache.ReapiCatalog.hotcacheAuthorizedSelectActionResultTransitive symbolicHash env
+    let hcRes := Cache.Reapi.hotcacheAuthorizedSelectActionResultTransitive symbolicHash env
       tok poss manifest hc fetchShard Wal.Budget.standard pulled snap none [] (fun _ => []) [] (fun _ => none)
       decodeAction sel (fun _ => some ⟨[], [outDirDig]⟩) parseDir 4 cas action
-    let forgedRes := Cache.ReapiCatalog.hotcacheAuthorizedSelectActionResultTransitive symbolicHash env
+    let forgedRes := Cache.Reapi.hotcacheAuthorizedSelectActionResultTransitive symbolicHash env
       tok poss manifest forgedHc fetchShard Wal.Budget.standard pulled snap none [] (fun _ => []) [] (fun _ => none)
       decodeAction sel (fun _ => some ⟨[], [outDirDig]⟩) parseDir 4 cas action
-    let missingShardRes := Cache.ReapiCatalog.hotcacheAuthorizedSelectActionResultTransitive symbolicHash env
+    let missingShardRes := Cache.Reapi.hotcacheAuthorizedSelectActionResultTransitive symbolicHash env
       tok poss manifest hc (fun _ => none) Wal.Budget.standard pulled snap none [] (fun _ => []) [] (fun _ => none)
       decodeAction sel (fun _ => some ⟨[], [outDirDig]⟩) parseDir 4 cas action
     return Json.mkObj [
@@ -2639,7 +2666,7 @@ private def runCatalog (j : Json) : Except String Json := do
       | some (_, _, p?) => p?
       | none => none
     let bindingsJson ← j.getObjValAs? (List Json) "bindings"
-    let mut bindings : List Cache.ReapiCatalog.ActionBinding := []
+    let mut bindings : List Cache.Reapi.ActionBinding := []
     let mut outputsMap : List (Bytes × Option Cache.Reapi.ActionOutputs) := []
     for bj in bindingsJson do
       let resBytes := utf8 (← bj.getObjValAs? String "result")
@@ -2654,9 +2681,9 @@ private def runCatalog (j : Json) : Except String Json := do
       let labs ← (← optFieldAs? (α := (List Json)) bj "labels" []).mapM parseScopedLabel
       let attested ← optFieldAs? (α := Nat) bj "attestedAt" 100
       let vid := mkDigest (← bj.getObjValAs? String "variant")
-      let cid : Digest := Cache.ReapiCatalog.actionResultContentId resBytes
-      let v : Provenance.Variant := ⟨Cache.ReapiCatalog.reapiAcNamespace,
-        Cache.ReapiCatalog.actionKey action, vid, cid, cid, mkDigest "tok", utf8 "sig",
+      let cid : Digest := Cache.Reapi.actionResultContentId resBytes
+      let v : Provenance.Variant := ⟨Cache.Reapi.reapiAcNamespace,
+        Cache.Reapi.actionKey action, vid, cid, cid, mkDigest "tok", utf8 "sig",
         labs, attested, resBytes⟩
       bindings := bindings ++ [⟨action, resBytes, v⟩]
     let direct (res : Bytes) : Option Cache.Reapi.ActionOutputs :=
@@ -2664,7 +2691,7 @@ private def runCatalog (j : Json) : Except String Json := do
       | some (_, o?) => o?
       | none => none
     let depth ← optFieldAs? (α := Nat) j "depth" 4
-    let picked := Cache.ReapiCatalog.selectActionResultTransitive env snap none bindings sel
+    let picked := Cache.Reapi.selectActionResultTransitive env snap none bindings sel
       direct parseDir depth cas action
     return Json.mkObj [
       ("selectedResult", match picked with | some r => Json.str (toText r) | none => Json.null)
@@ -2680,12 +2707,12 @@ private def runCatalog (j : Json) : Except String Json := do
       tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
     }
     let (tok, poss) := mkReaderToken "issuer-secret" "reader-secret" (utf8 "reapi-reader") (now + 5000)
-      .public Cache.ReapiCatalog.reapiAcNamespace none
+      .public Cache.Reapi.reapiAcNamespace none
     let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM parseTier
     let sel : Provenance.Selector := ⟨tiers, [], .monotonic, 0⟩
     let action := Cache.Reapi.digestOf .blake3 (utf8 "build-action-1")
     let resBytes := utf8 "action-result-v1"
-    let resCid := Cache.ReapiCatalog.actionResultContentId resBytes
+    let resCid := Cache.Reapi.actionResultContentId resBytes
     let outFile := utf8 "compiled.o"
     let outDir := utf8 "dir-root"
     let outFileDig := Cache.Reapi.digestOf .blake3 outFile
@@ -2700,7 +2727,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let parseDir (bs : Bytes) : Option (List Cache.Reapi.BlobDigest × List Cache.Reapi.BlobDigest) :=
       if bs == outDir then some ([outFileDig], []) else none
     let recItem : Multimap.Record :=
-      ⟨⟨Cache.ReapiCatalog.reapiAcNamespace, Cache.ReapiCatalog.actionKey action, mkDigest "ac-v1"⟩,
+      ⟨⟨Cache.Reapi.reapiAcNamespace, Cache.Reapi.actionKey action, mkDigest "ac-v1"⟩,
        ⟨resCid, resCid, mkDigest "tok", resBytes,
         [(ascii "builder", ascii "ci")], 100⟩⟩
     let l1 := Multimap.normalize [recItem]
@@ -2714,9 +2741,9 @@ private def runCatalog (j : Json) : Except String Json := do
     let effectiveManifest :=
       if tamperL1Root then { manifest with treeRoot := mkDigest "wrong-tree-root" } else manifest
     let snap := mkSignedSnapshotForManifest effectiveManifest rs "snap-authority"
-    let decodeAction (_ : Multimap.Record) (v : Provenance.Variant) : Option Cache.ReapiCatalog.ActionBinding :=
-      if v.key == Cache.ReapiCatalog.actionKey action then some ⟨action, resBytes, v⟩ else none
-    let picked := Cache.ReapiCatalog.authorizedSelectActionResultTransitive symbolicHash env
+    let decodeAction (_ : Multimap.Record) (v : Provenance.Variant) : Option Cache.Reapi.ActionBinding :=
+      if v.key == Cache.Reapi.actionKey action then some ⟨action, resBytes, v⟩ else none
+    let picked := Cache.Reapi.authorizedSelectActionResultTransitive symbolicHash env
       tok poss effectiveManifest l1 Wal.Budget.standard [] snap none [] (fun _ => []) [] (fun _ => none)
       decodeAction sel (fun _ => some ⟨[], [outDirDig]⟩) parseDir 4 cas action
     return Json.mkObj [
@@ -2732,7 +2759,7 @@ private def runCatalog (j : Json) : Except String Json := do
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
       tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
     }
-    let cfg : Nix.Cache.Config := { storeDir := ascii "/nix/store", priority := 40, allowDangling := false }
+    let cfg : Nix.Catalog.Config := { storeDir := ascii "/nix/store", priority := 40, allowDangling := false }
     let t1 : Provenance.Tier := ⟨ascii "official", [⟨.origin, ascii "builder", ascii "official"⟩], 100, true, false⟩
     let t2 : Provenance.Tier := ⟨ascii "community", [⟨.origin, ascii "builder", ascii "community"⟩], 50, true, true⟩
     let sel : Provenance.Selector := ⟨[t1, t2], [], .monotonic, 0⟩
@@ -2803,8 +2830,8 @@ private def runCatalog (j : Json) : Except String Json := do
     let action := Cache.Reapi.digestOf .blake3 (utf8 "reapi-scrub-action")
     let resBytesT1 := utf8 "reapi-t1-recalled"
     let resBytesT2 := utf8 "reapi-t2-good"
-    let cidT1 := Cache.ReapiCatalog.actionResultContentId resBytesT1
-    let cidT2 := Cache.ReapiCatalog.actionResultContentId resBytesT2
+    let cidT1 := Cache.Reapi.actionResultContentId resBytesT1
+    let cidT2 := Cache.Reapi.actionResultContentId resBytesT2
     let outFile := utf8 "artifact.o"
     let outFileDig := Cache.Reapi.digestOf .blake3 outFile
     let cas : Cache.Reapi.Store := {
@@ -2812,10 +2839,10 @@ private def runCatalog (j : Json) : Except String Json := do
       result _ _ := none
     }
     let recReapiT1Scrubbed : Multimap.Record :=
-      ⟨⟨Cache.ReapiCatalog.reapiAcNamespace, Cache.ReapiCatalog.actionKey action, mkDigest "ac-t1-scrub"⟩,
+      ⟨⟨Cache.Reapi.reapiAcNamespace, Cache.Reapi.actionKey action, mkDigest "ac-t1-scrub"⟩,
        ⟨cidT1, cidT1, mkDigest "tok-t1", utf8 "SCRUBBED", [(ascii "builder", ascii "official")], 200⟩⟩
     let recReapiT2Good : Multimap.Record :=
-      ⟨⟨Cache.ReapiCatalog.reapiAcNamespace, Cache.ReapiCatalog.actionKey action, mkDigest "ac-t2-good"⟩,
+      ⟨⟨Cache.Reapi.reapiAcNamespace, Cache.Reapi.actionKey action, mkDigest "ac-t2-good"⟩,
        ⟨cidT2, cidT2, mkDigest "tok-t2", resBytesT2, [(ascii "builder", ascii "community")], 100⟩⟩
     let l1Reapi := Multimap.normalize [recReapiT1Scrubbed, recReapiT2Good]
     let (hcReapi, shardsReapi) := Multimap.buildHotcacheWithShards (Multimap.multimapRoot l1Reapi) l1Reapi 64 2
@@ -2827,13 +2854,13 @@ private def runCatalog (j : Json) : Except String Json := do
     }
     let snapReapi := mkSignedSnapshotForManifest manReapi rsReapi "snap-authority"
     let (reapiTok, reapiPoss) := mkReaderToken "issuer-secret" "reader-secret" (utf8 "reapi-r") (now + 5000)
-      .public Cache.ReapiCatalog.reapiAcNamespace none
-    let decodeAc (_ : Multimap.Record) (v : Provenance.Variant) : Option Cache.ReapiCatalog.ActionBinding :=
+      .public Cache.Reapi.reapiAcNamespace none
+    let decodeAc (_ : Multimap.Record) (v : Provenance.Variant) : Option Cache.Reapi.ActionBinding :=
       if v.contentId == cidT2 then some ⟨action, resBytesT2, v⟩ else none
-    let reapiFullRes := Cache.ReapiCatalog.authorizedSelectActionResultTransitive symbolicHash env
+    let reapiFullRes := Cache.Reapi.authorizedSelectActionResultTransitive symbolicHash env
       reapiTok reapiPoss manReapi l1Reapi Wal.Budget.standard [] snapReapi none
       [] (fun _ => []) [] (fun _ => none) decodeAc sel (fun _ => some ⟨[outFileDig], []⟩) (fun _ => none) 4 cas action
-    let reapiHcRes := Cache.ReapiCatalog.hotcacheAuthorizedSelectActionResultTransitive symbolicHash env
+    let reapiHcRes := Cache.Reapi.hotcacheAuthorizedSelectActionResultTransitive symbolicHash env
       reapiTok reapiPoss manReapi hcReapi (Multimap.shardStoreOf shardsReapi) Wal.Budget.standard [] snapReapi none
       [] (fun _ => []) [] (fun _ => none) decodeAc sel (fun _ => some ⟨[outFileDig], []⟩) (fun _ => none) 4 cas action
     let isMissing : Except Nix.Catalog.ClosureError Nix.Catalog.CanonicalClosure → Bool
@@ -2901,10 +2928,10 @@ private def runCatalog (j : Json) : Except String Json := do
       decodeMono selAllowRec 8 [spApp.hash]
     let manReapiNoRec : Multimap.Manifest := { manReapi with recallRoot := rsEmpty.root }
     let snapReapiNoRec := mkSignedSnapshotForManifest manReapiNoRec rsEmpty "snap-authority"
-    let reapiCtrlFullRes := Cache.ReapiCatalog.authorizedSelectActionResultTransitive symbolicHash env
+    let reapiCtrlFullRes := Cache.Reapi.authorizedSelectActionResultTransitive symbolicHash env
       reapiTok reapiPoss manReapiNoRec l1Reapi Wal.Budget.standard [] snapReapiNoRec none
       [] (fun _ => []) [] (fun _ => none) decodeAc sel (fun _ => some ⟨[outFileDig], []⟩) (fun _ => none) 4 cas action
-    let reapiCtrlHcRes := Cache.ReapiCatalog.hotcacheAuthorizedSelectActionResultTransitive symbolicHash env
+    let reapiCtrlHcRes := Cache.Reapi.hotcacheAuthorizedSelectActionResultTransitive symbolicHash env
       reapiTok reapiPoss manReapiNoRec hcReapi (Multimap.shardStoreOf shardsReapi) Wal.Budget.standard [] snapReapiNoRec none
       [] (fun _ => []) [] (fun _ => none) decodeAc sel (fun _ => some ⟨[outFileDig], []⟩) (fun _ => none) 4 cas action
     return Json.mkObj [
