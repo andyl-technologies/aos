@@ -5,14 +5,18 @@
 //! review and apply each selected step inline through its owning Plan -> Apply
 //! boundary without creating an unsigned aggregate.
 
-use crate::mutation::spawn_workflow_task as spawn_local;
-use leptos::ev::SubmitEvent;
-use leptos::prelude::*;
-
+use crate::cache_models::{
+    find_existing_population_version, find_existing_retention_version, parse_recent_release_count,
+    registry_settings_href,
+};
 use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
 use crate::formatting::required;
-use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
+use crate::mutation::{
+    PendingPlan, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
+};
 use crate::transport::ApiClient;
+use leptos::ev::SubmitEvent;
+use leptos::prelude::*;
 
 #[derive(Clone, Copy)]
 struct PreviewSignals {
@@ -81,7 +85,7 @@ impl PreviewSignals {
     }
 
     fn retention(self) -> Result<Option<aos_hub_api::RetentionSubscriptionSpec>, String> {
-        let recent = optional_u32(&self.retain_recent.get_untracked(), "Recent release count")?;
+        let recent = parse_recent_release_count(&self.retain_recent.get_untracked())?;
         let current_catalog = self.retain_current.get_untracked();
         let all_releases = self.retain_all.get_untracked();
         if !current_catalog && recent.is_none() && !all_releases {
@@ -120,13 +124,35 @@ struct PreviewSnapshot {
     response: aos_hub_api::PreviewCacheIntegrationResponse,
 }
 
+/// Resolves a registry stable ID to its slug when looking up cache-owned rows
+/// indexed by canonical slug.
+async fn resolve_registry_slug(client: &ApiClient, registry_id: &str) -> Option<String> {
+    if !registry_id.starts_with("registry:") {
+        return None;
+    }
+    client
+        .call::<_, aos_hub_api::GetRegistryResponse>(
+            aos_hub_api::REGISTRY_SERVICE_GET_REGISTRY_PATH,
+            &aos_hub_api::GetRegistryRequest {
+                slug: registry_id.to_string(),
+            },
+        )
+        .await
+        .ok()
+        .and_then(|response| response.registry)
+        .map(|registry| registry.slug)
+}
+
 /// Renders a preview and reviewed step-by-step apply editor for cache-to-registry relationships.
 #[component]
 pub(super) fn CacheIntegrationPreview(
     client: ApiClient,
     cache_id: String,
     #[prop(default = None)] initial_registry: Option<String>,
+    #[prop(optional)] on_applied: Option<Callback<()>>,
 ) -> impl IntoView {
+    let can_preview =
+        client.allows("registry.configure") || client.allows("cache.retention.manage");
     let locked_registry = initial_registry.is_some();
     let fields = PreviewSignals::new(initial_registry);
     let result = RwSignal::new(None::<PreviewSnapshot>);
@@ -136,7 +162,7 @@ pub(super) fn CacheIntegrationPreview(
     let registries = LocalResource::new(move || {
         let client = list_client.clone();
         async move {
-            if locked_registry {
+            if locked_registry || !can_preview {
                 return Ok(Vec::new());
             }
             client
@@ -210,117 +236,126 @@ pub(super) fn CacheIntegrationPreview(
                     <h2>"Plan & apply cache integration"<HelpTooltip term="Plan & apply cache integration" summary="Preview client stack publication, retention roots, and proactive population together, then review and apply each selected step inline through its owning Plan/Apply API."/></h2>
                 </div>
             </div>
-            <form class="editor-form" on:submit=on_submit>
-                {if locked_registry {
-                    view! {
-                        <label>
-                            <span>"Target registry"</span>
-                            <input disabled prop:value=move || fields.registry_id.get()/>
+            {if !can_preview {
+                view! {
+                    <p class="muted">"Read only: cache configuration (registry.configure) or retention management (cache.retention.manage) permission on this cache, plus registry.configure on the target registry, is required to preview and apply cross-resource integrations."</p>
+                }.into_any()
+            } else {
+                view! {
+                    <form class="editor-form" on:submit=on_submit>
+                        {if locked_registry {
+                            view! {
+                                <label>
+                                    <span>"Target registry"</span>
+                                    <input disabled prop:value=move || fields.registry_id.get()/>
+                                </label>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <label>
+                                    <span>"Target registry"</span>
+                                    <Suspense fallback=move || view! { <select disabled><option>"Loading registries…"</option></select> }>
+                                        {move || Suspend::new(async move {
+                                            match registries.await.as_ref() {
+                                                Ok(items) if !items.is_empty() => view! {
+                                                    <select
+                                                        required
+                                                        prop:value=move || fields.registry_id.get()
+                                                        on:change=move |event| fields.registry_id.set(event_target_value(&event))
+                                                    >
+                                                        <option value="">"Choose a registry…"</option>
+                                                        {items.iter().cloned().map(|registry| {
+                                                            let label = if registry.name.is_empty() || registry.name == registry.slug {
+                                                                registry.slug.clone()
+                                                            } else {
+                                                                format!("{} ({})", registry.slug, registry.name)
+                                                            };
+                                                            view! { <option value=registry.slug>{label}</option> }
+                                                        }).collect_view()}
+                                                    </select>
+                                                }.into_any(),
+                                                _ => view! {
+                                                    <input
+                                                        required
+                                                        placeholder="org/registry"
+                                                        prop:value=move || fields.registry_id.get()
+                                                        on:input=move |event| fields.registry_id.set(event_target_value(&event))
+                                                    />
+                                                }.into_any(),
+                                            }
+                                        })}
+                                    </Suspense>
+                                </label>
+                            }.into_any()
+                        }}
+                        <label class="checkbox-row">
+                            <input
+                                type="checkbox"
+                                prop:checked=move || fields.use_for_clients.get()
+                                on:change=move |event| fields.use_for_clients.set(event_target_checked(&event))
+                            />
+                            <span>"Publish this cache in the registry's signed consumer stack"</span>
                         </label>
-                    }.into_any()
-                } else {
-                    view! {
+                        <fieldset>
+                            <legend>"Retention roots"</legend>
+                            <label class="checkbox-row">
+                                <input
+                                    type="checkbox"
+                                    prop:checked=move || fields.retain_current.get()
+                                    on:change=move |event| fields.retain_current.set(event_target_checked(&event))
+                                />
+                                <span>"Current signed catalog"</span>
+                            </label>
+                            <label>
+                                <span>"Recent releases (optional, 1–100)"</span>
+                                <input
+                                    type="number"
+                                    min="1"
+                                    max="100"
+                                    prop:value=move || fields.retain_recent.get()
+                                    on:input=move |event| fields.retain_recent.set(event_target_value(&event))
+                                />
+                            </label>
+                            <label class="checkbox-row">
+                                <input
+                                    type="checkbox"
+                                    prop:checked=move || fields.retain_all.get()
+                                    on:change=move |event| fields.retain_all.set(event_target_checked(&event))
+                                />
+                                <span>"All signed releases"</span>
+                            </label>
+                        </fieldset>
                         <label>
-                            <span>"Target registry"</span>
-                            <Suspense fallback=move || view! { <select disabled><option>"Loading registries…"</option></select> }>
-                                {move || Suspend::new(async move {
-                                    match registries.await.as_ref() {
-                                        Ok(items) if !items.is_empty() => view! {
-                                            <select
-                                                required
-                                                prop:value=move || fields.registry_id.get()
-                                                on:change=move |event| fields.registry_id.set(event_target_value(&event))
-                                            >
-                                                <option value="">"Choose a registry…"</option>
-                                                {items.iter().cloned().map(|registry| {
-                                                    let label = if registry.name.is_empty() || registry.name == registry.slug {
-                                                        registry.slug.clone()
-                                                    } else {
-                                                        format!("{} ({})", registry.slug, registry.name)
-                                                    };
-                                                    view! { <option value=registry.slug>{label}</option> }
-                                                }).collect_view()}
-                                            </select>
-                                        }.into_any(),
-                                        _ => view! {
-                                            <input
-                                                required
-                                                placeholder="org/registry"
-                                                prop:value=move || fields.registry_id.get()
-                                                on:input=move |event| fields.registry_id.set(event_target_value(&event))
-                                            />
-                                        }.into_any(),
-                                    }
-                                })}
-                            </Suspense>
+                            <span>"Population guarantee"</span>
+                            <select
+                                prop:value=move || fields.population_mode.get()
+                                on:change=move |event| fields.population_mode.set(event_target_value(&event))
+                            >
+                                <option value="none">"Do not populate"</option>
+                                <option value="optional">"Best effort"</option>
+                                <option value="required">"Required coverage target"</option>
+                            </select>
                         </label>
-                    }.into_any()
-                }}
-                <label class="checkbox-row">
-                    <input
-                        type="checkbox"
-                        prop:checked=move || fields.use_for_clients.get()
-                        on:change=move |event| fields.use_for_clients.set(event_target_checked(&event))
-                    />
-                    <span>"Publish this cache in the registry's signed consumer stack"</span>
-                </label>
-                <fieldset>
-                    <legend>"Retention roots"</legend>
-                    <label class="checkbox-row">
-                        <input
-                            type="checkbox"
-                            prop:checked=move || fields.retain_current.get()
-                            on:change=move |event| fields.retain_current.set(event_target_checked(&event))
-                        />
-                        <span>"Current signed catalog"</span>
-                    </label>
-                    <label>
-                        <span>"Recent releases (optional)"</span>
-                        <input
-                            type="number"
-                            min="1"
-                            prop:value=move || fields.retain_recent.get()
-                            on:input=move |event| fields.retain_recent.set(event_target_value(&event))
-                        />
-                    </label>
-                    <label class="checkbox-row">
-                        <input
-                            type="checkbox"
-                            prop:checked=move || fields.retain_all.get()
-                            on:change=move |event| fields.retain_all.set(event_target_checked(&event))
-                        />
-                        <span>"All signed releases"</span>
-                    </label>
-                </fieldset>
-                <label>
-                    <span>"Population guarantee"</span>
-                    <select
-                        prop:value=move || fields.population_mode.get()
-                        on:change=move |event| fields.population_mode.set(event_target_value(&event))
-                    >
-                        <option value="none">"Do not populate"</option>
-                        <option value="optional">"Best effort"</option>
-                        <option value="required">"Required coverage target"</option>
-                    </select>
-                </label>
-                <label>
-                    <span>"Population trigger"</span>
-                    <select
-                        prop:value=move || fields.population_trigger.get()
-                        disabled=move || fields.population_mode.get() == "none"
-                        on:change=move |event| fields.population_trigger.set(event_target_value(&event))
-                    >
-                        <option value="release">"Release"</option>
-                        <option value="continuous">"Continuous"</option>
-                        <option value="manual">"Manual"</option>
-                    </select>
-                </label>
-                <div class="form-actions">
-                    <button class="button" type="submit" disabled=move || busy.get()>
-                        {move || if busy.get() { "Previewing…" } else { "Preview integration steps" }}
-                    </button>
-                </div>
-            </form>
+                        <label>
+                            <span>"Population trigger"</span>
+                            <select
+                                prop:value=move || fields.population_trigger.get()
+                                disabled=move || fields.population_mode.get() == "none"
+                                on:change=move |event| fields.population_trigger.set(event_target_value(&event))
+                            >
+                                <option value="release">"Release"</option>
+                                <option value="continuous">"Continuous"</option>
+                                <option value="manual">"Manual"</option>
+                            </select>
+                        </label>
+                        <div class="form-actions">
+                            <button class="button" type="submit" disabled=move || busy.get()>
+                                {move || if busy.get() { "Previewing…" } else { "Preview integration steps" }}
+                            </button>
+                        </div>
+                    </form>
+                }.into_any()
+            }}
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
             {move || {
                 let apply_client = client.clone();
@@ -334,6 +369,7 @@ pub(super) fn CacheIntegrationPreview(
                                 registry_id=req.registry_id.clone()
                                 change=req.publication
                                 plan=resp.publication_plan
+                                on_applied=on_applied
                             />
                             <RetentionStepCard
                                 client=apply_client.clone()
@@ -341,6 +377,7 @@ pub(super) fn CacheIntegrationPreview(
                                 registry_id=req.registry_id.clone()
                                 desired=req.retention
                                 plan=resp.retention_plan
+                                on_applied=on_applied
                             />
                             <PopulationStepCard
                                 client=apply_client
@@ -348,6 +385,7 @@ pub(super) fn CacheIntegrationPreview(
                                 registry_id=req.registry_id
                                 desired=req.population
                                 plan=resp.population_plan
+                                on_applied=on_applied
                             />
                         </div>
                     }
@@ -363,13 +401,16 @@ fn PublicationStepCard(
     registry_id: String,
     change: Option<aos_hub_api::ConsumerCacheChange>,
     plan: Option<aos_hub_api::TopologyPlan>,
+    on_applied: Option<Callback<()>>,
 ) -> impl IntoView {
-    let can_manage = client.allows("registry.configure");
+    // Registry-side stack edits are authorized by `registry.configure` on the
+    // target registry (not on this cache), so we let the registry plan call
+    // enforce authority rather than hiding the button on cache-scoped roles.
     let pending = RwSignal::new(None::<PendingPlan>);
     let completed = RwSignal::new(None::<String>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
-    let changes_href = format!("/{registry_id}/-/settings/change-requests");
+    let changes_href = registry_settings_href(&registry_id, "change-requests");
 
     let plan_client = client.clone();
     let plan_registry = registry_id.clone();
@@ -448,6 +489,9 @@ fn PublicationStepCard(
                         "Change request {} created ({}).",
                         response.change_id, response.state
                     )));
+                    if let Some(callback) = on_applied {
+                        callback.run(());
+                    }
                 }
                 Err(failure) => error.set(Some(failure.to_string())),
             }
@@ -460,7 +504,7 @@ fn PublicationStepCard(
         <div class="revision-card">
             <h3>"1. Client stack publication"</h3>
             <PlanEffects plan=plan/>
-            {(has_step && can_manage).then(|| view! {
+            {has_step.then(|| view! {
                 <div class="form-actions">
                     <button
                         class="secondary-button"
@@ -477,7 +521,9 @@ fn PublicationStepCard(
                 <div role="status">
                     <StatusBadge state="applied".to_string() positive=true/>
                     <p>{message}</p>
-                    <a href=changes_href.clone()>"Review & merge change request"</a>
+                    {changes_href.clone().map(|href| view! {
+                        <a href=href>"Review & merge change request"</a>
+                    })}
                 </div>
             })}
             {move || pending.get().map(|reviewed| view! {
@@ -499,6 +545,7 @@ fn RetentionStepCard(
     registry_id: String,
     desired: Option<aos_hub_api::RetentionSubscriptionSpec>,
     plan: Option<aos_hub_api::TopologyPlan>,
+    on_applied: Option<Callback<()>>,
 ) -> impl IntoView {
     let can_manage = client.allows("cache.retention.manage");
     let pending = RwSignal::new(None::<PendingPlan>);
@@ -520,11 +567,34 @@ fn RetentionStepCard(
         pending.set(None);
         busy.set(true);
         spawn_local(async move {
+            let list_cache_id = cache_id.clone();
+            let existing = match client
+                .collect_pages::<_, aos_hub_api::ListRetentionSubscriptionsResponse, _, _, _>(
+                    aos_hub_api::CACHE_INTEGRATION_SERVICE_LIST_RETENTION_SUBSCRIPTIONS_PATH,
+                    move |page_token| aos_hub_api::ListRetentionSubscriptionsRequest {
+                        cache_id: list_cache_id.clone(),
+                        page_size: 100,
+                        page_token,
+                    },
+                    |response| (response.subscriptions, response.next_page_token),
+                )
+                .await
+            {
+                Ok(subscriptions) => subscriptions,
+                Err(failure) => {
+                    error.set(Some(failure.to_string()));
+                    busy.set(false);
+                    return;
+                }
+            };
+            let resolved_slug = resolve_registry_slug(&client, &registry_id).await;
+            let expected_resource_version =
+                find_existing_retention_version(&existing, &registry_id, resolved_slug.as_deref());
             let request = aos_hub_api::PlanRetentionSubscriptionRequest {
                 cache_id,
                 registry_id,
                 desired: Some(spec),
-                expected_resource_version: String::new(),
+                expected_resource_version,
                 idempotency_key: key.clone(),
             };
             let planned = client
@@ -562,6 +632,9 @@ fn RetentionStepCard(
                 Ok(_) => {
                     pending.set(None);
                     completed.set(true);
+                    if let Some(callback) = on_applied {
+                        callback.run(());
+                    }
                 }
                 Err(failure) => error.set(Some(failure.to_string())),
             }
@@ -574,17 +647,23 @@ fn RetentionStepCard(
         <div class="revision-card">
             <h3>"2. Retention subscription"</h3>
             <PlanEffects plan=plan/>
-            {(has_step && can_manage).then(|| view! {
-                <div class="form-actions">
-                    <button
-                        class="secondary-button"
-                        type="button"
-                        disabled=move || busy.get() || completed.get()
-                        on:click=on_plan
-                    >
-                        {move || if completed.get() { "Retention applied" } else { "Review retention" }}
-                    </button>
-                </div>
+            {has_step.then(|| if can_manage {
+                view! {
+                    <div class="form-actions">
+                        <button
+                            class="secondary-button"
+                            type="button"
+                            disabled=move || busy.get() || completed.get()
+                            on:click=on_plan
+                        >
+                            {move || if completed.get() { "Retention applied" } else { "Review retention" }}
+                        </button>
+                    </div>
+                }.into_any()
+            } else {
+                view! {
+                    <p class="muted">"Read only: cache retention management permission (cache.retention.manage) is required to apply retention subscriptions."</p>
+                }.into_any()
             })}
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
             {move || completed.get().then(|| view! {
@@ -609,6 +688,7 @@ fn PopulationStepCard(
     registry_id: String,
     desired: Option<aos_hub_api::PopulationTargetSpec>,
     plan: Option<aos_hub_api::TopologyPlan>,
+    on_applied: Option<Callback<()>>,
 ) -> impl IntoView {
     let can_manage = client.allows("registry.configure");
     let pending = RwSignal::new(None::<PendingPlan>);
@@ -630,11 +710,34 @@ fn PopulationStepCard(
         pending.set(None);
         busy.set(true);
         spawn_local(async move {
+            let list_cache_id = cache_id.clone();
+            let existing = match client
+                .collect_pages::<_, aos_hub_api::ListPopulationTargetsResponse, _, _, _>(
+                    aos_hub_api::CACHE_INTEGRATION_SERVICE_LIST_POPULATION_TARGETS_PATH,
+                    move |page_token| aos_hub_api::ListPopulationTargetsRequest {
+                        cache_id: list_cache_id.clone(),
+                        page_size: 100,
+                        page_token,
+                    },
+                    |response| (response.targets, response.next_page_token),
+                )
+                .await
+            {
+                Ok(targets) => targets,
+                Err(failure) => {
+                    error.set(Some(failure.to_string()));
+                    busy.set(false);
+                    return;
+                }
+            };
+            let resolved_slug = resolve_registry_slug(&client, &registry_id).await;
+            let expected_resource_version =
+                find_existing_population_version(&existing, &registry_id, resolved_slug.as_deref());
             let request = aos_hub_api::PlanPopulationTargetRequest {
                 cache_id,
                 registry_id,
                 desired: Some(spec),
-                expected_resource_version: String::new(),
+                expected_resource_version,
                 idempotency_key: key.clone(),
             };
             let planned = client
@@ -672,6 +775,9 @@ fn PopulationStepCard(
                 Ok(_) => {
                     pending.set(None);
                     completed.set(true);
+                    if let Some(callback) = on_applied {
+                        callback.run(());
+                    }
                 }
                 Err(failure) => error.set(Some(failure.to_string())),
             }
@@ -684,17 +790,23 @@ fn PopulationStepCard(
         <div class="revision-card">
             <h3>"3. Proactive population"</h3>
             <PlanEffects plan=plan/>
-            {(has_step && can_manage).then(|| view! {
-                <div class="form-actions">
-                    <button
-                        class="secondary-button"
-                        type="button"
-                        disabled=move || busy.get() || completed.get()
-                        on:click=on_plan
-                    >
-                        {move || if completed.get() { "Population applied" } else { "Review population" }}
-                    </button>
-                </div>
+            {has_step.then(|| if can_manage {
+                view! {
+                    <div class="form-actions">
+                        <button
+                            class="secondary-button"
+                            type="button"
+                            disabled=move || busy.get() || completed.get()
+                            on:click=on_plan
+                        >
+                            {move || if completed.get() { "Population applied" } else { "Review population" }}
+                        </button>
+                    </div>
+                }.into_any()
+            } else {
+                view! {
+                    <p class="muted">"Read only: cache configuration permission (registry.configure) is required to apply population targets."</p>
+                }.into_any()
             })}
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
             {move || completed.get().then(|| view! {
@@ -727,31 +839,5 @@ fn PlanEffects(plan: Option<aos_hub_api::TopologyPlan>) -> impl IntoView {
         }
         .into_any(),
         None => view! { <p class="muted">"No change selected."</p> }.into_any(),
-    }
-}
-
-fn optional_u32(value: &str, label: &str) -> Result<Option<u32>, String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(None);
-    }
-    value
-        .parse::<u32>()
-        .ok()
-        .filter(|parsed| *parsed > 0)
-        .map(Some)
-        .ok_or_else(|| format!("{label} must be a positive integer"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn optional_counts_are_positive() {
-        assert_eq!(optional_u32("", "Count"), Ok(None));
-        assert_eq!(optional_u32("2", "Count"), Ok(Some(2)));
-        assert!(optional_u32("0", "Count").is_err());
-        assert!(optional_u32("many", "Count").is_err());
     }
 }

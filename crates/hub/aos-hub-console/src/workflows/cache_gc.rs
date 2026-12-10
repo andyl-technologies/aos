@@ -8,7 +8,12 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::cache_models::{
+    GcPolicyDraft, GcSweepGate, evaluate_gc_sweep_gate, gc_generation_status, gc_run_is_positive,
+    parse_gc_policy,
+};
+use crate::components::{CopyButton, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::formatting::{format_bytes, format_utc_timestamp};
 use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 
@@ -20,16 +25,21 @@ use super::cache_gc_safety::{GcPlanDetail, GcSafetyControls};
 pub(super) fn CacheGcWorkflow(client: ApiClient, cache_id: String) -> impl IntoView {
     let policy_client = client.clone();
     let policy_cache = cache_id.clone();
+    let retry_max_attempts = RwSignal::new(None::<u32>);
     let policy = LocalResource::new(move || {
         let client = policy_client.clone();
         let cache_id = policy_cache.clone();
         async move {
-            client
+            let result = client
                 .call::<_, aos_hub_api::GetCacheGcPolicyResponse>(
                     aos_hub_api::BINARY_CACHE_SERVICE_GET_CACHE_GC_POLICY_PATH,
                     &aos_hub_api::GetCacheGcPolicyRequest { cache_id },
                 )
-                .await
+                .await;
+            if let Ok(ref response) = result {
+                retry_max_attempts.set(response.policy.as_ref().map(|p| p.retry_max_attempts));
+            }
+            result
         }
     });
     let editor_client = client.clone();
@@ -54,7 +64,7 @@ pub(super) fn CacheGcWorkflow(client: ApiClient, cache_id: String) -> impl IntoV
             </Suspense>
             <GcRuns client=client.clone() cache_id=cache_id.clone()/>
             <details class="panel advanced-controls"><summary>"Inspect or recover deletion jobs"</summary>
-                <GcDeletionJobs client=client cache_id=cache_id/>
+                <GcDeletionJobs client=client cache_id=cache_id max_attempts=retry_max_attempts/>
             </details>
         </div>
     }
@@ -70,13 +80,7 @@ fn GcConfiguredControls(
     let generation = response.generation.unwrap_or_default();
     let generation_version = generation.resource_version.clone();
     let acknowledgement_required = generation.state == "first_sweep_required";
-    let generation_label = if acknowledgement_required {
-        "First sweep needs acknowledgement"
-    } else if generation.state == "enabled" {
-        "Sweeps enabled"
-    } else {
-        "Unknown GC state"
-    };
+    let (generation_label, generation_positive) = gc_generation_status(&generation.state);
     let exact_plan = RwSignal::new(None::<aos_hub_api::CacheGcPlan>);
 
     view! {
@@ -84,12 +88,28 @@ fn GcConfiguredControls(
         <section class="panel resource-panel">
             <div class="section-heading"><div><p class="section-kicker">"Current concurrency boundary"</p><h2>"GC generation"<HelpTooltip term="GC generation" summary="Every sweep and acknowledgement below is bound to this generation. Changing policy creates a new review boundary before deletion work can begin."/></h2></div></div>
             <div class="compact-list-row gc-generation-status">
-                <div><strong>"GC concurrency fence"</strong><code>{generation_version.clone()}</code></div>
-                <StatusBadge state=generation_label.to_string() positive=generation.state == "enabled"/>
+                <div>
+                    <strong>"GC concurrency fence"</strong>
+                    <code>{generation_version.clone()}</code>
+                    <span>{format!("epoch {}", generation.epoch)}</span>
+                </div>
+                <StatusBadge state=generation_label.to_string() positive=generation_positive/>
             </div>
         </section>
-        <GcPlanner client=client.clone() cache_id=cache_id.clone() version=generation_version.clone() exact_plan=exact_plan/>
-        <GcSafetyControls client=client cache_id=cache_id generation_version=generation_version exact_plan=exact_plan acknowledgement_required=acknowledgement_required/>
+        <GcPlanner
+            client=client.clone()
+            cache_id=cache_id.clone()
+            version=generation_version.clone()
+            exact_plan=exact_plan
+            acknowledgement_required=acknowledgement_required
+        />
+        <GcSafetyControls
+            client=client
+            cache_id=cache_id
+            generation_version=generation_version
+            exact_plan=exact_plan
+            acknowledgement_required=acknowledgement_required
+        />
     }
 }
 
@@ -146,17 +166,26 @@ fn GcPolicyEditor(
 
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
-        let desired = match parse_policy(
-            &grace.get_untracked(),
-            &max_bytes.get_untracked(),
-            &max_objects.get_untracked(),
-            &schedule.get_untracked(),
-            &concurrency.get_untracked(),
-            &retry_initial.get_untracked(),
-            &retry_max.get_untracked(),
-            &retry_attempts.get_untracked(),
-            &tombstone_retention.get_untracked(),
-        ) {
+        let grace_val = grace.get_untracked();
+        let max_bytes_val = max_bytes.get_untracked();
+        let max_objects_val = max_objects.get_untracked();
+        let schedule_val = schedule.get_untracked();
+        let concurrency_val = concurrency.get_untracked();
+        let retry_initial_val = retry_initial.get_untracked();
+        let retry_max_val = retry_max.get_untracked();
+        let retry_attempts_val = retry_attempts.get_untracked();
+        let tombstone_val = tombstone_retention.get_untracked();
+        let desired = match parse_gc_policy(&GcPolicyDraft {
+            grace: &grace_val,
+            max_bytes: &max_bytes_val,
+            max_objects: &max_objects_val,
+            schedule: &schedule_val,
+            concurrency: &concurrency_val,
+            retry_initial: &retry_initial_val,
+            retry_max: &retry_max_val,
+            retry_attempts: &retry_attempts_val,
+            tombstone: &tombstone_val,
+        }) {
             Ok(desired) => desired,
             Err(detail) => {
                 error.set(Some(detail));
@@ -241,22 +270,22 @@ fn GcPolicyEditor(
             <div class="resource-identity">
                 <div><span>"Unreferenced grace"</span><strong>{format!("{} seconds", summary.unreferenced_grace_seconds)}</strong></div>
                 <div><span>"Sweep interval"</span><strong>{if summary.schedule.is_empty() { "Manual only".to_string() } else { format!("{} seconds", summary.schedule) }}</strong></div>
-                <div><span>"Soft byte limit"</span><strong>{summary.soft_max_bytes.map(|value| format!("{value} bytes")).unwrap_or_else(|| "No limit".to_string())}</strong></div>
+                <div><span>"Soft byte limit"</span><strong>{summary.soft_max_bytes.map(format_bytes).unwrap_or_else(|| "No limit".to_string())}</strong></div>
                 <div><span>"Soft object limit"</span><strong>{summary.soft_max_objects.map(|value| value.to_string()).unwrap_or_else(|| "No limit".to_string())}</strong></div>
             </div>
             {if can_manage {
                 view! {
                     <details class="advanced-controls"><summary>"Edit garbage-collection policy"</summary>
                     <form class="editor-form" on:submit=on_plan>
-                        <label><span>"Unreferenced grace (seconds)"</span><input type="number" min="1" required prop:value=move || grace.get() on:input=move |event| grace.set(event_target_value(&event))/></label>
-                        <label><span>"Soft maximum bytes (optional)"</span><input type="number" min="1" prop:value=move || max_bytes.get() on:input=move |event| max_bytes.set(event_target_value(&event))/></label>
-                        <label><span>"Soft maximum objects (optional)"</span><input type="number" min="1" prop:value=move || max_objects.get() on:input=move |event| max_objects.set(event_target_value(&event))/></label>
+                        <label><span>"Unreferenced grace (seconds)"</span><input type="number" min="0" required prop:value=move || grace.get() on:input=move |event| grace.set(event_target_value(&event))/></label>
+                        <label><span>"Soft maximum bytes (optional)"</span><input type="number" min="0" prop:value=move || max_bytes.get() on:input=move |event| max_bytes.set(event_target_value(&event))/></label>
+                        <label><span>"Soft maximum objects (optional)"</span><input type="number" min="0" prop:value=move || max_objects.get() on:input=move |event| max_objects.set(event_target_value(&event))/></label>
                         <label><span>"Sweep interval (seconds)"</span><input type="number" min="1" prop:value=move || schedule.get() on:input=move |event| schedule.set(event_target_value(&event))/><small>"Leave empty to run sweeps manually."</small></label>
                         <label><span>"Deletion concurrency"</span><input type="number" min="1" required prop:value=move || concurrency.get() on:input=move |event| concurrency.set(event_target_value(&event))/></label>
                         <label><span>"Initial retry delay (seconds)"</span><input type="number" min="1" required prop:value=move || retry_initial.get() on:input=move |event| retry_initial.set(event_target_value(&event))/></label>
                         <label><span>"Maximum retry delay (seconds)"</span><input type="number" min="1" required prop:value=move || retry_max.get() on:input=move |event| retry_max.set(event_target_value(&event))/></label>
                         <label><span>"Maximum retry attempts"</span><input type="number" min="1" required prop:value=move || retry_attempts.get() on:input=move |event| retry_attempts.set(event_target_value(&event))/></label>
-                        <label><span>"Tombstone retention (seconds)"</span><input type="number" min="1" required prop:value=move || tombstone_retention.get() on:input=move |event| tombstone_retention.set(event_target_value(&event))/></label>
+                        <label><span>"Tombstone retention (seconds)"</span><input type="number" min="0" required prop:value=move || tombstone_retention.get() on:input=move |event| tombstone_retention.set(event_target_value(&event))/></label>
                         <div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review GC policy"</button></div>
                     </form>
                     {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
@@ -276,6 +305,7 @@ fn GcPlanner(
     cache_id: String,
     version: String,
     exact_plan: RwSignal<Option<aos_hub_api::CacheGcPlan>>,
+    acknowledgement_required: bool,
 ) -> impl IntoView {
     let can_plan = client.allows("cache.gc.plan");
     let can_execute = client.allows("cache.gc.execute");
@@ -323,7 +353,8 @@ fn GcPlanner(
                                 exact_plan.set(Some(plan));
                                 pending.set(Some(reviewed));
                             }
-                            None => error.set(Some("The Hub omitted the exact GC candidate plan".to_string())),
+                            None => error
+                                .set(Some("The Hub omitted the exact GC candidate plan".to_string())),
                         },
                         Err(failure) => error.set(Some(format!(
                             "The sweep was not enabled because its exact candidate plan could not be loaded: {failure}"
@@ -355,18 +386,22 @@ fn GcPlanner(
             busy.set(false);
         });
     });
+    let on_cancel = Callback::new(move |()| {
+        pending.set(None);
+        exact_plan.set(None);
+    });
     view! {
         <section class="panel resource-panel">
             <div class="section-heading">
                 <div>
                     <p class="section-kicker">"Immutable candidate snapshot"</p>
-                    <h2>"Plan a sweep"<HelpTooltip term="Plan a sweep" summary="Planning freezes root, object, topology, policy, and placement inventory versions before review."/></h2>
+                    <h2>"Plan a sweep"<HelpTooltip term="Plan a sweep" summary="Planning is a dry run that freezes root, object, topology, policy, and placement inventory versions before review. Nothing is deleted until a sweep is explicitly applied."/></h2>
                 </div>
             </div>
             <div class="compact-list-row"><span>"Bound GC resource version"</span><code>{version}</code></div>
             {if can_plan {
                 view! {
-                    <div class="form-actions"><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Create candidate plan"</button></div>
+                    <div class="form-actions"><button class="button" type="button" disabled=move || busy.get() on:click=on_plan>"Create candidate plan"</button></div>
                 }.into_any()
             } else {
                 view! {
@@ -375,17 +410,54 @@ fn GcPlanner(
             }}
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
             {move || exact_plan.get().map(|plan| view! { <GcPlanDetail plan=plan/> })}
-            {move || pending.get().map(|reviewed| {
-                if can_execute {
-                    view! {
-                        <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
-                    }.into_any()
-                } else {
-                    view! {
-                        <p class="muted">"Candidate plan created for inspection. GC execution permission (cache.gc.execute) is required to run this sweep."</p>
-                    }.into_any()
-                }
-            })}
+            {move || {
+                let reviewed = pending.get()?;
+                let loaded_plan = exact_plan.get()?;
+                Some(match evaluate_gc_sweep_gate(acknowledgement_required, &loaded_plan) {
+                    GcSweepGate::AcknowledgementRequired => view! {
+                        <div class="warning-list" role="status">
+                            <strong>"First-sweep acknowledgement required"</strong>
+                            <p>
+                                {if can_execute {
+                                    "Inspect the exact candidate manifest above, then complete \"Acknowledge the first sweep\" below to unlock destructive GC. A fresh candidate plan will be required after acknowledgement."
+                                } else {
+                                    "Inspect the exact candidate manifest above. An operator with GC execution permission (cache.gc.execute) must acknowledge the first sweep before destructive GC can run."
+                                }}
+                            </p>
+                        </div>
+                    }
+                    .into_any(),
+                    GcSweepGate::CoverageFailures(count) => view! {
+                        <div class="warning-list" role="status">
+                            <strong>{format!("Sweep blocked by {count} coverage failure(s)")}</strong>
+                            <p>"Resolve the required coverage failures listed above before creating and running a new sweep plan."</p>
+                        </div>
+                    }
+                    .into_any(),
+                    GcSweepGate::Ready => {
+                        if can_execute {
+                            view! {
+                                <div class="danger-subworkflow">
+                                    <p class="muted">"Destructive action: applying this plan tombstones the listed unretained objects and schedules physical placement deletions."</p>
+                                    <ReviewedPlanCard
+                                        plan=reviewed.plan
+                                        applying=busy.get()
+                                        on_apply=on_apply
+                                        on_cancel=on_cancel
+                                        action_label="Run destructive sweep"
+                                    />
+                                </div>
+                            }
+                            .into_any()
+                        } else {
+                            view! {
+                                <p class="muted">"Candidate plan created for inspection. GC execution permission (cache.gc.execute) is required to run this sweep."</p>
+                            }
+                            .into_any()
+                        }
+                    }
+                })
+            }}
         </section>
     }
 }
@@ -439,78 +511,31 @@ fn GcRuns(client: ApiClient, cache_id: String) -> impl IntoView {
 
 #[component]
 fn GcRunCard(run: aos_hub_api::CacheGcRun) -> impl IntoView {
+    let positive = gc_run_is_positive(&run.state);
+    let op_id = run.operation_id.clone();
+    let finished_at = run
+        .finished_at
+        .map(|ts| format_utc_timestamp(ts, "in progress"))
+        .unwrap_or_else(|| "in progress".to_string());
     view! {
         <article class="revision-card">
             <div class="compact-list-row">
-                <div><strong>{run.operation_id}</strong><code>{run.plan_id}</code></div>
-                <StatusBadge state=run.state.clone() positive=run.state == "completed"/>
+                <div>
+                    <strong>{op_id.clone()}</strong>
+                    <CopyButton value=op_id label="Copy ID" aria_label="Copy GC operation ID"/>
+                    <code>{run.plan_id}</code>
+                </div>
+                <StatusBadge state=run.state positive=positive/>
             </div>
             <div class="resource-identity">
                 <div><span>"Scanned"</span><strong>{run.scanned_objects}</strong></div>
                 <div><span>"Retained"</span><strong>{run.retained_objects}</strong></div>
                 <div><span>"Tombstoned"</span><strong>{run.tombstoned_objects}</strong></div>
-                <div><span>"Bytes reclaimed"</span><strong>{run.logical_bytes_reclaimed}</strong></div>
+                <div><span>"Logical bytes reclaimed"</span><strong>{format_bytes(run.logical_bytes_reclaimed)}</strong></div>
+                <div><span>"Started"</span><strong>{format_utc_timestamp(run.created_at, "unknown")}</strong></div>
+                <div><span>"Finished"</span><strong>{finished_at}</strong></div>
             </div>
             {(!run.error.is_empty()).then(|| view! { <InlineError detail=run.error/> })}
         </article>
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn parse_policy(
-    grace: &str,
-    max_bytes: &str,
-    max_objects: &str,
-    schedule: &str,
-    concurrency: &str,
-    retry_initial: &str,
-    retry_max: &str,
-    retry_attempts: &str,
-    tombstone: &str,
-) -> Result<aos_hub_api::CacheGcPolicy, String> {
-    if !schedule.trim().is_empty() {
-        positive_i64(schedule, "Sweep interval")?;
-    }
-    Ok(aos_hub_api::CacheGcPolicy {
-        unreferenced_grace_seconds: positive_i64(grace, "Grace")?,
-        soft_max_bytes: optional_u64(max_bytes, "Maximum bytes")?,
-        soft_max_objects: optional_u64(max_objects, "Maximum objects")?,
-        schedule: schedule.trim().to_string(),
-        deletion_concurrency: positive_u32(concurrency, "Deletion concurrency")?,
-        retry_initial_seconds: positive_i64(retry_initial, "Initial retry delay")?,
-        retry_max_seconds: positive_i64(retry_max, "Maximum retry delay")?,
-        retry_max_attempts: positive_u32(retry_attempts, "Retry attempts")?,
-        tombstone_retention_seconds: positive_i64(tombstone, "Tombstone retention")?,
-        policy_version: 0,
-        resource_version: String::new(),
-    })
-}
-fn positive_i64(value: &str, label: &str) -> Result<i64, String> {
-    value
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .filter(|value| *value > 0)
-        .ok_or_else(|| format!("{label} must be a positive integer"))
-}
-fn positive_u32(value: &str, label: &str) -> Result<u32, String> {
-    value
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|value| *value > 0)
-        .ok_or_else(|| format!("{label} must be a positive integer"))
-}
-fn optional_u64(value: &str, label: &str) -> Result<Option<u64>, String> {
-    if value.trim().is_empty() {
-        Ok(None)
-    } else {
-        value
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .filter(|value| *value > 0)
-            .map(Some)
-            .ok_or_else(|| format!("{label} must be a positive integer"))
     }
 }

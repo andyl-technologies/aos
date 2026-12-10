@@ -6,7 +6,8 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use crate::formatting::display_or;
+use crate::cache_models::object_signature_badge;
+use crate::formatting::{display_or, format_bytes, format_utc_timestamp};
 use crate::mutation::spawn_workflow_task as spawn_local;
 use futures::{channel::oneshot, future::AbortHandle};
 use leptos::ev::{Event, MouseEvent, SubmitEvent};
@@ -18,14 +19,20 @@ use crate::transport::ApiClient;
 
 pub(crate) mod direct;
 
+const SEARCH_PAGE_SIZE: u32 = 50;
+
 /// Renders cache search and exact object/closure inspection.
 #[component]
 pub(super) fn CacheObjects(client: ApiClient, cache_id: String) -> impl IntoView {
     let can_upload = client.allows("registry.configure");
+    let selected_hash = RwSignal::new(None::<String>);
+    let on_inspect = Callback::new(move |hash: String| {
+        selected_hash.set(Some(hash));
+    });
     view! {
         <div class="workflow-stack">
-            <ObjectSearch client=client.clone() cache_id=cache_id.clone()/>
-            <ObjectInspector client=client.clone() cache_id=cache_id.clone()/>
+            <ObjectSearch client=client.clone() cache_id=cache_id.clone() on_inspect=on_inspect/>
+            <ObjectInspector client=client.clone() cache_id=cache_id.clone() selected_hash=selected_hash/>
             {can_upload.then(|| view! {
                 <details class="panel editor-panel">
                     <summary>"Upload a cache object"</summary>
@@ -464,7 +471,11 @@ async fn upload_cache_file(
     // Positive legacy policy is rechecked for each actual captured upload token;
     // shared session refresh cannot switch this body path to a required actor.
     let client = client.for_legacy_upload();
-    let byte_size = file.size() as u64;
+    let raw_size = file.size();
+    if !raw_size.is_finite() || raw_size < 0.0 {
+        return Err("the selected file reported an invalid byte length".to_string());
+    }
+    let byte_size = raw_size as u64;
     let admission = client
         .call::<_, aos_hub_api::CreateCacheObjectUploadsResponse>(
             aos_hub_api::BINARY_CACHE_SERVICE_CREATE_CACHE_OBJECT_UPLOADS_PATH,
@@ -501,7 +512,14 @@ async fn upload_cache_file(
             bytes_uploaded: byte_size,
             bytes_total: byte_size,
         }));
-        return Ok(format!("Uploaded {byte_size} bytes"));
+        return Ok(format!("Uploaded {}", format_bytes(byte_size)));
+    }
+
+    if byte_size == 0 {
+        return Err(
+            "Zero-byte files cannot use legacy multipart upload; select a non-empty file or enable direct upload."
+                .to_string(),
+        );
     }
 
     upload_cache_file_multipart(client, cache_id, path, file, byte_size, progress).await
@@ -612,48 +630,107 @@ async fn upload_cache_parts(
 }
 
 #[component]
-fn ObjectSearch(client: ApiClient, cache_id: String) -> impl IntoView {
+fn ObjectSearch(
+    client: ApiClient,
+    cache_id: String,
+    on_inspect: Callback<String>,
+) -> impl IntoView {
     let query = RwSignal::new(String::new());
+    let active_query = RwSignal::new(String::new());
     let objects = RwSignal::new(None::<Vec<aos_hub_api::CacheObject>>);
+    let next_page_token = RwSignal::new(String::new());
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+
+    let submit_client = client.clone();
+    let submit_cache = cache_id.clone();
     let on_submit = move |event: SubmitEvent| {
         event.prevent_default();
-        let client = client.clone();
-        let cache_id = cache_id.clone();
-        let query = query.get_untracked().trim().to_string();
+        let client = submit_client.clone();
+        let cache_id = submit_cache.clone();
+        let search_query = query.get_untracked().trim().to_string();
+        active_query.set(search_query.clone());
         error.set(None);
         objects.set(None);
+        next_page_token.set(String::new());
         busy.set(true);
         spawn_local(async move {
             match client
-                .collect_pages::<_, aos_hub_api::SearchCacheResponse, _, _, _>(
+                .call::<_, aos_hub_api::SearchCacheResponse>(
                     aos_hub_api::BINARY_CACHE_SERVICE_SEARCH_CACHE_PATH,
-                    move |page_token| aos_hub_api::SearchCacheRequest {
-                        cache_id: cache_id.clone(),
-                        query: query.clone(),
-                        page_size: 100,
-                        page_token,
+                    &aos_hub_api::SearchCacheRequest {
+                        cache_id,
+                        query: search_query,
+                        page_size: SEARCH_PAGE_SIZE,
+                        page_token: String::new(),
                     },
-                    |response| (response.objects, response.next_page_token),
                 )
                 .await
             {
-                Ok(response) => objects.set(Some(response)),
+                Ok(response) => {
+                    next_page_token.set(response.next_page_token);
+                    objects.set(Some(response.objects));
+                }
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
         });
     };
 
+    let on_load_more = Callback::new(move |()| {
+        let token = next_page_token.get_untracked();
+        if token.is_empty() || busy.get_untracked() {
+            return;
+        }
+        let client = client.clone();
+        let cache_id = cache_id.clone();
+        let search_query = active_query.get_untracked();
+        error.set(None);
+        busy.set(true);
+        spawn_local(async move {
+            match client
+                .call::<_, aos_hub_api::SearchCacheResponse>(
+                    aos_hub_api::BINARY_CACHE_SERVICE_SEARCH_CACHE_PATH,
+                    &aos_hub_api::SearchCacheRequest {
+                        cache_id,
+                        query: search_query,
+                        page_size: SEARCH_PAGE_SIZE,
+                        page_token: token.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(response) => {
+                    if response.next_page_token == token {
+                        next_page_token.set(String::new());
+                        error.set(Some(
+                            "The Hub repeated a pagination cursor; stopped loading further pages."
+                                .to_string(),
+                        ));
+                    } else {
+                        next_page_token.set(response.next_page_token);
+                        objects.update(|existing| {
+                            existing
+                                .get_or_insert_with(Vec::new)
+                                .extend(response.objects);
+                        });
+                    }
+                }
+                Err(failure) => error.set(Some(failure.to_string())),
+            }
+            busy.set(false);
+        });
+    });
+
     view! {
         <section class="panel resource-panel">
             <div class="section-heading">
                 <div>
                     <p class="section-kicker">"Logical Nix content"</p>
-                    <h2>"Search objects"<HelpTooltip term="Search objects" summary="Search store hashes and names across the complete cache inventory."/></h2>
+                    <h2>"Search objects"<HelpTooltip term="Search objects" summary="Search store hashes and names across the cache inventory one page at a time."/></h2>
                 </div>
             </div>
+            <p class="muted">"Cache objects are immutable and cannot be deleted individually. Manage retention rules and run Garbage Collection to reclaim unreferenced objects."</p>
             <form class="editor-form" on:submit=on_submit>
                 <label>
                     <span>"Hash or store-name query"</span>
@@ -665,13 +742,28 @@ fn ObjectSearch(client: ApiClient, cache_id: String) -> impl IntoView {
             </form>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
             {move || objects.get().map(|objects| {
+                let has_more = !next_page_token.get().is_empty();
                 if objects.is_empty() {
                     view! { <p class="muted">"No matching cache objects."</p> }.into_any()
                 } else {
                     view! {
                         <div class="binding-list">
-                            {objects.into_iter().map(|object| view! { <CacheObjectCard object=object/> }).collect_view()}
+                            {objects.into_iter().map(|object| view! {
+                                <CacheObjectCard object=object on_inspect=on_inspect/>
+                            }).collect_view()}
                         </div>
+                        {has_more.then(|| view! {
+                            <div class="form-actions">
+                                <button
+                                    class="secondary-button"
+                                    type="button"
+                                    disabled=move || busy.get()
+                                    on:click=move |_| on_load_more.run(())
+                                >
+                                    {move || if busy.get() { "Loading…" } else { "Load more objects" }}
+                                </button>
+                            </div>
+                        })}
                     }
                     .into_any()
                 }
@@ -681,20 +773,44 @@ fn ObjectSearch(client: ApiClient, cache_id: String) -> impl IntoView {
 }
 
 #[component]
-fn CacheObjectCard(object: aos_hub_api::CacheObject) -> impl IntoView {
+fn CacheObjectCard(
+    object: aos_hub_api::CacheObject,
+    #[prop(optional)] on_inspect: Option<Callback<String>>,
+) -> impl IntoView {
+    let (sig_label, sig_positive) = object_signature_badge(&object.signature);
+    let inspect_hash = object.store_hash.clone();
+    let compression = display_or(&object.compression, "none");
     view! {
         <article class="revision-card">
             <div class="compact-list-row">
-                <div><strong>{object.store_name}</strong><HashValue value=object.store_hash/></div>
-                <StatusBadge state=object.compression.clone() positive=!object.signature.is_empty()/>
+                <div>
+                    <strong>{object.store_name}</strong>
+                    <HashValue value=object.store_hash/>
+                    <code>{compression}</code>
+                </div>
+                <div class="form-actions">
+                    <StatusBadge state=sig_label.to_string() positive=sig_positive/>
+                    {on_inspect.map(|callback| {
+                        let hash = inspect_hash.clone();
+                        view! {
+                            <button
+                                class="table-action"
+                                type="button"
+                                on:click=move |_| callback.run(hash.clone())
+                            >
+                                "Inspect closure"
+                            </button>
+                        }
+                    })}
+                </div>
             </div>
             <div class="resource-identity">
                 <div><span>"NAR hash"</span><HashValue value=object.nar_hash/></div>
-                <div><span>"NAR bytes"</span><strong>{object.nar_size}</strong></div>
+                <div><span>"NAR size"</span><strong>{format_bytes(object.nar_size)}</strong></div>
                 <div><span>"File hash"</span><HashValue value=object.file_hash/></div>
-                <div><span>"File bytes"</span><strong>{object.file_size}</strong></div>
+                <div><span>"File size"</span><strong>{format_bytes(object.file_size)}</strong></div>
                 <div><span>"References"</span><strong>{object.refs.len()}</strong></div>
-                <div><span>"Uploaded"</span><strong>{object.uploaded_at}</strong></div>
+                <div><span>"Uploaded"</span><strong>{format_utc_timestamp(object.uploaded_at, "unknown")}</strong></div>
             </div>
             <details>
                 <summary>"Integrity and derivation metadata"</summary>
@@ -711,15 +827,20 @@ fn CacheObjectCard(object: aos_hub_api::CacheObject) -> impl IntoView {
 }
 
 #[component]
-fn ObjectInspector(client: ApiClient, cache_id: String) -> impl IntoView {
+fn ObjectInspector(
+    client: ApiClient,
+    cache_id: String,
+    selected_hash: RwSignal<Option<String>>,
+) -> impl IntoView {
     let store_hash = RwSignal::new(String::new());
     let object = RwSignal::new(None::<aos_hub_api::CacheObject>);
+    let not_found = RwSignal::new(None::<String>);
     let closure = RwSignal::new(None::<aos_hub_api::CacheClosureResponse>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
-    let on_submit = move |event: SubmitEvent| {
-        event.prevent_default();
-        let hash = store_hash.get_untracked().trim().to_string();
+
+    let load_object = Callback::new(move |raw_hash: String| {
+        let hash = raw_hash.trim().to_string();
         if hash.is_empty() {
             error.set(Some("Store hash is required".to_string()));
             return;
@@ -727,6 +848,7 @@ fn ObjectInspector(client: ApiClient, cache_id: String) -> impl IntoView {
         let client = client.clone();
         let cache_id = cache_id.clone();
         error.set(None);
+        not_found.set(None);
         object.set(None);
         closure.set(None);
         busy.set(true);
@@ -741,7 +863,14 @@ fn ObjectInspector(client: ApiClient, cache_id: String) -> impl IntoView {
                 )
                 .await;
             match exact {
-                Ok(response) => object.set(response.object),
+                Ok(response) => match response.object {
+                    Some(found) => object.set(Some(found)),
+                    None => {
+                        not_found.set(Some(hash));
+                        busy.set(false);
+                        return;
+                    }
+                },
                 Err(failure) => {
                     error.set(Some(failure.to_string()));
                     busy.set(false);
@@ -763,6 +892,18 @@ fn ObjectInspector(client: ApiClient, cache_id: String) -> impl IntoView {
             }
             busy.set(false);
         });
+    });
+
+    Effect::new(move || {
+        if let Some(hash) = selected_hash.get() {
+            store_hash.set(hash.clone());
+            load_object.run(hash);
+        }
+    });
+
+    let on_submit = move |event: SubmitEvent| {
+        event.prevent_default();
+        load_object.run(store_hash.get_untracked());
     };
 
     view! {
@@ -773,6 +914,12 @@ fn ObjectInspector(client: ApiClient, cache_id: String) -> impl IntoView {
                 <button class="secondary-button" type="submit" disabled=move || busy.get()>"Load object and closure"</button>
             </form>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+            {move || not_found.get().map(|missing_hash| view! {
+                <div class="empty-state" role="status">
+                    <h3>"Object not found"</h3>
+                    <p>"No cache object with store hash "<code>{missing_hash}</code>" exists in this cache."</p>
+                </div>
+            })}
             {move || object.get().map(|object| view! { <CacheObjectCard object=object/> })}
             {move || closure.get().map(|closure| view! { <ClosureDetail closure=closure/> })}
         </section>
@@ -785,14 +932,14 @@ fn ClosureDetail(closure: aos_hub_api::CacheClosureResponse) -> impl IntoView {
     view! {
         <article class="revision-card">
             <div class="compact-list-row">
-                <strong>{format!("{} closure nodes · {} bytes", closure.nodes.len(), closure.total_size)}</strong>
+                <strong>{format!("{} closure nodes · {}", closure.nodes.len(), format_bytes(closure.total_size))}</strong>
                 <StatusBadge state=if missing == 0 { "complete" } else { "incomplete" }.to_string() positive=missing == 0/>
             </div>
             <div class="compact-list">
                 {closure.nodes.into_iter().map(|node| view! {
                     <div class="compact-list-row">
                         <div><strong>{node.store_name}</strong><HashValue value=node.store_hash/></div>
-                        <span>{format!("{} bytes · {} refs", node.file_size, node.refs.len())}</span>
+                        <span>{format!("{} · {} refs", format_bytes(node.file_size), node.refs.len())}</span>
                         <StatusBadge state=if node.present { "present" } else { "missing" }.to_string() positive=node.present/>
                     </div>
                 }).collect_view()}
