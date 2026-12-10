@@ -15,7 +15,7 @@ use anyhow::Result;
 use aos_hub_client::HubClient;
 
 pub use aos_registry_client::hub_auth::{
-    install_device_grant, list_profiles, logout, prepare_hub_access, prepare_registry_profile,
+    install_device_grant, list_profiles, prepare_hub_access, prepare_registry_profile,
     remove_profile, resolve_access, resolve_registry_access, show_profile, use_profile,
 };
 

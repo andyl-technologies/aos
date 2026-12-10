@@ -302,37 +302,21 @@ impl HttpBackend {
     }
 
     fn promote_to_hub(&self) {
-        self.transport.set_mode(HttpMode::Hub { multipart_v1: true });
+        self.transport
+            .set_mode(HttpMode::Hub { multipart_v1: true });
     }
 }
 
 #[async_trait]
 impl CacheBackend for HttpBackend {
-    #[cfg(unix)]
-    async fn direct_coordinator(
-        &self,
-        jobs: usize,
-        bytes_per_second: u64,
-    ) -> Result<Option<Arc<aos_hub_client::DirectUploadCoordinator>>> {
-        self.discover_direct(jobs, bytes_per_second).await
-    }
-
-    #[cfg(unix)]
-    async fn finish_direct_uploads(&self) -> Result<()> {
-        if let Some(Some(coordinator)) = self.direct.get() {
-            coordinator
-                .finish(std::time::Duration::from_secs(3600))
-                .await?;
-            eprintln!("Direct upload client: {}", coordinator.diagnostic_summary());
-        }
-        Ok(())
-    }
-
     async fn exists(&self, relative_path: &str) -> Result<bool> {
         generic::exists(&self.transport, relative_path).await
     }
 
-    async fn static_file_identity(&self, relative_path: &str) -> Result<Option<StaticFileIdentity>> {
+    async fn static_file_identity(
+        &self,
+        relative_path: &str,
+    ) -> Result<Option<StaticFileIdentity>> {
         generic::static_file_identity(&self.transport, relative_path).await
     }
 
@@ -553,6 +537,26 @@ impl CacheBackend for HttpBackend {
 
 #[async_trait]
 impl HubUploadCache for HttpBackend {
+    #[cfg(unix)]
+    async fn direct_coordinator(
+        &self,
+        jobs: usize,
+        bytes_per_second: u64,
+    ) -> Result<Option<Arc<aos_hub_client::DirectUploadCoordinator>>> {
+        self.discover_direct(jobs, bytes_per_second).await
+    }
+
+    #[cfg(unix)]
+    async fn finish_direct_uploads(&self) -> Result<()> {
+        if let Some(Some(coordinator)) = self.direct.get() {
+            coordinator
+                .finish(std::time::Duration::from_secs(3600))
+                .await?;
+            eprintln!("Direct upload client: {}", coordinator.diagnostic_summary());
+        }
+        Ok(())
+    }
+
     async fn create_object_upload(&self, path: &str, size: u64) -> Result<Option<String>> {
         if !self.has_auth {
             return Ok(None);
@@ -600,8 +604,7 @@ impl HubUploadCache for HttpBackend {
     }
 
     fn multipart_resume_namespace(&self) -> Option<String> {
-        matches!(self.current_mode(), HttpMode::Hub { .. })
-            .then(|| self.transport.base_url.clone())
+        matches!(self.current_mode(), HttpMode::Hub { .. }).then(|| self.transport.base_url.clone())
     }
 
     async fn initiate_multipart(

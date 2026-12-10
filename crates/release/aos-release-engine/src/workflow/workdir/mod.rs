@@ -60,19 +60,28 @@
 //! `production-stable`; `<phase>` is `staging`, `rollout-<ring>`, or
 //! `complete`.
 
-use std::fs::{self, File};
+mod discovery;
+mod io;
+mod phase;
+#[cfg(test)]
+mod tests;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
-use aos_release_format::canonical;
-use aos_release_format::digest::Sha256Digest;
 use aos_release_format::plan::{ReleasePlan, SurfaceRole};
 use aos_release_format::platform::Platform;
 use serde::{Deserialize, Serialize};
 
-use super::super::capture;
-use super::super::config::MaintainerConfig;
-use super::super::journal::Journal;
+use crate::capture;
+use crate::config::MaintainerConfig;
+use crate::journal::Journal;
+
+pub(super) use discovery::{DiscoveredRelease, ReleaseActivity, SelectionMode, discover_releases};
+pub(super) use io::{
+    digest_string, next_retired_path, rename_noreplace, write_new_file, write_new_json,
+};
+pub(super) use phase::{Phase, destination_slug};
 
 /// Exact schema identifier of the work-directory index.
 pub(super) const WORK_INDEX: &str = "aos.release.work-index/v1";
@@ -102,124 +111,6 @@ pub(super) struct ReleaseIndex {
     /// Work-relative path of the newest verified journal, once one exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) latest_journal: Option<String>,
-}
-
-/// A qualification hold point of one destination.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum Phase {
-    /// Observations over the staging surface before production publication.
-    Staging,
-    /// Fresh health observations before one rollout ring.
-    Rollout(u16),
-    /// Observations after the soak, before completion.
-    Complete,
-}
-
-impl Phase {
-    /// Parses a CLI `--phase` spelling (`staging`, `rollout-<ring>`, or `complete`).
-    ///
-    /// # Errors
-    /// Returns an error for an unknown hold-point spelling or a zero ring number.
-    pub(super) fn parse(value: &str) -> Result<Self> {
-        if value == "staging" {
-            return Ok(Self::Staging);
-        }
-        if value == "complete" {
-            return Ok(Self::Complete);
-        }
-        if let Some(ring_str) = value.strip_prefix("rollout-") {
-            let ring: u16 = ring_str
-                .parse()
-                .with_context(|| format!("invalid rollout ring in phase {value:?}"))?;
-            if ring == 0 {
-                bail!("rollout ring numbers are one-based (got {value:?})");
-            }
-            return Ok(Self::Rollout(ring));
-        }
-        bail!(
-            "unknown qualification phase {value:?}; expected staging, rollout-<ring>, or complete"
-        )
-    }
-
-    /// Returns the directory name of the phase below `qualification/<slug>/`.
-    pub(super) fn directory_name(self) -> String {
-        match self {
-            Self::Staging => "staging".to_owned(),
-            Self::Rollout(ring) => format!("rollout-{ring}"),
-            Self::Complete => "complete".to_owned(),
-        }
-    }
-
-    /// Returns the leaf command's `--phase` spelling.
-    pub(super) const fn leaf_phase(self) -> &'static str {
-        match self {
-            Self::Staging => "staging",
-            Self::Rollout(_) => "rollout",
-            Self::Complete => "complete",
-        }
-    }
-
-    /// Returns the library hold point.
-    pub(super) const fn qualification_phase(
-        self,
-    ) -> aos_release_format::qualification::QualificationPhase {
-        match self {
-            Self::Staging => aos_release_format::qualification::QualificationPhase::Staging,
-            Self::Rollout(_) => aos_release_format::qualification::QualificationPhase::Rollout,
-            Self::Complete => aos_release_format::qualification::QualificationPhase::Complete,
-        }
-    }
-}
-
-impl std::fmt::Display for Phase {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Staging => formatter.write_str("staging"),
-            Self::Rollout(ring) => write!(formatter, "rollout ring {ring}"),
-            Self::Complete => formatter.write_str("complete"),
-        }
-    }
-}
-
-/// Returns the directory-safe spelling of a destination name.
-///
-/// `production/stable` becomes `production-stable`. Destination names are
-/// `<role>/<channel>` and channels contain no `/`, so the mapping is
-/// injective over planned destinations.
-pub(super) fn destination_slug(destination: &str) -> String {
-    destination.replace('/', "-")
-}
-
-/// Implicit `--work` selection policy when `--work` is omitted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum SelectionMode {
-    /// Mutating operations require a single unambiguous active release.
-    ActiveOnly,
-    /// Read-only inspection selects the sole active release, or falls back to
-    /// the newest completed release when no active release exists.
-    ReadOnly,
-}
-
-/// Lifecycle classification of a discovered release work directory.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum ReleaseActivity {
-    /// Non-complete, non-failed release (or unreadable state treated conservatively as active).
-    Active(String),
-    /// Every planned destination has completed.
-    Completed,
-    /// Terminal failure recorded in the journal.
-    Failed,
-}
-
-/// One discovered release directory under `work_root`.
-#[derive(Clone, Debug)]
-pub(super) struct DiscoveredRelease {
-    /// Work directory root.
-    pub(super) work: WorkDir,
-    /// Parsed `release.toml` index.
-    pub(super) index: ReleaseIndex,
-    /// Active, completed, or failed classification.
-    pub(super) activity: ReleaseActivity,
 }
 
 /// One release work directory.
@@ -260,7 +151,7 @@ impl WorkDir {
     ) -> Result<Self> {
         let work = match explicit {
             Some(path) => Self::new(path)?,
-            None => select_implicit(&config.work_root, mode)?,
+            None => discovery::select_implicit(&config.work_root, mode)?,
         };
         if !work.index_path().exists() {
             bail!(
@@ -641,7 +532,7 @@ impl WorkDir {
             return Ok(());
         }
         index.latest_journal = Some(relative.clone());
-        replace_file(&self.index_path(), toml::to_string(&index)?.as_bytes())?;
+        io::replace_file(&self.index_path(), toml::to_string(&index)?.as_bytes())?;
         self.refresh_journal_link(&relative)
     }
 
@@ -730,377 +621,5 @@ impl WorkDir {
             }
         }
         Ok(Some((path, journal)))
-    }
-}
-
-/// Discovers every release directory under `work_root`, sorted newest first.
-///
-/// Missing `work_root` returns an empty list. Each release is classified as
-/// active, completed, or failed from its plan and newest journal.
-///
-/// # Errors
-/// Returns an error when `work_root` exists but cannot be read, or when a
-/// discovered `release.toml` is malformed.
-pub(super) fn discover_releases(work_root: &Path) -> Result<Vec<DiscoveredRelease>> {
-    let entries = match fs::read_dir(work_root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("reading work root {}", work_root.display()));
-        }
-    };
-    let mut releases = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        let work = WorkDir::new(&path)?;
-        if !work.index_path().is_file() {
-            continue;
-        }
-        let index = work
-            .read_index()
-            .with_context(|| format!("reading {}", work.index_path().display()))?;
-        let activity = classify_activity(&work);
-        releases.push(DiscoveredRelease {
-            work,
-            index,
-            activity,
-        });
-    }
-    releases.sort_by(|left, right| {
-        right
-            .index
-            .created_at
-            .cmp(&left.index.created_at)
-            .then_with(|| right.work.root().cmp(left.work.root()))
-    });
-    Ok(releases)
-}
-
-/// Classifies one release directory as active, completed, or failed.
-fn classify_activity(work: &WorkDir) -> ReleaseActivity {
-    let Ok(plan_bytes) = capture::control_file(&work.plan(), "release plan") else {
-        return ReleaseActivity::Active("unplanned".to_owned());
-    };
-    let Ok(plan) = canonical::from_slice::<ReleasePlan>(&plan_bytes, "release plan") else {
-        return ReleaseActivity::Active("unreadable plan".to_owned());
-    };
-    match work.latest_journal(&plan) {
-        Ok(Some((_, journal))) => {
-            if journal.summary.is_failed() {
-                ReleaseActivity::Failed
-            } else if journal.summary.is_complete(&plan) {
-                ReleaseActivity::Completed
-            } else {
-                ReleaseActivity::Active(journal.summary.global.to_string())
-            }
-        }
-        Ok(None) => ReleaseActivity::Active("planned".to_owned()),
-        Err(_) => ReleaseActivity::Active("journal error".to_owned()),
-    }
-}
-
-/// Selects a release implicitly when `--work` is omitted, failing closed if
-/// more than one active release exists.
-fn select_implicit(work_root: &Path, mode: SelectionMode) -> Result<WorkDir> {
-    let discovered = discover_releases(work_root)?;
-    let active: Vec<&DiscoveredRelease> = discovered
-        .iter()
-        .filter(|entry| matches!(entry.activity, ReleaseActivity::Active(_)))
-        .collect();
-
-    if active.len() > 1 {
-        let mut lines = vec![format!(
-            "multiple active releases exist under {}; pass --work <DIR> to choose one explicitly:",
-            work_root.display()
-        )];
-        for entry in &active {
-            let state = match &entry.activity {
-                ReleaseActivity::Active(label) => label.as_str(),
-                ReleaseActivity::Completed => "complete",
-                ReleaseActivity::Failed => "failed",
-            };
-            lines.push(format!(
-                "  - {} ({state}, created {}): --work {}",
-                entry.index.release_id,
-                entry.index.created_at,
-                entry.work.root().display()
-            ));
-        }
-        bail!("{}", lines.join("\n"));
-    }
-
-    if let Some(sole) = active.first() {
-        return Ok(sole.work.clone());
-    }
-
-    if mode == SelectionMode::ReadOnly
-        && let Some(completed) = discovered
-            .iter()
-            .find(|entry| entry.activity == ReleaseActivity::Completed)
-    {
-        return Ok(completed.work.clone());
-    }
-
-    if discovered.is_empty() {
-        bail!(
-            "no release under {}; run aos maintain release new or pass --work <DIR>",
-            work_root.display()
-        );
-    }
-    bail!(
-        "no active release under {} ({} completed/failed release(s) retained); \
-         run aos maintain release list, start a new release with aos maintain release new, \
-         or pass --work <DIR>",
-        work_root.display(),
-        discovered.len()
-    )
-}
-
-/// Returns the first free `<name>.retired-<n>` sibling path beside `path`.
-///
-/// # Errors
-/// Returns an error when `path` has no file name or parent, or all sequence
-/// numbers are exhausted.
-pub(super) fn next_retired_path(path: &Path) -> Result<PathBuf> {
-    let parent = parent_of(path);
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .with_context(|| format!("retire path {} has no UTF-8 name", path.display()))?;
-    (1..=u32::MAX)
-        .map(|attempt| parent.join(format!("{name}.retired-{attempt}")))
-        .find(|candidate| !candidate.exists())
-        .context("no free retired path name")
-}
-
-/// Returns the SHA-256 identity of exact bytes, as `sha256:<hex>`.
-pub(super) fn digest_string(bytes: &[u8]) -> String {
-    Sha256Digest::of_bytes(bytes).to_string()
-}
-
-/// Writes canonical JSON to a new file.
-///
-/// # Errors
-/// Returns an error when encoding fails or the file exists.
-pub(super) fn write_new_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    write_new_file(path, &canonical::to_vec(value)?)
-}
-
-/// Writes a new file through a synced temporary and a no-clobber rename.
-///
-/// # Errors
-/// Returns an error when `path` exists or any write, sync, or rename fails.
-pub(super) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = parent_of(path);
-    fs::create_dir_all(parent)?;
-    aos_fs::write_new(path, bytes, 0o600)
-        .with_context(|| format!("installing new file {}", path.display()))
-}
-
-/// Replaces a file through a synced temporary and an atomic rename.
-fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    aos_fs::write_atomic(path, bytes, aos_fs::AtomicWriteOptions::new())
-        .with_context(|| format!("replacing {}", path.display()))
-}
-
-/// Moves `from` to `to` without replacing an existing path.
-///
-/// # Errors
-/// Returns an error when `to` exists or the rename fails.
-pub(super) fn rename_noreplace(from: &Path, to: &Path) -> Result<()> {
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        from,
-        rustix::fs::CWD,
-        to,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
-    File::open(parent_of(to))?.sync_all()?;
-    Ok(())
-}
-
-fn parent_of(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn index(created_at: &str) -> ReleaseIndex {
-        ReleaseIndex {
-            schema_version: WORK_INDEX.to_owned(),
-            registry: "andyl/experimental".to_owned(),
-            version: "2026.9.0-dev.20260929.1".to_owned(),
-            release_id: "release-2026.9.0-dev.20260929.1".to_owned(),
-            config_digest: digest_string(b"config"),
-            created_at: created_at.to_owned(),
-            latest_journal: None,
-        }
-    }
-
-    #[test]
-    fn destination_slugs_replace_the_role_separator() {
-        assert_eq!(destination_slug("production/stable"), "production-stable");
-        assert_eq!(destination_slug("staging/edge"), "staging-edge");
-        assert_eq!(
-            destination_slug("production/stable-2026.3"),
-            "production-stable-2026.3"
-        );
-    }
-
-    #[test]
-    fn layout_paths_follow_the_documented_tree() -> Result<()> {
-        let work = WorkDir::new(Path::new("/work/release-1"))?;
-        assert_eq!(
-            work.publication_receipt("production/stable"),
-            PathBuf::from("/work/release-1/publish/production-stable/published/receipt.json")
-        );
-        assert_eq!(
-            work.phase("production/stable", Phase::Rollout(2)),
-            PathBuf::from("/work/release-1/qualification/production-stable/rollout-2")
-        );
-        assert_eq!(
-            work.ring_receipt("staging/edge", 1),
-            PathBuf::from("/work/release-1/channels/staging-edge/ring-1/channel-receipt.json")
-        );
-        assert_eq!(
-            work.completion_approval("production/stable", "evidence-1"),
-            PathBuf::from("/work/release-1/channels/production-stable/completion-evidence-1.json")
-        );
-        assert_eq!(
-            work.relative(&work.finalized_journal()),
-            "finalized/release-journal.jsonl"
-        );
-        assert_eq!(
-            work.relative(&work.tuf_metadata("production/candidate")),
-            "publish/production-candidate/tuf/metadata"
-        );
-        assert_eq!(
-            work.relative(&work.surface_overlay("staging/edge")),
-            "publish/staging-edge/timestamp/overlay"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn phase_parser_accepts_all_hold_points_and_rejects_invalid_spellings() -> Result<()> {
-        assert_eq!(Phase::parse("staging")?, Phase::Staging);
-        assert_eq!(Phase::parse("rollout-1")?, Phase::Rollout(1));
-        assert_eq!(Phase::parse("rollout-4")?, Phase::Rollout(4));
-        assert_eq!(Phase::parse("complete")?, Phase::Complete);
-        assert!(Phase::parse("rollout-0").is_err());
-        assert!(Phase::parse("rollout").is_err());
-        assert!(Phase::parse("unknown").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn implicit_selection_fails_closed_when_multiple_active_releases_exist() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let older = WorkDir::new(&root.path().join("release-older"))?;
-        let newer = WorkDir::new(&root.path().join("release-newer"))?;
-        fs::create_dir_all(older.root())?;
-        fs::create_dir_all(newer.root())?;
-        let mut older_index = index("2026-09-01T00:00:00Z");
-        older_index.release_id = "release-older".to_owned();
-        let mut newer_index = index("2026-09-02T00:00:00Z");
-        newer_index.release_id = "release-newer".to_owned();
-        older.create_index(&older_index)?;
-        newer.create_index(&newer_index)?;
-        assert!(newer.create_index(&index("2026-09-03T00:00:00Z")).is_err());
-        assert_eq!(newer.read_index()?, newer_index);
-
-        // Two active releases without --work must fail closed listing both workdirs.
-        for mode in [SelectionMode::ActiveOnly, SelectionMode::ReadOnly] {
-            let error = select_implicit(root.path(), mode)
-                .expect_err("multiple active releases must fail closed")
-                .to_string();
-            assert!(error.contains("release-older"), "{error}");
-            assert!(error.contains("release-newer"), "{error}");
-            assert!(error.contains("--work"), "{error}");
-        }
-
-        // Removing one leaves a single active release which selects cleanly.
-        fs::remove_dir_all(older.root())?;
-        assert_eq!(
-            select_implicit(root.path(), SelectionMode::ActiveOnly)?,
-            newer
-        );
-        assert_eq!(
-            select_implicit(root.path(), SelectionMode::ReadOnly)?,
-            newer
-        );
-
-        let journal = newer.build_journal();
-        newer.record_latest_journal(&journal)?;
-        assert_eq!(
-            newer.read_index()?.latest_journal.as_deref(),
-            Some("build/release-journal.jsonl")
-        );
-        assert!(newer.join(JOURNAL_LINK).symlink_metadata().is_ok());
-
-        // Once the only release becomes terminal (Failed), ActiveOnly and
-        // ReadOnly (which only falls back to Completed) both fail closed with
-        // guidance to pass --work or run list.
-        let plan = super::super::testing::sample_plan("release-newer")?;
-        let plan_bytes = canonical::to_vec(&plan)?;
-        write_new_file(&newer.plan(), &plan_bytes)?;
-        let plan_digest = Sha256Digest::of_bytes(&plan_bytes);
-        let planned = aos_release_format::state::JournalEntry {
-            schema_version: aos_release_format::RELEASE_JOURNAL_ENTRY.to_owned(),
-            sequence: 1,
-            previous_entry_digest: None,
-            plan_digest,
-            manifest_digest: None,
-            prior_state: None,
-            new_state: aos_release_format::state::ReleaseState::Planned,
-            destination: None,
-            operation_ids: Vec::new(),
-            attachments: Vec::new(),
-            recorded_at: "2026-09-02T00:00:00Z".to_owned(),
-        };
-        let failed = aos_release_format::state::JournalEntry {
-            schema_version: aos_release_format::RELEASE_JOURNAL_ENTRY.to_owned(),
-            sequence: 2,
-            previous_entry_digest: Some(planned.digest()?),
-            plan_digest,
-            manifest_digest: None,
-            prior_state: Some(aos_release_format::state::ReleaseState::Planned),
-            new_state: aos_release_format::state::ReleaseState::Failed,
-            destination: None,
-            operation_ids: vec!["abort".to_owned()],
-            attachments: Vec::new(),
-            recorded_at: "2026-09-02T00:05:00Z".to_owned(),
-        };
-        let mut lines = Vec::new();
-        for entry in [&planned, &failed] {
-            lines.extend_from_slice(&canonical::to_vec(entry)?);
-            lines.push(b'\n');
-        }
-        write_new_file(&newer.abort_journal(), &lines)?;
-        newer.record_latest_journal(&newer.abort_journal())?;
-
-        assert!(select_implicit(root.path(), SelectionMode::ActiveOnly).is_err());
-        assert!(select_implicit(root.path(), SelectionMode::ReadOnly).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn new_files_and_renames_never_replace() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let path = root.path().join("nested/file.json");
-        write_new_file(&path, b"first")?;
-        assert!(write_new_file(&path, b"second").is_err());
-        let moved = root.path().join("moved.json");
-        rename_noreplace(&path, &moved)?;
-        write_new_file(&path, b"third")?;
-        assert!(rename_noreplace(&path, &moved).is_err());
-        assert_eq!(fs::read(&moved)?, b"first");
-        Ok(())
     }
 }
