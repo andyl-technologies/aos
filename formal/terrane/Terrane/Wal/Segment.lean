@@ -1160,11 +1160,15 @@ structure MicroBatch where
   maxEntries : Nat
   /-- Byte-size flush threshold (`> 0`). -/
   maxBytes : Nat
+  /-- Deduplicated delta-pack count flush threshold (`> 0`). -/
+  maxDeltaPacks : Nat := Budget.standard.maxDeltaPacks
   deriving DecidableEq, Repr
 
-/-- Creates an empty micro-batch buffer with the given entry and byte thresholds. -/
-def MicroBatch.empty (maxEntries maxBytes : Nat) : MicroBatch :=
-  ⟨[], [], maxEntries, maxBytes⟩
+/-- Creates an empty micro-batch buffer with the given entry, byte, and
+delta-pack thresholds. -/
+def MicroBatch.empty (maxEntries maxBytes : Nat)
+    (maxDeltaPacks : Nat := Budget.standard.maxDeltaPacks) : MicroBatch :=
+  ⟨[], [], maxEntries, maxBytes, maxDeltaPacks⟩
 
 /-- Approximate encoded byte weight of one `WalEntry` for micro-batch flushing. -/
 def entryApproxBytes (e : WalEntry) : Nat :=
@@ -1182,10 +1186,13 @@ def MicroBatch.stageEntry (mb : MicroBatch) (entry : WalEntry)
     entries := mb.entries ++ [entry]
     deltaPacks := mb.deltaPacks ++ packs }
 
-/-- Whether the micro-batch has reached its entry count or byte-size threshold. -/
+/-- Whether the micro-batch has reached its entry count, byte-size, or
+deduplicated delta-pack count threshold. -/
 def MicroBatch.shouldFlush (mb : MicroBatch) : Bool :=
   !mb.entries.isEmpty &&
-    (decide (mb.maxEntries ≤ mb.entries.length) || decide (mb.maxBytes ≤ mb.bufferedBytes))
+    (decide (mb.maxEntries ≤ mb.entries.length) ||
+     decide (mb.maxBytes ≤ mb.bufferedBytes) ||
+     decide (mb.maxDeltaPacks ≤ (dedupDeltaPacks mb.deltaPacks).length))
 
 /-- Flushes a micro-batch into a SINGLE signed `Wal.Segment` at sequence `seq`
 chained to `prevWalHash`, with `segmentMerkleRoot := merkleRoot mb.entries` and
@@ -1212,6 +1219,55 @@ def MicroBatch.flushSegment (mb : MicroBatch) (sigScheme : Format.Commit.Scheme)
   }
   let sig := sigScheme.sign secret (segmentPreimage unsigned)
   { header := { unsigned with signature := sig }, entries := mb.entries }
+
+/-- Budget-checked micro-batch flush: rejects empty micro-batches and any
+segment that would violate `withinBudget budget seg`. -/
+def MicroBatch.flushSegmentChecked (budget : Budget) (mb : MicroBatch)
+    (sigScheme : Format.Commit.Scheme) (catalogId : Bytes) (domain : Domain)
+    (writerId : Bytes) (seq : Nat) (prevWalHash : Digest) (baseL1Epoch : Nat)
+    (token : Authz.Token) (secret : Bytes) (filterSummary : Bytes := []) :
+    Option Segment :=
+  if mb.entries.isEmpty then none
+  else
+    let seg := mb.flushSegment sigScheme catalogId domain writerId seq
+      prevWalHash baseL1Epoch token secret filterSummary
+    if withinBudget budget seg then some seg else none
+
+/-- Any segment emitted by `flushSegmentChecked` satisfies `withinBudget budget`. -/
+theorem flushSegmentChecked_withinBudget {budget : Budget} {mb : MicroBatch}
+    {sigScheme : Format.Commit.Scheme} {catalogId : Bytes} {domain : Domain}
+    {writerId : Bytes} {seq : Nat} {prevWalHash : Digest} {baseL1Epoch : Nat}
+    {token : Authz.Token} {secret : Bytes} {filterSummary : Bytes} {seg : Segment}
+    (h : mb.flushSegmentChecked budget sigScheme catalogId domain writerId seq
+      prevWalHash baseL1Epoch token secret filterSummary = some seg) :
+    withinBudget budget seg = true := by
+  unfold MicroBatch.flushSegmentChecked at h
+  split at h
+  · cases h
+  · dsimp only at h
+    split at h
+    · rename_i hBud; cases h; exact hBud
+    · cases h
+
+/-- Any segment emitted by `flushSegmentChecked` has at least one entry. -/
+theorem flushSegmentChecked_nonempty {budget : Budget} {mb : MicroBatch}
+    {sigScheme : Format.Commit.Scheme} {catalogId : Bytes} {domain : Domain}
+    {writerId : Bytes} {seq : Nat} {prevWalHash : Digest} {baseL1Epoch : Nat}
+    {token : Authz.Token} {secret : Bytes} {filterSummary : Bytes} {seg : Segment}
+    (h : mb.flushSegmentChecked budget sigScheme catalogId domain writerId seq
+      prevWalHash baseL1Epoch token secret filterSummary = some seg) :
+    seg.entries ≠ [] := by
+  unfold MicroBatch.flushSegmentChecked at h
+  split at h
+  · cases h
+  · rename_i hNe
+    dsimp only at h
+    split at h
+    · cases h
+      intro hEmpty
+      simp [MicroBatch.flushSegment] at hEmpty
+      simp [hEmpty] at hNe
+    · cases h
 
 /-- Flushing a micro-batch preserves EVERY staged entry in exact insertion order. -/
 theorem flushSegment_entries_exact (mb : MicroBatch) (sigScheme : Format.Commit.Scheme)

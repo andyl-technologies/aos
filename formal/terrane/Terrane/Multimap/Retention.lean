@@ -206,6 +206,11 @@ structure RetentionPolicy where
   variant `v` is referenced by a surviving dependent in `live` (e.g., a CAS
   blob pinned by a live ActionResult or an OCI blob pinned by a live tag). -/
   protectedByLive : List Variant → Variant → Bool
+  /-- Dependency-sweep rank per namespace: lower rank is swept first so that
+  evicting a referrer (e.g. rank `0` for `reapi-ac` or OCI tags/indexes)
+  immediately unprotects its dependencies (e.g. rank `1` for `reapi-cas` or
+  OCI manifests, rank `2` for OCI blobs) within the same compaction pass. -/
+  nsRank : Bytes → Nat := fun _ => 0
 
 /-- Default TTL-only retention policy matching `CatalogTiming.variantTtl`
 (with no byte quota and no cross-variant protection). -/
@@ -213,6 +218,7 @@ def ttlOnlyPolicy (variantTtl : Nat) : RetentionPolicy where
   byNs := fun _ => { ttl := some variantTtl, quotaBytes := none }
   sizeOf := fun _ => 0
   protectedByLive := fun _ _ => false
+  nsRank := fun _ => 0
 
 /-- Whether variant `v` has exceeded its namespace's idle TTL at server time
 `now`, accounting for `ns = "access"` LRU touches via `effectiveLastUsed`. -/
@@ -458,29 +464,136 @@ private theorem mem_distinctNamespaces {ns : Bytes} {vs : List Variant} :
         · exact .inl rfl
         · exact .inr ⟨v, hTl, rfl⟩
 
-/-- **Single Deterministic Compaction Retention Pass (`planCompactionRetention`):**
+/-- Strict ordering on namespaces by ascending `(pol.nsRank ns, ns)`. -/
+def nsRankLt (pol : RetentionPolicy) (a b : Bytes) : Bool :=
+  decide (pol.nsRank a < pol.nsRank b) ||
+    ((pol.nsRank a == pol.nsRank b) && decide (a < b))
+
+/-- Inserts a namespace into a list sorted ascending by `nsRankLt pol`. -/
+def insertNsByRank (pol : RetentionPolicy) (ns : Bytes) : List Bytes → List Bytes
+  | [] => [ns]
+  | hd :: tl =>
+    if nsRankLt pol ns hd then ns :: hd :: tl
+    else hd :: insertNsByRank pol ns tl
+
+/-- Sorts namespaces ascending by `(pol.nsRank ns, ns)` so lower-rank referrer
+namespaces are swept before higher-rank dependency namespaces. -/
+def sortNsByRank (pol : RetentionPolicy) : List Bytes → List Bytes
+  | [] => []
+  | ns :: rest => insertNsByRank pol ns (sortNsByRank pol rest)
+
+private theorem mem_insertNsByRank {pol : RetentionPolicy} {x ns : Bytes} {xs : List Bytes} :
+    x ∈ insertNsByRank pol ns xs ↔ x = ns ∨ x ∈ xs := by
+  induction xs with
+  | nil => simp [insertNsByRank]
+  | cons hd tl ih =>
+    unfold insertNsByRank
+    split
+    · simp
+    · simp only [List.mem_cons, ih]
+      constructor
+      · rintro (rfl | rfl | h); exact .inr (.inl rfl); exact .inl rfl; exact .inr (.inr h)
+      · rintro (rfl | rfl | h); exact .inr (.inl rfl); exact .inl rfl; exact .inr (.inr h)
+
+theorem mem_sortNsByRank {pol : RetentionPolicy} {x : Bytes} {xs : List Bytes} :
+    x ∈ sortNsByRank pol xs ↔ x ∈ xs := by
+  induction xs with
+  | nil => simp [sortNsByRank]
+  | cons ns rest ih => simp [sortNsByRank, mem_insertNsByRank, ih]
+
+/-- Sweeps a single namespace `ns` out of the current live set `live`:
+1. Evicts unprotected variants in `ns` whose idle TTL has expired against `live`.
+2. Runs `selectQuotaVictims` (true LRU) over unprotected post-TTL variants in `ns`
+   to enforce `(pol.byNs ns).quotaBytes`.
+Variants outside `ns` are untouched, while evicted referrers in `ns` are
+immediately removed from `live` so higher-rank dependency namespaces see the
+updated live set within the same compaction pass. -/
+def sweepNamespace (pol : RetentionPolicy) (touchMap : (Bytes × Bytes × Digest) → Nat)
+    (now : Nat) (live : List Variant) (ns : Bytes) : List Variant :=
+  let afterTtl := live.filter fun v =>
+    v.ns != ns || pol.protectedByLive live v || !ttlExpired pol touchMap now v
+  let victims := selectQuotaVictims pol touchMap ns (afterTtl.filter fun v => v.ns == ns) afterTtl
+  afterTtl.filter fun v => !victims.contains v
+
+/-- Sequentially sweeps namespaces in `nss`, threading the shrinking live set
+so evicting a lower-rank referrer immediately unprotects its dependencies. -/
+def sweepNamespaces (pol : RetentionPolicy) (touchMap : (Bytes × Bytes × Digest) → Nat)
+    (now : Nat) (live : List Variant) : List Bytes → List Variant
+  | [] => live
+  | ns :: rest => sweepNamespaces pol touchMap now (sweepNamespace pol touchMap now live ns) rest
+
+theorem sweepNamespace_subset (pol : RetentionPolicy) (touchMap : (Bytes × Bytes × Digest) → Nat)
+    (now : Nat) (live : List Variant) (ns : Bytes) {v : Variant}
+    (hv : v ∈ sweepNamespace pol touchMap now live ns) : v ∈ live := by
+  unfold sweepNamespace at hv
+  exact (List.mem_filter.mp (List.mem_filter.mp hv).1).1
+
+theorem sweepNamespace_nodup (pol : RetentionPolicy) (touchMap : (Bytes × Bytes × Digest) → Nat)
+    (now : Nat) {live : List Variant} (hNd : live.Nodup) (ns : Bytes) :
+    (sweepNamespace pol touchMap now live ns).Nodup := by
+  unfold sweepNamespace
+  exact (hNd.filter _).filter _
+
+theorem sweepNamespaces_subset (pol : RetentionPolicy) (touchMap : (Bytes × Bytes × Digest) → Nat)
+    (now : Nat) (nss : List Bytes) :
+    ∀ {live : List Variant} {v : Variant},
+      v ∈ sweepNamespaces pol touchMap now live nss → v ∈ live := by
+  induction nss with
+  | nil => intro _ _ hv; exact hv
+  | cons ns rest ih =>
+    intro live v hv
+    exact sweepNamespace_subset pol touchMap now live ns (ih hv)
+
+theorem sweepNamespaces_nodup (pol : RetentionPolicy) (touchMap : (Bytes × Bytes × Digest) → Nat)
+    (now : Nat) (nss : List Bytes) :
+    ∀ {live : List Variant}, live.Nodup → (sweepNamespaces pol touchMap now live nss).Nodup := by
+  induction nss with
+  | nil => intro _ hNd; exact hNd
+  | cons ns rest ih =>
+    intro live hNd
+    exact ih (sweepNamespace_nodup pol touchMap now hNd ns)
+
+theorem sweepNamespace_preserves_other_ns (pol : RetentionPolicy)
+    (touchMap : (Bytes × Bytes × Digest) → Nat) (now : Nat) (live : List Variant)
+    {ns : Bytes} {v : Variant} (hv : v ∈ live) (hNe : v.ns ≠ ns) :
+    v ∈ sweepNamespace pol touchMap now live ns := by
+  unfold sweepNamespace
+  have hAfter : v ∈ live.filter fun u =>
+      u.ns != ns || pol.protectedByLive live u || !ttlExpired pol touchMap now u :=
+    List.mem_filter.mpr ⟨hv, by simp [hNe]⟩
+  refine List.mem_filter.mpr ⟨hAfter, ?_⟩
+  simp only [Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not]
+  intro hVic
+  have hInNs := (selectQuotaVictims_subset_unprotected pol touchMap ns _ _ hVic).1
+  have hEq : v.ns = ns := beq_iff_eq.mp (List.mem_filter.mp hInNs).2
+  exact hNe hEq
+
+/-- **Single-Pass Dependency-Ranked Compaction Retention (`planCompactionRetention`):**
 1. Evicts EVERY recalled variant unconditionally (regardless of TTL, touches,
    or `protectedByLive`).
-2. Evicts unprotected variants whose `effectiveLastUsed + ttl ≤ now`.
-3. Within each namespace, runs `selectQuotaVictims` (true LRU over unprotected
-   survivors) to enforce `quotaBytes`.
-4. Prunes every `ns = "access"` touch record whose target variant did not
+2. Sorts all surviving namespaces ascending by `(pol.nsRank ns, ns)` and sweeps
+   them sequentially (`sweepNamespaces`), updating the live set after each
+   namespace's TTL + LRU quota pass so evicting a referrer immediately
+   unprotects its higher-rank dependencies within the same compaction pass.
+3. Prunes every `ns = "access"` touch record whose target variant did not
    survive into `survivingVariants`. -/
 def planCompactionRetention (pol : RetentionPolicy) (recalls : RecallSet)
     (touches : List AccessTouch) (now : Nat) (variants : List Variant) : RetentionPlan :=
   let touchMap := mergeTouches touches
   let notRecalled := variants.filter fun v => !isRecalled recalls v
-  let afterTtl := notRecalled.filter fun v =>
-    pol.protectedByLive notRecalled v || !ttlExpired pol touchMap now v
-  let nss := distinctNamespaces afterTtl
-  let quotaVictims := nss.flatMap fun ns =>
-    selectQuotaVictims pol touchMap ns (afterTtl.filter fun v => v.ns == ns) afterTtl
-  let survivors := afterTtl.filter fun v => !quotaVictims.contains v
+  let orderedNss := sortNsByRank pol (distinctNamespaces notRecalled)
+  let survivors := sweepNamespaces pol touchMap now notRecalled orderedNss
   let evicted := variants.filter fun v => !survivors.contains v
   let keptTouches := touches.filter fun t =>
     survivors.any fun v =>
       (v.ns == t.targetNs) && (v.key == t.targetKey) && (v.variantId == t.targetVariantId)
   ⟨survivors, evicted, keptTouches⟩
+
+/-- Monotonicity of a policy's `protectedByLive` predicate: adding live
+variants never removes protection from any variant. -/
+def ProtectedMonotone (pol : RetentionPolicy) : Prop :=
+  ∀ l1 l2 : List Variant, (∀ x ∈ l1, x ∈ l2) →
+    ∀ v, pol.protectedByLive l1 v = true → pol.protectedByLive l2 v = true
 
 /-! ## Core Retention Theorems -/
 
@@ -493,36 +606,64 @@ theorem retention_drops_all_recalled (pol : RetentionPolicy) (recalls : RecallSe
     v ∉ (planCompactionRetention pol recalls touches now variants).survivingVariants := by
   unfold planCompactionRetention
   intro hIn
-  simp only [List.mem_filter, Bool.not_eq_true'] at hIn
-  rw [hRec] at hIn
-  cases hIn.1.1.2
+  have hNotRec := sweepNamespaces_subset pol (mergeTouches touches) now _ hIn
+  have hCond := (List.mem_filter.mp hNotRec).2
+  simp [hRec] at hCond
+
+private theorem sweepNamespaces_preserves_protected (pol : RetentionPolicy)
+    (touchMap : (Bytes × Bytes × Digest) → Nat) (now : Nat)
+    (hMono : ProtectedMonotone pol) (nss : List Bytes) :
+    ∀ {live : List Variant} {v : Variant},
+      v ∈ live →
+      pol.protectedByLive (sweepNamespaces pol touchMap now live nss) v = true →
+      v ∈ sweepNamespaces pol touchMap now live nss := by
+  induction nss with
+  | nil => intro _ _ hv _; exact hv
+  | cons ns rest ih =>
+    intro live v hv hProtFinal
+    let nextLive := sweepNamespace pol touchMap now live ns
+    have hSubRest : ∀ x ∈ sweepNamespaces pol touchMap now nextLive rest, x ∈ nextLive :=
+      fun _ hx => sweepNamespaces_subset pol touchMap now rest hx
+    have hSubStep : ∀ x ∈ nextLive, x ∈ live :=
+      fun _ hx => sweepNamespace_subset pol touchMap now live ns hx
+    have hProtNext : pol.protectedByLive nextLive v = true :=
+      hMono _ _ hSubRest v hProtFinal
+    have hProtLive : pol.protectedByLive live v = true :=
+      hMono _ _ hSubStep v hProtNext
+    have hvNext : v ∈ nextLive := by
+      unfold nextLive sweepNamespace
+      let afterTtl := live.filter fun u =>
+        u.ns != ns || pol.protectedByLive live u || !ttlExpired pol touchMap now u
+      have hSubAfter : ∀ x ∈ nextLive, x ∈ afterTtl := by
+        intro x hx
+        unfold nextLive sweepNamespace at hx
+        exact (List.mem_filter.mp hx).1
+      have hProtAfter : pol.protectedByLive afterTtl v = true :=
+        hMono _ _ hSubAfter v hProtNext
+      have hvAfter : v ∈ afterTtl := List.mem_filter.mpr ⟨hv, by simp [hProtLive]⟩
+      refine List.mem_filter.mpr ⟨hvAfter, ?_⟩
+      simp only [Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not]
+      intro hVic
+      have hFalse := (selectQuotaVictims_subset_unprotected pol touchMap ns _ afterTtl hVic).2
+      rw [hProtAfter] at hFalse
+      cases hFalse
+    exact ih hvNext hProtFinal
 
 /-- **Protected Variants Never Evicted (`retention_preserves_protected`):**
-Any non-recalled variant `v ∈ variants` protected by surviving dependents
-(both in `notRecalled` and in the post-TTL live set `afterTtl`) ALWAYS survives
-`planCompactionRetention`! -/
+Under any monotone protection predicate (`ProtectedMonotone pol`), any
+non-recalled variant `v ∈ variants` protected by the FINAL surviving set
+`plan.survivingVariants` ALWAYS survives `planCompactionRetention`! -/
 theorem retention_preserves_protected (pol : RetentionPolicy) (recalls : RecallSet)
     (touches : List AccessTouch) (now : Nat) (variants : List Variant)
-    {v : Variant} (hv : v ∈ variants) (hNotRec : isRecalled recalls v = false) :
-    let touchMap := mergeTouches touches
-    let notRecalled := variants.filter fun u => !isRecalled recalls u
-    let afterTtl := notRecalled.filter fun u =>
-      pol.protectedByLive notRecalled u || !ttlExpired pol touchMap now u
-    pol.protectedByLive notRecalled v = true →
-    pol.protectedByLive afterTtl v = true →
+    (hMono : ProtectedMonotone pol)
+    {v : Variant} (hv : v ∈ variants) (hNotRec : isRecalled recalls v = false)
+    (hProt : pol.protectedByLive
+      (planCompactionRetention pol recalls touches now variants).survivingVariants v = true) :
     v ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants := by
-  intro touchMap notRecalled afterTtl hProt1 hProt2
-  have hvNotRec : v ∈ notRecalled := List.mem_filter.mpr ⟨hv, by simp [hNotRec]⟩
-  have hvAfterTtl : v ∈ afterTtl := List.mem_filter.mpr ⟨hvNotRec, by simp [hProt1]⟩
-  unfold planCompactionRetention
-  dsimp only
-  refine List.mem_filter.mpr ⟨hvAfterTtl, ?_⟩
-  simp only [Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not, List.mem_flatMap]
-  rintro ⟨ns, _, hVic⟩
-  have hFalse := (selectQuotaVictims_subset_unprotected pol touchMap ns
-    (afterTtl.filter fun u => u.ns == ns) afterTtl hVic).2
-  rw [hProt2] at hFalse
-  cases hFalse
+  unfold planCompactionRetention at hProt ⊢
+  dsimp only at hProt ⊢
+  exact sweepNamespaces_preserves_protected pol (mergeTouches touches) now hMono _
+    (List.mem_filter.mpr ⟨hv, by simp [hNotRec]⟩) hProt
 
 /-- **True LRU Eviction Order (`retention_lru_order`):**
 Within any namespace `ns`, among unprotected post-TTL candidates, NO strictly
@@ -580,48 +721,38 @@ private theorem totalBytes_le_of_subset_nodup (sizeOf : Variant → Nat) :
     simp only [totalBytes, totalBytes_append] at ih ⊢
     omega
 
-/-- **Quota Enforcement (`retention_respects_quota`):**
-For any deduplicated input `variants.Nodup` and any namespace `ns` with
-`(pol.byNs ns).quotaBytes = some quota`, whenever the protected variants in `ns`
-do not themselves exceed `quota`, the surviving variants in `ns` after
-`planCompactionRetention` satisfy `totalBytes pol.sizeOf (survivingInNs) ≤ quota`! -/
-theorem retention_respects_quota (pol : RetentionPolicy) (recalls : RecallSet)
-    (touches : List AccessTouch) (now : Nat) {variants : List Variant} (hNodup : variants.Nodup)
-    {ns : Bytes} {quota : Nat} (hQuota : (pol.byNs ns).quotaBytes = some quota) :
-    let touchMap := mergeTouches touches
-    let notRecalled := variants.filter fun u => !isRecalled recalls u
-    let afterTtl := notRecalled.filter fun u =>
-      pol.protectedByLive notRecalled u || !ttlExpired pol touchMap now u
-    let liveInNs := afterTtl.filter fun u => u.ns == ns
-    let prot := liveInNs.filter fun u => pol.protectedByLive afterTtl u
-    totalBytes pol.sizeOf prot ≤ quota →
-    totalBytes pol.sizeOf
-      ((planCompactionRetention pol recalls touches now variants).survivingVariants.filter
-        fun u => u.ns == ns) ≤ quota := by
-  intro touchMap notRecalled afterTtl liveInNs prot hProtLe
-  let unprot := liveInNs.filter fun u => !pol.protectedByLive afterTtl u
+private theorem sweepNamespace_respects_quota (pol : RetentionPolicy)
+    (touchMap : (Bytes × Bytes × Digest) → Nat) (now : Nat)
+    {live : List Variant} (hNd : live.Nodup) {ns : Bytes} {quota : Nat}
+    (hQuota : (pol.byNs ns).quotaBytes = some quota)
+    (hProtLe :
+      let afterTtl := live.filter fun v =>
+        v.ns != ns || pol.protectedByLive live v || !ttlExpired pol touchMap now v
+      let liveInNs := afterTtl.filter fun v => v.ns == ns
+      let prot := liveInNs.filter fun v => pol.protectedByLive afterTtl v
+      totalBytes pol.sizeOf prot ≤ quota) :
+    totalBytes pol.sizeOf ((sweepNamespace pol touchMap now live ns).filter fun u => u.ns == ns) ≤
+      quota := by
+  let afterTtl := live.filter fun v =>
+    v.ns != ns || pol.protectedByLive live v || !ttlExpired pol touchMap now v
+  let liveInNs := afterTtl.filter fun v => v.ns == ns
+  let prot := liveInNs.filter fun v => pol.protectedByLive afterTtl v
+  let unprot := liveInNs.filter fun v => !pol.protectedByLive afterTtl v
   let sorted := sortByLru touchMap unprot
   let splitRes := dropOldestUntilQuota pol.sizeOf quota (totalBytes pol.sizeOf prot) sorted
   have hQBound : totalBytes pol.sizeOf prot + totalBytes pol.sizeOf splitRes.2 ≤ quota :=
     dropOldestUntilQuota_respects_quota pol.sizeOf quota (totalBytes pol.sizeOf prot) hProtLe sorted
-  have hSurvNodup :
-      ((planCompactionRetention pol recalls touches now variants).survivingVariants.filter
-        fun u => u.ns == ns).Nodup := by
-    unfold planCompactionRetention
-    exact (((hNodup.filter _).filter _).filter _).filter _
-  have hSub : ∀ v ∈
-      ((planCompactionRetention pol recalls touches now variants).survivingVariants.filter
-        fun u => u.ns == ns), v ∈ prot ++ splitRes.2 := by
+  have hSurvNodup : ((sweepNamespace pol touchMap now live ns).filter fun u => u.ns == ns).Nodup :=
+    (sweepNamespace_nodup pol touchMap now hNd ns).filter _
+  have hSub : ∀ v ∈ ((sweepNamespace pol touchMap now live ns).filter fun u => u.ns == ns),
+      v ∈ prot ++ splitRes.2 := by
     intro v hv
-    obtain ⟨hvSurv, hVNsB⟩ := List.mem_filter.mp hv
-    have hVNs : v.ns = ns := beq_iff_eq.mp hVNsB
-    unfold planCompactionRetention at hvSurv
-    dsimp only at hvSurv
-    obtain ⟨hvAfter, hNotInVicB⟩ := List.mem_filter.mp hvSurv
-    have hNotInVic : v ∉ (distinctNamespaces afterTtl).flatMap fun ns' =>
-        selectQuotaVictims pol touchMap ns' (afterTtl.filter fun u => u.ns == ns') afterTtl := by
-      simpa only [Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not] using hNotInVicB
-    have hvLiveNs : v ∈ liveInNs := List.mem_filter.mpr ⟨hvAfter, by simp [hVNs]⟩
+    obtain ⟨hvStep, hVNsB⟩ := List.mem_filter.mp hv
+    unfold sweepNamespace at hvStep
+    obtain ⟨hvAfter, hNotVicB⟩ := List.mem_filter.mp hvStep
+    have hNotVic : v ∉ selectQuotaVictims pol touchMap ns liveInNs afterTtl := by
+      simpa only [Bool.not_eq_true', List.contains_eq_mem, decide_eq_false_iff_not] using hNotVicB
+    have hvLiveNs : v ∈ liveInNs := List.mem_filter.mpr ⟨hvAfter, hVNsB⟩
     by_cases hProt : pol.protectedByLive afterTtl v = true
     · exact List.mem_append_left _ (List.mem_filter.mpr ⟨hvLiveNs, hProt⟩)
     · have hProtF : pol.protectedByLive afterTtl v = false := Bool.eq_false_iff.mpr hProt
@@ -631,8 +762,7 @@ theorem retention_respects_quota (pol : RetentionPolicy) (recalls : RecallSet)
       rw [← hApp, List.mem_append] at hvSorted
       rcases hvSorted with hInEv | hInKept
       · exfalso
-        apply hNotInVic
-        refine List.mem_flatMap.mpr ⟨ns, mem_distinctNamespaces.mpr ⟨v, hvAfter, hVNs⟩, ?_⟩
+        apply hNotVic
         unfold selectQuotaVictims
         rw [hQuota]
         exact hInEv
@@ -640,6 +770,157 @@ theorem retention_respects_quota (pol : RetentionPolicy) (recalls : RecallSet)
   have hLe := totalBytes_le_of_subset_nodup pol.sizeOf hSurvNodup hSub
   rw [totalBytes_append] at hLe
   omega
+
+private theorem sweepNamespaces_respects_quota (pol : RetentionPolicy)
+    (touchMap : (Bytes × Bytes × Digest) → Nat) (now : Nat)
+    {ns : Bytes} {quota : Nat} (hQuota : (pol.byNs ns).quotaBytes = some quota)
+    (nss : List Bytes) :
+    ∀ {live : List Variant}, live.Nodup → ns ∈ nss →
+      (∀ sub : List Variant, sub.Nodup → (∀ x ∈ sub, x ∈ live) →
+        totalBytes pol.sizeOf ((sub.filter fun u => u.ns == ns).filter fun u =>
+          pol.protectedByLive sub u) ≤ quota) →
+      totalBytes pol.sizeOf ((sweepNamespaces pol touchMap now live nss).filter fun u => u.ns == ns) ≤
+        quota := by
+  induction nss with
+  | nil => intro _ _ hIn _; cases hIn
+  | cons hd tl ih =>
+    intro live hNd hIn hBound
+    rcases List.mem_cons.mp hIn with rfl | hInTl
+    · have hStepLe : totalBytes pol.sizeOf
+          ((sweepNamespace pol touchMap now live ns).filter fun u => u.ns == ns) ≤ quota := by
+        apply sweepNamespace_respects_quota pol touchMap now hNd hQuota
+        exact hBound _ (hNd.filter _) (fun _ hx => (List.mem_filter.mp hx).1)
+      have hFinalNd :
+          ((sweepNamespaces pol touchMap now (sweepNamespace pol touchMap now live ns) tl).filter
+            fun u => u.ns == ns).Nodup :=
+        (sweepNamespaces_nodup pol touchMap now tl (sweepNamespace_nodup pol touchMap now hNd ns)).filter _
+      have hSub : ∀ x ∈
+          ((sweepNamespaces pol touchMap now (sweepNamespace pol touchMap now live ns) tl).filter
+            fun u => u.ns == ns),
+          x ∈ ((sweepNamespace pol touchMap now live ns).filter fun u => u.ns == ns) := by
+        intro x hx
+        obtain ⟨hxFinal, hxNs⟩ := List.mem_filter.mp hx
+        exact List.mem_filter.mpr ⟨sweepNamespaces_subset pol touchMap now tl hxFinal, hxNs⟩
+      exact Nat.le_trans (totalBytes_le_of_subset_nodup pol.sizeOf hFinalNd hSub) hStepLe
+    · exact ih (sweepNamespace_nodup pol touchMap now hNd hd) hInTl
+        (fun sub hSubNd hSub => hBound sub hSubNd fun x hx =>
+          sweepNamespace_subset pol touchMap now live hd (hSub x hx))
+
+/-- **Quota Enforcement (`retention_respects_quota`):**
+For any deduplicated input `variants.Nodup`, any monotone protection policy,
+and any namespace `ns` with `(pol.byNs ns).quotaBytes = some quota`, whenever
+the initially protected variants in `ns` do not exceed `quota`, the surviving
+variants in `ns` after `planCompactionRetention` satisfy
+`totalBytes pol.sizeOf survivingInNs ≤ quota`! -/
+theorem retention_respects_quota (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) {variants : List Variant} (hNodup : variants.Nodup)
+    (hMono : ProtectedMonotone pol)
+    {ns : Bytes} {quota : Nat} (hQuota : (pol.byNs ns).quotaBytes = some quota) :
+    let notRecalled := variants.filter fun u => !isRecalled recalls u
+    let initProt := (notRecalled.filter fun u => u.ns == ns).filter fun u =>
+      pol.protectedByLive notRecalled u
+    totalBytes pol.sizeOf initProt ≤ quota →
+    totalBytes pol.sizeOf
+      ((planCompactionRetention pol recalls touches now variants).survivingVariants.filter
+        fun u => u.ns == ns) ≤ quota := by
+  intro notRecalled initProt hProtLe
+  unfold planCompactionRetention
+  dsimp only
+  let orderedNss := sortNsByRank pol (distinctNamespaces notRecalled)
+  by_cases hNsIn : ns ∈ orderedNss
+  · apply sweepNamespaces_respects_quota pol (mergeTouches touches) now hQuota orderedNss
+      (hNodup.filter _) hNsIn
+    intro sub hSubNd hSub
+    have hProtSub : ∀ x ∈ ((sub.filter fun u => u.ns == ns).filter fun u =>
+        pol.protectedByLive sub u), x ∈ initProt := by
+      intro x hx
+      obtain ⟨hxNs, hxProt⟩ := List.mem_filter.mp hx
+      obtain ⟨hxInSub, hEqNs⟩ := List.mem_filter.mp hxNs
+      exact List.mem_filter.mpr
+        ⟨List.mem_filter.mpr ⟨hSub x hxInSub, hEqNs⟩, hMono sub notRecalled hSub x hxProt⟩
+    exact Nat.le_trans (totalBytes_le_of_subset_nodup pol.sizeOf ((hSubNd.filter _).filter _) hProtSub)
+      hProtLe
+  · have hEmpty : ((sweepNamespaces pol (mergeTouches touches) now notRecalled orderedNss).filter
+        fun u => u.ns == ns) = [] := by
+      cases hList : (sweepNamespaces pol (mergeTouches touches) now notRecalled orderedNss).filter
+          fun u => u.ns == ns with
+      | nil => rfl
+      | cons hd tl =>
+        exfalso
+        have hMem : hd ∈ (sweepNamespaces pol (mergeTouches touches) now notRecalled orderedNss).filter
+            fun u => u.ns == ns := by rw [hList]; exact List.mem_cons_self
+        obtain ⟨hInSurv, hEqNs⟩ := List.mem_filter.mp hMem
+        have hInNotRec := sweepNamespaces_subset pol (mergeTouches touches) now orderedNss hInSurv
+        apply hNsIn
+        exact mem_sortNsByRank.mpr (mem_distinctNamespaces.mpr ⟨hd, hInNotRec, beq_iff_eq.mp hEqNs⟩)
+    rw [hEmpty]
+    simp [totalBytes]
+
+/-- Exact characterization of `planCompactionRetention` under `ttlOnlyPolicy`:
+a variant `v ∈ variants` survives iff it is not recalled and its idle TTL has
+not expired. -/
+theorem planCompactionRetention_ttlOnly_mem (variantTtl : Nat) (recalls : RecallSet)
+    (now : Nat) {variants : List Variant} {v : Variant} (hv : v ∈ variants) :
+    v ∈ (planCompactionRetention (ttlOnlyPolicy variantTtl) recalls [] now variants).survivingVariants ↔
+      isRecalled recalls v = false ∧ ¬(v.attestedAt + variantTtl ≤ now) := by
+  have hTtl : ∀ u, ttlExpired (ttlOnlyPolicy variantTtl) (mergeTouches []) now u =
+      decide (u.attestedAt + variantTtl ≤ now) := fun u => by
+    simp [ttlExpired, ttlOnlyPolicy, effectiveLastUsed, mergeTouches]
+  have hSweep : ∀ (nss : List Bytes) (live : List Variant),
+      (v ∈ sweepNamespaces (ttlOnlyPolicy variantTtl) (mergeTouches []) now live nss) ↔
+      (v ∈ live ∧ (v.ns ∈ nss → ¬(v.attestedAt + variantTtl ≤ now))) := by
+    intro nss
+    induction nss with
+    | nil => intro live; simp [sweepNamespaces]
+    | cons ns rest ih =>
+      intro live
+      rw [sweepNamespaces, ih]
+      have hStep : v ∈ sweepNamespace (ttlOnlyPolicy variantTtl) (mergeTouches []) now live ns ↔
+          v ∈ live ∧ (v.ns = ns → ¬(v.attestedAt + variantTtl ≤ now)) := by
+        unfold sweepNamespace
+        dsimp only
+        have hVic : selectQuotaVictims (ttlOnlyPolicy variantTtl) (mergeTouches []) ns
+            ((live.filter fun u =>
+              u.ns != ns || (ttlOnlyPolicy variantTtl).protectedByLive live u ||
+                !ttlExpired (ttlOnlyPolicy variantTtl) (mergeTouches []) now u).filter fun u => u.ns == ns)
+            (live.filter fun u =>
+              u.ns != ns || (ttlOnlyPolicy variantTtl).protectedByLive live u ||
+                !ttlExpired (ttlOnlyPolicy variantTtl) (mergeTouches []) now u) = [] := by
+          simp [selectQuotaVictims, ttlOnlyPolicy]
+        rw [hVic]
+        simp only [List.mem_filter, List.contains_nil, Bool.not_false, and_true,
+          Bool.or_eq_true, Bool.not_eq_true', bne_iff_ne, hTtl v, decide_eq_false_iff_not]
+        have hProtF : (ttlOnlyPolicy variantTtl).protectedByLive live v = false := rfl
+        rw [hProtF]
+        simp only [Bool.false_eq_true, or_false]
+        constructor
+        · rintro ⟨hIn, hNe | hNotExp⟩
+          · exact ⟨hIn, fun hEq => absurd hEq hNe⟩
+          · exact ⟨hIn, fun _ => hNotExp⟩
+        · rintro ⟨hIn, hImp⟩
+          by_cases hEq : v.ns = ns
+          · exact ⟨hIn, .inr (hImp hEq)⟩
+          · exact ⟨hIn, .inl hEq⟩
+      rw [hStep]
+      constructor
+      · rintro ⟨⟨hIn, hHd⟩, hTl⟩
+        refine ⟨hIn, fun hMem => ?_⟩
+        rcases List.mem_cons.mp hMem with rfl | hR
+        · exact hHd rfl
+        · exact hTl hR
+      · rintro ⟨hIn, hAll⟩
+        exact ⟨⟨hIn, fun hEq => hAll (hEq ▸ List.mem_cons_self)⟩,
+          fun hR => hAll (List.mem_cons_of_mem _ hR)⟩
+  unfold planCompactionRetention
+  dsimp only
+  rw [hSweep]
+  constructor
+  · rintro ⟨hNotRec, hExp⟩
+    obtain ⟨_, hRecF⟩ := List.mem_filter.mp hNotRec
+    simp only [Bool.not_eq_true'] at hRecF
+    refine ⟨hRecF, hExp (mem_sortNsByRank.mpr (mem_distinctNamespaces.mpr ⟨v, hNotRec, rfl⟩))⟩
+  · rintro ⟨hRecF, hNotExp⟩
+    exact ⟨List.mem_filter.mpr ⟨hv, by simp [hRecF]⟩, fun _ => hNotExp⟩
 
 /-- **Orphan Touch Pruning (`retention_prunes_orphan_touches`):**
 Every `ns = "access"` touch surviving `planCompactionRetention` references an

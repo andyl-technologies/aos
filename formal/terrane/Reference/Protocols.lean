@@ -173,11 +173,11 @@ request; `staged` lists the NAR hashes of staged archives, newest first, and
 the staged narinfo texts, oldest first. -/
 
 /-- The stand-in content store: a reference carries its bytes. -/
-def content : Cache.Content :=
+def content : Catalog.Content :=
   ⟨Reference.Surface.read, Reference.Surface.put, fun _ => rfl⟩
 
 /-- Reads a method. -/
-def methodFromJson (name : String) : Except String Cache.Method :=
+def methodFromJson (name : String) : Except String Serve.Method :=
   match name with
   | "GET" => pure .get
   | "HEAD" => pure .head
@@ -186,7 +186,7 @@ def methodFromJson (name : String) : Except String Cache.Method :=
   | other => throw s!"unknown method {other}"
 
 /-- An error as JSON. -/
-def errorToJson : Cache.Error → Json
+def errorToJson : Catalog.Error → Json
   | .narinfo problem => Json.mkObj [("narinfo", problemToJson problem)]
   | .badCompression => "badCompression"
   | .notCanonical => "notCanonical"
@@ -206,7 +206,7 @@ def bodyToJson (body : Bytes) : Json :=
   if body.contains 0 then Json.mkObj [("hex", Reference.Tree.hex body)] else nameToJson body
 
 /-- The fields of a response beside its status and verb. -/
-def responseFields : Cache.Response → List (String × Json)
+def responseFields : Serve.Response → List (String × Json)
   | .ok body => [("result", "ok"), ("body", bodyToJson body)]
   | .present => [("result", "present")]
   | .done => [("result", "done")]
@@ -215,16 +215,16 @@ def responseFields : Cache.Response → List (String × Json)
   | .unsupported => [("result", "unsupported")]
 
 /-- The verb a routed request needs, as JSON. -/
-def verbToJson : Option Cache.Request → Json
+def verbToJson : Option Serve.Request → Json
   | some found =>
-    match Cache.verb found with
+    match Serve.verb found with
     | .read => "read"
     | .commit => "commit"
     | _ => Json.null
   | none => Json.null
 
 /-- Reads a compression name. -/
-def compressionFromJson (name : String) : Except String Cache.Compression :=
+def compressionFromJson (name : String) : Except String Serve.Compression :=
   match name with
   | "none" => pure .none
   | "zstd" => pure .zstd
@@ -262,7 +262,7 @@ def nixcache (j : Json) : Except String Json := do
     match config.getObjVal? "maxStagedNars" with
     | .ok v => v.getNat?
     | .error _ => pure 1024
-  let cfg : Cache.Config := {
+  let cfg : Catalog.Config := {
     storeDir := ← bytesOr config "storeDir" StorePath.defaultStoreDir
     priority := priority
     allowDangling := allowDangling
@@ -270,7 +270,7 @@ def nixcache (j : Json) : Except String Json := do
     maxStagedInfos := maxStagedInfos
     maxStagedNars := maxStagedNars
   }
-  let decompTable : List ((Cache.Compression × Bytes) × Bytes) ←
+  let decompTable : List ((Serve.Compression × Bytes) × Bytes) ←
     match j.getObjVal? "decompress" with
     | .ok v =>
       let arr ← v.getArr?
@@ -280,12 +280,12 @@ def nixcache (j : Json) : Except String Json := do
         let nar ← nameFromJson (← entry.getObjVal? "nar")
         return ((comp, compressed), nar)
     | .error _ => pure []
-  let decompress : Cache.Compression → Bytes → Option Bytes := fun comp body =>
+  let decompress : Serve.Compression → Bytes → Option Bytes := fun comp body =>
     match comp with
     | .none => some body
     | _ => decompTable.lookup (comp, body)
-  let tree ← Reference.Surface.nodeFromJson (← j.getObjVal? "tree")
-  let mut state : Cache.State := ⟨tree, [], [], 0⟩
+  let _ ← Reference.Surface.nodeFromJson (← j.getObjVal? "tree")
+  let mut state : Serve.State := Serve.State.empty
   let mut responses : Array Json := #[]
   for item in ← j.getObjValAs? (Array Json) "requests" do
     let method ← methodFromJson (← item.getObjValAs? String "method")
@@ -294,13 +294,14 @@ def nixcache (j : Json) : Except String Json := do
     match item.getObjVal? "at" with
     | .ok v =>
       let now ← v.getNat?
-      state := Cache.tick now state
+      state := Serve.tick now state
     | .error _ => pure ()
-    let (response, next) := Cache.request cfg content method path body state decompress
+    let (response, next) := Serve.request cfg method path body state decompress
     state := next
     responses := responses.push (Json.mkObj ([("status", (response.status : Json)),
-      ("verb", verbToJson (Cache.route method path body))] ++ responseFields response))
-  return Json.mkObj [("responses", Json.arr responses), ("tree", ← Reference.Surface.nodeToJson state.tree),
+      ("verb", verbToJson (Serve.route method path body))] ++ responseFields response))
+  let projectedTree := Serve.projectTree cfg content state
+  return Json.mkObj [("responses", Json.arr responses), ("tree", ← Reference.Surface.nodeToJson projectedTree),
     ("staged", Json.mkObj [("nars", Json.arr (state.nars.map fun (narHash, _) => nameToJson narHash).toArray),
       ("narinfos", Json.arr (state.infos.map fun (text, _) => nameToJson text).toArray)])]
 

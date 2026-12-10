@@ -1635,6 +1635,9 @@ def authorizedPrefixScan (hash : Hash) (env : RouterEnv)
     none
   else if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     none
+  else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys
+        env.catalogId env.domain sel.freshness sel.localFloorSeq env.now snap ts then
+    none
   else if !manifest.wellFormed ||
           manifest.catalogId != env.catalogId ||
           manifest.domain != env.domain ||
@@ -1657,12 +1660,12 @@ def authorizedPrefixScan (hash : Hash) (env : RouterEnv)
       let variants := overlaid.map (variantOfRecord env policies localLabels endorsements closureOf)
       some (selectPrefix env snap ts variants sel ns keyPrefix)
 
-/-- **Authorized Prefix-Scan Authorization & Binding Soundness:**
+/-- **Authorized Prefix-Scan Authorization, Freshness & Binding Soundness:**
 Whenever `authorizedPrefixScan` returns `some rows`, the token is wire-valid,
 `Authz.authorize` holds for `(env.domain, some ["catalog", ns], .read)`,
-`selectorAdmittedByToken` and `freshnessPolicyAllowed` hold, the manifest and
-snapshot match `env.catalogId`/`env.domain`/`l1`, and `pulledByWriter` has
-distinct writer IDs! -/
+`selectorAdmittedByToken`, `freshnessPolicyAllowed`, and `checkFreshness` hold,
+the manifest and snapshot match `env.catalogId`/`env.domain`/`l1`, and
+`pulledByWriter` has distinct writer IDs! -/
 theorem authorizedPrefixScan_authz_sound {hash : Hash} {env : RouterEnv}
     {token : Authz.Token} {possession : Authz.Signature}
     {manifest : Multimap.Manifest} {l1 : Multimap.Multimap} {budget : Wal.Budget}
@@ -1681,6 +1684,8 @@ theorem authorizedPrefixScan_authz_sound {hash : Hash} {env : RouterEnv}
         ⟨env.domain, some (catalogRefPath ns), .read⟩ possession = true ∧
       selectorAdmittedByToken token sel = true ∧
       freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
+      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys
+        env.catalogId env.domain sel.freshness sel.localFloorSeq env.now snap ts = true ∧
       manifest.wellFormed = true ∧
       manifest.catalogId = env.catalogId ∧
       manifest.domain = env.domain ∧
@@ -1707,26 +1712,57 @@ theorem authorizedPrefixScan_authz_sound {hash : Hash} {env : RouterEnv}
         · rename_i hPol
           split at ok
           · cases ok
-          · rename_i hBind
-            cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-                budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
-            | none => rw [hWal] at ok; cases ok
-            | some l0Entries =>
-              have hDistinct : (pulledByWriter.map Prod.fst).Nodup := by
-                unfold collectValidatedWalEntries at hWal
-                split at hWal
-                · cases hWal
-                · rename_i hWd
-                  simp only [Bool.not_eq_true', Bool.not_eq_false] at hWd
-                  exact (writersDistinct_iff_nodup pulledByWriter).mp hWd
-              simp only [Bool.not_eq_true', Bool.or_eq_true, bne_iff_ne, not_or,
-                Bool.not_eq_false, Decidable.not_not] at hTok hAuth hAdm hPol hBind
-              exact ⟨hTok.1.1, hTok.1.2, hTok.2, hAuth, hAdm, hPol,
-                hBind.1.1.1.1.1.1.1.1.1.1.1, hBind.1.1.1.1.1.1.1.1.1.1.2,
-                hBind.1.1.1.1.1.1.1.1.1.2, hBind.1.1.1.1.1.1.1.1.2,
-                hBind.1.1.1.1.1.1.1.2, hBind.1.1.1.1.1.1.2,
-                hBind.1.1.1.1.1.2, hBind.1.1.1.1.2,
-                hBind.1.1.1.2, hBind.1.1.2, hDistinct⟩
+          · rename_i hFresh
+            split at ok
+            · cases ok
+            · rename_i hBind
+              cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
+                  budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+              | none => rw [hWal] at ok; cases ok
+              | some l0Entries =>
+                have hDistinct : (pulledByWriter.map Prod.fst).Nodup := by
+                  unfold collectValidatedWalEntries at hWal
+                  split at hWal
+                  · cases hWal
+                  · rename_i hWd
+                    simp only [Bool.not_eq_true', Bool.not_eq_false] at hWd
+                    exact (writersDistinct_iff_nodup pulledByWriter).mp hWd
+                simp only [Bool.not_eq_true', Bool.or_eq_true, bne_iff_ne, not_or,
+                  Bool.not_eq_false, Decidable.not_not] at hTok hAuth hAdm hPol hFresh hBind
+                exact ⟨hTok.1.1, hTok.1.2, hTok.2, hAuth, hAdm, hPol, hFresh,
+                  hBind.1.1.1.1.1.1.1.1.1.1.1, hBind.1.1.1.1.1.1.1.1.1.1.2,
+                  hBind.1.1.1.1.1.1.1.1.1.2, hBind.1.1.1.1.1.1.1.1.2,
+                  hBind.1.1.1.1.1.1.1.2, hBind.1.1.1.1.1.1.2,
+                  hBind.1.1.1.1.1.2, hBind.1.1.1.1.2,
+                  hBind.1.1.1.2, hBind.1.1.2, hDistinct⟩
+
+/-- **Fail-Closed Rejection of Stale, Rolled-Back, or Forged Snapshots:**
+When `checkFreshness` fails (forged signature, expired or missing `.strict`
+timestamp, or rollback below `localFloorSeq`), `authorizedPrefixScan` returns
+`none` rather than an authenticated empty list `some []`! -/
+theorem authorizedPrefixScan_rejects_stale_or_forged_snapshot {hash : Hash} {env : RouterEnv}
+    {token : Authz.Token} {possession : Authz.Signature}
+    {manifest : Multimap.Manifest} {l1 : Multimap.Multimap} {budget : Wal.Budget}
+    {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
+    {snap : Snapshot} {ts : Option Timestamp}
+    {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
+    {endorsements : List Endorsement} {closureOf : Multimap.Record → Option Digest}
+    {sel : Selector} {ns keyPrefix : Bytes} {reloadedAfterGap : Bool}
+    (hBad : checkFreshness env.sigScheme env.snapshotKeys env.tsKeys
+      env.catalogId env.domain sel.freshness sel.localFloorSeq env.now snap ts = false) :
+    authorizedPrefixScan hash env token possession manifest l1 budget pulledByWriter
+      snap ts policies localLabels endorsements closureOf sel ns keyPrefix reloadedAfterGap =
+      none := by
+  unfold authorizedPrefixScan
+  split
+  · rfl
+  · split
+    · rfl
+    · split
+      · rfl
+      · split
+        · rfl
+        · simp [hBad]
 
 /-- **Authorized Prefix-Scan Exact Agreement with `authorizedSelect`:**
 Whenever `authorizedPrefixScan` returns `some rows`:
@@ -1769,28 +1805,30 @@ theorem authorizedPrefixScan_agrees_with_select {hash : Hash} {env : RouterEnv}
           simp only [hPol]
           split at ok
           · cases ok
-          · rename_i hBind
-            simp only [hBind]
-            cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-                budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
-            | none => rw [hWal] at ok; cases ok
-            | some l0Entries =>
-              rw [hWal] at ok
-              cases ok
-              dsimp only
-              let variants := (Multimap.overlayAttributed hash env.authScheme l1 l0Entries).map
-                (variantOfRecord env policies localLabels endorsements closureOf)
-              intro k v
-              simp only [selectPrefix, List.mem_filterMap, Option.map_eq_some_iff, Prod.mk.injEq,
-                mem_sortedUniqueKeys, List.mem_map, List.mem_filter, Bool.and_eq_true, beq_iff_eq]
-              constructor
-              · rintro ⟨k', ⟨w, ⟨_, hWNs, hWPre⟩, rfl⟩, v', hSel, rfl, rfl⟩
-                exact ⟨hWPre, hSel⟩
-              · rintro ⟨hPre, hSel⟩
-                obtain ⟨_, _, _, hvMem, hVNs, hVKey, _⟩ := deny_overrides_all_positive hSel
-                obtain ⟨r, hrMem, hrEq⟩ := List.mem_map.mp hvMem
-                refine ⟨k, ⟨v, ⟨⟨r, hrMem, hrEq⟩, hVNs, hVKey.symm ▸ hPre⟩, hVKey⟩,
-                  v, hSel, rfl, rfl⟩
+          · split at ok
+            · cases ok
+            · rename_i hBind
+              simp only [hBind]
+              cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
+                  budget env.catalogId env.domain env.epochs manifest pulledByWriter reloadedAfterGap with
+              | none => rw [hWal] at ok; cases ok
+              | some l0Entries =>
+                rw [hWal] at ok
+                cases ok
+                dsimp only
+                let variants := (Multimap.overlayAttributed hash env.authScheme l1 l0Entries).map
+                  (variantOfRecord env policies localLabels endorsements closureOf)
+                intro k v
+                simp only [selectPrefix, List.mem_filterMap, Option.map_eq_some_iff, Prod.mk.injEq,
+                  mem_sortedUniqueKeys, List.mem_map, List.mem_filter, Bool.and_eq_true, beq_iff_eq]
+                constructor
+                · rintro ⟨k', ⟨w, ⟨_, hWNs, hWPre⟩, rfl⟩, v', hSel, rfl, rfl⟩
+                  exact ⟨hWPre, hSel⟩
+                · rintro ⟨hPre, hSel⟩
+                  obtain ⟨_, _, _, hvMem, hVNs, hVKey, _⟩ := deny_overrides_all_positive hSel
+                  obtain ⟨r, hrMem, hrEq⟩ := List.mem_map.mp hvMem
+                  refine ⟨k, ⟨v, ⟨⟨r, hrMem, hrEq⟩, hVNs, hVKey.symm ▸ hPre⟩, hVKey⟩,
+                    v, hSel, rfl, rfl⟩
 
 /-- **Authorized Prefix-Scan Never Returns Recalled Variants:**
 For every `(k, v)` returned by `authorizedPrefixScan`, `isRecalled snap.recalls v = false`,

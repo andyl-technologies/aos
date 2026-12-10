@@ -1,4 +1,4 @@
-{"tree": {"dir": {"store": {"dir": {}}, "narinfo": {"dir": {}}}},
+{"tree": {"dir": {}},
  "staged": {"nars": [], "narinfos": []},
  "responses":
  [{"verb": "commit", "status": 200, "result": "done"},

@@ -13,11 +13,9 @@ import Terrane.Cache.Oci
 import Terrane.Cache.Oci.Names
 import Terrane.Cache.Oci.Simulates
 import Terrane.Cache.Reapi
-import Terrane.Cache.ReapiCatalog
 import Terrane.Cache.Retention.Actions
 import Terrane.Cache.Retention
 import Terrane.Cache.Retention.Oci
-import Terrane.Cache.Retention.Reapi
 import Terrane.Cache.Retention.Side
 import Terrane.Cache.Store
 import Terrane.Cbor
@@ -70,7 +68,6 @@ import Terrane.Multimap.Manifest
 import Terrane.Multimap.Retention
 import Terrane.Nar
 import Terrane.Nix.Base32
-import Terrane.Nix.Cache
 import Terrane.Nix.Catalog
 import Terrane.Nix.Narinfo
 import Terrane.Nix.Serve
@@ -166,8 +163,8 @@ reproduce, the user it runs as, and what it must never hold.
 9. `Surface`, `Overlay`, `Mount`, `Format.Index`, `Fuse`, `Composefs`,
    `Realize`: how a tree is mounted, read-only and writable.
 10. `Nar`, `Nix.*`, `Cache.*`: the Nix binary cache, the REAPI cache, the OCI
-    registry, the GitHub Actions cache, cache retention, and multi-realization
-    catalog projections (`Nix.Catalog`, `Cache.ReapiCatalog`).
+    registry, the GitHub Actions cache, cache retention, and unified WAL/L1
+    multi-realization catalog projections (`Nix.Catalog`, `Nix.Serve`, `Cache.Reapi`).
 11. `Wal.*`, `Multimap.*`, `Collect.Catalog`, `Provenance.*`: prefix-scoped
     storage, writer-scoped immutable hash-chained WALs, L0+L1 overlay with
     silent WAL-gap freedom, conflict-free labeled multimaps, Hotcache,
@@ -221,11 +218,12 @@ reproduce, the user it runs as, and what it must never hold.
   processes saw; no path escapes a view's subdirectory; the FUSE mount and
   the image mount present the same tree (`Overlay.commit_eq_merged`,
   `Surface.resolve_confined`, `Realize.same_view`).
-- **Protocol surfaces.** Each is a lawful surface over a tree. A Nix client's
-  verification of a served archive passes and existing signatures stay
-  valid; an action result is served only with all its outputs; a present OCI
-  manifest's blobs are present (`Nix.Cache.getNar_verifies`,
-  `Narinfo.fingerprint_rewrite`, `Cache.Reapi.getActionResult_complete`,
+- **Protocol surfaces.** Nix (`Nix.Catalog`, `Nix.Serve`) and REAPI (`Cache.Reapi`)
+  run directly over the unified WAL + L1 multimap and compaction-driven retention;
+  a Nix client's verification of a served archive passes and existing signatures
+  stay valid; an action result is served only with all its transitive outputs; a
+  present OCI manifest's blobs are present (`Nix.Serve.upload_either_order`,
+  `Narinfo.fingerprint_rewrite`, `Cache.Reapi.getActionResult_transitive_complete`,
   `Cache.Oci.blobs_present`).
 - **Writer-scoped WAL & Multimap Catalog.** Prefix-routed `ScopedStore`
   confines writers to `<domain>/wal/<writer_id>/` and probes under the
@@ -247,7 +245,7 @@ reproduce, the user it runs as, and what it must never hold.
   malleability, enforce authenticated TUF-style freshness with orthogonal
   rollback floors, and prevent WAL resurrection; content-pinned Nix closure
   canonicalization preserves pinned multi-realization coexistence, closes
-  input-addressed mix-and-match, and projects into a `Terrane.Nix.Cache.WellFormed`
+  input-addressed mix-and-match, and projects into a `Terrane.Nix.Catalog.WellFormed`
   tree matching the virtual `/nix/store` view; REAPI catalog selection guarantees
   arbitrary-depth transitive CAS completeness
   (`Provenance.origin_only_from_issuer_root`, `Provenance.endorsement_digest_bound`,
@@ -255,7 +253,8 @@ reproduce, the user it runs as, and what it must never hold.
   `Provenance.tier_barrier_blocks_fallback`, `Provenance.authorizedSelect_sound`,
   `Nix.Catalog.canonicalize_content_pinned`, `Nix.Catalog.buildCacheTree_wellFormed`,
   `Nix.Catalog.http_virtual_store_equiv`,
-  `Cache.ReapiCatalog.getActionResult_transitive_complete`).
+  `Cache.Reapi.getActionResult_transitive_complete`,
+  `Cache.Reapi.reapiRetention_preserves_action_completeness`).
 
 ## What is assumed
 
@@ -369,11 +368,12 @@ def allDomainTags : List Bytes :=
   , Provenance.timestampDomain
   , Nix.Catalog.narContentDomain
   , Nix.Catalog.nixBindingMetaDomain
-  , Cache.ReapiCatalog.actionResultContentDomain
+  , Cache.Reapi.casBlobContentDomain
+  , Cache.Reapi.actionResultContentDomain
   , Domains.CatalogPromote.closureDigestDomain
   ]
 
-/-- **Global Domain-Tag Disjointness:** All 29 `"terrane-*-v1"` domain separation
+/-- **Global Domain-Tag Disjointness:** All 30 `"terrane-*-v1"` domain separation
 tags across the entire library are pairwise distinct (closing the
 `"terrane-manifest-v1"` collision between `Ident.Kind.manifest` and
 `Multimap.manifestDomain` and guaranteeing no two object/signature domains ever

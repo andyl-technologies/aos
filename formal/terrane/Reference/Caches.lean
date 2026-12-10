@@ -2,7 +2,6 @@ import Lean.Data.Json
 import Terrane.Cache.Reapi
 import Terrane.Cache.Oci.Invariant
 import Terrane.Cache.Actions
-import Terrane.Cache.Retention.Reapi
 import Terrane.Cache.Retention.Oci
 import Terrane.Cache.Retention.Actions
 import Reference.Tree
@@ -179,17 +178,95 @@ def requestFromJson (j : Json) : Except String Request := do
     | "findMissing" => pure (.findMissing (← listField j "digests" digestFromJson))
     | "readBlob" => pure (.readBlob (← digestFromJson (← j.getObjVal? "digest")))
     | "writeBlob" =>
-      pure (.write (.writeBlob (← digestFromJson (← j.getObjVal? "digest")) (← textField j "bytes")))
+      pure (.writeBlob (← digestFromJson (← j.getObjVal? "digest")) (← textField j "bytes"))
     | "getActionResult" => pure (.getActionResult (← digestFromJson (← j.getObjVal? "action")))
     | "updateActionResult" =>
-      pure (.write (.updateActionResult (← digestFromJson (← j.getObjVal? "action"))
-        (← textField j "result")))
+      pure (.updateActionResult (← digestFromJson (← j.getObjVal? "action"))
+        (← textField j "result"))
     | "evictBlob" =>
-      pure (.write (.evictBlob (← algFromJson j) (← textField j "hash")))
+      pure (.evictBlob (← algFromJson j) (← textField j "hash"))
     | "evictResult" =>
-      pure (.write (.evictResult (← algFromJson j) (← textField j "hash")))
+      pure (.evictResult (← algFromJson j) (← textField j "hash"))
     | other => throw s!"unknown call {other}"
   return ⟨instanceName, call⟩
+
+/-- Directory name for CAS blobs in JSON vector trees. -/
+def casDirName : Bytes := Ident.ascii "cas"
+
+/-- Directory name for ActionCache results in JSON vector trees. -/
+def acDirName : Bytes := Ident.ascii "ac"
+
+/-- Parses an algorithm directory name. -/
+def algOfDir (name : Bytes) : Option DigestAlg :=
+  if name == DigestAlg.sha256.dir then some .sha256
+  else if name == DigestAlg.blake3.dir then some .blake3
+  else none
+
+/-- Validates a REAPI vector tree and extracts its unified `CatalogState`
+(`casBlobs` and `acResults`). Returns `none` if the tree is not canonical,
+has unexpected layout, or contains a misnamed/empty CAS blob. -/
+def parseTreeToCatalogState (tree : Node) : Option CatalogState := do
+  if !Tree.canonical tree then none
+  match tree with
+  | .dir root =>
+    let mut casBlobs : List ((DigestAlg × Bytes) × Bytes) := []
+    let mut acResults : List ((DigestAlg × Bytes) × Bytes) := []
+    for (topName, topNode) in root do
+      if topName == casDirName then
+        match topNode with
+        | .dir algDirs =>
+          for (algNameBytes, algNode) in algDirs do
+            let alg ← algOfDir algNameBytes
+            match algNode with
+            | .dir files =>
+              for (hashBytes, fileNode) in files do
+                if !validHash hashBytes then none
+                match fileNode with
+                | .file false _ ref =>
+                  let bs ← contents.read ref
+                  if bs.isEmpty || hashHex alg bs != hashBytes then none
+                  casBlobs := upsertAlgMap (alg, hashBytes) bs casBlobs
+                | _ => none
+            | _ => none
+        | _ => none
+      else if topName == acDirName then
+        match topNode with
+        | .dir algDirs =>
+          for (algNameBytes, algNode) in algDirs do
+            let alg ← algOfDir algNameBytes
+            match algNode with
+            | .dir files =>
+              for (hashBytes, fileNode) in files do
+                if !validHash hashBytes then none
+                match fileNode with
+                | .file false _ ref =>
+                  let bs ← contents.read ref
+                  acResults := upsertAlgMap (alg, hashBytes) bs acResults
+                | _ => none
+            | _ => none
+        | _ => none
+      else if topName == Retention.sideDir then
+        pure ()
+      else
+        none
+    some { casBlobs := casBlobs, acResults := acResults, batch := Wal.MicroBatch.empty 256 65536, now := 0 }
+  | _ => none
+
+/-- Inserts `top/<alg>/<hash>` into a canonical vector `Node` tree. -/
+def setAlgNode (tree : Node) (top : Bytes) (alg : DigestAlg) (hash : Bytes) (node : Node) : Node :=
+  setEntry tree top alg.dir (.dir (Tree.insert hash node (dirAt tree [top, alg.dir])))
+
+/-- Removes `top/<alg>/<hash>` from a canonical vector `Node` tree. -/
+def dropAlgNode (tree : Node) (top : Bytes) (alg : DigestAlg) (hash : Bytes) : Node :=
+  setEntry tree top alg.dir (.dir (Tree.erase hash (dirAt tree [top, alg.dir])))
+
+/-- Projects `CatalogState` onto `base` (updating `cas/<alg>/<hash>` and
+`ac/<alg>/<hash>` in canonical order). -/
+def projectCatalogState (base : Node) (st : CatalogState) : Node :=
+  let withCas := st.casBlobs.foldl
+    (fun t ((alg, hash), bs) => setAlgNode t casDirName alg hash (contents.file bs)) base
+  st.acResults.foldl
+    (fun t ((alg, hash), res) => setAlgNode t acDirName alg hash (contents.file res)) withCas
 
 /-- A refusal's name. -/
 def errorName : Error → String
@@ -254,24 +331,26 @@ def run (j : Json) : Except String Json := do
     | .ok v => v.getNat?
     | .error _ => pure 4
   let calls ← listField j "requests" requestFromJson
-  if !check contents tree then return notWellFormed
-  return played <| play
-    (fun req current =>
-      let outputs : Bytes → Option (List BlobDigest) :=
-        if treeOutTable.isEmpty && fileTable.isEmpty && corruptResults.isEmpty && corruptTrees.isEmpty then
-          fun result => some ((table.lookup result).getD [])
-        else
-          let store := project contents current
-          let direct : Bytes → Option ActionOutputs := fun result =>
-            if corruptResults.contains result then none
-            else some ((treeOutTable.lookup result).getD ⟨(table.lookup result).getD [], []⟩)
-          let parseDir : Bytes → Option (List BlobDigest × List BlobDigest) := fun bytes =>
-            if corruptTrees.contains bytes then none
-            else some ((fileTable.lookup bytes).getD [], (childTable.lookup bytes).getD [])
-          transitiveOutputsChecked store direct parseDir depth
-      let (response, next) := serve cfg contents outputs req current
-      (responseToJson req.call.verb response, next))
-    calls tree
+  match parseTreeToCatalogState tree with
+  | none => return notWellFormed
+  | some initSt =>
+    let (answers, finalSt) := calls.foldl
+      (fun (answers, st) req =>
+        let outputs : Bytes → Option (List BlobDigest) :=
+          if treeOutTable.isEmpty && fileTable.isEmpty && corruptResults.isEmpty && corruptTrees.isEmpty then
+            fun result => some ((table.lookup result).getD [])
+          else
+            let direct : Bytes → Option ActionOutputs := fun result =>
+              if corruptResults.contains result then none
+              else some ((treeOutTable.lookup result).getD ⟨(table.lookup result).getD [], []⟩)
+            let parseDir : Bytes → Option (List BlobDigest × List BlobDigest) := fun bytes =>
+              if corruptTrees.contains bytes then none
+              else some ((fileTable.lookup bytes).getD [], (childTable.lookup bytes).getD [])
+            transitiveOutputsChecked st.toStore direct parseDir depth
+        let (response, nextSt) := serve cfg outputs req st
+        (answers ++ [responseToJson req.call.verb response], nextSt))
+      (([] : List Json), initSt)
+    return played (answers, projectCatalogState tree finalSt)
 
 end ReapiCommand
 
@@ -557,38 +636,101 @@ def run (j : Json) : Except String Json := do
       | none => return corruptSide
   match ← j.getObjValAs? String "surface" with
   | "reapi" =>
-    if !Reapi.check contents tree then return notWellFormed
-    let table ← listFieldOr j "outputs" fun entry => do
-      return (← textField entry "result", ← listField entry "digests" ReapiCommand.digestFromJson)
-    let treeOutTable ← listFieldOr j "treeOutputs" fun entry => do
-      return (← textField entry "result",
-        (⟨← listFieldOr entry "directBlobs" ReapiCommand.digestFromJson,
-          ← listFieldOr entry "outputTrees" ReapiCommand.digestFromJson⟩ : Reapi.ActionOutputs))
-    let fileTable ← listFieldOr j "treeFiles" fun entry => do
-      return (← textField entry "bytes", ← listField entry "digests" ReapiCommand.digestFromJson)
-    let childTable ← listFieldOr j "treeChildren" fun entry => do
-      return (← textField entry "bytes", ← listField entry "digests" ReapiCommand.digestFromJson)
-    let corruptResults ← listFieldOr j "corruptResults" nameFromJson
-    let corruptTrees ← listFieldOr j "corruptTrees" nameFromJson
-    let depth ←
-      match j.getObjVal? "treeDepth" with
-      | .ok v => v.getNat?
-      | .error _ => pure 4
-    let transitiveOutputs : Reapi.Store → Bytes → Option (List Reapi.BlobDigest) :=
-      if treeOutTable.isEmpty && fileTable.isEmpty && corruptResults.isEmpty && corruptTrees.isEmpty then
-        if table.isEmpty then fun _ _ => some []
-        else fun _ result => some ((table.lookup result).getD [])
-      else
+    match ReapiCommand.parseTreeToCatalogState tree with
+    | none => return notWellFormed
+    | some st =>
+      match sideOf contents tree with
+      | none => return corruptSide
+      | some side =>
+        let table ← listFieldOr j "outputs" fun entry => do
+          return (← textField entry "result", ← listField entry "digests" ReapiCommand.digestFromJson)
+        let treeOutTable ← listFieldOr j "treeOutputs" fun entry => do
+          return (← textField entry "result",
+            (⟨← listFieldOr entry "directBlobs" ReapiCommand.digestFromJson,
+              ← listFieldOr entry "outputTrees" ReapiCommand.digestFromJson⟩ : Reapi.ActionOutputs))
+        let fileTable ← listFieldOr j "treeFiles" fun entry => do
+          return (← textField entry "bytes", ← listField entry "digests" ReapiCommand.digestFromJson)
+        let childTable ← listFieldOr j "treeChildren" fun entry => do
+          return (← textField entry "bytes", ← listField entry "digests" ReapiCommand.digestFromJson)
+        let corruptResults ← listFieldOr j "corruptResults" nameFromJson
+        let corruptTrees ← listFieldOr j "corruptTrees" nameFromJson
+        let depth ←
+          match j.getObjVal? "treeDepth" with
+          | .ok v => v.getNat?
+          | .error _ => pure 4
         let direct : Bytes → Option Reapi.ActionOutputs := fun result =>
           if corruptResults.contains result then none
           else some ((treeOutTable.lookup result).getD ⟨(table.lookup result).getD [], []⟩)
         let parseDir : Bytes → Option (List Reapi.BlobDigest × List Reapi.BlobDigest) := fun bytes =>
           if corruptTrees.contains bytes then none
           else some ((fileTable.lookup bytes).getD [], (childTable.lookup bytes).getD [])
-        fun store result => Reapi.transitiveOutputsChecked store direct parseDir depth result
-    match reapiCommit contents age now (fun path => List.lookup path added) tree transitiveOutputs with
-    | some (removed, final) => return answer (removed.map (·.path)) final
-    | none => return corruptSide
+        let addedFn : Path → Option Nat := fun path => List.lookup path added
+        let mkAcPath (alg : Reapi.DigestAlg) (h : Bytes) : Path := [ReapiCommand.acDirName, alg.dir, h]
+        let mkCasPath (alg : Reapi.DigestAlg) (h : Bytes) : Path := [ReapiCommand.casDirName, alg.dir, h]
+        let mkVarId (tag : Bytes) : Digest := ⟨Blake3.hash256 tag⟩
+        let acEntries := st.acResults.map fun ((alg, h), res) =>
+          let path := mkAcPath alg h
+          let carried := (addedFn path).getD (timeOf true side path)
+          let used := timeOf false side path
+          let d : Reapi.BlobDigest := ⟨alg, h, res.length⟩
+          let v : Provenance.Variant := {
+            ns := Reapi.reapiAcNamespace
+            key := Reapi.actionKey d
+            variantId := mkVarId (Reapi.reapiAcNamespace ++ 0x00 :: Reapi.actionKey d)
+            contentId := Reapi.actionResultContentId res
+            unsignedPayloadHash := Reapi.actionResultContentId res
+            writerTokenId := mkVarId (Ident.ascii "reapi-ac-writer")
+            rawSignature := []
+            labels := []
+            attestedAt := carried
+            metadata := res
+          }
+          let touch : Option Multimap.Retention.AccessTouch :=
+            if used == 0 then none
+            else some ⟨v.ns, v.key, v.variantId, used⟩
+          (v, path, alg, h, touch)
+        let casEntries := st.casBlobs.map fun ((alg, h), bs) =>
+          let path := mkCasPath alg h
+          let carried := (addedFn path).getD (timeOf true side path)
+          let used := timeOf false side path
+          let d : Reapi.BlobDigest := ⟨alg, h, bs.length⟩
+          let v : Provenance.Variant := {
+            ns := Reapi.reapiCasNamespace
+            key := Reapi.actionKey d
+            variantId := mkVarId (Reapi.reapiCasNamespace ++ 0x00 :: Reapi.actionKey d)
+            contentId := Reapi.casBlobContentId bs
+            unsignedPayloadHash := Reapi.casBlobContentId bs
+            writerTokenId := mkVarId (Ident.ascii "reapi-cas-writer")
+            rawSignature := []
+            labels := []
+            attestedAt := carried
+            metadata := bs
+          }
+          let touch : Option Multimap.Retention.AccessTouch :=
+            if used == 0 then none
+            else some ⟨v.ns, v.key, v.variantId, used⟩
+          (v, path, alg, h, d, touch)
+        let allVariants := acEntries.map (·.1) ++ casEntries.map (·.1)
+        let touches := acEntries.filterMap (·.2.2.2.2) ++ casEntries.filterMap (·.2.2.2.2.2)
+        let resultBytesOf (v : Provenance.Variant) : Option Bytes :=
+          if v.ns == Reapi.reapiAcNamespace then some v.metadata else none
+        let blobDigestOf (v : Provenance.Variant) : Option Reapi.BlobDigest :=
+          (casEntries.find? fun e => e.1.variantId == v.variantId).map (·.2.2.2.2.1)
+        let nsRet : Multimap.Retention.NsRetention := { ttl := some (age + 1), quotaBytes := none }
+        let pol := Reapi.reapiRetentionPolicy st.toStore direct parseDir depth
+          resultBytesOf blobDigestOf nsRet nsRet (fun _ => 0)
+        let plan := Multimap.Retention.planCompactionRetention pol ⟨[]⟩ touches now allVariants
+        let survived (v : Provenance.Variant) : Bool := plan.survivingVariants.contains v
+        let removedAc := acEntries.filterMap fun e => if survived e.1 then none else some (e.2.1, e.2.2.1, e.2.2.2.1)
+        let removedCas := casEntries.filterMap fun e => if survived e.1 then none else some (e.2.1, e.2.2.1, e.2.2.2.1)
+        let removedPaths := removedAc.map (·.1) ++ removedCas.map (·.1)
+        let survPaths :=
+          (acEntries.filter fun e => survived e.1).map (·.2.1) ++
+          (casEntries.filter fun e => survived e.1).map (·.2.1)
+        let sweptAc := removedAc.foldl (fun t (_, alg, h) => ReapiCommand.dropAlgNode t ReapiCommand.acDirName alg h) tree
+        let swept := removedCas.foldl (fun t (_, alg, h) => ReapiCommand.dropAlgNode t ReapiCommand.casDirName alg h) sweptAc
+        let final := squashTree contents side addedFn survPaths swept
+        return answer removedPaths final
   | "oci" =>
     if !Oci.check contents tree then return notWellFormed
     match ociCommit contents age now (fun path => List.lookup path added) tree with

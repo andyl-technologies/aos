@@ -1,9 +1,14 @@
-import Terrane.Nix.Cache
+import Terrane.Cache.Layout
+import Terrane.Mount
+import Terrane.Nar
+import Terrane.Sha256
+import Terrane.Tree
+import Terrane.Nix.Narinfo
 import Terrane.Provenance.Router
 import Terrane.Realize
 
 /-!
-# Nix Multi-Realization Catalog Projection & Content-Pinned DAG Closures
+# Nix Multi-Realization Catalog, WAL/L1 Binding & Virtual `/nix/store` Projection
 
 Non-bit-identical Nix realizations for the same input-addressed store path
 `/nix/store/<hash>-<name>` coexist inside the labeled multimap under namespace
@@ -36,23 +41,499 @@ hash AND name) with the exact `narHash` it was built against.
    `Snapshot` ↔ `l1` binding, `collectValidatedWalEntries`, and
    `Multimap.overlayAttributed` end-to-end with `canonicalizeClosure`.
 
-## Real `Terrane.Nix.Cache` Projection & Non-Vacuous Virtual `/nix/store` Equivalence
+## Virtual `/nix/store` Tree Projection & Non-Vacuous HTTP Equivalence
 
-`buildCacheTree` projects a canonicalized closure into a genuine `Node` tree
-with `narinfo/<hash>` and `store/<base>` via `Terrane.Nix.Cache.written`.
-`buildCacheTree_wellFormed` proves `Terrane.Nix.Cache.WellFormed cfg c tree`
-even when `cfg.allowDangling = false`. `http_virtual_store_equiv` proves that
-for every `(h, b)` in the closure and every subpath `sub : Path`,
-`Realize.treeSees` on the projected virtual `/nix/store` tree returns the EXACT
-same node attributes, symlink targets, and file bytes as the parsed NAR subtree
-`Nar.store c.write lit` whose `Nar.serialize c.read` reproduces the exact HTTP
-NAR archive byte-for-byte!
+`buildCacheTree` projects a canonicalized closure into a read-only virtual
+`Node` tree with `narinfo/<hash>` and `store/<base>` (no mutable tree surface).
+`buildCacheTree_wellFormed` proves `WellFormed cfg c tree` even when
+`cfg.allowDangling = false`. `http_virtual_store_equiv` proves that for every
+`(h, b)` in the closure and every subpath `sub : Path`, `Realize.treeSees` on
+the projected virtual `/nix/store` tree returns the EXACT same node attributes,
+symlink targets, and file bytes as the parsed NAR subtree `Nar.store c.write lit`
+whose `Nar.serialize c.read` reproduces the exact HTTP NAR archive byte-for-byte!
 -/
 
 namespace Terrane.Nix.Catalog
 
 open Terrane.Ident (ascii)
 open Terrane.Provenance
+
+/-! ## Cache Configuration, Narinfo Admission & Virtual `/nix/store` Projection -/
+
+/-- A Nix binary cache's settings. -/
+structure Config where
+  /-- The store directory its store paths live in (`StorePath.defaultStoreDir`
+  for stock Nix). -/
+  storeDir : Bytes
+  /-- The priority it advertises; a client prefers a lower number. -/
+  priority : Nat
+  /-- Whether a narinfo may refer to a store path the cache does not hold.
+  When false the cache is closed under references. -/
+  allowDangling : Bool
+  /-- Maximum number of conflicting staged narinfo fingerprints permitted per
+  `(storePathHash, narHash)` key before new conflicting uploads are refused
+  with `.stagingFull`. -/
+  maxStagedPerKey : Nat := 4
+  /-- Maximum total number of staged narinfo entries queued across all keys
+  before new uploads are refused with `.stagingFull`. -/
+  maxStagedInfos : Nat := 1024
+  /-- Maximum total number of staged NAR archives queued across all keys
+  before new uploads are refused with `.stagingFull`. -/
+  maxStagedNars : Nat := 1024
+
+/-- The content store used to project NAR subtrees for virtual `/nix/store`
+mounts (`Terrane.Cache.Contents.round`). -/
+abbrev Content := Terrane.Cache.Contents
+
+/-- The directory of store paths in a projected virtual `/nix/store` tree. -/
+def storeName : Bytes := ascii "store"
+
+/-- The directory of narinfo files in a projected virtual `/nix/store` tree. -/
+def infoName : Bytes := ascii "narinfo"
+
+/-- Path to a projected narinfo entry under `narinfo/`. -/
+def narinfoPath (hash : Bytes) : Path := [infoName, hash]
+
+/-- Path to a projected store entry under `store/`. -/
+def storePath (base : Bytes) : Path := [storeName, base]
+
+/-- The entries of a top-level directory in a projected tree. -/
+def dirAt (name : Bytes) (tree : Node) : Tree.Entries :=
+  match Tree.child tree name with
+  | some (.dir entries) => entries
+  | _ => []
+
+/-- The entries of `store/` in a projected tree. -/
+def storeEntries (tree : Node) : Tree.Entries := dirAt storeName tree
+
+/-- The entries of `narinfo/` in a projected tree. -/
+def infoEntries (tree : Node) : Tree.Entries := dirAt infoName tree
+
+/-- Replaces `narinfo/` and `store/` in a projected virtual tree. -/
+def rebuild (tree : Node) (infos store : Tree.Entries) : Node :=
+  match tree with
+  | .dir root => .dir (Tree.insert infoName (.dir infos) (Tree.insert storeName (.dir store) root))
+  | other => other
+
+/-- The `nix-cache-info` response body. -/
+def cacheInfo (cfg : Config) : Bytes :=
+  ascii "StoreDir: " ++ cfg.storeDir ++ ascii "\nWantMassQuery: 1\nPriority: " ++
+    Mount.decimal cfg.priority ++ [0x0A]
+
+/-- Whether a projected virtual tree holds a narinfo for `hash`. -/
+def holds (tree : Node) (hash : Bytes) : Bool :=
+  (Tree.find hash (infoEntries tree)).isSome
+
+/-- Reads a projected narinfo file at `narinfo/<hash>`. -/
+def stored (c : Content) (tree : Node) (hash : Bytes) : Option Bytes :=
+  match Tree.lookup tree (narinfoPath hash) with
+  | some (.file _ _ content) => c.read content
+  | _ => none
+
+/-- Reads and checks a projected narinfo for `hash`. -/
+def record (cfg : Config) (c : Content) (tree : Node) (hash : Bytes) :
+    Option (Narinfo × Narinfo.Facts) :=
+  match stored c tree hash with
+  | some text => (Narinfo.read cfg.storeDir text).toOption
+  | none => none
+
+/-- Serializes the projected store path subtree `store/<base>` back to a NAR. -/
+def archive (c : Content) (tree : Node) (base : Bytes) : Option Bytes :=
+  match Tree.find base (storeEntries tree) with
+  | some node => Nar.serialize c.read node
+  | none => none
+
+/-- What a Nix binary cache serves for one store path. -/
+structure Entry where
+  /-- The served narinfo text. -/
+  narinfo : Bytes
+  /-- The uncompressed NAR archive. -/
+  nar : Bytes
+  deriving DecidableEq, Repr
+
+/-- What a projected virtual tree serves for a hash part. -/
+def entry (cfg : Config) (c : Content) (tree : Node) (hash : Bytes) : Option Entry :=
+  match record cfg c tree hash with
+  | some (info, facts) =>
+    match archive c tree facts.path.base with
+    | some nar => some ⟨Narinfo.serve info, nar⟩
+    | none => none
+  | none => none
+
+/-- Projected `GET <hash>.narinfo`. -/
+def getNarinfo (c : Content) (tree : Node) (hash : Bytes) : Option Bytes :=
+  (stored c tree hash).bind fun text => (Narinfo.parse text).map Narinfo.serve
+
+/-- Projected `GET nar/<narhash>.nar`. -/
+def getNar (cfg : Config) (c : Content) (tree : Node) (narHash : Bytes) : Option Bytes :=
+  (infoEntries tree).findSome? fun item =>
+    match record cfg c tree item.1 with
+    | some (_, facts) => if facts.narHash = narHash then archive c tree facts.path.base else none
+    | none => none
+
+/-- Why a Nix upload or delete request is refused. -/
+inductive Error where
+  /-- The narinfo fails its check. -/
+  | narinfo (problem : Narinfo.Problem)
+  /-- A compressed archive body failed to decompress. -/
+  | badCompression
+  /-- The archive is not a canonical NAR. -/
+  | notCanonical
+  /-- The archive's SHA-256 is not the one named. -/
+  | hashMismatch
+  /-- The archive's length is not the narinfo's `NarSize`. -/
+  | sizeMismatch
+  /-- A narinfo was uploaded under a hash part that is not its own. -/
+  | wrongName
+  /-- A reference, given by base name, has no narinfo in the cache. -/
+  | missingReference (base : Bytes)
+  /-- The store path to delete is not in the cache. -/
+  | absent
+  /-- Another store path refers to the one to delete. -/
+  | referenced
+  /-- A signature to add is empty, holds a newline, or has no `:`. -/
+  | badSignature
+  /-- A signature to add is already one of the narinfo's. -/
+  | signaturePresent
+  /-- Staging capacity was reached — either the per-`(storePathHash, narHash)`
+  cap (`Config.maxStagedPerKey`) or the global cap (`Config.maxStagedInfos` /
+  `Config.maxStagedNars`). -/
+  | stagingFull
+  deriving DecidableEq, Repr
+
+/-- Pure admission checks on a `(narinfo, nar)` pair: narinfo syntax/semantics,
+canonical NAR form, well-formed `Sig:` lines, SHA-256 `NarHash`, and `NarSize`. -/
+def admit (cfg : Config) (text nar : Bytes) : Except Error (Narinfo × Narinfo.Facts × Nar.Lit) :=
+  match Narinfo.read cfg.storeDir text, Nar.parse nar with
+  | .error problem, _ => .error (.narinfo problem)
+  | .ok _, none => .error .notCanonical
+  | .ok (info, facts), some lit =>
+    if !(Narinfo.values Narinfo.keySig info.lines).all Narinfo.validSignature then .error .badSignature
+    else if Base32.encode (Sha256.hash nar) ≠ facts.narHash then .error .hashMismatch
+    else if nar.length ≠ facts.narSize then .error .sizeMismatch
+    else .ok (info, facts, lit)
+
+/-- The first reference, other than the path itself, not present under `present`;
+`none` when dangling references are allowed. -/
+def missing (cfg : Config) (present : Bytes → Bool) (facts : Narinfo.Facts) : Option Bytes :=
+  if cfg.allowDangling then none
+  else
+    (facts.references.find? fun reference =>
+      reference.hash ≠ facts.path.hash && !present reference.hash).map (·.base)
+
+/-- Projection helper adding one store path (`narinfo/<hash>` and `store/<base>`)
+into a read-only virtual `/nix/store` tree. -/
+def written (c : Content) (tree : Node) (facts : Narinfo.Facts) (text : Bytes) (lit : Nar.Lit) : Node :=
+  rebuild tree (Tree.insert facts.path.hash (.file false text.length (c.write text)) (infoEntries tree))
+    (Tree.insert facts.path.base (Nar.store c.write lit) (storeEntries tree))
+
+/-- Well-formedness of a projected virtual `/nix/store` tree. -/
+structure WellFormed (cfg : Config) (c : Content) (tree : Node) : Prop where
+  /-- The root is a directory. -/
+  root : ∃ entries, tree = .dir entries
+  /-- The whole tree is canonical. -/
+  canonical : Tree.Canonical tree
+  /-- Every narinfo entry reads and checks as the narinfo of its own hash part,
+  and its store path serializes to an archive with the narinfo's hash and size. -/
+  bound : ∀ hash, holds tree hash = true → ∃ info facts nar,
+    record cfg c tree hash = some (info, facts) ∧ facts.path.hash = hash ∧
+    archive c tree facts.path.base = some nar ∧ Base32.encode (Sha256.hash nar) = facts.narHash ∧
+    nar.length = facts.narSize
+  /-- Unless dangling references are allowed, every reference is present. -/
+  closed : cfg.allowDangling = false → ∀ hash info facts, record cfg c tree hash = some (info, facts) →
+    ∀ reference ∈ facts.references, holds tree reference.hash = true
+  /-- Every store entry is the store path of some narinfo. -/
+  listed : ∀ base, (Tree.find base (storeEntries tree)).isSome = true → ∃ hash info facts,
+    record cfg c tree hash = some (info, facts) ∧ facts.path.base = base
+
+theorem lookup_dirAt (name key : Bytes) (tree : Node) :
+    Tree.lookup tree [name, key] = Tree.find key (dirAt name tree) := by
+  simp only [Tree.lookup, dirAt]
+  cases found : Tree.child tree name with
+  | none => rfl
+  | some node =>
+    cases node with
+    | dir entries =>
+      simp only [Tree.child]
+      cases Tree.find key entries <;> rfl
+    | file _ _ _ => rfl
+    | symlink _ => rfl
+
+theorem stored_find (c : Content) (tree : Node) (hash : Bytes) :
+    stored c tree hash =
+      match Tree.find hash (infoEntries tree) with
+      | some (.file _ _ content) => c.read content
+      | _ => none := by
+  simp only [stored, narinfoPath, lookup_dirAt, infoEntries]
+
+theorem infoEntries_rebuild (root infos store : Tree.Entries) :
+    infoEntries (rebuild (.dir root) infos store) = infos := by
+  simp [infoEntries, dirAt, rebuild, Tree.child, Tree.find_insert]
+
+theorem storeEntries_rebuild (root infos store : Tree.Entries) :
+    storeEntries (rebuild (.dir root) infos store) = store := by
+  have differ : storeName ≠ infoName := by decide
+  simp [storeEntries, dirAt, rebuild, Tree.child, Tree.find_insert, differ]
+
+theorem dirAt_canonical (name : Bytes) {tree : Node} (canonical : Tree.Canonical tree) :
+    Tree.Canonical (.dir (dirAt name tree)) := by
+  have empty : Tree.Canonical (.dir []) :=
+    .dir [] List.Pairwise.nil (fun _ _ listed => nomatch listed) (fun _ _ listed => nomatch listed)
+  unfold dirAt
+  cases tree with
+  | dir root =>
+    simp only [Tree.child]
+    cases found : Tree.find name root with
+    | none => exact empty
+    | some node =>
+      cases node with
+      | dir entries => exact canonical.find found
+      | file _ _ _ => exact empty
+      | symlink _ => exact empty
+  | file _ _ _ => exact empty
+  | symlink _ => exact empty
+
+theorem rebuild_canonical {root infos store : Tree.Entries} (canonical : Tree.Canonical (.dir root))
+    (canonInfos : Tree.Canonical (.dir infos)) (canonStore : Tree.Canonical (.dir store)) :
+    Tree.Canonical (rebuild (.dir root) infos store) :=
+  Tree.canonical_insert (Tree.canonical_insert canonical (by decide) canonStore) (by decide) canonInfos
+
+theorem empty_wellFormed (cfg : Config) (c : Content) : WellFormed cfg c (.dir []) where
+  root := ⟨[], rfl⟩
+  canonical := .dir [] List.Pairwise.nil (fun _ _ listed => nomatch listed) (fun _ _ listed => nomatch listed)
+  bound := fun _ present => by simp [holds, infoEntries, dirAt, Tree.child, Tree.find] at present
+  closed := fun _ _ _ _ read => by
+    simp [record, stored_find, infoEntries, dirAt, Tree.child, Tree.find] at read
+  listed := fun _ present => by simp [storeEntries, dirAt, Tree.child, Tree.find] at present
+
+theorem record_holds {cfg : Config} {c : Content} {tree : Node} {hash : Bytes}
+    {found : Narinfo × Narinfo.Facts} (read : record cfg c tree hash = some found) :
+    holds tree hash = true := by
+  simp only [record, stored_find] at read
+  simp only [holds]
+  cases located : Tree.find hash (infoEntries tree) with
+  | none => simp [located] at read
+  | some _ => rfl
+
+theorem record_read {cfg : Config} {c : Content} {tree : Node} {hash : Bytes}
+    {info : Narinfo} {facts : Narinfo.Facts} (read : record cfg c tree hash = some (info, facts)) :
+    ∃ text, stored c tree hash = some text ∧ Narinfo.read cfg.storeDir text = .ok (info, facts) := by
+  simp only [record] at read
+  split at read
+  · next text found =>
+    refine ⟨text, found, ?_⟩
+    cases checked : Narinfo.read cfg.storeDir text with
+    | error _ => simp [checked, Except.toOption] at read
+    | ok _ => simpa [checked, Except.toOption] using read
+  · simp at read
+
+theorem entry_of_record {cfg : Config} {c : Content} {tree : Node}
+    (wf : WellFormed cfg c tree) {hash : Bytes} {info : Narinfo} {facts : Narinfo.Facts}
+    (read : record cfg c tree hash = some (info, facts)) :
+    ∃ nar, entry cfg c tree hash = some ⟨Narinfo.serve info, nar⟩ ∧ facts.path.hash = hash ∧
+      archive c tree facts.path.base = some nar ∧ Base32.encode (Sha256.hash nar) = facts.narHash ∧
+      nar.length = facts.narSize := by
+  obtain ⟨info', facts', nar, read', named, packed, hashed, sized⟩ := wf.bound hash (record_holds read)
+  rw [read] at read'
+  simp only [Option.some.injEq, Prod.mk.injEq] at read'
+  obtain ⟨rfl, rfl⟩ := read'
+  exact ⟨nar, by simp [entry, read, packed], named, packed, hashed, sized⟩
+
+theorem base_differs {cfg : Config} {c : Content} {tree : Node}
+    (wf : WellFormed cfg c tree) {hash other : Bytes} {info' : Narinfo}
+    {facts facts' : Narinfo.Facts} (read : record cfg c tree other = some (info', facts'))
+    (isValid : facts.path.valid = true) (named : facts.path.hash = hash) (differ : other ≠ hash) :
+    facts'.path.base ≠ facts.path.base := by
+  obtain ⟨_, _, named', _⟩ := entry_of_record wf read
+  obtain ⟨_, _, checked⟩ := record_read read
+  intro same
+  have equal := StorePath.base_injective (Narinfo.read_valid checked).2 isValid same
+  exact differ (by rw [← named', equal, named])
+
+theorem admit_ok {cfg : Config} {text nar : Bytes} {info : Narinfo} {facts : Narinfo.Facts}
+    {lit : Nar.Lit} (admitted : admit cfg text nar = .ok (info, facts, lit)) :
+    Narinfo.read cfg.storeDir text = .ok (info, facts) ∧ Nar.parse nar = some lit ∧
+      Base32.encode (Sha256.hash nar) = facts.narHash ∧ nar.length = facts.narSize := by
+  unfold admit at admitted
+  split at admitted
+  · simp at admitted
+  · simp at admitted
+  · next info' facts' lit' checked parsed =>
+    split at admitted
+    · simp at admitted
+    · split at admitted
+      · simp at admitted
+      · next hashed =>
+        split at admitted
+        · simp at admitted
+        · next sized =>
+          simp only [Except.ok.injEq, Prod.mk.injEq] at admitted
+          obtain ⟨rfl, rfl, rfl⟩ := admitted
+          exact ⟨checked, parsed, Classical.not_not.mp hashed, Classical.not_not.mp sized⟩
+
+theorem admit_validSignatures {cfg : Config} {text nar : Bytes} {info : Narinfo}
+    {facts : Narinfo.Facts} {lit : Nar.Lit} (admitted : admit cfg text nar = .ok (info, facts, lit)) :
+    (Narinfo.values Narinfo.keySig info.lines).all Narinfo.validSignature = true := by
+  unfold admit at admitted
+  split at admitted
+  · simp at admitted
+  · simp at admitted
+  · split at admitted
+    · simp at admitted
+    · next hValid =>
+      split at admitted
+      · simp at admitted
+      · split at admitted
+        · simp at admitted
+        · simp only [Except.ok.injEq, Prod.mk.injEq] at admitted
+          obtain ⟨rfl, _, _⟩ := admitted
+          simpa using hValid
+
+theorem missing_none {cfg : Config} {present : Bytes → Bool} {facts : Narinfo.Facts}
+    (strict : cfg.allowDangling = false) (complete : missing cfg present facts = none) :
+    ∀ reference ∈ facts.references, reference.hash = facts.path.hash ∨ present reference.hash = true := by
+  intro reference listed
+  simp only [missing, strict, Bool.false_eq_true, ↓reduceIte, Option.map_eq_none_iff,
+    List.find?_eq_none] at complete
+  have known := complete reference listed
+  simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true', not_and, Bool.not_eq_false] at known
+  exact Classical.or_iff_not_imp_left.mpr known
+
+theorem written_record {cfg : Config} {c : Content} {tree : Node} {text : Bytes}
+    {info : Narinfo} {facts : Narinfo.Facts} {lit : Nar.Lit} (wf : WellFormed cfg c tree)
+    (checked : Narinfo.read cfg.storeDir text = .ok (info, facts)) (hash : Bytes) :
+    record cfg c (written c tree facts text lit) hash =
+      if hash = facts.path.hash then some (info, facts) else record cfg c tree hash := by
+  obtain ⟨root, rfl⟩ := wf.root
+  by_cases same : hash = facts.path.hash <;>
+    simp [record, stored_find, written, infoEntries_rebuild, Tree.find_insert, same, c.round text, checked,
+      Except.toOption]
+
+theorem written_archive {cfg : Config} {c : Content} {tree : Node} {text nar : Bytes}
+    {facts : Narinfo.Facts} {lit : Nar.Lit} (wf : WellFormed cfg c tree)
+    (parsed : Nar.parse nar = some lit) (base : Bytes) :
+    archive c (written c tree facts text lit) base =
+      if base = facts.path.base then some nar else archive c tree base := by
+  obtain ⟨root, rfl⟩ := wf.root
+  by_cases same : base = facts.path.base <;>
+    simp [archive, written, storeEntries_rebuild, Tree.find_insert, same, Nar.serialize_store c.round parsed]
+
+theorem written_holds {cfg : Config} {c : Content} {tree : Node} {text : Bytes}
+    {facts : Narinfo.Facts} {lit : Nar.Lit} (wf : WellFormed cfg c tree) (hash : Bytes) :
+    holds (written c tree facts text lit) hash = (decide (hash = facts.path.hash) || holds tree hash) := by
+  obtain ⟨root, rfl⟩ := wf.root
+  by_cases same : hash = facts.path.hash <;>
+    simp [holds, written, infoEntries_rebuild, Tree.find_insert, same]
+
+theorem written_entry {cfg : Config} {c : Content} {tree : Node} {text nar : Bytes}
+    {info : Narinfo} {facts : Narinfo.Facts} {lit : Nar.Lit} (wf : WellFormed cfg c tree)
+    (admitted : admit cfg text nar = .ok (info, facts, lit)) (hash : Bytes) :
+    entry cfg c (written c tree facts text lit) hash =
+      if hash = facts.path.hash then some ⟨Narinfo.serve info, nar⟩ else entry cfg c tree hash := by
+  obtain ⟨checked, parsed, _, _⟩ := admit_ok admitted
+  simp only [entry, written_record wf checked, written_archive wf parsed]
+  by_cases same : hash = facts.path.hash
+  · simp [same]
+  · simp only [same, ↓reduceIte]
+    cases read : record cfg c tree hash with
+    | none => rfl
+    | some found =>
+      obtain ⟨_, facts'⟩ := found
+      simp [base_differs wf read (Narinfo.read_valid checked).2 rfl same]
+
+theorem written_wellFormed {cfg : Config} {c : Content} {tree : Node} {text nar : Bytes}
+    {info : Narinfo} {facts : Narinfo.Facts} {lit : Nar.Lit} (wf : WellFormed cfg c tree)
+    (admitted : admit cfg text nar = .ok (info, facts, lit)) (fresh : holds tree facts.path.hash = false)
+    (complete : missing cfg (holds tree) facts = none) :
+    WellFormed cfg c (written c tree facts text lit) := by
+  obtain ⟨checked, parsed, hashed, sized⟩ := admit_ok admitted
+  have isValid := (Narinfo.read_valid checked).2
+  have record' := written_record (lit := lit) wf checked
+  have archive' := written_archive (facts := facts) (text := text) wf parsed
+  have holds' := written_holds (facts := facts) (text := text) (lit := lit) wf
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · obtain ⟨root, rfl⟩ := wf.root
+    exact ⟨_, rfl⟩
+  · have unpacked : Tree.Canonical (Nar.store c.write lit) :=
+      ((Nar.expressible_iff _).mp (Nar.store_expressible c.write parsed)).1
+    have infos := dirAt_canonical infoName wf.canonical
+    have store := dirAt_canonical storeName wf.canonical
+    obtain ⟨root, rfl⟩ := wf.root
+    exact rebuild_canonical wf.canonical
+      (Tree.canonical_insert infos (StorePath.hash_validName isValid) (.file _ _ _))
+      (Tree.canonical_insert store (StorePath.base_validName isValid) unpacked)
+  · intro hash present
+    by_cases same : hash = facts.path.hash
+    · exact ⟨info, facts, nar, by simp [record', same], same.symm, by simp [archive'], hashed, sized⟩
+    · rw [holds'] at present
+      obtain ⟨info', facts', nar', read, named, packed, rest⟩ := wf.bound hash (by simpa [same] using present)
+      exact ⟨info', facts', nar', by simp [record', same, read], named,
+        by simp [archive', base_differs wf read isValid rfl same, packed], rest⟩
+  · intro strict hash info' facts' read reference listed
+    rw [holds']
+    rw [record'] at read
+    by_cases same : hash = facts.path.hash
+    · simp only [same, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at read
+      obtain ⟨rfl, rfl⟩ := read
+      rcases missing_none strict complete reference listed with self | present
+      · simp [self]
+      · simp [present]
+    · simp only [same, ↓reduceIte] at read
+      simp [wf.closed strict hash info' facts' read reference listed]
+  · intro base present
+    obtain ⟨root, rfl⟩ := wf.root
+    rw [written, storeEntries_rebuild, Tree.find_insert] at present
+    by_cases same : base = facts.path.base
+    · exact ⟨facts.path.hash, info, facts, by simp [record'], same.symm⟩
+    · obtain ⟨hash, info', facts', read, named⟩ := wf.listed base (by simpa [same] using present)
+      have other : hash ≠ facts.path.hash := fun equal => by
+        simp [← equal, record_holds read] at fresh
+      exact ⟨hash, info', facts', by simp [record', other, read], named⟩
+
+theorem getNarinfo_entry {cfg : Config} {c : Content} {tree : Node}
+    (wf : WellFormed cfg c tree) (hash : Bytes) :
+    getNarinfo c tree hash = (entry cfg c tree hash).map (·.narinfo) := by
+  cases read : record cfg c tree hash with
+  | some found =>
+    obtain ⟨info, facts⟩ := found
+    obtain ⟨_, onDisk, checked⟩ := record_read read
+    obtain ⟨_, served, _⟩ := entry_of_record wf read
+    simp [getNarinfo, onDisk, (Narinfo.read_valid checked).1, served]
+  | none =>
+    have absent : holds tree hash = false := by
+      cases present : holds tree hash with
+      | false => rfl
+      | true =>
+        obtain ⟨_, _, _, read', _⟩ := wf.bound hash present
+        simp [read] at read'
+    have unread : stored c tree hash = none := by
+      simp only [holds, Option.isSome_eq_false_iff, Option.isNone_iff_eq_none] at absent
+      simp [stored_find, absent]
+    simp [getNarinfo, unread, entry, read]
+
+theorem getNar_some {cfg : Config} {c : Content} {tree : Node}
+    (wf : WellFormed cfg c tree) {hash : Bytes} {info : Narinfo} {facts : Narinfo.Facts}
+    (read : record cfg c tree hash = some (info, facts)) :
+    (getNar cfg c tree facts.narHash).isSome = true := by
+  have present := record_holds read
+  simp only [holds, Option.isSome_iff_exists] at present
+  obtain ⟨node, located⟩ := present
+  obtain ⟨_, _, _, packed, _⟩ := entry_of_record wf read
+  exact List.findSome?_isSome_iff.mpr ⟨(hash, node), Tree.mem_of_find located, by simp [read, packed]⟩
+
+theorem store_lists {cfg : Config} {c : Content} {tree : Node}
+    (wf : WellFormed cfg c tree) (base : Bytes) :
+    (Tree.find base (storeEntries tree)).isSome = true ↔
+      ∃ hash info facts, record cfg c tree hash = some (info, facts) ∧ facts.path.base = base := by
+  refine ⟨wf.listed base, ?_⟩
+  rintro ⟨hash, info, facts, read, rfl⟩
+  obtain ⟨_, _, _, packed, _⟩ := entry_of_record wf read
+  simp only [archive] at packed
+  cases found : Tree.find facts.path.base (storeEntries tree) with
+  | none => simp [found] at packed
+  | some _ => rfl
+
+/-! ## Nix Multimap Namespace & Domain-Separated Digests -/
 
 /-- Multimap namespace for Nix realizations. -/
 def nixNamespace : Bytes := ascii "nix"
@@ -172,7 +653,7 @@ structure NixBinding where
 variant/namespace/key/contentId/metadata-digest consistency, CBOR well-formedness
 of `nixBindingMetadataValue`, valid `refs` store paths with 32-byte `narHash`es,
 and `.narinfo` agreement (covering every full `StorePath` in `facts.references`). -/
-def BindingValid (cfg : Cache.Config) (b : NixBinding) : Bool :=
+def BindingValid (cfg : Config) (b : NixBinding) : Bool :=
   b.storePath.valid &&
     (b.variant.ns == nixNamespace) &&
     (b.variant.key == b.storePath.hash) &&
@@ -320,7 +801,7 @@ private theorem selectBindingFromTiers_spec {req : List ScopedLabel} {recalls : 
 provided) while enforcing `freshnessPolicyAllowed`, `checkFreshness`, recall
 barriers over unfiltered `allVariants`, and live higher-tier barriers over
 `validAll` (before `pinned?` filtering). -/
-def selectBindingWithVariants (cfg : Cache.Config) (env : RouterEnv) (snap : Snapshot)
+def selectBindingWithVariants (cfg : Config) (env : RouterEnv) (snap : Snapshot)
     (ts : Option Timestamp) (allVariants : List Variant) (bindings : List NixBinding)
     (sel : Selector) (storeHash : Bytes) (pinned? : Option (StorePath × Digest)) :
     Option NixBinding :=
@@ -343,7 +824,7 @@ def selectBindingWithVariants (cfg : Cache.Config) (env : RouterEnv) (snap : Sna
 /-- Selects a valid Nix binding for `storeHash`, evaluating recall and live
 higher-tier barriers over all unfiltered `bindings.map NixBinding.variant` before
 `BindingValid` or `pinned?` filtering. -/
-def selectBinding (cfg : Cache.Config) (env : RouterEnv) (snap : Snapshot)
+def selectBinding (cfg : Config) (env : RouterEnv) (snap : Snapshot)
     (ts : Option Timestamp) (bindings : List NixBinding) (sel : Selector)
     (storeHash : Bytes) (pinned? : Option (StorePath × Digest)) : Option NixBinding :=
   selectBindingWithVariants cfg env snap ts (bindings.map NixBinding.variant) bindings sel
@@ -352,7 +833,7 @@ def selectBinding (cfg : Cache.Config) (env : RouterEnv) (snap : Snapshot)
 /-- Every binding returned by `selectBindingWithVariants` is in `bindings`,
 satisfies `BindingValid cfg`, matches `storeHash` (and exact `(expPath, expNar)`
 if pinned), is non-recalled, and satisfies a permitted tier in `sel.tiers`. -/
-theorem selectBindingWithVariants_spec {cfg : Cache.Config} {env : RouterEnv} {snap : Snapshot}
+theorem selectBindingWithVariants_spec {cfg : Config} {env : RouterEnv} {snap : Snapshot}
     {ts : Option Timestamp} {allVariants : List Variant} {bindings : List NixBinding}
     {sel : Selector} {storeHash : Bytes} {pinned? : Option (StorePath × Digest)} {b : NixBinding}
     (picked : selectBindingWithVariants cfg env snap ts allVariants bindings sel storeHash pinned? = some b) :
@@ -382,7 +863,7 @@ theorem selectBindingWithVariants_spec {cfg : Cache.Config} {env : RouterEnv} {s
 /-- Every binding returned by `selectBinding` is in `bindings`, satisfies
 `BindingValid cfg`, matches `storeHash` (and exact `(expPath, expNar)` if
 pinned), and is non-recalled and admitted by `sel`. -/
-theorem selectBinding_spec {cfg : Cache.Config} {env : RouterEnv} {snap : Snapshot}
+theorem selectBinding_spec {cfg : Config} {env : RouterEnv} {snap : Snapshot}
     {ts : Option Timestamp} {bindings : List NixBinding} {sel : Selector}
     {storeHash : Bytes} {pinned? : Option (StorePath × Digest)} {b : NixBinding}
     (picked : selectBinding cfg env snap ts bindings sel storeHash pinned? = some b) :
@@ -401,7 +882,7 @@ is recalled in `snap.recalls`, and Tier 1 has `allowFallbackOnRecall = false`
 with no surviving valid non-recalled Tier-1 binding (e.g., because `v`'s payload
 was scrubbed so `decodeNix = none`), `selectBindingWithVariants` returns `none`
 EVEN IF `allowFallbackOnMiss = true` and lower tiers have live valid bindings! -/
-theorem scrubbed_recalled_variant_blocks_fallback {cfg : Cache.Config} {env : RouterEnv}
+theorem scrubbed_recalled_variant_blocks_fallback {cfg : Config} {env : RouterEnv}
     {snap : Snapshot} {ts : Option Timestamp} {allVariants : List Variant}
     {bindings : List NixBinding} {sel : Selector} {storeHash : Bytes}
     {pinned? : Option (StorePath × Digest)} {primary : Tier} {rest : List Tier}
@@ -448,7 +929,7 @@ matching a lower-priority Tier-2 binding, if Tier 1 (`allowFallbackOnRecall = fa
 had a recalled variant for `storeHash` (even with a DIFFERENT `(StorePath, narHash)`
 than `(expPath, expNar)`!) and no surviving valid pin-matching Tier-1 binding,
 `selectBinding` returns `none`! -/
-theorem pinned_edge_cannot_bypass_recall_barrier {cfg : Cache.Config} {env : RouterEnv}
+theorem pinned_edge_cannot_bypass_recall_barrier {cfg : Config} {env : RouterEnv}
     {snap : Snapshot} {ts : Option Timestamp} {bindings : List NixBinding}
     {sel : Selector} {storeHash : Bytes} {expPath : StorePath} {expNar : Digest}
     {primary : Tier} {rest : List Tier}
@@ -496,7 +977,7 @@ and even if an unrelated Tier-1 variant for `storeHash` is recalled, if Tier 1 h
 a live valid non-recalled binding `bLive` for `storeHash` and no valid non-recalled
 Tier-1 binding matches the requested pin `(expPath, expNar)`, `selectBindingWithVariants`
 unconditionally returns `none` (refusing to downgrade to Tier 2)! -/
-theorem recall_monotone_blocks_tier2_downgrade {cfg : Cache.Config} {env : RouterEnv}
+theorem recall_monotone_blocks_tier2_downgrade {cfg : Config} {env : RouterEnv}
     {snap : Snapshot} {ts : Option Timestamp} {allVariants : List Variant}
     {bindings : List NixBinding} {sel : Selector} {storeHash : Bytes}
     {expPath : StorePath} {expNar : Digest} {primary : Tier} {rest : List Tier}
@@ -584,7 +1065,7 @@ def canonicalizeLoop (resolve : Bytes → Option (StorePath × Digest) → Optio
 by `authorizedCanonicalizeClosure` so recalled records whose payload failed
 `decodeNix` still trigger `allowFallbackOnRecall`), enforcing
 `freshnessPolicyAllowed` and `checkFreshness` upfront even when `roots = []`! -/
-def canonicalizeClosureWithVariants (cfg : Cache.Config) (env : RouterEnv) (snap : Snapshot)
+def canonicalizeClosureWithVariants (cfg : Config) (env : RouterEnv) (snap : Snapshot)
     (ts : Option Timestamp) (allVariants : List Variant) (bindings : List NixBinding)
     (sel : Selector) (fuel : Nat) (roots : List Bytes) : Except ClosureError CanonicalClosure :=
   if !freshnessPolicyAllowed env.minFreshness sel.freshness then
@@ -599,7 +1080,7 @@ def canonicalizeClosureWithVariants (cfg : Cache.Config) (env : RouterEnv) (snap
 /-- Fixpoint closure canonicalization for a set of root store-path hashes under
 a single provenance `Selector` and cache config `cfg`, checking freshness upfront
 even when `roots = []`. -/
-def canonicalizeClosure (cfg : Cache.Config) (env : RouterEnv) (snap : Snapshot)
+def canonicalizeClosure (cfg : Config) (env : RouterEnv) (snap : Snapshot)
     (ts : Option Timestamp) (bindings : List NixBinding) (sel : Selector)
     (fuel : Nat) (roots : List Bytes) : Except ClosureError CanonicalClosure :=
   canonicalizeClosureWithVariants cfg env snap ts (bindings.map NixBinding.variant)
@@ -616,7 +1097,7 @@ can NEVER bypass freshness!), full `Manifest` ↔ `Snapshot` ↔ `l1` binding
 `variantOfRecord` (with per-record `localLabels`) with
 `canonicalizeClosureWithVariants`! Passes ALL unfiltered overlaid `Variant`s so
 scrubbed recalled Tier-1 records still trigger `allowFallbackOnRecall = false`! -/
-def authorizedCanonicalizeClosure (hash : Hash) (cfg : Cache.Config) (env : RouterEnv)
+def authorizedCanonicalizeClosure (hash : Hash) (cfg : Config) (env : RouterEnv)
     (token : Authz.Token) (possession : Authz.Signature)
     (manifest : Multimap.Manifest)
     (l1 : Multimap.Multimap)
@@ -847,7 +1328,7 @@ private theorem canonicalizeLoop_inv
             exact stepOk (fun ep en hSome => by cases hSome; exact hEq) hOk
           · cases hOk
 
-private theorem canonicalizeClosureWithVariants_ok_inv {cfg : Cache.Config} {env : RouterEnv}
+private theorem canonicalizeClosureWithVariants_ok_inv {cfg : Config} {env : RouterEnv}
     {snap : Snapshot} {ts : Option Timestamp} {allVariants : List Variant}
     {bindings : List NixBinding} {sel : Selector} {fuel : Nat} {roots : List Bytes}
     {closure : CanonicalClosure}
@@ -867,7 +1348,7 @@ private theorem canonicalizeClosureWithVariants_ok_inv {cfg : Cache.Config} {env
 
 /-- **Unique Realization per Store Path:** In any canonicalized closure, every
 reachable store-path hash maps to at most one `NixBinding` / `(StorePath, narHash)`. -/
-theorem canonicalize_unique_narHash {cfg : Cache.Config} {env : RouterEnv} {snap : Snapshot}
+theorem canonicalize_unique_narHash {cfg : Config} {env : RouterEnv} {snap : Snapshot}
     {ts : Option Timestamp} {bindings : List NixBinding} {sel : Selector}
     {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
     (ok : canonicalizeClosure cfg env snap ts bindings sel fuel roots = .ok closure)
@@ -896,7 +1377,7 @@ theorem canonicalize_unique_narHash {cfg : Cache.Config} {env : RouterEnv} {snap
   exact ⟨hEq, congrArg NixBinding.narHash hEq⟩
 
 /-- **Closure Provenance Admission & Validity (With Explicit Unfiltered Variants):** -/
-theorem canonicalizeWithVariants_all_admitted {cfg : Cache.Config} {env : RouterEnv}
+theorem canonicalizeWithVariants_all_admitted {cfg : Config} {env : RouterEnv}
     {snap : Snapshot} {ts : Option Timestamp} {allVariants : List Variant}
     {bindings : List NixBinding} {sel : Selector}
     {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
@@ -916,7 +1397,7 @@ theorem canonicalizeWithVariants_all_admitted {cfg : Cache.Config} {env : Router
 /-- **Closure Provenance Admission & Validity:** Every binding in a
 canonicalized closure is `BindingValid cfg`, was admitted under `sel`, and is
 NOT recalled in `snap.recalls`. -/
-theorem canonicalize_all_admitted {cfg : Cache.Config} {env : RouterEnv} {snap : Snapshot}
+theorem canonicalize_all_admitted {cfg : Config} {env : RouterEnv} {snap : Snapshot}
     {ts : Option Timestamp} {bindings : List NixBinding} {sel : Selector}
     {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
     (ok : canonicalizeClosure cfg env snap ts bindings sel fuel roots = .ok closure)
@@ -928,7 +1409,7 @@ theorem canonicalize_all_admitted {cfg : Cache.Config} {env : RouterEnv} {snap :
   canonicalizeWithVariants_all_admitted ok mem
 
 /-- **Content-Pinned Transitive Closure (With Explicit Unfiltered Variants):** -/
-theorem canonicalizeWithVariants_content_pinned {cfg : Cache.Config} {env : RouterEnv}
+theorem canonicalizeWithVariants_content_pinned {cfg : Config} {env : RouterEnv}
     {snap : Snapshot} {ts : Option Timestamp} {allVariants : List Variant}
     {bindings : List NixBinding} {sel : Selector}
     {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
@@ -952,7 +1433,7 @@ theorem canonicalizeWithVariants_content_pinned {cfg : Cache.Config} {env : Rout
 Every root AND every content-pinned transitive reference `(rPath, rNar)` of
 every binding in a canonicalized closure is present in the closure with exact
 `storePath = rPath` AND `narHash = rNar`. -/
-theorem canonicalize_content_pinned {cfg : Cache.Config} {env : RouterEnv} {snap : Snapshot}
+theorem canonicalize_content_pinned {cfg : Config} {env : RouterEnv} {snap : Snapshot}
     {ts : Option Timestamp} {bindings : List NixBinding} {sel : Selector}
     {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
     (ok : canonicalizeClosure cfg env snap ts bindings sel fuel roots = .ok closure) :
@@ -965,7 +1446,7 @@ theorem canonicalize_content_pinned {cfg : Cache.Config} {env : RouterEnv} {snap
 If two paths inside any candidate closure pin the same store-path hash to
 conflicting `StorePath`s OR conflicting `narHash`es, `canonicalizeClosure`
 ALWAYS fails closed! -/
-theorem canonicalize_rejects_diamond_conflict {cfg : Cache.Config} {env : RouterEnv}
+theorem canonicalize_rejects_diamond_conflict {cfg : Config} {env : RouterEnv}
     {snap : Snapshot} {ts : Option Timestamp} {bindings : List NixBinding}
     {sel : Selector} {fuel : Nat} {roots : List Bytes}
     {h₁ h₂ : Bytes} {b₁ b₂ : NixBinding} {p₁ p₂ : StorePath} {nar₁ nar₂ : Digest}
@@ -989,7 +1470,7 @@ theorem canonicalize_rejects_diamond_conflict {cfg : Cache.Config} {env : Router
 closure pins `(rPath, rNar)` for which NO admitted valid binding with
 `storePath = rPath ∧ narHash = rNar` exists under `sel`, `canonicalizeClosure`
 ALWAYS fails closed. -/
-theorem canonicalize_rejects_unadmitted_pin {cfg : Cache.Config} {env : RouterEnv}
+theorem canonicalize_rejects_unadmitted_pin {cfg : Config} {env : RouterEnv}
     {snap : Snapshot} {ts : Option Timestamp} {bindings : List NixBinding}
     {sel : Selector} {fuel : Nat} {roots : List Bytes}
     {h : Bytes} {b : NixBinding} {rPath : StorePath} {rNar : Digest}
@@ -1012,7 +1493,7 @@ theorem canonicalize_rejects_unadmitted_pin {cfg : Cache.Config} {env : RouterEn
 /-- **No `roots = []` Freshness Bypass in `canonicalizeClosure`:** Even when
 `roots = []`, an invalid or stale snapshot/timestamp or disallowed freshness
 policy ALWAYS fails closed with `.error .unauthorized`! -/
-theorem canonicalize_checks_freshness_empty_roots {cfg : Cache.Config} {env : RouterEnv}
+theorem canonicalize_checks_freshness_empty_roots {cfg : Config} {env : RouterEnv}
     {snap : Snapshot} {ts : Option Timestamp} {bindings : List NixBinding}
     {sel : Selector} {fuel : Nat}
     (stale : freshnessPolicyAllowed env.minFreshness sel.freshness = false ∨
@@ -1028,7 +1509,7 @@ theorem canonicalize_checks_freshness_empty_roots {cfg : Cache.Config} {env : Ro
 /-- **No `roots = []` Freshness Bypass:** Even when `roots = []`, an invalid or
 stale snapshot/timestamp (`checkFreshness = false`) ALWAYS fails closed with
 `.error .unauthorized`! -/
-theorem authorizedCanonicalizeClosure_checks_freshness {hash : Hash} {cfg : Cache.Config}
+theorem authorizedCanonicalizeClosure_checks_freshness {hash : Hash} {cfg : Config}
     {env : RouterEnv} {token : Authz.Token} {possession : Authz.Signature}
     {manifest : Multimap.Manifest} {l1 : Multimap.Multimap} {budget : Wal.Budget}
     {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
@@ -1058,7 +1539,7 @@ wire well-formedness, `some ["catalog", "nix"]` authorization,
 `Multimap.multimapRoot l1` binding (including `catalogId`), unique realizations,
 full `StorePath` + `narHash` content pinning, and non-recalled admission for
 every entry! -/
-theorem authorizedCanonicalizeClosure_sound {hash : Hash} {cfg : Cache.Config} {env : RouterEnv}
+theorem authorizedCanonicalizeClosure_sound {hash : Hash} {cfg : Config} {env : RouterEnv}
     {token : Authz.Token} {possession : Authz.Signature}
     {manifest : Multimap.Manifest}
     {l1 : Multimap.Multimap}
@@ -1266,7 +1747,7 @@ def totalEdges (bindings : List NixBinding) : Nat :=
 /-- **Closure Canonicalization Terminates Within Explicit Fuel Bound:**
 `fuel ≥ roots.length + totalEdges bindings` guarantees `canonicalizeClosure`
 never exhausts fuel (even on arbitrary reference graphs with cycles). -/
-theorem canonicalize_terminates {cfg : Cache.Config} {env : RouterEnv} {snap : Snapshot}
+theorem canonicalize_terminates {cfg : Config} {env : RouterEnv} {snap : Snapshot}
     {ts : Option Timestamp} {bindings : List NixBinding} {sel : Selector}
     {roots : List Bytes} {fuel : Nat}
     (enough : roots.length + totalEdges bindings ≤ fuel) :
@@ -1288,16 +1769,16 @@ theorem canonicalize_terminates {cfg : Cache.Config} {env : RouterEnv} {snap : S
     rw [List.length_map, hRem]
     exact enough
 
-/-! ## Real `Terrane.Nix.Cache` Projection & Non-Vacuous Virtual `/nix/store` Equivalence -/
+/-! ## Real `Terrane.Nix.Catalog` Projection & Non-Vacuous Virtual `/nix/store` Equivalence -/
 
-/-- Projects a canonicalized closure into a genuine `Terrane.Nix.Cache` `Node`
-tree (`narinfo/<hash>` + `store/<base>`) by folding `Cache.written` over the
+/-- Projects a canonicalized closure into a genuine `Terrane.Nix.Catalog` `Node`
+tree (`narinfo/<hash>` + `store/<base>`) by folding `written` over the
 closure. Verifies BOTH domain-separated `narContentId nar == b.narHash`
 (closing cross-object BLAKE3 collision and BLAKE3 vs SHA-256 mismatch between
-`b.narHash` and `b.narinfo`) AND `Cache.admit`!
+`b.narHash` and `b.narinfo`) AND `admit`!
 Returns `none` if any NAR payload is missing, mismatches `b.narHash`, or fails
-`Cache.admit`. -/
-def buildCacheTree (cfg : Cache.Config) (c : Cache.Content)
+`admit`. -/
+def buildCacheTree (cfg : Config) (c : Content)
     (narPayload : Digest → Option Bytes) : CanonicalClosure → Option Node
   | [] => some (.dir [])
   | (h, b) :: rest =>
@@ -1308,22 +1789,22 @@ def buildCacheTree (cfg : Cache.Config) (c : Cache.Content)
       | none => none
       | some nar =>
         if narContentId nar == b.narHash then
-          match Cache.admit cfg b.narinfo nar with
+          match admit cfg b.narinfo nar with
           | .error _ => none
           | .ok (_, facts, lit) =>
             if facts.path.hash == h then
-              some (Cache.written c tree facts b.narinfo lit)
+              some (written c tree facts b.narinfo lit)
             else none
         else none
 
-private def looseConfig (cfg : Cache.Config) : Cache.Config :=
+private def looseConfig (cfg : Config) : Config :=
   { cfg with allowDangling := true }
 
-private theorem admit_loose (cfg : Cache.Config) (text nar : Bytes) :
-    Cache.admit (looseConfig cfg) text nar = Cache.admit cfg text nar := rfl
+private theorem admit_loose (cfg : Config) (text nar : Bytes) :
+    admit (looseConfig cfg) text nar = admit cfg text nar := rfl
 
-private theorem record_loose (cfg : Cache.Config) (c : Cache.Content) (tree : Node) (hash : Bytes) :
-    Cache.record (looseConfig cfg) c tree hash = Cache.record cfg c tree hash := rfl
+private theorem record_loose (cfg : Config) (c : Content) (tree : Node) (hash : Bytes) :
+    record (looseConfig cfg) c tree hash = record cfg c tree hash := rfl
 
 private theorem lookup_append (tree : Node) (p₁ p₂ : Path) :
     Tree.lookup tree (p₁ ++ p₂) = (Tree.lookup tree p₁).bind fun n => Tree.lookup n p₂ := by
@@ -1335,27 +1816,27 @@ private theorem lookup_append (tree : Node) (p₁ p₂ : Path) :
     | none => rfl
     | some next => exact ih next
 
-private theorem written_store_node {cfg : Cache.Config} {c : Cache.Content} {tree : Node}
-    (wf : Cache.WellFormed cfg c tree) (facts : Narinfo.Facts) (text : Bytes) (lit : Nar.Lit)
+private theorem written_store_node {cfg : Config} {c : Content} {tree : Node}
+    (wf : WellFormed cfg c tree) (facts : Narinfo.Facts) (text : Bytes) (lit : Nar.Lit)
     (base : Bytes) :
-    Tree.lookup (Cache.written c tree facts text lit) [Cache.storeName, base] =
+    Tree.lookup (written c tree facts text lit) [storeName, base] =
       if base = facts.path.base then some (Nar.store c.write lit)
-      else Tree.lookup tree [Cache.storeName, base] := by
+      else Tree.lookup tree [storeName, base] := by
   obtain ⟨root, rfl⟩ := wf.root
-  simp only [Cache.lookup_dirAt]
-  change Tree.find base (Cache.storeEntries (Cache.written c (.dir root) facts text lit)) =
+  simp only [lookup_dirAt]
+  change Tree.find base (storeEntries (written c (.dir root) facts text lit)) =
     if base = facts.path.base then some (Nar.store c.write lit)
-    else Tree.find base (Cache.storeEntries (.dir root))
+    else Tree.find base (storeEntries (.dir root))
   by_cases hEq : base = facts.path.base <;>
-    simp [Cache.written, Cache.storeEntries_rebuild, Tree.find_insert, hEq]
+    simp [written, storeEntries_rebuild, Tree.find_insert, hEq]
 
-private theorem buildCacheTree_loose_wf {cfg : Cache.Config} {c : Cache.Content}
+private theorem buildCacheTree_loose_wf {cfg : Config} {c : Content}
     {narPayload : Digest → Option Bytes} :
     ∀ (closure : CanonicalClosure) (tree : Node),
       UniquePaths closure →
       buildCacheTree cfg c narPayload closure = some tree →
-      Cache.WellFormed (looseConfig cfg) c tree ∧
-        (∀ h, Cache.holds tree h = true ↔ ∃ b, (h, b) ∈ closure) ∧
+      WellFormed (looseConfig cfg) c tree ∧
+        (∀ h, holds tree h = true ↔ ∃ b, (h, b) ∈ closure) ∧
         (∀ h b, (h, b) ∈ closure →
           ∃ info facts lit nar,
             narPayload b.narHash = some nar ∧
@@ -1363,18 +1844,18 @@ private theorem buildCacheTree_loose_wf {cfg : Cache.Config} {c : Cache.Content}
             Narinfo.read cfg.storeDir b.narinfo = .ok (info, facts) ∧
             Nar.parse nar = some lit ∧
             Nar.serialize c.read (Nar.store c.write lit) = some nar ∧
-            Tree.lookup tree [Cache.storeName, facts.path.base] = some (Nar.store c.write lit) ∧
-            Cache.record cfg c tree h = some (info, facts) ∧
-            Cache.entry cfg c tree h = some ⟨Narinfo.serve info, nar⟩ ∧
-            Cache.archive c tree facts.path.base = some nar ∧
+            Tree.lookup tree [storeName, facts.path.base] = some (Nar.store c.write lit) ∧
+            record cfg c tree h = some (info, facts) ∧
+            entry cfg c tree h = some ⟨Narinfo.serve info, nar⟩ ∧
+            archive c tree facts.path.base = some nar ∧
             Base32.encode (Sha256.hash nar) = facts.narHash ∧
             nar.length = facts.narSize)
   | [], tree, _, hBuild => by
     simp only [buildCacheTree, Option.some.injEq] at hBuild
     subst hBuild
-    refine ⟨Cache.empty_wellFormed (looseConfig cfg) c, ?_, fun _ _ h => by cases h⟩
+    refine ⟨empty_wellFormed (looseConfig cfg) c, ?_, fun _ _ h => by cases h⟩
     intro h
-    simp [Cache.holds, Cache.infoEntries, Cache.dirAt, Tree.child, Tree.find]
+    simp [holds, infoEntries, dirAt, Tree.child, Tree.find]
   | (h, b) :: rest, tree, hU, hBuild => by
     simp only [UniquePaths, List.map_cons, List.nodup_cons] at hU
     unfold buildCacheTree at hBuild
@@ -1389,7 +1870,7 @@ private theorem buildCacheTree_loose_wf {cfg : Cache.Config} {c : Cache.Content}
         split at hBuild
         · rename_i hB3
           simp only [beq_iff_eq] at hB3
-          cases hAdm : Cache.admit cfg b.narinfo nar with
+          cases hAdm : admit cfg b.narinfo nar with
           | error _ => simp [hAdm] at hBuild
           | ok triple =>
             obtain ⟨info, facts, lit⟩ := triple
@@ -1401,23 +1882,23 @@ private theorem buildCacheTree_loose_wf {cfg : Cache.Config} {c : Cache.Content}
               subst hBuild
               have ⟨wfPrev, hHoldsPrev, hEntriesPrev⟩ :=
                 buildCacheTree_loose_wf rest prev hU.2 hPrev
-              have hAdmLoose : Cache.admit (looseConfig cfg) b.narinfo nar = .ok (info, facts, lit) := by
+              have hAdmLoose : admit (looseConfig cfg) b.narinfo nar = .ok (info, facts, lit) := by
                 simpa [admit_loose] using hAdm
-              have hFresh : Cache.holds prev facts.path.hash = false := by
-                cases hH : Cache.holds prev facts.path.hash with
+              have hFresh : holds prev facts.path.hash = false := by
+                cases hH : holds prev facts.path.hash with
                 | false => rfl
                 | true =>
                   obtain ⟨b', hb'⟩ := (hHoldsPrev facts.path.hash).mp hH
                   rw [hHashEq] at hb'
                   exact absurd (List.mem_map.mpr ⟨(h, b'), hb', rfl⟩) hU.1
-              have hMissingNone : Cache.missing (looseConfig cfg) (Cache.holds prev) facts = none := by
-                simp [Cache.missing, looseConfig]
-              have wfNow : Cache.WellFormed (looseConfig cfg) c (Cache.written c prev facts b.narinfo lit) :=
-                Cache.written_wellFormed wfPrev hAdmLoose hFresh hMissingNone
-              have hAdmParts := Cache.admit_ok hAdmLoose
+              have hMissingNone : missing (looseConfig cfg) (holds prev) facts = none := by
+                simp [missing, looseConfig]
+              have wfNow : WellFormed (looseConfig cfg) c (written c prev facts b.narinfo lit) :=
+                written_wellFormed wfPrev hAdmLoose hFresh hMissingNone
+              have hAdmParts := admit_ok hAdmLoose
               refine ⟨wfNow, ?_, ?_⟩
               · intro x
-                rw [Cache.written_holds wfPrev, Bool.or_eq_true, decide_eq_true_eq, hHoldsPrev x, hHashEq]
+                rw [written_holds wfPrev, Bool.or_eq_true, decide_eq_true_eq, hHoldsPrev x, hHashEq]
                 constructor
                 · rintro (rfl | ⟨bx, hbx⟩)
                   · exact ⟨b, List.mem_cons_self⟩
@@ -1429,9 +1910,9 @@ private theorem buildCacheTree_loose_wf {cfg : Cache.Config} {c : Cache.Content}
               · intro x bx hxb
                 rcases List.mem_cons.mp hxb with hEq | hOld
                 · cases hEq
-                  have hRec := Cache.written_record (lit := lit) wfPrev hAdmParts.1 h
-                  have hEnt := Cache.written_entry wfPrev hAdmLoose h
-                  have hArc := Cache.written_archive (facts := facts) (text := b.narinfo) wfPrev hAdmParts.2.1 facts.path.base
+                  have hRec := written_record (lit := lit) wfPrev hAdmParts.1 h
+                  have hEnt := written_entry wfPrev hAdmLoose h
+                  have hArc := written_archive (facts := facts) (text := b.narinfo) wfPrev hAdmParts.2.1 facts.path.base
                   have hNode := written_store_node wfPrev facts b.narinfo lit facts.path.base
                   simp only [hHashEq, ↓reduceIte] at hRec hEnt
                   simp only [↓reduceIte] at hArc hNode
@@ -1439,17 +1920,17 @@ private theorem buildCacheTree_loose_wf {cfg : Cache.Config} {c : Cache.Content}
                     Nar.serialize_store c.round hAdmParts.2.1, hNode, ?_, ?_, hArc,
                     hAdmParts.2.2.1, hAdmParts.2.2.2⟩
                   · simpa [record_loose] using hRec
-                  · simpa [Cache.entry, record_loose] using hEnt
+                  · simpa [entry, record_loose] using hEnt
                 · have hNe : x ≠ h := fun hSame =>
                     hU.1 (hSame ▸ List.mem_map.mpr ⟨(x, bx), hOld, rfl⟩)
                   obtain ⟨info', facts', lit', nar', hNar', hB3', hRead', hParse', hSer', hNode',
                     hRec', hEnt', hArc', hSha', hLen'⟩ := hEntriesPrev x bx hOld
-                  have hRecNew := Cache.written_record (lit := lit) wfPrev hAdmParts.1 x
-                  have hEntNew := Cache.written_entry wfPrev hAdmLoose x
+                  have hRecNew := written_record (lit := lit) wfPrev hAdmParts.1 x
+                  have hEntNew := written_entry wfPrev hAdmLoose x
                   have hBaseNe : facts'.path.base ≠ facts.path.base := by
-                    exact Cache.base_differs wfPrev (by simpa [record_loose] using hRec')
+                    exact base_differs wfPrev (by simpa [record_loose] using hRec')
                       (Narinfo.read_valid hAdmParts.1).2 rfl (by rw [hHashEq]; exact hNe)
-                  have hArcNew := Cache.written_archive (facts := facts) (text := b.narinfo) wfPrev hAdmParts.2.1 facts'.path.base
+                  have hArcNew := written_archive (facts := facts) (text := b.narinfo) wfPrev hAdmParts.2.1 facts'.path.base
                   have hNodeNew := written_store_node wfPrev facts b.narinfo lit facts'.path.base
                   simp only [hHashEq, hNe, ↓reduceIte] at hRecNew hEntNew
                   simp only [hBaseNe, ↓reduceIte] at hArcNew hNodeNew
@@ -1457,23 +1938,23 @@ private theorem buildCacheTree_loose_wf {cfg : Cache.Config} {c : Cache.Content}
                     by rw [hNodeNew]; exact hNode', ?_, ?_,
                     by rw [hArcNew]; exact hArc', hSha', hLen'⟩
                   · simpa [record_loose, hRec'] using hRecNew
-                  · rw [← hEnt']; simpa [Cache.entry, record_loose] using hEntNew
+                  · rw [← hEnt']; simpa [entry, record_loose] using hEntNew
             · cases hBuild
         · cases hBuild
 
-/-- **Genuine `Terrane.Nix.Cache.WellFormed` Projection (Including Strict Closed
+/-- **Genuine `Terrane.Nix.Catalog.WellFormed` Projection (Including Strict Closed
 Reference Checking `cfg.allowDangling = false`!):**
 Projecting a canonicalized closure via `buildCacheTree` yields a `Node` tree
-satisfying `Terrane.Nix.Cache.WellFormed cfg c tree` — discharging `wf.closed`
+satisfying `Terrane.Nix.Catalog.WellFormed cfg c tree` — discharging `wf.closed`
 directly from `canonicalize_content_pinned` and `BindingValid`! -/
-theorem buildCacheTree_wellFormed {cfg : Cache.Config} {c : Cache.Content}
+theorem buildCacheTree_wellFormed {cfg : Config} {c : Content}
     {env : RouterEnv} {snap : Snapshot} {ts : Option Timestamp}
     {bindings : List NixBinding} {sel : Selector} {fuel : Nat} {roots : List Bytes}
     {closure : CanonicalClosure} {narPayload : Digest → Option Bytes} {tree : Node}
     (ok : canonicalizeClosure cfg env snap ts bindings sel fuel roots = .ok closure)
     (built : buildCacheTree cfg c narPayload closure = some tree) :
-    Cache.WellFormed cfg c tree ∧
-      (∀ h, Cache.holds tree h = true ↔ ∃ b, (h, b) ∈ closure) := by
+    WellFormed cfg c tree ∧
+      (∀ h, holds tree h = true ↔ ∃ b, (h, b) ∈ closure) := by
   have okLoop : canonicalizeLoop
       (selectBindingWithVariants cfg env snap ts (bindings.map NixBinding.variant) bindings sel)
       fuel [] (roots.map fun r => (r, none)) = .ok closure := by
@@ -1486,7 +1967,7 @@ theorem buildCacheTree_wellFormed {cfg : Cache.Config} {c : Cache.Content}
   have ⟨wfLoose, hHolds, hEntries⟩ := buildCacheTree_loose_wf closure tree hU built
   refine ⟨⟨wfLoose.root, wfLoose.canonical, wfLoose.bound, ?_, wfLoose.listed⟩, hHolds⟩
   intro _strict h info facts hRec ref hRefMem
-  have hPresent : Cache.holds tree h = true := Cache.record_holds (cfg := looseConfig cfg) hRec
+  have hPresent : holds tree h = true := record_holds (cfg := looseConfig cfg) hRec
   obtain ⟨b, hbMem⟩ := (hHolds h).mp hPresent
   have hVal := (canonicalize_all_admitted ok hbMem).1
   obtain ⟨info', facts', _, _, _, _, hReadB, _, _, _, hRec', _⟩ := hEntries h b hbMem
@@ -1502,23 +1983,23 @@ theorem buildCacheTree_wellFormed {cfg : Cache.Config} {c : Cache.Content}
 
 /-- **Non-Vacuous HTTP Binary Cache vs. Virtual `/nix/store` Tree Equivalence:**
 Given a canonicalized closure projected via `buildCacheTree` into a well-formed
-`Terrane.Nix.Cache` `tree`, and ANY host `(sealing, store)` faithful to the
+`Terrane.Nix.Catalog` `tree`, and ANY host `(sealing, store)` faithful to the
 content store (`∀ ref, store (sealing ref) = c.read ref`):
-1. HTTP `GET <hash>.narinfo` (`Cache.getNarinfo`) equals `(Cache.entry cfg c tree hash).map (·.narinfo)`.
+1. HTTP `GET <hash>.narinfo` (`getNarinfo`) equals `(entry cfg c tree hash).map (·.narinfo)`.
 2. For EVERY `(h, b) ∈ closure`, there exist `(info, facts, lit, nar)` such that:
    * `Narinfo.read cfg.storeDir b.narinfo = .ok (info, facts)` with `facts.path = b.storePath`
      (preserving `Sig:` and `References:` via `Narinfo.serve info`),
-   * HTTP `Cache.entry` serves `⟨Narinfo.serve info, nar⟩` and `Cache.archive` /
-     `Cache.getNar` serve `nar` (with `Nar.parse nar = some lit` and
+   * HTTP `entry` serves `⟨Narinfo.serve info, nar⟩` and `archive` /
+     `getNar` serve `nar` (with `Nar.parse nar = some lit` and
      `Nar.serialize c.read (Nar.store c.write lit) = some nar`),
-   * `Tree.lookup tree [Cache.storeName, b.storePath.base] = some (Nar.store c.write lit)`, AND
+   * `Tree.lookup tree [storeName, b.storePath.base] = some (Nar.store c.write lit)`, AND
    * For **EVERY subpath `sub : Path`**, the virtual `/nix/store` tree view
-     `Realize.treeSees sealing store tree ([Cache.storeName, b.storePath.base] ++ sub)`
+     `Realize.treeSees sealing store tree ([storeName, b.storePath.base] ++ sub)`
      is **byte-for-byte identical** (attributes, symlink targets, and file bytes)
      to `Realize.treeSees sealing store (Nar.store c.write lit) sub`, reading file
      bytes through the EXACT same `c.read` that `Nar.serialize` uses for HTTP!
 3. The mounted `store/` directory contains EXACTLY the store paths in `closure`. -/
-theorem http_virtual_store_equiv {cfg : Cache.Config} {c : Cache.Content}
+theorem http_virtual_store_equiv {cfg : Config} {c : Content}
     {env : RouterEnv} {snap : Snapshot} {ts : Option Timestamp}
     {bindings : List NixBinding} {sel : Selector} {fuel : Nat} {roots : List Bytes}
     {closure : CanonicalClosure} {narPayload : Digest → Option Bytes} {tree : Node}
@@ -1526,7 +2007,7 @@ theorem http_virtual_store_equiv {cfg : Cache.Config} {c : Cache.Content}
     (built : buildCacheTree cfg c narPayload closure = some tree)
     (sealing : ContentRef → Digest) (store : Digest → Option Bytes)
     (hFaithful : ∀ ref, store (sealing ref) = c.read ref) :
-    (∀ h, Cache.getNarinfo c tree h = (Cache.entry cfg c tree h).map (·.narinfo)) ∧
+    (∀ h, getNarinfo c tree h = (entry cfg c tree h).map (·.narinfo)) ∧
     (∀ h b, (h, b) ∈ closure →
       ∃ (info : Narinfo) (facts : Narinfo.Facts) (lit : Nar.Lit) (nar : Bytes),
         narPayload b.narHash = some nar ∧
@@ -1535,20 +2016,20 @@ theorem http_virtual_store_equiv {cfg : Cache.Config} {c : Cache.Content}
         facts.path = b.storePath ∧
         Nar.parse nar = some lit ∧
         Nar.serialize c.read (Nar.store c.write lit) = some nar ∧
-        Cache.entry cfg c tree h = some ⟨Narinfo.serve info, nar⟩ ∧
-        Cache.archive c tree b.storePath.base = some nar ∧
-        (Cache.getNar cfg c tree facts.narHash).isSome = true ∧
-        Tree.lookup tree [Cache.storeName, b.storePath.base] = some (Nar.store c.write lit) ∧
+        entry cfg c tree h = some ⟨Narinfo.serve info, nar⟩ ∧
+        archive c tree b.storePath.base = some nar ∧
+        (getNar cfg c tree facts.narHash).isSome = true ∧
+        Tree.lookup tree [storeName, b.storePath.base] = some (Nar.store c.write lit) ∧
         (∀ sub : Path,
-          Realize.treeSees sealing store tree ([Cache.storeName, b.storePath.base] ++ sub) =
+          Realize.treeSees sealing store tree ([storeName, b.storePath.base] ++ sub) =
             Realize.treeSees sealing store (Nar.store c.write lit) sub) ∧
         (∀ sub : Path, ∀ exec sz ref,
           Tree.lookup (Nar.store c.write lit) sub = some (.file exec sz ref) →
-          (Realize.treeSees sealing store tree ([Cache.storeName, b.storePath.base] ++ sub)).bind
+          (Realize.treeSees sealing store tree ([storeName, b.storePath.base] ++ sub)).bind
             Realize.Seen.bytes = c.read ref)) ∧
     (∀ base : Bytes,
-      (Realize.treeSees sealing store tree [Cache.storeName, base]).isSome = true ↔
-        ∃ h info facts, Cache.record cfg c tree h = some (info, facts) ∧ facts.path.base = base) := by
+      (Realize.treeSees sealing store tree [storeName, base]).isSome = true ↔
+        ∃ h info facts, record cfg c tree h = some (info, facts) ∧ facts.path.base = base) := by
   have okLoop : canonicalizeLoop
       (selectBindingWithVariants cfg env snap ts (bindings.map NixBinding.variant) bindings sel)
       fuel [] (roots.map fun r => (r, none)) = .ok closure := by
@@ -1560,7 +2041,7 @@ theorem http_virtual_store_equiv {cfg : Cache.Config} {c : Cache.Content}
     List.nodup_nil (fun _ _ h => by cases h) (fun _ _ h => by cases h) (fun _ _ h => by cases h) okLoop
   have ⟨wf, _⟩ := buildCacheTree_wellFormed ok built
   have ⟨_, _, hEntries⟩ := buildCacheTree_loose_wf closure tree hU built
-  refine ⟨fun h => Cache.getNarinfo_entry wf h, ?_, ?_⟩
+  refine ⟨fun h => getNarinfo_entry wf h, ?_, ?_⟩
   · intro h b hb
     have hVal := (canonicalize_all_admitted ok hb).1
     obtain ⟨info, facts, lit, nar, hNar, hB3, hRead, hParse, hSer, hNode, hRec, hEnt, hArc, _, _⟩ :=
@@ -1570,23 +2051,23 @@ theorem http_virtual_store_equiv {cfg : Cache.Config} {c : Cache.Content}
       rw [hRead] at hVal
       simp only [Bool.and_eq_true, beq_iff_eq] at hVal
       exact hVal.2.1.1
-    have hNodeB : Tree.lookup tree [Cache.storeName, b.storePath.base] = some (Nar.store c.write lit) := by
+    have hNodeB : Tree.lookup tree [storeName, b.storePath.base] = some (Nar.store c.write lit) := by
       rw [← hPathEq]; exact hNode
-    have hArcB : Cache.archive c tree b.storePath.base = some nar := by
+    have hArcB : archive c tree b.storePath.base = some nar := by
       rw [← hPathEq]; exact hArc
     have hSub : ∀ sub : Path,
-        Realize.treeSees sealing store tree ([Cache.storeName, b.storePath.base] ++ sub) =
+        Realize.treeSees sealing store tree ([storeName, b.storePath.base] ++ sub) =
           Realize.treeSees sealing store (Nar.store c.write lit) sub := by
       intro sub
       simp only [Realize.treeSees, lookup_append, hNodeB, Option.bind_some]
     refine ⟨info, facts, lit, nar, hNar, hB3, hRead, hPathEq, hParse, hSer, hEnt, hArcB,
-      Cache.getNar_some wf hRec, hNodeB, hSub, ?_⟩
+      getNar_some wf hRec, hNodeB, hSub, ?_⟩
     intro sub exec sz ref hFile
     rw [hSub sub]
     simp [Realize.treeSees, hFile, Format.Index.referenceOf, hFaithful]
   · intro base
-    simp only [Realize.treeSees, Option.isSome_map, Cache.lookup_dirAt]
-    exact Cache.store_lists wf base
+    simp only [Realize.treeSees, Option.isSome_map, lookup_dirAt]
+    exact store_lists wf base
 
 /-- **Multi-Realization Pinned Coexistence:** If an older valid binding `bOld`
 (with `bOld.storePath` and `bOld.narHash`) is admitted by `sel` and NOT
@@ -1594,7 +2075,7 @@ recalled, then even when a newer rebuild `bNew` (`bNew.narHash ≠ bOld.narHash`
 coexists in `bindings` under the same store-path hash, resolving a pinned edge
 `(h, some (bOld.storePath, bOld.narHash))` still succeeds and selects a valid
 admitted binding with exact `(bOld.storePath, bOld.narHash)`! -/
-theorem canonicalize_pinned_coexistence {cfg : Cache.Config} {env : RouterEnv}
+theorem canonicalize_pinned_coexistence {cfg : Config} {env : RouterEnv}
     {snap : Snapshot} {ts : Option Timestamp} {bindings : List NixBinding}
     {sel : Selector} {h : Bytes} {bOld : NixBinding}
     (hMem : bOld ∈ bindings)
@@ -1744,7 +2225,7 @@ Verifies token, `Authz.authorize`, `Caveat.provenance`, freshness,
 `Multimap.hotcacheLookup` per `storeHash` overlaid ONLY with matching L0 WAL
 entries. Fails closed with `.error .unauthorized` on any forged Hotcache or
 missing/tampered shard! -/
-def hotcacheAuthorizedCanonicalizeClosure (hash : Hash) (cfg : Cache.Config) (env : RouterEnv)
+def hotcacheAuthorizedCanonicalizeClosure (hash : Hash) (cfg : Config) (env : RouterEnv)
     (token : Authz.Token) (possession : Authz.Signature)
     (manifest : Multimap.Manifest)
     (hc : Multimap.Hotcache)
@@ -1812,7 +2293,7 @@ def hotcacheAuthorizedCanonicalizeClosure (hash : Hash) (cfg : Cache.Config) (en
 manifest.hotcacheHash`, `hotcacheAuthorizedCanonicalizeClosure` ALWAYS fails
 closed with `.error .unauthorized` (even when `roots = []`). -/
 theorem hotcacheAuthorizedCanonicalizeClosure_forged_rejected
-    (hash : Hash) (cfg : Cache.Config) (env : RouterEnv)
+    (hash : Hash) (cfg : Config) (env : RouterEnv)
     (token : Authz.Token) (possession : Authz.Signature)
     (manifest : Multimap.Manifest) (hc : Multimap.Hotcache)
     (fetchShard : Digest → Option (List Multimap.Record))
@@ -1935,7 +2416,7 @@ Whenever `(hc, externalShards) = buildHotcacheWithShards manifest.treeRoot l1 bl
 `hotcacheAuthorizedCanonicalizeClosure` returns the EXACT same
 `Except ClosureError CanonicalClosure` as `authorizedCanonicalizeClosure`! -/
 theorem hotcacheAuthorizedCanonicalizeClosure_equiv
-    (hash : Hash) (cfg : Cache.Config) (env : RouterEnv)
+    (hash : Hash) (cfg : Config) (env : RouterEnv)
     (token : Authz.Token) (possession : Authz.Signature)
     (manifest : Multimap.Manifest) (l1 : Multimap.Multimap)
     (hc : Multimap.Hotcache) (externalShards : List (Digest × List Multimap.Record))
@@ -2068,7 +2549,7 @@ Inserting an unrelated bad writer `(badWriter, badObjs)` at ANY position
 `authorizedCanonicalizeClosure` completely unchanged when `badWriter` produces
 `.corruptChain` (for any `reloaded : Bool`) or `.gapDetected` (after L1 reload
 `reloaded = true`). -/
-theorem single_bad_writer_cannot_dos_nix_catalog {hash : Hash} {cfg : Cache.Config}
+theorem single_bad_writer_cannot_dos_nix_catalog {hash : Hash} {cfg : Config}
     {env : RouterEnv} {token : Authz.Token} {possession : Authz.Signature}
     {manifest : Multimap.Manifest} {l1 : Multimap.Multimap}
     {budget : Wal.Budget} {left right : List (Bytes × List Wal.ListedWalObject)}
