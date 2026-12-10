@@ -601,5 +601,145 @@ async fn end_to_end_connect_rbac_scan_alerts_dispositions_schedules_and_webhooks
     .await;
     assert!(deleted.deleted);
 
+    // NEW-CTL-8: Verify durable audit records were written for assessment mutations.
+    let audits = db.list_audit(&scope_key).await.unwrap();
+    let audit_actions: BTreeSet<&str> = audits.iter().map(|a| a.action.as_str()).collect();
+    for expected in [
+        "assessment.scan.request",
+        "assessment.alert.acknowledge",
+        "assessment.disposition.create",
+        "assessment.schedule.upsert",
+        "assessment.schedule.delete",
+    ] {
+        assert!(
+            audit_actions.contains(expected),
+            "missing audit action '{expected}' in {audit_actions:?}"
+        );
+    }
+
+    // NEW-CTL-9: Planning a schedule with a foreign-org service account is rejected.
+    let other_org = db.create_org("other-org", "Other Org").await.unwrap();
+    let foreign_sa = db
+        .create_service_account(other_org, "foreign-bot")
+        .await
+        .unwrap();
+    let (foreign_sa_status, _) = call_connect_raw(
+        addr,
+        pb::ASSESSMENT_SERVICE_PLAN_UPSERT_ASSESSMENT_SCHEDULE_PATH,
+        &admin,
+        &pb::PlanUpsertAssessmentScheduleRequest {
+            registry_slug: "acme/os".to_owned(),
+            name: "bad-sa".to_owned(),
+            profiles: vec!["vulnerabilities".to_owned()],
+            interval_seconds: 3600,
+            enabled: true,
+            service_account_id: foreign_sa,
+            expected_resource_version: String::new(),
+            idempotency_key: "admin-foreign-sa".to_owned(),
+        },
+    )
+    .await;
+    assert_eq!(foreign_sa_status, 400);
+
+    // NEW-CTL-7: `retry_scan` rejects non-failed/non-cancelled scans, accepts
+    // failed/cancelled scans once against latest inventory, and rejects second retry.
+    let (retry_completed_status, retry_completed_body) = call_connect_raw(
+        addr,
+        pb::SCAN_SERVICE_RETRY_SCAN_PATH,
+        &developer,
+        &pb::RetryScanRequest {
+            registry_slug: "acme/os".to_owned(),
+            scan_id: scan1.scan_id.clone(),
+            idempotency_key: "retry-completed".to_owned(),
+        },
+    )
+    .await;
+    assert_eq!(retry_completed_status, 400);
+    assert!(
+        String::from_utf8_lossy(&retry_completed_body).contains("failed_precondition"),
+        "body={}",
+        String::from_utf8_lossy(&retry_completed_body)
+    );
+
+    let latest_inv = db
+        .latest_assessment_inventory(registry.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let (queued_scan, _) = db
+        .create_assessment_scan(
+            registry.id,
+            latest_inv.id,
+            &[aos_assessment::model::AssessmentProfile::Vulnerabilities],
+            "user:dev",
+            Some("to-cancel"),
+            clock::now_unix_secs(),
+        )
+        .await
+        .unwrap();
+    let cancelled: pb::AssessmentScanResponse = call_connect(
+        addr,
+        pb::SCAN_SERVICE_CANCEL_SCAN_PATH,
+        &developer,
+        &pb::CancelScanRequest {
+            registry_slug: "acme/os".to_owned(),
+            scan_id: queued_scan.scan_id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(cancelled.scan.unwrap().state, "cancelled");
+
+    // Admit a newer inventory revision and verify `retry_scan` binds to it once.
+    let mut updated_subjects = subjects.clone();
+    updated_subjects[0].current_version = "1.1.1".to_owned();
+    let inv_v2 = db
+        .admit_assessment_inventory(registry.id, &updated_subjects, clock::now_unix_secs() + 1)
+        .await
+        .unwrap();
+    let retried: pb::AssessmentScanResponse = call_connect(
+        addr,
+        pb::SCAN_SERVICE_RETRY_SCAN_PATH,
+        &developer,
+        &pb::RetryScanRequest {
+            registry_slug: "acme/os".to_owned(),
+            scan_id: queued_scan.scan_id.clone(),
+            idempotency_key: "retry-1".to_owned(),
+        },
+    )
+    .await;
+    let retried_id = retried.scan.unwrap().scan_id;
+    let retried_row = db
+        .get_assessment_scan(registry.id, &retried_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retried_row.inventory_id, inv_v2.id);
+
+    // Second retry of the same scan is rejected even with a fresh idempotency_key.
+    let (second_retry_status, second_retry_body) = call_connect_raw(
+        addr,
+        pb::SCAN_SERVICE_RETRY_SCAN_PATH,
+        &developer,
+        &pb::RetryScanRequest {
+            registry_slug: "acme/os".to_owned(),
+            scan_id: queued_scan.scan_id.clone(),
+            idempotency_key: "retry-2".to_owned(),
+        },
+    )
+    .await;
+    assert_eq!(second_retry_status, 400);
+    assert!(
+        String::from_utf8_lossy(&second_retry_body).contains("failed_precondition"),
+        "body={}",
+        String::from_utf8_lossy(&second_retry_body)
+    );
+
+    // Verify cancel & retry audits were also written.
+    let audits_after = db.list_audit(&scope_key).await.unwrap();
+    let audit_actions_after: BTreeSet<&str> =
+        audits_after.iter().map(|a| a.action.as_str()).collect();
+    assert!(audit_actions_after.contains("assessment.scan.cancel"));
+    assert!(audit_actions_after.contains("assessment.scan.retry"));
+
     server.abort();
 }

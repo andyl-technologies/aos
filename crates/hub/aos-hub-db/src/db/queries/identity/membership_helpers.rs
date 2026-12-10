@@ -3,8 +3,9 @@
 use super::*;
 
 impl Database {
-    /// Checks whether `principal` currently holds `members.manage` and covers
-    /// every permission implied by `expected_role` and `desired_role` at `scope`.
+    /// Checks whether `principal` currently satisfies `Hub.Iam.Ceiling.mayManage`
+    /// at `scope`: holds `members.manage`, outranks or matches `expected_role`,
+    /// and covers both rank and permissions of `desired_role`.
     pub(in crate::db) async fn principal_has_membership_authority(
         &self,
         principal: aos_hub_model::domain::Principal,
@@ -25,8 +26,11 @@ impl Database {
         };
         let grants = self.effective_scopes(principal).await?;
         Ok(iam::allow(&grants, Permission::MembersManage, &context)
-            && expected_role.is_none_or(|role| iam::grants_cover_role(&grants, role, &context))
-            && desired_role.is_none_or(|role| iam::grants_cover_role(&grants, role, &context)))
+            && expected_role.is_none_or(|role| iam::grants_cover_rank(&grants, role, &context))
+            && desired_role.is_none_or(|role| {
+                iam::grants_cover_rank(&grants, role, &context)
+                    && iam::grants_cover_role(&grants, role, &context)
+            }))
     }
 
     /// Writes one already-validated membership role at a live scope and bumps

@@ -25,14 +25,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, MembershipPlanInput) = self
             .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
@@ -44,6 +36,14 @@ impl RpcService {
             &scope,
             input.baseline_role.as_deref().and_then(Role::parse),
             input.desired_role.as_deref().and_then(Role::parse),
+        )
+        .await?;
+        self.begin_control_plan_apply(
+            auth,
+            &req.plan_id,
+            PLAN_KIND,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
         )
         .await?;
         let principal_id = self
@@ -195,14 +195,6 @@ impl RpcService {
             response.secret = sealer.unseal(&sealed).map_err(RpcError::internal)?;
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, InvitationCreatePlanInput) = self
             .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
@@ -223,6 +215,14 @@ impl RpcService {
         })?;
         self.require_membership_grant_ceiling(&claims, &scope, None, Some(role))
             .await?;
+        self.begin_control_plan_apply(
+            auth,
+            &req.plan_id,
+            PLAN_KIND,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+        )
+        .await?;
         let (secret, token_hash) = aos_hub_model::auth::token::generate_invitation_token();
         let sealer = self.sealer.as_ref().ok_or_else(|| {
             RpcError::FailedPrecondition(
@@ -331,14 +331,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, InvitationCancelPlanInput) = self
             .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
@@ -360,6 +352,19 @@ impl RpcService {
         let scope = parse_authorization_scope(&current.scope)?;
         self.require_permission(&claims, Permission::MembersManage, &scope)
             .await?;
+        let invited_role = Role::parse(&current.role).ok_or_else(|| {
+            RpcError::FailedPrecondition("invitation carries an unknown role".into())
+        })?;
+        self.require_membership_grant_ceiling(&claims, &scope, Some(invited_role), None)
+            .await?;
+        self.begin_control_plan_apply(
+            auth,
+            &req.plan_id,
+            PLAN_KIND,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+        )
+        .await?;
         if invitation_resource_version(&current)? != input.baseline_resource_version {
             return Err(RpcError::FailedPrecondition(
                 "invitation changed after planning".into(),

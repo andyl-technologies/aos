@@ -246,9 +246,10 @@ impl Database {
             .transpose()?;
         let requires_owner =
             i64::from(expected_role == Some(Role::Owner) || desired_role == Some(Role::Owner));
-        let requires_maintainer = i64::from(
-            expected_role == Some(Role::Maintainer) || desired_role == Some(Role::Maintainer),
-        );
+        // Permission-subset containment applies only to the role being granted
+        // (`desired_role`), matching `Hub.Iam.Ceiling.mayManage`. Replacing or
+        // revoking an existing `Maintainer` is governed by rank (`owner`/`admin`).
+        let requires_maintainer = i64::from(desired_role == Some(Role::Maintainer));
         let expected_id = expected.map(|snapshot| snapshot.id);
         let expected_role_name = expected.map(|snapshot| snapshot.role.as_str());
         let target_kind = target.kind.as_str();

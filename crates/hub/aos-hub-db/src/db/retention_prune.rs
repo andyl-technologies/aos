@@ -369,27 +369,35 @@ impl Database {
         })
     }
 
-    /// Prunes up to `limit` expired rows from `sessions`, leaving a clock-skew
-    /// grace margin of [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before `now`.
+    /// Prunes up to `limit` expired, idle-dead, or absolute-lifetime-dead rows
+    /// from `sessions`, leaving a clock-skew grace margin of
+    /// [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before `now` per
+    /// `Hub.Iam.Session.prunable_dead`.
     ///
     /// # Errors
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_expired_sessions(&self, now: i64, limit: i64) -> Result<u64> {
+        use aos_hub_model::auth::session::{ABSOLUTE_LIFETIME_SECS, IDLE_TIMEOUT_SECS};
+
         ensure_batch_limit(limit)?;
         let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
+        let idle_cutoff = cutoff.saturating_sub(IDLE_TIMEOUT_SECS);
+        let absolute_cutoff = cutoff.saturating_sub(ABSOLUTE_LIFETIME_SECS);
         self.backend
             .execute(
                 "DELETE FROM sessions
                  WHERE id_hash IN (
                    SELECT id_hash FROM (
                      SELECT id_hash FROM sessions
-                     WHERE expires_at <= ?1
+                     WHERE expires_at < ?1
+                        OR last_seen_at < ?2
+                        OR created_at < ?3
                      ORDER BY expires_at, id_hash
-                     LIMIT ?2
+                     LIMIT ?4
                    ) AS expired_sessions
                  )",
-                &vals![cutoff, limit],
+                &vals![cutoff, idle_cutoff, absolute_cutoff, limit],
             )
             .await
     }
@@ -547,9 +555,13 @@ impl Database {
             .await
     }
 
-    /// Prunes up to `limit` materialized rows from `topology_event_outbox`
-    /// older than `cutoff` that have no remaining open (non-terminal)
-    /// `webhook_deliveries` rows.
+    /// Prunes up to `limit` normally materialized rows from
+    /// `topology_event_outbox` older than `cutoff` that have no remaining open
+    /// (non-terminal) `webhook_deliveries` rows.
+    ///
+    /// Dead-lettered rows (marked with negative `materialized_at` or a
+    /// `topology.outbox.dead_lettered` audit record) are never pruned
+    /// automatically by age so operators can inspect and replay them.
     ///
     /// # Errors
     ///
@@ -563,7 +575,13 @@ impl Database {
                    SELECT event_id FROM (
                      SELECT o.event_id FROM topology_event_outbox o
                      WHERE o.materialized_at IS NOT NULL
+                       AND o.materialized_at > 0
                        AND o.materialized_at <= ?1
+                       AND NOT EXISTS (
+                         SELECT 1 FROM audit_log a
+                         WHERE a.outbox_event_id = o.event_id
+                           AND a.action = 'topology.outbox.dead_lettered'
+                       )
                        AND NOT EXISTS (
                          SELECT 1 FROM webhook_deliveries d
                          WHERE d.outbox_event_id = o.event_id
@@ -2146,5 +2164,134 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pruned_second, 1);
+    }
+
+    #[tokio::test]
+    async fn prune_expired_sessions_removes_idle_and_absolute_dead_past_skew() {
+        use aos_hub_model::auth::session::{ABSOLUTE_LIFETIME_SECS, IDLE_TIMEOUT_SECS};
+
+        let db = setup_db().await;
+        let now = 50_000_000_i64;
+        let skew = RETENTION_CLOCK_SKEW_GRACE_SECS;
+        let user_id = db
+            .create_user("idle-prune@example.test", None)
+            .await
+            .unwrap();
+
+        // 1. Idle-dead past skew: expires_at is far in future, last_seen_at past idle+skew.
+        // 2. Idle-dead within skew: must NOT be pruned yet.
+        // 3. Absolute-dead past skew: recently seen, created_at past absolute+skew.
+        // 4. Live session: must survive.
+        db.backend
+            .execute(
+                "INSERT INTO sessions
+                   (id_hash, user_id, created_at, last_seen_at, expires_at, auth_level, last_authenticated_at)
+                 VALUES
+                   ('idle-prunable', ?1, ?2, ?3, ?4, 0, ?2),
+                   ('idle-in-skew',  ?1, ?2, ?5, ?4, 0, ?2),
+                   ('abs-prunable',  ?1, ?6, ?7, ?4, 0, ?7),
+                   ('live-session',  ?1, ?7, ?7, ?4, 0, ?7)",
+                &vals![
+                    user_id,
+                    now - IDLE_TIMEOUT_SECS - skew - 100,
+                    now - IDLE_TIMEOUT_SECS - skew - 1,
+                    now + 86_400,
+                    now - IDLE_TIMEOUT_SECS - 1,
+                    now - ABSOLUTE_LIFETIME_SECS - skew - 1,
+                    now - 10
+                ],
+            )
+            .await
+            .unwrap();
+
+        let pruned = db.prune_expired_sessions(now, 100).await.unwrap();
+        assert_eq!(pruned, 2);
+
+        let surviving: Vec<String> = db
+            .backend
+            .query("SELECT id_hash FROM sessions ORDER BY id_hash", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap())
+            .collect();
+        assert_eq!(surviving, vec!["idle-in-skew", "live-session"]);
+    }
+
+    #[tokio::test]
+    async fn prune_materialized_topology_outbox_never_prunes_dead_lettered_rows() {
+        let db = setup_db().await;
+        let org_id = db.create_org("outbox-dlq", "Outbox DLQ").await.unwrap();
+        let org_scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+        let old = 1_000_000_i64;
+
+        // Seed a corrupt event (will be dead-lettered with negative materialized_at),
+        // a historical dead-lettered event (positive materialized_at + dead_lettered audit row),
+        // and a normally materialized old event.
+        db.backend
+            .execute(
+                "INSERT INTO topology_event_outbox
+                   (event_id, event_name, owner_scope_key, resource_kind, resource_stable_id,
+                    actor_kind, actor_label, payload_json, occurred_at, materialized_at)
+                 VALUES
+                   ('ev-corrupt-dlq', 'webhook.created', ?1, 'webhook', 'wh:bad', 'system', 'sys', '{broken', ?2, NULL),
+                   ('ev-legacy-dlq',  'webhook.created', ?1, 'webhook', 'wh:old', 'system', 'sys', '{broken', ?2, ?2),
+                   ('ev-normal-old',  'webhook.created', ?1, 'webhook', 'wh:ok',  'system', 'sys', '{}', ?2, ?2)",
+                &vals![org_scope, old],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO audit_log
+                   (outbox_event_id, actor_kind, actor_label, action, scope, detail, created_at)
+                 VALUES ('ev-legacy-dlq', 'system', 'sys', 'topology.outbox.dead_lettered', ?1, '{}', ?2)",
+                &vals![org_scope, old],
+            )
+            .await
+            .unwrap();
+
+        // Dead-letter `ev-corrupt-dlq` via the production materializer.
+        let (materialized, _) = db
+            .materialize_topology_events_with_delivery_ids()
+            .await
+            .unwrap();
+        assert_eq!(materialized, 0);
+
+        let dlq_stamp: i64 = db
+            .backend
+            .query_opt(
+                "SELECT materialized_at FROM topology_event_outbox WHERE event_id = 'ev-corrupt-dlq'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert!(
+            dlq_stamp < 0,
+            "dead-lettered row must carry negative sentinel"
+        );
+
+        // Pruning far into the future must remove ONLY `ev-normal-old` and keep both DLQ rows.
+        let pruned = db
+            .prune_materialized_topology_outbox(i64::MAX / 2, 100)
+            .await
+            .unwrap();
+        assert_eq!(pruned, 1);
+
+        let surviving: Vec<String> = db
+            .backend
+            .query(
+                "SELECT event_id FROM topology_event_outbox ORDER BY event_id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap())
+            .collect();
+        assert_eq!(surviving, vec!["ev-corrupt-dlq", "ev-legacy-dlq"]);
     }
 }

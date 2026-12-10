@@ -758,62 +758,59 @@ async fn grant_mapped_roles(
         .transpose()?
         .unwrap_or_default();
 
-    let mut mapped: Vec<Role> = groups
+    // Apply only the single highest-ranked mapped role for this org scope;
+    // granting every matched role in order would overwrite the highest role
+    // with the lowest because `(principal, scope)` stores one direct role.
+    let role = groups
         .iter()
         .filter_map(|g| config.role_map.get(g).copied())
-        .collect();
-    if mapped.is_empty() {
-        mapped.push(config.default_role);
-    }
-    mapped.sort_by_key(|r| std::cmp::Reverse(r.rank()));
-    mapped.dedup();
+        .max_by_key(|r| r.rank())
+        .unwrap_or(config.default_role);
 
-    for role in mapped {
-        if let Err(error) = db
-            .grant_membership(
-                principal.kind.as_str(),
-                principal.id,
-                scope.as_str(),
+    if let Err(error) = db
+        .grant_membership(
+            principal.kind.as_str(),
+            principal.id,
+            scope.as_str(),
+            role.as_str(),
+        )
+        .await
+    {
+        if aos_hub_db::db::is_last_owner_error(&error) {
+            tracing::warn!(
+                user_id = principal.id,
+                scope = scope.as_str(),
+                attempted_role = role.as_str(),
+                issuer = config.issuer.as_str(),
+                "skipping OIDC role mapping that would demote the sole organization owner"
+            );
+            let detail = format!(
+                "preserved sole owner membership; skipped mapped role={} issuer={}",
                 role.as_str(),
-            )
-            .await
-        {
-            if aos_hub_db::db::is_last_owner_error(&error) {
+                config.issuer,
+            );
+            if let Err(audit_error) = db
+                .record_audit(
+                    "system",
+                    Some(principal.id),
+                    "oidc",
+                    "oidc.role_mapping.skipped_last_owner",
+                    scope.as_str(),
+                    None,
+                    None,
+                    None,
+                    Some(&detail),
+                )
+                .await
+            {
                 tracing::warn!(
-                    user_id = principal.id,
-                    scope = scope.as_str(),
-                    attempted_role = role.as_str(),
-                    issuer = config.issuer.as_str(),
-                    "skipping OIDC role mapping that would demote the sole organization owner"
+                    error = %format!("{audit_error:#}"),
+                    "recording skipped OIDC role mapping audit"
                 );
-                let detail = format!(
-                    "preserved sole owner membership; skipped mapped role={} issuer={}",
-                    role.as_str(),
-                    config.issuer,
-                );
-                if let Err(audit_error) = db
-                    .record_audit(
-                        "system",
-                        Some(principal.id),
-                        "oidc",
-                        "oidc.role_mapping.skipped_last_owner",
-                        scope.as_str(),
-                        None,
-                        None,
-                        None,
-                        Some(&detail),
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        error = %format!("{audit_error:#}"),
-                        "recording skipped OIDC role mapping audit"
-                    );
-                }
-                continue;
             }
-            return Err(error);
+            return Ok(());
         }
+        return Err(error);
     }
     Ok(())
 }
@@ -1083,6 +1080,67 @@ mod tests {
                 .iter()
                 .any(|entry| entry.action == "oidc.role_mapping.skipped_last_owner"),
             "expected audit entry for skipped sole-owner OIDC role mapping"
+        );
+    }
+
+    #[tokio::test]
+    async fn grant_mapped_roles_selects_highest_role_across_multiple_groups() {
+        let db = Database::open_in_memory().await.unwrap();
+        let org_id = db.create_org("oidc-multi", "OIDC Multi").await.unwrap();
+        let org = db.org_by_id(org_id).await.unwrap().unwrap();
+
+        let mut config = test_idp_config("https://idp.example");
+        config.org_id = org_id;
+        config.groups_claim = Some("groups".to_string());
+        config.role_map.insert("readers".to_string(), Role::Viewer);
+        config.role_map.insert("owners".to_string(), Role::Owner);
+        config.role_map.insert("admins".to_string(), Role::Admin);
+        config.default_role = Role::Viewer;
+
+        let verifier_id = "verifier-oidc-multi";
+        db.add_org_domain(org_id, "multi.test").await.unwrap();
+        assert!(db.verify_org_domain("multi.test").await.unwrap());
+        let link = db
+            .link_or_create_identity(
+                verifier_id,
+                &config.issuer,
+                "sub-multi",
+                Some("alice@multi.test"),
+                true,
+                org_id,
+                true,
+            )
+            .await
+            .unwrap()
+            .expect("JIT user created");
+        let user_id = link.user_id();
+
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "groups".to_string(),
+            serde_json::json!(["readers", "owners", "admins"]),
+        );
+        let claims = IdTokenClaims {
+            sub: "sub-multi".to_string(),
+            nonce: None,
+            email: Some("alice@multi.test".to_string()),
+            email_verified: Some(true),
+            extra,
+        };
+
+        grant_mapped_roles(&db, &config, verifier_id, &claims)
+            .await
+            .unwrap();
+
+        let snapshot = db
+            .membership_snapshot("user", user_id, &org.stable_id)
+            .await
+            .unwrap()
+            .expect("membership granted");
+        assert_eq!(
+            snapshot.role,
+            Role::Owner.as_str(),
+            "multi-group mapping must apply only the single highest-ranked role"
         );
     }
 }

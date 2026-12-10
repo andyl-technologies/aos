@@ -3316,6 +3316,25 @@ impl Database {
                 ],
             )
             .expecting(u64::from(spec.enabled && spec.gateway_id.is_some())),
+            // Lock referenced boundary grant rows before inserting serving pins
+            // so concurrent grant revocation cannot leave an enabled route
+            // without its required boundary pins.
+            Statement::new(
+                "UPDATE network_policy_consumer_scopes
+                    SET resource_version = resource_version
+                  WHERE consumer_scope_key = ?1 AND state = 'active' AND ?4 = 1
+                    AND boundary_id IN (
+                      SELECT er.network_policy_id FROM endpoint_revisions er
+                       WHERE er.endpoint_id = ?2 AND er.generation = ?3
+                    )",
+                vals![
+                    spec.consumer_scope_key,
+                    spec.endpoint_id,
+                    spec.endpoint_generation,
+                    spec.enabled
+                ],
+            )
+            .expecting(u64::from(spec.enabled)),
             Statement::new(
                 "INSERT INTO network_policy_serving_pins
                      (pin_id, boundary_id, revision, consumer_scope_key,
@@ -3346,8 +3365,21 @@ impl Database {
                     spec.enabled
                 ],
             )
-            .unchecked(),
+            .expecting(u64::from(spec.enabled)),
             // Public routes have no access boundary, so type that NULL explicitly.
+            Statement::new(
+                "UPDATE network_policy_consumer_scopes
+                    SET resource_version = resource_version
+                  WHERE CAST(?1 AS VARCHAR(64)) IS NOT NULL
+                    AND boundary_id = CAST(?1 AS VARCHAR(64))
+                    AND consumer_scope_key = ?2 AND state = 'active' AND ?3 = 1",
+                vals![
+                    spec.access_boundary_id,
+                    spec.consumer_scope_key,
+                    spec.enabled
+                ],
+            )
+            .expecting(u64::from(spec.enabled && spec.access_boundary_id.is_some())),
             Statement::new(
                 "INSERT INTO network_policy_serving_pins
                      (pin_id, boundary_id, revision, consumer_scope_key,
@@ -3376,7 +3408,7 @@ impl Database {
                     spec.enabled
                 ],
             )
-            .unchecked(),
+            .expecting(u64::from(spec.enabled && spec.access_boundary_id.is_some())),
             Statement::new(
                 "INSERT INTO topology_operations
                      (operation_id, operation_kind, authorization_scope_key,
@@ -3930,6 +3962,25 @@ impl Database {
                 vals![format!("gateway-pin:{}", Uuid::new_v4().simple()), id],
             )
             .expecting(u64::from(spec.enabled && spec.gateway_id.is_some())),
+            // Lock referenced boundary grant rows before rewriting serving pins
+            // so concurrent grant revocation cannot leave an enabled route
+            // without its required boundary pins.
+            Statement::new(
+                "UPDATE network_policy_consumer_scopes
+                    SET resource_version = resource_version
+                  WHERE consumer_scope_key = ?1 AND state = 'active' AND ?4 = 1
+                    AND boundary_id IN (
+                      SELECT er.network_policy_id FROM endpoint_revisions er
+                       WHERE er.endpoint_id = ?2 AND er.generation = ?3
+                    )",
+                vals![
+                    spec.consumer_scope_key,
+                    spec.endpoint_id,
+                    spec.endpoint_generation,
+                    spec.enabled
+                ],
+            )
+            .expecting(u64::from(spec.enabled)),
             Statement::new(
                 "INSERT INTO network_policy_serving_pins
                      (pin_id, boundary_id, revision, consumer_scope_key,
@@ -3961,7 +4012,20 @@ impl Database {
                     now
                 ],
             )
-            .unchecked(),
+            .expecting(u64::from(spec.enabled)),
+            Statement::new(
+                "UPDATE network_policy_consumer_scopes
+                    SET resource_version = resource_version
+                  WHERE CAST(?1 AS VARCHAR(64)) IS NOT NULL
+                    AND boundary_id = CAST(?1 AS VARCHAR(64))
+                    AND consumer_scope_key = ?2 AND state = 'active' AND ?3 = 1",
+                vals![
+                    spec.access_boundary_id,
+                    spec.consumer_scope_key,
+                    spec.enabled
+                ],
+            )
+            .expecting(u64::from(spec.enabled && spec.access_boundary_id.is_some())),
             Statement::new(
                 "INSERT INTO network_policy_serving_pins
                      (pin_id, boundary_id, revision, consumer_scope_key,
@@ -3991,7 +4055,7 @@ impl Database {
                     now
                 ],
             )
-            .unchecked(),
+            .expecting(u64::from(spec.enabled && spec.access_boundary_id.is_some())),
             Statement::new(
                 "UPDATE topology_operations
                      SET state = 'cancelled',
