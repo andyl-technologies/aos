@@ -22,8 +22,9 @@ pub mod registry;
 pub mod registry_ops;
 #[cfg(feature = "test-support")]
 pub mod test_fixture;
+use aos_registry_client::cli_presentation::{self, RegistryCliMode};
 use aos_registry_client::config;
-use aos_registry_client::consumer_ops::{self, RegistryAddRequest};
+use aos_registry_client::consumer_ops::RegistryAddRequest;
 #[cfg(test)]
 use aos_registry_client::testutil;
 use anyhow::{Context, Result, bail};
@@ -632,86 +633,11 @@ pub async fn registry_list(config: &config::ApmConfig, printer: &Printer) -> Res
         .map(|(cfg, _)| cfg.name.as_str())
         .collect();
     let local = registry_ops::local_registries(&config.scope.registries_path(), &configured_names);
-    let summaries = consumer_ops::registry_list(config);
 
-    if printer.mode() == OutputMode::Json {
-        let registries = summaries
-            .iter()
-            .map(|summary| {
-                serde_json::json!({
-                    "name": &summary.name,
-                    "url": &summary.url,
-                    "priority": summary.priority,
-                    "enabled": summary.enabled,
-                    "status": if summary.enabled { "enabled" } else { "disabled" },
-                    "transport": &summary.transport,
-                    "tracking": &summary.tracking,
-                    "packages": summary.packages,
-                    "last_update": &summary.last_update,
-                    "last_commit": &summary.last_commit,
-                    "signing_required": summary.signing_required,
-                })
-            })
-            .collect::<Vec<_>>();
-        printer.json(&serde_json::json!(registries));
-        return Ok(());
-    }
-
-    if summaries.is_empty() {
-        printer.info(&format!(
-            "No registries configured. Add one with `{} add <url>`.",
-            aos_cli_ui::invocation::package_registry_command()
-        ));
+    cli_presentation::registry_list(config, RegistryCliMode::Authoring, printer)?;
+    if printer.mode() != OutputMode::Json {
         print_local_registries(&local, printer);
-        return Ok(());
     }
-
-    printer.header("Configured registries:");
-    printer.plain("");
-
-    for summary in &summaries {
-        let status = if summary.enabled {
-            "enabled"
-        } else {
-            "disabled"
-        };
-
-        printer.header(&format!(
-            "  {} (priority {})",
-            summary.name, summary.priority
-        ));
-        printer.kv("URL", &summary.url);
-        printer.kv("Status", status);
-        printer.kv("Transport", &summary.transport);
-        printer.kv("Tracking", &summary.tracking);
-        printer.kv("Packages", &summary.packages.to_string());
-
-        if summary.last_update.is_some() || summary.last_commit.is_some() {
-            if let Some(ref ts) = summary.last_update {
-                printer.kv("Last update", ts);
-            }
-            if let Some(ref commit) = summary.last_commit {
-                let short = &commit[..commit.len().min(12)];
-                printer.kv("Last commit", short);
-            }
-        } else {
-            printer.kv(
-                "Last update",
-                &format!(
-                    "never (run `{} update`)",
-                    aos_cli_ui::invocation::package_manager_command()
-                ),
-            );
-        }
-
-        if let Some(required) = summary.signing_required {
-            printer.kv("Signing", &format!("required={required}"));
-        }
-
-        printer.plain("");
-    }
-
-    print_local_registries(&local, printer);
 
     Ok(())
 }
@@ -757,158 +683,24 @@ pub async fn registry_add(
     request: &RegistryAddRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
-    let persisted = consumer_ops::registry_add_persist(config, request)?;
-    let name = &persisted.name;
-
-    printer.header(&format!("Adding registry '{name}'..."));
-    printer.kv("URL", request.url);
-    printer.kv("Priority", &request.priority.to_string());
-    if persisted.tracking != "default" {
-        printer.kv("Tracking", &persisted.tracking);
-    }
-    if request.no_verify && persisted.trusted_keys_pinned == 0 {
-        printer.kv("Signing", "verification disabled (--no-verify)");
-    }
-    if persisted.trusted_keys_pinned > 0 {
-        printer.kv(
-            "Signing",
-            &format!("{} trusted key(s) pinned", persisted.trusted_keys_pinned),
-        );
-    }
-
-    let pkg_cmd = aos_cli_ui::invocation::package_manager_command();
-
-    if !request.clone {
-        if printer.mode() == OutputMode::Json {
-            printer.json(&serde_json::json!({
-                "action": "registry_add",
-                "status": "added",
-                "registry": name,
-                "name": name,
-                "url": request.url,
-                "priority": request.priority,
-                "enabled": true,
-                "tracking": &persisted.tracking,
-                "clone": false,
-                "synced": false,
-                "config": persisted.config_path.to_string_lossy(),
-                "signing_required": !request.no_verify,
-                "verification_disabled": request.no_verify,
-                "trusted_key_pinned": persisted.trusted_keys_pinned > 0,
-                "trusted_keys_pinned": persisted.trusted_keys_pinned,
-            }));
-            return Ok(());
-        }
-        printer.success(&format!(
-            "Registry '{name}' added. Run `{pkg_cmd} update --registry {name}` to sync package metadata."
-        ));
-        return Ok(());
-    }
-
-    printer.success(&format!("Registry '{name}' added."));
-
-    if aos_cli_ui::invocation::binary_name() == "apr" {
-        materialize_authoring_clone(
-            config,
-            name,
-            request.url,
-            request.branch,
-            request.tag,
-            request.commit,
-            printer,
-        )?;
-    }
-
-    let synced = config::ApmConfig::load(config.scope)?;
-    let sync_printer = if printer.mode() == OutputMode::Json {
-        Printer::new(0, true, false)
-    } else {
-        printer.clone()
-    };
-    let sync_result = consumer_ops::initial_sync(&synced, name, &sync_printer).await;
-    match sync_result {
-        Ok(outcome) => {
-            sync_printer.success(&format!(
-                "Registry '{}': done ({} packages; {} added, {} updated, {} removed; commit {})",
-                name,
-                outcome.packages_count,
-                outcome.packages_added,
-                outcome.packages_updated,
-                outcome.packages_removed,
-                &outcome.new_commit[..outcome.new_commit.len().min(12)]
-            ));
-            if !outcome.pruned_overlays.is_empty() {
-                sync_printer.info(&format!(
-                    "Pruned {} orphaned registry overlay(s): {}",
-                    outcome.pruned_overlays.len(),
-                    outcome.pruned_overlays.join(", ")
-                ));
-            }
-            if let Some(warning) = outcome.prune_warning {
-                sync_printer.warning(&format!("could not prune orphaned overlays: {warning}"));
-            }
-            if printer.mode() == OutputMode::Json {
-                let reloaded = config::ApmConfig::load(config.scope)?;
-                let state = reloaded
-                    .registries
-                    .iter()
-                    .find(|(cfg, _)| cfg.name == *name)
-                    .and_then(|(_, state)| state.as_ref());
-                let packages_dir = config.cache_path().join(name).join("packages");
-                printer.json(&serde_json::json!({
-                    "action": "registry_add",
-                    "status": "added",
-                    "registry": name,
-                    "name": name,
-                    "url": request.url,
-                    "priority": request.priority,
-                    "enabled": true,
-                    "tracking": &persisted.tracking,
-                    "clone": true,
-                    "synced": true,
-                    "sync_error": null,
-                    "packages": consumer_ops::count_packages_in_dir(&packages_dir),
-                    "last_commit": state.and_then(|state| state.last_commit.as_ref()),
-                    "config": persisted.config_path.to_string_lossy(),
-                    "signing_required": !request.no_verify,
-                    "verification_disabled": request.no_verify,
-                    "trusted_key_pinned": persisted.trusted_keys_pinned > 0,
-                    "trusted_keys_pinned": persisted.trusted_keys_pinned,
-                }));
-            }
-        }
-        Err(e) => {
-            if printer.mode() == OutputMode::Json {
-                let packages_dir = config.cache_path().join(name).join("packages");
-                printer.json(&serde_json::json!({
-                    "action": "registry_add",
-                    "status": "added",
-                    "registry": name,
-                    "name": name,
-                    "url": request.url,
-                    "priority": request.priority,
-                    "enabled": true,
-                    "tracking": &persisted.tracking,
-                    "clone": true,
-                    "synced": false,
-                    "sync_error": e.to_string(),
-                    "packages": consumer_ops::count_packages_in_dir(&packages_dir),
-                    "config": persisted.config_path.to_string_lossy(),
-                    "signing_required": !request.no_verify,
-                    "verification_disabled": request.no_verify,
-                    "trusted_key_pinned": persisted.trusted_keys_pinned > 0,
-                    "trusted_keys_pinned": persisted.trusted_keys_pinned,
-                }));
-                return Ok(());
-            }
-            printer.warning(&format!(
-                "Registry '{name}' was added, but the initial sync failed: {e}\n\
-                 Retry with `{pkg_cmd} update --registry {name}`."
-            ));
-        }
-    }
-
-    Ok(())
+    cli_presentation::registry_add_with_hook(
+        config,
+        request,
+        RegistryCliMode::Authoring,
+        printer,
+        |persisted| {
+            materialize_authoring_clone(
+                config,
+                &persisted.name,
+                request.url,
+                request.branch,
+                request.tag,
+                request.commit,
+                printer,
+            )
+        },
+    )
+    .await
 }
 
 /// Materializes the writable producer clone used by `apr add`.
@@ -1135,34 +927,7 @@ pub async fn registry_remove(
         );
     }
 
-    let outcome = consumer_ops::registry_remove(config, name, keep_local, force)?;
-
-    if printer.mode() == OutputMode::Json {
-        printer.json(&serde_json::json!({
-            "action": "registry_remove",
-            "status": "removed",
-            "registry": name,
-            "name": name,
-            "keep_local": keep_local,
-            "force": force,
-            "config": outcome.config_path.to_string_lossy(),
-            "config_removed": outcome.config_removed,
-            "local": outcome.local_path.to_string_lossy(),
-            "local_removed": outcome.local_removed,
-            "cache_removed": outcome.cache_removed,
-            "trusted_keys_removed": outcome.trusted_keys_removed,
-            "orphan_command": format!("{} orphans", aos_cli_ui::invocation::package_manager_command()),
-        }));
-        return Ok(());
-    }
-
-    printer.success(&format!("Registry '{name}' removed."));
-    printer.info(&format!(
-        "Any packages installed from '{name}' are now orphaned; review them with `{} orphans`.",
-        aos_cli_ui::invocation::package_manager_command()
-    ));
-
-    Ok(())
+    cli_presentation::registry_remove(config, name, keep_local, force, printer)
 }
 
 /// `apr enable|disable` — toggle whether a registry participates in
@@ -1179,44 +944,7 @@ pub async fn registry_set_enabled(
     enabled: bool,
     printer: &Printer,
 ) -> Result<()> {
-    let outcome = consumer_ops::registry_set_enabled(config, name, enabled)?;
-
-    let action = if enabled {
-        "registry_enable"
-    } else {
-        "registry_disable"
-    };
-    let status = if outcome.previous_enabled == enabled {
-        "unchanged"
-    } else if enabled {
-        "enabled"
-    } else {
-        "disabled"
-    };
-
-    if printer.mode() == OutputMode::Json {
-        printer.json(&serde_json::json!({
-            "action": action,
-            "status": status,
-            "registry": name,
-            "name": name,
-            "enabled": enabled,
-            "previous_enabled": outcome.previous_enabled,
-            "changed": outcome.previous_enabled != enabled,
-            "config": outcome.config_path.to_string_lossy(),
-            "packages": outcome.packages,
-        }));
-        return Ok(());
-    }
-
-    match (enabled, outcome.previous_enabled == enabled) {
-        (true, true) => printer.info(&format!("Registry '{name}' is already enabled.")),
-        (true, false) => printer.success(&format!("Registry '{name}' enabled.")),
-        (false, true) => printer.info(&format!("Registry '{name}' is already disabled.")),
-        (false, false) => printer.success(&format!("Registry '{name}' disabled.")),
-    }
-
-    Ok(())
+    cli_presentation::registry_set_enabled(config, name, enabled, printer)
 }
 
 #[cfg(test)]

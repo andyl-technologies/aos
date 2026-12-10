@@ -5,11 +5,10 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
-use aos_activation::provider::validate_purpose_action;
+use aos_activation::provider::{Deadline, Observation, validate_purpose_action};
 use aos_core::Sha256Digest;
 use aos_module_format::AbilityValue;
 use serde::{Deserialize, Serialize};
@@ -71,7 +70,7 @@ impl NixStoreProvider {
 
     fn invoke_database(&self, purpose: &str, invocation: Invocation) -> Result<serde_json::Value> {
         if purpose == "observe" && invocation.action == Action::Remove {
-            return Ok(json!({"status":"absent"}));
+            return Ok(Observation::Absent.into_wire_json());
         }
         let desired: DatabaseRequest = serde_json::from_value(invocation.input.clone())?;
         validate_request(&desired)?;
@@ -129,12 +128,13 @@ impl NixStoreProvider {
             );
             return Ok(outputs);
         }
-        Ok(match state {
-            Some(DatabaseState::Ready) => json!({"status":"current","outputs":outputs}),
-            Some(DatabaseState::Absent) => json!({"status":"absent"}),
-            Some(DatabaseState::Degraded) => json!({"status":"retry-safe"}),
-            Some(DatabaseState::Unknown) | None => json!({"status":"indeterminate"}),
-        })
+        let observation = match state {
+            Some(DatabaseState::Ready) => Observation::Current(outputs),
+            Some(DatabaseState::Absent) => Observation::Absent,
+            Some(DatabaseState::Degraded) => Observation::RetrySafe,
+            Some(DatabaseState::Unknown) | None => Observation::Indeterminate,
+        };
+        Ok(observation.into_wire_json())
     }
 
     fn bundled_executable(&self) -> Result<Executable> {
@@ -207,13 +207,13 @@ impl NixStoreProvider {
         registration: Option<&Registration>,
         remaining_millis: u64,
     ) -> Result<()> {
-        let deadline = deadline(remaining_millis)?;
+        let deadline = Deadline::from_timeout_ms(remaining_millis)?;
         self.commands
-            .initialize(executable, remaining(deadline)?)
+            .initialize(executable, deadline.remaining_ms()?)
             .context("initializing the local Nix store database")?;
         if let Some(registration) = registration {
             self.commands
-                .load(executable, &registration.bytes, remaining(deadline)?)
+                .load(executable, &registration.bytes, deadline.remaining_ms()?)
                 .context("loading the verified Nix registration stream")?;
         }
         Ok(())
@@ -475,27 +475,6 @@ fn database_is_regular(path: &Path) -> Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).context("inspecting local Nix store database"),
     }
-}
-
-pub(super) fn deadline(remaining_millis: u64) -> Result<Instant> {
-    ensure!(remaining_millis > 0, "operation deadline expired");
-    monotonic_now()
-        .checked_add(Duration::from_millis(remaining_millis))
-        .context("operation deadline overflow")
-}
-
-pub(super) fn remaining(deadline: Instant) -> Result<u64> {
-    let millis = deadline
-        .checked_duration_since(monotonic_now())
-        .context("operation deadline expired")?
-        .as_millis();
-    u64::try_from(millis.max(1)).context("operation deadline is too large")
-}
-
-// Monotonic time bounds a live subprocess only; it never enters provider state.
-#[allow(clippy::disallowed_methods)]
-pub(super) fn monotonic_now() -> Instant {
-    Instant::now()
 }
 
 pub(super) fn ability_value(value: serde_json::Value) -> Result<AbilityValue> {

@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
-use aos_activation::provider::validate_purpose_action;
+use aos_activation::provider::{Observation, validate_purpose_action};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -136,36 +136,39 @@ fn outputs(invocation: &Invocation, input: &Input) -> Value {
 
 fn observe(invocation: &Invocation, input: &Input, claim: Option<&Claim>) -> Result<Value> {
     let native = inspect(input)?;
-    if invocation.action == Action::Remove {
+    let observation = if invocation.action == Action::Remove {
         if let Some(claim) = claim {
             let owned = inspect(&claim.input)?;
-            if !owned.active {
-                return Ok(json!({"status":"retry-safe"}));
+            if !owned.active || exact(&claim.input, &owned, &claim.input.source) {
+                Observation::RetrySafe
+            } else {
+                Observation::Indeterminate
             }
-            return Ok(
-                json!({"status":if exact(&claim.input,&owned,&claim.input.source) {"retry-safe"} else {"indeterminate"}}),
-            );
+        } else if native.active {
+            Observation::Indeterminate
+        } else {
+            Observation::Absent
         }
-        return Ok(json!({"status":if native.active {"indeterminate"} else {"absent"}}));
-    }
-    if !native.active {
-        return Ok(json!({"status":"retry-safe"}));
-    }
-    let Some(claim) = claim else {
-        return Ok(json!({"status":"indeterminate"}));
-    };
-    let source = canonical_source(&input.source)?;
-    if claim.revision == invocation.revision
-        && claim.input.name == input.name
-        && claim.input.source == source
-        && exact(input, &native, &source)
-    {
-        Ok(json!({"status":"current","outputs":outputs(invocation,input)}))
-    } else if exact(&claim.input, &inspect(&claim.input)?, &claim.input.source) {
-        Ok(json!({"status":"retry-safe"}))
+    } else if !native.active {
+        Observation::RetrySafe
     } else {
-        Ok(json!({"status":"indeterminate"}))
-    }
+        let Some(claim) = claim else {
+            return Ok(Observation::Indeterminate.into_wire_json());
+        };
+        let source = canonical_source(&input.source)?;
+        if claim.revision == invocation.revision
+            && claim.input.name == input.name
+            && claim.input.source == source
+            && exact(input, &native, &source)
+        {
+            Observation::Current(outputs(invocation, input))
+        } else if exact(&claim.input, &inspect(&claim.input)?, &claim.input.source) {
+            Observation::RetrySafe
+        } else {
+            Observation::Indeterminate
+        }
+    };
+    Ok(observation.into_wire_json())
 }
 
 fn close_owned(claim: &Claim, timeout: u64) -> Result<()> {

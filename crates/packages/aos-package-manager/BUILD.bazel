@@ -60,7 +60,7 @@ rust_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = COMMON_DEPS + [
-        "//crates/registry/aos-registry-client:aos_registry_client",
+        "//crates/registry/aos-registry-client:aos_registry_client_cli",
     ],
 )
 

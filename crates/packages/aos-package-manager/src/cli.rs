@@ -1075,30 +1075,5 @@ pub enum ApmRegistryCommand {
     },
 }
 
-/// Consumer registry trust-store operations (`apm registry trust`).
-#[derive(Subcommand)]
-pub enum TrustCommand {
-    /// Pin a trusted registry signing key in trusted-keys.d
-    Pin {
-        /// Registry name
-        registry: String,
-        /// Public key to pin, in <registry>:Ed25519:<base64> form
-        #[arg(value_name = "PUBLIC_KEY")]
-        key: String,
-        /// Replace existing pinned keys for this registry before pinning
-        #[arg(long)]
-        replace: bool,
-    },
-    /// List pinned trusted keys
-    List {
-        /// Registry name to inspect
-        registry: Option<String>,
-    },
-    /// Remove pinned trusted keys for a registry
-    #[command(alias = "unpin")]
-    Remove {
-        /// Registry name
-        registry: String,
-    },
-}
+pub use aos_registry_client::cli_presentation::TrustCommand;
 

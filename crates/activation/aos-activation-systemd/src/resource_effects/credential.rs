@@ -16,6 +16,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_activation::provider::Observation;
 use rustix::fs::{StatVfsMountFlags, statfs, statvfs};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -319,8 +320,8 @@ pub(super) fn execute(invocation: &Invocation, action: &str, creds: Option<&str>
     if action == "observe" {
         return Ok(
             match observe(invocation, &input, previous.as_ref(), &destination, outputs) {
-                Ok(value) => value,
-                Err(_) => json!({"status":"indeterminate"}),
+                Ok(observation) => observation.into_wire_json(),
+                Err(_) => Observation::Indeterminate.into_wire_json(),
             },
         );
     }
@@ -373,22 +374,24 @@ fn observe(
     owned_state: Option<&OwnedState>,
     destination: &Path,
     outputs: Value,
-) -> Result<Value> {
+) -> Result<Observation> {
     let Some(owned_state) = owned_state else {
         ensure!(
             read_regular(destination, LIMIT)?.is_none(),
             "unowned credential view exists"
         );
-        return Ok(
-            json!({"status": if invocation.action == Action::Remove { "absent" } else { "retry-safe" }}),
-        );
+        return Ok(if invocation.action == Action::Remove {
+            Observation::Absent
+        } else {
+            Observation::RetrySafe
+        });
     };
     if invocation.action == Action::Remove
         || !owned_state.complete
         || owned_state.revision != invocation.revision
         || read_regular(destination, LIMIT)?.is_none()
     {
-        return Ok(json!({"status":"retry-safe"}));
+        return Ok(Observation::RetrySafe);
     }
     let source = source(input)?;
     let bytes = read_regular(&source, LIMIT)?.context("credential source disappeared")?;
@@ -396,9 +399,9 @@ fn observe(
         || input.encrypted != owned_state.encrypted
         || digest(&bytes) != owned_state.source_digest
     {
-        return Ok(json!({"status":"retry-safe"}));
+        return Ok(Observation::RetrySafe);
     }
-    Ok(json!({"status":"current","outputs":outputs}))
+    Ok(Observation::Current(outputs))
 }
 
 #[cfg(test)]
