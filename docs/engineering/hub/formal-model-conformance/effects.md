@@ -107,28 +107,37 @@ the code and the model, not reproduced on a running system.
 
 ## Identity and deletion
 
-### EFF-5 Guarded R2 and S3 deletes now enforce version checks, while incarnation-based guards and other backends remain open
+### EFF-5 Guarded R2, S3, and LocalFs deletes enforce version and incarnation checks, while cross-restart LocalFs incarnations and unversioned backends remain open
 
 - **Requires.** A delete names the reviewed incarnation and runs under the
   key's guard, or the provider compares the upload version atomically.
-- **Code today.** All guarded `R2Write` mutations now route through
+- **Code today.** All guarded `R2Write` mutations route through
   `HybridObjectGuard` with fail-closed metadata checks
   (`crates/hub/aos-hub-worker/src/surface/r2.rs:1497-1567`),
   `R2Contract::delete_if_matches`
-  (`crates/hub/aos-hub-worker/src/r2_adapter.rs:154`) requires
-  `expected_provider_version`, and both Worker and Native
+  (`crates/hub/aos-hub-worker/src/r2_adapter.rs:154`, `:693-710`) requires
+  `expected_provider_version`, both Worker and Native
   `S3Write::delete_if_matches`
   (`crates/hub/aos-hub-worker/src/surface/s3.rs:674`,
   `crates/hub/aos-hub-native/src/coreports.rs`) propagate
-  `expected_provider_version`. The remaining gap is that SQL deletion jobs
-  still pass `expected_incarnation: None`
-  ([EFF-6](#eff-6-guard-incarnation-is-exposed-on-head-and-threaded-through-delete-protocols-while-sql-deletion-job-persistence-and-authority-keyed-do-naming-remain-open)),
-  and non-R2/S3 backends still lack universal provider version preconditions
-  ([CACHE-5](cache.md#pipeline)).
+  `expected_provider_version`, `local_fs_delete::delete_if_matches`
+  (`crates/hub/aos-hub-native/src/local_fs_delete.rs:29-55`, `:133`, `:159`)
+  now enforces `expected_incarnation` and `fs_provider_version`
+  (`dev/ino/len/mtime` even on immutable paths), and cache/OCI GC controllers
+  (`crates/hub/aos-hub-service/src/gc_controller.rs:315-338`,
+  `oci_gc_controller.rs:192-218`, `:474-500`) now thread observed/job-bound
+  `expected_incarnation` into `SurfaceDeletePrecondition`
+  ([EFF-6](#eff-6-guard-incarnations-are-captured-on-head-and-persisted-for-gc-deletion-jobs-while-authority-keyed-do-naming-remains-open)).
+  The remaining gaps are that `LocalFs`'s `OBJECT_INCARNATIONS` counter is
+  in-process (resetting across restarts), `LocalFs` checks
+  `expected_provider_version` / `expected_incarnation` only when supplied,
+  and unversioned S3/other backends still lack universal provider-version
+  preconditions ([CACHE-5](cache.md#pipeline)).
 - **Status.** confirmed.
-- **Consequence.** Concurrent `R2Write` bypasses and ETag-only S3 conditional
-  deletes are closed, while SQL-side incarnation persistence remains open
-  under EFF-6.
+- **Consequence.** Concurrent `R2Write` bypasses, ETag-only S3/LocalFs
+  deletes, and missing SQL deletion-job incarnation forwarding are closed,
+  while durable LocalFs incarnation persistence and unversioned backends
+  remain open.
 - **Support.** `etag_size_accepts_replacement`, `split_delete_unserialized`,
   `split_delete_serialized`, `read_then_delete_removes_replacement`; vectors
   `store/read-then-delete-removes-replacement`,
@@ -136,7 +145,7 @@ the code and the model, not reproduced on a running system.
   `store/conditional-delete-spares-identical-replacement`.
 - **Kind.** correctness.
 
-### EFF-6 Guard incarnation is exposed on HEAD and threaded through delete protocols, while SQL deletion job persistence and authority-keyed DO naming remain open
+### EFF-6 Guard incarnations are captured on HEAD and persisted for GC deletion jobs, while authority-keyed DO naming remains open
 
 - **Requires.** Each guard counts the provider's visible changes; review,
   deletion, and restore fencing name that incarnation. A deletion naming an
@@ -144,27 +153,27 @@ the code and the model, not reproduced on a running system.
 - **Code today.** `HybridObjectGuard` persists a monotonic
   `guard-incarnation` counter (`INCARNATION_KEY`, `current_incarnation`,
   `advance_incarnation` at `crates/hub/aos-hub-worker/src/hybrid_object.rs:36`,
-  `:565-576`, `:747-795`), exposes `guard_incarnation` on `/head`
-  (`hybrid_object.rs:89`, `:298`, `:1078`; `r2_adapter.rs:59`), records
-  `incarnation` on mutation and delete receipts (`hybrid_object_state.rs:142`,
-  `:252`; `external.rs:384`), and enforces `expected_incarnation` via
-  `check_delete_incarnation` (`hybrid_object_state.rs:258`,
-  `hybrid_object.rs:852`); `expected_incarnation` is now threaded through
-  `SurfaceDeleteExpected` (`crates/hub/aos-hub-service/src/surface_write.rs:59`),
-  `StorageWorkOperation::DeleteIfMatches`
-  (`crates/hub/aos-hub-db/src/storage_work.rs:369`), native
-  `storage_work/external_delete.rs:145` and `storage_work/frozen.rs:179`, and
-  Worker `surface/r2.rs:1697` and `surface/storage_work.rs:816`. The remaining
-  gaps are that SQL GC deletion jobs (`gc_controller.rs:311`, `:454`;
-  `oci_gc_controller.rs:200`, `:464`, `:584`) do not yet persist and pass
-  reviewed `expected_incarnation` values, and guard DO names still derive from
+  `:638-649`, `:925`), exposes `guard_incarnation` on `/head`
+  (`hybrid_object.rs:105`, `r2_adapter.rs:58`,
+  `crates/hub/aos-hub-db/src/storage_work.rs:868`,
+  `crates/hub/aos-hub-native/src/storage_work/protected_inspection.rs`,
+  `crates/hub/aos-hub-worker/src/surface/storage_work.rs`), records
+  `incarnation` on mutation and delete receipts (`hybrid_object_state.rs:231`,
+  `:341`, `external.rs:384`), and enforces `expected_incarnation` via
+  `check_delete_incarnation` (`hybrid_object_state.rs:347`,
+  `hybrid_object.rs:925`). `db/gc_topology/deletion_jobs.rs:3045-3185` now
+  persists observed and deletion-job-bound guard incarnations in
+  `instance_config`, and `gc_controller.rs:315-338` and
+  `oci_gc_controller.rs:192-218`, `:474-500` thread `expected_incarnation`
+  into cache GC, OCI GC, and OCI untracked-repair `DeleteIfMatches` calls.
+  The remaining gap is that guard DO names still derive from
   `HUB_DEPLOYMENT_ID` rather than an immutable physical authority ID
-  (`hybrid_object.rs`, `direct_guard/transport.rs`).
+  (`hybrid_object.rs:1101`, `direct_guard/transport.rs:112`, `:126`).
 - **Status.** confirmed.
-- **Consequence.** Guarded delete protocols now propagate and enforce
-  `expected_incarnation` end-to-end whenever supplied, while persisting
-  reviewed guard incarnations in SQL deletion jobs and authority-keyed DO
-  naming remain open.
+- **Consequence.** Guarded delete protocols and SQL GC/repair controllers
+  now capture, persist, and enforce `expected_incarnation` end-to-end, while
+  migrating guard DO naming from `HUB_DEPLOYMENT_ID` to an immutable physical
+  authority ID remains open.
 - **Support.** `changes_counted`, `settled_matches_provider`,
   `delete_removes_reviewed`, `stale_delete_refused`; vector
   `key-guard/delete-names-reviewed-incarnation`.

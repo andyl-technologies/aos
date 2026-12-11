@@ -55,29 +55,32 @@ Paths are abbreviated after their first use: `hub-db/` is
   vector `schema-admit/contract-waits-for-registered-replica`.
 - **Kind.** design change.
 
-### LIFE-4 Periodic schema-drift checks are wired on Native and Worker, while per-transaction guards remain open
+### LIFE-4 Periodic and health-probe schema-drift checks fail closed on Native and Worker, while per-transaction guards remain open
 
 - **Requires.** Every transaction commits only if the schema row still serves
   its binary, and each replica re-checks the row and its registration at most
   every 30 seconds and before each background-loop iteration, and stops
   serving when the check fails.
 - **Code today.** Both Native (`TaskSupervisor::spawn_schema_drift_check` at
-  `hub-native/supervisor.rs:131`, wired in `hub-native/serve_cmd.rs`) and
-  Worker `HubDb` (`hub-worker/runtime_gate.rs:12-71`,
-  `hub-worker/entry/durable_objects.rs:595`, `hub-worker/sqldobackend.rs:452`)
-  now run a 30-second periodic schema-drift re-check via
-  `Database::require_schema_identity`
-  (`hub-db/db/queries/runtime/lifecycle_helpers.rs`), enforcing both
-  `ServingVersionWindow` and persisted `minimum_serving_generation` and
-  failing closed on drift. The remaining gaps are that individual SQL
-  transactions still do not re-check `minimum_serving_generation` in-batch,
-  replica registrations do not yet exist (`LIFE-3`), and `/healthz` still
-  only pings.
+  `hub-native/supervisor.rs:55`, `:130`, `:145`, wired in
+  `hub-native/serve_cmd.rs`) and Worker `HubDb`
+  (`hub-worker/runtime_gate.rs:12-120`, `hub-worker/entry/durable_objects.rs:243`,
+  `:627-645`, `hub-worker/sqldobackend.rs:452`) run 30-second periodic
+  schema-drift re-checks via `Database::require_schema_identity`, and both
+  Native (`/healthz` and `/-/health` at `hub-native/server.rs:830-831`,
+  `:1092-1128`) and Worker (`/healthz` and `/-/health` at
+  `hub-worker/entry/durable_objects.rs:306-315`, `:633`,
+  `hub-worker/entry/mod.rs:326-327`, `hub-worker/runtime_gate.rs:30-120`)
+  now force live schema-identity and `minimum_serving_generation` drift
+  checks and return `503 Service Unavailable` immediately on drift. The
+  remaining gaps are that individual SQL transactions still do not re-check
+  `minimum_serving_generation` in-batch, and durable replica registrations
+  do not yet exist (`LIFE-3`).
 - **Status.** confirmed.
-- **Consequence.** Both Native servers and Worker `HubDb` activations now
-  fail closed within 30 seconds when schema lineage or
-  `minimum_serving_generation` drifts outside the binary's window, while
-  in-flight transactions lack per-transaction SQL schema-range guards.
+- **Consequence.** Both Native and Worker readiness probes and 30-second
+  background checks now fail closed immediately on schema-identity or
+  `minimum_serving_generation` drift, while in-flight transactions still
+  lack per-transaction SQL schema-range guards.
 - **Support.** `commits_in_range`, `work_is_fresh`; counterexamples
   `excluded_replica_still_serving`, `unguarded_commit_out_of_range`; vectors
   `schema-admit/excluded-replica-fails-closed`,
@@ -91,57 +94,26 @@ Paths are abbreviated after their first use: `hub-db/` is
   started, apply replay-safe statements, record the generation. Fresh
   initialization creates the row first and then migrates, so a crash during
   initialization resumes. On an engine whose schema statements commit one at
-  a time the ledger is per statement
-  ([LIFE-23](#life-23-fresh-mysql-initialization-is-resumable-but-forward-scripts-still-lack-a-per-statement-ledger)).
-- **Code today.** MySQL takes `GET_LOCK(?,30)`
-  (`hub-db/backend/sqlx/schema_migration/mysql.rs:26-41`), has no wrapping
-  transaction, advances the version after each forward script (`:74-88`),
-  and stamps a fresh initialization only at the end (`:89-91`). SQLite uses
-  one transaction (`hub-db/backend/sqlx/schema_migration.rs:29-86`).
-  PostgreSQL uses one transaction under `pg_advisory_xact_lock` and stamps
-  identity and version at the end (`schema_migration/postgres.rs:18-85`).
+  a time the ledger is per statement (formerly `LIFE-23`, now under
+  [Conforming](#conforming)).
+- **Code today.** MySQL now maintains a durable per-statement forward
+  migration ledger with `information_schema` DDL effect probes in
+  `instance_config` (`hub-db/backend/sqlx/schema_migration/mysql.rs:201`,
+  `:277`, `:463-560`, `LIFE-23` conforming), whereas SQLite
+  (`hub-db/backend/sqlx/schema_migration.rs:29-86`) and PostgreSQL
+  (`schema_migration/postgres.rs:18-85`) execute migrations inside wrapping
+  transactions without a separate per-script ledger row.
 - **Status.** confirmed for MySQL, SQLite, and PostgreSQL.
-- **Consequence.** On MySQL a crash between scripts resumes, but a crash
-  inside a script leaves it partly applied with no mark, and a crash during
-  initialization leaves a non-empty schema with no version row, which
-  admission refuses.
+- **Consequence.** Non-transactional MySQL initialization and forward
+  upgrades now resume statement by statement from crashes, while transactional
+  SQLite and PostgreSQL rely on transaction rollback rather than a separate
+  per-script ledger.
 - **Support.** `finish_applies_whole_script`, `drain`,
   `initialize_reachable`; counterexample `unsafe_replay_applies_twice`;
   vectors `schema-admit/crash-mid-script-resumes`,
   `schema-admit/unsafe-replay-applies-twice`.
 - **Kind.** lifetime. It adds a requirement on every script: each statement
   is replay-safe.
-
-### LIFE-23 Fresh MySQL initialization is resumable, but forward scripts still lack a per-statement ledger
-
-- **Requires.** On an engine whose schema statements commit one at a time
-  and cannot be rolled back, the migrator creates the ledger table first
-  (`CREATE TABLE IF NOT EXISTS`), inserts the ledger row at the baseline
-  before any script, and then probes, executes if absent, and records each
-  statement. Every statement comes with a test for its effect. Admission
-  treats "ledger table and no row" as an initialization in progress.
-- **Code today.** `bootstrap_fresh_mysql_tracking`
-  (`hub-db/backend/sqlx/schema_migration/mysql.rs:201`) now classifies
-  interrupted fresh tracking-table bootstrap (1-3 empty tracking tables with
-  zero application tables or rows) as resumable fresh initialization rather
-  than `RESET_REQUIRED`, and fresh initialization resumes cleanly after the
-  version-0 baseline row is inserted. The remaining gap is that there is no
-  per-statement ledger with effect probes, and a crash mid-script during a
-  MySQL forward upgrade ([LIFE-5](#life-5-a-crash-inside-a-migration-script-leaves-no-mark))
-  is not yet resumable statement by statement.
-- **Status.** confirmed.
-- **Consequence.** Interrupted fresh MySQL initialization is now resumable
-  from any point during tracking bootstrap or script application, while
-  mid-script forward-upgrade crashes still depend on per-statement probing.
-- **Support.** `resumes_from_any_crash`, `statements_apply_once`,
-  `pruning_keeps_ledger`; counterexamples `unprobed_resume_applies_twice`,
-  `Legacy.interrupted_initialization_strands`; vectors
-  `schema-ledger/crash-during-initialization-resumes`,
-  `schema-ledger/crash-between-execute-and-record-resumes`,
-  `schema-ledger/crash-between-execute-and-record-reapplies-without-probe`.
-- **Kind.** lifetime. It replaces the replay-safety requirement of LIFE-5 for
-  such an engine with a requirement that each statement states a test for
-  its effect.
 
 ### LIFE-20 A registration has no timed end
 
@@ -249,7 +221,7 @@ Paths are abbreviated after their first use: `hub-db/` is
 
 ## Sealing keys
 
-### LIFE-9 Key rotation keeps no durable record
+### LIFE-9 Durable sealing-key rotation and reseal verification are implemented, while sealed-write locking and startup replica registration remain open
 
 - **Requires.** Rotation is a durable state machine (stable, announced,
   resealing, stable) with membership and acknowledgement rows. Resealing
@@ -259,14 +231,28 @@ Paths are abbreviated after their first use: `hub-db/` is
   value locks the rotation row. A replica that joins again has its
   acknowledgement cleared, because a restarted process may hold a smaller
   keyring.
-- **Code today.** `reseal_database_secrets` makes three passes with a
-  per-row compare-and-swap, records nothing about the rotation, and does not
-  check that replicas hold both keys
-  (`crates/hub/aos-hub-native/src/auth/seal.rs:168-243`).
+- **Code today.** `hub-db/db/sealing_rotation.rs` now persists a durable
+  `SealingKeyRotationRecord` (`Stable`, `Announced`, `Resealing`) in
+  `instance_config` (`sealing_key_rotation_state`, classified in
+  `hub-db/snapshot/json.rs:85`), enforcing replica registration with rejoin
+  ack clearing (`register_sealing_replica` at `:429`), keyring
+  acknowledgements (`acknowledge_sealing_replica_keyring` at `:506`),
+  announcement (`announce_sealing_key_rotation` at `:548`), all-replica
+  dual-key gating before resealing (`begin_sealing_key_reseal` at `:599`),
+  live-row verification (`complete_sealing_key_reseal` at `:661`,
+  `live_sealed_key_ids` at `:818`), and rotation-checked resealing in
+  `reseal_database_secrets` / `reseal_database_secrets_with_rotation`
+  (`hub-native/auth/seal.rs:180-309`). The remaining gaps are that ordinary
+  sealed-value writers (`org_idp_configs`, `draft_signing_key`,
+  `invitations`) do not yet lock `sealing_key_rotation_state` in their
+  committing SQL batch, and serving replicas do not yet automatically call
+  `register_sealing_replica` / `acknowledge_sealing_replica_keyring` at
+  startup.
 - **Status.** confirmed.
-- **Consequence.** A replica without the new key cannot open resealed rows;
-  a writer can seal under a key a serving replica lacks; an old key dropped
-  early strands rows.
+- **Consequence.** Durable rotation phases, replica acknowledgements,
+  rejoin ack clearing, and live-row reseal verification are enforced, while
+  concurrent sealed-value writes racing a rotation transition and automatic
+  startup replica registration remain open.
 - **Support.** `rows_decryptable`, `writer_key_held`,
   `retired_seals_nothing`, `resealing_completes`; counterexamples
   `early_drop_strands_row`, `unacknowledged_reseal_strands_writer`; vectors
@@ -292,25 +278,6 @@ Paths are abbreviated after their first use: `hub-db/` is
   keyrings remains open.
 - **Support.** `same_id_skips`, `derived_id_exact`.
 - **Kind.** design change.
-
-### LIFE-19 Nothing ties dropping a key to the backups still retained
-
-- **Requires.** A superseded key leaves the keyring only when no row of the
-  database and no retained backup is sealed under it, and its retired record
-  is forgotten only after the key has left the keyring.
-- **Code today.** The code keeps no rotation record (LIFE-9) and no
-  retention catalogue of archives (LIFE-22), so there is nothing such a
-  check could read. The path by which an operator removes a key was not
-  examined.
-- **Status.** reported.
-- **Consequence.** A key dropped once the live rows are resealed leaves a
-  restored backup with rows nobody can open.
-- **Support.** `Keys.rows_decryptable`, `Keys.archives_decryptable`,
-  `Keys.forgotten_unreferenced`, `Keys.key_can_be_dropped`; counterexample
-  `Keys.early_drop_strands_backup`; vectors
-  `lifecycle-prune/key-kept-while-backup-retained`,
-  `lifecycle-prune/key-dropped-early-strands-backup`.
-- **Kind.** correctness.
 
 ## Backup and restore
 
@@ -367,9 +334,9 @@ Paths are abbreviated after their first use: `hub-db/` is
   automated discovery directly from external object stores, per-key guards,
   and deletion receipts to assemble `PostRestoreReconciliationEvidence` and
   re-derive full inventory and quota charges without operator-supplied lists
-  (see also [UP-17](upload.md#up-17-nothing-reconciles-a-session-with-its-guard-after-a-database-restore),
-  [PUB-D1](publication.md#pub-d1-publication-steps-are-not-fenced-by-incarnation-after-a-restore),
-  [PUB-D2](publication.md#pub-d2-a-registry-is-not-reconciled-as-a-whole-after-a-restore)).
+  (see also [UP-17](upload.md#up-17-post-restore-direct-upload-reconciliation-helpers-are-implemented-while-production-orchestration-and-orphan-guard-discovery-remain-open),
+  [PUB-D1](publication.md#pub-d1-publication-steps-are-incarnation-fenced-and-post-restore-reconciliation-retires-stranded-rows-while-automated-external-store-discovery-remains-open),
+  [PUB-D2](publication.md#pub-d2-whole-registry-post-restore-reconciliation-covers-publications-index-builds-stages-and-watermarks-while-channel-flooroffset-receipts-and-mirror-rebuilds-remain-open)).
 - **Status.** confirmed.
 - **Consequence.** Post-restore SQL reconciliation is atomic and fails closed
   on missing revocation or incarnation evidence, while full automated
@@ -418,47 +385,36 @@ Paths are abbreviated after their first use: `hub-db/` is
   `lifecycle-prune/revocation-prune-waits-for-expiry-on-every-clock`.
 - **Kind.** lifetime.
 
-### LIFE-22 Archives verify sealing keys across a contiguous generation range, but still lack retention coverage
-
-- **Requires.** An archive is verified in this order: signature, pinned
-  signer, digest, row count, generation matching the manifest, lineage, not
-  newer than the binary, not older than the oldest generation the binary
-  migrates from, every sealing key on the keyring. Any generation in that
-  range is accepted and migrated before reconciliation; an older archive is
-  restored through an intermediate release. Retention keeps one drilled,
-  in-range archive at all times: the sweep refuses to delete the last one,
-  and a release that narrows the range is adopted only when an archive
-  restorable under the new range exists.
-- **Code today.** `hub-native/snapshot/restore.rs` accepts a contiguous
-  classifier-checked restorable generation range, migrates staged archives
-  forward, compares PostgreSQL restore counts against post-migration staged
-  SQLite retained rows, and now verifies every archive-referenced sealing
-  `key_id` against the active keyring via
-  `verify_staged_archive_sealing_keys` (`restore.rs:123`, `:297`),
-  `restore_sqlite_with_keyring` (`:92`), and `restore_postgres_with_keyring`
-  (`:413`) before mutating target databases. The remaining gap is that no
-  archive retention catalogue, last-restorable sweep guard, or
-  range-narrowing release guard exists
-  ([LIFE-19](#life-19-nothing-ties-dropping-a-key-to-the-backups-still-retained)).
-- **Status.** confirmed.
-- **Consequence.** Older backups within the binary's contiguous migration
-  range now fail closed before mutating the target if any sealed row's key is
-  absent from the active keyring, while last-restorable retention coverage
-  guards remain open.
-- **Support.** `verify_ok_iff`, `verified_restores`,
-  `intermediate_release_bridges`, `Catalogue.coverage_kept`,
-  `Catalogue.can_cover`; counterexample
-  `Catalogue.prune_any_loses_coverage`; vectors
-  `backup-verify/verified-archive-accepted`,
-  `backup-verify/schema-range-refusals`,
-  `backup-verify/old-archive-restored-through-intermediate-release`,
-  `backup-verify/release-narrowing-range-needs-fresh-backup`,
-  `backup-verify/sweep-keeps-last-restorable`,
-  `backup-verify/age-only-sweep-deletes-last-restorable`.
-- **Kind.** lifetime.
-
 ## Conforming
 
+- **Durable MySQL per-statement forward-migration ledger with
+  `information_schema` DDL probes (formerly `LIFE-23`, confirmed).**
+  `bootstrap_fresh_mysql_tracking` and the per-statement forward-migration
+  ledger persisted in `instance_config`
+  (`hub-db/backend/sqlx/schema_migration/mysql.rs:201`, `:277`, `:463-560`,
+  `hub-db/backend/schema_lineage.rs:41`, `:55`) probe `information_schema`
+  for committed DDL effects before re-executing statements, allowing
+  interrupted non-transactional MySQL initialization and forward upgrades to
+  resume cleanly statement by statement without re-running committed DDL
+  (`resumes_from_any_crash`, `statements_apply_once`,
+  `schema-ledger/crash-between-execute-and-record-resumes`).
+- **Backup-retention sealing-key drop guards and archive retention coverage
+  (formerly `LIFE-19` and `LIFE-22`, confirmed).**
+  `BackupRetentionCatalogue` (`hub-db/db/sealing_rotation.rs:274-345`,
+  `:840-1045`, classified in `hub-db/snapshot/json.rs:92`) tracks retained
+  backup archives with sealing `key_id`s, schema generations, and drill
+  status; `retire_sealing_key` (`:708`) refuses to retire any key referenced
+  by live rows or retained backups, and `forget_retired_sealing_key` (`:765`)
+  waits until every replica acknowledges dropping the key;
+  `remove_retained_backup_archive` (`:952`) enforces the last-restorable
+  drilled-archive sweep guard; `check_release_schema_range_narrowing`
+  (`:1031`) enforces backup coverage before narrowing the restorable schema
+  range; and `verify_staged_archive_sealing_keys`
+  (`hub-native/snapshot/restore.rs:97`, `:159`, `:340`, `:490`) verifies
+  every archive-referenced sealing key across contiguous restorable ranges
+  before mutating target databases (`Keys.archives_decryptable`,
+  `Catalogue.coverage_kept`, `backup-verify/sweep-keeps-last-restorable`,
+  `lifecycle-prune/key-kept-while-backup-retained`).
 - **Persisted `minimum_serving_generation` enforcement across all four
   database engines (formerly `LIFE-2`, confirmed).**
   `MINIMUM_SERVING_GENERATION_CONFIG_KEY` (`hub-db/backend/schema_lineage.rs:37`),

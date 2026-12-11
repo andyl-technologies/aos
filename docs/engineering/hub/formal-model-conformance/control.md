@@ -34,99 +34,40 @@ which part.
   `plan-apply/recreated-incarnation-refused`.
 - **Kind.** correctness.
 
-### CTL-2 Apply is atomic across primary plan families, while secondary topology and assessment families remain split
-
-- **Requires.** Commit is one transaction: the plan's status
-  compare-and-swap, the mutation, the result, the audit record, and the
-  outbox event.
-- **Code today.** Single-batch atomic commit via `AtomicPlanCommit` and
-  `atomic_commit_topology_plan_statement` (`db/records/topology.rs:790`,
-  `db/queries/topology/operations_mutations.rs:291-365`,
-  `svc/service/operations/administration/configuration_helpers.rs:116-138`)
-  now covers organizations (`organizations_mutations.rs:86`, `:203`, `:290`),
-  registries and mirrors (`registries/configuration_mutations.rs:156`, `:263`,
-  `:639`, `:719`), binary caches (`caches/configuration_mutations.rs:437`,
-  `:538`, `:610`), delivery and organization domains (`domains_helpers.rs:343`,
-  `domains_mutations.rs:70`, `:159`, `:271`, `:399`), memberships and
-  invitations (`membership_mutations.rs:96`, `:291`, `:426`), identity
-  providers (`principals_mutations.rs:55`, `:139`), publication retention
-  (`releases/publications_mutations.rs:151`), delivery workflows
-  (`delivery_workflow.rs:647`, `:1145`), and storage-authority decisions
-  (`db/storage_authority.rs:138`). `DoubleApply` is closed across all plan
-  kinds, while secondary topology and auxiliary families still run
-  `begin_control_plan_apply`, the mutation, and `complete_control_plan` across
-  separate transactions (`routes_helpers.rs:814`, `gateways_helpers.rs:486`,
-  `endpoints_helpers.rs:600`, `networks_helpers.rs:526`,
-  `placements_mutations.rs:179`, `bindings_mutations.rs:28`,
-  `projects_mutations.rs:119`, `tokens_mutations.rs`, `webhooks/delivery_mutations.rs:24`,
-  `registry_delete.rs:204`, `registry_metadata.rs:131`, and
-  `svc/service/assessment/*.rs`).
-- **Status.** confirmed.
-- **Consequence.** Primary control-plane families now commit atomically in
-  one checked SQL batch, while a crash between the mutation and
-  `complete_control_plan` on the remaining secondary families can still leave
-  a plan reserved with the mutation already committed.
-- **Support.** `store_changes_only_as_planned`, `applied_at_most_once`,
-  `applied_has_effect`, `open_plan_has_no_effect`,
-  `commit_retry_reads_result`; counterexample
-  `SplitApply.reserved_forever_after_crash`; vectors
-  `plan-apply/crash-after-reserve-resumes`,
-  `plan-apply/concurrent-same-key-one-commit`.
-- **Kind.** correctness and lifetime.
-
-### CTL-3 Plan-request replay runs first on primary families, while secondary plan endpoints still check after mutable reads
-
-- **Requires.** A plan request with a known key returns the stored plan when
-  the request matches and is refused as a reused key when it does not,
-  before any permission or version check reads mutable state.
-- **Code today.** `try_replayed_control_plan_input`
-  (`svc/service/operations/administration/configuration_helpers.rs:98-111`)
-  and `replayed_identity_provider_plan` (`principals_plans.rs:20-24`) now
-  check exact-request plan retry replay before permission checks and mutable
-  state reads across organizations (`organizations_plans.rs`), registries and
-  mirrors (`registries/configuration_plans.rs`), binary caches
-  (`caches/configuration_plans.rs`), memberships and invitations
-  (`membership_plans.rs`), identity providers (`principals_plans.rs`),
-  delivery and organization domains (`domains_plans.rs`, `domains_helpers.rs`),
-  delivery workflows (`delivery_workflow.rs`), and storage authority
-  (`storage_authority.rs`). Remaining secondary plan endpoints (`routes`,
-  `gateways`, `endpoints`, `networks`, `placements`, `bindings`, `projects`,
-  `tokens`, `webhooks`, `oci_namespaces`, `signing`, cache GC/retention,
-  `registry_delete`, `registry_metadata`, `administration`, and
-  `svc/service/assessment/*.rs`) still call `create_control_plan` after
-  permission checks and mutable state reads.
-- **Status.** confirmed.
-- **Consequence.** Exact plan retries on primary families now return the
-  original plan even after resource movement or permission changes, while
-  retries on the remaining secondary plan endpoints can still fail or diverge.
-- **Support.** `plan_retry_returns_original`, `plan_retry_no_effect`; vector
-  `plan-apply/plan-retry-returns-original-after-apply`.
-- **Kind.** correctness.
-
-### CTL-5 Actor incarnation and expiry are checked in SQL for primary families, while SQL-side RBAC predicates and secondary families remain open
+### CTL-5 Actor incarnation and expiry are checked in SQL everywhere and secondary families enforce SQL RBAC, while primary families still check RBAC in service layer
 
 - **Requires.** The committing actor is the planning actor at the same
   incarnation and still holds the permission, and both are evaluated in the
   commit step that performs the mutation.
 - **Code today.** `atomic_commit_topology_plan_statement`
-  (`db/queries/topology/operations_mutations.rs:291-365`) now enforces plan
+  (`db/queries/topology/operations_mutations.rs:291-427`) now enforces plan
   expiry (`expires_at > applied_at`, `expired_at IS NULL`), confirmation hash,
   actor identity, and live `actor_incarnation` (`users.principal_incarnation`
   / `service_accounts.principal_incarnation`) inside the committing SQL
-  transaction across all consolidated primary families listed under
-  [CTL-2](#ctl-2-apply-is-atomic-across-primary-plan-families-while-secondary-topology-and-assessment-families-remain-split),
-  and authorization checks run before `begin_control_plan_apply` on split
-  families (`membership_mutations.rs`, `tokens_mutations.rs`,
-  `gateways_helpers.rs`, `routes_helpers.rs`, `svc/service/assessment/*.rs`).
-  The remaining gaps are that RBAC permission evaluation still runs in the
-  service layer before the committing SQL batch even for consolidated
-  families, and the secondary split-apply families listed under `CTL-2` still
-  check actor incarnation outside the mutation transaction.
+  transaction across every control-plane apply family (formerly
+  [CTL-2](#conforming)), and supports an in-batch SQL RBAC `EXISTS` predicate
+  over `memberships` and `authorization_scope_ancestors` (`:375-424`, wired
+  via `atomic_plan_commit_with_permission` at
+  `svc/service/operations/administration/configuration_helpers.rs:150-169`)
+  across all 25 secondary families (administration, tenancy projects,
+  webhooks, documentation deployments, signing keys, assessment,
+  gitwrite/metadata/registry-delete, OCI namespaces, cache GC/integration,
+  and topology routes/gateways/endpoints/networks). The remaining gap is that
+  the earlier primary apply callers (`organizations_mutations.rs`,
+  `registries/configuration_mutations.rs`, `caches/configuration_mutations.rs`,
+  `caches/retention_mutations.rs`, `domains_mutations.rs`,
+  `domains_helpers.rs`, `membership_mutations.rs`, `principals_mutations.rs`,
+  `publications_mutations.rs`, `delivery_workflow.rs`, `tokens_mutations.rs`,
+  `placements_mutations.rs`, `bindings_mutations.rs`,
+  `coordination_mutations.rs`, `credentials_helpers.rs`, `service.rs:1680`,
+  and `storage_authority.rs`) still call `atomic_plan_commit` with
+  `required_permission: None` and evaluate RBAC in the service layer before
+  the committing SQL batch.
 - **Status.** confirmed.
-- **Consequence.** Plan expiry and actor recreation are now fenced inside the
-  committing SQL transaction for primary families, but a permission revoked
-  between the service-layer RBAC check and the committing SQL batch can still
-  commit.
+- **Consequence.** Plan expiry, actor recreation, and secondary-family RBAC
+  are now fenced inside the committing SQL batch, while a permission revoked
+  between the service-layer RBAC check and the committing SQL batch on the
+  remaining `atomic_plan_commit` callers can still commit.
 - **Support.** `store_changes_only_as_planned`, `other_key_refused`; vectors
   `plan-apply/permission-lost-before-commit`,
   `plan-apply/actor-recreated-refused`.
@@ -139,8 +80,11 @@ which part.
   batch or none, and a plan request that names a resource or allocates an
   identity twice is refused.
 - **Code today.** A plan carries the input versions of its kind in
-  `input_versions_json`. Kinds that write several rows exist, and secondary
-  families remain split as in [CTL-2](#ctl-2-apply-is-atomic-across-primary-plan-families-while-secondary-topology-and-assessment-families-remain-split).
+  `input_versions_json`. All single-resource control-plane families now
+  commit in one `AtomicPlanCommit` batch (formerly `CTL-2` under
+  [Conforming](#conforming)), but multi-resource plan kinds have not been
+  audited one by one for duplicate-resource refusal and all-or-nothing
+  version-checked batches.
 - **Status.** reported. The kinds were not opened one by one.
 - **Consequence.** A reviewed change can take effect on some of its
   resources and not others, and two plans that share a resource can both
@@ -169,8 +113,8 @@ which part.
   operation id or claim (`db/topology.rs:4675-4760`), and non-`move_endpoint`
   pin actions are not fenced by the pin job version.
 - **Status.** confirmed.
-  [CO-13](coordination.md#co-13-claimed-topology-operation-rows-lack-an-owner-or-renewal)
-  confirms the claim statement and the 120 seconds independently.
+  [CO-13](coordination.md#co-13-topology-operation-probe-claims-persist-owner-leases-in-sql-while-probe-callers-still-do-not-thread-claim-tokens-for-renewal-or-fenced-completion)
+  tracks owner-lease claim-token threading in `topology_probe.rs`.
 - **Consequence.** Two runs at the same generation, after a reclaim or after
   a cancel and retry, are indistinguishable to child writes that do not carry
   an operation claim, so an earlier controller's child write can land after a
@@ -276,26 +220,33 @@ which part.
   `outbox/read-does-not-drain`, `outbox/malformed-dead-lettered`.
 - **Kind.** correctness and lifetime.
 
-### CTL-13 Audit records are written after commit and errors dropped
+### CTL-13 Domain mutations now write audit records in-batch, while three non-transactional audit sites remain
 
 - **Requires.** Every audit record is written in the mutation's transaction
   or derived from its outbox event.
-- **Code today.** Call sites log and drop an audit error after commit:
-  `svc/indexer/mod.rs:2110`, `svc/service/oci_namespaces.rs:1121`, `:425`,
-  `:622`, `:746`, `:942`,
-  `svc/service/operations/runtime/coordination_mutations.rs:587`, `:747`,
-  `svc/service/operations/identity/membership_mutations.rs:118`,
-  `svc/service/operations/administration/configuration_mutations.rs:62`,
-  `svc/service/operations/topology/placements_mutations.rs:671`,
-  `svc/service/operations/tenancy/organizations_mutations.rs:87`, `:272`.
-  Five more write the audit record in a separate transaction and propagate
-  the error (`svc/gitwrite.rs:361`, `svc/config/mod.rs:404`, `:831`,
-  `crates/hub/aos-hub-native/src/coreports.rs:1857`, `:1905`).
-- **Status.** confirmed, except
-  `svc/service/operations/runtime/coordination_mutations.rs:587`, which was
-  read only as far as the opening of the `record_audit` call.
-- **Consequence.** A mutation exists with no audit record and nothing
-  retries.
+- **Code today.** `Database::audit_log_statement`
+  (`db/queries/administration/audit_mutations.rs:12`) now places `audit_log`
+  inserts inside the committing `checked_batch` across instance settings and
+  config changesets (`db/queries/administration/configuration_mutations.rs:484`,
+  `:508`, `:566`), gitwrite (`db/queries/registries/git_mutations.rs:138`),
+  OCI namespaces (`db/oci_namespaces.rs:615`, `:780`, `:838`, `:1170`,
+  `:1472`), package assessment (`db/assessment/alerts.rs:227`,
+  `dispositions.rs:187`, `:218`, `scans.rs:370`, `:620`, `schedules.rs:431`,
+  `:463`), runtime write-authority and placement promotion
+  (`db/queries/runtime/coordination_mutations.rs:394`, `:1471`, `:1989`,
+  `:2111`, `:2190`, `:2329`), and no-op plan commits
+  (`db/queries/topology/operations_mutations.rs:445`). Only three
+  non-transactional `record_audit` sites remain in production code:
+  out-of-band external-commit synthesis (`svc/indexer/mod.rs:2181`, logs and
+  drops errors), skipped sole-owner OIDC role mapping (`svc/auth/oidc.rs:1001`,
+  logs and drops errors when no membership write occurred), and post-reindex
+  `index` auditing (`crates/hub/aos-hub-native/src/coreports.rs:1890`,
+  `:1938`, separate transaction propagating the error).
+- **Status.** confirmed.
+- **Consequence.** Control-plane, config, gitwrite, OCI namespace,
+  assessment, write-authority, and placement mutations now commit their
+  audit rows atomically, while the three remaining observational/reindex
+  audit sites still execute outside a committing batch.
 - **Support.** `audit_exactly_once`, `call_audit_exactly_once`,
   `inline_call_audited`; counterexample
   `BestEffortAudit.record_lost_forever`; vector
@@ -433,9 +384,10 @@ which part.
   audit discipline of its class: inline for apply, operation lifecycle,
   maintenance replay, identity ceremony, and append-only event; derived for
   plan, data-plane write, and controller observation.
-- **Code today.** No per-class discipline was found; the call sites of
-  [CTL-13](#ctl-13-audit-records-are-written-after-commit-and-errors-dropped)
-  write the audit record after commit.
+- **Code today.** No per-class discipline was found; the remaining
+  observational/reindex sites of
+  [CTL-13](#ctl-13-domain-mutations-now-write-audit-records-in-batch-while-three-non-transactional-audit-sites-remain)
+  still write audit records outside a committing batch.
 - **Status.** reported. Nothing beyond the call sites of CTL-13 was opened.
 - **Consequence.** Whether a durable call is audited, and when, depends on
   its handler and not on its class.
@@ -451,6 +403,31 @@ which part.
 These parts of the code already do what the specification requires. All are
 confirmed.
 
+- **Single-batch atomic plan apply across all control-plane families
+  (formerly `CTL-2`).** Every production control-plane apply handler now
+  commits its plan compare-and-swap, domain mutation, serialized result, and
+  (where applicable) `audit_log` entry in one `checked_batch` via
+  `AtomicPlanCommit` and `atomic_commit_topology_plan_statement` /
+  `commit_topology_plan_only` (`db/records/topology.rs:790`,
+  `db/queries/topology/operations_mutations.rs:291-448`,
+  `svc/service/operations/administration/configuration_helpers.rs:121-169`,
+  plus single-batch `apply_storage_authority_decision` at
+  `db/storage_authority.rs:138-166`). Split `begin_control_plan_apply` /
+  `complete_control_plan` helpers are retired to `#[cfg(test)]`
+  (`configuration_helpers.rs:233-295`), closing `SplitApply` and
+  `DoubleApply` across all primary and secondary plan families
+  (`store_changes_only_as_planned`, `applied_at_most_once`,
+  `applied_has_effect`, `commit_retry_reads_result`).
+- **Replay-first plan idempotency lookup across all plan endpoints (formerly
+  `CTL-3`).** Every production `create_control_plan` endpoint across
+  `aos-hub-service` now checks `try_replayed_control_plan_input`
+  (`svc/service/operations/administration/configuration_helpers.rs:99-116`)
+  or its typed family replay helper (`replayed_identity_provider_plan`,
+  `replayed_organization_domain_plan`, `replayed_control_plan_input` in
+  `storage_authority.rs:44-63`) before permission checks and mutable state
+  reads so exact plan retries return the original plan even after resource
+  movement or permission changes (`plan_retry_returns_original`,
+  `plan_retry_no_effect`, `plan-apply/plan-retry-returns-original-after-apply`).
 - **SQL plan expiry and terminal expired-state reaping (formerly `CTL-4`).**
   Migration 0021 (`db/migration-0021-iam-passkey-incarnation.sql:9`, schema
   generation 30) adds `expired_at` to `topology_plans`;

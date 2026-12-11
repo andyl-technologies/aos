@@ -51,35 +51,6 @@ no entry.
   `iam-gate/recycled-principal-id-never-inherits`.
 - **Kind.** correctness.
 
-### IAM-3 Token live authority filtering still evaluates against token scope on some paths
-
-- **Requires.** A credential confers a permission exactly when its claims,
-  its stored permissions, and its owner's current grants at the request
-  target all do. Losing one grant narrows it.
-- **Code today.** `Claims::matches_token_auth`
-  (`crates/hub/aos-hub-model/src/auth/jwt.rs:125-144`) now checks that the
-  JWT's permission set is a non-empty subset of the parent token's live
-  authority rather than requiring set equality, so minted JWTs survive
-  partial grant loss. `live_token_auth_by_id`
-  (`crates/hub/aos-hub-db/src/db/queries/identity/tokens_helpers.rs:133-195`)
-  also preserves permissions justified on descendant scopes of the token's
-  scope so refresh families survive org-level grant removal when child-scope
-  grants remain. The remaining gap is that live token filtering still
-  evaluates against the token's scope tree rather than per request target at
-  authorization time, and callers that receive an empty effective set still
-  treat the token as unusable instead of narrowing purely at each target.
-- **Status.** confirmed.
-- **Consequence.** Losing an unrelated grant no longer voids a minted JWT or
-  kills a refresh family when descendant grants remain, but per-target
-  evaluation is still split between token-scope filtering and target-scope
-  `allow`.
-- **Support.** `authorize_within_grants`, `authorize_mono`,
-  `authorize_survives_unrelated_loss`, `authorize_lost_with_grant`;
-  counterexample `exactMatch_drops_unrelated`; vectors
-  `iam-allow/token-narrows-after-grant-loss`,
-  `iam-gate/partial-grant-loss-keeps-read`.
-- **Kind.** correctness.
-
 ## Memberships, owners, and scopes
 
 ### IAM-8 Guard versions remain per-scope rather than one instance-wide counter
@@ -136,52 +107,6 @@ no entry.
   vectors `iam-reparent/move-rewrites-descendants`,
   `iam-reparent/move-takes-effect-at-commit`.
 - **Kind.** design change.
-
-## Credentials and their rows
-
-### IAM-33 Principal and credential cascades are hardened but protocol-to-identity coupling is still partial
-
-- **Requires.** A transaction that makes an identity row unusable (a
-  credential revoked, a principal deleted, an organization purged) also
-  revokes the refresh families, ends the sessions, denies the device grants,
-  cancels the artifacts, and retires the access tokens that depended on it,
-  selecting them by owner or by credential in the batch itself. A statement
-  batch that ends a protocol row (reuse detection, expiry pruning, logout,
-  collection, consumption, retirement) also ends the identity row.
-  Organization soft delete and membership removal end no rows: the gate
-  denies at each use, and the rows end at purge or at principal deletion.
-- **Code today.** `delete_service_account`
-  (`crates/hub/aos-hub-db/src/db/queries/tenancy/projects_mutations.rs:373-438`)
-  now cascades in-batch to `tokens`, `refresh_token_families`, and
-  `device_codes`; `delete_user`
-  (`crates/hub/aos-hub-db/src/db/queries/identity/principals_mutations.rs:428-561`)
-  now invalidates pending `magic_links`, `webauthn_challenges`, and
-  `invitations` alongside sessions, tokens, and refresh families; and
-  `revoke_token`
-  (`crates/hub/aos-hub-db/src/db/queries/identity/tokens_mutations.rs:466-496`)
-  atomically revokes `refresh_token_families` and denies uncollected
-  `device_codes`. Expired and revoked tokens and refresh families are also
-  pruned in FK order (`IAM-17`, now conforming under
-  [Conforming or deliberately kept](#conforming-or-deliberately-kept)). The
-  remaining gap is that not every protocol-side exit (such as org hard purge
-  across every artifact class) has been uniformly verified to couple identity
-  and protocol rows in one batch.
-- **Status.** confirmed for user deletion, service-account deletion, and
-  token revocation; reported for remaining protocol-side exits.
-- **Consequence.** Principal deletion and token revocation now cascade across
-  tokens, refresh families, device codes, sessions, and pending artifacts,
-  closing the major uncoupled-credential paths; full bidirectional coupling
-  across all purge/prune paths remains to be verified.
-- **Support.** `coupled`, `refused_family_never_rotates`, `session_backed`,
-  `collectable_grant_open`, `standing_token_usable`,
-  `deletion_ends_every_row`, `deleted_principal_ends_everything`;
-  counterexample `uncoupled_rotates_refused_family`; vectors
-  `iam-joined/revoked-credential-ends-linked-rows`,
-  `iam-joined/deleted-principal-ends-every-row`,
-  `iam-joined/purged-org-ends-its-credentials`,
-  `iam-joined/protocol-ends-row-only-with-identity`,
-  `iam-joined/uncoupled-product-rotates-refused-family`.
-- **Kind.** correctness.
 
 ## Sign-in, policy, and operations
 
@@ -440,6 +365,45 @@ for.
   `owner_incarnation = u.principal_incarnation`, monotonic `sign_count` CAS,
   and session creation in one checked batch (`replayed_assertion_refused`,
   `ceremony_consumes_challenge`, `removed_passkey_refused`).
+- **Per-target live token authority narrowing** (formerly `IAM-3`,
+  confirmed). `require_permission`
+  (`crates/hub/aos-hub-service/src/service/operations/identity/authorization_mutations.rs:162-210`)
+  evaluates stored bearer provenance (`token_provenance`) against target-scope
+  `iam::allow`, `Claims::matches_token_auth`
+  (`crates/hub/aos-hub-model/src/auth/jwt.rs:125-144`) preserves JWTs after
+  unrelated grant loss, and `live_token_auth_by_id_for_target` /
+  `validate_token_for_target` / `revalidate_token_for_target` /
+  `current_token_authority_for_target`
+  (`crates/hub/aos-hub-db/src/db/queries/identity/tokens_helpers.rs:232-276`,
+  `tokens_mutations.rs:546-578`, `direct_identity.rs:285-291`,
+  `crates/hub/aos-hub-service/src/service/operations/identity/tokens_mutations.rs:64-100`)
+  narrow live token authority strictly against the requested target scope
+  across OCI token issuance (`oci.rs:555`, `:590-600`) and direct OCI upload
+  paths (`db/oci_upload/direct.rs:181`, `oci/upload/direct.rs:265`, `:306`,
+  `oci/upload/manifest/authority.rs:86`, `authorize_within_grants`,
+  `authorize_survives_unrelated_loss`,
+  `iam-allow/token-narrows-after-grant-loss`).
+- **Bidirectional identity-to-protocol credential cascades and pruning**
+  (formerly `IAM-33`, confirmed). `delete_user`
+  (`crates/hub/aos-hub-db/src/db/queries/identity/principals_mutations.rs:513-577`),
+  `delete_service_account`
+  (`crates/hub/aos-hub-db/src/db/queries/tenancy/projects_mutations.rs:373-438`),
+  `revoke_session` and `revoke_all_user_sessions`
+  (`sessions_mutations.rs:180-217`), `revoke_token` /
+  `revoke_token_with_plan` / `revoke_refresh_token`
+  (`tokens_mutations.rs:588`, `:622`, `:972`), `hard_purge_org`
+  (`crates/hub/aos-hub-db/src/db/queries/tenancy/organizations_mutations.rs:511-620`),
+  and retention pruning (`prune_expired_sessions`,
+  `prune_expired_device_codes`,
+  `prune_expired_tokens_and_refresh_families` at
+  `crates/hub/aos-hub-db/src/db/retention_prune.rs:515-660`) atomically
+  couple `users`, `service_accounts`, `orgs`, `sessions`,
+  `webauthn_challenges`, `webauthn_credentials`, `tokens`,
+  `refresh_token_families`, `device_codes`, `magic_links`, `oidc_flows`, and
+  `invitations` in single committing batches (`coupled`,
+  `deletion_ends_every_row`, `deleted_principal_ends_everything`,
+  `iam-joined/purged-org-ends-its-credentials`,
+  `iam-joined/protocol-ends-row-only-with-identity`).
 - **Session liveness, idle/absolute timeouts, and skew-aware pruning**
   (confirmed). `elevate_session_with_authentication`
   (`crates/hub/aos-hub-db/src/db/queries/identity/sessions_mutations.rs:215`)
