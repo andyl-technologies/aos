@@ -200,9 +200,16 @@ private def mkTestToken (issuerSecret writerSecret : String) (writer : Bytes)
     (extraClaims : List (Bytes × Bytes) := []) : Authz.Token :=
   let issuerPk := symbolicSigScheme.publicKey (utf8 issuerSecret)
   let writerPk := symbolicSigScheme.publicKey (utf8 writerSecret)
+  let extraGrants : List Authz.Grant :=
+    if pattern.isWalScoped then
+      [⟨domain, ⟨[.literal (Ident.ascii "catalog")], true⟩, [.commit]⟩,
+       ⟨domain, ⟨[.literal (Ident.ascii "heads")], true⟩, [.commit]⟩,
+       ⟨domain, ⟨[.literal (Ident.ascii "tags")], true⟩, [.tag]⟩,
+       ⟨domain, ⟨[.literal (Ident.ascii "jobs")], true⟩, [.commit]⟩]
+    else []
   let root : Authz.RootBlock := {
     subject := writer
-    grants := [⟨domain, pattern, [.commit]⟩]
+    grants := ⟨domain, pattern, [.commit, .tag]⟩ :: extraGrants
     expiry := expiry
     holder := writerPk
     claims := Multimap.sortLabels ((Authz.writerIdClaimKey, writer) :: extraClaims)
@@ -700,6 +707,24 @@ private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
         decide (m.createdAt + tm.listLag < s.storeNow) &&
           decide (m.createdAt + tm.grace ≤ s.storeNow) &&
           decide (seq ≤ (m.manifest.watermarkOf writer).seq)
+  | .quarantineWal epoch domain writer seq =>
+    (epoch == s.lease) &&
+      match s.mark with
+      | none => false
+      | some mk =>
+        s.wals.any fun w =>
+          w.domain == domain && w.writer == writer && w.segment.header.seq == seq &&
+            !w.quarantined &&
+            decide (w.createdAt + tm.writerTtl + 2 * tm.listLag < mk.taken)
+  | .deleteQuarantinedWal epoch domain writer seq =>
+    (epoch == s.lease) &&
+      match s.mark with
+      | none => false
+      | some mk =>
+        s.wals.any fun w =>
+          w.domain == domain && w.writer == writer && w.segment.header.seq == seq &&
+            w.quarantined &&
+            decide (w.createdAt + tm.grace ≤ mk.taken)
   | .deletePack epoch pid =>
     (epoch == s.lease) &&
       match s.mark with
@@ -1092,7 +1117,7 @@ private def runMultimap (j : Json) : Except String Json := do
         (if supersedingSrcTombstone then [supTombVar] else []) ++
         (if untrustedSrcTombstone then [untrustedTombVar] else [])
     let srcWal : Collect.Catalog.StoredWal String String :=
-      ⟨srcDom, utf8 "src-w1", srcSeg, 0, ["obj-1"], srcWalVars, [], 0, now - 50⟩
+      ⟨srcDom, utf8 "src-w1", srcSeg, 0, ["obj-1"], srcWalVars, [], 0, now - 50, false⟩
     let st0 : Collect.Catalog.CatalogState String String := {
       Collect.Catalog.CatalogState.empty with
       packs := [srcPack]

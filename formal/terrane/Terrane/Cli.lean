@@ -770,7 +770,7 @@ def commands : List Command :=
    ⟨[t!"recall", t!"payload"], [arg t!"digest" .digest],
       [req t!"key" .path, one t!"reason" .text]⟩,
    ⟨[t!"recall", t!"token"], [arg t!"tokenId" .digest],
-      [req t!"key" .path, one t!"root-token" .digest, one t!"expires" .number,
+      [req t!"key" .path, one t!"root-token" .path, one t!"expires" .number,
        one t!"reason" .text]⟩,
    ⟨[t!"push"], [arg t!"remote" .storeUrl, ⟨t!"refs", .ref, .many⟩], []⟩,
    ⟨[t!"pull"], [arg t!"remote" .storeUrl, ⟨t!"refs", .ref, .many⟩], []⟩,
@@ -1444,6 +1444,39 @@ theorem parse_no_dash {tokens : List Text} {invocation : Invocation}
           refine (scan_sound rest none _ scanned (by simp) (by simp [Declared]) ran).2 ?_ (by simp)
           intro inRest
           exact noEnd (whole ▸ List.mem_append_right _ inRest)
+
+/-- Every required flag declared on the matched command was supplied on the
+command line (`parse_required`). -/
+theorem parse_required {tokens : List Text} {invocation : Invocation}
+    (h : parse tokens = .ok invocation) :
+    ∀ f ∈ invocation.command.flags, f.required = true →
+      ∃ v, (f.long, v) ∈ invocation.flags := by
+  unfold parse at h
+  split at h
+  · simp at h
+  · next command rest _ =>
+    split at h
+    · simp at h
+    · next scanned _ =>
+      split at h
+      · simp at h
+      · split at h
+        · simp at h
+        · next hReq =>
+          simp only [Except.ok.injEq] at h
+          subst h
+          intro f hfMem hfReq
+          unfold checkRequiredFlags at hReq
+          cases hFind : command.flags.find?
+              (fun fl => fl.required && !(scanned.flags.any fun u => u.1 == fl.long)) with
+          | some _ => rw [hFind] at hReq; cases hReq
+          | none =>
+            have hNone := List.find?_eq_none.mp hFind f hfMem
+            simp only [hfReq, Bool.true_and, Bool.not_eq_true', Bool.not_eq_false] at hNone
+            obtain ⟨⟨k, v⟩, hIn, hEq⟩ := List.any_eq_true.mp hNone
+            have hk : k = f.long := beq_iff_eq.mp hEq
+            subst hk
+            exact ⟨v, hIn⟩
 
 /-! ## Exit status -/
 

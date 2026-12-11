@@ -292,6 +292,9 @@ structure CatalogEntry where
   /-- `Wal.computeUnsignedPayloadHash` digests of emitted WAL variants for this
   binding (matched against permanent `Provenance.RecallEntry` records). -/
   payloadHashes : List Digest
+  /-- Writer token identity (`Authz.Token.id`) that produced this binding
+  (matched against `.tokenId` recall entries in `isEntryRecalled`). -/
+  writerTokenId : Digest := Wal.genesisHash
   /-- Whether this binding has been superseded by an HTTP `DELETE` tombstone
   `WalEntry` (may be superseded again by a later `PUT`). -/
   deleted : Bool := false
@@ -329,14 +332,14 @@ def State.empty (maxEntries maxBytes : Nat := 256) (domain : Domains.Domain := .
   domain := domain
 
 /-- Whether a catalog entry is excluded by any active permanent recall entry
-(using `Wal.computeUnsignedPayloadHash` and `contentId`, matching
-`Provenance.isRecalled`). -/
+(using `Wal.computeUnsignedPayloadHash`, `contentId`, and `writerTokenId`,
+matching `Provenance.isRecalled`). -/
 def isEntryRecalled (recalls : List Provenance.RecallEntry) (e : CatalogEntry) : Bool :=
   recalls.any fun r =>
     match r.target with
     | .unsignedPayload d => e.payloadHashes.contains d
     | .contentDigest d => e.contentId == d
-    | .tokenId _ _ => false
+    | .tokenId id _ => id == e.writerTokenId
 
 /-- Live (non-deleted, non-recalled) catalog entries visible to reads and
 reference checks. -/
@@ -436,7 +439,8 @@ rather than returning `200 OK` and leaking staged NARs), emits a canonical
 `ns = "nix"` `WalEntry` into `state.batch`, upserts the live `CatalogEntry`
 (cleanly superseding any earlier HTTP `DELETE` tombstone), and stores
 `(cid, nar)` in `narsByContent`. -/
-def commitPut (cfg : Config) (text nar : Bytes) (state : State) : Except Error State :=
+def commitPut (cfg : Config) (text nar : Bytes) (state : State)
+    (writerTokenId : Digest := Wal.genesisHash) : Except Error State :=
   match admit cfg text nar with
   | .error refusal => .error refusal
   | .ok (_, facts, _) =>
@@ -464,6 +468,7 @@ def commitPut (cfg : Config) (text nar : Bytes) (state : State) : Except Error S
           narSize := facts.narSize
           refs := refs
           payloadHashes := [ph]
+          writerTokenId := writerTokenId
           deleted := false
         }
         if isEntryRecalled state.recalls catEntry then .error .recalled
@@ -989,6 +994,56 @@ theorem commitPut_rejects_recalled (cfg : Config) {text nar : Bytes}
   rw [hFresh, hMiss]
   simp only [Bool.false_eq_true, ↓reduceIte]
   simp [hRec]
+
+/-- **Token Recall Enforcement (`nix_serve_honors_token_recall`):**
+When `state.recalls` contains a `.tokenId tokId exp` recall entry:
+1. Every catalog entry written by `tokId` satisfies `isEntryRecalled = true`
+   and is excluded from `liveEntries state`.
+2. Any `commitPut` with `writerTokenId = tokId` (when not already held live and
+   with no missing references) fails closed with `.error .recalled`. -/
+theorem nix_serve_honors_token_recall (state : State) {r : Provenance.RecallEntry}
+    {tokId : Digest} {exp : Nat}
+    (hMem : r ∈ state.recalls) (hTarget : r.target = .tokenId tokId exp) :
+    (∀ e, e.writerTokenId = tokId →
+      isEntryRecalled state.recalls e = true ∧ e ∉ liveEntries state) ∧
+    (∀ (cfg : Config) {text nar : Bytes} {info : Narinfo} {facts : Narinfo.Facts} {lit : Nar.Lit},
+      admit cfg text nar = .ok (info, facts, lit) →
+      holdsLive state facts.path.hash = false →
+      missing cfg (holdsLive state) facts = none →
+      commitPut cfg text nar state tokId = .error .recalled) := by
+  have hRecOf : ∀ e : CatalogEntry, e.writerTokenId = tokId →
+      isEntryRecalled state.recalls e = true := by
+    intro e hTok
+    simp only [isEntryRecalled, List.any_eq_true]
+    exact ⟨r, hMem, by simp [hTarget, hTok]⟩
+  refine ⟨?_, ?_⟩
+  · intro e hTok
+    have hRec := hRecOf e hTok
+    refine ⟨hRec, ?_⟩
+    simp [liveEntries, hRec]
+  · intro cfg text nar info facts lit hAdmit hFresh hMiss
+    unfold commitPut
+    rw [hAdmit]
+    dsimp only
+    rw [hFresh, hMiss]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    have hRec : isEntryRecalled state.recalls {
+      storePath := facts.path
+      narinfo := text
+      contentId := narContentId nar
+      narHash := facts.narHash
+      narSize := facts.narSize
+      refs := resolvePinnedRefs state facts (narContentId nar)
+      payloadHashes := [bindingPayloadDigest state.domain {
+        ns := nixNamespace, key := facts.path.hash, contentId := narContentId nar,
+        metadata := nixBindingMetadataDigest facts.path text
+          (resolvePinnedRefs state facts (narContentId nar)),
+        attestedAt := state.now
+      }]
+      writerTokenId := tokId
+      deleted := false
+    } = true := hRecOf _ rfl
+    simp [hRec]
 
 private theorem find_upsertNar (cid : Digest) (nar : Bytes) :
     ∀ xs : List (Digest × Bytes), (upsertNar cid nar xs).find? (fun p => p.1 == cid) = some (cid, nar)

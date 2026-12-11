@@ -161,7 +161,7 @@ def blockMessages (previous : Bytes) : List Authz.Link → List Bytes
 
 def encodeRun (source j : Json) : Except String Json := do
   let token ← parseToken hexDialect source
-  let nowhere : Envelope := ⟨[], [], [], 0, []⟩
+  let nowhere : Envelope := ⟨[], [], [], 0, [], []⟩
   let id := token.id Ident.id (scheme (fun _ _ _ => false) nowhere)
   let mut signed := [
     ("root", Json.str (hex (Message.root token.root).bytes)),
@@ -413,6 +413,24 @@ def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
         | some p => pure p.1.2
         | none => pure fixtureNonce
     pure ((id, nonce), value, ← row.getObjValAs? Nat "modified")
+  let walPacks ← (fieldOr (List Json) j "walPacks" []).mapM fun row => do
+    match Format.Pack.decodeIndex (← unhex (← row.getObjValAs? String "index")) with
+    | some index =>
+      let writer := bytes (← row.getObjValAs? String "writer")
+      let id ← parseDigest (← row.getObjValAs? String "id")
+      let nonce ← match optional String row "nonce" with
+        | some value => unhex value
+        | none => pure fixtureNonce
+      pure ((writer, id, nonce), index)
+    | none => throw "not a wal pack index"
+  let walTombstones ← (fieldOr (List Json) j "walTombstones" []).mapM fun row => do
+    let writer := bytes (← row.getObjValAs? String "writer")
+    let id ← parseDigest (← row.getObjValAs? String "pack")
+    let nonce ← match optional String row "nonce" with
+      | some value => unhex value
+      | none => pure fixtureNonce
+    let mod ← row.getObjValAs? Nat "modified"
+    pure (writer, id, nonce, mod)
   let catalog ← match j.getObjVal? "catalog" with
     | .error _ | .ok .null => pure DomainCatalog.empty
     | .ok cj => do
@@ -437,7 +455,12 @@ def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
       let epoch := fieldOr Nat cj "compactorEpoch" 1
       let snapKey := symbolicKey (fieldOr String cj "snapshotKey" "snap-authority")
       let tsKey := symbolicKey (fieldOr String cj "tsKey" "ts-authority")
-      let recalls : RecallSet := ⟨[]⟩
+      let revokedToks ← (fieldOr (List Json) cj "revokedTokens" []).mapM fun tokJ => do
+        let tok ← parseToken symbolic tokJ
+        let nowhere : Format.Token.Envelope := ⟨[], [], [], 0, [], []⟩
+        let tokId := tok.id Ident.id (Format.Token.scheme verify nowhere)
+        pure (⟨.tokenId tokId tok.root.expiry, bytes "revoked", 0⟩ : Provenance.RecallEntry)
+      let recalls : RecallSet := ⟨Provenance.canonicalizeRecalls revokedToks⟩
       let (manifest?, snap?, ts?) :=
         match manifestSeq? with
         | none => (none, none, none)
@@ -485,7 +508,7 @@ def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
         wals := walSlots
         recalls := recalls
       }
-  return { packs, tombstones, catalog }
+  return { packs, tombstones, catalog, walPacks, walTombstones }
 
 def parseShelves (rows : List Json) : Except String (Domains.Domain → Shelf) := do
   let shelves ← rows.mapM fun row => do
@@ -600,10 +623,13 @@ def parseRequest (j : Json) : Except String Request := do
       match fromJson? (α := List Nat) val with
       | .ok [first, length] => pure (some (first, length))
       | _ => throw "range must be a pair [offset, length] of natural numbers"
+  let selectorBytes ← match optional String j "selectorHex" with
+    | some h => unhex h
+    | none => pure []
   let unsigned : Request := {
     method, path, query, token, proof := none
     ifNoneMatch := (optional String j "ifNoneMatch").map bytes
-    range, body
+    range, body, selectorBytes
   }
   let proof ← match j.getObjVal? "proof" with
     | .error _ => pure none

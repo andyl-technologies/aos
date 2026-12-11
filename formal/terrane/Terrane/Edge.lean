@@ -92,31 +92,34 @@ unverified/stale manifest/snapshot/hotcache. -/
 def serveHotcacheGet (reader : Reader) (home : Bytes) (shelves : Domain → Shelf)
     (now : Nat) (token : Authz.Token) (proof : Proof) (request : Request)
     (domain : Domain) (ns key : Bytes) : Response :=
-  let cat := (shelves domain).catalog
-  if !cat.wals.isEmpty then elsewhere home
-  else
-    match cat.manifest, cat.snapshot with
-    | some manifest, some snap =>
-      let env := reader.routerEnv domain now request proof
-      let sel := request.effectiveSelector reader
-      let picked :=
-        match cat.hotcache with
-        | some (hc, shards) =>
-          hotcacheAuthorizedSelect reader.hash env token proof.signature manifest hc
-            (Multimap.shardStoreOf shards) reader.budget [] snap cat.timestamp
-            reader.policies reader.localLabels cat.endorsements reader.closureOf sel ns key
-        | none =>
-          authorizedSelect reader.hash env token proof.signature manifest cat.l1
-            reader.budget [] snap cat.timestamp reader.policies reader.localLabels
-            cat.endorsements reader.closureOf sel ns key
-      match picked with
-      | none => elsewhere home
-      | some v => ⟨.ok, .catalogRow (variantToRow key v)⟩
-    | _, _ => elsewhere home
+  match request.parsedSelector reader with
+  | none => ⟨.invalid, .none⟩
+  | some sel =>
+    let cat := (shelves domain).catalog
+    if !cat.wals.isEmpty then elsewhere home
+    else
+      match cat.manifest, cat.snapshot with
+      | some manifest, some snap =>
+        let env := reader.routerEnv domain now request proof
+        let picked :=
+          match cat.hotcache with
+          | some (hc, shards) =>
+            hotcacheAuthorizedSelect reader.hash env token proof.signature manifest hc
+              (Multimap.shardStoreOf shards) reader.budget [] snap cat.timestamp
+              reader.policies reader.localLabels cat.endorsements reader.closureOf sel ns key
+          | none =>
+            authorizedSelect reader.hash env token proof.signature manifest cat.l1
+              reader.budget [] snap cat.timestamp reader.policies reader.localLabels
+              cat.endorsements reader.closureOf sel ns key
+        match picked with
+        | none => elsewhere home
+        | some v => ⟨.ok, .catalogRow (variantToRow key v)⟩
+      | _, _ => elsewhere home
 
 /-- The edge's answer to an accepted request for a served route.
 * On `packGet`, preserves `400 invalid` for invalid `Range` headers (matching
-  `Gateway`) and issues a `307` redirect to a presigned bucket URL on success.
+  `Gateway`) and issues a `307` redirect to a presigned bucket URL for either a
+  main-store pack or a live L0 WAL delta pack on success.
 * On `catalogManifest`, routes stale/missing manifests to the home gateway via
   `421 notServed(home)` (`elsewhere home`), consistent with `catalogGet`. -/
 def answer (reader : Reader) (home : Bytes) (readable : List Domain) (shelves : Domain → Shelf)
@@ -124,9 +127,9 @@ def answer (reader : Reader) (home : Bytes) (readable : List Domain) (shelves : 
   | .packGet domain pack =>
     let gw := serveRead reader readable shelves none now token proof request (.packGet domain pack)
     if gw.outcome.success then
-      match (shelves domain).findPack pack with
-      | some (nonce, _) =>
-        ⟨.redirect (reader.sign (.pack domain pack nonce) (now + presignLifetime)), .none⟩
+      match (shelves domain).findReadablePack pack with
+      | some found =>
+        ⟨.redirect (reader.signFoundPack domain pack found (now + presignLifetime)), .none⟩
       | none => absent
     else if gw.outcome == .invalid then ⟨.invalid, .none⟩
     else absent
@@ -226,17 +229,18 @@ theorem matches_home (config : Config) {route : Route}
         | exact absurd rfl (notCatGet _ _ _)
         | exact absurd rfl (notCatManifest _)
 
-/-- A `packGet` is answered with a 307 redirect to a presigned URL iff the home
-gateway would have served the pack, `400 invalid` when the home gateway rejected
-an invalid `Range` header, and `absent` otherwise. -/
+/-- A `packGet` is answered with a 307 redirect to a presigned URL (for either a
+main-store pack or a live L0 WAL delta pack) iff the home gateway would have
+served the pack, `400 invalid` when the home gateway rejected an invalid `Range`
+header, and `absent` otherwise. -/
 theorem pack_redirect (config : Config) {domain : Domain} {pack : Digest}
     (parsed : parse request.method request.path request.query = some (.packGet domain pack)) :
     let gw := (Gateway.handle config ⟨shelves, Replay.empty, none⟩ now request).response
     handle config.toReader home shelves now request =
       if gw.outcome.success then
-        match (shelves domain).findPack pack with
-        | some (nonce, _) =>
-          ⟨.redirect (config.sign (.pack domain pack nonce) (now + presignLifetime)), .none⟩
+        match (shelves domain).findReadablePack pack with
+        | some found =>
+          ⟨.redirect (config.signFoundPack domain pack found (now + presignLifetime)), .none⟩
         | none => absent
       else if gw.outcome == .invalid then ⟨.invalid, .none⟩
       else absent := by
@@ -246,7 +250,7 @@ theorem pack_redirect (config : Config) {domain : Domain} {pack : Digest}
   | none => simp [refusal, absent, Outcome.success]
   | some pair =>
     obtain ⟨token, proof⟩ := pair
-    obtain ⟨needed, req, -, -, -, -, -, hRead⟩ := credentials_sound passed
+    obtain ⟨needed, req, -, -, -, -, -, -, hRead⟩ := credentials_sound passed
     have known : domain ∈ token.readable := by
       have hDom := hRead rfl
       simp only [Route.required, Option.some.injEq] at req
@@ -290,7 +294,7 @@ theorem hotcache_matches_home (config : Config) {domain : Domain} {ns key : Byte
   | some pair =>
     obtain ⟨token, proof⟩ := pair
     rw [passed] at hit
-    obtain ⟨needed, req, -, -, -, -, -, hRead⟩ := credentials_sound passed
+    obtain ⟨needed, req, -, -, -, -, -, -, hRead⟩ := credentials_sound passed
     have known : domain ∈ token.readable := by
       have hDom := hRead rfl
       simp only [Route.required, Option.some.injEq] at req
@@ -300,50 +304,51 @@ theorem hotcache_matches_home (config : Config) {domain : Domain} {ns key : Byte
       served_no_effect config token.readable token proof (route := .catalogGet domain ns key) rfl,
       serveRead, serveCatalogGet, selectOnShelf, masked, known, ↓reduceIte]
     simp only [answer, serveHotcacheGet, masked, known, ↓reduceIte] at hit
-    cases hWalsEmpty : (shelves domain).catalog.wals.isEmpty with
-    | false => simp [hWalsEmpty, elsewhere] at hit
-    | true =>
-      have hWalsNil : (shelves domain).catalog.wals = [] := List.isEmpty_iff.mp hWalsEmpty
-      simp only [hWalsEmpty, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hit
-      rw [hWalsNil]
-      cases hM : (shelves domain).catalog.manifest with
-      | none => simp [hM, elsewhere] at hit
-      | some manifest =>
-        cases hS : (shelves domain).catalog.snapshot with
-        | none => simp [hM, hS, elsewhere] at hit
-        | some snap =>
-          simp only [hM, hS] at hit ⊢
-          cases hHc : (shelves domain).catalog.hotcache with
-          | none =>
-            simp only [hHc] at hit
-            cases hSel : authorizedSelect config.hash (config.toReader.routerEnv domain now request proof)
-                token proof.signature manifest (shelves domain).catalog.l1 config.budget []
-                snap (shelves domain).catalog.timestamp config.policies config.localLabels
-                (shelves domain).catalog.endorsements config.closureOf
-                (request.effectiveSelector config.toReader) ns key false with
-            | none => simp [hSel, elsewhere] at hit
-            | some v => simp [hSel] at hit ⊢; exact hit
-          | some hcPair =>
-            obtain ⟨hc, shards⟩ := hcPair
-            simp only [hHc] at hit
-            obtain ⟨bloomBits, shardSize, hBuilt, hRoot, hHcVal, hHcHash, hCan, hVal, hPos, hStore⟩ :=
-              hFaithfulHc manifest hc shards hM hHc
-            have hEquiv := hotcacheAuthorizedSelect_equiv config.hash
-              (config.toReader.routerEnv domain now request proof) token proof.signature
-              manifest (shelves domain).catalog.l1 hc shards bloomBits shardSize
-              (Multimap.shardStoreOf shards) config.budget [] snap
-              (shelves domain).catalog.timestamp config.policies config.localLabels
-              (shelves domain).catalog.endorsements config.closureOf
-              (request.effectiveSelector config.toReader) ns key false
-              hBuilt hRoot hHcVal hHcHash hCan hVal hPos hStore
-            rw [hEquiv] at hit
-            cases hSel : authorizedSelect config.hash (config.toReader.routerEnv domain now request proof)
-                token proof.signature manifest (shelves domain).catalog.l1 config.budget []
-                snap (shelves domain).catalog.timestamp config.policies config.localLabels
-                (shelves domain).catalog.endorsements config.closureOf
-                (request.effectiveSelector config.toReader) ns key false with
-            | none => simp [hSel, elsewhere] at hit
-            | some v => simp [hSel] at hit ⊢; exact hit
+    cases hPSel : request.parsedSelector config.toReader with
+    | none => simp [hPSel] at hit
+    | some sel =>
+      simp only [hPSel] at hit ⊢
+      cases hWalsEmpty : (shelves domain).catalog.wals.isEmpty with
+      | false => simp [hWalsEmpty, elsewhere] at hit
+      | true =>
+        have hWalsNil : (shelves domain).catalog.wals = [] := List.isEmpty_iff.mp hWalsEmpty
+        simp only [hWalsEmpty, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hit
+        rw [hWalsNil]
+        cases hM : (shelves domain).catalog.manifest with
+        | none => simp [hM, elsewhere] at hit
+        | some manifest =>
+          cases hS : (shelves domain).catalog.snapshot with
+          | none => simp [hM, hS, elsewhere] at hit
+          | some snap =>
+            simp only [hM, hS] at hit ⊢
+            cases hHc : (shelves domain).catalog.hotcache with
+            | none =>
+              simp only [hHc] at hit
+              cases hSel : authorizedSelect config.hash (config.toReader.routerEnv domain now request proof)
+                  token proof.signature manifest (shelves domain).catalog.l1 config.budget []
+                  snap (shelves domain).catalog.timestamp config.policies config.localLabels
+                  (shelves domain).catalog.endorsements config.closureOf sel ns key false with
+              | none => simp [hSel, elsewhere] at hit
+              | some v => simp [hSel] at hit ⊢; exact hit
+            | some hcPair =>
+              obtain ⟨hc, shards⟩ := hcPair
+              simp only [hHc] at hit
+              obtain ⟨bloomBits, shardSize, hBuilt, hRoot, hHcVal, hHcHash, hCan, hVal, hPos, hStore⟩ :=
+                hFaithfulHc manifest hc shards hM hHc
+              have hEquiv := hotcacheAuthorizedSelect_equiv config.hash
+                (config.toReader.routerEnv domain now request proof) token proof.signature
+                manifest (shelves domain).catalog.l1 hc shards bloomBits shardSize
+                (Multimap.shardStoreOf shards) config.budget [] snap
+                (shelves domain).catalog.timestamp config.policies config.localLabels
+                (shelves domain).catalog.endorsements config.closureOf sel ns key false
+                hBuilt hRoot hHcVal hHcHash hCan hVal hPos hStore
+              rw [hEquiv] at hit
+              cases hSel : authorizedSelect config.hash (config.toReader.routerEnv domain now request proof)
+                  token proof.signature manifest (shelves domain).catalog.l1 config.budget []
+                  snap (shelves domain).catalog.timestamp config.policies config.localLabels
+                  (shelves domain).catalog.endorsements config.closureOf sel ns key false with
+              | none => simp [hSel, elsewhere] at hit
+              | some v => simp [hSel] at hit ⊢; exact hit
 
 /-- Whenever the edge's authenticated L1 Hotcache serves `200 OK` on `catalogGet`,
 `cat.wals = []`, `selectorAdmittedByToken`, `freshnessPolicyAllowed`,
@@ -353,76 +358,98 @@ theorem hotcache_hit_sound {domain : Domain} {ns key : Bytes} {token : Authz.Tok
     {proof : Proof} {row : CatalogRow}
     (hit : serveHotcacheGet reader home shelves now token proof request domain ns key =
       ⟨.ok, .catalogRow row⟩) :
-    ∃ m snap v,
+    ∃ sel m snap v,
+      request.parsedSelector reader = some sel ∧
       (shelves domain).catalog.manifest = some m ∧
       (shelves domain).catalog.snapshot = some snap ∧
       (shelves domain).catalog.wals = [] ∧
-      selectorAdmittedByToken token (request.effectiveSelector reader) = true ∧
-      freshnessPolicyAllowed reader.minFreshness (request.effectiveSelector reader).freshness = true ∧
+      selectorAdmittedByToken token sel = true ∧
+      freshnessPolicyAllowed reader.minFreshness sel.freshness = true ∧
       checkFreshness reader.sigScheme reader.snapshotKeys reader.tsKeys
-        reader.catalogId domain (request.effectiveSelector reader).freshness
-        (request.effectiveSelector reader).localFloorSeq now snap
+        reader.catalogId domain sel.freshness sel.localFloorSeq now snap
         (shelves domain).catalog.timestamp = true ∧
       isRecalled snap.recalls v = false ∧
       row = variantToRow key v := by
   unfold serveHotcacheGet at hit
-  cases hWalsEmpty : (shelves domain).catalog.wals.isEmpty with
-  | false => simp [hWalsEmpty, elsewhere] at hit
-  | true =>
-    have hWalsNil : (shelves domain).catalog.wals = [] := List.isEmpty_iff.mp hWalsEmpty
-    simp only [hWalsEmpty, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hit
-    cases hM : (shelves domain).catalog.manifest with
-    | none => simp [hM, elsewhere] at hit
-    | some m =>
-      cases hS : (shelves domain).catalog.snapshot with
-      | none => simp [hM, hS, elsewhere] at hit
-      | some snap =>
-        simp only [hM, hS] at hit
-        cases hHc : (shelves domain).catalog.hotcache with
-        | none =>
-          simp only [hHc] at hit
-          cases hSel : authorizedSelect reader.hash (reader.routerEnv domain now request proof)
-              token proof.signature m (shelves domain).catalog.l1 reader.budget []
-              snap (shelves domain).catalog.timestamp reader.policies reader.localLabels
-              (shelves domain).catalog.endorsements reader.closureOf
-              (request.effectiveSelector reader) ns key false with
-          | none => simp [hSel, elsewhere] at hit
-          | some v =>
-            simp only [hSel, Response.mk.injEq, Body.catalogRow.injEq, true_and] at hit
-            have hSnd := authorizedSelect_sound hSel
-            exact ⟨m, snap, v, rfl, rfl, hWalsNil, hSnd.2.2.2.1, hSnd.2.2.2.2.1,
-              hSnd.2.2.2.2.2.1,
-              hSnd.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hit.symm⟩
-        | some hcPair =>
-          obtain ⟨hc, shards⟩ := hcPair
-          simp only [hHc] at hit
-          cases hSel : hotcacheAuthorizedSelect reader.hash (reader.routerEnv domain now request proof)
-              token proof.signature m hc (Multimap.shardStoreOf shards) reader.budget []
-              snap (shelves domain).catalog.timestamp reader.policies reader.localLabels
-              (shelves domain).catalog.endorsements reader.closureOf
-              (request.effectiveSelector reader) ns key false with
-          | none => simp [hSel, elsewhere] at hit
-          | some v =>
-            simp only [hSel, Response.mk.injEq, Body.catalogRow.injEq, true_and] at hit
-            unfold hotcacheAuthorizedSelect at hSel
-            split at hSel
-            · cases hSel
-            · split at hSel
+  cases hPSel : request.parsedSelector reader with
+  | none => simp [hPSel] at hit
+  | some sel =>
+    simp only [hPSel] at hit
+    cases hWalsEmpty : (shelves domain).catalog.wals.isEmpty with
+    | false => simp [hWalsEmpty, elsewhere] at hit
+    | true =>
+      have hWalsNil : (shelves domain).catalog.wals = [] := List.isEmpty_iff.mp hWalsEmpty
+      simp only [hWalsEmpty, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hit
+      cases hM : (shelves domain).catalog.manifest with
+      | none => simp [hM, elsewhere] at hit
+      | some m =>
+        cases hS : (shelves domain).catalog.snapshot with
+        | none => simp [hM, hS, elsewhere] at hit
+        | some snap =>
+          simp only [hM, hS] at hit
+          cases hHc : (shelves domain).catalog.hotcache with
+          | none =>
+            simp only [hHc] at hit
+            cases hSel : authorizedSelect reader.hash (reader.routerEnv domain now request proof)
+                token proof.signature m (shelves domain).catalog.l1 reader.budget []
+                snap (shelves domain).catalog.timestamp reader.policies reader.localLabels
+                (shelves domain).catalog.endorsements reader.closureOf sel ns key false with
+            | none => simp [hSel, elsewhere] at hit
+            | some v =>
+              simp only [hSel, Response.mk.injEq, Body.catalogRow.injEq, true_and] at hit
+              have hSnd := authorizedSelect_sound hSel
+              exact ⟨sel, m, snap, v, rfl, rfl, rfl, hWalsNil, hSnd.2.2.2.1, hSnd.2.2.2.2.1,
+                hSnd.2.2.2.2.2.1,
+                hSnd.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hit.symm⟩
+          | some hcPair =>
+            obtain ⟨hc, shards⟩ := hcPair
+            simp only [hHc] at hit
+            cases hSel : hotcacheAuthorizedSelect reader.hash (reader.routerEnv domain now request proof)
+                token proof.signature m hc (Multimap.shardStoreOf shards) reader.budget []
+                snap (shelves domain).catalog.timestamp reader.policies reader.localLabels
+                (shelves domain).catalog.endorsements reader.closureOf sel ns key false with
+            | none => simp [hSel, elsewhere] at hit
+            | some v =>
+              simp only [hSel, Response.mk.injEq, Body.catalogRow.injEq, true_and] at hit
+              unfold hotcacheAuthorizedSelect at hSel
+              split at hSel
               · cases hSel
               · split at hSel
                 · cases hSel
-                · rename_i hAdm
-                  split at hSel
+                · split at hSel
                   · cases hSel
-                  · rename_i hFreshPol
+                  · rename_i hAdm
                     split at hSel
                     · cases hSel
-                    · split at hSel
-                      · have hSelSnd := deny_overrides_all_positive hSel
-                        simp only [Bool.not_eq_true', Bool.not_eq_false] at hAdm hFreshPol
-                        exact ⟨m, snap, v, rfl, rfl, hWalsNil, hAdm, hFreshPol,
-                          hSelSnd.2.1, hSelSnd.2.2.1, hit.symm⟩
+                    · rename_i hFreshPol
+                      split at hSel
                       · cases hSel
+                      · split at hSel
+                        · have hSelSnd := deny_overrides_all_positive hSel
+                          simp only [Bool.not_eq_true', Bool.not_eq_false] at hAdm hFreshPol
+                          exact ⟨sel, m, snap, v, rfl, rfl, rfl, hWalsNil, hAdm, hFreshPol,
+                            hSelSnd.2.1, hSelSnd.2.2.1, hit.symm⟩
+                        · cases hSel
+
+/-- **Active Caller Token Revocation on Edge (`revoked_caller_token_refused`):**
+If the presenting caller's token ID is actively revoked in the target domain's
+effective `RecallSet` (combining `reader.globalRecalls`, `catalog.recalls`, and
+authenticated `snap.recalls`), the edge refuses any authenticated served route
+with `absent`. -/
+theorem revoked_caller_token_refused {route : Route} {needed : Authz.Request}
+    {token : Authz.Token} {proof : Proof}
+    (hParse : parse request.method request.path request.query = some route)
+    (hServed : served route = true)
+    (hNotStore : route ≠ .store)
+    (hReq : route.required = some needed)
+    (hTok : request.token = some token)
+    (hProof : request.proof = some proof)
+    (hRev : ((shelves needed.domain).catalog.activeRecalls reader needed.domain).isTokenRevoked
+        (token.id reader.hash (Format.Token.scheme reader.verify (request.envelope proof))) = true) :
+    handle reader home shelves now request = absent := by
+  have hCred : credentials reader ⟨shelves, Replay.empty, none⟩ now request route = none := by
+    simp [credentials, activeShelfFor, hReq, hTok, hProof, hRev]
+  simp [handle, hParse, hServed, hNotStore, hCred]
 
 /-- Stores that agree on every domain the request's token may read get the
 exact same answer from the edge: it discloses nothing the gateway would not. -/
@@ -443,10 +470,36 @@ theorem handle_agree (reader : Reader) (home : Bytes) {s t : Domain → Shelf} (
     by_cases isServed : served route = true
     · by_cases isStore : route = .store
       · simp [isStore]
-      · have sameCredentials : credentials reader ⟨s, Replay.empty, none⟩ now request route =
+      · have hNonWal : route.isWalRoute = false := by
+          cases route <;> first | rfl | cases isServed
+        have sameCredentials : credentials reader ⟨s, Replay.empty, none⟩ now request route =
             credentials reader ⟨t, Replay.empty, none⟩ now request route := by
           unfold credentials
-          rfl
+          cases hReq : route.required with
+          | none => rfl
+          | some needed =>
+            cases hTok : request.token with
+            | none => rfl
+            | some token =>
+              cases hPrf : request.proof with
+              | none => rfl
+              | some proof =>
+                dsimp only
+                by_cases hPass : passes reader Replay.empty now request needed token proof = true
+                · have hAuth : Authz.authorize
+                      (Format.Token.scheme reader.verify (request.envelope proof))
+                      reader.issuers now token needed proof.signature = true := by
+                    simp only [passes, Bool.and_eq_true] at hPass
+                    exact hPass.2
+                  have hDomRead : needed.domain ∈ token.readable :=
+                    Authz.authorized_readable (domain := needed.domain) (ref := needed.ref)
+                      (verb := needed.verb) (required_nonWal_of_not_walRoute hReq hNonWal) hAuth
+                  have hShEq : s needed.domain = t needed.domain :=
+                    agree token hTok needed.domain hDomRead
+                  simp [hPass, activeShelfFor, hShEq]
+                · have hF : passes reader Replay.empty now request needed token proof = false :=
+                    Bool.eq_false_iff.mpr hPass
+                  simp [hF]
         simp only [isServed, Bool.not_true, Bool.false_eq_true, ↓reduceIte, isStore,
           sameCredentials]
         cases passed : credentials reader ⟨t, Replay.empty, none⟩ now request route with

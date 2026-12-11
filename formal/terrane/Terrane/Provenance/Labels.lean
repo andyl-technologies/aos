@@ -323,7 +323,7 @@ theorem origin_only_from_issuer_root
       cases hEq
       have hVal := hCond.1
       simp only [Wal.validateSegment, Bool.and_eq_true] at hVal
-      have hAuth := hVal.1.2
+      have hAuth := hVal.1.1.2
       have hVer := (Authz.authorizesWriter_spec hAuth).2.1
       simp only [Authz.Token.verified, Bool.and_eq_true, List.any_eq_true] at hVer
       obtain ⟨key, hKey, hSig⟩ := hVer.1

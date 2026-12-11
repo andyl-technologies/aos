@@ -22,16 +22,17 @@ gc/lease                                      the collector's lease
 gc/trash/<domain>/<id>-<nonce>                a pack's tombstone
 gc/trash-wal/<domain>/<writer>/<id>-<nonce>   a crashed-writer WAL delta pack tombstone
 
-<domain>    public | private/<name>           (<name> is validUtf8Name)
+<domain>    public | private/<name>           (<name> obeys Domains.Domain.valid: 1..63 bytes of [a-z0-9.-], ≠ "public", validUtf8Name)
 <id>        the pack identifier as 64 lowercase hexadecimal digits
 <aa>        the first two of those digits
 <nonce>     a 16-byte (128-bit) random nonce as 32 lowercase hexadecimal digits
 <seq>       a sequence number (< 2^64) as exactly 20 decimal digits
 ```
 
-Components are joined with `/`. The name of a private domain is one valid
-UTF-8 protocol name (`validUtf8Name`), so it is valid UTF-8 with no ASCII
-control characters and exactly one component; that is what makes the text
+Components are joined with `/`. The name of a private domain obeys the single
+canonical `Domains.Domain.valid` predicate (1..63 bytes of `[a-z0-9.-]`,
+distinct from `"public"`, and `validUtf8Name`), so it is valid UTF-8 with no
+ASCII control characters and exactly one component; that is what makes the text
 unambiguous. The pack identifier is written without the `blake3:` scheme so
 that a key holds only characters every object store and filesystem accepts in
 a name.

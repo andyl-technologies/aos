@@ -2280,7 +2280,7 @@ def parseOciVariant (v : Variant) : Option OciVariantKind :=
   | some (.referrer repo subj ref) => (decodeReferrerMeta v.metadata).map (.referrer repo subj ref)
   | none => none
 
-/-- Strict 4-stratum DAG rank of a parsed OCI variant:
+/-- Strict 6-stratum DAG rank (`0..5`) of a parsed OCI variant:
 * `0`: `.tag` (roots)
 * `1`: non-referrer image index (`.manifest` with `subject = none`, `!manifestRefs.isEmpty`)
 * `2`: non-referrer leaf image (`.manifest` with `subject = none`, `manifestRefs.isEmpty`)
@@ -2299,7 +2299,7 @@ def ociStratum : OciVariantKind → Nat
   | .blob _ _ => 5
 
 /-- Dependency protection predicate for OCI compaction retention over `ns = "oci"`.
-Every protection edge strictly increases the 5-stratum OCI DAG rank
+Every protection edge strictly increases the 6-stratum (`0..5`) OCI DAG rank
 (`ociStratum u < ociStratum v`):
 * **Deletion tombstones (`v.kind == .tombstone`) and corrupt variants
   (`parseOciVariant v = none`) NEVER protect themselves** and tombstones NEVER
@@ -2309,7 +2309,7 @@ Every protection edge strictly increases the 5-stratum OCI DAG rank
   `parseOciVariant`, EVERY parseable live `ns = "oci"` variant is protected.
   Untrusted entries (`isTrustedVariant u = false`, corrupt OR parseable) have
   ZERO effect on `ociProtectedByLive`!
-* **Strictly acyclic 5-stratum dependency protection:**
+* **Strictly acyclic 6-stratum (`0..5`) dependency protection:**
   * Stratum 0 (`.tag`) protects any target `.manifest` (Strata 1–3) or `.referrer` (Stratum 4).
   * Stratum 1 (non-referrer index) protects its leaf child manifests (Strata 2–3),
     its referrers (Stratum 3 & 4), and its blobs (Stratum 5).
@@ -3172,5 +3172,46 @@ theorem oci_untrusted_tombstone_cannot_pin_trusted
     exact Multimap.Retention.trusted_tombstone_blocks_cross_tier_resurrection pol recalls touches
       now variants (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant)
       htMem htNotRec htKind hNotSub hvSurv hvKind hNs hKey hLower
+
+/-- **Fixed-Point OCI Untrusted-Tombstone Non-Pinning & Cross-Tier
+Anti-Resurrection (`oci_fixpoint_untrusted_tombstone_cannot_pin_trusted`):**
+Extends `oci_untrusted_tombstone_cannot_pin_trusted` to full fixed-point
+compaction retention (`planCompactionRetentionFixpoint`). -/
+theorem oci_fixpoint_untrusted_tombstone_cannot_pin_trusted
+    (ociRet : Multimap.Retention.NsRetention) (sizeOf : Variant → Nat)
+    (isTrustedVariant : Variant → Bool)
+    (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
+    (now : Nat) (variants : List Variant) :
+    (∀ t, t.kind = .tombstone → t.ns = ociNamespace → isTrustedVariant t = false →
+      (∀ v ∈ variants, v.kind = .live → v.ns = t.ns → v.key = t.key → isTrustedVariant v = true) →
+      ∀ ttl, ociRet.ttl = some ttl →
+        Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches touches) t + ttl ≤ now →
+        t ∉ (Multimap.Retention.planCompactionRetentionFixpoint
+          (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
+          recalls touches now variants).survivingVariants) ∧
+    (∀ t v, t ∈ variants → isRecalled recalls t = false → t.kind = .tombstone →
+      isTrustedVariant t = true →
+      (∀ u ∈ variants, isRecalled recalls u = false →
+        Multimap.Retention.tombstoneSubsumesTombstone
+          (ociRetentionPolicy ociRet sizeOf isTrustedVariant) u t = false) →
+      v ∈ (Multimap.Retention.planCompactionRetentionFixpoint
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
+        recalls touches now variants).survivingVariants →
+      v.kind = .live → v.ns = t.ns → v.key = t.key → isTrustedVariant v = false →
+      t ∈ (Multimap.Retention.planCompactionRetentionFixpoint
+        (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
+        recalls touches now variants).survivingVariants) := by
+  let pol := ociRetentionPolicy ociRet sizeOf isTrustedVariant
+  refine ⟨?_, ?_⟩
+  · intro t htKind htNs htUntrust hAllTrust ttl hTtl hExp hMemFp
+    have hSingle := (oci_untrusted_tombstone_cannot_pin_trusted ociRet sizeOf isTrustedVariant
+      recalls touches now variants).1 t htKind htNs htUntrust hAllTrust ttl hTtl hExp
+    exact hSingle (Multimap.Retention.fixpoint_subset_single_pass pol recalls touches now variants hMemFp)
+  · intro t v ht htNotRec htKind htTrust hNotSub hvSurv hvKind hvNs hvKey hvUntrust
+    have hLowerPrio : pol.evictionPriority v < pol.evictionPriority t := by
+      simp [pol, ociRetentionPolicy, htTrust, hvUntrust]
+    exact Multimap.Retention.fixpoint_trusted_tombstone_blocks_cross_tier_resurrection pol recalls
+      touches now variants (ociRetentionPolicy_monotone ociRet sizeOf isTrustedVariant)
+      ht htNotRec htKind hNotSub hvSurv hvKind hvNs hvKey hLowerPrio
 
 end Terrane.Cache.Oci

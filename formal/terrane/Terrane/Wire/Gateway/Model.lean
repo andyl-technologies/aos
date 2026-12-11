@@ -107,12 +107,18 @@ def DomainCatalog.hasWalSlot (catalog : DomainCatalog) (writer : Bytes) (seq : N
   | none => false
   | some objs => objs.any fun obj => obj.keySeq == seq
 
+/-- Compacted watermark entry `(seq, walHash)` recorded for `writer` in the
+active L1 manifest (`Wal.Watermark.empty` when no manifest is published). -/
+def DomainCatalog.writerWatermarkEntry (catalog : DomainCatalog) (writer : Bytes) :
+    Wal.Watermark :=
+  match catalog.manifest with
+  | none => Wal.Watermark.empty
+  | some m => m.watermarkOf writer
+
 /-- Highest compacted WAL sequence number recorded for `writer` in the active L1
 manifest (`0` when no manifest is published or `writer` has no watermark yet). -/
 def DomainCatalog.writerWatermark (catalog : DomainCatalog) (writer : Bytes) : Nat :=
-  match catalog.manifest with
-  | none => 0
-  | some m => (m.watermarkOf writer).seq
+  (catalog.writerWatermarkEntry writer).seq
 
 /-- Whether `(writer, seq)` is already occupied — either by an uncompacted L0
 WAL slot in `catalog.wals` OR already compacted into `catalog.manifest`
@@ -120,11 +126,39 @@ WAL slot in `catalog.wals` OR already compacted into `catalog.manifest`
 def DomainCatalog.walSlotOccupied (catalog : DomainCatalog) (writer : Bytes) (seq : Nat) : Bool :=
   catalog.hasWalSlot writer seq || decide (seq ≤ catalog.writerWatermark writer)
 
+/-- Finds the listed WAL object with the highest `keySeq` in `objs`. -/
+def maxListedWalObj : List Wal.ListedWalObject → Option Wal.ListedWalObject
+  | [] => none
+  | o :: rest =>
+    match maxListedWalObj rest with
+    | none => some o
+    | some best => if best.keySeq < o.keySeq then some o else some best
+
+/-- Expected `(nextSeq, expectedPrevWalHash)` for the next contiguous append
+by `writer` in `catalog`. Returns `none` when the writer's highest listed L0
+slot is corrupt/unparseable (blocking further appends past a corrupt link). -/
+def DomainCatalog.walNextExpected (catalog : DomainCatalog) (writer : Bytes) :
+    Option (Nat × Digest) :=
+  let wm := catalog.writerWatermarkEntry writer
+  let objs := (catalog.wals.lookup writer).getD []
+  match maxListedWalObj objs with
+  | some top =>
+    if wm.seq < top.keySeq then
+      top.parsed.map fun ps => (top.keySeq + 1, Wal.segmentHash ps.segment)
+    else if 0 < wm.seq then
+      some (wm.seq + 1, wm.walHash)
+    else
+      some (1, Wal.genesisHash)
+  | none =>
+    if 0 < wm.seq then some (wm.seq + 1, wm.walHash)
+    else some (1, Wal.genesisHash)
+
 /-- Canonical constant placeholder `Manifest` carrying ONLY `writer`'s own
 compacted watermark `wm` (zero global manifest metadata: constant `catalogId`,
 `domain`, `seq`, `prevSeq`, `prevManifestHash`, `treeRoot`, `packDirRoot`,
 `recallRoot`, `hotcacheHash`, `compactorEpoch`, and `createdAt`). -/
-def DomainCatalog.writerWatermarkManifest (writer : Bytes) (wm : Nat) : Multimap.Manifest where
+def DomainCatalog.writerWatermarkManifest (writer : Bytes) (wm : Wal.Watermark) :
+    Multimap.Manifest where
   catalogId := []
   domain := .public
   seq := 0
@@ -132,21 +166,21 @@ def DomainCatalog.writerWatermarkManifest (writer : Bytes) (wm : Nat) : Multimap
   prevManifestHash := Wal.genesisHash
   treeRoot := Wal.genesisHash
   packDirRoot := Wal.genesisHash
-  watermarks := [(writer, ⟨wm, Wal.genesisHash⟩)]
+  watermarks := [(writer, wm)]
   recallRoot := Wal.genesisHash
   hotcacheHash := Wal.genesisHash
   compactorEpoch := 0
   createdAt := 0
 
 /-- Projects `catalog` down to ONLY `writer`'s own WAL inbox (`wals`) and own
-compacted watermark sequence (`catalog.writerWatermark writer`), hiding every
-other writer, ALL global manifest metadata (`seq`, `treeRoot`, `packDirRoot`,
-`recallRoot`, `hotcacheHash`, `compactorEpoch`, `createdAt`, etc.), all L1
-records, snapshots, endorsements, and recalls. -/
+compacted watermark `(seq, walHash)` (`catalog.writerWatermarkEntry writer`),
+hiding every other writer, ALL global manifest metadata (`seq`, `treeRoot`,
+`packDirRoot`, `recallRoot`, `hotcacheHash`, `compactorEpoch`, `createdAt`,
+etc.), all L1 records, snapshots, endorsements, and recalls. -/
 def DomainCatalog.walWriterProjection (writer : Bytes) (catalog : DomainCatalog) : DomainCatalog where
   manifest :=
-    let wm := catalog.writerWatermark writer
-    if wm == 0 then none else some (DomainCatalog.writerWatermarkManifest writer wm)
+    let wm := catalog.writerWatermarkEntry writer
+    if wm.seq == 0 then none else some (DomainCatalog.writerWatermarkManifest writer wm)
   snapshot := none
   timestamp := none
   l1 := []
@@ -177,26 +211,47 @@ structure Shelf where
   catalog : DomainCatalog
   /-- Writer-scoped WAL delta packs: `(writer, packId, nonce)` and stored index. -/
   walPacks : List ((Bytes × Digest × Bytes) × Pack.Index) := []
+  /-- Tombstones on writer-scoped WAL delta packs: `(writer, packId, nonce, tombstoneTime)`.
+  Filters out tombstoned uploads from dedup, reads, and WAL segment references,
+  closing the dedup-vs-GC TOCTOU on `walPackPut`. -/
+  walTombstones : List (Bytes × Digest × Bytes × Nat) := []
   deriving DecidableEq, Repr
 
 /-- A domain that holds nothing. -/
-def Shelf.empty : Shelf := ⟨[], [], DomainCatalog.empty, []⟩
+def Shelf.empty : Shelf := ⟨[], [], DomainCatalog.empty, [], []⟩
 
-/-- Finds an existing writer-scoped WAL delta pack upload `(nonce, index)` for
-`(writer, pack)` in this domain. -/
+/-- Whether a specific `(writer, packId, nonce)` WAL delta pack upload carries
+a collector tombstone in `shelf.walTombstones`. -/
+def Shelf.walPackTombstoned (shelf : Shelf) (writer : Bytes) (pack : Digest) (nonce : Bytes) :
+    Bool :=
+  shelf.walTombstones.any fun t => t.1 == writer && t.2.1 == pack && t.2.2.1 == nonce
+
+/-- Finds a live (non-tombstoned) writer-scoped WAL delta pack upload
+`(nonce, index)` for `(writer, pack)` in this domain. -/
 def Shelf.findLiveWalPack (shelf : Shelf) (writer : Bytes) (pack : Digest) :
     Option (Bytes × Pack.Index) :=
-  (shelf.walPacks.find? fun row => row.1.1 == writer && row.1.2.1 == pack).map
+  (shelf.walPacks.find? fun row =>
+    row.1.1 == writer && row.1.2.1 == pack &&
+      !shelf.walPackTombstoned row.1.1 row.1.2.1 row.1.2.2).map
     fun row => (row.1.2.2, row.2)
 
+/-- Finds an exact live (non-tombstoned) writer-scoped WAL delta pack upload
+for `(writer, pack, nonce)` in this domain. -/
+def Shelf.findLiveWalPackExact (shelf : Shelf) (writer : Bytes) (pack : Digest) (nonce : Bytes) :
+    Option Pack.Index :=
+  (shelf.walPacks.find? fun row =>
+    row.1.1 == writer && row.1.2.1 == pack && row.1.2.2 == nonce &&
+      !shelf.walPackTombstoned row.1.1 row.1.2.1 row.1.2.2).map Prod.snd
+
 /-- Projects a domain shelf down to ONLY `writer`'s own WAL inbox, watermark,
-and writer-scoped delta packs (zero visibility into main packs, tombstones, L1
-multimap, or other writers). -/
+and writer-scoped delta packs/tombstones (zero visibility into main packs,
+main tombstones, L1 multimap, or other writers). -/
 def Shelf.walWriterProjection (writer : Bytes) (shelf : Shelf) : Shelf where
   packs := []
   tombstones := []
   catalog := shelf.catalog.walWriterProjection writer
   walPacks := shelf.walPacks.filter fun row => row.1.1 == writer
+  walTombstones := shelf.walTombstones.filter fun row => row.1 == writer
 
 /-- Whether every stored pack nonce in this domain has the 16-byte length
 `Keys.nonceBytes`. -/
@@ -228,6 +283,37 @@ index lists. -/
 def Shelf.liveMembers (shelf : Shelf) : List (Digest × List Digest) :=
   (shelf.packs.filter fun row => shelf.live row.1).map fun row => (row.1.1, row.2.rows.map (·.id))
 
+/-- Every live (un-tombstoned) L0 WAL delta pack of the domain with the objects
+its index lists, making uncompacted L0 delta packs immediately readable through
+`Gateway` and `Edge` before `terrane-compact` runs. -/
+def Shelf.liveWalMembers (shelf : Shelf) : List (Digest × List Digest) :=
+  (shelf.walPacks.filter fun row =>
+    !shelf.walPackTombstoned row.1.1 row.1.2.1 row.1.2.2).map fun row =>
+    (row.1.2.1, row.2.rows.map (·.id))
+
+/-- Result of locating a readable pack upload in a domain shelf: either a
+main-store pack under `<domain>/packs/` or a live L0 WAL delta pack under
+`<domain>/wal/<writer>/packs/`. -/
+inductive FoundPack where
+  | main (nonce : Bytes) (index : Pack.Index)
+  | wal (writer : Bytes) (nonce : Bytes) (index : Pack.Index)
+  deriving DecidableEq, Repr
+
+/-- The `Pack.Index` of a located pack upload. -/
+def FoundPack.index : FoundPack → Pack.Index
+  | .main _ idx => idx
+  | .wal _ _ idx => idx
+
+/-- Finds a readable pack upload for `pack`, checking main-store packs first
+and falling back to live (non-tombstoned) L0 WAL delta packs. -/
+def Shelf.findReadablePack (shelf : Shelf) (pack : Digest) : Option FoundPack :=
+  match shelf.findPack pack with
+  | some (nonce, idx) => some (.main nonce idx)
+  | none =>
+    (shelf.walPacks.find? fun row =>
+      row.1.2.1 == pack && !shelf.walPackTombstoned row.1.1 row.1.2.1 row.1.2.2).map
+      fun row => .wal row.1.1 row.1.2.2 row.2
+
 /-- Extracts live `Domains.CatalogRoot` entries from the domain's L1 multimap
 (filtering out first-class `EntryKind.tombstone` records). -/
 def l1CatalogRoots (l1 : Multimap.Multimap) : List Domains.CatalogRoot :=
@@ -244,10 +330,12 @@ def walCatalogRoots (wals : List (Bytes × List Wal.ListedWalObject)) : List Dom
       | some ps => ps.segment.entries.filterMap fun e =>
           if e.kind == .live then some ⟨e.ns, e.key, e.contentId⟩ else none
 
-/-- A domain as `Domains` sees it. With `live` set, tombstoned `(packId, nonce)`
-uploads are left out (`has`); without it, every stored upload counts (readers). -/
+/-- A domain as `Domains` sees it. With `live` set, tombstoned main `(packId,
+nonce)` uploads are left out (`has`); without it, every stored main upload
+counts (readers). Live (non-tombstoned) L0 WAL delta packs are always visible
+so newly appended WAL payloads are immediately readable before compaction. -/
 def Shelf.view (shelf : Shelf) (live : Bool) : Domains.Shelf where
-  packs := if live then shelf.liveMembers else shelf.members
+  packs := (if live then shelf.liveMembers else shelf.members) ++ shelf.liveWalMembers
   manifests := l1CatalogRoots shelf.catalog.l1
   wals := walCatalogRoots shelf.catalog.wals
 
@@ -262,17 +350,20 @@ def masked (readable : List Domain) (shelves : Domain → Shelf) : Domain → Sh
 
 /-- Route-aware store mask:
 * For writer-scoped WAL routes (`.walAppend d w` and `.walPackPut d w _`),
-  exposes ONLY `(d, w)`'s own WAL inbox, compacted watermark, and writer-scoped
-  delta packs via `Shelf.walWriterProjection w` — so WAL-write-only tokens
-  (with `d ∉ token.readable`) STILL enforce duplicate-slot / compacted-watermark
-  `412 conflict` detection while learning zero cross-domain or cross-writer data!
+  exposes full `shelves domain` for domains in `readable` (enabling `domain ∪
+  public` closure validation on `serveWalAppend` without leaking any domain the
+  token cannot already read), and for `d ∉ readable` exposes ONLY `(d, w)`'s own
+  WAL inbox, compacted watermark, and writer-scoped delta packs via
+  `Shelf.walWriterProjection w`.
 * For every other route, equals `masked readable shelves`. -/
 def maskedForRoute (readable : List Domain) (route : Route) (shelves : Domain → Shelf) :
     Domain → Shelf :=
   match route with
   | .walAppend d w | .walPackPut d w _ =>
     fun domain =>
-      if domain = d then (shelves domain).walWriterProjection w else Shelf.empty
+      if domain ∈ readable then shelves domain
+      else if domain = d then (shelves domain).walWriterProjection w
+      else Shelf.empty
   | _ => masked readable shelves
 
 /-- Refreshes a cached domain shelf from an authoritative backing shelf when
@@ -341,6 +432,12 @@ structure Reader where
   defaultSelector : Selector
   /-- Optional minimum freshness ceiling enforced on all catalog reads. -/
   minFreshness : Option Nat := none
+  /-- Store-wide permanent recalls (including active `.tokenId` caller revocations)
+  enforced across all domains before executing any route. -/
+  globalRecalls : RecallSet := ⟨[]⟩
+  /-- Presigned URL generator for live L0 WAL delta packs under
+  `<domain>/wal/<writer>/packs/`. -/
+  signWal : Wal.WalKey → Nat → Bytes := fun k _ => Wal.WalKey.render k
 
 /-- Everything a gateway is configured with. -/
 structure Config extends Reader where
@@ -377,25 +474,28 @@ structure Request where
   range : Option (Nat × Nat)
   /-- The body. -/
   body : Bytes
-  /-- Optional provenance selector supplied by the caller for catalog queries. -/
-  selector : Option Selector := none
-  /-- Optional token root block supplied alongside a `.tokenId` recall request
-  so `serveRecall` can verify `Provenance.tokenRecallCoversRootBool`. -/
-  recallRoot? : Option Authz.RootBlock := none
+  /-- Optional canonical CBOR `Provenance.Selector` bytes (`selectorLayout`)
+  supplied by the caller and bound into `Terrane-Proof` via `Envelope.selectorHash`.
+  Empty means "use `reader.defaultSelector`". -/
+  selectorBytes : Bytes := []
 
-/-- Effective selector for a request: the request's explicit selector when
-present, otherwise `reader.defaultSelector`. -/
-def Request.effectiveSelector (reader : Reader) (request : Request) : Selector :=
-  request.selector.getD reader.defaultSelector
+/-- Parses the request's provenance selector: returns `some reader.defaultSelector`
+when `selectorBytes` is empty, otherwise decodes `selectorBytes` strictly via
+`decodeSelector` (returning `none` on malformed bytes). -/
+def Request.parsedSelector (reader : Reader) (request : Request) : Option Selector :=
+  if request.selectorBytes.isEmpty then some reader.defaultSelector
+  else decodeSelector request.selectorBytes
 
 /-- The target the possession signature covers: the path, and `?` and the
 query when there is one. -/
 def Request.target (request : Request) : Bytes :=
   request.path ++ if request.query = [] then [] else 0x3F :: request.query
 
-/-- The envelope the possession signature is checked against. -/
+/-- The envelope the possession signature is checked against, binding method,
+target, SHA-256 body hash, proof timestamp/nonce, and any explicit
+`selectorBytes` via `Envelope.selectorHash`. -/
 def Request.envelope (request : Request) (proof : Proof) : Envelope :=
-  Envelope.of request.method.text request.target request.body proof
+  Envelope.of request.method.text request.target request.body proof request.selectorBytes
 
 /-- Builds the `Provenance.RouterEnv` for one authenticated request in `domain`. -/
 def Reader.routerEnv (reader : Reader) (domain : Domain) (now : Nat)
@@ -585,13 +685,42 @@ def passes (reader : Reader) (replay : Replay) (now : Nat)
     Authz.authorize (Format.Token.scheme reader.verify (request.envelope proof)) reader.issuers now
       token needed proof.signature
 
+/-- Authoritative shelf for `domain` in `state`, applying `readThroughOnMiss`
+when the cached shelf is stale and `state.backing` is present. -/
+def activeShelfFor (state : State) (domain : Domain) : Shelf :=
+  match state.backing with
+  | none => state.shelves domain
+  | some b => readThroughOnMiss (state.shelves domain) (b domain)
+
+/-- Effective active recall set for `domain`: combines `reader.globalRecalls`,
+uncompacted `cat.recalls`, and `snap.recalls` when `cat.snapshot = some snap`
+passes cryptographic `checkFreshness` authentication under `reader.snapshotKeys`.
+An unauthenticated/forged snapshot NEVER injects bogus revocations. -/
+def DomainCatalog.activeRecalls (reader : Reader) (domain : Domain) (cat : DomainCatalog) :
+    RecallSet :=
+  let snapRecalls :=
+    match cat.snapshot with
+    | some snap =>
+      if checkFreshness reader.sigScheme reader.snapshotKeys []
+          reader.catalogId domain .monotonic 0 0 snap none then
+        snap.recalls.entries
+      else []
+    | none => []
+  ⟨reader.globalRecalls.entries ++ cat.recalls.entries ++ snapRecalls⟩
+
 /-- The token and proof of a request that may be acted on, or `none` when
-the request is refused. -/
+the request is refused (including when the presenting caller's token ID is
+actively revoked in `globalRecalls`, `catalog.recalls`, or an authenticated
+`snap.recalls` for the target domain). -/
 def credentials (reader : Reader) (state : State) (now : Nat) (request : Request) (route : Route) :
     Option (Authz.Token × Proof) :=
   match route.required, request.token, request.proof with
   | some needed, some token, some proof =>
-    if passes reader state.replay now request needed token proof then
+    let authScheme := Format.Token.scheme reader.verify (request.envelope proof)
+    let tokId := token.id reader.hash authScheme
+    let activeRecalls := (activeShelfFor state needed.domain).catalog.activeRecalls reader needed.domain
+    if passes reader state.replay now request needed token proof &&
+       !activeRecalls.isTokenRevoked tokId then
       some (token, proof)
     else none
   | _, _, _ => none
@@ -647,15 +776,14 @@ def variantToRow (key : Bytes) (v : Variant) : CatalogRow :=
   ⟨key, v.contentId, v.variantId, v.metadata⟩
 
 /-- Evaluates `Provenance.authorizedSelect` against one domain shelf with
-explicit `reloadedAfterGap`. -/
+explicit `reloadedAfterGap` and parsed selector `sel`. -/
 def selectOnShelf (reader : Reader) (shelf : Shelf) (now : Nat)
-    (token : Authz.Token) (proof : Proof) (request : Request)
+    (token : Authz.Token) (proof : Proof) (request : Request) (sel : Selector)
     (domain : Domain) (ns key : Bytes) (reloadedAfterGap : Bool) : Option Variant :=
   let cat := shelf.catalog
   match cat.manifest, cat.snapshot with
   | some manifest, some snap =>
     let env := reader.routerEnv domain now request proof
-    let sel := request.effectiveSelector reader
     authorizedSelect reader.hash env token proof.signature manifest cat.l1
       reader.budget cat.wals snap cat.timestamp reader.policies reader.localLabels
       cat.endorsements reader.closureOf sel ns key reloadedAfterGap
@@ -675,43 +803,45 @@ def shelfHasWalGap (reader : Reader) (shelf : Shelf) (now : Nat)
       writersDistinct shelf.catalog.wals
 
 /-- Handles a `GET /v1/<domain>/catalog/<ns>/<key>` lookup via
-`Provenance.authorizedSelect`, wiring `readThroughOnMiss` when the cached shelf
-is stale (`!cacheFresh`) and retrying once against `backing` with
+`Provenance.authorizedSelect`, rejecting malformed `selectorBytes` with `400
+invalid`, wiring `readThroughOnMiss` when the cached shelf is stale
+(`!cacheFresh`), and retrying once against `backing` with
 `reloadedAfterGap := true` ONLY when the cached shelf (`cacheFresh = true`)
-actually detected a WAL `.gapDetected` (never when `shelf₁` already came from
-`backing` or on a plain key miss, tombstone, or recall). -/
+actually detected a WAL `.gapDetected`. -/
 def serveCatalogGet (reader : Reader) (shelves : Domain → Shelf)
     (backing : Option (Domain → Shelf)) (now : Nat)
     (token : Authz.Token) (proof : Proof) (request : Request)
     (domain : Domain) (ns key : Bytes) : Response :=
-  let cached := shelves domain
-  let shelf₁ := match backing with
-    | none => cached
-    | some b => readThroughOnMiss cached (b domain)
-  match selectOnShelf reader shelf₁ now token proof request domain ns key false with
-  | some v => ⟨.ok, .catalogRow (variantToRow key v)⟩
-  | none =>
-    if cached.catalog.cacheFresh &&
-        shelfHasWalGap reader cached now proof request domain then
-      match backing with
-      | none => absent
-      | some b =>
-        let refreshed := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
-        match selectOnShelf reader refreshed now token proof request domain ns key true with
-        | some v => ⟨.ok, .catalogRow (variantToRow key v)⟩
+  match request.parsedSelector reader with
+  | none => ⟨.invalid, .none⟩
+  | some sel =>
+    let cached := shelves domain
+    let shelf₁ := match backing with
+      | none => cached
+      | some b => readThroughOnMiss cached (b domain)
+    match selectOnShelf reader shelf₁ now token proof request sel domain ns key false with
+    | some v => ⟨.ok, .catalogRow (variantToRow key v)⟩
+    | none =>
+      if cached.catalog.cacheFresh &&
+          shelfHasWalGap reader cached now proof request domain then
+        match backing with
         | none => absent
-    else absent
+        | some b =>
+          let refreshed := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+          match selectOnShelf reader refreshed now token proof request sel domain ns key true with
+          | some v => ⟨.ok, .catalogRow (variantToRow key v)⟩
+          | none => absent
+      else absent
 
 /-- Evaluates `Provenance.authorizedPrefixScan` against one domain shelf with
-explicit `reloadedAfterGap`. -/
+explicit `reloadedAfterGap` and parsed selector `sel`. -/
 def scanOnShelf (reader : Reader) (shelf : Shelf) (now : Nat)
-    (token : Authz.Token) (proof : Proof) (request : Request)
+    (token : Authz.Token) (proof : Proof) (request : Request) (sel : Selector)
     (domain : Domain) (ns pre : Bytes) (reloadedAfterGap : Bool) : Option (List (Bytes × Variant)) :=
   let cat := shelf.catalog
   match cat.manifest, cat.snapshot with
   | some manifest, some snap =>
     let env := reader.routerEnv domain now request proof
-    let sel := request.effectiveSelector reader
     authorizedPrefixScan reader.hash env token proof.signature manifest cat.l1
       reader.budget cat.wals snap cat.timestamp reader.policies reader.localLabels
       cat.endorsements reader.closureOf sel ns pre reloadedAfterGap
@@ -736,23 +866,26 @@ def serveCatalogScan (reader : Reader) (shelves : Domain → Shelf)
     (backing : Option (Domain → Shelf)) (now : Nat)
     (token : Authz.Token) (proof : Proof) (request : Request)
     (domain : Domain) (ns pre : Bytes) (limit : Nat) (after : Option Bytes) : Response :=
-  let cached := shelves domain
-  let shelf₁ := match backing with
-    | none => cached
-    | some b => readThroughOnMiss cached (b domain)
-  match scanOnShelf reader shelf₁ now token proof request domain ns pre false with
-  | some pairs => paginateScan pairs limit after
-  | none =>
-    if cached.catalog.cacheFresh &&
-        shelfHasWalGap reader cached now proof request domain then
-      match backing with
-      | none => absent
-      | some b =>
-        let refreshed := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
-        match scanOnShelf reader refreshed now token proof request domain ns pre true with
-        | some pairs => paginateScan pairs limit after
+  match request.parsedSelector reader with
+  | none => ⟨.invalid, .none⟩
+  | some sel =>
+    let cached := shelves domain
+    let shelf₁ := match backing with
+      | none => cached
+      | some b => readThroughOnMiss cached (b domain)
+    match scanOnShelf reader shelf₁ now token proof request sel domain ns pre false with
+    | some pairs => paginateScan pairs limit after
+    | none =>
+      if cached.catalog.cacheFresh &&
+          shelfHasWalGap reader cached now proof request domain then
+        match backing with
         | none => absent
-    else absent
+        | some b =>
+          let refreshed := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+          match scanOnShelf reader refreshed now token proof request sel domain ns pre true with
+          | some pairs => paginateScan pairs limit after
+          | none => absent
+      else absent
 
 /-- Returns `some t.issuedAt` ONLY when `ts = some t` passes full signature,
 key, catalogId, domain, snapshot-binding, and expiry verification; otherwise
@@ -780,29 +913,38 @@ snapshot/timestamp freshness and manifest-snapshot binding before returning
 def serveCatalogManifest (reader : Reader) (shelves : Domain → Shelf)
     (backing : Option (Domain → Shelf)) (now : Nat)
     (request : Request) (domain : Domain) : Response :=
-  let shelf := match backing with
-    | none => shelves domain
-    | some b => readThroughOnMiss (shelves domain) (b domain)
-  let cat := shelf.catalog
-  let sel := request.effectiveSelector reader
-  match cat.manifest, cat.snapshot with
-  | some m, some snap =>
-    if freshnessPolicyAllowed reader.minFreshness sel.freshness &&
-       checkFreshness reader.sigScheme reader.snapshotKeys reader.tsKeys
-         reader.catalogId domain sel.freshness sel.localFloorSeq now snap cat.timestamp &&
-       m.wellFormed &&
-       m.catalogId == reader.catalogId &&
-       m.domain == domain &&
-       snap.catalogId == reader.catalogId &&
-       snap.domain == domain &&
-       snap.manifestSeq == m.seq &&
-       snap.catalogRoot == m.treeRoot &&
-       snap.recallRoot == m.recallRoot &&
-       snap.manifestHash == Multimap.manifestHash m then
-      ⟨.ok, .manifest ⟨m.compactorEpoch, m.seq, m.hotcacheHash, snap.manifestSeq,
-        verifiedTimestampNow reader domain now snap cat.timestamp⟩⟩
-    else absent
-  | _, _ => absent
+  match request.parsedSelector reader with
+  | none => ⟨.invalid, .none⟩
+  | some sel =>
+    let shelf := match backing with
+      | none => shelves domain
+      | some b => readThroughOnMiss (shelves domain) (b domain)
+    let cat := shelf.catalog
+    match cat.manifest, cat.snapshot with
+    | some m, some snap =>
+      if freshnessPolicyAllowed reader.minFreshness sel.freshness &&
+         checkFreshness reader.sigScheme reader.snapshotKeys reader.tsKeys
+           reader.catalogId domain sel.freshness sel.localFloorSeq now snap cat.timestamp &&
+         m.wellFormed &&
+         m.catalogId == reader.catalogId &&
+         m.domain == domain &&
+         snap.catalogId == reader.catalogId &&
+         snap.domain == domain &&
+         snap.manifestSeq == m.seq &&
+         snap.catalogRoot == m.treeRoot &&
+         snap.recallRoot == m.recallRoot &&
+         snap.manifestHash == Multimap.manifestHash m then
+        ⟨.ok, .manifest ⟨m.compactorEpoch, m.seq, m.hotcacheHash, snap.manifestSeq,
+          verifiedTimestampNow reader domain now snap cat.timestamp⟩⟩
+      else absent
+    | _, _ => absent
+
+/-- Signs a presigned bucket URL for a located main or live L0 WAL pack. -/
+def Reader.signFoundPack (reader : Reader) (domain : Domain) (pack : Digest)
+    (found : FoundPack) (expires : Nat) : Bytes :=
+  match found with
+  | .main nonce _ => reader.sign (.pack domain pack nonce) expires
+  | .wal writer nonce _ => reader.signWal (.deltaPack domain writer pack nonce) expires
 
 /-- Handles a route that only reads. `shelves` is the store as the token
 may see it (with optional masked `backing` for read-through catalog refreshes). -/
@@ -817,19 +959,19 @@ def serveRead (reader : Reader) (readable : List Domain) (shelves : Domain → S
       ⟨.ok, .bitmap (presentOf (reader.ask readable (view true shelves) (.has domain ids)))⟩
   | .packGet domain pack =>
     match membersOf (reader.ask readable (view false shelves) (.index domain pack)),
-      (shelves domain).findPack pack with
-    | some _, some (_, stored) =>
+      (shelves domain).findReadablePack pack with
+    | some _, some found =>
       match request.range with
       | none => ⟨.ok, .pack domain pack none⟩
       | some (off, len) =>
-        if validByteRange (packSizeOf stored) off len then
+        if validByteRange (packSizeOf found.index) off len then
           ⟨.partialContent, .pack domain pack (some (off, len))⟩
         else ⟨.invalid, .none⟩
     | _, _ => absent
   | .index domain pack =>
     match membersOf (reader.ask readable (view false shelves) (.index domain pack)),
-      (shelves domain).findPack pack with
-    | some _, some (_, stored) => ⟨.ok, .index stored⟩
+      (shelves domain).findReadablePack pack with
+    | some _, some found => ⟨.ok, .index found.index⟩
     | _, _ => absent
   | .presign domain =>
     match decodeWith rangesOf request.body with
@@ -840,9 +982,9 @@ def serveRead (reader : Reader) (readable : List Domain) (shelves : Domain → S
         ⟨.ok, .links (ranges.map fun range =>
           (keyOf (reader.ask readable (view false shelves) (.presign domain range.pack))).bind
             fun key =>
-              ((shelves key.1).findPack key.2).bind fun pair =>
-                if validPresignRange (packSizeOf pair.2) range.offset range.length then
-                  some ⟨reader.sign (.pack key.1 key.2 pair.1) (now + presignLifetime),
+              ((shelves key.1).findReadablePack key.2).bind fun found =>
+                if validPresignRange (packSizeOf found.index) range.offset range.length then
+                  some ⟨reader.signFoundPack key.1 key.2 found (now + presignLifetime),
                     now + presignLifetime⟩
                 else none)⟩
       else ⟨.invalid, .none⟩
@@ -880,11 +1022,40 @@ def servePackPut (config : Config) (shelves : Domain → Shelf) (_now : Nat) (re
         else if config.room < request.body.length then (⟨.quota, .none⟩, [])
         else (⟨.created, .none⟩, [.putPack domain pack config.packNonce request.body index])
 
+/-- Checks WAL append chain continuity (`walNextExpected`), live non-tombstoned
+`deltaPacks` presence, and `domain ∪ public` closure resolution (when
+`config.closureOf` returns `some`). -/
+def walAppendChecksOk (config : Config) (shelves : Domain → Shelf) (now : Nat)
+    (token : Authz.Token) (proof : Proof) (request : Request)
+    (domain : Domain) (writer : Bytes) (seg : Wal.Segment) : Bool :=
+  let authScheme := Format.Token.scheme config.verify (request.envelope proof)
+  let chainOk : Bool :=
+    match (shelves domain).catalog.walNextExpected writer with
+    | some (expSeq, expPrev) =>
+      seg.header.seq == expSeq && seg.header.prevWalHash == expPrev
+    | none => false
+  let deltaPacksOk : Bool :=
+    seg.header.deltaPacks.all fun (dpId, dpNonce) =>
+      ((shelves domain).findLiveWalPackExact writer dpId dpNonce).isSome
+  let closureOk : Bool :=
+    (Wal.attributeSegment ⟨seg, seg.header.seq, now⟩).all fun ae =>
+      if ae.entry.kind == .live then
+        let r := Multimap.recordOfAttributed config.hash authScheme ae
+        match config.closureOf r with
+        | none => true
+        | some root =>
+          config.ask token.readable (view true shelves) (.publish domain root) ==
+            .accepted true
+      else true
+  chainOk && deltaPacksOk && closureOk
+
 /-- Handles `POST /v1/<domain>/wal/<writer>` with mandatory `If-None-Match: *`
 (`Condition.create`), strict caller-token binding (`seg.header.token == token`),
-full `Wal.decodeSegment` + `Wal.validateSegment` verification, and duplicate
-uncompacted-slot OR already-compacted watermark (`seq ≤ watermarkOf writer`)
-`412 conflict` detection. -/
+full `Wal.decodeSegment` + `Wal.validateSegment` verification (including
+per-entry namespace/ref authorization), duplicate/compacted-slot `412 conflict`
+detection, contiguous `(seq, prevWalHash)` chain verification against the
+writer's known slot/watermark, live (non-tombstoned) `deltaPacks` verification,
+and `domain ∪ public` closure resolution when `config.closureOf` returns `some`. -/
 def serveWalAppend (config : Config) (shelves : Domain → Shelf) (now : Nat)
     (token : Authz.Token) (proof : Proof) (request : Request)
     (domain : Domain) (writer : Bytes) : Response × List Effect :=
@@ -904,6 +1075,8 @@ def serveWalAppend (config : Config) (shelves : Domain → Shelf) (now : Nat)
            config.catalogId domain ⟨seg, seg.header.seq, now⟩ then
         if (shelves domain).catalog.walSlotOccupied writer seg.header.seq then
           (⟨.conflict, .none⟩, [])
+        else if !walAppendChecksOk config shelves now token proof request domain writer seg then
+          (⟨.invalid, .none⟩, [])
         else if config.room < request.body.length then
           (⟨.quota, .none⟩, [])
         else
@@ -914,8 +1087,9 @@ def serveWalAppend (config : Config) (shelves : Domain → Shelf) (now : Nat)
 binds `(Authz.writerIdClaimKey, writer)` in its root claims (matching
 `Wal.validateSegment` so a broad ref-scoped token cannot write into another
 writer's delta-pack prefix), verifies the delta pack via `Format.Pack.verify`,
-and writes `WalKey.deltaPack` + `WalKey.deltaIndex` under
-`<domain>/wal/<writer>/packs/`. -/
+guards against `walTombstones` dedup-vs-GC TOCTOU (returning `.pending` on
+nonce collision with a tombstoned upload), and writes `WalKey.deltaPack` +
+`WalKey.deltaIndex` under `<domain>/wal/<writer>/packs/`. -/
 def serveWalPackPut (config : Config) (shelves : Domain → Shelf) (_now : Nat)
     (token : Authz.Token) (request : Request) (domain : Domain) (writer : Bytes) (pack : Digest) :
     Response × List Effect :=
@@ -930,7 +1104,9 @@ def serveWalPackPut (config : Config) (shelves : Domain → Shelf) (_now : Nat)
       match (shelves domain).findLiveWalPack writer pack with
       | some _ => (⟨.ok, .none⟩, [])
       | none =>
-        if config.room < request.body.length then (⟨.quota, .none⟩, [])
+        if (shelves domain).walPackTombstoned writer pack config.packNonce then
+          (⟨.pending, .none⟩, [])
+        else if config.room < request.body.length then (⟨.quota, .none⟩, [])
         else
           (⟨.created, .none⟩,
             [.putWalPack domain writer pack config.packNonce request.body index])
@@ -957,8 +1133,10 @@ def serveEndorse (config : Config) (now : Nat) (request : Request) (domain : Dom
       else (⟨.invalid, .none⟩, [])
 
 /-- Handles `POST /v1/<domain>/provenance/recall` (admin-only via HTTP
-`Terrane-Proof` per `Route.required`), enforcing structural well-formedness,
-symmetric clock skew (`now ≤ r.recalledAt + Wal.maxAttestSkew` and
+`Terrane-Proof` per `Route.required`), decoding canonical CBOR
+`recallRequestLayout` (`[RecallEntry, [] | [Authz.RootBlock]]`, covered by
+`Envelope.bodyHash`), enforcing structural well-formedness, symmetric clock
+skew (`now ≤ r.recalledAt + Wal.maxAttestSkew` and
 `r.recalledAt ≤ now + Wal.maxAttestSkew`), and cryptographic root-block expiry
 coverage (`Provenance.tokenRecallCoversRootBool`) for `.tokenId` recalls. -/
 def serveRecall (config : Config) (now : Nat) (proof : Proof) (request : Request) (domain : Domain) :
@@ -966,12 +1144,12 @@ def serveRecall (config : Config) (now : Nat) (proof : Proof) (request : Request
   if !config.writable then (⟨.readOnly, .none⟩, [])
   else if config.room < request.body.length then (⟨.quota, .none⟩, [])
   else
-    match decodeRecallEntry request.body with
+    match decodeRecallRequest request.body with
     | none => (⟨.invalid, .none⟩, [])
-    | some r =>
+    | some (r, root?) =>
       let rootOk := match r.target with
         | .tokenId _ _ =>
-          match request.recallRoot? with
+          match root? with
           | none => false
           | some root =>
             let authScheme := Format.Token.scheme config.verify (request.envelope proof)

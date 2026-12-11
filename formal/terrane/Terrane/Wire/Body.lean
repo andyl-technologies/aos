@@ -1,4 +1,6 @@
 import Terrane.Wire
+import Terrane.Format.Layout
+import Terrane.Provenance.Router
 
 /-!
 # The HTTP protocol: bodies
@@ -245,5 +247,243 @@ theorem bitsOf_sound {count : Nat} {v : Value} {present : List Bool}
       exact ⟨by simp [bitsValue, hOk.2], hOk.1⟩
     · cases parsed
   | _ => simp [bitsOf] at parsed
+
+/-! ## Canonical CBOR Request Layouts (`recallRequestLayout`, `selectorLayout`) -/
+
+/-- Canonical CBOR layout for `POST /v1/<domain>/provenance/recall`:
+`[RecallEntry, [] | [Authz.RootBlock]]`, binding any `.tokenId` root witness
+directly into the HTTP request body covered by `Envelope.bodyHash`. -/
+def recallRequestLayout : Format.Layout (Provenance.RecallEntry × Option Authz.RootBlock) where
+  toValue pair :=
+    let rootVal : Value := match pair.2 with
+      | none => .array []
+      | some root => .array [Format.Token.rootValue root]
+    .array [Provenance.recallEntryLayout.toValue pair.1, rootVal]
+  fromValue
+    | .array [entryV, .array []] =>
+      (Provenance.recallEntryLayout.fromValue entryV).map fun e => (e, none)
+    | .array [entryV, .array [rootV]] =>
+      (Provenance.recallEntryLayout.fromValue entryV).bind fun e =>
+        (Format.Token.rootOf rootV).bind fun root =>
+          if rootV.wellFormed && (Format.Token.rootValue root).wellFormed &&
+              Cbor.encode (Format.Token.rootValue root) == Cbor.encode rootV then
+            some (e, some root)
+          else none
+    | _ => none
+
+/-- `recallRequestLayout` is exact: every decoded value re-encodes to the exact
+input CBOR value. -/
+theorem recallRequestLayout_exact : recallRequestLayout.Exact := by
+  intro v pair hFrom
+  cases v with
+  | array xs =>
+    cases xs with
+    | cons entryV rest =>
+      cases rest with
+      | cons rootArr tail =>
+        cases tail with
+        | nil =>
+          cases rootArr with
+          | array ys =>
+            cases ys with
+            | nil =>
+              simp only [recallRequestLayout, Option.map_eq_some_iff] at hFrom
+              obtain ⟨e, he, rfl⟩ := hFrom
+              have hE := Provenance.recallEntryLayout_exact entryV e he
+              simp [recallRequestLayout, hE]
+            | cons rootV ys' =>
+              cases ys' with
+              | nil =>
+                simp only [recallRequestLayout, Option.bind_eq_some_iff] at hFrom
+                obtain ⟨e, he, root, _, hIf⟩ := hFrom
+                split at hIf
+                · rename_i hCond
+                  cases hIf
+                  simp only [Bool.and_eq_true, beq_iff_eq] at hCond
+                  have hE := Provenance.recallEntryLayout_exact entryV e he
+                  have hR := Cbor.encode_injective hCond.1.2 hCond.1.1 hCond.2
+                  simp [recallRequestLayout, hE, hR]
+                · cases hIf
+              | cons _ _ => simp [recallRequestLayout] at hFrom
+          | _ => simp [recallRequestLayout] at hFrom
+        | cons _ _ => simp [recallRequestLayout] at hFrom
+      | nil => simp [recallRequestLayout] at hFrom
+    | nil => simp [recallRequestLayout] at hFrom
+  | _ => simp [recallRequestLayout] at hFrom
+
+/-- Canonical CBOR encoding of a recall request `(entry, root?)`. -/
+def encodeRecallRequest (req : Provenance.RecallEntry × Option Authz.RootBlock) : Bytes :=
+  recallRequestLayout.encode req
+
+/-- Strict canonical CBOR decoding of a recall request `(entry, root?)`. -/
+def decodeRecallRequest (bs : Bytes) : Option (Provenance.RecallEntry × Option Authz.RootBlock) :=
+  recallRequestLayout.decode bs
+
+/-- Exact roundtrip characterization of `decodeRecallRequest`. -/
+theorem decodeRecallRequest_eq_some_iff {bs : Bytes}
+    {req : Provenance.RecallEntry × Option Authz.RootBlock} :
+    decodeRecallRequest bs = some req ↔
+      recallRequestLayout.Valid req ∧ encodeRecallRequest req = bs :=
+  recallRequestLayout.decode_eq_some_iff recallRequestLayout_exact bs req
+
+/-- Canonical CBOR encoding of `Provenance.TrustScope`. -/
+def trustScopeValue : Provenance.TrustScope → Value
+  | .origin => .uint 0
+  | .endorsed => .uint 1
+  | .localPolicy => .uint 2
+
+/-- Strict canonical CBOR decoding of `Provenance.TrustScope`. -/
+def trustScopeOf : Value → Option Provenance.TrustScope
+  | .uint 0 => some .origin
+  | .uint 1 => some .endorsed
+  | .uint 2 => some .localPolicy
+  | _ => none
+
+private theorem trustScopeOf_exact :
+    ∀ (v : Value) (s : Provenance.TrustScope), trustScopeOf v = some s → trustScopeValue s = v
+  | .uint 0, _, h => by cases h; rfl
+  | .uint 1, _, h => by cases h; rfl
+  | .uint 2, _, h => by cases h; rfl
+  | .uint (_ + 3), _, h => by simp [trustScopeOf] at h
+  | .bytes _, _, h | .text _, _, h | .array _, _, h | .map _, _, h => by simp [trustScopeOf] at h
+
+/-- Canonical CBOR encoding of `Provenance.ScopedLabel`. -/
+def scopedLabelValue (l : Provenance.ScopedLabel) : Value :=
+  .array [trustScopeValue l.scope, .bytes l.key, .bytes l.value]
+
+/-- Strict canonical CBOR decoding of `Provenance.ScopedLabel`. -/
+def scopedLabelOf : Value → Option Provenance.ScopedLabel
+  | .array [sV, .bytes k, .bytes v] =>
+    (trustScopeOf sV).map fun s => ⟨s, k, v⟩
+  | _ => none
+
+private theorem scopedLabelOf_exact (v : Value) (l : Provenance.ScopedLabel)
+    (h : scopedLabelOf v = some l) : scopedLabelValue l = v := by
+  unfold scopedLabelOf at h
+  split at h
+  · rename_i sV k val
+    simp only [Option.map_eq_some_iff] at h
+    obtain ⟨s, hs, rfl⟩ := h
+    simp [scopedLabelValue, trustScopeOf_exact sV s hs]
+  · cases h
+
+private theorem each_exact {α : Type} {toV : α → Value} {ofV : Value → Option α}
+    (hEx : ∀ v x, ofV v = some x → toV x = v) :
+    ∀ (vs : List Value) (xs : List α), each ofV vs = some xs → xs.map toV = vs
+  | [], xs, h => by simp [each] at h; subst h; rfl
+  | v :: vs, xs, h => by
+    simp only [each] at h
+    cases hv : ofV v with
+    | none => rw [hv] at h; simp at h
+    | some head =>
+      cases hvs : each ofV vs with
+      | none => rw [hv, hvs] at h; simp at h
+      | some tail =>
+        rw [hv, hvs] at h
+        cases h
+        simp [hEx v head hv, each_exact hEx vs tail hvs]
+
+/-- Canonical CBOR encoding of `Provenance.Tier`. -/
+def tierValue (t : Provenance.Tier) : Value :=
+  .array [
+    .bytes t.name,
+    .array (t.requiredLabels.map scopedLabelValue),
+    .uint t.priority,
+    .uint (if t.allowFallbackOnMiss then 1 else 0),
+    .uint (if t.allowFallbackOnRecall then 1 else 0)
+  ]
+
+/-- Strict canonical CBOR decoding of `Provenance.Tier`. -/
+def tierOf : Value → Option Provenance.Tier
+  | .array [.bytes name, .array lbls, .uint prio, .uint miss, .uint rec] =>
+    if (miss == 0 || miss == 1) && (rec == 0 || rec == 1) then
+      (each scopedLabelOf lbls).map fun ls =>
+        ⟨name, ls, prio, miss == 1, rec == 1⟩
+    else none
+  | _ => none
+
+private theorem tierOf_exact (v : Value) (t : Provenance.Tier)
+    (h : tierOf v = some t) : tierValue t = v := by
+  unfold tierOf at h
+  split at h
+  · rename_i name lbls prio miss rec
+    split at h
+    · rename_i hBools
+      simp only [Option.map_eq_some_iff] at h
+      obtain ⟨ls, hLs, rfl⟩ := h
+      simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hBools
+      have hM : (if miss = 1 then 1 else 0) = miss := by
+        rcases hBools.1 with rfl | rfl <;> rfl
+      have hR : (if rec = 1 then 1 else 0) = rec := by
+        rcases hBools.2 with rfl | rfl <;> rfl
+      simp [tierValue, each_exact scopedLabelOf_exact lbls ls hLs, hM, hR]
+    · cases h
+  · cases h
+
+/-- Canonical CBOR encoding of `Provenance.FreshnessMode`. -/
+def freshnessModeValue : Provenance.FreshnessMode → Value
+  | .monotonic => .array [.uint 0]
+  | .strict maxAge => .array [.uint 1, .uint maxAge]
+
+/-- Strict canonical CBOR decoding of `Provenance.FreshnessMode`. -/
+def freshnessModeOf : Value → Option Provenance.FreshnessMode
+  | .array [.uint 0] => some .monotonic
+  | .array [.uint 1, .uint maxAge] => some (.strict maxAge)
+  | _ => none
+
+private theorem freshnessModeOf_exact (v : Value) (m : Provenance.FreshnessMode)
+    (h : freshnessModeOf v = some m) : freshnessModeValue m = v := by
+  unfold freshnessModeOf at h
+  split at h
+  · cases h; rfl
+  · cases h; rfl
+  · cases h
+
+/-- Canonical CBOR layout for `Provenance.Selector`, carried on catalog
+requests via `Request.selectorBytes` and bound into `Terrane-Proof` via
+`Envelope.selectorHash`. -/
+def selectorLayout : Format.Layout Provenance.Selector where
+  toValue sel :=
+    .array [
+      .array (sel.tiers.map tierValue),
+      .array (sel.requiredLocal.map scopedLabelValue),
+      freshnessModeValue sel.freshness,
+      .uint sel.localFloorSeq
+    ]
+  fromValue
+    | .array [.array ts, .array ls, fmV, .uint floor] =>
+      (each tierOf ts).bind fun tiers =>
+        (each scopedLabelOf ls).bind fun local_ =>
+          (freshnessModeOf fmV).map fun fm =>
+            ⟨tiers, local_, fm, floor⟩
+    | _ => none
+
+/-- `selectorLayout` is exact: every decoded `Provenance.Selector` re-encodes
+to the exact input CBOR value. -/
+theorem selectorLayout_exact : selectorLayout.Exact := by
+  intro v sel hFrom
+  unfold selectorLayout at hFrom
+  dsimp only at hFrom
+  split at hFrom
+  · rename_i ts ls fmV floor
+    simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at hFrom
+    obtain ⟨tiers, hT, local_, hL, fm, hF, rfl⟩ := hFrom
+    simp [selectorLayout, each_exact tierOf_exact ts tiers hT,
+      each_exact scopedLabelOf_exact ls local_ hL, freshnessModeOf_exact fmV fm hF]
+  · cases hFrom
+
+/-- Canonical CBOR encoding of a `Provenance.Selector`. -/
+def encodeSelector (sel : Provenance.Selector) : Bytes :=
+  selectorLayout.encode sel
+
+/-- Strict canonical CBOR decoding of a `Provenance.Selector`. -/
+def decodeSelector (bs : Bytes) : Option Provenance.Selector :=
+  selectorLayout.decode bs
+
+/-- Exact roundtrip characterization of `decodeSelector`. -/
+theorem decodeSelector_eq_some_iff {bs : Bytes} {sel : Provenance.Selector} :
+    decodeSelector bs = some sel ↔
+      selectorLayout.Valid sel ∧ encodeSelector sel = bs :=
+  selectorLayout.decode_eq_some_iff selectorLayout_exact bs sel
 
 end Terrane.Wire

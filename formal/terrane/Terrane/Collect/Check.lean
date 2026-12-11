@@ -104,6 +104,12 @@ inductive Refusal where
   | memberNeeded
   /-- `deleteWal`: no aged accepted manifest covers `seq` in `domain`. -/
   | walNotCovered
+  /-- `quarantineWal`: no unquarantined WAL matching `(domain, writer, seq)` has
+  aged past `writerTtl + 2 * listLag` before `mk.taken`. -/
+  | walNotQuarantinable
+  /-- `deleteQuarantinedWal`: no quarantined WAL matching `(domain, writer, seq)`
+  has aged past `tm.grace` before `mk.taken`. -/
+  | walNotQuarantined
   /-- `deletePack`: pack has no tombstone. -/
   | notTombstoned
   /-- `deletePack`: tombstone has not aged `tm.grace` before `mk.taken`. -/
@@ -414,6 +420,24 @@ def check (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTiming)
           m.createdAt + tm.listLag < s.storeNow ∧
           m.createdAt + tm.grace ≤ s.storeNow ∧
           seq ≤ (m.manifest.watermarkOf writer).seq), .walNotCovered)]
+  | .quarantineWal epoch domain writer seq =>
+    match s.mark with
+    | none => firstFailure [(decide (epoch = s.lease), .staleLease), (false, .noMark)]
+    | some mk =>
+      firstFailure
+        [(decide (epoch = s.lease), .staleLease),
+         (decide (∃ w ∈ s.wals, w.domain = domain ∧ w.writer = writer ∧ w.segment.header.seq = seq ∧
+            w.quarantined = false ∧
+            w.createdAt + tm.writerTtl + 2 * tm.listLag < mk.taken), .walNotQuarantinable)]
+  | .deleteQuarantinedWal epoch domain writer seq =>
+    match s.mark with
+    | none => firstFailure [(decide (epoch = s.lease), .staleLease), (false, .noMark)]
+    | some mk =>
+      firstFailure
+        [(decide (epoch = s.lease), .staleLease),
+         (decide (∃ w ∈ s.wals, w.domain = domain ∧ w.writer = writer ∧ w.segment.header.seq = seq ∧
+            w.quarantined = true ∧
+            w.createdAt + tm.grace ≤ mk.taken), .walNotQuarantined)]
   | .deletePack epoch pid =>
     match s.mark with
     | none => firstFailure [(decide (epoch = s.lease), .staleLease), (false, .noMark)]
@@ -575,6 +599,28 @@ theorem check_sound {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTimin
   | deleteWal epoch domain writer seq =>
     simp only [check, firstFailure_cons, decide_eq_true_eq] at accepted
     exact ⟨accepted.1, accepted.2.1⟩
+  | quarantineWal epoch domain writer seq =>
+    simp only [check] at accepted
+    cases hMk : s.mark with
+    | none =>
+      rw [hMk] at accepted
+      simp only [firstFailure_cons] at accepted
+      cases accepted.2.1
+    | some mk =>
+      rw [hMk] at accepted
+      simp only [firstFailure_cons, decide_eq_true_eq] at accepted
+      exact ⟨accepted.1, mk, hMk, accepted.2.1⟩
+  | deleteQuarantinedWal epoch domain writer seq =>
+    simp only [check] at accepted
+    cases hMk : s.mark with
+    | none =>
+      rw [hMk] at accepted
+      simp only [firstFailure_cons] at accepted
+      cases accepted.2.1
+    | some mk =>
+      rw [hMk] at accepted
+      simp only [firstFailure_cons, decide_eq_true_eq] at accepted
+      exact ⟨accepted.1, mk, hMk, accepted.2.1⟩
   | deletePack epoch pid =>
     simp only [check] at accepted
     cases hMk : s.mark with
@@ -726,6 +772,16 @@ theorem check_complete {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTi
     exact .inl (by
       simp only [check, firstFailure_cons, decide_eq_true_eq]
       exact ⟨allowed.1, allowed.2, empty⟩)
+  | quarantineWal epoch domain writer seq =>
+    obtain ⟨hEp, mk, hMk, hW⟩ := allowed
+    exact .inl (by
+      simp only [check, hMk, firstFailure_cons, decide_eq_true_eq]
+      exact ⟨hEp, hW, empty⟩)
+  | deleteQuarantinedWal epoch domain writer seq =>
+    obtain ⟨hEp, mk, hMk, hW⟩ := allowed
+    exact .inl (by
+      simp only [check, hMk, firstFailure_cons, decide_eq_true_eq]
+      exact ⟨hEp, hW, empty⟩)
   | deletePack epoch pid =>
     obtain ⟨hEp, mk, hMk, hDelta, hCond⟩ := allowed
     refine .inl ?_

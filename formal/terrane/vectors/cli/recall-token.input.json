@@ -6,7 +6,7 @@
     "--key",
     "/etc/terrane/snapshot.key",
     "--root-token",
-    "blake3:c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+    "/etc/terrane/root.token",
     "--expires",
     "2000",
     "--reason",

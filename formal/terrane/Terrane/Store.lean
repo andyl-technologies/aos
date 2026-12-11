@@ -1310,9 +1310,10 @@ def probePrefixValid (prefix_ : Bytes) : Bool :=
       | _ => false)
 
 /-- Prefix-scoped startup probe key `<prefix_>PROBE/<hex-nonce>`, aligned with
-`Format.Keys.scopedProbe`. When `prefix_` is `""` or a writer's WAL inbox
-`<domain>/wal/<writer_id>/`, the startup probe never collides with any
-non-probe key in the store. -/
+`Format.Keys.scopedProbe`. When `prefix_` is `""`, a compactor domain prefix
+`<domain>/`, or a writer's WAL inbox `<domain>/wal/<writer_id>/` (all accepted
+by `probePrefixValid`), the startup probe never collides with any non-probe key
+in the store. -/
 def prefixProbeKey (prefix_ hexNonce : Bytes) : Bytes :=
   prefix_ ++ [0x50, 0x52, 0x4F, 0x42, 0x45, 0x2F] ++ hexNonce
 

@@ -640,6 +640,86 @@ def resolveBranch (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
     (sel : Selector) (name : Name) : Option Variant :=
   resolveBranchWithVariants env snap ts ancestorsOf (bindings.map (·.variant)) bindings sel name
 
+/-- **Untrusted Writer Cannot Suppress Trusted Branch (With Raw Variants)
+(`untrusted_writer_cannot_suppress_trusted_branch_withVariants`):**
+Appending arbitrary raw variants `untrustedVars` (including raw
+`EntryKind.tombstone` or recalled variants) and bindings `untrusted` that do
+NOT satisfy any tier in `sel.tiers` leaves `resolveBranchWithVariants`
+bit-for-bit identical! -/
+theorem untrusted_writer_cannot_suppress_trusted_branch_withVariants
+    (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
+    (ancestorsOf : Digest → List Digest) (sel : Selector) (name : Name)
+    {trustedVars untrustedVars : List Variant} {trusted untrusted : List RefBinding}
+    (hUntrustedVars : ∀ v ∈ untrustedVars, ∀ t ∈ Provenance.sortTiersDesc sel.tiers,
+      v.satisfiesTier sel.requiredLocal t = false)
+    (hUntrusted : ∀ b ∈ untrusted, ∀ t ∈ Provenance.sortTiersDesc sel.tiers,
+      b.variant.satisfiesTier sel.requiredLocal t = false) :
+    resolveBranchWithVariants env snap ts ancestorsOf
+      (trustedVars ++ untrustedVars) (trusted ++ untrusted) sel name =
+      resolveBranchWithVariants env snap ts ancestorsOf trustedVars trusted sel name := by
+  unfold resolveBranchWithVariants
+  split
+  · rfl
+  · split
+    · rfl
+    · split
+      · rfl
+      · suffices ∀ tiers,
+            (∀ v ∈ untrustedVars, ∀ t ∈ tiers, v.satisfiesTier sel.requiredLocal t = false) →
+            (∀ b ∈ untrusted, ∀ t ∈ tiers, b.variant.satisfiesTier sel.requiredLocal t = false) →
+            resolveBranchFromTiers sel.requiredLocal snap.recalls ancestorsOf
+              ((trustedVars ++ untrustedVars).filter fun v =>
+                v.ns == refsNamespace && v.key == name.render)
+              ((trusted ++ untrusted).filter fun b =>
+                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render) tiers =
+            resolveBranchFromTiers sel.requiredLocal snap.recalls ancestorsOf
+              (trustedVars.filter fun v =>
+                v.ns == refsNamespace && v.key == name.render)
+              (trusted.filter fun b =>
+                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render) tiers by
+          exact this (Provenance.sortTiersDesc sel.tiers) hUntrustedVars hUntrusted
+        intro tiers hUV hU
+        induction tiers with
+        | nil => rfl
+        | cons tier rest ih =>
+          have hDropB :
+              ((untrusted.filter fun b =>
+                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+                fun b => b.variant.satisfiesTier sel.requiredLocal tier) = [] := by
+            apply List.filter_eq_nil_iff.mpr
+            intro b hb
+            have hIn : b ∈ untrusted := (List.mem_filter.mp hb).1
+            simp [hU b hIn tier List.mem_cons_self]
+          have hDropV :
+              ((untrustedVars.filter fun v => v.ns == refsNamespace && v.key == name.render).filter
+                fun v => v.satisfiesTier sel.requiredLocal tier) = [] := by
+            apply List.filter_eq_nil_iff.mpr
+            intro v hv
+            have hIn : v ∈ untrustedVars := (List.mem_filter.mp hv).1
+            simp [hUV v hIn tier List.mem_cons_self]
+          have hTierEq :
+              (((trusted ++ untrusted).filter fun b =>
+                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+                fun b => b.variant.satisfiesTier sel.requiredLocal tier) =
+              ((trusted.filter fun b =>
+                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+                fun b => b.variant.satisfiesTier sel.requiredLocal tier) := by
+            rw [List.filter_append, List.filter_append, hDropB, List.append_nil]
+          have hRawEq :
+              (((trustedVars ++ untrustedVars).filter fun v =>
+                v.ns == refsNamespace && v.key == name.render).filter
+                fun v => v.satisfiesTier sel.requiredLocal tier) =
+              ((trustedVars.filter fun v =>
+                v.ns == refsNamespace && v.key == name.render).filter
+                fun v => v.satisfiesTier sel.requiredLocal tier) := by
+            rw [List.filter_append, List.filter_append, hDropV, List.append_nil]
+          have hIh := ih
+            (fun v hv t ht => hUV v hv t (List.mem_cons_of_mem _ ht))
+            (fun b hb t ht => hU b hb t (List.mem_cons_of_mem _ ht))
+          unfold resolveBranchFromTiers
+          dsimp only
+          rw [hTierEq, hRawEq, hIh]
+
 /-- **Untrusted Writer Cannot Suppress Trusted Branch (`untrusted_writer_cannot_suppress_trusted_branch`):**
 Appending arbitrary bindings `untrusted` (including `.delete` or forged `.advance`
 ops) whose variants do NOT satisfy ANY tier in `sel.tiers` leaves `resolveBranch`
@@ -1139,6 +1219,96 @@ def resolveTag (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
     (bindings : List RefBinding) (sel : Selector) (name : Name) :
     Option Variant :=
   resolveTagWithVariants env snap ts (bindings.map (·.variant)) bindings sel name
+
+/-- **Untrusted Writer Cannot Suppress Trusted Tag (With Raw Variants)
+(`untrusted_writer_cannot_suppress_trusted_tag_withVariants`):**
+Appending arbitrary raw variants `untrustedVars` (including raw
+`EntryKind.tombstone` or recalled variants) and bindings `untrusted` that do
+NOT satisfy any tier in `sel.tiers` leaves `resolveTagWithVariants`
+bit-for-bit identical! -/
+theorem untrusted_writer_cannot_suppress_trusted_tag_withVariants
+    (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
+    (sel : Selector) (name : Name)
+    {trustedVars untrustedVars : List Variant} {trusted untrusted : List RefBinding}
+    (hUntrustedVars : ∀ v ∈ untrustedVars, ∀ t ∈ Provenance.sortTiersDesc sel.tiers,
+      v.satisfiesTier sel.requiredLocal t = false)
+    (hUntrusted : ∀ b ∈ untrusted, ∀ t ∈ Provenance.sortTiersDesc sel.tiers,
+      b.variant.satisfiesTier sel.requiredLocal t = false) :
+    resolveTagWithVariants env snap ts
+      (trustedVars ++ untrustedVars) (trusted ++ untrusted) sel name =
+      resolveTagWithVariants env snap ts trustedVars trusted sel name := by
+  unfold resolveTagWithVariants
+  split
+  · rfl
+  · split
+    · rfl
+    · split
+      · rfl
+      · let extract : RefBinding → Option Variant := fun b =>
+          if b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render &&
+              b.variant.kind == .live then
+            match b.op with
+            | .advance _ _ => some b.variant
+            | .delete _ => none
+          else none
+        suffices ∀ tiers,
+            (∀ v ∈ untrustedVars, ∀ t ∈ tiers, v.satisfiesTier sel.requiredLocal t = false) →
+            (∀ b ∈ untrusted, ∀ t ∈ tiers, b.variant.satisfiesTier sel.requiredLocal t = false) →
+            resolveTagFromTiers sel.requiredLocal snap.recalls
+              ((trustedVars ++ untrustedVars).filter fun v =>
+                v.ns == refsNamespace && v.key == name.render)
+              ((trusted ++ untrusted).filterMap extract) tiers =
+            resolveTagFromTiers sel.requiredLocal snap.recalls
+              (trustedVars.filter fun v =>
+                v.ns == refsNamespace && v.key == name.render)
+              (trusted.filterMap extract) tiers by
+          exact this (Provenance.sortTiersDesc sel.tiers) hUntrustedVars hUntrusted
+        intro tiers hUV hU
+        induction tiers with
+        | nil => rfl
+        | cons tier rest ih =>
+          have hDropC :
+              ((untrusted.filterMap extract).filter
+                fun v => v.satisfiesTier sel.requiredLocal tier) = [] := by
+            apply List.filter_eq_nil_iff.mpr
+            intro v hv
+            obtain ⟨b, hb, hEx⟩ := List.mem_filterMap.mp hv
+            dsimp only [extract] at hEx
+            split at hEx
+            · cases hOp : b.op with
+              | delete _ => rw [hOp] at hEx; cases hEx
+              | advance _ _ =>
+                rw [hOp] at hEx
+                cases hEx
+                simp [hU b hb tier List.mem_cons_self]
+            · cases hEx
+          have hDropV :
+              ((untrustedVars.filter fun v => v.ns == refsNamespace && v.key == name.render).filter
+                fun v => v.satisfiesTier sel.requiredLocal tier) = [] := by
+            apply List.filter_eq_nil_iff.mpr
+            intro v hv
+            have hIn : v ∈ untrustedVars := (List.mem_filter.mp hv).1
+            simp [hUV v hIn tier List.mem_cons_self]
+          have hCandEq :
+              (((trusted ++ untrusted).filterMap extract).filter
+                fun v => v.satisfiesTier sel.requiredLocal tier) =
+              ((trusted.filterMap extract).filter
+                fun v => v.satisfiesTier sel.requiredLocal tier) := by
+            rw [List.filterMap_append, List.filter_append, hDropC, List.append_nil]
+          have hRawEq :
+              (((trustedVars ++ untrustedVars).filter fun v =>
+                v.ns == refsNamespace && v.key == name.render).filter
+                fun v => v.satisfiesTier sel.requiredLocal tier) =
+              ((trustedVars.filter fun v =>
+                v.ns == refsNamespace && v.key == name.render).filter
+                fun v => v.satisfiesTier sel.requiredLocal tier) := by
+            rw [List.filter_append, List.filter_append, hDropV, List.append_nil]
+          have hIh := ih
+            (fun v hv t ht => hUV v hv t (List.mem_cons_of_mem _ ht))
+            (fun b hb t ht => hU b hb t (List.mem_cons_of_mem _ ht))
+          unfold resolveTagFromTiers
+          dsimp only
+          rw [hCandEq, hRawEq, hIh]
 
 /-- **First-Class `EntryKind.tombstone` Suppresses Older Tags & Blocks
 Lower-Tier Fallback (`resolveTagWithVariants_tombstone_blocks_fallback`):**

@@ -1000,6 +1000,31 @@ theorem wal_token_cannot_authorize_main_store {scheme : Scheme} {issuers : List 
 def walRefPath (writerId : Bytes) : Path :=
   [walRefSpace, writerId]
 
+/-- WAL-enabled job token block: authorizes appending to the writer's own WAL
+inbox `wal/<writerId>`, forking the `baseline` ref, and committing to the job's
+own `branch` ref until `deadline`. It grants NO permission to commit to
+`baseline` or to any non-ref catalog namespace (`catalog/<ns>`). -/
+def walJobBlock (domain : Domain) (writerId : Bytes) (baseline branch : Path)
+    (deadline : Nat) (holder : Key) : Block where
+  grants := [
+    ⟨domain, .exact (walRefPath writerId), [.commit]⟩,
+    ⟨domain, .exact baseline, [.fork]⟩,
+    ⟨domain, .exact branch, [.commit]⟩
+  ]
+  caveats := [.before deadline]
+  holder := holder
+
+/-- What `walJobBlock`'s scope allows on a named ref path. -/
+theorem walJobBlock_permits (domain : Domain) (writerId : Bytes) (baseline branch : Path)
+    (deadline : Nat) (holder : Key) (name : Path) (verb : Verb) :
+    (walJobBlock domain writerId baseline branch deadline holder).scope.permits now
+        ⟨domain, some name, verb⟩ =
+      ((Verb.commit.implies verb && decide (name = walRefPath writerId) ||
+        Verb.fork.implies verb && decide (name = baseline) ||
+        Verb.commit.implies verb && decide (name = branch)) && decide (now < deadline)) := by
+  simp [walJobBlock, Block.scope_permits, Grant.covers, permits, refCovered, exact_covers,
+    Caveat.holds, Bool.or_assoc]
+
 /-- Proof-of-Possession binding tuple for a WAL writer token: binds the
 token's active holder public key, target domain, writer identifier, and
 expected root expiry together. -/

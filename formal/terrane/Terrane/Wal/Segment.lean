@@ -149,8 +149,9 @@ def catalogIdBytes : Nat := 16
 field — including `catalogId`, `domain`, and nonce-qualified `deltaPacks` — is
 inside `SegmentHeader` and signed directly under `signer = token.holder`. -/
 structure SegmentHeader where
-  /-- 16-byte store identity from `STORE`, blocking cross-store replay after
-  bucket copy + `restore`. -/
+  /-- 16-byte catalog identity from `STORE`, blocking cross-store replay between
+  distinct stores (DR `restore` preserves `catalogId` and rotates `uuid` to
+  fence leases). -/
   catalogId : Bytes
   /-- Disclosure domain (`public` or `private/<name>`) this segment belongs to. -/
   domain : Domain
@@ -922,15 +923,58 @@ def withinBudget (budget : Budget) (seg : Segment) : Bool :=
         (e.contentId.bytes.length == 32) &&
         (entryValue e).wellFormed)
 
+/-- ASCII `"refs"` namespace identifier (matching `Refs.refsNamespace`). -/
+def refsNamespaceBytes : Bytes := Ident.ascii "refs"
+
+/-- ASCII `"catalog"` ref-path prefix for non-ref catalog namespaces. -/
+def catalogSpaceBytes : Bytes := Ident.ascii "catalog"
+
+/-- ASCII `"heads"` ref space component. -/
+def headsSpaceBytes : Bytes := Ident.ascii "heads"
+
+/-- ASCII `"tags"` ref space component. -/
+def tagsSpaceBytes : Bytes := Ident.ascii "tags"
+
+/-- ASCII `"jobs"` ref space component. -/
+def jobsSpaceBytes : Bytes := Ident.ascii "jobs"
+
+/-- Per-entry write authorization checked by `validateSegment` for every
+`WalEntry` in a segment:
+* For `ns = "refs"`, parses `e.key` as `<space>/<path...>` (requiring non-empty
+  `validUtf8Name` components, matching `Refs.Name.parse`): `"tags"` requires
+  `Authz.Verb.tag`, `"heads"` and `"jobs"` require `Authz.Verb.commit`, and
+  any unknown/malformed ref name is rejected fail-closed.
+* For any non-empty non-`"refs"` namespace `e.ns`, checks
+  `tok.scope.permits now ⟨domain, some ["catalog", e.ns], .commit⟩`. -/
+def authorizesEntry (domain : Domain) (now : Nat) (tok : Authz.Token) (e : WalEntry) : Bool :=
+  if e.ns == refsNamespaceBytes then
+    match SlashPath.split e.key with
+    | first :: rest =>
+      if !rest.isEmpty && rest.all validUtf8Name then
+        if first == headsSpaceBytes || first == jobsSpaceBytes then
+          tok.scope.permits now ⟨domain, some (first :: rest), .commit⟩
+        else if first == tagsSpaceBytes then
+          tok.scope.permits now ⟨domain, some (first :: rest), .tag⟩
+        else
+          false
+      else
+        false
+    | [] => false
+  else
+    !e.ns.isEmpty &&
+      tok.scope.permits now ⟨domain, some [catalogSpaceBytes, e.ns], .commit⟩
+
 /-- Pull-based cryptographic & budget validation of one `PulledSegment` against
 its expected 16-byte `expectedCatalogId`, object-store key sequence `ps.keySeq`,
 and authoritative creation time `ps.serverCreatedAt`.
 
 Never trusts the storage layer or writer claims on write, binds
-`seg.header.catalogId == expectedCatalogId` (blocking cross-store replay after
-bucket copy + `restore`), binds `ps.keySeq == seg.header.seq`, forbids wildcard
-writer IDs, and validates token expiry against `ps.serverCreatedAt` (NOT reader
-pull-time `now`). -/
+`seg.header.catalogId == expectedCatalogId` (blocking cross-store replay between
+distinct stores; DR `restore` preserves `catalogId` and rotates `uuid` to fence
+leases), binds `ps.keySeq == seg.header.seq`, forbids wildcard writer IDs,
+validates token expiry against `ps.serverCreatedAt` (NOT reader pull-time
+`now`), and enforces per-entry namespace/ref write authorization
+(`authorizesEntry`) on every entry in `seg.entries`. -/
 def validateSegment (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
     (issuers : List Authz.Key) (budget : Budget) (expectedCatalogId : Bytes) (domain : Domain)
     (ps : PulledSegment) : Bool :=
@@ -956,7 +1000,8 @@ def validateSegment (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Schem
     sigScheme.verify seg.header.signer (segmentPreimage seg.header) seg.header.signature &&
     seg.header.token.authorizesWriter authScheme issuers ps.serverCreatedAt
       ⟨seg.header.signer, domain, seg.header.writerId, seg.header.token.root.expiry⟩ &&
-    decide (merkleRoot seg.entries = seg.header.segmentMerkleRoot)
+    decide (merkleRoot seg.entries = seg.header.segmentMerkleRoot) &&
+    seg.entries.all (authorizesEntry domain ps.serverCreatedAt seg.header.token)
 
 /-- Pull-based reader validator for a single writer's inbox that **preserves
 corrupt-slot presence** at `item.keySeq` (`PulledSlot.corrupt item.keySeq`)
@@ -1071,8 +1116,8 @@ theorem validateSegment_binds_header {sigScheme : Format.Commit.Scheme}
       ps₁.serverCreatedAt < ps₁.segment.header.token.root.expiry ∧
       (Authz.writerIdClaimKey, ps₁.segment.header.writerId) ∈ ps₁.segment.header.token.root.claims := by
   simp only [validateSegment, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at v₁ v₂
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hTokWf₁⟩, hHdrWf₁⟩, _⟩, _⟩, _⟩, hDomV₁⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, hSig₁⟩, hAuth₁⟩, hMerkle₁⟩ := v₁
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hTokWf₂⟩, hHdrWf₂⟩, _⟩, _⟩, _⟩, hDomV₂⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, hSig₂⟩, _⟩, _⟩ := v₂
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hTokWf₁⟩, hHdrWf₁⟩, _⟩, _⟩, _⟩, hDomV₁⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, hSig₁⟩, hAuth₁⟩, hMerkle₁⟩, _⟩ := v₁
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hTokWf₂⟩, hHdrWf₂⟩, _⟩, _⟩, _⟩, hDomV₂⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, hSig₂⟩, _⟩, _⟩, _⟩ := v₂
   have hPreEq : segmentPreimage ps₁.segment.header = segmentPreimage ps₂.segment.header :=
     binding ps₁.segment.header.signer _ _ ps₁.segment.header.signature hSig₁
       (by rw [sameSigner, sameSig]; exact hSig₂)
@@ -1081,8 +1126,94 @@ theorem validateSegment_binds_header {sigScheme : Format.Commit.Scheme}
   have hSpec := Authz.authorizesWriter_spec hAuth₁
   exact ⟨hSame, hMerkle₁, hSpec.2.2.2.2.2.1, hSpec.2.2.2.2.2.2⟩
 
+/-- **Per-Entry Namespace & Ref Write Authorization (`wal_entry_namespace_authorized`):**
+Every entry in a segment that passes `validateSegment` satisfies
+`authorizesEntry` under `seg.header.token` at `ps.serverCreatedAt` (for non-ref
+namespaces, the token's scope permits `.commit` on `["catalog", e.ns]`). -/
+theorem wal_entry_namespace_authorized {sigScheme : Format.Commit.Scheme}
+    {authScheme : Authz.Scheme} {issuers : List Authz.Key} {budget : Budget}
+    {expectedCatalogId : Bytes} {domain : Domain} {ps : PulledSegment}
+    (hVal : validateSegment sigScheme authScheme issuers budget expectedCatalogId domain ps = true)
+    {e : WalEntry} (hMem : e ∈ ps.segment.entries) :
+    authorizesEntry domain ps.serverCreatedAt ps.segment.header.token e = true ∧
+      (e.ns ≠ refsNamespaceBytes →
+        ps.segment.header.token.scope.permits ps.serverCreatedAt
+          ⟨domain, some [catalogSpaceBytes, e.ns], .commit⟩ = true) := by
+  simp only [validateSegment, Bool.and_eq_true] at hVal
+  have hEnt : authorizesEntry domain ps.serverCreatedAt ps.segment.header.token e = true :=
+    List.all_eq_true.mp hVal.2 e hMem
+  refine ⟨hEnt, ?_⟩
+  intro hNotRefs
+  have hNe : (e.ns == refsNamespaceBytes) = false := beq_false_of_ne hNotRefs
+  simp only [authorizesEntry, hNe, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hEnt
+  exact hEnt.2
+
+/-- **WAL Job Token Isolation (`wal_job_cannot_advance_baseline`):**
+A WAL segment whose token chain ends in `Authz.walJobBlock domain writerId
+baseline branch deadline holder` (with `baseline = ["heads", "main"]`,
+`branch = ["heads", "jobs", job]`) CANNOT pass `validateSegment` if any entry
+targets the baseline ref (`ns = "refs", key = "heads/main"`) OR any non-ref
+catalog namespace (e.g. `ns = "nix"`). -/
+theorem wal_job_cannot_advance_baseline {sigScheme : Format.Commit.Scheme}
+    {authScheme : Authz.Scheme} {issuers : List Authz.Key} {budget : Budget}
+    {expectedCatalogId : Bytes} {domain : Domain} {writerId : Bytes}
+    {baseline branch : List Bytes} {deadline : Nat} {holder : Authz.Key}
+    {baseTok : Authz.Token} {sig : Authz.Signature} {ps : PulledSegment}
+    (hTok : ps.segment.header.token =
+      baseTok.append (Authz.walJobBlock domain writerId baseline branch deadline holder) sig)
+    (hBaseNeBranch : baseline ≠ branch)
+    (hBaseNotWal : baseline ≠ Authz.walRefPath writerId)
+    {e : WalEntry} (hMem : e ∈ ps.segment.entries)
+    (hDisallowed :
+      (e.ns = refsNamespaceBytes ∧ SlashPath.split e.key = baseline) ∨
+      (e.ns ≠ refsNamespaceBytes ∧
+        [catalogSpaceBytes, e.ns] ≠ baseline ∧
+        [catalogSpaceBytes, e.ns] ≠ branch)) :
+    validateSegment sigScheme authScheme issuers budget expectedCatalogId domain ps = false := by
+  have hAuthFalse :
+      authorizesEntry domain ps.serverCreatedAt ps.segment.header.token e = false := by
+    rw [hTok]
+    rcases hDisallowed with ⟨hNs, hSplit⟩ | ⟨hNotRefs, hNeBase, hNeBranch⟩
+    · simp only [authorizesEntry, hNs, beq_self_eq_true, ↓reduceIte]
+      cases hSp : SlashPath.split e.key with
+      | nil => rfl
+      | cons first rest =>
+        have hEqBase : first :: rest = baseline := hSp ▸ hSplit
+        dsimp only
+        split
+        · split
+          · rw [hEqBase, Authz.Token.scope_append, Authz.Scope.permits_meet,
+              Authz.walJobBlock_permits]
+            simp [Authz.Verb.implies, hBaseNeBranch, hBaseNotWal]
+          · split
+            · rw [hEqBase, Authz.Token.scope_append, Authz.Scope.permits_meet,
+                Authz.walJobBlock_permits]
+              simp [Authz.Verb.implies, hBaseNeBranch, hBaseNotWal]
+            · rfl
+        · rfl
+    · have hNe : (e.ns == refsNamespaceBytes) = false := beq_false_of_ne hNotRefs
+      have hNotWal : [catalogSpaceBytes, e.ns] ≠ Authz.walRefPath writerId := by
+        intro hEq
+        have hFirst := congrArg List.head? hEq
+        simp [catalogSpaceBytes, Authz.walRefPath, Authz.walRefSpace, Ident.ascii] at hFirst
+      simp only [authorizesEntry, hNe, Bool.false_eq_true, ↓reduceIte]
+      rw [Authz.Token.scope_append, Authz.Scope.permits_meet, Authz.walJobBlock_permits]
+      simp [Authz.Verb.implies, hNotWal, hNeBase, hNeBranch]
+  unfold validateSegment
+  have hAllFalse :
+      ps.segment.entries.all
+        (authorizesEntry domain ps.serverCreatedAt ps.segment.header.token) = false := by
+    cases hAll : ps.segment.entries.all
+        (authorizesEntry domain ps.serverCreatedAt ps.segment.header.token) with
+    | false => rfl
+    | true =>
+      have := List.all_eq_true.mp hAll e hMem
+      rw [hAuthFalse] at this
+      cases this
+  simp [hAllFalse]
+
 /-- Cross-store replay is rejected: a WAL segment signed for a different store
-`catalogId ≠ expectedCatalogId` (e.g., copied from another bucket before `restore`)
+`catalogId ≠ expectedCatalogId` (e.g., copied from another store's bucket)
 always fails `validateSegment`. -/
 theorem cross_store_segment_rejected (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
     (issuers : List Authz.Key) (budget : Budget) (expectedCatalogId : Bytes) (domain : Domain)

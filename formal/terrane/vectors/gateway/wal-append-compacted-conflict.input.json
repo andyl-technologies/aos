@@ -41,6 +41,13 @@
           "verbs": [
             "commit"
           ]
+        },
+        {
+          "domain": "public",
+          "pattern": "catalog/nix",
+          "verbs": [
+            "commit"
+          ]
         }
       ],
       "signature": {
