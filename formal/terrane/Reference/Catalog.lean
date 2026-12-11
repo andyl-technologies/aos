@@ -4,6 +4,7 @@ import Terrane.Wal.Overlay
 import Terrane.Multimap.Manifest
 import Terrane.Multimap.Retention
 import Terrane.Collect.Catalog
+import Terrane.Collect.Check
 import Terrane.Domains.CatalogPromote
 import Terrane.Provenance.Router
 import Terrane.Nix.Catalog
@@ -554,288 +555,31 @@ private def runWal (j : Json) : Except String Json := do
     ]
   | other => throw s!"unknown wal op {other}"
 
-/-! ## Decidable Multi-Domain Unified `Collect.Catalog` Trace Evaluator -/
+/-! ## Decidable Multi-Domain Unified `Collect.Catalog` Trace Evaluator
+
+Delegates directly to the formally verified `Terrane.Collect.Check.computeMark`
+and `Terrane.Collect.Check.check` (no hand-rolled shadow copy). -/
 
 private def resolvableInBool (packDomain : String → Domain) (sourceDomain : Domain)
     (packs : List (Store.Pack String String)) (o : String) : Bool :=
-  packs.any fun p =>
-    Domains.mayReference sourceDomain (packDomain p.id) && p.tombstone.isNone && p.members.contains o
-
-private def manifestLiveBool (tm : Collect.Catalog.CatalogTiming)
-    (s : Collect.Catalog.CatalogState String String)
-    (m : Collect.Catalog.StoredManifest String String) : Bool :=
-  let accAll := Collect.Catalog.acceptedManifests s
-  let accDom := Collect.Catalog.acceptedManifestsIn s m.manifest.domain
-  accAll.contains m &&
-    ((accDom.all fun m' =>
-        if m.manifest.seq < m'.manifest.seq then decide (s.storeNow < m'.createdAt + tm.grace)
-        else true) ||
-     (s.wals.any fun w => w.domain == m.manifest.domain && w.baseL1Epoch == m.manifest.seq))
-
-private def computeCompleteMark (tm : Collect.Catalog.CatalogTiming)
-    (s : Collect.Catalog.CatalogState String String) : Collect.Catalog.CatalogMark String String :=
-  let listedMans := (Collect.Catalog.acceptedManifests s).filter fun m =>
-    decide (m.createdAt + tm.listLag < s.storeNow) && manifestLiveBool tm s m
-  let listedWals := s.wals.filter fun w => decide (w.createdAt + tm.listLag < s.storeNow)
-  let liveObjs := listedMans.flatMap (·.objects) ++ listedWals.flatMap (·.contentIds)
-  let liveDelta := listedWals.flatMap (·.deltaPacks)
-  let liveEpochs :=
-    listedMans.map (fun m => (m.manifest.domain, m.manifest.compactorEpoch, m.manifest.seq))
-  let liveWalBaseSeqs :=
-    listedWals.map (fun w => (w.domain, w.baseL1Epoch))
-  let listedAllMans := s.manifests.filter fun m => decide (m.createdAt + tm.listLag < s.storeNow)
-  let liveMeta := listedAllMans.flatMap (·.metaArtifacts)
-  ⟨s.storeNow, liveObjs, liveDelta, liveEpochs, liveWalBaseSeqs, liveMeta⟩
+  decide (Collect.Catalog.ResolvableIn packDomain sourceDomain packs o)
 
 private def stringsNoDup : List String → Bool
   | [] => true
   | x :: xs => !xs.contains x && stringsNoDup xs
+
+private def computeCompleteMark (tm : Collect.Catalog.CatalogTiming)
+    (s : Collect.Catalog.CatalogState String String) (taken : Nat := s.storeNow) :
+    Collect.Catalog.CatalogMark String String :=
+  (Collect.Check.computeMark tm ⟨fun _ => []⟩ 64 s taken).getD ⟨taken, [], [], [], [], []⟩
 
 private def catalogAllowedBool (tm : Collect.Catalog.CatalogTiming)
     (packDomain : String → Domain)
     (variantObjects : Provenance.Variant → List String)
     (s : Collect.Catalog.CatalogState String String)
     (e : Collect.Catalog.CatalogEvent String String) : Bool :=
-  match e with
-  | .writerStart domain _ _ baseL1Epoch =>
-    let acc := Collect.Catalog.acceptedManifestsIn s domain
-    ((baseL1Epoch == 0 && s.manifests.all fun m => m.manifest.domain != domain) ||
-      acc.any fun m => m.manifest.seq == baseL1Epoch) &&
-      acc.all fun m' =>
-        if baseL1Epoch < m'.manifest.seq then decide (s.storeNow ≤ m'.createdAt + tm.listLag)
-        else true
-  | .writerDedup domain _ obj => resolvableInBool packDomain domain s.packs obj
-  | .writerAppendWal domain writerId seg newDeltaPacks contentIds variants =>
-    let tokId := seg.header.token.id symbolicHash symbolicAuthScheme
-    (match s.writers.find? fun w => w.domain == domain && w.writerId == writerId with
-     | none => false
-     | some w =>
-       decide (s.storeNow ≤ w.startedAt + tm.writerTtl) &&
-         (seg.header.baseL1Epoch == w.baseL1Epoch) &&
-         contentIds.all fun o =>
-           w.deduped.contains o ||
-             resolvableInBool packDomain domain (s.packs ++ newDeltaPacks.map Prod.fst) o) &&
-      (s.wals.all fun wOld =>
-        !(wOld.domain == domain && wOld.writer == writerId && wOld.segment.header.seq == seg.header.seq)) &&
-      (variants.all fun v => (variantObjects v).all fun o => contentIds.contains o) &&
-      (Format.Token.Message.root seg.header.token.root).wellFormed &&
-      decide (s.storeNow < seg.header.token.root.expiry) &&
-      (variants.all fun v => v.writerTokenId == tokId) &&
-      stringsNoDup (newDeltaPacks.map fun pn => pn.1.id) &&
-      newDeltaPacks.all fun pn =>
-        pn.1.tombstone.isNone && (pn.1.born == s.storeNow) &&
-          (packDomain pn.1.id == domain) && (pn.2.length == Format.Keys.nonceBytes) &&
-          s.packs.all fun old => old.id != pn.1.id
-  | .writerFinish _ _ => true
-  | .readerLoad domain manifestSeq =>
-    let acc := Collect.Catalog.acceptedManifestsIn s domain
-    (acc.any fun m => m.manifest.seq == manifestSeq) &&
-      acc.all fun m' =>
-        if manifestSeq < m'.manifest.seq then decide (s.storeNow ≤ m'.createdAt + tm.listLag)
-        else true
-  | .compact newPacks newM =>
-    let d := newM.manifest.domain
-    let acc := Collect.Catalog.acceptedManifestsIn s d
-    let effRec := Collect.Catalog.effectiveRecalls s d
-    let surv := (Multimap.Retention.planCompactionRetention
-      (Multimap.Retention.ttlOnlyPolicy tm.variantTtl) effRec [] s.storeNow
-      (Collect.Catalog.domainVariants s d)).survivingVariants
-    let isEvictable (v : Provenance.Variant) : Bool :=
-      Provenance.isRecalled effRec v || !surv.contains v
-    decide (s.latestSeq d < newM.manifest.seq) &&
-      (s.manifests.all fun m =>
-        m.manifest.domain != d || m.manifest.compactorEpoch != newM.manifest.compactorEpoch ||
-          m.manifest.seq != newM.manifest.seq) &&
-      decide (s.compactorEpoch d ≤ newM.manifest.compactorEpoch) &&
-      (newM.createdAt == s.storeNow) &&
-      (newM.manifest.recallRoot == effRec.root) &&
-      (newM.variants.all fun v => (variantObjects v).all fun o => newM.objects.contains o) &&
-      (match acc.find? fun m => m.manifest.seq == s.latestSeq d with
-       | none =>
-         (s.latestSeq d == 0) && newM.manifest.wellFormed &&
-           (newM.variants.all fun v =>
-             s.wals.any fun w =>
-               w.domain == d && w.variants.contains v && !Provenance.isRecalled effRec v)
-       | some prev =>
-         Multimap.acceptManifest (some prev.manifest) newM.manifest &&
-           (prev.variants.all fun v => newM.variants.contains v || isEvictable v) &&
-           (newM.variants.all fun v =>
-             !Provenance.isRecalled effRec v &&
-               (prev.variants.contains v ||
-                 s.wals.any fun w =>
-                   w.domain == d && w.variants.contains v))) &&
-      (s.wals.all fun w =>
-        if w.domain == d && decide (w.segment.header.seq ≤ (newM.manifest.watermarkOf w.writer).seq) then
-          w.variants.all fun v => newM.variants.contains v || isEvictable v
-        else true) &&
-      (newPacks.all fun p =>
-        p.tombstone.isNone && (p.born == s.storeNow) &&
-          Domains.mayReference d (packDomain p.id) &&
-          s.packs.all fun old => old.id != p.id) &&
-      (newM.objects.all fun o => resolvableInBool packDomain d (s.packs ++ newPacks) o) &&
-      (newM.metaArtifacts.all fun k =>
-        s.metaObjects.all fun mo => if mo.id == k then mo.tombstone.isNone else true)
-  | .zombieCompact newPacks zombieM =>
-    let d := zombieM.manifest.domain
-    decide (0 < s.latestSeq d) &&
-      decide (0 < zombieM.manifest.compactorEpoch) &&
-      decide (zombieM.manifest.compactorEpoch < s.compactorEpoch d) &&
-      decide (0 < zombieM.manifest.seq) &&
-      (zombieM.createdAt == s.storeNow) &&
-      (s.manifests.all fun m =>
-        m.manifest.domain != d || m.manifest.compactorEpoch != zombieM.manifest.compactorEpoch ||
-          m.manifest.seq != zombieM.manifest.seq) &&
-      (newPacks.all fun p =>
-        p.tombstone.isNone && (p.born == s.storeNow) && s.packs.all fun old => old.id != p.id) &&
-      (zombieM.metaArtifacts.all fun k =>
-        s.metaObjects.all fun mo => if mo.id == k then mo.tombstone.isNone else true)
-  | .mark epoch mk =>
-    (epoch == s.lease) && (mk.taken == s.storeNow)
-  | .markStart epoch =>
-    epoch == s.lease
-  | .markEnd epoch mk =>
-    (epoch == s.lease) &&
-      match s.markStarted with
-      | none => false
-      | some startedAt =>
-        decide (s.storeNow < startedAt + tm.markBudget) && (mk.taken == startedAt)
-  | .tombstonePack epoch pid =>
-    (epoch == s.lease) &&
-      match s.mark with
-      | none => false
-      | some mk =>
-        (s.packs.any fun p => p.id == pid) &&
-          s.packs.all fun p =>
-            if p.id == pid then
-              p.tombstone.isNone &&
-                decide (p.born + tm.grace ≤ mk.taken) &&
-                !(mk.liveDeltaPacks.any fun dn => dn.1 == pid) &&
-                p.members.all fun o =>
-                  if mk.live.contains o then
-                    s.packs.any fun q =>
-                      q.id != pid && Domains.mayReference (packDomain p.id) (packDomain q.id) &&
-                        q.tombstone.isNone && q.members.contains o
-                  else true
-            else true
-  | .restorePack epoch _ => epoch == s.lease
-  | .deleteWal epoch domain writer seq =>
-    let acc := Collect.Catalog.acceptedManifestsIn s domain
-    (epoch == s.lease) &&
-      acc.any fun m =>
-        decide (m.createdAt + tm.listLag < s.storeNow) &&
-          decide (m.createdAt + tm.grace ≤ s.storeNow) &&
-          decide (seq ≤ (m.manifest.watermarkOf writer).seq)
-  | .quarantineWal epoch domain writer seq =>
-    (epoch == s.lease) &&
-      match s.mark with
-      | none => false
-      | some mk =>
-        s.wals.any fun w =>
-          let accDom := Collect.Catalog.acceptedManifestsIn s w.domain
-          w.domain == domain && w.writer == writer && w.segment.header.seq == seq &&
-            w.quarantinedAt.isNone &&
-            decide (w.createdAt + tm.writerTtl + 2 * tm.listLag < mk.taken) &&
-            accDom.any fun m =>
-              (accDom.all fun m' => decide (m'.manifest.seq ≤ m.manifest.seq)) &&
-              decide (w.createdAt + tm.listLag < m.createdAt) &&
-              let wm := m.manifest.watermarkOf w.writer
-              decide (wm.seq < w.segment.header.seq) &&
-                ((decide (wm.seq + 1 < w.segment.header.seq) &&
-                  !(s.wals.any fun p => p.domain == w.domain && p.writer == w.writer &&
-                    p.segment.header.seq == wm.seq + 1)) ||
-                 (w.segment.header.seq == wm.seq + 1 &&
-                  w.segment.header.prevWalHash != wm.walHash) ||
-                 (w.segment.header.seq == wm.seq + 1 &&
-                  w.corrupt))
-  | .deleteQuarantinedWal epoch domain writer seq =>
-    (epoch == s.lease) &&
-      match s.mark with
-      | none => false
-      | some mk =>
-        s.wals.any fun w =>
-          w.domain == domain && w.writer == writer && w.segment.header.seq == seq &&
-            match w.quarantinedAt with
-            | none => false
-            | some qAt => decide (qAt + tm.grace ≤ mk.taken)
-  | .deletePack epoch pid =>
-    (epoch == s.lease) &&
-      match s.mark with
-      | none => false
-      | some mk =>
-        !(mk.liveDeltaPacks.any fun dn => dn.1 == pid) &&
-          s.packs.all fun p =>
-            if p.id == pid then
-              (match p.tombstone with
-               | none => false
-               | some t => decide (t + tm.grace ≤ mk.taken)) &&
-                p.members.all fun o =>
-                  if mk.live.contains o then resolvableInBool packDomain (packDomain p.id) s.packs o else true
-            else true
-  | .deleteManifest epoch domain compactorEpoch seq =>
-    let acc := Collect.Catalog.acceptedManifestsIn s domain
-    let maxEp := Collect.Catalog.maxEpochIn s domain
-    (epoch == s.lease) &&
-      match s.mark with
-      | none => false
-      | some mk =>
-        !mk.liveEpochs.contains (domain, compactorEpoch, seq) &&
-          !mk.liveWalBaseSeqs.contains (domain, seq) &&
-          (((compactorEpoch == maxEp) &&
-            (acc.all fun z => !decide (z.manifest.seq < seq)) &&
-            acc.any fun m' =>
-              decide (m'.createdAt + tm.listLag < mk.taken) &&
-                decide (seq < m'.manifest.seq) &&
-                decide (m'.createdAt + tm.grace ≤ mk.taken)) ||
-           (decide (compactorEpoch < maxEp) &&
-            (s.manifests.all fun m =>
-              if m.manifest.domain == domain && m.manifest.compactorEpoch == compactorEpoch &&
-                 m.manifest.seq == seq then
-                decide (m.createdAt + tm.grace ≤ mk.taken)
-              else true) &&
-            (acc.any fun m' =>
-              decide (m'.createdAt + tm.listLag < mk.taken) &&
-                decide (m'.createdAt + tm.grace ≤ mk.taken))))
-  | .tombstoneMeta epoch key =>
-    (epoch == s.lease) &&
-      match s.mark with
-      | none => false
-      | some mk =>
-        !mk.liveMeta.contains key &&
-          (s.metaObjects.any fun mo => mo.id == key) &&
-          s.metaObjects.all fun mo =>
-            if mo.id == key then mo.tombstone.isNone && decide (mo.born + tm.grace ≤ mk.taken)
-            else true
-  | .restoreMeta epoch key =>
-    (epoch == s.lease) &&
-      s.metaObjects.any fun mo => mo.id == key && mo.tombstone.isSome
-  | .deleteMeta epoch key =>
-    (epoch == s.lease) &&
-      match s.mark with
-      | none => false
-      | some mk =>
-        !mk.liveMeta.contains key &&
-          (s.metaObjects.any fun mo => mo.id == key) &&
-          s.metaObjects.all fun mo =>
-            if mo.id == key then
-              match mo.tombstone with
-              | some ts => decide (ts + tm.grace ≤ mk.taken)
-              | none => false
-            else true
-  | .addRecall _ entry root? =>
-    entry.wellFormed && (entry.recalledAt == s.storeNow) &&
-      match entry.target with
-      | .tokenId _ _ =>
-        match root? with
-        | none => false
-        | some root => Provenance.tokenRecallCoversRootBool symbolicHash symbolicAuthScheme root entry
-      | _ => true
-  | .pruneRecall epoch _ => epoch == s.lease
-  | .createProbe _ => true
-  | .deleteProbe epoch key =>
-    (epoch == s.lease) &&
-      s.probes.all fun pr => if pr.1 == key then decide (pr.2 + tm.grace ≤ s.storeNow) else true
-  | .takeover => true
-  | .tick _ => true
+  (Collect.Check.check symbolicHash symbolicAuthScheme tm packDomain ⟨fun _ => []⟩
+    variantObjects 64 s e).isNone
 
 /-! ## `multimap` command -/
 

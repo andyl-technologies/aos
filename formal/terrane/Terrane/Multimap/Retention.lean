@@ -912,13 +912,15 @@ contains a surviving `.live` variant `v` for `(t.ns, t.key)`:
    guards `t` while either:
    - any beaten `.live` variant `v` (`tombstoneBeats t v`, matching
      `Provenance.variantBetter t v`) survives for `(ns, key)`, OR
-   - any `.live` variant `v` with distinct labels (`t.labels != v.labels`)
+   - any `.live` variant `v` that does NOT carry all of `t`'s labels
+     (`!(t.labels.all fun l => v.labels.contains l)`, i.e. `t.labels ⊈ v.labels`)
      survives for `(ns, key)` (even if `v.attestedAt > t.attestedAt`), preventing
      compaction under equal-priority policies (such as `ttlOnlyPolicy` or
      multi-tier policies sharing an `evictionPriority`) from evicting a Tier-1
      tombstone and resurrecting a newer Tier-2 live variant via miss fallback.
-   Exact same-tier re-creates (`t.labels == v.labels && !tombstoneBeats t v`)
-   remain unpinned so superseded tombstones expire cleanly at TTL.
+   Same-or-broader-label newer re-creates (`t.labels ⊆ v.labels && !tombstoneBeats t v`)
+   satisfy every tier `t` can match, so they remain unpinned and allow
+   superseded tombstones to expire cleanly at TTL.
 3. **Cross-tier fallback anti-resurrection (`pol.evictionPriority v < pol.evictionPriority t`):**
    guards higher-priority tombstone `t` while ANY lower-priority `.live` variant
    `v` survives for `(ns, key)` (even if `v.attestedAt > t.attestedAt`), so
@@ -930,7 +932,7 @@ def tombstoneGuardsLive (pol : RetentionPolicy) (live : List Variant) (t : Varia
       (v.kind == .live) && (v.ns == t.ns) && (v.key == t.key) &&
         (decide (pol.evictionPriority v < pol.evictionPriority t) ||
           ((pol.evictionPriority v == pol.evictionPriority t) &&
-            (tombstoneBeats t v || t.labels != v.labels)))
+            (tombstoneBeats t v || !(t.labels.all fun l => v.labels.contains l))))
 
 /-- Effective compaction retention policy augmenting `pol.protectedByLive` with
 `tombstoneGuardsLive pol` so no `.tombstone` is ever evicted while a same-priority
@@ -1310,9 +1312,10 @@ theorem untrusted_tombstone_cannot_pin_trusted_key (pol : RetentionPolicy)
 (`equal_priority_cross_tier_tombstone_blocks_resurrection`):**
 Under `ttlOnlyPolicy` or ANY monotone policy where two selector tiers share an
 `evictionPriority` (`pol.evictionPriority v = pol.evictionPriority t`), a
-non-recalled, non-subsumed `.tombstone` `t ∈ variants` with distinct labels
-(`t.labels ≠ v.labels`) is NEVER evicted while a surviving `.live` variant `v`
-for `(t.ns, t.key)` remains — even when `t.attestedAt < v.attestedAt`!
+non-recalled, non-subsumed `.tombstone` `t ∈ variants` carrying a label absent
+from `v` (`∃ l ∈ t.labels, l ∉ v.labels`, i.e. `t.labels ⊈ v.labels`) is NEVER
+evicted while a surviving `.live` variant `v` for `(t.ns, t.key)` remains —
+even when `t.attestedAt < v.attestedAt`!
 Consequently, on any two-tier selector `[tier1, tier2]` where `tier1` matches
 `t` and no surviving live variant on `(t.ns, t.key)` (in particular not `v`),
 `Provenance.selectFromTiers` (via `Provenance.selectTiered`) continues to halt
@@ -1326,7 +1329,7 @@ theorem equal_priority_cross_tier_tombstone_blocks_resurrection (pol : Retention
     (hvSurv : v ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants)
     (hvKind : v.kind = .live) (hSameNs : v.ns = t.ns) (hSameKey : v.key = t.key)
     (hEqPrio : pol.evictionPriority v = pol.evictionPriority t)
-    (hDiffLabels : t.labels ≠ v.labels) :
+    (hNotSubLabels : ∃ l ∈ t.labels, l ∉ v.labels) :
     let surv := (planCompactionRetention pol recalls touches now variants).survivingVariants
     t ∈ surv ∧
     (∀ (requiredLocal : List Provenance.ScopedLabel) (tier1 tier2 : Provenance.Tier),
@@ -1356,7 +1359,7 @@ theorem equal_priority_cross_tier_tombstone_blocks_resurrection (pol : Retention
     have htInAfter : t ∈ afterTomb := List.mem_filter.mpr ⟨htInNotRec, by simp [htNotSup]⟩
     have hGuard : tombstoneGuardsLive pol surv t = true := by
       simp only [tombstoneGuardsLive, htKind, beq_self_eq_true, Bool.true_and, List.any_eq_true]
-      exact ⟨v, hvSurv, by simp [hvKind, hSameNs, hSameKey, hEqPrio, hDiffLabels]⟩
+      exact ⟨v, hvSurv, by simp [hvKind, hSameNs, hSameKey, hEqPrio, hNotSubLabels]⟩
     have hEffProt : effPol.protectedByLive surv t = true := by
       show pol.protectedByLive surv t || tombstoneGuardsLive pol surv t = true
       rw [hGuard]
@@ -1395,16 +1398,17 @@ theorem equal_priority_cross_tier_tombstone_blocks_resurrection (pol : Retention
   simp [hPick, hWinTomb]
 
 /-- **Same-Tier Re-Creation Unpins Old Tombstone (`same_tier_newer_live_unpins_tombstone`):**
-When every `.live` variant `v ∈ live` on `(t.ns, t.key)` shares `t`'s exact
-priority and labels (`pol.evictionPriority v = pol.evictionPriority t`,
-`t.labels = v.labels`) and is strictly newer (`t.attestedAt < v.attestedAt`),
-`tombstoneGuardsLive pol live t = false` — so superseded same-tier tombstones
-are NOT permanently pinned and expire cleanly at TTL! -/
+When every `.live` variant `v ∈ live` on `(t.ns, t.key)` shares `t`'s priority
+(`pol.evictionPriority v = pol.evictionPriority t`), carries all of `t`'s labels
+(`∀ l ∈ t.labels, l ∈ v.labels`, i.e. `t.labels ⊆ v.labels`), and is strictly
+newer (`t.attestedAt < v.attestedAt`), `tombstoneGuardsLive pol live t = false`
+— so superseded same-tier (or broader-label) tombstones are NOT permanently
+pinned and expire cleanly at TTL! -/
 theorem same_tier_newer_live_unpins_tombstone (pol : RetentionPolicy)
     (live : List Variant) {t : Variant}
     (hSameTierNewer : ∀ v ∈ live, v.kind = .live → v.ns = t.ns → v.key = t.key →
       pol.evictionPriority v = pol.evictionPriority t ∧
-      t.labels = v.labels ∧
+      (∀ l ∈ t.labels, l ∈ v.labels) ∧
       t.attestedAt < v.attestedAt) :
     tombstoneGuardsLive pol live t = false := by
   cases htKind : t.kind with
@@ -1413,15 +1417,18 @@ theorem same_tier_newer_live_unpins_tombstone (pol : RetentionPolicy)
     simp only [tombstoneGuardsLive, tombstoneBeats, htKind, beq_self_eq_true, Bool.true_and,
       List.any_eq_false]
     intro v hv
-    simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, bne_iff_ne,
+    simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true',
       decide_eq_true_eq, not_and]
     intro hV hGuard
-    obtain ⟨hEqPrio, hEqLabels, hNewer⟩ := hSameTierNewer v hv hV.1.1 hV.1.2 hV.2
-    rcases hGuard with hLt | ⟨_, (hGt | ⟨hEqAt, _⟩) | hNeLabels⟩
+    obtain ⟨hEqPrio, hSubLabels, hNewer⟩ := hSameTierNewer v hv hV.1.1 hV.1.2 hV.2
+    rcases hGuard with hLt | ⟨_, (hGt | ⟨hEqAt, _⟩) | hAllF⟩
     · omega
     · omega
     · omega
-    · exact hNeLabels hEqLabels
+    · have hAllT : (t.labels.all fun l => v.labels.contains l) = true :=
+        List.all_eq_true.mpr fun l hl => List.contains_iff_mem.mpr (hSubLabels l hl)
+      rw [hAllT] at hAllF
+      cases hAllF
 
 /-- **Priority-First LRU Eviction Order (`retention_priority_lru_order`):**
 Within any namespace `ns`, among unprotected post-TTL candidates, `selectQuotaVictims`

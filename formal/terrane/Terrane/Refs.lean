@@ -2,6 +2,7 @@ import Terrane.Base
 import Terrane.Ident
 import Terrane.Format.Layout
 import Terrane.Provenance.Router
+import Terrane.Multimap.Retention
 
 /-!
 # Refs (`ns = "refs"`)
@@ -596,12 +597,18 @@ private def resolveBranchFromTiers (requiredLocal : List Provenance.ScopedLabel)
     let tierBindings := named.filter fun b => b.variant.satisfiesTier requiredLocal tier
     let tierRaw := allKeyVariants.filter fun v => v.satisfiesTier requiredLocal tier
     let tierTombs := Provenance.activeTierTombstones requiredLocal recalls tier allKeyVariants
-    let heads := (activeHeads ancestorsOf recalls tierBindings).filter fun h =>
+    -- Filter out pre-tombstone bindings (both `.advance` history and `.delete`
+    -- ops superseded by an active tier tombstone) BEFORE computing `activeHeads`
+    -- so pre-tombstone descendants or deletes cannot kill post-tombstone branch
+    -- re-creation or rollback at an ancestor commit.
+    let liveBindings := tierBindings.filter fun b =>
+      !(tierTombs.any fun tomb => Multimap.Retention.tombstoneSupersedes tomb b.variant)
+    let heads := (activeHeads ancestorsOf recalls liveBindings).filter fun h =>
       !(tierTombs.any fun tomb => Provenance.variantBetter tomb h.variant)
     match Provenance.pickBestVariant (heads.map (·.variant)) with
     | some winner => .selected winner
     | none =>
-      let hadDelete := tierBindings.any fun b =>
+      let hadDelete := liveBindings.any fun b =>
         match b.op with
         | .delete _ => !isRecalled recalls b.variant && b.variant.kind == .live
         | .advance _ _ => false
@@ -618,10 +625,12 @@ private def resolveBranchFromTiers (requiredLocal : List Provenance.ScopedLabel)
 immutable first-wins under `resolveTagWithVariants`) with unfiltered
 `allVariants` so raw `EntryKind.tombstone` WAL entries (with `metadata = []`,
 needing no dummy `RefOp`) and scrubbed recalled variants are honored natively
-per tier. -/
+per tier, enforcing both compacted `snap.recalls` and immediate uncompacted
+`extraRecalls`. -/
 def resolveBranchWithVariants (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
     (ancestorsOf : Digest → List Digest) (allVariants : List Variant)
-    (bindings : List RefBinding) (sel : Selector) (name : Name) : Option Variant :=
+    (bindings : List RefBinding) (sel : Selector) (name : Name)
+    (extraRecalls : RecallSet := ⟨[]⟩) : Option Variant :=
   if !name.valid || !(name.space == .heads || name.space == .jobs) then none
   else if !Provenance.freshnessPolicyAllowed env.minFreshness sel.freshness then none
   else if !Provenance.checkFreshness env.sigScheme env.snapshotKeys env.tsKeys
@@ -630,15 +639,16 @@ def resolveBranchWithVariants (env : RouterEnv) (snap : Snapshot) (ts : Option T
     let keyVars := allVariants.filter fun v => v.ns == refsNamespace && v.key == name.render
     let named := bindings.filter fun b =>
       b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render
-    resolveBranchFromTiers sel.requiredLocal snap.recalls ancestorsOf keyVars named
-      (Provenance.sortTiersDesc sel.tiers)
+    resolveBranchFromTiers sel.requiredLocal (Provenance.effectiveRecalls snap extraRecalls)
+      ancestorsOf keyVars named (Provenance.sortTiersDesc sel.tiers)
 
 /-- Authoritative tier-scoped primary-head branch resolution over `ns = "refs"`.
 Delegates to `resolveBranchWithVariants` with `allVariants := bindings.map (·.variant)`. -/
 def resolveBranch (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
     (ancestorsOf : Digest → List Digest) (bindings : List RefBinding)
-    (sel : Selector) (name : Name) : Option Variant :=
+    (sel : Selector) (name : Name) (extraRecalls : RecallSet := ⟨[]⟩) : Option Variant :=
   resolveBranchWithVariants env snap ts ancestorsOf (bindings.map (·.variant)) bindings sel name
+    extraRecalls
 
 /-- **Untrusted Writer Cannot Suppress Trusted Branch (With Raw Variants)
 (`untrusted_writer_cannot_suppress_trusted_branch_withVariants`):**
@@ -667,12 +677,12 @@ theorem untrusted_writer_cannot_suppress_trusted_branch_withVariants
       · suffices ∀ tiers,
             (∀ v ∈ untrustedVars, ∀ t ∈ tiers, v.satisfiesTier sel.requiredLocal t = false) →
             (∀ b ∈ untrusted, ∀ t ∈ tiers, b.variant.satisfiesTier sel.requiredLocal t = false) →
-            resolveBranchFromTiers sel.requiredLocal snap.recalls ancestorsOf
+            resolveBranchFromTiers sel.requiredLocal (Provenance.effectiveRecalls snap ⟨[]⟩) ancestorsOf
               ((trustedVars ++ untrustedVars).filter fun v =>
                 v.ns == refsNamespace && v.key == name.render)
               ((trusted ++ untrusted).filter fun b =>
                 b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render) tiers =
-            resolveBranchFromTiers sel.requiredLocal snap.recalls ancestorsOf
+            resolveBranchFromTiers sel.requiredLocal (Provenance.effectiveRecalls snap ⟨[]⟩) ancestorsOf
               (trustedVars.filter fun v =>
                 v.ns == refsNamespace && v.key == name.render)
               (trusted.filter fun b =>
@@ -736,12 +746,12 @@ theorem untrusted_writer_cannot_suppress_trusted_branch
       · rfl
       · suffices ∀ tiers, (∀ b ∈ untrusted, ∀ t ∈ tiers,
             b.variant.satisfiesTier sel.requiredLocal t = false) →
-            resolveBranchFromTiers sel.requiredLocal snap.recalls ancestorsOf
+            resolveBranchFromTiers sel.requiredLocal (Provenance.effectiveRecalls snap ⟨[]⟩) ancestorsOf
               (((trusted ++ untrusted).map (·.variant)).filter fun v =>
                 v.ns == refsNamespace && v.key == name.render)
               ((trusted ++ untrusted).filter fun b =>
                 b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render) tiers =
-            resolveBranchFromTiers sel.requiredLocal snap.recalls ancestorsOf
+            resolveBranchFromTiers sel.requiredLocal (Provenance.effectiveRecalls snap ⟨[]⟩) ancestorsOf
               ((trusted.map (·.variant)).filter fun v =>
                 v.ns == refsNamespace && v.key == name.render)
               (trusted.filter fun b =>
@@ -796,15 +806,22 @@ theorem resolveBranch_respects_recall_barrier
     (sel : Selector) (name : Name) (tier : Provenance.Tier) (rest : List Provenance.Tier)
     (hSort : Provenance.sortTiersDesc sel.tiers = tier :: rest)
     (hNoFallback : tier.allowFallbackOnRecall = false)
-    (hNoHeads : activeHeads ancestorsOf snap.recalls
-      ((bindings.filter fun b =>
+    (hNoHeads :
+      let tierBindings := (bindings.filter fun b =>
         b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
-        fun b => b.variant.satisfiesTier sel.requiredLocal tier) = [])
+        fun b => b.variant.satisfiesTier sel.requiredLocal tier
+      let tierTombs := Provenance.activeTierTombstones sel.requiredLocal snap.recalls tier
+        ((bindings.map RefBinding.variant).filter fun v => v.ns == refsNamespace && v.key == name.render)
+      activeHeads ancestorsOf snap.recalls
+        (tierBindings.filter fun b =>
+          !(tierTombs.any fun tomb => Multimap.Retention.tombstoneSupersedes tomb b.variant)) = [])
     (hHadRec : ((bindings.filter fun b =>
         b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
         fun b => b.variant.satisfiesTier sel.requiredLocal tier).any
         (fun b => match b.op with | .advance _ _ => isRecalled snap.recalls b.variant | .delete _ => false) = true) :
     resolveBranch env snap ts ancestorsOf bindings sel name = none := by
+  have hEff : Provenance.effectiveRecalls snap ⟨[]⟩ = snap.recalls := by
+    cases h : snap.recalls; simp [Provenance.effectiveRecalls, h]
   unfold resolveBranch resolveBranchWithVariants
   split
   · rfl
@@ -812,42 +829,47 @@ theorem resolveBranch_respects_recall_barrier
     · rfl
     · split
       · rfl
-      · rw [hSort]
+      · rw [hSort, hEff]
         unfold resolveBranchFromTiers
+        dsimp only at hNoHeads
         simp only [Provenance.selectTiered, Provenance.classifyEmptyTier,
           hNoHeads, List.filter_nil, List.map_nil, Provenance.pickBestVariant, hHadRec, Bool.true_or, ↓reduceIte]
-        cases hBlk : (((bindings.filter fun b =>
-            b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
-            fun b => b.variant.satisfiesTier sel.requiredLocal tier).any
-            (fun b => match b.op with
-              | .delete _ => !isRecalled snap.recalls b.variant && b.variant.kind == .live
-              | .advance _ _ => false) ||
-          !(Provenance.activeTierTombstones sel.requiredLocal snap.recalls tier
-              ((bindings.map RefBinding.variant).filter fun v =>
-                v.ns == refsNamespace && v.key == name.render)).isEmpty) <;>
-          simp [hNoFallback]
+        split <;> (split at * <;> simp_all)
 
 /-- **Branch Deletion Blocks Lower-Tier Fallback (`resolveBranch_delete_blocks_lower_tier_fallback`):**
 When the highest-priority tier `tier` has an admitted non-recalled `.delete`
-binding that cleared all of its active heads (`activeHeads ... = []`),
-`resolveBranch` fails closed (`none`) and NEVER falls back to lower-priority
-tiers — even when `tier.allowFallbackOnMiss = true` and `tier.allowFallbackOnRecall = true`! -/
+binding (not superseded by a newer tombstone) that cleared all of its active
+heads (`activeHeads ... = []`), `resolveBranch` fails closed (`none`) and NEVER
+falls back to lower-priority tiers — even when `tier.allowFallbackOnMiss = true`
+and `tier.allowFallbackOnRecall = true`! -/
 theorem resolveBranch_delete_blocks_lower_tier_fallback
     (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
     (ancestorsOf : Digest → List Digest) (bindings : List RefBinding)
     (sel : Selector) (name : Name) (tier : Provenance.Tier) (rest : List Provenance.Tier)
     (hSort : Provenance.sortTiersDesc sel.tiers = tier :: rest)
-    (hNoHeads : activeHeads ancestorsOf snap.recalls
-      ((bindings.filter fun b =>
+    (hNoHeads :
+      let tierBindings := (bindings.filter fun b =>
         b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
-        fun b => b.variant.satisfiesTier sel.requiredLocal tier) = [])
-    (hHadDel : ((bindings.filter fun b =>
+        fun b => b.variant.satisfiesTier sel.requiredLocal tier
+      let tierTombs := Provenance.activeTierTombstones sel.requiredLocal snap.recalls tier
+        ((bindings.map RefBinding.variant).filter fun v => v.ns == refsNamespace && v.key == name.render)
+      activeHeads ancestorsOf snap.recalls
+        (tierBindings.filter fun b =>
+          !(tierTombs.any fun tomb => Multimap.Retention.tombstoneSupersedes tomb b.variant)) = [])
+    (hHadDel :
+      let tierBindings := (bindings.filter fun b =>
         b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
-        fun b => b.variant.satisfiesTier sel.requiredLocal tier).any
+        fun b => b.variant.satisfiesTier sel.requiredLocal tier
+      let tierTombs := Provenance.activeTierTombstones sel.requiredLocal snap.recalls tier
+        ((bindings.map RefBinding.variant).filter fun v => v.ns == refsNamespace && v.key == name.render)
+      (tierBindings.filter fun b =>
+        !(tierTombs.any fun tomb => Multimap.Retention.tombstoneSupersedes tomb b.variant)).any
         (fun b => match b.op with
           | .delete _ => !isRecalled snap.recalls b.variant && b.variant.kind == .live
           | .advance _ _ => false) = true) :
     resolveBranch env snap ts ancestorsOf bindings sel name = none := by
+  have hEff : Provenance.effectiveRecalls snap ⟨[]⟩ = snap.recalls := by
+    cases h : snap.recalls; simp [Provenance.effectiveRecalls, h]
   unfold resolveBranch resolveBranchWithVariants
   split
   · rfl
@@ -855,17 +877,18 @@ theorem resolveBranch_delete_blocks_lower_tier_fallback
     · rfl
     · split
       · rfl
-      · rw [hSort]
+      · rw [hSort, hEff]
         unfold resolveBranchFromTiers
         apply Provenance.selectTiered_blocked
-        simp only [Provenance.activeTierTombstones, Provenance.classifyEmptyTier,
+        dsimp only at hNoHeads hHadDel
+        simp only [Provenance.classifyEmptyTier,
           hNoHeads, List.filter_nil, List.map_nil, Provenance.pickBestVariant, hHadDel, Bool.true_or, ↓reduceIte]
 
 /-- **First-Class `EntryKind.tombstone` Suppresses Older Branch Heads & Blocks
 Lower-Tier Fallback (`resolveBranchWithVariants_tombstone_blocks_fallback`):**
 When the highest-priority tier `tier` contains a raw non-recalled `.tombstone`
 variant `tomb ∈ allVariants` (even with `metadata = []` and no `RefOp`!) that
-beats every active head in `tier` under `Provenance.variantBetter`,
+beats every surviving active head in `tier` under `Provenance.variantBetter`,
 `resolveBranchWithVariants` fails closed (`none`) — suppressing older live heads
 AND refusing to fall back to any lower tier in `rest`! -/
 theorem resolveBranchWithVariants_tombstone_blocks_fallback
@@ -880,12 +903,19 @@ theorem resolveBranchWithVariants_tombstone_blocks_fallback
     (hTombTier : tomb.satisfiesTier sel.requiredLocal tier = true)
     (hTombKind : tomb.kind = .tombstone)
     (hTombNotRec : isRecalled snap.recalls tomb = false)
-    (hBeatsAll : ∀ h ∈ activeHeads ancestorsOf snap.recalls
-      ((bindings.filter fun b =>
+    (hBeatsAll :
+      let tierBindings := (bindings.filter fun b =>
         b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
-        fun b => b.variant.satisfiesTier sel.requiredLocal tier),
-      Provenance.variantBetter tomb h.variant = true) :
+        fun b => b.variant.satisfiesTier sel.requiredLocal tier
+      let tierTombs := Provenance.activeTierTombstones sel.requiredLocal snap.recalls tier
+        (allVariants.filter fun v => v.ns == refsNamespace && v.key == name.render)
+      ∀ h ∈ activeHeads ancestorsOf snap.recalls
+        (tierBindings.filter fun b =>
+          !(tierTombs.any fun t => Multimap.Retention.tombstoneSupersedes t b.variant)),
+        Provenance.variantBetter tomb h.variant = true) :
     resolveBranchWithVariants env snap ts ancestorsOf allVariants bindings sel name = none := by
+  have hEff : Provenance.effectiveRecalls snap ⟨[]⟩ = snap.recalls := by
+    cases h : snap.recalls; simp [Provenance.effectiveRecalls, h]
   unfold resolveBranchWithVariants
   split
   · rfl
@@ -893,48 +923,40 @@ theorem resolveBranchWithVariants_tombstone_blocks_fallback
     · rfl
     · split
       · rfl
-      · rw [hSort]
+      · rw [hSort, hEff]
         unfold resolveBranchFromTiers
         apply Provenance.selectTiered_blocked
-        simp only [Provenance.activeTierTombstones, Provenance.classifyEmptyTier]
-        have hTombIn : tomb ∈ (((allVariants.filter fun v =>
-            v.ns == refsNamespace && v.key == name.render).filter
-            fun v => v.satisfiesTier sel.requiredLocal tier).filter
-            fun v => v.kind == .tombstone && !isRecalled snap.recalls v) :=
+        dsimp only at hBeatsAll
+        let keyVars := allVariants.filter fun v => v.ns == refsNamespace && v.key == name.render
+        let tierTombs := Provenance.activeTierTombstones sel.requiredLocal snap.recalls tier keyVars
+        let tierBindings := (bindings.filter fun b =>
+          b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+          fun b => b.variant.satisfiesTier sel.requiredLocal tier
+        let liveBindings := tierBindings.filter fun b =>
+          !(tierTombs.any fun t => Multimap.Retention.tombstoneSupersedes t b.variant)
+        have hTombIn : tomb ∈ tierTombs :=
           List.mem_filter.mpr ⟨List.mem_filter.mpr
             ⟨List.mem_filter.mpr ⟨hTombMem, by simp [hTombNs, hTombKey]⟩, hTombTier⟩,
             by simp [hTombKind, hTombNotRec]⟩
-        have hHeadsNil : ((activeHeads ancestorsOf snap.recalls
-            ((bindings.filter fun b =>
-              b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
-              fun b => b.variant.satisfiesTier sel.requiredLocal tier)).filter fun h =>
-            !((((allVariants.filter fun v =>
-                v.ns == refsNamespace && v.key == name.render).filter
-                fun v => v.satisfiesTier sel.requiredLocal tier).filter
-                fun v => v.kind == .tombstone && !isRecalled snap.recalls v).any
-                fun t => Provenance.variantBetter t h.variant)) = [] := by
+        have hHeadsNil : ((activeHeads ancestorsOf snap.recalls liveBindings).filter fun h =>
+            !(tierTombs.any fun t => Provenance.variantBetter t h.variant)) = [] := by
           rw [List.filter_eq_nil_iff]
           intro h hh
-          have hAny : ((((allVariants.filter fun v =>
-              v.ns == refsNamespace && v.key == name.render).filter
-              fun v => v.satisfiesTier sel.requiredLocal tier).filter
-              fun v => v.kind == .tombstone && !isRecalled snap.recalls v).any
-              fun t => Provenance.variantBetter t h.variant) = true :=
+          have hAny : (tierTombs.any fun t => Provenance.variantBetter t h.variant) = true :=
             List.any_eq_true.mpr ⟨tomb, hTombIn, hBeatsAll h hh⟩
           rw [hAny]
           decide
-        have hNonEmp : ((((allVariants.filter fun v =>
-            v.ns == refsNamespace && v.key == name.render).filter
-            fun v => v.satisfiesTier sel.requiredLocal tier).filter
-            fun v => v.kind == .tombstone && !isRecalled snap.recalls v).isEmpty) = false := by
-          cases hF : (((allVariants.filter fun v =>
-              v.ns == refsNamespace && v.key == name.render).filter
-              fun v => v.satisfiesTier sel.requiredLocal tier).filter
-              fun v => v.kind == .tombstone && !isRecalled snap.recalls v) with
+        have hNonEmp : tierTombs.isEmpty = false := by
+          cases hF : tierTombs with
           | nil => rw [hF] at hTombIn; cases hTombIn
           | cons _ _ => rfl
+        change (match Provenance.pickBestVariant
+            (((activeHeads ancestorsOf snap.recalls liveBindings).filter fun h =>
+              !(tierTombs.any fun t => Provenance.variantBetter t h.variant)).map (·.variant)) with
+          | some w => Provenance.TierOutcome.selected w
+          | none => Provenance.classifyEmptyTier (_ || !tierTombs.isEmpty) _) = .blocked
         simp only [hHeadsNil, List.map_nil, Provenance.pickBestVariant, hNonEmp, Bool.not_false,
-          Bool.or_true, ↓reduceIte]
+          Bool.or_true, Provenance.classifyEmptyTier, ↓reduceIte]
 
 /-- Corollary of `resolveBranchWithVariants_tombstone_blocks_fallback` for `resolveBranch`. -/
 theorem resolveBranch_tombstone_blocks_fallback
@@ -949,16 +971,170 @@ theorem resolveBranch_tombstone_blocks_fallback
     (hTombTier : tomb.variant.satisfiesTier sel.requiredLocal tier = true)
     (hTombKind : tomb.variant.kind = .tombstone)
     (hTombNotRec : isRecalled snap.recalls tomb.variant = false)
-    (hBeatsAll : ∀ h ∈ activeHeads ancestorsOf snap.recalls
-      ((bindings.filter fun b =>
+    (hBeatsAll :
+      let tierBindings := (bindings.filter fun b =>
         b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
-        fun b => b.variant.satisfiesTier sel.requiredLocal tier),
-      Provenance.variantBetter tomb.variant h.variant = true) :
+        fun b => b.variant.satisfiesTier sel.requiredLocal tier
+      let tierTombs := Provenance.activeTierTombstones sel.requiredLocal snap.recalls tier
+        ((bindings.map RefBinding.variant).filter fun v => v.ns == refsNamespace && v.key == name.render)
+      ∀ h ∈ activeHeads ancestorsOf snap.recalls
+        (tierBindings.filter fun b =>
+          !(tierTombs.any fun t => Multimap.Retention.tombstoneSupersedes t b.variant)),
+        Provenance.variantBetter tomb.variant h.variant = true) :
     resolveBranch env snap ts ancestorsOf bindings sel name = none :=
   resolveBranchWithVariants_tombstone_blocks_fallback env snap ts ancestorsOf
     (bindings.map RefBinding.variant) bindings sel name tier rest hSort
     (List.mem_map.mpr ⟨tomb, hTombMem, rfl⟩) hTombNs hTombKey hTombTier hTombKind
     hTombNotRec hBeatsAll
+
+/-- **Post-Tombstone Branch Re-Creation at an Ancestor Survives
+(`post_tombstone_recreate_at_ancestor_survives`):**
+When a tier tombstone `tomb ∈ allVariants` supersedes earlier branch bindings
+`preTomb` (including descendants `cNew` of `cAnc` and earlier `.delete [cAnc]`
+ops), filtering `tierBindings` by `tombstoneSupersedes` BEFORE `activeHeads`
+ensures that re-creating the branch at ancestor `cAnc` via `bRecreate` resolves
+to `some bRecreate.variant` rather than being suppressed by pre-tombstone DAG
+descendants or pre-tombstone deletes! -/
+theorem post_tombstone_recreate_at_ancestor_survives
+    (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
+    (ancestorsOf : Digest → List Digest)
+    (sel : Selector) (name : Name) (tier : Provenance.Tier) (rest : List Provenance.Tier)
+    (extraRecalls : RecallSet := ⟨[]⟩)
+    {tomb : Variant} {bRecreate : RefBinding} {preTomb : List RefBinding}
+    {cAnc : Digest} {parents : List Digest}
+    (hValid : name.valid = true)
+    (hSpace : name.space = .heads ∨ name.space = .jobs)
+    (hPol : Provenance.freshnessPolicyAllowed env.minFreshness sel.freshness = true)
+    (hFresh : Provenance.checkFreshness env.sigScheme env.snapshotKeys env.tsKeys
+      env.catalogId env.domain sel.freshness sel.localFloorSeq env.now snap ts = true)
+    (hSort : Provenance.sortTiersDesc sel.tiers = tier :: rest)
+    (hTombNs : tomb.ns = refsNamespace) (hTombKey : tomb.key = name.render)
+    (hTombTier : tomb.satisfiesTier sel.requiredLocal tier = true)
+    (hTombKind : tomb.kind = .tombstone)
+    (hTombNotRec : isRecalled (Provenance.effectiveRecalls snap extraRecalls) tomb = false)
+    (hPreSup : ∀ b ∈ preTomb, Multimap.Retention.tombstoneSupersedes tomb b.variant = true)
+    (hRecName : bRecreate.name = name)
+    (hRecNs : bRecreate.variant.ns = refsNamespace)
+    (hRecKey : bRecreate.variant.key = name.render)
+    (hRecTier : bRecreate.variant.satisfiesTier sel.requiredLocal tier = true)
+    (hRecKind : bRecreate.variant.kind = .live)
+    (hRecOp : bRecreate.op = .advance cAnc parents)
+    (hRecNotRec : isRecalled (Provenance.effectiveRecalls snap extraRecalls) bRecreate.variant = false)
+    (hRecNotSup : Multimap.Retention.tombstoneSupersedes tomb bRecreate.variant = false)
+    (hRecBeatsTomb : Provenance.variantBetter tomb bRecreate.variant = false) :
+    resolveBranchWithVariants env snap ts ancestorsOf
+      (tomb :: bRecreate.variant :: preTomb.map RefBinding.variant)
+      (bRecreate :: preTomb) sel name extraRecalls = some bRecreate.variant := by
+  have hSpaceB : (name.space == .heads || name.space == .jobs) = true := by
+    rcases hSpace with h | h <;> simp [h]
+  unfold resolveBranchWithVariants
+  simp only [hValid, hSpaceB, hPol, hFresh, Bool.not_true, Bool.false_or, Bool.false_eq_true,
+    ↓reduceIte, hSort]
+  unfold resolveBranchFromTiers
+  apply Provenance.selectTiered_selected
+  let effRec := Provenance.effectiveRecalls snap extraRecalls
+  let keyVars := (tomb :: bRecreate.variant :: preTomb.map RefBinding.variant).filter fun v =>
+    v.ns == refsNamespace && v.key == name.render
+  let tierTombs := Provenance.activeTierTombstones sel.requiredLocal effRec tier keyVars
+  have hTombIn : tomb ∈ tierTombs :=
+    List.mem_filter.mpr ⟨List.mem_filter.mpr
+      ⟨List.mem_filter.mpr ⟨List.mem_cons_self, by simp [hTombNs, hTombKey]⟩, hTombTier⟩,
+      by simp [effRec, hTombKind, hTombNotRec]⟩
+  have hOnlyTomb : ∀ t ∈ tierTombs, t = tomb := by
+    intro t ht
+    have ht1 := List.mem_filter.mp ht
+    have ht2 := List.mem_filter.mp ht1.1
+    have ht3 := List.mem_filter.mp ht2.1
+    have htKind : t.kind = .tombstone :=
+      beq_iff_eq.mp ((Bool.and_eq_true _ _).mp ht1.2).1
+    rcases List.mem_cons.mp ht3.1 with rfl | hRest
+    · rfl
+    · rcases List.mem_cons.mp hRest with rfl | hInPre
+      · rw [hRecKind] at htKind; cases htKind
+      · obtain ⟨b, hbIn, rfl⟩ := List.mem_map.mp hInPre
+        have hSup := hPreSup b hbIn
+        unfold Multimap.Retention.tombstoneSupersedes at hSup
+        simp [htKind] at hSup
+  have hPreFiltered :
+      (((preTomb.filter fun b =>
+          b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+          fun b => b.variant.satisfiesTier sel.requiredLocal tier).filter fun b =>
+          !(tierTombs.any fun t => Multimap.Retention.tombstoneSupersedes t b.variant)) = [] := by
+    rw [List.filter_eq_nil_iff]
+    intro b hb
+    have hbPre : b ∈ preTomb := (List.mem_filter.mp (List.mem_filter.mp hb).1).1
+    have hAny : (tierTombs.any fun t => Multimap.Retention.tombstoneSupersedes t b.variant) = true :=
+      List.any_eq_true.mpr ⟨tomb, hTombIn, hPreSup b hbPre⟩
+    simp [hAny]
+  have hRecNotSupAll : (tierTombs.any fun t => Multimap.Retention.tombstoneSupersedes t bRecreate.variant) = false := by
+    rw [List.any_eq_false]
+    intro t ht
+    rw [hOnlyTomb t ht, hRecNotSup]
+    decide
+  have hRecNotBeatenAll : (tierTombs.any fun t => Provenance.variantBetter t bRecreate.variant) = false := by
+    rw [List.any_eq_false]
+    intro t ht
+    rw [hOnlyTomb t ht, hRecBeatsTomb]
+    decide
+  have hLiveEq :
+      ((((bRecreate :: preTomb).filter fun b =>
+          b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+          fun b => b.variant.satisfiesTier sel.requiredLocal tier).filter fun b =>
+          !(tierTombs.any fun t => Multimap.Retention.tombstoneSupersedes t b.variant)) = [bRecreate] := by
+    simp only [List.filter_cons, hRecName, hRecNs, hRecKey, hRecTier, beq_self_eq_true,
+      Bool.and_self, ↓reduceIte, hRecNotSupAll, Bool.not_false, hPreFiltered]
+  have hHeadsEq :
+      ((activeHeads ancestorsOf effRec [bRecreate]).filter fun h =>
+        !(tierTombs.any fun t => Provenance.variantBetter t h.variant)) = [bRecreate] := by
+    simp [activeHeads, isSupersededByDelete, isStrictAncestorOfAdmitted, dedupActiveHeads,
+      effRec, hRecNotRec, hRecKind, hRecOp, hRecNotBeatenAll]
+  change (match Provenance.pickBestVariant
+      (((activeHeads ancestorsOf effRec
+        ((((bRecreate :: preTomb).filter fun b =>
+          b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+          fun b => b.variant.satisfiesTier sel.requiredLocal tier).filter fun b =>
+          !(tierTombs.any fun t => Multimap.Retention.tombstoneSupersedes t b.variant))).filter fun h =>
+        !(tierTombs.any fun t => Provenance.variantBetter t h.variant)).map (·.variant)) with
+    | some w => Provenance.TierOutcome.selected w
+    | none => _) = .selected bRecreate.variant
+  rw [hLiveEq, hHeadsEq]
+  rfl
+
+/-- **Immediate Uncompacted Recall Enforcement (Branches):**
+No variant recalled in `extraRecalls` can ever be returned by
+`resolveBranchWithVariants` — even before compaction folds `extraRecalls` into
+`snap.recalls`. -/
+theorem resolveBranchWithVariants_hides_extraRecalls
+    (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
+    (ancestorsOf : Digest → List Digest) (allVariants : List Variant)
+    (bindings : List RefBinding) (sel : Selector) (name : Name)
+    (extraRecalls : RecallSet) {v : Variant}
+    (hRec : isRecalled extraRecalls v = true) :
+    resolveBranchWithVariants env snap ts ancestorsOf allVariants bindings sel name extraRecalls ≠ some v := by
+  intro hSome
+  unfold resolveBranchWithVariants at hSome
+  split at hSome; · cases hSome
+  split at hSome; · cases hSome
+  split at hSome; · cases hSome
+  unfold resolveBranchFromTiers at hSome
+  obtain ⟨tier, _, hEval⟩ := Provenance.selectTiered_some hSome
+  dsimp only at hEval
+  cases hPick : Provenance.pickBestVariant _ with
+  | none =>
+    rw [hPick] at hEval
+    exact Provenance.classifyEmptyTier_ne_selected _ _ _ hEval
+  | some w =>
+    rw [hPick] at hEval
+    cases hEval
+    have hwMem := Provenance.pickBestVariant_mem hPick
+    obtain ⟨b, hbHead, rfl⟩ := List.mem_map.mp hwMem
+    have hbActive := (List.mem_filter.mp hbHead).1
+    unfold activeHeads at hbActive
+    have hbFilt := (List.mem_filter.mp (mem_dedupActiveHeads_subset hbActive)).1
+    have hbNotRec := (List.mem_filter.mp hbFilt).2
+    simp only [Bool.and_eq_true, Bool.not_eq_true', Provenance.isRecalled_effectiveRecalls_iff,
+      hRec, Bool.or_true] at hbNotRec
+    cases hbNotRec.1
 
 /-- Earliest-wins ordering for immutable tag bindings: smaller `attestedAt`,
 breaking ties by lexicographically smaller `variantId.bytes`. -/
@@ -1181,10 +1357,11 @@ private def resolveTagFromTiers (requiredLocal : List Provenance.ScopedLabel) (r
 /-- Authoritative first-wins tag resolution (`name.space = .tags`) over
 `ns = "refs"` with unfiltered `allVariants` so raw `EntryKind.tombstone` WAL
 entries (with `metadata = []`, needing no dummy `RefOp`) and scrubbed recalled
-variants suppress beaten tags and block lower-tier fallback natively per tier. -/
+variants suppress beaten tags and block lower-tier fallback natively per tier,
+enforcing both compacted `snap.recalls` and immediate uncompacted `extraRecalls`. -/
 def resolveTagWithVariants (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
     (allVariants : List Variant) (bindings : List RefBinding)
-    (sel : Selector) (name : Name) : Option Variant :=
+    (sel : Selector) (name : Name) (extraRecalls : RecallSet := ⟨[]⟩) : Option Variant :=
   if name.space != .tags || !name.valid then none
   else if !Provenance.freshnessPolicyAllowed env.minFreshness sel.freshness then none
   else if !Provenance.checkFreshness env.sigScheme env.snapshotKeys env.tsKeys
@@ -1198,16 +1375,16 @@ def resolveTagWithVariants (env : RouterEnv) (snap : Snapshot) (ts : Option Time
         | .advance _ _ => some b.variant
         | .delete _ => none
       else none
-    resolveTagFromTiers sel.requiredLocal snap.recalls keyVars candidates
-      (Provenance.sortTiersDesc sel.tiers)
+    resolveTagFromTiers sel.requiredLocal (Provenance.effectiveRecalls snap extraRecalls)
+      keyVars candidates (Provenance.sortTiersDesc sel.tiers)
 
 /-- Authoritative first-wins tag resolution (`name.space = .tags`) over
 `ns = "refs"`. Delegates to `resolveTagWithVariants` with
 `allVariants := bindings.map (·.variant)`. -/
 def resolveTag (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
-    (bindings : List RefBinding) (sel : Selector) (name : Name) :
-    Option Variant :=
-  resolveTagWithVariants env snap ts (bindings.map (·.variant)) bindings sel name
+    (bindings : List RefBinding) (sel : Selector) (name : Name)
+    (extraRecalls : RecallSet := ⟨[]⟩) : Option Variant :=
+  resolveTagWithVariants env snap ts (bindings.map (·.variant)) bindings sel name extraRecalls
 
 /-- **Untrusted Writer Cannot Suppress Trusted Tag (With Raw Variants)
 (`untrusted_writer_cannot_suppress_trusted_tag_withVariants`):**
@@ -1243,11 +1420,11 @@ theorem untrusted_writer_cannot_suppress_trusted_tag_withVariants
         suffices ∀ tiers,
             (∀ v ∈ untrustedVars, ∀ t ∈ tiers, v.satisfiesTier sel.requiredLocal t = false) →
             (∀ b ∈ untrusted, ∀ t ∈ tiers, b.variant.satisfiesTier sel.requiredLocal t = false) →
-            resolveTagFromTiers sel.requiredLocal snap.recalls
+            resolveTagFromTiers sel.requiredLocal (Provenance.effectiveRecalls snap ⟨[]⟩)
               ((trustedVars ++ untrustedVars).filter fun v =>
                 v.ns == refsNamespace && v.key == name.render)
               ((trusted ++ untrusted).filterMap extract) tiers =
-            resolveTagFromTiers sel.requiredLocal snap.recalls
+            resolveTagFromTiers sel.requiredLocal (Provenance.effectiveRecalls snap ⟨[]⟩)
               (trustedVars.filter fun v =>
                 v.ns == refsNamespace && v.key == name.render)
               (trusted.filterMap extract) tiers by
@@ -1320,6 +1497,8 @@ theorem resolveTagWithVariants_tombstone_blocks_fallback
       isRecalled snap.recalls b.variant = false →
       Provenance.variantBetter tomb b.variant = true) :
     resolveTagWithVariants env snap ts allVariants bindings sel name = none := by
+  have hEff : Provenance.effectiveRecalls snap ⟨[]⟩ = snap.recalls := by
+    cases h : snap.recalls; simp [Provenance.effectiveRecalls, h]
   unfold resolveTagWithVariants
   split
   · rfl
@@ -1327,7 +1506,7 @@ theorem resolveTagWithVariants_tombstone_blocks_fallback
     · rfl
     · split
       · rfl
-      · rw [hSort]
+      · rw [hSort, hEff]
         unfold resolveTagFromTiers
         apply Provenance.selectTiered_blocked
         simp only [Provenance.activeTierTombstones, Provenance.classifyEmptyTier]
@@ -1398,5 +1577,35 @@ theorem resolveTag_tombstone_blocks_fallback
     (bindings.map RefBinding.variant) bindings sel name tier rest hSort
     (List.mem_map.mpr ⟨tomb, hTombMem, rfl⟩) hTombNs hTombKey hTombTier hTombKind
     hTombNotRec hBeatsAll
+
+/-- **Immediate Uncompacted Recall Enforcement (Tags):**
+No variant recalled in `extraRecalls` can ever be returned by
+`resolveTagWithVariants` — even before compaction folds `extraRecalls` into
+`snap.recalls`. -/
+theorem resolveTagWithVariants_hides_extraRecalls
+    (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
+    (allVariants : List Variant) (bindings : List RefBinding)
+    (sel : Selector) (name : Name) (extraRecalls : RecallSet) {v : Variant}
+    (hRec : isRecalled extraRecalls v = true) :
+    resolveTagWithVariants env snap ts allVariants bindings sel name extraRecalls ≠ some v := by
+  intro hSome
+  unfold resolveTagWithVariants at hSome
+  split at hSome; · cases hSome
+  split at hSome; · cases hSome
+  split at hSome; · cases hSome
+  unfold resolveTagFromTiers at hSome
+  obtain ⟨tier, _, hEval⟩ := Provenance.selectTiered_some hSome
+  dsimp only at hEval
+  cases hPick : pickEarliestVariant _ with
+  | none =>
+    rw [hPick] at hEval
+    exact Provenance.classifyEmptyTier_ne_selected _ _ _ hEval
+  | some w =>
+    rw [hPick] at hEval
+    cases hEval
+    have hwMem := pickEarliestVariant_mem hPick
+    have hwNotRec := (List.mem_filter.mp (List.mem_filter.mp hwMem).1).2
+    simp only [Bool.not_eq_true', Provenance.isRecalled_effectiveRecalls_iff, hRec, Bool.or_true] at hwNotRec
+    cases hwNotRec
 
 end Terrane.Refs

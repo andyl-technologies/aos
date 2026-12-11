@@ -17,10 +17,12 @@ ALL three recall target classes (`.contentDigest`, `.unsignedPayload`,
 1. **Source existence, cryptographic binding & zero recall laundering
    (`promote_blocks_recalled_content`, `promote_blocks_recalled_unsigned_payload`,
    `promote_blocks_recalled_token`):**
-   `req.srcVariant` MUST actually exist in a live accepted manifest or stored
-   WAL of `req.srcDomain`, MUST cryptographically match `req.srcEntry` under
-   `req.srcDomain` (`unsignedPayloadHash` and `variantId`), and MUST NOT be
-   recalled in EITHER `effectiveRecalls s req.srcDomain` OR `effectiveRecalls s req.dstDomain`!
+   `req.srcVariant` MUST actually exist in the authoritative live view of
+   `req.srcDomain` (the latest accepted manifest at `s.latestSeq req.srcDomain`
+   or an uncompacted valid WAL satisfying `uncompactedValidWal`), MUST
+   cryptographically match `req.srcEntry` under `req.srcDomain` (`unsignedPayloadHash`
+   and `variantId`), and MUST NOT be recalled in EITHER
+   `effectiveRecalls s req.srcDomain` OR `effectiveRecalls s req.dstDomain`!
 2. **Complete payload closure copy before publication (`promote_preserves_public_closed`):**
    `req.closureRoots` MUST cover every object reachable from BOTH
    `variantObjects req.srcVariant` AND `variantObjects dstVar`, and every

@@ -1,0 +1,67 @@
+{
+  "name": "heads/main",
+  "ancestors": [
+    {
+      "commit": "blake3:2222222222222222222222222222222222222222222222222222222222222222",
+      "ancestors": [
+        "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+      ]
+    }
+  ],
+  "ops": [
+    {
+      "kind": "advance",
+      "target": "blake3:2222222222222222222222222222222222222222222222222222222222222222",
+      "supersedes": [
+        "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+      ],
+      "attestedAt": 100,
+      "variantId": "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "labels": [
+        { "key": "builder", "value": "official" }
+      ]
+    },
+    {
+      "kind": "delete",
+      "supersedes": [
+        "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+        "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+      ],
+      "attestedAt": 150,
+      "variantId": "blake3:a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+      "labels": [
+        { "key": "builder", "value": "official" }
+      ]
+    },
+    {
+      "kind": "advance",
+      "target": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+      "supersedes": [],
+      "attestedAt": 300,
+      "variantId": "blake3:b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3",
+      "labels": [
+        { "key": "builder", "value": "official" }
+      ]
+    }
+  ],
+  "rawTombstones": [
+    {
+      "attestedAt": 200,
+      "variantId": "blake3:c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4",
+      "labels": [
+        { "key": "builder", "value": "official" }
+      ]
+    }
+  ],
+  "tiers": [
+    {
+      "name": "official",
+      "priority": 10,
+      "requiredLabels": [
+        { "key": "builder", "value": "official" }
+      ],
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false
+    }
+  ]
+}

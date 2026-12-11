@@ -125,10 +125,6 @@ def secondaryKeyBytes (k v : Bytes) (rk : RecordKey) : Bytes :=
 def payloadPrefix (contentId : Digest) : Bytes :=
   ascii "objects/" ++ hexEncode contentId.bytes ++ [0x2F]
 
-/-- Encodes a `pack-dir/<hex(objectId)>` lookup key. -/
-def packDirKey (objectId : Digest) : Bytes :=
-  ascii "pack-dir/" ++ hexEncode objectId.bytes
-
 /-! ## Order-Preserving `0x00`-Delimited Key Encoding Theorems -/
 
 private theorem bytes_lt_irrefl (a : Bytes) : ¬ (a < a) :=
@@ -3911,32 +3907,32 @@ theorem prefixScan_normalize_eq (rs : List Record) (ns keyPrefix : Bytes) :
 
 /-! ## Canonical `pack-dir` Prolly Tree, Shard Layout, & `packDirRoot`
 
-Defines the exact canonical storage format for `<domain>/pack-dir/<nodeId64>.cbor`
-objects and `Manifest.packDirRoot`:
+Defines the exact canonical storage format for `<domain>/catalog/pack-dir/<nodeId64>.cbor`
+objects (`Format.Keys.CatalogKey.packDir`) and `Manifest.packDirRoot`:
 
 1. A canonical `PackDir` table (`List (Digest × PackDirEntry)`) is sorted
    strictly ascending by `objId.bytes` (guaranteeing no duplicate object IDs).
 2. `prollyPackDirShards` cuts a canonical `PackDir` into content-defined Prolly
    leaf shards via `Prolly.cut multimapProfile.limit` keyed on `objId.bytes`.
 3. Each leaf shard encodes canonically via `packDirShardLayout` (`Exact`), and
-   its object ID (`<domain>/pack-dir/<shardId64>.cbor`) is
+   its object ID (`<domain>/catalog/pack-dir/<shardId64>.cbor`) is
    `packDirShardDigest rows = BLAKE3("terrane-pack-dir-shard-v1\0" ++ encode rows)`.
 4. `packDirTreeRoot` commits to the ordered shard metadata directory
    `List PackDirShardMeta` via
    `BLAKE3("terrane-pack-dir-root-v1\0" ++ packDirIndexLayout.encode metas)`,
-   stored under `<domain>/pack-dir/<packDirRoot64>.cbor`.
+   stored under `<domain>/catalog/pack-dir/<packDirRoot64>.cbor`.
 5. `lookupPackDirShard` verifies both the root index digest against
    `manifest.packDirRoot` and the fetched leaf shard digest against
    `meta.shardId`, giving an exact verified `Digest → Option PackDirEntry` lookup
    (`lookupPackDir_exact`, `packDirRootWith_injective`).
 -/
 
-/-- Domain separation tag for `<domain>/pack-dir/<shardId64>.cbor` leaf shards. -/
+/-- Domain separation tag for `<domain>/catalog/pack-dir/<shardId64>.cbor` leaf shards. -/
 def packDirShardDomain : Bytes := ascii "terrane-pack-dir-shard-v1"
 
 theorem packDirShardDomain_no_zero : (0 : UInt8) ∉ packDirShardDomain := by decide
 
-/-- Domain separation tag for `<domain>/pack-dir/<packDirRoot64>.cbor` root index. -/
+/-- Domain separation tag for `<domain>/catalog/pack-dir/<packDirRoot64>.cbor` root index. -/
 def packDirRootDomain : Bytes := ascii "terrane-pack-dir-root-v1"
 
 theorem packDirRootDomain_no_zero : (0 : UInt8) ∉ packDirRootDomain := by decide
@@ -4082,7 +4078,7 @@ private theorem readCborItems_exact {α : Type} {f : Cbor.Value → Option α} {
     simp [hf v x hx, readCborItems_exact hf vs rest hRest]
 
 /-- Canonical CBOR `Format.Layout` for a `pack-dir` Prolly leaf shard
-(`<domain>/pack-dir/<shardId64>.cbor`): `[ [objId32B, packDirEntry], ... ]`. -/
+(`<domain>/catalog/pack-dir/<shardId64>.cbor`): `[ [objId32B, packDirEntry], ... ]`. -/
 def packDirShardLayout : Format.Layout PackDir where
   toValue rows := .array (rows.map packDirRowToValue)
   fromValue
@@ -4107,7 +4103,7 @@ def packDirShardPreimage (rows : PackDir) : Bytes :=
 def packDirShardDigestWith (h : Bytes → Bytes) (rows : PackDir) : Digest :=
   ⟨h (packDirShardPreimage rows)⟩
 
-/-- BLAKE3-256 digest of a `pack-dir` leaf shard (`<domain>/pack-dir/<shardId64>.cbor`). -/
+/-- BLAKE3-256 digest of a `pack-dir` leaf shard (`<domain>/catalog/pack-dir/<shardId64>.cbor`). -/
 def packDirShardDigest (rows : PackDir) : Digest :=
   packDirShardDigestWith Blake3.hash256 rows
 
@@ -4150,7 +4146,7 @@ private theorem packDirShardMetaFromValue_exact (v : Cbor.Value) (m : PackDirSha
   · cases h
 
 /-- Canonical CBOR `Format.Layout` for the `pack-dir` root index object
-(`<domain>/pack-dir/<packDirRoot64>.cbor`): an array of `PackDirShardMeta`
+(`<domain>/catalog/pack-dir/<packDirRoot64>.cbor`): an array of `PackDirShardMeta`
 entries in ascending `minObjId` order. -/
 def packDirIndexLayout : Format.Layout (List PackDirShardMeta) where
   toValue metas := .array (metas.map packDirShardMetaToValue)
@@ -4212,7 +4208,7 @@ def packDirTreeRoot (pd : PackDir) : Digest :=
   packDirTreeRootWith Blake3.hash256 pd
 
 /-- Verified object-to-pack lookup through a `pack-dir` root index and
-content-addressed `<domain>/pack-dir/<shardId64>.cbor` leaf shard store:
+content-addressed `<domain>/catalog/pack-dir/<shardId64>.cbor` leaf shard store:
 1. Authenticates `metas` against `expectedRoot` (`Manifest.packDirRoot`),
 2. Locates the shard whose `[minObjId, maxObjId]` range covers `objId`,
 3. Fetches the leaf shard, verifies `packDirShardDigest rows == meta.shardId`,

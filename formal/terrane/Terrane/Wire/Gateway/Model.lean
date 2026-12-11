@@ -904,8 +904,10 @@ def shelfHasWalGap (reader : Reader) (shelf : Shelf) (now : Nat)
 tier-admitted non-recalled variants for multi-head branches, earliest-wins tags,
 and job cursors), rejecting malformed `selectorBytes` with `400 invalid`,
 wiring `readThroughOnMiss` when the cached shelf is stale (`!cacheFresh`), and
-retrying once against `backing` with `reloadedAfterGap := true` ONLY when the
-cached shelf (`cacheFresh = true`) actually detected a WAL `.gapDetected`. -/
+retrying once against `backing` with `reloadedAfterGap := true` whenever
+`backing = some b` and the resolved shelf `shelf₁` detects a WAL `.gapDetected`
+(so both fresh cached shelves and freshly read-through backing shelves
+quarantine a persistently gapped writer instead of failing closed with 404). -/
 def serveCatalogGet (reader : Reader) (shelves : Domain → Shelf)
     (backing : Option (Domain → Shelf)) (now : Nat)
     (token : Authz.Token) (proof : Proof) (request : Request)
@@ -921,8 +923,7 @@ def serveCatalogGet (reader : Reader) (shelves : Domain → Shelf)
       match selectAllOnShelf reader shelf₁ now token proof request sel domain ns key false with
       | some vs => ⟨.ok, .catalogVariants (vs.map variantToVariantRow)⟩
       | none =>
-        if cached.catalog.cacheFresh &&
-            shelfHasWalGap reader cached now proof request domain then
+        if shelfHasWalGap reader shelf₁ now proof request domain then
           match backing with
           | none => absent
           | some b =>
@@ -935,8 +936,7 @@ def serveCatalogGet (reader : Reader) (shelves : Domain → Shelf)
       match selectOnShelf reader shelf₁ now token proof request sel domain ns key false with
       | some v => ⟨.ok, .catalogRow (variantToRow key v)⟩
       | none =>
-        if cached.catalog.cacheFresh &&
-            shelfHasWalGap reader cached now proof request domain then
+        if shelfHasWalGap reader shelf₁ now proof request domain then
           match backing with
           | none => absent
           | some b =>
@@ -976,7 +976,7 @@ def paginateScan (pairs : List (Bytes × Variant)) (limit : Nat) (after : Option
 /-- Handles a `GET /v1/<domain>/catalog/<ns>?prefix=...&n=...[&after=...]` scan
 via `Provenance.authorizedPrefixScan` with deterministic keyset pagination,
 `readThroughOnMiss` refresh, and `.gapDetected` retry (`reloadedAfterGap := true`)
-ONLY after detecting a genuine WAL gap on a cached shelf. -/
+whenever `backing = some b` and the resolved shelf `shelf₁` detects a WAL gap. -/
 def serveCatalogScan (reader : Reader) (shelves : Domain → Shelf)
     (backing : Option (Domain → Shelf)) (now : Nat)
     (token : Authz.Token) (proof : Proof) (request : Request)
@@ -991,8 +991,7 @@ def serveCatalogScan (reader : Reader) (shelves : Domain → Shelf)
     match scanOnShelf reader shelf₁ now token proof request sel domain ns pre false with
     | some pairs => paginateScan pairs limit after
     | none =>
-      if cached.catalog.cacheFresh &&
-          shelfHasWalGap reader cached now proof request domain then
+      if shelfHasWalGap reader shelf₁ now proof request domain then
         match backing with
         | none => absent
         | some b =>
@@ -1065,7 +1064,7 @@ def Reader.signFoundPack (reader : Reader) (domain : Domain) (pack : Digest)
 `token.root.claims`, refreshes stale cached shelves via `readThroughOnMiss`
 when `backing` is configured, and returns `(nextSeq, expectedPrevWalHash)` from
 `DomainCatalog.walNextExpected writer` (via `walWriterProjection`, leaking ZERO
-global manifest state or other writers' WALs!), or `409 conflict` when the
+global manifest state or other writers' WALs!), or `412 conflict` when the
 writer's WAL chain is gapped or corrupt. -/
 def serveWalHead (shelves : Domain → Shelf) (backing : Option (Domain → Shelf))
     (token : Authz.Token) (domain : Domain) (writer : Bytes) : Response :=
@@ -1326,15 +1325,27 @@ def serveGlobalRecall (config : Config) (now : Nat) (proof : Proof) (request : R
         (⟨.created, .none⟩, [.putGlobalRecall r])
       else (⟨.invalid, .none⟩, [])
 
+/-- Resolves cached domain shelves against an optional authoritative backing store
+via `readThroughOnMiss`, so write handlers (`servePackPut`, `serveWalAppend`,
+`serveWalPackPut`) never validate dedup, watermarks, delta packs, or closure
+checks against stale cached shelves (`cacheFresh = false`) when `backing` is
+configured. -/
+def resolveShelves (shelves : Domain → Shelf) (backing : Option (Domain → Shelf)) :
+    Domain → Shelf :=
+  match backing with
+  | none => shelves
+  | some b => fun d => readThroughOnMiss (shelves d) (b d)
+
 /-- Handles an accepted request. -/
 def serve (config : Config) (readable : List Domain) (shelves : Domain → Shelf)
     (backing : Option (Domain → Shelf)) (now : Nat)
     (token : Authz.Token) (proof : Proof) (request : Request) (route : Route) :
     Response × List Effect :=
+  let writeShelves := resolveShelves shelves backing
   match route with
-  | .packPut domain pack => servePackPut config shelves now request domain pack
-  | .walAppend domain writer => serveWalAppend config shelves now token proof request domain writer
-  | .walPackPut domain writer pack => serveWalPackPut config shelves now token request domain writer pack
+  | .packPut domain pack => servePackPut config writeShelves now request domain pack
+  | .walAppend domain writer => serveWalAppend config writeShelves now token proof request domain writer
+  | .walPackPut domain writer pack => serveWalPackPut config writeShelves now token request domain writer pack
   | .endorse domain => serveEndorse config now request domain
   | .recall domain => serveRecall config now proof request domain
   | .globalRecall => serveGlobalRecall config now proof request
