@@ -208,6 +208,19 @@ pub(super) fn auth_error_http(err: AuthCheckError) -> Response<Body> {
     }
 }
 
+/// Translates an [`AuthCheckError`] honoring [`SurfaceExposurePolicy::hide_existence`]:
+/// returns `404 Not Found` when existence hiding is enabled, otherwise delegates
+/// to [`auth_error_http`].
+pub(super) fn auth_error_http_for_policy(
+    err: AuthCheckError,
+    policy: &SurfaceExposurePolicy,
+) -> Response<Body> {
+    if policy.hide_existence {
+        return status_response(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec());
+    }
+    auth_error_http(err)
+}
+
 /// Splits raw `k=v&...` query parameters without URL decoding.
 pub(super) fn parse_query_params(raw_query: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();

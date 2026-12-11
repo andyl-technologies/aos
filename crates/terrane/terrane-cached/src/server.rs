@@ -208,11 +208,36 @@ pub async fn serve_connection_for_uids(
         };
 
         let (resp, fd_to_send): (CacheResponse, Option<OwnedFd>) = match req {
-            CacheRequest::AcquireLease { keys, ttl_secs } => {
-                match daemon.acquire_lease_for_uid(keys, ttl_secs, peer_uid).await {
+            CacheRequest::AcquireLease {
+                keys,
+                ttl_secs,
+                delegate_uid,
+            } => {
+                match daemon
+                    .acquire_lease_for_uid_delegated(keys, ttl_secs, peer_uid, delegate_uid)
+                    .await
+                {
                     Ok((lease_id, expiry)) => {
                         (CacheResponse::LeaseAcquired { lease_id, expiry }, None)
                     }
+                    Err(err) => (
+                        CacheResponse::Error {
+                            code: err.wire_code(),
+                            message: err.to_string(),
+                        },
+                        None,
+                    ),
+                }
+            }
+            CacheRequest::ExtendLease { lease_id, keys } => {
+                match daemon.extend_lease_for_uid(lease_id, keys, peer_uid).await {
+                    Ok(key_count) => (
+                        CacheResponse::LeaseExtended {
+                            lease_id,
+                            key_count,
+                        },
+                        None,
+                    ),
                     Err(err) => (
                         CacheResponse::Error {
                             code: err.wire_code(),
@@ -292,8 +317,11 @@ pub async fn serve_connection_for_uids(
                     None,
                 ),
             },
-            CacheRequest::MeasureVerity { file_id } => {
-                match daemon.measure_verity_async(file_id).await {
+            CacheRequest::MeasureVerity { lease_id, file_id } => {
+                match daemon
+                    .measure_verity_for_uid_async(lease_id, file_id, peer_uid)
+                    .await
+                {
                     Ok(verity_sha256) => (CacheResponse::VerityMeasured { verity_sha256 }, None),
                     Err(err) => (
                         CacheResponse::Error {
@@ -473,6 +501,7 @@ mod tests {
                 &CacheRequest::AcquireLease {
                     keys: vec![fid],
                     ttl_secs: 60,
+                    delegate_uid: None,
                 },
             )
             .unwrap_or_else(|e| panic!("send lease: {e}"));
