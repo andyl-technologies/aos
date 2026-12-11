@@ -36,9 +36,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crucible_engine::{
-    ContentHash, FORMAL_ORACLE_SCHEMA_VERSION, FailureSignature, FormalEventSink,
+    AdversarialSeed, ContentHash, FORMAL_ORACLE_SCHEMA_VERSION, FailureSignature, FormalEventSink,
     FormalTraceCapabilityError, FormalTraceEvent, LeanWorkloadViolation, OracleEncoding,
-    OracleHelloCapabilities, TraceChannelMask, TraceConfig,
+    OracleGuidance, OracleHelloCapabilities, TraceChannelMask, TraceConfig,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -225,6 +225,10 @@ pub enum OracleStepVerdict {
         step_index: u64,
         /// Post-step oracle state snapshot.
         state: Value,
+        /// Optional Lean search guidance emitted alongside the accepted step.
+        ///
+        /// Always `None` for models that do not advertise or emit guidance.
+        guidance: Option<OracleGuidance>,
     },
     /// The formal model rejected a transition with a concrete invariant violation.
     Violation(FormalOracleViolation),
@@ -235,6 +239,15 @@ impl OracleStepVerdict {
     #[must_use]
     pub const fn is_accepted(&self) -> bool {
         matches!(self, Self::Accepted { .. })
+    }
+
+    /// Returns the optional search guidance emitted for an accepted step.
+    #[must_use]
+    pub const fn guidance(&self) -> Option<&OracleGuidance> {
+        match self {
+            Self::Accepted { guidance, .. } => guidance.as_ref(),
+            Self::Violation(_) => None,
+        }
     }
 
     /// Returns the structured violation when the oracle rejected a step.
@@ -637,8 +650,13 @@ impl FormalOracleClient {
         let state = resp.get("state").cloned().unwrap_or(Value::Null);
 
         if ok {
+            let guidance = parse_optional_guidance(&resp)?;
             self.last_step_index = step_index.saturating_add(1);
-            Ok(OracleStepVerdict::Accepted { step_index, state })
+            Ok(OracleStepVerdict::Accepted {
+                step_index,
+                state,
+                guidance,
+            })
         } else {
             let violation = self.build_violation(quantum_index, step_index, &resp, state)?;
             Ok(OracleStepVerdict::Violation(violation))
@@ -663,6 +681,7 @@ impl FormalOracleClient {
             return Ok(OracleStepVerdict::Accepted {
                 step_index: self.last_step_index,
                 state: Value::Null,
+                guidance: None,
             });
         }
 
@@ -696,10 +715,26 @@ impl FormalOracleClient {
         let state = resp.get("state").cloned().unwrap_or(Value::Null);
 
         if all_ok {
+            let guidance = match parse_optional_guidance(&resp)? {
+                Some(guidance) => Some(guidance),
+                None => resp
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .and_then(|entries| {
+                        entries
+                            .iter()
+                            .rev()
+                            .find(|entry| entry.get("guidance").is_some())
+                    })
+                    .map(parse_optional_guidance)
+                    .transpose()?
+                    .flatten(),
+            };
             self.last_step_index = self.last_step_index.saturating_add(applied);
             return Ok(OracleStepVerdict::Accepted {
                 step_index: self.last_step_index,
                 state,
+                guidance,
             });
         }
 
@@ -758,6 +793,24 @@ impl FormalOracleClient {
                     detail: String::from("oracle `query` response missing `state` field"),
                 })
         }
+    }
+
+    /// Queries the oracle for deterministic adversarial seed traces via
+    /// `{"op": "query", "field": "adversarial_seeds"}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormalOracleError`] on transport, timeout, JSON, or protocol
+    /// failure, including when the oracle does not expose `adversarial_seeds`
+    /// or returns a malformed array.
+    pub fn query_adversarial_seeds(&mut self) -> Result<Vec<AdversarialSeed>, FormalOracleError> {
+        let value = self.query(Some("adversarial_seeds"))?;
+        if value.is_null() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_value(value).map_err(|error| FormalOracleError::ProtocolMismatch {
+            detail: format!("invalid `adversarial_seeds` query payload: {error}"),
+        })
     }
 
     /// Closes the oracle's stdin and waits cleanly for process termination.
@@ -1190,6 +1243,20 @@ impl FormalEventSink for SessionFormalTraceSink {
     }
 }
 
+fn parse_optional_guidance(resp: &Value) -> Result<Option<OracleGuidance>, FormalOracleError> {
+    let Some(raw) = resp.get("guidance") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(raw.clone())
+        .map(Some)
+        .map_err(|error| FormalOracleError::ProtocolMismatch {
+            detail: format!("invalid `guidance` payload in oracle response: {error}"),
+        })
+}
+
 fn has_violation_fields(value: &Value) -> bool {
     value.get("reason").is_some()
         || value.get("invariant").is_some()
@@ -1354,6 +1421,47 @@ mod tests {
             violation.canonical_label(),
             "formal-oracle:crucible-workload/spatial-pacing:qos_priority_preservation:class0_ratio_below_class1@q5"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_optional_guidance_handles_absent_null_valid_and_malformed()
+    -> Result<(), FormalOracleError> {
+        assert_eq!(parse_optional_guidance(&json!({ "ok": true }))?, None);
+        assert_eq!(
+            parse_optional_guidance(&json!({ "ok": true, "guidance": null }))?,
+            None
+        );
+
+        let valid = json!({
+            "ok": true,
+            "guidance": {
+                "abstract_state_key": "beam=b1|inflight=critical",
+                "transition_kind": "emit_high",
+                "margins": { "bdp_headroom": 12 },
+                "fork_interest": {
+                    "priority": 900,
+                    "tags": ["near_bdp_cliff"],
+                    "recommended_anchor": true
+                },
+                "causally_relevant_seqs": [0, 3]
+            }
+        });
+        let parsed = parse_optional_guidance(&valid)?;
+        let Some(guidance) = parsed else {
+            panic!("expected Some(OracleGuidance)");
+        };
+        assert_eq!(guidance.abstract_state_key, "beam=b1|inflight=critical");
+        assert_eq!(guidance.margins.get("bdp_headroom"), Some(&12));
+        assert_eq!(guidance.fork_interest.priority, 900);
+        assert!(guidance.fork_interest.recommended_anchor);
+        assert_eq!(guidance.causally_relevant_seqs, vec![0, 3]);
+
+        let malformed = json!({ "ok": true, "guidance": { "fork_interest": "not-an-object" } });
+        assert!(matches!(
+            parse_optional_guidance(&malformed),
+            Err(FormalOracleError::ProtocolMismatch { .. })
+        ));
         Ok(())
     }
 }

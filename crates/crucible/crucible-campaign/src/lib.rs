@@ -28,6 +28,7 @@ mod exploration;
 mod finding;
 mod finding_candidate;
 mod finding_triage_evidence;
+pub mod formal_guidance;
 mod identity;
 mod merkle;
 mod model;
@@ -171,6 +172,16 @@ pub use finding_triage_evidence::{
     FindingTriageReplayEvidence, FindingTriageReplayStorageDescription,
     FindingTriageReplayStorageObject, FindingTriageReplayStorageObjectRole,
     MAX_FINDING_TRIAGE_REPLAY_PAYLOAD_BYTES, MAX_FINDING_TRIAGE_REPLAY_STORAGE_RANGE_BYTES,
+};
+pub use formal_guidance::{
+    AbstractDedupMode, AdversarialSeed, ChannelRequirement, DEDUP_PENALTY_BPS_SCALE,
+    DEFAULT_SOFT_DEDUP_BASE_PENALTY_BPS, DEFAULT_SOFT_DEDUP_MAX_PENALTY_BPS, ForkInterest,
+    FormalOracleLineageMismatch, FormalOracleLineagePin, GuidedBranchCandidate, GuidedBranchRanker,
+    GuidedRankingConfig, GuidedRankingReport, HotForkAnchorScore, MARGIN_URGENCY_UNIT_MICROS,
+    OracleGuidance, ParseTraceNameError, RankedGuidedBranch, SemanticCoverageObservation,
+    SemanticCoverageTracker, SemanticDedupDecision, SemanticDedupPolicy, TraceChannel,
+    TraceChannelMask, margin_urgency_objective_value, margin_urgency_score,
+    semantic_coverage_identity, semantic_coverage_key, single_margin_urgency,
 };
 pub use identity::{
     AlternativeId, AttemptAdmissionId, AttemptId, BranchEdgeId, BranchPathId, BranchPointId,

@@ -317,6 +317,7 @@ fn triage_no_op_minimization_member_run(
         minimization: crucible_model::MinimizationRun {
             seed: crucible_engine::Seed::default(),
             interesting_window: None,
+            causally_relevant_seqs: None,
             target_fingerprint: member_evidence.finding.finding_fingerprint,
             original: member_evidence.finding.clone(),
             minimized: member_evidence.finding.clone(),

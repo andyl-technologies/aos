@@ -188,7 +188,7 @@ pub(in crate::model) fn schedule_from_decisions(decisions: Vec<Decision>) -> Sch
 }
 
 pub(in crate::model) fn minimization_candidates(
-    config: MinimizationConfig,
+    config: &MinimizationConfig,
     artifact: ContentHash,
     schedule: &Schedule,
     maximum_candidates: usize,
@@ -215,6 +215,16 @@ pub(in crate::model) fn minimization_candidates(
             remaining_work: maximum_candidates,
             admitted_kept_indices: BTreeSet::new(),
         };
+        if let Some(relevant) = config.causally_relevant_seqs()
+            && let Some(kept) = causal_shed_kept_indices(
+                decisions,
+                removable_start,
+                config.interesting_window().is_some(),
+                relevant,
+            )
+        {
+            collector.admit_candidate(kept);
+        }
         if config.interesting_window().is_some() {
             // Windowed automatic minimization only enumerates subsets of
             // controllable explorer decisions (overrides, preemptions, and
@@ -237,6 +247,120 @@ pub(in crate::model) fn minimization_candidates(
             }
         }
     }
+    let relevant = config.causally_relevant_seqs();
+    candidates.sort_by(|left, right| {
+        left.schedule
+            .len()
+            .cmp(&right.schedule.len())
+            .then_with(|| {
+                relevant.map_or(std::cmp::Ordering::Equal, |seqs| {
+                    removed_relevant_count(&left.removed_indices, seqs)
+                        .cmp(&removed_relevant_count(&right.removed_indices, seqs))
+                })
+            })
+            .then_with(|| left.order_key.cmp(&right.order_key))
+            .then_with(|| left.removed_indices.cmp(&right.removed_indices))
+    });
+    Ok(candidates)
+}
+
+/// Builds the single candidate that sheds all causally irrelevant removable
+/// steps while keeping the authenticated prefix and all causally relevant steps.
+pub(in crate::model) fn causal_irrelevant_shed_candidate(
+    config: &MinimizationConfig,
+    artifact: ContentHash,
+    schedule: &Schedule,
+) -> Result<Option<(Vec<usize>, MinimizationCandidate)>, EngineError> {
+    if !config.validates_schedule(schedule) {
+        return Err(EngineError::UnifiedOperationEvidenceMismatch {
+            operation: "finding minimization",
+            reason: "automatic interesting window does not match the original schedule",
+        });
+    }
+    let Some(relevant) = config.causally_relevant_seqs() else {
+        return Ok(None);
+    };
+    let decisions = schedule.decisions();
+    let removable_start = config
+        .interesting_window()
+        .map_or(0, InterestingScheduleWindow::start);
+    let Some(kept) = causal_shed_kept_indices(
+        decisions,
+        removable_start,
+        config.interesting_window().is_some(),
+        relevant,
+    ) else {
+        return Ok(None);
+    };
+    let candidate =
+        minimization_candidate_from_kept_indices(config.seed, artifact, decisions, &kept);
+    Ok(Some((kept, candidate)))
+}
+
+/// Enumerates strictly shorter subsets of `surviving_kept` in deterministic
+/// shortest-first order after Phase 1 has proven every irrelevant step can be
+/// dropped.
+pub(in crate::model) fn causal_shorter_subset_candidates(
+    config: &MinimizationConfig,
+    artifact: ContentHash,
+    schedule: &Schedule,
+    surviving_kept: &[usize],
+    maximum_candidates: usize,
+) -> Vec<MinimizationCandidate> {
+    let decisions = schedule.decisions();
+    let removable_start = config
+        .interesting_window()
+        .map_or(0, InterestingScheduleWindow::start);
+    let prefix: Vec<usize> = surviving_kept
+        .iter()
+        .copied()
+        .filter(|&index| index < removable_start)
+        .collect();
+    let removable_relevant: Vec<usize> = surviving_kept
+        .iter()
+        .copied()
+        .filter(|&index| index >= removable_start)
+        .collect();
+    let mut candidates = Vec::new();
+    let mut admitted = BTreeSet::new();
+    let mut remaining_work = maximum_candidates;
+
+    for target_removable_len in 0..removable_relevant.len() {
+        if candidates.len() >= maximum_candidates || remaining_work == 0 {
+            break;
+        }
+        let mut chosen = Vec::with_capacity(target_removable_len);
+        collect_index_subsets(
+            &removable_relevant,
+            target_removable_len,
+            0,
+            &mut chosen,
+            &mut |subset| {
+                if candidates.len() >= maximum_candidates || remaining_work == 0 {
+                    return;
+                }
+                remaining_work = remaining_work.saturating_sub(1);
+                let mut kept = prefix.clone();
+                kept.extend_from_slice(subset);
+                if kept
+                    .iter()
+                    .enumerate()
+                    .any(|(pos, &idx)| is_campaign_branch_selection(&decisions[idx]) && pos != idx)
+                {
+                    return;
+                }
+                if admitted.insert(kept.clone()) {
+                    candidates.push(minimization_candidate_from_kept_indices(
+                        config.seed,
+                        artifact,
+                        decisions,
+                        &kept,
+                    ));
+                }
+            },
+        );
+    }
+
     candidates.sort_by(|left, right| {
         left.schedule
             .len()
@@ -244,7 +368,90 @@ pub(in crate::model) fn minimization_candidates(
             .then_with(|| left.order_key.cmp(&right.order_key))
             .then_with(|| left.removed_indices.cmp(&right.removed_indices))
     });
-    Ok(candidates)
+    candidates
+}
+
+fn collect_index_subsets<F>(
+    pool: &[usize],
+    target_len: usize,
+    start: usize,
+    chosen: &mut Vec<usize>,
+    emit: &mut F,
+) where
+    F: FnMut(&[usize]),
+{
+    if chosen.len() == target_len {
+        emit(chosen);
+        return;
+    }
+    let remaining = target_len - chosen.len();
+    let max_start = pool.len().saturating_sub(remaining);
+    for pos in start..=max_start {
+        chosen.push(pool[pos]);
+        collect_index_subsets(pool, target_len, pos + 1, chosen, emit);
+        chosen.pop();
+    }
+}
+
+fn causal_shed_kept_indices(
+    decisions: &[Decision],
+    removable_start: usize,
+    windowed: bool,
+    relevant: &BTreeSet<u64>,
+) -> Option<Vec<usize>> {
+    let removable: Vec<usize> = if windowed {
+        (removable_start..decisions.len())
+            .filter(|&index| {
+                super::reproduction::is_automatic_minimization_controllable(&decisions[index])
+            })
+            .collect()
+    } else {
+        (removable_start..decisions.len()).collect()
+    };
+
+    // Order drop candidates so irrelevant steps come strictly first; take the
+    // maximal prefix of irrelevant steps to drop.
+    let drop_order =
+        super::reproduction::order_drop_candidates_by_causal_relevance(&removable, relevant);
+    let irrelevant_drops: BTreeSet<usize> = drop_order
+        .into_iter()
+        .take_while(|&index| !relevant.contains(&(index as u64)))
+        .collect();
+    if irrelevant_drops.is_empty() {
+        return None;
+    }
+
+    let kept = if windowed {
+        let kept_ctrl: Vec<usize> = removable
+            .iter()
+            .copied()
+            .filter(|index| !irrelevant_drops.contains(index))
+            .collect();
+        expand_controllable_subset(&removable, &kept_ctrl)
+    } else {
+        (0..decisions.len())
+            .filter(|index| !irrelevant_drops.contains(index))
+            .collect()
+    };
+
+    if kept.len() >= decisions.len() {
+        return None;
+    }
+    if kept
+        .iter()
+        .enumerate()
+        .any(|(pos, &idx)| is_campaign_branch_selection(&decisions[idx]) && pos != idx)
+    {
+        return None;
+    }
+    Some(kept)
+}
+
+fn removed_relevant_count(removed_indices: &[usize], relevant: &BTreeSet<u64>) -> usize {
+    removed_indices
+        .iter()
+        .filter(|&&index| relevant.contains(&(index as u64)))
+        .count()
 }
 
 pub(in crate::model) fn minimization_candidate_limit(artifact: &ReproductionArtifact) -> usize {

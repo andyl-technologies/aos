@@ -71,11 +71,16 @@ impl Error for FindingReproductionArtifactError {
 /// [`MAX_MINIMIZATION_CANDIDATES`] and
 /// [`MAX_MINIMIZATION_CANDIDATE_WORK_BYTES`]. Those compiled limits are part
 /// of the minimization policy retained by campaign adapters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MinimizationConfig {
     /// Seed used to order candidate removals with content-address tie-breaks.
     pub seed: Seed,
     interesting_window: Option<InterestingScheduleWindow>,
+    /// Optional formal-oracle hint naming causally relevant schedule decision
+    /// sequence indices. When present, minimization schedules irrelevant steps
+    /// for removal first before probing causally relevant steps while
+    /// preserving exact deterministic shortest-schedule output.
+    pub causally_relevant_seqs: Option<BTreeSet<u64>>,
 }
 
 /// Maximum replay candidates considered by one deterministic minimization.
@@ -136,7 +141,22 @@ impl MinimizationConfig {
         Self {
             seed,
             interesting_window: None,
+            causally_relevant_seqs: None,
         }
+    }
+
+    /// Attaches a formal-oracle causal-relevance hint so irrelevant schedule
+    /// steps are scheduled for removal before causally relevant ones.
+    #[must_use]
+    pub fn with_causally_relevant_seqs(mut self, seqs: impl IntoIterator<Item = u64>) -> Self {
+        self.causally_relevant_seqs = Some(seqs.into_iter().collect());
+        self
+    }
+
+    /// Returns the optional formal-oracle causal-relevance sequence set.
+    #[must_use]
+    pub const fn causally_relevant_seqs(&self) -> Option<&BTreeSet<u64>> {
+        self.causally_relevant_seqs.as_ref()
     }
 
     /// Selects the bounded terminal schedule window used by automatic findings.
@@ -184,21 +204,45 @@ impl MinimizationConfig {
                 end,
                 basis,
             }),
+            causally_relevant_seqs: None,
         }
     }
 
     /// Returns the selected automatic window, when minimization is windowed.
     #[must_use]
-    pub const fn interesting_window(self) -> Option<InterestingScheduleWindow> {
+    pub const fn interesting_window(&self) -> Option<InterestingScheduleWindow> {
         self.interesting_window
     }
 
-    pub(super) fn validates_schedule(self, schedule: &Schedule) -> bool {
+    pub(super) fn validates_schedule(&self, schedule: &Schedule) -> bool {
         self.interesting_window.is_none_or(|window| {
             Self::automatic_interesting_suffix(self.seed, schedule).interesting_window
                 == Some(window)
         })
     }
+}
+
+/// Deterministically orders drop-candidate schedule indices so causally
+/// irrelevant steps are attempted for removal before causally relevant ones.
+///
+/// Relative ordering within the irrelevant partition and within the causally
+/// relevant partition is preserved unchanged.
+#[must_use]
+pub fn order_drop_candidates_by_causal_relevance(
+    candidate_indices: &[usize],
+    causally_relevant_seqs: &BTreeSet<u64>,
+) -> Vec<usize> {
+    let mut irrelevant = Vec::with_capacity(candidate_indices.len());
+    let mut relevant = Vec::new();
+    for &index in candidate_indices {
+        if causally_relevant_seqs.contains(&(index as u64)) {
+            relevant.push(index);
+        } else {
+            irrelevant.push(index);
+        }
+    }
+    irrelevant.extend(relevant);
+    irrelevant
 }
 
 pub(super) fn is_automatic_minimization_controllable(decision: &Decision) -> bool {
@@ -237,6 +281,8 @@ pub struct MinimizationRun {
     pub seed: Seed,
     /// Automatic interesting window retained by this run, when selected.
     pub interesting_window: Option<InterestingScheduleWindow>,
+    /// Formal-oracle causal relevance hint supplied to this run, when present.
+    pub causally_relevant_seqs: Option<BTreeSet<u64>>,
     /// Failure fingerprint that every accepted candidate preserves.
     pub target_fingerprint: ContentHash,
     /// Original self-contained finding artifact.
@@ -250,10 +296,11 @@ pub struct MinimizationRun {
 impl MinimizationRun {
     /// Returns the exact configuration needed to reproduce this run.
     #[must_use]
-    pub const fn config(&self) -> MinimizationConfig {
+    pub fn config(&self) -> MinimizationConfig {
         MinimizationConfig {
             seed: self.seed,
             interesting_window: self.interesting_window,
+            causally_relevant_seqs: self.causally_relevant_seqs.clone(),
         }
     }
     /// Returns the number of accepted shrink candidates.

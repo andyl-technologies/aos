@@ -67,11 +67,19 @@ structure OracleSession where
   reset : Json → IO (Except String Unit)
   /-- Attempts one event, returning `(accepted, refusal?)`. -/
   step : Json → IO (Except String (Bool × Option String))
-  /-- Optional rich step callback returning extra structured violation fields
-  (`machine`, `invariant`, `failed_guard`, `causal_event_seqs`, `violation`). -/
+  /-- Optional rich step callback returning extra structured violation or
+  guidance fields (`machine`, `invariant`, `failed_guard`, `causal_event_seqs`,
+  `violation`, `guidance`, `abstract_state_key`, `margins`, `fork_interest`,
+  `causally_relevant_seqs`). -/
   stepWithMeta : Option (Json → IO (Except String (Bool × Option String × List (String × Json)))) := none
   /-- Renders the current state as JSON. -/
   stateJson : IO Json
+  /-- Optional handler for virtual `query` fields (such as `"adversarial_seeds"`
+  or `"guidance"`). -/
+  queryField : Option (String → IO (Option Json)) := none
+  /-- Optional callback supplying top-level guidance fields for accepted
+  `step_batch` responses. -/
+  guidanceFields : Option (IO (List (String × Json))) := none
 
 /-- Registration entry for one stateful model exposed over `serve`/`check-trace`. -/
 structure OracleModel where
@@ -288,12 +296,20 @@ private def handleRequest (model : OracleModel) (framing : Framing) (session : O
             unless continueOnError do
               break
       let st ← session.stateJson
-      let resp := Json.mkObj
+      let batchExtra : List (String × Json) ←
+        if allOk then
+          match session.guidanceFields with
+          | some fn => fn
+          | none => pure []
+        else
+          pure []
+      let respFields : List (String × Json) :=
         [("ok", Json.bool allOk),
          ("applied", Json.num applied),
-         ("results", Json.arr results),
-         ("state", st)]
-      return (resp, framing)
+         ("results", Json.arr results)] ++
+        batchExtra ++
+        [("state", st)]
+      return (Json.mkObj respFields, framing)
   | .ok "query" =>
     let state ← session.stateJson
     let count ← session.stepCount
@@ -305,15 +321,28 @@ private def handleRequest (model : OracleModel) (framing : Framing) (session : O
          ("state", state)]
       return (resp, framing)
     | some fieldName =>
-      match state.getObjVal? fieldName with
-      | .error message => return (errorResponse message, framing)
-      | .ok val =>
+      let customVal? ←
+        match session.queryField with
+        | some fn => fn fieldName
+        | none => pure none
+      match customVal? with
+      | some val =>
         let resp := Json.mkObj
           [("ok", Json.bool true),
            ("step_count", Json.num count),
            ("field", Json.str fieldName),
            ("value", val)]
         return (resp, framing)
+      | none =>
+        match state.getObjVal? fieldName with
+        | .error message => return (errorResponse message, framing)
+        | .ok val =>
+          let resp := Json.mkObj
+            [("ok", Json.bool true),
+             ("step_count", Json.num count),
+             ("field", Json.str fieldName),
+             ("value", val)]
+          return (resp, framing)
   | .ok other =>
     return (errorResponse s!"unknown oracle op '{other}'", framing)
 

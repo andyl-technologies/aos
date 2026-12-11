@@ -32,8 +32,8 @@ Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`). Platform
 and cryptographic assumptions are stated explicitly as definitions and theorem
 hypotheses rather than axioms.
 
-Across M0, M1, and M2, the audit covers 6,054 `Crucible` declarations across
-25 modules.
+Across M0, M1, M2, and M3, the audit covers 6,336 `Crucible` declarations across
+26 modules.
 
 ## Program table and boundary theorems
 
@@ -47,10 +47,10 @@ observer, and run-authority boundaries:
 | `crucible-qemu-plugin` | In-QEMU TCG plugin enforcing virtual-time ceilings, idle parking, shared-memory ring I/O, and white-box markers. | Read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Order`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Protocol.Control`, `Crucible.Protocol.Shmem`, `Crucible.Protocol.SpscRing`, `Crucible.Vm.RrBoundary` | `control-lifecycle`, `order-key`, `rr-boundary`, `shmem`, `spsc-ring`, `time-grid`, `trace-profile` |
 | `crucible-guest` | Optional guest-side helper emitting white-box doorbell markers. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Time`, `Crucible.Core.Trace` | `time-grid`, `trace-profile` |
 | `crucible-qemu-host` | Apache-licensed host process supervising `qemu-crucible` over the versioned control socket and shared-memory ABI. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Order`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.NodeContract`, `Crucible.Protocol.Control`, `Crucible.Protocol.Shmem`, `Crucible.Protocol.SpscRing`, `Crucible.Vm.RrBoundary` | `control-lifecycle`, `node-contract`, `order-key`, `rr-boundary`, `shmem`, `spsc-ring`, `time-grid`, `trace-profile` |
-| `crucible-engine` | Single authoritative scheduler, scenario reducer, decision-RNG coordinator, fault engine, and activation barrier. | Link GPL QEMU, read host clock in core, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Digest`, `Crucible.Core.Order`, `Crucible.Core.Rng`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Engine.Scheduler.Admission`, `Crucible.Engine.Scheduler.Concurrent`, `Crucible.Engine.Scheduler.HeldStop`, `Crucible.Engine.Scheduler.Horizon`, `Crucible.Engine.Scheduler.RunJournal`, `Crucible.NodeContract`, `Crucible.Workload.Env` | `node-contract`, `order-key`, `rng-domain`, `scheduler`, `time-grid`, `trace-profile`, `workload` |
+| `crucible-engine` | Single authoritative scheduler, scenario reducer, decision-RNG coordinator, fault engine, and activation barrier. | Link GPL QEMU, read host clock in core, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Digest`, `Crucible.Core.Order`, `Crucible.Core.Rng`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Engine.Scheduler.Admission`, `Crucible.Engine.Scheduler.Concurrent`, `Crucible.Engine.Scheduler.HeldStop`, `Crucible.Engine.Scheduler.Horizon`, `Crucible.Engine.Scheduler.RunJournal`, `Crucible.NodeContract`, `Crucible.Workload.Env`, `Crucible.Workload.Guidance` | `guidance`, `node-contract`, `order-key`, `rng-domain`, `scheduler`, `time-grid`, `trace-profile`, `workload` |
 | `crucible-store` | Content-addressed store persisting domain-separated scenarios, checkpoints, extents, observations, findings, and campaign facts. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, or exceed published ceilings. | `Crucible.Core.Digest`, `Crucible.Core.Rng`, `Crucible.Core.Trace` | `rng-domain`, `trace-profile` |
 | `crucible-daemon` | Control-plane daemon serving the RPC API and owning the single run-authority journal. | Link GPL QEMU, mutate canonical state, write committed objects, or exceed published ceilings. | `Crucible.Core.Trace`, `Crucible.NodeContract` | `node-contract`, `trace-profile` |
-| `crucible-cli` | Operator CLI issuing control-plane RPCs and rendering read-only observations and traces. | Link GPL QEMU, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Trace`, `Crucible.Workload`, `Crucible.Workload.Env`, `Crucible.Workload.Main`, `Crucible.Workload.NetQueue`, `Crucible.Workload.SpatialPacing`, `Crucible.Workload.Spec`, `Crucible.Workload.Storage` | `trace-profile`, `workload` |
+| `crucible-cli` | Operator CLI issuing control-plane RPCs and rendering read-only observations and traces. | Link GPL QEMU, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Trace`, `Crucible.Workload`, `Crucible.Workload.Env`, `Crucible.Workload.Guidance`, `Crucible.Workload.Main`, `Crucible.Workload.NetQueue`, `Crucible.Workload.SpatialPacing`, `Crucible.Workload.Spec`, `Crucible.Workload.Storage` | `guidance`, `trace-profile`, `workload` |
 | `cnp-provider` | Pluggable CNP/1 simulation node provider (QEMU-SIM, `gem5 + DMTCP`, or opt-in quantized KVM). | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Time`, `Crucible.NodeContract` | `node-contract`, `time-grid` |
 
 Three shared foundation modules (`Crucible.Core.Machine`,
@@ -329,9 +329,113 @@ event boundary, surface the violated invariant and guard predicate, and link
 back to the causal predecessor events in `causal_event_seqs` without perturbing
 the deterministic replay trajectory.
 
+## M3 modules: Lean-guided exploration (`Crucible.Workload.Guidance`)
+
+M3 extends `Crucible.Workload` and `crucible.formal-oracle.v1` so formal
+workload oracles actively steer Crucible's hot-fork campaign search toward
+invariant cliffs, handover boundaries, and priority contention without
+sacrificing determinism or completeness.
+
+### Guidance contract and deduplication proofs
+
+- **[`Crucible.Workload.Guidance`](../../../formal/crucible/Crucible/Workload/Guidance.lean)**:
+  defines the pure, deterministic guidance types shared across the wire
+  protocol:
+  - `AbstractDedupMode` (`soft | hard`) and `DedupDecision`
+    (`explore | deprioritize | prune`) evaluated by `decideDedup` and simulated
+    over finite traces by `exploreTrace`.
+  - `ForkInterest` (`priority`, `tags`, `recommendedAnchor`),
+    `InvariantMargin` (`name`, `margin : Int`),
+    `AdversarialSeed` (`seedId`, `targetInvariant`, `tags`, `events`),
+    `GuidanceSnapshot` (`abstractStateKey`, `transitionKind`, `margins`,
+    `forkInterest`, `causallyRelevantSeqs`), and `WorkloadGuidance σ ε`.
+  - Proved theorems:
+    - `soft_dedup_never_prunes`: under `AbstractDedupMode.soft`, `decideDedup`
+      never returns `.prune`, preserving completeness for implementation-level
+      bugs that collapse to the same abstract key.
+    - `soft_dedup_penalizes_revisit`: revisiting an already-seen abstract key
+      under `.soft` returns `.deprioritize` with a strictly positive revisit
+      count.
+    - `hard_dedup_prunes_seen`: revisiting an already-seen abstract key under
+      `.hard` returns `.prune`.
+    - `hard_dedup_preserves_abstract_coverage`: pruning duplicate abstract keys
+      under `.hard` still visits every distinct abstract key reachable in a
+      finite trace.
+    - `soft_dedup_visits_all_concrete`: `.soft` deduplication visits every
+      concrete state in a finite trace without pruning.
+    - `hard_dedup_can_skip_distinct_concrete_state`: weakened/contrast theorem
+      exhibiting two distinct concrete states `c1 ≠ c2` sharing one abstract
+      key where `.hard` prunes `c2` while `.soft` still explores `c2`.
+    - `guidance_deterministic`: equal inputs `(s, e, causalSeqs)` always yield
+      identical `GuidanceSnapshot`s.
+    - `causal_filter_subset`: filtering an event sequence by
+      `causallyRelevant` always produces a `List.Sublist` of the original
+      sequence.
+
+### `SpatialPacing` guidance implementation
+
+[`Crucible.Workload.SpatialPacing`](../../../formal/crucible/Crucible/Workload/SpatialPacing.lean)
+pairs `SpatialPacing.spec` with `SpatialPacing.guidance`:
+
+- **Canonical `abstractStateKey`**: deterministic key summarizing
+  `(beamId, linkUp, inflightBucket, highQueueDepth, lowQueueDepth, faultActive)`
+  in the form
+  `beam=<beam>|link=<up|down>|inflight=<zero_bdp|empty|low|high|critical>|hq=<n>|lq=<n>|fault=<clean|fault>`.
+- **Signed `invariantMargins`**: reports `bdp_headroom = bdpBytes - inFlightBytes`,
+  `queue_headroom = maxDepth - depth`, and `token_headroom = tokens`. The
+  theorem `spatialPacing_guidance_margins_nonneg_under_inv` proves that
+  whenever `SpatialPacing.Inv s` holds, `bdp_headroom ≥ 0`,
+  `queue_headroom ≥ 0`, and every reported margin is non-negative.
+- **Deterministic `forkInterest`**: assigns high priority (`850..950`,
+  `recommended_anchor: true`) with tags `near_bdp_cliff`,
+  `priority_contention`, and/or `beam_handoff` when near BDP saturation,
+  with both Class 0 and bulk frames queued, or across beam handovers; assigns
+  low priority (`100`, `recommended_anchor: false`, tags `["idle"]`) when idle.
+- **Deterministic `adversarialSeeds`**: exports three canonical `WorldObs`
+  prefixes (`spatial-pacing/bdp-cliff`,
+  `spatial-pacing/handover-priority-contention`, and
+  `spatial-pacing/handover-duplicate-delivery`) that drive the workload
+  directly onto recommended fork anchors.
+- **Causal relevance (`causallyRelevant`)**: retains link, beam, queue, frame,
+  fault, and lifecycle transitions while filtering benign non-state-mutating
+  guest markers (`"heartbeat"`, `"noop"`, `"metrics"`, `"log"`).
+
+### Guidance wire protocol (`crucible.formal-oracle.v1`)
+
+Both `spatial-pacing-oracle serve` and `crucible-model serve spatial-pacing`
+advertise `"supports_guidance": true` in `hello` and attach guidance payloads
+to accepted `step` and `step_batch` responses:
+
+```json
+{
+  "ok": true,
+  "step_index": 4,
+  "abstract_state_key": "beam=beam-a|link=up|inflight=critical|hq=0|lq=1|fault=clean",
+  "margins": {"bdp_headroom": 100, "queue_headroom": 63, "token_headroom": 3696},
+  "fork_interest": {"priority": 925, "tags": ["near_bdp_cliff", "beam_handoff"], "recommended_anchor": true},
+  "causally_relevant_seqs": [0, 2, 3, 4],
+  "guidance": {
+    "abstract_state_key": "beam=beam-a|link=up|inflight=critical|hq=0|lq=1|fault=clean",
+    "transition_kind": "emit_high",
+    "margins": {"bdp_headroom": 100, "queue_headroom": 63, "token_headroom": 3696},
+    "fork_interest": {"priority": 925, "tags": ["near_bdp_cliff", "beam_handoff"], "recommended_anchor": true},
+    "causally_relevant_seqs": [0, 2, 3, 4]
+  },
+  "state": { "...": "..." }
+}
+```
+
+Campaign hosts can also query guidance metadata out-of-band via `query`:
+
+- `{"op": "query", "field": "adversarial_seeds"}`: returns the oracle's
+  deterministic `AdversarialSeed` list to seed initial campaign branches.
+- `{"op": "query", "field": "guidance"}`: returns the current
+  `GuidanceSnapshot` (plus direct projections for `"abstract_state_key"`,
+  `"margins"`, `"fork_interest"`, and `"causally_relevant_seqs"`).
+
 ## Trace profiles and `crucible.formal-oracle.v1`
 
-`crucible-model` exposes both offline conformance vectors (12 vector files, 62
+`crucible-model` exposes both offline conformance vectors (13 vector files, 69
 cases total) and a live oracle protocol implemented in
 [`Reference/Protocol.lean`](../../../formal/crucible/Reference/Protocol.lean):
 
@@ -368,16 +472,19 @@ and every subsequent frame uses the negotiated framing.
 ### `serve` operations
 
 - `hello`: verifies `"protocol": "crucible.formal-oracle.v1"`, negotiates
-  `"framing"` (`"ndjson"` or `"length_prefixed"`), and reports supported ops
-  plus `required_channels`.
+  `"framing"` (`"ndjson"` or `"length_prefixed"`), and reports supported ops,
+  `supports_guidance`, and `required_channels`.
 - `reset`: reinitializes the model state from `"config"` and resets
   `step_count` to `0`.
-- `step`: validates and applies `"event"`, returning `{"ok": true, ...}` on
-  acceptance or `{"ok": false, "reason": ..., ...}` without mutating state on
-  refusal.
+- `step`: validates and applies `"event"`, returning `{"ok": true, ...}` (with
+  `guidance`, `abstract_state_key`, `margins`, `fork_interest`, and
+  `causally_relevant_seqs` when `supports_guidance` is `true`) on acceptance or
+  `{"ok": false, "reason": ..., ...}` without mutating state on refusal.
 - `step_batch`: applies `"events"` in order, stopping at the first refusal
-  unless `"continue_on_error": true`.
-- `query`: returns the full state snapshot or a single `"field"` projection.
+  unless `"continue_on_error": true`, attaching per-entry and top-level
+  guidance fields on accepted batches when `supports_guidance` is `true`.
+- `query`: returns the full state snapshot or a single `"field"` projection,
+  including `"adversarial_seeds"` and `"guidance"` on guidance-enabled oracles.
 
 ### `check-trace` verification
 
