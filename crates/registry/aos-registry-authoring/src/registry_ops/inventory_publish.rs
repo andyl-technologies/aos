@@ -8,8 +8,8 @@ use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
 
 use super::git::{
-    commit_registry_paths, current_git_head, refresh_registry_object_store,
-    reset_worktree_to_tree, status_entries, untracked_files,
+    commit_registry_paths, current_git_head, refresh_registry_object_store, reset_worktree_to_tree,
+    status_entries, untracked_files,
 };
 use super::native_artifacts::publish_native_artifacts;
 use super::provenance::resolve_package_provenance_signer;
@@ -136,8 +136,12 @@ pub(super) async fn publish_evaluated_package(
                 key_id: None,
                 registry: None,
             };
-            publish_to_registry_directory(&target, &subpackage_request, Some(&mut provenance_signer))
-                .await?;
+            publish_to_registry_directory(
+                &target,
+                &subpackage_request,
+                Some(&mut provenance_signer),
+            )
+            .await?;
 
             for output in package.outputs.iter().filter(|output| output.name != "out") {
                 let named_output = CanonicalNamedOutput {
@@ -155,12 +159,16 @@ pub(super) async fn publish_evaluated_package(
             publish_native_artifacts(registry_dir, package, &platform, &store, &internal_printer)?;
             for output in &package.outputs {
                 super::output_evidence::publish_output_evidence(
-                    registry_dir,
-                    registry_name,
-                    &package.name,
-                    &publication.version,
-                    &platform,
-                    &output.name,
+                    &super::output_evidence::OutputEvidenceTarget {
+                        directory: registry_dir,
+                        registry: registry_name,
+                        coordinate: super::PackageCoordinate {
+                            name: &package.name,
+                            version: &publication.version,
+                            platform: &platform,
+                        },
+                        output: &output.name,
+                    },
                     &mut provenance_signer,
                     &store,
                 )

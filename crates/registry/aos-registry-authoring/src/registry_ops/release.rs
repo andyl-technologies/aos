@@ -431,13 +431,15 @@ pub async fn release(
 
     if let Some(id) = stage {
         stage_registry_release(
-            &dir,
-            &registry_name,
-            id,
-            expected_stage_revision,
-            &options,
-            container_layout,
-            container_graph.as_ref(),
+            stage::StageReleaseRequest {
+                dir: &dir,
+                registry: &registry_name,
+                id,
+                expected_revision: expected_stage_revision,
+                options: &options,
+                container_layout,
+                container_graph: container_graph.as_ref(),
+            },
             printer,
         )
         .await?;
@@ -447,15 +449,14 @@ pub async fn release(
     Ok(())
 }
 
-
 mod helpers;
 mod prepare;
 mod stage;
 #[cfg(test)]
 mod tests;
 
-pub use prepare::release_registry_tree;
-pub use stage::load_container_release_attachment;
 use helpers::*;
+pub use prepare::release_registry_tree;
 use prepare::*;
+pub use stage::load_container_release_attachment;
 use stage::*;

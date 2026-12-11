@@ -289,17 +289,19 @@ pub(in crate::registry_ops) fn package_provenance_trusted_keys(
     Ok((registry_name, trusted))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::registry_ops) fn append_package_provenance_transparency_log(
     dir: &Path,
-    name: &str,
-    version: &str,
-    platform: &str,
+    coordinate: crate::registry_ops::PackageCoordinate<'_>,
     info: &StorePathInfo,
     source_info: Option<&StorePathInfo>,
     artifact: &PublishProvenanceArtifact,
     provenance_file_path: &Path,
 ) -> Result<PathBuf> {
+    let crate::registry_ops::PackageCoordinate {
+        name,
+        version,
+        platform,
+    } = coordinate;
     let path = dir.join(PACKAGE_PROVENANCE_TRANSPARENCY_LOG);
     ensure_transparency_log_extends_head(dir, &path)?;
     let (sequence, previous_entry_hash) = read_package_provenance_transparency_log_state(&path)?;
@@ -503,12 +505,7 @@ fn ensure_transparency_log_extends_head(dir: &Path, path: &Path) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
     };
-    ensure_transparency_bytes_extend_head(
-        dir,
-        &current,
-        &head_log,
-        &path.display().to_string(),
-    )
+    ensure_transparency_bytes_extend_head(dir, &current, &head_log, &path.display().to_string())
 }
 
 pub(in crate::registry_ops) fn ensure_transparency_bytes_extend_head(
@@ -546,18 +543,20 @@ pub(in crate::registry_ops) fn head_package_provenance_transparency_log(
     git_tree_file_bytes(dir, "HEAD", PACKAGE_PROVENANCE_TRANSPARENCY_LOG)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::registry_ops) fn publish_provenance_statement(
     registry_name: &str,
-    name: &str,
-    version: &str,
-    platform: &str,
+    coordinate: crate::registry_ops::PackageCoordinate<'_>,
     info: &StorePathInfo,
     source_info: Option<&StorePathInfo>,
     manifest_digest: &str,
     attestation: &AttestationMeta,
     key_id: &str,
 ) -> Result<serde_json::Value> {
+    let crate::registry_ops::PackageCoordinate {
+        name,
+        version,
+        platform,
+    } = coordinate;
     let root_digest = attestation
         .root_digest
         .as_deref()

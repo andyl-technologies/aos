@@ -13,7 +13,8 @@ use aos_cli_ui::output::Printer;
 use aos_module_docs::runtime::RuntimeDocument;
 use aos_release_format::inventory::DerivationPackage;
 
-use super::metadata::record_native_artifacts;
+use super::PackageCoordinate;
+use super::metadata::{NativeArtifactsRecord, record_native_artifacts};
 use super::sha256_hex;
 use super::store_paths::{
     StoreQueries, first_letter, validate_store_path_release_policy, write_store_files,
@@ -72,21 +73,28 @@ pub(super) fn publish_native_artifacts(
         .iter()
         .map(|output| (output.name.clone(), output.store_path.clone()))
         .collect();
-    publish_native_documents(
-        directory,
-        &package.name,
+    let coordinate = PackageCoordinate {
+        name: &package.name,
         version,
         platform,
-        &outputs,
-        &deployment.store_path,
-        package
-            .module_documentation
-            .as_ref()
-            .map(|artifact| artifact.store_path.as_str()),
-        package
-            .qualification
-            .as_ref()
-            .map(|artifact| artifact.store_path.as_str()),
+    };
+    let documentation_path = package
+        .module_documentation
+        .as_ref()
+        .map(|artifact| artifact.store_path.as_str());
+    let qualification_path = package
+        .qualification
+        .as_ref()
+        .map(|artifact| artifact.store_path.as_str());
+    publish_native_documents(
+        directory,
+        &NativeDocumentsInput {
+            coordinate,
+            outputs: &outputs,
+            deployment_path: &deployment.store_path,
+            documentation_path,
+            qualification_path,
+        },
         store,
         printer,
     )?;
@@ -97,19 +105,13 @@ pub(super) fn publish_native_artifacts(
             }
             publish_native_documents(
                 directory,
-                &package.name,
-                version,
-                platform,
-                &outputs,
-                &companion.store_path,
-                package
-                    .module_documentation
-                    .as_ref()
-                    .map(|artifact| artifact.store_path.as_str()),
-                package
-                    .qualification
-                    .as_ref()
-                    .map(|artifact| artifact.store_path.as_str()),
+                &NativeDocumentsInput {
+                    coordinate,
+                    outputs: &outputs,
+                    deployment_path: &companion.store_path,
+                    documentation_path,
+                    qualification_path,
+                },
                 store,
                 printer,
             )?;
@@ -136,24 +138,38 @@ fn check_qualification_runtime_binding(
     Ok(())
 }
 
+/// Frozen native companion paths and outputs for one package coordinate.
+pub(crate) struct NativeDocumentsInput<'a> {
+    pub coordinate: crate::registry_ops::PackageCoordinate<'a>,
+    pub outputs: &'a BTreeMap<String, String>,
+    pub deployment_path: &'a str,
+    pub documentation_path: Option<&'a str>,
+    pub qualification_path: Option<&'a str>,
+}
+
 /// Binds built native artifacts to exact frozen release outputs.
 ///
 /// # Errors
 /// Returns an error when artifact bytes, package coordinates, or retained store
 /// roots differ from the frozen release inputs.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_native_documents(
     directory: &Path,
-    name: &str,
-    version: &str,
-    platform: &str,
-    outputs: &BTreeMap<String, String>,
-    deployment_path: &str,
-    documentation_path: Option<&str>,
-    qualification_path: Option<&str>,
+    input: &NativeDocumentsInput<'_>,
     store: &StoreQueries,
     printer: &Printer,
 ) -> Result<()> {
+    let NativeDocumentsInput {
+        coordinate:
+            crate::registry_ops::PackageCoordinate {
+                name,
+                version,
+                platform,
+            },
+        outputs,
+        deployment_path,
+        documentation_path,
+        qualification_path,
+    } = *input;
     let (deployment_meta, deployment_bytes) =
         inspect_native_artifact(store, deployment_path, "deployment.json")?;
     let envelope = Envelope::decode(&deployment_bytes)?;
@@ -289,15 +305,19 @@ pub(crate) fn publish_native_documents(
     }
     let content = record_native_artifacts(
         &content,
-        name,
-        version,
-        platform,
-        &deployment_meta,
-        documentation.as_ref(),
-        qualification.as_ref(),
-        envelope.version_requirement.as_deref(),
-        envelope.os_version.as_deref(),
-        &envelope.module_dependencies,
+        PackageCoordinate {
+            name,
+            version,
+            platform,
+        },
+        &NativeArtifactsRecord {
+            deployment: &deployment_meta,
+            documentation: documentation.as_ref(),
+            qualification: qualification.as_ref(),
+            version_requirement: envelope.version_requirement.as_deref(),
+            os_version: envelope.os_version.as_deref(),
+            dependencies: &envelope.module_dependencies,
+        },
     )?;
     fs::write(&path, content).with_context(|| format!("writing {}", path.display()))
 }
@@ -519,15 +539,19 @@ contract = { legacy = true }
 
         let encoded = record_native_artifacts(
             content,
-            "example",
-            "1.0.0",
-            "x86_64-linux",
-            &artifact,
-            Some(&artifact),
-            Some(&artifact),
-            Some("^1.0.0"),
-            Some("^1.0"),
-            &dependencies,
+            PackageCoordinate {
+                name: "example",
+                version: "1.0.0",
+                platform: "x86_64-linux",
+            },
+            &NativeArtifactsRecord {
+                deployment: &artifact,
+                documentation: Some(&artifact),
+                qualification: Some(&artifact),
+                version_requirement: Some("^1.0.0"),
+                os_version: Some("^1.0"),
+                dependencies: &dependencies,
+            },
         )
         .unwrap();
         let document: toml::Value = toml::from_str(&encoded).unwrap();
@@ -558,15 +582,19 @@ contract = { legacy = true }
 
         let rewritten = record_native_artifacts(
             &encoded,
-            "example",
-            "1.0.0",
-            "x86_64-linux",
-            &artifact,
-            Some(&artifact),
-            Some(&artifact),
-            None,
-            None,
-            &[],
+            PackageCoordinate {
+                name: "example",
+                version: "1.0.0",
+                platform: "x86_64-linux",
+            },
+            &NativeArtifactsRecord {
+                deployment: &artifact,
+                documentation: Some(&artifact),
+                qualification: Some(&artifact),
+                version_requirement: None,
+                os_version: None,
+                dependencies: &[],
+            },
         )
         .unwrap();
         let rewritten: toml::Value = toml::from_str(&rewritten).unwrap();
@@ -577,15 +605,19 @@ contract = { legacy = true }
         assert!(
             record_native_artifacts(
                 content,
-                "different",
-                "1.0.0",
-                "x86_64-linux",
-                &artifact,
-                None,
-                None,
-                None,
-                None,
-                &[],
+                PackageCoordinate {
+                    name: "different",
+                    version: "1.0.0",
+                    platform: "x86_64-linux",
+                },
+                &NativeArtifactsRecord {
+                    deployment: &artifact,
+                    documentation: None,
+                    qualification: None,
+                    version_requirement: None,
+                    os_version: None,
+                    dependencies: &[],
+                },
             )
             .is_err()
         );
@@ -594,7 +626,7 @@ contract = { legacy = true }
 
 #[cfg(test)]
 mod publication_tests {
-    use super::super::metadata::build_package_toml;
+    use super::super::metadata::{PackageTomlInput, build_package_toml};
     use super::super::test_support::init_authoring_clone;
     use super::*;
 
@@ -618,20 +650,25 @@ mod publication_tests {
             let runtime = StoreQueries::new()
                 .introspect(&envelope.package.path)
                 .unwrap();
+            let coordinate = PackageCoordinate {
+                name: &envelope.package.name,
+                version: &envelope.package.version,
+                platform: &envelope.system,
+            };
             let encoded = build_package_toml(
                 "",
-                &envelope.package.name,
-                &envelope.package.version,
-                &envelope.system,
-                &runtime,
-                Some("Native publication fixture"),
-                None,
-                Some("Apache-2.0"),
-                Some("AOS test"),
-                false,
-                None,
-                &[],
-                None,
+                &PackageTomlInput {
+                    coordinate,
+                    info: &runtime,
+                    description: Some("Native publication fixture"),
+                    homepage: None,
+                    license: Some("Apache-2.0"),
+                    maintainer: Some("AOS test"),
+                    sysroot: false,
+                    previous: None,
+                    image_infos: &[],
+                    source_info: None,
+                },
             )
             .unwrap();
             let directory = registry
@@ -644,13 +681,15 @@ mod publication_tests {
 
             publish_native_documents(
                 registry.path(),
-                &envelope.package.name,
-                &envelope.package.version,
-                &envelope.system,
-                &envelope.package.outputs,
-                envelope_path.parent().unwrap().to_str().unwrap(),
-                documentation_path.map(|path| path.parent().unwrap().to_str().unwrap()),
-                qualification_path.map(|path| path.parent().unwrap().to_str().unwrap()),
+                &NativeDocumentsInput {
+                    coordinate,
+                    outputs: &envelope.package.outputs,
+                    deployment_path: envelope_path.parent().unwrap().to_str().unwrap(),
+                    documentation_path: documentation_path
+                        .map(|path| path.parent().unwrap().to_str().unwrap()),
+                    qualification_path: qualification_path
+                        .map(|path| path.parent().unwrap().to_str().unwrap()),
+                },
                 &StoreQueries::new(),
                 &Printer::new(0, true, false),
             )

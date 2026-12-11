@@ -5,6 +5,7 @@ use super::{
     append_package_provenance_transparency_log, publish_provenance_ref,
     read_package_provenance_transparency_log_state,
 };
+use crate::registry_ops::PackageCoordinate;
 use crate::registry_ops::git::{commit_index_unsigned, commit_registry_paths, stage_paths};
 use crate::registry_ops::provenance::staged::validate_staged_transparency_log;
 use crate::registry_ops::provenance::statement::package_provenance_transparency_entry_hash;
@@ -57,9 +58,11 @@ fn append_package_provenance_transparency_log_is_idempotent() {
 
     let log_path = append_package_provenance_transparency_log(
         tmp.path(),
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -68,9 +71,11 @@ fn append_package_provenance_transparency_log_is_idempotent() {
     .unwrap();
     append_package_provenance_transparency_log(
         tmp.path(),
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -124,9 +129,11 @@ fn append_package_provenance_transparency_log_rejects_corrupt_history() {
     let provenance_path = write_sample_provenance_artifact(tmp.path(), &artifact);
     let log_path = append_package_provenance_transparency_log(
         tmp.path(),
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -145,9 +152,11 @@ fn append_package_provenance_transparency_log_rejects_corrupt_history() {
 
     let err = append_package_provenance_transparency_log(
         tmp.path(),
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -165,9 +174,11 @@ fn append_package_provenance_transparency_log_rejects_broken_previous_link() {
     let provenance_path = write_sample_provenance_artifact(tmp.path(), &artifact);
     let log_path = append_package_provenance_transparency_log(
         tmp.path(),
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -182,9 +193,11 @@ fn append_package_provenance_transparency_log_rejects_broken_previous_link() {
     let second_provenance_path = write_sample_provenance_artifact(tmp.path(), &second_artifact);
     append_package_provenance_transparency_log(
         tmp.path(),
-        "worker",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "worker",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &second_artifact,
@@ -222,9 +235,11 @@ fn append_package_provenance_transparency_log_rejects_head_rewrite() {
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     let log_path = append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -241,9 +256,11 @@ fn append_package_provenance_transparency_log_rejects_head_rewrite() {
 
     let err = append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -264,9 +281,11 @@ fn validate_staged_package_provenance_transparency_log_rejects_statement_digest_
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -295,9 +314,11 @@ fn commit_registry_paths_rejects_prestaged_bad_transparency_log() {
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     let log_path = append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -339,9 +360,11 @@ fn validate_staged_package_provenance_transparency_log_rejects_statement_body_mi
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     let log_path = append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -379,9 +402,11 @@ fn validate_staged_package_provenance_transparency_log_rejects_binding_measureme
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     let log_path = append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -436,9 +461,11 @@ fn validate_staged_package_provenance_transparency_log_accepts_matching_package_
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -471,9 +498,11 @@ fn validate_staged_package_provenance_transparency_log_rejects_package_toml_mism
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -508,9 +537,11 @@ fn commit_registry_paths_rejects_new_provenanced_root_unlogged_store_bytes() {
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -548,9 +579,11 @@ fn commit_registry_paths_rejects_new_provenanced_root_without_store_record() {
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
@@ -585,9 +618,11 @@ fn validate_staged_package_provenance_transparency_log_rejects_duplicate_package
     let provenance_path = write_sample_provenance_artifact(&repo, &artifact);
     append_package_provenance_transparency_log(
         &repo,
-        "webapp",
-        "1.0.0",
-        "x86_64-linux",
+        PackageCoordinate {
+            name: "webapp",
+            version: "1.0.0",
+            platform: "x86_64-linux",
+        },
         &info,
         Some(&source),
         &artifact,
