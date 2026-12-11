@@ -193,58 +193,78 @@ tested recovery route before putting irreplaceable state on a new topology.
 
 ## Portable whole-Hub snapshot and restore
 
-A portable snapshot is desirable but is a **later phase of this design**, not a
-prerequisite for the first staging hybrid deployment. Provider-native SQLite
-PITR or PostgreSQL backups remain useful for in-place recovery; neither alone
-is a topology-independent Hub export. The current
-[`export_org`](../../../../crates/hub/aos-hub-native/src/export.rs) covers an organization
-and copyable registry surfaces, not a complete Hub instance.
+Provider-native SQLite PITR or PostgreSQL backups remain useful for in-place
+recovery; neither alone is a topology-independent Hub export. The
+[`export_org`](../../../../crates/hub/aos-hub-native/src/export.rs) command
+covers an organization and copyable registry surfaces, not a complete Hub
+instance.
 
-The intended operator interface is a versioned `aos-hub snapshot export`,
-`verify`, and `import` command family. An administrator UI may later guide an
-operator through the same planned operation and display progress and receipts.
-The browser must not relay the database or object bytes. The command path is
-the authoritative, scriptable workflow; the UI presents it rather than defining
-a second restore protocol.
+Offline portable database snapshots and object-requirement inventories are
+implemented in `aos-hub snapshot`
+([`snapshot_input.rs`](../../../../crates/hub/aos-hub-native/src/snapshot_input.rs)).
+These Linux-only local commands require explicit archive inputs, reject runtime
+root/database/target options, never initialize a Hub, and never fall back to
+runtime or environment keys. The implemented subcommands are:
 
-An export contains a consistent logical database image, a closed inventory of
-every referenced immutable or mutable object, schema and format versions,
-database generation, binding and placement identities, content digests, and a
-manifest that ties the pieces to one quiescent point. It includes the state
-needed to preserve users, IAM, topology, publication generations, retention
-roots, audit evidence, and trust metadata. It excludes live authentication
-sessions, disposable projections, cached parse results and queue delivery state;
-those are invalidated or reconstructed after import. Native orchestration leases
-may be invalidated only while retaining durable operation/claim identities,
-frozen inputs and replay evidence. This never retires an external pending effect,
-issuer cutoff or guard receipt. Provider credentials and
-private signing material travel only through separately controlled secret
-backup and rebinding, never inside a general-purpose export archive.
+- `aos-hub snapshot backup-sqlite`: creates a consistent online SQLite backup
+  via `VACUUM INTO` without overwriting an existing destination file.
+- `aos-hub snapshot capture-sqlite` and `aos-hub snapshot capture-postgres`:
+  capture an existing SQLite file or PostgreSQL 16+ database into a new private
+  encrypted, Ed25519-signed archive directory with separate metadata and
+  private-stream wrapping keys.
+- `aos-hub snapshot verify-capture`: verifies archive signatures, encrypted
+  streams, typed records, and retained SQL constraints via bounded private
+  replay without importing or activating a deployment.
+- `aos-hub snapshot restore-sqlite` and `aos-hub snapshot restore-postgres`:
+  verify an encrypted snapshot archive and restore it into a fresh SQLite
+  database file or fresh empty PostgreSQL database.
+- `aos-hub snapshot derive-object-requirements` and
+  `aos-hub snapshot verify-object-requirements`: derive encrypted object
+  dependency requirements from a verified capture and verify them against their
+  exact source capture and private replay.
+
+An optional administrator UI or automated object-byte transfer workflow may
+later build on these scriptable CLI primitives; any UI presents the reviewed
+operation rather than defining a second restore protocol, and browsers never
+relay database or object bytes.
+
+A capture contains a consistent logical database image, schema and format
+versions, database generation, binding and placement identities, content
+digests, and a signed manifest tying the encrypted streams to one consistent
+point; `derive-object-requirements` projects the referenced object inventory
+from that capture. It preserves the SQL state needed for users, IAM, topology,
+publication generations, retention roots, audit evidence, and trust metadata.
+Live authentication sessions, disposable projections, cached parse results, and
+queue delivery state are invalidated or reconstructed after restore. Native
+orchestration leases may be invalidated only while retaining durable
+operation/claim identities, frozen inputs, and replay evidence. This never
+retires an external pending effect, issuer cutoff, or guard receipt. Provider
+credentials and private signing material travel only through separately
+controlled secret backup and rebinding, never inside a general-purpose snapshot
+archive.
 
 Mutation guards and physical storage admission are durable external authorities,
 not disposable projections. A database snapshot retains their permanent
 identities and reviewed desired revisions, but cannot replace the live remote
-watermark, pending-effect fences or terminal receipts. Reusing physical storage
-preserves that ledger and requires reconciliation before accepting writes;
-copying into a fresh namespace requires a separately reviewed authority. See
+watermark, pending-effect fences, or terminal receipts. Reusing physical
+storage preserves that ledger and requires reconciliation before accepting
+writes; copying into a fresh namespace requires a separately reviewed
+authority. See
 [physical storage authority](object-compute-and-lifecycle.md#external-physical-storage-authority).
 
-The first portable move may require stopping writes and draining or recording
-pending jobs. Export verifies that every database reference has its required
-object, copies object bytes through a storage-to-storage path when available,
-and signs or otherwise authenticates the complete manifest. Import validates
-the format and hashes before installing authority, rebinds storage locations
-and external secrets, reconciles inventory, rebuilds derived indexes where
-necessary, and performs isolated read-back before opening traffic. A move that
-preserves the Hub identity fences the old deployment before the target serves
-writes. A clone with a new identity and changed trust roots is a separate,
-explicit operation.
+Cross-engine moves (for example, SQLite to PostgreSQL) stop writes and drain or
+record pending jobs before capture, verify the capture and its derived object
+requirements, transfer required object bytes separately (using
+storage-to-storage paths when available), restore into a fresh target database,
+rebind storage locations and external secrets, reconcile inventory, and perform
+isolated read-back before opening traffic. A move that preserves the Hub
+identity fences the old deployment before the target serves writes. A clone
+with a new identity and changed trust roots is a separate, explicit operation.
 
-The same logical format must eventually support Native SQLite, Worker HubDb
-SQLite, and Native PostgreSQL. It is not a raw SQL dump translated between
-dialects. The first implementation can use an offline CLI and manual object
-copy; a resumable UI wizard and online snapshot coordination are optional
-improvements once the format and restore checks are established.
+The logical archive format supports both SQLite and PostgreSQL without relying
+on raw dialect-specific SQL dumps. Online snapshot coordination and resumable
+UI orchestration remain optional improvements built on top of the offline CLI
+format and restore checks.
 
 Native SQLite input opens an existing file read-only without invoking the Hub's
 migrating initializer or changing journal mode. One read transaction spans

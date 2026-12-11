@@ -47,7 +47,7 @@ work for one immutable object, but it never owns relational Hub data.
 | Where do large bytes travel? | Between clients, Worker storage adapters, and the selected R2/S3 placement. They do not transit Native in hybrid mode. |
 | Where does indexing run? | Native schedules work, applies trust and anti-rollback rules, and commits the index. Worker storage compute parses, filters, and verifies objects and returns bounded projections or signed payloads required for Native verification. |
 | How are uploads and GC controlled? | Native owns admission, policy, durable jobs, and SQL commits. Worker storage compute handles bytes, inventory, conditional mutations, and evidence. |
-| Is an online topology migration required? | No. The first hybrid staging instance may be reset and initialized. A portable whole-Hub snapshot/import is a later phase, with an optional admin UI workflow. |
+| Is an online topology migration required? | No. The first hybrid staging instance may be reset and initialized. Offline encrypted SQL capture, verification, restore, and object-requirement derivation are implemented under `aos-hub snapshot`; object-byte transfer and any optional admin UI remain separate workflows. |
 
 ## Boundaries and invariants
 
@@ -89,7 +89,7 @@ representative load. The exact staging gates are in
 | [`storage-work-protocol.md`](storage-work-protocol.md) | Bounded plans, results, authorization, binding fences, storage adapters |
 | [`object-compute-and-lifecycle.md`](object-compute-and-lifecycle.md) | Parsing and queries near objects, optional object-scoped Durable Object cache, expiration and GC |
 | [`workflows.md`](workflows.md) | Indexing, upload, download, OCI, inventory, GC, mirror, and parity data paths |
-| [`state-deployment-and-portability.md`](state-deployment-and-portability.md) | PostgreSQL ownership, first deployment/reset, later portable snapshot/import and admin workflow |
+| [`state-deployment-and-portability.md`](state-deployment-and-portability.md) | PostgreSQL ownership, first deployment/reset, offline `aos-hub snapshot` capture/restore and object-requirement verification |
 | [`implementation-and-validation.md`](implementation-and-validation.md) | Crate boundaries, validation suites, measurable acceptance gates, and failure checks |
 | [`decisions-and-considerations.md`](decisions-and-considerations.md) | Alternatives considered, settled architecture choices, cost/placement, and security invariants |
 
@@ -104,5 +104,6 @@ Operator procedures live in
 [Qualify and activate hybrid direct uploads](../../../users/aos-hub/direct-upload.md),
 the [hybrid deployment runbook](../../../maintainers/aos-hub-hybrid-deployment.md),
 and the [hosted backup runbook](../../../maintainers/aos-hub-backup-recovery.md)
-(portable whole-Hub snapshots remain a planned capability beyond current
-backup procedures).
+(offline encrypted SQL snapshot capture/restore and object-requirement
+derivation live under `aos-hub snapshot`; full object-byte migration remains
+coordinated alongside hosted backup procedures).

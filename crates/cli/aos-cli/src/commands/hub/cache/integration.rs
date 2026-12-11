@@ -5,7 +5,7 @@ use crate::cli::{
     HubRegistryCacheStackMoveCmd, HubRegistryCacheStackRemoveCmd, HubReviewedApplyArgs,
     HubReviewedPlanArgs,
 };
-use crate::commands::hub::cache::retention::retention_spec;
+use crate::commands::hub::cache::retention::{RetentionSpecInput, retention_spec};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{
     apply_topology_plan, topology_apply, topology_plan, topology_read, topology_stable_id,
@@ -138,12 +138,14 @@ pub(in crate::commands::hub) async fn registry_cache_stack(
             }
         },
         HubRegistryCacheStackCmd::Remove { command } => match command {
-            HubRegistryCacheStackRemoveCmd::Plan(crate::cli::HubRegistryCacheStackRemovePlanArgs {
-                request,
-                registry,
-                entry,
-                if_version,
-            }) => {
+            HubRegistryCacheStackRemoveCmd::Plan(
+                crate::cli::HubRegistryCacheStackRemovePlanArgs {
+                    request,
+                    registry,
+                    entry,
+                    if_version,
+                },
+            ) => {
                 plan_registry_cache_stack_mutation(
                     printer,
                     request,
@@ -275,7 +277,24 @@ pub(in crate::commands::hub) async fn cache_integration(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Options for previewing a cache-registry integration without applying a plan.
+pub(in crate::commands::hub) struct CacheIntegrationPreview<'a> {
+    pub(in crate::commands::hub) access: &'a crate::cli::HubAccessArgs,
+    pub(in crate::commands::hub) cache: &'a str,
+    pub(in crate::commands::hub) registry: &'a str,
+    pub(in crate::commands::hub) use_for_clients: bool,
+    pub(in crate::commands::hub) retain_current_catalog: bool,
+    pub(in crate::commands::hub) retain_channels: &'a [String],
+    pub(in crate::commands::hub) retain_recent_releases: Option<u32>,
+    pub(in crate::commands::hub) recent_include_prereleases: bool,
+    pub(in crate::commands::hub) retain_releases: &'a [String],
+    pub(in crate::commands::hub) retain_semver: Option<&'a str>,
+    pub(in crate::commands::hub) semver_include_prereleases: bool,
+    pub(in crate::commands::hub) retain_all_releases: bool,
+    pub(in crate::commands::hub) populate: Option<&'a str>,
+    pub(in crate::commands::hub) population_trigger: Option<&'a str>,
+}
+
 /// Previews cache integration settings without applying the resulting plan.
 ///
 /// # Errors
@@ -283,34 +302,21 @@ pub(in crate::commands::hub) async fn cache_integration(
 /// Returns an error if request validation, credential resolution, or a hub API call fails.
 pub(in crate::commands::hub) async fn preview_cache_integration(
     printer: &Printer,
-    access: &crate::cli::HubAccessArgs,
-    cache: &str,
-    registry: &str,
-    use_for_clients: bool,
-    retain_current_catalog: bool,
-    retain_channels: &[String],
-    retain_recent_releases: Option<u32>,
-    recent_include_prereleases: bool,
-    retain_releases: &[String],
-    retain_semver: Option<&str>,
-    semver_include_prereleases: bool,
-    retain_all_releases: bool,
-    populate: Option<&str>,
-    population_trigger: Option<&str>,
+    preview: CacheIntegrationPreview<'_>,
 ) -> Result<()> {
-    let has_retention = retain_current_catalog
-        || !retain_channels.is_empty()
-        || retain_recent_releases.is_some()
-        || !retain_releases.is_empty()
-        || retain_semver.is_some()
-        || retain_all_releases;
-    if !use_for_clients && !has_retention && populate.is_none() {
+    let has_retention = preview.retain_current_catalog
+        || !preview.retain_channels.is_empty()
+        || preview.retain_recent_releases.is_some()
+        || !preview.retain_releases.is_empty()
+        || preview.retain_semver.is_some()
+        || preview.retain_all_releases;
+    if !preview.use_for_clients && !has_retention && preview.populate.is_none() {
         anyhow::bail!("integrate requires publication, retention, or population preview options");
     }
-    if population_trigger.is_some() && populate.is_none() {
+    if preview.population_trigger.is_some() && preview.populate.is_none() {
         anyhow::bail!("--population-trigger requires --populate");
     }
-    let publication = use_for_clients.then(|| {
+    let publication = preview.use_for_clients.then(|| {
         let entry_id = topology_stable_id(None, "cache-stack-entry");
         hub_types::ConsumerCacheChange {
             operation: "add".into(),
@@ -318,7 +324,9 @@ pub(in crate::commands::hub) async fn preview_cache_integration(
             desired: Some(hub_types::ConsumerCacheStackEntry {
                 entry_id,
                 source: Some(
-                    hub_types::consumer_cache_stack_entry::Source::BinaryCacheId(cache.into()),
+                    hub_types::consumer_cache_stack_entry::Source::BinaryCacheId(
+                        preview.cache.into(),
+                    ),
                 ),
                 priority: 0,
                 mirror_group_id: String::new(),
@@ -329,34 +337,36 @@ pub(in crate::commands::hub) async fn preview_cache_integration(
     });
     let retention = has_retention
         .then(|| {
-            retention_spec(
-                retain_current_catalog,
-                retain_channels,
-                false,
-                retain_recent_releases,
-                recent_include_prereleases,
-                retain_releases,
-                retain_semver,
-                semver_include_prereleases,
-                retain_all_releases,
-                None,
-            )
+            retention_spec(RetentionSpecInput {
+                current_catalog: preview.retain_current_catalog,
+                channels: preview.retain_channels,
+                all_channel_targets: false,
+                recent_releases: preview.retain_recent_releases,
+                recent_include_prereleases: preview.recent_include_prereleases,
+                releases: preview.retain_releases,
+                semver: preview.retain_semver,
+                semver_include_prereleases: preview.semver_include_prereleases,
+                all_releases: preview.retain_all_releases,
+                removal_grace: None,
+            })
         })
         .transpose()?;
-    let population = populate.map(|mode| hub_types::PopulationTargetSpec {
-        trigger: population_trigger.unwrap_or("release").into(),
-        required: mode == "required",
-        placement_policy_revision_id: String::new(),
-        validation_gate: "integrity".into(),
-    });
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
+    let population = preview
+        .populate
+        .map(|mode| hub_types::PopulationTargetSpec {
+            trigger: preview.population_trigger.unwrap_or("release").into(),
+            required: mode == "required",
+            placement_policy_revision_id: String::new(),
+            validation_gate: "integrity".into(),
+        });
+    let client = hub_client(&preview.access.hub, preview.access.token.as_deref()).await?;
     topology_read::<_, hub_types::PreviewCacheIntegrationResponse>(
         printer,
         &client,
         HubTopologyMethod::PreviewCacheIntegration,
         &hub_types::PreviewCacheIntegrationRequest {
-            cache_id: cache.into(),
-            registry_id: registry.into(),
+            cache_id: preview.cache.into(),
+            registry_id: preview.registry.into(),
             publication,
             retention,
             population,
