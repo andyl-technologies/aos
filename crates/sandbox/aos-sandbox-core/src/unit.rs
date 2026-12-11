@@ -5,7 +5,7 @@
 
 use crate::alloc::host_uid;
 use crate::confine::{DENIED_SYSCALLS, DROPPED_CAPS, FAMILIES};
-use crate::layout::{Runtime, SLICE, netns};
+use crate::layout::{Runtime, SLICE, child_slice, netns};
 use crate::spec::{InitMode, Spec};
 
 /// Host-supplied parameters for rendering a sandbox's transient unit.
@@ -24,12 +24,16 @@ pub struct UnitHost {
 /// Renders the systemd transient unit properties for `host` and `spec`.
 #[must_use]
 pub fn properties(host: &UnitHost, spec: &Spec) -> Vec<(String, String)> {
+    let slice_name = spec
+        .nesting
+        .parent
+        .map_or_else(|| SLICE.to_string(), child_slice);
     let mut props = vec![
         (
             "Description".to_string(),
             format!("AOS sandbox {}", host.id),
         ),
-        ("Slice".to_string(), SLICE.to_string()),
+        ("Slice".to_string(), slice_name),
         ("Type".to_string(), "notify".to_string()),
         ("NotifyAccess".to_string(), "main".to_string()),
         ("Delegate".to_string(), "yes".to_string()),
@@ -104,6 +108,13 @@ pub fn argv(host: &UnitHost, spec: &Spec) -> Vec<String> {
         args.push(format!(
             "--bind-ro={}:/run/host/sockets",
             Runtime::Sockets.path(host.id)
+        ));
+    }
+
+    if spec.nesting.max_depth > 0 {
+        args.push(format!(
+            "--bind={}:/run/host/sandbox.sock",
+            Runtime::ChildSocket.path(host.id)
         ));
     }
 

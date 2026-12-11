@@ -1,0 +1,6 @@
+{
+  "childAttenuated": true,
+  "childHostAuthorityFree": true,
+  "domainAllowed": true,
+  "networkAttenuated": true
+}

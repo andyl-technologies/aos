@@ -456,4 +456,52 @@ def run (j : Json) : Except String Json := do
 
 end CachesCmd
 
+/-! ## `nesting`: hierarchical nested sandbox attenuation checks
+
+```text
+input:  {"parentSpec": SPEC,
+         "parentNesting": {"maxDepth": N, "maxChildren": N, "diskPool": BYTES},
+         "parentDomain": DOMAIN,
+         "activeChildren": N,
+         "usedDisk": BYTES,
+         "childSpec": SPEC,
+         "childNesting": {"maxDepth": N, "maxChildren": N, "diskPool": BYTES},
+         "childDomain": DOMAIN}
+output: {"childAttenuated": BOOL,
+         "domainAllowed": BOOL,
+         "childHostAuthorityFree": BOOL,
+         "networkAttenuated": BOOL}
+```
+-/
+
+namespace NestingCmd
+
+open Nesting
+
+def parseNestingPolicy (j : Json) : Except String NestingPolicy := do
+  return {
+    maxDepth := ← j.getObjValAs? Nat "maxDepth"
+    maxChildren := ← j.getObjValAs? Nat "maxChildren"
+    diskPool := ← j.getObjValAs? Nat "diskPool"
+  }
+
+def run (j : Json) : Except String Json := do
+  let parentSpec ← parseSpec (← j.getObjVal? "parentSpec")
+  let parentNesting ← parseNestingPolicy (← j.getObjVal? "parentNesting")
+  let parentDomain ← j.getObjValAs? String "parentDomain"
+  let activeChildren ← j.getObjValAs? Nat "activeChildren"
+  let usedDisk ← j.getObjValAs? Nat "usedDisk"
+  let childSpec ← parseSpec (← j.getObjVal? "childSpec")
+  let childNesting ← parseNestingPolicy (← j.getObjVal? "childNesting")
+  let childDomain ← j.getObjValAs? String "childDomain"
+  return Json.mkObj [
+    ("childAttenuated", toJson (childAttenuated parentSpec parentNesting parentDomain
+      activeChildren usedDisk childSpec childNesting childDomain)),
+    ("domainAllowed", toJson (domainAllowed parentDomain childDomain)),
+    ("childHostAuthorityFree", toJson (childHostAuthorityFree childSpec)),
+    ("networkAttenuated", toJson (networkAttenuated parentSpec.network childSpec.network))
+  ]
+
+end NestingCmd
+
 end Reference

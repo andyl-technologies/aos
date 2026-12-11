@@ -1,0 +1,71 @@
+{
+  "parentSpec": {
+    "version": 1,
+    "name": "parent-priv",
+    "base": "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "limits": {
+      "memory": 4294967296,
+      "cpu": 400,
+      "tasks": 4096,
+      "disk": 21474836480
+    },
+    "network": {
+      "dns": true,
+      "allow": [
+        {
+          "to": "cidr",
+          "range": "198.51.100.0/24"
+        }
+      ],
+      "publish": []
+    }
+  },
+  "parentNesting": {
+    "maxDepth": 3,
+    "maxChildren": 2,
+    "diskPool": 8589934592
+  },
+  "parentDomain": "private/team-a",
+  "activeChildren": 1,
+  "usedDisk": 4294967296,
+  "childSpec": {
+    "version": 1,
+    "name": "child-priv",
+    "base": "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "limits": {
+      "memory": 4294967296,
+      "cpu": 400,
+      "tasks": 4096,
+      "disk": 4294967296
+    },
+    "network": {
+      "dns": false,
+      "allow": [
+        {
+          "to": "cidr",
+          "range": "198.51.100.128/25",
+          "port": 8443,
+          "proto": "tcp"
+        }
+      ],
+      "publish": []
+    },
+    "attachments": [
+      {
+        "name": "deps",
+        "export": {
+          "sandbox": 7,
+          "name": "build-out"
+        }
+      }
+    ],
+    "secrets": [],
+    "sockets": []
+  },
+  "childNesting": {
+    "maxDepth": 2,
+    "maxChildren": 2,
+    "diskPool": 4294967296
+  },
+  "childDomain": "private/team-a"
+}
