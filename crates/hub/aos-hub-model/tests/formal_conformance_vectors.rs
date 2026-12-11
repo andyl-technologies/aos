@@ -8,7 +8,7 @@
 //! into a single report, and asserts both zero mismatches and exact
 //! replayed/skipped counts so vectors cannot be silently dropped.
 //!
-//! # Covered suites (144 replayed, 23 explicitly accounted skips)
+//! # Covered suites (146 replayed, 21 explicitly accounted skips)
 //!
 //! - `semver.json` (13/13) — [`CanonicalSemver`]
 //! - `retention-requirement.json` (14/14) — [`RetentionSemverRequirement`]
@@ -27,8 +27,11 @@
 //! - `route-match.json` (10/14; 4 skipped) — `delivery` path parsing, longest-prefix
 //!   matching, capability classification (`op == "match"`), and hash-partition
 //!   selection (`op == "partition"`); skips 4 access/authorize cases
-//! - `webhook.json` (1/15; 14 skipped) — [`backoff_secs`] (`"backoff-schedule"`);
-//!   skips 14 delivery state-machine, posting-window, and replay-verification cases
+//! - `webhook.json` (3/15; 12 skipped) — [`backoff_secs`] (`"backoff-schedule"`),
+//!   [`encode_delivery_numeric`], [`sign_delivery_numeric_bytes`], and
+//!   [`verify_delivery_numeric_bytes`] (`"signature-replay"`,
+//!   `"signed-bytes-cover-identity-timestamp-body"`); skips 12 delivery
+//!   state-machine and posting-window cases
 //! - `endpoint-origin.json` (19/19) — [`EndpointOrigin`] parsing, realm admission,
 //!   request validation, and identity digest verification
 
@@ -68,12 +71,15 @@ use aos_hub_model::retention::{
     RecentReleaseError, RetentionRequirementError, RetentionSemverRequirement, VerifiedRelease,
     select_recent_releases,
 };
-use aos_hub_model::webhook::backoff_secs;
+use aos_hub_model::webhook::{
+    backoff_secs, encode_delivery_numeric, sign_body, sign_delivery_numeric_bytes,
+    verify_delivery_numeric_bytes,
+};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-const EXPECTED_TOTAL_REPLAYED: usize = 144;
-const EXPECTED_TOTAL_SKIPPED: usize = 23;
+const EXPECTED_TOTAL_REPLAYED: usize = 146;
+const EXPECTED_TOTAL_SKIPPED: usize = 21;
 
 #[derive(Default)]
 struct SuiteCounts {
@@ -215,7 +221,7 @@ fn replays_all_hub_model_formal_conformance_vectors() {
     totals.accumulate(route_match);
 
     let webhook = replay_webhook(&root, &mut failures);
-    assert_eq!((webhook.replayed, webhook.skipped), (1, 14), "webhook.json");
+    assert_eq!((webhook.replayed, webhook.skipped), (3, 12), "webhook.json");
     totals.accumulate(webhook);
 
     let endpoint_origin = replay_endpoint_origin(&root, &mut failures);
@@ -1537,32 +1543,91 @@ fn replay_webhook(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
         let input = &case["input"];
         let expected = &case["expected"];
 
-        if name != "backoff-schedule" {
-            // Delivery state-machine transitions and posting-window admission
-            // bounds belong to the worker/service runtime. The two signature
-            // vectors (`signature-replay` and
-            // `signed-bytes-cover-identity-timestamp-body`) are skipped
-            // because `aos_hub_model::webhook::sign_body` currently signs body
-            // bytes only (`CTL-16`).
-            counts.skipped += 1;
+        if name == "backoff-schedule" {
+            counts.replayed += 1;
+            let actual_schedule: Vec<i64> = input["backoff"]
+                .as_array()
+                .expect("backoff attempts")
+                .iter()
+                .map(|attempt| backoff_secs(attempt.as_i64().expect("attempt count")))
+                .collect();
+            let actual = json!(actual_schedule);
+            record_comparison(
+                failures,
+                "webhook",
+                name,
+                &expected["backoff_secs"],
+                &actual,
+            );
             continue;
         }
 
-        counts.replayed += 1;
-        let actual_schedule: Vec<i64> = input["backoff"]
-            .as_array()
-            .expect("backoff attempts")
-            .iter()
-            .map(|attempt| backoff_secs(attempt.as_i64().expect("attempt count")))
-            .collect();
-        let actual = json!(actual_schedule);
-        record_comparison(
-            failures,
-            "webhook",
-            name,
-            &expected["backoff_secs"],
-            &actual,
-        );
+        if name == "signature-replay" || name == "signed-bytes-cover-identity-timestamp-body" {
+            counts.replayed += 1;
+            let actual_verify: Vec<Value> = input["verify"]
+                .as_array()
+                .expect("verify array")
+                .iter()
+                .map(|item| {
+                    let secret = item["secret"].as_str().expect("secret");
+                    let tolerance = item["tolerance"].as_u64().expect("tolerance");
+                    let now = item["now"].as_u64().expect("now");
+                    let cap_id = item["captured"]["deliveryId"]
+                        .as_u64()
+                        .expect("captured id");
+                    let cap_ts = item["captured"]["timestamp"].as_u64().expect("captured ts");
+                    let cap_body = item["captured"]["body"].as_str().expect("captured body");
+                    let pres_id = item["presented"]["deliveryId"]
+                        .as_u64()
+                        .expect("presented id");
+                    let pres_ts = item["presented"]["timestamp"]
+                        .as_u64()
+                        .expect("presented ts");
+                    let pres_body = item["presented"]["body"].as_str().expect("presented body");
+
+                    let captured_bytes =
+                        encode_delivery_numeric(cap_id, cap_ts, cap_body.as_bytes());
+                    let presented_bytes =
+                        encode_delivery_numeric(pres_id, pres_ts, pres_body.as_bytes());
+                    let captured_tag = sign_delivery_numeric_bytes(
+                        secret.as_bytes(),
+                        cap_id,
+                        cap_ts,
+                        cap_body.as_bytes(),
+                    );
+                    let timestamped = verify_delivery_numeric_bytes(
+                        secret.as_bytes(),
+                        pres_id,
+                        pres_ts,
+                        pres_body.as_bytes(),
+                        &captured_tag,
+                        now,
+                        tolerance,
+                    );
+                    let body_only = sign_body(secret, cap_body.as_bytes())
+                        == sign_body(secret, pres_body.as_bytes());
+                    json!({
+                        "body_only": body_only,
+                        "body_only_signed_bytes": hex::encode(pres_body.as_bytes()),
+                        "captured_signed_bytes": hex::encode(captured_bytes),
+                        "signed_bytes": hex::encode(presented_bytes),
+                        "timestamped": timestamped,
+                    })
+                })
+                .collect();
+            record_comparison(
+                failures,
+                "webhook",
+                name,
+                &expected["verify"],
+                &json!(actual_verify),
+            );
+            continue;
+        }
+
+        // Delivery state-machine transitions and posting-window admission
+        // bounds belong to the worker/service runtime.
+        counts.skipped += 1;
     }
 
     counts

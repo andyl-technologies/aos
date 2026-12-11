@@ -141,11 +141,12 @@ impl RpcService {
             ));
         }
         if let Some(expected) = plan.confirmation_hash.as_deref()
-            && confirmation_hash != Some(expected) {
-                return Err(RpcError::FailedPrecondition(
-                    "confirmation hash does not match the reviewed plan".to_string(),
-                ));
-            }
+            && confirmation_hash != Some(expected)
+        {
+            return Err(RpcError::FailedPrecondition(
+                "confirmation hash does not match the reviewed plan".to_string(),
+            ));
+        }
         let input = serde_json::from_str(&plan.input_versions_json).map_err(RpcError::internal)?;
         Ok((plan, input))
     }
@@ -177,7 +178,7 @@ impl RpcService {
                 "plan is consumed or belongs to another actor/operation".to_string(),
             ));
         }
-        if plan.expires_at < clock::now_unix_secs()
+        if plan.expires_at <= clock::now_unix_secs()
             && plan.apply_idempotency_key.as_deref() != Some(idempotency_key)
         {
             return Err(RpcError::FailedPrecondition(
@@ -185,11 +186,12 @@ impl RpcService {
             ));
         }
         if let Some(expected) = plan.confirmation_hash.as_deref()
-            && confirmation_hash != Some(expected) {
-                return Err(RpcError::FailedPrecondition(
-                    "confirmation hash does not match the reviewed plan".to_string(),
-                ));
-            }
+            && confirmation_hash != Some(expected)
+        {
+            return Err(RpcError::FailedPrecondition(
+                "confirmation hash does not match the reviewed plan".to_string(),
+            ));
+        }
         self.db
             .begin_topology_plan_apply(plan_id, idempotency_key)
             .await

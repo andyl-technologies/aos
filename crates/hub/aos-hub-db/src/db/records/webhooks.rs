@@ -41,6 +41,8 @@ pub struct DueDelivery {
     pub delivery_id: String,
     /// Fencing token proving ownership of the active delivery lease.
     pub claim_token: String,
+    /// Unix timestamp (seconds) when the current delivery claim lease expires.
+    pub claim_expires_at: i64,
     /// The webhook this delivery targets.
     pub webhook_id: i64,
     /// The event-type string, mirrored into the `X-AOS-Event` header.

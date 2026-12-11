@@ -16,6 +16,12 @@ impl RpcService {
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         require_absent_resource_version(&req.expected_resource_version)?;
         let claims = self.require_claims(auth)?;
+        if claims_principal(&claims).is_none_or(|principal| principal.kind != PrincipalKind::User) {
+            return Err(RpcError::PermissionDenied(
+                "organizations must be created by a human user so a founder owner is assigned"
+                    .to_string(),
+            ));
+        }
         req.display_name = req.display_name.trim().to_string();
         if req.display_name.is_empty() {
             return Err(RpcError::invalid("displayName is required"));

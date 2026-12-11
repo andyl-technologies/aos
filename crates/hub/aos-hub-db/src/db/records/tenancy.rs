@@ -1,7 +1,14 @@
 //! Tenancy records returned by typed Hub persistence operations.
 
-/// Typed error returned when creating an organization would exceed a user's
-/// per-owner organization cap.
+/// Maximum number of organizations any single human user may own simultaneously.
+///
+/// Enforced atomically under a `users` row lock across organization creation,
+/// direct owner grants, membership replacements, invitation acceptance, and
+/// ownership transfers (`Hub.Iam.Signup.Limits.standard`).
+pub const MAX_ORGS_PER_OWNER: i64 = 50;
+
+/// Typed error returned when creating or granting ownership of an organization
+/// would exceed a user's per-owner organization cap.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("owned-org limit reached ({max_orgs} max)")]
 pub struct OrgOwnerLimitExceeded {

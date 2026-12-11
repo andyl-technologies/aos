@@ -825,6 +825,8 @@ impl WorkerEgressClient {
         event: &str,
         signature: &str,
         delivery_id: &str,
+        timestamp: &str,
+        signature_v1: &str,
     ) -> Result<worker::Response> {
         self.send_with_webhook(
             target,
@@ -834,7 +836,7 @@ impl WorkerEgressClient {
             None,
             None,
             None,
-            Some((event, signature, delivery_id)),
+            Some((event, signature, delivery_id, timestamp, signature_v1)),
             Some(WEBHOOK_POST_TIMEOUT_SECS),
         )
         .await
@@ -894,7 +896,7 @@ impl WorkerEgressClient {
         range: Option<&str>,
         if_match: Option<&str>,
         authorization: Option<&str>,
-        webhook: Option<(&str, &str, &str)>,
+        webhook: Option<(&str, &str, &str, &str, &str)>,
         timeout_secs: Option<u64>,
     ) -> Result<worker::Response> {
         url_guard::is_safe_remote_url(target)?;
@@ -949,7 +951,7 @@ impl WorkerEgressClient {
         if_match: Option<&str>,
         if_none_match: Option<&str>,
         authorization: Option<&str>,
-        webhook: Option<(&str, &str, &str)>,
+        webhook: Option<(&str, &str, &str, &str, &str)>,
         timeout_secs: Option<u64>,
     ) -> Result<worker::Response> {
         let request_method = match method {
@@ -972,6 +974,8 @@ impl WorkerEgressClient {
             ("x-aos-event", webhook.map(|value| value.0)),
             ("x-aos-signature", webhook.map(|value| value.1)),
             ("x-aos-delivery-id", webhook.map(|value| value.2)),
+            ("x-aos-timestamp", webhook.map(|value| value.3)),
+            ("x-aos-signature-v1", webhook.map(|value| value.4)),
         ] {
             if let Some(value) = value {
                 headers.set(name, value)?;
@@ -1041,7 +1045,7 @@ impl WorkerEgressClient {
         range: Option<&str>,
         if_match: Option<&str>,
         authorization: Option<&str>,
-        webhook: Option<(&str, &str, &str)>,
+        webhook: Option<(&str, &str, &str, &str, &str)>,
         timeout_secs: Option<u64>,
     ) -> Result<worker::Response> {
         let body = body.unwrap_or_default();
@@ -1063,6 +1067,8 @@ impl WorkerEgressClient {
             webhook_event: webhook.map(|value| value.0),
             webhook_signature: webhook.map(|value| value.1),
             webhook_delivery_id: webhook.map(|value| value.2),
+            webhook_timestamp: webhook.map(|value| value.3),
+            webhook_signature_v1: webhook.map(|value| value.4),
         };
         let signature = aos_hub_service::egress_protocol::sign_request(key, &evidence)?;
         let headers = Headers::new();
@@ -1097,6 +1103,14 @@ impl WorkerEgressClient {
             (
                 "x-aos-egress-upstream-webhook-delivery-id",
                 webhook.map(|value| value.2),
+            ),
+            (
+                "x-aos-egress-upstream-webhook-timestamp",
+                webhook.map(|value| value.3),
+            ),
+            (
+                "x-aos-egress-upstream-webhook-signature-v1",
+                webhook.map(|value| value.4),
             ),
         ] {
             if let Some(value) = value {
@@ -1282,6 +1296,8 @@ pub async fn e2e_assert_direct_egress() -> Result<()> {
             "release.published",
             "sha256=e2e",
             "delivery-e2e",
+            "1700000000",
+            "v1=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         )
         .await?;
     anyhow::ensure!(

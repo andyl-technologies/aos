@@ -1141,47 +1141,134 @@ impl Database {
             return Ok(DevicePollResult::Pending);
         }
         let token_id = issued_token_id.context("approved device has no token id")?;
-        let Some(auth) = self.live_token_auth_by_id(&token_id, false).await? else {
+        let Some(scope_row) = self
+            .backend
+            .query_opt(
+                "SELECT scope_key FROM tokens WHERE id = ?1",
+                &vals![token_id],
+            )
+            .await?
+        else {
             return Ok(DevicePollResult::Expired);
         };
+        let token_scope: String = scope_row.get(0)?;
+        // Snapshot ancestor guard versions BEFORE evaluating live token
+        // authority so any concurrent membership revocation or scope change
+        // invalidates the committing delivery batch (`IAM-34`).
+        for attempt in 0..2 {
+            let guard_versions = self.scope_guard_versions(&token_scope).await?;
+            let Some(auth) = self.live_token_auth_by_id(&token_id, false).await? else {
+                return Ok(DevicePollResult::Expired);
+            };
+            match self
+                .deliver_device_token_fenced(
+                    &hash,
+                    &token_id,
+                    &token_scope,
+                    &guard_versions,
+                    auth,
+                    now,
+                )
+                .await
+            {
+                Ok(grant) => return Ok(DevicePollResult::Approved(grant)),
+                Err(error) => {
+                    let state = self
+                        .backend
+                        .query_opt(
+                            "SELECT denied, delivered_at, expires_at FROM device_codes
+                              WHERE device_code_hash = ?1",
+                            &vals![hash],
+                        )
+                        .await?;
+                    if let Some(row) = state {
+                        let denied: i64 = row.get(0)?;
+                        let delivered_at: Option<i64> = row.get(1)?;
+                        let expires_at: i64 = row.get(2)?;
+                        if denied != 0 {
+                            return Ok(DevicePollResult::Denied);
+                        }
+                        if delivered_at.is_some()
+                            || expires_at <= now
+                            || self
+                                .live_token_auth_by_id(&token_id, false)
+                                .await?
+                                .is_none()
+                        {
+                            return Ok(DevicePollResult::Expired);
+                        }
+                        // If an ancestor guard version bumped concurrently,
+                        // re-evaluate live token authority once before failing.
+                        let current_versions = self.scope_guard_versions(&token_scope).await?;
+                        if attempt == 0 && current_versions != guard_versions {
+                            continue;
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(DevicePollResult::Expired)
+    }
+
+    /// Atomically delivers an approved device token while fencing on the
+    /// ancestor `owner_guard_version` snapshot read prior to live-authority
+    /// evaluation.
+    pub(in crate::db) async fn deliver_device_token_fenced(
+        &self,
+        device_code_hash: &str,
+        token_id: &str,
+        token_scope: &str,
+        guard_versions: &[(String, i64)],
+        auth: TokenAuth,
+        now: i64,
+    ) -> Result<DeviceTokenGrant> {
         let family_id = uuid::Uuid::new_v4().to_string();
         let (refresh_token, refresh_hash) = aos_hub_model::auth::token::generate_refresh_token();
         let absolute_expires_at = now + aos_hub_model::auth::token::REFRESH_TOKEN_ABSOLUTE_TTL_SECS;
         let refresh_expires_at = now + aos_hub_model::auth::token::REFRESH_TOKEN_IDLE_TTL_SECS;
         let rotation_grace_cutoff = now.saturating_sub(ROTATION_GRACE_SECS);
-        let delivered = self
-            .backend
+        let mut update_sql = String::from(
+            "UPDATE device_codes SET delivered_at = ?2, last_polled_at = ?2
+             WHERE device_code_hash = ?1
+               AND denied = 0
+               AND delivered_at IS NULL
+               AND expires_at > ?2
+               AND approved_by_user IS NOT NULL
+               AND issued_token_id = ?3
+               AND EXISTS (
+                 SELECT 1 FROM tokens t
+                 JOIN authorization_scopes a ON a.scope_key = t.scope_key
+                 LEFT JOIN orgs o ON o.id = a.org_id
+                  WHERE t.id = ?3
+                    AND t.revoked_at IS NULL
+                    AND (t.expires_at IS NULL OR t.expires_at > ?2)
+                    AND (t.rotated_at IS NULL OR t.rotated_at > ?4)
+                    AND a.retired_at IS NULL
+                    AND (a.org_id IS NULL OR o.deleted_at IS NULL)
+                    AND ((t.owner_kind = 'user' AND EXISTS (
+                           SELECT 1 FROM users u
+                            WHERE u.id = t.owner_id AND u.deleted_at IS NULL
+                              AND u.principal_incarnation = t.owner_incarnation))
+                      OR (t.owner_kind = 'service_account' AND EXISTS (
+                           SELECT 1 FROM service_accounts s
+                           JOIN orgs owner_org ON owner_org.id = s.org_id
+                            WHERE s.id = t.owner_id AND owner_org.deleted_at IS NULL
+                              AND s.principal_incarnation = t.owner_incarnation)))",
+        );
+        let mut update_params =
+            vals![device_code_hash, now, token_id, rotation_grace_cutoff].to_vec();
+        append_guard_version_predicates(
+            &mut update_sql,
+            &mut update_params,
+            token_scope,
+            guard_versions,
+            "a",
+        )?;
+        update_sql.push(')');
+        self.backend
             .checked_batch(&[
-                Statement::new(
-                    "UPDATE device_codes SET delivered_at = ?2, last_polled_at = ?2
-                     WHERE device_code_hash = ?1
-                       AND denied = 0
-                       AND delivered_at IS NULL
-                       AND expires_at > ?2
-                       AND approved_by_user IS NOT NULL
-                       AND issued_token_id = ?3
-                       AND EXISTS (
-                         SELECT 1 FROM tokens t
-                         JOIN authorization_scopes a ON a.scope_key = t.scope_key
-                         LEFT JOIN orgs o ON o.id = a.org_id
-                          WHERE t.id = ?3
-                            AND t.revoked_at IS NULL
-                            AND (t.expires_at IS NULL OR t.expires_at > ?2)
-                            AND (t.rotated_at IS NULL OR t.rotated_at > ?4)
-                            AND a.retired_at IS NULL
-                            AND (a.org_id IS NULL OR o.deleted_at IS NULL)
-                            AND ((t.owner_kind = 'user' AND EXISTS (
-                                   SELECT 1 FROM users u
-                                    WHERE u.id = t.owner_id AND u.deleted_at IS NULL
-                                      AND u.principal_incarnation = t.owner_incarnation))
-                              OR (t.owner_kind = 'service_account' AND EXISTS (
-                                   SELECT 1 FROM service_accounts s
-                                   JOIN orgs owner_org ON owner_org.id = s.org_id
-                                    WHERE s.id = t.owner_id AND owner_org.deleted_at IS NULL
-                                      AND s.principal_incarnation = t.owner_incarnation))))",
-                    vals![hash, now, token_id, rotation_grace_cutoff],
-                )
-                .expecting(1),
+                Statement::new(update_sql, update_params).expecting(1),
                 Statement::new(
                     "INSERT INTO refresh_token_families
                      (id, token_id, created_at, last_used_at, absolute_expires_at, revoked_at)
@@ -1197,42 +1284,12 @@ impl Database {
                 )
                 .expecting(1),
             ])
-            .await;
-        match delivered {
-            Ok(()) => Ok(DevicePollResult::Approved(DeviceTokenGrant {
-                auth,
-                refresh_token,
-                refresh_expires_in: refresh_expires_at - now,
-            })),
-            Err(error) => {
-                let state = self
-                    .backend
-                    .query_opt(
-                        "SELECT denied, delivered_at, expires_at FROM device_codes
-                          WHERE device_code_hash = ?1",
-                        &vals![aos_hub_model::auth::token::sha256_hex(device_code_secret)],
-                    )
-                    .await?;
-                if let Some(row) = state {
-                    let denied: i64 = row.get(0)?;
-                    let delivered_at: Option<i64> = row.get(1)?;
-                    let expires_at: i64 = row.get(2)?;
-                    if denied != 0 {
-                        return Ok(DevicePollResult::Denied);
-                    }
-                    if delivered_at.is_some()
-                        || expires_at <= now
-                        || self
-                            .live_token_auth_by_id(&token_id, false)
-                            .await?
-                            .is_none()
-                    {
-                        return Ok(DevicePollResult::Expired);
-                    }
-                }
-                Err(error)
-            }
-        }
+            .await?;
+        Ok(DeviceTokenGrant {
+            auth,
+            refresh_token,
+            refresh_expires_in: refresh_expires_at - now,
+        })
     }
 }
 

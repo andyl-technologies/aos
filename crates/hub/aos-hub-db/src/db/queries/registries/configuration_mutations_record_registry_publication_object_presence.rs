@@ -1076,6 +1076,87 @@ impl Database {
         Ok(true)
     }
 
+    /// Atomically changes a registry's visibility and disables every enabled
+    /// route (both registry `routes` and `instance_oci_routes`) that the new
+    /// visibility does not admit (`Hub.Delivery.Access.lockDown`, `KER-4`).
+    ///
+    /// Compare-and-swaps `registries.resource_version` first inside the single
+    /// `checked_batch` so any concurrent route enable/update that observed the
+    /// prior visibility is serialized against the lockdown. Returns `Ok(true)`
+    /// when applied, or `Ok(false)` when the registry is missing or
+    /// `expected_version` is stale.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid visibility value or database failure.
+    pub async fn lock_down_registry_visibility(
+        &self,
+        registry_id: i64,
+        expected_version: i64,
+        visibility: &str,
+    ) -> Result<bool> {
+        if !matches!(visibility, "public" | "internal" | "private") {
+            bail!("invalid registry visibility");
+        }
+        let now = unix_now();
+        let mut statements = vec![
+            Statement::new(
+                "UPDATE registries
+                    SET visibility = ?3,
+                        resource_version = resource_version + 1,
+                        updated_at = ?4
+                  WHERE id = ?1 AND resource_version = ?2",
+                vals![registry_id, expected_version, visibility, now],
+            )
+            .expecting(1),
+        ];
+        if visibility != "public" {
+            statements.push(
+                Statement::new(
+                    "UPDATE routes
+                        SET enabled = 0,
+                            resource_version = resource_version + 1,
+                            updated_at = ?2
+                      WHERE registry_id = ?1 AND enabled = 1
+                        AND (access_policy_kind = 'public'
+                          OR (?3 = 'private'
+                            AND access_policy_kind IN ('external_provider', 'private_network')
+                            AND access_policy_json NOT LIKE '%\"restricted\":true%'))",
+                    vals![registry_id, now, visibility],
+                )
+                .unchecked(),
+            );
+            statements.push(
+                Statement::new(
+                    "UPDATE instance_oci_routes
+                        SET enabled = 0,
+                            resource_version = resource_version + 1,
+                            updated_at = ?2
+                      WHERE enabled = 1
+                        AND access_policy_kind = 'public'
+                        AND (default_registry_id = ?1
+                          OR EXISTS (
+                            SELECT 1 FROM registry_oci_namespaces ns
+                             WHERE ns.registry_id = ?1 AND ns.enabled = 1
+                          ))",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+            );
+        }
+        if let Err(error) = self.backend.checked_batch(&statements).await {
+            if self
+                .registry_by_id(registry_id)
+                .await?
+                .is_none_or(|record| record.resource_version != expected_version)
+            {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        Ok(true)
+    }
+
     /// Applies a registry configuration fixture through the production atomic path.
     ///
     /// This helper is absent from optimized production builds and exists only

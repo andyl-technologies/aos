@@ -440,6 +440,201 @@ pub fn select_recent_releases(
         .collect())
 }
 
+/// Errors produced while validating or canonicalizing a stored retention
+/// selector JSON document (`Hub.Retention.Document`, `KER-16`).
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum RetentionSelectorError {
+    /// The input is not valid selector JSON or contains an unknown field.
+    #[error("invalid retention selector JSON: {0}")]
+    InvalidJson(String),
+    /// The selector names no retention union terms at all.
+    #[error("retention selector requires at least one union term")]
+    EmptySelector,
+    /// `channelTargets` set both `all: true` and explicit `names`, or neither.
+    #[error("channel targets require exactly one of all or names")]
+    InvalidChannelTargets,
+    /// A channel name in `channelTargets.names` is blank.
+    #[error("channel target names cannot be empty")]
+    BlankChannelName,
+    /// A release tag in `releaseTags` is blank.
+    #[error("release tags cannot be empty")]
+    BlankReleaseTag,
+    /// `recentReleases.count` is outside `1..=100`.
+    #[error("recent release count must be 1 through 100")]
+    InvalidRecentCount,
+    /// The `semver.requirement` expression failed parser validation.
+    #[error("invalid semver requirement: {0}")]
+    InvalidRequirement(#[from] RetentionRequirementError),
+    /// The selector JSON was not already in canonical form (unsorted keys,
+    /// unsorted/duplicate lists, default members present, or non-canonical
+    /// SemVer requirement text).
+    #[error("retention selector JSON is not in canonical form")]
+    NonCanonical,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Canonical JSON representation of a channel-target retention union term.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChannelTargetDocument {
+    /// Retain every current channel target.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub all: bool,
+    /// Sorted, deduplicated list of specific channel names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+}
+
+/// Canonical JSON representation of a recent-releases retention union term.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecentReleasesDocument {
+    /// Number of most recent releases to retain (`1..=100`).
+    pub count: u32,
+    /// Whether prerelease tags are eligible for selection.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_prereleases: bool,
+}
+
+/// Canonical JSON representation of a SemVer-requirement retention union term.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SemverSelectorDocument {
+    /// Whether prerelease tags are eligible for matching.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_prereleases: bool,
+    /// Canonical comparator-only SemVer requirement string.
+    pub requirement: String,
+}
+
+/// Canonical persisted JSON document for a cache retention subscription
+/// selector (`Hub.Retention.Document`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RetentionSelectorDocument {
+    /// Retain every verified release in the registry.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub all_releases: bool,
+    /// Retain targets of selected channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_targets: Option<ChannelTargetDocument>,
+    /// Retain the current registry catalog.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub current_catalog: bool,
+    /// Retain the `N` most recent verified releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent_releases: Option<RecentReleasesDocument>,
+    /// Sorted, deduplicated explicit release tags to retain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release_tags: Vec<String>,
+    /// Retain verified releases matching a canonical SemVer requirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semver: Option<SemverSelectorDocument>,
+}
+
+impl RetentionSelectorDocument {
+    /// Validates and canonicalizes this selector document in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RetentionSelectorError`] when the selector has no union terms,
+    /// contains invalid channel/tag/count values, or has an unparseable SemVer
+    /// requirement.
+    pub fn canonicalize(&mut self) -> Result<(), RetentionSelectorError> {
+        let has_term = self.current_catalog
+            || self.channel_targets.is_some()
+            || self.recent_releases.is_some()
+            || !self.release_tags.is_empty()
+            || self.semver.is_some()
+            || self.all_releases;
+        if !has_term {
+            return Err(RetentionSelectorError::EmptySelector);
+        }
+        if let Some(channels) = self.channel_targets.as_mut() {
+            if channels.all == !channels.names.is_empty() {
+                return Err(RetentionSelectorError::InvalidChannelTargets);
+            }
+            if channels.names.iter().any(|name| name.trim().is_empty()) {
+                return Err(RetentionSelectorError::BlankChannelName);
+            }
+            channels
+                .names
+                .sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+            channels.names.dedup();
+        }
+        if self.release_tags.iter().any(|tag| tag.trim().is_empty()) {
+            return Err(RetentionSelectorError::BlankReleaseTag);
+        }
+        self.release_tags
+            .sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+        self.release_tags.dedup();
+        if let Some(recent) = self.recent_releases.as_ref()
+            && !(1..=100).contains(&recent.count)
+        {
+            return Err(RetentionSelectorError::InvalidRecentCount);
+        }
+        if let Some(semver) = self.semver.as_mut() {
+            semver.requirement = RetentionSemverRequirement::parse(&semver.requirement)?
+                .canonical()
+                .to_string();
+        }
+        Ok(())
+    }
+
+    /// Serializes this validated selector into its canonical compact JSON
+    /// document (alphabetical member order, default members omitted).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RetentionSelectorError::InvalidJson`] if serialization fails.
+    pub fn to_canonical_json(&self) -> Result<String, RetentionSelectorError> {
+        let value = serde_json::to_value(self)
+            .map_err(|error| RetentionSelectorError::InvalidJson(error.to_string()))?;
+        serde_json::to_string(&value)
+            .map_err(|error| RetentionSelectorError::InvalidJson(error.to_string()))
+    }
+}
+
+/// Parses, validates, and returns the canonical compact JSON form of a
+/// retention selector JSON document.
+///
+/// # Errors
+///
+/// Returns [`RetentionSelectorError`] when `selector_json` is malformed JSON,
+/// violates selector invariants, or contains an invalid SemVer requirement.
+pub fn canonicalize_retention_selector_json(
+    selector_json: &str,
+) -> Result<String, RetentionSelectorError> {
+    let mut doc: RetentionSelectorDocument = serde_json::from_str(selector_json)
+        .map_err(|error| RetentionSelectorError::InvalidJson(error.to_string()))?;
+    doc.canonicalize()?;
+    doc.to_canonical_json()
+}
+
+/// Verifies at the persistence write boundary that `selector_json` is a valid,
+/// already-canonical retention selector document whose SemVer requirements pass
+/// [`RetentionSemverRequirement::parse`] (`KER-16`).
+///
+/// # Errors
+///
+/// Returns [`RetentionSelectorError`] if parsing, validation, or canonical
+/// byte equality fails.
+pub fn validate_canonical_retention_selector_json(
+    selector_json: &str,
+) -> Result<RetentionSelectorDocument, RetentionSelectorError> {
+    let mut doc: RetentionSelectorDocument = serde_json::from_str(selector_json)
+        .map_err(|error| RetentionSelectorError::InvalidJson(error.to_string()))?;
+    doc.canonicalize()?;
+    let canonical = doc.to_canonical_json()?;
+    if canonical != selector_json {
+        return Err(RetentionSelectorError::NonCanonical);
+    }
+    Ok(doc)
+}
+
 fn parse_comparator(value: &str) -> Result<RetentionComparator, RetentionRequirementError> {
     let (operator, version) = if let Some(version) = value.strip_prefix(">=") {
         (ComparatorOperator::GreaterOrEqual, version)
@@ -705,9 +900,11 @@ mod tests {
             select_recent_releases(&releases, 101, false),
             Err(RecentReleaseError::InvalidCount)
         );
-        assert!(select_recent_releases(&releases, 1, false)
-            .unwrap()
-            .is_empty());
+        assert!(
+            select_recent_releases(&releases, 1, false)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -773,5 +970,36 @@ mod tests {
             operators.map(ComparatorOperator::as_str),
             ["<", "<=", "=", ">", ">="]
         );
+    }
+
+    #[test]
+    fn retention_selector_json_validation_enforces_canonical_formed_documents() {
+        // Empty selector and malformed SemVer requirements are refused.
+        assert_eq!(
+            validate_canonical_retention_selector_json("{}"),
+            Err(RetentionSelectorError::EmptySelector)
+        );
+        assert!(matches!(
+            validate_canonical_retention_selector_json(r#"{"semver":{"requirement":""}}"#),
+            Err(RetentionSelectorError::InvalidRequirement(_))
+        ));
+        assert!(matches!(
+            validate_canonical_retention_selector_json(r#"{"semver":{"requirement":"^1.2.0"}}"#),
+            Err(RetentionSelectorError::InvalidRequirement(_))
+        ));
+
+        // Non-canonical requirements and unsorted/duplicate tags are rejected by validation
+        // and normalized by canonicalize.
+        let non_canonical = r#"{"releaseTags":["2.0.0","1.0.0","2.0.0"],"semver":{"requirement":" >=1.2.0 , <2.0.0 || =0.9.0 "}}"#;
+        assert_eq!(
+            validate_canonical_retention_selector_json(non_canonical),
+            Err(RetentionSelectorError::NonCanonical)
+        );
+        let canonical = canonicalize_retention_selector_json(non_canonical).unwrap();
+        assert_eq!(
+            canonical,
+            r#"{"releaseTags":["1.0.0","2.0.0"],"semver":{"requirement":"<2.0.0,>=1.2.0||=0.9.0"}}"#
+        );
+        assert!(validate_canonical_retention_selector_json(&canonical).is_ok());
     }
 }
