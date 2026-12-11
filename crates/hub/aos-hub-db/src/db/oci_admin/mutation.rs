@@ -1,18 +1,18 @@
 //! Durable review plans and tenant-bound OCI administration mutations.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_oci_types::{ManifestReference, RepositoryName, Sha256Digest, Tag};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    OciAdminRepositoryRecord, OciAdminTagRecord, OciRetentionPolicyRecord,
-    OCI_REPOSITORY_DESCRIPTION_MAX_BYTES,
+    OCI_REPOSITORY_DESCRIPTION_MAX_BYTES, OciAdminRepositoryRecord, OciAdminTagRecord,
+    OciRetentionPolicyRecord,
 };
 use crate::backend::CheckedStatement;
 use crate::backend::Statement;
-use crate::db::portable_relational_id;
 use crate::db::Database;
+use crate::db::portable_relational_id;
 use crate::value::Row;
 
 const OCI_RETENTION_GRACE_MAX_SECONDS: u64 = 10 * 366 * 24 * 60 * 60;
@@ -871,6 +871,7 @@ fn append_repository_create(
         .description
         .as_deref()
         .context("OCI repository create plan has no description")?;
+    statements.push(mutation_epoch_statement(plan.registry_id, input.now));
     statements.push(
         Statement::new(
             "INSERT INTO oci_repositories
@@ -903,7 +904,6 @@ fn append_repository_create(
         )
         .expecting(1),
     );
-    statements.push(mutation_epoch_statement(plan.registry_id, input.now));
     Ok(())
 }
 
@@ -923,6 +923,7 @@ fn append_repository_update(
         .description
         .as_deref()
         .context("OCI repository update plan has no description")?;
+    statements.push(mutation_epoch_statement(plan.registry_id, input.now));
     statements.push(
         Statement::new(
             "UPDATE oci_repository_metadata
@@ -953,7 +954,6 @@ fn append_repository_update(
         )
         .expecting(1),
     );
-    statements.push(mutation_epoch_statement(plan.registry_id, input.now));
     Ok(())
 }
 
@@ -1060,6 +1060,7 @@ fn append_manual_tag_set(
         .context("OCI manual-tag set plan has no target digest")?;
     let tag = Tag::parse(&selector.tag)?;
 
+    statements.push(mutation_epoch_statement(plan.registry_id, input.now));
     statements.push(
         Statement::new(
             "INSERT INTO oci_tag_history
@@ -1163,7 +1164,6 @@ fn append_manual_tag_set(
             .unchecked(),
         );
     }
-    statements.push(mutation_epoch_statement(plan.registry_id, input.now));
     Ok(())
 }
 
@@ -1185,6 +1185,7 @@ fn append_manual_tag_unset(
         .as_deref()
         .context("OCI manual-tag unset plan has no expected digest")?;
     let tag = Tag::parse(&selector.tag)?;
+    statements.push(mutation_epoch_statement(plan.registry_id, input.now));
     statements.push(
         Statement::new(
             "INSERT INTO oci_tag_history
@@ -1241,7 +1242,6 @@ fn append_manual_tag_unset(
         )
         .unchecked(),
     );
-    statements.push(mutation_epoch_statement(plan.registry_id, input.now));
     Ok(())
 }
 
@@ -1261,6 +1261,7 @@ fn append_retention_update(
         .context("OCI retention grace exceeds int64")?;
     let deleted_history = i64::try_from(desired.deleted_tag_history_seconds)
         .context("OCI deleted tag-history age exceeds int64")?;
+    statements.push(mutation_epoch_statement(plan.registry_id, input.now));
     if let Some(expected) = plan.expected_resource_version {
         statements.push(
             Statement::new(
@@ -1307,7 +1308,6 @@ fn append_retention_update(
             .expecting(1),
         );
     }
-    statements.push(mutation_epoch_statement(plan.registry_id, input.now));
     Ok(())
 }
 

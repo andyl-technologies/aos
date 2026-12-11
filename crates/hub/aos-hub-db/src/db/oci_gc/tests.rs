@@ -3,17 +3,16 @@
 use super::{
     AppendOciProviderInventoryPage, ApplyOciGc, ApplyOciRegistryPurgeFence,
     ApplyOciUntrackedRepair, BeginOciProviderInventory, CancelOciGc, CompleteOciProviderInventory,
-    OciGcDeleteOutcome, OciProviderInventoryEntryInput, OciRegistryPurgeFenceAction,
-    OciUntrackedRepairKind, OciUntrackedRepairOutcome, PlanOciGc, PlanOciRegistryPurgeFence,
-    PlanOciUntrackedRepair, RecordOciConditionalDeleteCapability, RecordOciGcDeletionSuccess,
-    RecordOciUntrackedRepairSuccess, RequeueOciGcPlacementAction, OCI_GC_CANCELLED_REASON,
-    OCI_GC_PLAN_TTL_SECONDS,
+    OCI_GC_CANCELLED_REASON, OCI_GC_PLAN_TTL_SECONDS, OciGcDeleteOutcome,
+    OciProviderInventoryEntryInput, OciRegistryPurgeFenceAction, OciUntrackedRepairKind,
+    OciUntrackedRepairOutcome, PlanOciGc, PlanOciRegistryPurgeFence, PlanOciUntrackedRepair,
+    RecordOciConditionalDeleteCapability, RecordOciGcDeletionSuccess,
+    RecordOciUntrackedRepairSuccess, RequeueOciGcPlacementAction,
 };
 use aos_oci_types::{
     Annotations, Descriptor, ImageManifest, MediaType, RepositoryName, Sha256Digest, Tag,
 };
 
-use crate::db::oci_catalog_declaration_digest;
 use crate::db::AddOciPublicationObject;
 use crate::db::AppendOciUploadChunk;
 use crate::db::BeginOciPublication;
@@ -22,6 +21,7 @@ use crate::db::ClaimOciUpload;
 use crate::db::CompleteOciUpload;
 use crate::db::Database;
 use crate::db::IndexOciRepositoryCatalog;
+use crate::db::MIGRATIONS;
 use crate::db::NewBindingWriteRevision;
 use crate::db::NewSurfacePlacementSpec;
 use crate::db::OciBlobClaimOutcome;
@@ -31,7 +31,7 @@ use crate::db::OciPublicationRequiredPlacement;
 use crate::db::OciSha256State;
 use crate::db::OciUploadChunkRecord;
 use crate::db::SurfaceTarget;
-use crate::db::MIGRATIONS;
+use crate::db::oci_catalog_declaration_digest;
 use crate::dialect::Dialect;
 
 #[test]
@@ -549,11 +549,13 @@ async fn purge_requires_post_fence_empty_head_and_rejects_failed_newer_scan() {
         begin_plan,
         "lost Plan response must replay the exact reviewed identity"
     );
-    assert!(database
-        .oci_registry_purge_fence_plan_for_actor(&begin_plan.id, "other-actor")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        database
+            .oci_registry_purge_fence_plan_for_actor(&begin_plan.id, "other-actor")
+            .await
+            .unwrap()
+            .is_none()
+    );
     let begin_apply = ApplyOciRegistryPurgeFence {
         plan_id: begin_plan.id.clone(),
         actor_id: "purge-operator".to_string(),
@@ -633,14 +635,16 @@ async fn purge_requires_post_fence_empty_head_and_rejects_failed_newer_scan() {
         })
         .await
         .unwrap();
-    assert!(database
-        .ensure_oci_repository(
-            registry_id,
-            &RepositoryName::parse("blocked-by-purge").unwrap(),
-            now + 6,
-        )
-        .await
-        .is_err());
+    assert!(
+        database
+            .ensure_oci_repository(
+                registry_id,
+                &RepositoryName::parse("blocked-by-purge").unwrap(),
+                now + 6,
+            )
+            .await
+            .is_err()
+    );
 
     let untracked = Sha256Digest::digest(b"out-of-band-provider-key");
     let nonempty = database
@@ -698,17 +702,19 @@ async fn purge_requires_post_fence_empty_head_and_rejects_failed_newer_scan() {
             .untracked_provider_objects,
         1
     );
-    assert!(database
-        .delete_registry_at_version(
-            registry_id,
-            registry.resource_version,
-            "purge-too-early",
-            "user",
-            None,
-            "purge-operator",
-        )
-        .await
-        .is_err());
+    assert!(
+        database
+            .delete_registry_at_version(
+                registry_id,
+                registry.resource_version,
+                "purge-too-early",
+                "user",
+                None,
+                "purge-operator",
+            )
+            .await
+            .is_err()
+    );
 
     let page = database
         .list_untracked_oci_provider_inventory(registry_id, None, 100)
@@ -716,21 +722,23 @@ async fn purge_requires_post_fence_empty_head_and_rejects_failed_newer_scan() {
         .unwrap();
     let reviewed = page.items.first().unwrap();
     // Under a collecting purge fence, even Delete untracked repairs are refused (OCI-20).
-    assert!(database
-        .plan_oci_untracked_repair(&PlanOciUntrackedRepair {
-            registry_id,
-            placement_id: reviewed.placement_id,
-            inventory_generation_id: reviewed.inventory_generation_id.clone(),
-            object_key: reviewed.object_key.clone(),
-            repair_kind: OciUntrackedRepairKind::Delete,
-            adopt_media_type: None,
-            actor_id: "purge-operator".to_string(),
-            idempotency_key: "review-purge-untracked-blocked".to_string(),
-            expected_mutation_epoch: page.captured_mutation_epoch,
-            now: now + 10,
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .plan_oci_untracked_repair(&PlanOciUntrackedRepair {
+                registry_id,
+                placement_id: reviewed.placement_id,
+                inventory_generation_id: reviewed.inventory_generation_id.clone(),
+                object_key: reviewed.object_key.clone(),
+                repair_kind: OciUntrackedRepairKind::Delete,
+                adopt_media_type: None,
+                actor_id: "purge-operator".to_string(),
+                idempotency_key: "review-purge-untracked-blocked".to_string(),
+                expected_mutation_epoch: page.captured_mutation_epoch,
+                now: now + 10,
+            })
+            .await
+            .is_err()
+    );
     // Abort the purge fence before running untracked Delete repair, then re-acquire it.
     let active_fence = database
         .oci_registry_purge_fence(registry_id)
@@ -891,27 +899,33 @@ async fn purge_requires_post_fence_empty_head_and_rejects_failed_newer_scan() {
         now + 19,
     )
     .await;
-    assert!(!database
-        .oci_registry_purge_blockers(registry_id, now + 21)
-        .await
-        .unwrap()
-        .any());
-    assert!(database
-        .delete_registry_at_version(
-            registry_id,
-            registry.resource_version,
-            "purge-complete",
-            "user",
-            None,
-            "purge-operator",
-        )
-        .await
-        .unwrap());
-    assert!(database
-        .registry_by_id(registry_id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        !database
+            .oci_registry_purge_blockers(registry_id, now + 21)
+            .await
+            .unwrap()
+            .any()
+    );
+    assert!(
+        database
+            .delete_registry_at_version(
+                registry_id,
+                registry.resource_version,
+                "purge-complete",
+                "user",
+                None,
+                "purge-operator",
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        database
+            .registry_by_id(registry_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -926,15 +940,17 @@ async fn clean_registry_lists_empty_untracked_inventory_at_epoch_zero() {
         .await
         .unwrap();
 
-    assert!(database
-        .backend
-        .query_opt(
-            "SELECT 1 FROM oci_registry_state WHERE registry_id = ?1",
-            &vals![registry_id],
-        )
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        database
+            .backend
+            .query_opt(
+                "SELECT 1 FROM oci_registry_state WHERE registry_id = ?1",
+                &vals![registry_id],
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     let page = database
         .list_untracked_oci_provider_inventory(registry_id, None, 100)
         .await
@@ -1288,16 +1304,18 @@ async fn grace_root_protects_forward_closure_and_apply_rejects_new_survivor_edge
         )
         .await
         .unwrap();
-    assert!(database
-        .apply_oci_gc(&ApplyOciGc {
-            generation_id: plan.id,
-            actor_id: "grace-operator".to_string(),
-            idempotency_key: "grace-apply".to_string(),
-            confirmation_hash: plan.confirmation_hash,
-            now: 1_001,
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .apply_oci_gc(&ApplyOciGc {
+                generation_id: plan.id,
+                actor_id: "grace-operator".to_string(),
+                idempotency_key: "grace-apply".to_string(),
+                confirmation_hash: plan.confirmation_hash,
+                now: 1_001,
+            })
+            .await
+            .is_err()
+    );
     assert_eq!(
         database
             .backend
@@ -1605,27 +1623,29 @@ async fn gc_lock_fences_every_upload_phase_and_publication_add_commit() {
         )
         .await
         .unwrap();
-    assert!(database
-        .begin_oci_upload(&BeginOciUpload {
-            idempotency_key: "begin-during-gc".to_string(),
-            now: 21,
-            expires_at: 501,
-            ..BeginOciUpload {
-                registry_id,
-                repository_id: repository.id,
-                publication_id: None,
-                writer_id: "upload-writer".to_string(),
-                token_id: "upload-token".to_string(),
-                idempotency_key: String::new(),
-                expected_digest: Some(digest),
-                expected_size: Some(1),
-                maximum_size: 1,
-                now: 0,
-                expires_at: 0,
-            }
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .begin_oci_upload(&BeginOciUpload {
+                idempotency_key: "begin-during-gc".to_string(),
+                now: 21,
+                expires_at: 501,
+                ..BeginOciUpload {
+                    registry_id,
+                    repository_id: repository.id,
+                    publication_id: None,
+                    writer_id: "upload-writer".to_string(),
+                    token_id: "upload-token".to_string(),
+                    idempotency_key: String::new(),
+                    expected_digest: Some(digest),
+                    expected_size: Some(1),
+                    maximum_size: 1,
+                    now: 0,
+                    expires_at: 0,
+                }
+            })
+            .await
+            .is_err()
+    );
     let mut sha = OciSha256State::initial();
     sha.update(bytes).unwrap();
     let append = AppendOciUploadChunk {
@@ -1721,20 +1741,22 @@ async fn gc_lock_fences_every_upload_phase_and_publication_add_commit() {
         )
         .await
         .unwrap();
-    assert!(database
-        .complete_oci_upload(&CompleteOciUpload {
-            upload_id: upload.id,
-            writer_id: "upload-writer".to_string(),
-            token_id: "upload-token".to_string(),
-            expected_resource_version: completing.resource_version,
-            digest,
-            byte_size: 1,
-            surface_object_id: evidence.surface_object_id,
-            placement_id: placement.id,
-            now: 24,
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .complete_oci_upload(&CompleteOciUpload {
+                upload_id: upload.id,
+                writer_id: "upload-writer".to_string(),
+                token_id: "upload-token".to_string(),
+                expected_resource_version: completing.resource_version,
+                digest,
+                byte_size: 1,
+                surface_object_id: evidence.surface_object_id,
+                placement_id: placement.id,
+                now: 24,
+            })
+            .await
+            .is_err()
+    );
 
     let layer = descriptor(MediaType::OciLayerGzip, b"publication-layer");
     let config = descriptor(MediaType::OciImageConfig, b"{}");
@@ -1791,27 +1813,29 @@ async fn gc_lock_fences_every_upload_phase_and_publication_add_commit() {
         revision_fingerprint: revision.revision_fingerprint,
         capability_fingerprint: revision.capability_fingerprint,
     };
-    assert!(database
-        .begin_oci_publication(&BeginOciPublication {
-            registry_id,
-            repository_id: repository.id,
-            writer_id: "publication-writer".to_string(),
-            token_id: "publication-token".to_string(),
-            target_tag: None,
-            expected_tag_version: None,
-            expected_tag_digest: None,
-            root_digest: manifest_descriptor.digest,
-            catalog_digest,
-            release_tag: None,
-            sidecar_sha256_hex: None,
-            required_placements: vec![required.clone()],
-            source_kind: "manual".to_string(),
-            idempotency_key: "publication-during-gc".to_string(),
-            now: 25,
-            expires_at: 500,
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .begin_oci_publication(&BeginOciPublication {
+                registry_id,
+                repository_id: repository.id,
+                writer_id: "publication-writer".to_string(),
+                token_id: "publication-token".to_string(),
+                target_tag: None,
+                expected_tag_version: None,
+                expected_tag_digest: None,
+                root_digest: manifest_descriptor.digest,
+                catalog_digest,
+                release_tag: None,
+                sidecar_sha256_hex: None,
+                required_placements: vec![required.clone()],
+                source_kind: "manual".to_string(),
+                idempotency_key: "publication-during-gc".to_string(),
+                now: 25,
+                expires_at: 500,
+            })
+            .await
+            .is_err()
+    );
     database
         .backend
         .execute(
@@ -1866,36 +1890,38 @@ async fn gc_lock_fences_every_upload_phase_and_publication_add_commit() {
         )
         .await
         .unwrap();
-    assert!(database
-        .add_oci_publication_object(
-            &AddOciPublicationObject {
-                publication_id: publication.id.clone(),
-                writer_id: "publication-writer".to_string(),
-                token_id: "publication-token".to_string(),
-                expected_resource_version: publication.resource_version,
-                descriptor: first.0.descriptor.clone(),
-                object_kind: "manifest".to_string(),
-                object_key: crate::db::oci_blob_object_key(first.0.descriptor.digest),
-                projection_json: Some(
-                    serde_json::to_string(&serde_json::json!({
-                        "document": manifest,
-                        "platform": null
-                    }))
-                    .unwrap(),
-                ),
-                surface_object_id: first.1.surface_object_id,
-                placement_id: placement.id,
-                object_resource_version: first.1.object_resource_version,
-                placement_resource_version: first.1.placement_resource_version,
-                placement_observation_version: first.1.placement_observation_version,
-                observed_inventory_generation: first.1.observed_inventory_generation,
-                observed_etag: first.1.observed_etag.clone(),
-                observed_at: first.1.observed_at,
-            },
-            28
-        )
-        .await
-        .is_err());
+    assert!(
+        database
+            .add_oci_publication_object(
+                &AddOciPublicationObject {
+                    publication_id: publication.id.clone(),
+                    writer_id: "publication-writer".to_string(),
+                    token_id: "publication-token".to_string(),
+                    expected_resource_version: publication.resource_version,
+                    descriptor: first.0.descriptor.clone(),
+                    object_kind: "manifest".to_string(),
+                    object_key: crate::db::oci_blob_object_key(first.0.descriptor.digest),
+                    projection_json: Some(
+                        serde_json::to_string(&serde_json::json!({
+                            "document": manifest,
+                            "platform": null
+                        }))
+                        .unwrap(),
+                    ),
+                    surface_object_id: first.1.surface_object_id,
+                    placement_id: placement.id,
+                    object_resource_version: first.1.object_resource_version,
+                    placement_resource_version: first.1.placement_resource_version,
+                    placement_observation_version: first.1.placement_observation_version,
+                    observed_inventory_generation: first.1.observed_inventory_generation,
+                    observed_etag: first.1.observed_etag.clone(),
+                    observed_at: first.1.observed_at,
+                },
+                28
+            )
+            .await
+            .is_err()
+    );
     database
         .backend
         .execute(
@@ -1958,19 +1984,21 @@ async fn gc_lock_fences_every_upload_phase_and_publication_add_commit() {
         )
         .await
         .unwrap();
-    assert!(database
-        .commit_oci_publication(
-            &publication.id,
-            "publication-writer",
-            "publication-token",
-            publication.resource_version,
-            "publication-commit",
-            publication.confirmation_hash,
-            &catalog,
-            30,
-        )
-        .await
-        .is_err());
+    assert!(
+        database
+            .commit_oci_publication(
+                &publication.id,
+                "publication-writer",
+                "publication-token",
+                publication.resource_version,
+                "publication-commit",
+                publication.confirmation_hash,
+                &catalog,
+                30,
+            )
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -2010,11 +2038,13 @@ async fn applying_registry_lock_blocks_first_push_repository_admission() {
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("checked batch"), "{error:#}");
-    assert!(database
-        .oci_repository(1, &repository)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        database
+            .oci_repository(1, &repository)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -2075,24 +2105,28 @@ async fn snapshot_lease_acquisition_cannot_race_an_applying_candidate() {
         .await
         .unwrap();
 
-    assert!(database
-        .lease_image_snapshot(
-            "late-reader",
-            &snapshot_digest,
-            13,
-            crate::db::unix_now() + 60,
-        )
-        .await
-        .is_err());
-    assert!(database
-        .backend
-        .query_opt(
-            "SELECT 1 FROM image_snapshot_leases WHERE lease_id = 'late-reader'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        database
+            .lease_image_snapshot(
+                "late-reader",
+                &snapshot_digest,
+                13,
+                crate::db::unix_now() + 60,
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        database
+            .backend
+            .query_opt(
+                "SELECT 1 FROM image_snapshot_leases WHERE lease_id = 'late-reader'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     database
         .backend
@@ -2471,10 +2505,12 @@ async fn maintenance_requeue_is_actor_request_and_response_loss_idempotent() {
             ..request.clone()
         },
     ] {
-        assert!(database
-            .requeue_oci_gc_placement_action(&conflicting)
-            .await
-            .is_err());
+        assert!(
+            database
+                .requeue_oci_gc_placement_action(&conflicting)
+                .await
+                .is_err()
+        );
     }
     assert_eq!(
         database
@@ -2518,20 +2554,22 @@ async fn provider_inventory_checkpoints_survive_takeover_and_seal_tracked_and_un
         .unwrap()
         .current_write_revision
         .unwrap();
-    assert!(database
-        .record_oci_conditional_delete_capability(&RecordOciConditionalDeleteCapability {
-            binding_id: placement.binding_id,
-            binding_write_revision: write_revision,
-            binding_resource_version: binding.resource_version,
-            delete_credential_purpose: None,
-            delete_credential_generation: None,
-            capability_fingerprint: "credentialless-external-delete".to_string(),
-            state: "valid".to_string(),
-            expected_resource_version: None,
-            observed_at: 1,
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .record_oci_conditional_delete_capability(&RecordOciConditionalDeleteCapability {
+                binding_id: placement.binding_id,
+                binding_write_revision: write_revision,
+                binding_resource_version: binding.resource_version,
+                delete_credential_purpose: None,
+                delete_credential_generation: None,
+                capability_fingerprint: "credentialless-external-delete".to_string(),
+                state: "valid".to_string(),
+                expected_resource_version: None,
+                observed_at: 1,
+            })
+            .await
+            .is_err()
+    );
     let invalid_capability = database
         .record_oci_conditional_delete_capability(&RecordOciConditionalDeleteCapability {
             binding_id: placement.binding_id,
@@ -2546,11 +2584,13 @@ async fn provider_inventory_checkpoints_survive_takeover_and_seal_tracked_and_un
         })
         .await
         .unwrap();
-    assert!(database
-        .list_due_oci_conditional_delete_placements(2, 10)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        database
+            .list_due_oci_conditional_delete_placements(2, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         database
             .list_due_oci_conditional_delete_placements(1_000, 1)
@@ -2603,20 +2643,22 @@ async fn provider_inventory_checkpoints_survive_takeover_and_seal_tracked_and_un
         )
         .await
         .unwrap();
-    assert!(database
-        .record_oci_conditional_delete_capability(&RecordOciConditionalDeleteCapability {
-            binding_id: placement.binding_id,
-            binding_write_revision: write_revision,
-            binding_resource_version: binding.resource_version,
-            delete_credential_purpose: Some("delete".to_string()),
-            delete_credential_generation: Some(stale_delete_credential.generation),
-            capability_fingerprint: "conditional-delete-stale".to_string(),
-            state: "valid".to_string(),
-            expected_resource_version: None,
-            observed_at: 999_992,
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .record_oci_conditional_delete_capability(&RecordOciConditionalDeleteCapability {
+                binding_id: placement.binding_id,
+                binding_write_revision: write_revision,
+                binding_resource_version: binding.resource_version,
+                delete_credential_purpose: Some("delete".to_string()),
+                delete_credential_generation: Some(stale_delete_credential.generation),
+                capability_fingerprint: "conditional-delete-stale".to_string(),
+                state: "valid".to_string(),
+                expected_resource_version: None,
+                observed_at: 999_992,
+            })
+            .await
+            .is_err()
+    );
     database
         .record_oci_conditional_delete_capability(&RecordOciConditionalDeleteCapability {
             state: "valid".to_string(),
@@ -2636,11 +2678,13 @@ async fn provider_inventory_checkpoints_survive_takeover_and_seal_tracked_and_un
         })
         .await
         .unwrap();
-    assert!(database
-        .list_due_oci_conditional_delete_placements(1_001, 10)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        database
+            .list_due_oci_conditional_delete_placements(1_001, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let tracked = Sha256Digest::digest(b"tracked");
     database
         .backend
@@ -2709,11 +2753,13 @@ async fn provider_inventory_checkpoints_survive_takeover_and_seal_tracked_and_un
         ),
         (1, Some("cursor-1"))
     );
-    assert!(database
-        .list_recoverable_oci_provider_inventories(2, 10)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        database
+            .list_recoverable_oci_provider_inventories(2, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         database
             .list_recoverable_oci_provider_inventories(3, 10)
@@ -2765,14 +2811,16 @@ async fn provider_inventory_checkpoints_survive_takeover_and_seal_tracked_and_un
         now: 4,
         lease_seconds: 10,
     };
-    assert!(database
-        .append_oci_provider_inventory_page(&AppendOciProviderInventoryPage {
-            collector_id: "collector-a".to_string(),
-            collector_claim_token: "claim-a".to_string(),
-            ..terminal_page.clone()
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .append_oci_provider_inventory_page(&AppendOciProviderInventoryPage {
+                collector_id: "collector-a".to_string(),
+                collector_claim_token: "claim-a".to_string(),
+                ..terminal_page.clone()
+            })
+            .await
+            .is_err()
+    );
     let checkpoint = database
         .append_oci_provider_inventory_page(&terminal_page)
         .await
@@ -2797,10 +2845,12 @@ async fn provider_inventory_checkpoints_survive_takeover_and_seal_tracked_and_un
 
     let mut recreated_page = terminal_page.clone();
     recreated_page.entries[0].provider_version = Some("inventory-upload-v2".into());
-    assert!(database
-        .append_oci_provider_inventory_page(&recreated_page)
-        .await
-        .is_err());
+    assert!(
+        database
+            .append_oci_provider_inventory_page(&recreated_page)
+            .await
+            .is_err()
+    );
 
     let complete = database
         .complete_oci_provider_inventory(&CompleteOciProviderInventory {
@@ -2843,16 +2893,18 @@ async fn provider_inventory_checkpoints_survive_takeover_and_seal_tracked_and_un
         .map(|row| row.get::<String>(0).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(classifications, vec!["tracked", "untracked"]);
-    assert!(database
-        .backend
-        .query_opt(
-            "SELECT 1 FROM oci_provider_inventory_heads
+    assert!(
+        database
+            .backend
+            .query_opt(
+                "SELECT 1 FROM oci_provider_inventory_heads
              WHERE placement_id = ?1 AND generation_id = ?2",
-            &vals![placement.id, generation.id],
-        )
-        .await
-        .unwrap()
-        .is_some());
+                &vals![placement.id, generation.id],
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     let page = database
         .list_untracked_oci_provider_inventory(registry_id, None, 1)
@@ -2976,12 +3028,14 @@ async fn provider_inventory_checkpoints_survive_takeover_and_seal_tracked_and_un
         repaired,
         "provider response-loss replay changed exact repair evidence"
     );
-    assert!(database
-        .list_untracked_oci_provider_inventory(registry_id, None, 100)
-        .await
-        .unwrap()
-        .items
-        .is_empty());
+    assert!(
+        database
+            .list_untracked_oci_provider_inventory(registry_id, None, 100)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
     assert_eq!(
         database
             .list_due_oci_provider_inventory_placements(9, 100)
@@ -3438,11 +3492,13 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
         ),
         ("planned", 1, 10, 2)
     );
-    assert!(database
-        .list_oci_gc_blockers(&plan.id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        database
+            .list_oci_gc_blockers(&plan.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let revoked_delete_credential = database
         .validate_binding_credential_revision(
@@ -3455,16 +3511,18 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
         )
         .await
         .unwrap();
-    assert!(database
-        .apply_oci_gc(&ApplyOciGc {
-            generation_id: plan.id.clone(),
-            actor_id: "gc-operator".to_string(),
-            idempotency_key: "apply-lifecycle".to_string(),
-            confirmation_hash: plan.confirmation_hash,
-            now: 999_994,
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .apply_oci_gc(&ApplyOciGc {
+                generation_id: plan.id.clone(),
+                actor_id: "gc-operator".to_string(),
+                idempotency_key: "apply-lifecycle".to_string(),
+                confirmation_hash: plan.confirmation_hash,
+                now: 999_994,
+            })
+            .await
+            .is_err()
+    );
     assert_eq!(
         database
             .backend
@@ -3514,16 +3572,18 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
         )
         .await
         .unwrap();
-    assert!(database
-        .apply_oci_gc(&ApplyOciGc {
-            generation_id: plan.id.clone(),
-            actor_id: "gc-operator".to_string(),
-            idempotency_key: "apply-lifecycle".to_string(),
-            confirmation_hash: plan.confirmation_hash,
-            now: 999_994,
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .apply_oci_gc(&ApplyOciGc {
+                generation_id: plan.id.clone(),
+                actor_id: "gc-operator".to_string(),
+                idempotency_key: "apply-lifecycle".to_string(),
+                confirmation_hash: plan.confirmation_hash,
+                now: 999_994,
+            })
+            .await
+            .is_err()
+    );
     let delete_capability = database
         .record_oci_conditional_delete_capability(&RecordOciConditionalDeleteCapability {
             binding_id: placement.binding_id,
@@ -3549,11 +3609,13 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
         })
         .await
         .unwrap();
-    assert!(database
-        .list_oci_gc_blockers(&plan.id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        database
+            .list_oci_gc_blockers(&plan.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let applied = database
         .apply_oci_gc(&ApplyOciGc {
@@ -3615,15 +3677,17 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
         })
         .await
         .unwrap();
-    assert!(database
-        .backend
-        .execute(
-            "DELETE FROM binding_credential_revisions
+    assert!(
+        database
+            .backend
+            .execute(
+                "DELETE FROM binding_credential_revisions
              WHERE binding_id = ?1 AND purpose = 'delete' AND generation = ?2",
-            &vals![placement.binding_id, delete_credential.generation],
-        )
-        .await
-        .is_err());
+                &vals![placement.binding_id, delete_credential.generation],
+            )
+            .await
+            .is_err()
+    );
     let degraded = database
         .observe_surface_placement(
             placement.id,
@@ -3705,10 +3769,12 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
         )
         .await
         .unwrap();
-    assert!(database
-        .retire_binding_write_revision(placement.binding_id, write_revision)
-        .await
-        .is_err());
+    assert!(
+        database
+            .retire_binding_write_revision(placement.binding_id, write_revision)
+            .await
+            .is_err()
+    );
 
     let primary_claim = database
         .claim_oci_gc_placement_action("gc-worker", "gc-claim", 999_996, 100)
@@ -3748,20 +3814,24 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
             .unwrap(),
         Some(primary_claim.clone()),
     );
-    assert!(database
-        .active_oci_gc_placement_action_claim(&primary_claim.action_id, "wrong-token", 999_997,)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(database
-        .active_oci_gc_placement_action_claim(
-            &primary_claim.action_id,
-            &primary_claim.claim_token,
-            primary_claim.lease_expires_at,
-        )
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        database
+            .active_oci_gc_placement_action_claim(&primary_claim.action_id, "wrong-token", 999_997,)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        database
+            .active_oci_gc_placement_action_claim(
+                &primary_claim.action_id,
+                &primary_claim.claim_token,
+                primary_claim.lease_expires_at,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     database
         .backend
@@ -3775,15 +3845,17 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
         )
         .await
         .unwrap();
-    assert!(database
-        .active_oci_gc_placement_action_claim(
-            &primary_claim.action_id,
-            &primary_claim.claim_token,
-            999_997,
-        )
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        database
+            .active_oci_gc_placement_action_claim(
+                &primary_claim.action_id,
+                &primary_claim.claim_token,
+                999_997,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     database
         .backend
         .execute(
@@ -3801,15 +3873,17 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
         "UPDATE oci_registry_state SET mutation_epoch = mutation_epoch + 1 WHERE registry_id = ?1",
         &vals![registry_id],
     ).await.unwrap();
-    assert!(database
-        .active_oci_gc_placement_action_claim(
-            &primary_claim.action_id,
-            &primary_claim.claim_token,
-            999_997,
-        )
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        database
+            .active_oci_gc_placement_action_claim(
+                &primary_claim.action_id,
+                &primary_claim.claim_token,
+                999_997,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     database.backend.execute(
         "UPDATE oci_registry_state SET mutation_epoch = mutation_epoch - 1 WHERE registry_id = ?1",
         &vals![registry_id],
@@ -3867,10 +3941,12 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
         )
         .await
         .unwrap();
-    assert!(database
-        .finalize_oci_gc_generation(&plan.id, 1_000_000)
-        .await
-        .is_err());
+    assert!(
+        database
+            .finalize_oci_gc_generation(&plan.id, 1_000_000)
+            .await
+            .is_err()
+    );
     database
         .backend
         .execute(
@@ -3889,10 +3965,12 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
         )
         .await
         .unwrap();
-    assert!(database
-        .finalize_oci_gc_generation(&plan.id, 1_000_000)
-        .await
-        .is_err());
+    assert!(
+        database
+            .finalize_oci_gc_generation(&plan.id, 1_000_000)
+            .await
+            .is_err()
+    );
     database
         .backend
         .execute(
@@ -3921,10 +3999,12 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
         )
         .await
         .unwrap();
-    assert!(database
-        .finalize_oci_gc_generation(&plan.id, 1_000_000)
-        .await
-        .is_err());
+    assert!(
+        database
+            .finalize_oci_gc_generation(&plan.id, 1_000_000)
+            .await
+            .is_err()
+    );
     database
         .backend
         .execute(
@@ -3942,19 +4022,23 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
         )
         .await
         .unwrap();
-    assert!(database
-        .finalize_oci_gc_generation(&plan.id, 1_000_000)
-        .await
-        .is_err());
-    assert!(database
-        .backend
-        .query_opt(
-            "SELECT 1 FROM oci_blobs WHERE registry_id = ?1 AND digest = ?2",
-            &vals![registry_id, digest.to_string()],
-        )
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        database
+            .finalize_oci_gc_generation(&plan.id, 1_000_000)
+            .await
+            .is_err()
+    );
+    assert!(
+        database
+            .backend
+            .query_opt(
+                "SELECT 1 FROM oci_blobs WHERE registry_id = ?1 AND digest = ?2",
+                &vals![registry_id, digest.to_string()],
+            )
+            .await
+            .unwrap()
+            .is_some()
+    );
     database
         .backend
         .execute(
@@ -4005,24 +4089,28 @@ async fn reviewed_plan_apply_claim_evidence_and_atomic_accounting_complete() {
         ),
         (0, 0)
     );
-    assert!(database
-        .backend
-        .query_opt(
-            "SELECT 1 FROM oci_blobs WHERE registry_id = ?1 AND digest = ?2",
-            &vals![registry_id, digest.to_string()],
-        )
-        .await
-        .unwrap()
-        .is_none());
-    assert!(database
-        .backend
-        .query_opt(
-            "SELECT 1 FROM oci_quota_reservations WHERE id = ?1",
-            &vals![catalog_reservation_id],
-        )
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        database
+            .backend
+            .query_opt(
+                "SELECT 1 FROM oci_blobs WHERE registry_id = ?1 AND digest = ?2",
+                &vals![registry_id, digest.to_string()],
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        database
+            .backend
+            .query_opt(
+                "SELECT 1 FROM oci_quota_reservations WHERE id = ?1",
+                &vals![catalog_reservation_id],
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         database
             .backend
@@ -4322,9 +4410,11 @@ async fn retirement_plan_blocks_on_serving_routes_then_collects_catalog_roots() 
         .unwrap();
     assert_eq!(blocked.state, "failed");
     let blockers = database.list_oci_gc_blockers(&blocked.id).await.unwrap();
-    assert!(blockers
-        .iter()
-        .any(|blocker| blocker.kind == "oci_route_enabled"));
+    assert!(
+        blockers
+            .iter()
+            .any(|blocker| blocker.kind == "oci_route_enabled")
+    );
 
     // With the route disabled (and inventory refreshed at the post-exposure
     // mutation epoch), only the frontier manifest is collectable: the config
@@ -4366,10 +4456,12 @@ async fn retirement_plan_blocks_on_serving_routes_then_collects_catalog_roots() 
         now,
     };
     set_oci_route_enabled(&database, &route_id, true).await;
-    assert!(database
-        .apply_oci_gc(&apply_input("retire-apply-reenabled", 1_003))
-        .await
-        .is_err());
+    assert!(
+        database
+            .apply_oci_gc(&apply_input("retire-apply-reenabled", 1_003))
+            .await
+            .is_err()
+    );
     assert_eq!(
         database
             .backend
@@ -4517,17 +4609,19 @@ async fn cancelled_diagnostic_plan_stops_blocking_registry_deletion() {
 
     // The unexpired plan blocks; its never-claimable action does not add to it.
     assert_eq!(gc_work(&database, now).await, 1);
-    assert!(database
-        .delete_registry_at_version(
-            1,
-            registry.resource_version,
-            "too-early",
-            "user",
-            None,
-            "op"
-        )
-        .await
-        .is_err());
+    assert!(
+        database
+            .delete_registry_at_version(
+                1,
+                registry.resource_version,
+                "too-early",
+                "user",
+                None,
+                "op"
+            )
+            .await
+            .is_err()
+    );
 
     let cancel = CancelOciGc {
         registry_id: 1,
@@ -4564,27 +4658,33 @@ async fn cancelled_diagnostic_plan_stops_blocking_registry_deletion() {
         database.cancel_oci_gc_plan(&cancel).await.unwrap(),
         cancelled
     );
-    assert!(database
-        .apply_oci_gc(&ApplyOciGc {
-            generation_id: "diagnostic".to_string(),
-            actor_id: "actor".to_string(),
-            idempotency_key: "apply-after-cancel".to_string(),
-            confirmation_hash: Sha256Digest::digest(b"reviewed"),
-            now,
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .apply_oci_gc(&ApplyOciGc {
+                generation_id: "diagnostic".to_string(),
+                actor_id: "actor".to_string(),
+                idempotency_key: "apply-after-cancel".to_string(),
+                confirmation_hash: Sha256Digest::digest(b"reviewed"),
+                now,
+            })
+            .await
+            .is_err()
+    );
 
     assert_eq!(gc_work(&database, now).await, 0);
-    assert!(!database
-        .oci_registry_purge_blockers(1, now)
-        .await
-        .unwrap()
-        .any());
-    assert!(database
-        .delete_registry_at_version(1, registry.resource_version, "purge", "user", None, "op")
-        .await
-        .unwrap());
+    assert!(
+        !database
+            .oci_registry_purge_blockers(1, now)
+            .await
+            .unwrap()
+            .any()
+    );
+    assert!(
+        database
+            .delete_registry_at_version(1, registry.resource_version, "purge", "user", None, "op")
+            .await
+            .unwrap()
+    );
     assert!(database.registry_by_id(1).await.unwrap().is_none());
 }
 
@@ -4601,10 +4701,12 @@ async fn expired_plans_stop_blocking_while_applying_work_still_blocks() {
     // Only the unexpired review blocks, both in the read model and in the
     // purge-fence admission predicate.
     assert_eq!(gc_work(&database, now).await, 1);
-    assert!(database
-        .begin_oci_registry_purge_fence(1, registry.resource_version, "operator", "early", now)
-        .await
-        .is_err());
+    assert!(
+        database
+            .begin_oci_registry_purge_fence(1, registry.resource_version, "operator", "early", now)
+            .await
+            .is_err()
+    );
     assert_eq!(gc_work(&database, now + 60).await, 0);
     database
         .begin_oci_registry_purge_fence(1, registry.resource_version, "operator", "late", now + 60)
@@ -4728,11 +4830,13 @@ async fn registry_deletion_retires_delivery_setup_workflows() {
 
     assert_eq!(outcome, RegistryDeletionOutcome::Deleted);
     assert!(database.registry_by_id(1).await.unwrap().is_none());
-    assert!(database
-        .delivery_workflow("workflow:testing-cdn")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        database
+            .delivery_workflow("workflow:testing-cdn")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -4754,9 +4858,11 @@ async fn registry_deletion_is_blocked_by_applying_runs_and_their_actions() {
     assert_eq!(readiness.verdict(), RegistryDeletionVerdict::Blocked);
     assert_eq!(readiness.blockers.applying_gc_runs, 1);
     assert_eq!(readiness.blockers.pending_gc_actions, 1);
-    assert!(readiness
-        .failure_message()
-        .contains("OCI GC runs are applying"));
+    assert!(
+        readiness
+            .failure_message()
+            .contains("OCI GC runs are applying")
+    );
 }
 
 #[tokio::test]
@@ -4782,10 +4888,12 @@ async fn cancellation_fails_closed_for_applying_stale_and_unknown_runs() {
         .await
         .unwrap_err();
     assert!(format!("{stale:#}").contains("stale"));
-    assert!(database
-        .cancel_oci_gc_plan(&cancel("missing", 1))
-        .await
-        .is_err());
+    assert!(
+        database
+            .cancel_oci_gc_plan(&cancel("missing", 1))
+            .await
+            .is_err()
+    );
 
     for (id, state) in [("applying", "applying"), ("planned", "planned")] {
         let run = database.oci_gc_generation(1, id).await.unwrap().unwrap();
@@ -5411,10 +5519,12 @@ async fn permanently_failed_applying_run_releases_registry_lock_with_leak_accoun
         .unwrap();
 
     // Non-terminal action prevents failed-run finalization.
-    assert!(database
-        .finalize_failed_oci_gc_generation("stuck-run", 200)
-        .await
-        .is_err());
+    assert!(
+        database
+            .finalize_failed_oci_gc_generation("stuck-run", 200)
+            .await
+            .is_err()
+    );
 
     // Transition the second action to permanently failed.
     database
@@ -5460,10 +5570,12 @@ async fn permanently_failed_applying_run_releases_registry_lock_with_leak_accoun
     assert_eq!(finished.state, "failed");
     assert_eq!(finished.deleted_object_count, 1);
     assert_eq!(finished.deleted_byte_size, 3);
-    assert!(finished
-        .last_error
-        .as_deref()
-        .is_some_and(|detail| detail.contains("leaked objects require repair")));
+    assert!(
+        finished
+            .last_error
+            .as_deref()
+            .is_some_and(|detail| detail.contains("leaked objects require repair"))
+    );
 
     // Clean candidate is complete; leaked candidate is failed with leak detail.
     let clean = database
@@ -5478,10 +5590,12 @@ async fn permanently_failed_applying_run_releases_registry_lock_with_leak_accoun
         .unwrap()
         .unwrap();
     assert_eq!(leaked.state, "failed");
-    assert!(leaked
-        .last_error
-        .as_deref()
-        .is_some_and(|detail| detail.contains("leaked physical object requires repair")));
+    assert!(
+        leaked
+            .last_error
+            .as_deref()
+            .is_some_and(|detail| detail.contains("leaked physical object requires repair"))
+    );
 
     // Registry lock and tombstoned catalog rows are released; mutation epoch advanced.
     let lock_count: i64 = database
@@ -5548,16 +5662,18 @@ async fn apply_oci_gc_is_rejected_while_purge_fence_is_collecting() {
         .await
         .unwrap();
 
-    assert!(database
-        .apply_oci_gc(&ApplyOciGc {
-            generation_id: plan.id.clone(),
-            actor_id: "gc-actor".into(),
-            idempotency_key: "apply-during-purge".into(),
-            confirmation_hash: plan.confirmation_hash,
-            now: 62,
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .apply_oci_gc(&ApplyOciGc {
+                generation_id: plan.id.clone(),
+                actor_id: "gc-actor".into(),
+                idempotency_key: "apply-during-purge".into(),
+                confirmation_hash: plan.confirmation_hash,
+                now: 62,
+            })
+            .await
+            .is_err()
+    );
     let lock_count: i64 = database
         .backend
         .query_opt(
@@ -5597,21 +5713,23 @@ async fn untracked_adopt_repair_blocked_by_purge_fence_and_gc_lock_blocks_repair
         )
         .await
         .unwrap();
-    assert!(database
-        .plan_oci_untracked_repair(&PlanOciUntrackedRepair {
-            registry_id,
-            placement_id: entry.placement_id,
-            inventory_generation_id: entry.inventory_generation_id.clone(),
-            object_key: entry.object_key.clone(),
-            repair_kind: OciUntrackedRepairKind::Adopt,
-            adopt_media_type: Some(MediaType::parse("application/octet-stream").unwrap()),
-            actor_id: "repair-actor".into(),
-            idempotency_key: "adopt-during-purge".into(),
-            expected_mutation_epoch: page.captured_mutation_epoch,
-            now: 56,
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .plan_oci_untracked_repair(&PlanOciUntrackedRepair {
+                registry_id,
+                placement_id: entry.placement_id,
+                inventory_generation_id: entry.inventory_generation_id.clone(),
+                object_key: entry.object_key.clone(),
+                repair_kind: OciUntrackedRepairKind::Adopt,
+                adopt_media_type: Some(MediaType::parse("application/octet-stream").unwrap()),
+                actor_id: "repair-actor".into(),
+                idempotency_key: "adopt-during-purge".into(),
+                expected_mutation_epoch: page.captured_mutation_epoch,
+                now: 56,
+            })
+            .await
+            .is_err()
+    );
 
     // Remove purge fence, plan a Delete repair, then acquire an OCI GC lock
     // and verify apply_oci_untracked_repair is rejected while the GC lock exists.
@@ -5648,17 +5766,19 @@ async fn untracked_adopt_repair_blocked_by_purge_fence_and_gc_lock_blocks_repair
         )
         .await
         .unwrap();
-    assert!(database
-        .apply_oci_untracked_repair(&ApplyOciUntrackedRepair {
-            plan_id: repair.id,
-            actor_id: "repair-actor".into(),
-            idempotency_key: "apply-during-gc-lock".into(),
-            confirmation_hash: repair.confirmation_hash,
-            expected_resource_version: repair.resource_version,
-            now: 59,
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .apply_oci_untracked_repair(&ApplyOciUntrackedRepair {
+                plan_id: repair.id,
+                actor_id: "repair-actor".into(),
+                idempotency_key: "apply-during-gc-lock".into(),
+                confirmation_hash: repair.confirmation_hash,
+                expected_resource_version: repair.resource_version,
+                now: 59,
+            })
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -6053,15 +6173,17 @@ async fn cancel_oci_gc_plan_cancels_stalled_applying_run_without_live_claims() {
     let past_deadline = 100 + super::OCI_GC_FAILED_RUN_LOCK_EXPIRY_SECONDS;
     // Live unexpired claim (lease_expires_at = 200_000 > past_deadline) MUST
     // still fail closed.
-    assert!(database
-        .cancel_oci_gc_plan(&CancelOciGc {
-            registry_id: 1,
-            generation_id: "cancel-stalled".into(),
-            expected_resource_version: 1,
-            now: past_deadline,
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .cancel_oci_gc_plan(&CancelOciGc {
+                registry_id: 1,
+                generation_id: "cancel-stalled".into(),
+                expected_resource_version: 1,
+                now: past_deadline,
+            })
+            .await
+            .is_err()
+    );
 
     // Once the live claim expires, explicit operator cancellation settles the
     // stalled applying run and releases the registry lock.
@@ -6121,10 +6243,12 @@ async fn enabling_oci_namespace_bumps_mutation_epoch_and_invalidates_retiring_pl
         .unwrap();
 
     // Enabling the OCI namespace bumps mutation_epoch.
-    assert!(database
-        .set_registry_oci_namespace(registry_id, true, 0)
-        .await
-        .unwrap());
+    assert!(
+        database
+            .set_registry_oci_namespace(registry_id, true, 0)
+            .await
+            .unwrap()
+    );
     let epoch_after: i64 = database
         .backend
         .query_opt(
@@ -6139,20 +6263,24 @@ async fn enabling_oci_namespace_bumps_mutation_epoch_and_invalidates_retiring_pl
     assert_eq!(epoch_after, epoch_before + 1);
 
     // Even after disabling the namespace again, the stale retiring plan cannot apply.
-    assert!(database
-        .set_registry_oci_namespace(registry_id, false, 1)
-        .await
-        .unwrap());
-    assert!(database
-        .apply_oci_gc(&ApplyOciGc {
-            generation_id: plan.id,
-            actor_id: "retire-actor".into(),
-            idempotency_key: "apply-stale-retire".into(),
-            confirmation_hash: plan.confirmation_hash,
-            now: 65,
-        })
-        .await
-        .is_err());
+    assert!(
+        database
+            .set_registry_oci_namespace(registry_id, false, 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        database
+            .apply_oci_gc(&ApplyOciGc {
+                generation_id: plan.id,
+                actor_id: "retire-actor".into(),
+                idempotency_key: "apply-stale-retire".into(),
+                confirmation_hash: plan.confirmation_hash,
+                now: 65,
+            })
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -6884,4 +7012,1085 @@ async fn untracked_repair_protects_claimed_uploads_and_expires_stalled_plans() {
         .unwrap()
         .unwrap();
     assert_eq!(settled.state, "aborted");
+}
+
+#[tokio::test]
+async fn oci_gc_child_action_claim_is_blocked_until_parent_manifest_confirmed_absent() {
+    let database = Database::open_in_memory().await.unwrap();
+    let (registry_id, placement) = seed_inventory_topology(&database).await;
+    let write_revision = database
+        .binding_write_state(placement.binding_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .current_write_revision
+        .unwrap();
+
+    let parent_digest = Sha256Digest::digest(b"oci10-parent-manifest");
+    let child_digest = Sha256Digest::digest(b"oci10-child-layer");
+    let config_digest = Sha256Digest::digest(b"oci10-config-blob");
+    let parent_key = crate::db::oci_blob_object_key(parent_digest);
+    let child_key = crate::db::oci_blob_object_key(child_digest);
+    let config_key = crate::db::oci_blob_object_key(config_digest);
+
+    for (id, digest, key, size) in [
+        (7101_i64, parent_digest, &parent_key, 10_i64),
+        (7102_i64, child_digest, &child_key, 20_i64),
+        (7103_i64, config_digest, &config_key, 15_i64),
+    ] {
+        database
+            .backend
+            .execute(
+                "INSERT INTO surface_objects
+                   (id, registry_id, object_key, object_kind, partition_key,
+                    content_hash, size, lifecycle_state, tombstoned_at,
+                    created_at, updated_at, resource_version)
+                 VALUES (?1, ?2, ?3, 'immutable', zeroblob(32), ?4, ?5,
+                         'tombstoned', 100, 10, 100, 2)",
+                &vals![id, registry_id, key.as_str(), digest.encoded(), size],
+            )
+            .await
+            .unwrap();
+        database
+            .backend
+            .execute(
+                "INSERT INTO oci_blobs
+                   (registry_id, digest, byte_size, media_type, surface_object_id,
+                    quota_bytes, lifecycle_state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'application/octet-stream', ?4, ?3,
+                         'deleting', 10, 100)",
+                &vals![registry_id, digest.to_string(), size, id],
+            )
+            .await
+            .unwrap();
+    }
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_manifests
+               (registry_id, digest, media_type, byte_size, schema_version,
+                artifact_type, subject_digest, config_digest, descriptor_count,
+                created_at)
+             VALUES (?1, ?2, 'application/vnd.oci.image.manifest.v1+json', 10, 2,
+                     NULL, NULL, ?3, 1, 10)",
+            &vals![
+                registry_id,
+                parent_digest.to_string(),
+                config_digest.to_string()
+            ],
+        )
+        .await
+        .unwrap();
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_descriptor_edges
+               (registry_id, manifest_digest, edge_role, ordinal, target_digest,
+                media_type, byte_size)
+             VALUES (?1, ?2, 'layer', 0, ?3,
+                     'application/vnd.oci.image.layer.v1.tar', 20)",
+            &vals![
+                registry_id,
+                parent_digest.to_string(),
+                child_digest.to_string()
+            ],
+        )
+        .await
+        .unwrap();
+
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_registry_state
+               (registry_id, mutation_epoch, charged_bytes, charged_objects, updated_at)
+             VALUES (?1, 1, 45, 3, 100)
+             ON CONFLICT(registry_id) DO UPDATE
+             SET mutation_epoch = 1, charged_bytes = 45, charged_objects = 3",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+    seed_run_for_registry(&database, registry_id, "oci10-run", "applying", 1000).await;
+    database
+        .backend
+        .execute(
+            "UPDATE oci_gc_runs
+             SET applied_mutation_epoch = 1, planned_bytes = 45, planned_objects = 3,
+                 placement_action_count = 3, applied_at = 100
+             WHERE id = 'oci10-run'",
+            &[],
+        )
+        .await
+        .unwrap();
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_gc_registry_locks (registry_id, run_id, acquired_at)
+             VALUES (?1, 'oci10-run', 100)",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+    let inv_digest = Sha256Digest::digest(b"oci10-inv").to_string();
+    let delete_cred = database
+        .set_binding_credential_revision(
+            placement.binding_id,
+            "delete",
+            "secret://oci-gc/delete/v1",
+            0,
+            &"0".repeat(64),
+            "test",
+        )
+        .await
+        .unwrap();
+    let delete_cred = database
+        .validate_binding_credential_revision(
+            placement.binding_id,
+            "delete",
+            delete_cred.generation,
+            "valid",
+            None,
+            delete_cred.head_resource_version,
+        )
+        .await
+        .unwrap();
+    let binding = database
+        .binding(placement.binding_id)
+        .await
+        .unwrap()
+        .unwrap();
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_gc_placement_snapshots
+               (run_id, registry_id, placement_id, placement_name,
+                placement_prefix, placement_resource_version,
+                placement_write_spec_version, placement_observation_version,
+                binding_id, binding_resource_version, binding_write_revision,
+                delete_credential_purpose, delete_credential_generation,
+                delete_capability_fingerprint,
+                delete_capability_resource_version,
+                delete_capability_observed_at, inventory_generation_id,
+                inventory_digest, inventory_observed_at)
+             VALUES ('oci10-run', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                     'delete', ?11, 'r2-if-match', 1, 1, 'inv-oci10', ?12, 1)",
+            &vals![
+                registry_id,
+                placement.id,
+                placement.name,
+                placement.prefix,
+                placement.resource_version,
+                placement.write_spec_version,
+                placement.observation_version.unwrap(),
+                placement.binding_id,
+                binding.resource_version,
+                write_revision,
+                delete_cred.generation,
+                inv_digest
+            ],
+        )
+        .await
+        .unwrap();
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_gc_credential_holds (run_id, binding_id, purpose, generation)
+             VALUES ('oci10-run', ?1, 'delete', ?2)",
+            &vals![placement.binding_id, delete_cred.generation],
+        )
+        .await
+        .unwrap();
+
+    // Give child/config EARLIER next_attempt_at so without parent-first
+    // ordering they would always be claimed before the parent manifest!
+    for (id, digest, key, size, action_id, next_at) in [
+        (
+            7102_i64,
+            child_digest,
+            &child_key,
+            20_i64,
+            "act-0-child",
+            10_i64,
+        ),
+        (
+            7103_i64,
+            config_digest,
+            &config_key,
+            15_i64,
+            "act-1-config",
+            11_i64,
+        ),
+        (
+            7101_i64,
+            parent_digest,
+            &parent_key,
+            10_i64,
+            "act-2-parent",
+            20_i64,
+        ),
+    ] {
+        database
+            .backend
+            .execute(
+                "INSERT INTO oci_gc_candidates
+                   (run_id, registry_id, digest, media_type, byte_size, object_key,
+                    surface_object_id, catalog_object_resource_version,
+                    repository_count, eligible_at, state, resource_version)
+                 VALUES ('oci10-run', ?1, ?2, 'application/octet-stream', ?3, ?4,
+                         ?5, 1, 0, 1, 'deleting', 1)",
+                &vals![registry_id, digest.to_string(), size, key.as_str(), id],
+            )
+            .await
+            .unwrap();
+        database
+            .backend
+            .execute(
+                "INSERT INTO oci_gc_placement_actions
+                   (id, run_id, registry_id, digest, placement_id, object_key,
+                    expected_hash, expected_size, expected_strong_etag,
+                    inventory_generation_id, inventory_entry_present, state,
+                    attempt_count, max_attempts, next_attempt_at, resource_version)
+                 VALUES (?1, 'oci10-run', ?2, ?3, ?4, ?5, ?3, ?6, '\"etag\"',
+                         'inv-oci10', 1, 'pending', 0, 8, ?7, 1)",
+                &vals![
+                    action_id,
+                    registry_id,
+                    digest.to_string(),
+                    placement.id,
+                    key.as_str(),
+                    size,
+                    next_at
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    // First claim MUST pick parent manifest despite child/config having earlier next_attempt_at.
+    let first = database
+        .claim_oci_gc_placement_action("worker-1", "tok-parent", 100, 300)
+        .await
+        .unwrap()
+        .expect("parent manifest action should be claimable");
+    assert_eq!(first.digest, parent_digest);
+
+    // While parent is claimed (not yet confirmed_absent), NO child can be claimed!
+    assert!(
+        database
+            .claim_oci_gc_placement_action("worker-2", "tok-blocked", 101, 300)
+            .await
+            .unwrap()
+            .is_none(),
+        "child layer and config actions must remain blocked until parent is confirmed_absent"
+    );
+
+    // Confirm parent absent -> now both child layer and config become claimable.
+    database
+        .record_oci_gc_placement_action_success(&RecordOciGcDeletionSuccess {
+            action_id: first.action_id.clone(),
+            claim_token: first.claim_token.clone(),
+            response_idempotency_key: "resp-parent".into(),
+            outcome: OciGcDeleteOutcome::Deleted,
+            conditional_etag: Some("\"etag\"".into()),
+            provider_request_id: None,
+            confirmed_at: 102,
+        })
+        .await
+        .unwrap();
+
+    let second = database
+        .claim_oci_gc_placement_action("worker-2", "tok-child-1", 103, 300)
+        .await
+        .unwrap()
+        .expect("child action should become claimable after parent confirmed_absent");
+    let third = database
+        .claim_oci_gc_placement_action("worker-3", "tok-child-2", 103, 300)
+        .await
+        .unwrap()
+        .expect("config action should become claimable after parent confirmed_absent");
+    let claimed_children: std::collections::BTreeSet<Sha256Digest> =
+        [second.digest, third.digest].into_iter().collect();
+    assert_eq!(
+        claimed_children,
+        [child_digest, config_digest].into_iter().collect()
+    );
+}
+
+#[tokio::test]
+async fn oci_gc_finalize_releases_only_finalized_candidate_quota_reservations() {
+    let database = Database::open_in_memory().await.unwrap();
+    let (registry_id, placement) = seed_inventory_topology(&database).await;
+    let org_id = database
+        .registry_by_id(registry_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .org_id
+        .unwrap();
+
+    let deleted_digest = Sha256Digest::digest(b"oci16-deleted-blob");
+    let live_digest = Sha256Digest::digest(b"oci16-live-blob");
+    let deleted_key = crate::db::oci_blob_object_key(deleted_digest);
+    let live_key = crate::db::oci_blob_object_key(live_digest);
+
+    for (id, digest, key, size, blob_state, obj_state, tombstoned_at) in [
+        (
+            7201_i64,
+            deleted_digest,
+            &deleted_key,
+            10_i64,
+            "deleting",
+            "tombstoned",
+            Some(100_i64),
+        ),
+        (
+            7202_i64,
+            live_digest,
+            &live_key,
+            25_i64,
+            "active",
+            "active",
+            None,
+        ),
+    ] {
+        database
+            .backend
+            .execute(
+                "INSERT INTO surface_objects
+                   (id, registry_id, object_key, object_kind, partition_key,
+                    content_hash, size, lifecycle_state, tombstoned_at,
+                    created_at, updated_at, resource_version)
+                 VALUES (?1, ?2, ?3, 'immutable', zeroblob(32), ?4, ?5,
+                         ?6, ?7, 10, 100, 1)",
+                &vals![
+                    id,
+                    registry_id,
+                    key.as_str(),
+                    digest.encoded(),
+                    size,
+                    obj_state,
+                    tombstoned_at
+                ],
+            )
+            .await
+            .unwrap();
+        database
+            .backend
+            .execute(
+                "INSERT INTO oci_blobs
+                   (registry_id, digest, byte_size, media_type, surface_object_id,
+                    quota_bytes, lifecycle_state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'application/octet-stream', ?4, ?3,
+                         ?5, 10, 100)",
+                &vals![registry_id, digest.to_string(), size, id, blob_state],
+            )
+            .await
+            .unwrap();
+        let owner_id = format!("catalog:{registry_id}:{digest}");
+        let res_id = format!("q-{owner_id}");
+        database
+            .backend
+            .execute(
+                "INSERT INTO oci_quota_reservations
+                   (id, registry_id, org_id, owner_kind, owner_id,
+                    reserved_bytes, reserved_objects, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'catalog', ?4, ?5, 1, 'committed', 10, 10)",
+                &vals![res_id, registry_id, org_id, owner_id, size],
+            )
+            .await
+            .unwrap();
+    }
+
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_registry_state
+               (registry_id, mutation_epoch, charged_bytes, charged_objects, updated_at)
+             VALUES (?1, 1, 35, 2, 100)
+             ON CONFLICT(registry_id) DO UPDATE
+             SET mutation_epoch = 1, charged_bytes = 35, charged_objects = 2",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+    database
+        .backend
+        .execute(
+            "UPDATE org_usage SET used_bytes = 35, object_count = 2 WHERE org_id = ?1",
+            &vals![org_id],
+        )
+        .await
+        .unwrap();
+
+    seed_run_for_registry(&database, registry_id, "oci16-run", "applying", 1000).await;
+    database
+        .backend
+        .execute(
+            "UPDATE oci_gc_runs
+             SET applied_mutation_epoch = 1, planned_bytes = 10, planned_objects = 1,
+                 placement_action_count = 1, applied_at = 100
+             WHERE id = 'oci16-run'",
+            &[],
+        )
+        .await
+        .unwrap();
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_gc_registry_locks (registry_id, run_id, acquired_at)
+             VALUES (?1, 'oci16-run', 100)",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+    let inv_digest = Sha256Digest::digest(b"oci16-inv").to_string();
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_gc_placement_snapshots
+               (run_id, registry_id, placement_id, placement_name,
+                placement_prefix, placement_resource_version,
+                placement_write_spec_version, placement_observation_version,
+                binding_id, binding_resource_version, binding_write_revision,
+                delete_credential_purpose, delete_credential_generation,
+                delete_capability_fingerprint,
+                delete_capability_resource_version,
+                delete_capability_observed_at, inventory_generation_id,
+                inventory_digest, inventory_observed_at)
+             VALUES ('oci16-run', ?1, ?2, 'primary', 'prefix', 1, 1, 1, 1, 1, 1,
+                     NULL, NULL, 'local-if-match', 1, 1, 'inv-oci16', ?3, 1)",
+            &vals![registry_id, placement.id, inv_digest],
+        )
+        .await
+        .unwrap();
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_gc_candidates
+               (run_id, registry_id, digest, media_type, byte_size, object_key,
+                surface_object_id, catalog_object_resource_version,
+                repository_count, eligible_at, state, resource_version)
+             VALUES ('oci16-run', ?1, ?2, 'application/octet-stream', 10, ?3,
+                     7201, 1, 0, 1, 'physically_absent', 2)",
+            &vals![
+                registry_id,
+                deleted_digest.to_string(),
+                deleted_key.as_str()
+            ],
+        )
+        .await
+        .unwrap();
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_gc_placement_actions
+               (id, run_id, registry_id, digest, placement_id, object_key,
+                expected_hash, expected_size, expected_strong_etag,
+                inventory_generation_id, inventory_entry_present, state,
+                attempt_count, max_attempts, next_attempt_at, confirmed_at,
+                resource_version)
+             VALUES ('oci16-act', 'oci16-run', ?1, ?2, ?3, ?4, ?2, 10, '\"e\"',
+                     'inv-oci16', 1, 'confirmed_absent', 1, 8, 100, 105, 2)",
+            &vals![
+                registry_id,
+                deleted_digest.to_string(),
+                placement.id,
+                deleted_key.as_str()
+            ],
+        )
+        .await
+        .unwrap();
+
+    let finalized = database
+        .finalize_oci_gc_generation("oci16-run", 110)
+        .await
+        .unwrap();
+    assert_eq!(finalized.state, "complete");
+
+    // Deleted candidate's committed catalog reservation MUST be removed.
+    let deleted_res_id = format!("q-catalog:{registry_id}:{deleted_digest}");
+    let live_res_id = format!("q-catalog:{registry_id}:{live_digest}");
+    assert!(
+        database
+            .backend
+            .query_opt(
+                "SELECT 1 FROM oci_quota_reservations WHERE id = ?1",
+                &vals![deleted_res_id],
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "deleted candidate quota reservation must be released"
+    );
+    // Live blob's committed catalog reservation MUST remain untouched!
+    let live_res = database
+        .backend
+        .query_opt(
+            "SELECT state FROM oci_quota_reservations WHERE id = ?1",
+            &vals![live_res_id],
+        )
+        .await
+        .unwrap()
+        .expect("live blob committed quota reservation must survive GC finalization");
+    assert_eq!(live_res.get::<String>(0).unwrap(), "committed");
+}
+
+#[tokio::test]
+async fn oci_gc_plan_cancel_expiry_and_delete_prep_retire_pending_actions() {
+    let database = Database::open_in_memory().await.unwrap();
+    seed_registry(&database).await;
+
+    async fn count_pending(db: &Database, run_id: &str) -> i64 {
+        db.backend
+            .query_opt(
+                "SELECT COUNT(*) FROM oci_gc_placement_actions
+                 WHERE run_id = ?1 AND state = 'pending'",
+                &vals![run_id],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<i64>(0)
+            .unwrap()
+    }
+
+    // 1. Operator cancel of a planned run removes all its pending actions.
+    seed_run(&database, "cancel-retire", "planned", 500).await;
+    seed_run_action(&database, "cancel-retire", "planned").await;
+    assert_eq!(count_pending(&database, "cancel-retire").await, 1);
+    let cancelled = database
+        .cancel_oci_gc_plan(&CancelOciGc {
+            registry_id: 1,
+            generation_id: "cancel-retire".into(),
+            expected_resource_version: 1,
+            now: 100,
+        })
+        .await
+        .unwrap();
+    assert_eq!(cancelled.state, "aborted");
+    assert_eq!(count_pending(&database, "cancel-retire").await, 0);
+
+    // 2. Expiry sweep of an expired planned run removes all its pending actions.
+    seed_run(&database, "expire-retire", "planned", 50).await;
+    seed_run_action(&database, "expire-retire", "planned").await;
+    assert_eq!(count_pending(&database, "expire-retire").await, 1);
+    assert_eq!(
+        database.abort_expired_oci_gc_plans(60, 10).await.unwrap(),
+        1
+    );
+    assert_eq!(count_pending(&database, "expire-retire").await, 0);
+
+    // 3. Registry deletion preparation removes pending actions of abandoned planned runs.
+    seed_run(&database, "prep-retire", "planned", 900).await;
+    seed_run_action(&database, "prep-retire", "planned").await;
+    assert_eq!(count_pending(&database, "prep-retire").await, 1);
+    let registry = database.registry_by_id(1).await.unwrap().unwrap();
+    let prepared = database
+        .prepare_registry_deletion(&crate::db::PrepareRegistryDeletion {
+            registry_id: 1,
+            expected_version: registry.resource_version,
+            operation_id: &"f".repeat(64),
+            actor_id: "operator",
+            now: 200,
+        })
+        .await
+        .unwrap();
+    assert_eq!(prepared.abandoned_gc_runs, vec!["prep-retire".to_string()]);
+    assert_eq!(count_pending(&database, "prep-retire").await, 0);
+}
+
+#[tokio::test]
+async fn failed_and_cancelled_applying_runs_restore_undispatched_blobs_to_active() {
+    let database = Database::open_in_memory().await.unwrap();
+    let (registry_id, placement) = seed_inventory_topology(&database).await;
+    let org_id = database
+        .registry_by_id(registry_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .org_id
+        .unwrap();
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_registry_state
+               (registry_id, mutation_epoch, charged_bytes, charged_objects, updated_at)
+             VALUES (?1, 1, 30, 2, 10)
+             ON CONFLICT(registry_id) DO UPDATE
+             SET mutation_epoch = 1, charged_bytes = 30, charged_objects = 2, updated_at = 10",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+    database
+        .backend
+        .execute(
+            "UPDATE org_usage SET used_bytes = 30, object_count = 2 WHERE org_id = ?1",
+            &vals![org_id],
+        )
+        .await
+        .unwrap();
+
+    seed_run_for_registry(&database, registry_id, "restore-applying", "applying", 100).await;
+    database
+        .backend
+        .execute(
+            "UPDATE oci_gc_runs
+             SET applied_mutation_epoch = 1, planned_bytes = 30, planned_objects = 2,
+                 placement_action_count = 2, applied_at = 100
+             WHERE id = 'restore-applying'",
+            &[],
+        )
+        .await
+        .unwrap();
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_gc_registry_locks (registry_id, run_id, acquired_at)
+             VALUES (?1, 'restore-applying', 100)",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+    let inv_digest = Sha256Digest::digest(b"restore-inv").to_string();
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_gc_placement_snapshots
+               (run_id, registry_id, placement_id, placement_name,
+                placement_prefix, placement_resource_version,
+                placement_write_spec_version, placement_observation_version,
+                binding_id, binding_resource_version, binding_write_revision,
+                delete_credential_purpose, delete_credential_generation,
+                delete_capability_fingerprint,
+                delete_capability_resource_version,
+                delete_capability_observed_at, inventory_generation_id,
+                inventory_digest, inventory_observed_at)
+             VALUES ('restore-applying', ?1, ?2, 'primary', 'prefix', 2, 3, 4,
+                     5, 6, 7, NULL, NULL, 'local-if-match', 8, 1,
+                     'inv-restore', ?3, 1)",
+            &vals![registry_id, placement.id, inv_digest],
+        )
+        .await
+        .unwrap();
+
+    let undispatched = Sha256Digest::digest(b"oci7-undispatched");
+    let dispatched = Sha256Digest::digest(b"oci7-dispatched");
+    for (id, digest, size) in [
+        (7301_i64, undispatched, 12_i64),
+        (7302_i64, dispatched, 18_i64),
+    ] {
+        database
+            .backend
+            .execute(
+                "INSERT INTO surface_objects
+                   (id, registry_id, object_key, object_kind, partition_key,
+                    content_hash, size, lifecycle_state, tombstoned_at,
+                    created_at, updated_at, resource_version)
+                 VALUES (?1, ?2, ?3, 'immutable', zeroblob(32), ?4, ?5,
+                         'tombstoned', 100, 10, 100, 2)",
+                &vals![
+                    id,
+                    registry_id,
+                    crate::db::oci_blob_object_key(digest),
+                    digest.encoded(),
+                    size
+                ],
+            )
+            .await
+            .unwrap();
+        database
+            .backend
+            .execute(
+                "INSERT INTO oci_blobs
+                   (registry_id, digest, byte_size, media_type, surface_object_id,
+                    quota_bytes, lifecycle_state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'application/octet-stream', ?4, ?3,
+                         'deleting', 10, 100)",
+                &vals![registry_id, digest.to_string(), size, id],
+            )
+            .await
+            .unwrap();
+        database
+            .backend
+            .execute(
+                "INSERT INTO oci_gc_candidates
+                   (run_id, registry_id, digest, media_type, byte_size, object_key,
+                    surface_object_id, catalog_object_resource_version,
+                    repository_count, eligible_at, state, resource_version)
+                 VALUES ('restore-applying', ?1, ?2, 'application/octet-stream', ?3, ?4,
+                         ?5, 1, 0, 1, 'deleting', 1)",
+                &vals![
+                    registry_id,
+                    digest.to_string(),
+                    size,
+                    crate::db::oci_blob_object_key(digest),
+                    id
+                ],
+            )
+            .await
+            .unwrap();
+        let owner_id = format!("catalog:{registry_id}:{digest}");
+        database
+            .backend
+            .execute(
+                "INSERT INTO oci_quota_reservations
+                   (id, registry_id, org_id, owner_kind, owner_id,
+                    reserved_bytes, reserved_objects, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'catalog', ?4, ?5, 1, 'committed', 10, 10)",
+                &vals![format!("q-{owner_id}"), registry_id, org_id, owner_id, size],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Undispatched candidate has pending action with attempt_count = 0;
+    // dispatched candidate has expired claimed action with attempt_count = 1.
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_gc_placement_actions
+               (id, run_id, registry_id, digest, placement_id, object_key,
+                expected_hash, expected_size, expected_strong_etag,
+                inventory_generation_id, inventory_entry_present, state,
+                worker_id, claim_token, lease_expires_at, attempt_count,
+                max_attempts, next_attempt_at, confirmed_at, last_error,
+                resource_version)
+             VALUES
+               ('ra-undispatched', 'restore-applying', ?1, ?2, ?3, ?4, ?2, 12, '\"e1\"',
+                'inv-restore', 1, 'pending', NULL, NULL, NULL, 0, 8, 100, NULL, NULL, 1),
+               ('ra-dispatched', 'restore-applying', ?1, ?5, ?3, ?6, ?5, 18, '\"e2\"',
+                'inv-restore', 1, 'claimed', 'dead-w', 'dead-t', 500, 1, 8, 100, NULL, NULL, 2)",
+            &vals![
+                registry_id,
+                undispatched.to_string(),
+                placement.id,
+                crate::db::oci_blob_object_key(undispatched),
+                dispatched.to_string(),
+                crate::db::oci_blob_object_key(dispatched)
+            ],
+        )
+        .await
+        .unwrap();
+
+    let cancel_now = 100 + super::OCI_GC_FAILED_RUN_LOCK_EXPIRY_SECONDS;
+    let settled = database
+        .cancel_oci_gc_plan(&CancelOciGc {
+            registry_id,
+            generation_id: "restore-applying".into(),
+            expected_resource_version: 1,
+            now: cancel_now,
+        })
+        .await
+        .unwrap();
+    assert_eq!(settled.state, "failed");
+
+    // Undispatched blob & surface object MUST be restored to 'active' with its
+    // committed quota reservation preserved!
+    let restored_blob: String = database
+        .backend
+        .query_opt(
+            "SELECT lifecycle_state FROM oci_blobs WHERE registry_id = ?1 AND digest = ?2",
+            &vals![registry_id, undispatched.to_string()],
+        )
+        .await
+        .unwrap()
+        .expect("undispatched blob must remain catalogued")
+        .get(0)
+        .unwrap();
+    assert_eq!(restored_blob, "active");
+    let restored_obj = database
+        .backend
+        .query_opt(
+            "SELECT lifecycle_state, tombstoned_at FROM surface_objects WHERE id = 7301",
+            &[],
+        )
+        .await
+        .unwrap()
+        .expect("undispatched surface object must remain tracked");
+    assert_eq!(restored_obj.get::<String>(0).unwrap(), "active");
+    assert_eq!(restored_obj.get::<Option<i64>>(1).unwrap(), None);
+    assert!(
+        database
+            .backend
+            .query_opt(
+                "SELECT 1 FROM oci_quota_reservations WHERE id = ?1",
+                &vals![format!("q-catalog:{registry_id}:{undispatched}")],
+            )
+            .await
+            .unwrap()
+            .is_some(),
+        "restored blob must retain its committed quota reservation"
+    );
+
+    // Dispatched blob MUST be removed as leaked and its quota reservation deleted!
+    assert!(
+        database
+            .backend
+            .query_opt(
+                "SELECT 1 FROM oci_blobs WHERE registry_id = ?1 AND digest = ?2",
+                &vals![registry_id, dispatched.to_string()],
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        database
+            .backend
+            .query_opt("SELECT 1 FROM surface_objects WHERE id = 7302", &[],)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        database
+            .backend
+            .query_opt(
+                "SELECT 1 FROM oci_quota_reservations WHERE id = ?1",
+                &vals![format!("q-catalog:{registry_id}:{dispatched}")],
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Accounting must reflect only the 18-byte dispatched blob being removed,
+    // leaving 12 bytes / 1 object charged for the restored blob.
+    let state_row = database
+        .backend
+        .query_opt(
+            "SELECT charged_bytes, charged_objects FROM oci_registry_state WHERE registry_id = ?1",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state_row.get::<i64>(0).unwrap(), 12);
+    assert_eq!(state_row.get::<i64>(1).unwrap(), 1);
+    let usage = database.org_usage(org_id).await.unwrap();
+    assert_eq!(usage.used_bytes, 12);
+    assert_eq!(usage.object_count, 1);
+}
+
+#[tokio::test]
+async fn active_blob_claims_and_pending_staging_block_registry_delete_and_empty_inventory() {
+    let database = Database::open_in_memory().await.unwrap();
+    let (registry_id, placement) = seed_inventory_topology(&database).await;
+    let org_id = database
+        .registry_by_id(registry_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .org_id
+        .unwrap();
+    let repository = database
+        .ensure_oci_repository(registry_id, &RepositoryName::parse("app/svc").unwrap(), 10)
+        .await
+        .unwrap();
+    let upload = database
+        .begin_oci_upload(&crate::db::BeginOciUpload {
+            registry_id,
+            repository_id: repository.id,
+            publication_id: None,
+            writer_id: "writer-1".into(),
+            token_id: "tok-1".into(),
+            idempotency_key: "oci14-upload".into(),
+            expected_digest: None,
+            expected_size: None,
+            maximum_size: 1024,
+            now: 20,
+            expires_at: 500,
+        })
+        .await
+        .unwrap();
+    let write_revision = database
+        .binding_write_state(placement.binding_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .current_write_revision
+        .unwrap();
+    let bytes = b"staged-bytes";
+    let mut sha = crate::db::OciSha256State::initial();
+    sha.update(bytes).unwrap();
+    let chunk_digest = Sha256Digest::digest(bytes);
+    let advanced = database
+        .append_oci_upload_chunk(&crate::db::AppendOciUploadChunk {
+            upload_id: upload.id.clone(),
+            writer_id: upload.writer_id.clone(),
+            token_id: upload.token_id.clone(),
+            expected_resource_version: upload.resource_version,
+            staging_placement_id: placement.id,
+            staging_placement_resource_version: placement.resource_version,
+            staging_binding_id: placement.binding_id,
+            staging_binding_write_revision: write_revision,
+            chunk: crate::db::OciUploadChunkRecord {
+                ordinal: 0,
+                byte_offset: 0,
+                byte_size: bytes.len() as u64,
+                digest: chunk_digest,
+                staging_object_key: "oci/uploads/oci14/0".into(),
+                created_at: 21,
+            },
+            next_sha256: sha,
+            now: 21,
+        })
+        .await
+        .unwrap();
+
+    // Cancel the upload -> state is terminal ('cancelled'), but cleanup_state = 'pending'
+    // because staging chunk exists!
+    let cancelled = database
+        .cancel_oci_upload(
+            &advanced.id,
+            &advanced.writer_id,
+            &advanced.token_id,
+            advanced.resource_version,
+            22,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.state, "cancelled");
+    assert_eq!(cancelled.cleanup_state, "pending");
+
+    // Pending staging cleanup MUST block registry deletion readiness & purge fence!
+    let readiness = database
+        .registry_deletion_readiness(registry_id, 30)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        readiness.verdict(),
+        crate::db::RegistryDeletionVerdict::Blocked
+    );
+    assert!(
+        readiness.blockers.active_sessions >= 1,
+        "pending staging cleanup must be reported as an active session blocker"
+    );
+    let registry = database.registry_by_id(registry_id).await.unwrap().unwrap();
+    assert!(
+        database
+            .prepare_registry_deletion(&crate::db::PrepareRegistryDeletion {
+                registry_id,
+                expected_version: registry.resource_version,
+                operation_id: &"a".repeat(64),
+                actor_id: "operator",
+                now: 30,
+            })
+            .await
+            .is_err(),
+        "pending staging cleanup must block purge fence acquisition"
+    );
+
+    // Empty inventory completion MUST also fail closed while staging cleanup is pending!
+    let empty_inv = database
+        .begin_oci_provider_inventory(&BeginOciProviderInventory {
+            registry_id,
+            placement_id: placement.id,
+            expected_placement_resource_version: placement.resource_version,
+            expected_placement_observation_version: placement.observation_version.unwrap(),
+            collector_id: "oci14-col".into(),
+            collector_claim_token: "oci14-tok".into(),
+            collector_lease_seconds: 100,
+            idempotency_key: "oci14-inv-1".into(),
+            now: 31,
+        })
+        .await
+        .unwrap();
+    assert!(
+        database
+            .complete_oci_provider_inventory(&CompleteOciProviderInventory {
+                generation_id: empty_inv.id.clone(),
+                collector_id: "oci14-col".into(),
+                collector_claim_token: "oci14-tok".into(),
+                expected_checkpoint_ordinal: 0,
+                observed_at: 32,
+                now: 32,
+            })
+            .await
+            .is_err(),
+        "empty inventory must not seal while staging cleanup is pending"
+    );
+
+    // Complete staging cleanup -> now test active oci_blob_claims!
+    database
+        .complete_oci_upload_cleanup(&cancelled.id, cancelled.resource_version, 33)
+        .await
+        .unwrap();
+    let claim_digest = Sha256Digest::digest(b"oci14-claimed-digest").to_string();
+    database
+        .backend
+        .execute(
+            "INSERT INTO oci_blob_claims (registry_id, digest, upload_id, claimed_at)
+             VALUES (?1, ?2, ?3, 34)",
+            &vals![registry_id, claim_digest, cancelled.id],
+        )
+        .await
+        .unwrap();
+
+    // Active oci_blob_claims MUST block readiness, deletion, and empty inventory!
+    let claim_readiness = database
+        .registry_deletion_readiness(registry_id, 35)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim_readiness.verdict(),
+        crate::db::RegistryDeletionVerdict::Blocked
+    );
+    assert_eq!(claim_readiness.blockers.active_sessions, 1);
+    assert!(
+        database
+            .complete_oci_provider_inventory(&CompleteOciProviderInventory {
+                generation_id: empty_inv.id.clone(),
+                collector_id: "oci14-col".into(),
+                collector_claim_token: "oci14-tok".into(),
+                expected_checkpoint_ordinal: 0,
+                observed_at: 35,
+                now: 35,
+            })
+            .await
+            .is_err(),
+        "empty inventory must not seal while an oci_blob_claims row exists"
+    );
+    let blocked = database
+        .commit_registry_deletion(&crate::db::RegistryDeletionCommit {
+            registry_id,
+            expected_version: registry.resource_version,
+            change_id: "oci14-del",
+            actor_kind: "user",
+            actor_id: None,
+            actor_label: "operator",
+            operation: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        blocked,
+        crate::db::RegistryDeletionOutcome::Blocked(_)
+    ));
+
+    // Once the blob claim is released, empty inventory and purge fence succeed!
+    database
+        .backend
+        .execute(
+            "DELETE FROM oci_blob_claims WHERE registry_id = ?1",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+    let sealed = database
+        .complete_oci_provider_inventory(&CompleteOciProviderInventory {
+            generation_id: empty_inv.id,
+            collector_id: "oci14-col".into(),
+            collector_claim_token: "oci14-tok".into(),
+            expected_checkpoint_ordinal: 0,
+            observed_at: 36,
+            now: 36,
+        })
+        .await
+        .unwrap();
+    assert_eq!(sealed.state, "complete");
+    let _ = org_id;
 }

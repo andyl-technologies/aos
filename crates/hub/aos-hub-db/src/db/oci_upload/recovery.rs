@@ -6,6 +6,152 @@
 use super::*;
 
 impl Database {
+    /// Returns an expired `completing` upload only to its exact writer and token.
+    ///
+    /// This narrow lookup lets a replica resuming completion after a crashed
+    /// holder inspect the expired session before compare-and-swapping its lease
+    /// with [`Database::takeover_expired_completing_oci_upload`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or malformed persisted state.
+    pub async fn expired_completing_oci_upload(
+        &self,
+        upload_id: &str,
+        writer_id: &str,
+        token_id: &str,
+        now: i64,
+    ) -> Result<Option<OciUploadRecord>> {
+        let upload = self
+            .backend
+            .query_opt(
+                &format!(
+                    "SELECT {OCI_UPLOAD_COLUMNS} FROM oci_upload_sessions
+                     WHERE id = ?1 AND writer_id = ?2 AND token_id = ?3
+                       AND state = 'completing' AND expires_at <= ?4
+                       AND idempotency_key NOT LIKE 'manifest-hybrid-%'
+                       AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
+                         WHERE session.oci_upload_id = oci_upload_sessions.id
+                           AND session.state NOT IN ('committed', 'aborted'))"
+                ),
+                &vals![upload_id, writer_id, token_id, now],
+            )
+            .await?
+            .as_ref()
+            .map(row_to_oci_upload)
+            .transpose()?;
+        if let Some(upload) = &upload {
+            self.validate_direct_oci_source(upload).await?;
+        }
+        Ok(upload)
+    }
+
+    /// Takes over an expired `completing` OCI upload session for another replica
+    /// by compare-and-swapping its completion lease and incrementing
+    /// `resource_version`.
+    ///
+    /// Advancing `resource_version` immediately fences the prior holder from
+    /// renewing its lease or committing completion. Refuses sessions that have
+    /// not yet expired, sessions outside `completing`, stale versions, digest
+    /// mismatches, hybrid manifest uploads with fixed actor cutoffs, and active
+    /// direct upload sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid times or version, an unexpired or missing
+    /// `completing` upload, a raced `resource_version`, digest mismatch, or
+    /// database failure.
+    pub async fn takeover_expired_completing_oci_upload(
+        &self,
+        input: &TakeoverExpiredCompletingOciUpload,
+    ) -> Result<OciUploadRecord> {
+        validate_session_times(input.now, input.lease_expires_at)?;
+        if input.upload_id.is_empty() || input.expected_resource_version < 1 {
+            bail!("OCI upload takeover metadata is invalid");
+        }
+        let statements = vec![
+            Statement::new(
+                "UPDATE oci_upload_sessions
+             SET expires_at = ?5,
+                 resource_version = resource_version + 1
+             WHERE id = ?1
+               AND state = 'completing'
+               AND resource_version = ?2
+               AND final_digest = ?3
+               AND expires_at <= ?4
+               AND idempotency_key NOT LIKE 'manifest-hybrid-%'
+               AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
+                 WHERE session.oci_upload_id = oci_upload_sessions.id
+                   AND session.state NOT IN ('committed', 'aborted'))",
+                vals![
+                    input.upload_id,
+                    input.expected_resource_version,
+                    input.digest.to_string(),
+                    input.now,
+                    input.lease_expires_at
+                ],
+            )
+            .expecting(1),
+        ];
+        self.backend
+            .checked_batch(&statements)
+            .await
+            .context("taking over expired completing OCI upload")?;
+        let upload = self
+            .backend
+            .query_opt(
+                &format!("SELECT {OCI_UPLOAD_COLUMNS} FROM oci_upload_sessions WHERE id = ?1"),
+                &vals![input.upload_id],
+            )
+            .await?
+            .as_ref()
+            .map(row_to_oci_upload)
+            .transpose()?
+            .context("taken-over OCI upload disappeared")?;
+        self.validate_direct_oci_source(&upload).await?;
+        Ok(upload)
+    }
+
+    /// Returns whether a `completing` upload owns the digest's materialization
+    /// claim or may deduplicate against an already-active catalog blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or malformed persisted state.
+    pub async fn oci_upload_completion_claim_outcome(
+        &self,
+        upload_id: &str,
+        digest: Sha256Digest,
+    ) -> Result<Option<OciBlobClaimOutcome>> {
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT
+                   CASE WHEN EXISTS (SELECT 1 FROM oci_blob_claims claim
+                     WHERE claim.upload_id = upload.id AND claim.digest = ?2)
+                     THEN 'claimed'
+                   WHEN EXISTS (SELECT 1 FROM oci_blobs stored_blob
+                     WHERE stored_blob.registry_id = upload.registry_id
+                       AND stored_blob.digest = ?2
+                       AND stored_blob.lifecycle_state = 'active')
+                     THEN 'present'
+                   ELSE NULL END
+                 FROM oci_upload_sessions upload
+                 WHERE upload.id = ?1 AND upload.state = 'completing'
+                   AND upload.final_digest = ?2",
+                &vals![upload_id, digest.to_string()],
+            )
+            .await?;
+        row.map(|row| match row.get::<Option<String>>(0)?.as_deref() {
+            Some("claimed") => Ok(Some(OciBlobClaimOutcome::Claimed)),
+            Some("present") => Ok(Some(OciBlobClaimOutcome::AlreadyPresent)),
+            None => Ok(None),
+            Some(_) => bail!("persisted OCI upload claim outcome is invalid"),
+        })
+        .transpose()
+        .map(Option::flatten)
+    }
+
     /// Expires one overdue nonterminal upload and releases reserved quota.
     ///
     /// # Errors

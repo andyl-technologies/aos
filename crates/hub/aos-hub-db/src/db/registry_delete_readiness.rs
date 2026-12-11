@@ -115,7 +115,8 @@ pub struct RegistryDeletionBlockers {
     pub repositories: u64,
     /// OCI catalog blobs that remain.
     pub catalog_objects: u64,
-    /// Active OCI sessions plus unexpired OCI leases.
+    /// Active OCI sessions, blob claims, unsettled staging cleanup, and
+    /// unexpired OCI leases.
     pub active_sessions: u64,
     /// Active registry publications, multipart uploads, and publish leases.
     pub active_publications: u64,
@@ -234,7 +235,7 @@ impl RegistryDeletionReadiness {
         }
         if blockers.active_sessions > 0 {
             reasons.push(format!(
-                "{} OCI upload or publication sessions or leases are active",
+                "{} OCI upload, blob claim, staging cleanup, or publication sessions or leases are active",
                 blockers.active_sessions
             ));
         }
@@ -527,7 +528,15 @@ const REGISTRY_FACTS_SQL: &str = "SELECT registry.resource_version,
        (SELECT COUNT(*) FROM oci_repositories WHERE registry_id = ?1),
        (SELECT COUNT(*) FROM oci_blobs WHERE registry_id = ?1),
        (SELECT COUNT(*) FROM oci_upload_sessions
-         WHERE registry_id = ?1 AND state IN('active', 'completing'))
+         WHERE registry_id = ?1
+           AND (state IN('active', 'completing')
+             OR cleanup_state = 'pending'))
+        + (SELECT COUNT(*) FROM oci_upload_chunks chunk
+            JOIN oci_upload_sessions upload ON upload.id = chunk.upload_id
+            WHERE upload.registry_id = ?1
+              AND upload.cleanup_state <> 'complete')
+        + (SELECT COUNT(*) FROM oci_blob_claims
+            WHERE registry_id = ?1)
         + (SELECT COUNT(*) FROM oci_publication_sessions
             WHERE registry_id = ?1 AND state IN('preparing', 'committing'))
         + (SELECT COUNT(*) FROM oci_leases
@@ -910,8 +919,10 @@ mod tests {
         readiness.blockers.repositories = 27;
         assert_eq!(readiness.verdict(), RegistryDeletionVerdict::Blocked);
         assert!(readiness.automatic_steps().is_empty());
-        assert!(readiness
-            .failure_message()
-            .contains("27 OCI repositories still exist; retire the container catalog first"));
+        assert!(
+            readiness
+                .failure_message()
+                .contains("27 OCI repositories still exist; retire the container catalog first")
+        );
     }
 }

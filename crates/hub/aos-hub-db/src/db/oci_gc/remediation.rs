@@ -5,14 +5,14 @@
 //! physical namespace empty. Untracked inventory remains provider evidence;
 //! listing it never silently promotes it into the logical OCI catalog.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_oci_types::{MediaType, Sha256Digest};
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::backend::Statement;
-use crate::db::validate_key_bytes;
 use crate::db::Database;
+use crate::db::validate_key_bytes;
 
 /// Durable write fence that precedes final provider-empty inventory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,7 +362,13 @@ impl Database {
                            AND (staged_revision.retire_after IS NULL
                              OR staged_revision.retire_after > ?3))
                        AND NOT EXISTS (SELECT 1 FROM oci_upload_sessions
-                         WHERE registry_id = ?1 AND state IN('active', 'completing'))
+                         WHERE registry_id = ?1
+                           AND (state IN('active', 'completing')
+                             OR cleanup_state = 'pending'))
+                       AND NOT EXISTS (SELECT 1 FROM oci_upload_chunks chunk
+                         JOIN oci_upload_sessions upload ON upload.id = chunk.upload_id
+                         WHERE upload.registry_id = ?1
+                           AND upload.cleanup_state <> 'complete')
                        AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions
                          WHERE registry_id = ?1 AND state IN('preparing', 'committing'))
                        AND NOT EXISTS (SELECT 1 FROM oci_leases
@@ -390,6 +396,15 @@ impl Database {
                          resource_version = resource_version + 1
                      WHERE registry_id = ?1 AND state = 'planned' AND expires_at <= ?2",
                     vals![registry_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "DELETE FROM oci_gc_placement_actions
+                     WHERE registry_id = ?1 AND state = 'pending'
+                       AND EXISTS (SELECT 1 FROM oci_gc_runs run
+                         WHERE run.id = oci_gc_placement_actions.run_id
+                           AND run.registry_id = ?1 AND run.state = 'aborted')",
+                    vals![registry_id],
                 )
                 .unchecked(),
                 Statement::new(
@@ -554,9 +569,9 @@ impl Database {
                     )
                     .await?
                     .is_none())
-            {
-                bail!("OCI untracked inventory cursor is stale");
-            }
+        {
+            bail!("OCI untracked inventory cursor is stale");
+        }
         let rows = self
             .backend
             .query(

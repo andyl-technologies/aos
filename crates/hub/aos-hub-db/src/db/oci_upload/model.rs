@@ -200,6 +200,21 @@ pub struct RenewOciUploadCompletionLease {
     pub lease_expires_at: i64,
 }
 
+/// Parameters for taking over an expired `completing` OCI upload session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakeoverExpiredCompletingOciUpload {
+    /// Upload id.
+    pub upload_id: String,
+    /// Expected current upload version acting as the completion claim fence.
+    pub expected_resource_version: i64,
+    /// Frozen final digest being materialized.
+    pub digest: Sha256Digest,
+    /// Positive current Unix time; must be at or after the current `expires_at`.
+    pub now: i64,
+    /// Proposed new durable completion lease expiry strictly greater than `now`.
+    pub lease_expires_at: i64,
+}
+
 /// One terminal upload whose immutable staging objects require reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OciUploadCleanupRecord {

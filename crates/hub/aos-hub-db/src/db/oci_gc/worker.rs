@@ -1,13 +1,13 @@
 //! Exact placement-action claim, evidence, retry, and logical finalization.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_oci_types::{MediaType, RepositoryName, Sha256Digest};
 
 use super::{OciGcCandidateRecord, OciGcPlacementActionRecord};
 use crate::backend::Statement;
+use crate::db::Database;
 use crate::db::sanitize_log_text;
 use crate::db::validate_key_bytes;
-use crate::db::Database;
 
 /// Grace window before an applying GC run whose actions are all terminal with
 /// at least one permanent failure automatically releases its registry lock.
@@ -200,7 +200,8 @@ impl Database {
         let candidates = self
             .backend
             .query(
-                "SELECT action.id, action.resource_version
+                &format!(
+                    "SELECT action.id, action.resource_version
                  FROM oci_gc_placement_actions action
                  JOIN oci_gc_runs run ON run.id = action.run_id
                  WHERE run.state = 'applying'
@@ -272,9 +273,12 @@ impl Database {
                      WHERE publication.registry_id = action.registry_id
                        AND publication.state IN('preparing', 'committing')
                        AND (publication.root_digest = action.digest OR object.digest IS NOT NULL))
+                   AND {}
                    AND ((action.state = 'pending' AND action.next_attempt_at <= ?1)
                      OR (action.state = 'claimed' AND action.lease_expires_at <= ?1))
                  ORDER BY action.next_attempt_at, action.run_id, action.id LIMIT 100",
+                    gc_action_parent_confirmed_sql("action")
+                ),
                 &vals![now],
             )
             .await?;
@@ -284,9 +288,43 @@ impl Database {
             let lease_expires_at = now.saturating_add(lease_seconds);
             let claimed = self
                 .backend
-                .checked_batch(&[Statement::new(
-                    format!(
-                        "UPDATE oci_gc_placement_actions
+                .checked_batch(&[
+                    // Enforce parent-manifest-before-child-blob dispatch ordering
+                    // atomically on oci_gc_runs so every parent manifest action on
+                    // the same run and placement is confirmed absent before this
+                    // child action can be claimed (OCI-10).
+                    Statement::new(
+                        "UPDATE oci_gc_runs SET resource_version = resource_version
+                         WHERE id = (SELECT run_id FROM oci_gc_placement_actions WHERE id = ?1)
+                           AND NOT EXISTS (
+                             SELECT 1 FROM oci_gc_placement_actions target
+                             JOIN oci_descriptor_edges edge
+                               ON edge.registry_id = target.registry_id
+                              AND edge.target_digest = target.digest
+                             JOIN oci_gc_placement_actions parent
+                               ON parent.run_id = target.run_id
+                              AND parent.placement_id = target.placement_id
+                              AND parent.digest = edge.manifest_digest
+                             WHERE target.id = ?1
+                               AND parent.state <> 'confirmed_absent')
+                           AND NOT EXISTS (
+                             SELECT 1 FROM oci_gc_placement_actions target
+                             JOIN oci_manifests manifest
+                               ON manifest.registry_id = target.registry_id
+                              AND (manifest.config_digest = target.digest
+                                OR manifest.subject_digest = target.digest)
+                             JOIN oci_gc_placement_actions parent
+                               ON parent.run_id = target.run_id
+                              AND parent.placement_id = target.placement_id
+                              AND parent.digest = manifest.digest
+                             WHERE target.id = ?1
+                               AND parent.state <> 'confirmed_absent')",
+                        vals![action_id],
+                    )
+                    .expecting(1),
+                    Statement::new(
+                        format!(
+                            "UPDATE oci_gc_placement_actions
                      SET state = 'claimed', worker_id = ?2, claim_token = ?3,
                          lease_expires_at = ?4, attempt_count = attempt_count + 1,
                          resource_version = resource_version + 1
@@ -294,18 +332,19 @@ impl Database {
                        AND ((state = 'pending' AND next_attempt_at <= ?6)
                          OR (state = 'claimed' AND lease_expires_at <= ?6))
                        AND {}",
-                        gc_action_authorization_sql("oci_gc_placement_actions", "?6")
-                    ),
-                    vals![
-                        action_id,
-                        worker_id,
-                        claim_token,
-                        lease_expires_at,
-                        resource_version,
-                        now
-                    ],
-                )
-                .expecting(1)])
+                            gc_action_authorization_sql("oci_gc_placement_actions", "?6")
+                        ),
+                        vals![
+                            action_id,
+                            worker_id,
+                            claim_token,
+                            lease_expires_at,
+                            resource_version,
+                            now
+                        ],
+                    )
+                    .expecting(1),
+                ])
                 .await;
             if claimed.is_err() {
                 continue;
@@ -383,10 +422,11 @@ impl Database {
                      FROM oci_gc_placement_actions action
                      WHERE action.id = ?1 AND action.state = 'claimed'
                        AND action.claim_token = ?2
-                       AND action.lease_expires_at > ?7 AND {}
+                       AND action.lease_expires_at > ?7 AND {} AND {}
                        AND (?4 = 'already_absent'
                          OR action.expected_strong_etag = ?5)",
-                        gc_action_authorization_sql("action", "?7")
+                        gc_action_authorization_sql("action", "?7"),
+                        gc_action_parent_confirmed_sql("action")
                     ),
                     vals![
                         input.action_id,
@@ -556,9 +596,10 @@ impl Database {
             bail!("OCI GC candidate finalization time is invalid");
         }
         if let Some(existing) = self.oci_gc_candidate(generation_id, digest).await?
-            && matches!(existing.state.as_str(), "physically_absent" | "complete") {
-                return Ok(existing);
-            }
+            && matches!(existing.state.as_str(), "physically_absent" | "complete")
+        {
+            return Ok(existing);
+        }
         self.backend
             .checked_batch(&[Statement::new(
                 "UPDATE oci_gc_candidates
@@ -626,6 +667,9 @@ impl Database {
             .context("applying OCI GC generation lacks an applied epoch")?;
         let planned_bytes: i64 = run.get(2)?;
         let planned_objects: i64 = run.get(3)?;
+        let catalog_owner_prefix = format!("catalog:{registry_id}:");
+        let catalog_owner_prefix_len = i64::try_from(catalog_owner_prefix.len())?;
+        let catalog_owner_digest_start = catalog_owner_prefix_len + 1;
         let org_id = self
             .backend
             .query_opt(
@@ -813,14 +857,41 @@ impl Database {
             )
             .unchecked(),
             // Catalog quota reservations are deterministic admission locks,
-            // not durable accounting records. Once charged catalog identity
-            // has been finalized, retaining committed rows would prevent a
-            // later exact-byte re-admission from reserving quota again.
+            // not durable accounting records. Release strictly the finalized
+            // deleted candidates of this generation so live blobs keep their
+            // committed reservations (OCI-16).
             Statement::new(
                 "DELETE FROM oci_quota_reservations
                  WHERE registry_id = ?1 AND owner_kind = 'catalog'
-                   AND state = 'committed'",
-                vals![registry_id],
+                   AND state = 'committed'
+                   AND substr(owner_id, 1, ?3) = ?4
+                   AND EXISTS (SELECT 1 FROM oci_gc_candidates candidate
+                     WHERE candidate.run_id = ?2
+                       AND candidate.registry_id = ?1
+                       AND candidate.digest = substr(oci_quota_reservations.owner_id, ?5))",
+                vals![
+                    registry_id,
+                    generation_id,
+                    catalog_owner_prefix_len,
+                    catalog_owner_prefix.as_str(),
+                    catalog_owner_digest_start
+                ],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE oci_quota_reservations
+                 SET state = 'released', updated_at = ?3
+                 WHERE registry_id = ?1 AND owner_kind = 'upload'
+                   AND state = 'committed'
+                   AND EXISTS (SELECT 1 FROM oci_upload_sessions upload
+                     JOIN oci_gc_candidates candidate
+                       ON candidate.run_id = ?2
+                      AND candidate.registry_id = upload.registry_id
+                      AND candidate.digest = upload.final_digest
+                     WHERE upload.quota_reservation_id = oci_quota_reservations.id
+                       AND upload.registry_id = ?1
+                       AND upload.state = 'complete')",
+                vals![registry_id, generation_id, now],
             )
             .unchecked(),
             Statement::new(
@@ -927,6 +998,9 @@ impl Database {
             .context("applying OCI GC generation lacks an applied epoch")?;
         let planned_bytes: i64 = run.get(2)?;
         let planned_objects: i64 = run.get(3)?;
+        let catalog_owner_prefix = format!("catalog:{registry_id}:");
+        let catalog_owner_prefix_len = i64::try_from(catalog_owner_prefix.len())?;
+        let catalog_owner_digest_start = catalog_owner_prefix_len + 1;
 
         let non_terminal_actions: i64 = self
             .backend
@@ -956,6 +1030,8 @@ impl Database {
             bail!("OCI GC generation has no failed placement actions");
         }
 
+        let restorable_candidate = gc_candidate_restorable_sql("candidate");
+        let restorable_self = gc_candidate_restorable_sql("oci_gc_candidates");
         let clean_row = self
             .backend
             .query_opt(
@@ -972,22 +1048,46 @@ impl Database {
             .context("failed to summarize clean OCI GC candidates")?;
         let clean_candidates: i64 = clean_row.get(0)?;
         let clean_bytes: i64 = clean_row.get(1)?;
-        let leaked_candidates: i64 = self
+        let restored_row = self
             .backend
             .query_opt(
-                "SELECT COUNT(*) FROM oci_gc_candidates candidate
-                 WHERE candidate.run_id = ?1
-                   AND EXISTS (SELECT 1 FROM oci_gc_placement_actions action
-                     WHERE action.run_id = candidate.run_id
-                       AND action.digest = candidate.digest
-                       AND action.state = 'failed')",
+                &format!(
+                    "SELECT COUNT(*), COALESCE(SUM(candidate.byte_size), 0)
+                     FROM oci_gc_candidates candidate
+                     WHERE candidate.run_id = ?1
+                       AND ({restorable_candidate})"
+                ),
                 &vals![generation_id],
             )
             .await?
-            .context("failed to count leaked OCI GC candidates")?
-            .get(0)?;
-        if clean_candidates.saturating_add(leaked_candidates) != planned_objects {
-            bail!("OCI GC candidate partition does not match planned object count");
+            .context("failed to summarize undispatched OCI GC candidates")?;
+        let restored_candidates: i64 = restored_row.get(0)?;
+        let restored_bytes: i64 = restored_row.get(1)?;
+        let leaked_row = self
+            .backend
+            .query_opt(
+                &format!(
+                    "SELECT COUNT(*), COALESCE(SUM(candidate.byte_size), 0)
+                     FROM oci_gc_candidates candidate
+                     WHERE candidate.run_id = ?1
+                       AND EXISTS (SELECT 1 FROM oci_gc_placement_actions action
+                         WHERE action.run_id = candidate.run_id
+                           AND action.digest = candidate.digest
+                           AND action.state = 'failed')
+                       AND NOT ({restorable_candidate})"
+                ),
+                &vals![generation_id],
+            )
+            .await?
+            .context("failed to summarize leaked OCI GC candidates")?;
+        let leaked_candidates: i64 = leaked_row.get(0)?;
+        let leaked_bytes: i64 = leaked_row.get(1)?;
+        let removed_objects = clean_candidates.saturating_add(leaked_candidates);
+        let removed_bytes = clean_bytes.saturating_add(leaked_bytes);
+        if removed_objects.saturating_add(restored_candidates) != planned_objects
+            || removed_bytes.saturating_add(restored_bytes) != planned_bytes
+        {
+            bail!("OCI GC candidate partition does not match planned counts");
         }
 
         let org_id = self
@@ -1005,7 +1105,7 @@ impl Database {
                  SET used_bytes = used_bytes - ?2,
                      object_count = object_count - ?3, updated_at = ?4
                  WHERE org_id = ?1 AND used_bytes >= ?2 AND object_count >= ?3",
-                vals![org_id, planned_bytes, planned_objects, now],
+                vals![org_id, removed_bytes, removed_objects, now],
             )
             .expecting(1)
         } else {
@@ -1018,11 +1118,17 @@ impl Database {
             .expecting(1)
         };
 
-        let candidate_leak_reason =
-            "abandoned after permanent placement deletion failure; leaked physical object requires repair";
-        let run_leak_reason = format!(
-            "finalized with {failed_actions} failed placement action(s) across {leaked_candidates} candidate(s); leaked objects require repair"
-        );
+        let candidate_leak_reason = "abandoned after permanent placement deletion failure; leaked physical object requires repair";
+        let candidate_restored_reason = "undispatched before run failure; blob restored to active";
+        let run_leak_reason = if leaked_candidates > 0 {
+            format!(
+                "finalized with {failed_actions} failed placement action(s) across {leaked_candidates} leaked and {restored_candidates} restored candidate(s); leaked objects require repair"
+            )
+        } else {
+            format!(
+                "finalized with {failed_actions} failed placement action(s); {restored_candidates} undispatched candidate(s) restored to active"
+            )
+        };
 
         let statements = vec![
             Statement::new(
@@ -1113,80 +1219,53 @@ impl Database {
                 vals![generation_id, registry_id, applied_epoch, now],
             )
             .expecting(1),
+            // Restore undispatched candidates to 'active' before removing
+            // clean/leaked candidates so untouched provider objects stay
+            // catalogued and tracked (OCI-7 / OCI-9).
             Statement::new(
-                "INSERT INTO oci_gc_snapshot_lease_holds
-                       (run_id, registry_id, snapshot_digest, retired_at)
-                     SELECT DISTINCT ?1, ?2, reference.digest, ?3
-                     FROM image_snapshot_references reference
-                     JOIN oci_gc_candidates candidate
-                       ON candidate.run_id = ?1
-                      AND candidate.registry_id = reference.registry_id
-                      AND candidate.object_key = reference.object_key
-                     WHERE reference.registry_id = ?2
-                       AND EXISTS (SELECT 1 FROM image_snapshot_leases lease
-                         WHERE lease.digest = reference.digest
-                           AND lease.expires_at > ?3)
-                     ON CONFLICT(run_id, snapshot_digest) DO NOTHING",
-                vals![generation_id, registry_id, now],
-            )
-            .unchecked(),
-            Statement::new(
-                "DELETE FROM image_snapshot_references
-                     WHERE registry_id = ?2 AND EXISTS (
-                       SELECT 1 FROM oci_gc_candidates candidate
-                       WHERE candidate.run_id = ?1
-                         AND candidate.registry_id = ?2
-                         AND candidate.object_key = image_snapshot_references.object_key)",
-                vals![generation_id, registry_id],
-            )
-            .unchecked(),
-            Statement::new(
-                "DELETE FROM object_placements WHERE registry_id = ?2
+                format!(
+                    "UPDATE oci_blobs
+                     SET lifecycle_state = 'active', updated_at = ?2
+                     WHERE registry_id = ?1 AND lifecycle_state = 'deleting'
                        AND EXISTS (SELECT 1 FROM oci_gc_candidates candidate
-                         WHERE candidate.run_id = ?1
+                         WHERE candidate.run_id = ?3
+                           AND candidate.registry_id = ?1
+                           AND candidate.digest = oci_blobs.digest
+                           AND ({restorable_candidate}))"
+                ),
+                vals![registry_id, now, generation_id],
+            )
+            .expecting(u64::try_from(restored_candidates)?),
+            Statement::new(
+                format!(
+                    "UPDATE surface_objects
+                     SET lifecycle_state = 'active', tombstoned_at = NULL,
+                         updated_at = ?2, resource_version = resource_version + 1
+                     WHERE registry_id = ?1 AND lifecycle_state = 'tombstoned'
+                       AND EXISTS (SELECT 1 FROM oci_gc_candidates candidate
+                         WHERE candidate.run_id = ?3
+                           AND candidate.registry_id = ?1
+                           AND candidate.surface_object_id = surface_objects.id
+                           AND ({restorable_candidate}))"
+                ),
+                vals![registry_id, now, generation_id],
+            )
+            .expecting(u64::try_from(restored_candidates)?),
+            Statement::new(
+                format!(
+                    "UPDATE object_placements
+                     SET catalog_object_resource_version = (
+                       SELECT object.resource_version FROM surface_objects object
+                       WHERE object.id = object_placements.surface_object_id)
+                     WHERE registry_id = ?1
+                       AND EXISTS (SELECT 1 FROM oci_gc_candidates candidate
+                         WHERE candidate.run_id = ?2
+                           AND candidate.registry_id = ?1
                            AND candidate.surface_object_id =
-                             object_placements.surface_object_id)",
-                vals![generation_id, registry_id],
-            )
-            .unchecked(),
-            Statement::new(
-                "DELETE FROM oci_descriptor_edges WHERE registry_id = ?2
-                       AND EXISTS (SELECT 1 FROM oci_gc_candidates candidate
-                         WHERE candidate.run_id = ?1
-                           AND candidate.digest =
-                             oci_descriptor_edges.manifest_digest)",
-                vals![generation_id, registry_id],
-            )
-            .unchecked(),
-            Statement::new(
-                "DELETE FROM oci_manifests WHERE registry_id = ?2
-                       AND EXISTS (SELECT 1 FROM oci_gc_candidates candidate
-                         WHERE candidate.run_id = ?1
-                           AND candidate.digest = oci_manifests.digest)",
-                vals![generation_id, registry_id],
-            )
-            .unchecked(),
-            Statement::new(
-                "DELETE FROM oci_blobs WHERE registry_id = ?2
-                       AND EXISTS (SELECT 1 FROM oci_gc_candidates candidate
-                         WHERE candidate.run_id = ?1
-                           AND candidate.digest = oci_blobs.digest)",
-                vals![generation_id, registry_id],
-            )
-            .unchecked(),
-            Statement::new(
-                "DELETE FROM surface_objects WHERE registry_id = ?2
-                       AND EXISTS (SELECT 1 FROM oci_gc_candidates candidate
-                         WHERE candidate.run_id = ?1
-                           AND candidate.surface_object_id = surface_objects.id)",
-                vals![generation_id, registry_id],
-            )
-            .unchecked(),
-            Statement::new(
-                "DELETE FROM oci_quota_reservations
-                 WHERE registry_id = ?1 AND owner_kind = 'catalog'
-                   AND state = 'committed'",
-                vals![registry_id],
+                             object_placements.surface_object_id
+                           AND ({restorable_candidate}))"
+                ),
+                vals![registry_id, generation_id],
             )
             .unchecked(),
             Statement::new(
@@ -1202,7 +1281,20 @@ impl Database {
             )
             .expecting(u64::try_from(clean_candidates)?),
             Statement::new(
-                "UPDATE oci_gc_candidates
+                format!(
+                    "UPDATE oci_gc_candidates
+                     SET state = 'failed', finalized_at = ?2,
+                         last_error = ?3,
+                         resource_version = resource_version + 1
+                     WHERE run_id = ?1 AND state = 'deleting'
+                       AND ({restorable_self})"
+                ),
+                vals![generation_id, now, candidate_restored_reason],
+            )
+            .expecting(u64::try_from(restored_candidates)?),
+            Statement::new(
+                format!(
+                    "UPDATE oci_gc_candidates
                      SET state = 'failed', finalized_at = ?2,
                          last_error = ?3,
                          resource_version = resource_version + 1
@@ -1210,10 +1302,138 @@ impl Database {
                        AND EXISTS (SELECT 1 FROM oci_gc_placement_actions action
                          WHERE action.run_id = ?1
                            AND action.digest = oci_gc_candidates.digest
-                           AND action.state = 'failed')",
+                           AND action.state = 'failed')
+                       AND NOT ({restorable_self})"
+                ),
                 vals![generation_id, now, candidate_leak_reason],
             )
             .expecting(u64::try_from(leaked_candidates)?),
+            Statement::new(
+                "INSERT INTO oci_gc_snapshot_lease_holds
+                       (run_id, registry_id, snapshot_digest, retired_at)
+                     SELECT DISTINCT ?1, ?2, reference.digest, ?3
+                     FROM image_snapshot_references reference
+                     JOIN oci_gc_candidates candidate
+                       ON candidate.run_id = ?1
+                      AND candidate.registry_id = reference.registry_id
+                      AND candidate.object_key = reference.object_key
+                     WHERE reference.registry_id = ?2
+                       AND (candidate.state = 'complete'
+                         OR (candidate.state = 'failed' AND candidate.last_error = ?4))
+                       AND EXISTS (SELECT 1 FROM image_snapshot_leases lease
+                         WHERE lease.digest = reference.digest
+                           AND lease.expires_at > ?3)
+                     ON CONFLICT(run_id, snapshot_digest) DO NOTHING",
+                vals![generation_id, registry_id, now, candidate_leak_reason],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM image_snapshot_references
+                     WHERE registry_id = ?2 AND EXISTS (
+                       SELECT 1 FROM oci_gc_candidates candidate
+                       WHERE candidate.run_id = ?1
+                         AND candidate.registry_id = ?2
+                         AND (candidate.state = 'complete'
+                           OR (candidate.state = 'failed' AND candidate.last_error = ?3))
+                         AND candidate.object_key = image_snapshot_references.object_key)",
+                vals![generation_id, registry_id, candidate_leak_reason],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM object_placements WHERE registry_id = ?2
+                       AND EXISTS (SELECT 1 FROM oci_gc_candidates candidate
+                         WHERE candidate.run_id = ?1
+                           AND (candidate.state = 'complete'
+                             OR (candidate.state = 'failed' AND candidate.last_error = ?3))
+                           AND candidate.surface_object_id =
+                             object_placements.surface_object_id)",
+                vals![generation_id, registry_id, candidate_leak_reason],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM oci_descriptor_edges WHERE registry_id = ?2
+                       AND EXISTS (SELECT 1 FROM oci_gc_candidates candidate
+                         WHERE candidate.run_id = ?1
+                           AND (candidate.state = 'complete'
+                             OR (candidate.state = 'failed' AND candidate.last_error = ?3))
+                           AND candidate.digest =
+                             oci_descriptor_edges.manifest_digest)",
+                vals![generation_id, registry_id, candidate_leak_reason],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM oci_manifests WHERE registry_id = ?2
+                       AND EXISTS (SELECT 1 FROM oci_gc_candidates candidate
+                         WHERE candidate.run_id = ?1
+                           AND (candidate.state = 'complete'
+                             OR (candidate.state = 'failed' AND candidate.last_error = ?3))
+                           AND candidate.digest = oci_manifests.digest)",
+                vals![generation_id, registry_id, candidate_leak_reason],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM oci_blobs WHERE registry_id = ?2
+                       AND lifecycle_state = 'deleting'
+                       AND EXISTS (SELECT 1 FROM oci_gc_candidates candidate
+                         WHERE candidate.run_id = ?1
+                           AND (candidate.state = 'complete'
+                             OR (candidate.state = 'failed' AND candidate.last_error = ?3))
+                           AND candidate.digest = oci_blobs.digest)",
+                vals![generation_id, registry_id, candidate_leak_reason],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM surface_objects WHERE registry_id = ?2
+                       AND lifecycle_state = 'tombstoned'
+                       AND EXISTS (SELECT 1 FROM oci_gc_candidates candidate
+                         WHERE candidate.run_id = ?1
+                           AND (candidate.state = 'complete'
+                             OR (candidate.state = 'failed' AND candidate.last_error = ?3))
+                           AND candidate.surface_object_id = surface_objects.id)",
+                vals![generation_id, registry_id, candidate_leak_reason],
+            )
+            .unchecked(),
+            // Release strictly the removed candidates' committed quota
+            // reservations, leaving live and restored blobs charged (OCI-16).
+            Statement::new(
+                "DELETE FROM oci_quota_reservations
+                 WHERE registry_id = ?1 AND owner_kind = 'catalog'
+                   AND state = 'committed'
+                   AND substr(owner_id, 1, ?3) = ?4
+                   AND EXISTS (SELECT 1 FROM oci_gc_candidates candidate
+                     WHERE candidate.run_id = ?2
+                       AND candidate.registry_id = ?1
+                       AND (candidate.state = 'complete'
+                         OR (candidate.state = 'failed' AND candidate.last_error = ?6))
+                       AND candidate.digest = substr(oci_quota_reservations.owner_id, ?5))",
+                vals![
+                    registry_id,
+                    generation_id,
+                    catalog_owner_prefix_len,
+                    catalog_owner_prefix.as_str(),
+                    catalog_owner_digest_start,
+                    candidate_leak_reason
+                ],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE oci_quota_reservations
+                 SET state = 'released', updated_at = ?3
+                 WHERE registry_id = ?1 AND owner_kind = 'upload'
+                   AND state = 'committed'
+                   AND EXISTS (SELECT 1 FROM oci_upload_sessions upload
+                     JOIN oci_gc_candidates candidate
+                       ON candidate.run_id = ?2
+                      AND candidate.registry_id = upload.registry_id
+                      AND candidate.digest = upload.final_digest
+                     WHERE upload.quota_reservation_id = oci_quota_reservations.id
+                       AND upload.registry_id = ?1
+                       AND upload.state = 'complete'
+                       AND (candidate.state = 'complete'
+                         OR (candidate.state = 'failed' AND candidate.last_error = ?4)))",
+                vals![registry_id, generation_id, now, candidate_leak_reason],
+            )
+            .unchecked(),
             org_usage_statement,
             Statement::new(
                 "UPDATE oci_registry_state
@@ -1224,8 +1444,8 @@ impl Database {
                        AND charged_bytes >= ?2 AND charged_objects >= ?3",
                 vals![
                     registry_id,
-                    planned_bytes,
-                    planned_objects,
+                    removed_bytes,
+                    removed_objects,
                     now,
                     applied_epoch
                 ],
@@ -1508,20 +1728,32 @@ impl Database {
                 &vals![now, i64::from(limit)],
             )
             .await?;
-        let statements = rows
-            .iter()
-            .map(|row| -> Result<_> {
-                Ok(Statement::new(
+        let mut statements = Vec::with_capacity(rows.len() * 2);
+        for row in &rows {
+            let run_id: String = row.get(0)?;
+            let resource_version: i64 = row.get(1)?;
+            statements.push(
+                Statement::new(
                     "UPDATE oci_gc_runs SET state = 'aborted', finished_at = ?3,
                          last_error = 'review expired before apply',
                          resource_version = resource_version + 1
                      WHERE id = ?1 AND resource_version = ?2
                        AND state = 'planned' AND expires_at <= ?3",
-                    vals![row.get::<String>(0)?, row.get::<i64>(1)?, now],
+                    vals![run_id.as_str(), resource_version, now],
                 )
-                .expecting(1))
-            })
-            .collect::<Result<Vec<_>>>()?;
+                .expecting(1),
+            );
+            // Retire never-claimable pending placement actions in the same
+            // transaction so aborted plans never leak pending rows (OCI-19).
+            statements.push(
+                Statement::new(
+                    "DELETE FROM oci_gc_placement_actions
+                     WHERE run_id = ?1 AND state = 'pending'",
+                    vals![run_id],
+                )
+                .unchecked(),
+            );
+        }
         self.backend.checked_batch(&statements).await?;
         Ok(u64::try_from(rows.len())?)
     }
@@ -1621,8 +1853,9 @@ impl Database {
     ) -> Result<Option<OciGcPlacementActionClaim>> {
         let additional_fence = now.map_or_else(String::new, |_| {
             format!(
-                " AND action.lease_expires_at > ?3 AND {}",
-                gc_action_authorization_sql("action", "?3")
+                " AND action.lease_expires_at > ?3 AND {} AND {}",
+                gc_action_authorization_sql("action", "?3"),
+                gc_action_parent_confirmed_sql("action")
             )
         });
         let mut parameters = vals![action_id, claim_token];
@@ -1847,4 +2080,72 @@ fn gc_action_authorization_sql(action: &str, now: &str) -> String {
                                AND publication.state IN('preparing', 'committing')
                                AND publication.root_digest = {action}.digest)";
     PREDICATE.replace("{action}", action).replace("{now}", now)
+}
+
+// Every catalogued parent manifest (descriptor edge or config/subject reference)
+// scheduled in the same run on the same placement must be confirmed absent
+// before a child action can be claimed or confirmed (OCI-10).
+fn gc_action_parent_confirmed_sql(action: &str) -> String {
+    const PREDICATE: &str = "NOT EXISTS (SELECT 1 FROM oci_descriptor_edges edge
+                         JOIN oci_gc_placement_actions parent
+                           ON parent.run_id = {action}.run_id
+                          AND parent.placement_id = {action}.placement_id
+                          AND parent.digest = edge.manifest_digest
+                         WHERE edge.registry_id = {action}.registry_id
+                           AND edge.target_digest = {action}.digest
+                           AND parent.state <> 'confirmed_absent')
+                       AND NOT EXISTS (SELECT 1 FROM oci_manifests manifest
+                         JOIN oci_gc_placement_actions parent
+                           ON parent.run_id = {action}.run_id
+                          AND parent.placement_id = {action}.placement_id
+                          AND parent.digest = manifest.digest
+                         WHERE manifest.registry_id = {action}.registry_id
+                           AND (manifest.config_digest = {action}.digest
+                             OR manifest.subject_digest = {action}.digest)
+                           AND parent.state <> 'confirmed_absent')";
+    PREDICATE.replace("{action}", action)
+}
+
+// A candidate in a failed/cancelled applying run is restorable to 'active' when
+// none of its placement actions (nor any child target in the same run) ever had
+// a delete attempt dispatched, confirmed, or requeued (OCI-7 / OCI-9).
+fn gc_candidate_restorable_sql(candidate: &str) -> String {
+    const PREDICATE: &str = "EXISTS (SELECT 1 FROM oci_gc_placement_actions action
+                         WHERE action.run_id = {candidate}.run_id
+                           AND action.digest = {candidate}.digest
+                           AND action.state = 'failed')
+                       AND NOT EXISTS (SELECT 1 FROM oci_gc_placement_actions action
+                         WHERE action.run_id = {candidate}.run_id
+                           AND action.digest = {candidate}.digest
+                           AND (action.state <> 'failed'
+                             OR action.attempt_count > 0
+                             OR action.requeue_actor_id IS NOT NULL))
+                       AND NOT EXISTS (SELECT 1 FROM oci_descriptor_edges edge
+                         JOIN oci_gc_placement_actions child_action
+                           ON child_action.run_id = {candidate}.run_id
+                          AND child_action.digest = edge.target_digest
+                         WHERE edge.registry_id = {candidate}.registry_id
+                           AND edge.manifest_digest = {candidate}.digest
+                           AND (child_action.state <> 'failed'
+                             OR child_action.attempt_count > 0
+                             OR child_action.requeue_actor_id IS NOT NULL))
+                       AND NOT EXISTS (SELECT 1 FROM oci_manifests manifest
+                         JOIN oci_gc_placement_actions child_action
+                           ON child_action.run_id = {candidate}.run_id
+                          AND child_action.digest = manifest.config_digest
+                         WHERE manifest.registry_id = {candidate}.registry_id
+                           AND manifest.digest = {candidate}.digest
+                           AND (child_action.state <> 'failed'
+                             OR child_action.attempt_count > 0
+                             OR child_action.requeue_actor_id IS NOT NULL))
+                       AND NOT EXISTS (SELECT 1 FROM oci_manifests manifest
+                         JOIN oci_gc_placement_actions child_action
+                           ON child_action.run_id = {candidate}.run_id
+                          AND child_action.digest = manifest.subject_digest
+                         WHERE manifest.registry_id = {candidate}.registry_id
+                           AND manifest.digest = {candidate}.digest
+                           AND (child_action.state <> 'failed'
+                             OR child_action.attempt_count > 0
+                             OR child_action.requeue_actor_id IS NOT NULL))";
+    PREDICATE.replace("{candidate}", candidate)
 }

@@ -469,7 +469,7 @@ impl Database {
             .expecting(1),
             Statement::new(
                 "UPDATE oci_registry_state
-                 SET updated_at = updated_at
+                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?5
                  WHERE registry_id = (SELECT registry_id FROM oci_upload_sessions
                    WHERE id = ?1 AND writer_id = ?2 AND token_id = ?3
                      AND state = 'active' AND resource_version = ?4
@@ -961,8 +961,9 @@ impl Database {
         if input.expected_resource_version < 1 {
             bail!("OCI upload renewal version is invalid");
         }
-        let statements = vec![Statement::new(
-            "UPDATE oci_upload_sessions
+        let statements = vec![
+            Statement::new(
+                "UPDATE oci_upload_sessions
              SET expires_at = CASE
                    WHEN idempotency_key LIKE 'manifest-hybrid-%' AND expires_at < ?7 THEN expires_at
                    WHEN expires_at >= ?7 THEN expires_at
@@ -972,17 +973,18 @@ impl Database {
              WHERE id = ?1 AND writer_id = ?2 AND token_id = ?3
                AND state = 'completing' AND resource_version = ?4
                AND final_digest = ?5 AND expires_at > ?6",
-            vals![
-                input.upload_id,
-                input.writer_id,
-                input.token_id,
-                input.expected_resource_version,
-                input.digest.to_string(),
-                input.now,
-                input.lease_expires_at
-            ],
-        )
-        .expecting(1)];
+                vals![
+                    input.upload_id,
+                    input.writer_id,
+                    input.token_id,
+                    input.expected_resource_version,
+                    input.digest.to_string(),
+                    input.now,
+                    input.lease_expires_at
+                ],
+            )
+            .expecting(1),
+        ];
         self.backend
             .checked_batch(&statements)
             .await
@@ -1437,19 +1439,19 @@ impl Database {
                 )
                 .await?
                 && existing.state == "complete"
-                    && existing.final_digest == Some(input.digest)
-                    && (existing.uploaded_size == input.byte_size
-                        || (existing.authenticated_source_bytes == Some(input.byte_size)
-                            && existing.authenticated_source_sha256 == Some(input.digest)))
-                    && existing
-                        .expected_size
-                        .is_none_or(|size| size == input.byte_size)
-                    && existing
-                        .expected_digest
-                        .is_none_or(|digest| digest == input.digest)
-                {
-                    return Ok(existing);
-                }
+                && existing.final_digest == Some(input.digest)
+                && (existing.uploaded_size == input.byte_size
+                    || (existing.authenticated_source_bytes == Some(input.byte_size)
+                        && existing.authenticated_source_sha256 == Some(input.digest)))
+                && existing
+                    .expected_size
+                    .is_none_or(|size| size == input.byte_size)
+                && existing
+                    .expected_digest
+                    .is_none_or(|digest| digest == input.digest)
+            {
+                return Ok(existing);
+            }
             return Err(error).context("completing OCI upload");
         }
         self.oci_upload(
@@ -1477,6 +1479,60 @@ impl Database {
         let encoded = input.digest.encoded();
         let object_key = oci_blob_object_key(input.digest);
         Ok(vec![
+            // Lock org_usage before oci_registry_state (`org_usage < oci_registry_state < guarded`)
+            // so concurrent quota accounting, OCI GC apply, and purge-fence acquisition
+            // serialize on the same lock order before any catalog row is mutated.
+            Statement::new(
+                "UPDATE org_usage SET updated_at = updated_at
+                 WHERE org_id = (SELECT reservation.org_id
+                   FROM oci_quota_reservations reservation JOIN oci_upload_sessions upload
+                     ON upload.quota_reservation_id = reservation.id
+                   WHERE upload.id = ?1 AND upload.writer_id = ?3
+                     AND upload.token_id = ?4 AND upload.state = 'completing'
+                     AND upload.resource_version = ?5
+                     AND upload.expires_at > ?2 AND upload.final_digest = ?6
+                     AND reservation.state = 'reserved')",
+                vals![
+                    input.upload_id,
+                    input.now,
+                    input.writer_id,
+                    input.token_id,
+                    input.expected_resource_version,
+                    digest
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO oci_registry_state
+                   (registry_id, mutation_epoch, charged_bytes,
+                    charged_objects, updated_at)
+                 SELECT registry_id, 0, 0, 0, ?2 FROM oci_upload_sessions WHERE id = ?1
+                 ON CONFLICT(registry_id) DO NOTHING",
+                vals![input.upload_id, input.now],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE oci_registry_state
+                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                 WHERE registry_id = (SELECT registry_id FROM oci_upload_sessions
+                   WHERE id = ?1 AND writer_id = ?3 AND token_id = ?4
+                     AND state = 'completing' AND resource_version = ?5
+                     AND expires_at > ?2 AND final_digest = ?6)
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = oci_registry_state.registry_id)
+                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = oci_registry_state.registry_id
+                       AND purge_fence.state = 'collecting')",
+                vals![
+                    input.upload_id,
+                    input.now,
+                    input.writer_id,
+                    input.token_id,
+                    input.expected_resource_version,
+                    digest
+                ],
+            )
+            .expecting(1),
             Statement::new(
                 "INSERT INTO oci_blobs
                    (registry_id, digest, byte_size, media_type, surface_object_id,
@@ -1662,28 +1718,13 @@ impl Database {
             )
             .unchecked(),
             Statement::new(
-                "INSERT INTO oci_registry_state
-                   (registry_id, mutation_epoch, charged_bytes,
-                    charged_objects, updated_at)
-                 SELECT registry_id, 0, 0, 0, ?2 FROM oci_upload_sessions WHERE id = ?1
-                 ON CONFLICT(registry_id) DO NOTHING",
-                vals![input.upload_id, input.now],
-            )
-            .unchecked(),
-            Statement::new(
                 "UPDATE oci_registry_state
-                 SET mutation_epoch = mutation_epoch + 1,
-                     charged_bytes = (SELECT COALESCE(SUM(byte_size), 0)
+                 SET charged_bytes = (SELECT COALESCE(SUM(byte_size), 0)
                        FROM oci_blobs WHERE registry_id = oci_registry_state.registry_id),
                      charged_objects = (SELECT COUNT(*) FROM oci_blobs
                        WHERE registry_id = oci_registry_state.registry_id),
                      updated_at = ?2
-                 WHERE registry_id = (SELECT registry_id FROM oci_upload_sessions WHERE id = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                     WHERE registry_lock.registry_id = oci_registry_state.registry_id)
-                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
-                     WHERE purge_fence.registry_id = oci_registry_state.registry_id
-                       AND purge_fence.state = 'collecting')",
+                 WHERE registry_id = (SELECT registry_id FROM oci_upload_sessions WHERE id = ?1)",
                 vals![input.upload_id, input.now],
             )
             .expecting(1),
@@ -1723,9 +1764,10 @@ impl Database {
         );
         if let Err(error) = self.backend.checked_batch(&statements).await {
             if let Some(existing) = self.oci_upload(upload_id, writer_id, token_id, now).await?
-                && existing.state == "cancelled" {
-                    return Ok(existing);
-                }
+                && existing.state == "cancelled"
+            {
+                return Ok(existing);
+            }
             return Err(error).context("cancelling OCI upload");
         }
         self.oci_upload(upload_id, writer_id, token_id, now)
@@ -1750,6 +1792,21 @@ impl Database {
         now: i64,
     ) -> Result<()> {
         let statements = vec![
+            // Lock and advance oci_registry_state first (`oci_registry_state < guarded`)
+            // so concurrent OCI GC apply and purge-fence acquisition serialize before
+            // linking the blob into the destination repository.
+            Statement::new(
+                "UPDATE oci_registry_state SET mutation_epoch = mutation_epoch + 1,
+                    updated_at = ?2
+                 WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = oci_registry_state.registry_id)
+                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = oci_registry_state.registry_id
+                       AND purge_fence.state = 'collecting')",
+                vals![destination_repository_id, now],
+            )
+            .expecting(1),
             Statement::new(
                 "INSERT INTO oci_repository_objects
                    (repository_id, registry_id, digest, object_kind, media_type, linked_at)
@@ -1786,18 +1843,6 @@ impl Database {
                     digest.to_string(),
                     now
                 ],
-            )
-            .expecting(1),
-            Statement::new(
-                "UPDATE oci_registry_state SET mutation_epoch = mutation_epoch + 1,
-                    updated_at = ?3
-                 WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?2)
-                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                     WHERE registry_lock.registry_id = oci_registry_state.registry_id)
-                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
-                     WHERE purge_fence.registry_id = oci_registry_state.registry_id
-                       AND purge_fence.state = 'collecting')",
-                vals![source_repository_id, destination_repository_id, now],
             )
             .expecting(1),
         ];
