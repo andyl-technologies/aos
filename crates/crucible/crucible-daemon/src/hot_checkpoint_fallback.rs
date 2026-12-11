@@ -23,6 +23,8 @@ use crate::{
 };
 
 mod sealed {
+    /// Internal sealing trait restricting [`super::QemuHotCheckpointThinFallbackCatalog`]
+    /// implementations to authenticated catalog adapters.
     pub trait QemuHotCheckpointThinFallbackCatalog {}
 }
 

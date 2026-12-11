@@ -74,6 +74,8 @@ where
 }
 
 mod host_assertion_oracle_sealed {
+    /// Internal sealing trait restricting [`super::HostAssertionOracle`] implementations
+    /// to linted or built-in oracle adapters.
     pub trait Sealed {}
 }
 

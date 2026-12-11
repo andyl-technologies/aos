@@ -1,0 +1,405 @@
+//! Scenario header, world topology, node, and link TOML conversions.
+
+use super::*;
+
+pub(in crate::model) fn scenario_form_to_toml(
+    form: &ScenarioDefForm,
+) -> Result<ScenarioDefToml, EngineError> {
+    Ok(ScenarioDefToml {
+        schema: ScenarioSchemaV8,
+        scenario: ScenarioHeaderToml {
+            id: format_content_hash_ref(form.id()),
+            seed: format_seed_ref(form.seed),
+            app_random_draw_cap: form.app_random_draw_cap,
+            selectable_declarations_per_node: Some(
+                form.selectables.limits().declarations_per_node(),
+            ),
+            selectable_declarations_per_world: Some(
+                form.selectables.limits().declarations_per_world(),
+            ),
+            selectable_requests_per_selectable: Some(
+                form.selectables.limits().requests_per_selectable(),
+            ),
+            selectable_requests_per_node: Some(form.selectables.limits().requests_per_node()),
+        },
+        world: world_to_toml(&form.world)?,
+        plan: plan_to_toml(&form.plan)?,
+        properties: properties_to_toml(&form.properties)?,
+        measurement: form.measurements.definitions().to_vec(),
+        selectable: form
+            .selectables
+            .declarations()
+            .values()
+            .map(|declaration| SelectableDeclarationToml {
+                canonical_hex: bytes_hex(&declaration.canonical_bytes()),
+            })
+            .collect(),
+    })
+}
+
+pub(in crate::model) fn scenario_form_from_toml(
+    toml: ScenarioDefToml,
+) -> Result<ScenarioDefForm, EngineError> {
+    let selectable_limits = ScenarioSelectableLimits::new(
+        toml.scenario
+            .selectable_declarations_per_node
+            .ok_or_else(|| {
+                scenario_serialization_error(
+                    "scenario v9 is missing selectable_declarations_per_node",
+                )
+            })?,
+        toml.scenario
+            .selectable_declarations_per_world
+            .ok_or_else(|| {
+                scenario_serialization_error(
+                    "scenario v9 is missing selectable_declarations_per_world",
+                )
+            })?,
+        toml.scenario
+            .selectable_requests_per_selectable
+            .ok_or_else(|| {
+                scenario_serialization_error(
+                    "scenario v9 is missing selectable_requests_per_selectable",
+                )
+            })?,
+        toml.scenario.selectable_requests_per_node.ok_or_else(|| {
+            scenario_serialization_error("scenario v9 is missing selectable_requests_per_node")
+        })?,
+    )?;
+    let world = world_from_toml(toml.world)?;
+    let (properties_id, assertions) = properties_assertions_from_toml(toml.properties)?;
+    let plan = plan_from_toml_with_assertions(
+        &world,
+        assertions.iter().map(|assertion| assertion.id.clone()),
+        toml.plan,
+    )?;
+    let raw_properties = Properties::from_assertions_for_world(&world, assertions)?;
+    let properties = resolve_properties_dsl_for_context(&world, &plan, &raw_properties)?;
+    validate_serialized_id("properties", properties_id, properties.content_hash())?;
+    let seed = parse_seed_ref(&toml.scenario.seed)?;
+    let measurements = MeasurementDefinitions::from_decoded_definitions(
+        &world,
+        &plan,
+        &properties,
+        toml.measurement,
+    )?;
+    let declarations = toml
+        .selectable
+        .into_iter()
+        .map(|declaration| {
+            let bytes = parse_hex_bytes(
+                "scenario selectable canonical bytes",
+                &declaration.canonical_hex,
+            )?;
+            SelectableDeclaration::from_canonical_bytes(&bytes).map_err(|error| {
+                scenario_serialization_error(format!(
+                    "decode scenario selectable declaration: {error}"
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>, EngineError>>()?;
+    let selectables = ScenarioSelectables::new(&world, selectable_limits, declarations)?;
+    let form = ScenarioDefForm::from_components_with_measurements_and_app_random_draw_cap(
+        &world,
+        &plan,
+        &properties,
+        &measurements,
+        seed,
+        toml.scenario.app_random_draw_cap,
+    )?
+    .with_selectables(selectables)?;
+    let expected = parse_content_hash_ref("scenario.id", &toml.scenario.id)?;
+    validate_serialized_id("scenario", expected, form.id())?;
+    Ok(form)
+}
+
+pub(in crate::model) fn world_to_toml(world: &World) -> Result<WorldToml, EngineError> {
+    let fault_topology = world.fault_topology();
+    Ok(WorldToml {
+        id: format_content_hash_ref(world.id()),
+        node: world
+            .nodes()
+            .iter()
+            .map(world_node_def_to_toml)
+            .collect::<Result<_, _>>()?,
+        link: world
+            .links()
+            .iter()
+            .map(link_to_toml)
+            .collect::<Result<_, _>>()?,
+        fault_domain: fault_topology.fault_domains.clone(),
+        network_interface: fault_topology.network_interfaces.clone(),
+        network_segment: fault_topology.network_segments.clone(),
+        network_medium: fault_topology.network_media.clone(),
+        network_forwarder: fault_topology.network_forwarders.clone(),
+        network_queue: fault_topology.network_queues.clone(),
+        network_path: fault_topology.network_paths.clone(),
+        network_attachment: fault_topology.network_attachments.clone(),
+        network_contact_plan: fault_topology.network_contact_plans.clone(),
+        network_policy_artifact: fault_topology.network_policy_artifacts.clone(),
+        mobile_endpoint: fault_topology.mobile_endpoints.clone(),
+        storage_device: fault_topology.storage_devices.clone(),
+        storage_controller: fault_topology.storage_controllers.clone(),
+        storage_array: fault_topology.storage_arrays.clone(),
+        storage_policy_artifact: fault_topology.storage_policy_artifacts.clone(),
+        node_fault_capabilities: fault_topology.node_capabilities.clone(),
+    })
+}
+
+pub(in crate::model) fn world_from_toml(toml: WorldToml) -> Result<World, EngineError> {
+    let fault_topology = WorldFaultTopology {
+        fault_domains: toml.fault_domain,
+        network_interfaces: toml.network_interface,
+        network_segments: toml.network_segment,
+        network_media: toml.network_medium,
+        network_forwarders: toml.network_forwarder,
+        network_queues: toml.network_queue,
+        network_paths: toml.network_path,
+        network_attachments: toml.network_attachment,
+        network_contact_plans: toml.network_contact_plan,
+        network_policy_artifacts: toml.network_policy_artifact,
+        mobile_endpoints: toml.mobile_endpoint,
+        storage_devices: toml.storage_device,
+        storage_controllers: toml.storage_controller,
+        storage_arrays: toml.storage_array,
+        storage_policy_artifacts: toml.storage_policy_artifact,
+        node_capabilities: toml.node_fault_capabilities,
+    };
+    let id = parse_content_hash_ref("world.id", &toml.id)?;
+    let topology_nodes = toml
+        .node
+        .into_iter()
+        .map(world_node_def_from_toml)
+        .collect::<Result<Vec<_>, _>>()?;
+    let links = toml
+        .link
+        .into_iter()
+        .map(link_from_toml)
+        .collect::<Result<Vec<_>, _>>()?;
+    let world = World::from_recorded_node_defs_and_links(id, topology_nodes, links)?
+        .with_fault_topology(fault_topology)
+        .map_err(|error| scenario_serialization_error(error.to_string()))?;
+    validate_serialized_id("world", id, serialized_world_identity(&world))?;
+    Ok(world)
+}
+
+pub(in crate::model) fn world_node_def_to_toml(
+    node: &WorldNodeDef,
+) -> Result<WorldNodeDefToml, EngineError> {
+    Ok(match node {
+        WorldNodeDef::Vm(node) => WorldNodeDefToml::Vm(world_node_to_toml(node)?),
+        WorldNodeDef::Io(node) => WorldNodeDefToml::Io(world_io_node_to_toml(node)),
+    })
+}
+
+pub(in crate::model) fn world_node_def_from_toml(
+    toml: WorldNodeDefToml,
+) -> Result<WorldNodeDef, EngineError> {
+    match toml {
+        WorldNodeDefToml::Vm(node) => world_node_from_toml(node).map(WorldNodeDef::Vm),
+        WorldNodeDefToml::Io(node) => world_io_node_from_toml(node).map(WorldNodeDef::Io),
+    }
+}
+
+pub(in crate::model) fn world_io_node_to_toml(node: &WorldIoNode) -> WorldIoNodeToml {
+    match &node.kind {
+        WorldIoNodeKind::Block {
+            base_image,
+            base_length,
+            latency,
+        } => WorldIoNodeToml::Block {
+            id: node.id.name.clone(),
+            owner: node.owner.name.clone(),
+            artifact: base_image.to_uri(),
+            artifact_length: *base_length,
+            read_base_ns: latency.read_base_ns,
+            write_base_ns: latency.write_base_ns,
+            flush_ns: latency.flush_ns,
+            get_length_ns: latency.get_length_ns,
+            per_byte_ns: latency.per_byte_ns,
+        },
+        WorldIoNodeKind::NineP { tree, latency } => WorldIoNodeToml::NineP {
+            id: node.id.name.clone(),
+            owner: node.owner.name.clone(),
+            artifact: tree.to_uri(),
+            control_ns: latency.control_ns,
+            data_ns: latency.data_ns,
+            per_byte_ns: latency.per_byte_ns,
+        },
+    }
+}
+
+pub(in crate::model) fn world_io_node_from_toml(
+    toml: WorldIoNodeToml,
+) -> Result<WorldIoNode, EngineError> {
+    Ok(match toml {
+        WorldIoNodeToml::Block {
+            id,
+            owner,
+            artifact,
+            artifact_length,
+            read_base_ns,
+            write_base_ns,
+            flush_ns,
+            get_length_ns,
+            per_byte_ns,
+        } => WorldIoNode::block(
+            NodeId { name: id },
+            NodeId { name: owner },
+            WorldIoCoreConfig::new(),
+            ContentAddressedBlobRef::parse("world.node.block.artifact", &artifact)?,
+            artifact_length,
+            WorldBlockLatency::new(
+                read_base_ns,
+                write_base_ns,
+                flush_ns,
+                get_length_ns,
+                per_byte_ns,
+            ),
+        ),
+        WorldIoNodeToml::NineP {
+            id,
+            owner,
+            artifact,
+            control_ns,
+            data_ns,
+            per_byte_ns,
+        } => WorldIoNode::ninep(
+            NodeId { name: id },
+            NodeId { name: owner },
+            WorldIoCoreConfig::new(),
+            ContentAddressedBlobRef::parse("world.node.ninep.artifact", &artifact)?,
+            WorldNinePLatency::new(control_ns, data_ns, per_byte_ns),
+        ),
+    })
+}
+
+pub(in crate::model) fn world_node_to_toml(node: &WorldNode) -> Result<WorldNodeToml, EngineError> {
+    Ok(WorldNodeToml {
+        id: node.id.name.clone(),
+        arch: vm_arch_to_toml(node.arch),
+        memory_mib: node.memory_mib,
+        cmdline: node.cmdline.clone(),
+        smp_vcpus: node.smp_vcpus,
+        kernel: node.kernel.map(ContentAddressedBlobRef::to_uri),
+        root_image: node.root_image.map(ContentAddressedBlobRef::to_uri),
+        initrd: node.initrd.map(ContentAddressedBlobRef::to_uri),
+        ready_point: ready_point_to_toml(&node.ready_point)?,
+        white_box: white_box_to_toml(node.white_box),
+    })
+}
+
+pub(in crate::model) fn world_node_from_toml(
+    toml: WorldNodeToml,
+) -> Result<WorldNode, EngineError> {
+    let kernel = parse_optional_blob_ref("kernel", toml.kernel)?;
+    let root_image = parse_optional_blob_ref("root_image", toml.root_image)?;
+    let initrd = parse_optional_blob_ref("initrd", toml.initrd)?;
+    Ok(WorldNode {
+        id: NodeId { name: toml.id },
+        arch: vm_arch_from_toml(toml.arch),
+        memory_mib: toml.memory_mib,
+        cmdline: toml.cmdline,
+        ready_point: ready_point_from_toml(toml.ready_point)?,
+        white_box: white_box_from_toml(toml.white_box),
+        smp_vcpus: toml.smp_vcpus,
+        kernel,
+        root_image,
+        initrd,
+    })
+}
+
+pub(in crate::model) fn default_vm_arch_toml() -> VmArchitectureToml {
+    vm_arch_to_toml(NodeTemplate::DEFAULT_ARCH)
+}
+
+pub(in crate::model) fn default_world_node_memory_mib() -> u32 {
+    NodeTemplate::DEFAULT_MEMORY_MIB
+}
+
+pub(in crate::model) fn vm_arch_to_toml(arch: VmArchitecture) -> VmArchitectureToml {
+    match arch {
+        VmArchitecture::X86_64 => VmArchitectureToml::X86_64,
+        VmArchitecture::Aarch64 => VmArchitectureToml::Aarch64,
+    }
+}
+
+pub(in crate::model) fn vm_arch_from_toml(toml: VmArchitectureToml) -> VmArchitecture {
+    match toml {
+        VmArchitectureToml::X86_64 => VmArchitecture::X86_64,
+        VmArchitectureToml::Aarch64 => VmArchitecture::Aarch64,
+    }
+}
+
+pub(in crate::model) fn ready_point_to_toml(
+    ready_point: &ReadyPoint,
+) -> Result<ReadyPointToml, EngineError> {
+    Ok(match ready_point {
+        ReadyPoint::FixedIcount { icount } => ReadyPointToml::FixedIcount {
+            retired: icount.retired,
+        },
+        ReadyPoint::NetworkIdle { window } => ReadyPointToml::NetworkIdle {
+            window_nanos: authored_duration_to_nanos(*window)?,
+        },
+        ReadyPoint::ConsoleMarker { marker } => ReadyPointToml::ConsoleMarker {
+            marker: marker.clone(),
+        },
+        ReadyPoint::AgentSignal => ReadyPointToml::AgentSignal,
+    })
+}
+
+pub(in crate::model) fn ready_point_from_toml(
+    toml: ReadyPointToml,
+) -> Result<ReadyPoint, EngineError> {
+    Ok(match toml {
+        ReadyPointToml::FixedIcount { retired } => ReadyPoint::FixedIcount {
+            icount: Icount { retired },
+        },
+        ReadyPointToml::NetworkIdle { window_nanos } => ReadyPoint::NetworkIdle {
+            window: authored_duration_from_nanos(window_nanos)?,
+        },
+        ReadyPointToml::ConsoleMarker { marker } => ReadyPoint::ConsoleMarker { marker },
+        ReadyPointToml::AgentSignal => ReadyPoint::AgentSignal,
+    })
+}
+
+pub(in crate::model) fn white_box_to_toml(policy: WhiteBoxPolicy) -> WhiteBoxToml {
+    match policy {
+        WhiteBoxPolicy::Disabled => WhiteBoxToml::Disabled,
+        WhiteBoxPolicy::Enabled => WhiteBoxToml::Enabled,
+    }
+}
+
+pub(in crate::model) fn white_box_from_toml(toml: WhiteBoxToml) -> WhiteBoxPolicy {
+    match toml {
+        WhiteBoxToml::Disabled => WhiteBoxPolicy::Disabled,
+        WhiteBoxToml::Enabled => WhiteBoxPolicy::Enabled,
+    }
+}
+
+pub(in crate::model) fn link_to_toml(link: &LinkDef) -> Result<LinkToml, EngineError> {
+    let (endpoint_a, endpoint_b) = link.endpoints();
+    Ok(LinkToml {
+        endpoint_a: endpoint_a.name.clone(),
+        endpoint_b: endpoint_b.name.clone(),
+        latency_nanos: authored_duration_to_nanos(link.latency())?,
+        jitter_nanos: authored_duration_to_nanos(link.jitter())?,
+        loss_millionths: link.loss().millionths(),
+        bandwidth_bps: link.bandwidth_bps(),
+    })
+}
+
+pub(in crate::model) fn link_from_toml(toml: LinkToml) -> Result<LinkDef, EngineError> {
+    LinkDef::with_transport(
+        NodeId {
+            name: toml.endpoint_a,
+        },
+        NodeId {
+            name: toml.endpoint_b,
+        },
+        authored_duration_from_nanos(toml.latency_nanos)?,
+        authored_duration_from_nanos(toml.jitter_nanos)?,
+        LinkLossProbability::from_millionths(toml.loss_millionths)?,
+        toml.bandwidth_bps,
+    )
+}

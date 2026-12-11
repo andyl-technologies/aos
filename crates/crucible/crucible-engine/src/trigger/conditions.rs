@@ -958,6 +958,7 @@ pub(super) mod condition_evaluator_sealed {
         Chunked(&'log crate::chunked_vec::ChunkedVec<T, N>),
     }
 
+    /// Borrowed view over either a contiguous slice or chunked vector of observed events.
     pub struct ObservedCollection<'log, T, const N: usize>(ObservedCollectionInner<'log, T, N>);
 
     impl<'log, T, const N: usize> ObservedCollection<'log, T, N> {
@@ -1040,11 +1041,15 @@ pub(super) mod condition_evaluator_sealed {
 
     impl<T: Eq, const N: usize> Eq for ObservedCollection<'_, T, N> {}
 
+    /// Internal sealing trait restricting [`super::ConditionEvaluatorInput`] implementations
+    /// to checked prefix and view types owned by this crate.
     pub trait Sealed {
+        /// Returns the borrowed observable-event collection for this evaluation input.
         fn observable_events_collection(&self) -> ObservedCollection<'_, ObservableEvent, 128> {
             ObservedCollection::from_slice(&[])
         }
 
+        /// Returns the starting index of observable events at or after `at`.
         fn observable_events_at_start(&self, at: super::VirtualTime) -> usize {
             let _ = at;
             0
