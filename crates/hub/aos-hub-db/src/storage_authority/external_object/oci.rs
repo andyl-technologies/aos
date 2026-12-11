@@ -16,11 +16,16 @@
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "database")]
 use crate::db::BindingRecord;
+#[cfg(feature = "database")]
 use crate::db::BindingWriteRevisionRecord;
 use crate::db::OciSha256State;
+#[cfg(feature = "database")]
 use crate::db::OciUploadRecord;
+#[cfg(feature = "database")]
 use crate::db::SurfacePlacementRecord;
+#[cfg(feature = "database")]
 use crate::db::SurfaceWriteAuthorityRecord;
 use crate::storage_authority::canonical_digest;
 use crate::storage_authority::lease::LeaseInteger;
@@ -137,6 +142,7 @@ impl OciUploadOriginal {
     ///
     /// # Errors
     /// Refuses another lifecycle state, missing identities or invalid bounds.
+    #[cfg(feature = "database")]
     pub fn from_record(upload: &OciUploadRecord) -> Result<Self> {
         ensure!(
             matches!(upload.state.as_str(), "active" | "completing"),
@@ -220,6 +226,7 @@ impl OciWriterOriginal {
     /// # Errors
     /// Refuses a managed/local binding, changed placement, stale write revision
     /// or authority without exact matching desired and observed writer pins.
+    #[cfg(feature = "database")]
     pub fn from_records(
         upload: &OciUploadOriginal,
         placement: &SurfacePlacementRecord,
@@ -243,6 +250,7 @@ impl OciWriterOriginal {
     ///
     /// # Errors
     /// Refuses a nonexternal binding or stale ready writer generation.
+    #[cfg(feature = "database")]
     pub fn from_registry_records(
         registry_id: i64,
         placement: &SurfacePlacementRecord,
@@ -700,6 +708,7 @@ fn hex_id(value: &str, length: usize) -> bool {
 pub mod source;
 
 /// Actual checked OCI claim and current business authority for materialization.
+#[cfg(feature = "database")]
 pub mod materialization;
 
 #[cfg(any(test, feature = "do-e2e-test-support"))]

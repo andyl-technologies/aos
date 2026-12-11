@@ -18,22 +18,7 @@ use axum::routing::get;
 use base64::Engine as _;
 use tower_http::catch_panic::CatchPanicLayer;
 
-mod body_frames;
-mod body_inventory;
 mod hybrid_body;
-mod hybrid_observation;
-
-#[cfg(test)]
-pub(crate) use body_inventory::sql_log_fixture::emit_fixture_child;
-
-/// Installs optional all-route application frame inventory on the final router.
-///
-/// # Errors
-///
-/// Returns an error if the explicitly selected observation window is invalid.
-pub fn with_optional_body_inventory(app: Router) -> anyhow::Result<Router> {
-    body_inventory::optional(app)
-}
 
 /// Maximum inbound request-body size for the shared RPC surface (8 MiB).
 ///
@@ -277,18 +262,6 @@ pub async fn router_with_hybrid_upload_mode(
         }))
 }
 
-fn observed_status_response(status: StatusCode) -> Response {
-    let mut response = status.into_response();
-    aos_hub_db::application_body_observation::produced(
-        &mut response,
-        b"",
-        "native_status_only",
-        include_bytes!("server.rs"),
-        "actual_refusal_branch_and_transport_context",
-    );
-    response
-}
-
 async fn verify_hybrid_ingress(
     key: Arc<aos_hub_db::hybrid_ingress::HybridIngressKey>,
     deployment_id: String,
@@ -300,15 +273,6 @@ async fn verify_hybrid_ingress(
     use aos_hub_db::hybrid_ingress::HYBRID_INGRESS_HEADER;
 
     let started_at = Instant::now();
-    let observation = hybrid_observation::IngressObservation::new(
-        request.headers(),
-        request.method().as_str(),
-        request
-            .uri()
-            .path_and_query()
-            .map(|value| value.as_str())
-            .unwrap_or(request.uri().path()),
-    );
 
     let values = request
         .headers()
@@ -316,16 +280,10 @@ async fn verify_hybrid_ingress(
         .iter()
         .collect::<Vec<_>>();
     if values.len() != 1 {
-        return observation.response(
-            observed_status_response(StatusCode::UNAUTHORIZED),
-            "envelope_refused",
-        );
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(compact) = values[0].to_str() else {
-        return observation.response(
-            observed_status_response(StatusCode::UNAUTHORIZED),
-            "envelope_refused",
-        );
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     let compact = compact.to_owned();
     let method = request.method().as_str().to_owned();
@@ -346,13 +304,9 @@ async fn verify_hybrid_ingress(
     ) {
         Ok(assertion) => assertion,
         Err(_) => {
-            return observation.response(
-                observed_status_response(StatusCode::UNAUTHORIZED),
-                "envelope_refused",
-            );
+            return StatusCode::UNAUTHORIZED.into_response();
         }
     };
-    observation.authenticated_envelope(&assertion);
     let limit = match hybrid_body::body_limit(
         ingress_db.as_deref(),
         &control_url,
@@ -365,15 +319,12 @@ async fn verify_hybrid_ingress(
     {
         Ok(limit) => limit,
         Err(status) => {
-            return observation.response(observed_status_response(status), "body_limit_refused");
+            return status.into_response();
         }
     };
     let (mut parts, body) = request.into_parts();
-    let Ok(body) = axum::body::to_bytes(observation.request_body(body), limit).await else {
-        return observation.response(
-            observed_status_response(StatusCode::PAYLOAD_TOO_LARGE),
-            "request_body_failed",
-        );
+    let Ok(body) = axum::body::to_bytes(body, limit).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let now = aos_hub_model::clock::now_unix_secs();
     let assertion = match key.verify(
@@ -387,13 +338,9 @@ async fn verify_hybrid_ingress(
         Ok(assertion) => assertion,
         Err(error) => {
             tracing::warn!(error = %error, "rejecting hybrid ingress assertion");
-            return observation.response(
-                observed_status_response(StatusCode::UNAUTHORIZED),
-                "body_mac_refused",
-            );
+            return StatusCode::UNAUTHORIZED.into_response();
         }
     };
-    observation.authenticated_body();
 
     // RUN-14 / LIFE-13: reject envelopes from stale deployment incarnations on
     // every hybrid request, and refuse mutating hybrid requests while the
@@ -406,10 +353,7 @@ async fn verify_hybrid_ingress(
                     error = %error,
                     "failed to read durable deployment incarnation for hybrid ingress"
                 );
-                return observation.response(
-                    observed_status_response(StatusCode::UNAUTHORIZED),
-                    "ingress_incarnation_check_failed",
-                );
+                return StatusCode::UNAUTHORIZED.into_response();
             }
         };
         if assertion.effective_incarnation() != current_incarnation {
@@ -419,10 +363,7 @@ async fn verify_hybrid_ingress(
                 current_incarnation,
                 "rejecting hybrid ingress envelope from mismatched deployment incarnation"
             );
-            return observation.response(
-                observed_status_response(StatusCode::UNAUTHORIZED),
-                "ingress_incarnation_mismatch",
-            );
+            return StatusCode::UNAUTHORIZED.into_response();
         }
         if aos_hub_db::hybrid_ingress::is_mutating_method(&assertion.method) {
             match db.is_restore_reconciliation_pending().await {
@@ -432,10 +373,7 @@ async fn verify_hybrid_ingress(
                         method = %assertion.method,
                         "rejecting mutating hybrid ingress request while post-restore quarantine is active"
                     );
-                    return observation.response(
-                        observed_status_response(StatusCode::SERVICE_UNAVAILABLE),
-                        "restore_quarantine_active",
-                    );
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -443,10 +381,7 @@ async fn verify_hybrid_ingress(
                         error = %error,
                         "failed to read post-restore quarantine status for hybrid ingress"
                     );
-                    return observation.response(
-                        observed_status_response(StatusCode::SERVICE_UNAVAILABLE),
-                        "restore_quarantine_check_failed",
-                    );
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
             }
         }
@@ -455,10 +390,7 @@ async fn verify_hybrid_ingress(
     if aos_hub_db::hybrid_ingress::is_mutating_method(&assertion.method) {
         let Some(db) = ingress_db.as_deref() else {
             tracing::warn!("rejecting mutating hybrid ingress request without replay database");
-            return observation.response(
-                observed_status_response(StatusCode::UNAUTHORIZED),
-                "ingress_replay_db_missing",
-            );
+            return StatusCode::UNAUTHORIZED.into_response();
         };
         match db.admit_hybrid_ingress_request(&assertion, now).await {
             Ok(true) => {}
@@ -468,20 +400,14 @@ async fn verify_hybrid_ingress(
                     method = %assertion.method,
                     "rejecting replayed mutating hybrid ingress envelope"
                 );
-                return observation.response(
-                    observed_status_response(StatusCode::UNAUTHORIZED),
-                    "ingress_replay_refused",
-                );
+                return StatusCode::UNAUTHORIZED.into_response();
             }
             Err(error) => {
                 tracing::warn!(
                     error = %error,
                     "hybrid ingress replay-nonce admission failed"
                 );
-                return observation.response(
-                    observed_status_response(StatusCode::UNAUTHORIZED),
-                    "ingress_replay_check_failed",
-                );
+                return StatusCode::UNAUTHORIZED.into_response();
             }
         }
     }
@@ -498,16 +424,10 @@ async fn verify_hybrid_ingress(
         parts.headers.remove(name);
     }
     let Ok(authority) = HeaderValue::from_str(&assertion.authority) else {
-        return observation.response(
-            observed_status_response(StatusCode::UNAUTHORIZED),
-            "transport_context_refused",
-        );
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     let Ok(client_ip) = HeaderValue::from_str(&assertion.client_ip) else {
-        return observation.response(
-            observed_status_response(StatusCode::UNAUTHORIZED),
-            "transport_context_refused",
-        );
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     parts.headers.insert(header::HOST, authority);
     parts.headers.insert("x-forwarded-for", client_ip);
@@ -515,10 +435,7 @@ async fn verify_hybrid_ingress(
         .headers
         .insert("x-forwarded-proto", HeaderValue::from_static("https"));
     let Ok(client_ip) = assertion.client_ip.parse() else {
-        return observation.response(
-            observed_status_response(StatusCode::UNAUTHORIZED),
-            "transport_context_refused",
-        );
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     parts
         .extensions
@@ -529,10 +446,7 @@ async fn verify_hybrid_ingress(
     parts.extensions.insert(assertion.clone());
     let Ok(public_host) = aos_hub_service::connect::attested_authority_host(&assertion.authority)
     else {
-        return observation.response(
-            observed_status_response(StatusCode::UNAUTHORIZED),
-            "transport_context_refused",
-        );
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     // The public Worker terminates the layer-7 endpoint; Native is its origin.
     parts
@@ -543,12 +457,9 @@ async fn verify_hybrid_ingress(
             tls_identity: Some(public_host),
         });
 
-    let (mut response, checked_contexts) =
-        aos_hub_db::hybrid_ingress::observation::observe_handler(
-            next.run(axum::http::Request::from_parts(parts, body.into())),
-        )
+    let mut response = next
+        .run(axum::http::Request::from_parts(parts, body.into()))
         .await;
-    observation.handler_complete(response.status(), checked_contexts);
     if let Some(target) = response
         .headers_mut()
         .remove(aos_hub_db::hybrid_ingress::live::HYBRID_LIVE_DELIVERY_HEADER)
@@ -559,10 +470,7 @@ async fn verify_hybrid_ingress(
                 .headers()
                 .contains_key(aos_hub_db::hybrid_ingress::HYBRID_DELIVERY_HEADER)
         {
-            return observation.response(
-                observed_status_response(StatusCode::BAD_GATEWAY),
-                "delivery_signing_refused",
-            );
+            return StatusCode::BAD_GATEWAY.into_response();
         }
         let signed = target
             .to_str()
@@ -577,10 +485,7 @@ async fn verify_hybrid_ingress(
             .and_then(|target| key.sign_live_delivery(&assertion, target).ok())
             .and_then(|value| HeaderValue::from_str(&value).ok());
         let Some(signed) = signed else {
-            return observation.response(
-                observed_status_response(StatusCode::BAD_GATEWAY),
-                "delivery_signing_refused",
-            );
+            return StatusCode::BAD_GATEWAY.into_response();
         };
         response.headers_mut().insert(
             aos_hub_db::hybrid_ingress::live::HYBRID_LIVE_DELIVERY_HEADER,
@@ -592,10 +497,7 @@ async fn verify_hybrid_ingress(
         .remove(aos_hub_db::hybrid_ingress::HYBRID_DELIVERY_HEADER)
     {
         if response.status() != StatusCode::OK || !matches!(method.as_str(), "GET" | "HEAD") {
-            return observation.response(
-                observed_status_response(StatusCode::BAD_GATEWAY),
-                "delivery_signing_refused",
-            );
+            return StatusCode::BAD_GATEWAY.into_response();
         }
         let signed = target
             .to_str()
@@ -609,10 +511,7 @@ async fn verify_hybrid_ingress(
             .and_then(|value| serde_json::from_slice(&value).ok())
             .and_then(|target| key.sign_delivery(&assertion, target).ok());
         let Some(signed) = signed.and_then(|value| HeaderValue::from_str(&value).ok()) else {
-            return observation.response(
-                observed_status_response(StatusCode::BAD_GATEWAY),
-                "delivery_signing_refused",
-            );
+            return StatusCode::BAD_GATEWAY.into_response();
         };
         response
             .headers_mut()
@@ -629,7 +528,7 @@ async fn verify_hybrid_ingress(
             duration,
         );
     }
-    observation.response(response, "handler_completed")
+    response
 }
 
 /// Builds the native router with optional listener-authenticated transport evidence.
@@ -1106,17 +1005,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
     } else {
         "ok\n".to_string()
     };
-    let evidence = aos_hub_db::application_body_observation::produced_evidence(
-        body.as_bytes(),
-        "health_db_ping",
-        include_bytes!("server.rs"),
-        "lightweight_sql_ping_and_supervisor_liveness",
-    );
-    let mut response = (StatusCode::OK, body).into_response();
-    if let Some(evidence) = evidence {
-        response.extensions_mut().insert(evidence);
-    }
-    response
+    (StatusCode::OK, body).into_response()
 }
 
 async fn deployment_identity(State(state): State<Arc<AppState>>) -> Response {

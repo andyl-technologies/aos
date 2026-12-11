@@ -13,8 +13,6 @@ use futures_util::future::LocalBoxFuture;
 use serde::{Deserialize, Serialize};
 use worker::Env;
 
-use super::observation::{TimingPhase, timed};
-
 use super::{
     authority::{MaterialProfile, StageAuthority, current},
     config::QualifiedConfig,
@@ -88,18 +86,10 @@ pub(super) async fn begin_with_signal(
     );
     current(authority, context, admission)?;
     qualification_failure::enter_begin(diagnostics, BeginPhase::AdmissionJournal);
-    timed(
-        TimingPhase::OriginalAdmission,
-        storage::call(env, admission, Operation::Admit),
-    )
-    .await?;
+    storage::call(env, admission, Operation::Admit).await?;
     for placement in &admission.placements {
         qualification_failure::enter_begin(diagnostics, BeginPhase::ProtectedMaterial);
-        timed(
-            TimingPhase::ProtectedMaterial,
-            authority.protected_material(env, placement),
-        )
-        .await?;
+        authority.protected_material(env, placement).await?;
         current(authority, context, admission)?;
         let operation_id = verification::step_id(
             admission,
@@ -120,17 +110,10 @@ pub(super) async fn begin_with_signal(
                     DirectPhysicalContext::DeploymentR2 { .. } => {
                         let key = direct_staging_key(&admission.session_id, placement)?;
                         Ok(CreatedStage::Managed {
-                            receipt: managed::create_checked_observed(
+                            receipt: managed::create_checked(
                                 env,
                                 &key,
                                 admission.intent.byte_size.get() == 0,
-                                Some(super::observation::Object::new(
-                                    &admission.session_id,
-                                    &admission.logical_fingerprint,
-                                    &admission.intent,
-                                    placement.placement_id,
-                                    &operation_id,
-                                )),
                                 || current(authority, context, admission),
                             )
                             .await?,
@@ -162,16 +145,13 @@ pub(super) async fn begin_with_signal(
                         };
                         let prepare = || -> LocalBoxFuture<'_, Result<ExternalStageRequest>> {
                             Box::pin(async {
-                                timed(
-                                    TimingPhase::StagePreparation,
-                                    crate::external_object::prepare_stage_request_with_cutoff(
-                                        env,
-                                        admission,
-                                        placement.placement_id,
-                                        operation_id.clone(),
-                                        ExternalStageOperation::CreateStage,
-                                        context.foreground.expires_at,
-                                    ),
+                                crate::external_object::prepare_stage_request_with_cutoff(
+                                    env,
+                                    admission,
+                                    placement.placement_id,
+                                    operation_id.clone(),
+                                    ExternalStageOperation::CreateStage,
+                                    context.foreground.expires_at,
                                 )
                                 .await
                                 .inspect_err(refused)
@@ -200,14 +180,11 @@ pub(super) async fn begin_with_signal(
                             prepare: &prepare,
                         };
                         Ok(CreatedStage::External {
-                            result: timed(
-                                TimingPhase::StageCreation,
-                                crate::external_object::execute_stage_reserving_before_begin(
-                                    env,
-                                    &work,
-                                    signal.clone(),
-                                    capacity,
-                                ),
+                            result: crate::external_object::execute_stage_reserving_before_begin(
+                                env,
+                                &work,
+                                signal.clone(),
+                                capacity,
                             )
                             .await?,
                         })
@@ -665,19 +642,9 @@ pub(super) async fn abort_one_with_signal(
                         let key = direct_staging_key(&admission.session_id, placement)?;
                         match (receipt.upload_id, receipt.empty) {
                             (Some(upload_id), None) => {
-                                managed::abort_checked_observed(
-                                    env,
-                                    &key,
-                                    &upload_id,
-                                    Some(super::observation::Object::new(
-                                        &admission.session_id,
-                                        &admission.logical_fingerprint,
-                                        &admission.intent,
-                                        placement.placement_id,
-                                        &operation_id,
-                                    )),
-                                    || abort_window(qualified, context),
-                                )
+                                managed::abort_checked(env, &key, &upload_id, || {
+                                    abort_window(qualified, context)
+                                })
                                 .await?;
                                 Ok(AbortPlacementReceipt::Multipart {
                                     placement_id: placement.placement_id,
@@ -691,19 +658,9 @@ pub(super) async fn abort_one_with_signal(
                                     "direct empty stage original size differs"
                                 );
                                 if managed::head(env, &key).await?.is_some() {
-                                    managed::abort_empty_checked_observed(
-                                        env,
-                                        &key,
-                                        &original,
-                                        Some(super::observation::Object::new(
-                                            &admission.session_id,
-                                            &admission.logical_fingerprint,
-                                            &admission.intent,
-                                            placement.placement_id,
-                                            &operation_id,
-                                        )),
-                                        || abort_window(qualified, context),
-                                    )
+                                    managed::abort_empty_checked(env, &key, &original, || {
+                                        abort_window(qualified, context)
+                                    })
                                     .await?;
                                 }
                                 Ok(AbortPlacementReceipt::EmptyObject {
@@ -866,14 +823,7 @@ pub(crate) async fn reap_expired_session(
                         }
                         if let Some(CreatedStage::Managed { receipt }) = created {
                             if let Some(upload_id) = receipt.upload_id {
-                                managed::abort_checked_observed(
-                                    env,
-                                    &key,
-                                    &upload_id,
-                                    None,
-                                    || Ok(()),
-                                )
-                                .await?;
+                                managed::abort_checked(env, &key, &upload_id, || Ok(())).await?;
                                 return Ok(AbortPlacementReceipt::Multipart {
                                     placement_id: placement.placement_id,
                                     upload_id,
@@ -914,7 +864,9 @@ pub(crate) async fn reap_expired_session(
             DirectPhysicalContext::External { .. } => {
                 if closed.is_none()
                     && let Some(CreatedStage::External { result }) = created
-                    && let ExternalStageOutcome::Created { upload_id } = result.outcome
+                    && let aos_hub_db::storage_authority::external_object::stage::ExternalStageOutcome::Created {
+                        upload_id,
+                    } = result.outcome
                 {
                     external_open_uploads.push((placement.placement_id.get(), upload_id));
                 }

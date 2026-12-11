@@ -24,8 +24,11 @@
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "database")]
 use crate::db::SurfacePlacementRecord;
+#[cfg(feature = "database")]
 use crate::db::TopologyOperationRecord;
+#[cfg(feature = "database")]
 use crate::db::TopologyOperationTargetRecord;
 use crate::direct_upload::MAX_DIRECT_PARTS;
 use crate::direct_upload::MAX_DIRECT_PART_BYTES;
@@ -116,6 +119,7 @@ impl CopyTopologyOriginal {
     /// # Errors
     /// Returns an error for another operation family, incorrect target roles,
     /// cross-operation targets, or a primary target different from the original.
+    #[cfg(feature = "database")]
     pub fn from_records(
         operation: &TopologyOperationRecord,
         source: &TopologyOperationTargetRecord,
@@ -234,6 +238,7 @@ impl CopyPlacementPin {
     ///
     /// # Errors
     /// Returns an error for a stale sealed target or malformed placement row.
+    #[cfg(feature = "database")]
     pub fn from_record(record: &SurfacePlacementRecord, target: &CopyTarget) -> Result<Self> {
         ensure!(
             record.resource_version == target.generation_key.get(),

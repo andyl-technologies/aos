@@ -498,6 +498,7 @@ pub(crate) fn validate_selections(selections: &[MirrorPackSelection]) -> Result<
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "database")]
 impl crate::db::Database {
     /// Lists bounded canonical pack candidates from the logical catalogue.
     ///

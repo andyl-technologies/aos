@@ -96,8 +96,19 @@ const DEMO_LOGICAL_RAW: &[u8] = b"AOS demo raw disk image bytes\n";
 const SEED_WHEN: i64 = 1_770_000_000;
 
 /// Produces the exact compressed raw object referenced by the seeded catalog.
+///
+/// Emits a valid RFC 8878 single-segment raw-block Zstandard frame so the
+/// production server binary needs no native C `libzstd` runtime dependency.
 fn demo_raw_delivery() -> Result<Vec<u8>> {
-    zstd::stream::encode_all(DEMO_LOGICAL_RAW, 1).context("compressing seeded raw image")
+    let len = u8::try_from(DEMO_LOGICAL_RAW.len()).context("seeded raw image exceeds 1-byte FCS")?;
+    let block_header = (u32::from(len) << 3) | 1;
+    let mut frame = Vec::with_capacity(9 + DEMO_LOGICAL_RAW.len());
+    // RFC 8878 magic number (0xFD2FB528 LE), Single_Segment_Flag=1 with 1-byte FCS.
+    frame.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x20, len]);
+    // Final Raw_Block header (3 bytes LE): Last_Block=1, Block_Type=0, Block_Size=len.
+    frame.extend_from_slice(&block_header.to_le_bytes()[..3]);
+    frame.extend_from_slice(DEMO_LOGICAL_RAW);
+    Ok(frame)
 }
 
 /// The outcome of a [`seed_dev`] run.

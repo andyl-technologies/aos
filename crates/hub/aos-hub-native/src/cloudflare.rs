@@ -130,8 +130,11 @@ pub fn hybrid_acceptance_kv_title(worker_name: &str, binding: &str) -> String {
 /// `wrangler` launcher). A lean (non-wrapped) build leaves them unset, and the
 /// `cloudflare` commands fail with guidance to use the wrapped package.
 pub struct Assets {
-    /// Directory containing the prebuilt `shim.mjs` and `index.wasm`.
+    /// Directory containing the prebuilt `shim.mjs` and `index.wasm` for hybrid deployments.
     pub dist_dir: PathBuf,
+    /// Optional directory containing the prebuilt `worker_only` `shim.mjs` and `index.wasm`.
+    /// When `None`, `worker_only` deployments fall back to `dist_dir`.
+    pub worker_only_dist_dir: Option<PathBuf>,
     /// The static-asset directory (`dist_dir/assets`) Cloudflare serves from its
     /// CDN edge via the `[assets]` binding, or `None` when the dist predates the
     /// static-asset bundle (then `/_assets/*` falls back to the Worker handlers).
@@ -143,7 +146,8 @@ pub struct Assets {
 
 impl Assets {
     /// Resolves the bundled wasm dist and `wrangler` launcher from the wrapper
-    /// environment (`AOS_HUB_WORKER_DIST`, `AOS_HUB_WRANGLER`).
+    /// environment (`AOS_HUB_WORKER_DIST`, optional `AOS_HUB_WORKER_ONLY_DIST`,
+    /// `AOS_HUB_WRANGLER`).
     ///
     /// # Errors
     ///
@@ -167,11 +171,25 @@ impl Assets {
                 bail!("worker dist is missing {f} at {}", p.display());
             }
         }
+        let worker_only_dist_dir = match non_empty_env("AOS_HUB_WORKER_ONLY_DIST") {
+            Some(dir) => {
+                let path = PathBuf::from(dir);
+                for f in ["shim.mjs", "index.wasm"] {
+                    let p = path.join(f);
+                    if !p.exists() {
+                        bail!("worker-only dist is missing {f} at {}", p.display());
+                    }
+                }
+                Some(path)
+            }
+            None => None,
+        };
         let assets_path = dist_dir.join("assets");
         let assets_dir = assets_path.is_dir().then_some(assets_path);
         let wrangler = wrangler.split_whitespace().map(str::to_string).collect();
         Ok(Assets {
             dist_dir,
+            worker_only_dist_dir,
             assets_dir,
             wrangler,
         })
@@ -1959,8 +1977,12 @@ async fn stage_deploy(assets: &Assets, cfg: &DeployConfig, dir: &Path) -> Result
     tokio::fs::create_dir_all(dir)
         .await
         .with_context(|| format!("creating deploy staging directory {}", dir.display()))?;
+    let source_dist = assets
+        .worker_only_dist_dir
+        .as_deref()
+        .unwrap_or(&assets.dist_dir);
     for f in ["shim.mjs", "index.wasm"] {
-        tokio::fs::copy(assets.dist_dir.join(f), dir.join(f))
+        tokio::fs::copy(source_dist.join(f), dir.join(f))
             .await
             .with_context(|| format!("staging {f}"))?;
     }
@@ -3137,6 +3159,7 @@ mod tests {
             .unwrap();
         let assets = Assets {
             dist_dir: dist,
+            worker_only_dist_dir: None,
             assets_dir: None,
             wrangler: vec!["wrangler".into()],
         };

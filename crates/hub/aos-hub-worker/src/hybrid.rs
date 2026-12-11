@@ -108,9 +108,6 @@ async fn acquire_upload_permit() -> OwnedMutexGuard<()> {
 /// object-store operation.
 pub async fn fetch(request: Request, env: &Env, context: &worker::Context) -> Result<Response> {
     let path = request.url()?.path().to_owned();
-    if let Some(response) = serve_static_asset(&request, &path).await? {
-        return Ok(response);
-    }
     if path == aos_hub_db::storage_authority::external_object::oci::cleanup::OCI_CLEANUP_PATH {
         return crate::external_object::fetch_oci_cleanup(request, env).await;
     }
@@ -122,14 +119,6 @@ pub async fn fetch(request: Request, env: &Env, context: &worker::Context) -> Re
     }
     if path == aos_hub_db::storage_authority::external_object::stage::EXTERNAL_STAGE_PATH {
         return crate::external_object::fetch_stage(request, env).await;
-    }
-    if path
-        == aos_hub_db::storage_authority::external_object::observation::EXTERNAL_OBSERVATION_PATH
-    {
-        return crate::external_object::fetch_observation(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::external_object::observation::semantic::SEMANTIC_OBSERVATION_PATH {
-        return crate::external_object::fetch_semantic_observation(request, env).await;
     }
     if path == crate::external_object::PATH {
         return crate::external_object::fetch(request, env).await;
@@ -284,45 +273,6 @@ pub async fn fetch(request: Request, env: &Env, context: &worker::Context) -> Re
         return Response::error("hybrid storage upload is unavailable", 503);
     }
     proxy(request, env).await
-}
-
-async fn serve_static_asset(request: &Request, path: &str) -> Result<Option<Response>> {
-    use aos_hub_service::web::assets;
-    use axum::body::Body;
-    use axum::extract::Path;
-
-    if !matches!(request.method(), worker::Method::Get | worker::Method::Head) {
-        return Ok(None);
-    }
-
-    let response = match path {
-        "/_assets/style.css" => assets::stylesheet().await,
-        "/_assets/app.js" => assets::app_js().await,
-        "/_assets/theme.js" => assets::theme_js().await,
-        "/_assets/runtime-documentation.js" => {
-            aos_hub_service::web::runtime_documentation::script().await
-        }
-        "/_assets/geist-sans-variable.woff2" => assets::font_sans().await,
-        "/_assets/geist-mono-variable.woff2" => assets::font_mono().await,
-        "/_assets/OFL.txt" => assets::font_license().await,
-        _ => {
-            let Some(asset) = path.strip_prefix("/_assets/") else {
-                return Ok(None);
-            };
-            if asset.is_empty() || asset.contains('/') || asset.contains('%') {
-                return Ok(None);
-            }
-            assets::console_asset(Path(asset.to_owned())).await
-        }
-    };
-    let response = crate::bridge_dispatch::stamp_security_headers(response);
-    let response = if request.method() == worker::Method::Head {
-        let (parts, _) = response.into_parts();
-        http::Response::from_parts(parts, Body::empty())
-    } else {
-        response
-    };
-    crate::bridge::to_worker(response).await.map(Some)
 }
 
 fn is_oci_upload_collection(path: &str) -> bool {

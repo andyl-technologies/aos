@@ -302,6 +302,14 @@
       "dev.andyl.aos.state-version" = systemIdentity.stateVersion;
     };
   referenceName = "${container.publication.repository}:${container.publication.referenceTag}";
+  evidencePackageName =
+    if container.publication.packageName != null
+    then container.publication.packageName
+    else pkgs.aos.pname;
+  evidencePackageVersion =
+    if container.publication.packageVersion != null
+    then container.publication.packageVersion
+    else pkgs.aos.version;
 
   payloadEvidence = import ./package-source-map.nix {
     inherit lib pkgs;
@@ -435,12 +443,12 @@
       files = metadataFiles;
       symlinks =
         compatibilitySymlinks
+        ++ lib.optional needsStoreInit {
+          path = "/usr/lib/aos-container/setup";
+          target = "/usr/bin/aos-container-init";
+          requireExecutable = true;
+        }
         ++ [
-          {
-            path = "/usr/lib/aos-container/setup";
-            target = "/usr/bin/aos-container-init";
-            requireExecutable = true;
-          }
           {
             path = "/usr/lib/aos-container/native-deployment";
             target = builtins.toString deploymentArtifact.artifact;
@@ -449,9 +457,14 @@
         ];
       storeLayers = closureLayers;
     };
+    emittedLayers = closureLayers ++ [facadeLayer metadataLayer];
+    validatedLayers =
+      if builtins.length emittedLayers <= container.budgets.maxLayers
+      then emittedLayers
+      else throw "container '${container.name}' emits ${toString (builtins.length emittedLayers)} layers, exceeding budgets.maxLayers (${toString container.budgets.maxLayers})";
     image = oci.mkImageLayout {
       pname = "aos-container-${container.name}-${container.platform.architecture}${suffixPart}";
-      layers = closureLayers ++ [facadeLayer metadataLayer];
+      layers = validatedLayers;
       inherit runtimeAudit;
       deploymentArtifact = deploymentArtifact;
       inherit referenceName;
@@ -503,8 +516,8 @@
       packageCatalog = packageEvidence.catalog;
       inherit definitionAttribute;
       releaseIdentity = container.publication.releaseIdentity;
-      packageName = pkgs.aos.pname;
-      packageVersion = pkgs.aos.version;
+      packageName = evidencePackageName;
+      packageVersion = evidencePackageVersion;
       imageName = container.name;
     };
   evidence = mkEvidence {
@@ -670,8 +683,8 @@ in {
     inherit (container) name;
     inherit (container.publication) repository releaseIdentity referenceTag;
     inherit (container.platform) aosSystem os architecture;
-    packageName = pkgs.aos.pname;
-    packageVersion = pkgs.aos.version;
+    packageName = evidencePackageName;
+    packageVersion = evidencePackageVersion;
     inherit definitionAttribute;
     indexAnnotations = builtins.removeAttrs releaseAnnotations ["dev.andyl.aos.system"];
     inherit deploymentArtifact;

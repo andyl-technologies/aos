@@ -16,14 +16,18 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
+default = ["worker-only"]
+# Full worker-only topology: compiles HubDb colocated SQLite DO, the four
+# request shards, CoordinatorObject, and the full shared Connect/Web/Auth
+# router. Disabled in the lean hybrid Cloudflare Worker build.
+worker-only = ["aos-hub-db/database", "aos-hub-service/full-service"]
 # Per-statement query timing for development observability.
-query-timing = ["aos-hub-service/query-timing"]
+query-timing = ["worker-only", "aos-hub-service/query-timing"]
 # DO-SQLite end-to-end probe endpoint (`POST /_e2e/managed-registry-bootstrap`),
 # used only by the `aos-hub-worker-do-e2e` check to exercise the managed-registry
 # write/API paths against the real DO SQLite engine under workerd. NOT in the
 # production build.
-do-e2e = ["aos-hub-service/do-e2e-test-support"]
+do-e2e = ["worker-only", "aos-hub-service/do-e2e-test-support"]
 
 [dependencies]
 aos-core = { workspace = true }

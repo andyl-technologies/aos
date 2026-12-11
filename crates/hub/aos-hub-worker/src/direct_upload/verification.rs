@@ -20,13 +20,12 @@ use worker::{Env, MessageExt as _};
 
 use super::{
     config::QualifiedConfig,
-    journal, managed, observation,
+    journal, managed,
     qualification_attempt::{self, Attempt, Phase},
     qualification_failure::{self, Diagnostics, EnqueuePhase},
     storage::{self, Operation, Reply},
 };
 
-use super::observation::queue::QueueObservation;
 use super::verification_capacity::Capacity;
 
 pub(crate) use super::verification_capacity::{ObjectObservation, object_observation};
@@ -73,26 +72,6 @@ pub(crate) struct VerificationJob {
     pub(crate) complete: DirectCompleteRequest,
     pub(crate) placement_id: WireInteger,
     pub(crate) closed: ClosedStage,
-}
-
-fn observation_object(job: &VerificationJob) -> observation::Object {
-    let operation = step_id(
-        &job.admission,
-        job.placement_id,
-        &job.complete.operation_id,
-        "verify-stage",
-    )
-    .ok();
-    let mut observed = observation::Object::new(
-        &job.admission.session_id,
-        &job.admission.logical_fingerprint,
-        &job.admission.intent,
-        job.placement_id,
-        &job.complete.operation_id,
-    );
-    observed.operation_digest = operation.as_deref().map(observation::digest);
-    observed.complete_operation_digest = Some(observation::digest(&job.complete.operation_id));
-    observed
 }
 
 pub(crate) fn step_id(
@@ -252,22 +231,7 @@ pub(crate) async fn close_checked_with_signal<F: Fn() -> Result<()>>(
                 &(complete, placement_id, upload_id),
                 false,
                 journal::EffectSide::Completion,
-                || {
-                    managed::complete_checked_observed(
-                        env,
-                        &key,
-                        upload_id,
-                        &parts,
-                        Some(observation::Object::new(
-                            &admission.session_id,
-                            &admission.logical_fingerprint,
-                            &admission.intent,
-                            placement_id,
-                            &operation_id,
-                        )),
-                        &before_dispatch,
-                    )
-                },
+                || managed::complete_checked(env, &key, upload_id, &parts, &before_dispatch),
             )
             .await?;
             Ok(ClosedStage::Managed { object })
@@ -389,21 +353,7 @@ pub(crate) async fn enqueue(env: &Env, job: &VerificationJob) -> Result<()> {
         METADATA_QUEUE
     };
     let queue = env.queue(binding)?;
-    let mut event = observation::Event::new(
-        observation::Kind::QueueEnqueue,
-        Some(observation_object(job)),
-        &uuid::Uuid::new_v4().to_string(),
-    );
-    event.bytes = Some(WireInteger::new(encode_direct_control(job)?.len() as u64));
-    observation::emit(&event);
-    let queued = queue.send(job.clone()).await;
-    event.outcome = if queued.is_ok() {
-        observation::Outcome::Positive
-    } else {
-        observation::Outcome::Unknown
-    };
-    observation::emit(&event);
-    queued?;
+    queue.send(job.clone()).await?;
     Ok(())
 }
 
@@ -561,7 +511,7 @@ pub(crate) async fn run_fixture(
 
 pub(crate) async fn run(env: &Env, job: &VerificationJob) -> Result<VerifiedPlacement> {
     let qualified = QualifiedConfig::load(env).await?;
-    run_qualified(env, job, &qualified, None)
+    run_qualified(env, job, &qualified)
         .await
         .map(|(proof, _)| proof)
 }
@@ -570,7 +520,6 @@ async fn run_qualified(
     env: &Env,
     job: &VerificationJob,
     qualified: &QualifiedConfig,
-    observed: Option<&QueueObservation>,
 ) -> Result<(VerifiedPlacement, bool)> {
     let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
     ensure!(
@@ -592,9 +541,6 @@ async fn run_qualified(
     // Waiting can cross the finite acceptance boundary. Recheck it before
     // beginning verification; later provider dispatches retain their own checks.
     qualified.protected(env, placement).await?;
-    if let Some(observed) = observed {
-        observed.start();
-    }
     let operation_id = step_id(
         &job.admission,
         job.placement_id,
@@ -656,26 +602,24 @@ async fn verify_with_attempt(
             // This helper has no provider-terminal replay: a positive return
             // requires the actual complete source stream and integrity checks.
             source_dispatch();
-            managed::verify_class_observed(
+            managed::verify_class(
                 env,
                 &stage_key,
                 object,
                 &job.admission.intent,
                 &parts,
                 class,
-                Some(observation_object(job)),
             )
             .await?;
             let projection = if matches!(&job.admission.intent.target, DirectUploadTarget::CacheObject { path, .. } if path.ends_with(".narinfo"))
             {
                 qualification_attempt::enter(attempt, Phase::SemanticBodyIntegrity);
-                let bytes = managed::read_metadata_class_observed(
+                let bytes = managed::read_metadata_class(
                     env,
                     &stage_key,
                     object,
                     512 * 1024,
                     class,
-                    Some(observation_object(job)),
                 )
                 .await?;
                 qualification_attempt::enter(attempt, Phase::SemanticProjection);
@@ -721,12 +665,12 @@ async fn verify_with_attempt(
                     )
                 };
                 let prepared = prepare().await?;
-                let waiting = super::observation::now_millis();
+                let waiting = super::provider_capacity::now_millis();
                 let _capacity = super::provider_capacity::acquire_class(1, class).await?;
 
                 // A long slot wait can consume most of the borrowed lease.
                 // Prepare again while owning the slot, as before this split.
-                let waited = super::observation::now_millis().saturating_sub(waiting);
+                let waited = super::provider_capacity::now_millis().saturating_sub(waiting);
                 let work = if waited > PREPARED_READ_SLOT_WAIT_MILLIS {
                     prepare().await?
                 } else {
@@ -871,10 +815,7 @@ pub(crate) async fn retained(
         .transpose()
 }
 
-pub(crate) async fn consume(
-    batch: &worker::MessageBatch<aos_hub_service::jobs::JobEnvelope>,
-    env: &Env,
-) -> worker::Result<()> {
+pub(crate) async fn consume<T>(batch: &worker::MessageBatch<T>, env: &Env) -> worker::Result<()> {
     let expected = batch.queue();
     ensure_queue(&expected, env)?;
     // Fixture deliveries have their own exact signed original and reserved
@@ -951,24 +892,12 @@ pub(crate) async fn consume(
                 message.retry();
                 return Ok(());
             }
-            let mut observed = observation::Event::new(
-                observation::Kind::QueueStart,
-                Some(observation_object(&job)),
-                &uuid::Uuid::new_v4().to_string(),
-            );
-            observed.delivery_digest = Some(observation::digest(&message.id()));
-            let observed = QueueObservation::new(observed);
-            let result = run_qualified(env, &job, qualified, Some(&observed)).await;
-            let observed = observed.finish(
-                result.is_ok(),
-                result.as_ref().ok().map(|(_, replayed)| *replayed),
-            );
+            let result = run_qualified(env, &job, qualified).await;
             if result.is_ok() {
                 message.ack();
             } else {
                 message.retry();
             }
-            observation::emit(&observed);
             Ok(())
         })
         .buffer_unordered(parallel)

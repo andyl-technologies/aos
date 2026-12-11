@@ -85,7 +85,6 @@ pub(crate) async fn run_serve(
         email_from,
     } = args;
 
-    aos_hub_native::outbound_inventory::initialize()?;
     let root = resolve_root(cli_root, dev)?;
     let supervisor = Arc::new(aos_hub_native::supervisor::TaskSupervisor::new());
     let hybrid = topology == "hybrid";
@@ -296,27 +295,6 @@ pub(crate) async fn run_serve(
 
     let mut app_state = AppState::new(db, external_url).await;
     app_state.trusted_proxy = trusted_proxy;
-    if hybrid {
-        let pool_db = Arc::clone(&app_state.db);
-        supervisor.spawn_periodic(
-            "hybrid-sql-pool-stats",
-            std::time::Duration::from_secs(5),
-            true,
-            move || {
-                let pool_db = Arc::clone(&pool_db);
-                async move {
-                    if let Some(stats) = pool_db.pool_stats() {
-                        tracing::info!(
-                            open = stats.open,
-                            idle = stats.idle,
-                            maximum = stats.maximum,
-                            "hybrid SQL pool"
-                        );
-                    }
-                }
-            },
-        );
-    }
     if uses_database_publish_lease(cli_database_url.as_deref()) {
         app_state.leases = Arc::new(aos_hub_service::lease::DatabasePublishLease::new(
             Arc::clone(&app_state.db),
@@ -1152,7 +1130,6 @@ pub(crate) async fn run_serve(
         );
     }
     tracing::info!(%listen, root = %root.display(), "aos-hub serving");
-    tracing::info!(%listen, root = %root.display(), "aos-hub serving");
     let serve_result = serve_listener(
         listener,
         tls,
@@ -1393,7 +1370,6 @@ async fn serve_listener(
             }
             None => aos_hub_native::server::router_with_transport(state, Some(transport)).await,
         };
-        let app = aos_hub_native::server::with_optional_body_inventory(app)?;
         axum::serve(
             tls_listener,
             app.into_make_service_with_connect_info::<aos_hub_native::native_tls::NativeTlsPeer>(),
@@ -1415,7 +1391,6 @@ async fn serve_listener(
             }
             None => router(state).await,
         };
-        let app = aos_hub_native::server::with_optional_body_inventory(app)?;
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),

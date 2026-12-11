@@ -19,9 +19,8 @@ use aos_hub_db::direct_upload::*;
 use js_sys::{Object, Reflect};
 use wasm_bindgen::{JsCast as _, JsValue};
 
-use super::{bucket, identity, invoke_await_checked_observed, refused, set, ObjectReceipt};
+use super::{bucket, identity, invoke_await_checked, refused, set, ObjectReceipt};
 use crate::direct_upload::provider_capacity::{self, Class};
-use crate::direct_upload::sdk_observation::Context;
 
 /// Provider result of one conditional write.
 pub(crate) enum ConditionalPut {
@@ -93,7 +92,7 @@ pub(crate) async fn put<F: Fn() -> anyhow::Result<()>>(
     let _capacity = capacity;
     before_dispatch()?;
 
-    let acknowledged = super::invoke_await_unmetered_observed(
+    let acknowledged = super::invoke_await_unmetered(
         &bucket,
         "put",
         &[
@@ -101,7 +100,6 @@ pub(crate) async fn put<F: Fn() -> anyhow::Result<()>>(
             js_sys::Uint8Array::from(bytes).into(),
             options.into(),
         ],
-        Context::configured(env, key, None),
     )
     .await;
     Ok(match acknowledged {
@@ -121,14 +119,8 @@ pub(crate) async fn put<F: Fn() -> anyhow::Result<()>>(
 /// # Errors
 /// Returns an error for a failed request or a malformed acknowledgement.
 pub(crate) async fn head(env: &worker::Env, key: &str) -> anyhow::Result<Option<ChecksummedHead>> {
-    let object = invoke_await_checked_observed(
-        &bucket(env)?,
-        "head",
-        &[JsValue::from_str(key)],
-        Context::configured(env, key, None),
-        || Ok(()),
-    )
-    .await?;
+    let object =
+        invoke_await_checked(&bucket(env)?, "head", &[JsValue::from_str(key)], || Ok(())).await?;
     if object.is_null() || object.is_undefined() {
         return Ok(None);
     }

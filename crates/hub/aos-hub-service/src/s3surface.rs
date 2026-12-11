@@ -42,6 +42,7 @@ mod direct_xml;
 pub use crate::sigv4::{S3_GUARD_ATTEMPT_HEADER, parse_guard_attempt_header};
 pub use direct_multipart::*;
 
+#[cfg(feature = "full-service")]
 use aos_hub_db::db::BindingRecord;
 use aos_hub_db::storage_work::StorageBindingSnapshot;
 
@@ -152,6 +153,7 @@ impl S3Surface {
     ///
     /// Returns an error for an incomplete typed origin or a missing/malformed
     /// private credential capability. A non-object-store kind yields `Ok(None)`.
+    #[cfg(feature = "full-service")]
     pub fn from_binding(
         binding: &BindingRecord,
         sub_prefix: &str,

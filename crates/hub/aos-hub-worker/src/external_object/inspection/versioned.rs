@@ -16,7 +16,6 @@ use aos_hub_db::storage_work::StorageObjectIdentity;
 pub(in crate::external_object) fn require_idle(head: &super::super::state::Head) -> Result<()> {
     ensure!(
         head.pending.is_none()
-            && head.observation.is_none()
             && head.stage.is_none()
             && head.copy.is_none()
             && head.oci.is_none()

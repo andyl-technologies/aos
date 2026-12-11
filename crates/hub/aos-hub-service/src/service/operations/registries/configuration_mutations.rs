@@ -1038,278 +1038,166 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::CommitRegistryPublicationRequest,
     ) -> Result<pb::RegistryPublication, RpcError> {
-        use aos_hub_db::application_body_observation::publication as publication_observation;
-        use aos_hub_db::application_body_observation::publication::Phase;
-        publication_observation::begin(&req);
-        let result = async {
-            let claims = self.require_claims(auth)?;
-            let publication = self
+        let claims = self.require_claims(auth)?;
+        let publication = self
+            .db
+            .registry_publication(&req.publication_id)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| RpcError::not_found("registry publication"))?;
+        let registry = self
+            .db
+            .registry_by_id(publication.registry_id)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| RpcError::not_found("registry"))?;
+        let scope = self.registry_scope(&registry).await?;
+        self.require_permission(&claims, Permission::Publish, &scope)
+            .await?;
+        if let Some(state) = self
+            .db
+            .staged_publication_state(&req.publication_id)
+            .await
+            .map_err(RpcError::internal)?
+            && !matches!(state.as_str(), "releasing" | "released")
+        {
+            return Err(RpcError::FailedPrecondition(
+                "staged release publication requires explicit finalization".into(),
+            ));
+        }
+        if publication.state == "ready" {
+            // A retry is also the explicit recovery path when publication
+            // became ready before head promotion, lease release, or index
+            // refresh finished. Promote the head idempotently when no newer
+            // publication has superseded it, and release any stranded lease.
+            let head_state = self
                 .db
-                .registry_publication(&req.publication_id)
-                .await
-                .map_err(RpcError::internal)?
-                .ok_or_else(|| RpcError::not_found("registry publication"))?;
-            let registry = self
-                .db
-                .registry_by_id(publication.registry_id)
-                .await
-                .map_err(RpcError::internal)?
-                .ok_or_else(|| RpcError::not_found("registry"))?;
-            let scope = self.registry_scope(&registry).await?;
-            self.require_permission(&claims, Permission::Publish, &scope)
-                .await?;
-            publication_observation::completed(
-                &req.publication_id,
-                Phase::Authorized,
-                0,
-                &(
-                    &claims.sub,
-                    &claims.owner_kind,
-                    claims.owner_id,
-                    &claims.owner_incarnation,
-                    &claims.scope,
-                    &claims.perms,
-                    registry.id,
-                    &scope,
-                ),
-            );
-            if let Some(state) = self
-                .db
-                .staged_publication_state(&req.publication_id)
-                .await
-                .map_err(RpcError::internal)?
-                && !matches!(state.as_str(), "releasing" | "released")
-            {
-                return Err(RpcError::FailedPrecondition(
-                    "staged release publication requires explicit finalization".into(),
-                ));
-            }
-            if publication.state == "ready" {
-                // A retry is also the explicit recovery path when publication
-                // became ready before head promotion, lease release, or index
-                // refresh finished. Promote the head idempotently when no newer
-                // publication has superseded it, and release any stranded lease.
-                let head_state = self
-                    .db
-                    .registry_publication_state(registry.id)
-                    .await
-                    .map_err(RpcError::internal)?;
-                match head_state {
-                    None if publication.parent_publication_id.is_none() => {
-                        self.db
-                            .set_current_registry_publication(
-                                registry.id,
-                                &req.publication_id,
-                                None,
-                            )
-                            .await
-                            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-                        publication_observation::completed(
-                            &req.publication_id,
-                            Phase::CurrentHeadSet,
-                            0,
-                            &(registry.id, 0_i64, &req.publication_id),
-                        );
-                    }
-                    Some(state)
-                        if state.current_publication_id.as_deref()
-                            != Some(req.publication_id.as_str())
-                            && state.current_publication_id
-                                == publication.parent_publication_id =>
-                    {
-                        self.db
-                            .set_current_registry_publication(
-                                registry.id,
-                                &req.publication_id,
-                                Some(state.resource_version),
-                            )
-                            .await
-                            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-                        publication_observation::completed(
-                            &req.publication_id,
-                            Phase::CurrentHeadSet,
-                            0,
-                            &(registry.id, state.resource_version, &req.publication_id),
-                        );
-                    }
-                    _ => {}
-                }
-                self.lease.release(registry.id, &req.publication_id).await;
-                self.db
-                    .restore_ready_registry_publication_object_evidence(
-                        &req.publication_id,
-                        clock::now_unix_secs(),
-                    )
-                    .await
-                    .map_err(RpcError::internal)?;
-                publication_observation::completed(
-                    &req.publication_id,
-                    Phase::ReadyEvidenceRestored,
-                    0,
-                    &publication.state,
-                );
-                self.db
-                    .refresh_registry_publication_delivery_manifests(&req.publication_id)
-                    .await
-                    .map_err(RpcError::internal)?;
-                publication_observation::completed(
-                    &req.publication_id,
-                    Phase::DeliveryRefreshed,
-                    0,
-                    &req.publication_id,
-                );
-                self.refresh_registry_index_after_publication(&registry, &req.publication_id)
-                    .await;
-                publication_observation::completed(
-                    &req.publication_id,
-                    Phase::IndexRefreshReturned,
-                    0,
-                    &req.publication_id,
-                );
-                let response = self
-                    .registry_publication_response(&req.publication_id, true)
-                    .await?;
-                publication_observation::completed(
-                    &req.publication_id,
-                    Phase::ResponseMaterialized,
-                    0,
-                    &(
-                        &response.publication_id,
-                        &response.state,
-                        &response.manifest_digest,
-                        &response.refs_digest,
-                        response.objects.len(),
-                        response.placements.len(),
-                    ),
-                );
-                return Ok(response);
-            }
-            let immutable_complete = self
-                .db
-                .registry_publication_class_is_complete(&req.publication_id, "immutable")
+                .registry_publication_state(registry.id)
                 .await
                 .map_err(RpcError::internal)?;
-            let pointers_complete = self
-                .db
-                .registry_publication_class_is_complete(&req.publication_id, "mutable_pointer")
-                .await
-                .map_err(RpcError::internal)?;
-            if !immutable_complete || !pointers_complete {
-                return Err(RpcError::FailedPrecondition(
-                    "publication is not complete on every required placement".into(),
-                ));
-            }
-
-            publication_observation::completed(
-                &req.publication_id,
-                Phase::CompletenessChecked,
-                0,
-                &(
-                    immutable_complete,
-                    pointers_complete,
-                    &publication.manifest_digest,
-                    &publication.refs_digest,
-                ),
-            );
-            let db_lease_token = self
-                .lease
-                .is_database_backed()
-                .then_some(req.publication_id.as_str());
-            if publication.state == "preparing" {
-                // A publication whose exact objects already exist needs no upload
-                // request. Open its pointer phase here so reuse-only generations
-                // follow the same watermark protocol as generations that wrote a
-                // pointer body.
-                let now = clock::now_unix_secs();
-                self.lease
-                    .acquire(registry.id, &publication.publication_id, now)
-                    .await
-                    .map_err(RpcError::publish_lease)?;
-                if !self
-                    .db
-                    .advance_registry_publication_fenced(
-                        &req.publication_id,
-                        "preparing",
-                        "writing_pointers",
-                        now,
-                        db_lease_token,
-                    )
-                    .await
-                    .map_err(RpcError::internal)?
-                {
-                    let current = self
-                        .db
-                        .registry_publication(&req.publication_id)
+            match head_state {
+                None if publication.parent_publication_id.is_none() => {
+                    self.db
+                        .set_current_registry_publication(registry.id, &req.publication_id, None)
                         .await
-                        .map_err(RpcError::internal)?
-                        .ok_or_else(|| RpcError::not_found("registry publication"))?;
-                    if current.state != "writing_pointers" {
-                        return Err(RpcError::FailedPrecondition(
-                            "publication pointer phase changed concurrently".into(),
-                        ));
-                    }
+                        .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
                 }
-            } else if publication.state != "writing_pointers" {
-                return Err(RpcError::FailedPrecondition(
-                    "publication is not ready to commit".into(),
-                ));
-            }
-
-            publication_observation::completed(
-                &req.publication_id,
-                Phase::PointerPhaseOpened,
-                0,
-                &publication.state,
-            );
-            for progress in self
-                .db
-                .registry_publication_placement_records(&req.publication_id)
-                .await
-                .map_err(RpcError::internal)?
-            {
-                if !progress.required || progress.state == "ready" {
-                    continue;
-                }
-                let mut placement = self
-                    .db
-                    .surface_placement(progress.placement_id)
-                    .await
-                    .map_err(RpcError::internal)?
-                    .ok_or_else(|| RpcError::FailedPrecondition("placement disappeared".into()))?;
-                if progress.state == "preparing" {
-                    let watermark_version =
-                        placement.watermark_resource_version.ok_or_else(|| {
-                            RpcError::FailedPrecondition(
-                                "placement has no publication watermark".into(),
-                            )
-                        })?;
-                    placement = self
-                        .db
-                        .begin_registry_pointer_advance(
+                Some(state)
+                    if state.current_publication_id.as_deref()
+                        != Some(req.publication_id.as_str())
+                        && state.current_publication_id == publication.parent_publication_id =>
+                {
+                    self.db
+                        .set_current_registry_publication(
+                            registry.id,
                             &req.publication_id,
-                            placement.id,
-                            placement.resource_version,
-                            watermark_version,
-                            clock::now_unix_secs(),
+                            Some(state.resource_version),
                         )
                         .await
                         .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-                    publication_observation::completed(
-                        &req.publication_id,
-                        Phase::PointerAdvanceBegun,
-                        1,
-                        &(
-                            placement.id,
-                            placement.resource_version,
-                            placement.watermark_resource_version,
-                        ),
-                    );
                 }
+                _ => {}
+            }
+            self.lease.release(registry.id, &req.publication_id).await;
+            self.db
+                .restore_ready_registry_publication_object_evidence(
+                    &req.publication_id,
+                    clock::now_unix_secs(),
+                )
+                .await
+                .map_err(RpcError::internal)?;
+            self.db
+                .refresh_registry_publication_delivery_manifests(&req.publication_id)
+                .await
+                .map_err(RpcError::internal)?;
+            self.refresh_registry_index_after_publication(&registry, &req.publication_id)
+                .await;
+            return self
+                .registry_publication_response(&req.publication_id, true)
+                .await;
+        }
+        let immutable_complete = self
+            .db
+            .registry_publication_class_is_complete(&req.publication_id, "immutable")
+            .await
+            .map_err(RpcError::internal)?;
+        let pointers_complete = self
+            .db
+            .registry_publication_class_is_complete(&req.publication_id, "mutable_pointer")
+            .await
+            .map_err(RpcError::internal)?;
+        if !immutable_complete || !pointers_complete {
+            return Err(RpcError::FailedPrecondition(
+                "publication is not complete on every required placement".into(),
+            ));
+        }
+
+        let db_lease_token = self
+            .lease
+            .is_database_backed()
+            .then_some(req.publication_id.as_str());
+        if publication.state == "preparing" {
+            // A publication whose exact objects already exist needs no upload
+            // request. Open its pointer phase here so reuse-only generations
+            // follow the same watermark protocol as generations that wrote a
+            // pointer body.
+            let now = clock::now_unix_secs();
+            self.lease
+                .acquire(registry.id, &publication.publication_id, now)
+                .await
+                .map_err(RpcError::publish_lease)?;
+            if !self
+                .db
+                .advance_registry_publication_fenced(
+                    &req.publication_id,
+                    "preparing",
+                    "writing_pointers",
+                    now,
+                    db_lease_token,
+                )
+                .await
+                .map_err(RpcError::internal)?
+            {
+                let current = self
+                    .db
+                    .registry_publication(&req.publication_id)
+                    .await
+                    .map_err(RpcError::internal)?
+                    .ok_or_else(|| RpcError::not_found("registry publication"))?;
+                if current.state != "writing_pointers" {
+                    return Err(RpcError::FailedPrecondition(
+                        "publication pointer phase changed concurrently".into(),
+                    ));
+                }
+            }
+        } else if publication.state != "writing_pointers" {
+            return Err(RpcError::FailedPrecondition(
+                "publication is not ready to commit".into(),
+            ));
+        }
+
+        for progress in self
+            .db
+            .registry_publication_placement_records(&req.publication_id)
+            .await
+            .map_err(RpcError::internal)?
+        {
+            if !progress.required || progress.state == "ready" {
+                continue;
+            }
+            let mut placement = self
+                .db
+                .surface_placement(progress.placement_id)
+                .await
+                .map_err(RpcError::internal)?
+                .ok_or_else(|| RpcError::FailedPrecondition("placement disappeared".into()))?;
+            if progress.state == "preparing" {
                 let watermark_version = placement.watermark_resource_version.ok_or_else(|| {
                     RpcError::FailedPrecondition("placement has no publication watermark".into())
                 })?;
-                self.db
-                    .finalize_registry_pointer_advance(
+                placement = self
+                    .db
+                    .begin_registry_pointer_advance(
                         &req.publication_id,
                         placement.id,
                         placement.resource_version,
@@ -1318,95 +1206,54 @@ impl RpcService {
                     )
                     .await
                     .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-                publication_observation::completed(
-                    &req.publication_id,
-                    Phase::PointerAdvanceFinalized,
-                    1,
-                    &(placement.id, placement.resource_version, watermark_version),
-                );
             }
+            let watermark_version = placement.watermark_resource_version.ok_or_else(|| {
+                RpcError::FailedPrecondition("placement has no publication watermark".into())
+            })?;
             self.db
-                .promote_registry_publication_mutable_objects(&req.publication_id)
-                .await
-                .map_err(RpcError::internal)?;
-            let state = self
-                .db
-                .registry_publication_state(registry.id)
-                .await
-                .map_err(RpcError::internal)?
-                .ok_or(RpcError::Internal)?;
-            self.db
-                .commit_ready_registry_publication_fenced(
-                    registry.id,
+                .finalize_registry_pointer_advance(
                     &req.publication_id,
-                    state.resource_version,
+                    placement.id,
+                    placement.resource_version,
+                    watermark_version,
                     clock::now_unix_secs(),
-                    db_lease_token,
                 )
                 .await
                 .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-            publication_observation::completed(
-                &req.publication_id,
-                Phase::PublicationReady,
-                0,
-                &req.publication_id,
-            );
-            publication_observation::completed(
-                &req.publication_id,
-                Phase::CurrentHeadSet,
-                0,
-                &(registry.id, state.resource_version, &req.publication_id),
-            );
-            self.db
-                .refresh_registry_publication_delivery_manifests(&req.publication_id)
-                .await
-                .map_err(RpcError::internal)?;
-            publication_observation::completed(
-                &req.publication_id,
-                Phase::DeliveryRefreshed,
-                0,
-                &req.publication_id,
-            );
-            if let Some(parent_id) = publication.parent_publication_id.as_deref() {
-                self.cleanup_pointer_restore_backups(&req.publication_id, parent_id)
-                    .await;
-            }
-            self.lease.release(registry.id, &req.publication_id).await;
-            publication_observation::completed(
-                &req.publication_id,
-                Phase::LeaseReleaseReturned,
-                0,
-                &(registry.id, &req.publication_id),
-            );
-            self.refresh_registry_index_after_publication(&registry, &req.publication_id)
-                .await;
-            publication_observation::completed(
-                &req.publication_id,
-                Phase::IndexRefreshReturned,
-                0,
-                &req.publication_id,
-            );
-            let response = self
-                .registry_publication_response(&req.publication_id, true)
-                .await?;
-            publication_observation::completed(
-                &req.publication_id,
-                Phase::ResponseMaterialized,
-                0,
-                &(
-                    &response.publication_id,
-                    &response.state,
-                    &response.manifest_digest,
-                    &response.refs_digest,
-                    response.objects.len(),
-                    response.placements.len(),
-                ),
-            );
-            Ok(response)
         }
-        .await;
-        publication_observation::returned(result.is_ok());
-        result
+        self.db
+            .promote_registry_publication_mutable_objects(&req.publication_id)
+            .await
+            .map_err(RpcError::internal)?;
+        let state = self
+            .db
+            .registry_publication_state(registry.id)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or(RpcError::Internal)?;
+        self.db
+            .commit_ready_registry_publication_fenced(
+                registry.id,
+                &req.publication_id,
+                state.resource_version,
+                clock::now_unix_secs(),
+                db_lease_token,
+            )
+            .await
+            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+        self.db
+            .refresh_registry_publication_delivery_manifests(&req.publication_id)
+            .await
+            .map_err(RpcError::internal)?;
+        if let Some(parent_id) = publication.parent_publication_id.as_deref() {
+            self.cleanup_pointer_restore_backups(&req.publication_id, parent_id)
+                .await;
+        }
+        self.lease.release(registry.id, &req.publication_id).await;
+        self.refresh_registry_index_after_publication(&registry, &req.publication_id)
+            .await;
+        self.registry_publication_response(&req.publication_id, true)
+            .await
     }
 
     /// Aborts an incomplete publication without exposing any of its objects.

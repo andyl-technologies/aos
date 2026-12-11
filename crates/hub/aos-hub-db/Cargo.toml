@@ -38,12 +38,15 @@ url = { workspace = true }
 uuid = { workspace = true }
 
 [features]
-default = []
-postgres = ["sqlx/postgres"]
-mysql = ["sqlx/mysql"]
-query-timing = []
-do-e2e-test-support = []
-test-fixtures = []
+default = ["database"]
+# Full SQL persistence layer (migrations, queries, backend drivers, snapshots).
+# Disabled in the lean hybrid Worker build, which only consumes pure wire types.
+database = []
+postgres = ["database", "sqlx/postgres"]
+mysql = ["database", "sqlx/mysql"]
+query-timing = ["database"]
+do-e2e-test-support = ["database"]
+test-fixtures = ["database"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 sqlx = { workspace = true, features = ["sqlite"] }

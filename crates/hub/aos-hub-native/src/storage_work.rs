@@ -83,10 +83,8 @@ mod control;
 mod external_delete;
 mod external_oci;
 pub use external_oci::ExternalOciRuntime;
-mod execute_observation;
 mod external_control;
 mod external_copy;
-mod external_observation;
 mod fetch;
 mod frozen;
 mod frozen_head;
@@ -101,8 +99,6 @@ mod mirror_membership;
 mod oci_cleanup;
 mod oci_document_effect;
 mod oci_projection;
-#[cfg(test)]
-mod outbound_window_tests;
 mod protected_inspection;
 mod read_retry;
 #[cfg(test)]
@@ -266,7 +262,7 @@ impl RemoteStorageWorkClient {
             #[cfg(test)]
             controlled_external_mirror: None,
             http,
-            semantic_observation_http: external_observation::http_client()?,
+            semantic_observation_http: single_attempt_http_client()?,
             in_flight: Semaphore::new(MAX_IN_FLIGHT_STORAGE_PLANS),
             binding_publication_gate: Mutex::new(()),
             binding_custody_cohorts: binding_cohorts::BindingCustodyCohorts::default(),
@@ -407,11 +403,6 @@ impl RemoteStorageWorkClient {
 
     async fn capabilities(&self) -> Result<StorageCapabilities> {
         let signature = self.key.sign_body(STORAGE_CAPABILITIES_CHALLENGE)?;
-        let mut outbound = crate::outbound_inventory::Observation::start(
-            crate::outbound_inventory::Owner::Capabilities,
-            crate::outbound_inventory::Image::Nonsecret(STORAGE_CAPABILITIES_CHALLENGE),
-            None,
-        );
         let response = self
             .http
             .post(&self.capabilities_endpoint)
@@ -420,13 +411,12 @@ impl RemoteStorageWorkClient {
             .send()
             .await
             .context("probing the hybrid storage Worker")?;
-        outbound.response(response.status().as_u16());
         anyhow::ensure!(
             response.status() == reqwest::StatusCode::OK,
             "hybrid storage Worker returned HTTP {} during readiness probe",
             response.status()
         );
-        let body = read_inventory_response(response, 4096, &mut outbound).await?;
+        let body = read_bounded_response(response, 4096).await?;
         let capabilities: StorageCapabilities =
             serde_json::from_slice(&body).context("decoding storage Worker capabilities")?;
         validate_capabilities(&self.deployment_id, &capabilities)?;
@@ -739,11 +729,6 @@ impl RemoteStorageWorkClient {
             "binding control body exceeds its limit"
         );
         let signature = self.key.sign_body(body.as_slice())?;
-        let mut outbound = crate::outbound_inventory::Observation::start(
-            crate::outbound_inventory::Owner::BindingControl,
-            crate::outbound_inventory::Image::SecretLength(body.len()),
-            None,
-        );
         let response = self
             .http
             .post(&self.binding_control_endpoint)
@@ -753,13 +738,12 @@ impl RemoteStorageWorkClient {
             .send()
             .await
             .context("sending binding control to storage Worker")?;
-        outbound.response(response.status().as_u16());
         anyhow::ensure!(
             response.status() == reqwest::StatusCode::OK,
             "storage Worker rejected binding control with HTTP {}",
             response.status()
         );
-        let response_body = read_inventory_response(response, 4096, &mut outbound).await?;
+        let response_body = read_bounded_response(response, 4096).await?;
         let acknowledgement: StorageBindingAcknowledgement =
             serde_json::from_slice(&response_body).context("decoding binding acknowledgement")?;
         anyhow::ensure!(
@@ -889,17 +873,7 @@ impl RemoteStorageWorkClient {
     /// Returns an error for a stale plan, Worker failure, oversized response,
     /// malformed result, or mismatched placement and object identity.
     pub async fn execute(&self, plan: &StorageWorkPlan) -> Result<StorageWorkResult> {
-        self.execute_observed(plan).await.map(|(result, _)| result)
-    }
-
-    async fn execute_observed(
-        &self,
-        plan: &StorageWorkPlan,
-    ) -> Result<(
-        StorageWorkResult,
-        Option<execute_observation::CheckedObservation>,
-    )> {
-        self.execute_observed_with_control(plan, None).await
+        self.execute_with_control(plan, None).await
     }
 
     /// Executes exact prepared registry control bytes bound by a signed plan.
@@ -911,19 +885,14 @@ impl RemoteStorageWorkClient {
         plan: &StorageWorkPlan,
         control: &[u8],
     ) -> Result<StorageWorkResult> {
-        self.execute_observed_with_control(plan, Some(control))
-            .await
-            .map(|(result, _)| result)
+        self.execute_with_control(plan, Some(control)).await
     }
 
-    async fn execute_observed_with_control(
+    async fn execute_with_control(
         &self,
         plan: &StorageWorkPlan,
         control: Option<&[u8]>,
-    ) -> Result<(
-        StorageWorkResult,
-        Option<execute_observation::CheckedObservation>,
-    )> {
+    ) -> Result<StorageWorkResult> {
         let _permit = self
             .in_flight
             .acquire()
@@ -1006,7 +975,7 @@ impl RemoteStorageWorkClient {
         };
         let mut attempt = 0;
         let mut last_read_failure: Option<anyhow::Error> = None;
-        let (response, mut observed_attempt, mut outbound) = loop {
+        let response = loop {
             attempt += 1;
             let now = aos_hub_model::clock::now_unix_secs();
             if let Err(error) = plan.validate(&self.deployment_id, now) {
@@ -1021,13 +990,6 @@ impl RemoteStorageWorkClient {
                 }
                 return Err(error.into());
             }
-            let mut observed_attempt = execute_observation::AttemptObservation::new(
-                plan,
-                exchange.transport_call_id(),
-                attempt,
-                &body,
-                &endpoint,
-            );
             let mut request = self
                 .http
                 .post(&endpoint)
@@ -1035,7 +997,7 @@ impl RemoteStorageWorkClient {
                 .header(STORAGE_WORK_SIGNATURE_HEADER, signature.clone())
                 .header(
                     telemetry::STORAGE_CALL_ID_HEADER,
-                    observed_attempt.call_id(),
+                    exchange.transport_call_id(),
                 )
                 .body(body.clone());
             if matches!(
@@ -1047,16 +1009,9 @@ impl RemoteStorageWorkClient {
                 request = request.timeout(Duration::from_secs(10 * 60));
             }
             exchange.offer_plan(request_bytes);
-            observed_attempt.offer(request_bytes);
-            let mut outbound = crate::outbound_inventory::Observation::start(
-                crate::outbound_inventory::Owner::Execute,
-                crate::outbound_inventory::Image::Nonsecret(&body),
-                Some(observed_attempt.call_id()),
-            );
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(error) if attempt < max_attempts => {
-                    observed_attempt.finish("transport_retry");
                     tracing::warn!(
                         plan_id = %plan.plan_id,
                         operation = plan.operation.kind(),
@@ -1072,7 +1027,6 @@ impl RemoteStorageWorkClient {
                 }
                 Err(error) => {
                     exchange.finish("transport_failed");
-                    observed_attempt.finish("transport_failed");
                     tracing::warn!(
                         plan_id = %plan.plan_id,
                         operation = plan.operation.kind(),
@@ -1085,10 +1039,7 @@ impl RemoteStorageWorkClient {
                     return Err(error).context("sending storage work plan");
                 }
             };
-            observed_attempt.response(response.status().as_u16());
-            outbound.response(response.status().as_u16());
             if attempt < max_attempts && retryable_worker_status(response.status()) {
-                observed_attempt.finish("http_status_retry");
                 exchange.discard_status_response();
                 tracing::warn!(
                     plan_id = %plan.plan_id,
@@ -1104,7 +1055,7 @@ impl RemoteStorageWorkClient {
                 tokio::time::sleep(Duration::from_millis(100 * attempt as u64)).await;
                 continue;
             }
-            break (response, observed_attempt, outbound);
+            break response;
         };
         let status = response.status();
         if status != reqwest::StatusCode::OK {
@@ -1121,13 +1072,11 @@ impl RemoteStorageWorkClient {
         if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
             exchange.discard_status_response();
             exchange.finish("response_too_large");
-            observed_attempt.finish("response_too_large");
             return Err(StorageWorkResultTooLarge.into());
         }
         if status != reqwest::StatusCode::OK {
             exchange.discard_status_response();
             exchange.finish("http_rejected");
-            observed_attempt.finish("http_rejected");
             bail!("storage Worker returned HTTP {status}");
         }
         #[cfg(test)]
@@ -1141,32 +1090,24 @@ impl RemoteStorageWorkClient {
             plan.operation.maximum_result_bytes(),
             |chunk| {
                 exchange.observe_body(chunk.len());
-                observed_attempt.exposed(chunk);
-                outbound.exposed(chunk);
             },
         )
         .await
         .inspect_err(|_| {
             exchange.finish("response_read_failed");
-            observed_attempt.finish("response_read_failed");
         })?;
-        observed_attempt.eof();
-        outbound.eof();
         let response_bytes = body.len();
         let result: StorageWorkResult = serde_json::from_slice(&body)
             .context("decoding storage work result")
             .inspect_err(|_| {
                 exchange.finish("malformed_result");
-                observed_attempt.finish("malformed_result");
             })?;
         validate_result(plan, &result).inspect_err(|_| {
             exchange.finish("invalid_result");
-            observed_attempt.finish("invalid_result");
         })?;
         validate_result_acceptance_at(plan, &result, aos_hub_model::clock::now_unix_secs())
             .inspect_err(|_| {
                 exchange.finish("expired_result");
-                observed_attempt.finish("expired_result");
             })?;
         #[cfg(test)]
         if let (Some(capture), Some(header)) = (
@@ -1177,7 +1118,7 @@ impl RemoteStorageWorkClient {
         ) {
             capture.observe(
                 plan,
-                observed_attempt.call_id(),
+                exchange.transport_call_id(),
                 header,
                 &candidate_request_hash,
                 request_bytes,
@@ -1195,8 +1136,7 @@ impl RemoteStorageWorkClient {
             elapsed_ms = started.elapsed().as_millis() as u64,
             "hybrid storage boundary"
         );
-        let checked = observed_attempt.checked();
-        Ok((result, checked))
+        Ok(result)
     }
 }
 
@@ -1271,31 +1211,14 @@ impl StorageCredentialProbeProvider for HybridStorageCredentialProbeProvider {
 #[error("storage Worker result exceeds its limit")]
 struct StorageWorkResultTooLarge;
 
-// The existing consumer still owns the stream and its original bound. Observe
-// only chunks it exposes, including the overflow chunk before refusal.
-async fn read_inventory_response(
-    response: reqwest::Response,
-    maximum: usize,
-    outbound: &mut crate::outbound_inventory::Observation,
-) -> Result<Vec<u8>> {
-    read_inventory_observed_response(response, maximum, outbound, |_| {}).await
-}
-
-async fn read_inventory_observed_response(
-    response: reqwest::Response,
-    maximum: usize,
-    outbound: &mut crate::outbound_inventory::Observation,
-    mut observe_chunk: impl FnMut(usize),
-) -> Result<Vec<u8>> {
-    let result = read_observed_response_chunks(response, maximum, |chunk| {
-        outbound.exposed(chunk);
-        observe_chunk(chunk.len());
-    })
-    .await;
-    if result.is_ok() {
-        outbound.eof();
-    }
-    result
+fn single_attempt_http_client() -> Result<reqwest::Client> {
+    aos_http::client::build_client(
+        &aos_http::client::HttpClientConfig::default()
+            .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+            .with_disable_reqwest_retry(true)
+            .with_timeout(Some(std::time::Duration::from_secs(30))),
+    )
+    .context("building single-attempt external storage client")
 }
 
 async fn read_bounded_response(response: reqwest::Response, maximum: usize) -> Result<Vec<u8>> {
@@ -2313,8 +2236,8 @@ impl HybridSurfaceFetch {
         control: Option<&[u8]>,
     ) -> Result<StorageWorkResult> {
         let mut current_plan = Cow::Borrowed(plan);
-        let attempt = self.work.execute_observed_with_control(plan, control).await;
-        let (result, observation) = match attempt {
+        let attempt = self.work.execute_with_control(plan, control).await;
+        let result = match attempt {
             Ok(result) => result,
             Err(error) => {
                 let Some(reissued) = self.reissue_expired_managed_read(plan, &error).await? else {
@@ -2322,7 +2245,7 @@ impl HybridSurfaceFetch {
                 };
                 current_plan = Cow::Owned(reissued);
                 self.work
-                    .execute_observed_with_control(current_plan.as_ref(), control)
+                    .execute_with_control(current_plan.as_ref(), control)
                     .await?
             }
         };
@@ -2345,7 +2268,6 @@ impl HybridSurfaceFetch {
                 && binding.kind == plan.binding_kind,
             "storage placement or binding changed during Worker execution"
         );
-        let mut commitments = BTreeMap::new();
         if let Some(expected_revision) = &plan.binding_snapshot_revision {
             let credentials = self.db.list_current_binding_credentials(binding.id).await?;
             self.work.validate_published_binding_snapshot(
@@ -2353,45 +2275,8 @@ impl HybridSurfaceFetch {
                 &credentials,
                 expected_revision,
             )?;
-            if let Some(digest) = telemetry::context::fact_digest(&(
-                expected_revision,
-                credentials
-                    .iter()
-                    .map(|credential| {
-                        (
-                            &credential.purpose,
-                            credential.generation,
-                            &credential.credential_fingerprint,
-                            &credential.validation_state,
-                            credential.validated_at,
-                            credential.head_resource_version,
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )) {
-                commitments.insert("credentialSnapshotSha256", digest);
-            }
         }
         protected_inspection::validate_current(self, plan, &result, &binding).await?;
-        if let Some(observation) = observation
-            && let (Some(placement_digest), Some(binding_digest)) = (
-                telemetry::context::fact_digest(&(
-                    placement.id,
-                    placement.resource_version,
-                    placement.binding_id,
-                    &placement.prefix,
-                )),
-                telemetry::context::fact_digest(&(
-                    binding.id,
-                    binding.resource_version,
-                    &binding.kind,
-                )),
-            )
-        {
-            commitments.insert("placementStateSha256", placement_digest);
-            commitments.insert("bindingStateSha256", binding_digest);
-            observation.after_sql(commitments);
-        }
         Ok(result)
     }
 

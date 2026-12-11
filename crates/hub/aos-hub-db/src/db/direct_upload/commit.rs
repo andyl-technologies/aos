@@ -7,8 +7,6 @@
 //! retries each original alone, so one ineligible original never refuses its
 //! neighbors.
 
-use crate::application_body_observation::sql_projection::dynamic::Started;
-
 use super::*;
 
 /// One independently verified original ready for its atomic target commit.
@@ -28,7 +26,6 @@ struct PreparedCommit<'a> {
     index: usize,
     commit: &'a DirectCommit<'a>,
     statements: Vec<CheckedStatement>,
-    observation: Option<Started>,
 }
 
 impl Database {
@@ -52,21 +49,11 @@ impl Database {
             final_guards,
             target_statements,
         };
-        let observation = Started::new();
         let statements = self.direct_commit_plan(deployment, &commit, now).await?;
         if let Some(statements) = &statements {
             self.direct_batch(record)
                 .checked_settlement_batch(statements)
                 .await?;
-        }
-        if let Some(observation) = observation {
-            observation.direct_commit(
-                deployment,
-                record,
-                evidence,
-                final_guards,
-                statements.as_deref(),
-            );
         }
         Ok(())
     }
@@ -85,24 +72,13 @@ impl Database {
         let mut results: Vec<Option<Result<()>>> = commits.iter().map(|_| None).collect();
         let mut prepared = Vec::new();
         for (index, commit) in commits.iter().enumerate() {
-            let observation = Started::new();
             match self.direct_commit_plan(deployment, commit, now).await {
                 Ok(Some(statements)) => prepared.push(PreparedCommit {
                     index,
                     commit,
                     statements,
-                    observation,
                 }),
                 Ok(None) => {
-                    if let Some(observation) = observation {
-                        observation.direct_commit(
-                            deployment,
-                            commit.record,
-                            commit.evidence,
-                            commit.final_guards,
-                            None,
-                        );
-                    }
                     results[index] = Some(Ok(()));
                 }
                 Err(error) => results[index] = Some(Err(error)),
@@ -126,17 +102,6 @@ impl Database {
                     .checked_settlement_batch(&item.statements)
                     .await
             };
-            if result.is_ok()
-                && let Some(observation) = item.observation
-            {
-                observation.direct_commit(
-                    deployment,
-                    item.commit.record,
-                    item.commit.evidence,
-                    item.commit.final_guards,
-                    Some(&item.statements),
-                );
-            }
             results[item.index] = Some(result);
         }
 

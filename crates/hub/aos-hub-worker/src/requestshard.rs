@@ -233,6 +233,7 @@ fn delivery_workflow_affinity(method: &str, value: &serde_json::Value) -> Option
 /// unless the caller has another authoritative registry identity. Malformed or
 /// encoded aliases also return `None` and are rejected later by the shared
 /// router rather than influencing execution affinity.
+#[cfg(feature = "worker-only")]
 #[must_use]
 pub(crate) fn oci_repository_from_path(path: &str) -> Option<aos_oci_types::RepositoryName> {
     aos_hub_service::oci::parse_oci_path(path)
@@ -245,6 +246,7 @@ pub(crate) fn oci_repository_from_path(path: &str) -> Option<aos_oci_types::Repo
 /// The outer Worker obtains the stable registry incarnation from an
 /// eventually-consistent authority projection. This value is affinity only;
 /// the shared router re-resolves authority and authorization from SQL.
+#[cfg(feature = "worker-only")]
 #[must_use]
 pub(crate) fn classify_oci_repository(
     method: &str,

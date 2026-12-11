@@ -178,7 +178,8 @@ fn decompress_nar_bounded(
             Ok(bytes.to_vec())
         }
         NarCompression::Zstd => {
-            let decoder = zstd::Decoder::new(bytes).context("opening zstd NAR decoder")?;
+            let decoder = ruzstd::decoding::StreamingDecoder::new(bytes)
+                .context("opening zstd NAR decoder")?;
             read_to_end_bounded(decoder, output_limit)
         }
         NarCompression::Xz => {

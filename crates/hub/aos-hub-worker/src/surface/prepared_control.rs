@@ -24,8 +24,6 @@ pub(crate) async fn execute(
         );
         let bucket = env.bucket(aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT)?;
         let fetcher = R2SurfaceFetch {
-            #[cfg(feature = "do-e2e")]
-            sdk_trace: None,
             contract: R2Contract::new(WorkerR2BucketAdapter {
                 bucket: bucket.as_ref().clone(),
             }),

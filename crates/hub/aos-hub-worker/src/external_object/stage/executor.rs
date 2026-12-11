@@ -26,6 +26,8 @@ use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_service::s3surface;
 use aos_hub_service::s3surface::S3Surface;
 use futures_util::future::LocalBoxFuture;
+#[cfg(feature = "do-e2e")]
+use sha2::Digest as _;
 use worker::{Env, Headers, Method, Request, RequestInit, RequestRedirect, Response};
 
 use super::super::{
@@ -39,8 +41,6 @@ use super::{
     diagnostics::{self, Phase},
     protocol::{self, Intent, Operation, Receipt, Reply, SourceProof, Turn},
 };
-
-use crate::direct_upload::observation::{TimingPhase, timed};
 
 const EXECUTOR_KEY: &str = "HUB_EXTERNAL_STAGE_KEY";
 const PROVIDER_URL_SECONDS: u32 = 30;
@@ -259,18 +259,15 @@ async fn execute_stage_observed_inner(
 
     // This readonly lookup cannot infer settlement from a missing receipt. The
     // subsequent Begin still refuses every unrelated or unknown mutation.
-    match timed(
-        TimingPhase::StageLookup,
-        call(
-            env,
-            &protocol::Request {
-                domain: protocol::DOMAIN.into(),
-                scope: scope.clone(),
-                operation: Operation::Lookup {
-                    intent: intent.clone(),
-                },
+    match call(
+        env,
+        &protocol::Request {
+            domain: protocol::DOMAIN.into(),
+            scope: scope.clone(),
+            operation: Operation::Lookup {
+                intent: intent.clone(),
             },
-        ),
+        },
     )
     .await
     .map_err(|error| diagnostics::at(Phase::Lookup, error))?
@@ -289,13 +286,10 @@ async fn execute_stage_observed_inner(
         );
         None
     };
-    let publication = timed(
-        TimingPhase::BindingPublication,
-        crate::hybrid_binding::resolve_for_delivery(
-            env,
-            i64::try_from(work.context.placement.binding_id.get())?,
-            i64::try_from(work.context.placement.binding_resource_version.get())?,
-        ),
+    let publication = crate::hybrid_binding::resolve_for_delivery(
+        env,
+        i64::try_from(work.context.placement.binding_id.get())?,
+        i64::try_from(work.context.placement.binding_resource_version.get())?,
     )
     .await
     .map_err(|error| diagnostics::at(Phase::Binding, error))?;
@@ -364,22 +358,19 @@ async fn execute_stage_observed_inner(
         None
     };
 
-    let reply = timed(
-        TimingPhase::StageBegin,
-        call(
-            env,
-            &protocol::Request {
-                domain: protocol::DOMAIN.into(),
-                scope: scope.clone(),
-                operation: Operation::Begin {
-                    admission_mode: work.admission_mode,
-                    intent: intent.clone(),
-                    write_lease: work.write_lease.clone(),
-                    read_lease: work.read_lease.clone(),
-                    source,
-                },
+    let reply = call(
+        env,
+        &protocol::Request {
+            domain: protocol::DOMAIN.into(),
+            scope: scope.clone(),
+            operation: Operation::Begin {
+                admission_mode: work.admission_mode,
+                intent: intent.clone(),
+                write_lease: work.write_lease.clone(),
+                read_lease: work.read_lease.clone(),
+                source,
             },
-        ),
+        },
     )
     .await
     .map_err(|error| diagnostics::at(Phase::Begin, error))?;
@@ -427,7 +418,7 @@ async fn execute_stage_observed_inner(
             | Action::CompleteDestination { .. }
             | Action::VerifyClosedStage { .. }
     ) {
-        timed(TimingPhase::StageManifest, load_manifest(env, &turn))
+        load_manifest(env, &turn)
             .await
             .map_err(|error| diagnostics::at(Phase::Manifest, error))?
     } else {
@@ -466,28 +457,25 @@ async fn execute_stage_observed_inner(
         now,
     )?;
     let relative = relative_key(&publication.snapshot.object_prefix, &scope.full_key)?;
-    let settled = timed(
-        TimingPhase::StageProvider,
-        dispatch(
-            env,
-            work,
-            &object,
-            &config,
-            &publication,
-            &surface,
-            relative,
-            &turn,
-            &floor,
-            source.as_ref(),
-            closed.as_ref(),
-            &parts,
-            direct_permission_expires_at,
-            before_dispatch,
-            signal,
-            held.as_ref(),
-            #[cfg(feature = "do-e2e")]
-            observation,
-        ),
+    let settled = dispatch(
+        env,
+        work,
+        &object,
+        &config,
+        &publication,
+        &surface,
+        relative,
+        &turn,
+        &floor,
+        source.as_ref(),
+        closed.as_ref(),
+        &parts,
+        direct_permission_expires_at,
+        before_dispatch,
+        signal,
+        held.as_ref(),
+        #[cfg(feature = "do-e2e")]
+        observation,
     )
     .await
     .map_err(|error| diagnostics::at(Phase::Provider, error))?;
@@ -506,18 +494,15 @@ async fn execute_stage_observed_inner(
         provider_version,
     };
     receipt.validate()?;
-    match timed(
-        TimingPhase::StageTerminal,
-        call(
-            env,
-            &protocol::Request {
-                domain: protocol::DOMAIN.into(),
-                scope,
-                operation: Operation::Terminal {
-                    receipt: receipt.clone(),
-                },
+    match call(
+        env,
+        &protocol::Request {
+            domain: protocol::DOMAIN.into(),
+            scope,
+            operation: Operation::Terminal {
+                receipt: receipt.clone(),
             },
-        ),
+        },
     )
     .await
     .map_err(|error| diagnostics::at(Phase::Terminal, error))?
@@ -879,22 +864,13 @@ async fn dispatch(
                     etag.as_deref(),
                     version.as_deref(),
                 )?;
-                let original = crate::direct_upload::observation::Object::new(
-                    &work.context.session_id,
-                    &work.context.logical_fingerprint,
-                    &work.context.intent,
-                    work.context.placement.placement_id,
-                    &work.operation_id,
-                );
-                let mut observed = crate::direct_upload::observation::Read::new(original);
                 let verified = crate::direct_digest::verify_reader_observed(
                     reader,
                     &work.context.intent,
                     parts,
-                    &|bytes| observed.consumed(bytes),
+                    &|_| {},
                 )
                 .await?;
-                observed.positive();
                 Ok(Outcome::Verified {
                     sha256: verified.sha256,
                     byte_size: aos_hub_db::direct_upload::WireInteger::new(verified.byte_size),
@@ -951,7 +927,7 @@ async fn dispatch(
             worker::console_log!(
                 "direct_immutable_read_window {}",
                 serde_json::json!({
-                    "operationDigest": crate::direct_upload::observation::digest(&work.operation_id),
+                    "operationDigest": hex::encode(sha2::Sha256::digest(work.operation_id.as_bytes())),
                     "issuedAt": lease.payload.issued_at.get(),
                     "notAfter": lease.payload.not_after.get(),
                     "observedAt": object.clock().observed_at,

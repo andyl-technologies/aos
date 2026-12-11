@@ -23,7 +23,9 @@
 //! ```
 
 use axum::body::Body;
-use worker::{Headers, Request, Response, Result};
+#[cfg(feature = "worker-only")]
+use worker::Request;
+use worker::{Headers, Response, Result};
 
 /// Convert an incoming [`worker::Request`] into an [`http::Request`].
 ///
@@ -37,6 +39,7 @@ use worker::{Headers, Request, Response, Result};
 /// Returns an error if the request URL cannot be parsed, the request body
 /// cannot be streamed, or the assembled [`http::Request`] is malformed (an invalid
 /// method or header value), or configured Layer 7 delivery hosts are malformed.
+#[cfg(feature = "worker-only")]
 pub async fn to_axum(
     mut req: Request,
     layer7_delivery_hosts: Option<&str>,
@@ -172,6 +175,7 @@ pub async fn to_worker(resp: http::Response<Body>) -> Result<Response> {
 /// # Errors
 ///
 /// Returns an error if either request or response conversion fails.
+#[cfg(feature = "worker-only")]
 pub async fn dispatch(
     router: axum::Router,
     svc: &aos_hub_service::service::RpcService,

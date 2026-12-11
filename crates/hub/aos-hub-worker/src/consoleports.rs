@@ -31,36 +31,55 @@
 //! Worker's key *sourcing* (a Wrangler secret) is platform-specific.
 
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "worker-only")]
 use aos_hub_db::db::Database;
+#[cfg(feature = "worker-only")]
 use aos_hub_db::db::RegistryRecord;
+#[cfg(feature = "worker-only")]
 use aos_hub_db::db::SurfacePlacementRecord;
+#[cfg(feature = "worker-only")]
 use aos_hub_model::auth::seal::AesGcmSealer;
+#[cfg(feature = "worker-only")]
 use aos_hub_model::auth::seal::SecretSealer;
 use aos_hub_model::auth::seal::parse_key;
+#[cfg(feature = "worker-only")]
 use aos_hub_model::secret_version::SecretVersionResolver;
+#[cfg(feature = "worker-only")]
 use aos_hub_model::secret_version::verify_secret_fingerprint;
 use aos_hub_model::url_guard;
+#[cfg(feature = "worker-only")]
 use aos_hub_service::auth::magic::Mailer;
+#[cfg(feature = "worker-only")]
 use aos_hub_service::email::EmailContent;
+#[cfg(feature = "worker-only")]
 use aos_hub_service::fetch::SurfaceProvider as _;
+#[cfg(feature = "worker-only")]
 use aos_hub_service::reindex::Reindexer;
 use aos_hub_service::s3surface::Method as S3Method;
 use aos_hub_service::s3surface::S3Surface;
+#[cfg(feature = "worker-only")]
 use aos_hub_service::web::console::ports::HttpClient;
+#[cfg(feature = "worker-only")]
 use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::StreamExt;
 use rand::Rng as _;
+#[cfg(feature = "worker-only")]
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use wasm_bindgen::{JsCast, JsValue};
-use worker::{Bucket, Fetch, Headers, Method, Request, RequestInit, RequestRedirect};
+#[cfg(feature = "worker-only")]
+use wasm_bindgen::JsCast;
+use wasm_bindgen::JsValue;
+#[cfg(feature = "worker-only")]
+use worker::Bucket;
+use worker::{Fetch, Headers, Method, Request, RequestInit, RequestRedirect};
 
 /// Maximum response-body size for an OIDC outbound call: 1 MiB.
 ///
 /// A token-endpoint response and a JWKS document are KB-scale by nature, so a
 /// 1 MiB cap leaves ample headroom while bounding a hostile IdP endpoint, matching
 /// the native hub's `MAX_OIDC_BODY_BYTES`.
+#[cfg(feature = "worker-only")]
 const MAX_OIDC_BODY_BYTES: usize = 1024 * 1024;
 
 /// Per-request timeout for an outbound Worker webhook delivery `POST`.
@@ -99,11 +118,13 @@ async fn fetch_with_timeout(
 }
 
 /// Worker storage-credential probe adapter over the selected egress transport.
+#[cfg(feature = "worker-only")]
 pub struct WorkerStorageCredentialProbeProvider {
     egress: Arc<WorkerEgressClient>,
     secrets: Arc<dyn SecretVersionResolver>,
 }
 
+#[cfg(feature = "worker-only")]
 impl WorkerStorageCredentialProbeProvider {
     /// Creates a Worker probe adapter with controller-owned secret resolution.
     #[must_use]
@@ -112,6 +133,7 @@ impl WorkerStorageCredentialProbeProvider {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl aos_hub_service::topology_probe::StorageCredentialProbeProvider
     for WorkerStorageCredentialProbeProvider
@@ -519,6 +541,7 @@ mod capped_response_tests {
 ///
 /// Returns an error only if [`AesGcmSealer::new`] rejects the derived key, which
 /// cannot happen here (both paths yield exactly 32 bytes).
+#[cfg(feature = "worker-only")]
 pub fn sealer_from_secret(secret: &str) -> Result<Arc<dyn SecretSealer>> {
     let key =
         parse_key(secret.as_bytes()).unwrap_or_else(|_| Sha256::digest(secret.as_bytes()).to_vec());
@@ -550,6 +573,7 @@ pub fn sealer_from_secret(secret: &str) -> Result<Arc<dyn SecretSealer>> {
 /// 3. **Log** — else it emits the subject + recipient via [`worker::console_log!`]
 ///    (the dev/unconfigured path), so a magic-link login still works from the
 ///    Worker's tail logs.
+#[cfg(feature = "worker-only")]
 pub struct WorkerMailer {
     /// The Cloudflare Email Service binding (`EMAIL`), as the raw JS object
     /// exposing a `send` method; `None` when the binding is absent.
@@ -565,6 +589,7 @@ pub struct WorkerMailer {
     egress: Arc<WorkerEgressClient>,
 }
 
+#[cfg(feature = "worker-only")]
 impl WorkerMailer {
     /// Build a mailer from the Email Service binding, sender address, relay
     /// endpoint, and optional bearer token.
@@ -670,6 +695,7 @@ impl WorkerMailer {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl Mailer for WorkerMailer {
     async fn send_email(&self, to: &str, content: &EmailContent) -> Result<()> {
@@ -704,12 +730,14 @@ impl Mailer for WorkerMailer {
 /// Worker-direct mode relies on Cloudflare's mediated outbound network. The
 /// optional native router adds connect-time DNS pinning and signed peer evidence
 /// where an installation needs that stronger boundary.
+#[cfg(feature = "worker-only")]
 #[derive(Debug, Clone)]
 pub struct WorkerHttpClient {
     egress: Arc<WorkerEgressClient>,
 }
 
 /// Authenticated Cloudflare control-plane client exposed by Worker egress.
+#[cfg(feature = "worker-only")]
 #[derive(Debug, Clone)]
 pub struct WorkerCloudflareControlPlaneClient {
     egress: Arc<WorkerEgressClient>,
@@ -1319,6 +1347,7 @@ fn require_fresh_gateway_timestamp(timestamp: i64, now: i64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "worker-only")]
 impl WorkerCloudflareControlPlaneClient {
     /// Creates the client over the selected Worker egress transport.
     #[must_use]
@@ -1327,6 +1356,7 @@ impl WorkerCloudflareControlPlaneClient {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl aos_hub_service::topology_probe::CloudflareControlPlaneClient
     for WorkerCloudflareControlPlaneClient
@@ -1363,6 +1393,7 @@ impl aos_hub_service::topology_probe::CloudflareControlPlaneClient
     }
 }
 
+#[cfg(feature = "worker-only")]
 impl WorkerHttpClient {
     /// Creates a fail-closed client over the selected egress transport.
     #[must_use]
@@ -1435,6 +1466,7 @@ impl WorkerHttpClient {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl HttpClient for WorkerHttpClient {
     async fn post_form(&self, url: &str, form: &[(String, String)]) -> Result<Vec<u8>> {
@@ -1489,6 +1521,7 @@ impl HttpClient for WorkerHttpClient {
 /// The `*/15` Cron remains the **backstop** — it still re-walks every public
 /// registry, catching surface changes that did not flow through a hub publish
 /// (mirror syncs, `stale`/`failed` retries) and running cache GC.
+#[cfg(feature = "worker-only")]
 pub struct WorkerReindexer {
     bucket: Bucket,
     db: Arc<Database>,
@@ -1497,6 +1530,7 @@ pub struct WorkerReindexer {
     placement: SurfacePlacementRecord,
 }
 
+#[cfg(feature = "worker-only")]
 impl WorkerReindexer {
     /// Build a reindexer over the hub R2 bucket, the shared HubDb [`Database`], and
     /// the [`SecretVersionResolver`] used to resolve a registry's external storage
@@ -1550,6 +1584,7 @@ impl WorkerReindexer {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl Reindexer for WorkerReindexer {
     async fn reindex(&self, registry: &RegistryRecord) -> Result<Option<String>> {

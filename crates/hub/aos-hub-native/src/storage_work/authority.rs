@@ -249,11 +249,6 @@ impl RemoteStorageWorkClient {
             .acquire()
             .await
             .context("storage client is closed")?;
-        let mut outbound = crate::outbound_inventory::Observation::start(
-            crate::outbound_inventory::Owner::StorageAuthority,
-            crate::outbound_inventory::Image::Nonsecret(&body),
-            None,
-        );
         let response = self
             .http
             .post(endpoint.as_str())
@@ -263,7 +258,6 @@ impl RemoteStorageWorkClient {
             .send()
             .await
             .context("requesting fresh authority control evidence")?;
-        outbound.response(response.status().as_u16());
         ensure!(
             response.status() == reqwest::StatusCode::OK,
             "authority control returned status {}",
@@ -278,7 +272,7 @@ impl RemoteStorageWorkClient {
         let bytes = aos_http::body::read_body_capped_observed(
             response,
             MAX_AUTHORITY_CONTROL_BYTES as u64,
-            |chunk| outbound.exposed(chunk),
+            |_| {},
         )
         .await
         .map_err(|error| match error {
@@ -287,7 +281,6 @@ impl RemoteStorageWorkClient {
             }
             other => anyhow::Error::new(other),
         })?;
-        outbound.eof();
         verify_authority_message(&self.key, true, &signature, &bytes)?;
         let reply: StorageAuthorityResponse = serde_json::from_slice(&bytes)?;
         reply.validate_for(&request, aos_hub_model::clock::now_unix_secs())?;

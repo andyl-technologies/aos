@@ -50,6 +50,7 @@ def worker_configuration(dist, root, port, seal):
     return {
         "name": "worker-only-smoke",
         "scriptPath": str(dist / "shim.mjs"),
+        "assets": {"directory": str(dist / "assets")},
         "compatibilityDate": "2024-09-23",
         "compatibilityFlags": ["nodejs_compat"],
         "host": "127.0.0.1",

@@ -332,6 +332,7 @@ impl StorageBindingSnapshot {
     /// # Errors
     ///
     /// Returns an error for mismatched identities or malformed binding coordinates.
+    #[cfg(feature = "database")]
     pub fn for_credential_probe(
         deployment_id: String,
         binding: &crate::db::BindingRecord,
@@ -365,6 +366,7 @@ impl StorageBindingSnapshot {
     ///
     /// Returns an error for incomplete provider coordinates, unvalidated
     /// credentials, or malformed snapshot fields.
+    #[cfg(feature = "database")]
     pub fn from_binding(
         deployment_id: String,
         binding: &crate::db::BindingRecord,
@@ -382,6 +384,7 @@ impl StorageBindingSnapshot {
         )
     }
 
+    #[cfg(feature = "database")]
     fn build_from_binding(
         deployment_id: String,
         binding: &crate::db::BindingRecord,

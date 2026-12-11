@@ -14,8 +14,6 @@ struct InlineHead {
     floor: EpochLeaseFloor,
     pending: Option<object_protocol::Pending>,
     #[serde(default)]
-    observation: Option<crate::external_object::observation::Pending>,
-    #[serde(default)]
     visible_receipt: Option<VisibleReceipt>,
     receipts: LeaseInteger,
     #[serde(default)]

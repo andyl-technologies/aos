@@ -976,29 +976,13 @@ impl RpcService {
             .append_oci_upload_chunk_checked(&append, current_authority)
             .await
         {
-            Ok(upload) => {
-                aos_hub_db::hybrid_ingress::observation::record_existing_check(
-                    "oci_chunk_catalog_current",
-                    &(
-                        &upload.id,
-                        upload.resource_version,
-                        upload.uploaded_size,
-                        admission.placement_id,
-                        admission.placement_resource_version,
-                        admission.binding_id,
-                        admission.binding_write_revision,
-                        &admission.staging_object_key,
-                        &request.chunk_sha256,
-                    ),
-                );
-                upload_progress_response(
-                    StatusCode::ACCEPTED,
-                    repository,
-                    upload_id,
-                    upload.uploaded_size,
-                    false,
-                )
-            }
+            Ok(upload) => upload_progress_response(
+                StatusCode::ACCEPTED,
+                repository,
+                upload_id,
+                upload.uploaded_size,
+                false,
+            ),
             Err(error) => {
                 let check = error.chain().find_map(|cause| {
                     let message = cause.to_string();

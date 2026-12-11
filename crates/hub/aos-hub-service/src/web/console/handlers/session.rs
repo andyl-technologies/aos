@@ -257,20 +257,7 @@ async fn session_token_inner(
             .collect(),
         route_permissions,
     };
-    let evidence =
-        aos_hub_db::application_body_observation::canonical(&body, 128 * 1024).map(|reply| {
-            aos_hub_db::application_body_observation::BodyEvidence {
-                constructor: "browser_session_token",
-                constructor_source_sha256: aos_hub_db::application_body_observation::image(
-                    include_bytes!("session.rs"),
-                )
-                .sha256,
-                request: None,
-                reply,
-                required_projection: "actual_session_origin_csrf_and_bounded_grants_checks",
-            }
-        });
-    let mut response = (
+    let response = (
         [
             (header::CACHE_CONTROL, "no-store"),
             (header::PRAGMA, "no-cache"),
@@ -278,9 +265,6 @@ async fn session_token_inner(
         Json(body),
     )
         .into_response();
-    if let Some(evidence) = evidence {
-        response.extensions_mut().insert(evidence);
-    }
     Ok(response)
 }
 
@@ -397,13 +381,7 @@ pub(crate) async fn management_app(
           <a href=\"/logout\">Log out</a></noscript>\n\
          </body>\n</html>\n"
     );
-    let evidence = aos_hub_db::application_body_observation::produced_evidence(
-        html.as_bytes(),
-        "authenticated_management_app",
-        include_bytes!("session.rs"),
-        "current_console_template_and_bounded_chrome_projection",
-    );
-    let mut response = (
+    (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
@@ -417,11 +395,7 @@ pub(crate) async fn management_app(
         ],
         html,
     )
-        .into_response();
-    if let Some(evidence) = evidence {
-        response.extensions_mut().insert(evidence);
-    }
-    response
+        .into_response()
 }
 
 pub(super) fn html_attribute(value: &str) -> String {
@@ -813,14 +787,6 @@ pub(super) async fn password_login_enabled(deps: &ConsoleDeps) -> bool {
     }
 }
 
-fn observed_session_refusal(body: &'static str, constructor: &'static str) -> Response {
-    let mut response = (StatusCode::FORBIDDEN, body).into_response();
-    aos_hub_db::application_body_observation::produced(
-        &mut response,
-        body.as_bytes(),
-        constructor,
-        include_bytes!("session.rs"),
-        "actual_refused_session_origin_or_csrf_branch",
-    );
-    response
+fn observed_session_refusal(body: &'static str, _constructor: &'static str) -> Response {
+    (StatusCode::FORBIDDEN, body).into_response()
 }
