@@ -3436,6 +3436,7 @@ name = "crucible-determinism"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "serde_json",
 ]
 
 [[package]]
@@ -3623,6 +3624,7 @@ dependencies = [
  "aos-crypto",
  "aos-fs",
  "blake3",
+ "ciborium",
  "crucible-ram",
  "crucible-sqlite-heap",
  "rusqlite",
