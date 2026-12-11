@@ -149,12 +149,14 @@ pub fn run_keys(config: &ApmConfig, command: &KeysCommand, printer: &Printer) ->
             registry,
         } => keys_cli::generate_roster_key(
             config,
-            id,
-            *add,
-            *no_commit,
-            signing_key.as_deref(),
-            signing_key_id.as_deref(),
-            registry.as_deref(),
+            &keys_cli::GenerateRosterKeyRequest {
+                id,
+                add: *add,
+                no_commit: *no_commit,
+                signing_key: signing_key.as_deref(),
+                signing_key_id: signing_key_id.as_deref(),
+                registry: registry.as_deref(),
+            },
             printer,
         ),
         KeysCommand::Register {
