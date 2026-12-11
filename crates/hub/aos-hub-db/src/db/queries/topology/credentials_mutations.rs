@@ -558,16 +558,23 @@ impl Database {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let now = unix_now();
         self.backend
             .query(
                 &format!(
                     "SELECT {OPERATION_COLUMNS} FROM topology_operations o
                      WHERE o.operation_kind = 'storage_credential_probe'
                        AND (o.state = 'pending'
-                         OR (o.state = 'running' AND o.started_at <= ?1))
-                     ORDER BY o.created_at, o.operation_id LIMIT ?2"
+                         OR (o.state = 'running'
+                             AND ((EXISTS (SELECT 1 FROM placement_scan_claims c
+                                            WHERE c.operation_id = o.operation_id
+                                              AND c.lease_expires_at <= ?2))
+                                  OR (NOT EXISTS (SELECT 1 FROM placement_scan_claims c
+                                                   WHERE c.operation_id = o.operation_id)
+                                      AND o.started_at <= ?1))))
+                     ORDER BY o.created_at, o.operation_id LIMIT ?3"
                 ),
-                &vals![stale_before, i64::try_from(limit)?],
+                &vals![stale_before, now, i64::try_from(limit)?],
             )
             .await?
             .iter()
@@ -575,11 +582,13 @@ impl Database {
             .collect()
     }
 
-    /// Claims a pending or stale-running storage-credential probe under CAS.
+    /// Claims a pending or stale-running storage-credential probe with a
+    /// durable owner lease and claim-limit enforcement (`CO-13`, `CO-15`).
     ///
     /// # Errors
     ///
-    /// Returns an error for an invalid lease or database failure.
+    /// Returns an error for an invalid lease, post-restore quarantine, or
+    /// database failure.
     pub async fn claim_storage_credential_probe_operation(
         &self,
         operation_id: &str,
@@ -589,22 +598,15 @@ impl Database {
         if lease_seconds <= 0 {
             bail!("storage-credential probe claim lease must be positive");
         }
-        let now = unix_now();
-        let changed = self
-            .backend
-            .execute(
-                "UPDATE topology_operations SET state = 'running', started_at = ?3,
-                   finished_at = NULL, error = NULL, resource_version = resource_version + 1
-                 WHERE operation_id = ?1 AND operation_kind = 'storage_credential_probe'
-                   AND resource_version = ?2
-                   AND (state = 'pending' OR (state = 'running' AND started_at <= ?4))",
-                &vals![operation_id, expected_version, now, now - lease_seconds],
+        Ok(self
+            .claim_topology_operation_with_owner(
+                operation_id,
+                "storage_credential_probe",
+                expected_version,
+                lease_seconds,
             )
-            .await?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        self.topology_operation(operation_id).await
+            .await?
+            .map(|(operation, _claim)| operation))
     }
 
     /// Returns one credential revision and its current-head resource version.

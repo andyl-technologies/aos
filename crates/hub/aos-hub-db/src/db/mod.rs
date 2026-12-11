@@ -474,6 +474,12 @@ pub use restore_fencing::{
     RestoreRevocationLog, RestoreRevocationState, claim_token_incarnation,
     format_incarnation_claim_token, parse_incarnation_claim_token,
 };
+mod sealing_rotation;
+pub use sealing_rotation::{
+    BACKUP_RETENTION_CATALOGUE_CONFIG_KEY, BackupRetentionCatalogue,
+    DEFAULT_BACKUP_RETENTION_HORIZON_SECS, ReplicaKeyringAck, RetainedBackupArchive,
+    SEALING_KEY_ROTATION_STATE_CONFIG_KEY, SealingKeyRotationPhase, SealingKeyRotationRecord,
+};
 mod session_identity;
 mod storage_authority;
 

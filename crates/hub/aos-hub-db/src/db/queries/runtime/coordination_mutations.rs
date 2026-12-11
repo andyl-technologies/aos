@@ -1172,7 +1172,7 @@ impl Database {
             .backend
             .query(
                 "SELECT d.id, d.delivery_id, d.webhook_id, d.event, d.payload, d.attempts, w.url,
-                        w.secret_version_ref, w.credential_fingerprint
+                        w.secret_version_ref, w.credential_fingerprint, d.claim_token
              FROM webhook_deliveries d
              JOIN webhooks w ON w.id = d.webhook_id
              WHERE d.status = 'pending' AND d.next_attempt_at <= ?1 AND w.active = 1
@@ -1185,7 +1185,29 @@ impl Database {
         let mut claimed = Vec::with_capacity(rows.len());
         for row in rows {
             let id: i64 = row.get(0)?;
-            let claim_token = uuid::Uuid::new_v4().simple().to_string();
+            let existing_claim_token: Option<String> = row.get(9)?;
+            let next_claim_count =
+                parse_webhook_claim_count(existing_claim_token.as_deref()).saturating_add(1);
+            if next_claim_count > MAX_WEBHOOK_DELIVERY_CLAIMS {
+                if let Some(prev_token) = existing_claim_token {
+                    // CO-15: lapse a delivery whose workers crashed on every
+                    // claim without recording an attempt outcome.
+                    let _ = self
+                        .backend
+                        .execute(
+                            "UPDATE webhook_deliveries
+                                SET status = 'failed', next_attempt_at = NULL,
+                                    claim_token = NULL, claim_expires_at = NULL
+                              WHERE id = ?1 AND status = 'pending'
+                                AND claim_token = ?2 AND claim_expires_at <= ?3",
+                            &vals![id, prev_token, now],
+                        )
+                        .await?;
+                }
+                continue;
+            }
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            let claim_token = format_webhook_claim_token(next_claim_count, &nonce);
             let claim_expires_at = now.saturating_add(lease_seconds);
             let won = self
                 .backend

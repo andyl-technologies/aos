@@ -17,6 +17,8 @@ use sqlx::{Connection as _, MySqlConnection, MySqlPool, Row as _};
 
 use crate::backend::schema_lineage::MAX_SCHEMA_IDENTITY_BYTES;
 use crate::backend::schema_lineage::MINIMUM_SERVING_GENERATION_CONFIG_KEY;
+use crate::backend::schema_lineage::MYSQL_MIGRATION_STATEMENT_LEDGER_CONFIG_KEY;
+use crate::backend::schema_lineage::MysqlMigrationStatementLedger;
 use crate::backend::schema_lineage::RESET_REQUIRED;
 use crate::backend::schema_lineage::SchemaAdmission;
 use crate::backend::schema_lineage::ServingVersionWindow;
@@ -233,10 +235,27 @@ async fn run_mysql_scripts(
     resuming_partial_init: bool,
 ) -> Result<()> {
     let mut current_version = start_version;
+    let mut instance_config_available = has_instance_config_table(connection).await?;
     for (offset, script) in MIGRATIONS[start_version..target_version].iter().enumerate() {
         let script_index = start_version + offset;
         let tolerate_partial_resume = resuming_partial_init && offset == 0;
-        for statement in crate::backend::split_statements(script) {
+        let script_sha256 = sha256_hex(script);
+
+        let existing_ledger = if instance_config_available {
+            load_mysql_statement_ledger(connection).await?
+        } else {
+            None
+        };
+        let (mut ledger, resuming_script) =
+            reconcile_script_ledger(existing_ledger, script_index, &script_sha256)?;
+        if instance_config_available && !resuming_script {
+            persist_mysql_statement_ledger(connection, &ledger).await?;
+        }
+
+        for (stmt_index, statement) in crate::backend::split_statements(script)
+            .into_iter()
+            .enumerate()
+        {
             if is_fresh_init && script_index == 0 && is_bootstrap_identity_statement(&statement) {
                 continue;
             }
@@ -246,17 +265,56 @@ async fn run_mysql_scripts(
             } else {
                 translated
             };
-            match sqlx::query(&sql).execute(&mut *connection).await {
-                Ok(_) => {}
-                Err(error)
-                    if tolerate_partial_resume && is_idempotent_resume_sqlx_error(&error) => {}
-                Err(error) => return Err(error.into()),
+            let stmt_sha256 = sha256_hex(&sql);
+
+            if decide_statement_action(&ledger, stmt_index, &stmt_sha256)?
+                == StatementResumeAction::SkipAlreadyRecorded
+            {
+                continue;
+            }
+
+            // When resuming an interrupted non-transactional MySQL script
+            // (`LIFE-23`), probe `information_schema` before re-executing DDL
+            // so a crash between implicit DDL commit and ledger persistence
+            // records the already-applied statement without re-running it.
+            let already_applied_by_probe = if resuming_script || tolerate_partial_resume {
+                if let Some(probe) = extract_mysql_statement_probe(&sql) {
+                    probe_mysql_statement_applied(connection, &probe).await?
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !already_applied_by_probe {
+                match sqlx::query(&sql).execute(&mut *connection).await {
+                    Ok(_) => {}
+                    Err(error)
+                        if (tolerate_partial_resume || resuming_script)
+                            && is_idempotent_resume_sqlx_error(&error) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+
+            ledger.record_completed(stmt_index, stmt_sha256)?;
+            if !instance_config_available {
+                instance_config_available = has_instance_config_table(connection).await?;
+            }
+            if instance_config_available {
+                persist_mysql_statement_ledger(connection, &ledger).await?;
             }
         }
         let next_version = current_version + 1;
-        // MySQL DDL commits implicitly: advance both ledgers immediately after
-        // each script so a subsequent crash never replays earlier committed DDL.
-        advance_mysql_version(connection, current_version, next_version).await?;
+        // MySQL DDL commits implicitly: advance both version ledgers and clear
+        // the per-statement ledger atomically after each script settles.
+        advance_mysql_version(
+            connection,
+            current_version,
+            next_version,
+            instance_config_available,
+        )
+        .await?;
         current_version = next_version;
     }
     Ok(())
@@ -311,6 +369,7 @@ async fn advance_mysql_version(
     connection: &mut MySqlConnection,
     from_version: usize,
     to_version: usize,
+    clear_statement_ledger: bool,
 ) -> Result<()> {
     let from = i64::try_from(from_version)?;
     let to = i64::try_from(to_version)?;
@@ -334,8 +393,321 @@ async fn advance_mysql_version(
         updated_keyed.rows_affected() == 1,
         "forward MySQL hub_schema_version did not settle"
     );
+    if clear_statement_ledger {
+        sqlx::query("DELETE FROM instance_config WHERE config_key = ?")
+            .bind(MYSQL_MIGRATION_STATEMENT_LEDGER_CONFIG_KEY)
+            .execute(&mut *transaction)
+            .await?;
+    }
     transaction.commit().await?;
     Ok(())
+}
+
+async fn has_instance_config_table(connection: &mut MySqlConnection) -> Result<bool> {
+    let exists: i64 = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE' AND table_name='instance_config')",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    Ok(exists == 1)
+}
+
+async fn load_mysql_statement_ledger(
+    connection: &mut MySqlConnection,
+) -> Result<Option<MysqlMigrationStatementLedger>> {
+    let Some(raw) =
+        sqlx::query_scalar::<_, String>("SELECT value FROM instance_config WHERE config_key = ?")
+            .bind(MYSQL_MIGRATION_STATEMENT_LEDGER_CONFIG_KEY)
+            .fetch_optional(&mut *connection)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let ledger: MysqlMigrationStatementLedger =
+        serde_json::from_str(&raw).map_err(|_| anyhow::anyhow!(RESET_REQUIRED))?;
+    ledger
+        .validate()
+        .map_err(|_| anyhow::anyhow!(RESET_REQUIRED))?;
+    Ok(Some(ledger))
+}
+
+async fn persist_mysql_statement_ledger(
+    connection: &mut MySqlConnection,
+    ledger: &MysqlMigrationStatementLedger,
+) -> Result<()> {
+    ledger.validate()?;
+    let encoded = serde_json::to_string(ledger)?;
+    let mut transaction = connection.begin().await?;
+    sqlx::query(
+        "INSERT INTO instance_config(config_key, value) VALUES (?, ?)
+         ON DUPLICATE KEY UPDATE value = VALUES(value)",
+    )
+    .bind(MYSQL_MIGRATION_STATEMENT_LEDGER_CONFIG_KEY)
+    .bind(encoded)
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Decision for one statement during ledger-backed MySQL script execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatementResumeAction {
+    /// Statement was already durably recorded with the exact same digest.
+    SkipAlreadyRecorded,
+    /// Statement has not been recorded yet and must be probed/executed.
+    Execute,
+}
+
+/// Reconciles any persisted per-statement ledger with `script_index` and
+/// `script_sha256` (`LIFE-23`).
+///
+/// Returns `(ledger, resuming_this_script)`. Fails closed if the persisted
+/// ledger is ahead of `script_index` or belongs to a different script body.
+fn reconcile_script_ledger(
+    existing: Option<MysqlMigrationStatementLedger>,
+    script_index: usize,
+    script_sha256: &str,
+) -> Result<(MysqlMigrationStatementLedger, bool)> {
+    match existing {
+        None => Ok((
+            MysqlMigrationStatementLedger::new(script_index, script_sha256.to_owned()),
+            false,
+        )),
+        Some(ledger) => {
+            ledger
+                .validate()
+                .map_err(|_| anyhow::anyhow!(RESET_REQUIRED))?;
+            if ledger.script_index < script_index {
+                // Stale ledger from an earlier script whose version already settled.
+                return Ok((
+                    MysqlMigrationStatementLedger::new(script_index, script_sha256.to_owned()),
+                    false,
+                ));
+            }
+            ensure!(
+                ledger.script_index == script_index && ledger.script_sha256 == script_sha256,
+                "{RESET_REQUIRED}"
+            );
+            Ok((ledger, true))
+        }
+    }
+}
+
+/// Evaluates whether statement `stmt_index` with digest `stmt_sha256` is
+/// already recorded in `ledger` or must execute (`LIFE-23`).
+fn decide_statement_action(
+    ledger: &MysqlMigrationStatementLedger,
+    stmt_index: usize,
+    stmt_sha256: &str,
+) -> Result<StatementResumeAction> {
+    match ledger.completed_digest(stmt_index) {
+        Some(recorded) if recorded == stmt_sha256 => Ok(StatementResumeAction::SkipAlreadyRecorded),
+        Some(_) => anyhow::bail!("{RESET_REQUIRED}"),
+        None => Ok(StatementResumeAction::Execute),
+    }
+}
+
+/// `information_schema` effect probe derived from a MySQL DDL statement so a
+/// crash between implicit DDL commit and ledger write does not re-apply the
+/// statement on resume (`LIFE-23`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MysqlStatementEffectProbe {
+    TableExists { table: String },
+    TableAbsent { table: String },
+    ColumnExists { table: String, column: String },
+    ColumnAbsent { table: String, column: String },
+    IndexExists { table: String, index: String },
+    IndexAbsent { table: String, index: String },
+    ConstraintExists { table: String, constraint: String },
+}
+
+fn strip_sql_identifier(token: &str) -> Option<String> {
+    let trimmed = token.trim().trim_end_matches(';');
+    let trimmed = trimmed.split('(').next().unwrap_or(trimmed).trim();
+    let unquoted = trimmed
+        .trim_matches('`')
+        .trim_matches('"')
+        .trim_matches('\'');
+    let unqualified = unquoted.rsplit('.').next().unwrap_or(unquoted);
+    if unqualified.is_empty()
+        || !unqualified
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return None;
+    }
+    Some(unqualified.to_owned())
+}
+
+/// Extracts an `information_schema` effect probe for common MySQL DDL
+/// statements (`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE ... ADD/DROP COLUMN`,
+/// `ALTER TABLE ... ADD CONSTRAINT`, `CREATE [UNIQUE] INDEX`, `DROP INDEX`).
+fn extract_mysql_statement_probe(sql: &str) -> Option<MysqlStatementEffectProbe> {
+    let tokens: Vec<&str> = sql.split_whitespace().collect();
+    if tokens.len() < 3 {
+        return None;
+    }
+    let upper: Vec<String> = tokens
+        .iter()
+        .map(|token| token.to_ascii_uppercase())
+        .collect();
+
+    // CREATE TABLE [IF NOT EXISTS] <table> ...
+    if upper[0] == "CREATE" && upper[1] == "TABLE" {
+        let name_idx = if upper.get(2..5)
+            == Some(&["IF".to_owned(), "NOT".to_owned(), "EXISTS".to_owned()][..])
+        {
+            5
+        } else {
+            2
+        };
+        let table = strip_sql_identifier(tokens.get(name_idx)?)?;
+        return Some(MysqlStatementEffectProbe::TableExists { table });
+    }
+
+    // DROP TABLE [IF EXISTS] <table>
+    if upper[0] == "DROP" && upper[1] == "TABLE" {
+        let name_idx = if upper.get(2..4) == Some(&["IF".to_owned(), "EXISTS".to_owned()][..]) {
+            4
+        } else {
+            2
+        };
+        let table = strip_sql_identifier(tokens.get(name_idx)?)?;
+        return Some(MysqlStatementEffectProbe::TableAbsent { table });
+    }
+
+    // CREATE [UNIQUE] INDEX [IF NOT EXISTS] <index> ON <table>(...)
+    if upper[0] == "CREATE"
+        && (upper[1] == "INDEX"
+            || (upper[1] == "UNIQUE" && upper.get(2).map(String::as_str) == Some("INDEX")))
+    {
+        let mut cursor = if upper[1] == "UNIQUE" { 3 } else { 2 };
+        if upper.get(cursor..cursor + 3)
+            == Some(&["IF".to_owned(), "NOT".to_owned(), "EXISTS".to_owned()][..])
+        {
+            cursor += 3;
+        }
+        let index = strip_sql_identifier(tokens.get(cursor)?)?;
+        if upper.get(cursor + 1).map(String::as_str) == Some("ON") {
+            let table = strip_sql_identifier(tokens.get(cursor + 2)?)?;
+            return Some(MysqlStatementEffectProbe::IndexExists { table, index });
+        }
+        return None;
+    }
+
+    // DROP INDEX [IF EXISTS] <index> ON <table>
+    if upper[0] == "DROP" && upper[1] == "INDEX" {
+        let mut cursor = 2;
+        if upper.get(cursor..cursor + 2) == Some(&["IF".to_owned(), "EXISTS".to_owned()][..]) {
+            cursor += 2;
+        }
+        let index = strip_sql_identifier(tokens.get(cursor)?)?;
+        if upper.get(cursor + 1).map(String::as_str) == Some("ON") {
+            let table = strip_sql_identifier(tokens.get(cursor + 2)?)?;
+            return Some(MysqlStatementEffectProbe::IndexAbsent { table, index });
+        }
+        return None;
+    }
+
+    // ALTER TABLE <table> ADD [COLUMN] <col> ... | DROP [COLUMN] <col> | ADD CONSTRAINT <name> ...
+    if upper[0] == "ALTER" && upper[1] == "TABLE" {
+        let table = strip_sql_identifier(tokens.get(2)?)?;
+        let action = upper.get(3).map(String::as_str)?;
+        if action == "ADD" {
+            let next = upper.get(4).map(String::as_str)?;
+            if next == "CONSTRAINT" {
+                let constraint = strip_sql_identifier(tokens.get(5)?)?;
+                return Some(MysqlStatementEffectProbe::ConstraintExists { table, constraint });
+            }
+            if next == "INDEX" || next == "KEY" || next == "UNIQUE" {
+                let idx_pos = if next == "UNIQUE"
+                    && matches!(upper.get(5).map(String::as_str), Some("INDEX" | "KEY"))
+                {
+                    6
+                } else {
+                    5
+                };
+                let index = strip_sql_identifier(tokens.get(idx_pos)?)?;
+                return Some(MysqlStatementEffectProbe::IndexExists { table, index });
+            }
+            let col_pos = if next == "COLUMN" { 5 } else { 4 };
+            let column = strip_sql_identifier(tokens.get(col_pos)?)?;
+            return Some(MysqlStatementEffectProbe::ColumnExists { table, column });
+        }
+        if action == "DROP" {
+            let next = upper.get(4).map(String::as_str)?;
+            if next == "INDEX" || next == "KEY" {
+                let index = strip_sql_identifier(tokens.get(5)?)?;
+                return Some(MysqlStatementEffectProbe::IndexAbsent { table, index });
+            }
+            let col_pos = if next == "COLUMN" { 5 } else { 4 };
+            let column = strip_sql_identifier(tokens.get(col_pos)?)?;
+            return Some(MysqlStatementEffectProbe::ColumnAbsent { table, column });
+        }
+    }
+
+    None
+}
+
+async fn probe_mysql_statement_applied(
+    connection: &mut MySqlConnection,
+    probe: &MysqlStatementEffectProbe,
+) -> Result<bool> {
+    let exists: i64 = match probe {
+        MysqlStatementEffectProbe::TableExists { table } => sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE' AND table_name=?)",
+        )
+        .bind(table)
+        .fetch_one(&mut *connection)
+        .await?,
+        MysqlStatementEffectProbe::TableAbsent { table } => sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE' AND table_name=?)",
+        )
+        .bind(table)
+        .fetch_one(&mut *connection)
+        .await?,
+        MysqlStatementEffectProbe::ColumnExists { table, column } => sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=?)",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(&mut *connection)
+        .await?,
+        MysqlStatementEffectProbe::ColumnAbsent { table, column } => sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=?)",
+        )
+        .bind(table)
+        .bind(column)
+        .fetch_one(&mut *connection)
+        .await?,
+        MysqlStatementEffectProbe::IndexExists { table, index } => sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? AND index_name=?)",
+        )
+        .bind(table)
+        .bind(index)
+        .fetch_one(&mut *connection)
+        .await?,
+        MysqlStatementEffectProbe::IndexAbsent { table, index } => sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name=? AND index_name=?)",
+        )
+        .bind(table)
+        .bind(index)
+        .fetch_one(&mut *connection)
+        .await?,
+        MysqlStatementEffectProbe::ConstraintExists { table, constraint } => sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.table_constraints WHERE table_schema=DATABASE() AND table_name=? AND constraint_name=?)",
+        )
+        .bind(table)
+        .bind(constraint)
+        .fetch_one(&mut *connection)
+        .await?,
+    };
+    Ok(exists == 1)
+}
+
+fn sha256_hex(input: &str) -> String {
+    hex::encode(Sha256::digest(input.as_bytes()))
 }
 
 async fn inspect(
@@ -797,5 +1169,116 @@ mod tests {
         }
         assert!(!is_idempotent_resume_mysql_error_code("1064"));
         assert!(!is_idempotent_resume_mysql_error_code("1213"));
+    }
+
+    #[test]
+    fn mysql_forward_statement_ledger_skips_completed_and_rejects_drift() {
+        let script = "CREATE TABLE foo(id BIGINT PRIMARY KEY); ALTER TABLE foo ADD COLUMN bar INT; CREATE INDEX foo_bar_idx ON foo(bar);";
+        let script_hash = sha256_hex(script);
+        let stmts: Vec<String> = crate::backend::split_statements(script)
+            .into_iter()
+            .map(|stmt| Dialect::Mysql.translate(&stmt).unwrap().sql)
+            .collect();
+        let hashes: Vec<String> = stmts.iter().map(|sql| sha256_hex(sql)).collect();
+
+        // Initial run starts with an empty ledger and resumes_script == false.
+        let (mut ledger, resuming) = reconcile_script_ledger(None, 24, &script_hash).unwrap();
+        assert!(!resuming);
+        assert_eq!(
+            decide_statement_action(&ledger, 0, &hashes[0]).unwrap(),
+            StatementResumeAction::Execute
+        );
+        ledger.record_completed(0, hashes[0].clone()).unwrap();
+        ledger.record_completed(1, hashes[1].clone()).unwrap();
+
+        // Simulated crash after statement 1 before statement 2: resume detects
+        // active ledger, skips 0 and 1, and executes only statement 2.
+        let (resumed, resuming) =
+            reconcile_script_ledger(Some(ledger.clone()), 24, &script_hash).unwrap();
+        assert!(resuming);
+        assert_eq!(
+            decide_statement_action(&resumed, 0, &hashes[0]).unwrap(),
+            StatementResumeAction::SkipAlreadyRecorded
+        );
+        assert_eq!(
+            decide_statement_action(&resumed, 1, &hashes[1]).unwrap(),
+            StatementResumeAction::SkipAlreadyRecorded
+        );
+        assert_eq!(
+            decide_statement_action(&resumed, 2, &hashes[2]).unwrap(),
+            StatementResumeAction::Execute
+        );
+
+        // Tampered statement digest or script hash fails closed.
+        assert!(decide_statement_action(&resumed, 1, &hashes[2]).is_err());
+        assert!(reconcile_script_ledger(Some(ledger.clone()), 24, &sha256_hex("other")).is_err());
+        // Ledger ahead of schema_version fails closed.
+        assert!(reconcile_script_ledger(Some(ledger.clone()), 23, &script_hash).is_err());
+        // Stale ledger from an earlier already-committed script resets cleanly.
+        let (fresh, resuming_stale) =
+            reconcile_script_ledger(Some(ledger), 25, &sha256_hex("next")).unwrap();
+        assert!(!resuming_stale);
+        assert!(fresh.completed_statements.is_empty());
+    }
+
+    #[test]
+    fn mysql_statement_effect_probes_cover_ddl_families() {
+        assert_eq!(
+            extract_mysql_statement_probe("CREATE TABLE `foo` (id BIGINT PRIMARY KEY)"),
+            Some(MysqlStatementEffectProbe::TableExists {
+                table: "foo".into()
+            })
+        );
+        assert_eq!(
+            extract_mysql_statement_probe("CREATE TABLE IF NOT EXISTS orgs(id BIGINT)"),
+            Some(MysqlStatementEffectProbe::TableExists {
+                table: "orgs".into()
+            })
+        );
+        assert_eq!(
+            extract_mysql_statement_probe("DROP TABLE IF EXISTS old_tmp;"),
+            Some(MysqlStatementEffectProbe::TableAbsent {
+                table: "old_tmp".into()
+            })
+        );
+        assert_eq!(
+            extract_mysql_statement_probe("ALTER TABLE webhooks ADD COLUMN claim_epoch BIGINT"),
+            Some(MysqlStatementEffectProbe::ColumnExists {
+                table: "webhooks".into(),
+                column: "claim_epoch".into()
+            })
+        );
+        assert_eq!(
+            extract_mysql_statement_probe("ALTER TABLE webhooks DROP COLUMN legacy_col"),
+            Some(MysqlStatementEffectProbe::ColumnAbsent {
+                table: "webhooks".into(),
+                column: "legacy_col".into()
+            })
+        );
+        assert_eq!(
+            extract_mysql_statement_probe(
+                "CREATE UNIQUE INDEX tokens_hash_idx ON tokens(token_hash)"
+            ),
+            Some(MysqlStatementEffectProbe::IndexExists {
+                table: "tokens".into(),
+                index: "tokens_hash_idx".into()
+            })
+        );
+        assert_eq!(
+            extract_mysql_statement_probe("DROP INDEX tokens_hash_idx ON tokens"),
+            Some(MysqlStatementEffectProbe::IndexAbsent {
+                table: "tokens".into(),
+                index: "tokens_hash_idx".into()
+            })
+        );
+        assert_eq!(
+            extract_mysql_statement_probe(
+                "ALTER TABLE bindings ADD CONSTRAINT fk_org FOREIGN KEY (org_id) REFERENCES orgs(id)"
+            ),
+            Some(MysqlStatementEffectProbe::ConstraintExists {
+                table: "bindings".into(),
+                constraint: "fk_org".into()
+            })
+        );
     }
 }

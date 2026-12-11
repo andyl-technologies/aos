@@ -1631,3 +1631,222 @@ async fn rotate_refresh_token_returns_invalid_for_consumed_token_in_revoked_fami
         RefreshTokenResult::Invalid
     ));
 }
+
+#[tokio::test]
+async fn topology_operation_owner_claim_fences_stale_owner_renews_and_lapses_on_max_claims() {
+    use aos_hub_model::domain::Permission;
+
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("acme-co13", "Acme CO13").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let domain = db
+        .create_delivery_domain(
+            &org.stable_id,
+            Some(org_id),
+            "co13-probe.example.test",
+            "plan-co13",
+        )
+        .await
+        .unwrap();
+    let op = db
+        .create_topology_operation(&NewTopologyOperation {
+            operation_id: "domain-probe:co13-owner-fence".into(),
+            operation_kind: "domain_probe".into(),
+            control_permission: Permission::DomainManage,
+            targets: vec![NewTopologyOperationTarget {
+                role: "primary".into(),
+                target: NewTopologyOperationTargetRef::Domain(domain.stable_id.clone()),
+                generation_key: domain.resource_version,
+                configuration_digest: String::new(),
+            }],
+            detail_json: "{}".into(),
+            progress_total: Some(1),
+        })
+        .await
+        .unwrap();
+
+    // First owner acquires durable owner token and can renew it.
+    let (claimed1, lease1) = db
+        .claim_topology_operation_with_owner(
+            &op.operation_id,
+            "domain_probe",
+            op.resource_version,
+            120,
+        )
+        .await
+        .unwrap()
+        .expect("initial owner claim");
+    assert_eq!(lease1.claim_count, 1);
+    assert!(
+        db.renew_topology_operation_claim(
+            &op.operation_id,
+            claimed1.resource_version,
+            &lease1.claim_token,
+            120,
+        )
+        .await
+        .unwrap()
+    );
+    // Competing worker cannot steal an unexpired claim.
+    assert!(
+        db.claim_topology_operation_with_owner(
+            &op.operation_id,
+            "domain_probe",
+            claimed1.resource_version,
+            120,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // Expire lease1 so a second owner can reclaim.
+    db.backend
+        .execute(
+            "UPDATE placement_scan_claims SET heartbeat_at = 1, lease_expires_at = 2 WHERE operation_id = ?1",
+            &vals![op.operation_id],
+        )
+        .await
+        .unwrap();
+    let (claimed2, lease2) = db
+        .claim_topology_operation_with_owner(
+            &op.operation_id,
+            "domain_probe",
+            claimed1.resource_version,
+            120,
+        )
+        .await
+        .unwrap()
+        .expect("second owner reclaim");
+    assert_eq!(lease2.claim_count, 2);
+
+    // Stale owner1 is refused on both renewal and fenced completion.
+    assert!(
+        !db.renew_topology_operation_claim(
+            &op.operation_id,
+            claimed1.resource_version,
+            &lease1.claim_token,
+            120,
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        db.update_topology_operation_fenced(
+            &op.operation_id,
+            claimed1.resource_version,
+            &lease1.claim_token,
+            "succeeded",
+            1,
+            Some(1),
+            "{}",
+            None,
+            claimed1.started_at,
+            Some(unix_now()),
+        )
+        .await
+        .is_err()
+    );
+
+    // Exhaust remaining claims up to MAX_TOPOLOGY_OPERATION_CLAIMS, then verify
+    // the next reclaim lapses the operation to `failed` instead of looping forever.
+    let mut current_version = claimed2.resource_version;
+    for expected_count in 3..=MAX_TOPOLOGY_OPERATION_CLAIMS {
+        db.backend
+            .execute(
+                "UPDATE placement_scan_claims SET heartbeat_at = 1, lease_expires_at = 2 WHERE operation_id = ?1",
+                &vals![op.operation_id],
+            )
+            .await
+            .unwrap();
+        let (next_op, next_lease) = db
+            .claim_topology_operation_with_owner(
+                &op.operation_id,
+                "domain_probe",
+                current_version,
+                120,
+            )
+            .await
+            .unwrap()
+            .expect("reclaim before cap");
+        assert_eq!(next_lease.claim_count, expected_count);
+        current_version = next_op.resource_version;
+    }
+
+    // One more expiry after MAX_TOPOLOGY_OPERATION_CLAIMS triggers automatic lapse.
+    db.backend
+        .execute(
+            "UPDATE placement_scan_claims SET heartbeat_at = 1, lease_expires_at = 2 WHERE operation_id = ?1",
+            &vals![op.operation_id],
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.claim_topology_operation_with_owner(
+            &op.operation_id,
+            "domain_probe",
+            current_version,
+            120,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    let lapsed = db
+        .topology_operation(&op.operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lapsed.state, "failed");
+    assert!(
+        lapsed
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("claim limit exhausted"))
+    );
+    assert!(
+        db.topology_operation_claim(&op.operation_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn webhook_delivery_lapses_to_failed_after_max_claims_crash_reclaims() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("acme-co15", "Acme CO15").await.unwrap();
+    let webhook_id = db
+        .seed_webhook_for_test(
+            org_id,
+            "https://hooks.example.test/co15",
+            "native://acme/co15/v1",
+            &"a".repeat(64),
+            &["index.completed".into()],
+        )
+        .await
+        .unwrap();
+    let _delivery_row_id = db
+        .seed_delivery_for_test(webhook_id, "index.completed", "{\"ok\":true}")
+        .await
+        .unwrap();
+
+    // Simulate workers crashing before calling `mark_delivery` on every claim.
+    let mut now = unix_now().saturating_add(10);
+    for expected_claim in 1..=MAX_WEBHOOK_DELIVERY_CLAIMS {
+        let claimed = db.claim_due_deliveries(now, 10, 30).await.unwrap();
+        assert_eq!(claimed.len(), 1, "expected claim #{expected_claim}");
+        assert_eq!(
+            parse_webhook_claim_count(Some(&claimed[0].claim_token)),
+            expected_claim
+        );
+        now = now.saturating_add(31);
+    }
+
+    // After MAX_WEBHOOK_DELIVERY_CLAIMS crashes, the next sweep lapses the
+    // delivery to `failed` instead of reclaiming it forever.
+    let after_cap = db.claim_due_deliveries(now, 10, 30).await.unwrap();
+    assert!(after_cap.is_empty());
+    let (pending, delivered, failed) = db.delivery_status_counts().await.unwrap();
+    assert_eq!((pending, delivered, failed), (0, 0, 1));
+}

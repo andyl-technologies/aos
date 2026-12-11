@@ -36,6 +36,125 @@ pub const MAX_COMPATIBLE_SCHEMA_VERSION_ENV: &str = "HUB_MAX_COMPATIBLE_SCHEMA_V
 /// generation (`LIFE-1`, `LIFE-2`).
 pub const MINIMUM_SERVING_GENERATION_CONFIG_KEY: &str = "minimum_serving_generation";
 
+/// `instance_config` key persisting the MySQL forward-migration per-statement
+/// ledger while an individual non-transactional migration script is executing
+/// (`LIFE-5`, `LIFE-23`).
+pub const MYSQL_MIGRATION_STATEMENT_LEDGER_CONFIG_KEY: &str = "mysql_migration_statement_ledger";
+
+/// One completed statement entry recorded in [`MysqlMigrationStatementLedger`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MysqlLedgerStatementRecord {
+    /// Zero-based index of the statement within the migration script.
+    pub index: usize,
+    /// Lowercase 64-hex SHA-256 digest of the statement text.
+    pub sha256: String,
+}
+
+/// Durable per-statement forward-migration ledger stored in `instance_config`
+/// for MySQL-family engines whose DDL statements commit implicitly (`LIFE-23`).
+///
+/// ```text
+/// {
+///   "script_index": 31,
+///   "script_sha256": "<64 lowercase hex>",
+///   "completed_statements": [
+///     { "index": 0, "sha256": "<64 lowercase hex>" }
+///   ]
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MysqlMigrationStatementLedger {
+    /// Zero-based index into `MIGRATIONS` for the script currently in progress.
+    pub script_index: usize,
+    /// Lowercase 64-hex SHA-256 digest of the full script text.
+    pub script_sha256: String,
+    /// Statements already committed for `script_index`, ordered by `index`.
+    pub completed_statements: Vec<MysqlLedgerStatementRecord>,
+}
+
+impl MysqlMigrationStatementLedger {
+    /// Creates an empty ledger marking `script_index` as started.
+    #[must_use]
+    pub fn new(script_index: usize, script_sha256: String) -> Self {
+        Self {
+            script_index,
+            script_sha256,
+            completed_statements: Vec::new(),
+        }
+    }
+
+    /// Validates ledger digest syntax and strict statement-index ordering.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any SHA-256 digest is malformed or if statement
+    /// indices are duplicated or unsorted.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            is_lowercase_sha256(&self.script_sha256),
+            "mysql migration ledger script_sha256 is malformed"
+        );
+        let mut previous: Option<usize> = None;
+        for entry in &self.completed_statements {
+            ensure!(
+                is_lowercase_sha256(&entry.sha256),
+                "mysql migration ledger statement digest is malformed"
+            );
+            if let Some(prev) = previous {
+                ensure!(
+                    entry.index > prev,
+                    "mysql migration ledger completed_statements must be strictly ascending"
+                );
+            }
+            previous = Some(entry.index);
+        }
+        Ok(())
+    }
+
+    /// Returns the recorded SHA-256 digest for statement `index`, if already
+    /// marked completed.
+    #[must_use]
+    pub fn completed_digest(&self, index: usize) -> Option<&str> {
+        self.completed_statements
+            .iter()
+            .find(|entry| entry.index == index)
+            .map(|entry| entry.sha256.as_str())
+    }
+
+    /// Records statement `index` with `sha256` in ascending index order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `sha256` is malformed or if `index` was already
+    /// recorded with a different digest.
+    pub fn record_completed(&mut self, index: usize, sha256: String) -> Result<()> {
+        ensure!(
+            is_lowercase_sha256(&sha256),
+            "mysql migration statement digest is malformed"
+        );
+        if let Some(existing) = self.completed_digest(index) {
+            ensure!(
+                existing == sha256,
+                "mysql migration ledger digest mismatch for statement {index}"
+            );
+            return Ok(());
+        }
+        self.completed_statements
+            .push(MysqlLedgerStatementRecord { index, sha256 });
+        self.completed_statements.sort_by_key(|entry| entry.index);
+        Ok(())
+    }
+}
+
+fn is_lowercase_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Parses a persisted `minimum_serving_generation` string (`>= 1`, canonical
 /// decimal without leading zeros).
 ///
