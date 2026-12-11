@@ -29,6 +29,7 @@ mod organization_scope;
 mod organization_sso;
 mod placement_policies;
 mod placements;
+mod registry_ability_reporters;
 mod registry_assessments;
 mod registry_configuration;
 mod registry_containers;

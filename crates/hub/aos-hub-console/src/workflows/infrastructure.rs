@@ -14,7 +14,7 @@ use crate::transport::ApiClient;
 use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::gateways::{binding_option_label, endpoint_option_label, gateway_option_label};
-use super::network_policies::PinImpactsList;
+use super::network_policies::{GrantPinResolutionsSection, PinImpactsList};
 use super::networking::NetworkingWorkflow;
 use super::organization_scope::organization_authorization_scope;
 
@@ -824,18 +824,38 @@ fn StorageGrantRow(
     grant: aos_hub_api::ConsumerScopeGrant,
     can_grant: bool,
 ) -> impl IntoView {
+    let pin_resolutions = RwSignal::new(
+        crate::topology_models::pin_resolution_drafts_from_impacts(&grant.live_pin_impacts),
+    );
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let draft_epoch = watch_draft(
+        move || {
+            let _ = pin_resolutions.get();
+        },
+        pending,
+        error,
+    );
     let plan_client = client.clone();
     let request_grant = grant.clone();
     let on_plan = move |_| {
+        let built_resolutions =
+            match crate::topology_models::build_pin_resolutions(&pin_resolutions.get_untracked()) {
+                Ok(values) => values,
+                Err(detail) => {
+                    error.set(Some(detail));
+                    return;
+                }
+            };
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("storage-binding-revoke");
         let request = crate::topology_models::plan_revoke_consumer_grant_request(
             &request_grant,
             idempotency_key.clone(),
+            built_resolutions,
         );
+        let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -847,9 +867,11 @@ fn StorageGrantRow(
                 .await
                 .map_err(|failure| failure.to_string())
                 .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
+            if draft_epoch.get_untracked() == planned_epoch {
+                match result {
+                    Ok(reviewed) => pending.set(Some(reviewed)),
+                    Err(detail) => error.set(Some(detail)),
+                }
             }
             busy.set(false);
         });
@@ -875,23 +897,44 @@ fn StorageGrantRow(
         });
     });
     let live_pin_impacts = grant.live_pin_impacts;
+    let has_live_pins = !live_pin_impacts.is_empty();
     view! {
         <div class="compact-list-row">
             <div>
                 <code>{grant.consumer_scope_key}</code>
                 <span>{format!("{} · {} live pins", grant.grant_kind, grant.live_pin_count)}</span>
-                {(!live_pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=live_pin_impacts/> })}
+                {has_live_pins.then(|| view! { <PinImpactsList impacts=live_pin_impacts/> })}
             </div>
             {can_grant.then(|| view! {
                 <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review revoke"</button>
             })}
         </div>
         {can_grant.then(|| view! {
+            <GrantPinResolutionsSection drafts=pin_resolutions expanded_by_default=has_live_pins/>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
             {move || pending.get().map(|reviewed| {
                 let pin_impacts = reviewed.plan.pin_impacts.clone();
+                let sync_impacts = pin_impacts.clone();
                 view! {
-                    {(!pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=pin_impacts/> })}
+                    {(!pin_impacts.is_empty()).then(|| view! {
+                        <PinImpactsList impacts=pin_impacts/>
+                        <div class="form-actions">
+                            <button
+                                class="secondary-button"
+                                type="button"
+                                on:click=move |_| {
+                                    pin_resolutions.update(|rows| {
+                                        *rows = crate::topology_models::merge_pin_resolution_drafts_from_impacts(
+                                            rows,
+                                            &sync_impacts,
+                                        );
+                                    });
+                                }
+                            >
+                                "Populate resolutions from plan impacts"
+                            </button>
+                        </div>
+                    })}
                     <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
                 }
             })}

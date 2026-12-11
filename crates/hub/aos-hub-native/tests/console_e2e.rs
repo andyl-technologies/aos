@@ -2241,3 +2241,824 @@ async fn registry_mirror_assessments_oci_signing_maintenance_and_instance_oci_ro
     .await;
     assert!(final_routes.routes.is_empty());
 }
+
+#[tokio::test]
+async fn ability_deployment_reporter_and_overlay_admin_e2e() {
+    let db = Arc::new(Database::open_in_memory().await.expect("open db"));
+    let app = router(app_state_with_queue(Arc::clone(&db), None).await).await;
+    provision_password_user(&db, "admin@acme.test", "admin-secret-pass", Some("owner")).await;
+    provision_password_user(&db, "viewer@acme.test", "viewer-secret-pass", None).await;
+
+    let (admin_cookie, admin_secret) =
+        password_login(&app, "admin@acme.test", "admin-secret-pass").await;
+    let admin_bearer = exchange_session_token(&app, &admin_cookie, &admin_secret, "/-/instance")
+        .await
+        .access_token;
+
+    let (_, registry, _) = create_org_project_registry_and_cache(&app, &admin_bearer).await;
+
+    // 1. PlanConfigureReporter -> ConfigureReporter (initial enrollment at version 0 -> 1).
+    let enroll_plan = require_plan(
+        connect_ok(
+            &app,
+            &admin_bearer,
+            pb::ABILITY_DEPLOYMENT_SERVICE_PLAN_CONFIGURE_REPORTER_PATH,
+            &pb::PlanConfigureAbilityDeploymentReporterRequest {
+                registry: registry.slug.clone(),
+                deployment: "production".to_string(),
+                principal_kind: "user".to_string(),
+                principal_ref: "admin@acme.test".to_string(),
+                enabled: true,
+                expected_resource_version: 0,
+                idempotency_key: "e2e-ability-enroll".to_string(),
+            },
+        )
+        .await,
+    );
+    let enrolled: pb::AbilityDeploymentReporter = connect_ok(
+        &app,
+        &admin_bearer,
+        pb::ABILITY_DEPLOYMENT_SERVICE_CONFIGURE_REPORTER_PATH,
+        &topology_apply(&enroll_plan, "e2e-ability-enroll"),
+    )
+    .await;
+    assert_eq!(enrolled.registry, registry.slug);
+    assert_eq!(enrolled.deployment, "production");
+    assert_eq!(enrolled.principal_kind, "user");
+    assert_eq!(enrolled.principal_ref, "admin@acme.test");
+    assert!(enrolled.enabled);
+    assert_eq!(enrolled.resource_version, 1);
+
+    // 2. Stale expected_resource_version fails with failed_precondition (HTTP 400 in Connect).
+    let stale_plan = connect_raw(
+        &app,
+        &admin_bearer,
+        pb::ABILITY_DEPLOYMENT_SERVICE_PLAN_CONFIGURE_REPORTER_PATH,
+        &pb::PlanConfigureAbilityDeploymentReporterRequest {
+            registry: registry.slug.clone(),
+            deployment: "production".to_string(),
+            principal_kind: "user".to_string(),
+            principal_ref: "admin@acme.test".to_string(),
+            enabled: true,
+            expected_resource_version: 0,
+            idempotency_key: "e2e-ability-stale".to_string(),
+        },
+    )
+    .await;
+    assert_eq!(stale_plan.status, StatusCode::BAD_REQUEST);
+    assert!(
+        stale_plan.body.contains("failed_precondition"),
+        "expected failed_precondition in Connect error body, got: {}",
+        stale_plan.body
+    );
+
+    // 3. GetPackageOverlay returns 404 when no fresh overlay exists yet, and 403 for unprivileged callers.
+    let missing_overlay = connect_raw(
+        &app,
+        &admin_bearer,
+        pb::ABILITY_DEPLOYMENT_SERVICE_GET_PACKAGE_OVERLAY_PATH,
+        &pb::GetPackageAbilityDeploymentRequest {
+            registry: registry.slug.clone(),
+            deployment: "production".to_string(),
+            registry_commit: "0".repeat(64),
+            package: "nginx".to_string(),
+            version: "1.27.0".to_string(),
+            platform: "x86_64-linux".to_string(),
+        },
+    )
+    .await;
+    assert_eq!(missing_overlay.status, StatusCode::NOT_FOUND);
+
+    let (viewer_cookie, viewer_secret) =
+        password_login(&app, "viewer@acme.test", "viewer-secret-pass").await;
+    let viewer_bearer = exchange_session_token(&app, &viewer_cookie, &viewer_secret, "/-/instance")
+        .await
+        .access_token;
+    let denied_overlay = connect_raw(
+        &app,
+        &viewer_bearer,
+        pb::ABILITY_DEPLOYMENT_SERVICE_GET_PACKAGE_OVERLAY_PATH,
+        &pb::GetPackageAbilityDeploymentRequest {
+            registry: registry.slug.clone(),
+            deployment: "production".to_string(),
+            registry_commit: "0".repeat(64),
+            package: "nginx".to_string(),
+            version: "1.27.0".to_string(),
+            platform: "x86_64-linux".to_string(),
+        },
+    )
+    .await;
+    assert_eq!(denied_overlay.status, StatusCode::FORBIDDEN);
+
+    // 4. Revoke reporter enrollment using CAS version 1 -> version 2.
+    let revoke_plan = require_plan(
+        connect_ok(
+            &app,
+            &admin_bearer,
+            pb::ABILITY_DEPLOYMENT_SERVICE_PLAN_CONFIGURE_REPORTER_PATH,
+            &pb::PlanConfigureAbilityDeploymentReporterRequest {
+                registry: registry.slug.clone(),
+                deployment: "production".to_string(),
+                principal_kind: "user".to_string(),
+                principal_ref: "admin@acme.test".to_string(),
+                enabled: false,
+                expected_resource_version: enrolled.resource_version,
+                idempotency_key: "e2e-ability-revoke".to_string(),
+            },
+        )
+        .await,
+    );
+    let revoked: pb::AbilityDeploymentReporter = connect_ok(
+        &app,
+        &admin_bearer,
+        pb::ABILITY_DEPLOYMENT_SERVICE_CONFIGURE_REPORTER_PATH,
+        &topology_apply(&revoke_plan, "e2e-ability-revoke"),
+    )
+    .await;
+    assert!(!revoked.enabled);
+    assert_eq!(revoked.resource_version, 2);
+}
+
+#[tokio::test]
+async fn container_publication_inspect_and_abort_recovery_e2e() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage_dir = dir.path().join("storage");
+    std::fs::create_dir_all(&storage_dir).expect("mkdir storage");
+
+    let db = Arc::new(Database::open_in_memory().await.expect("open db"));
+    let app = router(app_state_with_queue(Arc::clone(&db), None).await).await;
+    provision_password_user(&db, "pub@acme.test", "pub-secret-pass", Some("owner")).await;
+
+    let (cookie, secret) = password_login(&app, "pub@acme.test", "pub-secret-pass").await;
+    let bearer = exchange_session_token(&app, &cookie, &secret, "/-/instance")
+        .await
+        .access_token;
+    let claims = JwtKeys::from_secret(TEST_JWT_SECRET)
+        .verify(&bearer)
+        .expect("verify session bearer");
+
+    let (_, registry, _) = create_org_project_registry_and_cache(&app, &bearer).await;
+    let reg_record = db
+        .registry_by_slug(&registry.slug)
+        .await
+        .expect("lookup registry")
+        .expect("registry record");
+
+    // Create backing local-fs placement and OCI repository.
+    let binding_id = common::create_instance_local_binding(
+        &db,
+        "e2e-oci-pub",
+        storage_dir.to_str().expect("utf8 path"),
+    )
+    .await;
+    let placement = common::create_ready_placement(
+        &db,
+        SurfaceTarget::Registry(reg_record.id),
+        binding_id,
+        "oci-primary",
+        "",
+    )
+    .await;
+    common::configure_write_authority(
+        &db,
+        SurfaceTarget::Registry(reg_record.id),
+        binding_id,
+        &placement,
+        "e2e-oci-incarnation",
+    )
+    .await;
+    let placement = db
+        .surface_placement(placement.id)
+        .await
+        .expect("reload placement")
+        .expect("placement record");
+    let write_rev = db
+        .placement_publication_write_revision(placement.id)
+        .await
+        .expect("load write revision")
+        .expect("write revision");
+
+    let create_repo_plan = require_plan(
+        connect_ok(
+            &app,
+            &bearer,
+            pb::CONTAINER_SERVICE_PLAN_CREATE_CONTAINER_REPOSITORY_PATH,
+            &pb::PlanCreateContainerRepositoryRequest {
+                registry: registry.slug.clone(),
+                repository: "app/runtime".to_string(),
+                description: "Runtime image".to_string(),
+                expected_resource_version: String::new(),
+                idempotency_key: "e2e-oci-repo-create".to_string(),
+            },
+        )
+        .await,
+    );
+    let _: pb::ContainerRepositoryResponse = connect_ok(
+        &app,
+        &bearer,
+        pb::CONTAINER_SERVICE_CREATE_CONTAINER_REPOSITORY_PATH,
+        &pb::ApplyContainerMutationRequest {
+            plan_id: create_repo_plan.plan_id,
+            idempotency_key: "e2e-oci-repo-create".to_string(),
+            confirmation_hash: create_repo_plan.confirmation_hash,
+        },
+    )
+    .await;
+    let repo_name = aos_oci_types::RepositoryName::parse("app/runtime").expect("valid repo name");
+    let repo_record = db
+        .oci_repository(reg_record.id, &repo_name)
+        .await
+        .expect("lookup oci repository")
+        .expect("oci repository record");
+
+    // Seed an active "preparing" publication owned by this authenticated session.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix time")
+        .as_secs() as i64;
+    let root_digest = aos_oci_types::Sha256Digest::digest(b"e2e-root-manifest");
+    let catalog_digest = aos_oci_types::Sha256Digest::digest(b"e2e-catalog");
+    let seeded = db
+        .begin_oci_publication(&aos_hub_db::db::BeginOciPublication {
+            registry_id: reg_record.id,
+            repository_id: repo_record.id,
+            writer_id: claims.sub.clone(),
+            token_id: claims.sub.clone(),
+            target_tag: Some(aos_oci_types::Tag::parse("v1.0.0").expect("valid tag")),
+            expected_tag_version: None,
+            expected_tag_digest: None,
+            root_digest,
+            catalog_digest,
+            release_tag: None,
+            sidecar_sha256_hex: None,
+            required_placements: vec![aos_hub_db::db::OciPublicationRequiredPlacement {
+                placement_id: placement.id,
+                placement_resource_version: placement.resource_version,
+                placement_write_spec_version: placement.write_spec_version,
+                placement_observation_version: placement
+                    .observation_version
+                    .expect("placement observation version"),
+                binding_id: write_rev.binding_id,
+                binding_write_revision: write_rev.revision,
+                revision_fingerprint: write_rev.revision_fingerprint,
+                capability_fingerprint: write_rev.capability_fingerprint,
+            }],
+            source_kind: "manual".to_string(),
+            idempotency_key: "e2e-seed-container-pub".to_string(),
+            now,
+            expires_at: now + 600,
+        })
+        .await
+        .expect("begin preparing container publication");
+
+    // 1. ListContainerPublications returns the preparing publication.
+    let listed: pb::ListContainerPublicationsResponse = connect_ok(
+        &app,
+        &bearer,
+        pb::CONTAINER_SERVICE_LIST_CONTAINER_PUBLICATIONS_PATH,
+        &pb::ListContainerPublicationsRequest {
+            registry: registry.slug.clone(),
+            repository: "app/runtime".to_string(),
+            state: String::new(),
+            page_size: 20,
+            page_token: String::new(),
+        },
+    )
+    .await;
+    assert_eq!(listed.publications.len(), 1);
+    assert_eq!(listed.publications[0].publication_id, seeded.id);
+    assert_eq!(listed.publications[0].state, "preparing");
+
+    // 2. GetContainerPublication (registry-scoped admin inspect) returns the live record.
+    let inspected: pb::ContainerPublication = connect_ok(
+        &app,
+        &bearer,
+        pb::CONTAINER_SERVICE_GET_CONTAINER_PUBLICATION_PATH,
+        &pb::GetContainerPublicationRequest {
+            publication_id: seeded.id.clone(),
+            registry: registry.slug.clone(),
+        },
+    )
+    .await;
+    assert_eq!(inspected.publication_id, seeded.id);
+    assert_eq!(inspected.repository, "app/runtime");
+    assert_eq!(inspected.target_tag, "v1.0.0");
+    assert_eq!(inspected.state, "preparing");
+    assert_eq!(inspected.resource_version, "1");
+
+    // 3. AbortContainerPublication transitions the transaction to "aborted" cleanly.
+    let aborted: pb::ContainerPublication = connect_ok(
+        &app,
+        &bearer,
+        pb::CONTAINER_SERVICE_ABORT_CONTAINER_PUBLICATION_PATH,
+        &pb::AbortContainerPublicationRequest {
+            publication_id: inspected.publication_id.clone(),
+            expected_resource_version: inspected.resource_version.clone(),
+            idempotency_key: "e2e-abort-container-pub".to_string(),
+        },
+    )
+    .await;
+    assert_eq!(aborted.state, "aborted");
+    assert_eq!(aborted.resource_version, "2");
+
+    // 4. Subsequent GetContainerPublication reflects the persisted "aborted" state.
+    let reloaded: pb::ContainerPublication = connect_ok(
+        &app,
+        &bearer,
+        pb::CONTAINER_SERVICE_GET_CONTAINER_PUBLICATION_PATH,
+        &pb::GetContainerPublicationRequest {
+            publication_id: seeded.id.clone(),
+            registry: registry.slug.clone(),
+        },
+    )
+    .await;
+    assert_eq!(reloaded.state, "aborted");
+
+    // 5. Aborting again with a different idempotency key fails with failed_precondition.
+    let repeat_conflict = connect_raw(
+        &app,
+        &bearer,
+        pb::CONTAINER_SERVICE_ABORT_CONTAINER_PUBLICATION_PATH,
+        &pb::AbortContainerPublicationRequest {
+            publication_id: seeded.id,
+            expected_resource_version: "1".to_string(),
+            idempotency_key: "e2e-abort-different-key".to_string(),
+        },
+    )
+    .await;
+    assert_eq!(repeat_conflict.status, StatusCode::BAD_REQUEST);
+    assert!(
+        repeat_conflict.body.contains("failed_precondition"),
+        "expected failed_precondition in Connect error body, got: {}",
+        repeat_conflict.body
+    );
+}
+
+#[tokio::test]
+async fn pin_resolutions_for_grant_revocation_and_coordinated_boundary_activation_e2e() {
+    let db = Arc::new(Database::open_in_memory().await.expect("open db"));
+    let app = router(app_state_with_queue(Arc::clone(&db), None).await).await;
+    provision_password_user(&db, "net@acme.test", "net-secret-pass", Some("owner")).await;
+
+    let (cookie, secret) = password_login(&app, "net@acme.test", "net-secret-pass").await;
+    let bearer = exchange_session_token(&app, &cookie, &secret, "/-/instance")
+        .await
+        .access_token;
+
+    let (org, _, _) = create_org_project_registry_and_cache(&app, &bearer).await;
+
+    // Helper to create an active instance boundary + grant to `acme` + org endpoint pinned to rev 1.
+    async fn setup_pinned_boundary(
+        app: &axum::Router,
+        db: &Database,
+        bearer: &str,
+        org_scope: &str,
+        boundary_id: &str,
+        endpoint_id: &str,
+        port: u32,
+        seed: u8,
+    ) -> pb::Endpoint {
+        let np_key = format!("e2e-np-{boundary_id}");
+        let np_plan = require_plan(
+            connect_ok(
+                app,
+                bearer,
+                pb::NETWORK_POLICY_SERVICE_PLAN_CREATE_NETWORK_POLICY_PATH,
+                &pb::PlanNetworkPolicyMutationRequest {
+                    stable_id: boundary_id.to_string(),
+                    owner_scope_key: "instance".to_string(),
+                    name: format!("Boundary {boundary_id}"),
+                    kind: "source_allowlist".to_string(),
+                    identity: Some(pb::NetworkPolicyIdentity {
+                        identity: Some(pb::network_policy_identity::Identity::SourceAllowlistId(
+                            format!("allowlist:{boundary_id}"),
+                        )),
+                    }),
+                    initial_revision: Some(pb::NetworkPolicyRevisionSpec {
+                        protected_transport_required: false,
+                        trusted_ingress: Some(pb::TrustedIngressConfiguration {
+                            configuration: Some(
+                                pb::trusted_ingress_configuration::Configuration::None(true),
+                            ),
+                        }),
+                        source_allowlist_cidrs: Vec::new(),
+                        probe_location_configuration_ref: "probe-location:us-east-1".to_string(),
+                    }),
+                    idempotency_key: np_key.clone(),
+                    expected_resource_version: String::new(),
+                },
+            )
+            .await,
+        );
+        let _: pb::NetworkPolicyResponse = connect_ok(
+            app,
+            bearer,
+            pb::NETWORK_POLICY_SERVICE_CREATE_NETWORK_POLICY_PATH,
+            &pb::ApplyNetworkPolicyMutationRequest {
+                plan_id: np_plan.plan_id,
+                idempotency_key: np_key,
+                confirmation_hash: np_plan.confirmation_hash,
+            },
+        )
+        .await;
+        verify_and_activate_boundary(db, boundary_id).await;
+
+        let grant_key = format!("e2e-grant-{boundary_id}");
+        let grant_plan = require_plan(
+            connect_ok(
+                app,
+                bearer,
+                pb::NETWORK_POLICY_SERVICE_PLAN_GRANT_NETWORK_POLICY_SCOPE_PATH,
+                &pb::PlanConsumerScopeGrantRequest {
+                    resource_kind: "network_policy".to_string(),
+                    resource_stable_id: boundary_id.to_string(),
+                    resource_generation: 0,
+                    consumer_scope_key: org_scope.to_string(),
+                    expected_resource_version: String::new(),
+                    idempotency_key: grant_key.clone(),
+                    pin_resolutions: Vec::new(),
+                },
+            )
+            .await,
+        );
+        let _: pb::ConsumerScopeGrantResponse = connect_ok(
+            app,
+            bearer,
+            pb::NETWORK_POLICY_SERVICE_GRANT_NETWORK_POLICY_SCOPE_PATH,
+            &pb::ApplyConsumerScopeGrantRequest {
+                plan_id: grant_plan.plan_id,
+                idempotency_key: grant_key,
+                confirmation_hash: grant_plan.confirmation_hash,
+            },
+        )
+        .await;
+
+        let ep_key = format!("e2e-ep-{endpoint_id}");
+        let ep_plan = require_plan(
+            connect_ok(
+                app,
+                bearer,
+                pb::DELIVERY_SERVICE_PLAN_CREATE_ENDPOINT_PATH,
+                &pb::PlanEndpointMutationRequest {
+                    stable_id: endpoint_id.to_string(),
+                    owner_scope_key: org_scope.to_string(),
+                    scheme: "http".to_string(),
+                    host: Some(pb::EndpointHost {
+                        host: Some(pb::endpoint_host::Host::Ipv4(vec![127, 0, 0, 1])),
+                    }),
+                    effective_port: port,
+                    network_policy_id: boundary_id.to_string(),
+                    revision: Some(pb::EndpointRevisionSpec {
+                        boundary_revision: 1,
+                        ingress_kind: pb::EndpointIngressKind::Hub as i32,
+                        listener_configuration_ref: format!("listener:{endpoint_id}"),
+                        tls: None,
+                        probe_configuration_ref: probe_configuration_json(seed),
+                    }),
+                    carry_forward_consumer_scopes: Vec::new(),
+                    expected_resource_version: String::new(),
+                    idempotency_key: ep_key.clone(),
+                    update_mask: Vec::new(),
+                },
+            )
+            .await,
+        );
+        let ep_resp: pb::EndpointResponse = connect_ok(
+            app,
+            bearer,
+            pb::DELIVERY_SERVICE_CREATE_ENDPOINT_PATH,
+            &pb::ApplyEndpointMutationRequest {
+                plan_id: ep_plan.plan_id,
+                idempotency_key: ep_key,
+                confirmation_hash: ep_plan.confirmation_hash,
+            },
+        )
+        .await;
+        ep_resp.endpoint.expect("created endpoint")
+    }
+
+    // --- Part A: Grant revocation with ReleasePinResolution ---
+    let _ep_revoke = setup_pinned_boundary(
+        &app,
+        &db,
+        &bearer,
+        &org.owner_scope_key,
+        "boundary:e2e-pin-revoke",
+        "endpoint:e2e-pin-revoke",
+        5101,
+        11,
+    )
+    .await;
+
+    let policies: pb::ListNetworkPoliciesResponse = connect_ok(
+        &app,
+        &bearer,
+        pb::NETWORK_POLICY_SERVICE_LIST_NETWORK_POLICIES_PATH,
+        &pb::ListTopologyResourcesRequest {
+            owner_scope_key: "instance".to_string(),
+            page_size: 100,
+            page_token: String::new(),
+            include_granted: false,
+        },
+    )
+    .await;
+    let revoke_boundary = policies
+        .network_policies
+        .iter()
+        .find(|policy| policy.stable_id == "boundary:e2e-pin-revoke")
+        .expect("revoke boundary listed");
+    let active_grant = revoke_boundary
+        .grants
+        .iter()
+        .find(|grant| grant.consumer_scope_key == org.owner_scope_key && grant.state == "active")
+        .expect("active org grant");
+    assert_eq!(active_grant.live_pin_count, 1);
+    assert_eq!(active_grant.live_pin_impacts.len(), 1);
+    let grant_pin = &active_grant.live_pin_impacts[0];
+    assert_eq!(grant_pin.target_kind, "endpoint");
+    assert_eq!(grant_pin.target_stable_id, "endpoint:e2e-pin-revoke");
+
+    // Empty pin_resolutions is rejected when live pins exist.
+    let missing_pins_resp = connect_raw(
+        &app,
+        &bearer,
+        pb::NETWORK_POLICY_SERVICE_PLAN_REVOKE_NETWORK_POLICY_SCOPE_PATH,
+        &pb::PlanConsumerScopeGrantRequest {
+            resource_kind: active_grant.resource_kind.clone(),
+            resource_stable_id: active_grant.resource_stable_id.clone(),
+            resource_generation: active_grant.resource_generation,
+            consumer_scope_key: active_grant.consumer_scope_key.clone(),
+            expected_resource_version: active_grant.resource_version.clone(),
+            idempotency_key: "e2e-revoke-missing-pins".to_string(),
+            pin_resolutions: Vec::new(),
+        },
+    )
+    .await;
+    assert_eq!(missing_pins_resp.status, StatusCode::BAD_REQUEST);
+
+    // Supplying an exact ReleasePinResolution plans and schedules coordinated revocation.
+    let revoke_plan = require_plan(
+        connect_ok(
+            &app,
+            &bearer,
+            pb::NETWORK_POLICY_SERVICE_PLAN_REVOKE_NETWORK_POLICY_SCOPE_PATH,
+            &pb::PlanConsumerScopeGrantRequest {
+                resource_kind: active_grant.resource_kind.clone(),
+                resource_stable_id: active_grant.resource_stable_id.clone(),
+                resource_generation: active_grant.resource_generation,
+                consumer_scope_key: active_grant.consumer_scope_key.clone(),
+                expected_resource_version: active_grant.resource_version.clone(),
+                idempotency_key: "e2e-revoke-with-pin".to_string(),
+                pin_resolutions: vec![pb::PinResolution {
+                    pin_id: grant_pin.pin_id.clone(),
+                    resolution: Some(pb::pin_resolution::Resolution::Release(
+                        pb::ReleasePinResolution {
+                            expected_source_resource_version: grant_pin
+                                .expected_source_resource_version
+                                .clone(),
+                        },
+                    )),
+                }],
+            },
+        )
+        .await,
+    );
+    let revoke_applied: pb::ConsumerScopeGrantResponse = connect_ok(
+        &app,
+        &bearer,
+        pb::NETWORK_POLICY_SERVICE_REVOKE_NETWORK_POLICY_SCOPE_PATH,
+        &pb::ApplyConsumerScopeGrantRequest {
+            plan_id: revoke_plan.plan_id,
+            idempotency_key: "e2e-revoke-with-pin".to_string(),
+            confirmation_hash: revoke_plan.confirmation_hash,
+        },
+    )
+    .await;
+    assert!(
+        revoke_applied.coordination_operation.is_some(),
+        "coordinated grant revocation must schedule a durable coordination operation"
+    );
+
+    // --- Part B: Coordinated boundary revision activation with MoveEndpointPinResolution ---
+    let ep_coord = setup_pinned_boundary(
+        &app,
+        &db,
+        &bearer,
+        &org.owner_scope_key,
+        "boundary:e2e-pin-coord",
+        "endpoint:e2e-pin-coord",
+        5102,
+        12,
+    )
+    .await;
+
+    // Revise boundary to revision 2 and mark revision 2 verified.
+    let coord_policies: pb::ListNetworkPoliciesResponse = connect_ok(
+        &app,
+        &bearer,
+        pb::NETWORK_POLICY_SERVICE_LIST_NETWORK_POLICIES_PATH,
+        &pb::ListTopologyResourcesRequest {
+            owner_scope_key: "instance".to_string(),
+            page_size: 100,
+            page_token: String::new(),
+            include_granted: false,
+        },
+    )
+    .await;
+    let coord_boundary = coord_policies
+        .network_policies
+        .iter()
+        .find(|policy| policy.stable_id == "boundary:e2e-pin-coord")
+        .expect("coord boundary");
+    let revise_plan = require_plan(
+        connect_ok(
+            &app,
+            &bearer,
+            pb::NETWORK_POLICY_SERVICE_PLAN_REVISE_NETWORK_POLICY_PATH,
+            &pb::PlanNetworkPolicyRevisionRequest {
+                boundary_id: coord_boundary.stable_id.clone(),
+                spec: Some(pb::NetworkPolicyRevisionSpec {
+                    protected_transport_required: false,
+                    trusted_ingress: Some(pb::TrustedIngressConfiguration {
+                        configuration: Some(
+                            pb::trusted_ingress_configuration::Configuration::None(true),
+                        ),
+                    }),
+                    source_allowlist_cidrs: vec!["10.0.0.0/8".to_string()],
+                    probe_location_configuration_ref: "probe-location:us-east-1".to_string(),
+                }),
+                expected_resource_version: coord_boundary.resource_version.clone(),
+                idempotency_key: "e2e-coord-revise-2".to_string(),
+                update_mask: vec!["source_allowlist_cidrs".to_string()],
+            },
+        )
+        .await,
+    );
+    let revised: pb::NetworkPolicyRevisionResponse = connect_ok(
+        &app,
+        &bearer,
+        pb::NETWORK_POLICY_SERVICE_REVISE_NETWORK_POLICY_PATH,
+        &pb::ApplyNetworkPolicyRevisionRequest {
+            plan_id: revise_plan.plan_id,
+            idempotency_key: "e2e-coord-revise-2".to_string(),
+            confirmation_hash: revise_plan.confirmation_hash,
+        },
+    )
+    .await;
+    let rev2 = revised.revision.expect("revision 2");
+    let rev2_version = rev2
+        .lifecycle
+        .as_ref()
+        .expect("rev2 lifecycle")
+        .resource_version
+        .parse::<i64>()
+        .expect("rev2 rv");
+    let verified_rev2 = db
+        .reconcile_network_policy_revision(
+            "boundary:e2e-pin-coord",
+            2,
+            "verified",
+            false,
+            "none",
+            None,
+            rev2_version,
+        )
+        .await
+        .expect("verify rev2");
+
+    // Stage endpoint generation 2 pinned to boundary revision 2.
+    let stage_plan = require_plan(
+        connect_ok(
+            &app,
+            &bearer,
+            pb::DELIVERY_SERVICE_PLAN_STAGE_ENDPOINT_GENERATION_PATH,
+            &pb::PlanStageEndpointGenerationRequest {
+                endpoint_id: ep_coord.stable_id.clone(),
+                revision: Some(pb::EndpointRevisionSpec {
+                    boundary_revision: 2,
+                    ingress_kind: pb::EndpointIngressKind::Hub as i32,
+                    listener_configuration_ref: "listener:endpoint:e2e-pin-coord".to_string(),
+                    tls: None,
+                    probe_configuration_ref: probe_configuration_json(13),
+                }),
+                carry_forward_consumer_scopes: Vec::new(),
+                expected_resource_version: ep_coord.resource_version.clone(),
+                idempotency_key: "e2e-stage-ep-gen2".to_string(),
+                update_mask: vec![
+                    "revision.boundary_revision".to_string(),
+                    "revision.ingress_kind".to_string(),
+                    "revision.listener_configuration_ref".to_string(),
+                    "revision.probe_configuration_ref".to_string(),
+                ],
+            },
+        )
+        .await,
+    );
+    let staged_gen: pb::EndpointGenerationResponse = connect_ok(
+        &app,
+        &bearer,
+        pb::DELIVERY_SERVICE_STAGE_ENDPOINT_GENERATION_PATH,
+        &pb::ApplyEndpointGenerationRequest {
+            plan_id: stage_plan.plan_id,
+            idempotency_key: "e2e-stage-ep-gen2".to_string(),
+            confirmation_hash: stage_plan.confirmation_hash,
+        },
+    )
+    .await;
+    let ep_gen2 = staged_gen.generation.expect("endpoint generation 2");
+    let refreshed_ep: pb::EndpointResponse = connect_ok(
+        &app,
+        &bearer,
+        pb::DELIVERY_SERVICE_GET_ENDPOINT_PATH,
+        &pb::GetTopologyResourceRequest {
+            stable_id: ep_coord.stable_id.clone(),
+        },
+    )
+    .await;
+    let ep_rv = refreshed_ep
+        .endpoint
+        .expect("refreshed endpoint")
+        .resource_version;
+
+    // Look up the exact live serving pin ID for coordinated activation.
+    let coord_impacts = db
+        .network_policy_coordination_impacts("boundary:e2e-pin-coord", 2)
+        .await
+        .expect("coordination impacts");
+    assert_eq!(coord_impacts.len(), 1);
+    let serving_pin = &coord_impacts[0];
+
+    // Coordinated activation without pin_resolutions is rejected.
+    let missing_coord_pins = connect_raw(
+        &app,
+        &bearer,
+        pb::NETWORK_POLICY_SERVICE_PLAN_ACTIVATE_NETWORK_POLICY_REVISION_PATH,
+        &pb::PlanNetworkPolicyLifecycleRequest {
+            boundary_id: "boundary:e2e-pin-coord".to_string(),
+            revision: 2,
+            activation_mode: "coordinated".to_string(),
+            default_for_new_plans: true,
+            expected_resource_version: verified_rev2.resource_version.to_string(),
+            idempotency_key: "e2e-coord-missing".to_string(),
+            pin_resolutions: Vec::new(),
+        },
+    )
+    .await;
+    assert_eq!(missing_coord_pins.status, StatusCode::BAD_REQUEST);
+
+    // Coordinated activation with exact MoveEndpointPinResolution plans and schedules the operation.
+    let coord_plan = require_plan(
+        connect_ok(
+            &app,
+            &bearer,
+            pb::NETWORK_POLICY_SERVICE_PLAN_ACTIVATE_NETWORK_POLICY_REVISION_PATH,
+            &pb::PlanNetworkPolicyLifecycleRequest {
+                boundary_id: "boundary:e2e-pin-coord".to_string(),
+                revision: 2,
+                activation_mode: "coordinated".to_string(),
+                default_for_new_plans: true,
+                expected_resource_version: verified_rev2.resource_version.to_string(),
+                idempotency_key: "e2e-coord-activate-2".to_string(),
+                pin_resolutions: vec![pb::PinResolution {
+                    pin_id: serving_pin.pin_id.clone(),
+                    resolution: Some(pb::pin_resolution::Resolution::MoveEndpoint(
+                        pb::MoveEndpointPinResolution {
+                            replacement_endpoint: Some(pb::PinResolutionTarget {
+                                resource_kind: "endpoint".to_string(),
+                                resource_stable_id: ep_coord.stable_id.clone(),
+                                resource_generation: ep_gen2.generation,
+                                configuration_digest: ep_gen2.content_digest.clone(),
+                                expected_resource_version: ep_rv.clone(),
+                            }),
+                            expected_source_resource_version: ep_rv,
+                        },
+                    )),
+                }],
+            },
+        )
+        .await,
+    );
+    let activated: pb::NetworkPolicyRevisionResponse = connect_ok(
+        &app,
+        &bearer,
+        pb::NETWORK_POLICY_SERVICE_ACTIVATE_NETWORK_POLICY_REVISION_PATH,
+        &pb::ApplyNetworkPolicyLifecycleRequest {
+            plan_id: coord_plan.plan_id,
+            idempotency_key: "e2e-coord-activate-2".to_string(),
+            confirmation_hash: coord_plan.confirmation_hash,
+        },
+    )
+    .await;
+    assert_eq!(
+        activated
+            .revision
+            .as_ref()
+            .and_then(|rev| rev.lifecycle.as_ref())
+            .map(|lc| lc.state.as_str()),
+        Some("activating")
+    );
+    assert!(
+        activated.coordination_operation.is_some(),
+        "coordinated boundary activation must return its durable coordination operation"
+    );
+}
