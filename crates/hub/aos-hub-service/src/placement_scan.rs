@@ -11,27 +11,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use futures_util::TryStreamExt as _;
 
+use crate::fetch::MAX_SURFACE_LIST_PAGE_OBJECTS;
+use crate::fetch::MAX_SURFACE_LIST_PAGES;
 use crate::fetch::SurfaceFetch;
 use crate::fetch::SurfaceListedEvidence;
 use crate::fetch::SurfaceListingBudget;
 use crate::fetch::SurfaceProvider;
-use crate::fetch::MAX_SURFACE_LIST_PAGES;
-use crate::fetch::MAX_SURFACE_LIST_PAGE_OBJECTS;
-use crate::fetch::WORKER_MAX_SURFACE_LIST_PAGES;
 use crate::fetch::WORKER_MAX_SURFACE_LIST_PAGE_OBJECTS;
+use crate::fetch::WORKER_MAX_SURFACE_LIST_PAGES;
 use crate::surface_write::SurfaceWrite;
 use crate::surface_write::SurfaceWriteProvider;
 use aos_hub_db::db::Database;
+use aos_hub_db::db::MAX_PLACEMENT_SCAN_PRESENCE_BATCH;
 use aos_hub_db::db::PlacementScanPresence;
 use aos_hub_db::db::ReusablePlacementEvidence;
 use aos_hub_db::db::SurfaceObjectRecord;
 use aos_hub_db::db::SurfacePlacementRecord;
 use aos_hub_db::db::SurfaceTarget;
 use aos_hub_db::db::TopologyOperationRecord;
-use aos_hub_db::db::MAX_PLACEMENT_SCAN_PRESENCE_BATCH;
 use aos_hub_model::clock;
 use aos_hub_model::storage::PartTag;
 
@@ -522,7 +522,11 @@ impl PlacementScanController {
             return Ok(None);
         };
         let now = clock::now_unix_secs();
-        let ticket_id = format!("repl-{}", uuid::Uuid::new_v4().simple());
+        let ticket_id = format!(
+            "{}{}",
+            aos_hub_db::db::CACHE_REPLICATION_WRITE_TICKET_PREFIX,
+            uuid::Uuid::new_v4().simple()
+        );
         let quota_delta_bytes = if org_id.is_some() { declared_size } else { 0 };
         self.db
             .begin_cache_replication_write_ticket(
@@ -1212,8 +1216,8 @@ fn reusable_listing_presence(
 mod tests {
     use base64::Engine as _;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::fetch::SurfaceFetch;
@@ -1875,9 +1879,11 @@ mod tests {
             .due_surface_placement_scan_only_operations(clock::now_unix_secs(), 10)
             .await
             .unwrap();
-        assert!(read_only_due
-            .iter()
-            .all(|candidate| candidate.operation_id != operation.operation_id));
+        assert!(
+            read_only_due
+                .iter()
+                .all(|candidate| candidate.operation_id != operation.operation_id)
+        );
         let provider = CopySurfaceProvider::default();
         provider
             .objects
@@ -1898,8 +1904,7 @@ mod tests {
             .unwrap();
         assert_eq!(operation.state, "succeeded", "{:?}", operation.error);
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&operation.detail_json).unwrap()["copy"]
-                ["copiedObjects"],
+            serde_json::from_str::<serde_json::Value>(&operation.detail_json).unwrap()["copy"]["copiedObjects"],
             1
         );
         let destination = db.surface_placement(destination.id).await.unwrap().unwrap();
@@ -2170,11 +2175,12 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(db
-            .due_surface_placement_scan_operations(heartbeat_at + 599, 1)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            db.due_surface_placement_scan_operations(heartbeat_at + 599, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             db.due_surface_placement_scan_operations(heartbeat_at + 600, 1)
                 .await
@@ -2182,8 +2188,8 @@ mod tests {
                 .len(),
             1
         );
-        assert!(db
-            .heartbeat_surface_placement_scan_operation(
+        assert!(
+            db.heartbeat_surface_placement_scan_operation(
                 &claimed.operation_id,
                 claimed.resource_version,
                 "wrong-scan-claim",
@@ -2191,7 +2197,8 @@ mod tests {
                 600,
             )
             .await
-            .is_err());
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2266,8 +2273,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(db
-            .finish_surface_placement_scan(
+        assert!(
+            db.finish_surface_placement_scan(
                 placement.id,
                 placement.resource_version,
                 scanning.observation_version.unwrap(),
@@ -2278,7 +2285,8 @@ mod tests {
                 "complete",
             )
             .await
-            .is_err());
+            .is_err()
+        );
         let placement = db.surface_placement(placement.id).await.unwrap().unwrap();
         assert_eq!(placement.state, "syncing");
         assert_eq!(placement.completeness, "unknown");
@@ -2305,8 +2313,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(db
-            .finish_surface_placement_scan(
+        assert!(
+            db.finish_surface_placement_scan(
                 placement.id,
                 placement.resource_version,
                 scanning.observation_version.unwrap(),
@@ -2317,7 +2325,8 @@ mod tests {
                 "complete",
             )
             .await
-            .is_err());
+            .is_err()
+        );
         let placement = db.surface_placement(placement.id).await.unwrap().unwrap();
         assert_eq!(placement.state, "syncing");
         db.finish_surface_placement_scan(
@@ -2371,13 +2380,14 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(db
-            .tombstone_surface_object(object.id, object.resource_version, clock::now_unix_secs())
-            .await
-            .unwrap());
+        assert!(
+            db.tombstone_surface_object(object.id, object.resource_version, clock::now_unix_secs())
+                .await
+                .unwrap()
+        );
 
-        assert!(db
-            .record_surface_placement_scan_presences(
+        assert!(
+            db.record_surface_placement_scan_presences(
                 placement.id,
                 placement.resource_version,
                 scanning.observation_version.unwrap(),
@@ -2398,7 +2408,8 @@ mod tests {
                 clock::now_unix_secs(),
             )
             .await
-            .is_err());
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2450,14 +2461,15 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(db
-            .tombstone_surface_object(
+        assert!(
+            db.tombstone_surface_object(
                 superseded.id,
                 superseded.resource_version,
                 clock::now_unix_secs(),
             )
             .await
-            .unwrap());
+            .unwrap()
+        );
 
         let presences = vec![
             (
@@ -2483,8 +2495,8 @@ mod tests {
                 },
             ),
         ];
-        assert!(db
-            .record_surface_placement_scan_presences(
+        assert!(
+            db.record_surface_placement_scan_presences(
                 placement.id,
                 placement.resource_version,
                 scanning.observation_version.unwrap(),
@@ -2495,12 +2507,14 @@ mod tests {
                 clock::now_unix_secs(),
             )
             .await
-            .is_err());
-        assert!(db
-            .reusable_placement_scan_evidence(placement.id)
-            .await
-            .unwrap()
-            .is_empty());
+            .is_err()
+        );
+        assert!(
+            db.reusable_placement_scan_evidence(placement.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -2880,10 +2894,11 @@ mod tests {
             .unwrap()
             .pop()
             .unwrap();
-        assert!(db
-            .tombstone_surface_object(object.id, object.resource_version, clock::now_unix_secs())
-            .await
-            .unwrap());
+        assert!(
+            db.tombstone_surface_object(object.id, object.resource_version, clock::now_unix_secs())
+                .await
+                .unwrap()
+        );
         let calls = provider.calls.clone();
         let controller =
             PlacementScanController::new(db, Arc::new(storage)).with_writes(Arc::new(provider));
@@ -2930,10 +2945,12 @@ mod tests {
                 .unwrap();
 
             if drift {
-                assert!(result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("during final inventory"));
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("during final inventory")
+                );
                 assert_ne!(current.state, "succeeded");
             } else {
                 result.unwrap();

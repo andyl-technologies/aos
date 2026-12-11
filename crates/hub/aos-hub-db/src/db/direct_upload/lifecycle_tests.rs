@@ -381,6 +381,8 @@ async fn placement_and_binding_deletion_blocked_while_active_then_succeed_after_
             10,
             None,
             None,
+            None,
+            &[],
         )
         .await
         .unwrap();

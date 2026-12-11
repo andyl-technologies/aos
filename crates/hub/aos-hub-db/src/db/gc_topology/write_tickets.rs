@@ -1,5 +1,7 @@
 //! Cache write-ticket admission, multipart part tracking, recovery, and completion.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result, bail};
 
 use crate::backend::{CheckedStatement, Statement};
@@ -11,16 +13,36 @@ use super::types::{
     quota_reservation_statements, validate_stable_key,
 };
 
+/// Reserved ticket-ID prefix identifying internal placement-replication writes.
+///
+/// Client upload endpoints must reject tickets carrying this prefix so no
+/// client capability can write arbitrary bytes under a replication copy fence.
+pub const CACHE_REPLICATION_WRITE_TICKET_PREFIX: &str = "repl:";
+
+/// Returns whether `ticket_id` belongs to an internal placement-replication
+/// write ticket rather than a client upload ticket.
+#[must_use]
+pub fn is_replication_cache_write_ticket_id(ticket_id: &str) -> bool {
+    ticket_id.starts_with(CACHE_REPLICATION_WRITE_TICKET_PREFIX)
+}
+
 impl Database {
     /// Creates one durable cache-write fence pinned to reconciled physical identity.
     ///
-    /// An in-progress inventory does not block admission. Its atomic publish
-    /// rejects active tickets, while a completed write advances the cache epoch.
+    /// An in-progress inventory does not block admission. Admitting a ticket
+    /// advances `cache_gc_state.epoch` atomically so any GC plan captured
+    /// before this writer began is invalidated. When `nar_object_key` or
+    /// `referenced_narinfo_keys` are supplied for a `.narinfo` upload, each
+    /// required dependency key (excluding self-references) must already be
+    /// stored on the target placement and must not have an active deletion job
+    /// or in-flight deletion attempt.
     ///
     /// # Errors
     ///
-    /// Returns an error for stale authority, invalid identity, another active
-    /// cache write, an unvalidated credential, or database failure.
+    /// Returns an error for stale authority, invalid identity, a reserved
+    /// replication ticket ID, missing or deleting `.narinfo` dependencies,
+    /// another active cache write, an unvalidated credential, or database
+    /// failure.
     #[allow(clippy::too_many_arguments)]
     pub async fn begin_cache_write_ticket(
         &self,
@@ -40,8 +62,13 @@ impl Database {
         now: i64,
         prior_object: Option<&WriteObjectIdentity>,
         intended_object_hash: Option<&str>,
+        nar_object_key: Option<&str>,
+        referenced_narinfo_keys: &[String],
     ) -> Result<CacheWriteTicketRecord> {
         validate_stable_key(ticket_id, "cache write ticket id")?;
+        if is_replication_cache_write_ticket_id(ticket_id) {
+            bail!("client cache write ticket cannot use the reserved replication prefix");
+        }
         if prior_object.is_some() || intended_object_hash.is_some() {
             bail!("observing cache ticket cannot carry baseline identity");
         }
@@ -60,14 +87,25 @@ impl Database {
         {
             bail!("cache write ticket input is invalid");
         }
-        let statements = vec![
-            CheckedStatement::exact(
-                "UPDATE cache_gc_state SET epoch = epoch WHERE cache_id = ?1",
-                vals![cache_id],
-                1,
-            ),
-            Statement::new(
-                "INSERT INTO cache_write_tickets
+
+        let mut required_keys = BTreeSet::<&str>::new();
+        if let Some(nar_key) = nar_object_key {
+            if nar_key.is_empty() {
+                bail!("cache write ticket NAR dependency key is empty");
+            }
+            required_keys.insert(nar_key);
+        }
+        for ref_key in referenced_narinfo_keys {
+            if ref_key.is_empty() {
+                bail!("cache write ticket referenced narinfo key is empty");
+            }
+            if ref_key.as_str() != object_key {
+                required_keys.insert(ref_key.as_str());
+            }
+        }
+
+        let mut insert_sql = String::from(
+            "INSERT INTO cache_write_tickets
                  (ticket_id, cache_id, object_key, declared_size, upload_kind, placement_id,
                   prior_object_size, prior_object_hash, prior_object_etag, intended_object_hash,
                   placement_resource_version, placement_write_spec_version,
@@ -112,34 +150,167 @@ impl Database {
                        ON object.id = job.surface_object_id
                       AND object.cache_id = job.cache_id
                      WHERE job.cache_id = ?2 AND job.active_slot = 1
-                       AND object.object_key = ?4)",
-                vals![
-                    ticket_id,
-                    cache_id,
-                    placement_id,
-                    object_key,
-                    upload_kind,
-                    quota_org_id,
-                    quota_delta_bytes,
-                    quota_delta_objects,
-                    expires_at,
-                    now,
-                    declared_size,
-                    prior_object.map(|identity| identity.size),
-                    prior_object.map(|identity| identity.sha256.as_str()),
-                    prior_object.and_then(|identity| identity.strong_etag.as_deref()),
-                    intended_object_hash,
-                    expected_placement_resource_version,
-                    expected_binding_write_revision,
-                    expected_write_credential_generation
-                ],
-            )
-            .expecting(1),
+                       AND object.object_key = ?4)
+                   AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts receipt
+                     WHERE receipt.cache_id = ?2
+                       AND receipt.object_key = ?4
+                       AND receipt.state IN ('requested', 'responded'))",
+        );
+        let mut insert_values = vals![
+            ticket_id,
+            cache_id,
+            placement_id,
+            object_key,
+            upload_kind,
+            quota_org_id,
+            quota_delta_bytes,
+            quota_delta_objects,
+            expires_at,
+            now,
+            declared_size,
+            prior_object.map(|identity| identity.size),
+            prior_object.map(|identity| identity.sha256.as_str()),
+            prior_object.and_then(|identity| identity.strong_etag.as_deref()),
+            intended_object_hash,
+            expected_placement_resource_version,
+            expected_binding_write_revision,
+            expected_write_credential_generation
+        ];
+        for (offset, dep_key) in required_keys.into_iter().enumerate() {
+            let param = 19 + offset;
+            insert_sql.push_str(&format!(
+                " AND (
+                     EXISTS (SELECT 1 FROM object_placements presence
+                       JOIN surface_objects dep_object
+                         ON dep_object.id = presence.surface_object_id
+                        AND dep_object.cache_id = presence.cache_id
+                       WHERE presence.cache_id = ?2
+                         AND presence.placement_id = ?3
+                         AND dep_object.object_key = ?{param}
+                         AND presence.state = 'present')
+                     OR EXISTS (SELECT 1 FROM cache_write_tickets completed_ticket
+                       WHERE completed_ticket.cache_id = ?2
+                         AND completed_ticket.placement_id = ?3
+                         AND completed_ticket.object_key = ?{param}
+                         AND ((completed_ticket.state = 'completed'
+                               AND completed_ticket.covered_inventory_generation IS NULL)
+                           OR (completed_ticket.upload_kind = 'presigned'
+                               AND completed_ticket.state = 'active'
+                               AND completed_ticket.direct_upload_acknowledged_at IS NOT NULL)))
+                   )
+                   AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs dep_job
+                     JOIN surface_objects dep_object
+                       ON dep_object.id = dep_job.surface_object_id
+                      AND dep_object.cache_id = dep_job.cache_id
+                     WHERE dep_job.cache_id = ?2 AND dep_job.active_slot = 1
+                       AND dep_object.object_key = ?{param})
+                   AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts dep_receipt
+                     WHERE dep_receipt.cache_id = ?2
+                       AND dep_receipt.object_key = ?{param}
+                       AND dep_receipt.state IN ('requested', 'responded'))"
+            ));
+            insert_values.push(crate::value::Value::Text(dep_key.to_string()));
+        }
+
+        let statements = vec![
+            CheckedStatement::exact(
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1,
+                     epoch_owner_token = ?2,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = ?1",
+                vals![cache_id, ticket_id],
+                1,
+            ),
+            Statement::new(insert_sql, insert_values).expecting(1),
         ];
         self.backend.checked_batch(&statements).await?;
         self.cache_write_ticket(ticket_id)
             .await?
             .context("created cache write ticket disappeared")
+    }
+
+    /// Verifies that a `.narinfo` upload's declared NAR archive and referenced
+    /// store-path `.narinfo` keys are already stored on `placement_id` and are
+    /// not actively deleting.
+    ///
+    /// Used on pre-admitted upload paths whose write ticket was minted before
+    /// the `.narinfo` body arrived.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any declared dependency key is absent, only
+    /// uncompleted-ticketed, has an active deletion job, has an in-flight
+    /// deletion receipt, or on database failure.
+    pub async fn assert_cache_narinfo_dependencies_present(
+        &self,
+        cache_id: i64,
+        placement_id: i64,
+        object_key: &str,
+        nar_object_key: Option<&str>,
+        referenced_narinfo_keys: &[String],
+    ) -> Result<()> {
+        let mut required_keys = BTreeSet::<&str>::new();
+        if let Some(nar_key) = nar_object_key {
+            if nar_key.is_empty() {
+                bail!("cache narinfo NAR dependency key is empty");
+            }
+            required_keys.insert(nar_key);
+        }
+        for ref_key in referenced_narinfo_keys {
+            if ref_key.is_empty() {
+                bail!("cache narinfo referenced dependency key is empty");
+            }
+            if ref_key.as_str() != object_key {
+                required_keys.insert(ref_key.as_str());
+            }
+        }
+        for dep_key in required_keys {
+            let satisfied = self
+                .backend
+                .query_opt(
+                    "SELECT 1 FROM cache_gc_state state
+                     WHERE state.cache_id = ?1
+                       AND (
+                         EXISTS (SELECT 1 FROM object_placements presence
+                           JOIN surface_objects dep_object
+                             ON dep_object.id = presence.surface_object_id
+                            AND dep_object.cache_id = presence.cache_id
+                           WHERE presence.cache_id = ?1
+                             AND presence.placement_id = ?2
+                             AND dep_object.object_key = ?3
+                             AND presence.state = 'present')
+                         OR EXISTS (SELECT 1 FROM cache_write_tickets completed_ticket
+                           WHERE completed_ticket.cache_id = ?1
+                             AND completed_ticket.placement_id = ?2
+                             AND completed_ticket.object_key = ?3
+                             AND ((completed_ticket.state = 'completed'
+                                   AND completed_ticket.covered_inventory_generation IS NULL)
+                               OR (completed_ticket.upload_kind = 'presigned'
+                                   AND completed_ticket.state = 'active'
+                                   AND completed_ticket.direct_upload_acknowledged_at IS NOT NULL)))
+                       )
+                       AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs dep_job
+                         JOIN surface_objects dep_object
+                           ON dep_object.id = dep_job.surface_object_id
+                          AND dep_object.cache_id = dep_job.cache_id
+                         WHERE dep_job.cache_id = ?1 AND dep_job.active_slot = 1
+                           AND dep_object.object_key = ?3)
+                       AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts dep_receipt
+                         WHERE dep_receipt.cache_id = ?1
+                           AND dep_receipt.object_key = ?3
+                           AND dep_receipt.state IN ('requested', 'responded'))",
+                    &vals![cache_id, placement_id, dep_key],
+                )
+                .await?
+                .is_some();
+            if !satisfied {
+                bail!(
+                    "narinfo dependency '{dep_key}' is missing or actively deleting on placement {placement_id}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Activates an observing cache-write fence after capturing its baseline.
@@ -251,18 +422,34 @@ impl Database {
             )
             .expecting(1),
         );
+        statements.push(
+            Statement::new(
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1,
+                     epoch_owner_token = ?1,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = (SELECT cache_id FROM cache_write_tickets
+                   WHERE ticket_id = ?1 AND state = 'active'
+                     AND resource_version = ?2 + 1)",
+                vals![ticket_id, expected_version],
+            )
+            .expecting(1),
+        );
         Ok(statements)
     }
 
     /// Creates a durable direct-origin PUT fence with exact write and presign pins.
     ///
     /// Inventory publication rejects an active ticket, so a scan can be
-    /// discarded without delaying a client upload.
+    /// discarded without delaying a client upload. Admitting a ticket advances
+    /// `cache_gc_state.epoch` atomically so any GC plan captured beforehand is
+    /// invalidated.
     ///
     /// # Errors
     ///
     /// Returns an error for stale authority, an invalid presign credential,
-    /// deletion overlap, another same-key write, or database failure.
+    /// a reserved replication ticket ID, deletion overlap, another same-key
+    /// write, or database failure.
     #[allow(clippy::too_many_arguments)]
     pub async fn begin_presigned_cache_write_ticket(
         &self,
@@ -283,6 +470,9 @@ impl Database {
         intended_object_hash: Option<&str>,
     ) -> Result<CacheWriteTicketRecord> {
         validate_stable_key(ticket_id, "cache write ticket id")?;
+        if is_replication_cache_write_ticket_id(ticket_id) {
+            bail!("presigned cache write ticket cannot use the reserved replication prefix");
+        }
         if prior_object.is_some() || intended_object_hash.is_some() {
             bail!("observing presigned ticket cannot carry baseline identity");
         }
@@ -302,8 +492,12 @@ impl Database {
         }
         let statements = vec![
             CheckedStatement::exact(
-                "UPDATE cache_gc_state SET epoch = epoch WHERE cache_id = ?1",
-                vals![cache_id],
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1,
+                     epoch_owner_token = ?2,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = ?1",
+                vals![cache_id, ticket_id],
                 1,
             ),
             Statement::new(
@@ -360,7 +554,11 @@ impl Database {
                  JOIN surface_objects object ON object.id = job.surface_object_id
                    AND object.cache_id = job.cache_id
                  WHERE job.cache_id = ?2 AND job.active_slot = 1
-                   AND object.object_key = ?4)",
+                   AND object.object_key = ?4)
+               AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts receipt
+                 WHERE receipt.cache_id = ?2
+                   AND receipt.object_key = ?4
+                   AND receipt.state IN ('requested', 'responded'))",
                 vals![
                     ticket_id,
                     cache_id,
@@ -483,6 +681,7 @@ impl Database {
                   AND credential.generation = ticket.write_credential_generation
                  JOIN cache_gc_state cache_state ON cache_state.cache_id = ticket.cache_id
                  WHERE ticket.cache_id = ?1 AND ticket.object_key = ?2
+                   AND ticket.ticket_id NOT LIKE 'repl:%'
                    AND ticket.declared_size = ?3 AND ticket.upload_kind = ?4
                    AND ticket.state = ?5 AND ticket.active_cache_slot = 1
                    AND ticket.expires_at > ?6
@@ -1321,6 +1520,9 @@ impl Database {
         now: i64,
         allow_completing_multipart: bool,
     ) -> Result<CacheWriteTicketRecord> {
+        if is_replication_cache_write_ticket_id(ticket_id) {
+            bail!("replication write ticket cannot be used for client uploads");
+        }
         let row = self
             .backend
             .query_opt(
@@ -1601,6 +1803,17 @@ impl Database {
                 vals![ticket_id, expected_version, state, now],
             )
             .expecting(1),
+            Statement::new(
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1,
+                     epoch_owner_token = ?1,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = (SELECT cache_id FROM cache_write_tickets
+                   WHERE ticket_id = ?1 AND state = ?3
+                     AND resource_version = ?2 + 1)",
+                vals![ticket_id, expected_version, state],
+            )
+            .expecting(1),
         ])
     }
 
@@ -1645,6 +1858,17 @@ impl Database {
                    AND state IN ('observing', 'active', 'completing')
                    AND active_cache_slot = 1",
                 vals![ticket_id, expected_version, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1,
+                     epoch_owner_token = ?1,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = (SELECT cache_id FROM cache_write_tickets
+                   WHERE ticket_id = ?1 AND state = 'aborted'
+                     AND resource_version = ?2 + 1)",
+                vals![ticket_id, expected_version],
             )
             .expecting(1),
         ]
@@ -1717,6 +1941,11 @@ impl Database {
         now: i64,
     ) -> Result<CacheWriteTicketRecord> {
         validate_stable_key(ticket_id, "cache replication write ticket id")?;
+        if !is_replication_cache_write_ticket_id(ticket_id) {
+            bail!(
+                "cache replication write ticket id must use the '{CACHE_REPLICATION_WRITE_TICKET_PREFIX}' prefix"
+            );
+        }
         if cache_id <= 0
             || placement_id <= 0
             || expected_placement_resource_version <= 0
@@ -1824,8 +2053,12 @@ impl Database {
             now,
         );
         statements.push(CheckedStatement::exact(
-            "UPDATE cache_gc_state SET epoch = epoch WHERE cache_id = ?1",
-            vals![cache_id],
+            "UPDATE cache_gc_state
+             SET epoch = epoch + 1,
+                 epoch_owner_token = ?2,
+                 resource_version = resource_version + 1
+             WHERE cache_id = ?1",
+            vals![cache_id, ticket_id],
             1,
         ));
         statements.push(
@@ -1873,7 +2106,11 @@ impl Database {
                        ON object.id = job.surface_object_id
                       AND object.cache_id = job.cache_id
                      WHERE job.cache_id = ?2 AND job.active_slot = 1
-                       AND object.object_key = ?4)",
+                       AND object.object_key = ?4)
+                   AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts receipt
+                     WHERE receipt.cache_id = ?2
+                       AND receipt.object_key = ?4
+                       AND receipt.state IN ('requested', 'responded'))",
                 vals![
                     ticket_id,
                     cache_id,
@@ -1916,6 +2153,11 @@ impl Database {
         observed_size: i64,
         now: i64,
     ) -> Result<()> {
+        if !is_replication_cache_write_ticket_id(ticket_id) {
+            bail!(
+                "cache replication write ticket id must use the '{CACHE_REPLICATION_WRITE_TICKET_PREFIX}' prefix"
+            );
+        }
         if observed_size < 0 {
             bail!("replicated cache object size is negative");
         }

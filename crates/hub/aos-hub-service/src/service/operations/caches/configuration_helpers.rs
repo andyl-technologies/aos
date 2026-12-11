@@ -92,9 +92,9 @@ impl RpcService {
                 .org_is_active(org_id)
                 .await
                 .map_err(RpcError::internal)?
-            {
-                return Err(RpcError::not_found("cache"));
-            }
+        {
+            return Err(RpcError::not_found("cache"));
+        }
         if cache.visibility == "public" {
             aos_hub_db::hybrid_ingress::observation::record_existing_check(
                 "cache_public_read_policy",
@@ -127,9 +127,9 @@ impl RpcService {
                         .org_is_active(org_id)
                         .await
                         .map_err(RpcError::internal)?
-                    {
-                        return Err(RpcError::not_found("cache"));
-                    }
+                {
+                    return Err(RpcError::not_found("cache"));
+                }
                 if cache.visibility == "public" {
                     aos_hub_db::hybrid_ingress::observation::record_existing_check(
                         "cache_public_read_policy",
@@ -181,9 +181,9 @@ impl RpcService {
                         .org_is_active(org_id)
                         .await
                         .map_err(RpcError::internal)?
-                    {
-                        return Err(RpcError::not_found("cache"));
-                    }
+                {
+                    return Err(RpcError::not_found("cache"));
+                }
                 Ok(())
             }
         }
@@ -373,6 +373,8 @@ impl RpcService {
                 now,
                 None,
                 None,
+                None,
+                &[],
             )
             .await;
         match created {
@@ -526,19 +528,17 @@ impl RpcService {
         .await
         .map_err(RpcError::surface_read)?
         {
-            PlacementReadOutcome::Found(read) => {
-                Ok(Some(SurfaceObjectResponse {
-                    bytes: read.value,
-                    content_type: keymap::content_type(path),
-                    cache_control: if cache.visibility == "public" {
-                        keymap::cache_control(path)
-                    } else {
-                        "private, no-store"
-                    },
-                    vary: (cache.visibility != "public").then_some("Authorization, Cookie"),
-                    redirect: None,
-                }))
-            }
+            PlacementReadOutcome::Found(read) => Ok(Some(SurfaceObjectResponse {
+                bytes: read.value,
+                content_type: keymap::content_type(path),
+                cache_control: if cache.visibility == "public" {
+                    keymap::cache_control(path)
+                } else {
+                    "private, no-store"
+                },
+                vary: (cache.visibility != "public").then_some("Authorization, Cookie"),
+                redirect: None,
+            })),
             PlacementReadOutcome::NotFound => Ok(None),
         }
     }

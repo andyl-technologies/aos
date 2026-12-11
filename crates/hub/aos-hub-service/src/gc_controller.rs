@@ -57,6 +57,18 @@ impl CacheGcDeletionController {
             .db
             .reclaim_stale_cache_gc_deletion_jobs(now, limit)
             .await?;
+        let _ = self
+            .db
+            .abandon_blocked_cache_gc_dependents(now, limit)
+            .await?;
+        let _ = self
+            .db
+            .reap_stale_cache_retention_refreshes(
+                now.saturating_sub(aos_hub_db::db::CACHE_RETENTION_REFRESH_LEASE_TIMEOUT_SECS),
+                now,
+                limit,
+            )
+            .await?;
         let jobs = self
             .db
             .list_runnable_object_deletion_jobs(now, limit)
@@ -69,6 +81,12 @@ impl CacheGcDeletionController {
                 Ok(false) => stats.failed = stats.failed.saturating_add(1),
                 Err(_) => stats.contended = stats.contended.saturating_add(1),
             }
+        }
+        if stats.failed > 0 {
+            let _ = self
+                .db
+                .abandon_blocked_cache_gc_dependents(now, limit)
+                .await?;
         }
         Ok(stats)
     }
