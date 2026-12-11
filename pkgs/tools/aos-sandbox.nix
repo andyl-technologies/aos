@@ -1,18 +1,30 @@
-##! aos-sandbox — Local sandbox CLI, host daemon, confined PID 1, and helpers.
+##! aos-sandbox — Local sandbox CLI, host daemon, confined PID 1, ability handler, and helpers.
 {
   lib,
   stdenv,
   mkAosCargoPackage,
   aosWorkspaceVendor,
-  binutils,
+  aos-configuration-provider,
+  aos-host-policy,
+  aos-kernel-tunable-provider,
   bash,
+  binutils,
   cmake,
+  conntrack-tools,
   coreutils,
+  dnsmasq,
   gcc-libs,
   glibc,
   grep,
+  iproute2,
+  kmod,
+  nftables,
+  nix,
   remove-references-to,
+  service-management,
+  systemd,
   util-linux,
+  xfsprogs,
 }: let
   version = "0.1.0";
 
@@ -104,8 +116,34 @@ in
     cargoFlags = "-p aos-sandbox";
     cargoTestFlags = "-p aos-sandbox -p aos-sandbox-core";
     doCheck = true;
+    module = ./_aos-sandbox;
+    moduleDeps = [
+      service-management
+      systemd
+      kmod
+      aos-kernel-tunable-provider
+      aos-configuration-provider
+      nftables
+      aos-host-policy
+    ];
     buildDeps = [bash cmake coreutils util-linux];
-    runtimeDeps = [gcc-libs];
+    # Include `initBinary` and all runtime helper tools so pure package-module
+    # evaluation can reference `dependencies.<name>` directly.
+    runtimeDeps = [
+      gcc-libs
+      initBinary
+      bash
+      coreutils
+      conntrack-tools
+      dnsmasq
+      iproute2
+      kmod
+      nftables
+      nix
+      systemd
+      util-linux
+      xfsprogs
+    ];
     postInstall = ''
       mkdir -p "$out/libexec/aos-sandbox"
       ln -s ${initBinary} "$out/libexec/aos-sandbox/aos-sbx-init"
@@ -114,6 +152,22 @@ in
         base="$(basename "$helper")"
         mv "$helper" "$out/libexec/aos-sandbox/$base"
       done
+
+      cat > "$out/libexec/aos-sandbox/aos-sbx-gateway" << 'EOF'
+      #!${bash}/bin/bash
+      set -eu
+      export PATH="${iproute2}/sbin:${iproute2}/bin:${kmod}/sbin:${kmod}/bin:${coreutils}/bin:/usr/bin:/bin"
+
+      gateway_ip="''${1:?aos-sbx-gateway requires a gateway IPv4 address}"
+      modprobe dummy || true
+      modprobe nf_conntrack_netlink || true
+      if ! ip link show aos-sbx0 >/dev/null 2>&1; then
+        ip link add aos-sbx0 type dummy
+      fi
+      ip addr replace "$gateway_ip/32" dev aos-sbx0
+      ip link set aos-sbx0 up
+      EOF
+      chmod 0755 "$out/libexec/aos-sandbox/aos-sbx-gateway"
     '';
     passthru = {
       inherit initBinary;
@@ -123,7 +177,7 @@ in
       entryPoint = "bin/aos-sandbox";
     };
     meta = {
-      description = "Local sandbox CLI, daemon, and privileged helpers for AOS";
+      description = "Local sandbox CLI, daemon, ability handler, and privileged helpers for AOS";
       homepage = "https://github.com/andyl/andyl-os";
       license = "Apache-2.0";
       mainProgram = "aos-sandbox";

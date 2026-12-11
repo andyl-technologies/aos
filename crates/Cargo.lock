@@ -1667,16 +1667,21 @@ dependencies = [
 name = "aos-sandbox"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "aos-activation",
+ "aos-core",
  "aos-sandbox-core",
  "aos-sbx-init",
  "base64 0.22.1",
  "blake3",
  "bytes",
  "ed25519-dalek",
+ "hex",
  "libc",
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "terrane-checkout",
  "terrane-core",
