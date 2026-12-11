@@ -5,9 +5,9 @@
 //! inputs, so changing them cannot create a second owner after a lost reply.
 
 use super::*;
-use crate::direct_upload::deterministic_business_operation_id;
 use crate::direct_upload::DirectActorKind;
 use crate::direct_upload::DirectActorSlot;
+use crate::direct_upload::deterministic_business_operation_id;
 use anyhow::ensure;
 use aos_oci_types::RepositoryName;
 
@@ -176,15 +176,21 @@ impl Database {
     }
 
     async fn validate_direct_oci_token(&self, input: &BeginDirectOciUpload) -> Result<()> {
+        let target_scope = self.registry_authorization_scope(input.registry_id).await?;
         let auth = self
-            .current_token_authority(&input.authorization_token_id)
+            .current_token_authority_for_target(&input.authorization_token_id, &target_scope)
             .await?
-            .context("direct OCI token is not current")?;
+            .context("direct OCI token is not current for target registry")?;
         ensure!(
             auth.owner.kind.as_str() == input.actor_kind()
                 && u64::try_from(auth.owner.id)? == input.actor.numeric_id.get()
                 && auth.owner_incarnation.as_ref() == Some(&input.actor.incarnation),
             "direct OCI token belongs to another owner incarnation"
+        );
+        ensure!(
+            auth.permissions
+                .contains(&aos_hub_model::domain::Permission::Publish),
+            "direct OCI token lacks live publish authority on target registry"
         );
         Ok(())
     }

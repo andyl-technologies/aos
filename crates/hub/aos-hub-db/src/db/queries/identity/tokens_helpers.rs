@@ -221,4 +221,56 @@ impl Database {
         }
         Ok(Some(auth))
     }
+
+    /// Loads live token authority filtered strictly against the owner's current
+    /// memberships at one exact `target_scope` (`IAM-3`).
+    ///
+    /// Unlike [`Self::live_token_auth_by_id`], which unions permissions across
+    /// the token's scope subtree for token-wide lifecycle checks (such as
+    /// refresh rotation), this evaluates `iam::allow` at `target_scope` alone
+    /// and verifies that `target_scope` lies within the token's bound scope.
+    pub(in crate::db) async fn live_token_auth_by_id_for_target(
+        &self,
+        id: &str,
+        target_scope: &str,
+        touch: bool,
+    ) -> Result<Option<TokenAuth>> {
+        let Some((mut auth, _token_context, rotated_at)) = self.live_token_stored_by_id(id).await?
+        else {
+            return Ok(None);
+        };
+        let Some(target_context) = self.authorization_context(target_scope).await? else {
+            return Ok(None);
+        };
+        if !target_context.is_covered_by(&auth.scope) {
+            return Ok(None);
+        }
+        let now = unix_now();
+        let grants = self.effective_scopes(auth.owner).await?;
+        auth.permissions.retain(|permission| {
+            aos_hub_model::domain::iam::allow(&grants, *permission, &target_context)
+        });
+        if auth.permissions.is_empty() {
+            return Ok(None);
+        }
+        if touch
+            && let Err(e) = self
+                .backend
+                .execute(
+                    "UPDATE tokens SET last_used_at = ?2 WHERE id = ?1",
+                    &vals![id, now],
+                )
+                .await
+        {
+            tracing::warn!(error = %e, token_id = %id, "failed to stamp token last_used_at");
+        }
+        let latest = unix_now();
+        if auth.expires_at.is_some_and(|expiry| latest >= expiry)
+            || rotated_at
+                .is_some_and(|rotated| latest.saturating_sub(rotated) >= ROTATION_GRACE_SECS)
+        {
+            return Ok(None);
+        }
+        Ok(Some(auth))
+    }
 }

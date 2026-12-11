@@ -9,7 +9,7 @@ use aos_registry_format::support::SupportPolicy;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    pb, Claims, Oid, Permission, RegistryRecord, RpcError, RpcService, Sha256, SurfaceTarget,
+    Claims, Oid, Permission, RegistryRecord, RpcError, RpcService, Sha256, SurfaceTarget, pb,
 };
 use sha2::Digest;
 
@@ -34,6 +34,28 @@ struct MetadataPlan {
     slug: String,
     base_commit: String,
     contents: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    desired_digest: Option<String>,
+}
+
+fn metadata_request_digest(
+    desired: Option<&pb::RegistryMetadata>,
+    update_mask: &[String],
+) -> Result<String, RpcError> {
+    let payload = serde_json::to_vec(&(
+        desired.map(|m| {
+            (
+                m.name.as_str(),
+                m.description.as_str(),
+                m.readme.as_str(),
+                m.default_release.as_str(),
+                m.support_toml.as_str(),
+            )
+        }),
+        update_mask,
+    ))
+    .map_err(RpcError::internal)?;
+    Ok(hex::encode(Sha256::digest(payload)))
 }
 
 impl RpcService {
@@ -68,8 +90,37 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanUpdateRegistryMetadataRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        let desired_digest = metadata_request_digest(req.desired.as_ref(), &req.update_mask)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<MetadataPlan>(
+                &claims,
+                PLAN_KIND,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.slug == req.slug
+                && existing.base_commit == req.expected_resource_version
+                && existing
+                    .desired_digest
+                    .as_deref()
+                    .is_none_or(|digest| digest == desired_digest)
+            {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let registry = self.registry_or_not_found(&req.slug).await?;
-        let claims = self.authorize_metadata_edit(auth, &registry).await?;
+        self.require_permission(
+            &claims,
+            Permission::RegistryConfigure,
+            &self.registry_scope(&registry).await?,
+        )
+        .await?;
         let base = self.head_commit(&registry).await?;
         require_base(&req.expected_resource_version, base)?;
 
@@ -85,6 +136,7 @@ impl RpcService {
             slug: registry.slug.clone(),
             base_commit: base.to_hex(),
             contents,
+            desired_digest: Some(desired_digest),
         };
         let confirmation_hash = hex::encode(Sha256::digest(
             serde_json::to_vec(&input).map_err(RpcError::internal)?,
@@ -128,14 +180,6 @@ impl RpcService {
             return Ok(response);
         }
 
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, MetadataPlan) = self
             .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
@@ -146,6 +190,28 @@ impl RpcService {
                 "registry identity changed after planning".to_string(),
             ));
         }
+        let response = pb::RegistryMetadataChangeResponse {
+            change_id: plan.plan_id.clone(),
+            merge_command: crate::git::merge_command(
+                &format!(
+                    "{}/{}",
+                    self.external_url.trim_end_matches('/'),
+                    registry.slug
+                ),
+                &crate::config::ChangeId(plan.plan_id.clone()),
+            ),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            super::clock::now_unix_secs(),
+            &registry.scope_key,
+            Permission::RegistryConfigure,
+        )?;
 
         // A retry after the draft was recorded returns that same change. It must
         // not create a second draft or require the indexed branch to stand still.
@@ -160,6 +226,10 @@ impl RpcService {
                     "plan id collides with another changeset".to_string(),
                 ));
             }
+            self.db
+                .commit_topology_plan_only(&commit, None)
+                .await
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         } else {
             let base = self.head_commit(&registry).await?;
             require_base(&input.base_commit, base)?;
@@ -182,7 +252,7 @@ impl RpcService {
                 .await
                 .map_err(RpcError::internal)?;
 
-            crate::gitwrite::propose_config_change_at_base(
+            crate::gitwrite::propose_config_change_at_base_with_plan(
                 &self.db,
                 sealer.as_ref(),
                 &fetch,
@@ -200,24 +270,12 @@ impl RpcService {
                     title: Some("Update registry metadata".to_string()),
                     body: None,
                 },
+                Some(&commit),
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         }
 
-        let response = pb::RegistryMetadataChangeResponse {
-            change_id: plan.plan_id.clone(),
-            merge_command: crate::git::merge_command(
-                &format!(
-                    "{}/{}",
-                    self.external_url.trim_end_matches('/'),
-                    registry.slug
-                ),
-                &crate::config::ChangeId(plan.plan_id.clone()),
-            ),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 

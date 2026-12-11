@@ -98,6 +98,35 @@ pub struct AuditRow {
     pub created_at: i64,
 }
 
+/// Input for appending one `audit_log` row inside a committing SQL
+/// `checked_batch` (`CTL-13`).
+///
+/// Construct with [`Database::audit_log_statement`] so domain mutations and
+/// their audit records commit atomically in one transaction.
+#[derive(Debug, Clone, Copy)]
+pub struct NewAuditLogEntry<'a> {
+    /// Actor kind: `user`, `service_account`, `key`, or `system`.
+    pub actor_kind: &'a str,
+    /// Principal database row id, when applicable.
+    pub actor_id: Option<i64>,
+    /// Human-readable actor label (sanitized against C0 controls).
+    pub actor_label: &'a str,
+    /// Mutating action verb.
+    pub action: &'a str,
+    /// Target authorization scope key or subject label (sanitized).
+    pub scope: &'a str,
+    /// Optional change-set or plan join key.
+    pub change_id: Option<&'a str>,
+    /// Optional resulting git commit hash for surface-touching mutations.
+    pub result_commit: Option<&'a str>,
+    /// Optional resulting git tag hash for surface-touching mutations.
+    pub result_tag: Option<&'a str>,
+    /// Optional free-form detail (sanitized against C0 controls).
+    pub detail: Option<&'a str>,
+    /// Unix timestamp in seconds for `created_at`.
+    pub created_at: i64,
+}
+
 /// One configuration change-set summary row (system-of-record).
 #[derive(Debug, Clone)]
 pub struct ChangesetRow {

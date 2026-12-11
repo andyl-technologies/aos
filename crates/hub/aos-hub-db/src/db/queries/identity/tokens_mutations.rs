@@ -256,6 +256,76 @@ impl Database {
         guard_versions: &[(String, i64)],
         minter: Option<(aos_hub_model::domain::Principal, &str)>,
     ) -> Result<(String, String)> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (secret, hash) = aos_hub_model::auth::token::generate_token();
+        self.create_token_fenced_inner(
+            &id,
+            &hash,
+            owner,
+            scope,
+            permissions,
+            comment,
+            expires_at,
+            guard_versions,
+            minter,
+            None,
+        )
+        .await?;
+        Ok((id, secret))
+    }
+
+    /// Atomically mints a fenced access token with caller-allocated `token_id`
+    /// and commits its `topology_plans` row in one checked SQL batch (`CTL-2`,
+    /// `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid scope, insufficient owner grants, changed
+    /// `owner_guard_version` or minter incarnation, exhausted per-org
+    /// `max_tokens` quota, plan commit predicate failure, or database error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_token_fenced_with_plan(
+        &self,
+        token_id: &str,
+        secret_hash: &str,
+        owner: aos_hub_model::domain::Principal,
+        scope: &str,
+        permissions: &[aos_hub_model::domain::Permission],
+        comment: Option<&str>,
+        expires_at: Option<i64>,
+        guard_versions: &[(String, i64)],
+        minter: Option<(aos_hub_model::domain::Principal, &str)>,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        self.create_token_fenced_inner(
+            token_id,
+            secret_hash,
+            owner,
+            scope,
+            permissions,
+            comment,
+            expires_at,
+            guard_versions,
+            minter,
+            Some(commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_token_fenced_inner(
+        &self,
+        id: &str,
+        hash: &str,
+        owner: aos_hub_model::domain::Principal,
+        scope: &str,
+        permissions: &[aos_hub_model::domain::Permission],
+        comment: Option<&str>,
+        expires_at: Option<i64>,
+        guard_versions: &[(String, i64)],
+        minter: Option<(aos_hub_model::domain::Principal, &str)>,
+        commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<()> {
         if !aos_hub_model::domain::Scope::is_canonical(scope) {
             bail!("invalid stable authorization scope");
         }
@@ -300,11 +370,9 @@ impl Database {
         {
             bail!("token permissions exceed the owner's current grants");
         }
-        let (secret, hash) = aos_hub_model::auth::token::generate_token();
-        let id = uuid::Uuid::new_v4().to_string();
         let perms_json = serde_json::to_string(&permission_names(permissions))?;
         let canonical_scope = aos_hub_model::domain::Scope::parse(scope);
-        let now = unix_now();
+        let now = commit.map_or_else(unix_now, |c| c.applied_at);
         let quota_org_ids = self
             .token_quota_org_ids(owner, canonical_scope.as_str())
             .await?;
@@ -395,7 +463,10 @@ impl Database {
             ));
         }
 
-        let mut statements = Vec::with_capacity(quota_org_ids.len() + 1);
+        let mut statements = Vec::with_capacity(quota_org_ids.len() + 2);
+        if let Some(commit) = commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         for org_id in &quota_org_ids {
             statements.push(CheckedStatement::row_lock(
                 "orgs",
@@ -418,7 +489,7 @@ impl Database {
             }
             return Err(error).context("token scope or owner grants changed before token creation");
         }
-        Ok((id, secret))
+        Ok(())
     }
 
     /// Validate a token secret, returning its [`TokenAuth`] when live.
@@ -462,6 +533,50 @@ impl Database {
         self.live_token_auth_by_id(token_id, false).await
     }
 
+    /// Validates an API token secret and filters its live authority against one
+    /// exact `target_scope` (`IAM-3`).
+    ///
+    /// Returns `Ok(None)` when the secret is invalid, expired, revoked, out of
+    /// scope for `target_scope`, or the owner holds no overlapping live
+    /// permissions at `target_scope`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or a malformed stored row.
+    pub async fn validate_token_for_target(
+        &self,
+        secret: &str,
+        target_scope: &str,
+    ) -> Result<Option<TokenAuth>> {
+        let hash = aos_hub_model::auth::token::sha256_hex(secret);
+        let row = self
+            .backend
+            .query_opt("SELECT id FROM tokens WHERE hash = ?1", &vals![hash])
+            .await
+            .context("loading token by hash")?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let id: String = row.get(0)?;
+        self.live_token_auth_by_id_for_target(&id, target_scope, true)
+            .await
+    }
+
+    /// Revalidates a previously resolved token id against one exact
+    /// `target_scope` without mutating `last_used_at` (`IAM-3`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or a malformed stored row.
+    pub async fn revalidate_token_for_target(
+        &self,
+        token_id: &str,
+        target_scope: &str,
+    ) -> Result<Option<TokenAuth>> {
+        self.live_token_auth_by_id_for_target(token_id, target_scope, false)
+            .await
+    }
+
     /// Revoke a token by id, stamping `revoked_at = now` on the token and any
     /// active refresh-token families backed by it in one atomic batch.
     ///
@@ -494,6 +609,46 @@ impl Database {
             ])
             .await?;
         Ok(())
+    }
+
+    /// Atomically revokes an active access token (and its refresh families and
+    /// uncollected device grants) and commits its `topology_plans` row in one
+    /// checked SQL batch (`CTL-2`, `CTL-5`, `IAM-33`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the plan commit predicates fail, the token is no
+    /// longer active, or on database failure.
+    pub async fn revoke_token_with_plan(
+        &self,
+        token_id: &str,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        let now = commit.applied_at;
+        self.backend
+            .checked_batch(&[
+                Self::atomic_commit_topology_plan_statement(commit)?,
+                Statement::new(
+                    "UPDATE tokens SET revoked_at = ?2
+                      WHERE id = ?1 AND revoked_at IS NULL AND rotated_at IS NULL
+                        AND (expires_at IS NULL OR expires_at > ?2)",
+                    vals![token_id, now],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE refresh_token_families SET revoked_at = ?2
+                      WHERE token_id = ?1 AND revoked_at IS NULL",
+                    vals![token_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE device_codes SET denied = 1
+                      WHERE issued_token_id = ?1 AND delivered_at IS NULL AND denied = 0",
+                    vals![token_id],
+                )
+                .unchecked(),
+            ])
+            .await
     }
 
     /// Returns the immutable lifecycle revision of an access-token generation.

@@ -784,6 +784,11 @@ pub struct TopologyPlanRecord {
     pub expired_at: Option<i64>,
 }
 
+/// Sentinel JSON stored in `topology_plans.apply_result_json` during an
+/// atomic plan commit whose projected response is assembled from post-commit
+/// relational views immediately after the committing transaction succeeds.
+pub const ATOMIC_PLAN_PENDING_RESULT_JSON: &str = r#"{"__pending_projection":true}"#;
+
 /// Parameters for atomically reserving and completing a `topology_plans` row
 /// inside the same committing SQL `checked_batch` as its domain mutation.
 #[derive(Debug, Clone, Copy)]
@@ -806,6 +811,23 @@ pub struct AtomicPlanCommit<'a> {
     pub actor_incarnation: Option<&'a str>,
     /// Confirmation hash required by the plan, when applicable.
     pub confirmation_hash: Option<&'a str>,
+    /// Optional SQL-side RBAC predicate `(target_scope, permission)` enforced
+    /// inside the committing `UPDATE topology_plans` statement (`CTL-5`).
+    pub required_permission: Option<(&'a str, aos_hub_model::domain::Permission)>,
+}
+
+impl<'a> AtomicPlanCommit<'a> {
+    /// Attaches a SQL-side RBAC `(scope, permission)` predicate evaluated inside
+    /// the committing SQL batch (`CTL-5`).
+    #[must_use]
+    pub const fn with_required_permission(
+        mut self,
+        scope: &'a str,
+        permission: aos_hub_model::domain::Permission,
+    ) -> Self {
+        self.required_permission = Some((scope, permission));
+        self
+    }
 }
 
 /// Input for storing an immutable semantic plan.

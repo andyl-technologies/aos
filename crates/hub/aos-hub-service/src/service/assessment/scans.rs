@@ -4,7 +4,7 @@ use aos_assessment::model::AssessmentProfile;
 use aos_hub_db::db::{AssessmentScanRecord, AssessmentScanState};
 use serde::{Deserialize, Serialize};
 
-use super::super::{clock, pb, Job, Permission, RpcError, RpcService};
+use super::super::{Job, Permission, RpcError, RpcService, clock, pb};
 use super::{parse_proto_profiles, plan_hash};
 
 const PLAN_REQUEST_SCAN: &str = "request_assessment_scan";
@@ -31,11 +31,27 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanRequestScanRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        let profiles = parse_proto_profiles(&req.profiles)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<RequestScanPlan>(
+                &claims,
+                PLAN_REQUEST_SCAN,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.slug != req.registry_slug || stored.profiles != profiles {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let registry = self.registry_or_not_found(&req.registry_slug).await?;
         let claims = self
             .authorize_assessment(auth, &registry, Permission::AssessmentScan)
             .await?;
-        let profiles = parse_proto_profiles(&req.profiles)?;
         let inventory = self
             .db
             .latest_assessment_inventory(registry.id)
@@ -113,49 +129,125 @@ impl RpcService {
         let claims = self
             .authorize_assessment(auth, &registry, Permission::AssessmentScan)
             .await?;
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_REQUEST_SCAN,
+        let now = clock::now_unix_secs();
+        let scope = self.assessment_audit_scope(&registry).await;
+        if let Some(existing) = self
+            .db
+            .get_assessment_scan_by_idempotency_key(registry.id, &plan.plan_id)
+            .await
+            .map_err(RpcError::internal)?
+        {
+            let response = pb::AssessmentScanResponse {
+                scan: Some(scan_to_pb(&registry.slug, existing)),
+            };
+            let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+            let commit = Self::atomic_plan_commit_with_permission(
+                &plan,
+                &claims,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+                &result_json,
+                now,
+                &scope,
+                Permission::AssessmentScan,
+            )?;
+            self.db
+                .commit_topology_plan_only(&commit, None)
+                .await
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+            return Ok(response);
+        }
+
+        let sorted_profiles: Vec<AssessmentProfile> = input
+            .profiles
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let scan_id = format!("scan-{}", uuid::Uuid::new_v4().simple());
+        let queued = AssessmentScanRecord {
+            scan_id: scan_id.clone(),
+            registry_id: registry.id,
+            inventory_id: input.inventory_id,
+            profiles: sorted_profiles.clone(),
+            state: AssessmentScanState::Queued,
+            requested_by: claims.sub.clone(),
+            idempotency_key: Some(plan.plan_id.clone()),
+            assessment_digest: None,
+            result_json: None,
+            summary_updates: 0,
+            summary_vulns: 0,
+            summary_coverage_gaps: 0,
+            error_summary: None,
+            created_at: now,
+            started_at: None,
+            completed_at: None,
+        };
+        let detail = format!("scan_id={scan_id} inventory_id={}", input.inventory_id);
+        let initial_response = pb::AssessmentScanResponse {
+            scan: Some(scan_to_pb(&registry.slug, queued.clone())),
+        };
+        let result_json = serde_json::to_string(&initial_response).map_err(RpcError::internal)?;
+        let actor_id = super::super::claims_principal(&claims).map(|principal| principal.id);
+        let audit = aos_hub_db::db::NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id,
+            actor_label: &claims.sub,
+            action: "assessment.scan.request",
+            scope: &scope,
+            change_id: Some(&plan.plan_id),
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&detail),
+            created_at: now,
+        };
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
             &req.idempotency_key,
             Some(&req.confirmation_hash),
-        )
-        .await?;
-        let now = clock::now_unix_secs();
-        let (mut scan, created) = self
+            &result_json,
+            now,
+            &scope,
+            Permission::AssessmentScan,
+        )?;
+        let scan = match self
             .db
-            .create_assessment_scan(
+            .create_assessment_scan_with_audit_and_plan(
+                &scan_id,
                 registry.id,
                 input.inventory_id,
-                &input.profiles,
+                &sorted_profiles,
                 &claims.sub,
                 Some(&plan.plan_id),
                 now,
+                &audit,
+                Some(&commit),
             )
             .await
-            .map_err(RpcError::internal)?;
-
-        if created {
-            self.record_assessment_audit(
-                &claims,
-                &registry,
-                Some(&plan.plan_id),
-                "assessment.scan.request",
-                &format!(
-                    "scan_id={} inventory_id={}",
-                    scan.scan_id, scan.inventory_id
-                ),
-            )
-            .await;
-            scan = self.dispatch_scan_execution(registry.id, scan, now).await?;
-        }
-
-        let response = pb::AssessmentScanResponse {
-            scan: Some(scan_to_pb(&registry.slug, scan)),
+        {
+            Ok(scan) => scan,
+            Err(error) => {
+                if let Some(replayed) = self
+                    .replayed_control_result(
+                        auth,
+                        &req.plan_id,
+                        PLAN_REQUEST_SCAN,
+                        Some(&req.confirmation_hash),
+                        &req.idempotency_key,
+                    )
+                    .await?
+                {
+                    return Ok(replayed);
+                }
+                return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+            }
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
-        Ok(response)
+        let scan = self.dispatch_scan_execution(registry.id, scan, now).await?;
+        Ok(pb::AssessmentScanResponse {
+            scan: Some(scan_to_pb(&registry.slug, scan)),
+        })
     }
 
     /// Reads one scan receipt scoped to `registry_slug`.
@@ -235,9 +327,25 @@ impl RpcService {
         let claims = self
             .authorize_assessment(auth, &registry, Permission::AssessmentScan)
             .await?;
+        let now = clock::now_unix_secs();
+        let scope = self.assessment_audit_scope(&registry).await;
+        let actor_id = super::super::claims_principal(&claims).map(|principal| principal.id);
+        let detail = format!("scan_id={}", req.scan_id);
+        let audit = aos_hub_db::db::NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id,
+            actor_label: &claims.sub,
+            action: "assessment.scan.cancel",
+            scope: &scope,
+            change_id: None,
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&detail),
+            created_at: now,
+        };
         let cancelled = self
             .db
-            .cancel_assessment_scan(registry.id, &req.scan_id, clock::now_unix_secs())
+            .cancel_assessment_scan_with_audit(registry.id, &req.scan_id, now, &audit)
             .await
             .map_err(RpcError::internal)?;
         if !cancelled {
@@ -251,14 +359,6 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("assessment scan"))?;
-        self.record_assessment_audit(
-            &claims,
-            &registry,
-            None,
-            "assessment.scan.cancel",
-            &format!("scan_id={}", scan.scan_id),
-        )
-        .await;
         Ok(pb::AssessmentScanResponse {
             scan: Some(scan_to_pb(&registry.slug, scan)),
         })
@@ -322,38 +422,73 @@ impl RpcService {
         };
         let now = clock::now_unix_secs();
         // Enforce at-most-one retry per prior scan atomically through the
-        // `(registry_id, idempotency_key)` unique index.
+        // `(registry_id, idempotency_key)` unique index alongside the in-tx
+        // audit log entry (`CTL-13`).
         let retry_key = format!("retry:{}", prior.scan_id);
-        let (mut scan, created) = self
+        if self
             .db
-            .create_assessment_scan(
+            .get_assessment_scan_by_idempotency_key(registry.id, &retry_key)
+            .await
+            .map_err(RpcError::internal)?
+            .is_some()
+        {
+            return Err(RpcError::FailedPrecondition(format!(
+                "scan '{}' has already been retried",
+                prior.scan_id
+            )));
+        }
+        let scan_id = format!("scan-{}", uuid::Uuid::new_v4().simple());
+        let scope = self.assessment_audit_scope(&registry).await;
+        let actor_id = super::super::claims_principal(&claims).map(|principal| principal.id);
+        let detail = format!(
+            "prior_scan_id={} scan_id={} inventory_id={}",
+            prior.scan_id, scan_id, inventory_id
+        );
+        let audit = aos_hub_db::db::NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id,
+            actor_label: &claims.sub,
+            action: "assessment.scan.retry",
+            scope: &scope,
+            change_id: None,
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&detail),
+            created_at: now,
+        };
+        let scan = match self
+            .db
+            .create_assessment_scan_with_audit_and_plan(
+                &scan_id,
                 registry.id,
                 inventory_id,
                 &prior.profiles,
                 &claims.sub,
                 Some(&retry_key),
                 now,
+                &audit,
+                None,
             )
             .await
-            .map_err(RpcError::internal)?;
-        if !created {
-            return Err(RpcError::FailedPrecondition(format!(
-                "scan '{}' has already been retried",
-                prior.scan_id
-            )));
-        }
-        self.record_assessment_audit(
-            &claims,
-            &registry,
-            None,
-            "assessment.scan.retry",
-            &format!(
-                "prior_scan_id={} scan_id={} inventory_id={}",
-                prior.scan_id, scan.scan_id, scan.inventory_id
-            ),
-        )
-        .await;
-        scan = self.dispatch_scan_execution(registry.id, scan, now).await?;
+        {
+            Ok(scan) => scan,
+            Err(error) => {
+                if self
+                    .db
+                    .get_assessment_scan_by_idempotency_key(registry.id, &retry_key)
+                    .await
+                    .map_err(RpcError::internal)?
+                    .is_some()
+                {
+                    return Err(RpcError::FailedPrecondition(format!(
+                        "scan '{}' has already been retried",
+                        prior.scan_id
+                    )));
+                }
+                return Err(RpcError::internal(error));
+            }
+        };
+        let scan = self.dispatch_scan_execution(registry.id, scan, now).await?;
         Ok(pb::AssessmentScanResponse {
             scan: Some(scan_to_pb(&registry.slug, scan)),
         })

@@ -24,6 +24,80 @@ impl Database {
         evidence_digest: &str,
         actor: &str,
     ) -> Result<PlacementEquivalenceRecord> {
+        self.create_placement_equivalence_inner(
+            stable_id,
+            creation_token,
+            placement_a_id,
+            placement_a_version,
+            placement_a_observation_version,
+            placement_b_id,
+            placement_b_version,
+            placement_b_observation_version,
+            physical_identity_fingerprint,
+            evidence_digest,
+            actor,
+            None,
+        )
+        .await
+    }
+
+    /// Confirms equivalence of two exact ready, complete placements and
+    /// atomically commits its reviewed topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for stale/cross-surface/incomplete placements, a
+    /// duplicate pair or identity, malformed evidence, plan commit failure,
+    /// or database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_placement_equivalence_with_plan(
+        &self,
+        stable_id: &str,
+        creation_token: &str,
+        placement_a_id: i64,
+        placement_a_version: i64,
+        placement_a_observation_version: i64,
+        placement_b_id: i64,
+        placement_b_version: i64,
+        placement_b_observation_version: i64,
+        physical_identity_fingerprint: &str,
+        evidence_digest: &str,
+        actor: &str,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<PlacementEquivalenceRecord> {
+        self.create_placement_equivalence_inner(
+            stable_id,
+            creation_token,
+            placement_a_id,
+            placement_a_version,
+            placement_a_observation_version,
+            placement_b_id,
+            placement_b_version,
+            placement_b_observation_version,
+            physical_identity_fingerprint,
+            evidence_digest,
+            actor,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_placement_equivalence_inner(
+        &self,
+        stable_id: &str,
+        creation_token: &str,
+        placement_a_id: i64,
+        placement_a_version: i64,
+        placement_a_observation_version: i64,
+        placement_b_id: i64,
+        placement_b_version: i64,
+        placement_b_observation_version: i64,
+        physical_identity_fingerprint: &str,
+        evidence_digest: &str,
+        actor: &str,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<PlacementEquivalenceRecord> {
         validate_key_bytes(stable_id, "placement equivalence id", 64)?;
         validate_key_bytes(creation_token, "placement equivalence creation token", 64)?;
         validate_key_bytes(
@@ -57,9 +131,12 @@ impl Database {
                 )
             };
         let now = unix_now();
-        let affected = self
-            .backend
-            .execute(
+        let mut statements = Vec::with_capacity(2);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.push(
+            Statement::new(
                 "INSERT INTO placement_equivalences
                  (id, placement_a_id, placement_b_id, physical_identity_fingerprint,
                   evidence_digest, state, creation_token, confirmed_by, confirmed_at,
@@ -76,7 +153,7 @@ impl Database {
                    AND (a.registry_id = b.registry_id OR a.cache_id = b.cache_id)
                    AND ao.state = 'ready' AND ao.completeness = 'complete'
                    AND bo.state = 'ready' AND bo.completeness = 'complete'",
-                &vals![
+                vals![
                     stable_id,
                     a_id,
                     a_version,
@@ -91,10 +168,13 @@ impl Database {
                     now
                 ],
             )
-            .await?;
-        if affected != 1 {
-            bail!("equivalence placements are missing, stale, cross-surface, or incomplete");
-        }
+            .expecting(1),
+        );
+        self.backend.checked_batch(&statements).await.map_err(|_| {
+            anyhow::anyhow!(
+                "equivalence placements are missing, stale, cross-surface, or incomplete"
+            )
+        })?;
         self.placement_equivalence(stable_id)
             .await?
             .context("created placement equivalence disappeared")
@@ -119,6 +199,31 @@ impl Database {
             )
             .await?
             == 1)
+    }
+
+    /// Deletes one placement equivalence under resource-version CAS and
+    /// atomically commits its reviewed topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the equivalence is stale/missing, the plan commit
+    /// check fails, or on database failure.
+    pub async fn delete_placement_equivalence_with_plan(
+        &self,
+        stable_id: &str,
+        expected_resource_version: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        let statements = vec![
+            Self::atomic_commit_topology_plan_statement(plan_commit)?,
+            Statement::new(
+                "DELETE FROM placement_equivalences
+                 WHERE id = ?1 AND resource_version = ?2",
+                vals![stable_id, expected_resource_version],
+            )
+            .expecting(1),
+        ];
+        self.backend.checked_batch(&statements).await
     }
 
     /// Lists physical placement operations eligible for a controller claim.

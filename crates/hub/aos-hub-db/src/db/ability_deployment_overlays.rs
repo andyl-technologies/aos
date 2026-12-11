@@ -1,8 +1,9 @@
 //! Fail-closed enrollment and native deployment assertion storage.
 
-use anyhow::{ensure, Result};
+use anyhow::{Context as _, Result, ensure};
 
 use super::Database;
+use crate::backend::Statement;
 
 /// One current admin-controlled deployment reporter enrollment.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -107,6 +108,68 @@ impl Database {
         expected_resource_version: u64,
         mutation_plan_id: &str,
     ) -> Result<AbilityDeploymentReporterRecord> {
+        self.configure_ability_deployment_reporter_inner(
+            registry_id,
+            deployment,
+            principal_kind,
+            principal_id,
+            principal_ref,
+            active,
+            expected_resource_version,
+            mutation_plan_id,
+            None,
+        )
+        .await
+    }
+
+    /// Atomically creates or replaces one reporter enrollment under an exact
+    /// version CAS and commits its `topology_plans` row in one checked SQL
+    /// batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the plan commit predicates fail, the expected
+    /// version is stale, or a database write fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn configure_ability_deployment_reporter_with_plan(
+        &self,
+        registry_id: i64,
+        deployment: &str,
+        principal_kind: &str,
+        principal_id: i64,
+        principal_ref: &str,
+        active: bool,
+        expected_resource_version: u64,
+        mutation_plan_id: &str,
+        commit: &super::AtomicPlanCommit<'_>,
+    ) -> Result<AbilityDeploymentReporterRecord> {
+        self.configure_ability_deployment_reporter_inner(
+            registry_id,
+            deployment,
+            principal_kind,
+            principal_id,
+            principal_ref,
+            active,
+            expected_resource_version,
+            mutation_plan_id,
+            Some(commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn configure_ability_deployment_reporter_inner(
+        &self,
+        registry_id: i64,
+        deployment: &str,
+        principal_kind: &str,
+        principal_id: i64,
+        principal_ref: &str,
+        active: bool,
+        expected_resource_version: u64,
+        mutation_plan_id: &str,
+        commit: Option<&super::AtomicPlanCommit<'_>>,
+    ) -> Result<AbilityDeploymentReporterRecord> {
         let current = self
             .ability_deployment_reporter(registry_id, deployment)
             .await?;
@@ -116,58 +179,61 @@ impl Database {
         let next_version_i64 = i64::try_from(next_version)?;
         let active_i64 = if active { 1_i64 } else { 0_i64 };
 
-        let affected = if current.is_none() {
+        let mutation = if current.is_none() {
             ensure!(
                 expected_resource_version == 0,
                 "ability deployment reporter resource version is stale"
             );
-            self.backend
-                .execute(
-                    "INSERT INTO ability_deployment_reporters
-                     (registry_id, deployment, principal_kind, principal_id, principal_ref,
-                      active, resource_version, current_sequence, last_mutation_plan_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
-                    &vals![
-                        registry_id,
-                        deployment,
-                        principal_kind,
-                        principal_id,
-                        principal_ref,
-                        active_i64,
-                        next_version_i64,
-                        mutation_plan_id,
-                    ],
-                )
-                .await?
+            Statement::new(
+                "INSERT INTO ability_deployment_reporters
+                 (registry_id, deployment, principal_kind, principal_id, principal_ref,
+                  active, resource_version, current_sequence, last_mutation_plan_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
+                vals![
+                    registry_id,
+                    deployment,
+                    principal_kind,
+                    principal_id,
+                    principal_ref,
+                    active_i64,
+                    next_version_i64,
+                    mutation_plan_id,
+                ],
+            )
+            .expecting(1)
         } else {
-            self.backend
-                .execute(
-                    "UPDATE ability_deployment_reporters
-                     SET principal_kind = ?3, principal_id = ?4, principal_ref = ?5,
-                         active = ?6, resource_version = ?7, current_sequence = 0,
-                         registry_commit = NULL, package_name = NULL, package_version = NULL,
-                         platform = NULL, document_sha256 = NULL, transaction_sha256 = NULL,
-                         canonical_json = NULL, reported_at = NULL, received_at = NULL,
-                         expires_at = NULL, last_mutation_plan_id = ?9
-                     WHERE registry_id = ?1 AND deployment = ?2 AND resource_version = ?8",
-                    &vals![
-                        registry_id,
-                        deployment,
-                        principal_kind,
-                        principal_id,
-                        principal_ref,
-                        active_i64,
-                        next_version_i64,
-                        i64::try_from(expected_resource_version)?,
-                        mutation_plan_id,
-                    ],
-                )
-                .await?
+            Statement::new(
+                "UPDATE ability_deployment_reporters
+                 SET principal_kind = ?3, principal_id = ?4, principal_ref = ?5,
+                     active = ?6, resource_version = ?7, current_sequence = 0,
+                     registry_commit = NULL, package_name = NULL, package_version = NULL,
+                     platform = NULL, document_sha256 = NULL, transaction_sha256 = NULL,
+                     canonical_json = NULL, reported_at = NULL, received_at = NULL,
+                     expires_at = NULL, last_mutation_plan_id = ?9
+                 WHERE registry_id = ?1 AND deployment = ?2 AND resource_version = ?8",
+                vals![
+                    registry_id,
+                    deployment,
+                    principal_kind,
+                    principal_id,
+                    principal_ref,
+                    active_i64,
+                    next_version_i64,
+                    i64::try_from(expected_resource_version)?,
+                    mutation_plan_id,
+                ],
+            )
+            .expecting(1)
         };
-        ensure!(
-            affected == 1,
-            "ability deployment reporter resource version is stale"
-        );
+        let mut statements = Vec::with_capacity(2);
+        if let Some(commit) = commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.push(mutation);
+        self.backend
+            .checked_batch(&statements)
+            .await
+            .context("ability deployment reporter resource version is stale")?;
 
         Ok(AbilityDeploymentReporterRecord {
             registry_id,
@@ -429,12 +495,14 @@ mod tests {
         assert_eq!(version, 7);
         assert_eq!(sequence, 99);
         assert!(report.is_none());
-        assert!(connection
-            .execute(
-                "UPDATE ability_deployment_reporters SET current_sequence=-1",
-                [],
-            )
-            .is_err());
+        assert!(
+            connection
+                .execute(
+                    "UPDATE ability_deployment_reporters SET current_sequence=-1",
+                    [],
+                )
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -455,8 +523,8 @@ mod tests {
             .unwrap();
         assert_eq!(reporter.resource_version, 1);
         assert!(reporter.active);
-        assert!(db
-            .ability_deployment_reporter_matches_plan(
+        assert!(
+            db.ability_deployment_reporter_matches_plan(
                 registry_id,
                 "production",
                 "user",
@@ -467,7 +535,8 @@ mod tests {
                 "plan-enable-1",
             )
             .await
-            .unwrap());
+            .unwrap()
+        );
 
         db.accept_package_ability_deployment_overlay(
             registry_id,
@@ -490,8 +559,8 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(db
-            .ability_deployment_reporter_matches_plan(
+        assert!(
+            db.ability_deployment_reporter_matches_plan(
                 registry_id,
                 "production",
                 "user",
@@ -502,7 +571,8 @@ mod tests {
                 "plan-enable-1",
             )
             .await
-            .unwrap());
+            .unwrap()
+        );
 
         let fresh = db
             .package_ability_deployment_overlay(
@@ -544,8 +614,8 @@ mod tests {
             .unwrap_err();
         assert!(replay.to_string().contains("replayed sequence"));
 
-        assert!(db
-            .package_ability_deployment_overlay(
+        assert!(
+            db.package_ability_deployment_overlay(
                 registry_id,
                 "production",
                 &"a".repeat(64),
@@ -556,7 +626,8 @@ mod tests {
             )
             .await
             .unwrap()
-            .is_none());
+            .is_none()
+        );
 
         let revoked = db
             .configure_ability_deployment_reporter(
@@ -574,8 +645,8 @@ mod tests {
         assert_eq!(revoked.resource_version, 2);
         assert!(!revoked.active);
         assert_eq!(revoked.current_sequence, 0);
-        assert!(db
-            .package_ability_deployment_overlay(
+        assert!(
+            db.package_ability_deployment_overlay(
                 registry_id,
                 "production",
                 &"a".repeat(64),
@@ -586,7 +657,8 @@ mod tests {
             )
             .await
             .unwrap()
-            .is_none());
+            .is_none()
+        );
 
         let stale_version = db
             .configure_ability_deployment_reporter(
@@ -601,8 +673,10 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(stale_version
-            .to_string()
-            .contains("resource version is stale"));
+        assert!(
+            stale_version
+                .to_string()
+                .contains("resource version is stale")
+        );
     }
 }

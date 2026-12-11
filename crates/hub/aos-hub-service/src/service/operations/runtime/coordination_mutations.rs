@@ -306,14 +306,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "set_population_target",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, pb::PlanPopulationTargetRequest) = self
             .load_control_plan(
                 auth,
@@ -325,6 +317,7 @@ impl RpcService {
         let (cache, registry) = self
             .authorized_cache_registry_pair(auth, &input.cache_id, &input.registry_id, true)
             .await?;
+        let claims = self.require_claims(auth)?;
         let desired = input
             .desired
             .ok_or_else(|| RpcError::invalid("plan desired state is missing"))?;
@@ -333,30 +326,68 @@ impl RpcService {
         } else {
             Some(desired.placement_policy_revision_id.clone())
         };
-        let record = self
+        let expected_version = input.expected_resource_version.parse::<i64>().ok();
+        let existing_target = self
             .db
-            .set_cache_population_target(&aos_hub_db::db::SetCachePopulationTarget {
-                cache_id: cache.id,
-                registry_id: registry.id,
-                trigger_kind: desired.trigger,
-                required: desired.required,
-                placement_policy_revision_id,
-                selector_json: "{}".to_string(),
-                validation_gate: desired.validation_gate,
-                enabled: true,
-                expected_version: input.expected_resource_version.parse::<i64>().ok(),
-            })
+            .cache_population_target(cache.id, registry.id, &desired.trigger)
+            .await
+            .map_err(RpcError::internal)?;
+        let (target_id, new_target_id, next_version) = match (expected_version, existing_target) {
+            (Some(expected), Some(current)) => (current.id, None, expected + 1),
+            (None, None) => {
+                let id = aos_hub_db::db::portable_relational_id(uuid::Uuid::new_v4());
+                (id, Some(id), 1)
+            }
+            _ => {
+                return Err(RpcError::FailedPrecondition(
+                    "population target resource version is stale".to_string(),
+                ));
+            }
+        };
+        let now = clock::now_unix_secs();
+        let response = pb::PopulationTargetResponse {
+            target: Some(pb::PopulationTarget {
+                target_id: target_id.to_string(),
+                cache_id: cache.slug.clone(),
+                registry_id: registry.slug.clone(),
+                desired: Some(pb::PopulationTargetSpec {
+                    trigger: desired.trigger.clone(),
+                    required: desired.required,
+                    placement_policy_revision_id: desired.placement_policy_revision_id.clone(),
+                    validation_gate: desired.validation_gate.clone(),
+                }),
+                state: "enabled".to_string(),
+                resource_version: next_version.to_string(),
+            }),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+        )?;
+        self.db
+            .set_cache_population_target_with_plan(
+                &aos_hub_db::db::SetCachePopulationTarget {
+                    cache_id: cache.id,
+                    registry_id: registry.id,
+                    trigger_kind: desired.trigger,
+                    required: desired.required,
+                    placement_policy_revision_id,
+                    selector_json: "{}".to_string(),
+                    validation_gate: desired.validation_gate,
+                    enabled: true,
+                    expected_version,
+                },
+                now,
+                new_target_id,
+                &commit,
+            )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-        let response = pb::PopulationTargetResponse {
-            target: Some(Self::population_target_message(
-                &record,
-                &cache.slug,
-                &registry.slug,
-            )),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 
@@ -382,14 +413,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "delete_population_target",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, pb::PlanDeletePopulationTargetRequest) = self
             .load_control_plan(
                 auth,
@@ -401,23 +424,24 @@ impl RpcService {
         let (cache, registry) = self
             .authorized_cache_registry_pair(auth, &input.cache_id, &input.registry_id, true)
             .await?;
+        let claims = self.require_claims(auth)?;
         let current = self.single_population_target(cache.id, registry.id).await?;
-        let deleted = self
-            .db
-            .delete_cache_population_target(
-                current.id,
-                parse_resource_version(&input.expected_resource_version, current.resource_version)?,
-            )
-            .await
-            .map_err(RpcError::internal)?;
-        if !deleted {
-            return Err(RpcError::FailedPrecondition(
-                "population target changed after planning".to_string(),
-            ));
-        }
+        let expected_version =
+            parse_resource_version(&input.expected_resource_version, current.resource_version)?;
         let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+        )?;
+        self.db
+            .delete_cache_population_target_with_plan(current.id, expected_version, &commit)
+            .await
+            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         Ok(response)
     }
 
@@ -540,10 +564,35 @@ impl RpcService {
                 "write-authority resource version is stale".to_string(),
             ));
         }
+        let detail = format!("generation={} state={}", req.desired_generation, req.state);
+        let audit_scope = format!(
+            "topology:{}:{}",
+            if authority.registry_id.is_some() {
+                "registry"
+            } else {
+                "cache"
+            },
+            authority
+                .registry_id
+                .or(authority.cache_id)
+                .unwrap_or_default()
+        );
+        let audit = aos_hub_db::db::NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id: Some(claims.owner_id),
+            actor_label: &claims.sub,
+            action: "topology.write_authority.reconcile",
+            scope: &audit_scope,
+            change_id: None,
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&detail),
+            created_at: clock::now_unix_secs(),
+        };
         let reconciled = match req.state.as_str() {
             "ready" => {
                 self.db
-                    .confirm_surface_write_authority_fenced(
+                    .confirm_surface_write_authority_fenced_with_audit(
                         authority.id,
                         expected_version,
                         req.desired_generation,
@@ -554,12 +603,13 @@ impl RpcService {
                             generation: req.controller_generation,
                             owner_service_account_id: claims.owner_id,
                         },
+                        &audit,
                     )
                     .await
             }
             "failed" => {
                 self.db
-                    .fail_surface_write_authority_fenced(
+                    .fail_surface_write_authority_fenced_with_audit(
                         authority.id,
                         expected_version,
                         req.desired_generation,
@@ -571,6 +621,7 @@ impl RpcService {
                             generation: req.controller_generation,
                             owner_service_account_id: claims.owner_id,
                         },
+                        &audit,
                     )
                     .await
             }
@@ -581,35 +632,6 @@ impl RpcService {
             }
         }
         .map_err(Self::authority_mutation_error)?;
-        let detail = format!("generation={} state={}", req.desired_generation, req.state);
-        if let Err(error) = self
-            .db
-            .record_audit(
-                &claims.owner_kind,
-                Some(claims.owner_id),
-                &claims.sub,
-                "topology.write_authority.reconcile",
-                &format!(
-                    "topology:{}:{}",
-                    if authority.registry_id.is_some() {
-                        "registry"
-                    } else {
-                        "cache"
-                    },
-                    authority
-                        .registry_id
-                        .or(authority.cache_id)
-                        .unwrap_or_default()
-                ),
-                None,
-                None,
-                None,
-                Some(&detail),
-            )
-            .await
-        {
-            tracing::warn!(error = %format!("{error:#}"), "recording write-authority reconciliation audit");
-        }
         Ok(pb::WriteAuthorityObservationResponse {
             authority: Some(self.write_authority_message(reconciled).await?),
         })
@@ -638,14 +660,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "remove_write_authority",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, RemoveWriteAuthorityPlanInput) = self
             .load_control_plan(
                 auth,
@@ -684,6 +698,18 @@ impl RpcService {
         let (surface, _) = self
             .writable_topology_surface(auth, Some(surface_ref))
             .await?;
+        let claims = self.require_claims(auth)?;
+        let now = clock::now_unix_secs();
+        let response = pb::RemoveWriteAuthorityResponse { removed: true };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+        )?;
         match self
             .db
             .surface_write_authority(surface)
@@ -691,9 +717,10 @@ impl RpcService {
             .map_err(RpcError::internal)?
         {
             None => {
-                let response = pb::RemoveWriteAuthorityResponse { removed: true };
-                self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                    .await?;
+                self.db
+                    .commit_topology_plan_only(&commit, None)
+                    .await
+                    .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
                 return Ok(response);
             }
             Some(authority) if authority.incarnation_id != input.authority_incarnation_id => {
@@ -704,17 +731,30 @@ impl RpcService {
             }
             Some(_) => {}
         }
-        let removed = self
+        let audit = aos_hub_db::db::NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id: Some(claims.owner_id),
+            actor_label: &claims.sub,
+            action: "topology.write_authority.remove",
+            scope: &plan.scope,
+            change_id: None,
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&input.observed_placement_name),
+            created_at: now,
+        };
+        if let Err(error) = self
             .db
-            .remove_surface_write_authority(
+            .remove_surface_write_authority_with_plan(
                 input.authority_id,
                 &input.authority_incarnation_id,
                 input.authority_resource_version,
                 input.observed_generation,
+                &audit,
+                &commit,
             )
             .await
-            .map_err(RpcError::internal)?;
-        if !removed {
+        {
             match self
                 .db
                 .surface_write_authority(surface)
@@ -722,9 +762,12 @@ impl RpcService {
                 .map_err(RpcError::internal)?
             {
                 None => {
-                    let response = pb::RemoveWriteAuthorityResponse { removed: true };
-                    self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                        .await?;
+                    self.db
+                        .commit_topology_plan_only(&commit, None)
+                        .await
+                        .map_err(|commit_error| {
+                            RpcError::FailedPrecondition(format!("{commit_error:#}"))
+                        })?;
                     return Ok(response);
                 }
                 Some(authority) if authority.incarnation_id != input.authority_incarnation_id => {
@@ -734,34 +777,10 @@ impl RpcService {
                     ));
                 }
                 Some(_) => {
-                    return Err(RpcError::FailedPrecondition(
-                        "the read-only plan is stale or authority is no longer reconciled"
-                            .to_string(),
-                    ));
+                    return Err(RpcError::FailedPrecondition(format!("{error:#}")));
                 }
             }
         }
-        let claims = self.require_claims(auth)?;
-        if let Err(error) = self
-            .db
-            .record_audit(
-                &claims.owner_kind,
-                Some(claims.owner_id),
-                &claims.sub,
-                "topology.write_authority.remove",
-                &plan.scope,
-                None,
-                None,
-                None,
-                Some(&input.observed_placement_name),
-            )
-            .await
-        {
-            tracing::warn!(error = %format!("{error:#}"), "recording write-authority removal audit");
-        }
-        let response = pb::RemoveWriteAuthorityResponse { removed: true };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 }

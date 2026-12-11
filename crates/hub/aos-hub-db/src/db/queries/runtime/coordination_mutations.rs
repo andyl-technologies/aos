@@ -250,6 +250,67 @@ impl Database {
         expected_candidate_write_spec_version: i64,
         binding_write_revision: i64,
     ) -> Result<SurfaceWriteAuthorityRecord> {
+        self.request_surface_write_promotion_inner(
+            authority_id,
+            expected_incarnation_id,
+            expected_version,
+            expected_observed_placement_id,
+            placement_id,
+            expected_candidate_write_spec_version,
+            binding_write_revision,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Requests a write-authority promotion, appends its audit record, and
+    /// atomically commits its reviewed topology plan (`CTL-2`, `CTL-5`, `CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SurfaceWriteAuthorityMutationFailure`] when the authority is
+    /// stale, the candidate is ineligible, or the plan commit check fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_surface_write_promotion_with_plan(
+        &self,
+        authority_id: i64,
+        expected_incarnation_id: &str,
+        expected_version: i64,
+        expected_observed_placement_id: i64,
+        placement_id: i64,
+        expected_candidate_write_spec_version: i64,
+        binding_write_revision: i64,
+        audit: &NewAuditLogEntry<'_>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<SurfaceWriteAuthorityRecord> {
+        self.request_surface_write_promotion_inner(
+            authority_id,
+            expected_incarnation_id,
+            expected_version,
+            expected_observed_placement_id,
+            placement_id,
+            expected_candidate_write_spec_version,
+            binding_write_revision,
+            Some(audit),
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request_surface_write_promotion_inner(
+        &self,
+        authority_id: i64,
+        expected_incarnation_id: &str,
+        expected_version: i64,
+        expected_observed_placement_id: i64,
+        placement_id: i64,
+        expected_candidate_write_spec_version: i64,
+        binding_write_revision: i64,
+        audit: Option<&NewAuditLogEntry<'_>>,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<SurfaceWriteAuthorityRecord> {
         validate_key_bytes(
             expected_incarnation_id,
             "write authority incarnation id",
@@ -264,7 +325,10 @@ impl Database {
                 )
             })?;
         let now = unix_now();
-        let mut statements = Vec::with_capacity(3);
+        let mut statements = Vec::with_capacity(5);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         Self::push_write_authority_surface_locks(&mut statements, &authority);
         statements.push(
             Statement::new(
@@ -326,6 +390,9 @@ impl Database {
             )
             .expecting(1),
         );
+        if let Some(entry) = audit {
+            statements.push(Self::audit_log_statement(entry));
+        }
         self.backend.checked_batch(&statements).await.map_err(|_| {
             SurfaceWriteAuthorityMutationFailure::new(
                 "write authority is stale or the requested writer is ineligible",
@@ -358,6 +425,33 @@ impl Database {
         authority_id: i64,
         expected_version: i64,
     ) -> Result<SurfaceWriteAuthorityRecord> {
+        self.cancel_surface_write_promotion_inner(authority_id, expected_version, None)
+            .await
+    }
+
+    /// Cancels an unconfirmed promotion and atomically commits its reviewed
+    /// topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when there is no previously observed writer, the
+    /// authority resource version is stale, or the plan commit check fails.
+    pub async fn cancel_surface_write_promotion_with_plan(
+        &self,
+        authority_id: i64,
+        expected_version: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<SurfaceWriteAuthorityRecord> {
+        self.cancel_surface_write_promotion_inner(authority_id, expected_version, Some(plan_commit))
+            .await
+    }
+
+    async fn cancel_surface_write_promotion_inner(
+        &self,
+        authority_id: i64,
+        expected_version: i64,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<SurfaceWriteAuthorityRecord> {
         let authority = self
             .surface_write_authority_by_id(authority_id)
             .await?
@@ -367,7 +461,10 @@ impl Database {
                 )
             })?;
         let now = unix_now();
-        let mut statements = Vec::with_capacity(4);
+        let mut statements = Vec::with_capacity(5);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         Self::push_write_authority_surface_locks(&mut statements, &authority);
         statements.push(
             Statement::new(
@@ -1280,6 +1377,87 @@ impl Database {
             .context("created write authority disappeared")
     }
 
+    /// Creates initial write authority, appends its audit record, and
+    /// atomically commits its reviewed topology plan (`CTL-2`, `CTL-5`, `CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SurfaceWriteAuthorityMutationFailure`] when the candidate is
+    /// ineligible, a different write authority already exists, or the plan
+    /// commit check fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_surface_write_authority_with_plan(
+        &self,
+        surface: SurfaceTarget,
+        authority_incarnation_id: &str,
+        placement_id: i64,
+        expected_placement_version: i64,
+        expected_write_spec_version: i64,
+        binding_write_revision: i64,
+        audit: &NewAuditLogEntry<'_>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<SurfaceWriteAuthorityRecord> {
+        validate_key_bytes(
+            authority_incarnation_id,
+            "write authority incarnation id",
+            64,
+        )?;
+        let (registry_id, cache_id) = surface.ids();
+        let now = unix_now();
+        let statements = vec![
+            Self::atomic_commit_topology_plan_statement(plan_commit)?,
+            Statement::new(
+                "INSERT INTO surface_write_authorities
+             (incarnation_id, registry_id, cache_id, desired_placement_id, desired_write_spec_version,
+              desired_binding_write_revision, desired_generation,
+              observed_placement_id, observed_write_spec_version,
+              observed_binding_write_revision, observed_generation,
+              reconciliation_state, created_at, updated_at)
+             SELECT ?3, p.registry_id, p.cache_id, p.id, p.write_spec_version, ?7, 1,
+                    p.id, p.write_spec_version, ?7, 1, 'ready', ?8, ?8
+             FROM surface_placements p
+             JOIN surface_placement_observations po ON po.placement_id = p.id
+             JOIN surface_placement_write_capabilities pc
+               ON pc.placement_id = p.id
+              AND pc.placement_write_spec_version = p.write_spec_version
+              AND pc.binding_write_revision = ?7
+             JOIN binding_write_revisions br
+               ON br.binding_id = pc.binding_id
+              AND br.revision = pc.binding_write_revision
+             JOIN binding_write_observations bo
+               ON bo.binding_id = br.binding_id
+              AND bo.revision = br.revision
+             WHERE p.id = ?4 AND (p.registry_id = ?1 OR p.cache_id = ?2)
+               AND p.resource_version = ?5 AND p.write_spec_version = ?6
+               AND p.kind = 'complete' AND p.desired_state = 'active'
+               AND po.state = 'ready' AND po.completeness = 'complete'
+               AND br.writes_supported = 1 AND bo.state = 'valid'
+               AND (p.requires_conditional_writes = 0
+                 OR br.conditional_writes_supported = 1)",
+                vals![
+                    registry_id,
+                    cache_id,
+                    authority_incarnation_id,
+                    placement_id,
+                    expected_placement_version,
+                    expected_write_spec_version,
+                    binding_write_revision,
+                    now
+                ],
+            )
+            .expecting(1),
+            Self::audit_log_statement(audit),
+        ];
+        self.backend.checked_batch(&statements).await.map_err(|_| {
+            SurfaceWriteAuthorityMutationFailure::new(
+                "write authority requires one validated, ready, complete placement and capability pin",
+            )
+        })?;
+        self.surface_write_authority(surface)
+            .await?
+            .context("created write authority disappeared")
+    }
+
     /// Returns the write authority for one surface.
     ///
     /// # Errors
@@ -1314,6 +1492,7 @@ impl Database {
             expected_version,
             desired_generation,
             None,
+            None,
         )
         .await
     }
@@ -1336,6 +1515,32 @@ impl Database {
             expected_version,
             desired_generation,
             Some(fence),
+            None,
+        )
+        .await
+    }
+
+    /// Confirms write authority under both lease and authority CAS and writes
+    /// its audit record in the same checked SQL batch (`CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the lease, authority generation, or expected
+    /// version is invalid, or when the database operation fails.
+    pub async fn confirm_surface_write_authority_fenced_with_audit(
+        &self,
+        authority_id: i64,
+        expected_version: i64,
+        desired_generation: i64,
+        fence: &ControllerLeaseFence<'_>,
+        audit: &NewAuditLogEntry<'_>,
+    ) -> Result<SurfaceWriteAuthorityRecord> {
+        self.confirm_surface_write_authority_inner(
+            authority_id,
+            expected_version,
+            desired_generation,
+            Some(fence),
+            Some(audit),
         )
         .await
     }
@@ -1371,6 +1576,7 @@ impl Database {
             expected_version,
             desired_generation,
             fence,
+            None,
         )
         .await
     }
@@ -1381,6 +1587,7 @@ impl Database {
         expected_version: i64,
         desired_generation: i64,
         fence: Option<&ControllerLeaseFence<'_>>,
+        audit: Option<&NewAuditLogEntry<'_>>,
     ) -> Result<SurfaceWriteAuthorityRecord> {
         let authority = self
             .surface_write_authority_by_id(authority_id)
@@ -1505,6 +1712,9 @@ impl Database {
                 .expecting(1),
             );
         }
+        if let Some(entry) = audit {
+            statements.push(Self::audit_log_statement(entry));
+        }
         self.backend.checked_batch(&statements).await.map_err(|_| {
             SurfaceWriteAuthorityMutationFailure::new(
                 "write authority reconciliation CAS is stale or no longer eligible",
@@ -1534,6 +1744,7 @@ impl Database {
             desired_generation,
             error,
             None,
+            None,
         )
         .await
     }
@@ -1558,6 +1769,34 @@ impl Database {
             desired_generation,
             error,
             Some(fence),
+            None,
+        )
+        .await
+    }
+
+    /// Records failed reconciliation under both lease and authority CAS and
+    /// writes its audit record in the same checked SQL batch (`CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the lease, authority generation, error, or
+    /// expected version is invalid, or when the database operation fails.
+    pub async fn fail_surface_write_authority_fenced_with_audit(
+        &self,
+        authority_id: i64,
+        expected_version: i64,
+        desired_generation: i64,
+        error: &str,
+        fence: &ControllerLeaseFence<'_>,
+        audit: &NewAuditLogEntry<'_>,
+    ) -> Result<SurfaceWriteAuthorityRecord> {
+        self.fail_surface_write_authority_inner(
+            authority_id,
+            expected_version,
+            desired_generation,
+            error,
+            Some(fence),
+            Some(audit),
         )
         .await
     }
@@ -1569,6 +1808,7 @@ impl Database {
         desired_generation: i64,
         error: &str,
         fence: Option<&ControllerLeaseFence<'_>>,
+        audit: Option<&NewAuditLogEntry<'_>>,
     ) -> Result<SurfaceWriteAuthorityRecord> {
         if error.trim().is_empty() || error.len() > 4 * 1024 {
             bail!("write-authority reconciliation error must contain 1-4096 UTF-8 bytes");
@@ -1589,11 +1829,14 @@ impl Database {
             ],
         )
         .expecting(1);
-        let mut statements = Vec::with_capacity(2);
+        let mut statements = Vec::with_capacity(3);
         if let Some(fence) = fence {
             statements.push(Self::controller_lease_guard_statement(fence)?);
         }
         statements.push(mutation);
+        if let Some(entry) = audit {
+            statements.push(Self::audit_log_statement(entry));
+        }
         self.backend.checked_batch(&statements).await.map_err(|_| {
             SurfaceWriteAuthorityMutationFailure::new("write authority reconciliation CAS is stale")
         })?;
@@ -1612,13 +1855,51 @@ impl Database {
         authority_id: i64,
         expected_version: i64,
     ) -> Result<SurfaceWriteAuthorityRecord> {
+        self.retry_surface_write_authority_inner(authority_id, expected_version, None, None)
+            .await
+    }
+
+    /// Retries a failed desired authority tuple under a new generation fence,
+    /// appends its audit record, and atomically commits its reviewed topology
+    /// plan (`CTL-2`, `CTL-5`, `CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless the authority is failed at the expected version
+    /// and the plan commit preconditions pass.
+    pub async fn retry_surface_write_authority_with_plan(
+        &self,
+        authority_id: i64,
+        expected_version: i64,
+        audit: &NewAuditLogEntry<'_>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<SurfaceWriteAuthorityRecord> {
+        self.retry_surface_write_authority_inner(
+            authority_id,
+            expected_version,
+            Some(audit),
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn retry_surface_write_authority_inner(
+        &self,
+        authority_id: i64,
+        expected_version: i64,
+        audit: Option<&NewAuditLogEntry<'_>>,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<SurfaceWriteAuthorityRecord> {
         let authority = self
             .surface_write_authority_by_id(authority_id)
             .await?
             .ok_or_else(|| {
                 anyhow::anyhow!("write authority is not failed or its resource version is stale")
             })?;
-        let mut statements = Vec::with_capacity(3);
+        let mut statements = Vec::with_capacity(5);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         Self::push_write_authority_surface_locks(&mut statements, &authority);
         statements.push(
             Statement::new(
@@ -1632,6 +1913,9 @@ impl Database {
             )
             .expecting(1),
         );
+        if let Some(entry) = audit {
+            statements.push(Self::audit_log_statement(entry));
+        }
         self.backend.checked_batch(&statements).await.map_err(|_| {
             anyhow::anyhow!("write authority is not failed or its resource version is stale")
         })?;
@@ -1661,6 +1945,59 @@ impl Database {
         expected_version: i64,
         expected_observed_generation: i64,
     ) -> Result<bool> {
+        self.remove_surface_write_authority_inner(
+            authority_id,
+            expected_incarnation_id,
+            expected_version,
+            expected_observed_generation,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Removes a fully reconciled write authority, records its audit row, and
+    /// atomically commits its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the authority is stale/missing/blocked, when
+    /// control-plan commit preconditions fail, or on database failure.
+    pub async fn remove_surface_write_authority_with_plan(
+        &self,
+        authority_id: i64,
+        expected_incarnation_id: &str,
+        expected_version: i64,
+        expected_observed_generation: i64,
+        audit: &NewAuditLogEntry<'_>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        let removed = self
+            .remove_surface_write_authority_inner(
+                authority_id,
+                expected_incarnation_id,
+                expected_version,
+                expected_observed_generation,
+                Some(audit),
+                Some(plan_commit),
+            )
+            .await?;
+        anyhow::ensure!(
+            removed,
+            "the read-only plan is stale or authority is no longer reconciled"
+        );
+        Ok(())
+    }
+
+    async fn remove_surface_write_authority_inner(
+        &self,
+        authority_id: i64,
+        expected_incarnation_id: &str,
+        expected_version: i64,
+        expected_observed_generation: i64,
+        audit: Option<&NewAuditLogEntry<'_>>,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<bool> {
         validate_key_bytes(
             expected_incarnation_id,
             "write authority incarnation id",
@@ -1670,7 +2007,10 @@ impl Database {
             return Ok(false);
         };
         let now = unix_now();
-        let mut statements = Vec::with_capacity(3);
+        let mut statements = Vec::with_capacity(5);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         Self::push_write_authority_surface_locks(&mut statements, &authority);
         statements.push(
             Statement::new(
@@ -1704,9 +2044,15 @@ impl Database {
             )
             .expecting(1),
         );
+        if let Some(entry) = audit {
+            statements.push(Self::audit_log_statement(entry));
+        }
         match self.backend.checked_batch(&statements).await {
             Ok(()) => Ok(true),
             Err(error) => {
+                if plan_commit.is_some() {
+                    return Err(error);
+                }
                 let message = format!("{error:#}");
                 if message.contains("checked batch expected")
                     || message.contains("checked lock group expected")

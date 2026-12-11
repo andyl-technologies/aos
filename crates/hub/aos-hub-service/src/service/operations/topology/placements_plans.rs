@@ -27,6 +27,24 @@ impl RpcService {
         auth: Option<&str>,
         mut req: pb::PlanPlacementEquivalenceRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<PlacementEquivalencePlanInput>(
+                &claims,
+                "confirm_placement_equivalence",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let combined_version = format!(
             "{}|{}",
             req.expected_a_resource_version
@@ -41,7 +59,6 @@ impl RpcService {
                 "placement-equivalence resource version is stale".to_string(),
             ));
         }
-        let claims = self.require_claims(auth)?;
         if req.placement_a.is_empty()
             || req.placement_b.is_empty()
             || req.placement_a == req.placement_b
@@ -179,6 +196,27 @@ impl RpcService {
         mut req: pb::PlanDeleteTopologyResourceRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<PlacementEquivalenceDeletePlanInput>(
+                &claims,
+                "delete_placement_equivalence",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.stable_id == req.stable_id
+                && req
+                    .expected_resource_version
+                    .as_deref()
+                    .and_then(|value| parse_resource_version(value, 0).ok())
+                    == Some(existing.baseline_resource_version)
+            {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let record = self
             .db
             .placement_equivalence(&req.stable_id)
@@ -233,8 +271,25 @@ impl RpcService {
         auth: Option<&str>,
         mut req: pb::PlanCreatePlacementRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
-        require_absent_resource_version(&req.expected_resource_version)?;
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<PlacementCreatePlanInput>(
+                &claims,
+                "create_placement",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+        require_absent_resource_version(&req.expected_resource_version)?;
         let (surface, org_id) = self
             .writable_topology_surface(auth, req.surface.clone())
             .await?;
@@ -300,6 +355,41 @@ impl RpcService {
         mut req: pb::PlanUpdatePlacementRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<PlacementUpdatePlanInput>(
+                &claims,
+                "update_placement",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let sorted_mask = req
+                .update_mask
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let masked_match = existing.request.surface == req.surface
+                && existing.request.name == req.name
+                && existing.request.expected_resource_version == req.expected_resource_version
+                && sorted_mask.len() == req.update_mask.len()
+                && existing.request.update_mask == sorted_mask
+                && sorted_mask.iter().all(|field| match field.as_str() {
+                    "desired_state" => existing.request.desired_state == req.desired_state,
+                    "desired_read_enabled" => {
+                        existing.request.desired_read_enabled == req.desired_read_enabled
+                    }
+                    "read_order" => existing.request.read_order == req.read_order,
+                    _ => false,
+                });
+            if masked_match {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let (surface, _) = self
             .writable_topology_surface(auth, req.surface.clone())
             .await?;
@@ -395,6 +485,21 @@ impl RpcService {
         let claims = self.require_claims(auth)?;
         let mut semantic_request = req.clone();
         semantic_request.idempotency_key.clear();
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<PlacementPromotionPlanInput>(
+                &claims,
+                "promote_placement",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.request == semantic_request {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let (surface, _) = self
             .writable_topology_surface(auth, req.surface.clone())
             .await?;
@@ -598,6 +703,23 @@ impl RpcService {
         mut req: pb::SurfaceMutationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<CancelPlacementPromotionPlanInput>(
+                &claims,
+                "cancel_placement_promotion",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let (surface, _) = self
             .writable_topology_surface(auth, req.surface.clone())
             .await?;
@@ -701,6 +823,23 @@ impl RpcService {
         mut req: pb::PlacementMutationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<PlacementDeletePlanInput>(
+                &claims,
+                "delete_placement",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let (surface, _) = self
             .writable_topology_surface(auth, req.surface.clone())
             .await?;
@@ -773,6 +912,22 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanRunPlacementEvictionRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<pb::PlanRunPlacementEvictionRequest>(
+                &claims,
+                "placement_eviction",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing == req {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let cache_slug = match req
             .surface
             .as_ref()
@@ -807,7 +962,6 @@ impl RpcService {
                 "placement resource version is stale".to_string(),
             ));
         }
-        let claims = self.require_claims(auth)?;
         self.create_control_plan(
             &claims,
             "placement_eviction",

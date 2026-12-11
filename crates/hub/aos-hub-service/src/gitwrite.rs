@@ -41,19 +41,19 @@
 //! objects/<xx>/<rest>            = the new blob, tree, and signed commit
 //! ```
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::config::ChangeId;
 use crate::fetch::SurfaceFetch;
-use crate::git::ObjectReader;
 use crate::git::CHANGE_ID_TRAILER;
+use crate::git::ObjectReader;
 use crate::surface_write::SurfaceWrite;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::RegistryRecord;
 use aos_hub_model::auth::seal::SecretSealer;
 
 use aos_registry_format::object::{
-    decode_loose, encode_loose, encode_tree, hash_object, tree_map, ObjectKind, Oid, TreeEntry,
+    ObjectKind, Oid, TreeEntry, decode_loose, encode_loose, encode_tree, hash_object, tree_map,
 };
 
 /// The author/committer identity stamped on hub-authored draft commits.
@@ -222,6 +222,49 @@ pub async fn propose_config_change_with_id(
     when: i64,
     meta: ProposeMeta,
 ) -> Result<ProposedChange> {
+    propose_config_change_with_id_and_plan(
+        db,
+        sealer,
+        fetch,
+        writer,
+        registry,
+        change_id,
+        file_path,
+        new_contents,
+        actor_kind,
+        actor_id,
+        actor_label,
+        when,
+        meta,
+        None,
+    )
+    .await
+}
+
+/// Proposes a git-backed config change with a caller-selected change id and an
+/// optional atomic control-plan commit.
+///
+/// # Errors
+///
+/// Returns the same errors as [`propose_config_change_with_id`], plus
+/// control-plan commit failures.
+#[allow(clippy::too_many_arguments)]
+pub async fn propose_config_change_with_id_and_plan(
+    db: &Database,
+    sealer: &dyn SecretSealer,
+    fetch: &dyn SurfaceFetch,
+    writer: &dyn SurfaceWrite,
+    registry: &RegistryRecord,
+    change_id: ChangeId,
+    file_path: &str,
+    new_contents: &str,
+    actor_kind: &str,
+    actor_id: Option<i64>,
+    actor_label: &str,
+    when: i64,
+    meta: ProposeMeta,
+    plan_commit: Option<&aos_hub_db::db::AtomicPlanCommit<'_>>,
+) -> Result<ProposedChange> {
     if file_path.contains('/') {
         bail!("only top-level committed files may be edited as change requests, got '{file_path}'");
     }
@@ -236,7 +279,7 @@ pub async fn propose_config_change_with_id(
             )
         })?;
     let base_commit = Oid::from_hex(&base_commit_hex)?;
-    propose_config_change_at_base(
+    propose_config_change_at_base_with_plan(
         db,
         sealer,
         fetch,
@@ -251,6 +294,7 @@ pub async fn propose_config_change_with_id(
         actor_label,
         when,
         meta,
+        plan_commit,
     )
     .await
 }
@@ -281,6 +325,55 @@ pub async fn propose_config_change_at_base(
     actor_label: &str,
     when: i64,
     meta: ProposeMeta,
+) -> Result<ProposedChange> {
+    propose_config_change_at_base_with_plan(
+        db,
+        sealer,
+        fetch,
+        writer,
+        registry,
+        change_id,
+        base_commit,
+        file_path,
+        new_contents,
+        actor_kind,
+        actor_id,
+        actor_label,
+        when,
+        meta,
+        None,
+    )
+    .await
+}
+
+/// Proposes a draft with an exact reviewed parent commit and optional atomic
+/// control-plan commit.
+///
+/// The git-backed change-set, initial file revision, audit log row, and
+/// optional control-plan commit all commit inside one checked SQL batch.
+///
+/// # Errors
+///
+/// Returns an error for an invalid file path, missing or corrupt base objects,
+/// unavailable signing material, control-plan commit mismatch, or a storage or
+/// database failure.
+#[allow(clippy::too_many_arguments)]
+pub async fn propose_config_change_at_base_with_plan(
+    db: &Database,
+    sealer: &dyn SecretSealer,
+    fetch: &dyn SurfaceFetch,
+    writer: &dyn SurfaceWrite,
+    registry: &RegistryRecord,
+    change_id: ChangeId,
+    base_commit: Oid,
+    file_path: &str,
+    new_contents: &str,
+    actor_kind: &str,
+    actor_id: Option<i64>,
+    actor_label: &str,
+    when: i64,
+    meta: ProposeMeta,
+    plan_commit: Option<&aos_hub_db::db::AtomicPlanCommit<'_>>,
 ) -> Result<ProposedChange> {
     if file_path.contains('/') {
         bail!("only top-level committed files may be edited as change requests, got '{file_path}'");
@@ -335,8 +428,22 @@ pub async fn propose_config_change_at_base(
         .await
         .with_context(|| format!("writing draft ref {git_ref}"))?;
 
-    // Record the change-set, the file revision, and an audit row.
-    db.create_git_changeset(
+    // Record the change-set, file revision, audit row, and optional plan
+    // commit atomically in one checked SQL batch.
+    let commit_hex = commit_oid.to_hex();
+    let audit = aos_hub_db::db::NewAuditLogEntry {
+        actor_kind,
+        actor_id,
+        actor_label,
+        action: "config.change_request",
+        scope: &registry.scope_key,
+        change_id: Some(change_id.as_str()),
+        result_commit: Some(&commit_hex),
+        result_tag: None,
+        detail: Some(&summary),
+        created_at: when,
+    };
+    db.create_git_changeset_with_revision_audit_and_plan(
         change_id.as_str(),
         actor_kind,
         actor_id,
@@ -344,36 +451,22 @@ pub async fn propose_config_change_at_base(
         &registry.scope_key,
         Some(&summary),
         &git_ref,
-        &commit_oid.to_hex(),
+        &commit_hex,
         meta.title.as_deref(),
         meta.body.as_deref(),
-    )
-    .await?;
-    db.add_revision(
-        change_id.as_str(),
         "registry_file",
         file_path,
         crate::config::ConfigOp::Update.as_str(),
         Some(&old_contents),
         Some(new_contents),
-    )
-    .await?;
-    db.record_audit(
-        actor_kind,
-        actor_id,
-        actor_label,
-        "config.change_request",
-        &registry.scope_key,
-        Some(change_id.as_str()),
-        Some(&commit_oid.to_hex()),
-        None,
-        Some(&summary),
+        &audit,
+        plan_commit,
     )
     .await?;
 
     Ok(ProposedChange {
         change_id,
-        commit_oid: commit_oid.to_hex(),
+        commit_oid: commit_hex,
         git_ref,
     })
 }
@@ -503,12 +596,10 @@ mod tests {
             "other",
             &key(9).verifying_key(),
         )];
-        assert!(aos_registry_format::sshsig::verify_armored(
-            &signature,
-            &commit.signed_payload,
-            &other
-        )
-        .is_err());
+        assert!(
+            aos_registry_format::sshsig::verify_armored(&signature, &commit.signed_payload, &other)
+                .is_err()
+        );
     }
 
     #[tokio::test]

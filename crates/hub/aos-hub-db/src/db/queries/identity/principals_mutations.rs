@@ -507,9 +507,30 @@ impl Database {
                 vals![user_id, now],
             )
             .expecting(1),
+            // Clear session-bound WebAuthn challenges before removing sessions
+            // so passkey reauthentication ceremonies cannot outlive the user or
+            // their sessions (`IAM-33`).
+            Statement::new(
+                "DELETE FROM webauthn_challenges
+                  WHERE user_id = ?1
+                     OR session_id_hash IN (
+                       SELECT id_hash FROM sessions WHERE user_id = ?1
+                     )",
+                vals![user_id].to_vec(),
+            )
+            .unchecked(),
             Statement::new(
                 "DELETE FROM sessions WHERE user_id = ?1",
                 vals![user_id].to_vec(),
+            )
+            .unchecked(),
+            // Soft-delete passkey credentials on user deletion while keeping
+            // the `credential_id` reservation and monotonic `sign_count` floor
+            // (`IAM-33`, `IAM-36`).
+            Statement::new(
+                "UPDATE webauthn_credentials SET deleted_at = ?2
+                  WHERE user_id = ?1 AND deleted_at IS NULL",
+                vals![user_id, now].to_vec(),
             )
             .unchecked(),
             Statement::new(
@@ -546,11 +567,6 @@ impl Database {
                       SELECT email FROM user_mailboxes WHERE user_id = ?1
                     )",
                 vals![user_id, now].to_vec(),
-            )
-            .unchecked(),
-            Statement::new(
-                "DELETE FROM webauthn_challenges WHERE user_id = ?1",
-                vals![user_id].to_vec(),
             )
             .unchecked(),
             Statement::new(

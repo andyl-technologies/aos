@@ -3166,3 +3166,333 @@ async fn iam36_passkey_incarnation_deleted_counter_floor_and_atomic_session() {
         "re-registering a deleted credential ID cannot reset its counter floor"
     );
 }
+
+#[tokio::test]
+async fn iam3_token_live_authority_filters_by_exact_target_scope() {
+    use aos_hub_model::domain::{Permission, Principal};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("iam3-org", "IAM3 Org").await.unwrap();
+    let org_scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+    let reg_a = db
+        .create_managed_registry(org_id, "", "reg-a", "private", &[], false)
+        .await
+        .unwrap();
+    let reg_b = db
+        .create_managed_registry(org_id, "", "reg-b", "private", &[], false)
+        .await
+        .unwrap();
+    let reg_a_scope = db.registry_authorization_scope(reg_a).await.unwrap();
+    let reg_b_scope = db.registry_authorization_scope(reg_b).await.unwrap();
+
+    let owner = db.create_user("owner@iam3.test", None).await.unwrap();
+    let user = db.create_user("member@iam3.test", None).await.unwrap();
+    db.grant_membership("user", owner, &org_scope, "owner")
+        .await
+        .unwrap();
+    // Start as Maintainer on org so the org-scoped token can carry Read+Publish,
+    // plus explicit Maintainer on reg_a; then demote org membership to Viewer.
+    db.grant_membership("user", user, &org_scope, "maintainer")
+        .await
+        .unwrap();
+    db.grant_membership("user", user, &reg_a_scope, "maintainer")
+        .await
+        .unwrap();
+
+    let (token_id, raw_token) = db
+        .create_token(
+            Principal::user(user),
+            &org_scope,
+            &[Permission::Read, Permission::Publish],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Demote org-level membership to Viewer while keeping Maintainer on reg_a.
+    db.grant_membership("user", user, &org_scope, "viewer")
+        .await
+        .unwrap();
+
+    // Target reg_a gets Read + Publish.
+    let auth_a = db
+        .validate_token_for_target(&raw_token, &reg_a_scope)
+        .await
+        .unwrap()
+        .expect("token valid on reg_a");
+    assert!(auth_a.permissions.contains(&Permission::Read));
+    assert!(auth_a.permissions.contains(&Permission::Publish));
+
+    // Sibling target reg_b gets ONLY Read (Publish from reg_a must not bleed).
+    let auth_b = db
+        .validate_token_for_target(&raw_token, &reg_b_scope)
+        .await
+        .unwrap()
+        .expect("token valid on reg_b for read");
+    assert!(auth_b.permissions.contains(&Permission::Read));
+    assert!(!auth_b.permissions.contains(&Permission::Publish));
+
+    // Revalidation and direct-identity helpers agree on exact target filtering.
+    let reval_b = db
+        .revalidate_token_for_target(&token_id, &reg_b_scope)
+        .await
+        .unwrap()
+        .expect("revalidation on reg_b");
+    assert_eq!(reval_b.permissions, vec![Permission::Read]);
+    let direct_a = db
+        .current_token_authority_for_target(&token_id, &reg_a_scope)
+        .await
+        .unwrap()
+        .expect("direct authority on reg_a");
+    assert!(direct_a.permissions.contains(&Permission::Publish));
+    let direct_b = db
+        .current_token_authority_for_target(&token_id, &reg_b_scope)
+        .await
+        .unwrap()
+        .expect("direct authority on reg_b");
+    assert!(!direct_b.permissions.contains(&Permission::Publish));
+
+    // Once org Viewer is revoked, reg_a remains valid while reg_b fails closed.
+    db.revoke_membership("user", user, &org_scope)
+        .await
+        .unwrap();
+    assert!(
+        db.validate_token_for_target(&raw_token, &reg_a_scope)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.validate_token_for_target(&raw_token, &reg_b_scope)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn iam33_principal_retirement_session_revocation_and_expiry_prune_cascades() {
+    use aos_hub_model::domain::{Permission, Principal};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("iam33-org", "IAM33 Org").await.unwrap();
+    let org_scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+    let owner = db.create_user("owner@iam33.test", None).await.unwrap();
+    let user = db.create_user("member@iam33.test", None).await.unwrap();
+    db.grant_membership("user", owner, &org_scope, "owner")
+        .await
+        .unwrap();
+    db.grant_membership("user", user, &org_scope, "viewer")
+        .await
+        .unwrap();
+
+    // 1. Session revocation clears session-bound WebAuthn challenges.
+    let s1 = db.create_session(user, 3600, 1).await.unwrap();
+    let s2 = db.create_session(user, 3600, 1).await.unwrap();
+    let s1_id = db
+        .validate_session(&s1)
+        .await
+        .unwrap()
+        .unwrap()
+        .session_id_hash;
+    let s2_id = db
+        .validate_session(&s2)
+        .await
+        .unwrap()
+        .unwrap()
+        .session_id_hash;
+    let s1_binding = WebauthnChallengeBinding {
+        session_id_hash: s1_id.clone(),
+        reauthentication_generation: 0,
+    };
+    let s2_binding = WebauthnChallengeBinding {
+        session_id_hash: s2_id.clone(),
+        reauthentication_generation: 0,
+    };
+    db.create_webauthn_challenge("ch-s1", Some(user), "reauth", 300, Some(&s1_binding))
+        .await
+        .unwrap();
+    db.create_webauthn_challenge("ch-s2", Some(user), "reauth", 300, Some(&s2_binding))
+        .await
+        .unwrap();
+    db.revoke_session(&s1).await.unwrap();
+    let ch1_left: i64 = db
+        .backend
+        .query_opt(
+            "SELECT COUNT(*) FROM webauthn_challenges WHERE challenge = 'ch-s1'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    let ch2_left: i64 = db
+        .backend
+        .query_opt(
+            "SELECT COUNT(*) FROM webauthn_challenges WHERE challenge = 'ch-s2'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(ch1_left, 0);
+    assert_eq!(ch2_left, 1);
+
+    // 2. User deletion soft-deletes passkeys (preserving sign_count floor) and
+    // clears session-bound WebAuthn challenges.
+    db.create_webauthn_challenge("ch-reg", Some(user), "registration", 300, None)
+        .await
+        .unwrap();
+    assert!(
+        db.complete_webauthn_registration(
+            "ch-reg",
+            "registration",
+            user,
+            "iam33-cred-1",
+            "pubkey-bytes",
+            9,
+            None,
+            Some("Key"),
+        )
+        .await
+        .unwrap()
+    );
+    db.delete_user(user).await.unwrap();
+    assert!(db.list_user_credentials(user).await.unwrap().is_empty());
+    let deleted_floor: i64 = db
+        .backend
+        .query_opt(
+            "SELECT sign_count FROM webauthn_credentials WHERE credential_id = 'iam33-cred-1' AND deleted_at IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(deleted_floor, 9);
+    let ch2_after_delete: i64 = db
+        .backend
+        .query_opt(
+            "SELECT COUNT(*) FROM webauthn_challenges WHERE session_id_hash = ?1",
+            &vals![s2_id],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(ch2_after_delete, 0);
+
+    // 3. Expired uncollected device code prune revokes its issued token, while
+    // a collected device code's token is spared.
+    let (_dc_uncollected, uc_uncollected, _) = db
+        .start_device_authorization(&org_scope, &[Permission::Read])
+        .await
+        .unwrap();
+    let (dc_collected, uc_collected, _) = db
+        .start_device_authorization(&org_scope, &[Permission::Read])
+        .await
+        .unwrap();
+    let owner_grants = db.effective_scopes(Principal::user(owner)).await.unwrap();
+    assert!(
+        db.approve_device(&uc_uncollected, Principal::user(owner), &owner_grants)
+            .await
+            .unwrap()
+    );
+    assert!(
+        db.approve_device(&uc_collected, Principal::user(owner), &owner_grants)
+            .await
+            .unwrap()
+    );
+    let uncollected_tok_id: String = db
+        .backend
+        .query_opt(
+            "SELECT issued_token_id FROM device_codes WHERE user_code = ?1",
+            &vals![uc_uncollected],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    let DevicePollResult::Approved(collected_grant) = db.poll_device(&dc_collected).await.unwrap()
+    else {
+        panic!("expected collected grant");
+    };
+    let future = aos_hub_model::clock::now_unix_secs() + 10_000;
+    db.prune_expired_device_codes(future, 100).await.unwrap();
+    assert!(
+        db.revalidate_token(&uncollected_tok_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "uncollected expired device code token must be revoked"
+    );
+    assert!(
+        db.revalidate_token(&collected_grant.auth.token_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "collected device code token must remain valid"
+    );
+
+    // 4. Hard-purging an org cascades service-account tokens, refresh families,
+    // device codes, OIDC flows, and invitations.
+    let sa_id = db.create_service_account(org_id, "ci-bot").await.unwrap();
+    db.grant_membership("service_account", sa_id, &org_scope, "viewer")
+        .await
+        .unwrap();
+    let (sa_tok_id, _) = db
+        .create_token(
+            Principal::service_account(sa_id),
+            &org_scope,
+            &[Permission::Read],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    db.create_oidc_flow(
+        "iam33-oidc-state",
+        org_id,
+        "v1",
+        "nonce",
+        "pkce",
+        &"4".repeat(64),
+        None,
+        600,
+    )
+    .await
+    .unwrap();
+    db.soft_delete_org(org_id, 0).await.unwrap();
+    db.hard_purge_org(org_id, future).await.unwrap();
+    let leftover_sa_tok: i64 = db
+        .backend
+        .query_opt(
+            "SELECT COUNT(*) FROM tokens WHERE id = ?1",
+            &vals![sa_tok_id],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    let leftover_oidc: i64 = db
+        .backend
+        .query_opt(
+            "SELECT COUNT(*) FROM oidc_flows WHERE state = 'iam33-oidc-state'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(leftover_sa_tok, 0);
+    assert_eq!(leftover_oidc, 0);
+}

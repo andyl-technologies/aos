@@ -495,12 +495,12 @@ impl RpcService {
                                 .await
                                 .map_err(RpcError::internal)?
                                 .is_empty())
-                        {
-                            return Err(RpcError::FailedPrecondition(
+                    {
+                        return Err(RpcError::FailedPrecondition(
                                 "endpoint release requires the exact selected generation with no routes, gateways, or defaults"
                                     .to_string(),
                             ));
-                        }
+                    }
                 }
                 "placement" => {
                     let placement_id = pin
@@ -634,7 +634,7 @@ impl RpcService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::service) async fn schedule_grant_revocation(
+    pub(in crate::service) async fn schedule_grant_revocation_with_plan(
         &self,
         plan_id: &str,
         resource_kind: &str,
@@ -646,6 +646,7 @@ impl RpcService {
         actor: &str,
         request_id: &str,
         permission: Permission,
+        plan_commit: &aos_hub_db::db::AtomicPlanCommit<'_>,
     ) -> Result<pb::OperationRef, RpcError> {
         let operation_id = format!(
             "grant-revoke:{}",
@@ -657,6 +658,10 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
         {
+            self.db
+                .commit_topology_plan_only(plan_commit, None)
+                .await
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
             return Ok(pb::OperationRef {
                 operation_id: existing.operation_id,
                 kind: existing.operation_kind,
@@ -712,21 +717,26 @@ impl RpcService {
         };
         let operation = self
             .db
-            .create_topology_operation(&aos_hub_db::db::NewTopologyOperation {
-                operation_id,
-                operation_kind: "consumer_scope_grant_revocation".to_string(),
-                control_permission: permission,
-                targets: vec![aos_hub_db::db::NewTopologyOperationTarget {
-                    role: "primary".to_string(),
-                    target,
-                    generation_key: target_generation,
-                    configuration_digest: target_digest,
-                }],
-                detail_json: serde_json::to_string(&detail).map_err(RpcError::internal)?,
-                progress_total: Some(
-                    i64::try_from(detail.resolutions.len()).map_err(RpcError::internal)? + 1,
-                ),
-            })
+            .create_topology_operation_with_plan(
+                &aos_hub_db::db::NewTopologyOperation {
+                    operation_id,
+                    operation_kind: "consumer_scope_grant_revocation".to_string(),
+                    control_permission: permission,
+                    targets: vec![aos_hub_db::db::NewTopologyOperationTarget {
+                        role: "primary".to_string(),
+                        target,
+                        generation_key: target_generation,
+                        configuration_digest: target_digest,
+                    }],
+                    detail_json: serde_json::to_string(&detail).map_err(RpcError::internal)?,
+                    progress_total: Some(
+                        i64::try_from(detail.resolutions.len()).map_err(RpcError::internal)? + 1,
+                    ),
+                },
+                plan_commit.applied_at,
+                None,
+                plan_commit,
+            )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         Ok(pb::OperationRef {

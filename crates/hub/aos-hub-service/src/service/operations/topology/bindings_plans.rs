@@ -14,6 +14,28 @@ impl RpcService {
         mut req: pb::PlanBindingMutationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<BindingMutationPlanInput>(
+                &claims,
+                "create_binding",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.stable_id = normalized.stable_id.trim().to_string();
+            normalized.idempotency_key.clear();
+            if let Some(spec) = normalized.spec.as_mut() {
+                let _ = Self::canonicalize_binding_spec(spec);
+            }
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         if req.stable_id.trim().is_empty()
             || !is_absent_resource_version(&req.expected_resource_version)
         {
@@ -112,6 +134,28 @@ impl RpcService {
         req: pb::PlanDeleteTopologyResourceRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<BindingDeletePlanInput>(
+                &claims,
+                "delete_binding",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let expected = req
+                .expected_resource_version
+                .as_deref()
+                .and_then(|v| parse_resource_version(v, existing.baseline_resource_version).ok());
+            if existing.stable_id == req.stable_id
+                && expected == Some(existing.baseline_resource_version)
+            {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let binding = self
             .db
             .binding_by_stable_id(&req.stable_id)

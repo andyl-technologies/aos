@@ -338,6 +338,28 @@ impl RpcService {
         activate: bool,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        let plan_kind = if activate {
+            "activate_network_policy_revision"
+        } else {
+            "retire_network_policy_revision"
+        };
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<NetworkPolicyLifecyclePlanInput>(
+                &claims,
+                plan_kind,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let boundary = self.managed_network_policy(auth, &req.boundary_id).await?;
         let revision = self
             .db
@@ -523,20 +545,23 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            plan_kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, NetworkPolicyLifecyclePlanInput) = self
             .load_control_plan(auth, &req.plan_id, plan_kind, Some(&req.confirmation_hash))
             .await?;
-        self.managed_network_policy(auth, &input.request.boundary_id)
+        let boundary = self
+            .managed_network_policy(auth, &input.request.boundary_id)
             .await?;
         let claims = self.require_claims(auth)?;
+        let pending_commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            clock::now_unix_secs(),
+            &boundary.owner_scope_key,
+            Permission::NetworkPolicyManage,
+        )?;
         let record = if activate {
             let default_cas =
                 input
@@ -602,7 +627,7 @@ impl RpcService {
                 }
             }
             self.db
-                .activate_network_policy_revision(
+                .activate_network_policy_revision_with_plan(
                     &input.request.boundary_id,
                     input.request.revision,
                     &input.request.activation_mode,
@@ -615,11 +640,12 @@ impl RpcService {
                     &input.coordination_impacts,
                     &input.coordination_revisions,
                     &input.coordination_resolutions,
+                    &pending_commit,
                 )
                 .await
         } else {
             self.db
-                .retire_network_policy_revision(
+                .retire_network_policy_revision_with_plan(
                     &input.request.boundary_id,
                     input.request.revision,
                     input.expected_lifecycle_version,
@@ -627,6 +653,7 @@ impl RpcService {
                     &claims.owner_kind,
                     Some(claims.owner_id),
                     &claims.sub,
+                    &pending_commit,
                 )
                 .await
         }
@@ -655,7 +682,7 @@ impl RpcService {
             revision: Some(Self::network_policy_revision_message(record)?),
             coordination_operation,
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -667,6 +694,28 @@ impl RpcService {
         revoke: bool,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        let plan_kind = if revoke {
+            "revoke_network_policy_scope"
+        } else {
+            "grant_network_policy_scope"
+        };
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<NetworkPolicyGrantPlanInput>(
+                &claims,
+                plan_kind,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         if req.resource_kind != "network_policy"
             || req.resource_generation != 0
             || req.consumer_scope_key.is_empty()
@@ -806,14 +855,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            plan_kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, NetworkPolicyGrantPlanInput) = self
             .load_control_plan(auth, &req.plan_id, plan_kind, Some(&req.confirmation_hash))
             .await?;
@@ -843,6 +884,16 @@ impl RpcService {
             &parse_authorization_scope(&input.request.consumer_scope_key)?,
         )
         .await?;
+        let pending_commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            clock::now_unix_secs(),
+            &boundary.owner_scope_key,
+            Permission::NetworkPolicyGrant,
+        )?;
         if revoke && !input.pin_resolutions.is_empty() {
             let record = self
                 .db
@@ -851,7 +902,7 @@ impl RpcService {
                 .map_err(RpcError::internal)?
                 .ok_or_else(|| RpcError::not_found("network policy consumer grant"))?;
             let coordination_operation = self
-                .schedule_grant_revocation(
+                .schedule_grant_revocation_with_plan(
                     &plan.plan_id,
                     "network_policy",
                     &boundary.id,
@@ -864,19 +915,20 @@ impl RpcService {
                     &claims.sub,
                     &req.idempotency_key,
                     Permission::NetworkPolicyGrant,
+                    &pending_commit,
                 )
                 .await?;
             let response = pb::ConsumerScopeGrantResponse {
                 grant: Some(self.topology_grant_message(record, resource).await?),
                 coordination_operation: Some(coordination_operation),
             };
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+            self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
                 .await?;
             return Ok(response);
         }
         let record = if revoke {
             self.db
-                .revoke_consumer_scope(
+                .revoke_consumer_scope_with_plan(
                     resource,
                     &input.request.consumer_scope_key,
                     input.baseline_grant_resource_version.ok_or_else(|| {
@@ -884,16 +936,18 @@ impl RpcService {
                     })?,
                     &claims.sub,
                     &req.idempotency_key,
+                    &pending_commit,
                 )
                 .await
         } else {
             self.db
-                .grant_consumer_scope(
+                .grant_consumer_scope_with_plan(
                     resource,
                     &input.request.consumer_scope_key,
                     "explicit",
                     &claims.sub,
                     &req.idempotency_key,
+                    &pending_commit,
                 )
                 .await
         }
@@ -902,7 +956,7 @@ impl RpcService {
             grant: Some(self.topology_grant_message(record, resource).await?),
             coordination_operation: None,
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
