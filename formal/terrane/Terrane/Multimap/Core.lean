@@ -1940,8 +1940,20 @@ private theorem map_recordLayout_wf {m : Multimap} (hLen : m.length < Cbor.limit
       intro hAll
       simp only [List.map_cons, Cbor.wellFormedItems, hAll hd List.mem_cons_self, Bool.true_and]
       exact ih fun r hr => hAll r (List.mem_cons_of_mem _ hr)
+  have hRecDepth : ∀ r : Record, (recordLayout.toValue r).depth ≤ 5 := by
+    intro r
+    have hLabs : Cbor.depthItems (r.val.originClaims.map labelToValue) ≤ 2 :=
+      Cbor.depthItems_map_le labelToValue r.val.originClaims 2 fun l _ => by
+        simp [labelToValue, Cbor.Value.depth, Cbor.depthItems]
+    have hVal : (entryValueLayout.toValue r.val).depth ≤ 4 := by
+      simp only [entryValueLayout, Format.digestValue, Cbor.Value.depth, Cbor.depthItems]
+      omega
+    simp only [recordLayout, Format.digestValue, Cbor.Value.depth, Cbor.depthItems]
+    omega
+  have hDepth : Cbor.depthItems (m.map recordLayout.toValue) ≤ 5 :=
+    Cbor.depthItems_map_le recordLayout.toValue m 5 fun r _ => hRecDepth r
   simp only [Cbor.Value.wellFormed, List.length_map, Bool.and_eq_true, decide_eq_true_eq]
-  exact ⟨hLen, hItems m fun r hr => (hValid r hr).1⟩
+  exact ⟨⟨hLen, by simp [Cbor.maxCborDepth]; omega⟩, hItems m fun r hr => (hValid r hr).1⟩
 
 private theorem map_recordLayout_inj : ∀ {xs ys : List Record},
     (∀ r ∈ xs, recordLayout.Valid r) → (∀ r ∈ ys, recordLayout.Valid r) →
@@ -2447,21 +2459,28 @@ private theorem zoneShardMetaToValue_wf {z : ZoneShardMeta}
     (zoneShardMetaToValue z).wellFormed = true := by
   simp only [zoneShardMetaToValue, Format.digestValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
     List.length_cons, List.length_nil, Bool.and_eq_true, decide_eq_true_eq]
-  exact ⟨by decide, hMin, hMax, hId, trivial⟩
+  simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth]
+  exact ⟨⟨by decide, by omega⟩, hMin, hMax, hId, trivial⟩
 
 private theorem shardInnerChildToValue_wf {c : Bytes × Digest}
     (hK : c.1.length < Cbor.limit) (hD : c.2.bytes.length < Cbor.limit) :
     (shardInnerChildToValue c).wellFormed = true := by
   simp only [shardInnerChildToValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
     List.length_cons, List.length_nil, Bool.and_eq_true, decide_eq_true_eq]
-  exact ⟨by decide, hK, hD, trivial⟩
+  simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth]
+  exact ⟨⟨by decide, by omega⟩, hK, hD, trivial⟩
 
 private theorem shardLevel1_value_wf {zs : List ZoneShardMeta} (hv : shardsValid zs = true) :
     (Cbor.Value.array [.uint 1, .array (zs.map zoneShardMetaToValue)]).wellFormed = true := by
   obtain ⟨hLen, hAll⟩ := shardsValid_iff.mp hv
+  have hZsDepth : Cbor.depthItems (zs.map zoneShardMetaToValue) ≤ 2 :=
+    Cbor.depthItems_map_le zoneShardMetaToValue zs 2 fun z _ => by
+      simp [zoneShardMetaToValue, Format.digestValue, Cbor.Value.depth, Cbor.depthItems]
   simp only [Cbor.Value.wellFormed, Cbor.wellFormedItems, List.length_cons, List.length_nil,
     List.length_map, Bool.and_eq_true, decide_eq_true_eq]
-  refine ⟨by decide, by decide, ⟨hLen, wellFormedItems_of_all zoneShardMetaToValue zs fun z hz => ?_⟩, trivial⟩
+  refine ⟨⟨by decide, by simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth]; omega⟩,
+    by decide, ⟨⟨hLen, by simp [Cbor.maxCborDepth]; omega⟩,
+      wellFormedItems_of_all zoneShardMetaToValue zs fun z hz => ?_⟩, trivial⟩
   obtain ⟨hMin, hMax, hId⟩ := hAll z hz
   exact zoneShardMetaToValue_wf hMin hMax hId
 
@@ -2469,9 +2488,14 @@ private theorem shardInner_value_wf {level : Nat} {nodes : List (Bytes × Digest
     (hLevel : level < Cbor.limit) (hLen : nodes.length < Cbor.limit)
     (hAll : ∀ c ∈ nodes, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit) :
     (Cbor.Value.array [.uint level, .array (nodes.map shardInnerChildToValue)]).wellFormed = true := by
+  have hNodesDepth : Cbor.depthItems (nodes.map shardInnerChildToValue) ≤ 2 :=
+    Cbor.depthItems_map_le shardInnerChildToValue nodes 2 fun c _ => by
+      simp [shardInnerChildToValue, Cbor.Value.depth, Cbor.depthItems]
   simp only [Cbor.Value.wellFormed, Cbor.wellFormedItems, List.length_cons, List.length_nil,
     List.length_map, Bool.and_eq_true, decide_eq_true_eq]
-  refine ⟨by decide, hLevel, ⟨hLen, wellFormedItems_of_all shardInnerChildToValue nodes fun c hc => ?_⟩, trivial⟩
+  refine ⟨⟨by decide, by simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth]; omega⟩,
+    hLevel, ⟨⟨hLen, by simp [Cbor.maxCborDepth]; omega⟩,
+      wellFormedItems_of_all shardInnerChildToValue nodes fun c hc => ?_⟩, trivial⟩
   obtain ⟨hK, hD⟩ := hAll c hc
   exact shardInnerChildToValue_wf hK hD
 

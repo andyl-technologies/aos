@@ -169,14 +169,26 @@ def nodeValue : Stored → Cbor.Value
 matching `Prolly`'s cut limit (`1024`). -/
 def maxNodeItems : Nat := 1024
 
-/-- Reads a node. Level 0 holds at most `maxNodeItems` leaf items; any other
-level holds at most `maxNodeItems` inner items. -/
+/-- Maximum allowed Prolly inner-node level (`16`), supporting up to `1024^16`
+entries per directory while capping tree height against adversarial chains. -/
+def maxProllyLevel : Nat := 16
+
+/-- Reads a node. Level 0 holds at most `maxNodeItems` leaf items with strictly
+ascending names; any inner level `1 ≤ level ≤ maxProllyLevel` holds 1 to
+`maxNodeItems` children with positive counts and strictly ascending `lastName`s. -/
 def readNode : Cbor.Value → Option Stored
   | .array [.uint 0, .array items] =>
-    if items.length ≤ maxNodeItems then (traverse readItem items).map .leaf else none
+    if items.length ≤ maxNodeItems then
+      (traverse readItem items).bind fun parsed =>
+        if (parsed.map Prod.fst).Pairwise (· < ·) then some (.leaf parsed) else none
+    else none
   | .array [.uint (level + 1), .array children] =>
-    if children.length ≤ maxNodeItems then
-      (traverse readChild children).map (.inner (level + 1))
+    if level + 1 ≤ maxProllyLevel && !children.isEmpty && children.length ≤ maxNodeItems then
+      (traverse readChild children).bind fun parsed =>
+        if (parsed.all fun c => decide (0 < c.count)) &&
+            (parsed.map (·.lastName)).Pairwise (· < ·) then
+          some (.inner (level + 1) parsed)
+        else none
     else none
   | _ => none
 
@@ -199,17 +211,23 @@ def Entry.Representable : Entry → Prop
   | .symlink target => target.length ≤ maxSymlinkTarget
   | .dir root => root.bytes.length = 32
 
-/-- A node that can be stored: item/child counts are at most `maxNodeItems`
-(`1024`), every number and length is below 2^64, every symlink target is at
-most `maxSymlinkTarget` (4095) bytes, every identifier is 32 bytes, and an
-inner node's level is at least 1. -/
+/-- A node that can be stored:
+* Leaf: at most `maxNodeItems` (`1024`) items with strictly ascending names,
+  names `< 2^64` bytes, and representable entries.
+* Inner: `1 ≤ level ≤ maxProllyLevel` (`16`), 1 to `maxNodeItems` children with
+  strictly ascending `lastName`s, 32-byte child identifiers, and positive
+  counts `< 2^64`. -/
 def Stored.Representable : Stored → Prop
   | .leaf items =>
-    items.length ≤ maxNodeItems ∧ ∀ item ∈ items, item.1.length < Cbor.limit ∧ item.2.Representable
+    items.length ≤ maxNodeItems ∧
+      (items.map Prod.fst).Pairwise (· < ·) ∧
+      ∀ item ∈ items, item.1.length < Cbor.limit ∧ item.2.Representable
   | .inner level children =>
-    0 < level ∧ level < Cbor.limit ∧ children.length ≤ maxNodeItems ∧
+    0 < level ∧ level ≤ maxProllyLevel ∧
+      children ≠ [] ∧ children.length ≤ maxNodeItems ∧
+      (children.map (·.lastName)).Pairwise (· < ·) ∧
       ∀ c ∈ children, c.lastName.length < Cbor.limit ∧ c.id.bytes.length = 32 ∧
-        c.count < Cbor.limit
+        0 < c.count ∧ c.count < Cbor.limit
 
 /-- A value read as a content reference is that reference's value. -/
 theorem contentValue_of_readContent (v : Cbor.Value) (content : ContentRef)
@@ -271,14 +289,20 @@ theorem exact : layout.Exact := by
   unfold readNode at h
   split at h
   · split at h
-    · simp only [Option.map_eq_some_iff] at h
-      obtain ⟨items, read, rfl⟩ := h
-      simp [layout, nodeValue, traverse_inv itemValue_of_readItem read]
+    · simp only [Option.bind_eq_some_iff] at h
+      obtain ⟨items, read, checked⟩ := h
+      split at checked
+      · cases checked
+        simp [layout, nodeValue, traverse_inv itemValue_of_readItem read]
+      · cases checked
     · cases h
   · split at h
-    · simp only [Option.map_eq_some_iff] at h
-      obtain ⟨children, read, rfl⟩ := h
-      simp [layout, nodeValue, traverse_inv childValue_of_readChild read]
+    · simp only [Option.bind_eq_some_iff] at h
+      obtain ⟨children, read, checked⟩ := h
+      split at checked
+      · cases checked
+        simp [layout, nodeValue, traverse_inv childValue_of_readChild read]
+      · cases checked
     · cases h
   · cases h
 
@@ -299,13 +323,17 @@ theorem entry_valid {entry : Entry} (ok : entry.Representable) :
         simp only [contentValue, digestValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
           List.length_cons, List.length_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq,
           whole] <;>
+        simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth] <;>
         omega
+    have hContentDepth : (contentValue content).depth = 2 := by
+      cases content <;> simp [contentValue, digestValue, Cbor.Value.depth, Cbor.depthItems]
     constructor
     · cases executable <;> simp [readEntry, entryValue, read]
     · cases executable <;>
         simp only [entryValue, written, Cbor.Value.wellFormed, Cbor.wellFormedItems,
           List.length_cons, List.length_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq,
           Bool.false_eq_true, ↓reduceIte] <;>
+        simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth, hContentDepth] <;>
         omega
   | symlink target =>
     have bound : target.length ≤ maxSymlinkTarget := ok
@@ -316,6 +344,7 @@ theorem entry_valid {entry : Entry} (ok : entry.Representable) :
     · simp [readEntry, entryValue, bound]
     · simp only [entryValue, Cbor.Value.wellFormed, Cbor.wellFormedItems, List.length_cons,
         List.length_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]
+      simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth]
       omega
   | dir root =>
     have whole : root.bytes.length = 32 := ok
@@ -324,6 +353,7 @@ theorem entry_valid {entry : Entry} (ok : entry.Representable) :
     · simp only [entryValue, digestValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
         List.length_cons, List.length_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq,
         whole]
+      simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth]
       omega
 
 /-- A representable node is valid: it can be written and is read back. -/
@@ -333,42 +363,78 @@ theorem valid_of {node : Stored} (ok : node.Representable) : layout.Valid node :
   have digest := lt_limit (n := 32) (by omega)
   cases node with
   | leaf items =>
-    obtain ⟨count, each⟩ := ok
+    obtain ⟨count, sorted, each⟩ := ok
     have countLim : items.length < Cbor.limit := by
       simp only [maxNodeItems, Cbor.limit] at count ⊢; omega
+    have hEntryDepth : ∀ e : Entry, (entryValue e).depth ≤ 3 := by
+      intro e
+      cases e with
+      | file exec size content =>
+        cases content <;> simp [entryValue, contentValue, digestValue, Cbor.Value.depth, Cbor.depthItems]
+      | symlink _ | dir _ => simp [entryValue, digestValue, Cbor.Value.depth, Cbor.depthItems]
+    have hItemsDepth : Cbor.depthItems (items.map itemValue) ≤ 4 :=
+      Cbor.depthItems_map_le itemValue items 4 fun item _ => by
+        simp only [itemValue, Cbor.Value.depth, Cbor.depthItems]
+        have := hEntryDepth item.2
+        omega
     constructor
     · simp only [layout, nodeValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
         Cbor.wellFormedItems_iff, List.length_cons, List.length_nil, List.length_map,
         List.mem_map, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]
-      refine ⟨two, by omega, countLim, ?_⟩
+      have hOuterDepth : 1 + Cbor.depthItems [Cbor.Value.uint 0, Cbor.Value.array (items.map itemValue)] ≤
+          Cbor.maxCborDepth := by
+        simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth]
+        omega
+      refine ⟨⟨two, hOuterDepth⟩, by omega, ⟨countLim, by simp [Cbor.maxCborDepth]; omega⟩, ?_⟩
       rintro v ⟨item, member, rfl⟩
       have ⟨nameSmall, entryOk⟩ := each item member
+      have hED := hEntryDepth item.2
       simp only [itemValue, (entry_valid entryOk).2, Cbor.Value.wellFormed, Cbor.wellFormedItems,
         List.length_cons, List.length_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]
+      simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth]
       omega
     · have read : traverse readItem (items.map itemValue) = some items :=
         traverse_self_iff.mpr fun item member => by
           simp [readItem, itemValue, (entry_valid (each item member).2).1]
-      simp [layout, nodeValue, readNode, count, read]
+      simp [layout, nodeValue, readNode, count, read, sorted]
   | inner level children =>
-    obtain ⟨positive, levelSmall, count, each⟩ := ok
+    obtain ⟨positive, levelLe, nonempty, count, sorted, each⟩ := ok
+    have levelSmall : level < Cbor.limit := by
+      simp only [maxProllyLevel, Cbor.limit] at levelLe ⊢; omega
     have countLim : children.length < Cbor.limit := by
       simp only [maxNodeItems, Cbor.limit] at count ⊢; omega
     obtain ⟨below, rfl⟩ : ∃ below, level = below + 1 := ⟨level - 1, by omega⟩
+    have hChildDepth : Cbor.depthItems (children.map childValue) ≤ 2 :=
+      Cbor.depthItems_map_le childValue children 2 fun c _ => by
+        simp [childValue, digestValue, Cbor.Value.depth, Cbor.depthItems]
+    have hNotEmpty : (children.map childValue).isEmpty = false := by
+      cases children with
+      | nil => exact absurd rfl nonempty
+      | cons _ _ => rfl
+    have hAllPos : (children.all fun c => decide (0 < c.count)) = true :=
+      List.all_eq_true.mpr fun c hc => decide_eq_true (each c hc).2.2.1
     constructor
     · simp only [layout, nodeValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
         Cbor.wellFormedItems_iff, List.length_cons, List.length_nil, List.length_map,
         List.mem_map, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]
-      refine ⟨two, levelSmall, countLim, ?_⟩
+      have hOuterDepth : 1 + Cbor.depthItems [Cbor.Value.uint (below + 1),
+          Cbor.Value.array (children.map childValue)] ≤ Cbor.maxCborDepth := by
+        simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth]
+        omega
+      refine ⟨⟨two, hOuterDepth⟩, levelSmall, ⟨countLim, by simp [Cbor.maxCborDepth]; omega⟩, ?_⟩
       rintro v ⟨c, member, rfl⟩
-      have ⟨nameSmall, whole, countSmall⟩ := each c member
+      have ⟨nameSmall, whole, _, countSmall⟩ := each c member
       simp only [childValue, digestValue, whole, Cbor.Value.wellFormed, Cbor.wellFormedItems,
         List.length_cons, List.length_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]
+      simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth]
       omega
     · have read : traverse readChild (children.map childValue) = some children :=
         traverse_self_iff.mpr fun c member => by
           simp [readChild, childValue, readDigest, digestValue, (each c member).2.1]
-      simp [layout, nodeValue, readNode, count, read]
+      simp [layout, nodeValue, readNode, levelLe, hNotEmpty, count, read, sorted]
+      intro x hx
+      have := (each x hx).2.2.1
+      omega
 
 /-- An entry that is read back from a value that can be written is
 representable. -/
@@ -401,45 +467,69 @@ theorem representable_of {node : Stored} (valid : layout.Valid node) : node.Repr
     simp only [layout, nodeValue, readNode, List.length_map] at read
     split at read
     · next countBound =>
-      simp only [Option.map_eq_some_iff, Stored.leaf.injEq] at read
-      obtain ⟨found, readItems, rfl⟩ := read
-      have each := traverse_self_iff.mp readItems
-      simp only [layout, nodeValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
-        Cbor.wellFormedItems_iff, List.length_map, List.mem_map, Bool.and_true, Bool.and_eq_true,
-        decide_eq_true_eq] at written
-      obtain ⟨_, _, _, itemsWritten⟩ := written
-      refine ⟨countBound, fun item member => ?_⟩
-      have itemWritten := itemsWritten _ ⟨item, member, rfl⟩
-      have itemRead := each item member
-      simp only [itemValue, Cbor.Value.wellFormed, Cbor.wellFormedItems, Bool.and_true,
-        Bool.and_eq_true, decide_eq_true_eq] at itemWritten
-      simp only [readItem, itemValue, Option.map_eq_some_iff] at itemRead
-      obtain ⟨entry, entryRead, same⟩ := itemRead
-      have isEntry : entry = item.2 := congrArg Prod.snd same
-      exact ⟨itemWritten.2.1, entry_representable (isEntry ▸ entryRead) itemWritten.2.2⟩
-    · cases read
-  | inner level children =>
-    cases level with
-    | zero => simp [layout, nodeValue, readNode] at read
-    | succ below =>
-      simp only [layout, nodeValue, readNode, List.length_map] at read
-      split at read
-      · next countBound =>
-        simp only [Option.map_eq_some_iff, Stored.inner.injEq, true_and] at read
-        obtain ⟨found, readChildren, rfl⟩ := read
-        have each := traverse_self_iff.mp readChildren
+      simp only [Option.bind_eq_some_iff] at read
+      obtain ⟨found, readItems, checked⟩ := read
+      split at checked
+      · next sorted =>
+        simp only [Option.some.injEq, Stored.leaf.injEq] at checked
+        subst checked
+        have each := traverse_self_iff.mp readItems
         simp only [layout, nodeValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
           Cbor.wellFormedItems_iff, List.length_map, List.mem_map, Bool.and_true, Bool.and_eq_true,
           decide_eq_true_eq] at written
-        obtain ⟨_, levelSmall, _, childrenWritten⟩ := written
-        refine ⟨by omega, levelSmall, countBound, fun c member => ?_⟩
-        have childWritten := childrenWritten _ ⟨c, member, rfl⟩
-        have childRead := each c member
-        simp only [childValue, digestValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
-          Bool.and_true, Bool.and_eq_true, decide_eq_true_eq] at childWritten
-        have whole : c.id.bytes.length = 32 := by
-          simpa [readChild, childValue, readDigest, digestValue] using childRead
-        exact ⟨childWritten.2.1, whole, childWritten.2.2.2⟩
+        obtain ⟨_, _, _, itemsWritten⟩ := written
+        refine ⟨countBound, sorted, fun item member => ?_⟩
+        have itemWritten := itemsWritten _ ⟨item, member, rfl⟩
+        have itemRead := each item member
+        simp only [itemValue, Cbor.Value.wellFormed, Cbor.wellFormedItems, Bool.and_true,
+          Bool.and_eq_true, decide_eq_true_eq] at itemWritten
+        simp only [readItem, itemValue, Option.map_eq_some_iff] at itemRead
+        obtain ⟨entry, entryRead, same⟩ := itemRead
+        have isEntry : entry = item.2 := congrArg Prod.snd same
+        exact ⟨itemWritten.2.1, entry_representable (isEntry ▸ entryRead) itemWritten.2.2⟩
+      · cases checked
+    · cases read
+  | inner level children =>
+    cases level with
+    | zero =>
+      simp only [layout, nodeValue, readNode, List.length_map] at read
+      split at read
+      · simp only [Option.bind_eq_some_iff] at read
+        obtain ⟨_, _, hChk⟩ := read
+        split at hChk <;> cases hChk
+      · cases read
+    | succ below =>
+      simp only [layout, nodeValue, readNode, List.length_map] at read
+      split at read
+      · next cond =>
+        simp only [Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff,
+          decide_eq_true_eq] at cond
+        obtain ⟨⟨levelLe, nonemptyMap⟩, countBound⟩ := cond
+        have nonempty : children ≠ [] := by
+          intro hNil
+          exact nonemptyMap (by simp [hNil])
+        simp only [Option.bind_eq_some_iff] at read
+        obtain ⟨found, readChildren, checked⟩ := read
+        split at checked
+        · next ok =>
+          simp only [Option.some.injEq, Stored.inner.injEq, true_and] at checked
+          subst checked
+          simp only [Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
+          obtain ⟨allPos, sorted⟩ := ok
+          have each := traverse_self_iff.mp readChildren
+          simp only [layout, nodeValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
+            Cbor.wellFormedItems_iff, List.length_map, List.mem_map, Bool.and_true, Bool.and_eq_true,
+            decide_eq_true_eq] at written
+          obtain ⟨_, _, _, childrenWritten⟩ := written
+          refine ⟨by omega, levelLe, nonempty, countBound, sorted, fun c member => ?_⟩
+          have childWritten := childrenWritten _ ⟨c, member, rfl⟩
+          have childRead := each c member
+          simp only [childValue, digestValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
+            Bool.and_true, Bool.and_eq_true, decide_eq_true_eq] at childWritten
+          have whole : c.id.bytes.length = 32 := by
+            simpa [readChild, childValue, readDigest, digestValue] using childRead
+          exact ⟨childWritten.2.1, whole, allPos c member, childWritten.2.2.2⟩
+        · cases checked
       · cases read
 
 /-- A node is valid exactly when it is representable. -/
@@ -585,9 +675,86 @@ theorem encode_within_limit {node : Stored} (ok : node.Representable)
   cases node with
   | leaf items =>
     refine prolly_leaf_fits_pack_limit ok.1 fun item hMem => ?_
-    exact ⟨names item.1 (List.mem_map.mpr ⟨item, hMem, rfl⟩), (ok.2 item hMem).2⟩
+    exact ⟨names item.1 (List.mem_map.mpr ⟨item, hMem, rfl⟩), (ok.2.2 item hMem).2⟩
   | inner level children =>
-    refine prolly_inner_fits_pack_limit ok.2.2.1 fun c hMem => ?_
-    exact ⟨names c.lastName (List.mem_map.mpr ⟨c, hMem, rfl⟩), (ok.2.2.2 c hMem).2.1⟩
+    refine prolly_inner_fits_pack_limit ok.2.2.2.1 fun c hMem => ?_
+    exact ⟨names c.lastName (List.mem_map.mpr ⟨c, hMem, rfl⟩), (ok.2.2.2.2.2 c hMem).2.1⟩
+
+private theorem bytes_lt_irrefl (b : Bytes) : ¬ (b < b) := by
+  induction b with
+  | nil => intro h; cases h
+  | cons x xs ih =>
+    intro h
+    cases h with
+    | rel hlt => exact Nat.lt_irrefl _ hlt
+    | cons htl => exact ih htl
+
+private theorem list_map_inj {α β : Type} {f : α → β} (hf : ∀ a b, f a = f b → a = b) :
+    ∀ {xs ys : List α}, xs.map f = ys.map f → xs = ys
+  | [], [], _ => rfl
+  | _ :: _, [], h => by cases h
+  | [], _ :: _, h => by cases h
+  | x :: xs, y :: ys, h => by
+    simp only [List.map_cons, List.cons.injEq] at h
+    rw [hf x y h.1, list_map_inj hf h.2]
+
+/-- **Single-Node DAG-Bomb Defense (`readNode_rejects_duplicate_child_lastName`):**
+Any inner node containing duplicate child `lastName`s (such as the single-node
+`List.replicate k (summary N)` DAG bomb) is rejected immediately by `readNode`
+(unconditionally) and by `decode` (whenever its CBOR value is well-formed)
+before `TreeLoad` ever traverses children. -/
+theorem readNode_rejects_duplicate_child_lastName (level : Nat) (c : Child)
+    (pre mid post : List Child) :
+    let children := pre ++ c :: mid ++ c :: post
+    readNode (nodeValue (.inner (level + 1) children)) = none ∧
+    ((nodeValue (.inner (level + 1) children)).wellFormed = true →
+      decode (encode (.inner (level + 1) children)) = none) := by
+  intro children
+  have hNotSorted : ¬ (children.map (·.lastName)).Pairwise (· < ·) := by
+    intro hPw
+    have hMap : children.map (·.lastName) =
+        pre.map (·.lastName) ++ (c.lastName :: (mid.map (·.lastName) ++ c.lastName :: post.map (·.lastName))) := by
+      simp [children]
+    rw [hMap, List.pairwise_append] at hPw
+    have hCons := (List.pairwise_cons.mp hPw.2.1).1
+    have hLt := hCons c.lastName (List.mem_append_right _ List.mem_cons_self)
+    exact bytes_lt_irrefl c.lastName hLt
+  have hRead : readNode (nodeValue (.inner (level + 1) children)) = none := by
+    cases h : readNode (nodeValue (.inner (level + 1) children)) with
+    | none => rfl
+    | some node =>
+      have hEq : nodeValue node = nodeValue (.inner (level + 1) children) := exact _ _ h
+      have hNodeEq : node = .inner (level + 1) children := by
+        cases node with
+        | leaf _ => simp [nodeValue] at hEq
+        | inner lv chs =>
+          simp only [nodeValue, Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.uint.injEq,
+            and_true] at hEq
+          obtain ⟨rfl, hChs⟩ := hEq
+          congr 1
+          have hChildInj : ∀ {a b : Child}, childValue a = childValue b → a = b := by
+            intro ⟨l1, ⟨d1⟩, n1⟩ ⟨l2, ⟨d2⟩, n2⟩ he
+            simp [childValue, digestValue] at he
+            obtain ⟨rfl, rfl, rfl⟩ := he
+            rfl
+          exact list_map_inj (fun _ _ he => hChildInj he) hChs
+      subst hNodeEq
+      simp only [nodeValue, readNode] at h
+      split at h
+      · simp only [Option.bind_eq_some_iff] at h
+        obtain ⟨parsed, _, hChk⟩ := h
+        split at hChk
+        · next ok =>
+          simp only [Option.some.injEq, Stored.inner.injEq, true_and] at hChk
+          subst hChk
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
+          exact absurd ok.2 hNotSorted
+        · cases hChk
+      · cases h
+  refine ⟨hRead, fun hWf => ?_⟩
+  unfold decode
+  split
+  · simp [Layout.decode, encode, Layout.encode, layout, Cbor.decode_encode _ hWf, hRead]
+  · rfl
 
 end Terrane.Format.Node

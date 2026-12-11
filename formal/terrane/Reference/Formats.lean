@@ -277,6 +277,28 @@ partial def treeFromJson (j : Json) : Except String (Terrane.Node × List Conten
 
 /-- The `treeid` command. -/
 def treeid (j : Json) : Except String Json := do
+  if (j.getObjValAs? Bool "dagBomb").toOption.getD false then
+    let leafA : Format.Node.Stored := .leaf [(utf8 "a", .symlink (utf8 "t1"))]
+    let leafB : Format.Node.Stored := .leaf [(utf8 "b", .symlink (utf8 "t2"))]
+    let leafD : Format.Node.Stored := .leaf [(utf8 "d", .symlink (utf8 "t3"))]
+    let s0 : Format.Node.Stored := .inner 1 [Format.Node.summary leafA, Format.Node.summary leafB]
+    -- Adversarial sibling `s1` reuses `leafB` (whose `lastName = "b" <= s0.lastName = "b"`):
+    -- locally sorted (`"b" < "d"`), valid node, but violates disjoint `(lo, hi]` interval!
+    let s1 : Format.Node.Stored := .inner 1 [Format.Node.summary leafB, Format.Node.summary leafD]
+    let rootNode : Format.Node.Stored := .inner 2 [Format.Node.summary s0, Format.Node.summary s1]
+    let allNodes := [leafA, leafB, leafD, s0, s1, rootNode]
+    let objs := allNodes.map Format.Node.object
+    let fetch : Content.Fetch := fun id => (objs.find? (·.id == id)).map (·.body)
+    let rootId := Format.Node.idOf rootNode
+    let s1DecodesLocally := (Format.Node.decode (Format.Node.encode s1)).isSome
+    let dirLoaded := (Format.Node.dirItems fetch rootId).isSome
+    let treeLoaded := (Format.Node.load fetch rootId 4).isSome
+    return Json.mkObj [
+      ("root", digestToJson rootId),
+      ("s1DecodesLocally", s1DecodesLocally),
+      ("dirLoaded", dirLoaded),
+      ("load", treeLoaded)
+    ]
   let (tree, content) ← treeFromJson (← j.getObjVal? "tree")
   if !Tree.canonical tree then return Json.mkObj [("error", "notCanonical")]
   if !Format.Node.representable tree then return Json.mkObj [("error", "notRepresentable")]

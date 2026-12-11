@@ -299,14 +299,18 @@ theorem refOpLayout_valid_iff (op : RefOp) :
       cases hEq
       have hCidLen : cid.bytes.length = 32 := (Format.readDigest_digestValue_iff cid).mp hCid
       have hParLens := digestLengths_of_readDigestList hParents
-      exact ⟨⟨hCidLen, canonical.2.2.2.1.1⟩, hParLens⟩
+      exact ⟨⟨hCidLen, canonical.2.2.2.1.1.1⟩, hParLens⟩
     · rintro ⟨⟨hCidLen, hParLt⟩, hParLens⟩
+      have hParDepth : Cbor.depthItems (parents.map Format.digestValue) ≤ 1 :=
+        Cbor.depthItems_map_le Format.digestValue parents 1 fun _ _ => by
+          simp [Format.digestValue, Cbor.Value.depth]
       constructor
       · simp only [refOpLayout, Cbor.Value.wellFormed, Cbor.wellFormedItems, Bool.and_eq_true,
           decide_eq_true_eq, List.length_cons, List.length_nil, List.length_map]
-        exact ⟨Format.lt_limit (by decide), Format.lt_limit (by decide),
+        exact ⟨⟨Format.lt_limit (by decide), by simp only [Cbor.depthItems, Format.digestValue, Cbor.Value.depth, Cbor.maxCborDepth]; omega⟩,
+          Format.lt_limit (by decide),
           by simpa [Cbor.Value.wellFormed] using Format.digestValue_wellFormed hCidLen,
-          ⟨hParLt, wellFormedItems_digestValue hParLens⟩, trivial⟩
+          ⟨⟨hParLt, by simp [Cbor.maxCborDepth]; omega⟩, wellFormedItems_digestValue hParLens⟩, trivial⟩
       · simp [refOpLayout, (Format.readDigest_digestValue_iff cid).mpr hCidLen,
           readDigestList_digestValue hParLens]
   | delete supersedes =>
@@ -318,13 +322,17 @@ theorem refOpLayout_valid_iff (op : RefOp) :
       simp only [refOpLayout, Option.map_eq_some_iff] at back
       obtain ⟨sups', hSups, hEq⟩ := back
       cases hEq
-      exact ⟨canonical.2.2.1.1, digestLengths_of_readDigestList hSups⟩
+      exact ⟨canonical.2.2.1.1.1, digestLengths_of_readDigestList hSups⟩
     · rintro ⟨hSupLt, hSupLens⟩
+      have hSupDepth : Cbor.depthItems (supersedes.map Format.digestValue) ≤ 1 :=
+        Cbor.depthItems_map_le Format.digestValue supersedes 1 fun _ _ => by
+          simp [Format.digestValue, Cbor.Value.depth]
       constructor
       · simp only [refOpLayout, Cbor.Value.wellFormed, Cbor.wellFormedItems, Bool.and_eq_true,
           decide_eq_true_eq, List.length_cons, List.length_nil, List.length_map]
-        exact ⟨Format.lt_limit (by decide), Format.lt_limit (by decide),
-          ⟨hSupLt, wellFormedItems_digestValue hSupLens⟩, trivial⟩
+        exact ⟨⟨Format.lt_limit (by decide), by simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth]; omega⟩,
+          Format.lt_limit (by decide),
+          ⟨⟨hSupLt, by simp [Cbor.maxCborDepth]; omega⟩, wellFormedItems_digestValue hSupLens⟩, trivial⟩
       · simp [refOpLayout, readDigestList_digestValue hSupLens]
 
 /-- Encodes a `RefOp` to canonical CBOR bytes. -/

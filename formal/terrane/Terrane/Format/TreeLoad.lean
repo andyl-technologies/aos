@@ -239,13 +239,47 @@ def child (fetch : Content.Fetch) (level : Nat) (beneath : Stored → Option (Li
     (c : Child) : Option (List Item) :=
   childWith Ident.id fetch level beneath c
 
-/-- The directory entries at or beneath a node under `hash`, in order. `fuel`
-is at least the node's level; each step down uses one. -/
-def itemsAtWith (hash : Hash) (fetch : Content.Fetch) : Nat → Stored → Option (List Item)
-  | _, .leaf items => some items
-  | 0, .inner _ _ => none
-  | fuel + 1, .inner level children =>
-    (traverse (childWith hash fetch level (itemsAtWith hash fetch fuel)) children).map List.flatten
+/-- Whether key `k` lies strictly above optional lower bound `lo` and at or
+below optional upper bound `hi` (half-open interval `(lo, hi]`). -/
+def keyInBounds (lo hi : Option Bytes) (k : Bytes) : Bool :=
+  (match lo with | none => true | some l => decide (l < k)) &&
+  (match hi with | none => true | some h => decide (k ≤ h))
+
+/-- Traverses the children of an inner node at `level` within key interval
+`(lo, hi]`, passing consecutive strictly disjoint sub-intervals
+`(lo, some c_0.lastName]`, `(some c_0.lastName, some c_1.lastName]`, ... to
+each child. -/
+def childrenBoundedWith (hash : Hash) (fetch : Content.Fetch) (level : Nat)
+    (beneath : Option Bytes → Option Bytes → Stored → Option (List Item)) :
+    Option Bytes → List Child → Option (List (List Item))
+  | _, [] => some []
+  | lo, c :: rest =>
+    match childWith hash fetch level (beneath lo (some c.lastName)) c,
+          childrenBoundedWith hash fetch level beneath (some c.lastName) rest with
+    | some xs, some xss => some (xs :: xss)
+    | _, _ => none
+
+/-- The directory entries at or beneath a node under `hash` within strict key
+interval `(lo, hi]`. On inner nodes, verifies every child's `lastName` lies in
+`(lo, hi]` BEFORE recursing into any child, blocking cross-sibling shared-child
+DAG bombs before descent. -/
+def itemsAtBoundedWith (hash : Hash) (fetch : Content.Fetch) :
+    Nat → Option Bytes → Option Bytes → Stored → Option (List Item)
+  | _, lo, hi, .leaf items =>
+    if items.all (fun item => keyInBounds lo hi item.1) then some items else none
+  | 0, _, _, .inner _ _ => none
+  | fuel + 1, lo, hi, .inner level children =>
+    if children.all (fun c => keyInBounds lo hi c.lastName) then
+      (childrenBoundedWith hash fetch level (itemsAtBoundedWith hash fetch fuel) lo children).map
+        List.flatten
+    else none
+
+/-- The directory entries at or beneath a node under `hash`, in order, enforcing
+disjoint child key intervals from the root `(none, none)` downward. `fuel` is
+at least the node's level; each step down uses one. -/
+def itemsAtWith (hash : Hash) (fetch : Content.Fetch) (fuel : Nat) (node : Stored) :
+    Option (List Item) :=
+  itemsAtBoundedWith hash fetch fuel none none node
 
 /-- The directory entries at or beneath a node (`itemsAtWith Ident.id`). -/
 def itemsAt (fetch : Content.Fetch) : Nat → Stored → Option (List Item) :=
@@ -335,42 +369,373 @@ private theorem traverse_unique {α β γ : Type} {g : α → γ} {f : γ → Op
         simp [eq x List.mem_cons_self y hy,
           traverse_unique hzs (fun a ha b hb => eq a (List.mem_cons_of_mem _ ha) b hb)]
 
+private theorem bytes_lt_asym {a b : Bytes} (h : a < b) : ¬ (b < a) := by
+  induction a generalizing b with
+  | nil =>
+    cases b with
+    | nil => cases h
+    | cons _ _ => intro h'; cases h'
+  | cons x xs ih =>
+    cases b with
+    | nil => cases h
+    | cons y ys =>
+      intro h'
+      cases h with
+      | rel hxy =>
+        cases h' with
+        | rel hyx => exact Nat.lt_asymm hxy hyx
+        | cons _ => exact Nat.lt_irrefl _ hxy
+      | cons hxs =>
+        cases h' with
+        | rel hyx => exact Nat.lt_irrefl _ hyx
+        | cons hys => exact ih hxs hys
+
+private theorem bytes_le_refl (a : Bytes) : a ≤ a := by
+  intro h
+  exact bytes_lt_asym h h
+
+private theorem bytes_le_of_lt {a b : Bytes} (h : a < b) : a ≤ b :=
+  bytes_lt_asym h
+
+private theorem mem_le_last_of_pairwise :
+    ∀ {xs : List Bytes} {x last : Bytes},
+      xs.Pairwise (· < ·) → xs.getLast? = some last → x ∈ xs → x ≤ last
+  | [], _, _, _, hLast, _ => by cases hLast
+  | [a], x, last, _, hLast, hx => by
+    simp only [List.getLast?_singleton, Option.some.injEq] at hLast
+    simp only [List.mem_singleton] at hx
+    subst hLast hx
+    exact bytes_le_refl x
+  | a :: b :: rest, x, last, hPw, hLast, hx => by
+    have hLastRest : (b :: rest).getLast? = some last := by
+      simpa using hLast
+    obtain ⟨hHead, hTail⟩ := List.pairwise_cons.mp hPw
+    rcases List.mem_cons.mp hx with rfl | hInRest
+    · exact bytes_le_of_lt (hHead last (List.mem_of_getLast? hLastRest))
+    · exact mem_le_last_of_pairwise hTail hLastRest hInRest
+
+private theorem getLast?_append_right {α : Type} :
+    ∀ (xs ys : List α), ys ≠ [] → (xs ++ ys).getLast? = ys.getLast?
+  | [], _, _ => rfl
+  | x :: xs, ys, hNe => by
+    have hAppNe : xs ++ ys ≠ [] := by
+      intro h; exact hNe (List.append_eq_nil_iff.mp h).2
+    simp only [List.cons_append]
+    cases hXs : xs ++ ys with
+    | nil => exact absurd hXs hAppNe
+    | cons hd tl =>
+      rw [List.getLast?_cons_cons, ← hXs]
+      exact getLast?_append_right xs ys hNe
+
+private theorem getLast?_flatten_of_nonempty {α : Type} :
+    ∀ {blocks : List (List α)} {lastBlock : List α},
+      (∀ b ∈ blocks, b ≠ []) →
+      blocks.getLast? = some lastBlock →
+      blocks.flatten.getLast? = lastBlock.getLast?
+  | [], _, _, hLast => by cases hLast
+  | [b], lastBlock, _, hLast => by
+    simp only [List.getLast?_singleton, Option.some.injEq] at hLast
+    subst hLast
+    simp
+  | b1 :: b2 :: rest, lastBlock, hNe, hLast => by
+    have hLastRest : (b2 :: rest).getLast? = some lastBlock := by simpa using hLast
+    have hRestNe : (b2 :: rest).flatten ≠ [] := by
+      have hb2Ne : b2 ≠ [] := hNe b2 (List.mem_cons_of_mem _ List.mem_cons_self)
+      cases b2 with
+      | nil => exact absurd rfl hb2Ne
+      | cons _ _ => simp
+    have hIh := getLast?_flatten_of_nonempty
+      (fun b hb => hNe b (List.mem_cons_of_mem _ hb)) hLastRest
+    simp only [List.flatten_cons] at hRestNe hIh ⊢
+    rw [getLast?_append_right b1 (b2 ++ rest.flatten) hRestNe]
+    exact hIh
+
+private theorem CoversWith.count_eq {hash : Hash} {W : Stored → Prop} :
+    ∀ {node : Stored} {items : List Item},
+      CoversWith hash W node items → node.count = items.length
+  | _, _, .leaf items _ => rfl
+  | _, _, .inner level parts _ _ hCov => by
+    simp only [Stored.count, List.map_map, List.length_flatten, Function.comp_def]
+    congr 1
+    refine List.map_congr_left fun p hp => ?_
+    exact (hCov p hp).count_eq
+
+private theorem CoversWith.lastName_eq {hash : Hash} {W : Stored → Prop}
+    (hRep : ∀ stored, W stored → stored.Representable) :
+    ∀ {node : Stored} {items : List Item},
+      CoversWith hash W node items →
+      items ≠ [] →
+      (summaryWith hash node).lastName = Prolly.lastName (items.map Prod.fst)
+  | _, _, .leaf items _, _ => rfl
+  | _, _, .inner level parts hW _ hCov, _ => by
+    have hInnerRep := hRep _ hW
+    obtain ⟨_, _, hMapNe, _, _, hEachChild⟩ := hInnerRep
+    have hPartsNe : parts ≠ [] := fun hNil => hMapNe (by simp [hNil])
+    have hEachItemNe : ∀ p ∈ parts, p.2 ≠ [] := by
+      intro p hp
+      have hPos : 0 < (summaryWith hash p.1).count :=
+        (hEachChild (summaryWith hash p.1) (List.mem_map.mpr ⟨p, hp, rfl⟩)).2.2.1
+      have hCnt : p.1.count = p.2.length := (hCov p hp).count_eq
+      intro hNil
+      simp [summaryWith, hCnt, hNil] at hPos
+    cases hLastP : parts.getLast? with
+    | none => exact absurd (List.getLast?_eq_none_iff.mp hLastP) hPartsNe
+    | some pLast =>
+      have hpLastMem : pLast ∈ parts := List.mem_of_getLast? hLastP
+      have hFlattenMap :
+          ((parts.map Prod.snd).flatten.map Prod.fst) =
+          (parts.map fun p => p.2.map Prod.fst).flatten := by
+        simp [List.map_flatten, List.map_map, Function.comp_def]
+      have hMapLast : (parts.map fun p => p.2.map Prod.fst).getLast? = some (pLast.2.map Prod.fst) := by
+        rw [List.getLast?_map, hLastP]
+        rfl
+      have hBlocksNe : ∀ b ∈ parts.map (fun p => p.2.map Prod.fst), b ≠ [] := by
+        intro b hb
+        obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hb
+        intro hNil
+        exact hEachItemNe p hp (List.map_eq_nil_iff.mp hNil)
+      have hFlatLast : ((parts.map Prod.snd).flatten.map Prod.fst).getLast? =
+          (pLast.2.map Prod.fst).getLast? := by
+        rw [hFlattenMap]
+        exact getLast?_flatten_of_nonempty hBlocksNe hMapLast
+      have hNamesLast :
+          ((Stored.inner (level + 1) (parts.map fun p => summaryWith hash p.1)).names).getLast? =
+          some (summaryWith hash pLast.1).lastName := by
+        simp only [Stored.names, List.map_map]
+        rw [List.getLast?_map, hLastP]
+        rfl
+      have hIh := CoversWith.lastName_eq hRep (hCov pLast hpLastMem) (hEachItemNe pLast hpLastMem)
+      show Prolly.lastName (Stored.inner (level + 1) (parts.map fun p => summaryWith hash p.1)).names =
+        Prolly.lastName ((parts.map Prod.snd).flatten.map Prod.fst)
+      unfold Prolly.lastName
+      rw [hNamesLast, hFlatLast]
+      simpa [Prolly.lastName] using hIh
+
 /-- A leaf's items are its own, whatever the fuel. -/
 theorem itemsAtWith_leaf (hash : Hash) (fetch : Content.Fetch) (fuel : Nat) (items : List Item) :
     itemsAtWith hash fetch fuel (.leaf items) = some items := by
-  cases fuel <;> rfl
+  have hAll : (items.all fun item => keyInBounds none none item.1) = true :=
+    List.all_eq_true.mpr fun _ _ => rfl
+  cases fuel <;> simp [itemsAtWith, itemsAtBoundedWith, hAll]
 
 /-- A leaf's items are its own, whatever the fuel. -/
 theorem itemsAt_leaf (fetch : Content.Fetch) (fuel : Nat) (items : List Item) :
     itemsAt fetch fuel (.leaf items) = some items :=
   itemsAtWith_leaf Ident.id fetch fuel items
 
-/-- A source that holds every node of a cover reads the covered items. -/
-theorem itemsAtWith_covers {hash : Hash} {W : Stored → Prop} {fetch : Content.Fetch}
+private theorem keyInBounds_of_lo_hi {lo hi : Option Bytes} {k : Bytes}
+    (hLo : ∀ l, lo = some l → l < k) (hHi : ∀ h, hi = some h → k ≤ h) :
+    keyInBounds lo hi k = true := by
+  unfold keyInBounds
+  cases lo with
+  | none =>
+    cases hi with
+    | none => rfl
+    | some h => simp [hHi h rfl]
+  | some l =>
+    cases hi with
+    | none => simp [hLo l rfl]
+    | some h => simp [hLo l rfl, hHi h rfl]
+
+private theorem lo_lt_of_keyInBounds {lo hi : Option Bytes} {k : Bytes}
+    (h : keyInBounds lo hi k = true) : ∀ l, lo = some l → l < k := by
+  intro l hEq
+  subst hEq
+  simp only [keyInBounds, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.1
+
+private theorem le_hi_of_keyInBounds {lo hi : Option Bytes} {k : Bytes}
+    (h : keyInBounds lo hi k = true) : ∀ hVal, hi = some hVal → k ≤ hVal := by
+  intro hVal hEq
+  subst hEq
+  simp only [keyInBounds, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.2
+
+/-- A source that holds every representable node of a sorted cover reads the
+covered items within any enclosing key interval `(lo, hi]`. -/
+theorem itemsAtBoundedWith_covers {hash : Hash} {W : Stored → Prop} {fetch : Content.Fetch}
+    (hRep : ∀ stored, W stored → stored.Representable)
     (held : ∀ stored, W stored → nodeWith hash fetch (idOfWith hash stored) = some stored) :
     ∀ {stored : Stored} {items : List Item}, CoversWith hash W stored items →
-      itemsAtWith hash fetch stored.level stored = some items := by
+      (items.map Prod.fst).Pairwise (· < ·) →
+      ∀ (lo hi : Option Bytes),
+        (∀ x ∈ items, keyInBounds lo hi x.1 = true) →
+        itemsAtBoundedWith hash fetch stored.level lo hi stored = some items := by
   intro stored items covers
   induction covers with
-  | leaf items _ => exact itemsAtWith_leaf hash fetch _ items
-  | inner level parts _ levelOk covered ih =>
-    have each : ∀ p ∈ parts,
-        childWith hash fetch (level + 1) (itemsAtWith hash fetch level) (summaryWith hash p.1) =
-          some p.2 := by
-      intro p member
-      have fetched : nodeWith hash fetch (summaryWith hash p.1).id = some p.1 :=
-        held p.1 (covered p member).here
-      have read := ih p member
-      rw [levelOk p member] at read
-      simp [childWith, fetched, levelOk p member, read]
-    simp [itemsAtWith, Stored.level, traverse_map each]
+  | leaf items _ =>
+    intro _ lo hi hBounds
+    have hAll : (items.all fun item => keyInBounds lo hi item.1) = true :=
+      List.all_eq_true.mpr hBounds
+    simp [itemsAtBoundedWith, Stored.level, hAll]
+  | inner level parts hW levelOk covered ih =>
+    intro hSorted lo hi hBounds
+    have hInnerRep := hRep _ hW
+    obtain ⟨_, _, _, _, _, hEachChild⟩ := hInnerRep
+    have hEachItemNe : ∀ p ∈ parts, p.2 ≠ [] := by
+      intro p hp
+      have hPos : 0 < (summaryWith hash p.1).count :=
+        (hEachChild (summaryWith hash p.1) (List.mem_map.mpr ⟨p, hp, rfl⟩)).2.2.1
+      have hCnt : p.1.count = p.2.length := (covered p hp).count_eq
+      intro hNil
+      simp [summaryWith, hCnt, hNil] at hPos
+    have hChildBounds :
+        ((parts.map fun p => summaryWith hash p.1).all fun c => keyInBounds lo hi c.lastName) = true := by
+      refine List.all_eq_true.mpr fun c hc => ?_
+      obtain ⟨p, hp, rfl⟩ := List.mem_map.mp hc
+      have hpNe := hEachItemNe p hp
+      have hLastEq := CoversWith.lastName_eq hRep (covered p hp) hpNe
+      cases hLast : (p.2.map Prod.fst).getLast? with
+      | none => exact absurd (List.map_eq_nil_iff.mp (List.getLast?_eq_none_iff.mp hLast)) hpNe
+      | some lastK =>
+        have hMemMap : lastK ∈ p.2.map Prod.fst := List.mem_of_getLast? hLast
+        obtain ⟨x, hxInP, rfl⟩ := List.mem_map.mp hMemMap
+        have hxInFlat : x ∈ (parts.map Prod.snd).flatten :=
+          List.mem_flatten.mpr ⟨p.2, List.mem_map.mpr ⟨p, hp, rfl⟩, hxInP⟩
+        have hEqK : (summaryWith hash p.1).lastName = x.1 := by
+          rw [hLastEq]; simp [Prolly.lastName, hLast]
+        rw [hEqK]
+        exact hBounds x hxInFlat
+    have hWalk :
+        ∀ (ps : List (Stored × List Item)) (lo' : Option Bytes),
+          (∀ p ∈ ps, p ∈ parts) →
+          ((ps.map Prod.snd).flatten.map Prod.fst).Pairwise (· < ·) →
+          (∀ x ∈ (ps.map Prod.snd).flatten, keyInBounds lo' hi x.1 = true) →
+          childrenBoundedWith hash fetch (level + 1) (itemsAtBoundedWith hash fetch level) lo'
+            (ps.map fun p => summaryWith hash p.1) = some (ps.map Prod.snd) := by
+      intro ps
+      induction ps with
+      | nil => intro _ _ _ _; rfl
+      | cons p rest ihPs =>
+        intro lo' hSub hPwPs hBndPs
+        have hpMem : p ∈ parts := hSub p List.mem_cons_self
+        have hpNe : p.2 ≠ [] := hEachItemNe p hpMem
+        have hPwSplit :
+            ((p.2.map Prod.fst) ++ ((rest.map Prod.snd).flatten.map Prod.fst)).Pairwise (· < ·) := by
+          simpa [List.map_cons, List.flatten_cons, List.map_append] using hPwPs
+        obtain ⟨hPwP, hPwRest, hCross⟩ := List.pairwise_append.mp hPwSplit
+        have hLastEq := CoversWith.lastName_eq hRep (covered p hpMem) hpNe
+        cases hLast : (p.2.map Prod.fst).getLast? with
+        | none => exact absurd (List.map_eq_nil_iff.mp (List.getLast?_eq_none_iff.mp hLast)) hpNe
+        | some lastK =>
+          have hLastNameP : (summaryWith hash p.1).lastName = lastK := by
+            rw [hLastEq]; simp [Prolly.lastName, hLast]
+          have hLastMemP : lastK ∈ p.2.map Prod.fst := List.mem_of_getLast? hLast
+          have hBoundsP : ∀ x ∈ p.2, keyInBounds lo' (some (summaryWith hash p.1).lastName) x.1 = true := by
+            intro x hx
+            have hxInAll : x ∈ ((p :: rest).map Prod.snd).flatten :=
+              List.mem_flatten.mpr ⟨p.2, List.mem_cons_self, hx⟩
+            refine keyInBounds_of_lo_hi (lo_lt_of_keyInBounds (hBndPs x hxInAll)) ?_
+            intro hVal hEq
+            cases hEq
+            rw [hLastNameP]
+            exact mem_le_last_of_pairwise hPwP hLast (List.mem_map.mpr ⟨x, hx, rfl⟩)
+          have hChildRead :
+              childWith hash fetch (level + 1)
+                (itemsAtBoundedWith hash fetch level lo' (some (summaryWith hash p.1).lastName))
+                (summaryWith hash p.1) = some p.2 := by
+            have fetched : nodeWith hash fetch (summaryWith hash p.1).id = some p.1 :=
+              held p.1 (covered p hpMem).here
+            have read := ih p hpMem hPwP lo' (some (summaryWith hash p.1).lastName) hBoundsP
+            rw [levelOk p hpMem] at read
+            simp [childWith, fetched, levelOk p hpMem, read]
+          have hBoundsRest :
+              ∀ x ∈ (rest.map Prod.snd).flatten,
+                keyInBounds (some (summaryWith hash p.1).lastName) hi x.1 = true := by
+            intro x hx
+            have hxInAll : x ∈ ((p :: rest).map Prod.snd).flatten := by
+              simp only [List.map_cons, List.flatten_cons, List.mem_append]
+              exact Or.inr hx
+            refine keyInBounds_of_lo_hi ?_ (le_hi_of_keyInBounds (hBndPs x hxInAll))
+            intro l hEq
+            cases hEq
+            rw [hLastNameP]
+            exact hCross lastK hLastMemP x.1 (List.mem_map.mpr ⟨x, hx, rfl⟩)
+          have hRestRead := ihPs (some (summaryWith hash p.1).lastName)
+            (fun q hq => hSub q (List.mem_cons_of_mem _ hq)) hPwRest hBoundsRest
+          simp [childrenBoundedWith, hChildRead, hRestRead]
+    simp only [itemsAtBoundedWith, Stored.level, hChildBounds, ↓reduceIte,
+      hWalk parts lo (fun _ h => h) hSorted hBounds, Option.map_some]
 
-/-- A source that holds every node of a cover reads the covered items. -/
+/-- A source that holds every representable node of a sorted cover reads the
+covered items. -/
+theorem itemsAtWith_covers {hash : Hash} {W : Stored → Prop} {fetch : Content.Fetch}
+    (hRep : ∀ stored, W stored → stored.Representable)
+    (held : ∀ stored, W stored → nodeWith hash fetch (idOfWith hash stored) = some stored) :
+    ∀ {stored : Stored} {items : List Item}, CoversWith hash W stored items →
+      (items.map Prod.fst).Pairwise (· < ·) →
+      itemsAtWith hash fetch stored.level stored = some items :=
+  fun covers hSorted =>
+    itemsAtBoundedWith_covers hRep held covers hSorted none none (fun _ _ => rfl)
+
+/-- A source that holds every representable node of a sorted cover reads the
+covered items. -/
 theorem itemsAt_covers {W : Stored → Prop} {fetch : Content.Fetch}
+    (hRep : ∀ stored, W stored → stored.Representable)
     (held : ∀ stored, W stored → node fetch (idOf stored) = some stored) :
     ∀ {stored : Stored} {items : List Item}, Covers W stored items →
+      (items.map Prod.fst).Pairwise (· < ·) →
       itemsAt fetch stored.level stored = some items :=
-  itemsAtWith_covers held
+  itemsAtWith_covers hRep held
+
+private theorem childrenBoundedWith_unique {hash : Hash} {fetch : Content.Fetch} {level : Nat}
+    {beneath : Option Bytes → Option Bytes → Stored → Option (List Item)} :
+    ∀ {ps : List (Stored × List Item)} {lo : Option Bytes} {ys : List (List Item)},
+      childrenBoundedWith hash fetch level beneath lo (ps.map fun p => summaryWith hash p.1) = some ys →
+      (∀ p ∈ ps, ∀ lo' hi' got,
+        childWith hash fetch level (beneath lo' hi') (summaryWith hash p.1) = some got → got = p.2) →
+      ys = ps.map Prod.snd
+  | [], _, ys, read, _ => by
+    simp only [List.map_nil, childrenBoundedWith, Option.some.injEq] at read
+    exact read.symm
+  | p :: rest, lo, ys, read, eq => by
+    simp only [List.map_cons, childrenBoundedWith] at read
+    cases hy : childWith hash fetch level (beneath lo (some (summaryWith hash p.1).lastName))
+        (summaryWith hash p.1) with
+    | none => simp [hy] at read
+    | some y =>
+      cases hzs : childrenBoundedWith hash fetch level beneath
+          (some (summaryWith hash p.1).lastName) (rest.map fun q => summaryWith hash q.1) with
+      | none => simp [hy, hzs] at read
+      | some zs =>
+        simp only [hy, hzs, Option.some.injEq] at read
+        subst read
+        simp [eq p List.mem_cons_self _ _ y hy,
+          childrenBoundedWith_unique hzs fun q hq => eq q (List.mem_cons_of_mem _ hq)]
+
+/-- Under collision-freedom, reading beneath a covering node within any key
+interval `(lo, hi]` from any source returns the covered items or nothing. -/
+theorem itemsAtBoundedWith_sound {hash : Hash} (free : CollisionFree hash) {W : Stored → Prop}
+    (valid : ∀ stored, W stored → layout.Valid stored) {fetch : Content.Fetch} :
+    ∀ {stored : Stored} {items : List Item}, CoversWith hash W stored items →
+      ∀ (fuel : Nat) (lo hi : Option Bytes) (found : List Item),
+        itemsAtBoundedWith hash fetch fuel lo hi stored = some found → found = items := by
+  intro stored items covers
+  induction covers with
+  | leaf items _ =>
+    intro fuel lo hi found h
+    simp only [itemsAtBoundedWith] at h
+    split at h
+    · exact (Option.some.inj h).symm
+    · cases h
+  | inner level parts _ _ covered ih =>
+    intro fuel lo hi found h
+    cases fuel with
+    | zero => cases h
+    | succ fuel =>
+      simp only [itemsAtBoundedWith] at h
+      split at h
+      · simp only [Option.map_eq_some_iff] at h
+        obtain ⟨lists, read, rfl⟩ := h
+        have hLists : lists = parts.map Prod.snd := by
+          refine childrenBoundedWith_unique read ?_
+          intro p member lo' hi' got readChild
+          obtain ⟨fetched, isNode, _, _, beneath⟩ := childWith_some readChild
+          have same := nodeWith_sound free (valid p.1 (covered p member).here) isNode
+          rw [same] at beneath
+          exact ih p member fuel lo' hi' got beneath
+        rw [hLists]
+      · cases h
 
 /-- Under collision-freedom, reading beneath a covering node from any source
 returns the covered items or nothing. -/
@@ -378,32 +743,13 @@ theorem itemsAtWith_sound {hash : Hash} (free : CollisionFree hash) {W : Stored 
     (valid : ∀ stored, W stored → layout.Valid stored) {fetch : Content.Fetch} :
     ∀ {stored : Stored} {items : List Item}, CoversWith hash W stored items →
       ∀ (fuel : Nat) (found : List Item),
-        itemsAtWith hash fetch fuel stored = some found → found = items := by
-  intro stored items covers
-  induction covers with
-  | leaf items _ =>
-    intro fuel found h
-    rw [itemsAtWith_leaf] at h
-    exact (Option.some.inj h).symm
-  | inner level parts _ _ covered ih =>
-    intro fuel found h
-    cases fuel with
-    | zero => cases h
-    | succ fuel =>
-      simp only [itemsAtWith, Option.map_eq_some_iff] at h
-      obtain ⟨lists, read, rfl⟩ := h
-      have hLists : lists = parts.map Prod.snd := by
-        refine traverse_unique (h := fun p : Stored × List Item => p.2) read ?_
-        intro p member got readChild
-        obtain ⟨fetched, isNode, _, _, beneath⟩ := childWith_some readChild
-        have same := nodeWith_sound free (valid p.1 (covered p member).here) isNode
-        rw [same] at beneath
-        exact ih p member fuel got beneath
-      rw [hLists]
+        itemsAtWith hash fetch fuel stored = some found → found = items :=
+  fun covers fuel found h => itemsAtBoundedWith_sound free valid covers fuel none none found h
 
-/-- A source that holds every node written for a directory's items reads
+/-- A source that holds every node written for a directory's sorted items reads
 them back from the root identifier. -/
 theorem dirItemsWith_written {hash : Hash} {fetch : Content.Fetch} {items : List Item}
+    (sorted : (items.map Prod.fst).Pairwise (· < ·))
     (valid : ∀ l ∈ levelsWith hash items, ∀ stored ∈ l, layout.Valid stored)
     (fit : ∀ l ∈ levelsWith hash items, ∀ stored ∈ l,
       (encode stored).length ≤ Pack.maxDecompressed .node)
@@ -418,16 +764,18 @@ theorem dirItemsWith_written {hash : Hash} {fetch : Content.Fetch} {items : List
       ⟨valid l member stored inLevel, fit l member stored inLevel, held l member stored inLevel⟩
   have fetchNode : ∀ stored, W stored → nodeWith hash fetch (idOfWith hash stored) = some stored :=
     fun stored ok => nodeWith_of ok.1 ok.2.1 ok.2.2
-  simp [dirItemsWith, rootOfWith, fetchNode _ covers.here, itemsAtWith_covers fetchNode covers]
+  simp [dirItemsWith, rootOfWith, fetchNode _ covers.here,
+    itemsAtWith_covers (fun _ ok => representable_of ok.1) fetchNode covers sorted]
 
-/-- A source that holds every node written for a directory's items reads
+/-- A source that holds every node written for a directory's sorted items reads
 them back from the root identifier. -/
 theorem dirItems_written {fetch : Content.Fetch} {items : List Item}
+    (sorted : (items.map Prod.fst).Pairwise (· < ·))
     (valid : ∀ l ∈ levels items, ∀ stored ∈ l, layout.Valid stored)
     (fit : ∀ l ∈ levels items, ∀ stored ∈ l, (encode stored).length ≤ Pack.maxDecompressed .node)
     (held : ∀ l ∈ levels items, ∀ stored ∈ l, fetch (idOf stored) = some (encode stored)) :
     dirItems fetch (rootOf items) = some items :=
-  dirItemsWith_written valid fit held
+  dirItemsWith_written sorted valid fit held
 
 /-- Under collision-freedom, reading a directory's root identifier from any
 source returns its items or nothing. -/
@@ -509,9 +857,10 @@ def loadWith (hash : Hash) (fetch : Digest → Option Bytes) (id : Digest) (fuel
 def load (fetch : Digest → Option Bytes) (id : Digest) (fuel : Nat) : Option Terrane.Node :=
   loadWith Ident.id fetch id fuel
 
-/-- A source that holds every node written for a tree whose nodes are wire-valid
-assembles the tree from its root identifier. -/
+/-- A source that holds every node written for a canonical tree whose nodes are
+wire-valid assembles the tree from its root identifier. -/
 theorem assembleWith_written {hash : Hash} {fetch : Content.Fetch} : ∀ (tree : Terrane.Node),
+    Tree.Canonical tree →
     (∀ stored ∈ nodesOfWith hash tree, layout.Valid stored) →
     (∀ stored ∈ nodesOfWith hash tree, (encode stored).length ≤ Pack.maxDecompressed .node) →
     (∀ stored ∈ nodesOfWith hash tree, fetch (idOfWith hash stored) = some (encode stored)) →
@@ -519,13 +868,16 @@ theorem assembleWith_written {hash : Hash} {fetch : Content.Fetch} : ∀ (tree :
       assembleWith hash fetch fuel (rootOfWith hash (itemsOfWith hash entries)) = some entries := by
   intro tree
   induction tree using Tree.Node.induct with
-  | file => intro _ _ _ entries h; cases h
-  | symlink => intro _ _ _ entries h; cases h
+  | file => intro _ _ _ _ entries h; cases h
+  | symlink => intro _ _ _ _ entries h; cases h
   | dir es ih =>
-    intro validNodes fitNodes held entries h fuel enough
+    intro canon validNodes fitNodes held entries h fuel enough
     cases h
     obtain ⟨fuel, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by simp only [depth] at enough; omega⟩
     simp only [depth] at enough
+    have ownSorted : ((itemsOfWith hash es).map Prod.fst).Pairwise (· < ·) := by
+      rw [itemsOfWith_eq_map, List.map_map]
+      exact List.pairwise_map.mpr canon.sorted
     have ownValid : ∀ l ∈ levelsWith hash (itemsOfWith hash es), ∀ stored ∈ l,
         layout.Valid stored := fun l member stored inLevel =>
       validNodes stored (by
@@ -550,7 +902,7 @@ theorem assembleWith_written {hash : Hash} {fetch : Content.Fetch} : ∀ (tree :
       | symlink => rfl
       | dir below =>
         have deep : depth (.dir below) ≤ depthEntries es := depth_le member
-        have read := ih name (.dir below) member
+        have read := ih name (.dir below) member (canon.entry member).2
           (fun stored inChild => validNodes stored (by
             simp only [nodesOfWith, List.mem_append]
             exact Or.inl (mem_nodesOfEntriesWith.mpr ⟨_, member, inChild⟩)))
@@ -562,7 +914,7 @@ theorem assembleWith_written {hash : Hash} {fetch : Content.Fetch} : ∀ (tree :
             exact Or.inl (mem_nodesOfEntriesWith.mpr ⟨_, member, inChild⟩)))
           below rfl fuel (by omega)
         simp [entryNode, entryOfWith, read]
-    simp only [assembleWith, dirItemsWith_written ownValid ownFit ownHeld, Option.bind_some]
+    simp only [assembleWith, dirItemsWith_written ownSorted ownValid ownFit ownHeld, Option.bind_some]
     rw [itemsOfWith_eq_map, traverse_map each, List.map_id]
 
 /-- A source that holds every node written for a canonical, representable tree
@@ -573,7 +925,7 @@ theorem assemble_written {fetch : Content.Fetch} : ∀ (tree : Terrane.Node),
     ∀ entries, tree = .dir entries → ∀ fuel, depth tree ≤ fuel →
       assemble fetch fuel (rootOf (itemsOf entries)) = some entries :=
   fun tree canon ok held entries h fuel enough =>
-    assembleWith_written tree (nodesOf_valid_of ok) (nodesOf_fit_pack_limit canon ok)
+    assembleWith_written tree canon (nodesOf_valid_of canon ok) (nodesOf_fit_pack_limit canon ok)
       held entries h fuel enough
 
 /-- Under collision-freedom, assembling a valid-node tree's root identifier
@@ -646,10 +998,12 @@ theorem sourceOfWith_holds {hash : Hash} (free : CollisionFree hash)
 
 /-- **Non-Vacuous Merkle Soundness (`rootIdWith_injective`):**
 Under any collision-free hash (`CollisionFree hash`, inhabited by
-`Store.plain_collisionFree`), two wire-valid directories with the same root
-identifier are equal at every depth. An implementation may therefore treat equal
-identifiers as equal subtrees: diff and merge skip them without reading them. -/
+`Store.plain_collisionFree`), two wire-valid canonical directories with the same
+root identifier are equal at every depth. An implementation may therefore treat
+equal identifiers as equal subtrees: diff and merge skip them without reading
+them. -/
 theorem rootIdWith_injective {hash : Hash} (free : CollisionFree hash) {a b : Tree.Entries}
+    (canonA : Tree.Canonical (.dir a))
     (validA : ∀ stored ∈ nodesOfWith hash (.dir a), layout.Valid stored)
     (fitA : ∀ stored ∈ nodesOfWith hash (.dir a),
       (encode stored).length ≤ Pack.maxDecompressed .node)
@@ -659,7 +1013,7 @@ theorem rootIdWith_injective {hash : Hash} (free : CollisionFree hash) {a b : Tr
   have hHeld : ∀ stored ∈ nodes, sourceOfWith hash nodes (idOfWith hash stored) = some (encode stored) :=
     fun _ member => sourceOfWith_holds free member
   have read := assembleWith_written (hash := hash) (fetch := sourceOfWith hash nodes)
-    (.dir a) validA fitA hHeld a rfl _ (Nat.le_refl _)
+    (.dir a) canonA validA fitA hHeld a rfl _ (Nat.le_refl _)
   have shared : rootOfWith hash (itemsOfWith hash a) = rootOfWith hash (itemsOfWith hash b) := same
   rw [shared] at read
   exact assembleWith_sound free (.dir b) validB b rfl _ a read
@@ -684,11 +1038,13 @@ theorem rootIdWith_plain_witness :
     simp only [nodesOfWith, nodesOfEntriesWith, itemsOfWith, entryOfWith, levelsWith, leaves,
       hCut, List.nil_append, List.map_cons, List.map_nil]
     rfl
+  have hCanon1 : Tree.Canonical (.dir []) :=
+    (Tree.canonical_iff _).mp rfl
   have hValid1 : ∀ stored ∈ nodesOfWith Store.plain (.dir []), layout.Valid stored := by
     intro stored hMem
     rw [hNodes1, List.mem_singleton] at hMem
     subst hMem
-    exact valid_of ⟨by simp [maxNodeItems], fun _ h => nomatch h⟩
+    exact valid_of ⟨by simp [maxNodeItems], List.Pairwise.nil, fun _ h => nomatch h⟩
   have hFit1 : ∀ stored ∈ nodesOfWith Store.plain (.dir []),
       (encode stored).length ≤ Pack.maxDecompressed .node := by
     intro stored hMem
@@ -700,12 +1056,12 @@ theorem rootIdWith_plain_witness :
     intro stored hMem
     rw [hNodes2, List.mem_singleton] at hMem
     subst hMem
-    refine valid_of ⟨by simp [maxNodeItems], fun item h => ?_⟩
+    refine valid_of ⟨by simp [maxNodeItems], List.pairwise_singleton _ _, fun item h => ?_⟩
     simp only [List.mem_singleton] at h
     subst h
     exact ⟨by simp [Cbor.limit], by simp [Entry.Representable, maxSymlinkTarget]⟩
   refine ⟨hValid1, hValid2, fun hEq => ?_⟩
-  have hSame := rootIdWith_injective Store.plain_collisionFree hValid1 hFit1 hValid2 hEq
+  have hSame := rootIdWith_injective Store.plain_collisionFree hCanon1 hValid1 hFit1 hValid2 hEq
   cases hSame
 
 /-- Reading a tree back under `hash` from a source that holds its written nodes
@@ -718,7 +1074,7 @@ theorem loadWith_written {hash : Hash} {fetch : Digest → Option Bytes} {entrie
     (holds : ∀ o ∈ writtenWith hash (.dir entries), fetch o.id = some o.body) {fuel : Nat}
     (enough : depth (.dir entries) ≤ fuel) :
     loadWith hash fetch (rootIdWith hash (.dir entries)) fuel = some (.dir entries) := by
-  have read := assembleWith_written (hash := hash) (fetch := fetch) (.dir entries) validNodes
+  have read := assembleWith_written (hash := hash) (fetch := fetch) (.dir entries) canon validNodes
     fitNodes (fun stored member => holds (objectWith hash stored) (List.mem_map_of_mem member))
     entries rfl fuel enough
   have canonical := (Tree.canonical_iff _).mpr canon
@@ -732,7 +1088,58 @@ theorem load_written {fetch : Digest → Option Bytes} {entries : Tree.Entries}
     (holds : ∀ o ∈ written (.dir entries), fetch o.id = some o.body) {fuel : Nat}
     (enough : depth (.dir entries) ≤ fuel) :
     load fetch (rootId (.dir entries)) fuel = some (.dir entries) :=
-  loadWith_written canon ok (nodesOf_valid_of ok) (nodesOf_fit_pack_limit canon ok) holds enough
+  loadWith_written canon ok (nodesOf_valid_of canon ok) (nodesOf_fit_pack_limit canon ok) holds enough
+
+/-- **Cross-Sibling Shared-Child DAG-Bomb Defense
+(`itemsAtWith_rejects_overlapping_sibling_child`):**
+1. When an inner node `s1` is visited under lower bound `some lo` (the previous
+   sibling's `lastName`), if ANY child `c ∈ s1.children` overlaps the previous
+   sibling (`¬ (lo < c.lastName)`), `itemsAtBoundedWith` immediately returns
+   `none` for EVERY `fetch` BEFORE fetching or recursing into `c` or any other
+   child of `s1`.
+2. Consequently, on any two-sibling level-2 root `.inner 2 [c0, c1]` where
+   fetching `c1` yields an inner node containing a child `c` with
+   `¬ (c0.lastName < c.lastName)`, `itemsAtWith` rejects the entire tree
+   (`= none`) before ever descending into `c`! -/
+theorem itemsAtWith_rejects_overlapping_sibling_child
+    (hash : Hash) (fetch : Content.Fetch) (fuel level : Nat)
+    (lo : Bytes) (hi : Option Bytes) (c : Child) (pre post : List Child)
+    (hOverlap : ¬ (lo < c.lastName)) :
+    itemsAtBoundedWith hash fetch (fuel + 1) (some lo) hi (.inner level (pre ++ c :: post)) = none ∧
+    (∀ (c0 c1 : Child) (rest : List Child),
+      c0.lastName = lo →
+      nodeWith hash fetch c1.id = some (.inner 1 (pre ++ c :: post)) →
+      itemsAtWith hash fetch (fuel + 2) (.inner 2 (c0 :: c1 :: rest)) = none) := by
+  have hFalse : ((pre ++ c :: post).all fun ch => keyInBounds (some lo) hi ch.lastName) = false := by
+    cases h : (pre ++ c :: post).all fun ch => keyInBounds (some lo) hi ch.lastName with
+    | false => rfl
+    | true =>
+      have hc := List.all_eq_true.mp h c (List.mem_append_right _ List.mem_cons_self)
+      exact absurd (lo_lt_of_keyInBounds hc lo rfl) hOverlap
+  have hLocal :
+      itemsAtBoundedWith hash fetch (fuel + 1) (some lo) hi (.inner level (pre ++ c :: post)) = none := by
+    simp [itemsAtBoundedWith, hFalse]
+  refine ⟨hLocal, ?_⟩
+  intro c0 c1 rest hLoEq hFetchC1
+  have hFalseHi :
+      ((pre ++ c :: post).all fun ch => keyInBounds (some c0.lastName) (some c1.lastName) ch.lastName) = false := by
+    rw [hLoEq]
+    cases h : (pre ++ c :: post).all fun ch => keyInBounds (some lo) (some c1.lastName) ch.lastName with
+    | false => rfl
+    | true =>
+      have hc := List.all_eq_true.mp h c (List.mem_append_right _ List.mem_cons_self)
+      exact absurd (lo_lt_of_keyInBounds hc lo rfl) hOverlap
+  have hC1None :
+      childWith hash fetch 2
+        (itemsAtBoundedWith hash fetch (fuel + 1) (some c0.lastName) (some c1.lastName)) c1 = none := by
+    simp only [childWith, hFetchC1, Option.bind_some]
+    split
+    · simp [itemsAtBoundedWith, hFalseHi]
+    · rfl
+  simp only [itemsAtWith, itemsAtBoundedWith]
+  split
+  · simp [childrenBoundedWith, hC1None]
+  · rfl
 
 /-- Whatever `loadWith` returns is a canonical, representable directory whose
 root identifier under `hash` is the identifier asked for. -/

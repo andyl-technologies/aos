@@ -3238,6 +3238,7 @@ theorem oci_delete_tombstone_not_corrupt_and_evictable
       Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches touches) v + ttl ≤ now →
       (∀ u ∈ variants, u.kind = .live → u.ns = v.ns → u.key = v.key →
         (isTrustedVariant v = true → isTrustedVariant u = true) ∧
+        (isTrustedVariant v = isTrustedVariant u → v.labels = u.labels) ∧
         v.attestedAt < u.attestedAt) →
       v ∉ (Multimap.Retention.planCompactionRetention
             (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
@@ -3308,21 +3309,26 @@ theorem oci_delete_tombstone_not_corrupt_and_evictable
             simp only [Multimap.Retention.tombstoneGuardsLive, Multimap.Retention.tombstoneBeats,
               pol, ociRetentionPolicy, hvTomb, beq_self_eq_true, Bool.true_and, List.any_eq_false]
             intro u hu
-            simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_and]
+            simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, bne_iff_ne,
+              decide_eq_true_eq, not_and]
             intro hUL hPrio
-            have ⟨hTrust, hGt⟩ := hNoOlderLive u (hSub u hu) hUL.1.1 hUL.1.2 hUL.2
+            have ⟨hTrust, hSameLabels, hGt⟩ := hNoOlderLive u (hSub u hu) hUL.1.1 hUL.1.2 hUL.2
             cases hTv : isTrustedVariant v <;> cases hTu : isTrustedVariant u
             · simp only [hTv, hTu, Bool.false_eq_true, ↓reduceIte] at hPrio
-              rcases hPrio with hLt | ⟨_, hBeat⟩
+              rcases hPrio with hLt | ⟨_, (h1 | ⟨hEq, _⟩) | hNe⟩
               · omega
-              · rcases hBeat with h1 | ⟨hEq, _⟩ <;> omega
+              · omega
+              · omega
+              · exact hNe (hSameLabels (by rw [hTv, hTu]))
             · simp only [hTv, hTu, Bool.false_eq_true, ↓reduceIte] at hPrio
               rcases hPrio with hLt | ⟨hEq, _⟩ <;> omega
             · exact absurd (hTrust hTv) (by simp [hTu])
             · simp only [hTv, hTu, ↓reduceIte] at hPrio
-              rcases hPrio with hLt | ⟨_, hBeat⟩
+              rcases hPrio with hLt | ⟨_, (h1 | ⟨hEq, _⟩) | hNe⟩
               · omega
-              · rcases hBeat with h1 | ⟨hEq, _⟩ <;> omega
+              · omega
+              · omega
+              · exact hNe (hSameLabels (by rw [hTv, hTu]))
           have hProtF : effPol.protectedByLive live v = false := by
             show (ociProtectedByLive isTrustedVariant live v ||
               Multimap.Retention.tombstoneGuardsLive pol live v) = false

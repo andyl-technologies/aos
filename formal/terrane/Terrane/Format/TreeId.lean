@@ -254,10 +254,12 @@ theorem stack_head (fuel level : Nat) (nodes : List Stored) :
     ∃ rest, stack fuel level nodes = nodes :: rest :=
   stackWith_head Ident.id fuel level nodes
 
-/-- A property that the first level has and that passes from each level to
-the next under `hash` holds at every level of a stack. -/
-theorem stackWith_all (hash : Hash) (good : Nat → List Stored → Prop)
-    (step : ∀ level nodes, good level nodes → good (level + 1) (aboveWith hash level nodes)) :
+/-- A property that the first level has and that passes from each multi-node
+level (`1 < nodes.length`) to the next under `hash` holds at every level of a
+stack. -/
+theorem stackWith_all_many (hash : Hash) (good : Nat → List Stored → Prop)
+    (step : ∀ level nodes, 1 < nodes.length → good level nodes →
+      good (level + 1) (aboveWith hash level nodes)) :
     ∀ (fuel level : Nat) (nodes : List Stored), good level nodes →
       ∀ l ∈ stackWith hash fuel level nodes, ∃ k, k ≤ level + fuel ∧ good k l := by
   intro fuel
@@ -272,10 +274,19 @@ theorem stackWith_all (hash : Hash) (good : Nat → List Stored → Prop)
     split at member
     · simp only [List.mem_singleton] at member
       exact ⟨level, by omega, member ▸ first⟩
-    · rcases List.mem_cons.mp member with rfl | later
+    · next hMany =>
+      rcases List.mem_cons.mp member with rfl | later
       · exact ⟨level, by omega, first⟩
-      · obtain ⟨k, bound, ok⟩ := ih (level + 1) _ (step level nodes first) l later
+      · obtain ⟨k, bound, ok⟩ := ih (level + 1) _ (step level nodes (by omega) first) l later
         exact ⟨k, by omega, ok⟩
+
+/-- A property that the first level has and that passes from each level to
+the next under `hash` holds at every level of a stack. -/
+theorem stackWith_all (hash : Hash) (good : Nat → List Stored → Prop)
+    (step : ∀ level nodes, good level nodes → good (level + 1) (aboveWith hash level nodes)) :
+    ∀ (fuel level : Nat) (nodes : List Stored), good level nodes →
+      ∀ l ∈ stackWith hash fuel level nodes, ∃ k, k ≤ level + fuel ∧ good k l :=
+  stackWith_all_many hash good fun level nodes _ => step level nodes
 
 /-- A property that the first level has and that passes from each level to
 the next holds at every level of a stack. -/
@@ -354,38 +365,199 @@ theorem sum_groups {α : Type} (f : α → Nat) : ∀ (groups : List (List α)),
   | nil => rfl
   | cons g rest ih => simp [ih, List.sum_append]
 
-/-- Every node written under `hash` for representable items is valid, when `hash`
-produces 32-byte digests and the directory is small enough for its count and
-height to be below 2^64. -/
+private theorem closed_quiet_limit {α : Type} {limit : Nat} {ends : α → Bool}
+    (pending items : List α) (hPos : 0 < limit) (hPend : pending.length < limit)
+    (quiet : ∀ x ∈ items, ends x = false) :
+    limit * (Prolly.closed limit ends pending items).length +
+      (Prolly.residue limit ends pending items).length = pending.length + items.length := by
+  induction items generalizing pending with
+  | nil => simp [Prolly.closed, Prolly.residue]
+  | cons x rest ih =>
+    have quietRest : ∀ y ∈ rest, ends y = false := fun y hy => quiet y (List.mem_cons_of_mem _ hy)
+    have hX : ends x = false := quiet x List.mem_cons_self
+    simp only [Prolly.closed, Prolly.residue, Prolly.cuts, hX, Bool.false_or]
+    split
+    · next hFull =>
+      simp only [decide_eq_true_eq] at hFull
+      have hEq : pending.length + 1 = limit := by omega
+      have hIh := ih [] hPos quietRest
+      simp only [List.length_nil, Nat.zero_add] at hIh
+      simp only [List.length_cons, Nat.mul_succ]
+      omega
+    · next hRoom =>
+      simp only [decide_eq_true_eq] at hRoom
+      have hIh := ih (pending ++ [x]) (by simp; omega) quietRest
+      simp only [List.length_append, List.length_singleton] at hIh
+      simp only [List.length_cons]
+      omega
+
+private theorem cut_quiet_pow {α : Type} {limit k : Nat} {ends : α → Bool}
+    (items : List α) (hPos : 0 < limit)
+    (quiet : ∀ x ∈ items, ends x = false)
+    (hLen : items.length ≤ limit ^ (k + 1)) :
+    (Prolly.cut limit ends items).length ≤ limit ^ k := by
+  have hEq := closed_quiet_limit (limit := limit) (ends := ends) [] items hPos hPos quiet
+  simp only [List.length_nil, Nat.zero_add] at hEq
+  rw [Nat.pow_succ'] at hLen
+  unfold Prolly.cut Prolly.cutFrom
+  rw [List.length_append]
+  cases hRes : Prolly.residue limit ends [] items with
+  | nil =>
+    rw [hRes, List.length_nil, Nat.add_zero] at hEq
+    simp only [Prolly.lastNode, List.length_nil, Nat.add_zero]
+    exact Nat.le_of_mul_le_mul_left (by omega : limit * _ ≤ limit * limit ^ k) hPos
+  | cons hd tl =>
+    rw [hRes, List.length_cons] at hEq
+    simp only [Prolly.lastNode, List.length_cons, List.length_nil]
+    have hStrict : limit * (Prolly.closed limit ends [] items).length < limit * limit ^ k := by omega
+    have hLt : (Prolly.closed limit ends [] items).length < limit ^ k :=
+      Nat.lt_of_mul_lt_mul_left hStrict
+    omega
+
+private theorem pairwise_of_flatten {α : Type} {R : α → α → Prop} :
+    ∀ {blocks : List (List α)}, blocks.flatten.Pairwise R → ∀ b ∈ blocks, b.Pairwise R
+  | [], _, _, hb => nomatch hb
+  | b :: rest, hFlat, x, hx => by
+    simp only [List.flatten_cons, List.pairwise_append] at hFlat
+    rcases List.mem_cons.mp hx with rfl | hInRest
+    · exact hFlat.1
+    · exact pairwise_of_flatten hFlat.2.1 x hInRest
+
+private theorem pairwise_map_lastName :
+    ∀ {blocks : List (List Bytes)},
+      blocks.flatten.Pairwise (· < ·) →
+      (∀ b ∈ blocks, b ≠ []) →
+      (blocks.map Prolly.lastName).Pairwise (· < ·)
+  | [], _, _ => List.Pairwise.nil
+  | b :: rest, hFlat, hNe => by
+    simp only [List.flatten_cons, List.pairwise_append] at hFlat
+    have hbNe : b ≠ [] := hNe b List.mem_cons_self
+    cases hLast : b.getLast? with
+    | none => exact absurd (List.getLast?_eq_none_iff.mp hLast) hbNe
+    | some lastB =>
+      have hLastMem : lastB ∈ b := List.mem_of_getLast? hLast
+      have hLastEq : Prolly.lastName b = lastB := by simp [Prolly.lastName, hLast]
+      rw [List.map_cons, List.pairwise_cons]
+      refine ⟨?_, pairwise_map_lastName hFlat.2.1 (fun x hx => hNe x (List.mem_cons_of_mem _ hx))⟩
+      intro y hy
+      obtain ⟨b', hb'Mem, rfl⟩ := List.mem_map.mp hy
+      have hb'Ne : b' ≠ [] := hNe b' (List.mem_cons_of_mem _ hb'Mem)
+      cases hLast' : b'.getLast? with
+      | none => exact absurd (List.getLast?_eq_none_iff.mp hLast') hb'Ne
+      | some lastB' =>
+        have hLast'Eq : Prolly.lastName b' = lastB' := by simp [Prolly.lastName, hLast']
+        have hInFlat : lastB' ∈ rest.flatten :=
+          List.mem_flatten.mpr ⟨b', hb'Mem, List.mem_of_getLast? hLast'⟩
+        rw [hLastEq, hLast'Eq]
+        exact hFlat.2.2 lastB hLastMem lastB' hInFlat
+
+private theorem sum_pos_of_nonempty {α : Type} (f : α → Nat) :
+    ∀ {xs : List α}, xs ≠ [] → (∀ x ∈ xs, 0 < f x) → 0 < (xs.map f).sum
+  | [], hNe, _ => absurd rfl hNe
+  | x :: _, _, hPos => by
+    simp only [List.map_cons, List.sum_cons]
+    have := hPos x List.mem_cons_self
+    omega
+
+/-- Every node written under `hash` for sorted, representable items is valid,
+when `hash` produces 32-byte digests and the directory has `2 * items.length < 2^64`.
+Because forced 1024-ary cuts take over at level 8 (`profile.naturalLevels`),
+every directory up to `2^63` entries terminates at level `≤ 14 ≤ maxProllyLevel`. -/
 theorem levelsWith_valid {hash : Hash} (hLen : ∀ k b, (hash k b).bytes.length = 32)
     {items : List Item}
+    (sorted : (items.map Prod.fst).Pairwise (· < ·))
     (each : ∀ item ∈ items, item.1.length < Cbor.limit ∧ item.2.Representable)
     (small : 2 * items.length < Cbor.limit) :
     ∀ l ∈ levelsWith hash items, ∀ node ∈ l, layout.Valid node := by
   have positive : 0 < profile.limit := by decide
   have limit : Cbor.limit = 18446744073709551616 := rfl
-  have natural : profile.naturalLevels = 8 := rfl
+  have hCap7 : items.length ≤ 1024 ^ 7 := by
+    have : (1024 : Nat) ^ 7 = 1180591620717411303424 := by decide
+    omega
+  let levelBound (k : Nat) : Nat := if k ≤ 7 then 1024 ^ 7 else 1024 ^ (14 - k)
   let good (k : Nat) (nodes : List Stored) : Prop :=
-    (∀ node ∈ nodes, (k < Cbor.limit → node.Representable) ∧
-      ∀ n ∈ node.names, n.length < Cbor.limit) ∧
-    (nodes.map Stored.count).sum ≤ items.length
-  have step : ∀ level nodes, good level nodes → good (level + 1) (aboveWith hash level nodes) := by
-    intro level nodes ⟨nodesOk, total⟩
+    k ≤ 14 ∧
+    nodes.length ≤ levelBound k ∧
+    (∀ node ∈ nodes, node.Representable ∧ ∀ n ∈ node.names, n.length < Cbor.limit) ∧
+    (nodes.map Stored.count).sum ≤ items.length ∧
+    (1 < nodes.length → ∀ node ∈ nodes, 0 < node.count ∧ node.names ≠ []) ∧
+    ((nodes.map Stored.names).flatten).Pairwise (· < ·)
+  have step : ∀ level nodes, 1 < nodes.length → good level nodes →
+      good (level + 1) (aboveWith hash level nodes) := by
+    intro level nodes hMany ⟨hLevLe, hNodesLen, nodesOk, total, hPosMany, hFlatSorted⟩
+    have hNextLevLe : level + 1 ≤ 14 := by
+      by_cases hEq14 : level = 14
+      · subst hEq14
+        have : levelBound 14 = 1 := by decide
+        omega
+      · omega
+    have hAboveLen : (aboveWith hash level nodes).length ≤ levelBound (level + 1) := by
+      unfold aboveWith
+      rw [List.length_map]
+      by_cases hNat : level + 1 ≤ 7
+      · have hLe := Prolly.cut_length profile.limit
+          (fun c : Child => profile.ends (level + 1) c.lastName) (nodes.map (summaryWith hash))
+        rw [List.length_map] at hLe
+        have hLb1 : levelBound level = 1024 ^ 7 := by simp [levelBound, show level ≤ 7 by omega]
+        have hLb2 : levelBound (level + 1) = 1024 ^ 7 := by simp [levelBound, hNat]
+        omega
+      · have hQuiet : ∀ c ∈ nodes.map (summaryWith hash),
+            profile.ends (level + 1) c.lastName = false := by
+          intro c _
+          have : ¬ (level + 1 < profile.naturalLevels) := by
+            simp only [profile]; omega
+          simp [Prolly.Profile.ends, this]
+        have hPrevBound : (nodes.map (summaryWith hash)).length ≤ 1024 ^ ((14 - (level + 1)) + 1) := by
+          rw [List.length_map]
+          by_cases hEq7 : level = 7
+          · subst hEq7
+            have : levelBound 7 = 1024 ^ 7 := by decide
+            omega
+          · have hLb : levelBound level = 1024 ^ (14 - level) := by
+              simp [levelBound, show ¬ level ≤ 7 by omega]
+            have hExp : 14 - level = 14 - (level + 1) + 1 := by omega
+            rw [hLb, hExp] at hNodesLen
+            exact hNodesLen
+        have hShrink := cut_quiet_pow (limit := 1024) (k := 14 - (level + 1))
+          (nodes.map (summaryWith hash)) (by decide) hQuiet hPrevBound
+        have hLb2 : levelBound (level + 1) = 1024 ^ (14 - (level + 1)) := by
+          simp [levelBound, hNat]
+        rw [hLb2]
+        exact hShrink
+    have hNodesPos := hPosMany hMany
+    have hSummariesSorted : ((nodes.map (summaryWith hash)).map (·.lastName)).Pairwise (· < ·) := by
+      have hMapEq : (nodes.map (summaryWith hash)).map (·.lastName) =
+          (nodes.map Stored.names).map Prolly.lastName := by
+        simp [summaryWith]
+      rw [hMapEq]
+      refine pairwise_map_lastName hFlatSorted fun bs hbs => ?_
+      obtain ⟨node, hIn, rfl⟩ := List.mem_map.mp hbs
+      exact (hNodesPos node hIn).2
     have child : ∀ group ∈ Prolly.cut profile.limit
         (fun c : Child => profile.ends (level + 1) c.lastName) (nodes.map (summaryWith hash)),
         ∀ c ∈ group, c.lastName.length < Cbor.limit ∧ c.id.bytes.length = 32 ∧
-          c.count < Cbor.limit := by
+          0 < c.count ∧ c.count < Cbor.limit := by
       intro group inCut c member
       obtain ⟨node, inNodes, rfl⟩ := List.mem_map.mp (mem_of_cut inCut member)
       have counted := le_sum Stored.count inNodes
       exact ⟨lastName_of (P := fun n => n.length < Cbor.limit) (by simp [limit])
-        (nodesOk node inNodes).2, hLen _ _, by simp only [summaryWith]; omega⟩
-    refine ⟨?_, ?_⟩
+        (nodesOk node inNodes).2, hLen _ _, (hNodesPos node inNodes).1,
+        by simp only [summaryWith]; omega⟩
+    have hGroupsNamesSorted :
+        (((Prolly.cut profile.limit (fun c : Child => profile.ends (level + 1) c.lastName)
+            (nodes.map (summaryWith hash))).map (List.map (·.lastName))).flatten).Pairwise (· < ·) := by
+      rw [← Prolly.cut_map, Prolly.cut_flatten]
+      exact hSummariesSorted
+    refine ⟨hNextLevLe, hAboveLen, ?_, ?_, ?_, ?_⟩
     · intro node inAbove
       simp only [aboveWith, List.mem_map] at inAbove
       obtain ⟨group, inCut, rfl⟩ := inAbove
       have short : group.length ≤ maxNodeItems := Prolly.cut_bounded _ _ positive group inCut
-      refine ⟨fun levelSmall => ⟨by omega, levelSmall, short, child group inCut⟩, ?_⟩
+      have neGroup : group ≠ [] := Prolly.cut_nonempty _ _ _ group inCut
+      have sortedGroup : (group.map (·.lastName)).Pairwise (· < ·) :=
+        pairwise_of_flatten hGroupsNamesSorted _ (List.mem_map.mpr ⟨group, inCut, rfl⟩)
+      have hLevMax : level + 1 ≤ maxProllyLevel := by simp only [maxProllyLevel]; omega
+      refine ⟨⟨by omega, hLevMax, neGroup, short, sortedGroup, child group inCut⟩, ?_⟩
       intro n member
       simp only [Stored.names, List.mem_map] at member
       obtain ⟨c, inGroup, rfl⟩ := member
@@ -396,21 +568,49 @@ theorem levelsWith_valid {hash : Hash} (hLen : ∀ k b, (hash k b).bytes.length 
         simp [aboveWith, Stored.count]
       rw [counts, sum_groups, Prolly.cut_flatten, List.map_map]
       exact total
+    · intro _ node inAbove
+      simp only [aboveWith, List.mem_map] at inAbove
+      obtain ⟨group, inCut, rfl⟩ := inAbove
+      have neGroup : group ≠ [] := Prolly.cut_nonempty _ _ _ group inCut
+      refine ⟨?_, ?_⟩
+      · simp only [Stored.count]
+        exact sum_pos_of_nonempty (·.count) neGroup fun c hc => (child group inCut c hc).2.2.1
+      · simp only [Stored.names]
+        intro hNil
+        exact neGroup (List.map_eq_nil_iff.mp hNil)
+    · have hMapEq : (aboveWith hash level nodes).map Stored.names =
+          (Prolly.cut profile.limit (fun c : Child => profile.ends (level + 1) c.lastName)
+            (nodes.map (summaryWith hash))).map (List.map (·.lastName)) := by
+        simp [aboveWith, Stored.names]
+      rw [hMapEq]
+      exact hGroupsNamesSorted
   have first : good 0 (leaves items) := by
     cases items with
     | nil =>
-      refine ⟨fun node member => ?_, by simp [leaves, Stored.count]⟩
+      refine ⟨by omega, by simp [leaves, levelBound], fun node member => ?_,
+        by simp [leaves, Stored.count], fun h => by simp [leaves] at h, by simp [leaves, Stored.names]⟩
       simp only [leaves, List.mem_singleton] at member
       subst member
-      exact ⟨fun _ => ⟨by simp [maxNodeItems], fun item inItems => nomatch inItems⟩,
+      exact ⟨⟨by simp [maxNodeItems], List.Pairwise.nil, fun item inItems => nomatch inItems⟩,
         fun n inNames => nomatch inNames⟩
     | cons head rest =>
-      refine ⟨fun node member => ?_, ?_⟩
-      · simp only [leaves, List.mem_map] at member
+      have hGroupsNamesSorted :
+          (((Prolly.cut profile.limit (fun item : Item => profile.ends 0 item.1) (head :: rest)).map
+            (List.map Prod.fst)).flatten).Pairwise (· < ·) := by
+        rw [← Prolly.cut_map, Prolly.cut_flatten]
+        exact sorted
+      have hLeavesLen : (leaves (head :: rest)).length ≤ levelBound 0 := by
+        simp only [leaves, List.length_map, levelBound, Nat.zero_le, ↓reduceIte]
+        have := Prolly.cut_length profile.limit (fun item : Item => profile.ends 0 item.1) (head :: rest)
+        omega
+      refine ⟨by omega, hLeavesLen, ?_, ?_, ?_, ?_⟩
+      · intro node member
+        simp only [leaves, List.mem_map] at member
         obtain ⟨group, inCut, rfl⟩ := member
         have short : group.length ≤ maxNodeItems := Prolly.cut_bounded _ _ positive group inCut
-        refine ⟨fun _ => ⟨short, fun item inGroup => each item (mem_of_cut inCut inGroup)⟩,
-          ?_⟩
+        have sortedGroup : (group.map Prod.fst).Pairwise (· < ·) :=
+          pairwise_of_flatten hGroupsNamesSorted _ (List.mem_map.mpr ⟨group, inCut, rfl⟩)
+        refine ⟨⟨short, sortedGroup, fun item inGroup => each item (mem_of_cut inCut inGroup)⟩, ?_⟩
         intro n inNames
         simp only [Stored.names, List.mem_map] at inNames
         obtain ⟨item, inGroup, rfl⟩ := inNames
@@ -421,17 +621,36 @@ theorem levelsWith_valid {hash : Hash} (hLen : ∀ k b, (hash k b).bytes.length 
           simp [leaves, Stored.count]
         rw [counts, ← List.length_flatten, Prolly.cut_flatten]
         exact Nat.le_refl _
+      · intro _ node member
+        simp only [leaves, List.mem_map] at member
+        obtain ⟨group, inCut, rfl⟩ := member
+        have neGroup : group ≠ [] := Prolly.cut_nonempty _ _ _ group inCut
+        refine ⟨?_, ?_⟩
+        · simp only [Stored.count]
+          cases group with
+          | nil => exact absurd rfl neGroup
+          | cons _ _ => simp
+        · simp only [Stored.names]
+          intro hNil
+          exact neGroup (List.map_eq_nil_iff.mp hNil)
+      · have hMapEq : (leaves (head :: rest)).map Stored.names =
+            (Prolly.cut profile.limit (fun item : Item => profile.ends 0 item.1)
+              (head :: rest)).map (List.map Prod.fst) := by
+          simp [leaves, Stored.names]
+        rw [hMapEq]
+        exact hGroupsNamesSorted
   intro l member node inLevel
-  obtain ⟨k, bound, nodesOk, _⟩ := stackWith_all hash good step _ 0 (leaves items) first l member
-  exact valid_of ((nodesOk node inLevel).1 (by omega))
+  obtain ⟨_, _, _, _, nodesOk, _⟩ := stackWith_all_many hash good step _ 0 (leaves items) first l member
+  exact valid_of (nodesOk node inLevel).1
 
-/-- Every node written for representable items is valid, when the directory
-is small enough for its count and its height to be below 2^64. -/
+/-- Every node written for sorted, representable items is valid, when the
+directory is small enough for its count to be below 2^63. -/
 theorem levels_valid {items : List Item}
+    (sorted : (items.map Prod.fst).Pairwise (· < ·))
     (each : ∀ item ∈ items, item.1.length < Cbor.limit ∧ item.2.Representable)
     (small : 2 * items.length < Cbor.limit) :
     ∀ l ∈ levels items, ∀ node ∈ l, layout.Valid node :=
-  levelsWith_valid Ident.id_length each small
+  levelsWith_valid Ident.id_length sorted each small
 
 /-! ## Whole trees -/
 
@@ -602,17 +821,23 @@ theorem itemsOf_representable {entries : Tree.Entries}
       2 * (itemsOf entries).length < Cbor.limit :=
   itemsOfWith_representable Ident.id_length ok
 
-/-- Every node written under a 32-byte `hash` for one directory of a
-representable tree is valid. -/
+/-- Every node written under a 32-byte `hash` for one canonical, representable
+directory is valid. -/
 theorem levelsWith_valid_of {hash : Hash} (hLen : ∀ k b, (hash k b).bytes.length = 32)
-    {entries : Tree.Entries} (ok : representable (.dir entries) = true) :
-    ∀ l ∈ levelsWith hash (itemsOfWith hash entries), ∀ stored ∈ l, layout.Valid stored :=
-  levelsWith_valid hLen (itemsOfWith_representable hLen ok).1 (itemsOfWith_representable hLen ok).2
+    {entries : Tree.Entries} (canon : Tree.Canonical (.dir entries))
+    (ok : representable (.dir entries) = true) :
+    ∀ l ∈ levelsWith hash (itemsOfWith hash entries), ∀ stored ∈ l, layout.Valid stored := by
+  have hSorted : ((itemsOfWith hash entries).map Prod.fst).Pairwise (· < ·) := by
+    rw [itemsOfWith_eq_map, List.map_map]
+    exact List.pairwise_map.mpr canon.sorted
+  exact levelsWith_valid hLen hSorted (itemsOfWith_representable hLen ok).1
+    (itemsOfWith_representable hLen ok).2
 
-/-- Every node written for one directory of a representable tree is valid. -/
-theorem levels_valid_of {entries : Tree.Entries} (ok : representable (.dir entries) = true) :
+/-- Every node written for one canonical, representable directory is valid. -/
+theorem levels_valid_of {entries : Tree.Entries} (canon : Tree.Canonical (.dir entries))
+    (ok : representable (.dir entries) = true) :
     ∀ l ∈ levels (itemsOf entries), ∀ stored ∈ l, layout.Valid stored :=
-  levelsWith_valid_of Ident.id_length ok
+  levelsWith_valid_of Ident.id_length canon ok
 
 /-- An entry of a representable directory is representable. -/
 theorem representable_entry {entries : Tree.Entries} (ok : representable (.dir entries) = true)
@@ -621,25 +846,27 @@ theorem representable_entry {entries : Tree.Entries} (ok : representable (.dir e
   exact (ok.2 e member).2
 
 /-- Every node in `nodesOfWith hash tree` is wire-valid whenever `hash` produces
-32-byte digests and `tree` is representable. -/
+32-byte digests and `tree` is canonical and representable. -/
 theorem nodesOfWith_valid_of {hash : Hash} (hLen : ∀ k b, (hash k b).bytes.length = 32) :
-    ∀ (tree : Terrane.Node), representable tree = true →
+    ∀ (tree : Terrane.Node), Tree.Canonical tree → representable tree = true →
       ∀ stored ∈ nodesOfWith hash tree, layout.Valid stored := by
   intro tree
   induction tree using Tree.Node.induct with
-  | file => intro _ stored h; cases h
-  | symlink => intro _ stored h; cases h
+  | file => intro _ _ stored h; cases h
+  | symlink => intro _ _ stored h; cases h
   | dir es ih =>
-    intro ok stored member
+    intro canon ok stored member
     simp only [nodesOfWith, List.mem_append, mem_nodesOfEntriesWith, List.mem_flatten] at member
     rcases member with ⟨e, inEntries, inChild⟩ | ⟨l, inLevels, inLevel⟩
-    · exact ih e.1 e.2 inEntries (representable_entry ok inEntries) stored inChild
-    · exact levelsWith_valid_of hLen ok l inLevels stored inLevel
+    · exact ih e.1 e.2 inEntries (canon.entry inEntries).2 (representable_entry ok inEntries) stored inChild
+    · exact levelsWith_valid_of hLen canon ok l inLevels stored inLevel
 
-/-- Every node in `nodesOf tree` is wire-valid when `tree` is representable. -/
-theorem nodesOf_valid_of {tree : Terrane.Node} (ok : representable tree = true) :
+/-- Every node in `nodesOf tree` is wire-valid when `tree` is canonical and
+representable. -/
+theorem nodesOf_valid_of {tree : Terrane.Node} (canon : Tree.Canonical tree)
+    (ok : representable tree = true) :
     ∀ stored ∈ nodesOf tree, layout.Valid stored :=
-  nodesOfWith_valid_of Ident.id_length tree ok
+  nodesOfWith_valid_of Ident.id_length tree canon ok
 
 /-- The root identifier is a function of what the directory contains: two
 canonical directories that map the same names to the same entries have the

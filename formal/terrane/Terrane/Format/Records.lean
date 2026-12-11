@@ -242,7 +242,8 @@ theorem storeLayout_valid_iff (r : StoreRecord) :
         · cases hBack
       · intro whole
         constructor
-        · simp [storeLayout, Value.wellFormed, Cbor.wellFormedItems, Cbor.limit, format, whole]
+        · simp [storeLayout, Value.wellFormed, Cbor.wellFormedItems, Cbor.depthItems,
+            Cbor.Value.depth, Cbor.maxCborDepth, Cbor.limit, format, whole]
         · simp [storeLayout, whole]
     | some cid =>
       simp only [StoreRecord.wellFormed, Bool.and_eq_true, beq_iff_eq, bne_iff_ne, ne_eq]
@@ -255,8 +256,8 @@ theorem storeLayout_valid_iff (r : StoreRecord) :
         · cases hBack
       · rintro ⟨hUuid, hCidLen, hNe⟩
         constructor
-        · simp [storeLayout, Value.wellFormed, Cbor.wellFormedItems, Cbor.limit, format,
-            hUuid, hCidLen]
+        · simp [storeLayout, Value.wellFormed, Cbor.wellFormedItems, Cbor.depthItems,
+            Cbor.Value.depth, Cbor.maxCborDepth, Cbor.limit, format, hUuid, hCidLen]
         · simp [storeLayout, hUuid, hCidLen, hNe]
 
 /-- The bytes of a store record. -/
@@ -328,8 +329,8 @@ theorem leaseLayout_valid_iff (r : Lease) : leaseLayout.Valid r ↔ r.wellFormed
     exact ⟨⟨⟨⟨checked.1, checked.2⟩, canonical.2.2.1.1⟩, canonical.2.2.2.1⟩, canonical.2.2.2.2.1⟩
   · rintro ⟨⟨⟨⟨whole, utf8Ok⟩, holder⟩, epoch⟩, expiry⟩
     constructor
-    · simp [leaseLayout, Value.wellFormed, Cbor.wellFormedItems, Cbor.limit, whole, utf8Ok, holder,
-        epoch, expiry]
+    · simp [leaseLayout, Value.wellFormed, Cbor.wellFormedItems, Cbor.depthItems,
+        Cbor.Value.depth, Cbor.maxCborDepth, Cbor.limit, whole, utf8Ok, holder, epoch, expiry]
     · simp [leaseLayout, whole, utf8Ok]
 
 /-- The bytes of a lease. -/
@@ -383,7 +384,7 @@ theorem tombstoneLayout_exact : tombstoneLayout.Exact := by
 theorem tombstoneLayout_valid_iff (r : Tombstone) :
     tombstoneLayout.Valid r ↔ r.wellFormed = true := by
   simp [Layout.Valid, Tombstone.wellFormed, tombstoneLayout, Value.wellFormed,
-    Cbor.wellFormedItems, Cbor.limit]
+    Cbor.wellFormedItems, Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth, Cbor.limit]
 
 /-- The bytes of a tombstone. -/
 def encodeTombstone (r : Tombstone) : Bytes :=
@@ -437,7 +438,7 @@ theorem metaTombstoneLayout_exact : metaTombstoneLayout.Exact := by
 theorem metaTombstoneLayout_valid_iff (r : MetaTombstone) :
     metaTombstoneLayout.Valid r ↔ r.wellFormed = true := by
   simp [Layout.Valid, MetaTombstone.wellFormed, metaTombstoneLayout, Value.wellFormed,
-    Cbor.wellFormedItems, Cbor.limit, and_assoc]
+    Cbor.wellFormedItems, Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth, Cbor.limit, and_assoc]
 
 /-- The bytes of a metadata tombstone. -/
 def encodeMetaTombstone (r : MetaTombstone) : Bytes :=
@@ -503,8 +504,8 @@ theorem walQuarantineLayout_valid_iff (r : WalQuarantine) :
     exact ⟨⟨⟨canonical.2.1, canonical.2.2.1⟩, hUtf8⟩, canonical.2.2.2.1.1⟩
   · rintro ⟨⟨⟨hEpoch, hAt⟩, hUtf8⟩, hLen⟩
     constructor
-    · simp [walQuarantineLayout, Value.wellFormed, Cbor.wellFormedItems, Cbor.limit,
-        hEpoch, hAt, hUtf8, hLen]
+    · simp [walQuarantineLayout, Value.wellFormed, Cbor.wellFormedItems, Cbor.depthItems,
+        Cbor.Value.depth, Cbor.maxCborDepth, Cbor.limit, hEpoch, hAt, hUtf8, hLen]
     · simp [walQuarantineLayout, hUtf8]
 
 /-- The bytes of a WAL quarantine marker. -/

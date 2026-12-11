@@ -165,16 +165,24 @@ theorem valid_iff (m : Content.Manifest) : layout.Valid m ↔ Representable m :=
     have digest := lt_limit (n := 32) (by omega)
     simp only [chunkValue, digestValue, Cbor.Value.wellFormed, Cbor.wellFormedItems, whole,
       List.length_cons, List.length_nil, Bool.and_true, Bool.and_eq_true, decide_eq_true_eq]
+    simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth]
     omega
   constructor
-  · rintro ⟨⟨_, size, ⟨_, each⟩, _⟩, count, whole⟩
+  · rintro ⟨⟨⟨_, _⟩, size, ⟨⟨_, _⟩, each⟩, _⟩, count, whole⟩
     exact ⟨size, count, fun c member =>
       ⟨whole c member, (chunkWellFormed c (whole c member)).mp (each _ ⟨c, member, rfl⟩)⟩⟩
   · rintro ⟨size, count, each⟩
     have countLim : m.chunks.length < Cbor.limit := by
       simp only [maxChunks, Cbor.limit] at count ⊢
       omega
-    refine ⟨⟨lt_limit (by simp), size, ⟨countLim, ?_⟩, trivial⟩, count,
+    have hChunksDepth : Cbor.depthItems (m.chunks.map chunkValue) ≤ 2 :=
+      Cbor.depthItems_map_le chunkValue m.chunks 2 fun c _ => by
+        simp [chunkValue, digestValue, Cbor.Value.depth, Cbor.depthItems]
+    have hOuterDepth : 1 + Cbor.depthItems [Cbor.Value.uint m.size, Cbor.Value.array (m.chunks.map chunkValue)] ≤
+        Cbor.maxCborDepth := by
+      simp only [Cbor.depthItems, Cbor.Value.depth, Cbor.maxCborDepth]
+      omega
+    refine ⟨⟨⟨lt_limit (by simp), hOuterDepth⟩, size, ⟨⟨countLim, by simp [Cbor.maxCborDepth]; omega⟩, ?_⟩, trivial⟩, count,
       fun c member => (each c member).1⟩
     rintro v ⟨c, member, rfl⟩
     exact (chunkWellFormed c (each c member).1).mpr (each c member).2
