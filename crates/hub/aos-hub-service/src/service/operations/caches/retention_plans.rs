@@ -13,14 +13,32 @@ impl RpcService {
         auth: Option<&str>,
         mut req: pb::PlanRetentionSubscriptionRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some(desired) = req.desired.as_mut() {
+            Self::canonicalize_retention_spec(desired)?;
+        }
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<pb::PlanRetentionSubscriptionRequest>(
+                &claims,
+                "set_retention_subscription",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing == req {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let (cache, registry) = self
             .authorized_cache_registry_retention_pair(auth, &req.cache_id, &req.registry_id, true)
             .await?;
-        let desired = req
-            .desired
-            .as_mut()
-            .ok_or_else(|| RpcError::invalid("desired is required"))?;
-        Self::canonicalize_retention_spec(desired)?;
+        if req.desired.is_none() {
+            return Err(RpcError::invalid("desired is required"));
+        }
         let current = self
             .db
             .cache_retention_subscription_topology(cache.id, registry.id)
@@ -32,7 +50,6 @@ impl RpcService {
                 "retention subscription resource version is stale".to_string(),
             ));
         }
-        let claims = self.require_claims(auth)?;
         let confirmation_hash = hex::encode(Sha256::digest(
             serde_json::to_vec(&req).map_err(RpcError::internal)?,
         ));
@@ -62,6 +79,23 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanDeleteRetentionSubscriptionRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<pb::PlanDeleteRetentionSubscriptionRequest>(
+                &claims,
+                "delete_retention_subscription",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing == req {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let (cache, registry) = self
             .authorized_cache_registry_retention_pair(auth, &req.cache_id, &req.registry_id, true)
             .await?;
@@ -78,7 +112,6 @@ impl RpcService {
                 "retention subscription resource version is stale".to_string(),
             ));
         }
-        let claims = self.require_claims(auth)?;
         let confirmation_hash = hex::encode(Sha256::digest(
             serde_json::to_vec(&req).map_err(RpcError::internal)?,
         ));
@@ -104,6 +137,23 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanManualRetentionRootRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<pb::PlanManualRetentionRootRequest>(
+                &claims,
+                "create_manual_retention_root",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing == req {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         require_absent_resource_version(&req.expected_resource_version)?;
         let cache = self.binary_cache_or_not_found(&req.cache_id).await?;
         self.require_retention_root_creation_authority(auth, &cache, req.lease_until.is_some())
@@ -118,7 +168,6 @@ impl RpcService {
                 "store_hash/reason are required and lease_until must be in the future",
             ));
         }
-        let claims = self.require_claims(auth)?;
         self.create_control_plan(
             &claims,
             "create_manual_retention_root",
@@ -140,6 +189,23 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanRetentionLeaseRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<pb::PlanRetentionLeaseRequest>(
+                &claims,
+                "renew_retention_lease",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing == req {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let cache = self.binary_cache_or_not_found(&req.cache_id).await?;
         let root = self
             .db
@@ -178,6 +244,23 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanRevokeRetentionLeaseRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<pb::PlanRevokeRetentionLeaseRequest>(
+                &claims,
+                "revoke_retention_lease",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing == req {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let cache = self.binary_cache_or_not_found(&req.cache_id).await?;
         let lease = self
             .db
@@ -220,6 +303,23 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanDeleteManualRetentionRootRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<pb::PlanDeleteManualRetentionRootRequest>(
+                &claims,
+                "delete_manual_retention_root",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing == req {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let cache = self.binary_cache_or_not_found(&req.cache_id).await?;
         self.require_cache_permission(auth, &cache, Permission::CacheRetentionManage)
             .await?;
@@ -234,7 +334,6 @@ impl RpcService {
                 "manual retention root resource version is stale".to_string(),
             ));
         }
-        let claims = self.require_claims(auth)?;
         self.create_control_plan(
             &claims,
             "delete_manual_retention_root",

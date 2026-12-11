@@ -1402,6 +1402,53 @@ impl Database {
         actor: &str,
         request_id: &str,
     ) -> Result<ConsumerScopeGrantRecord> {
+        self.grant_consumer_scope_inner(
+            resource,
+            consumer_scope_key,
+            grant_kind,
+            actor,
+            request_id,
+            None,
+        )
+        .await
+    }
+
+    /// Grants a consumer scope access to a topology resource and atomically
+    /// commits its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::grant_consumer_scope`], plus
+    /// control-plan commit failures.
+    pub async fn grant_consumer_scope_with_plan(
+        &self,
+        resource: GrantResource<'_>,
+        consumer_scope_key: &str,
+        grant_kind: &str,
+        actor: &str,
+        request_id: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<ConsumerScopeGrantRecord> {
+        self.grant_consumer_scope_inner(
+            resource,
+            consumer_scope_key,
+            grant_kind,
+            actor,
+            request_id,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn grant_consumer_scope_inner(
+        &self,
+        resource: GrantResource<'_>,
+        consumer_scope_key: &str,
+        grant_kind: &str,
+        actor: &str,
+        request_id: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
+    ) -> Result<ConsumerScopeGrantRecord> {
         validate_scope(consumer_scope_key)?;
         if self
             .backend
@@ -1461,32 +1508,35 @@ impl Database {
                     bail!("only stable instance resources can carry legacy grants")
                 }
             };
-            self.backend
-                .checked_batch(&[
-                    Statement::new(mutation_sql, mutation_params).expecting(1),
-                    Statement::new(
-                        "INSERT INTO consumer_scope_grant_events
-                         (event_id, resource_kind, resource_stable_id,
-                          resource_generation_key, consumer_scope_key, grant_generation,
-                          transition, previous_state, resulting_state, actor_id,
-                          occurred_at, request_id)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'regranted', 'active',
-                                 'active', ?7, ?8, ?9)",
-                        vals![
-                            event_id,
-                            resource.kind(),
-                            resource.stable_id(),
-                            resource.generation(),
-                            consumer_scope_key,
-                            grant.grant_generation,
-                            actor,
-                            now,
-                            request_id
-                        ],
-                    )
-                    .expecting(1),
-                ])
-                .await?;
+            let mut statements = Vec::with_capacity(3);
+            if let Some(commit) = plan_commit {
+                statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+            }
+            statements.extend([
+                Statement::new(mutation_sql, mutation_params).expecting(1),
+                Statement::new(
+                    "INSERT INTO consumer_scope_grant_events
+                     (event_id, resource_kind, resource_stable_id,
+                      resource_generation_key, consumer_scope_key, grant_generation,
+                      transition, previous_state, resulting_state, actor_id,
+                      occurred_at, request_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'regranted', 'active',
+                             'active', ?7, ?8, ?9)",
+                    vals![
+                        event_id,
+                        resource.kind(),
+                        resource.stable_id(),
+                        resource.generation(),
+                        consumer_scope_key,
+                        grant.grant_generation,
+                        actor,
+                        now,
+                        request_id
+                    ],
+                )
+                .expecting(1),
+            ]);
+            self.backend.checked_batch(&statements).await?;
             return Ok(ConsumerScopeGrantRecord {
                 resource_kind: resource.kind().to_owned(),
                 resource_stable_id: resource.stable_id(),
@@ -1650,32 +1700,35 @@ impl Database {
                 ],
             ),
         };
-        self.backend
-            .checked_batch(&[
-                Statement::new(mutation_sql, mutation_params).expecting(1),
-                Statement::new(
-                    "INSERT INTO consumer_scope_grant_events
-                     (event_id, resource_kind, resource_stable_id, resource_generation_key,
-                      consumer_scope_key, grant_generation, transition, previous_state,
-                      resulting_state, actor_id, occurred_at, request_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?10, ?11)",
-                    vals![
-                        event_id,
-                        resource.kind(),
-                        resource_id,
-                        resource.generation(),
-                        consumer_scope_key,
-                        grant_generation,
-                        transition,
-                        previous_state,
-                        actor,
-                        now,
-                        request_id
-                    ],
-                )
-                .expecting(1),
-            ])
-            .await?;
+        let mut statements = Vec::with_capacity(3);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            Statement::new(mutation_sql, mutation_params).expecting(1),
+            Statement::new(
+                "INSERT INTO consumer_scope_grant_events
+                 (event_id, resource_kind, resource_stable_id, resource_generation_key,
+                  consumer_scope_key, grant_generation, transition, previous_state,
+                  resulting_state, actor_id, occurred_at, request_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?10, ?11)",
+                vals![
+                    event_id,
+                    resource.kind(),
+                    resource_id,
+                    resource.generation(),
+                    consumer_scope_key,
+                    grant_generation,
+                    transition,
+                    previous_state,
+                    actor,
+                    now,
+                    request_id
+                ],
+            )
+            .expecting(1),
+        ]);
+        self.backend.checked_batch(&statements).await?;
         Ok(ConsumerScopeGrantRecord {
             resource_kind: resource.kind().to_owned(),
             resource_stable_id: resource.stable_id(),
@@ -1710,6 +1763,53 @@ impl Database {
         expected_version: i64,
         actor: &str,
         request_id: &str,
+    ) -> Result<ConsumerScopeGrantRecord> {
+        self.revoke_consumer_scope_inner(
+            resource,
+            consumer_scope_key,
+            expected_version,
+            actor,
+            request_id,
+            None,
+        )
+        .await
+    }
+
+    /// Revokes a consumer-scope grant and atomically commits its reviewing
+    /// control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::revoke_consumer_scope`], plus
+    /// control-plan commit failures.
+    pub async fn revoke_consumer_scope_with_plan(
+        &self,
+        resource: GrantResource<'_>,
+        consumer_scope_key: &str,
+        expected_version: i64,
+        actor: &str,
+        request_id: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<ConsumerScopeGrantRecord> {
+        self.revoke_consumer_scope_inner(
+            resource,
+            consumer_scope_key,
+            expected_version,
+            actor,
+            request_id,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn revoke_consumer_scope_inner(
+        &self,
+        resource: GrantResource<'_>,
+        consumer_scope_key: &str,
+        expected_version: i64,
+        actor: &str,
+        request_id: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
     ) -> Result<ConsumerScopeGrantRecord> {
         let current = self
             .load_consumer_scope_grant(resource, consumer_scope_key)
@@ -1796,30 +1896,33 @@ impl Database {
                 ],
             ),
         };
-        self.backend
-            .checked_batch(&[
-                Statement::new(update_sql, params).expecting(1),
-                Statement::new(
-                    "INSERT INTO consumer_scope_grant_events
-                     (event_id, resource_kind, resource_stable_id, resource_generation_key,
-                      consumer_scope_key, grant_generation, transition, previous_state,
-                      resulting_state, actor_id, occurred_at, request_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'revoked', 'active', 'revoked', ?7, ?8, ?9)",
-                    vals![
-                        event_id,
-                        resource.kind(),
-                        resource.stable_id(),
-                        resource.generation(),
-                        consumer_scope_key,
-                        current.grant_generation,
-                        actor,
-                        now,
-                        request_id
-                    ],
-                )
-                .expecting(1),
-            ])
-            .await?;
+        let mut statements = Vec::with_capacity(3);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            Statement::new(update_sql, params).expecting(1),
+            Statement::new(
+                "INSERT INTO consumer_scope_grant_events
+                 (event_id, resource_kind, resource_stable_id, resource_generation_key,
+                  consumer_scope_key, grant_generation, transition, previous_state,
+                  resulting_state, actor_id, occurred_at, request_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'revoked', 'active', 'revoked', ?7, ?8, ?9)",
+                vals![
+                    event_id,
+                    resource.kind(),
+                    resource.stable_id(),
+                    resource.generation(),
+                    consumer_scope_key,
+                    current.grant_generation,
+                    actor,
+                    now,
+                    request_id
+                ],
+            )
+            .expecting(1),
+        ]);
+        self.backend.checked_batch(&statements).await?;
         Ok(ConsumerScopeGrantRecord {
             state: "revoked".to_owned(),
             revoked_by: Some(actor.to_owned()),
@@ -1897,6 +2000,39 @@ impl Database {
         spec: &GatewayRevisionSpec,
         actor: &str,
     ) -> Result<GatewayRecord> {
+        self.create_gateway_inner(id, owner_scope_key, org_id, spec, actor, None)
+            .await
+    }
+
+    /// Creates a storage gateway and atomically commits its reviewing control
+    /// plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::create_gateway`], plus control-plan
+    /// commit failures.
+    pub async fn create_gateway_with_plan(
+        &self,
+        id: &str,
+        owner_scope_key: &str,
+        org_id: Option<i64>,
+        spec: &GatewayRevisionSpec,
+        actor: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<GatewayRecord> {
+        self.create_gateway_inner(id, owner_scope_key, org_id, spec, actor, Some(plan_commit))
+            .await
+    }
+
+    async fn create_gateway_inner(
+        &self,
+        id: &str,
+        owner_scope_key: &str,
+        org_id: Option<i64>,
+        spec: &GatewayRevisionSpec,
+        actor: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
+    ) -> Result<GatewayRecord> {
         validate_stable_id(id, "gateway id")?;
         validate_scope(owner_scope_key)?;
         let client_base_path = normalize_base_path(&spec.client_base_path)?;
@@ -1915,24 +2051,27 @@ impl Database {
             "resource_generation": 1,
             "resource_version": 1,
         }))?;
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    "INSERT INTO gateways (id, org_id, owner_scope_key, enabled,
+        let mut statements = Vec::with_capacity(8);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            Statement::new(
+                "INSERT INTO gateways (id, org_id, owner_scope_key, enabled,
                  reconciliation_state, created_at, updated_at)
                  VALUES (?1, ?2, ?3, 0, 'pending', ?4, ?4)",
-                    vals![id, org_id, owner_scope_key, now],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO gateway_path_reservations
+                vals![id, org_id, owner_scope_key, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO gateway_path_reservations
                  (reservation_id, gateway_id, endpoint_id, client_base_path, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                    vals![reservation_id, id, spec.endpoint_id, client_base_path, now],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO gateway_revisions (gateway_id, generation, org_id,
+                vals![reservation_id, id, spec.endpoint_id, client_base_path, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO gateway_revisions (gateway_id, generation, org_id,
                  owner_scope_key, path_reservation_id, binding_id, endpoint_id,
                  endpoint_generation, endpoint_ingress_kind, client_base_path, origin_prefix,
                  access_policy_kind, access_boundary_id, access_boundary_revision,
@@ -1949,74 +2088,74 @@ impl Database {
                    AND EXISTS (SELECT 1 FROM endpoint_route_scopes
                      WHERE endpoint_id = ?6 AND endpoint_generation = ?7
                        AND consumer_scope_key = ?3 AND state = 'active')",
-                    vals![
-                        id,
-                        org_id,
-                        owner_scope_key,
-                        reservation_id,
-                        spec.binding_id,
-                        spec.endpoint_id,
-                        spec.endpoint_generation,
-                        client_base_path,
-                        origin_prefix,
-                        spec.access_policy_kind,
-                        spec.access_boundary_id,
-                        spec.access_boundary_revision,
-                        spec.external_provider_kind,
-                        spec.external_provider_resource_id,
-                        spec.external_provider_revision,
-                        spec.access_policy_json,
-                        access_policy_digest,
-                        content_digest,
-                        actor,
-                        now
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE gateways SET desired_generation = 1 WHERE id = ?1",
-                    vals![id],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO gateway_revision_route_scopes
+                vals![
+                    id,
+                    org_id,
+                    owner_scope_key,
+                    reservation_id,
+                    spec.binding_id,
+                    spec.endpoint_id,
+                    spec.endpoint_generation,
+                    client_base_path,
+                    origin_prefix,
+                    spec.access_policy_kind,
+                    spec.access_boundary_id,
+                    spec.access_boundary_revision,
+                    spec.external_provider_kind,
+                    spec.external_provider_resource_id,
+                    spec.external_provider_revision,
+                    spec.access_policy_json,
+                    access_policy_digest,
+                    content_digest,
+                    actor,
+                    now
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE gateways SET desired_generation = 1 WHERE id = ?1",
+                vals![id],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO gateway_revision_route_scopes
                  (gateway_id, generation, consumer_scope_key, grant_generation, grant_kind,
                   state, granted_by, granted_at, resource_version)
                  SELECT ?1, 1, ?2, 1, 'owner', 'active', ?3, ?4, 1
                  WHERE EXISTS (SELECT 1 FROM gateway_revisions
                    WHERE gateway_id = ?1 AND generation = 1)",
-                    vals![id, owner_scope_key, actor, now],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO gateway_revision_events
+                vals![id, owner_scope_key, actor, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO gateway_revision_events
                      (event_id, gateway_id, generation, gateway_resource_version,
                       transition, actor_id, occurred_at)
                      VALUES (?1, ?2, 1, 1, 'desired', ?3, ?4)",
-                    vals![
-                        format!("gateway-revision:{}", Uuid::new_v4().simple()),
-                        id,
-                        actor,
-                        now
-                    ],
-                )
-                .expecting(1),
-                Database::topology_event_insert_statement(&crate::db::NewTopologyEvent {
-                    event_id: &topology_event_id,
-                    event_name: "topology.gateway.created",
-                    owner_scope_key,
-                    resource_kind: "gateway",
-                    resource_stable_id: id,
-                    resource_generation_key: 1,
-                    actor_kind: "key",
-                    actor_id: None,
-                    actor_label: actor,
-                    payload_json: &topology_event_payload,
-                    occurred_at: now,
-                })
-                .expecting(1),
-            ])
-            .await?;
+                vals![
+                    format!("gateway-revision:{}", Uuid::new_v4().simple()),
+                    id,
+                    actor,
+                    now
+                ],
+            )
+            .expecting(1),
+            Database::topology_event_insert_statement(&crate::db::NewTopologyEvent {
+                event_id: &topology_event_id,
+                event_name: "topology.gateway.created",
+                owner_scope_key,
+                resource_kind: "gateway",
+                resource_stable_id: id,
+                resource_generation_key: 1,
+                actor_kind: "key",
+                actor_id: None,
+                actor_label: actor,
+                payload_json: &topology_event_payload,
+                occurred_at: now,
+            })
+            .expecting(1),
+        ]);
+        self.backend.checked_batch(&statements).await?;
         self.gateway(id)
             .await?
             .context("created gateway disappeared")
@@ -2118,6 +2257,59 @@ impl Database {
         actor_id: Option<i64>,
         actor_label: &str,
     ) -> Result<GatewayRecord> {
+        self.set_gateway_enabled_inner(
+            id,
+            enabled,
+            expected_resource_version,
+            actor_kind,
+            actor_id,
+            actor_label,
+            None,
+        )
+        .await
+    }
+
+    /// Enables or disables a gateway and atomically commits its reviewing
+    /// control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::set_gateway_enabled`], plus
+    /// control-plan commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_gateway_enabled_with_plan(
+        &self,
+        id: &str,
+        enabled: bool,
+        expected_resource_version: i64,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<GatewayRecord> {
+        self.set_gateway_enabled_inner(
+            id,
+            enabled,
+            expected_resource_version,
+            actor_kind,
+            actor_id,
+            actor_label,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn set_gateway_enabled_inner(
+        &self,
+        id: &str,
+        enabled: bool,
+        expected_resource_version: i64,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
+    ) -> Result<GatewayRecord> {
         let gateway = self.gateway(id).await?.context("gateway does not exist")?;
         let now = unix_now();
         let event_id = format!("topology-event:{}", Uuid::new_v4().simple());
@@ -2133,32 +2325,35 @@ impl Database {
             "resource_generation": gateway.desired_generation.unwrap_or_default(),
             "resource_version": expected_resource_version + 1,
         }))?;
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    "UPDATE gateways SET enabled = ?2,
+        let mut statements = Vec::with_capacity(3);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            Statement::new(
+                "UPDATE gateways SET enabled = ?2,
                  resource_version = resource_version + 1, updated_at = ?3
                  WHERE id = ?1 AND resource_version = ?4
                    AND (?2 = 0 OR (desired_generation = observed_generation
                      AND reconciliation_state = 'ready'))",
-                    vals![id, enabled, now, expected_resource_version],
-                )
-                .expecting(1),
-                Database::topology_event_statement(&crate::db::NewTopologyEvent {
-                    event_id: &event_id,
-                    event_name,
-                    owner_scope_key: &gateway.owner_scope_key,
-                    resource_kind: "gateway",
-                    resource_stable_id: id,
-                    resource_generation_key: gateway.desired_generation.unwrap_or_default(),
-                    actor_kind,
-                    actor_id,
-                    actor_label,
-                    payload_json: &payload,
-                    occurred_at: now,
-                }),
-            ])
-            .await?;
+                vals![id, enabled, now, expected_resource_version],
+            )
+            .expecting(1),
+            Database::topology_event_statement(&crate::db::NewTopologyEvent {
+                event_id: &event_id,
+                event_name,
+                owner_scope_key: &gateway.owner_scope_key,
+                resource_kind: "gateway",
+                resource_stable_id: id,
+                resource_generation_key: gateway.desired_generation.unwrap_or_default(),
+                actor_kind,
+                actor_id,
+                actor_label,
+                payload_json: &payload,
+                occurred_at: now,
+            }),
+        ]);
+        self.backend.checked_batch(&statements).await?;
         self.gateway(id)
             .await?
             .context("updated gateway disappeared")
@@ -2177,6 +2372,53 @@ impl Database {
         actor_id: Option<i64>,
         actor_label: &str,
     ) -> Result<bool> {
+        self.delete_gateway_inner(
+            id,
+            expected_resource_version,
+            actor_kind,
+            actor_id,
+            actor_label,
+            None,
+        )
+        .await
+    }
+
+    /// Deletes a disabled, unreferenced gateway under CAS and atomically
+    /// commits its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::delete_gateway`], plus control-plan
+    /// commit failures.
+    pub async fn delete_gateway_with_plan(
+        &self,
+        id: &str,
+        expected_resource_version: i64,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<bool> {
+        self.delete_gateway_inner(
+            id,
+            expected_resource_version,
+            actor_kind,
+            actor_id,
+            actor_label,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn delete_gateway_inner(
+        &self,
+        id: &str,
+        expected_resource_version: i64,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
+    ) -> Result<bool> {
         let gateway = self.gateway(id).await?.context("gateway does not exist")?;
         let now = unix_now();
         let event_id = format!("topology-event:{}", Uuid::new_v4().simple());
@@ -2187,10 +2429,13 @@ impl Database {
             "resource_generation": gateway.desired_generation.unwrap_or_default(),
             "resource_version": expected_resource_version,
         }))?;
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    "UPDATE gateways SET updated_at = updated_at
+        let mut statements = Vec::with_capacity(8);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            Statement::new(
+                "UPDATE gateways SET updated_at = updated_at
                  WHERE id = ?1 AND resource_version = ?2
                  AND enabled = 0
                  AND NOT EXISTS (SELECT 1 FROM routes
@@ -2206,49 +2451,49 @@ impl Database {
                      OR EXISTS (SELECT 1 FROM operation_secondary_targets t
                        WHERE t.operation_id = o.operation_id
                          AND t.target_kind = 'gateway' AND t.stable_id = ?1)))",
-                    vals![id, expected_resource_version],
-                )
-                .expecting(1),
-                Statement::new(
-                    "DELETE FROM gateway_revision_route_scopes WHERE gateway_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM gateway_revision_events WHERE gateway_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM gateway_revisions WHERE gateway_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM gateway_path_reservations WHERE gateway_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM gateways WHERE id = ?1 AND resource_version = ?2",
-                    vals![id, expected_resource_version],
-                )
-                .expecting(1),
-                Database::topology_event_statement(&crate::db::NewTopologyEvent {
-                    event_id: &event_id,
-                    event_name: "topology.gateway.deleted",
-                    owner_scope_key: &gateway.owner_scope_key,
-                    resource_kind: "gateway",
-                    resource_stable_id: id,
-                    resource_generation_key: gateway.desired_generation.unwrap_or_default(),
-                    actor_kind,
-                    actor_id,
-                    actor_label,
-                    payload_json: &payload,
-                    occurred_at: now,
-                }),
-            ])
-            .await?;
+                vals![id, expected_resource_version],
+            )
+            .expecting(1),
+            Statement::new(
+                "DELETE FROM gateway_revision_route_scopes WHERE gateway_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM gateway_revision_events WHERE gateway_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM gateway_revisions WHERE gateway_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM gateway_path_reservations WHERE gateway_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM gateways WHERE id = ?1 AND resource_version = ?2",
+                vals![id, expected_resource_version],
+            )
+            .expecting(1),
+            Database::topology_event_statement(&crate::db::NewTopologyEvent {
+                event_id: &event_id,
+                event_name: "topology.gateway.deleted",
+                owner_scope_key: &gateway.owner_scope_key,
+                resource_kind: "gateway",
+                resource_stable_id: id,
+                resource_generation_key: gateway.desired_generation.unwrap_or_default(),
+                actor_kind,
+                actor_id,
+                actor_label,
+                payload_json: &payload,
+                occurred_at: now,
+            }),
+        ]);
+        self.backend.checked_batch(&statements).await?;
         Ok(self.gateway(id).await?.is_none())
     }
 
@@ -2325,6 +2570,63 @@ impl Database {
         actor: &str,
         request_id: &str,
     ) -> Result<GatewayRecord> {
+        self.revise_gateway_inner(
+            gateway_id,
+            spec,
+            owner_grant,
+            carry_forward_grants,
+            expected_resource_version,
+            actor,
+            request_id,
+            None,
+        )
+        .await
+    }
+
+    /// Selects a new gateway generation and atomically commits its reviewing
+    /// control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::revise_gateway`], plus control-plan
+    /// commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn revise_gateway_with_plan(
+        &self,
+        gateway_id: &str,
+        spec: &GatewayRevisionSpec,
+        owner_grant: &GatewayGrantCarryForward,
+        carry_forward_grants: &[GatewayGrantCarryForward],
+        expected_resource_version: i64,
+        actor: &str,
+        request_id: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<GatewayRecord> {
+        self.revise_gateway_inner(
+            gateway_id,
+            spec,
+            owner_grant,
+            carry_forward_grants,
+            expected_resource_version,
+            actor,
+            request_id,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn revise_gateway_inner(
+        &self,
+        gateway_id: &str,
+        spec: &GatewayRevisionSpec,
+        owner_grant: &GatewayGrantCarryForward,
+        carry_forward_grants: &[GatewayGrantCarryForward],
+        expected_resource_version: i64,
+        actor: &str,
+        request_id: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
+    ) -> Result<GatewayRecord> {
         validate_gateway_revision_spec(spec)?;
         let gateway = self
             .gateway(gateway_id)
@@ -2384,6 +2686,9 @@ impl Database {
         let next_resource_version = expected_resource_version + 1;
         let now = unix_now();
         let mut statements = Vec::new();
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         if !reuses_reservation {
             statements.push(
                 Statement::new(
@@ -3074,6 +3379,71 @@ impl Database {
         predecessor: Option<(&str, i64)>,
         actor: &str,
     ) -> Result<RouteRecord> {
+        self.create_route_inner(
+            id,
+            surface,
+            spec,
+            canonical_rendered_url,
+            reservation_key_version,
+            reservation_digest,
+            reservation_candidates,
+            predecessor,
+            actor,
+            None,
+        )
+        .await
+    }
+
+    /// Creates a route and atomically commits its reviewed topology plan
+    /// (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation fails, the plan commit check fails, or
+    /// the database batch fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_route_with_plan(
+        &self,
+        id: &str,
+        surface: SurfaceTarget,
+        spec: &RouteSpec,
+        canonical_rendered_url: &str,
+        reservation_key_version: i64,
+        reservation_digest: &[u8],
+        reservation_candidates: &[(i64, Vec<u8>)],
+        predecessor: Option<(&str, i64)>,
+        actor: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<RouteRecord> {
+        self.create_route_inner(
+            id,
+            surface,
+            spec,
+            canonical_rendered_url,
+            reservation_key_version,
+            reservation_digest,
+            reservation_candidates,
+            predecessor,
+            actor,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_route_inner(
+        &self,
+        id: &str,
+        surface: SurfaceTarget,
+        spec: &RouteSpec,
+        canonical_rendered_url: &str,
+        reservation_key_version: i64,
+        reservation_digest: &[u8],
+        reservation_candidates: &[(i64, Vec<u8>)],
+        predecessor: Option<(&str, i64)>,
+        actor: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
+    ) -> Result<RouteRecord> {
         validate_stable_id(id, "route id")?;
         if reservation_key_version <= 0
             || reservation_digest.len() != 32
@@ -3675,6 +4045,9 @@ impl Database {
                 .expecting(1),
             ]);
         }
+        if let Some(commit) = plan_commit {
+            statements.insert(0, Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         self.backend.checked_batch(&statements).await?;
         self.route(id).await?.context("created route disappeared")
     }
@@ -3798,6 +4171,53 @@ impl Database {
         canonical_rendered_url: &str,
         expected_version: i64,
         actor: &str,
+    ) -> Result<RouteRecord> {
+        self.update_route_inner(
+            id,
+            spec,
+            canonical_rendered_url,
+            expected_version,
+            actor,
+            None,
+        )
+        .await
+    }
+
+    /// Updates a route and atomically commits its reviewed topology plan
+    /// (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation fails, the route or plan commit check
+    /// fails, or the database batch fails.
+    pub async fn update_route_with_plan(
+        &self,
+        id: &str,
+        spec: &RouteSpec,
+        canonical_rendered_url: &str,
+        expected_version: i64,
+        actor: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<RouteRecord> {
+        self.update_route_inner(
+            id,
+            spec,
+            canonical_rendered_url,
+            expected_version,
+            actor,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn update_route_inner(
+        &self,
+        id: &str,
+        spec: &RouteSpec,
+        canonical_rendered_url: &str,
+        expected_version: i64,
+        actor: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
     ) -> Result<RouteRecord> {
         let base_path = validate_route_spec(spec)?;
         let existing = self.route(id).await?.context("route does not exist")?;
@@ -4370,6 +4790,9 @@ impl Database {
                 .expecting(1),
             ]);
         }
+        if let Some(commit) = plan_commit {
+            statements.insert(0, Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         self.backend.checked_batch(&statements).await?;
         self.route(id).await?.context("updated route disappeared")
     }
@@ -4389,6 +4812,53 @@ impl Database {
         actor_kind: &str,
         actor_id: Option<i64>,
         actor_label: &str,
+    ) -> Result<bool> {
+        self.delete_route_inner(
+            id,
+            expected_version,
+            actor_kind,
+            actor_id,
+            actor_label,
+            None,
+        )
+        .await
+    }
+
+    /// Deletes an unreferenced disabled route and atomically commits its
+    /// reviewed topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the route is stale, enabled, canonical, pinned,
+    /// referenced, the plan commit check fails, or on database failure.
+    pub async fn delete_route_with_plan(
+        &self,
+        id: &str,
+        expected_version: i64,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<bool> {
+        self.delete_route_inner(
+            id,
+            expected_version,
+            actor_kind,
+            actor_id,
+            actor_label,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn delete_route_inner(
+        &self,
+        id: &str,
+        expected_version: i64,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
     ) -> Result<bool> {
         let eligible = self
             .backend
@@ -4429,78 +4899,80 @@ impl Database {
             "resource_stable_id": id,
             "resource_version": expected_version,
         }))?;
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    "UPDATE topology_operations
-                     SET state = 'cancelled', started_at = COALESCE(started_at, ?3),
-                         finished_at = ?3, error = 'route deleted',
-                         resource_version = resource_version + 1
-                     WHERE operation_kind = 'route_probe'
-                       AND primary_target_kind = 'route'
-                       AND primary_target_stable_id = ?1
-                       AND state IN ('pending', 'running')
-                       AND EXISTS (SELECT 1 FROM routes r
-                         WHERE r.id = ?1 AND r.resource_version = ?2 AND r.enabled = 0)",
-                    vals![id, expected_version, now],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM direct_route_evidence WHERE route_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM route_access_observations WHERE route_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM route_observations WHERE route_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new("DELETE FROM route_heads WHERE route_id = ?1", vals![id])
-                    .unchecked(),
-                Statement::new(
-                    "DELETE FROM route_configurations WHERE route_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM route_oci_capabilities WHERE route_id = ?1",
-                    vals![id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "DELETE FROM routes WHERE id = ?1 AND resource_version = ?2
-                     AND enabled = 0
-                     AND NOT EXISTS (SELECT 1 FROM topology_operations o
-                       WHERE o.state IN ('pending', 'running') AND (
-                         (o.primary_target_kind = 'route'
-                           AND o.primary_target_stable_id = ?1
-                           AND o.operation_kind <> 'route_probe')
-                         OR EXISTS (SELECT 1 FROM operation_secondary_targets t
-                           WHERE t.operation_id = o.operation_id
-                             AND t.target_kind = 'route' AND t.stable_id = ?1)))",
-                    vals![id, expected_version],
-                )
-                .expecting(1),
-                Database::topology_event_statement(&crate::db::NewTopologyEvent {
-                    event_id: &event_id,
-                    event_name: "topology.route.deleted",
-                    owner_scope_key: &owner_scope_key,
-                    resource_kind: "route",
-                    resource_stable_id: id,
-                    resource_generation_key: 0,
-                    actor_kind,
-                    actor_id,
-                    actor_label,
-                    payload_json: &payload,
-                    occurred_at: now,
-                }),
-            ])
-            .await?;
+        let mut statements = Vec::with_capacity(10);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            Statement::new(
+                "UPDATE topology_operations
+                 SET state = 'cancelled', started_at = COALESCE(started_at, ?3),
+                     finished_at = ?3, error = 'route deleted',
+                     resource_version = resource_version + 1
+                 WHERE operation_kind = 'route_probe'
+                   AND primary_target_kind = 'route'
+                   AND primary_target_stable_id = ?1
+                   AND state IN ('pending', 'running')
+                   AND EXISTS (SELECT 1 FROM routes r
+                     WHERE r.id = ?1 AND r.resource_version = ?2 AND r.enabled = 0)",
+                vals![id, expected_version, now],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM direct_route_evidence WHERE route_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM route_access_observations WHERE route_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM route_observations WHERE route_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new("DELETE FROM route_heads WHERE route_id = ?1", vals![id]).unchecked(),
+            Statement::new(
+                "DELETE FROM route_configurations WHERE route_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM route_oci_capabilities WHERE route_id = ?1",
+                vals![id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM routes WHERE id = ?1 AND resource_version = ?2
+                 AND enabled = 0
+                 AND NOT EXISTS (SELECT 1 FROM topology_operations o
+                   WHERE o.state IN ('pending', 'running') AND (
+                     (o.primary_target_kind = 'route'
+                       AND o.primary_target_stable_id = ?1
+                       AND o.operation_kind <> 'route_probe')
+                     OR EXISTS (SELECT 1 FROM operation_secondary_targets t
+                       WHERE t.operation_id = o.operation_id
+                         AND t.target_kind = 'route' AND t.stable_id = ?1)))",
+                vals![id, expected_version],
+            )
+            .expecting(1),
+            Database::topology_event_statement(&crate::db::NewTopologyEvent {
+                event_id: &event_id,
+                event_name: "topology.route.deleted",
+                owner_scope_key: &owner_scope_key,
+                resource_kind: "route",
+                resource_stable_id: id,
+                resource_generation_key: 0,
+                actor_kind,
+                actor_id,
+                actor_label,
+                payload_json: &payload,
+                occurred_at: now,
+            }),
+        ]);
+        self.backend.checked_batch(&statements).await?;
         Ok(self.route(id).await?.is_none())
     }
 
@@ -4516,6 +4988,50 @@ impl Database {
         audience: &str,
         route_id: &str,
         expected_resource_version: Option<i64>,
+    ) -> Result<RouteAdvertisementRecord> {
+        self.set_route_advertisement_inner(
+            surface,
+            audience,
+            route_id,
+            expected_resource_version,
+            None,
+        )
+        .await
+    }
+
+    /// Creates or advances one surface/audience route advertisement selection
+    /// and atomically commits its reviewed topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid audience, wrong-surface or disabled
+    /// route, missing capability, stale selection, plan commit failure, or
+    /// database failure.
+    pub async fn set_route_advertisement_with_plan(
+        &self,
+        surface: SurfaceTarget,
+        audience: &str,
+        route_id: &str,
+        expected_resource_version: Option<i64>,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<RouteAdvertisementRecord> {
+        self.set_route_advertisement_inner(
+            surface,
+            audience,
+            route_id,
+            expected_resource_version,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn set_route_advertisement_inner(
+        &self,
+        surface: SurfaceTarget,
+        audience: &str,
+        route_id: &str,
+        expected_resource_version: Option<i64>,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
     ) -> Result<RouteAdvertisementRecord> {
         if !matches!(audience, "git" | "nix_cache" | "web") {
             bail!("route advertisement audience must be git, nix_cache, or web");
@@ -4546,38 +5062,41 @@ impl Database {
             SurfaceTarget::BinaryCache(_) => "r.registry_id IS NULL AND r.cache_id = ?2",
         };
         let now = unix_now();
-        let affected = if let Some(expected) = expected_resource_version {
-            self.backend
-                .execute(
-                    &format!(
-                        "UPDATE route_advertisements SET route_id = ?3,
-                         resource_version = resource_version + 1, updated_at = ?4
-                         WHERE {surface_predicate} AND audience = ?2
-                           AND resource_version = ?5 AND EXISTS (
-                             SELECT 1 FROM routes r WHERE r.id = ?3
-                               AND {update_route_predicate}
-                               AND r.enabled = 1 AND {capability} = 1)"
-                    ),
-                    &vals![surface_id, audience, route_id, now, expected],
-                )
-                .await?
+        let mutation_stmt = if let Some(expected) = expected_resource_version {
+            Statement::new(
+                &format!(
+                    "UPDATE route_advertisements SET route_id = ?3,
+                     resource_version = resource_version + 1, updated_at = ?4
+                     WHERE {surface_predicate} AND audience = ?2
+                       AND resource_version = ?5 AND EXISTS (
+                         SELECT 1 FROM routes r WHERE r.id = ?3
+                           AND {update_route_predicate}
+                           AND r.enabled = 1 AND {capability} = 1)"
+                ),
+                vals![surface_id, audience, route_id, now, expected],
+            )
+            .expecting(1)
         } else {
-            self.backend
-                .execute(
-                    &format!(
-                        "INSERT INTO route_advertisements (registry_id, cache_id, audience,
-                         route_id, resource_version, created_at, updated_at)
-                         SELECT ?1, ?2, ?3, r.id, 1, ?5, ?5 FROM routes r
-                         WHERE r.id = ?4 AND {route_surface_predicate}
-                           AND r.enabled = 1 AND {capability} = 1"
-                    ),
-                    &vals![registry_id, cache_id, audience, route_id, now],
-                )
-                .await?
+            Statement::new(
+                &format!(
+                    "INSERT INTO route_advertisements (registry_id, cache_id, audience,
+                     route_id, resource_version, created_at, updated_at)
+                     SELECT ?1, ?2, ?3, r.id, 1, ?5, ?5 FROM routes r
+                     WHERE r.id = ?4 AND {route_surface_predicate}
+                       AND r.enabled = 1 AND {capability} = 1"
+                ),
+                vals![registry_id, cache_id, audience, route_id, now],
+            )
+            .expecting(1)
         };
-        if affected != 1 {
-            bail!("route advertisement is missing, stale, disabled, or incompatible");
+        let mut statements = Vec::with_capacity(2);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
         }
+        statements.push(mutation_stmt);
+        self.backend.checked_batch(&statements).await.map_err(|_| {
+            anyhow::anyhow!("route advertisement is missing, stale, disabled, or incompatible")
+        })?;
         self.route_advertisement(surface, audience)
             .await?
             .context("route advertisement selection disappeared")

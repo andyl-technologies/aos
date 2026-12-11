@@ -16,11 +16,12 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyTopologyPlanRequest,
     ) -> Result<pb::AbilityDeploymentReporter, RpcError> {
+        const PLAN_KIND: &str = "configure_ability_deployment_reporter";
         if let Some(response) = self
             .replayed_control_result(
                 auth,
                 &req.plan_id,
-                "configure_ability_deployment_reporter",
+                PLAN_KIND,
                 Some(&req.confirmation_hash),
                 &req.idempotency_key,
             )
@@ -28,21 +29,8 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "configure_ability_deployment_reporter",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, AbilityDeploymentReporterPlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "configure_ability_deployment_reporter",
-                Some(&req.confirmation_hash),
-            )
+            .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
         let claims = self.require_claims(auth)?;
         self.require_permission(
@@ -55,6 +43,26 @@ impl RpcService {
             .baseline_resource_version
             .checked_add(1)
             .ok_or_else(|| RpcError::FailedPrecondition("reporter version overflow".into()))?;
+        let response = pb::AbilityDeploymentReporter {
+            registry: input.registry_slug.clone(),
+            deployment: input.deployment.clone(),
+            principal_kind: input.principal_kind.clone(),
+            principal_ref: input.principal_ref.clone(),
+            enabled: input.enabled,
+            resource_version: applied_version,
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let now = clock::now_unix_secs();
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            &input.scope_key,
+            Permission::RegistryConfigure,
+        )?;
         let already_applied = self
             .db
             .ability_deployment_reporter_matches_plan(
@@ -69,55 +77,53 @@ impl RpcService {
             )
             .await
             .map_err(RpcError::internal)?;
-        let response = if already_applied {
-            // Reconstruct the original result from sealed plan input. A second
-            // slot read could observe a later enrollment after the exact match.
-            pb::AbilityDeploymentReporter {
-                registry: input.registry_slug.clone(),
-                deployment: input.deployment.clone(),
-                principal_kind: input.principal_kind.clone(),
-                principal_ref: input.principal_ref.clone(),
-                enabled: input.enabled,
-                resource_version: applied_version,
-            }
-        } else {
-            if input.enabled
-                && !self
-                    .db
-                    .principal_is_live(&input.principal_kind, input.principal_id)
-                    .await
-                    .map_err(RpcError::internal)?
-            {
-                return Err(RpcError::FailedPrecondition(
-                    "deployment reporter principal is not active".into(),
-                ));
-            }
-            let reporter = self
-                .db
-                .configure_ability_deployment_reporter(
-                    input.registry_id,
-                    &input.deployment,
-                    &input.principal_kind,
-                    input.principal_id,
-                    &input.principal_ref,
-                    input.enabled,
-                    input.baseline_resource_version,
-                    &plan.plan_id,
-                )
+        if already_applied {
+            self.db
+                .commit_topology_plan_only(&commit, None)
                 .await
                 .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-
-            pb::AbilityDeploymentReporter {
-                registry: input.registry_slug.clone(),
-                deployment: reporter.deployment,
-                principal_kind: reporter.principal_kind,
-                principal_ref: reporter.principal_ref,
-                enabled: reporter.active,
-                resource_version: reporter.resource_version,
+            return Ok(response);
+        }
+        if input.enabled
+            && !self
+                .db
+                .principal_is_live(&input.principal_kind, input.principal_id)
+                .await
+                .map_err(RpcError::internal)?
+        {
+            return Err(RpcError::FailedPrecondition(
+                "deployment reporter principal is not active".into(),
+            ));
+        }
+        if let Err(error) = self
+            .db
+            .configure_ability_deployment_reporter_with_plan(
+                input.registry_id,
+                &input.deployment,
+                &input.principal_kind,
+                input.principal_id,
+                &input.principal_ref,
+                input.enabled,
+                input.baseline_resource_version,
+                &plan.plan_id,
+                &commit,
+            )
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    PLAN_KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
             }
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+            return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+        }
         Ok(response)
     }
 

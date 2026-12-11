@@ -10,8 +10,6 @@ impl RpcService {
         req: pb::PlanSetInstanceSettingsRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
-        self.require_permission(&claims, Permission::IamAdmin, &Scope::root())
-            .await?;
         let mut writes: Vec<(String, Option<String>)> = Vec::new();
         for (key, value) in &req.values {
             let normalized = normalize_instance_value(key, value)?;
@@ -32,6 +30,23 @@ impl RpcService {
             writes.push((key.clone(), None));
         }
         writes.sort_by(|left, right| left.0.cmp(&right.0));
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<InstanceSettingsPlanInput>(
+                &claims,
+                "set_instance_settings",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.writes != writes || stored.baseline_digest != req.expected_resource_version {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
+        self.require_permission(&claims, Permission::IamAdmin, &Scope::root())
+            .await?;
         let current = self
             .db
             .instance_settings()
@@ -74,6 +89,22 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanPopulationTargetRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<pb::PlanPopulationTargetRequest>(
+                &claims,
+                "set_population_target",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored != req {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let (cache, registry) = self
             .authorized_cache_registry_pair(auth, &req.cache_id, &req.registry_id, true)
             .await?;
@@ -91,7 +122,6 @@ impl RpcService {
                 "population target resource version is stale".to_string(),
             ));
         }
-        let claims = self.require_claims(auth)?;
         let confirmation_hash = hex::encode(Sha256::digest(
             serde_json::to_vec(&req).map_err(RpcError::internal)?,
         ));
@@ -120,6 +150,22 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanDeletePopulationTargetRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<pb::PlanDeletePopulationTargetRequest>(
+                &claims,
+                "delete_population_target",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored != req {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let (cache, registry) = self
             .authorized_cache_registry_pair(auth, &req.cache_id, &req.registry_id, true)
             .await?;
@@ -131,7 +177,6 @@ impl RpcService {
                 "population target resource version is stale".to_string(),
             ));
         }
-        let claims = self.require_claims(auth)?;
         let confirmation_hash = hex::encode(Sha256::digest(
             serde_json::to_vec(&req).map_err(RpcError::internal)?,
         ));
@@ -162,6 +207,26 @@ impl RpcService {
         mut req: pb::SurfaceMutationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<RemoveWriteAuthorityPlanInput>(
+                &claims,
+                "remove_write_authority",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let version_matches = req
+                .expected_resource_version
+                .as_deref()
+                .and_then(|v| v.parse::<i64>().ok())
+                == Some(stored.authority_resource_version);
+            if !version_matches {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let (surface, _) = self
             .writable_topology_surface(auth, req.surface.clone())
             .await?;

@@ -31,14 +31,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, ServiceAccountCreatePlanInput) = self
             .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
@@ -66,25 +58,47 @@ impl RpcService {
                 "service account changed after planning".into(),
             ));
         }
-        let id = self
-            .db
-            .create_service_account(org.id, &input.name)
-            .await
-            .map_err(RpcError::internal)?;
-        let record = self
-            .db
-            .service_account_record(org.id, &input.name)
-            .await
-            .map_err(RpcError::internal)?
-            .ok_or_else(|| {
-                RpcError::internal(anyhow::anyhow!("created service account disappeared"))
-            })?;
-        debug_assert_eq!(record.id, id);
+        let now = clock::now_unix_secs();
+        let id = aos_hub_db::db::portable_relational_id(uuid::Uuid::new_v4());
+        let record = aos_hub_db::db::ServiceAccountRecord {
+            id,
+            org_id: org.id,
+            name: input.name.clone(),
+            created_at: now,
+        };
         let response = pb::ServiceAccountResponse {
             service_account: Some(service_account_message(&input.org_slug, record)?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            &org.stable_id,
+            Permission::IamAdmin,
+        )?;
+        if let Err(error) = self
+            .db
+            .create_service_account_with_plan(id, org.id, &input.name, now, &commit)
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    PLAN_KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+        }
         Ok(response)
     }
 
@@ -116,14 +130,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, ServiceAccountUpdatePlanInput) = self
             .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
@@ -152,29 +158,52 @@ impl RpcService {
                 "service account changed after planning".into(),
             ));
         }
-        if !self
-            .db
-            .rename_service_account(current.id, &input.current_name, &input.new_name)
-            .await
-            .map_err(RpcError::internal)?
-        {
-            return Err(RpcError::FailedPrecondition(
-                "service account changed during apply".into(),
-            ));
-        }
-        let updated = self
-            .db
-            .service_account_record(org.id, &input.new_name)
-            .await
-            .map_err(RpcError::internal)?
-            .ok_or_else(|| {
-                RpcError::internal(anyhow::anyhow!("updated service account disappeared"))
-            })?;
+        let updated = aos_hub_db::db::ServiceAccountRecord {
+            id: current.id,
+            org_id: current.org_id,
+            name: input.new_name.clone(),
+            created_at: current.created_at,
+        };
         let response = pb::ServiceAccountResponse {
             service_account: Some(service_account_message(&org.slug, updated)?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+            &org.stable_id,
+            Permission::IamAdmin,
+        )?;
+        if let Err(error) = self
+            .db
+            .rename_service_account_with_plan(
+                current.id,
+                &input.current_name,
+                &input.new_name,
+                &commit,
+            )
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    PLAN_KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "service account changed during apply: {error:#}"
+            )));
+        }
         Ok(response)
     }
 
@@ -206,14 +235,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, ServiceAccountDeletePlanInput) = self
             .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
@@ -242,13 +263,37 @@ impl RpcService {
                 "service account changed after planning".into(),
             ));
         }
-        self.db
-            .delete_service_account(current.id, &input.name)
-            .await
-            .map_err(RpcError::internal)?;
         let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+            &org.stable_id,
+            Permission::IamAdmin,
+        )?;
+        if let Err(error) = self
+            .db
+            .delete_service_account_with_plan(current.id, &input.name, &commit)
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    PLAN_KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+        }
         Ok(response)
     }
 
@@ -258,11 +303,12 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyProjectMutationRequest,
     ) -> Result<pb::ProjectResponse, RpcError> {
+        const PLAN_KIND: &str = "create_project";
         if let Some(response) = self
             .replayed_control_result(
                 auth,
                 &req.plan_id,
-                "create_project",
+                PLAN_KIND,
                 Some(&req.confirmation_hash),
                 &req.idempotency_key,
             )
@@ -270,21 +316,8 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "create_project",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, ProjectCreatePlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "create_project",
-                Some(&req.confirmation_hash),
-            )
+            .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
         let claims = self.require_claims(auth)?;
         let org = self.org_or_not_found(&input.request.org_slug).await?;
@@ -299,7 +332,8 @@ impl RpcService {
                 "project owner identity changed after planning".to_string(),
             ));
         }
-        let project = if let Some(project) = self
+        let now = clock::now_unix_secs();
+        if let Some(project) = self
             .db
             .project_by_path(org.id, &input.request.path)
             .await
@@ -315,33 +349,89 @@ impl RpcService {
                     "project path was claimed after planning".to_string(),
                 ));
             }
-            project
-        } else {
-            let project_id = self
-                .db
-                .create_project_from_plan(
-                    org.id,
-                    &input.request.path,
-                    &input.request.name,
-                    &plan.plan_id,
-                    &claims.owner_kind,
-                    Some(claims.owner_id),
-                    &claims.sub,
-                )
-                .await
-                .map_err(|error| RpcError::AlreadyExists(format!("{error:#}")))?;
+            let response = pb::ProjectResponse {
+                project: Some(project_message(org.slug, project)),
+            };
+            let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+            let commit = Self::atomic_plan_commit_with_permission(
+                &plan,
+                &claims,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+                &result_json,
+                now,
+                &input.owner_scope_key,
+                Permission::RegistryConfigure,
+            )?;
             self.db
+                .commit_topology_plan_only(&commit, None)
+                .await
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+            return Ok(response);
+        }
+        let incarnation = uuid::Uuid::new_v4();
+        let stable_id = format!("project:{}", incarnation.simple());
+        let project = aos_hub_db::db::ProjectRecord {
+            id: aos_hub_db::db::portable_relational_id(incarnation),
+            stable_id: stable_id.clone(),
+            scope_key: stable_id,
+            owner_scope_key: input.owner_scope_key.clone(),
+            org_id: org.id,
+            path: input.request.path.clone(),
+            name: input.request.name.clone(),
+            created_at: now,
+            resource_version: 1,
+            updated_at: now,
+        };
+        let response = pb::ProjectResponse {
+            project: Some(project_message(org.slug, project.clone())),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            &input.owner_scope_key,
+            Permission::RegistryConfigure,
+        )?;
+        if let Err(error) = self
+            .db
+            .apply_create_project_plan(
+                &project,
+                &plan.plan_id,
+                &claims.owner_kind,
+                Some(claims.owner_id),
+                &claims.sub,
+                &commit,
+            )
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    PLAN_KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            if self
+                .db
                 .project_by_path(org.id, &input.request.path)
                 .await
                 .map_err(RpcError::internal)?
-                .filter(|project| project.id == project_id)
-                .ok_or_else(|| RpcError::internal(anyhow::anyhow!("created project disappeared")))?
-        };
-        let response = pb::ProjectResponse {
-            project: Some(project_message(org.slug, project)),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+                .is_some()
+            {
+                return Err(RpcError::AlreadyExists(format!("{error:#}")));
+            }
+            return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+        }
         Ok(response)
     }
 
@@ -351,11 +441,12 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyProjectMutationRequest,
     ) -> Result<pb::DeleteTopologyResourceResponse, RpcError> {
+        const PLAN_KIND: &str = "delete_project";
         if let Some(response) = self
             .replayed_control_result(
                 auth,
                 &req.plan_id,
-                "delete_project",
+                PLAN_KIND,
                 Some(&req.confirmation_hash),
                 &req.idempotency_key,
             )
@@ -363,21 +454,8 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "delete_project",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, ProjectDeletePlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "delete_project",
-                Some(&req.confirmation_hash),
-            )
+            .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
         let claims = self.require_claims(auth)?;
         let org = self.org_or_not_found(&input.org_slug).await?;
@@ -392,6 +470,19 @@ impl RpcService {
             &Scope::parse(&input.stable_id),
         )
         .await?;
+        let response = pb::DeleteTopologyResourceResponse { deleted: true };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let now = clock::now_unix_secs();
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            &input.stable_id,
+            Permission::RegistryConfigure,
+        )?;
         if let Some(project) = self
             .db
             .project_by_path(input.org_id, &input.path)
@@ -403,9 +494,9 @@ impl RpcService {
                     "project identity changed after planning".to_string(),
                 ));
             }
-            if !self
+            match self
                 .db
-                .delete_project_at_version(
+                .delete_project_at_version_with_plan(
                     input.org_id,
                     project.id,
                     input.expected_resource_version,
@@ -413,18 +504,37 @@ impl RpcService {
                     &claims.owner_kind,
                     Some(claims.owner_id),
                     &claims.sub,
+                    &commit,
                 )
                 .await
-                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?
             {
-                return Err(RpcError::FailedPrecondition(
-                    "project changed after planning".to_string(),
-                ));
+                Ok(true) => return Ok(response),
+                Ok(false) => {
+                    return Err(RpcError::FailedPrecondition(
+                        "project changed after planning".to_string(),
+                    ));
+                }
+                Err(error) => {
+                    if let Some(replayed) = self
+                        .replayed_control_result(
+                            auth,
+                            &req.plan_id,
+                            PLAN_KIND,
+                            Some(&req.confirmation_hash),
+                            &req.idempotency_key,
+                        )
+                        .await?
+                    {
+                        return Ok(replayed);
+                    }
+                    return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+                }
             }
         }
-        let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        self.db
+            .commit_topology_plan_only(&commit, None)
+            .await
+            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         Ok(response)
     }
 }

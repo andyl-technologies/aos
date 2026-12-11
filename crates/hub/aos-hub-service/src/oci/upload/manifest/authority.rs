@@ -14,7 +14,7 @@ use aos_hub_db::direct_upload::DirectActorSlot;
 use aos_hub_model::auth::jwt::Claims;
 use aos_hub_model::domain::Permission;
 
-use super::{now, unavailable_response, Response};
+use super::{Response, now, unavailable_response};
 
 pub(in crate::oci::upload) struct HybridManifestAuthority {
     authority: String,
@@ -76,9 +76,14 @@ impl HybridManifestAuthority {
         repository: &OciRepositoryRecord,
     ) -> Result<Vec<CheckedStatement>, Response> {
         self.recheck(service, registry, repository).await?;
+        let scope = service
+            .db
+            .registry_authorization_scope(registry.id)
+            .await
+            .map_err(|_| unavailable_response("current manifest scope is unavailable", false))?;
         let auth = service
             .db
-            .current_token_authority(&self.token_id)
+            .current_token_authority_for_target(&self.token_id, &scope)
             .await
             .map_err(|_| unavailable_response("current manifest credential is unavailable", false))?
             .ok_or_else(|| {
@@ -100,11 +105,6 @@ impl HybridManifestAuthority {
             unavailable_response("current manifest credential is unavailable", false)
         })?;
         claims.exp = claims.exp.min(self.expires_at);
-        let scope = service
-            .db
-            .registry_authorization_scope(registry.id)
-            .await
-            .map_err(|_| unavailable_response("current manifest scope is unavailable", false))?;
         service
             .db
             .direct_iam_statements(&claims, &scope, Permission::Publish, now())

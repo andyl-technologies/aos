@@ -5,6 +5,35 @@ use super::*;
 impl Database {
     // -- audit log ----------------------------------------------------------
 
+    /// Builds a checked `INSERT INTO audit_log` statement (`.expecting(1)`)
+    /// with sanitized text fields so domain mutations and their audit rows
+    /// commit atomically inside the same `checked_batch` (`CTL-13`).
+    #[must_use]
+    pub fn audit_log_statement(entry: &NewAuditLogEntry<'_>) -> CheckedStatement {
+        let actor_label = sanitize_log_text(entry.actor_label);
+        let scope = sanitize_log_text(entry.scope);
+        let detail = entry.detail.map(sanitize_log_text);
+        Statement::new(
+            "INSERT INTO audit_log
+             (change_id, actor_kind, actor_id, actor_label, action, scope,
+              result_commit, result_tag, detail, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            vals![
+                entry.change_id,
+                entry.actor_kind,
+                entry.actor_id,
+                actor_label,
+                entry.action,
+                scope,
+                entry.result_commit,
+                entry.result_tag,
+                detail,
+                entry.created_at,
+            ],
+        )
+        .expecting(1)
+    }
+
     /// Append one audit-log row; returns its new id.
     ///
     /// Append-only: every mutating action that goes through the hub's

@@ -472,6 +472,91 @@ impl Database {
         signing_region: Option<&str>,
         access_mode: Option<&str>,
     ) -> Result<i64> {
+        self.create_topology_binding_inner(
+            org_id,
+            stable_id,
+            owner_scope_key,
+            name,
+            kind,
+            local_root_path,
+            object_bucket,
+            object_prefix,
+            endpoint_scheme,
+            endpoint_host_kind,
+            endpoint_host_bytes,
+            endpoint_port,
+            signing_region,
+            access_mode,
+            None,
+        )
+        .await
+    }
+
+    /// Creates a topology storage binding and atomically commits its reviewing
+    /// control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::create_topology_binding`], plus
+    /// control-plan commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_topology_binding_with_plan(
+        &self,
+        org_id: Option<i64>,
+        stable_id: &str,
+        owner_scope_key: &str,
+        name: &str,
+        kind: &str,
+        local_root_path: Option<&str>,
+        object_bucket: Option<&str>,
+        object_prefix: Option<&str>,
+        endpoint_scheme: Option<&str>,
+        endpoint_host_kind: Option<&str>,
+        endpoint_host_bytes: Option<&[u8]>,
+        endpoint_port: Option<i64>,
+        signing_region: Option<&str>,
+        access_mode: Option<&str>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<i64> {
+        self.create_topology_binding_inner(
+            org_id,
+            stable_id,
+            owner_scope_key,
+            name,
+            kind,
+            local_root_path,
+            object_bucket,
+            object_prefix,
+            endpoint_scheme,
+            endpoint_host_kind,
+            endpoint_host_bytes,
+            endpoint_port,
+            signing_region,
+            access_mode,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_topology_binding_inner(
+        &self,
+        org_id: Option<i64>,
+        stable_id: &str,
+        owner_scope_key: &str,
+        name: &str,
+        kind: &str,
+        local_root_path: Option<&str>,
+        object_bucket: Option<&str>,
+        object_prefix: Option<&str>,
+        endpoint_scheme: Option<&str>,
+        endpoint_host_kind: Option<&str>,
+        endpoint_host_bytes: Option<&[u8]>,
+        endpoint_port: Option<i64>,
+        signing_region: Option<&str>,
+        access_mode: Option<&str>,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<i64> {
         validate_key_bytes(stable_id, "binding stable id", 64)?;
         validate_key_bytes(owner_scope_key, "binding owner scope", 64)?;
         validate_key_bytes(name, "binding name", 128)?;
@@ -502,7 +587,11 @@ impl Database {
             .get(0)?;
         let default_key = is_instance_default.then_some("singleton");
         let reservation_id = uuid::Uuid::new_v4().to_string();
-        let statements = [
+        let mut statements = Vec::with_capacity(4);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
             Statement::new(
                 "INSERT INTO binding_identity_reservations(stable_id, reservation_id, reserved_at)
                  VALUES (?1, ?2, ?3)",
@@ -548,7 +637,7 @@ impl Database {
                 vals![id, owner_scope_key, now],
             )
             .expecting(1),
-        ];
+        ]);
         self.backend.checked_batch(&statements).await?;
         Ok(id)
     }
@@ -749,6 +838,7 @@ impl Database {
             &binding,
             &reservation.reservation_id,
             expected_resource_version,
+            None,
         )
         .await
     }
@@ -764,6 +854,7 @@ impl Database {
         binding: &BindingRecord,
         reservation_id: &str,
         expected_resource_version: i64,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
     ) -> Result<bool> {
         let id = binding.id;
         let stable_id = binding.stable_id.as_str();
@@ -789,32 +880,38 @@ impl Database {
 
         let no_active_direct =
             cleanup::no_active_direct_sessions_guard(cleanup::BINDING_SESSION_FILTER);
-        let mut statements = vec![Statement::new(
-            format!(
-                "UPDATE bindings SET resource_version = resource_version
-                     WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
-                       AND resource_version = ?4 AND is_instance_default = 0
-                       AND EXISTS (SELECT 1 FROM binding_identity_reservations identity
-                         WHERE identity.stable_id = ?2 AND identity.reservation_id = ?5)
-                       AND NOT EXISTS (SELECT 1 FROM surface_placements WHERE binding_id = ?1)
-                       AND NOT EXISTS (SELECT 1 FROM gateway_revisions WHERE binding_id = ?1)
-                       AND NOT EXISTS (SELECT 1 FROM topology_defaults WHERE binding_id = ?1)
-                       AND NOT EXISTS (SELECT 1 FROM binding_consumer_scopes
-                         WHERE binding_id = ?1 AND state = 'active' AND grant_kind <> 'owner')
-                       AND {no_active_direct}
-                       AND NOT EXISTS (SELECT 1 FROM native_direct_uploads n
-                         WHERE n.materialization_binding_id = ?1
-                           AND n.state NOT IN ('committed', 'aborted'))"
-            ),
-            vals![
-                id,
-                stable_id,
-                owner_scope_key,
-                expected_resource_version,
-                reservation_id
-            ],
-        )
-        .expecting(1)];
+        let mut statements = Vec::new();
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.push(
+            Statement::new(
+                format!(
+                    "UPDATE bindings SET resource_version = resource_version
+                         WHERE id = ?1 AND stable_id = ?2 AND owner_scope_key = ?3
+                           AND resource_version = ?4 AND is_instance_default = 0
+                           AND EXISTS (SELECT 1 FROM binding_identity_reservations identity
+                             WHERE identity.stable_id = ?2 AND identity.reservation_id = ?5)
+                           AND NOT EXISTS (SELECT 1 FROM surface_placements WHERE binding_id = ?1)
+                           AND NOT EXISTS (SELECT 1 FROM gateway_revisions WHERE binding_id = ?1)
+                           AND NOT EXISTS (SELECT 1 FROM topology_defaults WHERE binding_id = ?1)
+                           AND NOT EXISTS (SELECT 1 FROM binding_consumer_scopes
+                             WHERE binding_id = ?1 AND state = 'active' AND grant_kind <> 'owner')
+                           AND {no_active_direct}
+                           AND NOT EXISTS (SELECT 1 FROM native_direct_uploads n
+                             WHERE n.materialization_binding_id = ?1
+                               AND n.state NOT IN ('committed', 'aborted'))"
+                ),
+                vals![
+                    id,
+                    stable_id,
+                    owner_scope_key,
+                    expected_resource_version,
+                    reservation_id
+                ],
+            )
+            .expecting(1),
+        );
         statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
             cleanup::BINDING_SESSION_FILTER,
             None,

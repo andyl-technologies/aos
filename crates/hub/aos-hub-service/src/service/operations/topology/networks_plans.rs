@@ -9,8 +9,25 @@ impl RpcService {
         auth: Option<&str>,
         mut req: pb::PlanNetworkPolicyMutationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
-        require_absent_resource_version(&req.expected_resource_version)?;
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<NetworkPolicyCreatePlanInput>(
+                &claims,
+                "create_network_policy",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+        require_absent_resource_version(&req.expected_resource_version)?;
         self.require_delivery_scope(auth, &req.owner_scope_key, Permission::NetworkPolicyManage)
             .await?;
         if req.stable_id.is_empty() || req.name.is_empty() {
@@ -69,6 +86,44 @@ impl RpcService {
         mut req: pb::PlanNetworkPolicyRevisionRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<NetworkPolicyRevisionPlanInput>(
+                &claims,
+                "revise_network_policy",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let masked_match = existing.request.boundary_id == req.boundary_id
+                && existing.request.expected_resource_version == req.expected_resource_version
+                && existing.request.update_mask == req.update_mask
+                && match (&existing.request.spec, &req.spec) {
+                    (Some(a), Some(b)) => {
+                        req.update_mask.iter().all(|field| match field.as_str() {
+                            "protected_transport_required" => {
+                                a.protected_transport_required == b.protected_transport_required
+                            }
+                            "trusted_ingress" => a.trusted_ingress == b.trusted_ingress,
+                            "source_allowlist_cidrs" => {
+                                a.source_allowlist_cidrs == b.source_allowlist_cidrs
+                            }
+                            "probe_location_configuration_ref" => {
+                                a.probe_location_configuration_ref
+                                    == b.probe_location_configuration_ref
+                            }
+                            _ => false,
+                        })
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+            if masked_match {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let boundary = self.managed_network_policy(auth, &req.boundary_id).await?;
         let expected = parse_resource_version(&req.expected_resource_version, 0)?;
         if expected <= 0 || expected != boundary.resource_version {
@@ -193,6 +248,23 @@ impl RpcService {
         mut req: pb::PlanDeleteTopologyResourceRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<NetworkPolicyDeletePlanInput>(
+                &claims,
+                "delete_network_policy",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let boundary = self.managed_network_policy(auth, &req.stable_id).await?;
         let expected = req
             .expected_resource_version

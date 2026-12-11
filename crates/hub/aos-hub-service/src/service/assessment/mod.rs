@@ -20,7 +20,7 @@ use aos_assessment::model::AssessmentProfile;
 use serde::Serialize;
 use sha2::Digest as _;
 
-use super::{claims_principal, Claims, Permission, RegistryRecord, RpcError, RpcService, Sha256};
+use super::{Claims, Permission, RegistryRecord, RpcError, RpcService, Sha256};
 
 impl RpcService {
     pub(self) async fn authorize_assessment(
@@ -69,39 +69,10 @@ impl RpcService {
         Ok(())
     }
 
-    pub(self) async fn record_assessment_audit(
-        &self,
-        claims: &Claims,
-        registry: &RegistryRecord,
-        change_id: Option<&str>,
-        action: &str,
-        detail: &str,
-    ) {
-        let scope = match self.registry_scope(registry).await {
+    pub(self) async fn assessment_audit_scope(&self, registry: &RegistryRecord) -> String {
+        match self.registry_scope(registry).await {
             Ok(scope) => scope.as_str().to_owned(),
             Err(_) => registry.scope_key.clone(),
-        };
-        let actor_id = claims_principal(claims).map(|principal| principal.id);
-        if let Err(error) = self
-            .db
-            .record_audit(
-                &claims.owner_kind,
-                actor_id,
-                &claims.sub,
-                action,
-                &scope,
-                change_id,
-                None,
-                None,
-                Some(detail),
-            )
-            .await
-        {
-            tracing::warn!(
-                action,
-                error = %format!("{error:#}"),
-                "recording assessment audit"
-            );
         }
     }
 }

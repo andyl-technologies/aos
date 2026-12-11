@@ -4,7 +4,7 @@ use aos_assessment::model::AssessmentProfile;
 use aos_hub_db::db::AssessmentScheduleRecord;
 use serde::{Deserialize, Serialize};
 
-use super::super::{clock, pb, Permission, RpcError, RpcService};
+use super::super::{Permission, RpcError, RpcService, clock, pb};
 use super::{parse_proto_profiles, plan_hash};
 
 const PLAN_UPSERT_SCHEDULE: &str = "upsert_assessment_schedule";
@@ -68,10 +68,7 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanUpsertAssessmentScheduleRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
-        let registry = self.registry_or_not_found(&req.registry_slug).await?;
-        let claims = self
-            .authorize_assessment(auth, &registry, Permission::AssessmentScheduleManage)
-            .await?;
+        let claims = self.require_claims(auth)?;
         let profiles = parse_proto_profiles(&req.profiles)?;
         if !(300..=2_592_000).contains(&req.interval_seconds) {
             return Err(RpcError::invalid(
@@ -79,6 +76,31 @@ impl RpcService {
             ));
         }
         let service_account_id = (req.service_account_id > 0).then_some(req.service_account_id);
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<UpsertSchedulePlan>(
+                &claims,
+                PLAN_UPSERT_SCHEDULE,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.slug != req.registry_slug
+                || stored.name != req.name
+                || stored.profiles != profiles
+                || stored.interval_seconds != req.interval_seconds
+                || stored.enabled != req.enabled
+                || stored.service_account_id != service_account_id
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
+        let registry = self.registry_or_not_found(&req.registry_slug).await?;
+        let claims = self
+            .authorize_assessment(auth, &registry, Permission::AssessmentScheduleManage)
+            .await?;
         if let Some(sa_id) = service_account_id {
             self.require_schedule_service_account_org(&registry, sa_id)
                 .await?;
@@ -161,46 +183,125 @@ impl RpcService {
             self.require_schedule_service_account_org(&registry, sa_id)
                 .await?;
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_UPSERT_SCHEDULE,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
-        let schedule = self
-            .db
-            .upsert_assessment_schedule(
-                registry.id,
-                &input.name,
-                &input.profiles,
-                input.interval_seconds,
-                input.enabled,
-                input.service_account_id,
-                &claims.sub,
-                clock::now_unix_secs(),
-            )
-            .await
-            .map_err(|err| RpcError::invalid(format!("{err:#}")))?;
-
-        self.record_assessment_audit(
-            &claims,
-            &registry,
-            Some(&plan.plan_id),
-            "assessment.schedule.upsert",
-            &format!(
+        let sorted_profiles: Vec<AssessmentProfile> = input
+            .profiles
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let scope = self.assessment_audit_scope(&registry).await;
+        let actor_id = super::super::claims_principal(&claims).map(|principal| principal.id);
+        let mut last_error = None;
+        for _ in 0..8 {
+            let now = clock::now_unix_secs();
+            let existing = self
+                .db
+                .get_assessment_schedule_by_name(registry.id, &input.name)
+                .await
+                .map_err(RpcError::internal)?;
+            let schedule_id = existing.as_ref().map_or_else(
+                || format!("sched-{}", uuid::Uuid::new_v4().simple()),
+                |s| s.schedule_id.clone(),
+            );
+            let next_revision = existing.as_ref().map_or(1, |s| s.revision + 1);
+            let schedule = AssessmentScheduleRecord {
+                schedule_id: schedule_id.clone(),
+                registry_id: registry.id,
+                name: input.name.clone(),
+                profiles: sorted_profiles.clone(),
+                interval_seconds: input.interval_seconds,
+                enabled: input.enabled,
+                service_account_id: input.service_account_id,
+                next_due_at: now.saturating_add(input.interval_seconds),
+                last_run_at: existing.as_ref().and_then(|s| s.last_run_at),
+                last_scan_id: existing.as_ref().and_then(|s| s.last_scan_id.clone()),
+                revision: next_revision,
+                created_by: claims.sub.clone(),
+                updated_at: now,
+            };
+            let detail = format!(
                 "schedule_id={} name={} revision={}",
                 schedule.schedule_id, schedule.name, schedule.revision
-            ),
-        )
-        .await;
-        let response = pb::AssessmentScheduleResponse {
-            schedule: Some(schedule_to_pb(&registry.slug, schedule)),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
-        Ok(response)
+            );
+            let response = pb::AssessmentScheduleResponse {
+                schedule: Some(schedule_to_pb(&registry.slug, schedule)),
+            };
+            let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+            let audit = aos_hub_db::db::NewAuditLogEntry {
+                actor_kind: &claims.owner_kind,
+                actor_id,
+                actor_label: &claims.sub,
+                action: "assessment.schedule.upsert",
+                scope: &scope,
+                change_id: Some(&plan.plan_id),
+                result_commit: None,
+                result_tag: None,
+                detail: Some(&detail),
+                created_at: now,
+            };
+            let commit = Self::atomic_plan_commit_with_permission(
+                &plan,
+                &claims,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+                &result_json,
+                now,
+                &scope,
+                Permission::AssessmentScheduleManage,
+            )?;
+            match self
+                .db
+                .upsert_assessment_schedule_with_plan(
+                    existing.as_ref(),
+                    &schedule_id,
+                    registry.id,
+                    &input.name,
+                    &sorted_profiles,
+                    input.interval_seconds,
+                    input.enabled,
+                    input.service_account_id,
+                    &claims.sub,
+                    now,
+                    &audit,
+                    &commit,
+                )
+                .await
+            {
+                Ok(()) => return Ok(response),
+                Err(error) => {
+                    if let Some(replayed) = self
+                        .replayed_control_result(
+                            auth,
+                            &req.plan_id,
+                            PLAN_UPSERT_SCHEDULE,
+                            Some(&req.confirmation_hash),
+                            &req.idempotency_key,
+                        )
+                        .await?
+                    {
+                        return Ok(replayed);
+                    }
+                    let current = self
+                        .db
+                        .get_assessment_schedule_by_name(registry.id, &input.name)
+                        .await
+                        .map_err(RpcError::internal)?;
+                    if current.as_ref().map(|s| s.revision) != existing.as_ref().map(|s| s.revision)
+                    {
+                        last_error = Some(error);
+                        continue;
+                    }
+                    return Err(RpcError::invalid(format!("{error:#}")));
+                }
+            }
+        }
+        Err(RpcError::FailedPrecondition(format!(
+            "schedule upsert conflicted repeatedly: {}",
+            last_error
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_else(|| "concurrent update".into())
+        )))
     }
 
     /// Plans deletion of a recurring schedule.
@@ -215,13 +316,29 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanDeleteAssessmentScheduleRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if req.schedule_id.trim().is_empty() {
+            return Err(RpcError::invalid("schedule_id is required"));
+        }
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<DeleteSchedulePlan>(
+                &claims,
+                PLAN_DELETE_SCHEDULE,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.slug != req.registry_slug || stored.schedule_id != req.schedule_id {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let registry = self.registry_or_not_found(&req.registry_slug).await?;
         let claims = self
             .authorize_assessment(auth, &registry, Permission::AssessmentScheduleManage)
             .await?;
-        if req.schedule_id.trim().is_empty() {
-            return Err(RpcError::invalid("schedule_id is required"));
-        }
         let input = DeleteSchedulePlan {
             registry_id: registry.id,
             slug: registry.slug.clone(),
@@ -288,33 +405,68 @@ impl RpcService {
         let claims = self
             .authorize_assessment(auth, &registry, Permission::AssessmentScheduleManage)
             .await?;
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_DELETE_SCHEDULE,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let deleted = self
             .db
-            .delete_assessment_schedule(registry.id, &input.schedule_id)
+            .get_assessment_schedule(registry.id, &input.schedule_id)
             .await
-            .map_err(RpcError::internal)?;
-        self.record_assessment_audit(
-            &claims,
-            &registry,
-            Some(&plan.plan_id),
-            "assessment.schedule.delete",
-            &format!("schedule_id={} deleted={deleted}", input.schedule_id),
-        )
-        .await;
+            .map_err(RpcError::internal)?
+            .is_some();
+        let now = clock::now_unix_secs();
+        let detail = format!("schedule_id={} deleted={deleted}", input.schedule_id);
         let response = pb::DeleteAssessmentScheduleResponse {
-            schedule_id: input.schedule_id,
+            schedule_id: input.schedule_id.clone(),
             deleted,
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let scope = self.assessment_audit_scope(&registry).await;
+        let actor_id = super::super::claims_principal(&claims).map(|principal| principal.id);
+        let audit = aos_hub_db::db::NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id,
+            actor_label: &claims.sub,
+            action: "assessment.schedule.delete",
+            scope: &scope,
+            change_id: Some(&plan.plan_id),
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&detail),
+            created_at: now,
+        };
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            &scope,
+            Permission::AssessmentScheduleManage,
+        )?;
+        if let Err(error) = self
+            .db
+            .delete_assessment_schedule_with_plan(
+                registry.id,
+                &input.schedule_id,
+                deleted,
+                &audit,
+                &commit,
+            )
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    PLAN_DELETE_SCHEDULE,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+        }
         Ok(response)
     }
 }

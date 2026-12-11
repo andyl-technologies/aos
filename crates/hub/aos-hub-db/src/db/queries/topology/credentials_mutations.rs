@@ -673,6 +673,8 @@ impl Database {
             credential_fingerprint,
             actor,
             None,
+            unix_now(),
+            None,
         )
         .await
     }
@@ -716,6 +718,8 @@ impl Database {
         credential_fingerprint: &str,
         actor: &str,
         binding: Option<&BindingRecord>,
+        now: i64,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
     ) -> Result<BindingCredentialRevisionRecord> {
         if !matches!(purpose, "read" | "write" | "delete" | "list" | "presign") {
             bail!("invalid storage credential purpose '{purpose}'");
@@ -747,9 +751,13 @@ impl Database {
                 && current.as_ref().map(|head| head.generation) == Some(existing.generation)
                 && existing.generation == expected_current_generation + 1
             {
+                let mut statements = Vec::with_capacity(3);
+                if let Some(commit) = plan_commit {
+                    statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+                }
                 if let Some(binding) = binding {
-                    self.backend.checked_batch(&[
-                        credential_registration::binding_fence(binding),
+                    statements.push(credential_registration::binding_fence(binding));
+                    statements.push(
                         Statement::new(
                             "UPDATE binding_credential_heads SET updated_at = updated_at
                              WHERE binding_id = ?1 AND purpose = ?2 AND current_generation = ?3
@@ -757,11 +765,21 @@ impl Database {
                                AND EXISTS (SELECT 1 FROM binding_credential_revisions r
                                  WHERE r.binding_id = ?1 AND r.purpose = ?2 AND r.generation = ?3
                                    AND r.secret_version_ref = ?5 AND r.credential_fingerprint = ?6)",
-                            vals![binding_id, purpose, existing.generation,
-                                existing.head_resource_version, secret_version_ref,
-                                credential_fingerprint].to_vec(),
-                        ).expecting(1),
-                    ]).await?;
+                            vals![
+                                binding_id,
+                                purpose,
+                                existing.generation,
+                                existing.head_resource_version,
+                                secret_version_ref,
+                                credential_fingerprint
+                            ]
+                            .to_vec(),
+                        )
+                        .expecting(1),
+                    );
+                }
+                if !statements.is_empty() {
+                    self.backend.checked_batch(&statements).await?;
                 }
                 return Ok(existing);
             }
@@ -776,7 +794,6 @@ impl Database {
             bail!("credential head generation is stale");
         }
         let generation = current_generation + 1;
-        let now = unix_now();
         let insert_sql = if current_generation == 0 {
             "INSERT INTO binding_credential_revisions
              (binding_id, purpose, generation, secret_version_ref,
@@ -819,7 +836,10 @@ impl Database {
             ]
             .to_vec()
         };
-        let mut statements = Vec::new();
+        let mut statements = Vec::with_capacity(4);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         if let Some(binding) = binding {
             statements.push(credential_registration::binding_fence(binding));
         }

@@ -4,7 +4,9 @@ use super::*;
 
 impl RpcService {
     /// Persists the reviewed intent for an externally-effectful operation.
-    pub(in crate::service) async fn plan_external_operation<T: serde::Serialize>(
+    pub(in crate::service) async fn plan_external_operation<
+        T: serde::Serialize + serde::de::DeserializeOwned + PartialEq,
+    >(
         &self,
         auth: Option<&str>,
         plan_kind: &str,
@@ -12,6 +14,17 @@ impl RpcService {
         idempotency_key: &str,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<T>(&claims, plan_kind, idempotency_key)
+            .await?
+        {
+            if &stored != input {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let confirmation_hash = hex::encode(Sha256::digest(
             serde_json::to_vec(input).map_err(RpcError::internal)?,
         ));

@@ -5,13 +5,13 @@
 //! one checked batch. Consumers pin one exact generation through a typed usage
 //! row, so rotation never silently changes the key used by live content.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use uuid::Uuid;
 
 use crate::backend::CheckedStatement;
 use crate::backend::Statement;
 
-use super::{unix_now, Database, Row};
+use super::{Database, Row, unix_now};
 
 /// One signing-key identity joined to its current active generation.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -526,31 +526,244 @@ impl Database {
             .checked_batch(
                 &[
                     locks,
-                    vec![Statement::new(
-                        "INSERT INTO signing_key_usages
+                    vec![
+                        Statement::new(
+                            "INSERT INTO signing_key_usages
                  (stable_id, consumer_stable_id, consumer_kind, consumer_scope_key, consumer_name,
                   purpose, signing_key_id, signing_key_generation, state, resource_version,
                   created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10)",
-                        vals![
-                            stable_id,
-                            consumer.stable_id,
-                            consumer.kind,
-                            consumer.scope_key,
-                            consumer.name,
-                            purpose,
-                            signing_key_id,
-                            signing_key_generation,
-                            state,
-                            now
-                        ],
-                    )
-                    .expecting(1)],
+                            vals![
+                                stable_id,
+                                consumer.stable_id,
+                                consumer.kind,
+                                consumer.scope_key,
+                                consumer.name,
+                                purpose,
+                                signing_key_id,
+                                signing_key_generation,
+                                state,
+                                now
+                            ],
+                        )
+                        .expecting(1),
+                    ],
                 ]
                 .concat(),
             )
             .await?;
         Ok(stable_id)
+    }
+
+    /// Atomically enrolls a caller-allocated signing-key identity and
+    /// generation one alongside its `topology_plans` commit (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid custody, plan commit predicate failures,
+    /// duplicate identities, missing scopes, or database failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enroll_signing_key_with_plan(
+        &self,
+        stable_id: &str,
+        scope_key: &str,
+        name: &str,
+        public_key: &str,
+        fingerprint: &str,
+        custody: &str,
+        created_at: i64,
+        commit: &super::AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        if custody != "external" {
+            bail!("signing-key custody must be external");
+        }
+        self.backend
+            .checked_batch(&[
+                Self::atomic_commit_topology_plan_statement(commit)?,
+                CheckedStatement::exact(
+                    "INSERT INTO signing_keys
+                     (stable_id, scope_key, name, resource_version, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 1, ?4, ?4)",
+                    vals![stable_id, scope_key, name, created_at],
+                    1,
+                ),
+                CheckedStatement::exact(
+                    "INSERT INTO signing_key_generations
+                     (signing_key_id, generation, algorithm, public_key,
+                      public_key_fingerprint, custody, state, active_slot, created_at, retired_at)
+                     VALUES (?1, 1, 'ed25519', ?2, ?3, ?4, 'active', 1, ?5, NULL)",
+                    vals![stable_id, public_key, fingerprint, custody, created_at],
+                    1,
+                ),
+            ])
+            .await
+            .context("enrolling signing-key generation with plan")
+    }
+
+    /// Atomically appends an active generation, retires its predecessor, and
+    /// commits its `topology_plans` row in one checked SQL batch (`CTL-2`,
+    /// `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid custody, plan commit predicate failures, a
+    /// stale head, or database failure.
+    pub async fn rotate_signing_key_with_plan(
+        &self,
+        key: &SigningKeyRecord,
+        public_key: &str,
+        fingerprint: &str,
+        custody: &str,
+        now: i64,
+        commit: &super::AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        if custody != "external" {
+            bail!("signing-key custody must be external");
+        }
+        let next_generation = key.generation + 1;
+        self.backend
+            .checked_batch(&[
+                Self::atomic_commit_topology_plan_statement(commit)?,
+                CheckedStatement::exact(
+                    "UPDATE signing_key_generations
+                        SET state = 'retired', active_slot = NULL, retired_at = ?3
+                      WHERE signing_key_id = ?1 AND generation = ?2 AND state = 'active'",
+                    vals![key.stable_id, key.generation, now],
+                    1,
+                ),
+                CheckedStatement::exact(
+                    "INSERT INTO signing_key_generations
+                     (signing_key_id, generation, algorithm, public_key,
+                      public_key_fingerprint, custody, state, active_slot, created_at, retired_at)
+                     VALUES (?1, ?2, 'ed25519', ?3, ?4, ?5, 'active', 1, ?6, NULL)",
+                    vals![
+                        key.stable_id,
+                        next_generation,
+                        public_key,
+                        fingerprint,
+                        custody,
+                        now
+                    ],
+                    1,
+                ),
+                CheckedStatement::exact(
+                    "UPDATE signing_keys SET resource_version = resource_version + 1, updated_at = ?3
+                      WHERE stable_id = ?1 AND resource_version = ?2",
+                    vals![key.stable_id, key.resource_version, now],
+                    1,
+                ),
+            ])
+            .await
+            .context("rotating signing-key generation with plan")
+    }
+
+    /// Atomically retires the active generation and commits its
+    /// `topology_plans` row in one checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on plan commit predicate failures, a stale head, or
+    /// database failure.
+    pub async fn retire_signing_key_with_plan(
+        &self,
+        key: &SigningKeyRecord,
+        now: i64,
+        commit: &super::AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        self.backend
+            .checked_batch(&[
+                Self::atomic_commit_topology_plan_statement(commit)?,
+                CheckedStatement::exact(
+                    "UPDATE signing_key_generations
+                        SET state = 'retired', active_slot = NULL, retired_at = ?3
+                      WHERE signing_key_id = ?1 AND generation = ?2 AND state = 'active'",
+                    vals![key.stable_id, key.generation, now],
+                    1,
+                ),
+                CheckedStatement::exact(
+                    "UPDATE signing_keys SET resource_version = resource_version + 1, updated_at = ?3
+                      WHERE stable_id = ?1 AND resource_version = ?2",
+                    vals![key.stable_id, key.resource_version, now],
+                    1,
+                ),
+            ])
+            .await
+            .context("retiring signing-key generation with plan")
+    }
+
+    /// Atomically creates or CAS-replaces one typed signing-key usage and
+    /// commits its `topology_plans` row in one checked SQL batch (`CTL-2`,
+    /// `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on plan commit predicate failures, a missing
+    /// generation, stale version, or database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_signing_key_usage_with_plan(
+        &self,
+        stable_id: &str,
+        current: Option<&SigningKeyUsageRecord>,
+        consumer: &SigningKeyConsumerRecord,
+        purpose: &str,
+        signing_key_id: &str,
+        signing_key_generation: i64,
+        state: &str,
+        now: i64,
+        commit: &super::AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        let mut statements = Vec::with_capacity(3);
+        statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        if purpose == "narinfo" && consumer.kind == "binary_cache" {
+            statements.push(CheckedStatement::exact(
+                "UPDATE binary_caches SET updated_at = updated_at WHERE stable_id = ?1",
+                vals![consumer.stable_id],
+                1,
+            ));
+        }
+        if let Some(current) = current {
+            statements.push(CheckedStatement::exact(
+                "UPDATE signing_key_usages
+                    SET signing_key_id = ?4, signing_key_generation = ?5, state = ?6,
+                        resource_version = resource_version + 1, updated_at = ?7
+                  WHERE consumer_stable_id = ?1 AND purpose = ?2
+                    AND resource_version = ?3",
+                vals![
+                    consumer.stable_id,
+                    purpose,
+                    current.resource_version,
+                    signing_key_id,
+                    signing_key_generation,
+                    state,
+                    now
+                ],
+                1,
+            ));
+        } else {
+            statements.push(
+                Statement::new(
+                    "INSERT INTO signing_key_usages
+                     (stable_id, consumer_stable_id, consumer_kind, consumer_scope_key, consumer_name,
+                      purpose, signing_key_id, signing_key_generation, state, resource_version,
+                      created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10)",
+                    vals![
+                        stable_id,
+                        consumer.stable_id,
+                        consumer.kind,
+                        consumer.scope_key,
+                        consumer.name,
+                        purpose,
+                        signing_key_id,
+                        signing_key_generation,
+                        state,
+                        now
+                    ],
+                )
+                .expecting(1),
+            );
+        }
+        self.backend.checked_batch(&statements).await
     }
 }
 
@@ -597,13 +810,14 @@ mod tests {
     #[tokio::test]
     async fn consumer_resolution_rejects_orphans_and_wrong_kinds() {
         let db = Database::open_in_memory().await.unwrap();
-        assert!(db
-            .resolve_signing_key_consumer(
+        assert!(
+            db.resolve_signing_key_consumer(
                 "registry:00000000000000000000000000000000",
                 "registry_publication",
             )
             .await
-            .is_err());
+            .is_err()
+        );
 
         let org_id = db.create_org("signing-org", "Signing Org").await.unwrap();
         db.create_managed_registry(org_id, "", "packages", "private", &[], true)
@@ -621,10 +835,11 @@ mod tests {
         assert_eq!(consumer.kind, "registry");
         assert_eq!(consumer.scope_key, registry.scope_key);
         assert_eq!(consumer.owner_scope_key, registry.owner_scope_key);
-        assert!(db
-            .resolve_signing_key_consumer(&registry.stable_id, "narinfo")
-            .await
-            .is_err());
+        assert!(
+            db.resolve_signing_key_consumer(&registry.stable_id, "narinfo")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

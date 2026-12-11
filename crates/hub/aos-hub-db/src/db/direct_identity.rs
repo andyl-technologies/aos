@@ -8,7 +8,7 @@
 
 use anyhow::{Context as _, Result};
 
-use super::{unix_now, Database};
+use super::{Database, unix_now};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
@@ -172,7 +172,8 @@ impl Database {
             let now = unix_now();
             if user_id != principal.id
                 || now >= expires_at
-                || now >= last_seen_at.saturating_add(aos_hub_model::auth::session::IDLE_TIMEOUT_SECS)
+                || now
+                    >= last_seen_at.saturating_add(aos_hub_model::auth::session::IDLE_TIMEOUT_SECS)
                 || now
                     >= created_at
                         .saturating_add(aos_hub_model::auth::session::ABSOLUTE_LIFETIME_SECS)
@@ -274,5 +275,19 @@ impl Database {
         token_id: &str,
     ) -> Result<Option<super::TokenAuth>> {
         self.live_token_auth_by_id(token_id, false).await
+    }
+
+    /// Resolves a real current token authority filtered strictly to the owner's
+    /// live grants at `target_scope` (`IAM-3`).
+    ///
+    /// # Errors
+    /// Returns an error on database failure or malformed retained account data.
+    pub async fn current_token_authority_for_target(
+        &self,
+        token_id: &str,
+        target_scope: &str,
+    ) -> Result<Option<super::TokenAuth>> {
+        self.live_token_auth_by_id_for_target(token_id, target_scope, false)
+            .await
     }
 }

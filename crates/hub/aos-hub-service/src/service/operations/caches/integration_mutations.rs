@@ -50,14 +50,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "consumer_cache_change",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, planned): (_, PlannedConsumerCacheChange) = self
             .load_control_plan(
                 auth,
@@ -76,6 +68,7 @@ impl RpcService {
         self.require_permission(&claims, Permission::RegistryConfigure, &registry_scope)
             .await?;
 
+        let now = clock::now_unix_secs();
         if let Some(existing) = self
             .db
             .changeset(&plan.plan_id)
@@ -100,8 +93,21 @@ impl RpcService {
                 change_id: existing.change_id,
                 state: existing.status,
             };
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                .await?;
+            let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+            let commit = Self::atomic_plan_commit_with_permission(
+                &plan,
+                &claims,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+                &result_json,
+                now,
+                registry_scope.as_str(),
+                Permission::RegistryConfigure,
+            )?;
+            self.db
+                .commit_topology_plan_only(&commit, None)
+                .await
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
             return Ok(response);
         }
 
@@ -160,7 +166,22 @@ impl RpcService {
             .placement_writer(&placement)
             .await
             .map_err(RpcError::internal)?;
-        let proposed = crate::gitwrite::propose_config_change_with_id(
+        let response = pb::ConsumerCacheChangesetResponse {
+            change_id: plan.plan_id.clone(),
+            state: "draft".to_string(),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            registry_scope.as_str(),
+            Permission::RegistryConfigure,
+        )?;
+        let proposed = crate::gitwrite::propose_config_change_with_id_and_plan(
             &self.db,
             sealer.as_ref(),
             fetch.as_ref(),
@@ -172,11 +193,12 @@ impl RpcService {
             &claims.owner_kind,
             Some(claims.owner_id),
             &claims.sub,
-            clock::now_unix_secs(),
+            now,
             crate::gitwrite::ProposeMeta {
                 title: Some("Update consumer cache stack".to_string()),
                 body: Some("Topology-reviewed signed registry configuration change".to_string()),
             },
+            Some(&commit),
         )
         .await
         .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
@@ -187,12 +209,6 @@ impl RpcService {
             &ready_routes,
         )
         .await?;
-        let response = pb::ConsumerCacheChangesetResponse {
-            change_id: proposed.change_id.to_string(),
-            state: "draft".to_string(),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 

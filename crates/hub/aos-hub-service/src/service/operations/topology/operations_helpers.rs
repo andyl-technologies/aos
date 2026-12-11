@@ -40,6 +40,39 @@ impl RpcService {
         instance: bool,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        let plan_kind = if instance {
+            "set_instance_topology_defaults"
+        } else {
+            "set_organization_topology_defaults"
+        };
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<TopologyDefaultsPlanInput>(
+                &claims,
+                plan_kind,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.defaults.clone();
+            if let Some(d) = normalized.as_mut() {
+                d.resource_version.clear();
+            }
+            if normalized.as_ref() == Some(&existing.defaults)
+                && existing.org_id.is_none() == instance
+                && (req.expected_resource_version.is_empty()
+                    || existing
+                        .baseline_resource_version
+                        .map(|v| v.to_string())
+                        .as_deref()
+                        == Some(req.expected_resource_version.as_str()))
+            {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let defaults = req
             .defaults
             .as_mut()
@@ -87,11 +120,6 @@ impl RpcService {
             org_id,
             baseline_resource_version: baseline,
         };
-        let plan_kind = if instance {
-            "set_instance_topology_defaults"
-        } else {
-            "set_organization_topology_defaults"
-        };
         let confirmation_hash = hex::encode(Sha256::digest(
             serde_json::to_vec(&input).map_err(RpcError::internal)?,
         ));
@@ -135,14 +163,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            plan_kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, TopologyDefaultsPlanInput) = self
             .load_control_plan(auth, &req.plan_id, plan_kind, Some(&req.confirmation_hash))
             .await?;
@@ -156,6 +176,23 @@ impl RpcService {
                 "topology-default ownership changed after planning".to_string(),
             ));
         }
+        let claims = self.require_claims(auth)?;
+        let now = clock::now_unix_secs();
+        let next_version = input.baseline_resource_version.unwrap_or_default() + 1;
+        let mut expected_defaults = input.defaults.clone();
+        expected_defaults.resource_version = next_version.to_string();
+        let response = pb::TopologyDefaultsResponse {
+            defaults: Some(expected_defaults),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+        )?;
 
         let current = self
             .db
@@ -164,8 +201,7 @@ impl RpcService {
             .map_err(RpcError::internal)?;
         if let Some(current) = current {
             let current_message = Self::stable_topology_defaults_message(current.clone());
-            let exact_recovery = current.resource_version
-                == input.baseline_resource_version.unwrap_or_default() + 1
+            let exact_recovery = current.resource_version == next_version
                 && current_message.binding_id == input.defaults.binding_id
                 && current_message.domain_id == input.defaults.domain_id
                 && current_message.endpoint_id == input.defaults.endpoint_id
@@ -173,11 +209,10 @@ impl RpcService {
                 && current_message.gateway_id == input.defaults.gateway_id
                 && current_message.gateway_generation == input.defaults.gateway_generation;
             if exact_recovery {
-                let response = pb::TopologyDefaultsResponse {
-                    defaults: Some(current_message),
-                };
-                self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                    .await?;
+                self.db
+                    .commit_topology_plan_only(&commit, None)
+                    .await
+                    .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
                 return Ok(response);
             }
             if Some(current.resource_version) != input.baseline_resource_version {
@@ -195,9 +230,8 @@ impl RpcService {
             (!value.is_empty()).then_some(value)
         }
         let optional_generation = |value: i64| (value > 0).then_some(value);
-        let defaults = self
-            .db
-            .set_stable_topology_defaults(
+        self.db
+            .set_stable_topology_defaults_with_plan(
                 if instance { "instance" } else { "organization" },
                 input.org_id,
                 &input.defaults.scope_key,
@@ -208,14 +242,10 @@ impl RpcService {
                 optional(&input.defaults.gateway_id),
                 optional_generation(input.defaults.gateway_generation),
                 input.baseline_resource_version,
+                &commit,
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-        let response = pb::TopologyDefaultsResponse {
-            defaults: Some(Self::stable_topology_defaults_message(defaults)),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 

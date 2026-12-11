@@ -764,6 +764,50 @@ impl Database {
         expected_policy_version: i64,
         actor: &str,
     ) -> Result<PlacementPolicyRevisionRecord> {
+        self.publish_placement_policy_revision_inner(
+            revision_id,
+            expected_build_version,
+            expected_policy_version,
+            actor,
+            None,
+        )
+        .await
+    }
+
+    /// Publishes one immutable placement-policy revision and atomically commits
+    /// its reviewed topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for count/range/shape violations, a stale build or
+    /// policy version, a non-building revision, plan commit failure, or
+    /// database failure.
+    pub async fn publish_placement_policy_revision_with_plan(
+        &self,
+        revision_id: &str,
+        expected_build_version: i64,
+        expected_policy_version: i64,
+        actor: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<PlacementPolicyRevisionRecord> {
+        self.publish_placement_policy_revision_inner(
+            revision_id,
+            expected_build_version,
+            expected_policy_version,
+            actor,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn publish_placement_policy_revision_inner(
+        &self,
+        revision_id: &str,
+        expected_build_version: i64,
+        expected_policy_version: i64,
+        actor: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
+    ) -> Result<PlacementPolicyRevisionRecord> {
         let revision = self
             .placement_policy_revision(revision_id)
             .await?
@@ -836,48 +880,51 @@ impl Database {
         let digest = hex::encode(Sha256::digest(canonical));
         let now = unix_now();
         let publication_id = format!("policy-publication:{}", Uuid::new_v4().simple());
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    "UPDATE placement_policy_revisions SET state = 'published',
-                     content_digest = ?2, published_at = ?3
-                     WHERE id = ?1 AND state = 'building' AND build_version = ?4",
-                    vals![revision_id, digest, now, expected_build_version],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE placement_policy_heads SET current_revision_id = ?2,
-                     current_revision_state = 'published',
-                     resource_version = resource_version + 1, updated_at = ?3
-                     WHERE policy_id = ?1 AND resource_version = ?4 AND EXISTS (
-                       SELECT 1 FROM placement_policy_revisions r
-                       WHERE r.id = ?2 AND r.policy_id = ?1 AND r.state = 'published')",
-                    vals![
-                        revision.policy_id,
-                        revision_id,
-                        now,
-                        expected_policy_version
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO placement_policy_publications
-                     (publication_id, policy_revision_id, policy_id, revision_state,
-                      policy_resource_version, content_digest, published_by, published_at)
-                     VALUES (?1, ?2, ?3, 'published', ?4, ?5, ?6, ?7)",
-                    vals![
-                        publication_id,
-                        revision_id,
-                        revision.policy_id,
-                        expected_policy_version + 1,
-                        digest,
-                        actor,
-                        now
-                    ],
-                )
-                .expecting(1),
-            ])
-            .await?;
+        let mut statements = Vec::with_capacity(4);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            Statement::new(
+                "UPDATE placement_policy_revisions SET state = 'published',
+                 content_digest = ?2, published_at = ?3
+                 WHERE id = ?1 AND state = 'building' AND build_version = ?4",
+                vals![revision_id, digest, now, expected_build_version],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE placement_policy_heads SET current_revision_id = ?2,
+                 current_revision_state = 'published',
+                 resource_version = resource_version + 1, updated_at = ?3
+                 WHERE policy_id = ?1 AND resource_version = ?4 AND EXISTS (
+                   SELECT 1 FROM placement_policy_revisions r
+                   WHERE r.id = ?2 AND r.policy_id = ?1 AND r.state = 'published')",
+                vals![
+                    revision.policy_id,
+                    revision_id,
+                    now,
+                    expected_policy_version
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO placement_policy_publications
+                 (publication_id, policy_revision_id, policy_id, revision_state,
+                  policy_resource_version, content_digest, published_by, published_at)
+                 VALUES (?1, ?2, ?3, 'published', ?4, ?5, ?6, ?7)",
+                vals![
+                    publication_id,
+                    revision_id,
+                    revision.policy_id,
+                    expected_policy_version + 1,
+                    digest,
+                    actor,
+                    now
+                ],
+            )
+            .expecting(1),
+        ]);
+        self.backend.checked_batch(&statements).await?;
         let published = self
             .placement_policy_revision(revision_id)
             .await?

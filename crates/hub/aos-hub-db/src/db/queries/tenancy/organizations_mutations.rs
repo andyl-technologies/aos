@@ -491,21 +491,142 @@ impl Database {
         );
         statements.push(
             Statement::new(
-                "DELETE FROM memberships
-                  WHERE principal_kind = 'service_account'
-                    AND principal_id IN (
-                      SELECT id FROM service_accounts WHERE org_id = ?1)",
-                vals![org_id],
+                format!(
+                    "DELETE FROM memberships
+                      WHERE {guard}
+                        AND principal_kind = 'service_account'
+                        AND principal_id IN (
+                          SELECT id FROM service_accounts WHERE org_id = ?1)"
+                ),
+                vals![org_id, scope, now],
+            )
+            .unchecked(),
+        );
+        // Explicitly couple all identity and protocol rows tied to the purged
+        // organization's service accounts or scopes in the same committing
+        // batch (`IAM-33`): device grants (including any granted on an
+        // external/instance scope whose issued token belongs to a purged
+        // service account), refresh families, API tokens, OIDC flows, and
+        // invitations.
+        statements.push(
+            Statement::new(
+                format!(
+                    "UPDATE device_codes SET denied = 1
+                      WHERE {guard}
+                        AND delivered_at IS NULL AND denied = 0
+                        AND (scope_key IN (
+                               SELECT scope_key FROM authorization_scopes WHERE org_id = ?1
+                             )
+                          OR issued_token_id IN (
+                               SELECT id FROM tokens
+                                WHERE (owner_kind = 'service_account'
+                                       AND owner_id IN (
+                                         SELECT id FROM service_accounts WHERE org_id = ?1
+                                       ))
+                                   OR scope_key IN (
+                                        SELECT scope_key FROM authorization_scopes
+                                         WHERE org_id = ?1
+                                      )
+                             ))"
+                ),
+                vals![org_id, scope, now],
             )
             .unchecked(),
         );
         statements.push(
             Statement::new(
-                "DELETE FROM tokens
-                  WHERE owner_kind = 'service_account'
-                    AND owner_id IN (
-                      SELECT id FROM service_accounts WHERE org_id = ?1)",
-                vals![org_id],
+                format!(
+                    "DELETE FROM device_codes
+                      WHERE {guard}
+                        AND (scope_key IN (
+                               SELECT scope_key FROM authorization_scopes WHERE org_id = ?1
+                             )
+                          OR issued_token_id IN (
+                               SELECT id FROM tokens
+                                WHERE (owner_kind = 'service_account'
+                                       AND owner_id IN (
+                                         SELECT id FROM service_accounts WHERE org_id = ?1
+                                       ))
+                                   OR scope_key IN (
+                                        SELECT scope_key FROM authorization_scopes
+                                         WHERE org_id = ?1
+                                      )
+                             ))"
+                ),
+                vals![org_id, scope, now],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                format!(
+                    "DELETE FROM refresh_token_families
+                      WHERE {guard}
+                        AND token_id IN (
+                          SELECT id FROM tokens
+                           WHERE (owner_kind = 'service_account'
+                                  AND owner_id IN (
+                                    SELECT id FROM service_accounts WHERE org_id = ?1
+                                  ))
+                              OR scope_key IN (
+                                   SELECT scope_key FROM authorization_scopes
+                                    WHERE org_id = ?1
+                                 )
+                        )"
+                ),
+                vals![org_id, scope, now],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                format!(
+                    "DELETE FROM tokens
+                      WHERE {guard}
+                        AND ((owner_kind = 'service_account'
+                              AND owner_id IN (
+                                SELECT id FROM service_accounts WHERE org_id = ?1
+                              ))
+                          OR scope_key IN (
+                               SELECT scope_key FROM authorization_scopes WHERE org_id = ?1
+                             ))"
+                ),
+                vals![org_id, scope, now],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                format!("DELETE FROM oidc_flows WHERE {guard} AND org_id = ?1"),
+                vals![org_id, scope, now],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                format!(
+                    "DELETE FROM live_invitations
+                      WHERE {guard}
+                        AND (org_id = ?1
+                          OR scope_key IN (
+                               SELECT scope_key FROM authorization_scopes WHERE org_id = ?1
+                             ))"
+                ),
+                vals![org_id, scope, now],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                format!(
+                    "DELETE FROM invitations
+                      WHERE {guard}
+                        AND (org_id = ?1
+                          OR scope_key IN (
+                               SELECT scope_key FROM authorization_scopes WHERE org_id = ?1
+                             ))"
+                ),
+                vals![org_id, scope, now],
             )
             .unchecked(),
         );

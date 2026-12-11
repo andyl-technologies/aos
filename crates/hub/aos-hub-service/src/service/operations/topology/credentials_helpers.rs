@@ -30,7 +30,37 @@ impl RpcService {
         rotate: bool,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
-        if req.secret_version_ref.trim().is_empty() {
+        let plan_kind = if rotate {
+            "rotate_binding_credential"
+        } else {
+            "set_binding_credential"
+        };
+        let normalized_ref = req.secret_version_ref.trim().to_string();
+        let normalized_fingerprint = req.credential_fingerprint.trim().to_ascii_lowercase();
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<BindingCredentialPlanInput>(
+                &claims,
+                plan_kind,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.request.binding_id == req.binding_id
+                && existing.request.purpose == req.purpose
+                && existing.request.secret_version_ref == normalized_ref
+                && existing.request.credential_fingerprint == normalized_fingerprint
+                && existing.request.expected_current_generation == req.expected_current_generation
+                && (req.expected_resource_version.is_empty()
+                    || existing.request.expected_resource_version == req.expected_resource_version)
+            {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
+        if normalized_ref.is_empty() {
             return Err(RpcError::invalid("secretVersionRef is required"));
         }
         if !matches!(
@@ -74,10 +104,10 @@ impl RpcService {
                 "credential generation does not match set/rotate semantics".to_string(),
             ));
         }
-        req.secret_version_ref = req.secret_version_ref.trim().to_string();
+        req.secret_version_ref = normalized_ref;
         aos_hub_model::secret_version::validate_secret_version_ref(&req.secret_version_ref)
             .map_err(|error| RpcError::invalid(format!("invalid secretVersionRef: {error:#}")))?;
-        req.credential_fingerprint = req.credential_fingerprint.trim().to_ascii_lowercase();
+        req.credential_fingerprint = normalized_fingerprint;
         if req.credential_fingerprint.len() != 64
             || !req
                 .credential_fingerprint
@@ -122,11 +152,6 @@ impl RpcService {
             binding_db_id: binding.id,
             owner_scope_key: owner_scope_key.clone(),
             credential_fingerprint,
-        };
-        let plan_kind = if rotate {
-            "rotate_binding_credential"
-        } else {
-            "set_binding_credential"
         };
         let confirmation_hash = hex::encode(Sha256::digest(
             serde_json::to_vec(&input).map_err(RpcError::internal)?,
@@ -173,14 +198,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            plan_kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, BindingCredentialPlanInput) = self
             .load_control_plan(auth, &req.plan_id, plan_kind, Some(&req.confirmation_hash))
             .await?;
@@ -210,26 +227,70 @@ impl RpcService {
             ));
         }
         let claims = self.require_claims(auth)?;
-        let record = self
+        let now = clock::now_unix_secs();
+        let current_head = self
             .db
-            .set_binding_credential_revision_checked(
+            .current_binding_credential(binding.id, &input.request.purpose)
+            .await
+            .map_err(RpcError::internal)?;
+        let expected_credential = match current_head {
+            Some(existing)
+                if existing.secret_version_ref == input.request.secret_version_ref
+                    && existing.credential_fingerprint == input.credential_fingerprint
+                    && existing.generation == input.request.expected_current_generation + 1 =>
+            {
+                Self::binding_credential_message(&input.request.binding_id, existing)
+            }
+            Some(head) => pb::BindingCredential {
+                binding_id: input.request.binding_id.clone(),
+                purpose: input.request.purpose.clone(),
+                generation: input.request.expected_current_generation + 1,
+                secret_version_ref: input.request.secret_version_ref.clone(),
+                validation_state: "unknown".to_string(),
+                validated_at: 0,
+                validation_error: String::new(),
+                credential_fingerprint: input.credential_fingerprint.clone(),
+                created_at: now,
+                resource_version: (head.head_resource_version + 1).to_string(),
+            },
+            None => pb::BindingCredential {
+                binding_id: input.request.binding_id.clone(),
+                purpose: input.request.purpose.clone(),
+                generation: input.request.expected_current_generation + 1,
+                secret_version_ref: input.request.secret_version_ref.clone(),
+                validation_state: "unknown".to_string(),
+                validated_at: 0,
+                validation_error: String::new(),
+                credential_fingerprint: input.credential_fingerprint.clone(),
+                created_at: now,
+                resource_version: "1".to_string(),
+            },
+        };
+        let response = pb::BindingCredentialResponse {
+            credential: Some(expected_credential),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+        )?;
+        self.db
+            .set_binding_credential_revision_checked_with_plan(
                 &binding,
                 &input.request.purpose,
                 &input.request.secret_version_ref,
                 input.request.expected_current_generation,
                 &input.credential_fingerprint,
                 &claims.sub,
+                now,
+                &commit,
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-        let response = pb::BindingCredentialResponse {
-            credential: Some(Self::binding_credential_message(
-                &input.request.binding_id,
-                record,
-            )),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 

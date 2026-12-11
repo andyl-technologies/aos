@@ -2416,6 +2416,67 @@ impl Database {
         actor: &str,
         request_id: &str,
     ) -> Result<NetworkPolicyRecord> {
+        self.create_network_policy_inner(
+            id,
+            owner_scope_key,
+            org_id,
+            name,
+            identity,
+            revision,
+            actor,
+            request_id,
+            None,
+        )
+        .await
+    }
+
+    /// Creates a network policy and atomically commits its reviewing control
+    /// plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::create_network_policy`], plus
+    /// control-plan commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_network_policy_with_plan(
+        &self,
+        id: &str,
+        owner_scope_key: &str,
+        org_id: Option<i64>,
+        name: &str,
+        identity: &NetworkPolicyIdentitySpec,
+        revision: &NetworkPolicyRevisionSpec,
+        actor: &str,
+        request_id: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<NetworkPolicyRecord> {
+        self.create_network_policy_inner(
+            id,
+            owner_scope_key,
+            org_id,
+            name,
+            identity,
+            revision,
+            actor,
+            request_id,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_network_policy_inner(
+        &self,
+        id: &str,
+        owner_scope_key: &str,
+        org_id: Option<i64>,
+        name: &str,
+        identity: &NetworkPolicyIdentitySpec,
+        revision: &NetworkPolicyRevisionSpec,
+        actor: &str,
+        request_id: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
+    ) -> Result<NetworkPolicyRecord> {
         validate_stable_id(id, "boundary id")?;
         self.validate_owner_scope_binding(owner_scope_key, org_id)
             .await?;
@@ -2433,14 +2494,17 @@ impl Database {
         let revision_digest = network_policy_revision_digest(&fingerprint, revision)?;
         let now = unix_now();
         let grant_event_id = format!("grant-event:{}", Uuid::new_v4().simple());
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    "INSERT INTO network_policies (id, org_id, owner_scope_key, name, kind,
-                     identity_spec_json, identity_fingerprint, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-                    vals![id, org_id, owner_scope_key, name, identity.kind(), identity_json, fingerprint_hex, now],
-                ).expecting(1),
+        let mut statements = Vec::with_capacity(7);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            Statement::new(
+                "INSERT INTO network_policies (id, org_id, owner_scope_key, name, kind,
+                 identity_spec_json, identity_fingerprint, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                vals![id, org_id, owner_scope_key, name, identity.kind(), identity_json, fingerprint_hex, now],
+            ).expecting(1),
                 Statement::new(
                     "INSERT INTO network_policy_revisions (boundary_id, revision,
                      protected_transport_required, trusted_ingress_kind,
@@ -2491,8 +2555,8 @@ impl Database {
                         request_id
                     ],
                 ).expecting(1),
-            ])
-            .await?;
+        ]);
+        self.backend.checked_batch(&statements).await?;
         self.network_policy(id)
             .await?
             .context("created boundary disappeared")
@@ -2612,6 +2676,43 @@ impl Database {
         actor: &str,
         expected_boundary_version: i64,
     ) -> Result<NetworkPolicyRevisionRecord> {
+        self.revise_network_policy_inner(boundary_id, spec, actor, expected_boundary_version, None)
+            .await
+    }
+
+    /// Appends a staged network-policy revision and atomically commits its
+    /// reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::revise_network_policy`], plus
+    /// control-plan commit failures.
+    pub async fn revise_network_policy_with_plan(
+        &self,
+        boundary_id: &str,
+        spec: &NetworkPolicyRevisionSpec,
+        actor: &str,
+        expected_boundary_version: i64,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<NetworkPolicyRevisionRecord> {
+        self.revise_network_policy_inner(
+            boundary_id,
+            spec,
+            actor,
+            expected_boundary_version,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn revise_network_policy_inner(
+        &self,
+        boundary_id: &str,
+        spec: &NetworkPolicyRevisionSpec,
+        actor: &str,
+        expected_boundary_version: i64,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
+    ) -> Result<NetworkPolicyRevisionRecord> {
         if boundary_id == "instance:public" {
             bail!("the public boundary singleton cannot be revised");
         }
@@ -2639,20 +2740,23 @@ impl Database {
             .map_err(|_| anyhow::anyhow!("boundary identity fingerprint must contain 32 bytes"))?;
         let digest = network_policy_revision_digest(&fingerprint, spec)?;
         let now = unix_now();
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    "INSERT INTO network_policy_revisions (boundary_id, revision,
-                     protected_transport_required, trusted_ingress_kind,
-                     trusted_ingress_configuration, source_allowlist_cidrs,
-                     probe_location_configuration, content_digest, created_by, created_at)
-                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
-                     FROM network_policies WHERE id = ?1 AND resource_version = ?11",
-                    vals![boundary_id, next, spec.protected_transport_required,
-                        spec.trusted_ingress_kind, spec.trusted_ingress_configuration,
-                        spec.source_allowlist_cidrs, spec.probe_location_configuration,
-                        digest, actor, now, expected_boundary_version],
-                ).expecting(1),
+        let mut statements = Vec::with_capacity(5);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            Statement::new(
+                "INSERT INTO network_policy_revisions (boundary_id, revision,
+                 protected_transport_required, trusted_ingress_kind,
+                 trusted_ingress_configuration, source_allowlist_cidrs,
+                 probe_location_configuration, content_digest, created_by, created_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+                 FROM network_policies WHERE id = ?1 AND resource_version = ?11",
+                vals![boundary_id, next, spec.protected_transport_required,
+                    spec.trusted_ingress_kind, spec.trusted_ingress_configuration,
+                    spec.source_allowlist_cidrs, spec.probe_location_configuration,
+                    digest, actor, now, expected_boundary_version],
+            ).expecting(1),
                 Statement::new(
                     "INSERT INTO network_policy_revision_lifecycle
                      (boundary_id, revision, state, activation_mode, consumer_version, resource_version)
@@ -2673,8 +2777,8 @@ impl Database {
                      updated_at = ?3 WHERE id = ?1 AND resource_version = ?2",
                     vals![boundary_id, expected_boundary_version, now],
                 ).expecting(1),
-            ])
-            .await?;
+        ]);
+        self.backend.checked_batch(&statements).await?;
         let updated = self
             .network_policy(boundary_id)
             .await?
@@ -2959,6 +3063,83 @@ impl Database {
         coordination_impacts: &[NetworkPolicyServingPinRecord],
         coordination_revisions: &[NetworkPolicyCoordinationRevisionSeal],
         coordination_resolutions: &[NetworkPolicyPinResolutionSeal],
+    ) -> Result<NetworkPolicyRevisionRecord> {
+        self.activate_network_policy_revision_inner(
+            boundary_id,
+            revision,
+            activation_mode,
+            default_cas,
+            expected_version,
+            actor_kind,
+            actor_id,
+            actor_label,
+            coordination_operation_id,
+            coordination_impacts,
+            coordination_revisions,
+            coordination_resolutions,
+            None,
+        )
+        .await
+    }
+
+    /// Activates a verified staged network-policy revision and atomically
+    /// commits its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::activate_network_policy_revision`],
+    /// plus control-plan commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn activate_network_policy_revision_with_plan(
+        &self,
+        boundary_id: &str,
+        revision: i64,
+        activation_mode: &str,
+        default_cas: Option<&NetworkPolicyDefaultCas>,
+        expected_version: i64,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        coordination_operation_id: Option<&str>,
+        coordination_impacts: &[NetworkPolicyServingPinRecord],
+        coordination_revisions: &[NetworkPolicyCoordinationRevisionSeal],
+        coordination_resolutions: &[NetworkPolicyPinResolutionSeal],
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<NetworkPolicyRevisionRecord> {
+        self.activate_network_policy_revision_inner(
+            boundary_id,
+            revision,
+            activation_mode,
+            default_cas,
+            expected_version,
+            actor_kind,
+            actor_id,
+            actor_label,
+            coordination_operation_id,
+            coordination_impacts,
+            coordination_revisions,
+            coordination_resolutions,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn activate_network_policy_revision_inner(
+        &self,
+        boundary_id: &str,
+        revision: i64,
+        activation_mode: &str,
+        default_cas: Option<&NetworkPolicyDefaultCas>,
+        expected_version: i64,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        coordination_operation_id: Option<&str>,
+        coordination_impacts: &[NetworkPolicyServingPinRecord],
+        coordination_revisions: &[NetworkPolicyCoordinationRevisionSeal],
+        coordination_resolutions: &[NetworkPolicyPinResolutionSeal],
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
     ) -> Result<NetworkPolicyRevisionRecord> {
         if boundary_id == "instance:public" {
             bail!("the public boundary singleton cannot be activated");
@@ -3446,6 +3627,9 @@ impl Database {
                 occurred_at: now,
             },
         ));
+        if let Some(commit) = plan_commit {
+            statements.insert(0, Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         self.backend.checked_batch(&statements).await?;
         let record = self
             .network_policy_revision(boundary_id, revision)
@@ -3584,7 +3768,7 @@ impl Database {
         if job.operation_id.trim().is_empty() {
             bail!("endpoint pin move requires a non-empty operation_id");
         }
-        self.execute_endpoint_pin_move_inner(job, true, actor_kind, actor_id, actor_label)
+        self.execute_endpoint_pin_move_inner(job, true, actor_kind, actor_id, actor_label, None)
             .await
     }
 
@@ -3595,6 +3779,7 @@ impl Database {
         actor_kind: &str,
         actor_id: Option<i64>,
         actor_label: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
     ) -> Result<()> {
         if job.action_kind != "move_endpoint" || job.source_target_kind != "endpoint" {
             bail!("pin-resolution job is not an endpoint move");
@@ -3679,31 +3864,34 @@ impl Database {
             )
             .expecting(1)
         };
-        self.backend
-            .checked_batch(&[
-                delete_listener_pin,
-                Statement::new(
-                    "DELETE FROM network_policy_serving_pins
+        let mut statements = Vec::with_capacity(9);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            delete_listener_pin,
+            Statement::new(
+                "DELETE FROM network_policy_serving_pins
                      WHERE pin_id = ?1 AND boundary_id = ?2 AND revision = ?3
                        AND consumer_scope_key = ?4 AND grant_generation = ?5
                        AND usage_kind = ?6 AND target_kind = 'endpoint'
                        AND target_stable_id = ?7 AND target_generation_key = ?8
                        AND target_configuration_digest = ?9",
-                    vals![
-                        job.pin_id,
-                        job.source_boundary_id,
-                        job.source_boundary_revision,
-                        job.source_consumer_scope_key,
-                        job.source_grant_generation,
-                        job.source_usage_kind,
-                        job.source_target_stable_id,
-                        job.source_target_generation_key,
-                        job.source_target_configuration_digest
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE endpoints
+                vals![
+                    job.pin_id,
+                    job.source_boundary_id,
+                    job.source_boundary_revision,
+                    job.source_consumer_scope_key,
+                    job.source_grant_generation,
+                    job.source_usage_kind,
+                    job.source_target_stable_id,
+                    job.source_target_generation_key,
+                    job.source_target_configuration_digest
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE endpoints
                      SET desired_generation = ?2, resource_version = resource_version + 1,
                          updated_at = ?3
                      WHERE id = ?1 AND desired_generation = ?4 AND resource_version = ?5
@@ -3711,28 +3899,28 @@ impl Database {
                        AND EXISTS (SELECT 1 FROM endpoint_revisions revision
                          WHERE revision.endpoint_id = ?1 AND revision.generation = ?2
                            AND revision.content_digest = ?7)",
-                    vals![
-                        replacement_id,
-                        replacement_generation,
-                        now,
-                        job.source_target_generation_key,
-                        job.source_target_resource_version,
-                        replacement_version,
-                        replacement_digest
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE endpoint_observations
+                vals![
+                    replacement_id,
+                    replacement_generation,
+                    now,
+                    job.source_target_generation_key,
+                    job.source_target_resource_version,
+                    replacement_version,
+                    replacement_digest
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE endpoint_observations
                      SET observed_generation = NULL, boundary_revision = NULL,
                          state = 'unknown', listener_observed = 0, tls_observed = 0,
                          observed_at = ?2, error = NULL
                      WHERE endpoint_id = ?1",
-                    vals![replacement_id, now],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO endpoint_scope_grant_pins
+                vals![replacement_id, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO endpoint_scope_grant_pins
                      (pin_id, endpoint_id, endpoint_generation, consumer_scope_key,
                       grant_generation, grant_state, target_kind, target_stable_id,
                       target_generation_key, target_configuration_digest)
@@ -3742,17 +3930,17 @@ impl Database {
                      FROM endpoint_route_scopes grant
                      WHERE grant.endpoint_id = ?2 AND grant.endpoint_generation = ?3
                        AND grant.consumer_scope_key = ?4 AND grant.state = 'active'",
-                    vals![
-                        old_pin_id,
-                        replacement_id,
-                        replacement_generation,
-                        job.source_consumer_scope_key,
-                        replacement_digest
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO network_policy_serving_pins
+                vals![
+                    old_pin_id,
+                    replacement_id,
+                    replacement_generation,
+                    job.source_consumer_scope_key,
+                    replacement_digest
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO network_policy_serving_pins
                      (pin_id, boundary_id, revision, consumer_scope_key,
                       grant_generation, grant_state, usage_kind, target_kind,
                       target_stable_id, target_generation_key,
@@ -3773,50 +3961,50 @@ impl Database {
                       AND boundary_grant.state = 'active'
                      WHERE revision.endpoint_id = ?2 AND revision.generation = ?3
                        AND revision.content_digest = ?5",
-                    vals![
-                        new_boundary_pin_id,
-                        replacement_id,
-                        replacement_generation,
-                        job.source_consumer_scope_key,
-                        replacement_digest,
-                        now
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE network_policy_revision_lifecycle
+                vals![
+                    new_boundary_pin_id,
+                    replacement_id,
+                    replacement_generation,
+                    job.source_consumer_scope_key,
+                    replacement_digest,
+                    now
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE network_policy_revision_lifecycle
                      SET consumer_version = consumer_version + 1
                      WHERE (boundary_id = ?1 AND revision = ?2)
                         OR (boundary_id = ?3 AND revision = ?4)",
-                    vals![
-                        job.source_boundary_id,
-                        job.source_boundary_revision,
-                        target.network_policy_id,
-                        target.boundary_revision
-                    ],
-                )
-                .expecting(
-                    if job.source_boundary_revision == target.boundary_revision {
-                        1
-                    } else {
-                        2
-                    },
-                ),
-                Database::topology_event_statement(&crate::db::NewTopologyEvent {
-                    event_id: &topology_event_id,
-                    event_name: "topology.endpoint.generation_activated",
-                    owner_scope_key: &endpoint_owner_scope,
-                    resource_kind: "endpoint",
-                    resource_stable_id: replacement_id,
-                    resource_generation_key: replacement_generation,
-                    actor_kind,
-                    actor_id,
-                    actor_label,
-                    payload_json: &topology_event_payload,
-                    occurred_at: now,
-                }),
-            ])
-            .await
+                vals![
+                    job.source_boundary_id,
+                    job.source_boundary_revision,
+                    target.network_policy_id,
+                    target.boundary_revision
+                ],
+            )
+            .expecting(
+                if job.source_boundary_revision == target.boundary_revision {
+                    1
+                } else {
+                    2
+                },
+            ),
+            Database::topology_event_statement(&crate::db::NewTopologyEvent {
+                event_id: &topology_event_id,
+                event_name: "topology.endpoint.generation_activated",
+                owner_scope_key: &endpoint_owner_scope,
+                resource_kind: "endpoint",
+                resource_stable_id: replacement_id,
+                resource_generation_key: replacement_generation,
+                actor_kind,
+                actor_id,
+                actor_label,
+                payload_json: &topology_event_payload,
+                occurred_at: now,
+            }),
+        ]);
+        self.backend.checked_batch(&statements).await
     }
 
     /// Selects one exact previously staged endpoint generation.
@@ -3839,6 +4027,63 @@ impl Database {
         actor_kind: &str,
         actor_id: Option<i64>,
         actor_label: &str,
+    ) -> Result<EndpointRecord> {
+        self.activate_staged_endpoint_generation_inner(
+            endpoint_id,
+            generation,
+            expected_version,
+            allow_activating_boundary,
+            actor_kind,
+            actor_id,
+            actor_label,
+            None,
+        )
+        .await
+    }
+
+    /// Selects one exact previously staged endpoint generation and atomically
+    /// commits its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::activate_staged_endpoint_generation`],
+    /// plus control-plan commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn activate_staged_endpoint_generation_with_plan(
+        &self,
+        endpoint_id: &str,
+        generation: i64,
+        expected_version: i64,
+        allow_activating_boundary: bool,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<EndpointRecord> {
+        self.activate_staged_endpoint_generation_inner(
+            endpoint_id,
+            generation,
+            expected_version,
+            allow_activating_boundary,
+            actor_kind,
+            actor_id,
+            actor_label,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn activate_staged_endpoint_generation_inner(
+        &self,
+        endpoint_id: &str,
+        generation: i64,
+        expected_version: i64,
+        allow_activating_boundary: bool,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
     ) -> Result<EndpointRecord> {
         let endpoint = self
             .endpoint(endpoint_id)
@@ -3917,8 +4162,15 @@ impl Database {
             error: None,
             resource_version: 1,
         };
-        self.execute_endpoint_pin_move_inner(&job, false, actor_kind, actor_id, actor_label)
-            .await?;
+        self.execute_endpoint_pin_move_inner(
+            &job,
+            false,
+            actor_kind,
+            actor_id,
+            actor_label,
+            plan_commit,
+        )
+        .await?;
         self.endpoint(endpoint_id)
             .await?
             .context("activated endpoint disappeared")
@@ -4227,6 +4479,63 @@ impl Database {
         actor_id: Option<i64>,
         actor_label: &str,
     ) -> Result<NetworkPolicyRevisionRecord> {
+        self.retire_network_policy_revision_inner(
+            boundary_id,
+            revision,
+            expected_version,
+            expected_consumer_version,
+            actor_kind,
+            actor_id,
+            actor_label,
+            None,
+        )
+        .await
+    }
+
+    /// Advances an active boundary revision to retiring or retired and
+    /// atomically commits its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::retire_network_policy_revision`],
+    /// plus control-plan commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn retire_network_policy_revision_with_plan(
+        &self,
+        boundary_id: &str,
+        revision: i64,
+        expected_version: i64,
+        expected_consumer_version: i64,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<NetworkPolicyRevisionRecord> {
+        self.retire_network_policy_revision_inner(
+            boundary_id,
+            revision,
+            expected_version,
+            expected_consumer_version,
+            actor_kind,
+            actor_id,
+            actor_label,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn retire_network_policy_revision_inner(
+        &self,
+        boundary_id: &str,
+        revision: i64,
+        expected_version: i64,
+        expected_consumer_version: i64,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
+    ) -> Result<NetworkPolicyRevisionRecord> {
         if boundary_id == "instance:public" {
             bail!("the public boundary revision cannot retire");
         }
@@ -4289,24 +4598,27 @@ impl Database {
             "resource_version": expected_version + 1,
             "state": resulting_state,
         }))?;
-        self.backend
-            .checked_batch(&[
-                Statement::new(sql, params).expecting(1),
-                Database::topology_event_statement(&crate::db::NewTopologyEvent {
-                    event_id: &event_id,
-                    event_name,
-                    owner_scope_key: &boundary.owner_scope_key,
-                    resource_kind: "network_policy",
-                    resource_stable_id: boundary_id,
-                    resource_generation_key: revision,
-                    actor_kind,
-                    actor_id,
-                    actor_label,
-                    payload_json: &event_payload,
-                    occurred_at: now,
-                }),
-            ])
-            .await?;
+        let mut statements = Vec::with_capacity(3);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            Statement::new(sql, params).expecting(1),
+            Database::topology_event_statement(&crate::db::NewTopologyEvent {
+                event_id: &event_id,
+                event_name,
+                owner_scope_key: &boundary.owner_scope_key,
+                resource_kind: "network_policy",
+                resource_stable_id: boundary_id,
+                resource_generation_key: revision,
+                actor_kind,
+                actor_id,
+                actor_label,
+                payload_json: &event_payload,
+                occurred_at: now,
+            }),
+        ]);
+        self.backend.checked_batch(&statements).await?;
         self.network_policy_revision(boundary_id, revision)
             .await?
             .context("retired boundary revision disappeared")
@@ -4400,12 +4712,42 @@ impl Database {
     /// Returns an error for the public singleton, a stale/referenced boundary,
     /// or a database failure.
     pub async fn delete_network_policy(&self, id: &str, expected_version: i64) -> Result<()> {
+        self.delete_network_policy_inner(id, expected_version, None)
+            .await
+    }
+
+    /// Deletes an unused non-public boundary under CAS and atomically commits
+    /// its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::delete_network_policy`], plus
+    /// control-plan commit failures.
+    pub async fn delete_network_policy_with_plan(
+        &self,
+        id: &str,
+        expected_version: i64,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        self.delete_network_policy_inner(id, expected_version, Some(plan_commit))
+            .await
+    }
+
+    async fn delete_network_policy_inner(
+        &self,
+        id: &str,
+        expected_version: i64,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
+    ) -> Result<()> {
         if id == "instance:public" {
             bail!("the public boundary singleton cannot be deleted");
         }
-        let changed = self
-            .backend
-            .execute(
+        let mut statements = Vec::with_capacity(2);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.push(
+            Statement::new(
                 "DELETE FROM network_policies WHERE id = ?1 AND resource_version = ?2
                    AND NOT EXISTS (SELECT 1 FROM network_policy_serving_pins
                      WHERE boundary_id = ?1)
@@ -4418,12 +4760,13 @@ impl Database {
                        OR EXISTS (SELECT 1 FROM operation_secondary_targets t
                          WHERE t.operation_id = o.operation_id
                            AND t.target_kind = 'network_policy' AND t.stable_id = ?1)))",
-                &vals![id, expected_version],
+                vals![id, expected_version],
             )
-            .await?;
-        if changed != 1 {
-            bail!("network policy is missing, stale, or still referenced");
-        }
+            .expecting(1),
+        );
+        self.backend.checked_batch(&statements).await.map_err(|_| {
+            anyhow::anyhow!("network policy is missing, stale, or still referenced")
+        })?;
         Ok(())
     }
 
@@ -4447,6 +4790,79 @@ impl Database {
         cleartext_acknowledged_at: Option<i64>,
         actor: &str,
         request_id: &str,
+    ) -> Result<EndpointRecord> {
+        self.create_endpoint_inner(
+            id,
+            owner_scope_key,
+            org_id,
+            scheme,
+            host,
+            effective_port,
+            network_policy_id,
+            revision,
+            cleartext_acknowledged_at,
+            actor,
+            request_id,
+            None,
+        )
+        .await
+    }
+
+    /// Creates an endpoint identity and generation one and atomically commits
+    /// its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::create_endpoint`], plus control-plan
+    /// commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_endpoint_with_plan(
+        &self,
+        id: &str,
+        owner_scope_key: &str,
+        org_id: Option<i64>,
+        scheme: &str,
+        host: &EndpointHostInput,
+        effective_port: u16,
+        network_policy_id: &str,
+        revision: &EndpointRevisionSpec,
+        cleartext_acknowledged_at: Option<i64>,
+        actor: &str,
+        request_id: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<EndpointRecord> {
+        self.create_endpoint_inner(
+            id,
+            owner_scope_key,
+            org_id,
+            scheme,
+            host,
+            effective_port,
+            network_policy_id,
+            revision,
+            cleartext_acknowledged_at,
+            actor,
+            request_id,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_endpoint_inner(
+        &self,
+        id: &str,
+        owner_scope_key: &str,
+        org_id: Option<i64>,
+        scheme: &str,
+        host: &EndpointHostInput,
+        effective_port: u16,
+        network_policy_id: &str,
+        revision: &EndpointRevisionSpec,
+        cleartext_acknowledged_at: Option<i64>,
+        actor: &str,
+        request_id: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
     ) -> Result<EndpointRecord> {
         validate_stable_id(id, "endpoint id")?;
         self.validate_owner_scope_binding(owner_scope_key, org_id)
@@ -4524,10 +4940,13 @@ impl Database {
             "resource_version": 1,
         }))?;
         let grant_event_id = format!("grant-event:{}", Uuid::new_v4().simple());
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    "INSERT INTO endpoints (id, org_id, owner_scope_key, scheme,
+        let mut statements = Vec::with_capacity(11);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            Statement::new(
+                "INSERT INTO endpoints (id, org_id, owner_scope_key, scheme,
                      domain_id, ipv4_bytes, ipv6_bytes, effective_port, network_policy_id,
                      cleartext_acknowledged_at, endpoint_identity_digest, created_at, updated_at)
                      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12
@@ -4543,26 +4962,26 @@ impl Database {
                            AND o.state = 'verified'
                            AND o.protected_transport_observed = r.protected_transport_required
                            AND o.trusted_ingress_observed = r.trusted_ingress_kind)",
-                    vals![
-                        id,
-                        org_id,
-                        owner_scope_key,
-                        scheme,
-                        domain_id,
-                        ipv4,
-                        ipv6,
-                        i64::from(effective_port),
-                        network_policy_id,
-                        cleartext_acknowledged_at,
-                        identity_digest,
-                        now,
-                        revision.boundary_revision,
-                        boundary_consumer_version
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO endpoint_revisions (endpoint_id, generation,
+                vals![
+                    id,
+                    org_id,
+                    owner_scope_key,
+                    scheme,
+                    domain_id,
+                    ipv4,
+                    ipv6,
+                    i64::from(effective_port),
+                    network_policy_id,
+                    cleartext_acknowledged_at,
+                    identity_digest,
+                    now,
+                    revision.boundary_revision,
+                    boundary_consumer_version
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO endpoint_revisions (endpoint_id, generation,
                      network_policy_id, boundary_revision, ingress_kind,
                      listener_configuration, tls_configuration, probe_configuration,
                      content_digest, created_by, created_at)
@@ -4571,33 +4990,33 @@ impl Database {
                        AND EXISTS (SELECT 1 FROM network_policy_revision_lifecycle
                          WHERE boundary_id = ?2 AND revision = ?3 AND state = 'active'
                            AND consumer_version = ?11)",
-                    vals![
-                        id,
-                        network_policy_id,
-                        revision.boundary_revision,
-                        revision.ingress_kind,
-                        revision.listener_configuration,
-                        revision.tls_configuration,
-                        revision.probe_configuration,
-                        content_digest,
-                        actor,
-                        now,
-                        boundary_consumer_version
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO endpoint_route_scopes
+                vals![
+                    id,
+                    network_policy_id,
+                    revision.boundary_revision,
+                    revision.ingress_kind,
+                    revision.listener_configuration,
+                    revision.tls_configuration,
+                    revision.probe_configuration,
+                    content_digest,
+                    actor,
+                    now,
+                    boundary_consumer_version
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO endpoint_route_scopes
                      (endpoint_id, endpoint_generation, consumer_scope_key, grant_generation,
                       grant_kind, state, granted_by, granted_at, resource_version)
                      SELECT ?1, 1, ?2, 1, 'owner', 'active', ?3, ?4, 1
                      WHERE EXISTS (SELECT 1 FROM endpoint_revisions
                        WHERE endpoint_id = ?1 AND generation = 1)",
-                    vals![id, owner_scope_key, actor, now],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO consumer_scope_grant_events
+                vals![id, owner_scope_key, actor, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO consumer_scope_grant_events
                      (event_id, resource_kind, resource_stable_id,
                       resource_generation_key, consumer_scope_key, grant_generation,
                       transition, previous_state, resulting_state, actor_id,
@@ -4608,19 +5027,19 @@ impl Database {
                          WHERE endpoint_id = ?2 AND endpoint_generation = 1
                            AND consumer_scope_key = ?3 AND grant_generation = 1
                            AND state = 'active')",
-                    vals![grant_event_id, id, owner_scope_key, actor, now, request_id],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO endpoint_observations (endpoint_id, boundary_id,
+                vals![grant_event_id, id, owner_scope_key, actor, now, request_id],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO endpoint_observations (endpoint_id, boundary_id,
                      state, listener_observed, tls_observed, observed_at)
                      SELECT ?1, ?2, 'unknown', 0, 0, ?3 WHERE EXISTS (
                        SELECT 1 FROM endpoint_revisions WHERE endpoint_id = ?1 AND generation = 1)",
-                    vals![id, network_policy_id, now],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO network_policy_serving_pins
+                vals![id, network_policy_id, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO network_policy_serving_pins
                      (pin_id, boundary_id, revision, consumer_scope_key, grant_generation,
                       grant_state, usage_kind, target_kind, target_stable_id,
                       target_generation_key, target_configuration_digest, acquired_by,
@@ -4634,51 +5053,51 @@ impl Database {
                            AND consumer_version = ?9)
                        AND EXISTS (SELECT 1 FROM endpoint_revisions
                          WHERE endpoint_id = ?5 AND generation = 1)",
-                    vals![
-                        boundary_pin_id,
-                        network_policy_id,
-                        revision.boundary_revision,
-                        owner_scope_key,
-                        id,
-                        content_digest,
-                        actor,
-                        now,
-                        boundary_consumer_version
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE network_policy_revision_lifecycle
+                vals![
+                    boundary_pin_id,
+                    network_policy_id,
+                    revision.boundary_revision,
+                    owner_scope_key,
+                    id,
+                    content_digest,
+                    actor,
+                    now,
+                    boundary_consumer_version
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE network_policy_revision_lifecycle
                      SET consumer_version = consumer_version + 1
                      WHERE boundary_id = ?1 AND revision = ?2 AND state = 'active'
                        AND consumer_version = ?3 AND EXISTS (
                          SELECT 1 FROM network_policy_serving_pins
                          WHERE pin_id = ?4 AND boundary_id = ?1 AND revision = ?2)",
-                    vals![
-                        network_policy_id,
-                        revision.boundary_revision,
-                        boundary_consumer_version,
-                        boundary_pin_id
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE endpoints SET desired_generation = 1
+                vals![
+                    network_policy_id,
+                    revision.boundary_revision,
+                    boundary_consumer_version,
+                    boundary_pin_id
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE endpoints SET desired_generation = 1
                      WHERE id = ?1 AND EXISTS (SELECT 1 FROM endpoint_revisions
                        WHERE endpoint_id = ?1 AND generation = 1)
                        AND EXISTS (SELECT 1 FROM network_policy_revision_lifecycle
                          WHERE boundary_id = ?2 AND revision = ?3
                            AND consumer_version = ?4)",
-                    vals![
-                        id,
-                        network_policy_id,
-                        revision.boundary_revision,
-                        boundary_consumer_version + 1
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO endpoint_scope_grant_pins
+                vals![
+                    id,
+                    network_policy_id,
+                    revision.boundary_revision,
+                    boundary_consumer_version + 1
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO endpoint_scope_grant_pins
                      (pin_id, endpoint_id, endpoint_generation, consumer_scope_key,
                       grant_generation, grant_state, target_kind, target_stable_id,
                       target_generation_key, target_configuration_digest, resource_version)
@@ -4688,24 +5107,24 @@ impl Database {
                        AND consumer_scope_key = ?3 AND state = 'active'
                        AND EXISTS (SELECT 1 FROM endpoints
                          WHERE id = ?2 AND desired_generation = 1)",
-                    vals![endpoint_pin_id, id, owner_scope_key, content_digest],
-                )
-                .expecting(1),
-                Database::topology_event_statement(&crate::db::NewTopologyEvent {
-                    event_id: &topology_event_id,
-                    event_name: "topology.endpoint.created",
-                    owner_scope_key,
-                    resource_kind: "endpoint",
-                    resource_stable_id: id,
-                    resource_generation_key: 1,
-                    actor_kind: "key",
-                    actor_id: None,
-                    actor_label: actor,
-                    payload_json: &topology_event_payload,
-                    occurred_at: now,
-                }),
-            ])
-            .await?;
+                vals![endpoint_pin_id, id, owner_scope_key, content_digest],
+            )
+            .expecting(1),
+            Database::topology_event_statement(&crate::db::NewTopologyEvent {
+                event_id: &topology_event_id,
+                event_name: "topology.endpoint.created",
+                owner_scope_key,
+                resource_kind: "endpoint",
+                resource_stable_id: id,
+                resource_generation_key: 1,
+                actor_kind: "key",
+                actor_id: None,
+                actor_label: actor,
+                payload_json: &topology_event_payload,
+                occurred_at: now,
+            }),
+        ]);
+        self.backend.checked_batch(&statements).await?;
         let endpoint = self
             .endpoint(id)
             .await?
@@ -4897,6 +5316,63 @@ impl Database {
         actor: &str,
         request_id: &str,
         expected_version: i64,
+    ) -> Result<EndpointRevisionRecord> {
+        self.stage_endpoint_generation_inner(
+            endpoint_id,
+            spec,
+            owner_grant,
+            carry_forward_grants,
+            actor,
+            request_id,
+            expected_version,
+            None,
+        )
+        .await
+    }
+
+    /// Stages a new immutable endpoint generation and atomically commits its
+    /// reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::stage_endpoint_generation`], plus
+    /// control-plan commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stage_endpoint_generation_with_plan(
+        &self,
+        endpoint_id: &str,
+        spec: &EndpointRevisionSpec,
+        owner_grant: &EndpointGrantCarryForward,
+        carry_forward_grants: &[EndpointGrantCarryForward],
+        actor: &str,
+        request_id: &str,
+        expected_version: i64,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<EndpointRevisionRecord> {
+        self.stage_endpoint_generation_inner(
+            endpoint_id,
+            spec,
+            owner_grant,
+            carry_forward_grants,
+            actor,
+            request_id,
+            expected_version,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_endpoint_generation_inner(
+        &self,
+        endpoint_id: &str,
+        spec: &EndpointRevisionSpec,
+        owner_grant: &EndpointGrantCarryForward,
+        carry_forward_grants: &[EndpointGrantCarryForward],
+        actor: &str,
+        request_id: &str,
+        expected_version: i64,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
     ) -> Result<EndpointRevisionRecord> {
         validate_endpoint_revision_spec(spec)?;
         let endpoint = self
@@ -5095,6 +5571,9 @@ impl Database {
                 occurred_at: now,
             },
         ));
+        if let Some(commit) = plan_commit {
+            statements.insert(0, Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         self.backend.checked_batch(&statements).await?;
         self.endpoint_revision(endpoint_id, next)
             .await?
@@ -5388,6 +5867,53 @@ impl Database {
         actor_id: Option<i64>,
         actor_label: &str,
     ) -> Result<()> {
+        self.delete_endpoint_inner(
+            endpoint_id,
+            expected_version,
+            actor_kind,
+            actor_id,
+            actor_label,
+            None,
+        )
+        .await
+    }
+
+    /// Deletes an unreferenced endpoint under CAS and atomically commits its
+    /// reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::delete_endpoint`], plus control-plan
+    /// commit failures.
+    pub async fn delete_endpoint_with_plan(
+        &self,
+        endpoint_id: &str,
+        expected_version: i64,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        self.delete_endpoint_inner(
+            endpoint_id,
+            expected_version,
+            actor_kind,
+            actor_id,
+            actor_label,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn delete_endpoint_inner(
+        &self,
+        endpoint_id: &str,
+        expected_version: i64,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
+    ) -> Result<()> {
         let endpoint = self
             .endpoint(endpoint_id)
             .await?
@@ -5417,10 +5943,13 @@ impl Database {
             "resource_generation": generation,
             "resource_version": expected_version,
         }))?;
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    "DELETE FROM endpoint_scope_grant_pins
+        let mut statements = Vec::with_capacity(9);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            Statement::new(
+                "DELETE FROM endpoint_scope_grant_pins
                  WHERE endpoint_id = ?1 AND endpoint_generation = ?3
                    AND target_kind = 'listener' AND target_stable_id = ?1
                    AND target_generation_key = ?3
@@ -5429,16 +5958,16 @@ impl Database {
                      WHERE id = ?1 AND resource_version = ?2)
                    AND NOT EXISTS (SELECT 1 FROM endpoint_scope_grant_pins
                      WHERE endpoint_id = ?1 AND target_kind <> 'listener')",
-                    vals![
-                        endpoint_id,
-                        expected_version,
-                        generation,
-                        revision.content_digest
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "DELETE FROM network_policy_serving_pins
+                vals![
+                    endpoint_id,
+                    expected_version,
+                    generation,
+                    revision.content_digest
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "DELETE FROM network_policy_serving_pins
                  WHERE boundary_id = ?3 AND revision = ?4
                    AND usage_kind = 'endpoint_listener' AND target_kind = 'endpoint'
                    AND target_stable_id = ?1 AND target_generation_key = ?5
@@ -5449,19 +5978,19 @@ impl Database {
                      WHERE boundary_id = ?3 AND revision = ?4 AND consumer_version = ?7)
                    AND NOT EXISTS (SELECT 1 FROM endpoint_scope_grant_pins
                      WHERE endpoint_id = ?1)",
-                    vals![
-                        endpoint_id,
-                        expected_version,
-                        endpoint.network_policy_id,
-                        revision.boundary_revision,
-                        generation,
-                        revision.content_digest,
-                        consumer_version
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE network_policy_revision_lifecycle
+                vals![
+                    endpoint_id,
+                    expected_version,
+                    endpoint.network_policy_id,
+                    revision.boundary_revision,
+                    generation,
+                    revision.content_digest,
+                    consumer_version
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE network_policy_revision_lifecycle
                      SET consumer_version = consumer_version + 1
                      WHERE boundary_id = ?1 AND revision = ?2
                        AND state IN ('active', 'retiring') AND consumer_version = ?3
@@ -5471,17 +6000,17 @@ impl Database {
                            AND target_kind = 'endpoint' AND target_stable_id = ?4)
                        AND EXISTS (SELECT 1 FROM endpoints
                          WHERE id = ?4 AND resource_version = ?5)",
-                    vals![
-                        endpoint.network_policy_id,
-                        revision.boundary_revision,
-                        consumer_version,
-                        endpoint_id,
-                        expected_version
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "DELETE FROM endpoints WHERE id = ?1 AND resource_version = ?2
+                vals![
+                    endpoint.network_policy_id,
+                    revision.boundary_revision,
+                    consumer_version,
+                    endpoint_id,
+                    expected_version
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "DELETE FROM endpoints WHERE id = ?1 AND resource_version = ?2
                    AND NOT EXISTS (SELECT 1 FROM endpoint_scope_grant_pins
                      WHERE endpoint_id = ?1)
                    AND EXISTS (SELECT 1 FROM network_policy_revision_lifecycle
@@ -5494,30 +6023,30 @@ impl Database {
                        OR EXISTS (SELECT 1 FROM operation_secondary_targets t
                          WHERE t.operation_id = o.operation_id
                            AND t.target_kind = 'endpoint' AND t.stable_id = ?1)))",
-                    vals![
-                        endpoint_id,
-                        expected_version,
-                        endpoint.network_policy_id,
-                        revision.boundary_revision,
-                        consumer_version + 1
-                    ],
-                )
-                .expecting(1),
-                Database::topology_event_statement(&crate::db::NewTopologyEvent {
-                    event_id: &topology_event_id,
-                    event_name: "topology.endpoint.deleted",
-                    owner_scope_key: &endpoint.owner_scope_key,
-                    resource_kind: "endpoint",
-                    resource_stable_id: endpoint_id,
-                    resource_generation_key: generation,
-                    actor_kind,
-                    actor_id,
-                    actor_label,
-                    payload_json: &topology_event_payload,
-                    occurred_at: now,
-                }),
-            ])
-            .await?;
+                vals![
+                    endpoint_id,
+                    expected_version,
+                    endpoint.network_policy_id,
+                    revision.boundary_revision,
+                    consumer_version + 1
+                ],
+            )
+            .expecting(1),
+            Database::topology_event_statement(&crate::db::NewTopologyEvent {
+                event_id: &topology_event_id,
+                event_name: "topology.endpoint.deleted",
+                owner_scope_key: &endpoint.owner_scope_key,
+                resource_kind: "endpoint",
+                resource_stable_id: endpoint_id,
+                resource_generation_key: generation,
+                actor_kind,
+                actor_id,
+                actor_label,
+                payload_json: &topology_event_payload,
+                occurred_at: now,
+            }),
+        ]);
+        self.backend.checked_batch(&statements).await?;
         if self.endpoint(endpoint_id).await?.is_some() {
             bail!("endpoint is stale or still referenced");
         }

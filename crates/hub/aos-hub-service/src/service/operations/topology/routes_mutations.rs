@@ -129,40 +129,27 @@ impl RpcService {
             .await?;
         let surface = Self::route_surface_from_plan(&input.surface)?;
         let owner_scope_key = self.route_surface_owner_scope(surface).await?;
-        // Authorize before reserving the plan so a denied retry cannot strand it.
         self.require_delivery_scope(auth, &owner_scope_key, Permission::RouteManage)
             .await?;
-        if let Err(error) = self
-            .begin_control_plan_apply(
-                auth,
-                &req.plan_id,
-                "set_route_advertisement",
-                &req.idempotency_key,
-                Some(&req.confirmation_hash),
-            )
-            .await
-        {
-            if let Some(response) = self
-                .replayed_control_result(
-                    auth,
-                    &req.plan_id,
-                    "set_route_advertisement",
-                    Some(&req.confirmation_hash),
-                    &req.idempotency_key,
-                )
-                .await?
-            {
-                return Ok(response);
-            }
-            return Err(error);
-        }
+        let claims = self.require_claims(auth)?;
+        let pending_commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            clock::now_unix_secs(),
+            &owner_scope_key,
+            Permission::RouteManage,
+        )?;
         let record = self
             .db
-            .set_route_advertisement(
+            .set_route_advertisement_with_plan(
                 surface,
                 &input.request.audience,
                 &input.request.route_id,
                 input.baseline_resource_version,
+                &pending_commit,
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
@@ -174,7 +161,7 @@ impl RpcService {
                 resource_version: record.resource_version.to_string(),
             }),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
