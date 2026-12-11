@@ -16,10 +16,12 @@ use sha2::{Digest, Sha256};
 use sqlx::{Connection as _, MySqlConnection, MySqlPool, Row as _};
 
 use crate::backend::schema_lineage::MAX_SCHEMA_IDENTITY_BYTES;
+use crate::backend::schema_lineage::MINIMUM_SERVING_GENERATION_CONFIG_KEY;
 use crate::backend::schema_lineage::RESET_REQUIRED;
 use crate::backend::schema_lineage::SchemaAdmission;
 use crate::backend::schema_lineage::ServingVersionWindow;
-use crate::backend::schema_lineage::admit_serving_window;
+use crate::backend::schema_lineage::admit_serving_window_with_floor;
+use crate::backend::schema_lineage::parse_minimum_serving_generation;
 use crate::db::MIGRATIONS;
 use crate::db::SCHEMA_IDENTITY;
 use crate::db::SCHEMA_VERSION_DDL;
@@ -165,13 +167,13 @@ async fn migrate_held(
         MysqlInspection::FreshEmpty => {
             bootstrap_fresh_mysql_tracking(connection).await?;
             run_mysql_scripts(connection, 0, window.target_version, true, false).await?;
-            finalize_fresh_mysql_identity(connection).await?;
+            finalize_fresh_mysql_identity(connection, window.min_serving_version).await?;
         }
         MysqlInspection::PartialInitResume { applied } => {
             if applied < window.target_version {
                 run_mysql_scripts(connection, applied, window.target_version, true, true).await?;
             }
-            finalize_fresh_mysql_identity(connection).await?;
+            finalize_fresh_mysql_identity(connection, window.min_serving_version).await?;
         }
         MysqlInspection::Serving(admission) => {
             if admission.needs_migration(window.target_version) {
@@ -183,7 +185,7 @@ async fn migrate_held(
                     false,
                 )
                 .await?;
-                update_serving_mysql_identity(connection).await?;
+                update_serving_mysql_identity(connection, window.min_serving_version).await?;
             }
         }
     }
@@ -260,7 +262,10 @@ async fn run_mysql_scripts(
     Ok(())
 }
 
-async fn finalize_fresh_mysql_identity(connection: &mut MySqlConnection) -> Result<()> {
+async fn finalize_fresh_mysql_identity(
+    connection: &mut MySqlConnection,
+    min_serving_version: usize,
+) -> Result<()> {
     let mut transaction = connection.begin().await?;
     let stamped = sqlx::query("UPDATE hub_schema_identity SET identity=? WHERE identity=?")
         .bind(SCHEMA_IDENTITY)
@@ -271,11 +276,19 @@ async fn finalize_fresh_mysql_identity(connection: &mut MySqlConnection) -> Resu
         stamped.rows_affected() == 1,
         "fresh MySQL serving identity did not settle"
     );
+    sqlx::query("INSERT IGNORE INTO instance_config(config_key, value) VALUES (?, ?)")
+        .bind(MINIMUM_SERVING_GENERATION_CONFIG_KEY)
+        .bind(min_serving_version.to_string())
+        .execute(&mut *transaction)
+        .await?;
     transaction.commit().await?;
     Ok(())
 }
 
-async fn update_serving_mysql_identity(connection: &mut MySqlConnection) -> Result<()> {
+async fn update_serving_mysql_identity(
+    connection: &mut MySqlConnection,
+    min_serving_version: usize,
+) -> Result<()> {
     let mut transaction = connection.begin().await?;
     let stamped = sqlx::query("UPDATE hub_schema_identity SET identity=?")
         .bind(SCHEMA_IDENTITY)
@@ -285,6 +298,11 @@ async fn update_serving_mysql_identity(connection: &mut MySqlConnection) -> Resu
         stamped.rows_affected() == 1,
         "forward MySQL serving identity did not settle"
     );
+    sqlx::query("INSERT IGNORE INTO instance_config(config_key, value) VALUES (?, ?)")
+        .bind(MINIMUM_SERVING_GENERATION_CONFIG_KEY)
+        .bind(min_serving_version.to_string())
+        .execute(&mut *transaction)
+        .await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -414,7 +432,31 @@ async fn inspect(
         .into_iter()
         .map(|row| Ok((row.try_get::<i64, _>(0)?, row.try_get::<i64, _>(1)?)))
         .collect::<Result<Vec<(i64, i64)>>>()?;
-    classify_mysql_state(&versions, &keyed_pairs, &identities, window)
+    let has_instance_config: i64 = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE' AND table_name='instance_config')",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    let mut min_serving_generation = None;
+    if has_instance_config == 1
+        && let Some(raw) = sqlx::query_scalar::<_, String>(
+            "SELECT value FROM instance_config WHERE config_key = ?",
+        )
+        .bind(MINIMUM_SERVING_GENERATION_CONFIG_KEY)
+        .fetch_optional(&mut *connection)
+        .await?
+    {
+        min_serving_generation = Some(
+            parse_minimum_serving_generation(&raw).map_err(|_| anyhow::anyhow!(RESET_REQUIRED))?,
+        );
+    }
+    classify_mysql_state_with_floor(
+        &versions,
+        &keyed_pairs,
+        &identities,
+        min_serving_generation,
+        window,
+    )
 }
 
 /// Classifies an interrupted [`bootstrap_fresh_mysql_tracking`] run as
@@ -444,10 +486,21 @@ fn classify_interrupted_fresh_bootstrap(
     }
 }
 
+#[cfg(test)]
 fn classify_mysql_state(
     versions: &[i64],
     keyed_versions: &[(i64, i64)],
     identities: &[String],
+    window: ServingVersionWindow,
+) -> Result<MysqlInspection> {
+    classify_mysql_state_with_floor(versions, keyed_versions, identities, None, window)
+}
+
+fn classify_mysql_state_with_floor(
+    versions: &[i64],
+    keyed_versions: &[(i64, i64)],
+    identities: &[String],
+    minimum_serving_generation: Option<usize>,
     window: ServingVersionWindow,
 ) -> Result<MysqlInspection> {
     ensure!(
@@ -459,8 +512,12 @@ fn classify_mysql_state(
         ensure!(applied <= window.target_version, "{RESET_REQUIRED}");
         return Ok(MysqlInspection::PartialInitResume { applied });
     }
-    Ok(MysqlInspection::Serving(admit_serving_window(
-        false, versions, identities, window,
+    Ok(MysqlInspection::Serving(admit_serving_window_with_floor(
+        false,
+        versions,
+        identities,
+        minimum_serving_generation,
+        window,
     )?))
 }
 

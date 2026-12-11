@@ -4,10 +4,12 @@ use anyhow::{Context, Result, ensure};
 use sqlx::{PgConnection, PgPool};
 
 use crate::backend::schema_lineage::MAX_SCHEMA_IDENTITY_BYTES;
+use crate::backend::schema_lineage::MINIMUM_SERVING_GENERATION_CONFIG_KEY;
 use crate::backend::schema_lineage::RESET_REQUIRED;
 use crate::backend::schema_lineage::SchemaAdmission;
 use crate::backend::schema_lineage::ServingVersionWindow;
-use crate::backend::schema_lineage::admit_serving_window;
+use crate::backend::schema_lineage::admit_serving_window_with_floor;
+use crate::backend::schema_lineage::parse_minimum_serving_generation;
 use crate::db::HISTORICAL_SCHEMA_IDENTITY;
 use crate::db::MIGRATIONS;
 use crate::db::SCHEMA_IDENTITY;
@@ -133,6 +135,14 @@ pub(super) async fn migrate_with_window(pool: &PgPool, window: ServingVersionWin
                 "forward PostgreSQL schema version did not settle"
             );
         }
+        sqlx::query(
+            "INSERT INTO instance_config(config_key, value) VALUES ($1, $2)
+             ON CONFLICT(config_key) DO NOTHING",
+        )
+        .bind(MINIMUM_SERVING_GENERATION_CONFIG_KEY)
+        .bind(window.min_serving_version.to_string())
+        .execute(&mut *transaction)
+        .await?;
     }
     let current = inspect(&mut transaction, window).await?;
     ensure!(
@@ -152,7 +162,7 @@ async fn inspect(
     let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() UNION ALL SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=current_schema() UNION ALL SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=current_schema())")
         .fetch_one(&mut *connection).await?;
     if empty {
-        return admit_serving_window(true, &[], &[], window);
+        return admit_serving_window_with_floor(true, &[], &[], None, window);
     }
     let tables: Vec<String> = sqlx::query_scalar("SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relkind='r' AND c.relname IN ('schema_version','hub_schema_identity') ORDER BY c.relname LIMIT 3")
         .fetch_all(&mut *connection).await?;
@@ -175,5 +185,29 @@ async fn inspect(
     let versions: Vec<i64> = sqlx::query_scalar("SELECT version FROM schema_version LIMIT 2")
         .fetch_all(&mut *connection)
         .await?;
-    admit_serving_window(false, &versions, &identities, window)
+    let has_instance_config: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relkind='r' AND c.relname='instance_config')",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    let mut min_serving_generation = None;
+    if has_instance_config
+        && let Some(raw) = sqlx::query_scalar::<_, String>(
+            "SELECT value FROM instance_config WHERE config_key = $1",
+        )
+        .bind(MINIMUM_SERVING_GENERATION_CONFIG_KEY)
+        .fetch_optional(&mut *connection)
+        .await?
+    {
+        min_serving_generation = Some(
+            parse_minimum_serving_generation(&raw).map_err(|_| anyhow::anyhow!(RESET_REQUIRED))?,
+        );
+    }
+    admit_serving_window_with_floor(
+        false,
+        &versions,
+        &identities,
+        min_serving_generation,
+        window,
+    )
 }

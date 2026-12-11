@@ -32,6 +32,28 @@ pub const RESET_REQUIRED: &str = "This nonempty Hub schema cannot serve under th
 /// `MIGRATIONS.len()` during rolling upgrades against an ahead-migrated DB.
 pub const MAX_COMPATIBLE_SCHEMA_VERSION_ENV: &str = "HUB_MAX_COMPATIBLE_SCHEMA_VERSION";
 
+/// `instance_config` key persisting the database's monotonic minimum serving
+/// generation (`LIFE-1`, `LIFE-2`).
+pub const MINIMUM_SERVING_GENERATION_CONFIG_KEY: &str = "minimum_serving_generation";
+
+/// Parses a persisted `minimum_serving_generation` string (`>= 1`, canonical
+/// decimal without leading zeros).
+///
+/// # Errors
+///
+/// Returns an error if `raw` is empty, has leading zeros, is non-numeric, or
+/// parses to `0`.
+pub fn parse_minimum_serving_generation(raw: &str) -> Result<usize> {
+    let value = raw
+        .parse::<usize>()
+        .map_err(|_| anyhow::anyhow!("invalid {MINIMUM_SERVING_GENERATION_CONFIG_KEY} '{raw}'"))?;
+    ensure!(
+        value >= 1 && value.to_string() == raw,
+        "invalid {MINIMUM_SERVING_GENERATION_CONFIG_KEY} '{raw}'"
+    );
+    Ok(value)
+}
+
 /// Bounds the schema versions admitted within [`SCHEMA_LINEAGE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServingVersionWindow {
@@ -115,6 +137,28 @@ impl ServingVersionWindow {
     #[must_use]
     pub const fn admits_settled(&self, applied: usize) -> bool {
         applied >= self.target_version && applied <= self.max_compatible_version
+    }
+
+    /// Returns whether an applied schema version and optional persisted
+    /// `minimum_serving_generation` floor are settled for serving under this
+    /// binary's window (`LIFE-1`, `LIFE-2`).
+    ///
+    /// A binary is admitted only when its compiled `target_version` meets the
+    /// database's `minimum_serving_generation` floor (and the floor itself does
+    /// not exceed `applied`).
+    #[must_use]
+    pub const fn admits_settled_with_floor(
+        &self,
+        applied: usize,
+        minimum_serving_generation: Option<usize>,
+    ) -> bool {
+        if !self.admits_settled(applied) {
+            return false;
+        }
+        match minimum_serving_generation {
+            Some(floor) => floor >= 1 && floor <= applied && self.target_version >= floor,
+            None => true,
+        }
     }
 
     /// Constructs an explicit serving version window for rolling upgrades or
@@ -245,6 +289,24 @@ pub fn admit_serving_window(
     identity: &[String],
     window: ServingVersionWindow,
 ) -> Result<SchemaAdmission> {
+    admit_serving_window_with_floor(empty, version, identity, None, window)
+}
+
+/// Admits empty initialization, forward upgrade, or rolling-upgrade serving
+/// within an explicit [`ServingVersionWindow`] while also validating any
+/// persisted `minimum_serving_generation` floor (`LIFE-1`, `LIFE-2`).
+///
+/// # Errors
+/// Returns explicit reset/import guidance for unknown/foreign lineages,
+/// malformed markers, versions outside `[min_serving_version, max_compatible_version]`,
+/// or binaries whose `target_version` falls below `minimum_serving_generation`.
+pub fn admit_serving_window_with_floor(
+    empty: bool,
+    version: &[i64],
+    identity: &[String],
+    minimum_serving_generation: Option<usize>,
+    window: ServingVersionWindow,
+) -> Result<SchemaAdmission> {
     ensure!(
         window.min_serving_version >= 1
             && window.min_serving_version <= window.target_version
@@ -253,7 +315,7 @@ pub fn admit_serving_window(
     );
     if empty {
         ensure!(
-            version.is_empty() && identity.is_empty(),
+            version.is_empty() && identity.is_empty() && minimum_serving_generation.is_none(),
             "{RESET_REQUIRED}"
         );
         return Ok(SchemaAdmission { applied: 0 });
@@ -269,6 +331,12 @@ pub fn admit_serving_window(
         (window.min_serving_version..=window.max_compatible_version).contains(&current),
         "{RESET_REQUIRED}"
     );
+    if let Some(floor) = minimum_serving_generation {
+        ensure!(
+            floor >= 1 && floor <= current && window.target_version >= floor,
+            "{RESET_REQUIRED}"
+        );
+    }
     Ok(SchemaAdmission { applied: current })
 }
 
@@ -308,6 +376,33 @@ pub fn admit_sqlite_window(
     identity: &[String],
     window: ServingVersionWindow,
 ) -> Result<SchemaAdmission> {
+    admit_sqlite_window_with_floor(
+        objects,
+        ledger,
+        version,
+        singleton_id,
+        identity,
+        None,
+        window,
+    )
+}
+
+/// Applies the reset-only admission rule to bounded SQLite metadata within an
+/// explicit [`ServingVersionWindow`] and optional persisted
+/// `minimum_serving_generation` floor (`LIFE-1`, `LIFE-2`).
+///
+/// # Errors
+/// Returns reset/import guidance for metadata overflow, invalid singletons,
+/// schema versions outside `window`, or binaries below `minimum_serving_generation`.
+pub fn admit_sqlite_window_with_floor(
+    objects: &[SqliteSchemaObject],
+    ledger: SqliteMigrationLedger,
+    version: &[i64],
+    singleton_id: &[i64],
+    identity: &[String],
+    minimum_serving_generation: Option<usize>,
+    window: ServingVersionWindow,
+) -> Result<SchemaAdmission> {
     ensure!(objects.len() <= MAX_SCHEMA_OBJECTS, "{RESET_REQUIRED}");
     let mut total = 0usize;
     for object in objects {
@@ -337,7 +432,13 @@ pub fn admit_sqlite_window(
             "{RESET_REQUIRED}"
         ),
     }
-    admit_serving_window(objects.is_empty(), version, identity, window)
+    admit_serving_window_with_floor(
+        objects.is_empty(),
+        version,
+        identity,
+        minimum_serving_generation,
+        window,
+    )
 }
 
 #[cfg(test)]
@@ -470,5 +571,64 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn minimum_serving_generation_admits_within_window_and_excludes_older_binaries() {
+        let target = MIGRATIONS.len();
+        let rolling = ServingVersionWindow::new(8, target, target + 2).unwrap();
+
+        // Older binary (target) serves an expanded schema (target + 1) when
+        // minimum_serving_generation <= target.
+        let admitted = admit_serving_window_with_floor(
+            false,
+            &[i64::try_from(target + 1).unwrap()],
+            &[SCHEMA_LINEAGE.into()],
+            Some(target),
+            rolling,
+        )
+        .unwrap();
+        assert_eq!(admitted.applied, target + 1);
+        assert!(rolling.admits_settled_with_floor(target + 1, Some(target)));
+
+        // Contracting migration raises minimum_serving_generation past target ->
+        // older binary is excluded fail-closed.
+        assert!(
+            admit_serving_window_with_floor(
+                false,
+                &[i64::try_from(target + 1).unwrap()],
+                &[SCHEMA_LINEAGE.into()],
+                Some(target + 1),
+                rolling,
+            )
+            .is_err()
+        );
+        assert!(!rolling.admits_settled_with_floor(target + 1, Some(target + 1)));
+
+        // Invalid or out-of-range floors fail closed.
+        assert!(
+            admit_serving_window_with_floor(
+                false,
+                &[i64::try_from(target).unwrap()],
+                &[SCHEMA_LINEAGE.into()],
+                Some(0),
+                rolling,
+            )
+            .is_err()
+        );
+        assert!(
+            admit_serving_window_with_floor(
+                false,
+                &[i64::try_from(target).unwrap()],
+                &[SCHEMA_LINEAGE.into()],
+                Some(target + 1),
+                rolling,
+            )
+            .is_err()
+        );
+        assert_eq!(parse_minimum_serving_generation("8").unwrap(), 8);
+        assert!(parse_minimum_serving_generation("0").is_err());
+        assert!(parse_minimum_serving_generation("08").is_err());
+        assert!(parse_minimum_serving_generation("abc").is_err());
     }
 }

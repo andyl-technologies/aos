@@ -1934,6 +1934,22 @@ pub(crate) async fn proxy_origin(
         .map(|(_, authority)| authority)
         .ok_or_else(|| worker::Error::RustError("public authority is missing".into()))?;
     let deployment_id = env.var("HUB_DEPLOYMENT_ID")?.to_string();
+    let deployment_incarnation = match env.var("HUB_DEPLOYMENT_INCARNATION") {
+        Ok(raw) => {
+            let trimmed = raw.to_string();
+            let trimmed = trimmed.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.parse::<u64>().map_err(|_| {
+                    worker::Error::RustError(
+                        "HUB_DEPLOYMENT_INCARNATION must be a non-negative integer".into(),
+                    )
+                })?)
+            }
+        }
+        Err(_) => None,
+    };
     let primary_ingress = env.secret("HUB_HYBRID_INGRESS_KEY")?.to_string();
     let previous_ingress = env
         .secret("HUB_HYBRID_INGRESS_PREVIOUS_KEY")
@@ -1949,6 +1965,7 @@ pub(crate) async fn proxy_origin(
     let assertion = HybridIngressAssertion {
         version: 1,
         deployment_id,
+        deployment_incarnation,
         issued_at: now,
         expires_at: now.saturating_add(30),
         request_id: uuid::Uuid::new_v4().to_string(),

@@ -9,7 +9,7 @@
 
 pub mod query;
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{HybridIngressAssertion, HybridLiveDeliveryTarget};
@@ -137,6 +137,7 @@ mod tests {
             request: HybridIngressAssertion {
                 version: 1,
                 deployment_id: "deployment-1".into(),
+                deployment_incarnation: None,
                 issued_at: 100,
                 expires_at: 130,
                 request_id: "candidate-live-1".into(),
@@ -168,14 +169,16 @@ mod tests {
         );
         let mut changed = request.clone();
         changed.request.request_id.push('x');
-        assert!(verify_mirror_live_candidate(
-            &key,
-            &signature,
-            &serde_json::to_vec(&changed).unwrap(),
-            "deployment-1",
-            101
-        )
-        .is_err());
+        assert!(
+            verify_mirror_live_candidate(
+                &key,
+                &signature,
+                &serde_json::to_vec(&changed).unwrap(),
+                "deployment-1",
+                101
+            )
+            .is_err()
+        );
     }
 
     #[test]

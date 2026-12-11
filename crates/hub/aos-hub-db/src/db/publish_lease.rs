@@ -44,6 +44,7 @@ impl Database {
         if registry_id <= 0 || now < 0 {
             bail!("invalid publication lease registry or time");
         }
+        self.require_not_restore_quarantined().await?;
         validate_key_bytes(token_id, "publication lease token", 128)?;
         let deadline = now
             .checked_add(LEASE_TTL_SECS)
@@ -53,7 +54,13 @@ impl Database {
             .backend
             .checked_batch(&[
                 Statement::new(
-                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    "UPDATE registries SET updated_at = updated_at
+                      WHERE id = ?1
+                        AND NOT EXISTS (
+                          SELECT 1 FROM instance_config
+                           WHERE config_key = 'restore_reconciliation_pending'
+                             AND value IN ('1', 'true', 'on')
+                        )",
                     vals![registry_id],
                 )
                 .expecting(1),

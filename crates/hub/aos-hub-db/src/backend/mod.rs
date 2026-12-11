@@ -468,6 +468,16 @@ pub trait Backend: BackendBounds {
         self.batch(stmts).await
     }
 
+    /// Flushes dialect-local write-ahead logs and deterministically closes
+    /// pooled connections before file-level publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if checkpointing or switching journal mode fails.
+    async fn close_and_checkpoint(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Runs an atomic batch and rolls it back when an affected-row assertion fails.
     ///
     /// # Errors

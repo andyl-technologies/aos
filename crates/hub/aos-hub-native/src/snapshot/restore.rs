@@ -17,7 +17,9 @@ use aos_hub_db::backend::sqlite_snapshot::{
     CompiledSqliteSnapshotCatalogue, CompiledSqliteSnapshotDisposition as Disposition,
     CompiledSqliteSnapshotObjectKind as ObjectKind,
 };
-use aos_hub_db::db::{MIGRATIONS, MIN_SERVING_SCHEMA_VERSION, SCHEMA_IDENTITY};
+use aos_hub_db::db::{
+    MIGRATIONS, MIN_SERVING_SCHEMA_VERSION, RestoreFencingOptions, SCHEMA_IDENTITY,
+};
 use aos_hub_db::snapshot::SnapshotSchemaManifest;
 use aos_hub_db::value::{Row, Value};
 use aos_hub_model::auth::seal::{SecretSealer, sealed_key_id};
@@ -48,6 +50,12 @@ pub struct RestoreReport {
     pub schema_identity: &'static str,
     /// Verified production migration version stamped in the target.
     pub schema_version_number: usize,
+    /// Newly minted monotonic deployment incarnation stamped on the restored
+    /// database (`LIFE-12`, `LIFE-16`, `RUN-14`).
+    pub deployment_incarnation: u64,
+    /// Whether post-restore quarantine is active until external reconciliation
+    /// completes (`LIFE-13`, `LIFE-17`).
+    pub reconciliation_pending: bool,
 }
 
 /// Imports a verified snapshot archive into a fresh SQLite database file at
@@ -73,7 +81,15 @@ pub async fn restore_sqlite(
     budget: SnapshotBudget,
 ) -> std::result::Result<RestoreReport, SnapshotError> {
     let _cancellation = CancelOnDrop(budget.clone());
-    restore_sqlite_inner(archive, destination_sqlite, credentials, budget, None).await
+    restore_sqlite_inner(
+        archive,
+        destination_sqlite,
+        credentials,
+        budget,
+        None,
+        &RestoreFencingOptions::default(),
+    )
+    .await
 }
 
 /// Imports a verified snapshot archive into a fresh SQLite database file after
@@ -103,6 +119,36 @@ pub async fn restore_sqlite_with_keyring(
         credentials,
         budget,
         Some(sealing_keyring),
+        &RestoreFencingOptions::default(),
+    )
+    .await
+}
+
+/// Imports a verified snapshot archive into a fresh SQLite database file using
+/// explicit post-restore incarnation/epoch floors and optional revocation log
+/// (`LIFE-12`, `LIFE-13`, `LIFE-14`, `LIFE-16`).
+///
+/// # Errors
+///
+/// Returns sanitized [`SnapshotError`] values if any external floor is below
+/// the restored database state, if sealing keys are missing, or on verification
+/// or I/O failure.
+pub async fn restore_sqlite_with_options(
+    archive: &Path,
+    destination_sqlite: &Path,
+    credentials: &VerifyCredentials,
+    budget: SnapshotBudget,
+    sealing_keyring: Option<&dyn SecretSealer>,
+    fencing_options: &RestoreFencingOptions,
+) -> std::result::Result<RestoreReport, SnapshotError> {
+    let _cancellation = CancelOnDrop(budget.clone());
+    restore_sqlite_inner(
+        archive,
+        destination_sqlite,
+        credentials,
+        budget,
+        sealing_keyring,
+        fencing_options,
     )
     .await
 }
@@ -182,6 +228,7 @@ async fn restore_sqlite_inner(
     credentials: &VerifyCredentials,
     budget: SnapshotBudget,
     sealing_keyring: Option<&dyn SecretSealer>,
+    fencing_options: &RestoreFencingOptions,
 ) -> std::result::Result<RestoreReport, SnapshotError> {
     budget.check()?;
 
@@ -303,29 +350,55 @@ async fn restore_sqlite_inner(
         return Err(SnapshotError::Verification);
     }
 
-    // If the verified archive came from an older generation within the
-    // canonical serving lineage, migrate the staged database forward to
-    // `MIGRATIONS.len()` before publishing it at `destination_sqlite`.
-    if restored_version < MIGRATIONS.len() || restored_identity != SCHEMA_IDENTITY {
-        budget.check()?;
-        let migrated = aos_hub_db::db::Database::open(&staged_path)
-            .await
-            .map_err(|error| {
-                tracing::error!(
-                    error = %format!("{error:#}"),
-                    from_version = restored_version,
-                    to_version = MIGRATIONS.len(),
-                    "forward migration of restored snapshot archive failed"
-                );
-                SnapshotError::Output
-            })?;
-        drop(migrated);
-    }
+    // Forward-migrate older canonical-serving archives to `MIGRATIONS.len()`
+    // and atomically apply post-restore incarnation fencing, quarantine,
+    // lease/epoch invalidation, and credential revocation flooring (`LIFE-12`,
+    // `LIFE-13`, `LIFE-14`, `LIFE-16`) BEFORE atomic publication.
+    budget.check()?;
+    let opened_staged = aos_hub_db::db::Database::open(&staged_path)
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                from_version = restored_version,
+                to_version = MIGRATIONS.len(),
+                restored_identity = %restored_identity,
+                "opening or forward-migrating restored snapshot archive failed"
+            );
+            SnapshotError::Output
+        })?;
+    let fencing_report = opened_staged
+        .apply_post_restore_fencing(fencing_options)
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                "refusing snapshot restore because post-restore fencing failed"
+            );
+            SnapshotError::Verification
+        })?;
+    opened_staged
+        .close_and_checkpoint()
+        .await
+        .map_err(|error| {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                "checkpointing staged restored SQLite database before publication failed"
+            );
+            SnapshotError::Output
+        })?;
 
     budget.check()?;
     let destination = destination_sqlite.to_path_buf();
     let staged_for_publish = staged_path.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
+        // With all pooled sqlx handles closed, fold any WAL pages into the main
+        // SQLite file and return to DELETE journal mode before hard-linking.
+        let checkpoint_conn = Connection::open(&staged_for_publish)?;
+        checkpoint_conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")?;
+        drop(checkpoint_conn);
+
         // Sync the staged SQLite file before atomic publication.
         let file = std::fs::File::open(&staged_for_publish)?;
         file.sync_all()?;
@@ -334,6 +407,11 @@ async fn restore_sqlite_inner(
         // `hard_link` fails atomically with EEXIST if `destination` already exists.
         std::fs::hard_link(&staged_for_publish, &destination)?;
         let _ = std::fs::remove_file(&staged_for_publish);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = staged_for_publish.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(sidecar));
+        }
         if let Some(parent_dir) = destination.parent().filter(|p| !p.as_os_str().is_empty())
             && let Ok(dir) = std::fs::File::open(parent_dir)
         {
@@ -367,6 +445,8 @@ async fn restore_sqlite_inner(
         omitted_rows: counts.omitted_rows,
         schema_identity: SCHEMA_IDENTITY,
         schema_version_number: MIGRATIONS.len(),
+        deployment_incarnation: fencing_report.deployment_incarnation,
+        reconciliation_pending: fencing_report.reconciliation_pending,
     })
 }
 
@@ -394,7 +474,15 @@ pub async fn restore_postgres(
     credentials: &VerifyCredentials,
     budget: SnapshotBudget,
 ) -> std::result::Result<RestoreReport, SnapshotError> {
-    restore_postgres_inner(archive, target_database_url_file, credentials, budget, None).await
+    restore_postgres_inner(
+        archive,
+        target_database_url_file,
+        credentials,
+        budget,
+        None,
+        &RestoreFencingOptions::default(),
+    )
+    .await
 }
 
 /// Imports a verified snapshot archive into a fresh empty PostgreSQL database
@@ -423,6 +511,37 @@ pub async fn restore_postgres_with_keyring(
         credentials,
         budget,
         Some(sealing_keyring),
+        &RestoreFencingOptions::default(),
+    )
+    .await
+}
+
+/// Imports a verified snapshot archive into a fresh empty PostgreSQL database
+/// using explicit post-restore fencing options (`LIFE-12`, `LIFE-13`, `LIFE-14`,
+/// `LIFE-16`).
+///
+/// # Errors
+///
+/// Returns sanitized [`SnapshotError`] values for invalid custody/limits,
+/// external floor violations, missing sealing keys, unsupported PostgreSQL
+/// version, non-empty target schema, verification failure, cancellation, or SQL
+/// error.
+#[cfg(feature = "postgres")]
+pub async fn restore_postgres_with_options(
+    archive: &Path,
+    target_database_url_file: &Path,
+    credentials: &VerifyCredentials,
+    budget: SnapshotBudget,
+    sealing_keyring: Option<&dyn SecretSealer>,
+    fencing_options: &RestoreFencingOptions,
+) -> std::result::Result<RestoreReport, SnapshotError> {
+    restore_postgres_inner(
+        archive,
+        target_database_url_file,
+        credentials,
+        budget,
+        sealing_keyring,
+        fencing_options,
     )
     .await
 }
@@ -434,6 +553,7 @@ async fn restore_postgres_inner(
     credentials: &VerifyCredentials,
     budget: SnapshotBudget,
     sealing_keyring: Option<&dyn SecretSealer>,
+    fencing_options: &RestoreFencingOptions,
 ) -> std::result::Result<RestoreReport, SnapshotError> {
     let _cancellation = CancelOnDrop(budget.clone());
     budget.check()?;
@@ -472,6 +592,7 @@ async fn restore_postgres_inner(
         credentials,
         budget.clone(),
         sealing_keyring,
+        fencing_options,
     )
     .await?;
     budget.check()?;
@@ -550,6 +671,8 @@ async fn restore_postgres_inner(
         omitted_rows: sqlite_report.omitted_rows,
         schema_identity: SCHEMA_IDENTITY,
         schema_version_number: MIGRATIONS.len(),
+        deployment_incarnation: sqlite_report.deployment_incarnation,
+        reconciliation_pending: sqlite_report.reconciliation_pending,
     })
 }
 
@@ -1197,5 +1320,122 @@ mod tests {
         .unwrap();
         assert_eq!(report.operation, "restore_sqlite");
         assert!(restored_ok.exists());
+    }
+
+    #[tokio::test]
+    async fn restore_sqlite_bumps_incarnation_quarantines_and_fences_leases_epochs_and_tokens() {
+        let f = fixture();
+        let source = f.directory.path().join("source-fenced.sqlite");
+        let archive = f.directory.path().join("archive-fenced");
+        let restored = f.directory.path().join("restored-fenced.sqlite");
+        let restored_low_floor = f.directory.path().join("restored-low-floor.sqlite");
+
+        let db = Database::open(&source).await.unwrap();
+        let org_id = db.create_org("fence-org", "Fence Org").await.unwrap();
+        let user_id = db
+            .create_user("fence@example.test", Some("Fence User"))
+            .await
+            .unwrap();
+        let org = db.org_by_id(org_id).await.unwrap().unwrap();
+        db.grant_membership("user", user_id, &org.stable_id, "owner")
+            .await
+            .unwrap();
+        let reg_id = db
+            .create_managed_registry(org_id, "", "pkgs", "public", &[], false)
+            .await
+            .unwrap();
+        // Seed active publish lease, OCI mutation epoch, and a pre-restore token.
+        assert!(
+            db.acquire_publish_lease(reg_id, "pre-restore-holder", 1_000)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        db.fixture_backend()
+            .execute(
+                "INSERT INTO oci_registry_state (registry_id, mutation_epoch, charged_bytes, charged_objects, updated_at)
+                 VALUES (?1, 3, 0, 0, 1000)",
+                &[aos_hub_db::value::Value::Int(reg_id)],
+            )
+            .await
+            .unwrap();
+        let (token_id, _secret) = db
+            .create_token(
+                aos_hub_model::domain::Principal::user(user_id),
+                &org.stable_id,
+                &[aos_hub_model::domain::Permission::Read],
+                Some("pre"),
+                None,
+            )
+            .await
+            .unwrap();
+        drop(db);
+
+        let mk_budget = || SnapshotBudget::new(Duration::from_secs(120), 64 * 1024 * 1024).unwrap();
+        workflow::capture(&source, &archive, &f.credentials, mk_budget())
+            .await
+            .unwrap();
+        let verify_creds = reader_credentials(&f);
+
+        // External epoch floor below restored OCI epoch (3) fails closed without publishing target.
+        let err = restore_sqlite_with_options(
+            &archive,
+            &restored_low_floor,
+            &verify_creds,
+            mk_budget(),
+            None,
+            &RestoreFencingOptions {
+                external_epoch_floor: Some(2),
+                restore_now: 5_000,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SnapshotError::Verification));
+        assert!(!restored_low_floor.exists());
+
+        // Verified restore bumps incarnation, enters quarantine, clears leases,
+        // advances epochs, and gates pre-restore bearer credentials.
+        let report = restore_sqlite_with_options(
+            &archive,
+            &restored,
+            &verify_creds,
+            mk_budget(),
+            None,
+            &RestoreFencingOptions {
+                external_incarnation_floor: Some(4),
+                external_epoch_floor: Some(9),
+                restore_now: 5_000,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.deployment_incarnation, 5);
+        assert!(report.reconciliation_pending);
+
+        let opened = Database::open(&restored).await.unwrap();
+        assert_eq!(opened.deployment_incarnation().await.unwrap(), 5);
+        assert!(opened.is_restore_reconciliation_pending().await.unwrap());
+        assert!(
+            opened
+                .acquire_publish_lease(reg_id, "post-holder", 5_001)
+                .await
+                .is_err()
+        );
+        assert!(opened.token_provenance(&token_id).await.unwrap().is_none());
+        let oci_epoch: i64 = opened
+            .fixture_backend()
+            .query_opt(
+                "SELECT mutation_epoch FROM oci_registry_state WHERE registry_id = ?1",
+                &[aos_hub_db::value::Value::Int(reg_id)],
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(oci_epoch, 10);
     }
 }

@@ -327,6 +327,16 @@ pub(crate) async fn run_serve(
         cli_database_url.as_deref(),
         app_state.leases.as_ref(),
     )?;
+    let startup_manifest = build_startup_mechanism_manifest(
+        hybrid,
+        cli_database_url.as_deref(),
+        app_state.leases.as_ref(),
+        true,
+    );
+    validate_startup_mechanism_manifest(
+        DeploymentTopologyMode::from_runtime(hybrid, cli_database_url.as_deref()),
+        &startup_manifest,
+    )?;
     app_state.container_rollout = aos_hub_service::container_rollout::ContainerRollout {
         pull: oci_pull_enabled,
         push: oci_push_enabled,
@@ -1593,10 +1603,240 @@ pub(crate) fn validate_publish_lease_admissibility(
     database_url: Option<&str>,
     lease: &dyn aos_hub_service::lease::PublishLease,
 ) -> Result<()> {
-    let requires_database_lease = hybrid || uses_database_publish_lease(database_url);
+    let manifest = build_startup_mechanism_manifest(hybrid, database_url, lease, true);
+    validate_startup_mechanism_manifest(
+        DeploymentTopologyMode::from_runtime(hybrid, database_url),
+        &manifest,
+    )
+}
+
+/// Deployment topology class governing startup exclusion admissibility (`RUN-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeploymentTopologyMode {
+    /// Single-process local SQLite deployment.
+    SingleProcessSqlite,
+    /// Multi-process replicated SQL deployment (PostgreSQL / MySQL / MariaDB).
+    ReplicatedSql,
+    /// Hybrid Cloudflare Worker + Native origin deployment.
+    Hybrid,
+}
+
+impl DeploymentTopologyMode {
+    #[must_use]
+    pub(crate) fn from_runtime(hybrid: bool, database_url: Option<&str>) -> Self {
+        if hybrid {
+            Self::Hybrid
+        } else if uses_database_publish_lease(database_url) {
+            Self::ReplicatedSql
+        } else {
+            Self::SingleProcessSqlite
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn requires_fenced_exclusion(self) -> bool {
+        matches!(self, Self::ReplicatedSql | Self::Hybrid)
+    }
+}
+
+/// Role of a declared runtime mechanism (`RUN-1`, `RUN-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MechanismKind {
+    /// Safety-critical mutual exclusion or replay fence.
+    Exclusion,
+    /// Process-local performance or DoS optimization (tolerated in all modes).
+    ProcessLocalOptimization,
+}
+
+/// Evidence describing one SQL/storage guard protecting a mechanism's commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MechanismGuardEvidence {
+    /// Durable table/column or conditional-write predicate backing the guard.
+    pub name: &'static str,
+    /// `true` if the guard relies solely on an earlier observation rather than
+    /// a condition checked in the committing statement.
+    pub observation_only: bool,
+}
+
+/// Self-declared evidence record for one coordination mechanism (`RUN-1`, `RUN-12`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CoordinationMechanismDeclaration {
+    /// Stable mechanism name reported in startup diagnostics.
+    pub name: &'static str,
+    /// Whether this mechanism enforces exclusion or is an optimization.
+    pub kind: MechanismKind,
+    /// Whether the exclusion state is durably persisted outside process memory.
+    pub durable: bool,
+    /// Guards evaluated in the committing transaction.
+    pub guards: Vec<MechanismGuardEvidence>,
+    /// Whether the committing write carries and verifies the ownership token.
+    pub token_carried_in_commit: bool,
+}
+
+impl CoordinationMechanismDeclaration {
+    /// Classifies whether this mechanism is genuinely fenced per `RUN-1`/`RUN-12`:
+    /// durable, at least one guard, no observation-only guard, and token carried
+    /// in the committing statement.
+    #[must_use]
+    pub(crate) fn is_fenced(&self) -> bool {
+        self.durable
+            && !self.guards.is_empty()
+            && !self.guards.iter().any(|guard| guard.observation_only)
+            && self.token_carried_in_commit
+    }
+}
+
+/// Builds the startup coordination mechanism evidence manifest for the active
+/// Native server wiring (`RUN-1`, `RUN-12`).
+pub(crate) fn build_startup_mechanism_manifest(
+    hybrid: bool,
+    _database_url: Option<&str>,
+    lease: &dyn aos_hub_service::lease::PublishLease,
+    ingress_replay_db_wired: bool,
+) -> Vec<CoordinationMechanismDeclaration> {
+    let lease_durable = lease.is_database_backed();
+    let mut mechanisms = vec![
+        CoordinationMechanismDeclaration {
+            name: "publish_lease",
+            kind: MechanismKind::Exclusion,
+            durable: lease_durable,
+            guards: if lease_durable {
+                vec![
+                    MechanismGuardEvidence {
+                        name: "publish_leases.holder_token_id",
+                        observation_only: false,
+                    },
+                    MechanismGuardEvidence {
+                        name: "publish_leases.deadline",
+                        observation_only: false,
+                    },
+                    MechanismGuardEvidence {
+                        name: "instance_config.restore_reconciliation_pending",
+                        observation_only: false,
+                    },
+                ]
+            } else {
+                Vec::new()
+            },
+            token_carried_in_commit: lease_durable,
+        },
+        CoordinationMechanismDeclaration {
+            name: "controller_leases",
+            kind: MechanismKind::Exclusion,
+            durable: true,
+            guards: vec![
+                MechanismGuardEvidence {
+                    name: "controller_leases.lease_id",
+                    observation_only: false,
+                },
+                MechanismGuardEvidence {
+                    name: "controller_leases.generation",
+                    observation_only: false,
+                },
+                MechanismGuardEvidence {
+                    name: "controller_leases.expires_at",
+                    observation_only: false,
+                },
+            ],
+            token_carried_in_commit: true,
+        },
+        CoordinationMechanismDeclaration {
+            name: "placement_scan_claims",
+            kind: MechanismKind::Exclusion,
+            durable: true,
+            guards: vec![
+                MechanismGuardEvidence {
+                    name: "placement_scan_claims.claim_token",
+                    observation_only: false,
+                },
+                MechanismGuardEvidence {
+                    name: "placement_scan_claims.operation_resource_version",
+                    observation_only: false,
+                },
+                MechanismGuardEvidence {
+                    name: "instance_config.deployment_incarnation",
+                    observation_only: false,
+                },
+            ],
+            token_carried_in_commit: true,
+        },
+        CoordinationMechanismDeclaration {
+            name: "worker_job_executions",
+            kind: MechanismKind::Exclusion,
+            durable: true,
+            guards: vec![
+                MechanismGuardEvidence {
+                    name: "worker_job_executions.claim_token",
+                    observation_only: false,
+                },
+                MechanismGuardEvidence {
+                    name: "worker_job_executions.lease_expires_at",
+                    observation_only: false,
+                },
+                MechanismGuardEvidence {
+                    name: "instance_config.deployment_incarnation",
+                    observation_only: false,
+                },
+            ],
+            token_carried_in_commit: true,
+        },
+        CoordinationMechanismDeclaration {
+            name: "request_rate_limiter",
+            kind: MechanismKind::ProcessLocalOptimization,
+            durable: false,
+            guards: Vec::new(),
+            token_carried_in_commit: false,
+        },
+    ];
+    if hybrid {
+        mechanisms.push(CoordinationMechanismDeclaration {
+            name: "hybrid_ingress_replay",
+            kind: MechanismKind::Exclusion,
+            durable: ingress_replay_db_wired,
+            guards: if ingress_replay_db_wired {
+                vec![
+                    MechanismGuardEvidence {
+                        name: "egress_request_nonces.nonce",
+                        observation_only: false,
+                    },
+                    MechanismGuardEvidence {
+                        name: "instance_config.deployment_incarnation",
+                        observation_only: false,
+                    },
+                ]
+            } else {
+                Vec::new()
+            },
+            token_carried_in_commit: ingress_replay_db_wired,
+        });
+    }
+    mechanisms
+}
+
+/// Evaluates the `RUN-1`/`RUN-12` startup admissibility rule across all
+/// declared coordination mechanisms, failing closed with an explicit list of
+/// offending mechanisms in multi-process or hybrid topologies.
+///
+/// # Errors
+///
+/// Returns an error naming every exclusion mechanism that fails to classify as
+/// fenced when `mode.requires_fenced_exclusion()` is true.
+pub(crate) fn validate_startup_mechanism_manifest(
+    mode: DeploymentTopologyMode,
+    mechanisms: &[CoordinationMechanismDeclaration],
+) -> Result<()> {
+    if !mode.requires_fenced_exclusion() {
+        return Ok(());
+    }
+    let offenders: Vec<&str> = mechanisms
+        .iter()
+        .filter(|mechanism| mechanism.kind == MechanismKind::Exclusion && !mechanism.is_fenced())
+        .map(|mechanism| mechanism.name)
+        .collect();
     anyhow::ensure!(
-        !requires_database_lease || lease.is_database_backed(),
-        "multi-process deployment (hybrid or shared SQL backend) requires DatabasePublishLease and refuses process-local InMemoryLease"
+        offenders.is_empty(),
+        "multi-process deployment ({mode:?}) refuses unfenced exclusion mechanism(s): {}",
+        offenders.join(", ")
     );
     Ok(())
 }
@@ -1608,7 +1848,11 @@ mod publish_lease_wiring_tests {
     use aos_hub_native::db::Database;
     use aos_hub_service::lease::{DatabasePublishLease, InMemoryLease};
 
-    use super::{uses_database_publish_lease, validate_publish_lease_admissibility};
+    use super::{
+        CoordinationMechanismDeclaration, DeploymentTopologyMode, MechanismGuardEvidence,
+        MechanismKind, build_startup_mechanism_manifest, uses_database_publish_lease,
+        validate_publish_lease_admissibility, validate_startup_mechanism_manifest,
+    };
 
     #[test]
     fn shared_sql_backends_wire_database_publish_lease() {
@@ -1658,6 +1902,78 @@ mod publish_lease_wiring_tests {
         assert!(validate_publish_lease_admissibility(false, None, &in_memory).is_ok());
         assert!(
             validate_publish_lease_admissibility(false, Some("sqlite:///tmp/hub.db"), &in_memory)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn mechanism_manifest_admissibility_rejects_missing_token_observed_guard_or_unwired_replay()
+     {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let db_lease = DatabasePublishLease::new(db);
+
+        // Hybrid without wired ingress replay DB must be refused.
+        let unwired_hybrid =
+            build_startup_mechanism_manifest(true, Some("postgres://hub/aos"), &db_lease, false);
+        let err =
+            validate_startup_mechanism_manifest(DeploymentTopologyMode::Hybrid, &unwired_hybrid)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("hybrid_ingress_replay"), "err: {err}");
+
+        // Dropping token_carried_in_commit must be refused.
+        let mut dropped_token =
+            build_startup_mechanism_manifest(false, Some("postgres://hub/aos"), &db_lease, true);
+        dropped_token[0].token_carried_in_commit = false;
+        assert!(
+            validate_startup_mechanism_manifest(
+                DeploymentTopologyMode::ReplicatedSql,
+                &dropped_token
+            )
+            .is_err()
+        );
+
+        // Observation-only guard must be refused.
+        let observed_only = vec![CoordinationMechanismDeclaration {
+            name: "observed_guard_mech",
+            kind: MechanismKind::Exclusion,
+            durable: true,
+            guards: vec![MechanismGuardEvidence {
+                name: "precheck_only",
+                observation_only: true,
+            }],
+            token_carried_in_commit: true,
+        }];
+        assert!(
+            validate_startup_mechanism_manifest(
+                DeploymentTopologyMode::ReplicatedSql,
+                &observed_only
+            )
+            .is_err()
+        );
+
+        // Empty guards must be refused, while process-local optimizations are tolerated.
+        let no_guards = vec![CoordinationMechanismDeclaration {
+            name: "unguarded_mech",
+            kind: MechanismKind::Exclusion,
+            durable: true,
+            guards: Vec::new(),
+            token_carried_in_commit: true,
+        }];
+        assert!(
+            validate_startup_mechanism_manifest(DeploymentTopologyMode::ReplicatedSql, &no_guards)
+                .is_err()
+        );
+
+        let optimization_only = vec![CoordinationMechanismDeclaration {
+            name: "rate_limiter",
+            kind: MechanismKind::ProcessLocalOptimization,
+            durable: false,
+            guards: Vec::new(),
+            token_carried_in_commit: false,
+        }];
+        assert!(
+            validate_startup_mechanism_manifest(DeploymentTopologyMode::Hybrid, &optimization_only)
                 .is_ok()
         );
     }

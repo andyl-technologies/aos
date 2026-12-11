@@ -102,6 +102,9 @@ impl PlacementScanController {
     }
 
     async fn run_due_with_copy_support(&self, limit: usize, include_copies: bool) -> Result<usize> {
+        if self.db.is_restore_reconciliation_pending().await? {
+            return Ok(0);
+        }
         let now = clock::now_unix_secs();
         let due = if include_copies {
             self.db
@@ -112,9 +115,13 @@ impl PlacementScanController {
                 .due_surface_placement_scan_only_operations(now, limit)
                 .await?
         };
+        let incarnation = self.db.deployment_incarnation().await?;
         let mut completed = 0;
         for operation in due {
-            let claim_token = uuid::Uuid::new_v4().simple().to_string();
+            let claim_token = aos_hub_db::db::format_incarnation_claim_token(
+                incarnation,
+                &uuid::Uuid::new_v4().simple().to_string(),
+            )?;
             let Some(claimed) = self
                 .db
                 .claim_surface_placement_scan_operation(
@@ -340,6 +347,15 @@ impl PlacementScanController {
             .iter()
             .filter_map(|object| object.size.map(|size| (object.object_key.clone(), size)))
             .collect::<BTreeMap<_, _>>();
+        let catalogue_hashes = catalogue
+            .iter()
+            .filter_map(|object| {
+                object
+                    .content_hash
+                    .as_ref()
+                    .map(|hash| (object.object_key.clone(), hash.clone()))
+            })
+            .collect::<BTreeMap<_, _>>();
         let mut cursor = None;
         let mut prior_path: Option<String> = None;
         let mut budget = SurfaceListingBudget::default();
@@ -394,6 +410,40 @@ impl PlacementScanController {
         let mut copied_bytes = 0_u64;
         let mut reused_objects = 0_i64;
         for (path, source_item_evidence) in enumerated {
+            // RUN-9 / RUN-14 / RUN-17: fence every physical copy against scan
+            // claim takeover/expiry, post-restore incarnation bump, and
+            // concurrent source or destination placement topology changes.
+            let claim_live = self
+                .db
+                .verify_surface_placement_scan_claim(
+                    &operation.operation_id,
+                    operation.resource_version,
+                    claim_token,
+                    clock::now_unix_secs(),
+                )
+                .await?;
+            if !claim_live {
+                bail!(
+                    "placement copy scan claim expired, was taken over, or was fenced by restore"
+                );
+            }
+            let current_source = self
+                .db
+                .surface_placement(source.id)
+                .await?
+                .context("placement copy source disappeared during copy")?;
+            let current_dest = self
+                .db
+                .surface_placement(destination.id)
+                .await?
+                .context("placement copy destination disappeared during copy")?;
+            if current_source.resource_version != source.resource_version
+                || current_dest.resource_version != destination.resource_version
+                || current_dest.desired_state == "offline"
+            {
+                bail!("placement copy source or destination state/version changed concurrently");
+            }
+
             if matching_listing_evidence(
                 source_item_evidence.as_ref(),
                 destination_evidence.get(&path),
@@ -431,6 +481,11 @@ impl PlacementScanController {
                     declared_size,
                 )
                 .await?;
+            let expected_catalog_hash = catalogue_hashes.get(&path).map(String::as_str);
+            let expected_catalog_size = catalogue_sizes
+                .get(&path)
+                .copied()
+                .and_then(|size| u64::try_from(size).ok());
             let copy_result: Result<u64> = async {
                 match writes
                     .copy_placement_object_with_policy(
@@ -452,7 +507,14 @@ impl PlacementScanController {
                         let writer = writer
                             .as_deref()
                             .context("placement copy writer was not initialized")?;
-                        copy_surface_object(fetch.as_ref(), writer, &path).await
+                        copy_surface_object_verified(
+                            fetch.as_ref(),
+                            writer,
+                            &path,
+                            expected_catalog_hash,
+                            expected_catalog_size,
+                        )
+                        .await
                     }
                 }
             }
@@ -1033,16 +1095,25 @@ fn matching_listing_evidence(
     Ok(source_etag == destination_etag)
 }
 
-async fn copy_surface_object(
+async fn copy_surface_object_verified(
     fetch: &dyn SurfaceFetch,
     writer: &dyn SurfaceWrite,
     path: &str,
+    expected_catalog_hash: Option<&str>,
+    expected_catalog_size: Option<u64>,
 ) -> Result<u64> {
+    use sha2::{Digest as _, Sha256};
+
     let read = fetch
         .fetch_stream(path, None)
         .await?
         .with_context(|| format!("placement copy source object '{path}' disappeared"))?;
     let expected = read.total;
+    if let Some(catalog_size) = expected_catalog_size
+        && catalog_size != expected
+    {
+        bail!("placement copy source object '{path}' size does not match catalog");
+    }
     let mut stream = read.body.into_data_stream();
     if expected <= COPY_PART_BYTES as u64 {
         let capacity = usize::try_from(expected).context("placement copy object is too large")?;
@@ -1050,6 +1121,7 @@ async fn copy_surface_object(
         bytes
             .try_reserve_exact(capacity)
             .context("allocating bounded placement copy object")?;
+        let mut hasher = Sha256::new();
         while let Some(chunk) = stream.try_next().await? {
             let next = bytes
                 .len()
@@ -1058,10 +1130,17 @@ async fn copy_surface_object(
             if next > capacity {
                 bail!("placement copy source object '{path}' exceeded its declared size");
             }
+            hasher.update(&chunk);
             bytes.extend_from_slice(&chunk);
         }
         if bytes.len() != capacity {
             bail!("placement copy source object '{path}' did not match its declared size");
+        }
+        if let Some(expected_hash) = expected_catalog_hash {
+            let digest: [u8; 32] = hasher.finalize().into();
+            if !crate::cache_scan::sha256_hash_matches(expected_hash, &digest) {
+                bail!("placement copy source object '{path}' failed catalog SHA-256 verification");
+            }
         }
         writer.write(path, &bytes).await?;
         return Ok(expected);
@@ -1290,6 +1369,9 @@ impl PlacementDrainController {
     /// Returns an error if listing draining placements from the database fails.
     pub async fn run_due_at(&self, now: i64, limit: usize) -> Result<PlacementDrainReport> {
         let mut report = PlacementDrainReport::default();
+        if self.db.is_restore_reconciliation_pending().await? {
+            return Ok(report);
+        }
         let draining = self.db.list_draining_surface_placements(limit).await?;
         let freshness_cutoff = now.saturating_sub(self.max_verification_age_secs);
 
@@ -1366,12 +1448,35 @@ impl PlacementDrainController {
 
         let mut replicated = 0usize;
         for object in &unreplicated {
+            // RUN-9 / RUN-17: re-verify source and destination placement state
+            // and resource_version before writing physical bytes, and fence the
+            // presence commit in SQL on both placements.
+            let current_draining = self
+                .db
+                .surface_placement(draining.id)
+                .await?
+                .context("draining placement disappeared during drain pass")?;
+            let current_destination = self
+                .db
+                .surface_placement(destination.id)
+                .await?
+                .context("drain destination placement disappeared during drain pass")?;
+            if current_draining.desired_state != "draining"
+                || current_draining.resource_version != draining.resource_version
+                || current_destination.desired_state != "active"
+                || current_destination.resource_version != destination.resource_version
+            {
+                bail!("placement state or resource_version changed concurrently during drain");
+            }
             let (observed_hash, observed_size) =
                 copy_and_verify_drain_object(fetch.as_ref(), writer.as_ref(), object).await?;
             self.db
-                .record_verified_drain_copy_presence(
+                .record_verified_drain_copy_presence_fenced(
                     surface,
+                    draining.id,
+                    draining.resource_version,
                     destination.id,
+                    destination.resource_version,
                     object,
                     &observed_hash,
                     observed_size,
@@ -3803,6 +3908,244 @@ mod tests {
             db.delete_registry_surface_placement(latest.id, latest.resource_version)
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_drain_copy_commit_rejects_concurrent_placement_state_or_version_change() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let org_id = db.create_org("drain-fence", "Drain Fence").await.unwrap();
+        let registry_id = db
+            .create_managed_registry(org_id, "", "drain-fence-reg", "public", &[], false)
+            .await
+            .unwrap();
+        let binding = db
+            .ensure_instance_default_binding("local_fs", Some("/tmp/drain-fence-test"), None)
+            .await
+            .unwrap();
+        let reg = db.registry_by_id(registry_id).await.unwrap().unwrap();
+        db.grant_consumer_scope(
+            aos_hub_db::db::GrantResource::Binding {
+                id: binding.id,
+                stable_id: &binding.stable_id,
+            },
+            &reg.owner_scope_key,
+            "instance_default",
+            "system:test",
+            "drain-fence-test",
+        )
+        .await
+        .unwrap();
+        let draining = db
+            .create_surface_placement(&aos_hub_db::db::NewSurfacePlacementSpec {
+                surface: SurfaceTarget::Registry(registry_id),
+                name: "old-draining".into(),
+                binding_id: binding.id,
+                prefix: "old".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: false,
+                read_order: 0,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        let draining = db
+            .update_surface_placement(
+                draining.id,
+                &aos_hub_db::db::UpdateSurfacePlacementSpec {
+                    expected_version: draining.resource_version,
+                    desired_state: "draining".into(),
+                    desired_read_enabled: false,
+                    read_order: 0,
+                },
+            )
+            .await
+            .unwrap();
+        let dest = db
+            .create_surface_placement(&aos_hub_db::db::NewSurfacePlacementSpec {
+                surface: SurfaceTarget::Registry(registry_id),
+                name: "dest-active".into(),
+                binding_id: binding.id,
+                prefix: "dest".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 1,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        let hash = "a".repeat(64);
+        let obj = db
+            .create_surface_object(&aos_hub_db::db::SetSurfaceObject {
+                surface: SurfaceTarget::Registry(registry_id),
+                object_key: "oci/blobs/sha256/fenced".into(),
+                content_hash: Some(hash.clone()),
+                size: Some(12),
+                object_kind: "immutable".into(),
+                mutable_publication_id: None,
+            })
+            .await
+            .unwrap();
+        let unreplicated = aos_hub_db::db::UnreplicatedPlacementObject {
+            surface_object_id: obj.id,
+            object_key: obj.object_key.clone(),
+            content_hash: Some(hash.clone()),
+            size: Some(12),
+            catalog_object_resource_version: obj.resource_version,
+        };
+
+        // Stale destination resource_version must fail closed.
+        assert!(
+            db.record_verified_drain_copy_presence_fenced(
+                SurfaceTarget::Registry(registry_id),
+                draining.id,
+                draining.resource_version,
+                dest.id,
+                dest.resource_version + 1,
+                &unreplicated,
+                &hash,
+                12,
+                2_000,
+            )
+            .await
+            .is_err()
+        );
+
+        // Concurrent source state change (`draining` -> `active`) must fail closed.
+        db.fixture_backend()
+            .execute(
+                "UPDATE surface_placements SET desired_state = 'active' WHERE id = ?1",
+                &[aos_hub_db::value::Value::Int(draining.id)],
+            )
+            .await
+            .unwrap();
+        assert!(
+            db.record_verified_drain_copy_presence_fenced(
+                SurfaceTarget::Registry(registry_id),
+                draining.id,
+                draining.resource_version,
+                dest.id,
+                dest.resource_version,
+                &unreplicated,
+                &hash,
+                12,
+                2_000,
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn prerestore_placement_scan_claim_token_is_fenced_after_restore_incarnation_bump() {
+        let (db, _placement, op) = scan_fixture("scan-inc-reg", "scan-inc-op").await;
+
+        let pre_token = aos_hub_db::db::format_incarnation_claim_token(0, "preclaim123").unwrap();
+        let claimed = db
+            .claim_surface_placement_scan_operation(
+                &op.operation_id,
+                op.resource_version,
+                &pre_token,
+                120,
+            )
+            .await
+            .unwrap()
+            .expect("pre-restore claim should succeed");
+        assert!(
+            db.verify_surface_placement_scan_claim(
+                &claimed.operation_id,
+                claimed.resource_version,
+                &pre_token,
+                clock::now_unix_secs(),
+            )
+            .await
+            .unwrap()
+        );
+
+        // Apply post-restore fencing -> incarnation bumps to 1, claims cleared,
+        // operation reset, quarantine active.
+        let fenced = db
+            .apply_post_restore_fencing(&aos_hub_db::db::RestoreFencingOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(fenced.deployment_incarnation, 1);
+
+        // Pre-restore claim token can no longer verify, heartbeat, or complete.
+        assert!(
+            !db.verify_surface_placement_scan_claim(
+                &claimed.operation_id,
+                claimed.resource_version,
+                &pre_token,
+                clock::now_unix_secs(),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            db.heartbeat_surface_placement_scan_operation(
+                &claimed.operation_id,
+                claimed.resource_version,
+                &pre_token,
+                clock::now_unix_secs(),
+                120,
+            )
+            .await
+            .is_err()
+        );
+
+        // Reconcile to exit quarantine; claiming with stale incarnation 0 or
+        // bare legacy token is still refused, while incarnation 1 succeeds.
+        db.reconcile_post_restore(&aos_hub_db::db::PostRestoreReconciliationEvidence {
+            expected_incarnation: 1,
+            reconciled_at: clock::now_unix_secs(),
+            revocation_log: Some(aos_hub_db::db::RestoreRevocationLog::default()),
+            revoke_all_prerestore_tokens: false,
+            confirmed_open_direct_upload_sessions: vec![],
+            confirmed_open_oci_upload_sessions: vec![],
+            withdrawn_publication_ids: vec![],
+        })
+        .await
+        .unwrap();
+        let reset_op = db
+            .topology_operation(&op.operation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            db.claim_surface_placement_scan_operation(
+                &reset_op.operation_id,
+                reset_op.resource_version,
+                &pre_token,
+                120,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            db.claim_surface_placement_scan_operation(
+                &reset_op.operation_id,
+                reset_op.resource_version,
+                "legacy-bare-token",
+                120,
+            )
+            .await
+            .is_err()
+        );
+        let new_token = aos_hub_db::db::format_incarnation_claim_token(1, "postclaim456").unwrap();
+        assert!(
+            db.claim_surface_placement_scan_operation(
+                &reset_op.operation_id,
+                reset_op.resource_version,
+                &new_token,
+                120,
+            )
+            .await
+            .unwrap()
+            .is_some()
         );
     }
 }

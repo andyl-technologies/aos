@@ -492,6 +492,18 @@ async fn placement_and_binding_deletion_blocked_while_active_then_succeed_after_
     );
     let placement = db.surface_placement(placement.id).await.unwrap().unwrap();
     assert!(
+        !db.delete_surface_placement(placement.id, placement.resource_version)
+            .await
+            .unwrap()
+    );
+    db.fixture_backend()
+        .execute(
+            "UPDATE surface_placements SET desired_state = 'draining' WHERE id = ?1",
+            &[crate::value::Value::Int(placement.id)],
+        )
+        .await
+        .unwrap();
+    assert!(
         db.delete_surface_placement(placement.id, placement.resource_version)
             .await
             .unwrap()
@@ -762,6 +774,18 @@ async fn registry_and_org_deletion_blocked_while_direct_upload_active_then_succe
         .unwrap()
     );
     let placement = db.surface_placement(placement.id).await.unwrap().unwrap();
+    assert!(
+        !db.delete_registry_surface_placement(placement.id, placement.resource_version)
+            .await
+            .unwrap()
+    );
+    db.fixture_backend()
+        .execute(
+            "UPDATE surface_placements SET desired_state = 'draining' WHERE id = ?1",
+            &[crate::value::Value::Int(placement.id)],
+        )
+        .await
+        .unwrap();
     assert!(
         db.delete_registry_surface_placement(placement.id, placement.resource_version)
             .await

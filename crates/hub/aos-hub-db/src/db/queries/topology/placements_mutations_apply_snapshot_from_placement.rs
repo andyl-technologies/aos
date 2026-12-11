@@ -762,6 +762,7 @@ impl Database {
     ) -> Result<SurfacePlacementRecord> {
         validate_key_bytes(operation_id, "placement scan operation id", 64)?;
         validate_key_bytes(claim_token, "placement scan claim token", 64)?;
+        let claim_incarnation = crate::db::claim_token_incarnation(claim_token)?.to_string();
         let now = unix_now();
         self.backend
             .checked_batch(&[
@@ -772,6 +773,11 @@ impl Database {
                      WHERE placement_id = ?1 AND observation_version = ?3
                        AND EXISTS (SELECT 1 FROM surface_placements placement
                          WHERE placement.id = ?1 AND placement.resource_version = ?2)
+                       AND COALESCE(
+                         (SELECT value FROM instance_config
+                           WHERE config_key = 'deployment_incarnation'),
+                         '0'
+                       ) = ?8
                        AND EXISTS (SELECT 1 FROM placement_scan_claims claim
                          JOIN topology_operations operation
                            ON operation.operation_id = claim.operation_id
@@ -787,7 +793,8 @@ impl Database {
                         now,
                         operation_id,
                         claim_token,
-                        operation_resource_version
+                        operation_resource_version,
+                        claim_incarnation
                     ],
                 )
                 .expecting(1),
@@ -832,6 +839,7 @@ impl Database {
     ) -> Result<()> {
         validate_key_bytes(operation_id, "placement scan operation id", 64)?;
         validate_key_bytes(claim_token, "placement scan claim token", 64)?;
+        let claim_incarnation = crate::db::claim_token_incarnation(claim_token)?.to_string();
         if presences.len() > MAX_PLACEMENT_SCAN_PRESENCE_BATCH {
             bail!(
                 "placement scan presence batch exceeds {} objects",
@@ -934,6 +942,11 @@ impl Database {
                        AND object.lifecycle_state = 'active'
                        AND observation.state = 'syncing'
                        AND observation.completeness = 'unknown'
+                       AND COALESCE(
+                         (SELECT value FROM instance_config
+                           WHERE config_key = 'deployment_incarnation'),
+                         '0'
+                       ) = ?16
                        AND EXISTS (SELECT 1 FROM placement_scan_claims claim
                          JOIN topology_operations operation
                            ON operation.operation_id = claim.operation_id
@@ -957,7 +970,8 @@ impl Database {
                         operation_resource_version,
                         observed_at,
                         claim_checked_at,
-                        presence.provider_version
+                        presence.provider_version,
+                        claim_incarnation
                     ],
                 )
                 .expecting(1),
@@ -987,6 +1001,7 @@ impl Database {
     ) -> Result<SurfacePlacementRecord> {
         validate_key_bytes(operation_id, "placement scan operation id", 64)?;
         validate_key_bytes(claim_token, "placement scan claim token", 64)?;
+        let claim_incarnation = crate::db::claim_token_incarnation(claim_token)?.to_string();
         if !matches!(
             (state, completeness),
             ("ready", "complete") | ("degraded", "partial")
@@ -1003,6 +1018,11 @@ impl Database {
                    AND state = 'syncing' AND completeness = 'unknown'
                    AND EXISTS (SELECT 1 FROM surface_placements placement
                      WHERE placement.id = ?1 AND placement.resource_version = ?2)
+                   AND COALESCE(
+                     (SELECT value FROM instance_config
+                       WHERE config_key = 'deployment_incarnation'),
+                     '0'
+                   ) = ?10
                    AND EXISTS (SELECT 1 FROM placement_scan_claims claim
                      JOIN topology_operations operation
                        ON operation.operation_id = claim.operation_id
@@ -1043,7 +1063,8 @@ impl Database {
                     operation_resource_version,
                     state,
                     completeness,
-                    unix_now()
+                    unix_now(),
+                    claim_incarnation
                 ],
             )
             .await?;
@@ -1552,7 +1573,7 @@ impl Database {
         let no_active_direct =
             cleanup::no_active_direct_sessions_guard(cleanup::PLACEMENT_SESSION_FILTER);
         let guard = format!(
-            "id = ?1 AND resource_version = ?2
+            "id = ?1 AND resource_version = ?2 AND desired_state <> 'active'
                AND NOT EXISTS (SELECT 1 FROM surface_write_authorities a
                  WHERE a.desired_placement_id = ?1 OR a.observed_placement_id = ?1)
                AND {SOLE_LIVE_COPY_DRAIN_GUARD}
@@ -1723,6 +1744,7 @@ impl Database {
             cleanup::no_active_direct_sessions_guard(cleanup::PLACEMENT_SESSION_FILTER);
         let guard = format!(
             "id = ?1 AND resource_version = ?2 AND registry_id IS NOT NULL
+          AND desired_state <> 'active'
           AND NOT EXISTS (SELECT 1 FROM surface_write_authorities a
             WHERE a.desired_placement_id = ?1 OR a.observed_placement_id = ?1)
           AND {SOLE_LIVE_COPY_DRAIN_GUARD}
@@ -2029,10 +2051,14 @@ impl Database {
     /// Upserts a fresh verified `present` `object_placements` row on an active
     /// destination sibling placement after verified drain replication (`RUN-9`).
     ///
+    /// Fences the commit atomically in SQL against concurrent changes to the
+    /// destination placement's `desired_state` or `resource_version`, and the
+    /// catalogued object's `lifecycle_state` or `resource_version`.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the destination placement is not active or on
-    /// database failure.
+    /// Returns an error if the destination placement is not active, changed
+    /// concurrently, or on database failure.
     pub async fn record_verified_drain_copy_presence(
         &self,
         surface: SurfaceTarget,
@@ -2042,7 +2068,6 @@ impl Database {
         observed_size: i64,
         observed_at: i64,
     ) -> Result<()> {
-        let (registry_id, cache_id) = surface.ids();
         let placement = self
             .surface_placement(destination_placement_id)
             .await?
@@ -2051,14 +2076,128 @@ impl Database {
             placement.desired_state == "active",
             "drain destination placement is no longer active"
         );
+        self.record_verified_drain_copy_presence_with_fences(
+            surface,
+            None,
+            destination_placement_id,
+            placement.resource_version,
+            placement.observation_version.unwrap_or(1).max(1),
+            object,
+            observed_hash,
+            observed_size,
+            observed_at,
+        )
+        .await
+    }
+
+    /// Atomically commits a verified drain-copy `object_placements` row fenced
+    /// on both the draining source placement `(id, resource_version, 'draining')`
+    /// and the active destination placement `(id, resource_version, 'active')`
+    /// (`RUN-9`, `RUN-17`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either placement changed state or `resource_version`
+    /// concurrently, if the catalogued object changed, if post-restore
+    /// quarantine is active, or on database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_verified_drain_copy_presence_fenced(
+        &self,
+        surface: SurfaceTarget,
+        source_placement_id: i64,
+        expected_source_version: i64,
+        destination_placement_id: i64,
+        expected_destination_version: i64,
+        object: &UnreplicatedPlacementObject,
+        observed_hash: &str,
+        observed_size: i64,
+        observed_at: i64,
+    ) -> Result<()> {
+        let placement = self
+            .surface_placement(destination_placement_id)
+            .await?
+            .context("drain destination placement disappeared")?;
+        anyhow::ensure!(
+            placement.desired_state == "active"
+                && placement.resource_version == expected_destination_version,
+            "drain destination placement state or resource_version changed before commit"
+        );
         let inventory_generation = placement.observation_version.unwrap_or(1).max(1);
-        self.backend
-            .execute(
+        self.record_verified_drain_copy_presence_with_fences(
+            surface,
+            Some((source_placement_id, expected_source_version)),
+            destination_placement_id,
+            expected_destination_version,
+            inventory_generation,
+            object,
+            observed_hash,
+            observed_size,
+            observed_at,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_verified_drain_copy_presence_with_fences(
+        &self,
+        surface: SurfaceTarget,
+        source_fence: Option<(i64, i64)>,
+        destination_placement_id: i64,
+        expected_destination_version: i64,
+        inventory_generation: i64,
+        object: &UnreplicatedPlacementObject,
+        observed_hash: &str,
+        observed_size: i64,
+        observed_at: i64,
+    ) -> Result<()> {
+        self.require_not_restore_quarantined().await?;
+        let (registry_id, cache_id) = surface.ids();
+        let mut statements = Vec::with_capacity(3);
+        if let Some((source_id, source_version)) = source_fence {
+            statements.push(
+                Statement::new(
+                    "UPDATE surface_placements
+                        SET updated_at = updated_at
+                      WHERE id = ?1
+                        AND resource_version = ?2
+                        AND desired_state = 'draining'",
+                    vals![source_id, source_version],
+                )
+                .expecting(1),
+            );
+        }
+        statements.push(
+            Statement::new(
+                "UPDATE surface_placements
+                    SET updated_at = updated_at
+                  WHERE id = ?1
+                    AND resource_version = ?2
+                    AND desired_state = 'active'",
+                vals![destination_placement_id, expected_destination_version],
+            )
+            .expecting(1),
+        );
+        statements.push(
+            Statement::new(
                 "INSERT INTO object_placements
                    (surface_object_id, cache_id, registry_id, placement_id, state,
                     observed_hash, observed_size, etag, observed_inventory_generation,
                     observed_at, catalog_object_resource_version)
-                 VALUES (?1, ?2, ?3, ?4, 'present', ?5, ?6, NULL, ?7, ?8, ?9)
+                 SELECT so.id, ?2, ?3, dest.id, 'present', ?5, ?6, NULL, ?7, ?8, so.resource_version
+                 FROM surface_objects so
+                 JOIN surface_placements dest
+                   ON dest.id = ?4
+                  AND (so.registry_id = dest.registry_id OR so.cache_id = dest.cache_id)
+                 WHERE so.id = ?1
+                   AND so.lifecycle_state = 'active'
+                   AND so.resource_version = ?9
+                   AND dest.resource_version = ?10
+                   AND dest.desired_state = 'active'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM instance_config
+                      WHERE config_key = 'restore_reconciliation_pending'
+                        AND value IN ('1', 'true', 'on')
+                   )
                  ON CONFLICT (surface_object_id, placement_id) DO UPDATE SET
                    state = 'present',
                    observed_hash = excluded.observed_hash,
@@ -2066,7 +2205,7 @@ impl Database {
                    observed_inventory_generation = excluded.observed_inventory_generation,
                    observed_at = excluded.observed_at,
                    catalog_object_resource_version = excluded.catalog_object_resource_version",
-                &vals![
+                vals![
                     object.surface_object_id,
                     cache_id,
                     registry_id,
@@ -2075,11 +2214,13 @@ impl Database {
                     observed_size,
                     inventory_generation,
                     observed_at,
-                    object.catalog_object_resource_version
+                    object.catalog_object_resource_version,
+                    expected_destination_version
                 ],
             )
-            .await?;
-        Ok(())
+            .expecting(1),
+        );
+        self.backend.checked_batch(&statements).await
     }
 
     /// Resolves the stable placement identity captured by a topology operation.
