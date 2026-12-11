@@ -8,9 +8,9 @@
 //! lease        = [id(uint), [key(bytes32), ...], expiry(uint), released(uint 0|1), owner_uid([] | [uint])]
 //! ```
 //!
-//! Schema v2 (4-element lease records without `owner_uid`) is still accepted on
-//! read for backwards compatibility; legacy v1 files lacking `boot_id` are
-//! discarded.
+//! Schema v3 requires an explicit `owner_uid` on every persisted lease. Legacy
+//! v1 (lacking `boot_id`) and v2 (ownerless 4-field) files are discarded on
+//! load so no ownerless leases can survive upgrades.
 //!
 //! Lease expiries are `CLOCK_BOOTTIME` timestamps which reset to zero across
 //! host reboots. Persisting the kernel boot ID alongside the lease table
@@ -251,7 +251,7 @@ impl LeaseStore {
                 tracing::warn!(
                     current_boot_id = %self.boot_id,
                     discarded = leases.len(),
-                    "discarding legacy v1 state/leases lacking boot_id"
+                    "discarding legacy v1/v2 state/leases lacking boot_id or owner_uid"
                 );
                 Ok(Vec::new())
             }
@@ -259,14 +259,15 @@ impl LeaseStore {
     }
 
     /// Atomically persists `leases` anchored to `self.boot_id` into
-    /// `state/leases` (`temp` + `fsync` + `rename` + `fsync(state/)`).
+    /// `state/leases` (`temp` + `fsync` + `rename` + `fsync(state/)`), assigning
+    /// root UID `0` as the explicit owner.
     ///
     /// # Errors
     ///
     /// Returns [`CacheDaemonError`] if CBOR encoding, writing, fsyncing, or
     /// renaming fails.
     pub fn save(&self, leases: &[Lease<Digest>]) -> Result<(), CacheDaemonError> {
-        let pairs: Vec<OwnedLease> = leases.iter().cloned().map(|l| (l, None)).collect();
+        let pairs: Vec<OwnedLease> = leases.iter().cloned().map(|l| (l, Some(0))).collect();
         self.save_with_owners(&pairs)
     }
 
@@ -376,24 +377,20 @@ fn decode_leases(bytes: &[u8]) -> Result<(Option<String>, Vec<OwnedLease>), Cach
             detail: "state/leases missing schema version".to_owned(),
         }
     })?;
-    let (boot_id, items_val, has_owner) = match (version, top.len()) {
+    let (boot_id, items_val) = match (version, top.len()) {
         (LEASE_SCHEMA_VERSION, 3) => {
             let bid = top[1].read_utf8_text().map(str::to_owned).map_err(|_| {
                 CacheDaemonError::IntegrityFailed {
                     detail: "state/leases boot_id must be valid UTF-8 text".to_owned(),
                 }
             })?;
-            (Some(bid), &top[2], true)
+            (Some(bid), &top[2])
         }
         (LEASE_SCHEMA_VERSION_V2, 3) => {
-            let bid = top[1].read_utf8_text().map(str::to_owned).map_err(|_| {
-                CacheDaemonError::IntegrityFailed {
-                    detail: "state/leases boot_id must be valid UTF-8 text".to_owned(),
-                }
-            })?;
-            (Some(bid), &top[2], false)
+            // Legacy v2 lease records lacked owner_uid; discard fail-closed.
+            return Ok((None, Vec::new()));
         }
-        (LEASE_SCHEMA_VERSION_LEGACY, 2) => (None, &top[1], false),
+        (LEASE_SCHEMA_VERSION_LEGACY, 2) => return Ok((None, Vec::new())),
         _ => {
             return Err(CacheDaemonError::IntegrityFailed {
                 detail: "unsupported state/leases schema version or shape".to_owned(),
@@ -406,7 +403,7 @@ fn decode_leases(bytes: &[u8]) -> Result<(Option<String>, Vec<OwnedLease>), Cach
             detail: "state/leases entries must be a CBOR array".to_owned(),
         })?;
 
-    let expected_fields = if has_owner { 5 } else { 4 };
+    let expected_fields = 5;
     let mut leases = Vec::with_capacity(items.len());
     for item in items {
         let fields = item
@@ -457,35 +454,31 @@ fn decode_leases(bytes: &[u8]) -> Result<(Option<String>, Vec<OwnedLease>), Cach
                 });
             }
         };
-        let owner_uid = if has_owner {
-            let opt_arr =
-                fields[4]
-                    .as_array()
+        let opt_arr = fields[4]
+            .as_array()
+            .ok_or_else(|| CacheDaemonError::IntegrityFailed {
+                detail: "lease owner_uid must be a 0- or 1-element CBOR array".to_owned(),
+            })?;
+        let owner_uid = match opt_arr {
+            // Drop legacy ownerless v3 records fail-closed instead of granting
+            // wildcard access to every authorized reader UID.
+            [] => continue,
+            [val] => {
+                let raw = val
+                    .as_uint()
                     .ok_or_else(|| CacheDaemonError::IntegrityFailed {
-                        detail: "lease owner_uid must be a 0- or 1-element CBOR array".to_owned(),
+                        detail: "lease owner_uid element must be uint".to_owned(),
                     })?;
-            match opt_arr {
-                [] => None,
-                [val] => {
-                    let raw = val
-                        .as_uint()
-                        .ok_or_else(|| CacheDaemonError::IntegrityFailed {
-                            detail: "lease owner_uid element must be uint".to_owned(),
-                        })?;
-                    let uid =
-                        u32::try_from(raw).map_err(|_| CacheDaemonError::IntegrityFailed {
-                            detail: "lease owner_uid exceeds u32".to_owned(),
-                        })?;
-                    Some(uid)
-                }
-                _ => {
-                    return Err(CacheDaemonError::IntegrityFailed {
-                        detail: "lease owner_uid must be a 0- or 1-element CBOR array".to_owned(),
-                    });
-                }
+                let uid = u32::try_from(raw).map_err(|_| CacheDaemonError::IntegrityFailed {
+                    detail: "lease owner_uid exceeds u32".to_owned(),
+                })?;
+                Some(uid)
             }
-        } else {
-            None
+            _ => {
+                return Err(CacheDaemonError::IntegrityFailed {
+                    detail: "lease owner_uid must be a 0- or 1-element CBOR array".to_owned(),
+                });
+            }
         };
         leases.push((
             Lease {
@@ -573,5 +566,65 @@ mod tests {
             !stale_tmp.exists(),
             "stale leases.*.tmp must be swept on load"
         );
+    }
+
+    #[test]
+    fn lease_store_discards_legacy_v2_and_ownerless_v3_records() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let store = LeaseStore::open_with_boot_id(dir.path(), "boot-z".to_owned())
+            .unwrap_or_else(|e| panic!("open: {e}"));
+
+        // Legacy v2 file (no owner_uid field) must be discarded fail-closed.
+        let v2 = CborValue::Array(vec![
+            CborValue::Uint(LEASE_SCHEMA_VERSION_V2),
+            CborValue::Text(b"boot-z".to_vec()),
+            CborValue::Array(vec![CborValue::Array(vec![
+                CborValue::Uint(1),
+                CborValue::Array(vec![CborValue::Bytes(vec![0x55; 32])]),
+                CborValue::Uint(999),
+                CborValue::Uint(0),
+            ])]),
+        ]);
+        let v2_bytes = encode(&v2).unwrap_or_else(|e| panic!("encode v2: {e}"));
+        fs::write(dir.path().join("state/leases"), v2_bytes)
+            .unwrap_or_else(|e| panic!("write v2: {e}"));
+        assert!(
+            store
+                .load_with_owners()
+                .unwrap_or_else(|e| panic!("load v2: {e}"))
+                .is_empty()
+        );
+
+        // v3 file containing one ownerless record and one owned record keeps
+        // only the owned record.
+        let owned = vec![
+            (
+                Lease {
+                    id: 10,
+                    keys: vec![Digest::new([0x66; 32])],
+                    expiry: 500,
+                    released: false,
+                },
+                None,
+            ),
+            (
+                Lease {
+                    id: 11,
+                    keys: vec![Digest::new([0x77; 32])],
+                    expiry: 500,
+                    released: false,
+                },
+                Some(424u32),
+            ),
+        ];
+        store
+            .save_with_owners(&owned)
+            .unwrap_or_else(|e| panic!("save mixed: {e}"));
+        let loaded = store
+            .load_with_owners()
+            .unwrap_or_else(|e| panic!("load mixed: {e}"));
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0.id, 11);
+        assert_eq!(loaded[0].1, Some(424));
     }
 }

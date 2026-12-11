@@ -142,6 +142,16 @@ fn cache_ipc_round_trips_all_verbs_and_open_sealed_fd() {
         CacheRequest::AcquireLease {
             keys: vec![id],
             ttl_secs: 60,
+            delegate_uid: None,
+        },
+        CacheRequest::AcquireLease {
+            keys: vec![id],
+            ttl_secs: 60,
+            delegate_uid: Some(424),
+        },
+        CacheRequest::ExtendLease {
+            lease_id: 7,
+            keys: vec![id, Digest::new([0x43; 32])],
         },
         CacheRequest::ReleaseLease { lease_id: 7 },
         CacheRequest::OpenSealed {
@@ -161,7 +171,14 @@ fn cache_ipc_round_trips_all_verbs_and_open_sealed_fd() {
             offset: 128,
             len: 512,
         },
-        CacheRequest::MeasureVerity { file_id: id },
+        CacheRequest::MeasureVerity {
+            lease_id: Some(7),
+            file_id: id,
+        },
+        CacheRequest::MeasureVerity {
+            lease_id: None,
+            file_id: id,
+        },
     ];
 
     for req in requests {

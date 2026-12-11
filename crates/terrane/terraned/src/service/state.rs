@@ -397,6 +397,7 @@ impl TerranedState {
                 selector,
                 freshness,
                 quota_bytes: exposure.quota_bytes,
+                hide_existence: false,
             };
             if let Some(surface_id) = maybe_id {
                 match surface_id {
