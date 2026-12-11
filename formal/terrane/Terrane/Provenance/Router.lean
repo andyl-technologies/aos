@@ -597,30 +597,60 @@ def selectorAdmittedByToken (token : Authz.Token) (sel : Selector) : Bool :=
   !sel.tiers.isEmpty &&
     sel.tiers.all fun t => token.permitsSelector (tierSelectorLabels t)
 
-/-- **Full End-to-End Verified Catalog Selection:**
-1. Enforces `Format.Token.wellFormed token` and `Format.Token.withinLimits`
-   wire DoS bounds,
-2. Enforces `Authz.authorize` on `(env.domain, some ["catalog", ns], .read)`
-   with `possession` (NEVER `ref = none`, preventing narrow ref-scoped tokens
-   from escalating to read the catalog!),
-3. Enforces `selectorAdmittedByToken token sel` (every `Caveat.provenance`
-   narrows every permitted tier without counting `requiredLocal`!),
-4. Enforces `freshnessPolicyAllowed env.minFreshness sel.freshness`,
-5. Verifies `manifest.wellFormed`, `manifest.catalogId = env.catalogId`,
-   `manifest.domain = env.domain`, `snap.catalogId = env.catalogId`,
-   `snap.domain = env.domain`, `snap.manifestSeq = manifest.seq`,
-   `snap.catalogRoot = manifest.treeRoot`, `snap.recallRoot = manifest.recallRoot`,
-   `snap.manifestHash = Multimap.manifestHash manifest`,
-   `Multimap.multimapRoot l1 = manifest.treeRoot`, `Multimap.isCanonical l1`,
-   and `Multimap.isValid l1`,
-6. Runs `collectValidatedWalEntries` (rejecting duplicate writer entries,
-   validating via `Wal.pullValidSegments` + `Wal.scanWriterChain` per writer,
-   failing closed on `.gapDetected`, and quarantining `.corruptChain`),
-7. Overlays validated WAL entries onto `l1` via `Multimap.overlayAttributed`,
-8. Derives labels canonically via `variantOfRecord` with per-record
-   `localLabels`, and
-9. Runs `select` (authenticated store-bound snapshot freshness + deny-overrides
-   recalls + split miss/recall tier barriers + deterministic tie-breaking). -/
+/-- Whether `token`'s scope (expiry, root grants, and all attenuation blocks and
+caveats) permits reading `(ns, key)` under `env.domain` at `env.now`, without
+re-checking a separate per-key possession signature (used during
+`authorizedPrefixScan` on `ns = "refs"`, where the caller's single possession
+signature already authenticated the outer `catalogScan` request). -/
+def catalogKeyPermitted (env : RouterEnv) (token : Authz.Token) (ns key : Bytes) : Bool :=
+  match Authz.catalogReadPath ns key with
+  | some path => token.scope.permits env.now ⟨env.domain, some path, .read⟩
+  | none => false
+
+/-- Whether `token` and `possession` fully authorize reading `(ns, key)` under
+`env.domain` at `env.now`: for `ns = "refs"` checks the concrete ref path
+(`heads/...`, `tags/...`, `jobs/...`), and for all other valid namespaces checks
+`["catalog", ns]`. -/
+def catalogKeyAuthorized (env : RouterEnv) (token : Authz.Token)
+    (possession : Authz.Signature) (ns key : Bytes) : Bool :=
+  match Authz.catalogReadPath ns key with
+  | some path =>
+    Authz.authorize env.authScheme env.issuers env.now token
+      ⟨env.domain, some path, .read⟩ possession
+  | none => false
+
+theorem catalogKeyAuthorized_implies_permitted {env : RouterEnv} {token : Authz.Token}
+    {possession : Authz.Signature} {ns key : Bytes}
+    (h : catalogKeyAuthorized env token possession ns key = true) :
+    catalogKeyPermitted env token ns key = true := by
+  unfold catalogKeyAuthorized at h
+  unfold catalogKeyPermitted
+  cases hP : Authz.catalogReadPath ns key with
+  | none => rw [hP] at h; cases h
+  | some path =>
+    rw [hP] at h
+    unfold Authz.authorize at h
+    simp only [Bool.and_eq_true] at h
+    exact h.2
+
+/-- For any valid non-`"refs"` namespace, `Authz.catalogReadPath ns key` is
+always `some (catalogRefPath ns)`. -/
+theorem catalogReadPath_non_refs {ns : Bytes} (hNs : Wal.validCatalogNamespace ns = true)
+    (hNe : ns ≠ Authz.refsSpace) (key : Bytes) :
+    Authz.catalogReadPath ns key = some (catalogRefPath ns) := by
+  have hNeB : (ns == Authz.refsSpace) = false := beq_false_of_ne hNe
+  have hNonEmpty : ns.isEmpty = false := by
+    have hUtf8 := Wal.validCatalogNamespace_utf8 hNs
+    cases ns with
+    | nil => cases hUtf8
+    | cons _ _ => rfl
+  unfold Authz.catalogReadPath catalogRefPath
+  simp only [hNeB, Bool.false_eq_true, ↓reduceIte, hNonEmpty]
+  rfl
+
+/-- End-to-end authorized provenance routing for `(ns, key)`, authorizing
+`ns = "refs"` per-ref (`heads/...`, `tags/...`, `jobs/...`) and non-`"refs"`
+namespaces via `["catalog", ns]` (`catalogKeyAuthorized`). -/
 def authorizedSelect (hash : Hash) (env : RouterEnv)
     (token : Authz.Token) (possession : Authz.Signature)
     (manifest : Multimap.Manifest)
@@ -637,8 +667,7 @@ def authorizedSelect (hash : Hash) (env : RouterEnv)
      !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
     none
-  else if !Authz.authorize env.authScheme env.issuers env.now token
-        ⟨env.domain, some (catalogRefPath ns), .read⟩ possession then
+  else if !catalogKeyAuthorized env token possession ns key then
     none
   else if !selectorAdmittedByToken token sel then
     none
@@ -665,6 +694,90 @@ def authorizedSelect (hash : Hash) (env : RouterEnv)
       let overlaid := Multimap.overlayAttributed hash env.authScheme l1 l0Entries
       let variants := overlaid.map (variantOfRecord env policies localLabels endorsements closureOf)
       select env snap ts variants sel ns key
+
+/-- Walks tiers in descending priority order and returns ALL non-recalled
+variants (both `.live` and `.tombstone`) admitted by the first non-empty
+winning tier, respecting `allowFallbackOnRecall` and `allowFallbackOnMiss`.
+Used by `GET /v1/<domain>/catalog/<ns>/<key>?all=1` so HTTP clients preserve
+multi-head branch resolution, earliest-wins tag resolution, and job cursors. -/
+def selectAllFromTiers (req : List ScopedLabel) (recalls : RecallSet)
+    (keyVariants : List Variant) : List Tier → List Variant
+  | [] => []
+  | tier :: rest =>
+    let matching := keyVariants.filter (Variant.satisfiesTier req tier)
+    let nonRecalled := matching.filter fun v => !isRecalled recalls v
+    if !nonRecalled.isEmpty then
+      nonRecalled
+    else
+      let hadRecalled := matching.any (isRecalled recalls)
+      if hadRecalled then
+        if tier.allowFallbackOnRecall then selectAllFromTiers req recalls keyVariants rest else []
+      else
+        if tier.allowFallbackOnMiss then selectAllFromTiers req recalls keyVariants rest else []
+
+/-- Selects all non-recalled variants admitted by `sel`'s winning tier for
+`(ns, key)`, after verifying snapshot freshness and server freshness policy. -/
+def selectAllAdmittedVariants (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
+    (variants : List Variant) (sel : Selector) (ns key : Bytes) : Option (List Variant) :=
+  if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys
+      env.catalogId env.domain sel.freshness sel.localFloorSeq env.now snap ts then
+    none
+  else if !freshnessPolicyAllowed env.minFreshness sel.freshness then
+    none
+  else
+    let keyVariants := variants.filter fun v => v.ns == ns && v.key == key
+    some (selectAllFromTiers sel.requiredLocal snap.recalls keyVariants (sortTiersDesc sel.tiers))
+
+/-- **End-to-End Authorized Multi-Variant Catalog Query (`authorizedSelectAll`):**
+Enforces the EXACT same token, per-key `catalogKeyAuthorized`,
+`selectorAdmittedByToken`, `freshnessPolicyAllowed`, `Manifest` ↔ `Snapshot` ↔
+`l1` binding, and `collectValidatedWalEntries` guards as `authorizedSelect`,
+then returns ALL non-recalled variants admitted by the winning tier for
+`(ns, key)` (preserving multi-head branches, earliest-wins tags, and max job
+cursors over HTTP `?all=1`). -/
+def authorizedSelectAll (hash : Hash) (env : RouterEnv)
+    (token : Authz.Token) (possession : Authz.Signature)
+    (manifest : Multimap.Manifest)
+    (l1 : Multimap.Multimap)
+    (budget : Wal.Budget)
+    (pulledByWriter : List (Bytes × List Wal.ListedWalObject))
+    (snap : Snapshot) (ts : Option Timestamp)
+    (policies : List QuorumPolicy) (localLabels : Multimap.Record → List (Bytes × Bytes))
+    (endorsements : List Endorsement)
+    (closureOf : Multimap.Record → Option Digest)
+    (sel : Selector) (ns key : Bytes)
+    (reloadedAfterGap : Bool := false) : Option (List Variant) :=
+  if !Wal.validCatalogNamespace ns ||
+     !Format.Token.wellFormed token ||
+     !Format.Token.withinLimits token (Format.Token.encode token).length then
+    none
+  else if !catalogKeyAuthorized env token possession ns key then
+    none
+  else if !selectorAdmittedByToken token sel then
+    none
+  else if !freshnessPolicyAllowed env.minFreshness sel.freshness then
+    none
+  else if !manifest.wellFormed ||
+          manifest.catalogId != env.catalogId ||
+          manifest.domain != env.domain ||
+          snap.catalogId != env.catalogId ||
+          snap.domain != env.domain ||
+          snap.manifestSeq != manifest.seq ||
+          snap.catalogRoot != manifest.treeRoot ||
+          snap.recallRoot != manifest.recallRoot ||
+          snap.manifestHash != Multimap.manifestHash manifest ||
+          Multimap.multimapRoot l1 != manifest.treeRoot ||
+          !Multimap.isCanonical l1 ||
+          !Multimap.isValid l1 then
+    none
+  else
+    match collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
+        budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap with
+    | none => none
+    | some l0Entries =>
+      let overlaid := Multimap.overlayAttributed hash env.authScheme l1 l0Entries
+      let variants := overlaid.map (variantOfRecord env policies localLabels endorsements closureOf)
+      selectAllAdmittedVariants env snap ts variants sel ns key
 
 /-! ## Helper Lemmas & Central Router Theorems -/
 
@@ -1336,8 +1449,7 @@ theorem authorizedSelect_sound {hash : Hash} {env : RouterEnv}
       snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap = some v) :
     Format.Token.wellFormed token = true ∧
       Format.Token.withinLimits token (Format.Token.encode token).length = true ∧
-      Authz.authorize env.authScheme env.issuers env.now token
-        ⟨env.domain, some (catalogRefPath ns), .read⟩ possession = true ∧
+      catalogKeyAuthorized env token possession ns key = true ∧
       selectorAdmittedByToken token sel = true ∧
       freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
       checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
@@ -1406,16 +1518,33 @@ theorem authorizedSelect_sound {hash : Hash} {env : RouterEnv}
                 hSel.2.2.1,
                 hSel.2.2.2.2.2.2⟩
 
-private theorem catalogRefPath_valid {ns : Bytes} (hNs : Wal.validCatalogNamespace ns = true) :
-    Format.Token.pathValid (catalogRefPath ns) = true := by
-  have hCat : validUtf8Name (Ident.ascii "catalog") = true := by decide
-  have hNsUtf8 : validUtf8Name ns = true := Wal.validCatalogNamespace_utf8 hNs
-  simp [Format.Token.pathValid, catalogRefPath, hCat, hNsUtf8]
+private theorem catalogReadPath_valid {ns key : Bytes} {p : Path}
+    (hNs : Wal.validCatalogNamespace ns = true)
+    (hP : Authz.catalogReadPath ns key = some p) :
+    Format.Token.pathValid p = true := by
+  unfold Authz.catalogReadPath at hP
+  split at hP
+  · split at hP
+    · rename_i first rest hSplit
+      split at hP
+      · rename_i hCond
+        cases hP
+        simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hCond
+        have hFirst : validUtf8Name first = true := by
+          rcases hCond.2 with (rfl | rfl) | rfl <;> decide
+        simp [Format.Token.pathValid, hFirst, hCond.1.2]
+      · cases hP
+    · cases hP
+  · split at hP
+    · cases hP
+    · cases hP
+      have hCat : validUtf8Name Authz.catalogSpace = true := by decide
+      have hNsUtf8 : validUtf8Name ns = true := Wal.validCatalogNamespace_utf8 hNs
+      simp [Format.Token.pathValid, hCat, hNsUtf8]
 
-/-- Whenever `authorizedSelect` returns `some v`, the authorization request
-`⟨env.domain, some (catalogRefPath ns), .read⟩` satisfies
-`Format.Token.requestValid` (connecting directly to
-`Format.Token.Message.wellFormed` and `Format.Token.Message.bytes_injective`). -/
+/-- Whenever `authorizedSelect` returns `some v`, `Authz.catalogReadPath ns key`
+succeeds (`some path`) and the authorization request
+`⟨env.domain, some path, .read⟩` satisfies `Format.Token.requestValid`. -/
 theorem authorizedSelect_request_valid {hash : Hash} {env : RouterEnv}
     {token : Authz.Token} {possession : Authz.Signature}
     {manifest : Multimap.Manifest}
@@ -1430,14 +1559,16 @@ theorem authorizedSelect_request_valid {hash : Hash} {env : RouterEnv}
     {reloadedAfterGap : Bool}
     (picked : authorizedSelect hash env token possession manifest l1 budget pulledByWriter
       snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap = some v) :
-    Format.Token.requestValid ⟨env.domain, some (catalogRefPath ns), .read⟩ = true := by
+    ∃ path, Authz.catalogReadPath ns key = some path ∧
+      Format.Token.requestValid ⟨env.domain, some path, .read⟩ = true := by
   unfold authorizedSelect at picked
   split at picked
   · cases picked
   · rename_i hTok
     split at picked
     · cases picked
-    · split at picked
+    · rename_i hAuth
+      split at picked
       · cases picked
       · split at picked
         · cases picked
@@ -1445,7 +1576,7 @@ theorem authorizedSelect_request_valid {hash : Hash} {env : RouterEnv}
           · cases picked
           · rename_i hBind
             simp only [Bool.not_eq_true', Bool.or_eq_true, bne_iff_ne, not_or,
-              Bool.not_eq_false, Decidable.not_not] at hTok hBind
+              Bool.not_eq_false, Decidable.not_not] at hTok hAuth hBind
             have hNs : Wal.validCatalogNamespace ns = true := hTok.1.1
             have hManWf : manifest.wellFormed = true := hBind.1.1.1.1.1.1.1.1.1.1.1
             have hDomEq : manifest.domain = env.domain := hBind.1.1.1.1.1.1.1.1.1.2
@@ -1454,12 +1585,133 @@ theorem authorizedSelect_request_valid {hash : Hash} {env : RouterEnv}
               unfold Multimap.Manifest.wellFormed at hManWf
               simp only [Bool.and_eq_true] at hManWf
               exact hManWf.1.1.1.1.1.1.1.1.1.1.1.2
-            simp [Format.Token.requestValid, hDom, catalogRefPath_valid hNs]
+            unfold catalogKeyAuthorized at hAuth
+            cases hP : Authz.catalogReadPath ns key with
+            | none => rw [hP] at hAuth; cases hAuth
+            | some path =>
+              exact ⟨path, rfl, by simp [Format.Token.requestValid, hDom, catalogReadPath_valid hNs hP]⟩
+
+/-- Every variant returned by `selectAllFromTiers` belongs to `keyVariants`, is
+not recalled, and satisfies some tier in `tiers`. -/
+theorem selectAllFromTiers_mem {req : List ScopedLabel} {recalls : RecallSet}
+    {keyVariants : List Variant} :
+    ∀ {tiers : List Tier} {v : Variant},
+      v ∈ selectAllFromTiers req recalls keyVariants tiers →
+      v ∈ keyVariants ∧ isRecalled recalls v = false ∧
+        ∃ t ∈ tiers, v.satisfiesTier req t = true
+  | [], _, hv => by cases hv
+  | tier :: rest, v, hv => by
+    unfold selectAllFromTiers at hv
+    dsimp only at hv
+    split at hv
+    · simp only [List.mem_filter, Bool.not_eq_true'] at hv
+      exact ⟨hv.1.1, hv.2, tier, List.mem_cons_self, hv.1.2⟩
+    · split at hv
+      · split at hv
+        · obtain ⟨hMem, hNotRec, t, ht, hSat⟩ := selectAllFromTiers_mem hv
+          exact ⟨hMem, hNotRec, t, List.mem_cons_of_mem _ ht, hSat⟩
+        · cases hv
+      · split at hv
+        · obtain ⟨hMem, hNotRec, t, ht, hSat⟩ := selectAllFromTiers_mem hv
+          exact ⟨hMem, hNotRec, t, List.mem_cons_of_mem _ ht, hSat⟩
+        · cases hv
+
+/-- **Multi-Variant Soundness (`authorizedSelectAll_sound`):**
+Whenever `authorizedSelectAll` returns `some vs`, token validation,
+`catalogKeyAuthorized`, `selectorAdmittedByToken`, `freshnessPolicyAllowed`,
+`checkFreshness`, manifest/snapshot/`l1` binding, and writer distinctness all
+hold, AND every `v ∈ vs` has `v.ns = ns`, `v.key = key`,
+`isRecalled snap.recalls v = false`, and satisfies a tier in `sortTiersDesc sel.tiers`! -/
+theorem authorizedSelectAll_sound {hash : Hash} {env : RouterEnv}
+    {token : Authz.Token} {possession : Authz.Signature}
+    {manifest : Multimap.Manifest} {l1 : Multimap.Multimap} {budget : Wal.Budget}
+    {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
+    {snap : Snapshot} {ts : Option Timestamp}
+    {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
+    {endorsements : List Endorsement} {closureOf : Multimap.Record → Option Digest}
+    {sel : Selector} {ns key : Bytes} {vs : List Variant} {reloadedAfterGap : Bool}
+    (ok : authorizedSelectAll hash env token possession manifest l1 budget pulledByWriter
+      snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap = some vs) :
+    Format.Token.wellFormed token = true ∧
+      Format.Token.withinLimits token (Format.Token.encode token).length = true ∧
+      catalogKeyAuthorized env token possession ns key = true ∧
+      selectorAdmittedByToken token sel = true ∧
+      freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
+      checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
+        sel.freshness sel.localFloorSeq env.now snap ts = true ∧
+      manifest.wellFormed = true ∧
+      manifest.catalogId = env.catalogId ∧
+      manifest.domain = env.domain ∧
+      snap.catalogId = env.catalogId ∧
+      snap.domain = env.domain ∧
+      snap.manifestSeq = manifest.seq ∧
+      snap.catalogRoot = manifest.treeRoot ∧
+      snap.recallRoot = manifest.recallRoot ∧
+      snap.manifestHash = Multimap.manifestHash manifest ∧
+      Multimap.multimapRoot l1 = manifest.treeRoot ∧
+      Multimap.isCanonical l1 = true ∧
+      Multimap.isValid l1 = true ∧
+      (pulledByWriter.map Prod.fst).Nodup ∧
+      ∀ v ∈ vs, v.ns = ns ∧ v.key = key ∧ isRecalled snap.recalls v = false ∧
+        ∃ t ∈ sortTiersDesc sel.tiers, v.satisfiesTier sel.requiredLocal t = true := by
+  unfold authorizedSelectAll at ok
+  split at ok
+  · cases ok
+  · rename_i hTok
+    split at ok
+    · cases ok
+    · rename_i hAuth
+      split at ok
+      · cases ok
+      · rename_i hAdm
+        split at ok
+        · cases ok
+        · rename_i hPol
+          split at ok
+          · cases ok
+          · rename_i hBind
+            cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
+                budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap with
+            | none => rw [hWal] at ok; cases ok
+            | some l0Entries =>
+              have hDistinct : (pulledByWriter.map Prod.fst).Nodup := by
+                unfold collectValidatedWalEntries at hWal
+                split at hWal
+                · cases hWal
+                · rename_i hWd
+                  simp only [Bool.not_eq_true', Bool.not_eq_false] at hWd
+                  exact (writersDistinct_iff_nodup pulledByWriter).mp hWd
+              rw [hWal] at ok
+              unfold selectAllAdmittedVariants at ok
+              dsimp only at ok
+              split at ok
+              · cases ok
+              · rename_i hFresh
+                cases ok
+                simp only [Bool.not_eq_true', Bool.or_eq_true, bne_iff_ne, not_or,
+                  Bool.not_eq_false, Decidable.not_not] at hTok hAuth hAdm hPol hBind hFresh
+                refine ⟨hTok.1.2, hTok.2, hAuth, hAdm, hPol, hFresh,
+                  hBind.1.1.1.1.1.1.1.1.1.1.1,
+                  hBind.1.1.1.1.1.1.1.1.1.1.2,
+                  hBind.1.1.1.1.1.1.1.1.1.2,
+                  hBind.1.1.1.1.1.1.1.1.2,
+                  hBind.1.1.1.1.1.1.1.2,
+                  hBind.1.1.1.1.1.1.2,
+                  hBind.1.1.1.1.1.2,
+                  hBind.1.1.1.1.2,
+                  hBind.1.1.1.2,
+                  hBind.1.1.2,
+                  hBind.1.2,
+                  hBind.2,
+                  hDistinct, fun v hv => ?_⟩
+                obtain ⟨hKeyMem, hNotRec, hTier⟩ := selectAllFromTiers_mem hv
+                simp only [List.mem_filter, Bool.and_eq_true, beq_iff_eq] at hKeyMem
+                exact ⟨hKeyMem.2.1, hKeyMem.2.2, hNotRec, hTier⟩
 
 /-! ## Hotcache-Accelerated Authorized Selection & Observational Equivalence -/
 
 /-- **Hotcache-Accelerated End-to-End Authorized Selection:**
-Verifies the exact same token, `Authz.authorize`, `Caveat.provenance`,
+Verifies the exact same token, `catalogKeyAuthorized`, `Caveat.provenance`,
 freshness, and `Manifest` ↔ `Snapshot` bindings as `authorizedSelect`, plus
 `Multimap.hotcacheDigest hc == manifest.hotcacheHash`, then fetches ONLY the
 matching `(ns, key)` L1 records via `Multimap.hotcacheLookup`, merges ONLY the
@@ -1482,8 +1734,7 @@ def hotcacheAuthorizedSelect (hash : Hash) (env : RouterEnv)
      !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
     none
-  else if !Authz.authorize env.authScheme env.issuers env.now token
-        ⟨env.domain, some (catalogRefPath ns), .read⟩ possession then
+  else if !catalogKeyAuthorized env token possession ns key then
     none
   else if !selectorAdmittedByToken token sel then
     none
@@ -1514,8 +1765,8 @@ def hotcacheAuthorizedSelect (hash : Hash) (env : RouterEnv)
     | _, _ => none
 
 /-- **Hotcache Authorization Request Validity:** Whenever
-`hotcacheAuthorizedSelect` returns `some v`, the authorization request
-`⟨env.domain, some (catalogRefPath ns), .read⟩` satisfies
+`hotcacheAuthorizedSelect` returns `some v`, `Authz.catalogReadPath ns key`
+succeeds (`some path`) and `⟨env.domain, some path, .read⟩` satisfies
 `Format.Token.requestValid`. -/
 theorem hotcacheAuthorizedSelect_request_valid {hash : Hash} {env : RouterEnv}
     {token : Authz.Token} {possession : Authz.Signature}
@@ -1530,14 +1781,16 @@ theorem hotcacheAuthorizedSelect_request_valid {hash : Hash} {env : RouterEnv}
     (picked : hotcacheAuthorizedSelect hash env token possession manifest hc fetchShard budget
       pulledByWriter snap ts policies localLabels endorsements closureOf sel ns key
       reloadedAfterGap = some v) :
-    Format.Token.requestValid ⟨env.domain, some (catalogRefPath ns), .read⟩ = true := by
+    ∃ path, Authz.catalogReadPath ns key = some path ∧
+      Format.Token.requestValid ⟨env.domain, some path, .read⟩ = true := by
   unfold hotcacheAuthorizedSelect at picked
   split at picked
   · cases picked
   · rename_i hTok
     split at picked
     · cases picked
-    · split at picked
+    · rename_i hAuth
+      split at picked
       · cases picked
       · split at picked
         · cases picked
@@ -1545,7 +1798,7 @@ theorem hotcacheAuthorizedSelect_request_valid {hash : Hash} {env : RouterEnv}
           · cases picked
           · rename_i hBind
             simp only [Bool.not_eq_true', Bool.or_eq_true, bne_iff_ne, not_or,
-              Bool.not_eq_false, Decidable.not_not] at hTok hBind
+              Bool.not_eq_false, Decidable.not_not] at hTok hAuth hBind
             have hNs : Wal.validCatalogNamespace ns = true := hTok.1.1
             have hManWf : manifest.wellFormed = true := hBind.1.1.1.1.1.1.1.1.1
             have hDomEq : manifest.domain = env.domain := hBind.1.1.1.1.1.1.1.2
@@ -1554,7 +1807,11 @@ theorem hotcacheAuthorizedSelect_request_valid {hash : Hash} {env : RouterEnv}
               unfold Multimap.Manifest.wellFormed at hManWf
               simp only [Bool.and_eq_true] at hManWf
               exact hManWf.1.1.1.1.1.1.1.1.1.1.1.2
-            simp [Format.Token.requestValid, hDom, catalogRefPath_valid hNs]
+            unfold catalogKeyAuthorized at hAuth
+            cases hP : Authz.catalogReadPath ns key with
+            | none => rw [hP] at hAuth; cases hAuth
+            | some path =>
+              exact ⟨path, rfl, by simp [Format.Token.requestValid, hDom, catalogReadPath_valid hNs hP]⟩
 
 /-- **Forged Hotcache Fail-Closed:** If `hotcacheDigest hc ≠ manifest.hotcacheHash`,
 `hotcacheAuthorizedSelect` ALWAYS returns `none`. -/
@@ -1842,12 +2099,30 @@ def selectPrefix (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
   keys.filterMap fun k =>
     (select env snap ts variants sel ns k).map fun v => (k, v)
 
+/-- Upfront token gate for `authorizedPrefixScan`: verifies full
+`Authz.authorize` on `⟨env.domain, none, .read⟩` for `ns = "refs"` (matching
+`Wire.Route.required (.catalogScan d "refs" ...)`, followed by per-key
+`catalogKeyPermitted` filtering on every returned ref so a single HTTP scan
+possession signature works while unreadable refs never leak) and on
+`⟨env.domain, some ["catalog", ns], .read⟩` for all other namespaces. -/
+def prefixScanTokenOk (env : RouterEnv) (token : Authz.Token)
+    (possession : Authz.Signature) (ns : Bytes) : Bool :=
+  if ns == Authz.refsSpace then
+    Authz.authorize env.authScheme env.issuers env.now token
+      ⟨env.domain, none, .read⟩ possession
+  else
+    Authz.authorize env.authScheme env.issuers env.now token
+      ⟨env.domain, some (catalogRefPath ns), .read⟩ possession
+
 /-- **End-to-End Authorized Prefix-Scan Routing (`authorizedPrefixScan`):**
-Enforces the EXACT same token, `Authz.authorize` (`["catalog", ns]`),
-`selectorAdmittedByToken`, `freshnessPolicyAllowed`, `Manifest` ↔ `Snapshot` ↔
-`l1` binding, and `collectValidatedWalEntries` guards as `authorizedSelect`,
-then runs `selectPrefix` over `(ns, keyPrefix)` (failing closed `none` on any
-authorization, binding, freshness-policy, or WAL-gap failure). -/
+Enforces the EXACT same token, authorization (`["catalog", ns]` upfront for
+non-`"refs"` namespaces; `⟨env.domain, none, .read⟩` upfront + per-key
+`catalogKeyPermitted` filtering for `ns = "refs"` so unreadable refs NEVER
+leak!), `selectorAdmittedByToken`, `freshnessPolicyAllowed`, `Manifest` ↔
+`Snapshot` ↔ `l1` binding, and `collectValidatedWalEntries` guards as
+`authorizedSelect`, then runs `selectPrefix` over `(ns, keyPrefix)` (failing
+closed `none` on any authorization, binding, freshness-policy, or WAL-gap
+failure). -/
 def authorizedPrefixScan (hash : Hash) (env : RouterEnv)
     (token : Authz.Token) (possession : Authz.Signature)
     (manifest : Multimap.Manifest)
@@ -1864,8 +2139,7 @@ def authorizedPrefixScan (hash : Hash) (env : RouterEnv)
      !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
     none
-  else if !Authz.authorize env.authScheme env.issuers env.now token
-        ⟨env.domain, some (catalogRefPath ns), .read⟩ possession then
+  else if !prefixScanTokenOk env token possession ns then
     none
   else if !selectorAdmittedByToken token sel then
     none
@@ -1894,11 +2168,17 @@ def authorizedPrefixScan (hash : Hash) (env : RouterEnv)
     | some l0Entries =>
       let overlaid := Multimap.overlayAttributed hash env.authScheme l1 l0Entries
       let variants := overlaid.map (variantOfRecord env policies localLabels endorsements closureOf)
-      some (selectPrefix env snap ts variants sel ns keyPrefix)
+      let rows := selectPrefix env snap ts variants sel ns keyPrefix
+      let authorizedRows :=
+        if ns == Authz.refsSpace then
+          rows.filter fun p => catalogKeyPermitted env token ns p.1
+        else rows
+      some authorizedRows
 
 /-- **Authorized Prefix-Scan Authorization, Freshness & Binding Soundness:**
 Whenever `authorizedPrefixScan` returns `some rows`, the token is wire-valid,
-`Authz.authorize` holds for `(env.domain, some ["catalog", ns], .read)`,
+`prefixScanTokenOk` holds (full `Authz.authorize` on the scan request), every
+returned `(k, v) ∈ rows` passes `catalogKeyPermitted env token ns k`,
 `selectorAdmittedByToken`, `freshnessPolicyAllowed`, and `checkFreshness` hold,
 the manifest and snapshot match `env.catalogId`/`env.domain`/`l1`, and
 `pulledByWriter` has distinct writer IDs! -/
@@ -1916,8 +2196,8 @@ theorem authorizedPrefixScan_authz_sound {hash : Hash} {env : RouterEnv}
     Wal.validCatalogNamespace ns = true ∧
       Format.Token.wellFormed token = true ∧
       Format.Token.withinLimits token (Format.Token.encode token).length = true ∧
-      Authz.authorize env.authScheme env.issuers env.now token
-        ⟨env.domain, some (catalogRefPath ns), .read⟩ possession = true ∧
+      prefixScanTokenOk env token possession ns = true ∧
+      (∀ p ∈ rows, catalogKeyPermitted env token ns p.1 = true) ∧
       selectorAdmittedByToken token sel = true ∧
       freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
       checkFreshness env.sigScheme env.snapshotKeys env.tsKeys
@@ -1963,9 +2243,31 @@ theorem authorizedPrefixScan_authz_sound {hash : Hash} {env : RouterEnv}
                   · rename_i hWd
                     simp only [Bool.not_eq_true', Bool.not_eq_false] at hWd
                     exact (writersDistinct_iff_nodup pulledByWriter).mp hWd
+                rw [hWal] at ok
+                cases ok
                 simp only [Bool.not_eq_true', Bool.or_eq_true, bne_iff_ne, not_or,
                   Bool.not_eq_false, Decidable.not_not] at hTok hAuth hAdm hPol hFresh hBind
-                exact ⟨hTok.1.1, hTok.1.2, hTok.2, hAuth, hAdm, hPol, hFresh,
+                have hAllPerm : ∀ p ∈ (if ns == Authz.refsSpace then
+                    (selectPrefix env snap ts
+                      ((Multimap.overlayAttributed hash env.authScheme l1 l0Entries).map
+                        (variantOfRecord env policies localLabels endorsements closureOf))
+                      sel ns keyPrefix).filter (fun p => catalogKeyPermitted env token ns p.1)
+                  else
+                    selectPrefix env snap ts
+                      ((Multimap.overlayAttributed hash env.authScheme l1 l0Entries).map
+                        (variantOfRecord env policies localLabels endorsements closureOf))
+                      sel ns keyPrefix), catalogKeyPermitted env token ns p.1 = true := by
+                  intro p hp
+                  by_cases hRefs : ns = Authz.refsSpace
+                  · subst hRefs
+                    simp only [beq_self_eq_true, ite_true, List.mem_filter] at hp
+                    exact hp.2
+                  · have hRefsF : (ns == Authz.refsSpace) = false := beq_false_of_ne hRefs
+                    simp only [prefixScanTokenOk, hRefsF, Bool.false_eq_true, ite_false] at hAuth
+                    have hKeyAuth : catalogKeyAuthorized env token possession ns p.1 = true := by
+                      simp [catalogKeyAuthorized, catalogReadPath_non_refs hTok.1.1 hRefs, hAuth]
+                    exact catalogKeyAuthorized_implies_permitted hKeyAuth
+                exact ⟨hTok.1.1, hTok.1.2, hTok.2, hAuth, hAllPerm, hAdm, hPol, hFresh,
                   hBind.1.1.1.1.1.1.1.1.1.1.1, hBind.1.1.1.1.1.1.1.1.1.1.2,
                   hBind.1.1.1.1.1.1.1.1.1.2, hBind.1.1.1.1.1.1.1.1.2,
                   hBind.1.1.1.1.1.1.1.2, hBind.1.1.1.1.1.1.2,
@@ -2000,13 +2302,10 @@ theorem authorizedPrefixScan_rejects_stale_or_forged_snapshot {hash : Hash} {env
         · rfl
         · simp [hBad]
 
-/-- **Authorized Prefix-Scan Exact Agreement with `authorizedSelect`:**
-Whenever `authorizedPrefixScan` returns `some rows`:
-1. Every `(k, v) ∈ rows` satisfies `Store.bytesPrefix keyPrefix k = true` AND
-   `authorizedSelect ... ns k = some v`!
-2. Conversely, for ANY key `k` matching `keyPrefix`, if `authorizedSelect ... ns k = some v`,
-   then `(k, v) ∈ rows`! -/
-theorem authorizedPrefixScan_agrees_with_select {hash : Hash} {env : RouterEnv}
+/-- Every `(k, v)` returned by `authorizedPrefixScan` matches `keyPrefix`, is
+permitted by `catalogKeyPermitted`, and equals `select` on the same validated
+overlaid variants (independent of per-key possession signatures). -/
+theorem authorizedPrefixScan_mem_select {hash : Hash} {env : RouterEnv}
     {token : Authz.Token} {possession : Authz.Signature}
     {manifest : Multimap.Manifest} {l1 : Multimap.Multimap} {budget : Wal.Budget}
     {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
@@ -2017,54 +2316,198 @@ theorem authorizedPrefixScan_agrees_with_select {hash : Hash} {env : RouterEnv}
     {rows : List (Bytes × Variant)}
     (ok : authorizedPrefixScan hash env token possession manifest l1 budget pulledByWriter
       snap ts policies localLabels endorsements closureOf sel ns keyPrefix reloadedAfterGap = some rows) :
-    ∀ k v, (k, v) ∈ rows ↔
-      Store.bytesPrefix keyPrefix k = true ∧
-      authorizedSelect hash env token possession manifest l1 budget pulledByWriter
-        snap ts policies localLabels endorsements closureOf sel ns k reloadedAfterGap = some v := by
+    ∃ l0Entries,
+      collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
+        budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap = some l0Entries ∧
+      ∀ k v, (k, v) ∈ rows ↔
+        Store.bytesPrefix keyPrefix k = true ∧
+        catalogKeyPermitted env token ns k = true ∧
+        select env snap ts
+          ((Multimap.overlayAttributed hash env.authScheme l1 l0Entries).map
+            (variantOfRecord env policies localLabels endorsements closureOf))
+          sel ns k = some v := by
   unfold authorizedPrefixScan at ok
-  unfold authorizedSelect
   split at ok
   · cases ok
   · rename_i hTok
-    simp only [hTok]
     split at ok
     · cases ok
     · rename_i hAuth
-      simp only [hAuth]
       split at ok
       · cases ok
-      · rename_i hAdm
-        simp only [hAdm]
-        split at ok
+      · split at ok
         · cases ok
-        · rename_i hPol
-          simp only [hPol]
-          split at ok
+        · split at ok
           · cases ok
           · split at ok
             · cases ok
-            · rename_i hBind
-              simp only [hBind]
-              cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
+            · cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
                   budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap with
               | none => rw [hWal] at ok; cases ok
               | some l0Entries =>
                 rw [hWal] at ok
                 cases ok
-                dsimp only
-                let variants := (Multimap.overlayAttributed hash env.authScheme l1 l0Entries).map
-                  (variantOfRecord env policies localLabels endorsements closureOf)
-                intro k v
-                simp only [selectPrefix, List.mem_filterMap, Option.map_eq_some_iff, Prod.mk.injEq,
-                  mem_sortedUniqueKeys, List.mem_map, List.mem_filter, Bool.and_eq_true, beq_iff_eq]
-                constructor
-                · rintro ⟨k', ⟨w, ⟨_, hWNs, hWPre⟩, rfl⟩, v', hSel, rfl, rfl⟩
-                  exact ⟨hWPre, hSel⟩
-                · rintro ⟨hPre, hSel⟩
-                  obtain ⟨_, _, _, hvMem, hVNs, hVKey, _⟩ := deny_overrides_all_positive hSel
-                  obtain ⟨r, hrMem, hrEq⟩ := List.mem_map.mp hvMem
-                  refine ⟨k, ⟨v, ⟨⟨r, hrMem, hrEq⟩, hVNs, hVKey.symm ▸ hPre⟩, hVKey⟩,
-                    v, hSel, rfl, rfl⟩
+                refine ⟨l0Entries, rfl, fun k v => ?_⟩
+                have hNs : Wal.validCatalogNamespace ns = true := by
+                  simp only [Bool.not_eq_true', Bool.or_eq_true, not_or, Bool.not_eq_false] at hTok
+                  exact hTok.1.1
+                by_cases hRefs : ns = Authz.refsSpace
+                · subst hRefs
+                  simp only [beq_self_eq_true, ite_true, List.mem_filter, selectPrefix,
+                    List.mem_filterMap, Option.map_eq_some_iff, Prod.mk.injEq,
+                    mem_sortedUniqueKeys, List.mem_map, Bool.and_eq_true, beq_iff_eq]
+                  constructor
+                  · rintro ⟨⟨k', ⟨w, ⟨_, hWNs, hWPre⟩, rfl⟩, v', hSel, rfl, rfl⟩, hPerm⟩
+                    exact ⟨hWPre, hPerm, hSel⟩
+                  · rintro ⟨hPre, hPerm, hSel⟩
+                    obtain ⟨_, _, _, hvMem, hVNs, hVKey, _⟩ := deny_overrides_all_positive hSel
+                    obtain ⟨r, hrMem, hrEq⟩ := List.mem_map.mp hvMem
+                    exact ⟨⟨k, ⟨v, ⟨⟨r, hrMem, hrEq⟩, hVNs, hVKey.symm ▸ hPre⟩, hVKey⟩,
+                      v, hSel, rfl, rfl⟩, hPerm⟩
+                · have hRefsF : (ns == Authz.refsSpace) = false := beq_false_of_ne hRefs
+                  simp only [Bool.not_eq_true', Bool.not_eq_false, prefixScanTokenOk, hRefsF,
+                    Bool.false_eq_true, ite_false] at hAuth
+                  have hKeyPerm : catalogKeyPermitted env token ns k = true := by
+                    have hKeyAuth : catalogKeyAuthorized env token possession ns k = true := by
+                      simp [catalogKeyAuthorized, catalogReadPath_non_refs hNs hRefs, hAuth]
+                    exact catalogKeyAuthorized_implies_permitted hKeyAuth
+                  simp only [hRefsF, Bool.false_eq_true, ite_false, hKeyPerm, true_and,
+                    selectPrefix, List.mem_filterMap, Option.map_eq_some_iff, Prod.mk.injEq,
+                    mem_sortedUniqueKeys, List.mem_map, List.mem_filter,
+                    Bool.and_eq_true, beq_iff_eq]
+                  constructor
+                  · rintro ⟨k', ⟨w, ⟨_, hWNs, hWPre⟩, rfl⟩, v', hSel, rfl, rfl⟩
+                    exact ⟨hWPre, hSel⟩
+                  · rintro ⟨hPre, hSel⟩
+                    obtain ⟨_, _, _, hvMem, hVNs, hVKey, _⟩ := deny_overrides_all_positive hSel
+                    obtain ⟨r, hrMem, hrEq⟩ := List.mem_map.mp hvMem
+                    exact ⟨k, ⟨v, ⟨⟨r, hrMem, hrEq⟩, hVNs, hVKey.symm ▸ hPre⟩, hVKey⟩,
+                      v, hSel, rfl, rfl⟩
+
+/-- **Authorized Prefix-Scan Exact Agreement with `authorizedSelect`:**
+Whenever `authorizedPrefixScan` returns `some rows`, for any key `k` and any
+possession signature `possK` valid for `(ns, k)` (equal to `possession` itself
+for every non-`"refs"` namespace, or signed over `⟨env.domain, some path, .read⟩`
+for `ns = "refs"`):
+`(k, v) ∈ rows ↔ Store.bytesPrefix keyPrefix k = true ∧ authorizedSelect ... possK ... ns k = some v`! -/
+theorem authorizedPrefixScan_agrees_with_select {hash : Hash} {env : RouterEnv}
+    {token : Authz.Token} {possession : Authz.Signature}
+    {manifest : Multimap.Manifest} {l1 : Multimap.Multimap} {budget : Wal.Budget}
+    {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
+    {snap : Snapshot} {ts : Option Timestamp}
+    {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
+    {endorsements : List Endorsement} {closureOf : Multimap.Record → Option Digest}
+    {sel : Selector} {ns keyPrefix : Bytes} {reloadedAfterGap : Bool}
+    {rows : List (Bytes × Variant)}
+    (ok : authorizedPrefixScan hash env token possession manifest l1 budget pulledByWriter
+      snap ts policies localLabels endorsements closureOf sel ns keyPrefix reloadedAfterGap = some rows)
+    (k : Bytes) (possK : Authz.Signature)
+    (hPossK : ∀ p, Authz.catalogReadPath ns k = some p →
+      env.authScheme.verify token.holder
+        (env.authScheme.encode (.request token.lastSignature ⟨env.domain, some p, .read⟩))
+        possK = true) :
+    ∀ v, (k, v) ∈ rows ↔
+      Store.bytesPrefix keyPrefix k = true ∧
+      authorizedSelect hash env token possK manifest l1 budget pulledByWriter
+        snap ts policies localLabels endorsements closureOf sel ns k reloadedAfterGap = some v := by
+  have hAuthOk := authorizedPrefixScan_authz_sound ok
+  have hVerified : token.verified env.authScheme env.issuers = true := by
+    have hScan := hAuthOk.2.2.2.1
+    unfold prefixScanTokenOk at hScan
+    split at hScan <;>
+      · unfold Authz.authorize at hScan
+        simp only [Bool.and_eq_true] at hScan
+        exact hScan.1.1
+  obtain ⟨l0Entries, hWal, hMemIff⟩ := authorizedPrefixScan_mem_select ok
+  unfold authorizedPrefixScan at ok
+  unfold authorizedSelect
+  split at ok
+  · cases ok
+  · rename_i hTok
+    split at ok
+    · cases ok
+    · split at ok
+      · cases ok
+      · rename_i hAdm
+        split at ok
+        · cases ok
+        · rename_i hPol
+          split at ok
+          · cases ok
+          · split at ok
+            · cases ok
+            · rename_i hBind
+              intro v
+              rw [hMemIff k v]
+              simp only [hTok, hAdm, hPol, hBind, hWal]
+              constructor
+              · rintro ⟨hPre, hPerm, hSel⟩
+                have hKeyAuth : catalogKeyAuthorized env token possK ns k = true := by
+                  unfold catalogKeyPermitted at hPerm
+                  unfold catalogKeyAuthorized
+                  cases hP : Authz.catalogReadPath ns k with
+                  | none => simp [hP] at hPerm
+                  | some p =>
+                    simp only [hP] at hPerm ⊢
+                    unfold Authz.authorize
+                    simp [hVerified, hPossK p hP, hPerm]
+                simp [hKeyAuth, hSel, hPre]
+              · rintro ⟨hPre, hAuthSel⟩
+                by_cases hKeyAuth : catalogKeyAuthorized env token possK ns k = true
+                · simp only [hKeyAuth, Bool.not_true, Bool.false_eq_true, ite_false] at hAuthSel
+                  exact ⟨hPre, catalogKeyAuthorized_implies_permitted hKeyAuth, hAuthSel⟩
+                · have hF : catalogKeyAuthorized env token possK ns k = false :=
+                    Bool.eq_false_iff.mpr hKeyAuth
+                  simp [hF] at hAuthSel
+
+/-- **Per-Ref Read Authorization (Positive):** A ref-scoped token authorized to
+read `some refPath` (for any valid `heads/...`, `tags/...`, or `jobs/...` ref
+key `refKey` with `Authz.catalogReadPath "refs" refKey = some refPath`, such as
+a `walJobBlock` token on `baseline`/`branch` or a `heads/main=read` token)
+passes `catalogKeyAuthorized` on `(ns = "refs", key = refKey)` WITHOUT needing
+domain-wide `["catalog", "refs"]` access! -/
+theorem ref_scoped_token_reads_own_ref {env : RouterEnv} {token : Authz.Token}
+    {possession : Authz.Signature} {refKey : Bytes} {refPath : Path}
+    (hPath : Authz.catalogReadPath Authz.refsSpace refKey = some refPath)
+    (hAuth : Authz.authorize env.authScheme env.issuers env.now token
+      ⟨env.domain, some refPath, .read⟩ possession = true) :
+    catalogKeyAuthorized env token possession Authz.refsSpace refKey = true := by
+  simp [catalogKeyAuthorized, hPath, hAuth]
+
+/-- **Per-Ref Read Authorization (Negative):** A token NOT authorized on
+`otherPath` (where `Authz.catalogReadPath "refs" otherKey = some otherPath`)
+is DENIED by BOTH `catalogKeyAuthorized` AND `authorizedSelect` /
+`hotcacheAuthorizedSelect` on `(ns = "refs", key = otherKey)`! -/
+theorem ref_scoped_token_cannot_read_other_ref {hash : Hash} {env : RouterEnv}
+    {token : Authz.Token} {possession : Authz.Signature}
+    {manifest : Multimap.Manifest} {l1 : Multimap.Multimap}
+    {hc : Multimap.Hotcache} {fetchShard : Digest → Option (List Multimap.Record)}
+    {budget : Wal.Budget} {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
+    {snap : Snapshot} {ts : Option Timestamp}
+    {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
+    {endorsements : List Endorsement} {closureOf : Multimap.Record → Option Digest}
+    {sel : Selector} {otherKey : Bytes} {otherPath : Path} {reloadedAfterGap : Bool}
+    (hPath : Authz.catalogReadPath Authz.refsSpace otherKey = some otherPath)
+    (hDenied : Authz.authorize env.authScheme env.issuers env.now token
+      ⟨env.domain, some otherPath, .read⟩ possession = false) :
+    catalogKeyAuthorized env token possession Authz.refsSpace otherKey = false ∧
+      authorizedSelect hash env token possession manifest l1 budget pulledByWriter
+        snap ts policies localLabels endorsements closureOf sel Authz.refsSpace otherKey
+        reloadedAfterGap = none ∧
+      hotcacheAuthorizedSelect hash env token possession manifest hc fetchShard budget
+        pulledByWriter snap ts policies localLabels endorsements closureOf sel Authz.refsSpace
+        otherKey reloadedAfterGap = none := by
+  have hKeyF : catalogKeyAuthorized env token possession Authz.refsSpace otherKey = false := by
+    simp [catalogKeyAuthorized, hPath, hDenied]
+  refine ⟨hKeyF, ?_, ?_⟩
+  · unfold authorizedSelect
+    split
+    · rfl
+    · simp [hKeyF]
+  · unfold hotcacheAuthorizedSelect
+    split
+    · rfl
+    · simp [hKeyF]
 
 /-- **Authorized Prefix-Scan Never Returns Recalled Variants:**
 For every `(k, v)` returned by `authorizedPrefixScan`, `isRecalled snap.recalls v = false`,
@@ -2083,27 +2526,10 @@ theorem authorizedPrefixScan_never_returns_recalled {hash : Hash} {env : RouterE
     {k : Bytes} {v : Variant} (mem : (k, v) ∈ rows) :
     isRecalled snap.recalls v = false ∧
       v.ns = ns ∧ v.key = k ∧ Store.bytesPrefix keyPrefix k = true := by
-  obtain ⟨hPre, hSel⟩ := (authorizedPrefixScan_agrees_with_select ok k v).mp mem
-  have hFacts : isRecalled snap.recalls v = false ∧ v.ns = ns ∧ v.key = k := by
-    unfold authorizedSelect at hSel
-    split at hSel
-    · cases hSel
-    · split at hSel
-      · cases hSel
-      · split at hSel
-        · cases hSel
-        · split at hSel
-          · cases hSel
-          · split at hSel
-            · cases hSel
-            · cases hWal : collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
-                  budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap with
-              | none => rw [hWal] at hSel; cases hSel
-              | some l0 =>
-                rw [hWal] at hSel
-                obtain ⟨_, _, hNotRec, _, hVNs, hVKey, _⟩ := deny_overrides_all_positive hSel
-                exact ⟨hNotRec, hVNs, hVKey⟩
-  exact ⟨hFacts.1, hFacts.2.1, hFacts.2.2, hPre⟩
+  obtain ⟨_, _, hMemIff⟩ := authorizedPrefixScan_mem_select ok
+  obtain ⟨hPre, _, hSel⟩ := (hMemIff k v).mp mem
+  obtain ⟨_, _, hNotRec, _, hVNs, hVKey, _⟩ := deny_overrides_all_positive hSel
+  exact ⟨hNotRec, hVNs, hVKey, hPre⟩
 
 /-- **Tombstones Never Leak (`select_never_returns_tombstone`):**
 `select` NEVER returns a variant with `kind = .tombstone` (every `some v` has
@@ -2178,7 +2604,8 @@ theorem authorizedPrefixScan_never_returns_tombstone {hash : Hash} {env : Router
     (ok : authorizedPrefixScan hash env token possession manifest l1 budget pulledByWriter
       snap ts policies localLabels endorsements closureOf sel ns keyPrefix reloadedAfterGap = some rows)
     {k : Bytes} {v : Variant} (mem : (k, v) ∈ rows) :
-    v.kind = .live :=
-  authorizedSelect_never_returns_tombstone ((authorizedPrefixScan_agrees_with_select ok k v).mp mem).2
+    v.kind = .live := by
+  obtain ⟨_, _, hMemIff⟩ := authorizedPrefixScan_mem_select ok
+  exact select_never_returns_tombstone ((hMemIff k v).mp mem).2.2
 
 end Terrane.Provenance

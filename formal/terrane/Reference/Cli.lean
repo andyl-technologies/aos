@@ -342,6 +342,7 @@ def routeFromJson (j : Json) : Except String (Store.Route Cli.Text Cli.Text) := 
   checkKnownKeys routeAllowedKeys j
   let mode ← match ← j.getObjValAs? String "mode" with
     | "readWrite" => pure Store.Mode.readWrite
+    | "createSwap" => pure .createSwap
     | "createOnly" => pure .createOnly
     | "readOnly" => pure .readOnly
     | other => throw s!"unknown route mode {other}"

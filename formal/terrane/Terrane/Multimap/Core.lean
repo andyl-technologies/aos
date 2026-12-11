@@ -3401,9 +3401,10 @@ theorem multimapRoot_eq_or_collides {a b : Multimap}
 
 /-- **Non-Vacuity Witness for `shardTreeRootWith_injective` and
 `multimapRootWith_injective`:** instantiates BOTH theorems simultaneously with
-`h := id` (`Blake3.hashInjective_id`) on a concrete non-empty `isValid` multimap,
-proving that the local preimage length bound and `HashInjective h` hypotheses
-are jointly satisfiable (zero pigeonhole vacuity). -/
+`h := id` (`Blake3.hashInjective_id`) on two **distinct** concrete non-empty
+`isValid` multimaps `m₁ ≠ m₂`, proving non-tautologically that
+`multimapRootWith id m₁ ≠ multimapRootWith id m₂` and
+`shardTreeRootWith id s₁ ≠ shardTreeRootWith id s₂` (zero pigeonhole vacuity). -/
 theorem multimapRootWith_injective_nonvacuous :
     let d32 : Digest := ⟨List.replicate 32 0x01⟩
     let rec1 : Record :=
@@ -3416,54 +3417,77 @@ theorem multimapRootWith_injective_nonvacuous :
             originClaims := []
             attestedAt := 1
             kind := .live } }
-    let m : Multimap := [rec1]
-    isValid m = true ∧
-      (∀ bs ∈ multimapPreimagesWith id m ++ multimapPreimagesWith id m,
+    let rec2 : Record :=
+      { rkey := { ns := ascii "refs", key := ascii "dev", variantId := d32 }
+        val :=
+          { contentId := d32
+            unsignedPayloadHash := d32
+            writerTokenId := d32
+            metadata := []
+            originClaims := []
+            attestedAt := 1
+            kind := .live } }
+    let m₁ : Multimap := [rec1]
+    let m₂ : Multimap := [rec2]
+    let s₁ := (prollyLeafShardsWith id m₁).map Prod.fst
+    let s₂ := (prollyLeafShardsWith id m₂).map Prod.fst
+    m₁ ≠ m₂ ∧ s₁ ≠ s₂ ∧
+      isValid m₁ = true ∧ isValid m₂ = true ∧
+      (∀ bs ∈ multimapPreimagesWith id m₁ ++ multimapPreimagesWith id m₂,
         (id bs).length < Cbor.limit) ∧
-      (multimapRootWith id m = multimapRootWith id m → m = m) ∧
-      (shardTreeRootWith id ((prollyLeafShardsWith id m).map Prod.fst) =
-        shardTreeRootWith id ((prollyLeafShardsWith id m).map Prod.fst) →
-        (prollyLeafShardsWith id m).map Prod.fst = (prollyLeafShardsWith id m).map Prod.fst) := by
-  intro d32 rec1 m
+      multimapRootWith id m₁ ≠ multimapRootWith id m₂ ∧
+      shardTreeRootWith id s₁ ≠ shardTreeRootWith id s₂ := by
+  intro d32 rec1 rec2 m₁ m₂ s₁ s₂
   have hCutSingleton : ∀ {α : Type} (limit : Nat) (ends : α → Bool) (x : α),
       Prolly.cut limit ends [x] = [[x]] := by
     intro α limit ends x
     unfold Prolly.cut Prolly.cutFrom Prolly.closed Prolly.residue Prolly.lastNode
     cases Prolly.cuts limit ends [] x <;> rfl
-  have hLeafChunks : prollyLeafChunks m = [[rec1]] := by
-    unfold prollyLeafChunks
-    exact hCutSingleton _ _ rec1
-  have hLeafPre : leafShardPreimages m = [shardPreimage [rec1]] := by
-    simp [leafShardPreimages, hLeafChunks]
+  have hHeadLe : ∀ maj n, (Cbor.head maj n).length ≤ 9 := by
+    intro maj n
+    unfold Cbor.head
+    repeat (split <;> try simp [Cbor.bigEndian])
+  have hLeafChunks1 : prollyLeafChunks m₁ = [[rec1]] := hCutSingleton _ _ rec1
+  have hLeafChunks2 : prollyLeafChunks m₂ = [[rec2]] := hCutSingleton _ _ rec2
+  have hLeafPre1 : leafShardPreimages m₁ = [shardPreimage [rec1]] := by
+    simp [leafShardPreimages, hLeafChunks1]
+  have hLeafPre2 : leafShardPreimages m₂ = [shardPreimage [rec2]] := by
+    simp [leafShardPreimages, hLeafChunks2]
   let z1 : ZoneShardMeta :=
     ⟨compositeKey rec1.rkey.ns rec1.rkey.key,
      compositeKey rec1.rkey.ns rec1.rkey.key,
      ⟨shardPreimage [rec1]⟩⟩
-  have hShards : (prollyLeafShardsWith id m).map Prod.fst = [z1] := by
-    simp [prollyLeafShardsWith, hLeafChunks, makeZoneShardPairWith, shardDigestWith, z1]
-  have hTreePre : shardTreePreimagesWith id [z1] = [shardLevel1Preimage multimapRootDomain [z1]] := by
-    unfold shardTreePreimagesWith
-    dsimp only
-    rw [hCutSingleton]
-  have hVal : isValid m = true := by decide
-  have hLen1 : (shardPreimage [rec1]).length < Cbor.limit := by
+  let z2 : ZoneShardMeta :=
+    ⟨compositeKey rec2.rkey.ns rec2.rkey.key,
+     compositeKey rec2.rkey.ns rec2.rkey.key,
+     ⟨shardPreimage [rec2]⟩⟩
+  have hShards1 : s₁ = [z1] := by
+    simp [s₁, prollyLeafShardsWith, hLeafChunks1, makeZoneShardPairWith, shardDigestWith, z1]
+  have hShards2 : s₂ = [z2] := by
+    simp [s₂, prollyLeafShardsWith, hLeafChunks2, makeZoneShardPairWith, shardDigestWith, z2]
+  have hTreePre1 : shardTreePreimagesWith id [z1] = [shardLevel1Preimage multimapRootDomain [z1]] := by
+    unfold shardTreePreimagesWith; dsimp only; rw [hCutSingleton]
+  have hTreePre2 : shardTreePreimagesWith id [z2] = [shardLevel1Preimage multimapRootDomain [z2]] := by
+    unfold shardTreePreimagesWith; dsimp only; rw [hCutSingleton]
+  have hVal1 : isValid m₁ = true := by decide
+  have hVal2 : isValid m₂ = true := by decide
+  have hLen1Small : (shardPreimage [rec1]).length < 1000 := by
     simp only [shardPreimage, shardDomain, shardLayout, recordLayout, entryValueLayout,
       Format.digestValue, EntryKind.toNat, Cbor.encode, Cbor.encodeItems, Cbor.head,
-      Cbor.bigEndian, Cbor.limit, ascii, d32, rec1, List.map, List.length_append,
+      Cbor.bigEndian, ascii, d32, rec1, List.map, List.length_append,
       List.length_cons, List.length_nil, List.length_replicate]
     decide
-  have hLen2 : (shardLevel1Preimage multimapRootDomain [z1]).length < Cbor.limit := by
-    have hLen1Small : (shardPreimage [rec1]).length < 1000 := by
-      simp only [shardPreimage, shardDomain, shardLayout, recordLayout, entryValueLayout,
-        Format.digestValue, EntryKind.toNat, Cbor.encode, Cbor.encodeItems, Cbor.head,
-        Cbor.bigEndian, ascii, d32, rec1, List.map, List.length_append,
-        List.length_cons, List.length_nil, List.length_replicate]
-      decide
-    have hHeadLe : ∀ maj n, (Cbor.head maj n).length ≤ 9 := by
-      intro maj n
-      unfold Cbor.head
-      repeat (split <;> try simp [Cbor.bigEndian])
-    have hDomLen : multimapRootDomain.length = 24 := by decide
+  have hLen2Small : (shardPreimage [rec2]).length < 1000 := by
+    simp only [shardPreimage, shardDomain, shardLayout, recordLayout, entryValueLayout,
+      Format.digestValue, EntryKind.toNat, Cbor.encode, Cbor.encodeItems, Cbor.head,
+      Cbor.bigEndian, ascii, d32, rec2, List.map, List.length_append,
+      List.length_cons, List.length_nil, List.length_replicate]
+    decide
+  have hLim : 2000 < Cbor.limit := by decide
+  have hDomLen : multimapRootDomain.length = 24 := by decide
+  have hLen1 : (shardPreimage [rec1]).length < Cbor.limit := by omega
+  have hLen2 : (shardPreimage [rec2]).length < Cbor.limit := by omega
+  have hTreeLen1 : (shardLevel1Preimage multimapRootDomain [z1]).length < Cbor.limit := by
     have hCkLen : (compositeKey rec1.rkey.ns rec1.rkey.key).length = 9 := by decide
     simp only [shardLevel1Preimage, zoneShardMetaToValue, Format.digestValue,
       Cbor.encode, Cbor.encodeItems, List.map, List.length_append,
@@ -3474,31 +3498,56 @@ theorem multimapRootWith_injective_nonvacuous :
     have h4 := hHeadLe 4 (0 + 1 + 1 + 1)
     have h5 := hHeadLe 2 9
     have h6 := hHeadLe 2 (shardPreimage [rec1]).length
-    have hLim : 2000 < Cbor.limit := by decide
     omega
-  have hBoundM : ∀ bs ∈ multimapPreimagesWith id m ++ multimapPreimagesWith id m,
+  have hTreeLen2 : (shardLevel1Preimage multimapRootDomain [z2]).length < Cbor.limit := by
+    have hCkLen : (compositeKey rec2.rkey.ns rec2.rkey.key).length = 8 := by decide
+    simp only [shardLevel1Preimage, zoneShardMetaToValue, Format.digestValue,
+      Cbor.encode, Cbor.encodeItems, List.map, List.length_append,
+      List.length_cons, List.length_nil, z2, hDomLen, hCkLen]
+    have h1 := hHeadLe 4 (0 + 1 + 1)
+    have h2 := hHeadLe 0 1
+    have h3 := hHeadLe 4 (0 + 1)
+    have h4 := hHeadLe 4 (0 + 1 + 1 + 1)
+    have h5 := hHeadLe 2 8
+    have h6 := hHeadLe 2 (shardPreimage [rec2]).length
+    omega
+  have hBoundM : ∀ bs ∈ multimapPreimagesWith id m₁ ++ multimapPreimagesWith id m₂,
       (id bs).length < Cbor.limit := by
     intro bs hbs
-    simp only [multimapPreimagesWith, hLeafPre, hShards, hTreePre,
-      List.mem_append, List.mem_singleton] at hbs
+    simp only [multimapPreimagesWith, hLeafPre1, hLeafPre2,
+      show (prollyLeafShardsWith id m₁).map Prod.fst = [z1] from hShards1,
+      show (prollyLeafShardsWith id m₂).map Prod.fst = [z2] from hShards2,
+      hTreePre1, hTreePre2, List.mem_append, List.mem_singleton] at hbs
     rcases hbs with (rfl | rfl) | (rfl | rfl)
     · exact hLen1
+    · exact hTreeLen1
     · exact hLen2
-    · exact hLen1
-    · exact hLen2
-  have hBoundTree : ∀ bs ∈ shardTreePreimagesWith id ((prollyLeafShardsWith id m).map Prod.fst) ++
-      shardTreePreimagesWith id ((prollyLeafShardsWith id m).map Prod.fst),
+    · exact hTreeLen2
+  have hBoundTree : ∀ bs ∈ shardTreePreimagesWith id s₁ ++ shardTreePreimagesWith id s₂,
       (id bs).length < Cbor.limit := by
     intro bs hbs
-    rw [hShards, hTreePre] at hbs
+    rw [hShards1, hShards2, hTreePre1, hTreePre2] at hbs
     simp only [List.mem_append, List.mem_singleton] at hbs
-    rcases hbs with rfl | rfl <;> exact hLen2
-  have hShardsVal : shardsValid ((prollyLeafShardsWith id m).map Prod.fst) = true :=
+    rcases hbs with rfl | rfl
+    · exact hTreeLen1
+    · exact hTreeLen2
+  have hShardsVal1 : shardsValid s₁ = true :=
     prollyLeafShardsWith_shardsValid (fun bs hbs => by
-      rw [hLeafPre, List.mem_singleton] at hbs; subst hbs; exact hLen1) hVal
-  exact ⟨hVal, hBoundM,
-    multimapRootWith_injective Blake3.hashInjective_id hBoundM hVal hVal,
-    shardTreeRootWith_injective Blake3.hashInjective_id hBoundTree hShardsVal hShardsVal⟩
+      rw [hLeafPre1, List.mem_singleton] at hbs; subst hbs; exact hLen1) hVal1
+  have hShardsVal2 : shardsValid s₂ = true :=
+    prollyLeafShardsWith_shardsValid (fun bs hbs => by
+      rw [hLeafPre2, List.mem_singleton] at hbs; subst hbs; exact hLen2) hVal2
+  have hMNe : m₁ ≠ m₂ := by decide
+  have hSNe : s₁ ≠ s₂ := by
+    rw [hShards1, hShards2]
+    intro hEq
+    have hMinEq := congrArg (fun xs => xs.map ZoneShardMeta.minKey) hEq
+    have hNeMin : [compositeKey rec1.rkey.ns rec1.rkey.key] ≠
+        [compositeKey rec2.rkey.ns rec2.rkey.key] := by decide
+    exact hNeMin hMinEq
+  exact ⟨hMNe, hSNe, hVal1, hVal2, hBoundM,
+    fun hEq => hMNe (multimapRootWith_injective Blake3.hashInjective_id hBoundM hVal1 hVal2 hEq),
+    fun hEq => hSNe (shardTreeRootWith_injective Blake3.hashInjective_id hBoundTree hShardsVal1 hShardsVal2 hEq)⟩
 
 /-- Concrete canonical CBOR `Format.Layout` for `PackLocation`:
 - `.main domain packId nonce`: `[0, domain, packId(32B), nonce(16B)]`

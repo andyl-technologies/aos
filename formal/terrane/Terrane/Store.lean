@@ -484,6 +484,10 @@ def Listing (b : Bucket κ ν) (lag : Nat) (keys : List κ) : Prop :=
 inductive Mode where
   /-- Full conditional read/write/delete access (`get`, `create`, `swap`, `delete`). -/
   | readWrite
+  /-- Conditional create-and-swap access (`get`, `create`, `swap`; forbids `delete`),
+  suitable for `terrane-compact`, which needs `swap` for leases/`_latest`/`timestamp`
+  but is denied `DELETE` by `compactor_never_deletes`. -/
+  | createSwap
   /-- Append-only create-if-absent access (`get`, `create`; forbids `swap` and `delete`),
   suitable for writer WAL inboxes `<domain>/wal/<writer_id>/`. -/
   | createOnly
@@ -494,6 +498,8 @@ inductive Mode where
 /-- The requests permitted in each mode. -/
 def Mode.allows : Mode → Request κ ν → Bool
   | .readWrite, _ => true
+  | .createSwap, .delete _ => false
+  | .createSwap, _ => true
   | .createOnly, .get _ => true
   | .createOnly, .create _ _ => true
   | .createOnly, _ => false
@@ -1248,6 +1254,11 @@ theorem confined [DecidableEq bucketId] (store : ScopedStore credId bucketId ν)
       have hIn := bytesPrefix_trans hConf hPre
       rw [outside] at hIn
       cases hIn
+    | createSwap =>
+      have hConf := writableConfined route hMem (by rw [hMode]; decide)
+      have hIn := bytesPrefix_trans hConf hPre
+      rw [outside] at hIn
+      cases hIn
     | createOnly =>
       have hConf := writableConfined route hMem (by rw [hMode]; decide)
       have hIn := bytesPrefix_trans hConf hPre
@@ -1333,6 +1344,82 @@ def probeCreateOnly {σ : Type} [DecidableEq ν] (run : σ → Request Bytes ν 
       (r₂ = .taken && r₃ = .found a t, s)
     | _ => (false, s)
 
+/-- 7-step create-and-swap conditional-write probe for `Mode.createSwap`
+prefixes (such as `terrane-compact`, which requires `swap` for leases,
+`_latest`, and `timestamp.cbor` while `compactor_never_deletes` denies
+`s3:DeleteObject`). Runs steps 1–7 of `probe`:
+1. `create key a` -> `created t`
+2. `create key b` -> `taken`
+3. `get key` -> `found a t`
+4. `swap key (t + 1) b` -> `mismatch`
+5. `swap key t b` -> `swapped u` (`u ≠ t`)
+6. `swap key t a` -> `mismatch`
+7. `get key` -> `found b u`
+Never issues `DELETE`, leaving `<domain>/PROBE/<nonce>` for `terrane-gc`
+just like `probeCreateOnly`. -/
+def probeCreateSwap {σ : Type} [DecidableEq ν] (run : σ → Request Bytes ν → Answer ν × σ)
+    (s : σ) (key : Bytes) (a b : ν) : Bool × σ :=
+  if a = b then (false, s)
+  else
+    let (r₁, s) := run s (.create key a)
+    match r₁ with
+    | .created t =>
+      let (r₂, s) := run s (.create key b)
+      let (r₃, s) := run s (.get key)
+      let (r₄, s) := run s (.swap key (t + 1) b)
+      let (r₅, s) := run s (.swap key t b)
+      let (r₆, s) := run s (.swap key t a)
+      let (r₇, s) := run s (.get key)
+      let passed :=
+        match r₅ with
+        | .swapped u =>
+          u != t && r₂ = .taken && r₃ = .found a t && r₄ = .mismatch &&
+            r₆ = .mismatch && r₇ = .found b u
+        | _ => false
+      (passed, s)
+    | _ => (false, s)
+
+/-- `probeCreateSwap` NEVER issues a `.delete` request: any two runners that
+agree on every non-`.delete` request produce identical results and states. -/
+theorem probeCreateSwap_no_delete {σ : Type} [DecidableEq ν]
+    (run₁ run₂ : σ → Request Bytes ν → Answer ν × σ) (s : σ) (key : Bytes) (a b : ν)
+    (hAgree : ∀ st req, (∀ k, req ≠ .delete k) → run₁ st req = run₂ st req) :
+    probeCreateSwap run₁ s key a b = probeCreateSwap run₂ s key a b := by
+  unfold probeCreateSwap
+  by_cases hEq : a = b
+  · simp [hEq]
+  · simp only [hEq, ite_false]
+    rw [hAgree s (.create key a) (by intro _ h; cases h)]
+    cases hR1 : (run₂ s (.create key a)).1 with
+    | created t =>
+      dsimp only
+      rw [hAgree _ (.create key b) (by intro _ h; cases h)]
+      rw [hAgree _ (.get key) (by intro _ h; cases h)]
+      rw [hAgree _ (.swap key (t + 1) b) (by intro _ h; cases h)]
+      rw [hAgree _ (.swap key t b) (by intro _ h; cases h)]
+      rw [hAgree _ (.swap key t a) (by intro _ h; cases h)]
+      rw [hAgree _ (.get key) (by intro _ h; cases h)]
+    | _ => rfl
+
+/-- A store where `swap` fails (never returns `.swapped _`) ALWAYS fails
+`probeCreateSwap`. -/
+theorem probeCreateSwap_rejects_no_swap {σ : Type} [DecidableEq ν]
+    (run : σ → Request Bytes ν → Answer ν × σ) (s : σ) (key : Bytes) (a b : ν)
+    (hNoSwap : ∀ st tag val u, (run st (.swap key tag val)).1 ≠ .swapped u) :
+    (probeCreateSwap run s key a b).1 = false := by
+  unfold probeCreateSwap
+  split
+  · rfl
+  · dsimp only
+    split
+    · rename_i t _
+      dsimp only
+      cases h5 : (run (run (run (run (run s (.create key a)).2 (.create key b)).2 (.get key)).2
+          (.swap key (t + 1) b)).2 (.swap key t b)).1 with
+      | swapped u => exact absurd h5 (hNoSwap _ t b u)
+      | _ => rfl
+    · rfl
+
 /-- Runs the conditional-write startup probe under `prefix_` using `applyBucket`.
 Refuses invalid prefixes (`probePrefixValid`), malformed nonces
 (`hexNonceValid`), and routing tables where the probe key
@@ -1340,9 +1427,10 @@ Refuses invalid prefixes (`probePrefixValid`), malformed nonces
 itself (preventing a narrower `PROBE/` sub-route from spoofing a `readOnly` or
 differently-routed prefix). On a `readWrite` route runs the full 11-step probe
 (including `DELETE`, follow-up `GET`, and post-delete `swap`-on-absent
-verification); on a `createOnly` route runs `probeCreateOnly` (no
-`swap`/`delete` required); on `readOnly` or unrouted prefixes returns `false`
-without mutating any bucket. -/
+verification); on a `createSwap` route runs 7-step `probeCreateSwap` (testing
+`create` + `swap` with NO `DELETE`, for `terrane-compact`); on a `createOnly`
+route runs `probeCreateOnly` (no `swap`/`delete` required); on `readOnly` or
+unrouted prefixes returns `false` without mutating any bucket. -/
 def probePrefixWith [DecidableEq credId] [DecidableEq bucketId] [DecidableEq ν]
     (applyBucket : Bucket Bytes ν → Request Bytes ν → Answer ν × Bucket Bytes ν)
     (store : ScopedStore credId bucketId ν) (prefix_ hexNonce : Bytes) (a b : ν) :
@@ -1359,6 +1447,7 @@ def probePrefixWith [DecidableEq credId] [DecidableEq bucketId] [DecidableEq ν]
       | some route =>
         match route.mode with
         | .readWrite => probe runner store key a b
+        | .createSwap => probeCreateSwap runner store key a b
         | .createOnly => probeCreateOnly runner store key a b
         | .readOnly => (false, store)
       | none => (false, store)
@@ -1401,6 +1490,24 @@ theorem probePrefix_faithful [DecidableEq credId] [DecidableEq bucketId] [Decida
   simp [probePrefix, probePrefixWith, validPre, validNonce, probe, distinct, applyWith, matched,
     matchedPrefix, writable, Mode.allows, Request.key, Bucket.apply, Bucket.write, unused]
 
+/-- A faithful `createSwap` prefix passes `probePrefix` WITHOUT needing
+`DELETE` permission (`Mode.createSwap.allows (.delete _) = false`), unblocking
+`terrane-compact` under `compactor_never_deletes`. -/
+theorem probeCreateSwap_accepts_no_delete [DecidableEq credId] [DecidableEq bucketId] [DecidableEq ν]
+    (store : ScopedStore credId bucketId ν) (prefix_ hexNonce : Bytes) (a b : ν) (distinct : a ≠ b)
+    (validPre : probePrefixValid prefix_ = true)
+    (validNonce : hexNonceValid hexNonce = true)
+    {route : Route credId bucketId}
+    (matched : matchRoute store.routes (prefixProbeKey prefix_ hexNonce) = some route)
+    (matchedPrefix : matchRoute store.routes prefix_ = some route)
+    (cs : route.mode = .createSwap)
+    (unused : (store.backend route.bucket).entries (prefixProbeKey prefix_ hexNonce) = none) :
+    (store.probePrefix prefix_ hexNonce a b).1 = true ∧
+      route.mode.allows (Request.delete (ν := ν) (prefixProbeKey prefix_ hexNonce)) = false := by
+  refine ⟨?_, by simp [cs, Mode.allows]⟩
+  simp [probePrefix, probePrefixWith, validPre, validNonce, probeCreateSwap, distinct, applyWith,
+    matched, matchedPrefix, cs, Mode.allows, Request.key, Bucket.apply, Bucket.write, unused]
+
 /-- A faithful `createOnly` prefix passes `probePrefix` without needing `swap`
 or `delete` permissions, provided the probe key resolves to the same route as
 `prefix_` itself. -/
@@ -1418,8 +1525,8 @@ theorem probePrefix_createOnly_faithful [DecidableEq credId] [DecidableEq bucket
     matched, matchedPrefix, co, Mode.allows, Request.key, Bucket.apply, Bucket.write, unused]
 
 /-- An unconditional backend that ignores `If-None-Match` / `If-Match` ALWAYS
-fails `probePrefixWith` under every route mode (`readWrite`, `createOnly`,
-`readOnly`, or unrouted). -/
+fails `probePrefixWith` under every route mode (`readWrite`, `createSwap`,
+`createOnly`, `readOnly`, or unrouted). -/
 theorem probePrefix_rejects_unconditional [DecidableEq credId] [DecidableEq bucketId] [DecidableEq ν]
     (store : ScopedStore credId bucketId ν) (prefix_ hexNonce : Bytes) (a b : ν) :
     (probePrefixWith Bucket.applyUnconditional store prefix_ hexNonce a b).1 = false := by
@@ -1442,6 +1549,11 @@ theorem probePrefix_rejects_unconditional [DecidableEq credId] [DecidableEq buck
             · simp [hMode, probe, eq]
             · simp [probe, eq, applyWith, hm, hMode, Mode.allows, Request.key,
                 Bucket.applyUnconditional, Bucket.apply, Bucket.write]
+          | createSwap =>
+            by_cases eq : a = b
+            · simp [hMode, probeCreateSwap, eq]
+            · simp [probeCreateSwap, eq, applyWith, hm, hMode, Mode.allows, Request.key,
+                Bucket.applyUnconditional, Bucket.apply, Bucket.write]
           | createOnly =>
             by_cases eq : a = b
             · simp [hMode, probeCreateOnly, eq]
@@ -1450,16 +1562,16 @@ theorem probePrefix_rejects_unconditional [DecidableEq credId] [DecidableEq buck
       · rfl
 
 /-- On `readWrite`, `readOnly`, or unrouted prefixes, `probePrefix` leaves
-every key in every physical bucket unchanged. (On `createOnly` prefixes, the
-per-invocation `PROBE/<nonce>` key cannot be deleted by the create-only writer
-and is left for GC; every other key in every bucket is unchanged.) -/
+every key in every physical bucket unchanged. (On `createOnly` and `createSwap`
+prefixes, the per-invocation `PROBE/<nonce>` key cannot be deleted by the
+caller and is left for GC; every other key in every bucket is unchanged.) -/
 theorem probePrefix_clean [DecidableEq credId] [DecidableEq bucketId] [DecidableEq ν]
     (store : ScopedStore credId bucketId ν) (prefix_ hexNonce : Bytes) (a b : ν)
     (bkt : bucketId) (key : Bytes)
-    (notCreateOnlyOnProbeKey :
+    (notNoDeleteOnProbeKey :
       key ≠ prefixProbeKey prefix_ hexNonce ∨
         ∀ r, matchRoute store.routes (prefixProbeKey prefix_ hexNonce) = some r →
-          r.mode ≠ .createOnly) :
+          r.mode ≠ .createOnly ∧ r.mode ≠ .createSwap) :
     ((store.probePrefix prefix_ hexNonce a b).2.backend bkt).entries key =
       (store.backend bkt).entries key := by
   unfold probePrefix probePrefixWith
@@ -1495,11 +1607,30 @@ theorem probePrefix_clean [DecidableEq credId] [DecidableEq bucketId] [Decidable
                       Bucket.apply, Bucket.write, hExist, hk]
                 · simp [probe, eq, applyWith, hm, hMode, Mode.allows, Request.key,
                     Bucket.apply, Bucket.write, hExist, hb]
+          | createSwap =>
+            have hk : key ≠ prefixProbeKey prefix_ hexNonce := by
+              rcases notNoDeleteOnProbeKey with hNe | hNotNoDel
+              · exact hNe
+              · exact absurd hMode (hNotNoDel route hm).2
+            by_cases eq : a = b
+            · simp [hMode, probeCreateSwap, eq]
+            · cases hExist : (store.backend route.bucket).entries (prefixProbeKey prefix_ hexNonce) with
+              | some e =>
+                simp only [probeCreateSwap, eq, ite_false, applyWith, hm, hMode, Mode.allows, Request.key,
+                  ite_true, Bucket.apply, hExist]
+                split <;> simp_all
+              | none =>
+                by_cases hb : bkt = route.bucket
+                · subst hb
+                  simp [probeCreateSwap, eq, applyWith, hm, hMode, Mode.allows, Request.key,
+                    Bucket.apply, Bucket.write, hExist, hk]
+                · simp [probeCreateSwap, eq, applyWith, hm, hMode, Mode.allows, Request.key,
+                    Bucket.apply, Bucket.write, hExist, hb]
           | createOnly =>
             have hk : key ≠ prefixProbeKey prefix_ hexNonce := by
-              rcases notCreateOnlyOnProbeKey with hNe | hNotCo
+              rcases notNoDeleteOnProbeKey with hNe | hNotNoDel
               · exact hNe
-              · exact absurd hMode (hNotCo route hm)
+              · exact absurd hMode (hNotNoDel route hm).1
             by_cases eq : a = b
             · simp [hMode, probeCreateOnly, eq]
             · cases hExist : (store.backend route.bucket).entries (prefixProbeKey prefix_ hexNonce) with

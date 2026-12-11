@@ -266,6 +266,7 @@ private def mkSignedWalSegment (domain : Domain) (writer : Bytes) (seq : Nat)
 
 private def parseStoreMode : String → Except String Store.Mode
   | "rw" => pure .readWrite
+  | "createSwap" => pure .createSwap
   | "createOnly" => pure .createOnly
   | "ro" => pure .readOnly
   | other => throw s!"unknown store mode {other}"
@@ -285,6 +286,7 @@ private def runWal (j : Json) : Except String Json := do
       ⟨routes, fun _ => ⟨fun _ => none, 0, 0⟩⟩
     let probePrefix := utf8 (← j.getObjValAs? String "probePrefix")
     let unconditional ← optFieldAs? (α := Bool) j "unconditional" false
+    let denySwap ← optFieldAs? (α := Bool) j "denySwap" false
     let nonce32 := utf8 "0123456789abcdef0123456789abcdef"
     let (probeOk, afterProbe) :=
       if unconditional then
@@ -295,6 +297,13 @@ private def runWal (j : Json) : Except String Json := do
               (.created (b.nextTag + 1), { b with entries := fun x => if x = k then some ⟨v, b.nextTag + 1, b.now, b.now⟩ else b.entries x, nextTag := b.nextTag + 1 })
             | _ => b.apply req
         emptyStore.probePrefixWith broken probePrefix nonce32 (utf8 "val-a") (utf8 "val-b")
+      else if denySwap then
+        let noSwap : Store.Bucket Bytes Bytes → Store.Request Bytes Bytes → Store.Answer Bytes × Store.Bucket Bytes Bytes :=
+          fun b req =>
+            match req with
+            | .swap _ _ _ => (.mismatch, b)
+            | _ => b.apply req
+        emptyStore.probePrefixWith noSwap probePrefix nonce32 (utf8 "val-a") (utf8 "val-b")
       else
         emptyStore.probePrefix probePrefix nonce32 (utf8 "val-a") (utf8 "val-b")
     let opsJson ← j.getObjValAs? (List Json) "requests"
@@ -1773,8 +1782,13 @@ private def runMultimap (j : Json) : Except String Json := do
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
       tsKeys := [tsKey], now := now
     }
-    let (tok, poss) := mkReaderToken "issuer-secret" "reader-secret" (utf8 "reader-1") (now + 5000)
+    let (tok, _) := mkReaderToken "issuer-secret" "reader-secret" (utf8 "reader-1") (now + 5000)
       domain ns none Authz.Pattern.everything
+    let readerPk := symbolicSigScheme.publicKey (utf8 "reader-secret")
+    let scanReq : Authz.Request :=
+      if ns == Authz.refsSpace then ⟨domain, none, .read⟩
+      else ⟨domain, some (Provenance.catalogRefPath ns), .read⟩
+    let poss := symbolicSign readerPk (symbolicAuthScheme.encode (.request tok.lastSignature scanReq))
     let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM parseTier
     let sel : Provenance.Selector := ⟨tiers, [], .strict 300, 0⟩
     let snap := mkSignedSnapshotForManifest manifest rs "snap-authority"
@@ -1795,7 +1809,9 @@ private def runMultimap (j : Json) : Except String Json := do
           ("metadata", Json.str (toText p.2.metadata))
         ]
         let ag := rows.all fun (p : Bytes × Provenance.Variant) =>
-          Provenance.authorizedSelect symbolicHash env tok poss manifest l1
+          let keyReq : Authz.Request := ⟨domain, Authz.catalogReadPath ns p.1, .read⟩
+          let keyPoss := symbolicSign readerPk (symbolicAuthScheme.encode (.request tok.lastSignature keyReq))
+          Provenance.authorizedSelect symbolicHash env tok keyPoss manifest l1
             Wal.Budget.standard [] snap (some ts) [] (fun _ => []) [] (fun _ => none) sel ns p.1 == some p.2
         let nr := rows.all fun (p : Bytes × Provenance.Variant) => !Provenance.isRecalled rs p.2
         (rj, ag, nr)
@@ -3064,6 +3080,73 @@ private def runCatalog (j : Json) : Except String Json := do
       ("reapiScrubbedTier1BlocksTier2Hotcache", Json.bool reapiHcRes.isNone),
       ("reapiWithoutRecallSelectsTier2Full", Json.bool (reapiCtrlFullRes == some resBytesT2)),
       ("reapiWithoutRecallSelectsTier2Hotcache", Json.bool (reapiCtrlHcRes == some resBytesT2))
+    ]
+  | "contentRefLayoutsAndGc" =>
+    let storeDir := utf8 "/nix/store"
+    let sp : Nix.StorePath := { hash := utf8 "00000000000000000000000000000001", name := utf8 "hello-1.0" }
+    let narBytes := mkSingleFileNar "hello-content"
+    let narDig := Nix.Catalog.narContentId narBytes
+    let info := mkValidNarinfo storeDir sp narBytes []
+    let narManifestDig := mkDigest "nar-manifest-obj-1"
+    let payloadObjDig := mkDigest "nix-payload-obj-1"
+    let nixPayload : Nix.Catalog.NixBindingPayload := ⟨sp, info, [], .chunked narManifestDig⟩
+    let nixPayloadEnc := Nix.Catalog.nixBindingPayloadLayout.encode nixPayload
+    let nixPayloadRt := Nix.Catalog.nixBindingPayloadLayout.decode nixPayloadEnc == some nixPayload
+    let metaDig := Nix.Catalog.nixBindingMetadataDigest sp info []
+    let nixWalMeta : Nix.Catalog.NixBindingWalMeta :=
+      ⟨.inline payloadObjDig, .chunked narManifestDig, metaDig⟩
+    let nixWalEnc := Nix.Catalog.nixBindingWalMetaLayout.encode nixWalMeta
+    let nixWalRt := Nix.Catalog.nixBindingWalMetaLayout.decode nixWalEnc == some nixWalMeta
+    let nixMetaMatches := Nix.Catalog.metadataDigestOf nixWalEnc == metaDig
+    let reapiBlobRef : ContentRef := .chunked (mkDigest "reapi-blob-manifest")
+    let reapiBlobRt := Cache.Reapi.reapiBlobMetaLayout.decode (Cache.Reapi.reapiBlobMetaLayout.encode reapiBlobRef) == some reapiBlobRef
+    let reapiActDig := mkDigest "reapi-act-inline"
+    let reapiActRef : ContentRef := .inline reapiActDig
+    let reapiActRt := Cache.Reapi.reapiActionMetaLayout.decode (Cache.Reapi.reapiActionMetaLayout.encode reapiActRef) == some reapiActRef
+    let ociBlobDig := mkDigest "oci-blob-inline"
+    let ociBlobMeta : Cache.Oci.BlobMeta := ⟨512, .inline ociBlobDig⟩
+    let ociBlobRt := Cache.Oci.blobMetaLayout.decode (Cache.Oci.blobMetaLayout.encode ociBlobMeta) == some ociBlobMeta
+    let ociManDig := mkDigest "oci-man-chunked"
+    let ociManMeta : Cache.Oci.ManifestMeta :=
+      ⟨utf8 "application/vnd.oci.image.manifest.v1+json",
+        [utf8 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+        [], none, .chunked ociManDig⟩
+    let ociManRt := Cache.Oci.manifestMetaLayout.decode (Cache.Oci.manifestMetaLayout.encode ociManMeta) == some ociManMeta
+    let actDig := mkDigest "actions-inline"
+    let actRef : ContentRef := .inline actDig
+    let actRt := Cache.Actions.actionsMetaLayout.decode (Cache.Actions.actionsMetaLayout.encode actRef) == some actRef
+    let mkVar (ns key : Bytes) (cid : Digest) (md : Bytes) : Provenance.Variant :=
+      ⟨ns, key, mkDigest (toText ns), cid, cid, mkDigest "tok", [], [], 100, md, .live⟩
+    let vNix := mkVar Nix.Catalog.nixNamespace sp.hash narDig nixWalEnc
+    let vReapiBlob := mkVar Cache.Reapi.reapiCasNamespace (utf8 "b1") (mkDigest "rb") (Cache.Reapi.reapiBlobMetaLayout.encode reapiBlobRef)
+    let vReapiAct := mkVar Cache.Reapi.reapiAcNamespace (utf8 "a1") (mkDigest "ra") (Cache.Reapi.reapiActionMetaLayout.encode reapiActRef)
+    let ociBlobKey := Cache.Oci.OciKey.encode (.blob (utf8 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+    let ociManKey := Cache.Oci.OciKey.encode (.manifest (utf8 "app/img") (utf8 "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))
+    let vOciBlob := mkVar Cache.Oci.ociNamespace ociBlobKey (mkDigest "ob") (Cache.Oci.blobMetaLayout.encode ociBlobMeta)
+    let vOciMan := mkVar Cache.Oci.ociNamespace ociManKey (mkDigest "om") (Cache.Oci.manifestMetaLayout.encode ociManMeta)
+    let vActions := mkVar Cache.Actions.actionsNamespace (utf8 "act1") (mkDigest "ac") (Cache.Actions.actionsMetaLayout.encode actRef)
+    let nixObjs := Collect.Catalog.catalogVariantObjects vNix
+    let reapiBlobObjs := Collect.Catalog.catalogVariantObjects vReapiBlob
+    let reapiActObjs := Collect.Catalog.catalogVariantObjects vReapiAct
+    let ociBlobObjs := Collect.Catalog.catalogVariantObjects vOciBlob
+    let ociManObjs := Collect.Catalog.catalogVariantObjects vOciMan
+    let actObjs := Collect.Catalog.catalogVariantObjects vActions
+    return Json.mkObj [
+      ("nixPayloadRoundTrip", Json.bool nixPayloadRt),
+      ("nixMetaDigestMatches", Json.bool nixMetaMatches),
+      ("nixWalMetaRoundTrip", Json.bool nixWalRt),
+      ("reapiBlobMetaRoundTrip", Json.bool reapiBlobRt),
+      ("reapiActionMetaRoundTrip", Json.bool reapiActRt),
+      ("ociBlobMetaRoundTrip", Json.bool ociBlobRt),
+      ("ociManifestMetaRoundTrip", Json.bool ociManRt),
+      ("actionsMetaRoundTrip", Json.bool actRt),
+      ("nixGcObjectsCount", toJson nixObjs.length),
+      ("nixGcPinsPayloadAndNar", Json.bool (nixObjs == [payloadObjDig, narManifestDig])),
+      ("reapiBlobGcPinsManifest", Json.bool (reapiBlobObjs == [mkDigest "reapi-blob-manifest"])),
+      ("reapiActionGcPinsInline", Json.bool (reapiActObjs == [reapiActDig])),
+      ("ociBlobGcPinsInline", Json.bool (ociBlobObjs == [ociBlobDig])),
+      ("ociManifestGcPinsChunked", Json.bool (ociManObjs == [ociManDig])),
+      ("actionsGcPinsInline", Json.bool (actObjs == [actDig]))
     ]
   | other => throw s!"unknown catalog op {other}"
 

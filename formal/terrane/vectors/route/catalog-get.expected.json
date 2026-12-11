@@ -7,7 +7,7 @@
   },
   "required": {
     "verb": "read",
-    "ref": "catalog/refs",
+    "ref": "heads/main",
     "domain": "public"
   },
   "rendered": {

@@ -6,6 +6,11 @@ import Terrane.Multimap.Retention
 import Terrane.Provenance.Recall
 import Terrane.Format.KeyListing
 import Terrane.Format.Records
+import Terrane.Format.Node
+import Terrane.Nix.Catalog
+import Terrane.Cache.Reapi
+import Terrane.Cache.Oci
+import Terrane.Cache.Actions
 
 /-!
 # Unified Multi-Domain Catalog Garbage Collection
@@ -909,5 +914,142 @@ def CatalogStep [DecidableEq ι] (hash : Hash) (authScheme : Authz.Scheme) (tm :
     (variantObjects : Provenance.Variant → List α) (s s' : CatalogState ι α) : Prop :=
   ∃ e, CatalogAllowed hash authScheme tm packDomain g variantObjects s e ∧ s' = catalogApply tm s e
 
+/-! ## Concrete `TRNPACK` Root Object Extractor (`catalogVariantObjects`) -/
+
+/-- Concrete `TRNPACK` root object-ID extractor for a `Provenance.Variant`
+across all Terrane namespaces (`terrane-gc`'s canonical `variantObjects`
+instantiation):
+- Tombstones (`v.kind ≠ .live`) and `ns = "access"` LRU touches hold zero
+  `TRNPACK` objects (`[]`).
+- `ns = "refs"` and `ns = "jobs"`: `[v.contentId]` (`CommitId` root in `TRNPACK`).
+- `ns = "nix"`: `[contentId wm.payloadContentRef, contentId wm.narContentRef]`
+  decoded via `Nix.Catalog.nixBindingWalMetaLayout`.
+- `ns = "reapi-cas"`: `[contentId ref]` decoded via `Cache.Reapi.reapiBlobMetaLayout`.
+- `ns = "reapi-ac"`: `[contentId ref]` decoded via `Cache.Reapi.reapiActionMetaLayout`.
+- `ns = "oci"`: `[contentId bm.contentRef]` for blobs (`b/<hash>`) and
+  `[contentId mm.contentRef]` for manifests (`m/<repo>:<digest>`), `[]` for
+  inline tag/referrer records.
+- `ns = "actions"`: `[contentId ref]` decoded via `Cache.Actions.actionsMetaLayout`. -/
+def catalogVariantObjects (v : Provenance.Variant) : List Digest :=
+  if v.kind != .live then []
+  else if v.ns == Ident.ascii "access" then []
+  else if v.ns == Ident.ascii "refs" || v.ns == Ident.ascii "jobs" then
+    [v.contentId]
+  else if v.ns == Nix.Catalog.nixNamespace then
+    match Nix.Catalog.nixBindingWalMetaLayout.decode v.metadata with
+    | some wm =>
+      [Format.Node.contentId wm.payloadContentRef, Format.Node.contentId wm.narContentRef]
+    | none => []
+  else if v.ns == Cache.Reapi.reapiCasNamespace then
+    match Cache.Reapi.reapiBlobMetaLayout.decode v.metadata with
+    | some ref => [Format.Node.contentId ref]
+    | none => []
+  else if v.ns == Cache.Reapi.reapiAcNamespace then
+    match Cache.Reapi.reapiActionMetaLayout.decode v.metadata with
+    | some ref => [Format.Node.contentId ref]
+    | none => []
+  else if v.ns == Cache.Oci.ociNamespace then
+    match Cache.Oci.OciKey.decode v.key with
+    | some (.blob _) =>
+      match Cache.Oci.blobMetaLayout.decode v.metadata with
+      | some bm => [Format.Node.contentId bm.contentRef]
+      | none => []
+    | some (.manifest _ _) =>
+      match Cache.Oci.manifestMetaLayout.decode v.metadata with
+      | some mm => [Format.Node.contentId mm.contentRef]
+      | none => []
+    | _ => []
+  else if v.ns == Cache.Actions.actionsNamespace then
+    match Cache.Actions.actionsMetaLayout.decode v.metadata with
+    | some ref => [Format.Node.contentId ref]
+    | none => []
+  else []
+
+/-- **Concrete `TRNPACK` Coverage Across All Cache & Ref Surfaces
+(`catalogVariantObjects_covers_cache_refs`):**
+Proves that `catalogVariantObjects` extracts the exact `TRNPACK` root object IDs
+for every live variant across `refs`, `jobs`, `nix`, `reapi-cas`, `reapi-ac`,
+`oci` (blobs & manifests), and `actions`, and returns `[]` for tombstones and
+`access` touches! -/
+theorem catalogVariantObjects_covers_cache_refs :
+    (∀ v : Provenance.Variant, v.kind = .tombstone → catalogVariantObjects v = []) ∧
+    (∀ v : Provenance.Variant, v.ns = Ident.ascii "access" → catalogVariantObjects v = []) ∧
+    (∀ v : Provenance.Variant, v.kind = .live →
+      (v.ns = Ident.ascii "refs" ∨ v.ns = Ident.ascii "jobs") →
+      catalogVariantObjects v = [v.contentId]) ∧
+    (∀ (v : Provenance.Variant) (wm : Nix.Catalog.NixBindingWalMeta),
+      v.kind = .live → v.ns = Nix.Catalog.nixNamespace →
+      Nix.Catalog.nixBindingWalMetaLayout.Valid wm →
+      v.metadata = Nix.Catalog.nixBindingWalMetaLayout.encode wm →
+      catalogVariantObjects v =
+        [Format.Node.contentId wm.payloadContentRef, Format.Node.contentId wm.narContentRef]) ∧
+    (∀ (v : Provenance.Variant) (ref : ContentRef),
+      v.kind = .live → v.ns = Cache.Reapi.reapiCasNamespace →
+      Cache.Reapi.reapiBlobMetaLayout.Valid ref →
+      v.metadata = Cache.Reapi.reapiBlobMetaLayout.encode ref →
+      catalogVariantObjects v = [Format.Node.contentId ref]) ∧
+    (∀ (v : Provenance.Variant) (ref : ContentRef),
+      v.kind = .live → v.ns = Cache.Reapi.reapiAcNamespace →
+      Cache.Reapi.reapiActionMetaLayout.Valid ref →
+      v.metadata = Cache.Reapi.reapiActionMetaLayout.encode ref →
+      catalogVariantObjects v = [Format.Node.contentId ref]) ∧
+    (∀ (v : Provenance.Variant) (hash : Bytes) (bm : Cache.Oci.BlobMeta),
+      v.kind = .live → v.ns = Cache.Oci.ociNamespace →
+      Cache.Oci.OciKey.decode v.key = some (.blob hash) →
+      Cache.Oci.blobMetaLayout.Valid bm →
+      v.metadata = Cache.Oci.blobMetaLayout.encode bm →
+      catalogVariantObjects v = [Format.Node.contentId bm.contentRef]) ∧
+    (∀ (v : Provenance.Variant) (repo digest : Bytes) (mm : Cache.Oci.ManifestMeta),
+      v.kind = .live → v.ns = Cache.Oci.ociNamespace →
+      Cache.Oci.OciKey.decode v.key = some (.manifest repo digest) →
+      Cache.Oci.manifestMetaLayout.Valid mm →
+      v.metadata = Cache.Oci.manifestMetaLayout.encode mm →
+      catalogVariantObjects v = [Format.Node.contentId mm.contentRef]) ∧
+    (∀ (v : Provenance.Variant) (ref : ContentRef),
+      v.kind = .live → v.ns = Cache.Actions.actionsNamespace →
+      Cache.Actions.actionsMetaLayout.Valid ref →
+      v.metadata = Cache.Actions.actionsMetaLayout.encode ref →
+      catalogVariantObjects v = [Format.Node.contentId ref]) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro v hT; simp [catalogVariantObjects, hT]
+  · intro v hAcc
+    unfold catalogVariantObjects
+    split
+    · rfl
+    · simp [hAcc]
+  · intro v hL hNs
+    rcases hNs with hR | hJ
+    · simp [catalogVariantObjects, hL, hR, Ident.ascii]
+    · simp [catalogVariantObjects, hL, hJ, Ident.ascii]
+  · intro v wm hL hNs hVal hEnc
+    have hDec : Nix.Catalog.nixBindingWalMetaLayout.decode v.metadata = some wm := by
+      rw [hEnc]; exact Nix.Catalog.nixBindingWalMetaLayout.decode_encode hVal
+    simp [catalogVariantObjects, hL, hNs, Nix.Catalog.nixNamespace, Ident.ascii, hDec]
+  · intro v ref hL hNs hVal hEnc
+    have hDec : Cache.Reapi.reapiBlobMetaLayout.decode v.metadata = some ref := by
+      rw [hEnc]; exact Cache.Reapi.reapiBlobMetaLayout.decode_encode hVal
+    simp [catalogVariantObjects, hL, hNs, Cache.Reapi.reapiCasNamespace,
+      Nix.Catalog.nixNamespace, Ident.ascii, hDec]
+  · intro v ref hL hNs hVal hEnc
+    have hDec : Cache.Reapi.reapiActionMetaLayout.decode v.metadata = some ref := by
+      rw [hEnc]; exact Cache.Reapi.reapiActionMetaLayout.decode_encode hVal
+    simp [catalogVariantObjects, hL, hNs, Cache.Reapi.reapiAcNamespace,
+      Cache.Reapi.reapiCasNamespace, Nix.Catalog.nixNamespace, Ident.ascii, hDec]
+  · intro v hash bm hL hNs hKey hVal hEnc
+    have hDec : Cache.Oci.blobMetaLayout.decode v.metadata = some bm := by
+      rw [hEnc]; exact Cache.Oci.blobMetaLayout.decode_encode hVal
+    simp [catalogVariantObjects, hL, hNs, Cache.Oci.ociNamespace, Cache.Reapi.reapiAcNamespace,
+      Cache.Reapi.reapiCasNamespace, Nix.Catalog.nixNamespace, Ident.ascii, hKey, hDec]
+  · intro v repo digest mm hL hNs hKey hVal hEnc
+    have hDec : Cache.Oci.manifestMetaLayout.decode v.metadata = some mm := by
+      rw [hEnc]; exact Cache.Oci.manifestMetaLayout.decode_encode hVal
+    simp [catalogVariantObjects, hL, hNs, Cache.Oci.ociNamespace, Cache.Reapi.reapiAcNamespace,
+      Cache.Reapi.reapiCasNamespace, Nix.Catalog.nixNamespace, Ident.ascii, hKey, hDec]
+  · intro v ref hL hNs hVal hEnc
+    have hDec : Cache.Actions.actionsMetaLayout.decode v.metadata = some ref := by
+      rw [hEnc]; exact Cache.Actions.actionsMetaLayout.decode_encode hVal
+    simp [catalogVariantObjects, hL, hNs, Cache.Actions.actionsNamespace, Cache.Oci.ociNamespace,
+      Cache.Reapi.reapiAcNamespace, Cache.Reapi.reapiCasNamespace,
+      Nix.Catalog.nixNamespace, Ident.ascii, hDec]
 
 end Terrane.Collect.Catalog

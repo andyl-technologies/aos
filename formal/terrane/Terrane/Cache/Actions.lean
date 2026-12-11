@@ -2,6 +2,7 @@ import Terrane.Authz
 import Terrane.Blake3
 import Terrane.Cache.Actions.Key
 import Terrane.Cache.Actions.Order
+import Terrane.Format.Node
 import Terrane.Multimap.Core
 import Terrane.Multimap.Retention
 import Terrane.Provenance.Labels
@@ -176,6 +177,25 @@ def CatalogState.empty : CatalogState := {}
 /-- Looks up the per-key provenance attribution for `(version, normKey)`. -/
 def CatalogState.attrOf (st : CatalogState) (version normKey : Bytes) : ActionsAttribution :=
   (st.attributions.lookup (version, normKey)).getD {}
+
+/-- Canonical CBOR `Format.Layout` for `ns = "actions"` archive `metadata`:
+`[contentValue contentRef]`, pointing directly to the `TRNPACK` chunk or
+chunked manifest storing the Actions cache archive bytes. -/
+def actionsMetaLayout : Format.Layout ContentRef where
+  toValue ref := .array [Format.Node.contentValue ref]
+  fromValue
+    | .array [refV] => Format.Node.readContent refV
+    | _ => none
+
+/-- `actionsMetaLayout` is exact. -/
+theorem actionsMetaLayout_exact : actionsMetaLayout.Exact := by
+  intro v ref h
+  unfold actionsMetaLayout at h
+  dsimp only at h
+  split at h
+  · rename_i refV
+    simp [actionsMetaLayout, Format.Node.contentValue_of_readContent refV ref h]
+  · cases h
 
 /-- Builds one `Wal.WalEntry` in `ns = "actions"`. -/
 def mkActionsWalEntry (version normKey archive : Bytes) (attestedAt : Nat) : Wal.WalEntry where
