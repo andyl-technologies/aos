@@ -13,44 +13,47 @@ Paths are abbreviated after their first use: `hub-db/` is
 
 ## Schema and rolling upgrade
 
-### LIFE-1 Schema admission is by exact identity
+### LIFE-1 Lineage-prefix admission is wired, but migrators still stamp version-suffixed identity and lack minimum_serving_generation
 
 - **Requires.** The stored identity is a lineage only. A binary adopts any
   database of its lineage whose generation it can still migrate from and
   whose minimum serving generation it meets, then migrates forward.
-- **Code today.** `admit_serving` requires the stored identity to equal
-  `SCHEMA_IDENTITY`
-  (`crates/hub/aos-hub-db/src/backend/schema_lineage.rs:66-84`), which embeds
-  the generation (`crates/hub/aos-hub-db/src/db/mod.rs:592`,
-  `aos-hub/canonical-serving/29`, covering 29 migrations including generation
-  28 inline objects and generation 29 package assessments); earlier binaries
-  used other values (`hub-db/db/mod.rs:2125-2139`). The migrator stamps the
-  identity only on fresh initialization and never on a forward upgrade
-  (`hub-db/backend/sqlx/schema_migration.rs:36-76`,
-  `hub-db/backend/sqlx/schema_migration/mysql.rs:101-125`). The design page
-  says the database "applies every script beyond the recorded
-  `schema_version`" (`docs/engineering/hub/runtime.md:52-56`).
-- **Status.** confirmed. Not checked against the history of real deployments;
-  an out-of-band identity rewrite would change the consequence.
-- **Consequence.** A database initialized by an earlier binary is refused by
-  the current one, and the forward-migration branch is unreachable for any
-  database a release created itself.
+- **Code today.** `admit_serving_window`
+  (`crates/hub/aos-hub-db/src/backend/schema_lineage.rs:242`) is now wired
+  across SQLite, PostgreSQL, MySQL, Worker SqlDO (`hub-worker/sqldobackend.rs:334-439`),
+  authority bootstrap (`hub-native/authority_bootstrap/mod.rs`), and OCI
+  cleanup (`hub-native/storage_work/oci_cleanup/controlled.rs`), accepting
+  older generations sharing the `SCHEMA_LINEAGE` prefix, and post-migration
+  backfills now serialize under a dialect backfill lock. The remaining gap
+  is that migrators still stamp a version-suffixed `SCHEMA_IDENTITY` rather
+  than a lineage-only string, and the schema metadata table does not yet
+  carry a `minimum_serving_generation` column.
+- **Status.** confirmed.
+- **Consequence.** Earlier-release databases in the same lineage are now
+  adopted and migrated forward across all four engines, while replacing the
+  version-suffixed identity string and adding `minimum_serving_generation`
+  remain open alongside `LIFE-2` and `LIFE-3`.
 - **Support.** `legacy_strands`, `legacy_forward_dead`;
   `lineage_adopts_older`, `upgrade_reachable`; vector
   `schema-admit/created-by-earlier-release-adopted`.
 - **Kind.** lifetime.
 
-### LIFE-2 Any newer generation is refused
+### LIFE-2 ServingVersionWindow is wired across all migrators, but defaults to exact target without minimum_serving_generation
 
 - **Requires.** The schema row carries the minimum binary generation that may
   serve it. An older binary keeps serving and may start against a newer
   generation until a contracting script raises that minimum past it.
-- **Code today.** Admission refuses any recorded version above the binary's
-  script count (`hub-db/backend/schema_lineage.rs:79-82`).
+- **Code today.** `ServingVersionWindow` and `admit_serving_window`
+  (`hub-db/backend/schema_lineage.rs:37`, `:242`) are now wired across
+  SQLite, PostgreSQL, MySQL, and Worker SqlDO (`hub-worker/sqldobackend.rs:334-439`)
+  migrators. The remaining gap is that `ServingVersionWindow::current()`
+  still defaults `max_compatible_version == target_version` and there is no
+  `minimum_serving_generation` DB column or expand/contract script
+  classification ([LIFE-3](#life-3-nothing-enforces-the-two-phase-migration-rule)).
 - **Status.** confirmed.
-- **Consequence.** The first upgraded replica to migrate makes every older
-  replica unable to restart, so a rolling upgrade has no safe mixed-version
-  instant.
+- **Consequence.** The serving-window admission machinery is in place across
+  all engines, but rolling-upgrade tolerance of newer schemas awaits
+  `minimum_serving_generation` and `LIFE-3`.
 - **Support.** `registered_never_excluded`, `adjacent_start_unblocked`,
   `upgrade_within_window`; vectors
   `schema-admit/older-binary-serves-expanded-schema`,
@@ -106,7 +109,7 @@ Paths are abbreviated after their first use: `hub-db/` is
   initialization creates the row first and then migrates, so a crash during
   initialization resumes. On an engine whose schema statements commit one at
   a time the ledger is per statement
-  ([LIFE-23](#life-23-an-interrupted-mysql-initialization-cannot-be-resumed)).
+  ([LIFE-23](#life-23-fresh-mysql-initialization-is-resumable-but-forward-scripts-still-lack-a-per-statement-ledger)).
 - **Code today.** MySQL takes `GET_LOCK(?,30)`
   (`hub-db/backend/sqlx/schema_migration/mysql.rs:26-41`), has no wrapping
   transaction, advances the version after each forward script (`:74-88`),
@@ -126,7 +129,7 @@ Paths are abbreviated after their first use: `hub-db/` is
 - **Kind.** lifetime. It adds a requirement on every script: each statement
   is replay-safe.
 
-### LIFE-23 An interrupted MySQL initialization cannot be resumed
+### LIFE-23 Fresh MySQL initialization is resumable, but forward scripts still lack a per-statement ledger
 
 - **Requires.** On an engine whose schema statements commit one at a time
   and cannot be rolled back, the migrator creates the ledger table first
@@ -134,14 +137,19 @@ Paths are abbreviated after their first use: `hub-db/` is
   before any script, and then probes, executes if absent, and records each
   statement. Every statement comes with a test for its effect. Admission
   treats "ledger table and no row" as an initialization in progress.
-- **Code today.** A fresh MySQL initialization stamps the version only after
-  every script (`hub-db/backend/sqlx/schema_migration/mysql.rs:89-91`), and
-  an interrupted one is answered with `RESET_REQUIRED`
-  (`:164-174`, `:191-199`).
+- **Code today.** `bootstrap_fresh_mysql_tracking`
+  (`hub-db/backend/sqlx/schema_migration/mysql.rs:201`) now classifies
+  interrupted fresh tracking-table bootstrap (1-3 empty tracking tables with
+  zero application tables or rows) as resumable fresh initialization rather
+  than `RESET_REQUIRED`, and fresh initialization resumes cleanly after the
+  version-0 baseline row is inserted. The remaining gap is that there is no
+  per-statement ledger with effect probes, and a crash mid-script during a
+  MySQL forward upgrade ([LIFE-5](#life-5-a-crash-inside-a-migration-script-leaves-no-mark))
+  is not yet resumable statement by statement.
 - **Status.** confirmed.
-- **Consequence.** A crash after the first statement of a MySQL
-  initialization leaves a database that admission refuses and no migrator
-  can finish; the only way forward is to reset it.
+- **Consequence.** Interrupted fresh MySQL initialization is now resumable
+  from any point during tracking bootstrap or script application, while
+  mid-script forward-upgrade crashes still depend on per-statement probing.
 - **Support.** `resumes_from_any_crash`, `statements_apply_once`,
   `pruning_keeps_ledger`; counterexamples `unprobed_resume_applies_twice`,
   `Legacy.interrupted_initialization_strands`; vectors
@@ -234,30 +242,6 @@ Paths are abbreviated after their first use: `hub-db/` is
   `version-negotiate/missing-capability-fails-closed`.
 - **Kind.** design change. The specification follows the design page.
 
-### LIFE-7 A delete request without the version member is accepted on input
-
-- **Requires.** The delete request's version member is required even when
-  null. A current executor rejects a request in which the member is absent,
-  even when it holds a receipt, replays a receipt when the member is present
-  and null, and performs a fresh delete only under a recorded version.
-- **Code today.** `expected_provider_version`
-  (`hub-db/storage_work.rs:336-338`) is an `Option<String>` with
-  `#[serde(default)]` and no `skip_serializing_if`, so the issuer always
-  writes it (test at `:1636-1680`), but a reader built from the same type
-  accepts an absent member. The Worker's `recover_delete`
-  (`hybrid_object_state.rs:204-228`) replays a terminal receipt first and
-  then refuses a missing version.
-- **Status.** confirmed.
-- **Consequence.** The member is required on output and tolerated on input.
-  An issuer that omits a null member is not rejected by the schema, and an
-  executor from before the member existed would delete unconditionally.
-- **Support.** `legacy_rejects_issued`, `conditional_never_unconditional`,
-  `fresh_delete_requires_version`, `receipt_replays`; counterexample
-  `omitted_null_weakens`; vectors
-  `version-negotiate/legacy-executor-rejects-required-member`,
-  `version-negotiate/omitted-null-condition-weakens-delete`.
-- **Kind.** correctness.
-
 ### LIFE-8 No registry of running releases
 
 - **Requires.** Components register their release. A plan is issued only at
@@ -309,18 +293,22 @@ Paths are abbreviated after their first use: `hub-db/` is
   `seal-rotate/stale-acknowledgement-cleared-on-rejoin`.
 - **Kind.** correctness.
 
-### LIFE-10 Key identifiers are labels
+### LIFE-10 JSON keyrings still permit arbitrary operator labels
 
 - **Requires.** A key's identifier is derived from the key material.
-- **Code today.** The reseal skips a row whose key identifier equals the
-  target's (`hub-native/auth/seal.rs:180`, `:202`, `:222`); a single-key
-  file gets the identifier `default`
-  (`crates/hub/aos-hub-model/src/auth/seal.rs:48`, `:141`).
-- **Status.** confirmed. The keyring parser was not read in full.
-- **Consequence.** Two different keys with one label make the reseal skip a
-  row the new key cannot open.
+- **Code today.** Single-key files now derive a `sha256-<16-hex>` identifier
+  from key material (`crates/hub/aos-hub-model/src/auth/seal.rs`), and
+  `row_is_already_current` (`hub-native/auth/seal.rs:169`) authenticates
+  ciphertext against active key material so reused JSON keyring labels with
+  rotated key material are resealed rather than skipped. The remaining gap
+  is that JSON keyrings still accept arbitrary operator-chosen labels rather
+  than requiring material-derived identifiers everywhere.
+- **Status.** confirmed.
+- **Consequence.** Reused labels with rotated key material no longer cause
+  reseal to skip rows, while enforcing material-derived key IDs in JSON
+  keyrings remains open.
 - **Support.** `same_id_skips`, `derived_id_exact`.
-- **Kind.** correctness.
+- **Kind.** design change.
 
 ### LIFE-19 Nothing ties dropping a key to the backups still retained
 
@@ -517,7 +505,7 @@ Paths are abbreviated after their first use: `hub-db/` is
   `lifecycle-prune/revocation-prune-waits-for-expiry-on-every-clock`.
 - **Kind.** lifetime.
 
-### LIFE-22 Only an archive at the binary's exact generation restores, and no archive is retained by rule
+### LIFE-22 Archives restore across a contiguous generation range, but lack keyring verification and retention coverage
 
 - **Requires.** An archive is verified in this order: signature, pinned
   signer, digest, row count, generation matching the manifest, lineage, not
@@ -528,20 +516,17 @@ Paths are abbreviated after their first use: `hub-db/` is
   in-range archive at all times: the sweep refuses to delete the last one,
   and a release that narrows the range is adopted only when an archive
   restorable under the new range exists.
-- **Code today.** An archive is `metadata.aosh`, `private.aosh`, and
-  `archive.json`, with an Ed25519-signed root carrying per-stream SHA-256,
-  byte, and frame counts
-  (`hub-db/snapshot/archive/root/mod.rs:55-97`) and a
-  `SnapshotSchemaManifest` (`hub-db/snapshot/mod.rs:307-318`). Restore
-  verifies signature, streams, and row counts
-  (`hub-native/snapshot/restore.rs:85-91`, `:105-108`, `:129-138`,
-  `:547-593`), and its schema callback requires the identity to equal
-  `SCHEMA_IDENTITY` and the version to equal the script count
-  (`:404-424`). No retention or pruning of archives exists.
+- **Code today.** `hub-native/snapshot/restore.rs` now accepts a contiguous
+  classifier-checked restorable generation range (replacing the exact-version
+  and sparse-whitelist checks), migrates staged archives forward, and
+  compares PostgreSQL restore counts against post-migration staged SQLite
+  retained rows. The remaining gaps are that archive verification does not
+  yet verify every sealing key on the keyring, and no archive retention
+  catalogue or sweep guard exists ([LIFE-19](#life-19-nothing-ties-dropping-a-key-to-the-backups-still-retained)).
 - **Status.** confirmed.
-- **Consequence.** Every backup taken before the latest migration stops
-  being restorable by the current binary, and nothing ensures a restorable
-  archive exists at any moment.
+- **Consequence.** Older backups within the binary's contiguous migration
+  range now restore and migrate cleanly, while archive key verification and
+  last-restorable retention guards remain open.
 - **Support.** `verify_ok_iff`, `verified_restores`,
   `intermediate_release_bridges`, `Catalogue.coverage_kept`,
   `Catalogue.can_cover`; counterexample
@@ -553,3 +538,13 @@ Paths are abbreviated after their first use: `hub-db/` is
   `backup-verify/sweep-keeps-last-restorable`,
   `backup-verify/age-only-sweep-deletes-last-restorable`.
 - **Kind.** lifetime.
+
+## Conforming
+
+- **Required `expected_provider_version` wire member on conditional deletes
+  (formerly `LIFE-7`, confirmed).** `expected_provider_version`
+  (`hub-db/storage_work.rs:119`, `:361`) uses `deserialize_explicit_option`
+  without `#[serde(default)]`, rejecting an omitted member on input while
+  allowing explicit `null` to replay terminal receipts and refuse fresh
+  deletes (`hub-worker/hybrid_object_state.rs`, `conditional_never_unconditional`,
+  `fresh_delete_requires_version`, `receipt_replays`).

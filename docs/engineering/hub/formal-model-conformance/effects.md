@@ -7,7 +7,7 @@ the code and the model, not reproduced on a running system.
 
 ## Settlement of unknown outcomes
 
-### EFF-1 An unknown outcome fences its key with no settlement
+### EFF-1 Automatic unknown settlement is wired, but lacks a qualified arrival bound and attempt stamp
 
 - **Requires.** A pending intent settles automatically. The guard runs a
   recovery loop that settles whenever settlement is allowed: once the
@@ -16,20 +16,23 @@ the code and the model, not reproduced on a running system.
   the guard and records what it finds. With that loop and a moving clock
   every pending intent ends, no later than the settlement wait after dispatch
   on the guard's clock plus the loop's own period.
-- **Code today.** A pending record without a receipt fences the key and
-  nothing retires it: `ensure_ready`
-  (`crates/hub/aos-hub-worker/src/hybrid_object_state.rs:113`),
-  `recover_mutation` (`:146`), `recover_delete` (`:205`), the module comment
-  at line 6 ("no automatic retirement"), and `mutate`
-  (`crates/hub/aos-hub-worker/src/hybrid_object_state/external.rs:451-492`).
-  The design page
-  `docs/engineering/hub/hybrid/object-compute-and-lifecycle.md` states the
-  same: the record is retained for operator recovery, and no timer, HEAD, or
-  lease expiry settles it.
+- **Code today.** `settle_unknown_mutation`,
+  `settle_unknown_pending_mutation`, and `settle_unknown_pending_delete`
+  (`crates/hub/aos-hub-worker/src/hybrid_object_state.rs:407-530`),
+  `settle_unknown_by_readback_at`
+  (`crates/hub/aos-hub-worker/src/hybrid_object_state/external.rs:592-626`),
+  and DO alarm-driven recovery (`crates/hub/aos-hub-worker/src/hybrid_object.rs:460`)
+  are now wired into `HybridObjectGuard` and `external.rs` with bounded
+  `dispatch_lag` waits and `NotPerformed` receipts for undispatched intents.
+  The remaining gaps are that settlement still lacks a provider-qualified
+  arrival bound ([EFF-2](#eff-2-settlement-needs-an-established-bound-on-late-arrival))
+  and monotonic attempt-stamp object metadata
+  ([EFF-3](#eff-3-a-guarded-write-carries-the-guards-attempt-number)).
 - **Status.** confirmed.
-- **Consequence.** Every crash or lost reply between dispatch and receipt
-  leaves one key unusable until an operator intervenes. Over years these
-  accumulate.
+- **Consequence.** Crashed or lost-reply guard intents no longer fence a key
+  indefinitely, and undispatched intents settle immediately as
+  `NotPerformed`, but proving soundness against arbitrarily late provider
+  arrivals and identical-byte re-uploads still depends on EFF-2 and EFF-3.
 - **Support.** `settle_sound`, `settle_reads_truth`, `fence_ends`,
   `pending_settles`, `settle_enabled_by`; counterexamples
   `early_settle_deletes_successor`, `fence_expiry_overwrites`,
@@ -79,49 +82,70 @@ the code and the model, not reproduced on a running system.
   `key-guard/lost-reply-settles-as-stored`.
 - **Kind.** design change.
 
-### EFF-4 The dispatch mark is persisted with the provider call
+### EFF-4 Dispatch marks are wired in HybridObjectGuard and external.rs, with deterministic operation IDs
 
 - **Requires.** The intent records when the request was dispatched, in the
   same turn as the provider call; an intent with no mark proves no request
   exists and settles at once.
-- **Code today.** `write_pending` is followed by `effect().await` with no
-  separate mark
-  (`crates/hub/aos-hub-worker/src/hybrid_object_state/external.rs:482-483`).
-- **Status.** confirmed for the `mutate` path.
-- **Consequence.** A failure before any provider call (credential resolution,
-  capacity wait) is indistinguishable from an unknown outcome and fences the
-  key.
+- **Code today.** `PendingIntent` with `dispatched_at`, `mutate_with_dispatch_mark`
+  (`crates/hub/aos-hub-worker/src/hybrid_object_state/external.rs:532`), and
+  `NotPerformed` settlement are now wired into `HybridObjectGuard` and
+  `external.rs`, and `put_with_operation` (`hybrid_object.rs:1004`) /
+  `delete_staging_with_operation` (`:1264`) accept deterministic caller
+  `operation_id`s. The remaining gap is that standalone non-guard paths and
+  provider arrival-bound qualification ([EFF-2](#eff-2-settlement-needs-an-established-bound-on-late-arrival))
+  do not yet share one unified guard dispatch ledger.
+- **Status.** confirmed.
+- **Consequence.** Pre-dispatch failures on guarded hybrid mutations now
+  settle immediately as `NotPerformed` without wedging the key.
 - **Support.** `fence_ends`; vector
   `key-guard/undispatched-settles-at-once`.
 - **Kind.** lifetime.
 
-### EFF-11 A crash before dispatch ends the operation as not performed
+### EFF-11 Pre-dispatch crashes settle as not performed on guarded hybrid paths
 
 - **Requires.** Dispatch needs the live continuation. After a crash before
   dispatch the intent can only settle, the operation ends not-performed, and
   the work needs a new operation identifier. One intent is dispatched at most
   once without exception.
-- **Code today.** Not examined.
-- **Status.** reported.
-- **Consequence.** None is known; the rule keeps "one dispatch per intent"
-  unconditional.
+- **Code today.** `HybridObjectGuard` and `external.rs` now record
+  `NotPerformed` receipts when settling an undispatched `PendingIntent`
+  (`crates/hub/aos-hub-worker/src/hybrid_object_state/external.rs:532-626`),
+  and standalone native `settle_unknown_with_lag` settles undispatched
+  intents (`UP-27`). Non-guard paths remain unverified.
+- **Status.** confirmed for `HybridObjectGuard`, `external.rs`, and
+  standalone native direct upload; reported elsewhere.
+- **Consequence.** Guarded hybrid mutations now satisfy single-dispatch
+  undispatched settlement; uniform coverage across all adapters awaits
+  `UP-13` / `EFF-6`.
 - **Support.** `dispatched_once`; vector
   `key-guard/undispatched-settles-at-once`.
 - **Kind.** design change.
 
 ## Identity and deletion
 
-### EFF-5 Read, compare, delete is safe only under the key's guard
+### EFF-5 Guarded R2 and S3 deletes now enforce version checks, while incarnation-based guards and other backends remain open
 
 - **Requires.** A delete names the reviewed incarnation and runs under the
   key's guard, or the provider compares the upload version atomically.
-- **Code today.** `delete_if_matches` does HEAD, compares ETag and optional
-  size, then deletes unconditionally, with no upload version
-  (`crates/hub/aos-hub-worker/src/r2_adapter.rs:141-171`).
+- **Code today.** All guarded `R2Write` mutations now route through
+  `HybridObjectGuard` with fail-closed metadata checks
+  (`crates/hub/aos-hub-worker/src/surface/r2.rs:1497-1567`),
+  `R2Contract::delete_if_matches`
+  (`crates/hub/aos-hub-worker/src/r2_adapter.rs:154`) requires
+  `expected_provider_version`, and both Worker and Native
+  `S3Write::delete_if_matches`
+  (`crates/hub/aos-hub-worker/src/surface/s3.rs:674`,
+  `crates/hub/aos-hub-native/src/coreports.rs`) propagate
+  `expected_provider_version`. The remaining gap is that guard deletions
+  compare ETag/size/provider-version rather than a monotonic guard
+  incarnation ([EFF-6](#eff-6-every-guard-issues-an-incarnation)), and
+  non-R2/S3 backends still lack universal provider version preconditions
+  ([CACHE-5](cache.md#pipeline)).
 - **Status.** confirmed.
-- **Consequence.** A byte-identical re-upload between the HEAD and the delete
-  is removed although nobody reviewed it. The code's safety argument rests on
-  content addressing and the collection lock excluding every such writer.
+- **Consequence.** Concurrent `R2Write` bypasses and ETag-only S3 conditional
+  deletes are closed, while monotonic guard-incarnation fencing remains open
+  under EFF-6.
 - **Support.** `etag_size_accepts_replacement`, `split_delete_unserialized`,
   `split_delete_serialized`, `read_then_delete_removes_replacement`; vectors
   `store/read-then-delete-removes-replacement`,
@@ -136,29 +160,34 @@ the code and the model, not reproduced on a running system.
   incarnation the counter has passed is refused when it begins.
 - **Code today.** The deployment-R2 guard has no incarnation counter; deletion
   matches ETag, size, and R2 upload version
-  (`crates/hub/aos-hub-worker/src/hybrid_object_state.rs:232-239`). The
-  external-authority incarnation was not examined.
-- **Status.** confirmed for the R2 guard.
+  (`crates/hub/aos-hub-worker/src/hybrid_object_state.rs`). Additionally,
+  guard DO names derive from `HUB_DEPLOYMENT_ID` rather than an immutable
+  physical authority ID (`hybrid_object.rs`, `direct_guard/transport.rs`).
+- **Status.** confirmed.
 - **Consequence.** A deletion reviewed before a database restore is not
-  refused by the guard on that ground.
+  refused by the guard on that ground, and a deployment rename/redeploy can
+  route to a distinct guard DO instance.
 - **Support.** `changes_counted`, `settled_matches_provider`,
   `delete_removes_reviewed`, `stale_delete_refused`; vector
   `key-guard/delete-names-reviewed-incarnation`.
 - **Kind.** design change.
 
-### EFF-9 Receipt, incarnation, and intent clearing are one write
+### EFF-9 Receipt and intent clearing remain separate awaits, with cross-operation entry repair
 
 - **Requires.** Recording an outcome writes the receipt, advances the
   incarnation, and clears the intent in one atomic write to the guard's
   storage.
-- **Code today.** Three awaits, `write_receipt` then `clear_pending`
-  (`crates/hub/aos-hub-worker/src/hybrid_object_state/external.rs:485-491`),
-  with replay repairing a state that has both a receipt and a pending record
-  (`:468-470`).
+- **Code today.** `write_receipt` and `clear_pending` remain separate storage
+  awaits (`hybrid_object.rs`, `external.rs`), so they do not atomically
+  advance an incarnation counter together. Stale pending records whose
+  receipt already exists are now auto-repaired on entry for *any* incoming
+  `operation_id` (not only exact same-operation replay), closing the
+  cross-operation permanent-fence failure.
 - **Status.** confirmed.
-- **Consequence.** None while the repair is kept: the code's repair is
-  equivalent to the single write. Removing the repair leaves a key with a
-  receipt and a fence.
+- **Consequence.** A crash between `write_receipt` and `clear_pending` no
+  longer permanently fences other operations on the key, though combining
+  receipt, incarnation, and intent clearing into one atomic write remains a
+  design change with EFF-6.
 - **Support.** `Inv.reach`, `receipt_answers_retry`.
 - **Kind.** design change.
 
@@ -265,12 +294,12 @@ the code and the model, not reproduced on a running system.
   unconditional cleanup of the probe key on error.
 - **Code today.** `probe_schedule`
   (`crates/hub/aos-hub-service/src/conditional_delete_probe.rs:272-409`)
-  writes `first` then `second`, runs the negative conditional delete with
-  `first`'s tag against the current version and requires
-  `SurfaceDeleteOutcome::PreconditionFailed` (`:296-314`), runs the positive
-  conditional delete of `second` (`:316-338`), cleans up any exposed `first`
-  version (`:339-370`), and deletes the probe key unconditionally on invalid
-  or transport-error exits (`:383-408`).
+  writes `first` then `second`, asserts `v1 != v2` provider-version
+  distinctness when provider versions are returned, runs the negative
+  conditional delete with `first`'s tag against the current version and
+  requires `SurfaceDeleteOutcome::PreconditionFailed`, runs the positive
+  conditional delete of `second`, cleans up any exposed `first` version, and
+  deletes the probe key unconditionally on invalid or transport-error exits.
 - **Status.** confirmed.
 - **Support.** `probe_rejects_ignored`, `probe_accepts_conditional`,
   `probe_rejects_unsupported`, `probe_leaves_keys`; vectors

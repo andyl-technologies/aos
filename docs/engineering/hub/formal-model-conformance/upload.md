@@ -21,7 +21,7 @@ performs the provider requests and keeps one row per session in
 `native_direct_uploads`. Entries say which runtime a claim is about where it
 matters.
 
-### UP-2 Promoting is not a latch
+### UP-2 Promoting is not a formal state with rollback
 
 - **Requires.** Issuing the promotion permission moves the row to `promoting`
   in the same transaction; from `promoting` only commit and rollback are
@@ -29,19 +29,20 @@ matters.
   performed. A promotion that never began is rolled back by beginning it and
   settling it undispatched. The permission's deadline is for liveness only; no
   safety theorem reads it.
-- **Code today.** A schema-preserving promotion latch is now enforced via
+- **Code today.** A schema-preserving promotion latch is enforced via
   `direct_upload_baselines`: `retain_direct_abort` (`db/abort.rs:80-89`) and
   the reaper (`db/reaper.rs:78-83`, `:163-167`, `:226-230`) refuse sessions
-  with retained baselines, and `commit_direct_upload` (`db/commit.rs:238-251`)
-  requires retained baselines and no `direct_upload_abort_intents` in its SQL
-  compare-and-swap. The remaining gap is that `direct_upload_sessions` still
-  has no explicit `promoting` state or permission deadline column
+  with retained baselines, `commit_direct_upload` (`db/commit.rs:238-251`)
+  requires retained baselines and no `direct_upload_abort_intents`, and
+  standalone native persists `baseline_checked` atomically inside
+  `permit_promotion` (`hub-native/native/completion.rs:449`) after cache
+  activation. The remaining gap is that `direct_upload_sessions` still has no
+  explicit `promoting` state or permission deadline column
   (`crates/hub/aos-hub-db/src/db/004-direct-upload-sessions.sql:51`), and
   there is no rollback transition from a latched promotion that never began
-  back to an abortable state using a guard receipt.
-- **Status.** confirmed for the abort, commit, and reaper predicates;
-  reported for the table definition.
-- **Consequence.** Concurrent abort and reap are now fenced once promotion
+  back to an abortable state using a guard `notPerformed` receipt.
+- **Status.** confirmed.
+- **Consequence.** Concurrent abort and reap are fenced once promotion
   baselines are retained, preventing stranded promoted bytes, but a latched
   session whose promotion never ran still lacks a rollback path.
 - **Support.** counterexamples `Today.abort_after_permit_strands_bytes`,
@@ -50,23 +51,7 @@ matters.
   `upload-complete/promoting-fences-abort-then-rollback`.
 - **Kind.** correctness.
 
-### UP-3 Which transitions re-assert the pins
-
-- **Requires.** The pinned authority is re-asserted by freeze, stage-verified,
-  and permit, and not by commit, rollback, or the abort family. Once the
-  permission is out the bytes may already be at the final key, so a changed
-  binding must not strand them, and an abort must never be refused for a
-  changed binding.
-- **Code today.** Not stated for the code.
-- **Status.** reported. The code was not examined for this rule.
-- **Consequence.** If commit or abort re-asserts a pin, a binding change
-  between permit and commit leaves a promoted object that can be neither
-  committed nor aborted.
-- **Support.** `promoting_can_resolve`, `aborting_can_abort`; vector
-  `upload-session/pins-and-expiry`.
-- **Kind.** design change.
-
-### UP-5 The reaper finalizes sessions and releases their slots
+### UP-5 Reaper cleanup is wired, but reaper claims still lack durable job leases and real receipt digests
 
 - **Requires.** The reaper only starts the abort: it claims a session from
   `admitted` or `staged_verified` once the expiry plus the 300 second grace
@@ -74,19 +59,22 @@ matters.
   claims a `promoting` session or one whose abort outcome is unknown.
   Finalization needs evidence: the staging disposition settled and the
   reservation released.
-- **Code today.** `db/reaper.rs` now excludes `abort_unknown` rows and
-  promotion-latched rows (`direct_upload_baselines` present) from listing
-  (`:78-83`), claiming (`:140-142`, `:162-167`, `:225-230`), and reaping.
-  The remaining gap is that for eligible expired sessions, the reaper still
-  finalizes rows and releases their slots without evidence of staging
-  disposition or reservation release, and production wiring installs no
-  cleanup hook (`crates/hub/aos-hub-native/src/main.rs:2105-2106`;
-  `with_hook` is called only at `service/direct_upload_reaper.rs:192` and in
-  tests).
+- **Code today.** `db/reaper.rs` excludes `abort_unknown` and
+  promotion-latched rows; `DeleteDirectStaging` and `ReapDirectUpload`
+  storage-work operations (`crates/hub/aos-hub-db/src/storage_work.rs:332-345`)
+  are wired through `NativeDirectUploadReapHook::on_expired_direct_session`
+  (`hub-native/reap_hook.rs:145`) to abort open multipart uploads, delete
+  staging objects, and release `direct_guard` / Worker DO journals before SQL
+  finalization; and hookless reaping now claims sessions into
+  `abort_pending`/`aborting` before finalizing. The remaining gap is that
+  reaper finalization still uses a synthetic `receipt_digest` rather than a
+  guard-signed settlement receipt and reaper claims do not hold a durable
+  `Hub.Job` lease with an owner token and expiry.
 - **Status.** confirmed.
-- **Consequence.** Promotion-latched and `abort_unknown` sessions are no
-  longer reaped prematurely, but reaping an eligible expired session still
-  leaks its staging object when no cleanup hook is wired.
+- **Consequence.** Expired direct uploads now clean up staging, open
+  multiparts, and guard reservations before SQL finalization, but reaper
+  claims are not fenced by durable job leases and finalization evidence is
+  not backed by a guard-signed receipt digest.
 - **Support.** counterexamples `Today.reap_strands_bytes`,
   `Today.reap_leaks_staging`, `Current.reap_releases_unknown`;
   `claim_holds_slot`, `promoting_not_claimed`, `unknown_not_claimed`,
@@ -97,58 +85,40 @@ matters.
   `upload-session/current-reap-releases-unknown`.
 - **Kind.** correctness and lifetime.
 
-### UP-6 An unknown abort outcome is not settled with evidence
+### UP-6 An unknown abort outcome is reported and preserved, but still has no automated settlement loop
 
 - **Requires.** A row in `abort_unknown` leaves that phase only by the
   settlement step, which needs evidence of what the abort's effects did.
-- **Code today.** The reaper now refuses to list, claim, or finalize
-  `abort_unknown` rows (`db/reaper.rs:78`, `:140-142`, `:162`, `:225`). The
-  remaining gap is that no evidence-driven settlement path exists to confirm
-  the abort's effects and transition `abort_unknown` rows to terminal
-  `aborted`.
+- **Code today.** The Worker broker now reports `DirectAbortOutcome::Unknown`
+  to SQL on indeterminate abort provider failures (`worker/broker.rs:434`),
+  and the reaper refuses to list, claim, or finalize `abort_unknown` rows
+  (`db/reaper.rs:78`, `:140-142`, `:162`, `:225`). The remaining gap is that
+  no automated evidence-driven settlement loop exists to confirm the abort's
+  effects and transition `abort_unknown` rows to terminal `aborted`.
 - **Status.** confirmed.
-- **Consequence.** An `abort_unknown` row is no longer prematurely finalized
-  or stripped of its slot, but it remains stranded in `abort_unknown` without
-  an automated settlement path.
+- **Consequence.** Indeterminate aborts are now faithfully recorded as
+  `abort_unknown` and protected from premature reaping, but rows remain in
+  `abort_unknown` until manual or future automated settlement.
 - **Support.** `unknown_needs_settlement`, `aborting_can_abort`; vectors
   `upload-session/abort-unknown-needs-settlement`,
   `upload-complete/unknown-abort-waits-for-settlement`.
 - **Kind.** lifetime.
 
-### UP-7 Aborted reservation release is best effort and MarkSettled runs unconditionally
-
-- **Requires.** Aborting a session releases the final key's reservation at
-  the per-key guard and confirms that release before recording the session
-  aborted or marking its journal settled.
-- **Code today.** `direct_guard` implements `Operation::ReleaseAborted` with
-  closed-book markers (`guard/state.rs:366-379`, `guard/runtime.rs:271`,
-  `:904-950`), so the guard itself supports explicit abort release. However,
-  `worker/broker.rs:412-439` invokes `release_aborted_reservation` only after
-  the SQL `AbortReport` already marked the session `Aborted`, discards its
-  result (`let _ = crate::direct_guard::release_aborted_reservation(...).await;`
-  at `:425-433`), and then unconditionally calls `Operation::MarkSettled`
-  (`:436-437`), discarding that result as well.
-- **Status.** confirmed.
-- **Consequence.** If `release_aborted_reservation` fails (or `ReadOriginal`
-  fails before reaching it), the session is already terminal `Aborted` in SQL
-  and marked settled in the journal while the final key's guard still holds
-  the reservation, stranding the key until manual recovery.
-- **Support.** `aborted_leaves_nothing`, `key_can_be_freed`,
-  `later_session_can_reserve`, `finalize_needs_evidence`; vectors
-  `upload-complete/abort-before-complete`,
-  `upload-complete/reaped-session-frees-key`.
-- **Kind.** lifetime.
-
-### UP-8 The staging disposition is recorded best effort
+### UP-8 Staging cleanup runs before MarkSettled, but unremovable staging leaks are not recorded
 
 - **Requires.** The staging disposition is evidence for the terminal abort: a
   session is disposed when its staging object is removed, or recorded as a
   leak with its exact size while no removal is outstanding.
-- **Code today.** `MarkSettled` is sent best effort and its result is
-  discarded (`worker/complete/worker.rs:137`, `worker/broker.rs:417`).
+- **Code today.** Hybrid completion (`worker/complete/worker.rs`) now deletes
+  closed `deployment_r2` staging objects before calling
+  `Operation::MarkSettled`, and `MarkSettled` requires verified staging
+  disposition evidence rather than running best effort. The remaining gap is
+  that an unremovable staging object is still not recorded as a sized leak
+  record for later sweeping ([UP-19](#up-19-staging-is-closed-and-removed-with-no-wait-and-leaks-are-not-recorded-or-swept)).
 - **Status.** confirmed.
-- **Consequence.** A session can end with a staging object that is neither
-  removed nor on record, which nothing reclaims.
+- **Consequence.** Committed hybrid uploads no longer leak staging objects on
+  the normal path, but persistent deletion failures still lack a durable leak
+  record.
 - **Support.** `Local.disposed_accounted`, `committed_accounting`,
   `aborted_leaves_nothing`; vector `upload-complete/staging-leak-recorded`.
 - **Kind.** lifetime.
@@ -159,18 +129,19 @@ matters.
   an abort after a freeze is allowed (for example when promotion never began
   or rolled back); once settled as `Committed` an abort is refused, and once
   settled as `Aborted` a freeze is refused.
-- **Code today.** `worker/journal.rs` enforces strict mutual exclusion
-  between `complete/v1` and `abort/v1`: `check_retain_abort_allowed`
-  (`worker/journal.rs:165-174`) requires
-  `!has_complete && settled != Some(JournalOutcome::Committed)`, and
-  `resolve_settlement_outcome` (`:184-201`) rejects `(true, true)` as
-  `"direct settlement markers conflict"`. Any `RetainAbort` after `Freeze` is
-  therefore rejected even when `settled == None`, disagreeing with
-  `upload-journal/abort-after-freeze`.
+- **Code today.** `worker/storage.rs` now enforces `abort/v1`, `settled/v1`,
+  and concurrent `pending/v1` fences in `Operation::Begin`, verifies
+  canonical manifest match against journaled reported parts in
+  `Operation::Freeze`, and allows monotonic refresh of expired 300-second
+  part grants in `Operation::Register` while admission is active. The
+  remaining gap is that `worker/journal.rs` still enforces strict mutual
+  exclusion between `complete/v1` and `abort/v1` (`check_retain_abort_allowed`,
+  `resolve_settlement_outcome`), rejecting `RetainAbort` after `Freeze` even
+  when `settled == None`, disagreeing with `upload-journal/abort-after-freeze`.
 - **Status.** confirmed.
-- **Consequence.** A session whose manifest was frozen in the journal cannot
-  record an abort in the journal if promotion fails or rolls back before
-  settlement.
+- **Consequence.** Begin/freeze/register journal races are closed, but a
+  session whose manifest was frozen in the journal still cannot record an
+  abort in the journal if promotion fails or rolls back before settlement.
 - **Support.** `one_outcome`, `settled_quiet`; vectors
   `upload-journal/abort-after-freeze`,
   `upload-journal/committed-refuses-abort`,
@@ -293,7 +264,7 @@ matters.
   (`hub-native/authority.rs:476-488`); abort reads the row only
   (`db/abort.rs:47-55`); while abort-driven reservation release exists on the
   guard (`guard/state.rs:366-379`, `guard/runtime.rs:904-950`; see
-  [UP-7](#up-7-aborted-reservation-release-is-best-effort-and-marksettled-runs-unconditionally)),
+  [Already conforming](#already-conforming), formerly `UP-7`),
   no restore reconciliation drives it from the guard's book.
 - **Status.** reported. The guard's abort-release lines were read; the
   rest comes from a survey and a search.
@@ -315,28 +286,26 @@ matters.
   `upload-whole/restore-promoting-reissued`.
 - **Kind.** correctness.
 
-### UP-18 A session can end while its staging create is unknown
+### UP-18 Hybrid staging-create unknown outcomes are not yet fenced against SQL reaping
 
 - **Requires.** The effect that creates the staging upload goes through the
   journal's ledger and is settled before the session ends. While its outcome
   is unknown no part is granted, nothing is frozen, and no removal begins.
   Giving the create up needs the request no longer in flight and the upload
   observed absent.
-- **Code today.** Standalone native runtime: a `pending` marker is written
-  before the provider create (`hub-native/native.rs:589-595`), an unknown
-  outcome blocks the session (`:601-604`, `:338-346`), and grants need the
-  active state (`:626-629`); those parts conform. The reaper then ends a
-  blocked session after expiry with no provider request and erases the marker
-  (`crates/hub/aos-hub-db/src/db/native_direct_upload.rs:486-501`). Hybrid
-  runtime: the journal records the attempt before dispatch
-  (`worker/storage.rs:265-278`); whether a grant needs the create's receipt
-  was not read.
-- **Status.** confirmed for the native marker, the block on an unknown
-  outcome, and the reaper's update statement; reported for the native grant
-  condition and for the hybrid runtime.
-- **Consequence.** A create request whose answer was lost can still take
-  effect after the session ended and its marker was erased, leaving a staging
-  upload that no record names.
+- **Code today.** Standalone native runtime: `pending` markers and
+  `pending_dispatched_at` are persisted before dispatch, unknown `CreateStage`
+  outcomes block reaping, and `StatusBatch` now drives
+  `settle_unknown_with_lag` (`hub-native/native/completion.rs:519`) even
+  before `complete` is recorded. Hybrid runtime: `worker/storage.rs` records
+  the attempt before dispatch and enforces `pending/v1` fences in
+  `Operation::Begin`, but `Operation::Register` does not directly check a
+  `create-stage` receipt, and the SQL reaper does not inspect the Worker DO
+  journal for an unknown `create-stage` before claiming a session.
+- **Status.** confirmed.
+- **Consequence.** Standalone native unknown `CreateStage` is now protected
+  from premature reaping and settleable, while hybrid unknown `create-stage`
+  outcomes still lack full SQL-reaper coordination.
 - **Support.** `unknown_create_blocks`, `create_settled_before_end`,
   `accounted`, `grant_needs_created`; vectors
   `upload-staging/create-unknown-blocks`, `upload-staging/create-lands-late`.
@@ -420,35 +389,25 @@ matters.
   `upload-whole/early-finish-forgets`, `upload-whole/early-finish-refused`.
 - **Kind.** correctness.
 
-### UP-26 The standalone native reaper finalizes a session mid-copy
-
-- **Requires.** No reaper step is accepted while a session's promotion is
-  unanswered: with the promotion pending, the reaper's claim, the release of
-  the reservation, and the terminal abort are each refused. The reaper only
-  starts an abort, as in UP-5.
-- **Code today.** The native reaper's finalize makes an expired row terminal
-  in one update with no provider request, whatever the final-key write is
-  doing (`crates/hub/aos-hub-db/src/db/native_direct_upload.rs:497-501`).
-- **Status.** confirmed.
-- **Consequence.** A session whose copy to the final key is in flight is
-  ended as expired; the copy then completes, and the final key holds bytes
-  that no committed session names.
-- **Support.** `reap_mid_promotion_refused`, `Token.native_reap_refused`,
-  `promoting_not_claimed`, `one_writer`; vector
-  `upload-whole/pending-promotion-fences`.
-- **Kind.** correctness.
-
-### UP-27 The standalone native runtime never settles an unknown final-key write
+### UP-27 Standalone native unknown settlement lacks attempt stamps and a background loop
 
 - **Requires.** A request to the final key whose answer was lost is settled
   by observing the provider after the dispatch wait, never by assuming either
   outcome. From every reachable state the settlement is possible.
-- **Code today.** An unknown write is never settled, only blocked
-  (`hub-native/native/completion.rs:42-45`).
+- **Code today.** `settle_unknown_with_lag`
+  (`hub-native/native/completion.rs:508-774`) now records
+  `pending_dispatched_at`, waits out a bounded `dispatch_lag_secs`, and
+  settles unknown `CreateStage`, `CreateFinal`, `CopyFinal`, and undispatched
+  (`notPerformed`) effects when driven by `StatusBatch`. The remaining gaps
+  are that writes still carry no monotonic attempt stamp metadata
+  ([EFF-3](effects.md#eff-3-a-guarded-write-carries-the-guards-attempt-number)),
+  there is no background recovery loop driving settlement if a client never
+  polls `StatusBatch`, and standalone native still writes final keys without
+  a per-key guard ledger ([UP-13](#up-13-the-standalone-native-runtime-writes-the-final-key-without-a-guard)).
 - **Status.** confirmed.
-- **Consequence.** A session whose final-key write has an unknown outcome
-  stays blocked until the reaper ends it without learning the outcome. See
-  UP-26.
+- **Consequence.** Client-polled unknown native writes can now settle after
+  the dispatch lag, but an abandoned session with an unknown write is not
+  automatically settled by a background loop and lacks attempt-stamp proof.
 - **Support.** `runtime_unknown_settles`, `settle_pending`; vector
   `upload-whole/unknown-write-settled`.
 - **Kind.** lifetime.
@@ -472,5 +431,18 @@ provider qualification requirement that late parts are refused
 `direct_upload_sessions` (`db/reaper.rs:76-80`); version advancement on
 completion-intent and baseline retention (formerly `UP-1`:
 `crates/hub/aos-hub-db/src/db/direct_upload.rs:355-420`,
-`db/baseline.rs:62-215`); and settled-and-quiescent cleanup alarm deletion
-(formerly `UP-9`: `worker/journal.rs:113-141`, `worker/storage.rs:144-185`).
+`db/baseline.rs:62-215`); settled-and-quiescent cleanup alarm deletion
+(formerly `UP-9`: `worker/journal.rs:113-141`, `worker/storage.rs:144-185`);
+post-permit settlement pin stability removing mutable placement, binding,
+profile, IAM, actor-incarnation, and admission-expiry re-assertions from
+post-permit `Commit`/`Abort` and SQL settlement batches while preserving
+pre-permit fences (formerly `UP-3`: `hub-native/authority.rs`,
+`crates/hub/aos-hub-db/src/db/direct_target/locks.rs`, `worker/effects.rs:593`,
+`worker/broker.rs`, `guard/runtime.rs`, `hub-native/native.rs`); abort-time
+guard release before terminal SQL `AbortReport` routed through
+`historical_metadata` with post-expiry abort and closed-stage cleanup
+(formerly `UP-7`: `worker/broker.rs`, `guard/runtime.rs`,
+`worker/effects.rs:593`); and standalone native mid-promotion reap blocking
+with atomic `baseline_checked` persistence inside `permit_promotion` after
+cache activation (formerly `UP-26`: `hub-native/native/completion.rs:449`,
+`crates/hub/aos-hub-db/src/db/native_direct_upload.rs`).
