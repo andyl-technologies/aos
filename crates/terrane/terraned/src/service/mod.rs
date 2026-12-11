@@ -10,10 +10,14 @@
 //! - `http`: raw-URI Axum router [`build_router`], `/healthz`, `/metrics`,
 //!   strict `Range` header handling, and protocol surface dispatch.
 
+mod h2_unix;
+mod hpack;
 mod http;
 mod persist;
+mod reapi_unix;
 mod refresh;
 mod state;
+mod wal_sidecar;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
@@ -51,8 +55,11 @@ use crate::surfaces::SurfaceId;
 
 use self::state::hydrate_all_surfaces;
 
+pub use self::h2_unix::UnixH2Stream;
 pub use self::http::build_router;
+pub use self::reapi_unix::{bind_reapi_unix_listener, serve_reapi_unix};
 pub use self::state::TerranedState;
+pub use self::wal_sidecar::{INITIAL_PREV_WAL_HASH, WalSidecarBuffer, WalSidecarConfig};
 
 /// Dynamic [`ObjectStore`] adapter allowing [`TypedStore`] to wrap `FsStore`,
 /// `S3Store`, or `MemoryBucket` behind one concrete type.
