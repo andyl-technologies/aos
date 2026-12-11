@@ -1,0 +1,4 @@
+{"wellFormed": true,
+ "roundTrip": true,
+ "cborBytesLen": 171,
+ "badSecretKeyRejected": true}

@@ -1,0 +1,21 @@
+{
+  "tokenBundle": {
+    "token": {
+      "subject": "team-build",
+      "expiry": 1900000000,
+      "holder": "1111111111111111111111111111111111111111111111111111111111111111",
+      "signature": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "heads/**",
+          "verbs": [
+            "commit",
+            "fork"
+          ]
+        }
+      ]
+    },
+    "holderSecretKey": "2222222222222222222222222222222222222222222222222222222222222222"
+  }
+}

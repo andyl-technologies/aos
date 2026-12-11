@@ -3893,7 +3893,7 @@ objects and `Manifest.packDirRoot`:
 1. A canonical `PackDir` table (`List (Digest × PackDirEntry)`) is sorted
    strictly ascending by `objId.bytes` (guaranteeing no duplicate object IDs).
 2. `prollyPackDirShards` cuts a canonical `PackDir` into content-defined Prolly
-   leaf shards via `Prolly.cut multimapProfile.maxFanout` keyed on `objId.bytes`.
+   leaf shards via `Prolly.cut multimapProfile.limit` keyed on `objId.bytes`.
 3. Each leaf shard encodes canonically via `packDirShardLayout` (`Exact`), and
    its object ID (`<domain>/pack-dir/<shardId64>.cbor`) is
    `packDirShardDigest rows = BLAKE3("terrane-pack-dir-shard-v1\0" ++ encode rows)`.
@@ -3939,6 +3939,87 @@ def insertPackDir (objId : Digest) (entry : PackDirEntry) : PackDir → PackDir
 strictly sorted, duplicate-free `PackDir`. -/
 def normalizePackDir (rows : PackDir) : PackDir :=
   rows.foldl (fun acc row => insertPackDir row.1 row.2 acc) []
+
+/-- `insertPackDir` preserves strict ascending `objId.bytes` order (`packDirCanonical`). -/
+theorem insertPackDir_canonical (objId : Digest) (entry : PackDirEntry) :
+    ∀ {pd : PackDir}, packDirCanonical pd = true →
+      packDirCanonical (insertPackDir objId entry pd) = true
+  | [], _ => rfl
+  | [(k, v)], _ => by
+    unfold insertPackDir
+    split
+    · rfl
+    · next hNe =>
+      split
+      · next hLt => simp [packDirCanonical, hLt]
+      · next hNotLt =>
+        have hNeBytes : objId.bytes ≠ k.bytes := by
+          intro hEq
+          apply hNe
+          simp only [beq_iff_eq]
+          cases objId; cases k; exact congrArg Digest.mk hEq
+        have hGt : k.bytes < objId.bytes := by
+          rcases bytes_lt_trichotomy objId.bytes k.bytes with h1 | h2 | h3
+          · exact absurd h1 hNotLt
+          · exact absurd h2 hNeBytes
+          · exact h3
+        simp [packDirCanonical, insertPackDir, hGt]
+  | (k₁, v₁) :: (k₂, v₂) :: rest, hCan => by
+    simp only [packDirCanonical, Bool.and_eq_true, decide_eq_true_eq] at hCan
+    obtain ⟨h12, hTailCan⟩ := hCan
+    unfold insertPackDir
+    split
+    · next hEq =>
+      have hkEq : objId = k₁ := beq_iff_eq.mp hEq
+      subst hkEq
+      simp [packDirCanonical, h12, hTailCan]
+    · next hNe =>
+      split
+      · next hLt =>
+        simp [packDirCanonical, hLt, h12, hTailCan]
+      · next hNotLt =>
+        have hNeBytes : objId.bytes ≠ k₁.bytes := by
+          intro hEq
+          apply hNe
+          simp only [beq_iff_eq]
+          cases objId; cases k₁; exact congrArg Digest.mk hEq
+        have hGt1 : k₁.bytes < objId.bytes := by
+          rcases bytes_lt_trichotomy objId.bytes k₁.bytes with h1 | h2 | h3
+          · exact absurd h1 hNotLt
+          · exact absurd h2 hNeBytes
+          · exact h3
+        have hRec := insertPackDir_canonical objId entry hTailCan
+        have hHeadLt : ∀ row, (insertPackDir objId entry ((k₂, v₂) :: rest)).head? = some row →
+            k₁.bytes < row.1.bytes := by
+          intro row hHd
+          unfold insertPackDir at hHd
+          split at hHd
+          · simp only [List.head?_cons, Option.some.injEq] at hHd
+            subst hHd; exact hGt1
+          · split at hHd
+            · simp only [List.head?_cons, Option.some.injEq] at hHd
+              subst hHd; exact hGt1
+            · simp only [List.head?_cons, Option.some.injEq] at hHd
+              subst hHd; exact h12
+        cases hIns : insertPackDir objId entry ((k₂, v₂) :: rest) with
+        | nil => rfl
+        | cons hd tl =>
+          have hK1Hd : k₁.bytes < hd.1.bytes := hHeadLt hd (by simp [hIns])
+          rw [hIns] at hRec
+          simp [packDirCanonical, hK1Hd, hRec]
+
+/-- `normalizePackDir` always produces a strictly sorted, duplicate-free `PackDir`. -/
+theorem normalizePackDir_canonical (rows : PackDir) :
+    packDirCanonical (normalizePackDir rows) = true := by
+  have hFold : ∀ (rs acc : PackDir), packDirCanonical acc = true →
+      packDirCanonical (rs.foldl (fun a row => insertPackDir row.1 row.2 a) acc) = true := by
+    intro rs
+    induction rs with
+    | nil => intro _ h; exact h
+    | cons r tl ih =>
+      intro acc hAcc
+      exact ih (insertPackDir r.1 r.2 acc) (insertPackDir_canonical r.1 r.2 hAcc)
+  exact hFold rows [] rfl
 
 /-- Exact CBOR row encoder/decoder `[digest32B, packDirEntry]` inside a
 `pack-dir` leaf shard. -/
@@ -4239,6 +4320,208 @@ theorem packDirRootWith_injective {h : Bytes → Bytes} (hInj : Function.Injecti
     (fun p hp => ⟨(prollyPackDirShardsWith_shardId_valid h hp).1, hSh₁ p hp⟩)
     (fun p hp => ⟨(prollyPackDirShardsWith_shardId_valid h hp).1, hSh₂ p hp⟩)
   rw [← prollyPackDirShardsWith_map_snd h pd₁, ← prollyPackDirShardsWith_map_snd h pd₂, hChunksEq]
+
+/-- Exact finite list of domain-separated preimages hashed while computing
+`packDirTreeRootWith h pd`: the root-index preimage followed by every leaf shard
+preimage. -/
+def packDirPreimagesWith (h : Bytes → Bytes) (pd : PackDir) : List Bytes :=
+  packDirRootPreimage ((prollyPackDirShardsWith h pd).map Prod.fst) ::
+    (prollyPackDirShardsWith h pd).map fun p => packDirShardPreimage p.2
+
+/-- Exact finite list of BLAKE3-256 preimages hashed by `packDirTreeRoot pd`. -/
+def packDirPreimages (pd : PackDir) : List Bytes :=
+  packDirPreimagesWith Blake3.hash256 pd
+
+/-- **Constructive Finite-Preimage `packDirTreeRootWith` Soundness
+(`packDirTreeRootWith_eq_or_collides`):**
+Two layout-valid `PackDir` tables with identical `packDirTreeRootWith h` are
+EITHER identical (`pd₁ = pd₂`) OR yield a concrete hash collision inside
+`Blake3.CollidesIn h (packDirPreimagesWith h pd₁) (packDirPreimagesWith h pd₂)`. -/
+theorem packDirTreeRootWith_eq_or_collides (h : Bytes → Bytes) {pd₁ pd₂ : PackDir}
+    (hIdx₁ : packDirIndexLayout.Valid ((prollyPackDirShardsWith h pd₁).map Prod.fst))
+    (hIdx₂ : packDirIndexLayout.Valid ((prollyPackDirShardsWith h pd₂).map Prod.fst))
+    (hSh₁ : ∀ p ∈ prollyPackDirShardsWith h pd₁, packDirShardLayout.Valid p.2)
+    (hSh₂ : ∀ p ∈ prollyPackDirShardsWith h pd₂, packDirShardLayout.Valid p.2)
+    (hEq : packDirTreeRootWith h pd₁ = packDirTreeRootWith h pd₂) :
+    pd₁ = pd₂ ∨ Blake3.CollidesIn h (packDirPreimagesWith h pd₁) (packDirPreimagesWith h pd₂) := by
+  by_cases hRootPre :
+      packDirRootPreimage ((prollyPackDirShardsWith h pd₁).map Prod.fst) =
+        packDirRootPreimage ((prollyPackDirShardsWith h pd₂).map Prod.fst)
+  · have hEncEq : packDirIndexLayout.encode ((prollyPackDirShardsWith h pd₁).map Prod.fst) =
+        packDirIndexLayout.encode ((prollyPackDirShardsWith h pd₂).map Prod.fst) := by
+      unfold packDirRootPreimage at hRootPre
+      exact (List.cons.inj (List.append_cancel_left hRootPre)).2
+    have hMetasEq : (prollyPackDirShardsWith h pd₁).map Prod.fst =
+        (prollyPackDirShardsWith h pd₂).map Prod.fst := by
+      have hDec := congrArg packDirIndexLayout.decode hEncEq
+      rw [packDirIndexLayout.decode_encode hIdx₁, packDirIndexLayout.decode_encode hIdx₂] at hDec
+      exact Option.some.inj hDec
+    have hGo : ∀ (xs ys : List (PackDirShardMeta × PackDir)),
+        xs.map Prod.fst = ys.map Prod.fst →
+        (∀ p ∈ xs, p.1.shardId = packDirShardDigestWith h p.2 ∧ packDirShardLayout.Valid p.2) →
+        (∀ p ∈ ys, p.1.shardId = packDirShardDigestWith h p.2 ∧ packDirShardLayout.Valid p.2) →
+        xs.map Prod.snd = ys.map Prod.snd ∨
+          Blake3.CollidesIn h (xs.map fun p => packDirShardPreimage p.2)
+            (ys.map fun p => packDirShardPreimage p.2) := by
+      intro xs
+      induction xs with
+      | nil =>
+        intro ys hM _ _
+        cases ys with
+        | nil => exact .inl rfl
+        | cons _ _ => cases hM
+      | cons x xrest ih =>
+        intro ys hM hx hy
+        cases ys with
+        | nil => cases hM
+        | cons y yrest =>
+          simp only [List.map_cons, List.cons.injEq] at hM
+          obtain ⟨hHeadM, hTailM⟩ := hM
+          have ⟨hSidX, hValX⟩ := hx x List.mem_cons_self
+          have ⟨hSidY, hValY⟩ := hy y List.mem_cons_self
+          have hDigEq : h (packDirShardPreimage x.2) = h (packDirShardPreimage y.2) := by
+            have hD : packDirShardDigestWith h x.2 = packDirShardDigestWith h y.2 := by
+              rw [← hSidX, ← hSidY, hHeadM]
+            exact congrArg Digest.bytes hD
+          by_cases hShPre : packDirShardPreimage x.2 = packDirShardPreimage y.2
+          · have hShEncEq : packDirShardLayout.encode x.2 = packDirShardLayout.encode y.2 := by
+              unfold packDirShardPreimage at hShPre
+              exact (List.cons.inj (List.append_cancel_left hShPre)).2
+            have hChunkEq : x.2 = y.2 := by
+              have hDec := congrArg packDirShardLayout.decode hShEncEq
+              rw [packDirShardLayout.decode_encode hValX, packDirShardLayout.decode_encode hValY] at hDec
+              exact Option.some.inj hDec
+            rcases ih yrest hTailM
+              (fun p hp => hx p (List.mem_cons_of_mem _ hp))
+              (fun p hp => hy p (List.mem_cons_of_mem _ hp)) with hTailEq | hTailCol
+            · exact .inl (by simp [hChunkEq, hTailEq])
+            · obtain ⟨a, ha, b, hb, hNe, hH⟩ := hTailCol
+              exact .inr ⟨a, List.mem_cons_of_mem _ ha, b, List.mem_cons_of_mem _ hb, hNe, hH⟩
+          · exact .inr ⟨packDirShardPreimage x.2, List.mem_cons_self,
+              packDirShardPreimage y.2, List.mem_cons_self, hShPre, hDigEq⟩
+    rcases hGo (prollyPackDirShardsWith h pd₁) (prollyPackDirShardsWith h pd₂) hMetasEq
+      (fun p hp => ⟨(prollyPackDirShardsWith_shardId_valid h hp).1, hSh₁ p hp⟩)
+      (fun p hp => ⟨(prollyPackDirShardsWith_shardId_valid h hp).1, hSh₂ p hp⟩) with hChunksEq | hShCol
+    · left
+      rw [← prollyPackDirShardsWith_map_snd h pd₁, ← prollyPackDirShardsWith_map_snd h pd₂, hChunksEq]
+    · right
+      obtain ⟨a, ha, b, hb, hNe, hH⟩ := hShCol
+      exact ⟨a, List.mem_cons_of_mem _ ha, b, List.mem_cons_of_mem _ hb, hNe, hH⟩
+  · right
+    exact ⟨packDirRootPreimage ((prollyPackDirShardsWith h pd₁).map Prod.fst), List.mem_cons_self,
+      packDirRootPreimage ((prollyPackDirShardsWith h pd₂).map Prod.fst), List.mem_cons_self,
+      hRootPre, congrArg Digest.bytes hEq⟩
+
+/-- Concrete BLAKE3-256 specialization of `packDirTreeRootWith_eq_or_collides`. -/
+theorem packDirTreeRoot_eq_or_collides {pd₁ pd₂ : PackDir}
+    (hIdx₁ : packDirIndexLayout.Valid ((prollyPackDirShards pd₁).map Prod.fst))
+    (hIdx₂ : packDirIndexLayout.Valid ((prollyPackDirShards pd₂).map Prod.fst))
+    (hSh₁ : ∀ p ∈ prollyPackDirShards pd₁, packDirShardLayout.Valid p.2)
+    (hSh₂ : ∀ p ∈ prollyPackDirShards pd₂, packDirShardLayout.Valid p.2)
+    (hEq : packDirTreeRoot pd₁ = packDirTreeRoot pd₂) :
+    pd₁ = pd₂ ∨ Blake3.CollidesIn Blake3.hash256 (packDirPreimages pd₁) (packDirPreimages pd₂) :=
+  packDirTreeRootWith_eq_or_collides Blake3.hash256 hIdx₁ hIdx₂ hSh₁ hSh₂ hEq
+
+private theorem chunks_singleton_eq {α : Type} {cs : List (List α)} {x : α}
+    (hFlat : cs.flatten = [x]) (hNe : ∀ c ∈ cs, c ≠ []) : cs = [[x]] := by
+  cases cs with
+  | nil => simp at hFlat
+  | cons c rest =>
+    have hcNe : c ≠ [] := hNe c List.mem_cons_self
+    cases c with
+    | nil => exact absurd rfl hcNe
+    | cons a tl =>
+      simp only [List.flatten_cons, List.cons_append, List.cons.injEq] at hFlat
+      obtain ⟨rfl, hRest⟩ := hFlat
+      cases tl with
+      | cons _ _ => simp at hRest
+      | nil =>
+        cases rest with
+        | nil => rfl
+        | cons c2 more =>
+          have hc2Ne : c2 ≠ [] := hNe c2 (List.mem_cons_of_mem _ List.mem_cons_self)
+          cases c2 with
+          | nil => exact absurd rfl hc2Ne
+          | cons _ _ => simp at hRest
+
+/-- **Non-vacuity witness for `packDirTreeRootWith_eq_or_collides`:**
+Exhibits a concrete 32-byte hash function `h` and two distinct non-empty
+canonical `PackDir` tables `pd₁ ≠ pd₂` for which EVERY layout-validity
+hypothesis (`hIdx₁`, `hIdx₂`, `hSh₁`, `hSh₂`) holds simultaneously,
+`¬ Blake3.CollidesIn h (packDirPreimagesWith h pd₁) (packDirPreimagesWith h pd₂)`,
+and `packDirTreeRootWith h pd₁ ≠ packDirTreeRootWith h pd₂` (via
+`packDirTreeRootWith_eq_or_collides`). -/
+theorem packDirTreeRootWith_injective_nonvacuous :
+    ∃ (h : Bytes → Bytes) (pd₁ pd₂ : PackDir),
+      packDirCanonical pd₁ = true ∧ packDirCanonical pd₂ = true ∧
+      pd₁ ≠ pd₂ ∧
+      packDirIndexLayout.Valid ((prollyPackDirShardsWith h pd₁).map Prod.fst) ∧
+      packDirIndexLayout.Valid ((prollyPackDirShardsWith h pd₂).map Prod.fst) ∧
+      (∀ p ∈ prollyPackDirShardsWith h pd₁, packDirShardLayout.Valid p.2) ∧
+      (∀ p ∈ prollyPackDirShardsWith h pd₂, packDirShardLayout.Valid p.2) ∧
+      ¬ Blake3.CollidesIn h (packDirPreimagesWith h pd₁) (packDirPreimagesWith h pd₂) ∧
+      packDirTreeRootWith h pd₁ ≠ packDirTreeRootWith h pd₂ := by
+  let d₁ : Digest := ⟨List.replicate 32 0x01⟩
+  let d₂ : Digest := ⟨List.replicate 32 0x02⟩
+  let pId : Digest := ⟨List.replicate 32 0x10⟩
+  let nonce : Bytes := List.replicate 16 0x20
+  let e : PackDirEntry := ⟨.main .public pId nonce, 0, 64⟩
+  let pd₁ : PackDir := [(d₁, e)]
+  let pd₂ : PackDir := [(d₂, e)]
+  let shPre₁ : Bytes := packDirShardPreimage pd₁
+  let shPre₂ : Bytes := packDirShardPreimage pd₂
+  let sid₁ : Digest := ⟨List.replicate 32 0xA1⟩
+  let sid₂ : Digest := ⟨List.replicate 32 0xA2⟩
+  let m₁ : PackDirShardMeta := ⟨d₁, d₁, sid₁, 1⟩
+  let m₂ : PackDirShardMeta := ⟨d₂, d₂, sid₂, 1⟩
+  let rPre₁ : Bytes := packDirRootPreimage [m₁]
+  let rPre₂ : Bytes := packDirRootPreimage [m₂]
+  let h : Bytes → Bytes := fun bs =>
+    if bs == shPre₁ then sid₁.bytes
+    else if bs == shPre₂ then sid₂.bytes
+    else if bs == rPre₁ then List.replicate 32 0xB1
+    else List.replicate 32 0xB2
+  have hChunks₁ : prollyPackDirChunks pd₁ = [pd₁] :=
+    chunks_singleton_eq (prollyPackDirChunks_flatten pd₁)
+      (Prolly.cut_nonempty multimapProfile.limit packDirBoundary pd₁)
+  have hChunks₂ : prollyPackDirChunks pd₂ = [pd₂] :=
+    chunks_singleton_eq (prollyPackDirChunks_flatten pd₂)
+      (Prolly.cut_nonempty multimapProfile.limit packDirBoundary pd₂)
+  have hSh₁Eq : prollyPackDirShardsWith h pd₁ = [(m₁, pd₁)] := by
+    unfold prollyPackDirShardsWith
+    rw [hChunks₁]
+    simp only [List.filterMap_cons, List.filterMap_nil, packDirShardDigestWith]
+    have hVal : h (packDirShardPreimage pd₁) = sid₁.bytes := by decide
+    simp [hVal, m₁, pd₁]
+  have hSh₂Eq : prollyPackDirShardsWith h pd₂ = [(m₂, pd₂)] := by
+    unfold prollyPackDirShardsWith
+    rw [hChunks₂]
+    simp only [List.filterMap_cons, List.filterMap_nil, packDirShardDigestWith]
+    have hVal : h (packDirShardPreimage pd₂) = sid₂.bytes := by decide
+    simp [hVal, m₂, pd₂]
+  have hIdx₁ : packDirIndexLayout.Valid ((prollyPackDirShardsWith h pd₁).map Prod.fst) := by
+    rw [hSh₁Eq]; simp only [List.map_cons, List.map_nil]; constructor <;> decide
+  have hIdx₂ : packDirIndexLayout.Valid ((prollyPackDirShardsWith h pd₂).map Prod.fst) := by
+    rw [hSh₂Eq]; simp only [List.map_cons, List.map_nil]; constructor <;> decide
+  have hValSh₁ : ∀ p ∈ prollyPackDirShardsWith h pd₁, packDirShardLayout.Valid p.2 := by
+    rw [hSh₁Eq]; intro p hp; rw [List.mem_singleton] at hp; subst hp; constructor <;> decide
+  have hValSh₂ : ∀ p ∈ prollyPackDirShardsWith h pd₂, packDirShardLayout.Valid p.2 := by
+    rw [hSh₂Eq]; intro p hp; rw [List.mem_singleton] at hp; subst hp; constructor <;> decide
+  have hNoCol : ¬ Blake3.CollidesIn h (packDirPreimagesWith h pd₁) (packDirPreimagesWith h pd₂) := by
+    unfold packDirPreimagesWith
+    rw [hSh₁Eq, hSh₂Eq]
+    simp only [List.map_cons, List.map_nil]
+    rintro ⟨a, ha, b, hb, hNe, hH⟩
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at ha hb
+    rcases ha with rfl | rfl <;> rcases hb with rfl | rfl <;>
+      exact absurd hH (by decide)
+  have hPdNe : pd₁ ≠ pd₂ := by decide
+  have hRootNe : packDirTreeRootWith h pd₁ ≠ packDirTreeRootWith h pd₂ := by
+    intro hEq
+    rcases packDirTreeRootWith_eq_or_collides h hIdx₁ hIdx₂ hValSh₁ hValSh₂ hEq with hSame | hCol
+    · exact hPdNe hSame
+    · exact hNoCol hCol
+  exact ⟨h, pd₁, pd₂, rfl, rfl, hPdNe, hIdx₁, hIdx₂, hValSh₁, hValSh₂, hNoCol, hRootNe⟩
 
 private theorem packDir_bytes_lt_asymm {a b : Bytes} (h : a < b) : ¬ (b < a) :=
   fun hba => bytes_lt_irrefl a (bytes_lt_trans h hba)

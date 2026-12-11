@@ -3,6 +3,7 @@ import Terrane.Host.Seal
 import Terrane.Host.Cache
 import Terrane.Host.Evict
 import Terrane.Host.Recover
+import Terrane.Host.System
 import Terrane.Ident
 
 /-!
@@ -426,7 +427,61 @@ def parseExpectedVerity (j : Json) : Except String (Option (String → Option Di
     pure (some fun id => (pairs.find? fun p => p.1 == id).map (·.2))
   | .ok _ => throw "expectedVerity must be a JSON object"
 
+def runIpcAndStateLayouts (j : Json) : Except String Json := do
+  let ipcDir := bytes (fieldOr String j "ipcDir" "/run/terrane")
+  let privateDomain := bytes (fieldOr String j "privateDomain" "corp")
+  let sealSock := System.sealerSocketPath ipcDir
+  let pubSock := System.cacheSocketPath ipcDir .public
+  let privSock := System.cacheSocketPath ipcDir (.private privateDomain)
+  let fid1 : Digest := Ident.fileId (bytes "sealed-file-1")
+  let fid2 : Digest := Ident.fileId (bytes "sealed-file-2")
+  let verityDig : Digest := ⟨Blake3.hash256 (bytes "fs-verity-sha256")⟩
+  let sealerReqs : List System.SealerIpcRequest :=
+    [.seal fid1 4096, .renameToPending fid1, .unlinkPending fid1, .syncRecover false,
+      .syncRecover true]
+  let sealerReqsOk := sealerReqs.all fun r =>
+    System.sealerIpcRequestLayout.decode (System.sealerIpcRequestLayout.encode r) == some r
+  let sealerFdFlags := sealerReqs.map (·.passesFd)
+  let sealerResps : List System.SealerIpcResponse :=
+    [.ok, .sealed 4096 verityDig, .recovered [fid1, fid2], .err 13]
+  let sealerRespsOk := sealerResps.all fun r =>
+    System.sealerIpcResponseLayout.decode (System.sealerIpcResponseLayout.encode r) == some r
+  let cacheReqs : List System.CacheIpcRequest :=
+    [.acquireLease 1700000300 [fid1, fid2], .renewLease 7 1700000600, .releaseLease 7,
+      .openSealed 7 fid1, .closeHandle 3, .readRange 7 fid2 64 128, .measureVerity 7 fid1]
+  let cacheReqsOk := cacheReqs.all fun r =>
+    System.cacheIpcRequestLayout.decode (System.cacheIpcRequestLayout.encode r) == some r
+  let cacheResps : List System.CacheIpcResponse :=
+    [.ok, .lease 7, .opened 3, .data (bytes "hello-range"), .verity verityDig, .err 2]
+  let cacheRespsOk := cacheResps.all fun r =>
+    System.cacheIpcResponseLayout.decode (System.cacheIpcResponseLayout.encode r) == some r
+  let cacheRespFdFlags := cacheResps.map (·.passesFd)
+  let leaseRows : List (Nat × Nat × List Digest) := [(7, 1700000300, [fid1, fid2])]
+  let leaseBytes := Recover.leaseTableLayout.encode leaseRows
+  let leaseOk := Recover.leaseTableLayout.decode leaseBytes == some leaseRows
+  let verityRows : List (Digest × Digest) := [(fid1, verityDig)]
+  let verityBytes := Recover.verityTableLayout.encode verityRows
+  let verityOk := Recover.verityTableLayout.decode verityBytes == some verityRows
+  return Json.mkObj [
+    ("sealerSocketPath", Json.str (text sealSock)),
+    ("publicCacheSocketPath", Json.str (text pubSock)),
+    ("privateCacheSocketPath", Json.str (text privSock)),
+    ("socketsDistinct", Json.bool (sealSock != pubSock && sealSock != privSock && pubSock != privSock)),
+    ("sealerRequestsRoundTrip", Json.bool sealerReqsOk),
+    ("sealerRequestPassesFd", toJson sealerFdFlags),
+    ("sealerResponsesRoundTrip", Json.bool sealerRespsOk),
+    ("cacheRequestsRoundTrip", Json.bool cacheReqsOk),
+    ("cacheResponsesRoundTrip", Json.bool cacheRespsOk),
+    ("cacheResponsePassesFd", toJson cacheRespFdFlags),
+    ("leaseTableRoundTrip", Json.bool leaseOk),
+    ("leaseTableCborLen", toJson leaseBytes.length),
+    ("verityTableRoundTrip", Json.bool verityOk),
+    ("verityTableCborLen", toJson verityBytes.length)
+  ]
+
 def run (j : Json) : Except String Json := do
+  if (j.getObjValAs? String "op").toOption == some "ipcAndStateLayouts" then
+    return ← runIpcAndStateLayouts j
   let sealed ← (fieldOr (List Json) j "sealed" []).mapM parseSealed
   let staging := fieldOr (List Nat) j "staging" []
   let pending := fieldOr (List String) j "pending" []

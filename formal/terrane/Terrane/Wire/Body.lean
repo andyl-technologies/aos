@@ -503,8 +503,10 @@ theorem parseSelectorHeaderValue_encode {sel : Provenance.Selector}
     (hVal : selectorLayout.Valid sel)
     (hLen : (encodeSelector sel).length ≤ maxSelectorBytes) :
     parseSelectorHeaderValue (encodeSelectorHeader sel) = some sel := by
+  have hPos : 0 < (encodeSelector sel).length := by
+    simp [encodeSelector, Format.Layout.encode, selectorLayout, Cbor.encode, Cbor.head]
   unfold parseSelectorHeaderValue encodeSelectorHeader
-  rw [Format.Token.parseSelectorHeader_selectorHeader hLen]
+  rw [Format.Token.parseSelectorHeader_selectorHeader hPos hLen]
   simp only [Option.bind_some, decodeSelector, hLen, ↓reduceIte]
   exact selectorLayout.decode_encode hVal
 

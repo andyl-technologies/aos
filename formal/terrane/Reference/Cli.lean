@@ -120,9 +120,11 @@ def cli (j : Json) : Except String Json := do
 input:  {"tiers": [{"kind": "directory" | "shared" | "bucket" | "gateway",
                     "location": STRING, "home": BOOL}, ...],
          "issuers": [HEX, ...],
-         "cache": null | {"directory": STRING, "limit": N, "grace": N},
+         "cache": null | {"directory": STRING, "limit": N, "grace": N,
+                          "tokenFile": STRING | null},
          "caches": [{"domain": STRING, "directory": STRING, "projectId": N,
-                     "limit": N, "grace": N}, ...],
+                     "limit": N, "grace": N, "maxInodes": N,
+                     "tokenFile": STRING | null}, ...],
          "exposures": [{"view": STRING,
                         "domain": STRING,
                         "surface": "mount" | "image" | "nix" | "reapi"
@@ -131,15 +133,19 @@ input:  {"tiers": [{"kind": "directory" | "shared" | "bucket" | "gateway",
                         "reader": "pinned" | "following",
                         "writer": null | "manual" | "onFsync",
                         "tokenFile": STRING,
-                        "retention": N | null}, ...],
+                        "retention": N | null,
+                        "selector": STRING | null,
+                        "freshness": STRING | null,
+                        "quotaBytes": N | null}, ...],
          "stagingAge": N,
-         "timing": {"window": N, "grace": N, "delay": N, "skew": N,
-                    "listLag": N},
+         "timing": {"writerTtl": N, "readerTtl": N, "listLag": N,
+                    "grace": N, "variantTtl": N},
          "gateway": null | {"address": STRING, "tlsCert": STRING | null,
-                            "tlsKey": STRING | null, "maxPack": N},
+                            "tlsKey": STRING | null, "maxPack": N,
+                            "defaultSelector": STRING | null,
+                            "maxScanLimit": N,
+                            "accessTouchTokenFile": STRING | null},
          "ipcDir": STRING | null,
-         "catalogTiming": null | {"writerTtl": N, "readerTtl": N,
-                                  "listLag": N, "grace": N},
          "catalog": null | {"catalogId": HEX, "snapshotKeys": [HEX, ...],
                             "tsKeys": [HEX, ...], "compactLeaseTerm": N,
                             "compactLeaseMargin": N, "minFreshness": N | null,
@@ -148,7 +154,14 @@ input:  {"tiers": [{"kind": "directory" | "shared" | "bucket" | "gateway",
                                              "threshold": N}, ...],
                             "routes": [{"prefix": STRING, "cred": STRING,
                                         "bucket": STRING,
-                                        "mode": "readWrite" | "createOnly" | "readOnly"}, ...]}}
+                                        "mode": "readWrite" | "createSwap"
+                                              | "createOnly" | "readOnly"}, ...]},
+         "compactor": null | {"holder": STRING, "snapshotKeyFile": STRING,
+                              "tsKeyFile": STRING, "pollSeconds": N,
+                              "timestampTtl": N, "bloomBits": N,
+                              "trustedTouchWriters": [STRING, ...]},
+         "gc": null | {"holder": STRING, "leaseTerm": N, "leaseMargin": N,
+                       "sweepSeconds": N}}
 output: {"problems": [{"problem": CODE, "about": [STRING, ...]}, ...]}
      or {"error": "unknownKey", "key": STRING}
 ```
@@ -156,9 +169,9 @@ output: {"problems": [{"problem": CODE, "about": [STRING, ...]}, ...]}
 The input is a `Terrane.Config` with the field names of the structure, which
 are also the keys of the TOML file. The answer is `Terrane.Config.problems`
 in order, each as `Problem.code`; an empty list is a valid configuration.
-`domain`, `retention`, `stagingAge`, `timing`, `caches`, `gateway`, `ipcDir`,
-`catalogTiming`, and `catalog` may be left out and then have the structure's
-defaults. An unknown
+`domain`, `retention`, `selector`, `freshness`, `quotaBytes`, `stagingAge`,
+`timing`, `caches`, `gateway`, `ipcDir`, `catalog`, `compactor`, and `gc` may
+be left out and then have the structure's defaults. An unknown
 key at any object level is refused with `{"error": "unknownKey", "key": ...}`.
 Any other required field that is missing, or a field of the wrong JSON type,
 is an error of the command, not a problem. -/
@@ -176,12 +189,12 @@ def checkKnownKeys (allowed : List String) (j : Json) : Except String Unit := do
 /-- Allowed keys at each configuration object level. -/
 def configAllowedKeys : List String :=
   ["tiers", "issuers", "cache", "caches", "exposures", "stagingAge", "timing", "gateway",
-    "ipcDir", "catalog"]
+    "ipcDir", "catalog", "compactor", "gc"]
 
 def tierAllowedKeys : List String := ["kind", "location", "home"]
-def cacheAllowedKeys : List String := ["directory", "limit", "grace"]
+def cacheAllowedKeys : List String := ["directory", "limit", "grace", "tokenFile"]
 def domainCacheAllowedKeys : List String :=
-  ["domain", "directory", "projectId", "limit", "grace", "maxInodes"]
+  ["domain", "directory", "projectId", "limit", "grace", "maxInodes", "tokenFile"]
 def exposureAllowedKeys : List String :=
   ["view", "domain", "surface", "endpoint", "reader", "writer", "tokenFile", "retention",
     "selector", "freshness", "quotaBytes"]
@@ -192,7 +205,14 @@ def catalogAllowedKeys : List String :=
 def quorumRuleAllowedKeys : List String :=
   ["labelKey", "labelValue", "authorizedEndorsers", "threshold"]
 def routeAllowedKeys : List String := ["prefix", "cred", "bucket", "mode"]
-def gatewayAllowedKeys : List String := ["address", "tlsCert", "tlsKey", "maxPack"]
+def gatewayAllowedKeys : List String :=
+  ["address", "tlsCert", "tlsKey", "maxPack", "defaultSelector", "maxScanLimit",
+    "accessTouchTokenFile"]
+def compactorAllowedKeys : List String :=
+  ["holder", "snapshotKeyFile", "tsKeyFile", "pollSeconds", "timestampTtl", "bloomBits",
+    "trustedTouchWriters"]
+def gcAllowedKeys : List String :=
+  ["holder", "leaseTerm", "leaseMargin", "sweepSeconds"]
 
 /-- Finds the first unknown key in a JSON object or any of its known nested
 configuration tables. -/
@@ -225,6 +245,12 @@ def unknownConfigKey (j : Json) : Except String (Option String) := do
       if let .ok routes := cat.getObjValAs? (List Json) "routes" then
         for route in routes do
           if let some key ← firstUnknownKey routeAllowedKeys route then return some key
+  if let .ok comp := j.getObjVal? "compactor" then
+    if comp != .null then
+      if let some key ← firstUnknownKey compactorAllowedKeys comp then return some key
+  if let .ok gc := j.getObjVal? "gc" then
+    if gc != .null then
+      if let some key ← firstUnknownKey gcAllowedKeys gc then return some key
   return none
 
 /-- Reads a disclosure domain from a JSON string (`"public"` or private name). -/
@@ -248,6 +274,9 @@ def domainCacheFromJson (j : Json) : Except String Config.DomainCache := do
   let maxInodes ← match j.getObjVal? "maxInodes" with
     | .ok .null | .error _ => pure 1048576
     | .ok v => v.getNat?
+  let tokenFile ← match j.getObjVal? "tokenFile" with
+    | .ok .null | .error _ => pure none
+    | .ok v => pure (some (← v.getStr?).toList)
   return {
     domain := configDomainFromJson (← j.getObjValAs? String "domain")
     directory := (← j.getObjValAs? String "directory").toList
@@ -255,6 +284,7 @@ def domainCacheFromJson (j : Json) : Except String Config.DomainCache := do
     limit := ← j.getObjValAs? Nat "limit"
     grace := ← j.getObjValAs? Nat "grace"
     maxInodes
+    tokenFile
   }
 
 /-- Reads the optional gateway listener block. -/
@@ -267,11 +297,62 @@ def gatewayFromJson (j : Json) : Except String Config.GatewayListen := do
   let maxPack ← match j.getObjVal? "maxPack" with
     | .error _ => pure 134217728
     | .ok v => v.getNat?
+  let maxScanLimit ← match j.getObjVal? "maxScanLimit" with
+    | .ok .null | .error _ => pure 1000
+    | .ok v => v.getNat?
   return {
     address := (← j.getObjValAs? String "address").toList
     tlsCert := ← optPath "tlsCert"
     tlsKey := ← optPath "tlsKey"
     maxPack
+    defaultSelector := ← optPath "defaultSelector"
+    maxScanLimit
+    accessTouchTokenFile := ← optPath "accessTouchTokenFile"
+  }
+
+/-- Reads the optional `[compactor]` daemon block. -/
+def compactorFromJson (j : Json) : Except String Config.CompactorConfig := do
+  checkKnownKeys compactorAllowedKeys j
+  let pollSeconds ← match j.getObjVal? "pollSeconds" with
+    | .ok .null | .error _ => pure 60
+    | .ok v => v.getNat?
+  let timestampTtl ← match j.getObjVal? "timestampTtl" with
+    | .ok .null | .error _ => pure 300
+    | .ok v => v.getNat?
+  let bloomBits ← match j.getObjVal? "bloomBits" with
+    | .ok .null | .error _ => pure 65536
+    | .ok v => v.getNat?
+  let trustedTouchWriters ← match j.getObjVal? "trustedTouchWriters" with
+    | .ok .null | .error _ => pure []
+    | .ok arr =>
+      (← arr.getArr?).toList.mapM fun v => do pure (Reference.Tree.utf8 (← v.getStr?))
+  return {
+    holder := (← j.getObjValAs? String "holder").toList
+    snapshotKeyFile := (← j.getObjValAs? String "snapshotKeyFile").toList
+    tsKeyFile := (← j.getObjValAs? String "tsKeyFile").toList
+    pollSeconds
+    timestampTtl
+    bloomBits
+    trustedTouchWriters
+  }
+
+/-- Reads the optional `[gc]` daemon block. -/
+def gcFromJson (j : Json) : Except String Config.GcConfig := do
+  checkKnownKeys gcAllowedKeys j
+  let leaseTerm ← match j.getObjVal? "leaseTerm" with
+    | .ok .null | .error _ => pure 300
+    | .ok v => v.getNat?
+  let leaseMargin ← match j.getObjVal? "leaseMargin" with
+    | .ok .null | .error _ => pure 30
+    | .ok v => v.getNat?
+  let sweepSeconds ← match j.getObjVal? "sweepSeconds" with
+    | .ok .null | .error _ => pure 600
+    | .ok v => v.getNat?
+  return {
+    holder := (← j.getObjValAs? String "holder").toList
+    leaseTerm
+    leaseMargin
+    sweepSeconds
   }
 
 /-- Reads one exposure. -/
@@ -390,8 +471,15 @@ def configFromJson (j : Json) : Except String Terrane.Config := do
     | .null => pure none
     | cache => do
       checkKnownKeys cacheAllowedKeys cache
-      pure (some (Config.Cache.mk (← cache.getObjValAs? String "directory").toList
-        (← cache.getObjValAs? Nat "limit") (← cache.getObjValAs? Nat "grace")))
+      let tokenFile ← match cache.getObjVal? "tokenFile" with
+        | .ok .null | .error _ => pure none
+        | .ok v => pure (some (← v.getStr?).toList)
+      pure (some {
+        directory := (← cache.getObjValAs? String "directory").toList
+        limit := ← cache.getObjValAs? Nat "limit"
+        grace := ← cache.getObjValAs? Nat "grace"
+        tokenFile
+      })
   let caches ← match j.getObjVal? "caches" with
     | .error _ | .ok .null => pure []
     | .ok arr => (← arr.getArr?).toList.mapM domainCacheFromJson
@@ -419,8 +507,14 @@ def configFromJson (j : Json) : Except String Terrane.Config := do
   let catalog ← match j.getObjVal? "catalog" with
     | .error _ | .ok .null => pure none
     | .ok cat => some <$> catalogFromJson cat
+  let compactor ← match j.getObjVal? "compactor" with
+    | .error _ | .ok .null => pure none
+    | .ok comp => some <$> compactorFromJson comp
+  let gc ← match j.getObjVal? "gc" with
+    | .error _ | .ok .null => pure none
+    | .ok g => some <$> gcFromJson g
   let base : Terrane.Config :=
-    { tiers, issuers, cache, exposures, timing, caches, gateway, ipcDir, catalog }
+    { tiers, issuers, cache, exposures, timing, caches, gateway, ipcDir, catalog, compactor, gc }
   match j.getObjVal? "stagingAge" with
   | .error _ | .ok .null => return base
   | .ok age => return { base with stagingAge := ← age.getNat? }
@@ -795,6 +889,8 @@ def capabilityName : Programs.Capability → String
   | .token => "token"
   | .clientKey => "clientKey"
   | .issuerKey => "issuerKey"
+  | .snapshotKey => "snapshotKey"
+  | .timestampKey => "timestampKey"
   | .storeWrite => "storeWrite"
   | .walWrite => "walWrite"
   | .storeDelete => "storeDelete"

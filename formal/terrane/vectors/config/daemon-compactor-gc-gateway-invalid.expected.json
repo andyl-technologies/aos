@@ -1,0 +1,17 @@
+{"problems":
+ [{"problem": "badCacheTokenFile", "about": ["relative/cache.token"]},
+  {"problem": "badGatewaySelector", "about": []},
+  {"problem": "zeroMaxScanLimit", "about": []},
+  {"problem": "badAccessTouchTokenFile", "about": ["relative/touch.token"]},
+  {"problem": "badExposureSelector", "about": ["127.0.0.1:8080"]},
+  {"problem": "emptyCompactorHolder", "about": []},
+  {"problem": "badSnapshotKeyFile", "about": ["relative/snapshot.key"]},
+  {"problem": "badTsKeyFile", "about": ["/etc/terrane/../timestamp.key"]},
+  {"problem": "zeroPollSeconds", "about": []},
+  {"problem": "zeroTimestampTtl", "about": []},
+  {"problem": "zeroBloomBits", "about": []},
+  {"problem": "emptyTrustedTouchWriter", "about": []},
+  {"problem": "duplicateTrustedTouchWriter", "about": []},
+  {"problem": "emptyGcHolder", "about": []},
+  {"problem": "badGcLease", "about": []},
+  {"problem": "zeroSweepSeconds", "about": []}]}

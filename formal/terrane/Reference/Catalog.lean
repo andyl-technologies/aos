@@ -3223,8 +3223,11 @@ private def runCatalog (j : Json) : Except String Json := do
         match nextSt.batch.entries with
         | [walEntry] =>
           let objs := Collect.Catalog.catalogVariantObjects (entryToVariant walEntry)
-          let narObjId := Format.Node.contentId (Format.Manifest.store narBytes).1
-          (true, objs.length, objs.contains narObjId,
+          let narRef := (Format.Manifest.store narBytes).1
+          let payload : Nix.Catalog.NixBindingPayload := ⟨sp, info, [], narRef⟩
+          let payloadObjId := Format.Node.contentId (Format.Manifest.store (Nix.Catalog.nixBindingPayloadLayout.encode payload)).1
+          let narObjId := Format.Node.contentId narRef
+          (true, objs.length, objs == [payloadObjId, narObjId],
            Nix.Catalog.metadataDigestOf walEntry.metadata == Nix.Catalog.nixBindingMetadataDigest sp info [])
         | _ => (false, 0, false, false)
       | .error _ => (false, 0, false, false)

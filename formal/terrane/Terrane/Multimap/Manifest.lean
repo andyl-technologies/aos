@@ -1,6 +1,6 @@
 import Terrane.Multimap.Core
 import Terrane.Wal.Overlay
-import Terrane.Format.Keys
+import Terrane.Format.KeyListing
 
 /-!
 # Immutable L1 Manifests, External Content-Addressed Hotcache, and Optional Compaction
@@ -2131,10 +2131,6 @@ theorem live_lease_blocks_takeover {store newHolder : Bytes} {old : CompactLease
   · rfl
   · simp [CompactLease.vacant, sameStore, hNotExp]
 
-/-- Prefix of all WAL delta-pack tombstones (`gc/trash-wal/`). -/
-def walTrashPrefix : Bytes :=
-  Format.Keys.gcPart ++ 0x2F :: Format.Keys.trashWalPart ++ [0x2F]
-
 /-- Catalog restore step complementing `Format.Records.restore` (leaving
 `Format.Records.restore` untouched): clears the copied per-domain
 `<domain>/leases/compact` key in raw byte-keyed buckets so the restored store
@@ -2154,14 +2150,17 @@ def isCompactLeaseKey (k : Bytes) : Bool :=
   | _ => false
 
 /-- Complete catalog restore cleanup helper complementing `Format.Records.restore`
-(which remains untouched): clears EVERY per-domain `<domain>/leases/compact`
-AND all copied `gc/trash-wal/` WAL delta-pack tombstones from a restored raw
-byte-keyed bucket so stale compaction leases and WAL tombstones from the source
-store cannot persist into the restored store. -/
+(which remains untouched): clears EVERY per-domain `<domain>/leases/compact`,
+all copied `gc/trash-wal/` WAL delta-pack tombstones, all copied `gc/trash-meta/`
+catalog metadata tombstones, and all copied `gc/quarantine-wal/` WAL quarantine
+markers from a restored raw byte-keyed bucket so stale compaction leases,
+tombstones, and quarantine markers from the source store cannot persist into the
+restored store. -/
 def restoreCatalog (bucket : Store.Bucket Bytes Bytes) : Store.Bucket Bytes Bytes :=
   { bucket with
     entries := fun k =>
-      if isCompactLeaseKey k || Store.bytesPrefix walTrashPrefix k then none
+      if isCompactLeaseKey k || Store.bytesPrefix walTrashPrefix k ||
+         Store.bytesPrefix metaTrashPrefix k || Store.bytesPrefix walQuarantinePrefix k then none
       else bucket.entries k }
 
 theorem restoreCatalog_clears_lease (bucket : Store.Bucket Bytes Bytes) {domain : Domain}
@@ -2173,30 +2172,57 @@ theorem restoreCatalog_clears_lease (bucket : Store.Bucket Bytes Bytes) {domain 
     exact CatalogKey.parse_render vd
   simp [restoreCatalog, isCompactLeaseKey, hParse]
 
+private theorem bytesPrefix_append (p q : Bytes) : Store.bytesPrefix p (p ++ q) = true := by
+  induction p with
+  | nil => simp [Store.bytesPrefix]
+  | cons x xs ih => simp [Store.bytesPrefix, ih]
+
 theorem restoreCatalog_clears_wal_tombstones (bucket : Store.Bucket Bytes Bytes)
     (domain : Domain) (writer : Bytes) (packId : Digest) (nonce : Bytes) :
     (restoreCatalog bucket).entries
       (Format.Keys.render (.walTombstone domain writer packId nonce)) = none := by
+  have hEq : Format.Keys.render (.walTombstone domain writer packId nonce) =
+      walTrashPrefix ++ SlashPath.join (domainParts domain ++ [writer, packStem packId nonce]) := by
+    unfold Format.Keys.render Format.Keys.Key.parts walTrashPrefix listPrefix
+    cases domain <;> simp [domainParts, SlashPath.join, List.append_assoc]
   have hPre : Store.bytesPrefix walTrashPrefix
       (Format.Keys.render (.walTombstone domain writer packId nonce)) = true := by
-    have hPref : ∀ (p q : Bytes), Store.bytesPrefix p (p ++ q) = true := by
-      intro p
-      induction p with
-      | nil => intro _; simp [Store.bytesPrefix]
-      | cons x xs ih => intro q; simp [Store.bytesPrefix, ih q]
-    have hEq : Format.Keys.render (.walTombstone domain writer packId nonce) =
-        walTrashPrefix ++ SlashPath.join (domainParts domain ++ [writer, packStem packId nonce]) := by
-      unfold Format.Keys.render Format.Keys.Key.parts walTrashPrefix
-      cases domain <;> simp [domainParts, SlashPath.join, List.append_assoc]
-    rw [hEq]
-    exact hPref walTrashPrefix _
+    rw [hEq]; exact bytesPrefix_append walTrashPrefix _
+  simp [restoreCatalog, hPre]
+
+theorem restoreCatalog_clears_meta_tombstones (bucket : Store.Bucket Bytes Bytes)
+    (domain : Domain) (id : Digest) :
+    (restoreCatalog bucket).entries
+      (Format.Keys.render (.metaTombstone domain id)) = none := by
+  have hEq : Format.Keys.render (.metaTombstone domain id) =
+      metaTrashPrefix ++ SlashPath.join (domainParts domain ++ [hexId id]) := by
+    unfold Format.Keys.render Format.Keys.Key.parts metaTrashPrefix listPrefix
+    cases domain <;> simp [domainParts, SlashPath.join, List.append_assoc]
+  have hPre : Store.bytesPrefix metaTrashPrefix
+      (Format.Keys.render (.metaTombstone domain id)) = true := by
+    rw [hEq]; exact bytesPrefix_append metaTrashPrefix _
+  simp [restoreCatalog, hPre]
+
+theorem restoreCatalog_clears_wal_quarantines (bucket : Store.Bucket Bytes Bytes)
+    (domain : Domain) (writer : Bytes) (seq : Nat) :
+    (restoreCatalog bucket).entries
+      (Format.Keys.render (.walQuarantine domain writer seq)) = none := by
+  have hEq : Format.Keys.render (.walQuarantine domain writer seq) =
+      walQuarantinePrefix ++ SlashPath.join (domainParts domain ++ [writer, seqText seq]) := by
+    unfold Format.Keys.render Format.Keys.Key.parts walQuarantinePrefix listPrefix
+    cases domain <;> simp [domainParts, SlashPath.join, List.append_assoc]
+  have hPre : Store.bytesPrefix walQuarantinePrefix
+      (Format.Keys.render (.walQuarantine domain writer seq)) = true := by
+    rw [hEq]; exact bytesPrefix_append walQuarantinePrefix _
   simp [restoreCatalog, hPre]
 
 theorem restoreCatalog_preserves_other (bucket : Store.Bucket Bytes Bytes) {k : Bytes}
     (hNotLease : isCompactLeaseKey k = false)
-    (hNotWalTrash : Store.bytesPrefix walTrashPrefix k = false) :
+    (hNotWalTrash : Store.bytesPrefix walTrashPrefix k = false)
+    (hNotMetaTrash : Store.bytesPrefix metaTrashPrefix k = false)
+    (hNotWalQuar : Store.bytesPrefix walQuarantinePrefix k = false) :
     (restoreCatalog bucket).entries k = bucket.entries k := by
-  simp [restoreCatalog, hNotLease, hNotWalTrash]
+  simp [restoreCatalog, hNotLease, hNotWalTrash, hNotMetaTrash, hNotWalQuar]
 
 /-- Storage operations the optional maintenance/compaction daemon may emit.
 Every write operation carries an explicit `domain : Domain` and renders a

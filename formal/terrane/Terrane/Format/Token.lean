@@ -1,5 +1,6 @@
 import Terrane.Authz
 import Terrane.Cbor
+import Terrane.Format.Layout
 import Terrane.Ident
 import Terrane.Sha256
 
@@ -1128,6 +1129,16 @@ theorem decode_encode : ∀ bytes : Bytes, decode (encode bytes) = some bytes
       value_symbol (a.toNat % 4 * 16) (by omega), first, clear, UInt8.ofNat_toNat, ↓reduceIte]
   | [] => rfl
 
+/-- Exact encoded character length of unpadded base64url. -/
+theorem encode_length : ∀ bytes : Bytes, (encode bytes).length = (bytes.length * 4 + 2) / 3
+  | _ :: _ :: _ :: rest => by
+    have ih := encode_length rest
+    simp only [encode, List.length_cons, ih]
+    omega
+  | [_, _] => by simp [encode]
+  | [_] => by simp [encode]
+  | [] => rfl
+
 end Base64
 
 /-! ## Headers -/
@@ -1221,34 +1232,163 @@ def selectorHeaderName : Bytes :=
 payload (4 KiB), preventing oversized CBOR allocations before decoding. -/
 def maxSelectorBytes : Nat := 4096
 
+/-- Maximum allowed character length of an unpadded base64url `Terrane-Selector`
+HTTP header value (`ceil(4096 * 4 / 3) = 5462`), enforced BEFORE invoking
+base64 decoding so servers can reject oversized headers in O(1) without
+allocating decode buffers. -/
+def maxSelectorHeaderChars : Nat := 5462
+
 /-- Encodes canonical CBOR `Provenance.Selector` bytes into the unpadded
 base64url `Terrane-Selector` HTTP header value. -/
 def selectorHeader (selectorCborBytes : Bytes) : Bytes :=
   Base64.encode selectorCborBytes
 
 /-- Decodes a `Terrane-Selector` HTTP header value (unpadded base64url,
-rejecting padding, non-canonical trailing bits, and payloads exceeding
-`maxSelectorBytes`). -/
+rejecting empty headers, headers exceeding `maxSelectorHeaderChars` before
+base64 decoding, padding, non-canonical trailing bits, and decoded payloads
+outside `1..maxSelectorBytes`). -/
 def parseSelectorHeader (headerVal : Bytes) : Option Bytes :=
-  (Base64.decode headerVal).bind fun bs =>
-    if bs.length ≤ maxSelectorBytes then some bs else none
+  if headerVal.isEmpty || maxSelectorHeaderChars < headerVal.length then none
+  else
+    (Base64.decode headerVal).bind fun bs =>
+      if !bs.isEmpty && bs.length ≤ maxSelectorBytes then some bs else none
 
-/-- Every canonical CBOR selector payload within `maxSelectorBytes` round-trips
-exactly through `selectorHeader` and `parseSelectorHeader`. -/
-theorem parseSelectorHeader_selectorHeader {bs : Bytes} (hLen : bs.length ≤ maxSelectorBytes) :
+/-- An empty `Terrane-Selector:` header value is rejected rather than silently
+falling back to a default selector. -/
+theorem parseSelectorHeader_empty : parseSelectorHeader [] = none := rfl
+
+/-- Every non-empty canonical CBOR selector payload within `maxSelectorBytes`
+round-trips exactly through `selectorHeader` and `parseSelectorHeader`. -/
+theorem parseSelectorHeader_selectorHeader {bs : Bytes} (hPos : 0 < bs.length)
+    (hLen : bs.length ≤ maxSelectorBytes) :
     parseSelectorHeader (selectorHeader bs) = some bs := by
-  simp [parseSelectorHeader, selectorHeader, Base64.decode_encode, hLen]
+  have hEncLen : (Base64.encode bs).length = (bs.length * 4 + 2) / 3 := Base64.encode_length bs
+  have hEncPos : (Base64.encode bs).isEmpty = false := by
+    have hGt : 0 < (Base64.encode bs).length := by rw [hEncLen]; omega
+    cases hE : Base64.encode bs with
+    | nil => rw [hE] at hGt; simp at hGt
+    | cons _ _ => rfl
+  have hEncBound : ¬ (maxSelectorHeaderChars < (Base64.encode bs).length) := by
+    rw [hEncLen]; unfold maxSelectorHeaderChars maxSelectorBytes at *; omega
+  have hBsNe : bs ≠ [] := List.ne_nil_of_length_pos hPos
+  simp [parseSelectorHeader, selectorHeader, hEncPos, hEncBound, Base64.decode_encode,
+    hBsNe, hLen]
 
-/-- Every decoded `Terrane-Selector` header payload respects `maxSelectorBytes`. -/
+/-- Every decoded `Terrane-Selector` header payload is non-empty, within
+`maxSelectorBytes`, and came from a header value within `maxSelectorHeaderChars`. -/
 theorem parseSelectorHeader_within_limit {headerVal bs : Bytes}
     (h : parseSelectorHeader headerVal = some bs) :
-    bs.length ≤ maxSelectorBytes := by
+    0 < headerVal.length ∧ headerVal.length ≤ maxSelectorHeaderChars ∧
+      0 < bs.length ∧ bs.length ≤ maxSelectorBytes := by
   unfold parseSelectorHeader at h
-  rw [Option.bind_eq_some_iff] at h
-  obtain ⟨raw, _, hIf⟩ := h
-  split at hIf
-  · cases hIf; assumption
-  · cases hIf
+  split at h
+  · cases h
+  · rename_i hHdr
+    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hHdr
+    rw [Option.bind_eq_some_iff] at h
+    obtain ⟨raw, _, hIf⟩ := h
+    split at hIf
+    · rename_i hOk
+      cases hIf
+      simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hOk
+      have hHdrPos : 0 < headerVal.length := by
+        cases headerVal with
+        | nil => simp at hHdr
+        | cons _ _ => simp
+      have hBsPos : 0 < bs.length := by
+        cases bs with
+        | nil => simp at hOk
+        | cons _ _ => simp
+      exact ⟨hHdrPos, Nat.not_lt.mp hHdr.2, hBsPos, hOk.2⟩
+    · cases hIf
+
+/-! ## Token Bundle File Format (`--token FILE`, `Exposure.tokenFile`) -/
+
+/-- A token bundle stored on disk (mode `0600`) pairing a canonical encoded
+`Authz.Token` with its 32-byte Ed25519 holder private seed. -/
+structure TokenBundle where
+  /-- The authorization token carried in the bundle. -/
+  token : Token
+  /-- The 32-byte Ed25519 holder private seed matching `token.holder`. -/
+  secretKey : Bytes
+  deriving DecidableEq, Repr
+
+/-- Whether a `TokenBundle` is wire-valid: the token is well-formed and within
+`withinLimits`, and `secretKey` is 32 bytes. -/
+def TokenBundle.wellFormed (b : TokenBundle) : Bool :=
+  Format.Token.wellFormed b.token && withinLimits b.token (encode b.token).length &&
+    (b.secretKey.length == keySize)
+
+/-- Canonical CBOR `Format.Layout` for on-disk token bundle files:
+`[token_cbor_bytes, holder_privkey_32B]`. -/
+def tokenBundleLayout : Format.Layout TokenBundle where
+  toValue b := .array [.bytes (encode b.token), .bytes b.secretKey]
+  fromValue
+    | .array [.bytes tokBytes, .bytes sk] =>
+      if sk.length = keySize then
+        (decode tokBytes).map fun tok => ⟨tok, sk⟩
+      else none
+    | _ => none
+
+/-- `tokenBundleLayout` is exact: every accepted CBOR value re-encodes identically. -/
+theorem tokenBundleLayout_exact : tokenBundleLayout.Exact := by
+  intro v b h
+  unfold tokenBundleLayout at h ⊢
+  dsimp only at h ⊢
+  split at h
+  · rename_i tokBytes sk
+    split at h
+    · simp only [Option.map_eq_some_iff] at h
+      obtain ⟨tok, hDec, rfl⟩ := h
+      have hEnc := (decode_eq_some_iff tokBytes tok).mp hDec
+      simp [hEnc.2.2]
+    · cases h
+  · cases h
+
+/-- A `TokenBundle` is valid for `tokenBundleLayout` iff `b.wellFormed = true`. -/
+theorem tokenBundleLayout_valid_iff (b : TokenBundle) :
+    tokenBundleLayout.Valid b ↔ b.wellFormed = true := by
+  cases b with
+  | mk tok sk =>
+    simp only [Format.Layout.Valid, TokenBundle.wellFormed, Bool.and_eq_true, beq_iff_eq]
+    constructor
+    · rintro ⟨_, hFrom⟩
+      unfold tokenBundleLayout at hFrom
+      dsimp only at hFrom
+      split at hFrom
+      · rename_i hSk
+        simp only [Option.map_eq_some_iff] at hFrom
+        obtain ⟨tok', hDec, hEq⟩ := hFrom
+        cases hEq
+        have hRes := (decode_eq_some_iff _ tok).mp hDec
+        exact ⟨⟨hRes.1, hRes.2.1⟩, hSk⟩
+      · cases hFrom
+    · rintro ⟨⟨hTokWf, hTokLim⟩, hSk⟩
+      have hTwo : (2 : Nat) < Cbor.limit := by decide
+      have hKeyLim : keySize < Cbor.limit := by decide
+      have hEncLen : (encode tok).length < Cbor.limit := by
+        simp only [withinLimits, Bool.and_eq_true, decide_eq_true_eq] at hTokLim
+        have hMax : maxTokenBytes < Cbor.limit := by decide
+        omega
+      refine ⟨?_, ?_⟩
+      · simp [tokenBundleLayout, Cbor.Value.wellFormed, Cbor.wellFormedItems,
+          hTwo, hEncLen, hSk, hKeyLim]
+      · simp only [tokenBundleLayout, hSk, ↓reduceIte, Option.map_eq_some_iff]
+        exact ⟨tok, decode_encode hTokWf hTokLim, rfl⟩
+
+/-- Canonical CBOR bytes of a `TokenBundle`. -/
+def encodeTokenBundle (b : TokenBundle) : Bytes :=
+  tokenBundleLayout.encode b
+
+/-- Strict decoder for on-disk `TokenBundle` files. -/
+def decodeTokenBundle (bs : Bytes) : Option TokenBundle :=
+  tokenBundleLayout.decode bs
+
+/-- `decodeTokenBundle` accepts exactly the encodings of well-formed bundles. -/
+theorem decodeTokenBundle_eq_some_iff (bs : Bytes) (b : TokenBundle) :
+    decodeTokenBundle bs = some b ↔ b.wellFormed = true ∧ encodeTokenBundle b = bs := by
+  rw [← tokenBundleLayout_valid_iff]
+  exact Format.Layout.decode_eq_some_iff tokenBundleLayout_exact bs b
 
 /-- The envelope of a received request: its method, its target, the hash of
 its body, the timestamp and nonce of its proof, and the optional BLAKE3 digest

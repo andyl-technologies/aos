@@ -1344,17 +1344,20 @@ def probeCreateOnly {σ : Type} [DecidableEq ν] (run : σ → Request Bytes ν 
       (r₂ = .taken && r₃ = .found a t, s)
     | _ => (false, s)
 
-/-- 7-step create-and-swap conditional-write probe for `Mode.createSwap`
+/-- 9-step create-and-swap conditional-write probe for `Mode.createSwap`
 prefixes (such as `terrane-compact`, which requires `swap` for leases,
 `_latest`, and `timestamp.cbor` while `compactor_never_deletes` denies
-`s3:DeleteObject`). Runs steps 1–7 of `probe`:
-1. `create key a` -> `created t`
-2. `create key b` -> `taken`
-3. `get key` -> `found a t`
-4. `swap key (t + 1) b` -> `mismatch`
-5. `swap key t b` -> `swapped u` (`u ≠ t`)
-6. `swap key t a` -> `mismatch`
-7. `get key` -> `found b u`
+`s3:DeleteObject`). Runs absent-key swap verification followed by steps 1–7 of
+`probe`:
+1. `swap key 0 b` (on absent key) -> `mismatch`
+2. `get key` -> `absent`
+3. `create key a` -> `created t`
+4. `create key b` -> `taken`
+5. `get key` -> `found a t`
+6. `swap key (t + 1) b` -> `mismatch`
+7. `swap key t b` -> `swapped u` (`u ≠ t`)
+8. `swap key t a` -> `mismatch`
+9. `get key` -> `found b u`
 Never issues `DELETE`, leaving `<domain>/PROBE/<nonce>` for `terrane-gc`
 just like `probeCreateOnly`. -/
 def probeCreateSwap {σ : Type} [DecidableEq ν] (run : σ → Request Bytes ν → Answer ν × σ)
@@ -1433,7 +1436,7 @@ Refuses invalid prefixes (`probePrefixValid`), malformed nonces
 itself (preventing a narrower `PROBE/` sub-route from spoofing a `readOnly` or
 differently-routed prefix). On a `readWrite` route runs the full 11-step probe
 (including `DELETE`, follow-up `GET`, and post-delete `swap`-on-absent
-verification); on a `createSwap` route runs 7-step `probeCreateSwap` (testing
+verification); on a `createSwap` route runs 9-step `probeCreateSwap` (testing
 `create` + `swap` with NO `DELETE`, for `terrane-compact`); on a `createOnly`
 route runs `probeCreateOnly` (no `swap`/`delete` required); on `readOnly` or
 unrouted prefixes returns `false` without mutating any bucket. -/

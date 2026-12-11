@@ -1,0 +1,66 @@
+{
+  "tiers": [
+    {
+      "kind": "bucket",
+      "location": "s3://terrane-home/store",
+      "home": true
+    }
+  ],
+  "issuers": [
+    "0101010101010101010101010101010101010101010101010101010101010101"
+  ],
+  "cache": null,
+  "caches": [
+    {
+      "domain": "public",
+      "directory": "/var/cache/terrane/public",
+      "projectId": 100,
+      "limit": 1073741824,
+      "grace": 600,
+      "maxInodes": 1048576,
+      "tokenFile": "/etc/terrane/cache-public.token"
+    }
+  ],
+  "exposures": [
+    {
+      "view": "heads/nix",
+      "domain": "public",
+      "surface": "nix",
+      "endpoint": "127.0.0.1:8080",
+      "reader": "following",
+      "writer": "manual",
+      "tokenFile": "/etc/terrane/nix.token",
+      "selector": "tier:100:miss:origin.builder=official-ci;local:env=prod;fresh:strict:300",
+      "freshness": "strict:300",
+      "quotaBytes": 10737418240
+    }
+  ],
+  "gateway": {
+    "address": "0.0.0.0:8443",
+    "tlsCert": "/etc/terrane/tls.crt",
+    "tlsKey": "/etc/terrane/tls.key",
+    "maxPack": 134217728,
+    "defaultSelector": "tier:100:miss:origin.builder=official-ci;tier:50:*",
+    "maxScanLimit": 500,
+    "accessTouchTokenFile": "/etc/terrane/gateway-touch.token"
+  },
+  "ipcDir": "/run/terrane",
+  "compactor": {
+    "holder": "compactor-prod-1",
+    "snapshotKeyFile": "/etc/terrane/snapshot.key",
+    "tsKeyFile": "/etc/terrane/timestamp.key",
+    "pollSeconds": 30,
+    "timestampTtl": 300,
+    "bloomBits": 65536,
+    "trustedTouchWriters": [
+      "gateway-prod-1",
+      "gateway-prod-2"
+    ]
+  },
+  "gc": {
+    "holder": "gc-prod-1",
+    "leaseTerm": 300,
+    "leaseMargin": 30,
+    "sweepSeconds": 600
+  }
+}

@@ -119,7 +119,7 @@ domain sockets (with `SCM_RIGHTS` descriptor passing):
 
 * `terrane-cached <-> terrane-seal` (`SealerVerb`): `Seal`,
   `RenameToPending`, `UnlinkPending`, `SyncRecover`.
-* `readers <-> terrane-cached` (`CacheVerb`): `AcquireLease`,
+* `readers <-> terrane-cached` (`CacheVerb`): `AcquireLease`, `RenewLease`,
   `ReleaseLease`, `OpenSealed`, `CloseHandle`, `ReadRange`, `MeasureVerity`.
 
 ## Facts relied on
@@ -204,6 +204,329 @@ inductive CacheVerb where
   (`FS_IOC_MEASURE_VERITY`) for composefs/overlayfs verification. -/
   | measureVerity
   deriving DecidableEq, Repr
+
+/-! ### Unix-Domain Socket Paths -/
+
+/-- Unix-domain socket path served by `terrane-seal` inside `ipcDir`:
+`<ipcDir>/seal.sock`. -/
+def sealerSocketPath (ipcDir : Bytes) : Bytes :=
+  ipcDir ++ Ident.ascii "/seal.sock"
+
+/-- Per-domain Unix-domain socket path served by `terrane-cached` inside `ipcDir`:
+`<ipcDir>/cache-public.sock` for `.public` and
+`<ipcDir>/cache-private-<name>.sock` for `.private name`. -/
+def cacheSocketPath (ipcDir : Bytes) : Domains.Domain → Bytes
+  | .public => ipcDir ++ Ident.ascii "/cache-public.sock"
+  | .«private» name => ipcDir ++ Ident.ascii "/cache-private-" ++ name ++ Ident.ascii ".sock"
+
+/-- Distinct disclosure domains always map to distinct `terrane-cached` socket
+paths under the same `ipcDir`. -/
+theorem cacheSocketPath_injective {ipcDir : Bytes} {d₁ d₂ : Domains.Domain}
+    (h : cacheSocketPath ipcDir d₁ = cacheSocketPath ipcDir d₂) : d₁ = d₂ := by
+  cases d₁ with
+  | «public» =>
+    cases d₂ with
+    | «public» => rfl
+    | «private» n₂ =>
+      simp only [cacheSocketPath, List.append_assoc] at h
+      have hTail := List.append_cancel_left h
+      simp [Ident.ascii] at hTail
+  | «private» n₁ =>
+    cases d₂ with
+    | «public» =>
+      simp only [cacheSocketPath, List.append_assoc] at h
+      have hTail := List.append_cancel_left h
+      simp [Ident.ascii] at hTail
+    | «private» n₂ =>
+      simp only [cacheSocketPath, List.append_assoc] at h
+      have hTail := List.append_cancel_left (List.append_cancel_left h)
+      have hName := List.append_cancel_right hTail
+      exact congrArg Domains.Domain.private hName
+
+/-- No `terrane-cached` domain socket ever collides with `terrane-seal`'s socket. -/
+theorem cacheSocketPath_ne_sealerSocketPath (ipcDir : Bytes) (d : Domains.Domain) :
+    cacheSocketPath ipcDir d ≠ sealerSocketPath ipcDir := by
+  intro h
+  cases d with
+  | «public» =>
+    simp only [cacheSocketPath, sealerSocketPath] at h
+    have hTail := List.append_cancel_left h
+    simp [Ident.ascii] at hTail
+  | «private» name =>
+    simp only [cacheSocketPath, sealerSocketPath, List.append_assoc] at h
+    have hTail := List.append_cancel_left h
+    simp [Ident.ascii] at hTail
+
+/-! ### Canonical CBOR Wire Layouts for Host Unix-Socket IPC -/
+
+/-- Canonical request payload sent from `terrane-cached` to `terrane-seal` over
+`sealerSocketPath`. -/
+inductive SealerIpcRequest where
+  /-- `Seal`: paired with an `SCM_RIGHTS` read-only file descriptor (`passesFd = true`). -/
+  | seal (fileId : Digest) (length : Nat)
+  /-- `RenameToPending`: atomically rename `sealed/<aa>/<hex>` to `pending/<hex>`. -/
+  | renameToPending (fileId : Digest)
+  /-- `UnlinkPending`: unlink `pending/<hex>`. -/
+  | unlinkPending (fileId : Digest)
+  /-- `SyncRecover`: run fast (`fullAudit = false`) or full (`fullAudit = true`) recovery. -/
+  | syncRecover (fullAudit : Bool)
+  deriving DecidableEq, Repr
+
+/-- Maps each wire `SealerIpcRequest` to its abstract `SealerVerb`. -/
+def SealerIpcRequest.verb : SealerIpcRequest → SealerVerb
+  | .seal _ _ => .seal
+  | .renameToPending _ => .renameToPending
+  | .unlinkPending _ => .unlinkPending
+  | .syncRecover _ => .syncRecover
+
+/-- Whether a `SealerIpcRequest` carries an attached `SCM_RIGHTS` descriptor. -/
+def SealerIpcRequest.passesFd : SealerIpcRequest → Bool
+  | .seal _ _ => true
+  | _ => false
+
+/-- Canonical CBOR `Format.Layout` for `SealerIpcRequest`. -/
+def sealerIpcRequestLayout : Format.Layout SealerIpcRequest where
+  toValue
+    | .seal fid len => .array [.uint 0, Format.digestValue fid, .uint len]
+    | .renameToPending fid => .array [.uint 1, Format.digestValue fid]
+    | .unlinkPending fid => .array [.uint 2, Format.digestValue fid]
+    | .syncRecover full => .array [.uint 3, .uint (if full then 1 else 0)]
+  fromValue
+    | .array [.uint 0, fidV, .uint len] =>
+      (Format.readDigest fidV).map fun fid => .seal fid len
+    | .array [.uint 1, fidV] =>
+      (Format.readDigest fidV).map .renameToPending
+    | .array [.uint 2, fidV] =>
+      (Format.readDigest fidV).map .unlinkPending
+    | .array [.uint 3, .uint 0] => some (.syncRecover false)
+    | .array [.uint 3, .uint 1] => some (.syncRecover true)
+    | _ => none
+
+/-- `sealerIpcRequestLayout` is exact. -/
+theorem sealerIpcRequestLayout_exact : sealerIpcRequestLayout.Exact := by
+  intro v r h
+  unfold sealerIpcRequestLayout at h ⊢
+  dsimp only at h ⊢
+  split at h
+  · simp only [Option.map_eq_some_iff] at h
+    obtain ⟨fid, hF, rfl⟩ := h
+    simp [Format.digestValue_of_readDigest hF]
+  · simp only [Option.map_eq_some_iff] at h
+    obtain ⟨fid, hF, rfl⟩ := h
+    simp [Format.digestValue_of_readDigest hF]
+  · simp only [Option.map_eq_some_iff] at h
+    obtain ⟨fid, hF, rfl⟩ := h
+    simp [Format.digestValue_of_readDigest hF]
+  · cases h; rfl
+  · cases h; rfl
+  · cases h
+
+/-- Canonical response payload returned by `terrane-seal` over `sealerSocketPath`. -/
+inductive SealerIpcResponse where
+  /-- Generic success (`RenameToPending`, `UnlinkPending`). -/
+  | ok
+  /-- `Seal` succeeded with measured byte length and kernel SHA-256 fs-verity digest. -/
+  | sealed (size : Nat) (verityDigest : Digest)
+  /-- `SyncRecover` succeeded with surviving sealed file IDs. -/
+  | recovered (sealedIds : List Digest)
+  /-- Refusal / error with POSIX errno code. -/
+  | err (errno : Nat)
+  deriving DecidableEq, Repr
+
+/-- `terrane-seal` never passes file descriptors back to `terrane-cached`. -/
+def SealerIpcResponse.passesFd : SealerIpcResponse → Bool
+  | _ => false
+
+/-- Canonical CBOR `Format.Layout` for `SealerIpcResponse`. -/
+def sealerIpcResponseLayout : Format.Layout SealerIpcResponse where
+  toValue
+    | .ok => .array [.uint 0]
+    | .sealed size vd => .array [.uint 1, .uint size, Format.digestValue vd]
+    | .recovered ids => .array [.uint 2, .array (ids.map Format.digestValue)]
+    | .err errno => .array [.uint 3, .uint errno]
+  fromValue
+    | .array [.uint 0] => some .ok
+    | .array [.uint 1, .uint size, vdV] =>
+      (Format.readDigest vdV).map fun vd => .sealed size vd
+    | .array [.uint 2, .array ids] =>
+      (Format.traverse Format.readDigest ids).map .recovered
+    | .array [.uint 3, .uint errno] => some (.err errno)
+    | _ => none
+
+/-- `sealerIpcResponseLayout` is exact. -/
+theorem sealerIpcResponseLayout_exact : sealerIpcResponseLayout.Exact := by
+  intro v r h
+  unfold sealerIpcResponseLayout at h ⊢
+  dsimp only at h ⊢
+  split at h
+  · cases h; rfl
+  · simp only [Option.map_eq_some_iff] at h
+    obtain ⟨vd, hV, rfl⟩ := h
+    simp [Format.digestValue_of_readDigest hV]
+  · simp only [Option.map_eq_some_iff] at h
+    obtain ⟨ids, hTrav, rfl⟩ := h
+    simp [Format.traverse_inv (fun _ _ hr => Format.digestValue_of_readDigest hr) hTrav]
+  · cases h; rfl
+  · cases h
+
+/-- Canonical request payload sent by local readers to `terrane-cached` over
+`cacheSocketPath`. -/
+inductive CacheIpcRequest where
+  /-- `AcquireLease`: pin `keys` until `expiry`. -/
+  | acquireLease (expiry : Nat) (keys : List Digest)
+  /-- `RenewLease`: extend `leaseId` until `newExpiry`. -/
+  | renewLease (leaseId : Nat) (newExpiry : Nat)
+  /-- `ReleaseLease`: release `leaseId`. -/
+  | releaseLease (leaseId : Nat)
+  /-- `OpenSealed`: open sealed `fileId` under `leaseId`. -/
+  | openSealed (leaseId : Nat) (fileId : Digest)
+  /-- `CloseHandle`: close tracked open handle `handleId`. -/
+  | closeHandle (handleId : Nat)
+  /-- `ReadRange`: read `[offset, offset + length)` of `objectId` under `leaseId`. -/
+  | readRange (leaseId : Nat) (objectId : Digest) (offset : Nat) (length : Nat)
+  /-- `MeasureVerity`: return kernel fs-verity digest of `fileId` under `leaseId`. -/
+  | measureVerity (leaseId : Nat) (fileId : Digest)
+  deriving DecidableEq, Repr
+
+/-- Maps each wire `CacheIpcRequest` to its abstract `CacheVerb`. -/
+def CacheIpcRequest.verb : CacheIpcRequest → CacheVerb
+  | .acquireLease _ _ => .acquireLease
+  | .renewLease _ _ => .renewLease
+  | .releaseLease _ => .releaseLease
+  | .openSealed _ _ => .openSealed
+  | .closeHandle _ => .closeHandle
+  | .readRange _ _ _ _ => .readRange
+  | .measureVerity _ _ => .measureVerity
+
+/-- Readers never pass file descriptors into `terrane-cached`. -/
+def CacheIpcRequest.passesFd : CacheIpcRequest → Bool
+  | _ => false
+
+/-- Canonical CBOR `Format.Layout` for `CacheIpcRequest`. -/
+def cacheIpcRequestLayout : Format.Layout CacheIpcRequest where
+  toValue
+    | .acquireLease expiry keys =>
+      .array [.uint 0, .uint expiry, .array (keys.map Format.digestValue)]
+    | .renewLease leaseId newExpiry => .array [.uint 1, .uint leaseId, .uint newExpiry]
+    | .releaseLease leaseId => .array [.uint 2, .uint leaseId]
+    | .openSealed leaseId fid => .array [.uint 3, .uint leaseId, Format.digestValue fid]
+    | .closeHandle hid => .array [.uint 4, .uint hid]
+    | .readRange leaseId oid off len =>
+      .array [.uint 5, .uint leaseId, Format.digestValue oid, .uint off, .uint len]
+    | .measureVerity leaseId fid => .array [.uint 6, .uint leaseId, Format.digestValue fid]
+  fromValue
+    | .array [.uint 0, .uint expiry, .array keys] =>
+      (Format.traverse Format.readDigest keys).map fun ks => .acquireLease expiry ks
+    | .array [.uint 1, .uint leaseId, .uint newExpiry] => some (.renewLease leaseId newExpiry)
+    | .array [.uint 2, .uint leaseId] => some (.releaseLease leaseId)
+    | .array [.uint 3, .uint leaseId, fidV] =>
+      (Format.readDigest fidV).map fun fid => .openSealed leaseId fid
+    | .array [.uint 4, .uint hid] => some (.closeHandle hid)
+    | .array [.uint 5, .uint leaseId, oidV, .uint off, .uint len] =>
+      (Format.readDigest oidV).map fun oid => .readRange leaseId oid off len
+    | .array [.uint 6, .uint leaseId, fidV] =>
+      (Format.readDigest fidV).map fun fid => .measureVerity leaseId fid
+    | _ => none
+
+/-- `cacheIpcRequestLayout` is exact. -/
+theorem cacheIpcRequestLayout_exact : cacheIpcRequestLayout.Exact := by
+  intro v r h
+  unfold cacheIpcRequestLayout at h ⊢
+  dsimp only at h ⊢
+  split at h
+  · simp only [Option.map_eq_some_iff] at h
+    obtain ⟨ks, hTrav, rfl⟩ := h
+    simp [Format.traverse_inv (fun _ _ hr => Format.digestValue_of_readDigest hr) hTrav]
+  · cases h; rfl
+  · cases h; rfl
+  · simp only [Option.map_eq_some_iff] at h
+    obtain ⟨fid, hF, rfl⟩ := h
+    simp [Format.digestValue_of_readDigest hF]
+  · cases h; rfl
+  · simp only [Option.map_eq_some_iff] at h
+    obtain ⟨oid, hO, rfl⟩ := h
+    simp [Format.digestValue_of_readDigest hO]
+  · simp only [Option.map_eq_some_iff] at h
+    obtain ⟨fid, hF, rfl⟩ := h
+    simp [Format.digestValue_of_readDigest hF]
+  · cases h
+
+/-- Canonical response payload returned by `terrane-cached` over `cacheSocketPath`. -/
+inductive CacheIpcResponse where
+  /-- Generic success (`RenewLease`, `ReleaseLease`, `CloseHandle`). -/
+  | ok
+  /-- `AcquireLease` succeeded with assigned `leaseId`. -/
+  | lease (leaseId : Nat)
+  /-- `OpenSealed` succeeded with `handleId`, paired with an `SCM_RIGHTS`
+  read-only sealed file descriptor (`passesFd = true`). -/
+  | opened (handleId : Nat)
+  /-- `ReadRange` succeeded with verified byte slice. -/
+  | data (bytes : Bytes)
+  /-- `MeasureVerity` succeeded with 32-byte SHA-256 fs-verity digest. -/
+  | verity (digest : Digest)
+  /-- Refusal / error with POSIX errno code. -/
+  | err (errno : Nat)
+  deriving DecidableEq, Repr
+
+/-- Whether a `CacheIpcResponse` carries an attached `SCM_RIGHTS` descriptor. -/
+def CacheIpcResponse.passesFd : CacheIpcResponse → Bool
+  | .opened _ => true
+  | _ => false
+
+/-- Canonical CBOR `Format.Layout` for `CacheIpcResponse`. -/
+def cacheIpcResponseLayout : Format.Layout CacheIpcResponse where
+  toValue
+    | .ok => .array [.uint 0]
+    | .lease lid => .array [.uint 1, .uint lid]
+    | .opened hid => .array [.uint 2, .uint hid]
+    | .data bs => .array [.uint 3, .bytes bs]
+    | .verity dig => .array [.uint 4, Format.digestValue dig]
+    | .err errno => .array [.uint 5, .uint errno]
+  fromValue
+    | .array [.uint 0] => some .ok
+    | .array [.uint 1, .uint lid] => some (.lease lid)
+    | .array [.uint 2, .uint hid] => some (.opened hid)
+    | .array [.uint 3, .bytes bs] => some (.data bs)
+    | .array [.uint 4, digV] => (Format.readDigest digV).map .verity
+    | .array [.uint 5, .uint errno] => some (.err errno)
+    | _ => none
+
+/-- `cacheIpcResponseLayout` is exact. -/
+theorem cacheIpcResponseLayout_exact : cacheIpcResponseLayout.Exact := by
+  intro v r h
+  unfold cacheIpcResponseLayout at h ⊢
+  dsimp only at h ⊢
+  split at h
+  · cases h; rfl
+  · cases h; rfl
+  · cases h; rfl
+  · cases h; rfl
+  · simp only [Option.map_eq_some_iff] at h
+    obtain ⟨dig, hD, rfl⟩ := h
+    simp [Format.digestValue_of_readDigest hD]
+  · cases h; rfl
+  · cases h
+
+/-- Every `SealerVerb` has a canonical wire `SealerIpcRequest`. -/
+theorem sealerIpcRequest_verb_covers (v : SealerVerb) :
+    ∃ req : SealerIpcRequest, req.verb = v := by
+  cases v
+  · exact ⟨.seal ⟨List.replicate 32 0⟩ 0, rfl⟩
+  · exact ⟨.renameToPending ⟨List.replicate 32 0⟩, rfl⟩
+  · exact ⟨.unlinkPending ⟨List.replicate 32 0⟩, rfl⟩
+  · exact ⟨.syncRecover false, rfl⟩
+
+/-- Every `CacheVerb` has a canonical wire `CacheIpcRequest`. -/
+theorem cacheIpcRequest_verb_covers (v : CacheVerb) :
+    ∃ req : CacheIpcRequest, req.verb = v := by
+  cases v
+  · exact ⟨.acquireLease 0 [], rfl⟩
+  · exact ⟨.renewLease 0 0, rfl⟩
+  · exact ⟨.releaseLease 0, rfl⟩
+  · exact ⟨.openSealed 0 ⟨List.replicate 32 0⟩, rfl⟩
+  · exact ⟨.closeHandle 0, rfl⟩
+  · exact ⟨.readRange 0 ⟨List.replicate 32 0⟩ 0 0, rfl⟩
+  · exact ⟨.measureVerity 0 ⟨List.replicate 32 0⟩, rfl⟩
 
 /-! ## Quota setup -/
 

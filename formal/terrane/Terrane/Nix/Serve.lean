@@ -32,7 +32,7 @@ DELETE   /<hash>.narinfo           tombstone a store path binding (superseding W
   checks `isEntryRecalled` upfront (failing closed with HTTP 410 `.recalled` on
   permanently recalled bindings) and emits a canonical `Wal.WalEntry`
   (`ns = "nix"`, `key = storePath.hash`, `contentId = narContentId nar`,
-  `metadata = nixBindingMetadataDigest ...`) into its `Wal.MicroBatch`.
+  `metadata = mkNixWalMeta ...`) into its `Wal.MicroBatch`.
 * **Signature additions (`PUT /<hash>.narinfo` on an existing path)** matching
   the stored `Narinfo.fingerprint` emit a new `Wal.WalEntry` reusing the existing
   `narContentId` — zero pack upload!

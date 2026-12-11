@@ -1,0 +1,14 @@
+{
+  "args": [
+    "recall",
+    "content",
+    "blake3:c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+    "--global",
+    "--token",
+    "/etc/terrane/admin.token",
+    "--reason",
+    "global-compromise",
+    "--store",
+    "https://store.example/"
+  ]
+}

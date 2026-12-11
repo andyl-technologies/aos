@@ -101,6 +101,10 @@ inductive Capability where
   /-- Write permission in the cache directories `sealed/`, `staging/`, and
   `pending/`. -/
   | sealedWrite
+  /-- The Snapshot authority Ed25519 signing key (`terrane-compact` only). -/
+  | snapshotKey
+  /-- The Timestamp authority Ed25519 signing key (`terrane-compact` only). -/
+  | timestampKey
   deriving DecidableEq, Repr
 
 /-- One program. -/
@@ -181,7 +185,7 @@ def terrane : Program where
      "refs", "publish", "pack", "packindex", "keys", "records", "store", "tiers",
      "authorize", "pattern", "token", "overlay", "mount", "view", "composefs", "realize", "index",
      "retention", "route", "status", "wal", "multimap", "provenance"]
-  denied := [.cacheWrite, .sealedWrite]
+  denied := [.cacheWrite, .sealedWrite, .snapshotKey, .timestampKey]
 
 /-- The gateway. -/
 def terraned : Program where
@@ -218,7 +222,8 @@ def terraned : Program where
      "trustview", "domains", "nar", "view", "route", "status", "gateway", "nixbase32",
      "storepath", "narinfo", "nixcache", "reapi", "oci", "actions",
      "wal", "multimap", "provenance", "catalog"]
-  denied := [.clientKey, .issuerKey, .storeDelete, .cacheWrite, .sealedWrite]
+  denied := [.clientKey, .issuerKey, .storeDelete, .cacheWrite, .sealedWrite, .snapshotKey,
+    .timestampKey]
 
 /-- The collector. -/
 def collector : Program where
@@ -227,11 +232,13 @@ def collector : Program where
     "tombstones and deletes unreachable packs, old manifests, and compacted WAL segments."
   identity := .system "terrane-gc"
   modules :=
-    ["Terrane.Config",
+    ["Terrane.Config", "Terrane.Domains", "Terrane.Jobs",
      "Terrane.Collect.Check", "Terrane.Collect.Catalog", "Terrane.Collect.Catalog.State",
      "Terrane.Collect.Catalog.Safety", "Terrane.Collect.Catalog.AntiResurrection",
      "Terrane.Procedure", "Terrane.Store",
-     "Terrane.Refs", "Terrane.Format.Manifest", "Terrane.Format.Node", "Terrane.Format.Commit",
+     "Terrane.Refs", "Terrane.Nix.Catalog",
+     "Terrane.Cache.Reapi", "Terrane.Cache.Oci", "Terrane.Cache.Actions",
+     "Terrane.Format.Manifest", "Terrane.Format.Node", "Terrane.Format.Commit",
      "Terrane.Format.Pack", "Terrane.Format.PackIndex",
      "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records",
      "Terrane.Wal.Keys", "Terrane.Wal.Segment", "Terrane.Wal.Overlay",
@@ -241,7 +248,8 @@ def collector : Program where
     ["config", "collect", "catalog", "procedure", "blake3", "cbor", "ident", "refs", "manifest",
      "node", "commit", "pack", "packindex", "keys", "records", "store", "wal",
      "multimap", "provenance"]
-  denied := [.token, .clientKey, .issuerKey, .walWrite, .cacheWrite, .sealedWrite]
+  denied := [.token, .clientKey, .issuerKey, .walWrite, .cacheWrite, .sealedWrite,
+    .snapshotKey, .timestampKey]
 
 /-- The optional maintenance/compaction daemon. Compacts writer WAL segments
 into immutable L1 manifests and refreshes short-TTL snapshot Timestamps; never
@@ -255,14 +263,17 @@ def compactor : Program where
   modules :=
     ["Terrane.Config", "Terrane.Store", "Terrane.Tree", "Terrane.Prolly",
      "Terrane.Authz", "Terrane.Authz.Pattern", "Terrane.Domains",
+     "Terrane.Cache.Reapi", "Terrane.Cache.Oci", "Terrane.Cache.Actions",
+     "Terrane.Format.Pack", "Terrane.Format.PackIndex",
      "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records",
      "Terrane.Format.Token", "Terrane.Format.Commit",
      "Terrane.Wal.Keys", "Terrane.Wal.Segment", "Terrane.Wal.Overlay",
      "Terrane.Multimap.Core", "Terrane.Multimap.Manifest", "Terrane.Multimap.Retention",
      "Terrane.Provenance.Labels", "Terrane.Provenance.Recall", "Terrane.Provenance.Router"]
   vectors :=
-    ["config", "wal", "multimap", "provenance", "keys", "records", "store", "token"]
-  denied := [.clientKey, .issuerKey, .walWrite, .storeDelete, .cacheWrite, .sealedWrite]
+    ["config", "wal", "multimap", "provenance", "keys", "records", "store", "token",
+     "pack", "packindex", "retention", "catalog"]
+  denied := [.token, .clientKey, .issuerKey, .walWrite, .storeDelete, .cacheWrite, .sealedWrite]
 
 /-- The host cache daemon. -/
 def cached : Program where
@@ -276,7 +287,8 @@ def cached : Program where
   vectors :=
     ["config", "cache", "evict", "reclaim", "recover", "tiers", "blake3", "ident", "packindex",
      "keys"]
-  denied := [.clientKey, .issuerKey, .storeWrite, .walWrite, .storeDelete, .sealedWrite]
+  denied := [.clientKey, .issuerKey, .storeWrite, .walWrite, .storeDelete, .sealedWrite,
+    .snapshotKey, .timestampKey]
 
 /-- The sealer. -/
 def sealer : Program where
@@ -289,7 +301,8 @@ def sealer : Program where
   vectors :=
     ["seal", "recover", "config"]
   denied :=
-    [.network, .token, .clientKey, .issuerKey, .storeWrite, .walWrite, .storeDelete, .cacheWrite]
+    [.network, .token, .clientKey, .issuerKey, .storeWrite, .walWrite, .storeDelete, .cacheWrite,
+     .snapshotKey, .timestampKey]
 
 /-- The FUSE server. -/
 def fuse : Program where
@@ -305,7 +318,7 @@ def fuse : Program where
     ["fuse", "index", "mount", "view", "status", "config"]
   denied :=
     [.network, .token, .clientKey, .issuerKey, .storeWrite, .walWrite, .storeDelete, .cacheWrite,
-     .sealedWrite]
+     .sealedWrite, .snapshotKey, .timestampKey]
 
 /-- The tree-job runner. -/
 def job : Program where
@@ -314,16 +327,19 @@ def job : Program where
     "records its cursor in the ns=jobs WAL catalog."
   identity := .caller
   modules :=
-    ["Terrane.Jobs", "Terrane.Procedure", "Terrane.Store", "Terrane.Algebra", "Terrane.Tree",
-     "Terrane.Prolly", "Terrane.History", "Terrane.Refs", "Terrane.Wire",
-     "Terrane.Format.Node", "Terrane.Format.TreeId", "Terrane.Format.Commit",
-     "Terrane.Format.Pack", "Terrane.Format.PackIndex", "Terrane.Format.Keys",
-     "Terrane.Format.Records", "Terrane.Wal.Keys", "Terrane.Wal.Segment", "Terrane.Wal.Overlay",
-     "Terrane.Multimap.Core"]
+    ["Terrane.Config", "Terrane.Jobs", "Terrane.Procedure", "Terrane.Store", "Terrane.Algebra",
+     "Terrane.Tree", "Terrane.Prolly", "Terrane.History", "Terrane.Refs",
+     "Terrane.Authz", "Terrane.Wire", "Terrane.Wire.Body", "Terrane.Wire.Errors",
+     "Terrane.Format.Token", "Terrane.Format.Node", "Terrane.Format.TreeId",
+     "Terrane.Format.Commit", "Terrane.Format.Pack", "Terrane.Format.PackIndex",
+     "Terrane.Format.Keys", "Terrane.Format.Records",
+     "Terrane.Wal.Keys", "Terrane.Wal.Segment", "Terrane.Wal.Overlay",
+     "Terrane.Multimap.Core", "Terrane.Multimap.Manifest",
+     "Terrane.Provenance.Labels", "Terrane.Provenance.Recall", "Terrane.Provenance.Router"]
   vectors :=
     ["shards", "procedure", "merge", "refs", "publish", "blake3", "cbor", "ident", "node",
      "treeid", "commit", "pack", "packindex", "keys", "wal"]
-  denied := [.issuerKey, .storeDelete, .cacheWrite, .sealedWrite]
+  denied := [.issuerKey, .storeDelete, .cacheWrite, .sealedWrite, .snapshotKey, .timestampKey]
 
 /-- The edge reader. -/
 def edge : Program where
@@ -332,9 +348,9 @@ def edge : Program where
     "runnable in a WebAssembly worker."
   identity := .worker
   modules :=
-    ["Terrane.Edge", "Terrane.Wire", "Terrane.Wire.Body", "Terrane.Wire.Errors", "Terrane.Authz",
-     "Terrane.Authz.Pattern", "Terrane.Authz.Disclosure", "Terrane.Domains", "Terrane.Tiers",
-     "Terrane.Format.Token", "Terrane.Format.PackIndex",
+    ["Terrane.Config", "Terrane.Edge", "Terrane.Wire", "Terrane.Wire.Body", "Terrane.Wire.Errors",
+     "Terrane.Authz", "Terrane.Authz.Pattern", "Terrane.Authz.Disclosure", "Terrane.Domains",
+     "Terrane.Tiers", "Terrane.Format.Token", "Terrane.Format.PackIndex",
      "Terrane.Format.Keys", "Terrane.Format.Records", "Terrane.Wal.Keys",
      "Terrane.Multimap.Core", "Terrane.Multimap.Manifest",
      "Terrane.Provenance.Labels", "Terrane.Provenance.Recall", "Terrane.Provenance.Router"]
@@ -342,7 +358,8 @@ def edge : Program where
     ["edge", "route", "status", "authorize", "pattern", "domains", "token", "tiers", "blake3",
      "cbor", "ident", "store", "keys", "packindex", "provenance"]
   denied :=
-    [.clientKey, .issuerKey, .storeWrite, .walWrite, .storeDelete, .cacheWrite, .sealedWrite]
+    [.clientKey, .issuerKey, .storeWrite, .walWrite, .storeDelete, .cacheWrite, .sealedWrite,
+     .snapshotKey, .timestampKey]
 
 /-- Every program. -/
 def programs : List Program :=
@@ -465,5 +482,27 @@ theorem daemon_users_distinct : (programs.filterMap (·.user)).Nodup := by decid
 and garbage collection. -/
 theorem compactor_never_deletes :
     compactor.mayHold .storeDelete = false ∧ compactor.mayHold .walWrite = false := by decide
+
+/-- Only `terrane-compact` holds the Snapshot and Timestamp authority signing
+keys, and `terrane-compact` holds no client/exposure `.token`. -/
+theorem one_compactor_signing_keys :
+    (∀ program ∈ programs,
+      (program.mayHold .snapshotKey = true → program = compactor) ∧
+      (program.mayHold .timestampKey = true → program = compactor)) ∧
+    compactor.mayHold .snapshotKey = true ∧
+    compactor.mayHold .timestampKey = true ∧
+    compactor.mayHold .token = false := by
+  refine ⟨fun p hp => ?_, by decide, by decide, by decide⟩
+  simp only [programs, List.mem_cons, List.not_mem_nil, or_false] at hp
+  rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact ⟨by simp [terrane, Program.mayHold], by simp [terrane, Program.mayHold]⟩
+  · exact ⟨by simp [terraned, Program.mayHold], by simp [terraned, Program.mayHold]⟩
+  · exact ⟨by simp [collector, Program.mayHold], by simp [collector, Program.mayHold]⟩
+  · exact ⟨fun _ => rfl, fun _ => rfl⟩
+  · exact ⟨by simp [cached, Program.mayHold], by simp [cached, Program.mayHold]⟩
+  · exact ⟨by simp [sealer, Program.mayHold], by simp [sealer, Program.mayHold]⟩
+  · exact ⟨by simp [fuse, Program.mayHold], by simp [fuse, Program.mayHold]⟩
+  · exact ⟨by simp [job, Program.mayHold], by simp [job, Program.mayHold]⟩
+  · exact ⟨by simp [edge, Program.mayHold], by simp [edge, Program.mayHold]⟩
 
 end Terrane.Programs
