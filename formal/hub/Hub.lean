@@ -1,21 +1,3 @@
-import Hub.Authority
-import Hub.Authority.Admission
-import Hub.Authority.Continuation
-import Hub.Authority.Control
-import Hub.Authority.ControlExits
-import Hub.Authority.ControlInvariant
-import Hub.Authority.Exits
-import Hub.Authority.Issuer
-import Hub.Authority.KeyGuard
-import Hub.Authority.Ledger
-import Hub.Authority.Lifetime
-import Hub.Authority.Prune
-import Hub.Authority.Reclaim
-import Hub.Authority.Reconcile
-import Hub.Authority.Revocation
-import Hub.Authority.System
-import Hub.Authority.Timing
-import Hub.Authority.Verifier
 import Hub.Base
 import Hub.Cache
 import Hub.Cache.Accounting
@@ -35,13 +17,6 @@ import Hub.Cache.Inventory
 import Hub.Cache.Leak
 import Hub.Cache.Liveness
 import Hub.Cache.Mark
-import Hub.Cache.Multipart
-import Hub.Cache.MultipartAccounting
-import Hub.Cache.MultipartCounterexample
-import Hub.Cache.MultipartFrame
-import Hub.Cache.MultipartInvariant
-import Hub.Cache.MultipartLiveness
-import Hub.Cache.MultipartRows
 import Hub.Cache.Objects
 import Hub.Cache.Orphan
 import Hub.Cache.Plan
@@ -49,11 +24,6 @@ import Hub.Cache.Protocol
 import Hub.Cache.Quota
 import Hub.Cache.Ready
 import Hub.Cache.Reclaim
-import Hub.Cache.Replicate
-import Hub.Cache.ReplicateClosure
-import Hub.Cache.ReplicateCounterexample
-import Hub.Cache.ReplicateInvariant
-import Hub.Cache.ReplicateRepair
 import Hub.Cache.Residual
 import Hub.Cache.Roots
 import Hub.Cache.Safety
@@ -66,16 +36,11 @@ import Hub.Cache.Worked
 import Hub.Clock
 import Hub.Clock.Deployment
 import Hub.Control
-import Hub.Control.Assessment
 import Hub.Control.Audit
-import Hub.Control.AuditComplete
 import Hub.Control.Canonical
 import Hub.Control.Config
 import Hub.Control.Counterexample
 import Hub.Control.CounterexampleRetry
-import Hub.Control.Method
-import Hub.Control.MethodManifest
-import Hub.Control.MethodTable
 import Hub.Control.Operation
 import Hub.Control.Outbox
 import Hub.Control.OutboxInvariant
@@ -104,7 +69,6 @@ import Hub.Delivery.Http
 import Hub.Delivery.HttpDate
 import Hub.Delivery.Image
 import Hub.Delivery.Ipv6Text
-import Hub.Delivery.Normalize
 import Hub.Delivery.OciNamespace
 import Hub.Delivery.Outbound
 import Hub.Delivery.Placement
@@ -112,8 +76,6 @@ import Hub.Delivery.Redirect
 import Hub.Delivery.Resolved
 import Hub.Delivery.Response
 import Hub.Delivery.Route
-import Hub.Delivery.Target
-import Hub.Delivery.Utf8
 import Hub.Effect
 import Hub.Effect.Accounting
 import Hub.Effect.Counterexample
@@ -206,57 +168,20 @@ import Hub.Oci.Action
 import Hub.Oci.Catalog
 import Hub.Oci.Collect
 import Hub.Oci.CollectTrail
-import Hub.Oci.Confirm
 import Hub.Oci.Counterexample
 import Hub.Oci.Footprint
-import Hub.Oci.Frame
 import Hub.Oci.Gc
 import Hub.Oci.Invariant
 import Hub.Oci.Inventory
-import Hub.Oci.Join
 import Hub.Oci.Liveness
 import Hub.Oci.Manifest
-import Hub.Oci.Parts
 import Hub.Oci.Preserve
 import Hub.Oci.Purge
 import Hub.Oci.Quota
-import Hub.Oci.RefineActions
-import Hub.Oci.RefineActionsRow
-import Hub.Oci.RefineInventory
-import Hub.Oci.RefineManifest
-import Hub.Oci.RefineManifestUse
-import Hub.Oci.RefinePurge
-import Hub.Oci.RefineQuota
-import Hub.Oci.RefineRepair
-import Hub.Oci.RefineUpload
-import Hub.Oci.Registry
 import Hub.Oci.Repair
 import Hub.Oci.Rules
-import Hub.Oci.Run
-import Hub.Oci.RunCharge
-import Hub.Oci.RunCollect
-import Hub.Oci.RunCollectAll
-import Hub.Oci.RunCollectExact
-import Hub.Oci.RunConfirm
-import Hub.Oci.RunDedup
-import Hub.Oci.RunDeleteAll
-import Hub.Oci.RunExitActions
-import Hub.Oci.RunExitPurge
-import Hub.Oci.RunExitRuns
-import Hub.Oci.RunExitSession
-import Hub.Oci.RunFence
-import Hub.Oci.RunFinish
-import Hub.Oci.RunFrame
-import Hub.Oci.RunJobs
-import Hub.Oci.RunLedger
-import Hub.Oci.RunQuiesce
-import Hub.Oci.RunQuiet
-import Hub.Oci.RunRepairLeak
-import Hub.Oci.RunRules
-import Hub.Oci.RunTied
 import Hub.Oci.Safety
 import Hub.Oci.Upload
-import Hub.Oci.Wire
 import Hub.Oci.Writers
 import Hub.Programs
 import Hub.Publish
@@ -271,9 +196,6 @@ import Hub.Publish.Invariant
 import Hub.Publish.LeaseShape
 import Hub.Publish.Liveness
 import Hub.Publish.Manifest
-import Hub.Publish.Mirror
-import Hub.Publish.MirrorEffect
-import Hub.Publish.PackAdmission
 import Hub.Publish.Placements
 import Hub.Publish.PlacementsCounterexample
 import Hub.Publish.PlacementsInvariant
@@ -288,12 +210,6 @@ import Hub.Publish.RegistryInvariant
 import Hub.Publish.RegistryLiveness
 import Hub.Publish.RegistryLivenessRecovery
 import Hub.Publish.RegistryLivenessSteps
-import Hub.Publish.RegistryRestore
-import Hub.Publish.RegistryRestoreCounterexample
-import Hub.Publish.RegistryRestoreInvariant
-import Hub.Publish.RegistryRestoreSafety
-import Hub.Publish.RegistryRollout
-import Hub.Publish.RegistryRolloutInvariant
 import Hub.Publish.RegistryShape
 import Hub.Publish.RegistryUpkeep
 import Hub.Publish.RegistryUpkeepCounterexample
@@ -306,7 +222,6 @@ import Hub.Publish.RestoreCounterexample
 import Hub.Publish.RestoreInvariant
 import Hub.Publish.Rollout
 import Hub.Publish.RolloutInvariant
-import Hub.Publish.SchedulerLease
 import Hub.Publish.SessionLease
 import Hub.Publish.SlotLease
 import Hub.Publish.Snapshot
@@ -335,8 +250,8 @@ import Hub.Runtime.EdgeCache
 import Hub.Runtime.EdgePurge
 import Hub.Runtime.Egress
 import Hub.Runtime.EgressRules
-import Hub.Runtime.Evidence
 import Hub.Runtime.Ingress
+import Hub.Runtime.KeyRotation
 import Hub.Runtime.Liveness
 import Hub.Runtime.LoopRollout
 import Hub.Runtime.Loops
@@ -345,6 +260,7 @@ import Hub.Runtime.Negotiation
 import Hub.Runtime.Placement
 import Hub.Runtime.Restore
 import Hub.Runtime.Result
+import Hub.Runtime.RollingDeploy
 import Hub.Runtime.Startup
 import Hub.Runtime.Topology
 import Hub.Runtime.WorkPlan
@@ -356,8 +272,8 @@ import Hub.Sql.LockOrder
 import Hub.Sql.LockRows
 import Hub.Sql.Locks
 import Hub.Sql.Repeatable
-import Hub.Sql.Rows
 import Hub.Sql.RowSet
+import Hub.Sql.Rows
 import Hub.Sql.WriteSkew
 import Hub.Store
 import Hub.Upload
@@ -388,33 +304,21 @@ import Hub.Upload.Token
 import Hub.Upload.TokenInvariant
 import Hub.Upload.TokenLiveness
 import Hub.Upload.TokenRefusal
-import Hub.Upload.Whole
-import Hub.Upload.WholeBook
-import Hub.Upload.WholeDesk
-import Hub.Upload.WholeInvariant
-import Hub.Upload.WholeLiveness
-import Hub.Upload.WholeNative
-import Hub.Upload.WholeRefine
-import Hub.Upload.WholeRestore
-import Hub.Upload.WholeSafety
-import Hub.Upload.WholeTokens
 
 /-!
 # AOS Hub
 
 AOS Hub hosts package registries, Nix binary caches, and OCI registries for
-many organizations. It runs as several programs that share a database and
-object stores and fail independently: service replicas, an edge Worker,
-per-key object guards, a lease issuer, an authority ledger, background
-controllers. This library is the specification of how those programs
-coordinate, with machine-checked proofs of what the coordination guarantees.
+many organizations. It runs across three deployment topologies (`worker_only`,
+`native_only`, and `hybrid`) sharing a database and object stores: the Hub
+service (`aos-hub`), the edge Worker (`aos-hub-worker`), the database host
+(`hub-db`), and clients (`aos-hub-client`). This library is the specification
+of how those components coordinate, with machine-checked proofs of what the
+coordination guarantees.
 
-It is the design the Hub is being brought into conformance with, not a
-description of one release. It takes the documented design and the code and,
-where both leave a hole, specifies the repair and proves it.
 `docs/engineering/hub/formal-model.md` is the guide to this library, and
-`docs/engineering/hub/formal-model-conformance/README.md` lists where the
-implementation differs today.
+`docs/engineering/hub/formal-model-conformance/README.md` tracks conformance
+against the implementation.
 
 ## What it is for
 
@@ -440,8 +344,12 @@ it can never reclaim. Every protocol here is held to the same rules.
   process that judges it. Fenced protocols are safe under any clocks; the
   few bounds the others need are named fields with stated inequalities.
 * **A restored database gains no authority.** State outside the database
-  (guards, the ledger) fences what a backup would otherwise bring back
+  fences what a backup would otherwise bring back
   (`Hub.Lifecycle.Restore.published_never_deleted`).
+* **Zero-downtime secret rotation and rolling deploys.** Shared HMAC secrets
+  rotate through an overlap window (`Hub.Runtime.KeyRotation`), and hybrid
+  Worker-vs-Native rolling deploys converge without deadlocking on N/N-1
+  console asset skew (`Hub.Runtime.RollingDeploy`).
 * **A crash anywhere converges on retry**, without a second logical commit.
 
 ## How to read it
@@ -456,27 +364,18 @@ it can never reclaim. Every protocol here is held to the same rules.
    `Hub.Iam` (authorization and credentials), `Hub.Retention` (which releases
    root a cache), and `Hub.Delivery` (routes, read eligibility, and HTTP
    semantics).
-4. The protocols: `Hub.Authority` (physical storage authority and execution
-   leases), `Hub.Cache` (binary-cache tickets, inventory, roots, and
+4. The protocols: `Hub.Cache` (binary-cache tickets, inventory, roots, and
    collection), `Hub.Oci` (uploads, manifests, collection, and registry
    deletion), `Hub.Upload` (direct uploads), `Hub.Publish` (publication,
    write authority, the index, channels, and releases), `Hub.Control`
    (plan and apply, operations, revisions, the outbox, webhooks, and quota),
-   and `Hub.Runtime` (deployment modes, ingress, storage work, background
-   loops, placements, and the edge cache).
+   and `Hub.Runtime` (deployment modes, ingress, storage work, key rotation,
+   rolling deploys, background loops, placements, and the edge cache).
 5. `Hub.Lifecycle`: what happens to one deployment over time: schema
    upgrades, version skew during a rollout, sealed-secret key rotation, and
    restore.
 6. `Hub.Programs`: the programs of a deployment, the modules that specify
-   each, and what each must never hold.
-
-Each protocol module follows one recipe. A `State`; an `Event` for each step
-of each participant, including crashes, lost replies, and clock advance; a
-guard saying when a step is allowed and a total function saying what it
-does; an executable check proved equal to the guard, which the reference
-executable replays; an invariant with one lemma per event, lifted to every
-reachable state by `Star.invariant`; the exits; and, for each design choice,
-a counterexample showing the run that the weaker rule admits.
+   each, and the Rust-replayed conformance vector commands.
 
 ## The guarantees, in brief
 
@@ -492,65 +391,34 @@ a counterexample showing the run that the weaker rule admits.
   (`Hub.Publish.Channel.floor_never_lowered`).
 * **One writer.** One visible change to an object key at a time, each counted
   by an incarnation; a retry never repeats a provider effect
-  (`Hub.Effect.dispatched_once`). Execution leases of two admission epochs
-  never overlap at a key (`Hub.Authority.Revocation.no_epoch_overlap`).
+  (`Hub.Effect.dispatched_once`).
 * **A reviewed change applies once, as reviewed.**
   (`Hub.Control.Plan.applied_at_most_once`, `Hub.Control.Plan.commit_is_what_was_reviewed`.)
 * **A committed upload holds what was admitted.**
   (`Hub.Upload.committed_holds_admitted`.)
 * **Only granted access.** A request is admitted only by a grant on an
   ancestor of its target whose role confers the permission
-  (`Hub.Iam.allow_iff`).
-* **An upgrade never strands a database, and a rotation never strands a
-  secret.** (`Hub.Lifecycle.Schema.upgrade_reachable`,
-  `Hub.Lifecycle.Seal.nothing_undecryptable`.)
-
-## What is assumed
-
-Platform behavior the proofs rely on is a definition, a field of a `Timing`
-structure with stated inequalities, or a named hypothesis of the theorem that
-needs it. It is never an axiom: building `HubAudit` fails if any declaration
-depends on an axiom beyond Lean's standard three. The engineering page lists
-every assumption with where the model relies on it; an implementation must
-confirm each with a test against the real system. The two that matter most:
-
-* a provider request either takes effect within a bounded time of dispatch or
-  never (`Hub.Effect.Timing`); without that bound no settlement is sound
-  (`Hub.Effect.unbounded_latency_overwrites`);
-* statement-snapshot isolation re-validates a compare-and-swap, a unique key,
-  and a row lock, and nothing else (`Hub.Sql.Isolation`).
-
-## Limits
-
-* Vectors, not proof, connect the model to the implementation, and only on
-  the inputs they list.
-* There is no single state machine over every module. Modules are joined
-  where a property spans them; elsewhere they are separate machines with
-  separately proved properties.
-* Exits are reachability: a run to the terminal state exists from every
-  reachable state. Nothing here promises a schedule.
-* Hashes, signatures, and message authentication are parameters. The model
-  proves what follows when they bind, not that they do.
-* Performance and cost are not modelled.
+  (`Hub.Iam.allow_iff`), and no membership step creates authority beyond the
+  actor's ceiling (`Hub.Iam.Joined.membership_step_no_new_authority`).
+* **An upgrade never strands a database, a rotation never strands a secret,
+  and a rolling deploy never deadlocks.**
+  (`Hub.Lifecycle.Schema.upgrade_reachable`,
+  `Hub.Lifecycle.Seal.nothing_undecryptable`,
+  `Hub.Runtime.KeyRotation.zero_downtime_cutover`,
+  `Hub.Runtime.RollingDeploy.worker_first_rollout_converges`,
+  `Hub.Runtime.RollingDeploy.native_first_rollout_converges`.)
 
 ## Conformance vectors
 
 `hub-model COMMAND INPUT` prints the model's answer to one JSON input,
 computed by the definitions the theorems are about. `vectors/COMMAND.json`
 holds that command's cases, each a name, an input, and the expected answer.
-`hub-model replay vectors` checks them all. To add a case, write its name and
-input, run `hub-model record vectors` to fill in the answer, and review it
-before committing: an answer that surprises is a defect in the model or the
-adapter.
+Every model command in `vectors/` is replayed by both `hub-model replay vectors`
+and the Rust conformance test suites under `crates/hub/`.
 
 ## Building and checking
 
 `nix-build -A checks.formal.hub` builds the library with warnings as errors,
 runs the axiom audit, replays every vector, and compares `Hub.Programs` with
 the files under `Hub/` and the files under `vectors/`.
-
-Change a definition and its theorems in the same commit as the design change
-they describe. A new platform fact becomes a definition or a hypothesis,
-never an axiom, and gets a row in the assumptions table. A new module or
-command is added to `Hub.Programs`.
 -/

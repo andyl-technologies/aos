@@ -248,7 +248,7 @@ theorem challenge_can_be_removed (j : State) {key : Nat} {row : Artifacts.Artifa
       synchronized := by
         have idle : carried tm j e = true := carried_idle rfl rfl rfl rfl rfl
         simp [sync, idle, paired, familyRule, sessionRule, deviceRule, artifactRule, tokenRule,
-          ownersRule, owed, passkeyRule, consumesChallenge, newFamily, newSession, e] }
+          ownersRule, owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession, e] }
   refine .after ⟨e, allowed, rfl⟩ (.now ?_)
   change (partApply (Artifacts.apply tm) j.challenges e.challenge).rows key = none
   simp [e, partApply, Artifacts.apply]
@@ -265,7 +265,7 @@ theorem passkey_can_be_forgotten (j : State) (credential : Nat) :
       synchronized := by
         have idle : carried tm j e = true := carried_idle rfl rfl rfl rfl rfl
         simp [sync, idle, paired, familyRule, sessionRule, deviceRule, artifactRule, tokenRule,
-          ownersRule, owed, passkeyRule, consumesChallenge, newFamily, newSession, e] }
+          ownersRule, owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession, e] }
   refine .after ⟨e, allowed, rfl⟩ (.now ?_)
   change ((ownersAfter j e).find? fun row => decide (row.1 = credential)).map (·.2) = none
   simp [ownersAfter, e, List.find?_eq_none]

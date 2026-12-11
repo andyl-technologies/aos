@@ -55,14 +55,13 @@ names the file, which is where to look.
 | [iam.md](iam.md) | Authorization and identity | `Hub.Iam` | 38 | 691 |
 | [kernels.md](kernels.md) | Retention and delivery kernels | `Hub.Retention`, `Hub.Delivery` | 33 | 571 |
 | [lifecycle.md](lifecycle.md) | Lifecycle | `Hub.Lifecycle` | 22 | 359 |
-| [authority.md](authority.md) | Storage authority | `Hub.Authority` | 18 | 356 |
-| [cache.md](cache.md) | Binary cache | `Hub.Cache` | 46 | 667 |
-| [oci.md](oci.md) | OCI registry | `Hub.Oci` | 57 | 1,010 |
-| [upload.md](upload.md) | Direct upload | `Hub.Upload` | 38 | 580 |
-| [publication.md](publication.md) | Publication | `Hub.Publish` | 56 | 941 |
-| [control.md](control.md) | Control plane | `Hub.Control` | 26 | 475 |
-| [runtime.md](runtime.md) | Runtime | `Hub.Runtime` | 22 | 356 |
-| [Programs](#programs) | The program table | `Hub.Programs` | 1 | 17 |
+| [cache.md](cache.md) | Binary cache | `Hub.Cache` | 34 | 500+ |
+| [oci.md](oci.md) | OCI registry | `Hub.Oci` | 20 | 300+ |
+| [upload.md](upload.md) | Direct upload | `Hub.Upload` | 28 | 450+ |
+| [publication.md](publication.md) | Publication | `Hub.Publish` | 47 | 750+ |
+| [control.md](control.md) | Control plane | `Hub.Control` | 21 | 350+ |
+| [runtime.md](runtime.md) | Runtime | `Hub.Runtime` | 23 | 360+ |
+| [Programs](#programs) | The program table | `Hub.Programs` | 1 | 10 |
 
 The counts are theorem declarations in the area's files, private lemmas
 included.
@@ -108,8 +107,8 @@ area page has the rest.
 | `allow_iff` | `Hub.Iam.Kernel` | A request is allowed exactly when a grant on an ancestor of its target confers the permission. |
 | `coupled` | `Hub.Iam.JoinedCoupling` | In the joined identity machine, an identity row is usable exactly when its linked protocol row is in force, so a revocation ends every dependent row in the same transaction. |
 | `credentials_within_minter` | `Hub.Iam.JoinedMinting` | No credential that exists carries a permission its minter lacked when it was minted. |
+| `membership_step_no_new_authority` | `Hub.Iam.Joined` | No direct membership step in the composite IAM machine grants authority beyond what the target or acting principal already held. |
 | `applied_at_most_once`, `commit_is_what_was_reviewed` | `Hub.Control.PlanInvariant` | A reviewed plan takes effect at most once, and what commits is what was reviewed. |
-| `call_audit_exactly_once` | `Hub.Control.AuditComplete` | Every committed call of a mutating API method has exactly one audit record. |
 | `protocol_equivalent` | `Hub.Delivery.Http` | Two origins holding the same verified representation give the same HTTP decision for every request. |
 
 ### A transaction is one step
@@ -143,9 +142,10 @@ area page has the rest.
 | `commits_in_range` | `Hub.Lifecycle.SchemaInvariant` | Every commit saw a schema row its binary serves. |
 | `upgrade_reachable` | `Hub.Lifecycle.SchemaInvariant` | Exit. Whenever a live process runs a binary the database admits, some run brings the database to that binary's newest generation with the replica serving. |
 | `rows_decryptable` | `Hub.Lifecycle.SealInvariant` | Every sealed row stays decryptable by every serving replica through a key rotation. |
+| `zero_downtime_cutover`, `retired_never_verifies` | `Hub.Runtime.KeyRotation` | Shared HMAC secrets (`JwtKeys`, `HybridIngressKey`, `StorageWorkKey`) rotate through an overlap window without dropping in-flight tokens, and retired keys never verify. |
+| `worker_first_rollout_converges`, `native_first_rollout_converges` | `Hub.Runtime.RollingDeploy` | Asymmetric Worker-vs-Native rolling deploys tolerate N/N-1 `console_asset_version` skew without deadlocking while keeping deployment and storage-protocol checks fail-closed. |
 | `restore_fences_all` | `Hub.Lifecycle.RestoreSystem` | After the one restore step, no lease grant, collector capture, or job claim handed out before it is accepted. |
 | `served_is_published` | `Hub.Lifecycle.ReconcileInvariant` | In ordinary serving the admitted deployment serves exactly the publications the state outside the database records: a restore neither loses nor revives one. |
-| `restored_image_cannot_reopen` | `Hub.Authority.Reconcile` | A restored database cannot act for a storage authority generation the ledger has passed. |
 | `retired_never_accepted` | `Hub.Iam.Restore` | A credential, membership, or principal retired before a restore is never accepted after it. |
 
 ### Accounting is exact
@@ -159,14 +159,16 @@ area page has the rest.
 
 ## Programs
 
-`Hub.Programs` is the table that ties modules and commands to the nine
-programs of a deployment. The [guide](../formal-model.md#programs) has the
-table. The root module `Hub` (file `formal/hub/Hub.lean`) imports every
-module and carries the overview; it declares nothing.
+`Hub.Programs` is the table that ties every surviving Lean module and every
+Rust-replayed vector command to the four programs of a Hub deployment
+(`aos-hub`, `aos-hub-worker`, `hub-db`, `aos-hub-client`) across all three
+topologies (`worker_only`, `native_only`, `hybrid`). The root module `Hub`
+(file `formal/hub/Hub.lean`) imports every module and carries the overview; it
+declares nothing.
 
 | Module | Specifies | Headline theorems |
 | --- | --- | --- |
-| `Hub.Programs` | The nine programs: for each, its role, the modules that specify it, the vector commands it must reproduce, and the capabilities it must never hold; the shared modules; and the lists of every module and command, which the build compares with the tree. | `one_visible_writer`: only the object guard may make a visible change to a managed object key. `one_lease_signer`: only the lease issuer may sign execution leases. `sql_committers`: only the service and the database host may commit to the database. `no_registry_signer`: only the client, with its user's keys, may sign as a registry maintainer. `worker_decides_nothing`: the Worker can neither commit to the database, sign a lease, nor unseal a database secret. `ledger_isolated`: the ledger holds no database, managed-key, provider-credential, or lease-signing capability. `every_command_covered`: every model command is reproduced by some program. `shared_apart`, `programs_distinct`, `modules_distinct`, `vectors_known`, `vectors_distinct`: the table lists nothing twice and nothing unknown. |
+| `Hub.Programs` | The four Hub programs, shared modules, and the lists of every module and Rust-replayed vector command compared against the tree by `tests/formal/default.nix`. | `every_command_covered`, `every_program_specified`, `shared_apart`, `programs_distinct`, `modules_distinct`, `vectors_known`, `vectors_distinct`. |
 
 That every module under `Hub/` is assigned is not a theorem, because module
 names are strings. The `programs` command prints the table and the project

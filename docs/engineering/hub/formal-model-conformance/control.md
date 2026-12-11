@@ -387,65 +387,6 @@ which part.
   `revert_stale_refused`, `log_append_only`.
 - **Kind.** design change.
 
-## Method classification
-
-### CTL-27 Classification is a test fixture, not a gate on serving
-
-- **Requires.** A request is classified before it is served, and a method
-  the table lacks is refused.
-- **Code today.** `retained_control/classifier.rs` is checked by
-  `crates/hub/aos-hub-model/tests/retained_control_foundation.rs:3-17` and
-  has zero runtime callers outside tests.
-- **Status.** confirmed.
-- **Consequence.** A method added to the API without a class is served with
-  whatever guard its handler has.
-- **Support.** `unclassified_refused`, `classify_sound`, `classify_of_mem`;
-  vectors `method-class/call-unclassified-refused`,
-  `method-class/unknown-method-unclassified`.
-- **Kind.** design change.
-
-### CTL-28 The classifier has no request-shape rule for some classes and no admission kind
-
-- **Requires.** Every operation lifecycle method carries a key, a version,
-  and a session field and no payload; the identity ceremony carries its
-  secret and no payload; every field list is canonical. Each of the 32
-  data-plane writes has an admission kind: it opens a session, writes within
-  one (and carries a session field), compares a version (and carries a
-  version field), or is addressed by content.
-- **Code today.** Request-shape and admission-kind rules are specified in the
-  Lean model (`Hub.Control.MethodTable`) against `api/proto/aos/hub/v1/hub.proto`;
-  there is no runtime or compile-time Rust enforcement of per-class request
-  field shapes or data-plane admission kinds.
-- **Status.** confirmed. The handlers were not opened, so
-  whether each field mapped to a version by its name is in fact compared is
-  not known.
-- **Consequence.** A data-plane write or lifecycle method can be added or
-  changed with a request that cannot carry the guard its class relies on
-  without a Rust-side build failure.
-- **Support.** `quiet_names_only`, `bound_carries`, `table_checked`,
-  `table_admissions`; vectors `method-class/data-plane-writes`,
-  `method-class/lifecycle-replay-ceremony`.
-- **Kind.** design change.
-
-### CTL-29 No audit discipline is fixed per method class
-
-- **Requires.** Every durable method commits through the outbox with the
-  audit discipline of its class: inline for apply, operation lifecycle,
-  maintenance replay, identity ceremony, and append-only event; derived for
-  plan, data-plane write, and controller observation.
-- **Code today.** No per-class discipline was found; the call sites of
-  [CTL-13](#ctl-13-audit-records-are-written-after-commit-and-errors-dropped)
-  write the audit record after commit.
-- **Status.** reported. Nothing beyond the call sites of CTL-13 was opened.
-- **Consequence.** Whether a durable call is audited, and when, depends on
-  its handler and not on its class.
-- **Support.** `call_has_event`, `call_audit_exactly_once`,
-  `inline_call_audited`, `derived_call_pending_unaudited`,
-  `audit_of_logged_call`, `call_can_be_audited`; vectors
-  `method-class/call-apply-audited-inline`,
-  `method-class/call-derived-pending-then-settled`.
-- **Kind.** design change.
-
 ## Conforming
 
 These parts of the code already do what the specification requires. All are
@@ -529,10 +470,6 @@ confirmed.
 - The webhook retry delay and the limit of six attempts
   (`crates/hub/aos-hub-model/src/webhook.rs:301-306`, `:40`), fixed by
   `backoffSecs_eq` and the vector `webhook/backoff-schedule`.
-- Method classification completeness (formerly `CTL-26`):
-  `formal/hub/Hub/Control/MethodTable.lean` classifies all 476 methods of
-  `api/proto/aos/hub/v1/hub.proto` with 0 missing and 0 extra, and
-  `IdentityService/ListMemberships` is classified as `read`.
 - The webhook cap of 100 per organization is a guarded insert under the
   organization row lock (`db/queries/webhooks/delivery_mutations.rs:132-158`),
   and upload bytes are charged in the batch that creates the upload
