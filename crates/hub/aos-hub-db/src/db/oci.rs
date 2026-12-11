@@ -98,6 +98,59 @@ pub fn oci_blob_object_key(digest: Sha256Digest) -> String {
     )
 }
 
+/// Returns the shared SQL `AND NOT EXISTS (...)` guard ensuring an active
+/// `oci_blobs` row has no live tag, signed root, verified evidence, active
+/// lease, upload session, publication session, active parent manifest edge, or
+/// unretired staged release object before stamping `unreferenced_since`.
+pub(crate) fn oci_blob_unreferenced_predicate(now_param: &str) -> String {
+    format!(
+        "AND NOT EXISTS (SELECT 1 FROM oci_tags tag
+           WHERE tag.registry_id = oci_blobs.registry_id
+             AND tag.digest = oci_blobs.digest)
+         AND NOT EXISTS (SELECT 1 FROM oci_release_roots root
+           WHERE root.registry_id = oci_blobs.registry_id
+             AND root.index_digest = oci_blobs.digest)
+         AND NOT EXISTS (SELECT 1 FROM oci_release_evidence evidence
+           WHERE evidence.registry_id = oci_blobs.registry_id
+             AND evidence.referrer_digest = oci_blobs.digest
+             AND evidence.verification = 'verified')
+         AND NOT EXISTS (SELECT 1 FROM oci_leases lease
+           WHERE lease.registry_id = oci_blobs.registry_id
+             AND lease.digest = oci_blobs.digest
+             AND lease.expires_at > {now_param})
+         AND NOT EXISTS (SELECT 1 FROM oci_upload_sessions upload
+           WHERE upload.registry_id = oci_blobs.registry_id
+             AND upload.state IN('active', 'completing')
+             AND (upload.expected_digest = oci_blobs.digest
+               OR upload.final_digest = oci_blobs.digest))
+         AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions publication
+           LEFT JOIN oci_publication_objects pub_obj
+             ON pub_obj.publication_id = publication.id
+            AND pub_obj.digest = oci_blobs.digest
+           WHERE publication.registry_id = oci_blobs.registry_id
+             AND publication.state IN('preparing', 'committing')
+             AND (publication.root_digest = oci_blobs.digest
+               OR pub_obj.digest IS NOT NULL))
+         AND NOT EXISTS (SELECT 1 FROM oci_descriptor_edges edge
+           JOIN oci_blobs parent
+             ON parent.registry_id = edge.registry_id
+            AND parent.digest = edge.manifest_digest
+           WHERE edge.registry_id = oci_blobs.registry_id
+             AND edge.target_digest = oci_blobs.digest
+             AND parent.lifecycle_state = 'active')
+         AND NOT EXISTS (SELECT 1 FROM staged_release_objects staged_object
+           JOIN staged_release_revisions staged_revision
+             ON staged_revision.registry_id = staged_object.registry_id
+            AND staged_revision.stage_id = staged_object.stage_id
+            AND staged_revision.revision = staged_object.revision
+           WHERE staged_object.registry_id = oci_blobs.registry_id
+             AND staged_object.sha256 = substr(oci_blobs.digest, 8)
+             AND staged_object.object_key = 'oci/blobs/sha256/' || staged_object.sha256
+             AND (staged_revision.retire_after IS NULL
+               OR staged_revision.retire_after > {now_param}))"
+    )
+}
+
 /// Computes the stable digest of one frozen closed catalog declaration.
 ///
 /// This hashes descriptor identities and bounded parsed projections, not the
@@ -1658,22 +1711,18 @@ fn build_oci_catalog_statements_with_readbacks(
             )
             .unchecked(),
         );
+        let unreferenced_guard = oci_blob_unreferenced_predicate("?4");
         statements.push(
             Statement::new(
-                "UPDATE oci_blobs
-                 SET unreferenced_since = COALESCE(unreferenced_since, ?4),
-                     updated_at = ?4
-                 WHERE registry_id = ?1
-                   AND digest = (SELECT prior_digest FROM oci_tag_history WHERE id = ?2)
-                   AND digest <> ?3 AND lifecycle_state = 'active'
-                   AND NOT EXISTS (SELECT 1 FROM oci_tags tag
-                     WHERE tag.registry_id = ?1 AND tag.digest = oci_blobs.digest)
-                   AND NOT EXISTS (SELECT 1 FROM oci_release_roots root
-                     WHERE root.registry_id = ?1 AND root.index_digest = oci_blobs.digest)
-                   AND NOT EXISTS (SELECT 1 FROM oci_release_evidence evidence
-                     WHERE evidence.registry_id = ?1
-                       AND evidence.referrer_digest = oci_blobs.digest
-                       AND evidence.verification = 'verified')",
+                format!(
+                    "UPDATE oci_blobs
+                     SET unreferenced_since = COALESCE(unreferenced_since, ?4),
+                         updated_at = ?4
+                     WHERE registry_id = ?1
+                       AND digest = (SELECT prior_digest FROM oci_tag_history WHERE id = ?2)
+                       AND digest <> ?3 AND lifecycle_state = 'active'
+                       {unreferenced_guard}"
+                ),
                 vals![
                     input.registry_id,
                     tag_history_id,
@@ -4129,7 +4178,7 @@ mod tests {
         .unwrap();
         let now = catalog.observed_at + 10;
         let pending_digest = Sha256Digest::digest(b"pending");
-        let pending = db
+        let _stale_pending = db
             .record_oci_uploaded_object(
                 registry_id,
                 placement_id,
@@ -4140,14 +4189,27 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            db.oci_pending_uploaded_object_evidence(registry_id, placement_id, pending_digest, 7,)
-                .await
-                .unwrap(),
-            Some(pending)
-        );
+        // Without an active upload claim for this upload_id, uncatalogued rows
+        // are never adopted as pending evidence (OCI-11).
         assert!(db
-            .oci_pending_uploaded_object_evidence(registry_id, placement_id, pending_digest, 8,)
+            .oci_pending_uploaded_object_evidence(
+                registry_id,
+                placement_id,
+                pending_digest,
+                7,
+                "no-such-upload",
+            )
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .oci_pending_uploaded_object_evidence(
+                registry_id,
+                placement_id,
+                pending_digest,
+                8,
+                "no-such-upload",
+            )
             .await
             .unwrap()
             .is_none());

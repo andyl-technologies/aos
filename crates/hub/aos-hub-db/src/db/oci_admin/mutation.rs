@@ -1149,18 +1149,15 @@ fn append_manual_tag_set(
         .expecting(1),
     );
     if desired.expected_digest.as_deref() != Some(target) {
+        let unreferenced_guard = crate::db::oci::oci_blob_unreferenced_predicate("?3");
         statements.push(
             Statement::new(
-                "UPDATE oci_blobs SET unreferenced_since = COALESCE(unreferenced_since, ?3),
-                    updated_at = ?3
-                 WHERE registry_id = ?1 AND digest = ?2 AND lifecycle_state = 'active'
-                   AND NOT EXISTS (SELECT 1 FROM oci_tags tag
-                     WHERE tag.registry_id = ?1 AND tag.digest = ?2)
-                   AND NOT EXISTS (SELECT 1 FROM oci_release_roots root
-                     WHERE root.registry_id = ?1 AND root.index_digest = ?2)
-                   AND NOT EXISTS (SELECT 1 FROM oci_release_evidence evidence
-                     WHERE evidence.registry_id = ?1 AND evidence.referrer_digest = ?2
-                       AND evidence.verification = 'verified')",
+                format!(
+                    "UPDATE oci_blobs SET unreferenced_since = COALESCE(unreferenced_since, ?3),
+                        updated_at = ?3
+                     WHERE registry_id = ?1 AND digest = ?2 AND lifecycle_state = 'active'
+                       {unreferenced_guard}"
+                ),
                 vals![plan.registry_id, desired.expected_digest, input.now],
             )
             .unchecked(),
@@ -1231,18 +1228,15 @@ fn append_manual_tag_unset(
         )
         .expecting(1),
     );
+    let unreferenced_guard = crate::db::oci::oci_blob_unreferenced_predicate("?3");
     statements.push(
         Statement::new(
-            "UPDATE oci_blobs SET unreferenced_since = COALESCE(unreferenced_since, ?3),
-                updated_at = ?3
-             WHERE registry_id = ?1 AND digest = ?2 AND lifecycle_state = 'active'
-               AND NOT EXISTS (SELECT 1 FROM oci_tags tag
-                 WHERE tag.registry_id = ?1 AND tag.digest = ?2)
-               AND NOT EXISTS (SELECT 1 FROM oci_release_roots root
-                 WHERE root.registry_id = ?1 AND root.index_digest = ?2)
-               AND NOT EXISTS (SELECT 1 FROM oci_release_evidence evidence
-                 WHERE evidence.registry_id = ?1 AND evidence.referrer_digest = ?2
-                   AND evidence.verification = 'verified')",
+            format!(
+                "UPDATE oci_blobs SET unreferenced_since = COALESCE(unreferenced_since, ?3),
+                    updated_at = ?3
+                 WHERE registry_id = ?1 AND digest = ?2 AND lifecycle_state = 'active'
+                   {unreferenced_guard}"
+            ),
             vals![plan.registry_id, expected_digest, input.now],
         )
         .unchecked(),

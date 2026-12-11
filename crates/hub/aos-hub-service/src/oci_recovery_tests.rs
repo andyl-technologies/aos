@@ -310,6 +310,7 @@ mod tests {
                     placement_id,
                     digest,
                     advanced.uploaded_size,
+                    &claimed.id,
                 )
                 .await
                 .unwrap(),

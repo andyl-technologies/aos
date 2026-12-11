@@ -353,11 +353,8 @@ fn is_registry_git_path(path: &str) -> bool {
         || path.starts_with("releases/")
         || path == "channels"
         || path.starts_with("channels/")
-        || path == "images"
         || path.starts_with("images/")
-        || path == "tuf"
         || path.starts_with("tuf/")
-        || path == "publication-receipts"
         || path.starts_with("publication-receipts/")
 }
 
@@ -467,6 +464,60 @@ pub fn partition_key(identity: PartitionObjectIdentity<'_>) -> Result<[u8; 32], 
     Ok(hasher.finalize().into())
 }
 
+/// Half-open `[start, end)` bucket range inside the 16-bit hash partition space `0..65536`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HashRange {
+    /// Inclusive lower bucket bound (`0..65536`).
+    pub start: u32,
+    /// Exclusive upper bucket bound (`1..=65536`, strictly greater than `start`).
+    pub end: u32,
+}
+
+impl HashRange {
+    /// Returns whether this range is non-empty and within `0..=65536`.
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.start < self.end && self.end <= 65_536
+    }
+
+    /// Returns whether `bucket` falls in `[self.start, self.end)`.
+    #[must_use]
+    pub const fn contains(self, bucket: u16) -> bool {
+        let value = bucket as u32;
+        self.start <= value && value < self.end
+    }
+}
+
+/// Extracts the big-endian 16-bit partition bucket from a 32-byte selector digest.
+#[must_use]
+pub const fn hash_range_bucket(selector_digest: &[u8; 32]) -> u16 {
+    u16::from_be_bytes([selector_digest[0], selector_digest[1]])
+}
+
+/// Returns whether `ranges` forms an exact, disjoint, gap-free partition of `0..65536`.
+#[must_use]
+pub fn is_complete_hash_partition(ranges: &[HashRange]) -> bool {
+    if ranges.is_empty() || !ranges.iter().all(|range| range.is_valid()) {
+        return false;
+    }
+    let mut sorted = ranges.to_vec();
+    sorted.sort_by_key(|range| (range.start, range.end));
+    let mut cursor = 0_u32;
+    for range in sorted {
+        if range.start != cursor {
+            return false;
+        }
+        cursor = range.end;
+    }
+    cursor == 65_536
+}
+
+/// Selects the first range containing `bucket`, or `None` when uncovered.
+#[must_use]
+pub fn select_hash_range(ranges: &[HashRange], bucket: u16) -> Option<HashRange> {
+    ranges.iter().copied().find(|range| range.contains(bucket))
+}
+
 /// Derives the hash-range selector digest and bucket.
 #[must_use]
 pub fn hash_range_v1(partition_key: &[u8; 32]) -> ([u8; 32], u16) {
@@ -474,7 +525,7 @@ pub fn hash_range_v1(partition_key: &[u8; 32]) -> ([u8; 32], u16) {
     hasher.update(SELECTOR_DOMAIN);
     hasher.update(partition_key);
     let digest: [u8; 32] = hasher.finalize().into();
-    let bucket = u16::from_be_bytes([digest[0], digest[1]]);
+    let bucket = hash_range_bucket(&digest);
     (digest, bucket)
 }
 
@@ -672,16 +723,17 @@ mod tests {
             classify_capability(DeliverySurfaceKind::BinaryCache, "nested/x.narinfo"),
             DeliveryCapability::Web
         );
-        // Signed images and bare machine-namespace roots are classified consistently.
+        // Signed images and machine-namespace paths classify consistently;
+        // bare `images`, `tuf`, and `publication-receipts` classify as Web so
+        // Registry `GET /images` reaches the HTML browse page.
         for path in [
             "info",
             "objects",
             "releases",
             "channels",
-            "images",
             "images/aos-server.qcow2",
-            "tuf",
-            "publication-receipts",
+            "tuf/timestamp.json",
+            "publication-receipts/aa.json",
         ] {
             assert_eq!(
                 classify_capability(DeliverySurfaceKind::Registry, path),
@@ -692,6 +744,18 @@ mod tests {
                 classify_capability(DeliverySurfaceKind::BinaryCache, path),
                 DeliveryCapability::Web,
                 "binary cache path {path}"
+            );
+        }
+        for path in ["images", "tuf", "publication-receipts"] {
+            assert_eq!(
+                classify_capability(DeliverySurfaceKind::Registry, path),
+                DeliveryCapability::Web,
+                "bare registry web path {path}"
+            );
+            assert_eq!(
+                classify_capability(DeliverySurfaceKind::BinaryCache, path),
+                DeliveryCapability::Web,
+                "bare binary cache web path {path}"
             );
         }
         for path in ["nix-cache-info", "query-paths", "nar", "nar/a.nar.zst"] {

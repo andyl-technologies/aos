@@ -119,6 +119,18 @@ impl Database {
                  WHERE repair.repair_kind = 'delete'
                    AND ((repair.state = 'pending' AND repair.next_attempt_at <= ?1)
                      OR (repair.state = 'claimed' AND repair.lease_expires_at <= ?1))
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = repair.registry_id)
+                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = repair.registry_id
+                       AND purge_fence.state = 'collecting')
+                   AND NOT EXISTS (SELECT 1 FROM oci_blob_claims claim
+                     WHERE claim.registry_id = repair.registry_id
+                       AND claim.digest = repair.object_digest)
+                   AND NOT EXISTS (SELECT 1 FROM oci_blobs stored_blob
+                     WHERE stored_blob.registry_id = repair.registry_id
+                       AND stored_blob.digest = repair.object_digest
+                       AND stored_blob.lifecycle_state = 'active')
                    AND NOT EXISTS (
                      SELECT 1 FROM staged_release_objects staged_object
                      JOIN staged_release_revisions staged_revision
@@ -185,15 +197,40 @@ impl Database {
             let lease_expires_at = now.saturating_add(lease_seconds);
             let claimed = self
                 .backend
-                .checked_batch(&[Statement::new(
-                    "UPDATE oci_untracked_repair_plans
-                     SET state = 'claimed', worker_id = ?2, claim_token = ?3,
-                         lease_expires_at = ?4, attempt_count = attempt_count + 1,
-                         resource_version = resource_version + 1
-                     WHERE id = ?1 AND resource_version = ?5
-                       AND ((state = 'pending' AND next_attempt_at <= ?6)
-                         OR (state = 'claimed' AND lease_expires_at <= ?6))
-                       AND NOT EXISTS (
+                .checked_batch(&[
+                    Statement::new(
+                        "UPDATE oci_registry_state SET updated_at = updated_at
+                         WHERE registry_id = (SELECT registry_id FROM oci_untracked_repair_plans
+                           WHERE id = ?1)
+                           AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                             WHERE registry_lock.registry_id = oci_registry_state.registry_id)
+                           AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                             WHERE purge_fence.registry_id = oci_registry_state.registry_id
+                               AND purge_fence.state = 'collecting')",
+                        vals![plan_id],
+                    )
+                    .expecting(1),
+                    Statement::new(
+                        "UPDATE oci_untracked_repair_plans
+                         SET state = 'claimed', worker_id = ?2, claim_token = ?3,
+                             lease_expires_at = ?4, attempt_count = attempt_count + 1,
+                             resource_version = resource_version + 1
+                         WHERE id = ?1 AND resource_version = ?5
+                           AND ((state = 'pending' AND next_attempt_at <= ?6)
+                             OR (state = 'claimed' AND lease_expires_at <= ?6))
+                           AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                             WHERE registry_lock.registry_id = oci_untracked_repair_plans.registry_id)
+                           AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                             WHERE purge_fence.registry_id = oci_untracked_repair_plans.registry_id
+                               AND purge_fence.state = 'collecting')
+                           AND NOT EXISTS (SELECT 1 FROM oci_blob_claims claim
+                             WHERE claim.registry_id = oci_untracked_repair_plans.registry_id
+                               AND claim.digest = oci_untracked_repair_plans.object_digest)
+                           AND NOT EXISTS (SELECT 1 FROM oci_blobs stored_blob
+                             WHERE stored_blob.registry_id = oci_untracked_repair_plans.registry_id
+                               AND stored_blob.digest = oci_untracked_repair_plans.object_digest
+                               AND stored_blob.lifecycle_state = 'active')
+                           AND NOT EXISTS (
                          SELECT 1 FROM staged_release_objects staged_object
                          JOIN staged_release_revisions staged_revision
                            ON staged_revision.registry_id = staged_object.registry_id
@@ -366,6 +403,18 @@ impl Database {
         self.backend
             .checked_batch(&[
                 Statement::new(
+                    "UPDATE oci_registry_state SET updated_at = updated_at
+                     WHERE registry_id = (SELECT registry_id FROM oci_untracked_repair_plans
+                       WHERE id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                         WHERE registry_lock.registry_id = oci_registry_state.registry_id)
+                       AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                         WHERE purge_fence.registry_id = oci_registry_state.registry_id
+                           AND purge_fence.state = 'collecting')",
+                    vals![input.plan_id],
+                )
+                .expecting(1),
+                Statement::new(
                     "INSERT INTO oci_untracked_repair_evidence
                        (plan_id, outcome, provider_request_id, conditional_etag,
                         confirmed_at)
@@ -373,6 +422,11 @@ impl Database {
                      FROM oci_untracked_repair_plans
                      WHERE id = ?1 AND claim_token = ?2 AND state = 'claimed'
                        AND lease_expires_at > ?6
+                       AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                         WHERE registry_lock.registry_id = oci_untracked_repair_plans.registry_id)
+                       AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                         WHERE purge_fence.registry_id = oci_untracked_repair_plans.registry_id
+                           AND purge_fence.state = 'collecting')
                      ON CONFLICT(plan_id) DO NOTHING",
                     vals![
                         input.plan_id,
@@ -449,29 +503,159 @@ impl Database {
         let error = sanitize_log_text(&input.error);
         let next_attempt_at = input.failed_at.saturating_add(input.backoff_seconds);
         self.backend
-            .checked_batch(&[Statement::new(
-                "UPDATE oci_untracked_repair_plans
-                 SET state = CASE WHEN ?4 = 1 AND attempt_count < max_attempts
-                              THEN 'pending' ELSE 'failed' END,
-                     worker_id = NULL, claim_token = NULL, lease_expires_at = NULL,
-                     next_attempt_at = ?5, last_error = ?3,
-                     finished_at = CASE WHEN ?4 = 1 AND attempt_count < max_attempts
-                                   THEN NULL ELSE ?6 END,
-                     resource_version = resource_version + 1
-                 WHERE id = ?1 AND claim_token = ?2 AND state = 'claimed'",
-                vals![
-                    input.plan_id,
-                    input.claim_token,
-                    error,
-                    i64::from(input.retryable),
-                    next_attempt_at,
-                    input.failed_at
-                ],
-            )
-            .expecting(1)])
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE oci_untracked_repair_plans
+                     SET state = CASE WHEN ?4 = 1 AND attempt_count < max_attempts
+                                  THEN 'pending' ELSE 'failed' END,
+                         worker_id = NULL, claim_token = NULL, lease_expires_at = NULL,
+                         next_attempt_at = ?5, last_error = ?3,
+                         finished_at = CASE WHEN ?4 = 1 AND attempt_count < max_attempts
+                                       THEN NULL ELSE ?6 END,
+                         resource_version = resource_version + 1
+                     WHERE id = ?1 AND claim_token = ?2 AND state = 'claimed'",
+                    vals![
+                        input.plan_id,
+                        input.claim_token,
+                        error,
+                        i64::from(input.retryable),
+                        next_attempt_at,
+                        input.failed_at
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "DELETE FROM oci_untracked_repair_credential_holds
+                     WHERE plan_id = ?1
+                       AND EXISTS (SELECT 1 FROM oci_untracked_repair_plans
+                         WHERE id = ?1 AND state = 'failed')",
+                    vals![input.plan_id],
+                )
+                .unchecked(),
+            ])
             .await?;
         self.oci_untracked_repair_plan(&input.plan_id)
             .await?
             .context("OCI untracked repair disappeared after failure")
+    }
+
+    /// Transitions expired, epoch-stale, head-stale, or terminally failed
+    /// untracked-object repair plans to `'aborted'` and clears their credential
+    /// holds so stalled plans can never permanently deadlock registry deletion.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid timing/bounds or database failure.
+    pub async fn expire_stalled_oci_untracked_repair_plans(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> Result<u64> {
+        if now < 0 || limit == 0 || limit > 1_000 {
+            bail!("OCI untracked repair expiration bound is invalid");
+        }
+        let stalled = self
+            .backend
+            .query(
+                "SELECT repair.id, repair.resource_version
+                 FROM oci_untracked_repair_plans repair
+                 LEFT JOIN oci_registry_state registry_state
+                   ON registry_state.registry_id = repair.registry_id
+                 WHERE (
+                     repair.state = 'planned'
+                     AND (
+                       repair.expires_at <= ?1
+                       OR registry_state.mutation_epoch IS NULL
+                       OR registry_state.mutation_epoch <> repair.captured_mutation_epoch
+                     )
+                   )
+                   OR (
+                     repair.state = 'failed'
+                     AND (
+                       repair.expires_at <= ?1
+                       OR registry_state.mutation_epoch IS NULL
+                       OR registry_state.mutation_epoch <> repair.captured_mutation_epoch
+                       OR NOT EXISTS (
+                         SELECT 1 FROM oci_provider_inventory_heads head
+                         WHERE head.placement_id = repair.placement_id
+                           AND head.generation_id = repair.inventory_generation_id
+                       )
+                     )
+                   )
+                   OR (
+                     (repair.state = 'pending'
+                       OR (repair.state = 'claimed' AND repair.lease_expires_at <= ?1))
+                     AND (
+                       registry_state.mutation_epoch IS NULL
+                       OR registry_state.mutation_epoch <> repair.captured_mutation_epoch
+                       OR NOT EXISTS (
+                         SELECT 1 FROM oci_provider_inventory_heads head
+                         JOIN oci_provider_inventory_entries entry
+                           ON entry.generation_id = head.generation_id
+                          AND entry.placement_id = head.placement_id
+                         WHERE head.placement_id = repair.placement_id
+                           AND head.generation_id = repair.inventory_generation_id
+                           AND entry.object_key = repair.object_key
+                           AND entry.classification = 'untracked'
+                           AND entry.deleted_at IS NULL
+                       )
+                       OR EXISTS (
+                         SELECT 1 FROM oci_blob_claims claim
+                         WHERE claim.registry_id = repair.registry_id
+                           AND claim.digest = repair.object_digest
+                       )
+                       OR EXISTS (
+                         SELECT 1 FROM oci_blobs stored_blob
+                         WHERE stored_blob.registry_id = repair.registry_id
+                           AND stored_blob.digest = repair.object_digest
+                           AND stored_blob.lifecycle_state = 'active'
+                       )
+                       OR (repair.expires_at <= ?1 AND repair.attempt_count >= repair.max_attempts)
+                     )
+                   )
+                 ORDER BY repair.created_at, repair.id
+                 LIMIT ?2",
+                &vals![now, i64::try_from(limit)?],
+            )
+            .await?;
+
+        let mut aborted = 0_u64;
+        for row in stalled {
+            let plan_id: String = row.get(0)?;
+            let expected_version: i64 = row.get(1)?;
+            let transitioned = self
+                .backend
+                .checked_batch(&[
+                    Statement::new(
+                        "UPDATE oci_untracked_repair_plans
+                         SET state = 'aborted',
+                             worker_id = NULL,
+                             claim_token = NULL,
+                             lease_expires_at = NULL,
+                             finished_at = COALESCE(finished_at, ?3),
+                             last_error = COALESCE(
+                               last_error,
+                               'untracked repair plan expired or became stale'
+                             ),
+                             resource_version = resource_version + 1
+                         WHERE id = ?1 AND resource_version = ?2
+                           AND (state IN ('planned', 'pending', 'failed')
+                             OR (state = 'claimed' AND lease_expires_at <= ?3))",
+                        vals![plan_id, expected_version, now],
+                    )
+                    .expecting(1),
+                    Statement::new(
+                        "DELETE FROM oci_untracked_repair_credential_holds
+                         WHERE plan_id = ?1",
+                        vals![plan_id],
+                    )
+                    .unchecked(),
+                ])
+                .await;
+            if transitioned.is_ok() {
+                aborted = aborted.saturating_add(1);
+            }
+        }
+        Ok(aborted)
     }
 }

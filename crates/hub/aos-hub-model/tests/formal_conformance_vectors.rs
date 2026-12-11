@@ -8,7 +8,7 @@
 //! into a single report, and asserts both zero mismatches and exact
 //! replayed/skipped counts so vectors cannot be silently dropped.
 //!
-//! # Covered suites (129 replayed, 26 explicitly accounted skips)
+//! # Covered suites (132 replayed, 23 explicitly accounted skips)
 //!
 //! - `semver.json` (13/13) — [`CanonicalSemver`]
 //! - `retention-requirement.json` (14/14) — [`RetentionSemverRequirement`]
@@ -22,15 +22,13 @@
 //! - `iam-scope.json` (10/10) — `domain::iam` canonical scope parsing and checks
 //! - `retention-select.json` (9/14; 5 skipped) — [`select_recent_releases`];
 //!   skips the 5 service-layer multi-term selector cases (`"selector"` present)
-//! - `route-match.json` (8/14; 6 skipped) — `delivery` path parsing, longest-prefix
-//!   matching, and capability classification (`op == "match"`); skips 6
-//!   partition/access/authorize cases
+//! - `route-match.json` (10/14; 4 skipped) — `delivery` path parsing, longest-prefix
+//!   matching, capability classification (`op == "match"`), and hash-partition
+//!   selection (`op == "partition"`); skips 4 access/authorize cases
 //! - `webhook.json` (1/15; 14 skipped) — [`backoff_secs`] (`"backoff-schedule"`);
 //!   skips 14 delivery state-machine, posting-window, and replay-verification cases
-//! - `endpoint-origin.json` (18/19; 1 skipped) — [`EndpointOrigin`] parsing,
-//!   request validation, and identity digest verification; skips the single known
-//!   spec-vs-impl discrepancy `"leading-zero-port-refused"` where `url::Url::parse`
-//!   accepts `:0443`
+//! - `endpoint-origin.json` (19/19) — [`EndpointOrigin`] parsing, realm admission,
+//!   request validation, and identity digest verification
 
 use std::cmp::Ordering;
 use std::fs;
@@ -39,7 +37,8 @@ use std::path::{Path, PathBuf};
 
 use aos_hub_model::auth::jwt::{BearerProvenance, Claims, AUTHORIZATION_CLAIMS_VERSION};
 use aos_hub_model::delivery::{
-    classify_capability, longest_prefix_match, DeliveryCapability, DeliverySurfaceKind,
+    classify_capability, hash_range_bucket, is_complete_hash_partition, longest_prefix_match,
+    select_hash_range, DeliveryCapability, DeliverySurfaceKind, HashRange,
     RouteAdvertisementBasePath, RouteAdvertisementPath, RouteCandidate, RouteMatchError,
     RoutePathError,
 };
@@ -59,7 +58,8 @@ use aos_hub_model::domain::iam::{
     allow, role_grants, token_allows, AuthorizationContext, Permission, Role, Scope,
 };
 use aos_hub_model::endpoint::{
-    DeliveryHost, DeliveryScheme, EndpointOrigin, EndpointOriginError, TlsEndpointIdentity,
+    DeliveryHost, DeliveryScheme, EndpointAdmitError, EndpointOrigin, EndpointOriginError,
+    EndpointPosture, EndpointRealm, TlsEndpointIdentity,
 };
 use aos_hub_model::retention::{
     select_recent_releases, CanonicalGitObjectId, CanonicalSemver, ComparatorOperator,
@@ -70,8 +70,8 @@ use aos_hub_model::webhook::backoff_secs;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-const EXPECTED_TOTAL_REPLAYED: usize = 130;
-const EXPECTED_TOTAL_SKIPPED: usize = 25;
+const EXPECTED_TOTAL_REPLAYED: usize = 132;
+const EXPECTED_TOTAL_SKIPPED: usize = 23;
 
 #[derive(Default)]
 struct SuiteCounts {
@@ -199,7 +199,7 @@ fn replays_all_hub_model_formal_conformance_vectors() {
     let route_match = replay_route_match(&root, &mut failures);
     assert_eq!(
         (route_match.replayed, route_match.skipped),
-        (8, 6),
+        (10, 4),
         "route-match.json"
     );
     totals.accumulate(route_match);
@@ -1240,29 +1240,61 @@ fn replay_route_match(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
         let expected = &case["expected"];
 
         let op = input["op"].as_str().expect("route-match op");
-        if op != "match" {
-            // Partition selection, route access posture mutations, and
-            // caller-authorization decisions live outside `delivery::longest_prefix_match`.
-            assert!(
-                matches!(op, "access" | "authorize" | "partition"),
-                "unexpected skipped route-match op: {op}"
-            );
-            counts.skipped += 1;
-            continue;
+        match op {
+            "match" => {
+                counts.replayed += 1;
+                let surface = match input["surface"].as_str().expect("surface") {
+                    "registry" => DeliverySurfaceKind::Registry,
+                    "binary_cache" => DeliverySurfaceKind::BinaryCache,
+                    other => panic!("unexpected delivery surface: {other}"),
+                };
+
+                let actual = replay_route_match_case(input, surface);
+                record_comparison(failures, "route-match", name, expected, &actual);
+            }
+            "partition" => {
+                counts.replayed += 1;
+                let actual = replay_route_partition_case(input);
+                record_comparison(failures, "route-match", name, expected, &actual);
+            }
+            "access" | "authorize" => {
+                // Route access posture mutations and caller-authorization
+                // decisions live outside `aos_hub_model::delivery`.
+                counts.skipped += 1;
+            }
+            other => panic!("unexpected route-match op: {other}"),
         }
-
-        counts.replayed += 1;
-        let surface = match input["surface"].as_str().expect("surface") {
-            "registry" => DeliverySurfaceKind::Registry,
-            "binary_cache" => DeliverySurfaceKind::BinaryCache,
-            other => panic!("unexpected delivery surface: {other}"),
-        };
-
-        let actual = replay_route_match_case(input, surface);
-        record_comparison(failures, "route-match", name, expected, &actual);
     }
 
     counts
+}
+
+fn replay_route_partition_case(input: &Value) -> Value {
+    let digest_hex = input["selector_digest"].as_str().expect("selector_digest");
+    let digest_bytes = hex::decode(digest_hex).expect("hex selector_digest");
+    let digest: [u8; 32] = digest_bytes.try_into().expect("32-byte selector_digest");
+    let ranges: Vec<HashRange> = input["ranges"]
+        .as_array()
+        .expect("ranges")
+        .iter()
+        .map(|entry| HashRange {
+            start: u32::try_from(entry["start"].as_u64().expect("range start")).expect("u32 start"),
+            end: u32::try_from(entry["end"].as_u64().expect("range end")).expect("u32 end"),
+        })
+        .collect();
+    let bucket = hash_range_bucket(&digest);
+    let is_partition = is_complete_hash_partition(&ranges);
+    let selected = select_hash_range(&ranges, bucket).map(|range| {
+        json!({
+            "start": range.start,
+            "end": range.end,
+        })
+    });
+    json!({
+        "bucket": bucket,
+        "is_partition": is_partition,
+        "selected": selected,
+    })
 }
 
 fn replay_route_match_case(input: &Value, surface: DeliverySurfaceKind) -> Value {
@@ -1443,6 +1475,40 @@ fn replay_endpoint_parse(name: &str, input: &Value, expected: &Value, failures: 
                 &expected_fields,
                 &actual_fields,
             );
+
+            if let Some(realm_val) = input.get("realm") {
+                let realm = match realm_val["boundary"].as_u64() {
+                    Some(id) => EndpointRealm::Boundary(id),
+                    None => EndpointRealm::PublicInternet,
+                };
+                let posture = EndpointPosture {
+                    realm,
+                    cleartext_acknowledged: realm_val["cleartext_acknowledged"]
+                        .as_bool()
+                        .expect("cleartext_acknowledged"),
+                    protected_transport: realm_val["protected_transport"]
+                        .as_bool()
+                        .expect("protected_transport"),
+                    anonymous_machine_only: realm_val["anonymous_machine_only"]
+                        .as_bool()
+                        .expect("anonymous_machine_only"),
+                };
+                let actual_admission = match endpoint.admit(&posture) {
+                    Ok(()) => "admitted",
+                    Err(EndpointAdmitError::NonGlobalLiteral) => "non_global_literal",
+                    Err(EndpointAdmitError::CleartextNotAcknowledged) => {
+                        "cleartext_not_acknowledged"
+                    }
+                    Err(EndpointAdmitError::CleartextUnprotected) => "cleartext_unprotected",
+                };
+                record_comparison(
+                    failures,
+                    "endpoint-origin",
+                    name,
+                    &expected["admission"],
+                    &json!(actual_admission),
+                );
+            }
 
             match (
                 input.get("fingerprint").and_then(Value::as_str),

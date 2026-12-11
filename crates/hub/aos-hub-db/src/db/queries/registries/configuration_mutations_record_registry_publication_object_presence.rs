@@ -987,10 +987,24 @@ impl Database {
                      llms_txt_body = ?5, trust_keys = ?6,
                      resource_version = resource_version + 1, updated_at = ?7
                      WHERE id = ?1 AND resource_version = ?2
-                       AND (?3 = 'public' OR NOT EXISTS (
+                       AND (?3 = 'public' OR (
+                         NOT EXISTS (
+                           SELECT 1 FROM routes r
+                           WHERE r.registry_id = ?1 AND r.enabled = 1
+                             AND r.access_policy_kind = 'public')
+                         AND NOT EXISTS (
+                           SELECT 1 FROM instance_oci_routes ir
+                           WHERE ir.enabled = 1
+                             AND ir.access_policy_kind = 'public'
+                             AND (ir.default_registry_id = ?1
+                               OR EXISTS (
+                                 SELECT 1 FROM registry_oci_namespaces ns
+                                 WHERE ns.registry_id = ?1 AND ns.enabled = 1)))))
+                       AND (?3 <> 'private' OR NOT EXISTS (
                          SELECT 1 FROM routes r
                          WHERE r.registry_id = ?1 AND r.enabled = 1
-                           AND r.access_policy_kind = 'public'))",
+                           AND r.access_policy_kind IN ('external_provider', 'private_network')
+                           AND r.access_policy_json NOT LIKE '%\"restricted\":true%'))",
                     vals![
                         registry_id,
                         expected_version,

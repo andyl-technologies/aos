@@ -161,6 +161,13 @@ pub(super) fn inventory_entry_statements(
                    AND generation.object_count * 512 + length(?3) <= ?12
                    AND (object.id IS NULL OR (stored_blob.digest IS NOT NULL
                      AND object.content_hash = ?8 AND object.size = ?6))
+                   AND NOT EXISTS (SELECT 1 FROM oci_blob_claims claim
+                     WHERE claim.registry_id = generation.registry_id
+                       AND claim.digest = ?4)
+                   AND (object.id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM oci_blobs existing_blob
+                     WHERE existing_blob.registry_id = generation.registry_id
+                       AND existing_blob.digest = ?4
+                       AND existing_blob.lifecycle_state = 'active'))
                  ON CONFLICT(generation_id, object_key) DO NOTHING",
                 vals![
                     generation_id,

@@ -75,7 +75,7 @@ impl EgressGateway {
             client: crate::fetch::hardened_client().await,
             nonce_database,
             #[cfg(test)]
-            url_validator: Arc::new(aos_hub_model::url_guard::is_safe_remote_url),
+            url_validator: Arc::new(validate_egress_url),
             #[cfg(test)]
             peer_validator: Arc::new(validate_peer),
         })
@@ -110,7 +110,7 @@ impl EgressGateway {
         }
         #[cfg(not(test))]
         {
-            aos_hub_model::url_guard::is_safe_remote_url(url)
+            validate_egress_url(url)
         }
     }
 
@@ -484,8 +484,19 @@ struct RedirectHop<'a> {
     authorization: Option<&'a str>,
 }
 
+/// Validates an outbound egress hop URL: globally routable and HTTPS only.
+fn validate_egress_url(url: &str) -> Result<()> {
+    aos_hub_model::url_guard::is_safe_remote_url(url)?;
+    let parsed = url::Url::parse(url).context("invalid upstream URL")?;
+    anyhow::ensure!(
+        parsed.scheme() == "https",
+        "hardened egress gateway requires HTTPS"
+    );
+    Ok(())
+}
+
 /// Resolves and validates one redirect hop against HTTPS-downgrade and
-/// initial-origin credential-stripping rules.
+/// authenticated cross-origin refusal rules (`Outbound.lean`).
 fn resolve_redirect_hop<'a>(
     initial: &url::Url,
     current: &url::Url,
@@ -501,19 +512,17 @@ fn resolve_redirect_hop<'a>(
         !next_require_https || next.scheme() == "https",
         "redirect downgraded HTTPS to cleartext"
     );
-    // Once a redirect leaves the initial origin, permanently strip
-    // Authorization so neither a third-party hop (A -> B -> B) nor a bounce
-    // back to the initial origin (A -> B -> A) can re-attach credentials.
-    let next_authorization = if same_origin(initial, &next) {
-        active_authorization
-    } else {
-        None
-    };
+    // Refuse authenticated cross-origin redirects rather than stripping and
+    // following, matching `Outbound.lean` and Worker direct egress.
+    anyhow::ensure!(
+        active_authorization.is_none() || same_origin(initial, &next),
+        "egress gateway refuses an authenticated cross-origin redirect"
+    );
     let next_is_https = next.scheme() == "https";
     Ok(RedirectHop {
         next_url: next,
         require_https: next_require_https || next_is_https,
-        authorization: next_authorization,
+        authorization: active_authorization,
     })
 }
 
@@ -755,7 +764,7 @@ mod tests {
     }
 
     #[test]
-    fn redirect_policy_follows_only_real_redirects_blocks_downgrades_and_strips_auth_cross_origin()
+    fn redirect_policy_follows_only_real_redirects_blocks_downgrades_and_refuses_cross_origin_auth()
     {
         for status in [
             StatusCode::MOVED_PERMANENTLY,
@@ -776,6 +785,10 @@ mod tests {
             assert!(!is_followed_redirect_status(status), "{status}");
         }
 
+        // Cleartext HTTP egress targets are refused by the production validator (KER-11).
+        assert!(validate_egress_url("http://example.com/object").is_err());
+        assert!(validate_egress_url("https://example.com/object").is_ok());
+
         // HTTPS -> HTTP downgrade must be refused.
         let initial_https = url::Url::parse("https://a.example/start").unwrap();
         let downgrade = resolve_redirect_hop(
@@ -787,14 +800,14 @@ mod tests {
         );
         assert!(downgrade.is_err());
 
-        // HTTP -> HTTPS -> HTTP downgrade must also be refused.
+        // HTTP -> HTTPS -> HTTP downgrade must also be refused (unauthenticated).
         let initial_http = url::Url::parse("http://a.example/start").unwrap();
         let upgraded = resolve_redirect_hop(
             &initial_http,
             &initial_http,
             "https://a.example/secure",
             false,
-            Some("Bearer secret"),
+            None,
         )
         .unwrap();
         assert!(upgraded.require_https);
@@ -810,7 +823,8 @@ mod tests {
             .is_err()
         );
 
-        // Same-origin redirect keeps Authorization; A -> B -> B and A -> B -> A strip it permanently.
+        // Same-origin redirect keeps Authorization; cross-origin authenticated
+        // redirect is refused rather than followed (KER-11 / Outbound.lean).
         let same = resolve_redirect_hop(
             &initial_https,
             &initial_https,
@@ -821,35 +835,27 @@ mod tests {
         .unwrap();
         assert_eq!(same.authorization, Some("Bearer secret"));
 
-        let hop_b = resolve_redirect_hop(
+        assert!(
+            resolve_redirect_hop(
+                &initial_https,
+                &initial_https,
+                "https://b.example/hop",
+                true,
+                Some("Bearer secret"),
+            )
+            .is_err()
+        );
+
+        // Unauthenticated cross-origin redirect is still permitted over HTTPS.
+        let unauth_hop = resolve_redirect_hop(
             &initial_https,
             &initial_https,
             "https://b.example/hop",
             true,
-            Some("Bearer secret"),
+            None,
         )
         .unwrap();
-        assert_eq!(hop_b.authorization, None);
-
-        let hop_b2 = resolve_redirect_hop(
-            &initial_https,
-            &hop_b.next_url,
-            "https://b.example/hop2",
-            hop_b.require_https,
-            hop_b.authorization,
-        )
-        .unwrap();
-        assert_eq!(hop_b2.authorization, None);
-
-        let hop_back_to_a = resolve_redirect_hop(
-            &initial_https,
-            &hop_b.next_url,
-            "https://a.example/bounce-back",
-            hop_b.require_https,
-            hop_b.authorization,
-        )
-        .unwrap();
-        assert_eq!(hop_back_to_a.authorization, None);
+        assert_eq!(unauth_hop.authorization, None);
     }
 
     fn signed_fetch_request(
@@ -1088,7 +1094,7 @@ mod tests {
             .unwrap();
         assert_eq!(r300.status(), StatusCode::MULTIPLE_CHOICES);
 
-        // 2. A -> B -> A strips Authorization on B AND keeps it stripped on bounce back to A.
+        // 2. Authenticated cross-origin redirects (`A -> B`) are refused (KER-11).
         let r_aba = router
             .clone()
             .oneshot(signed_fetch_request(
@@ -1099,25 +1105,21 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(r_aba.status(), StatusCode::OK);
+        assert_eq!(r_aba.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(
             *seen_auth.lock().unwrap(),
-            vec![
-                ("A:/start-a-b-a".into(), Some("Bearer top-secret".into())),
-                ("B:/to-a".into(), None),
-                ("A:/final-a".into(), None),
-            ]
+            vec![("A:/start-a-b-a".into(), Some("Bearer top-secret".into()))]
         );
         seen_auth.lock().unwrap().clear();
 
-        // 3. A -> B -> B strips Authorization on both B hops.
+        // 3. Unauthenticated cross-origin redirect (`A -> B -> B`) succeeds.
         let r_abb = router
             .clone()
             .oneshot(signed_fetch_request(
                 &key,
                 "nonceabbabcdefghijklmnopqrstuvwxyz0123456789",
                 &format!("http://{addr_a}/start-a-b-b"),
-                Some("Bearer top-secret"),
+                None,
             ))
             .await
             .unwrap();
@@ -1125,7 +1127,7 @@ mod tests {
         assert_eq!(
             *seen_auth.lock().unwrap(),
             vec![
-                ("A:/start-a-b-b".into(), Some("Bearer top-secret".into())),
+                ("A:/start-a-b-b".into(), None),
                 ("B:/to-b2".into(), None),
                 ("B:/final-b".into(), None),
             ]

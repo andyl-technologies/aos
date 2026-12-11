@@ -90,6 +90,8 @@ pub struct ResolvedRoute {
     /// Verified private-network boundary `(boundary_id, revision)` asserted
     /// for this request, used by `local_then_remote` placement policies.
     pub verified_local_boundary: Option<(String, i64)>,
+    /// Inbound listener transport scheme (`"http"` or `"https"`), when known.
+    pub scheme: Option<String>,
 }
 
 /// Verifies a configured ingress assertion and replaces any existing evidence.
@@ -160,7 +162,7 @@ pub fn apply_delivery_attestation(
 
 /// Canonicalizes one raw HTTP request path under the delivery-path rules.
 pub(super) fn canonical_request_path(raw: &str) -> Result<String, ()> {
-    if !raw.starts_with('/') || raw.contains(['\\', '\0']) || raw.contains("//") {
+    if !raw.starts_with('/') || raw.contains(['\\', '\0', '#']) || raw.contains("//") {
         return Err(());
     }
     let bytes = raw.as_bytes();
@@ -201,6 +203,9 @@ pub(super) fn canonical_request_path(raw: &str) -> Result<String, ()> {
     }
     let decoded = String::from_utf8(decoded).map_err(|_| ())?;
     let normalized = decoded.nfc().collect::<String>();
+    if normalized.len() > 1 && normalized.ends_with('/') {
+        return Err(());
+    }
     if normalized
         .split('/')
         .any(|segment| matches!(segment, "." | ".."))
@@ -334,7 +339,7 @@ pub(super) fn strip_route_base_path<'a>(base_path: &str, request_path: &'a str) 
     }
     match path.strip_prefix(base) {
         Some("") => Some(""),
-        Some(rest) if rest.starts_with('/') => Some(&rest[1..]),
+        Some(rest) if rest.starts_with('/') && rest.len() > 1 => Some(&rest[1..]),
         _ => None,
     }
 }
@@ -728,9 +733,54 @@ pub async fn rewrite_for_route(
     } else {
         true
     };
-    let request_path = match canonical_request_path(request.uri().path()) {
-        Ok(path) => path,
-        Err(()) => return Err(StatusCode::BAD_REQUEST.into_response()),
+    let raw_path = request.uri().path();
+    // Standard OCI Distribution clients require a trailing slash for `/v2/`
+    // and `/v2/<name>/blobs/uploads/`. Control-plane browse home links also
+    // mount `/{slug}/` and `/{org}/{registry}/`. Validate their non-slash
+    // prefixes under the same strict path rules while rejecting every other
+    // non-root trailing slash.
+    let is_oci_spec_trailing_slash = raw_path == "/v2/"
+        || (raw_path.starts_with("/v2/") && raw_path.ends_with("/blobs/uploads/"));
+    let request_path = if is_oci_spec_trailing_slash {
+        let trimmed = raw_path.strip_suffix('/').unwrap_or(raw_path);
+        match canonical_request_path(trimmed) {
+            Ok(mut path) => {
+                path.push('/');
+                path
+            }
+            Err(()) => return Err(StatusCode::BAD_REQUEST.into_response()),
+        }
+    } else if raw_path.len() > 1 && raw_path.ends_with('/') {
+        let trimmed = raw_path.strip_suffix('/').unwrap_or(raw_path);
+        let Ok(canonical_trimmed) = canonical_request_path(trimmed) else {
+            return Err(StatusCode::BAD_REQUEST.into_response());
+        };
+        let segment_count = canonical_trimmed
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .count();
+        let is_browse_marker_home =
+            matches!(segment_count, 2 | 3) && canonical_trimmed.ends_with("/-");
+        let is_browse_home_shape = is_browse_marker_home
+            || (matches!(segment_count, 1 | 2)
+                && !is_reserved_control_path(&canonical_trimmed)
+                && !canonical_trimmed.starts_with("/v2"));
+        if is_browse_home_shape {
+            return if is_control_authority {
+                Ok(admit_to_control_plane(request, &routes))
+            } else if host_is_delivery {
+                Err(StatusCode::NOT_FOUND.into_response())
+            } else {
+                Err(StatusCode::MISDIRECTED_REQUEST.into_response())
+            };
+        }
+        return Err(StatusCode::BAD_REQUEST.into_response());
+    } else {
+        match canonical_request_path(raw_path) {
+            Ok(path) => path,
+            Err(()) => return Err(StatusCode::BAD_REQUEST.into_response()),
+        }
     };
     if request_path == DOMAIN_PROBE_PATH {
         return if scheme == "https" && port == 443 && host_is_delivery {
@@ -988,6 +1038,7 @@ pub async fn rewrite_for_route(
         audience,
         attested,
         verified_local_boundary,
+        scheme: Some(scheme),
     });
     let mut rewritten = "/_aos-internal/delivery".to_owned();
     if let Some(query) = request.uri().query() {
@@ -1147,6 +1198,16 @@ async fn serve_hub_redirect(
 ) -> Response {
     use aos_hub_model::delivery_http::DeliveryMethod;
 
+    // Enforce inbound HTTPS at request time when the listener scheme is known,
+    // so short-lived presigned bearer URLs are never returned over cleartext.
+    if resolved
+        .scheme
+        .as_deref()
+        .is_some_and(|scheme| !scheme.eq_ignore_ascii_case("https"))
+    {
+        return private_control_response(StatusCode::FORBIDDEN.into_response());
+    }
+
     // A temporary bearer URL cannot enforce external-provider or unconfined
     // private-network boundaries after leaving the Hub.
     if !matches!(
@@ -1189,6 +1250,58 @@ async fn serve_hub_redirect(
                 .into_response();
         }
     };
+
+    // Signed system images must always pass signed-release, snapshot, and hash
+    // verification (`serve_signed_image_object`) rather than presigning raw S3
+    // keys directly.
+    if resolved.surface_path.starts_with("images/")
+        && let aos_hub_db::db::SurfaceTarget::Registry(registry_id) = resolved.route.surface
+    {
+        let registry = match svc.db.registry_by_id(registry_id).await {
+            Ok(Some(registry)) => registry,
+            Ok(None) => return private_control_response(StatusCode::NOT_FOUND.into_response()),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+        let now = match aos_hub_model::delivery_http::HttpTimestamp::from_unix_seconds(
+            aos_hub_model::clock::now_unix_secs(),
+        ) {
+            Ok(now) => now,
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+        let image_request = crate::image_http::ImageHttpRequest {
+            method: delivery_method,
+            range: headers.get(header::RANGE).map(HeaderValue::as_bytes),
+            if_match: headers.get(header::IF_MATCH).map(HeaderValue::as_bytes),
+            if_unmodified_since: headers
+                .get(header::IF_UNMODIFIED_SINCE)
+                .map(HeaderValue::as_bytes),
+            if_none_match: headers
+                .get(header::IF_NONE_MATCH)
+                .map(HeaderValue::as_bytes),
+            if_modified_since: headers
+                .get(header::IF_MODIFIED_SINCE)
+                .map(HeaderValue::as_bytes),
+            if_range: headers.get(header::IF_RANGE).map(HeaderValue::as_bytes),
+            now,
+        };
+        return match svc
+            .registry_serve_with_cache_policy(
+                authorization,
+                &registry,
+                &resolved.surface_path,
+                image_request,
+                false,
+                Some(placement_selection),
+            )
+            .await
+        {
+            Ok(RegistryServeOutcome::Response(response)) => response,
+            Ok(RegistryServeOutcome::NotFound) => {
+                private_control_response(StatusCode::NOT_FOUND.into_response())
+            }
+            Err(error) => error_response(&error),
+        };
+    }
 
     // `nix-cache-info` is hub-generated rather than stored on an S3 origin.
     if resolved.surface_path == "nix-cache-info"
@@ -1251,17 +1364,24 @@ async fn serve_hub_redirect(
         Ok(object) => object,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    if let Some(object) = surface_object
+    let active_object = surface_object
         .as_ref()
-        .filter(|object| object.lifecycle_state == "active")
-        && let Some(terminal) =
-            evaluate_redirect_preconditions(&headers, delivery_method, object, now_secs)
-    {
-        return terminal;
+        .filter(|object| object.lifecycle_state == "active");
+    if has_redirect_preconditions(&headers) {
+        let Some(object) = active_object else {
+            return private_control_response(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        };
+        match evaluate_redirect_preconditions(&headers, delivery_method, object, now_secs) {
+            Ok(Some(terminal)) => return terminal,
+            Ok(None) => {}
+            Err(()) => {
+                return private_control_response(StatusCode::SERVICE_UNAVAILABLE.into_response());
+            }
+        }
     }
 
     for placement in &plan.candidates {
-        let Ok(Some(location)) = svc
+        match svc
             .presign_surface_read_for_method(
                 placement,
                 &resolved.surface_path,
@@ -1269,53 +1389,100 @@ async fn serve_hub_redirect(
                 now_secs,
             )
             .await
-        else {
-            continue;
-        };
-        let is_https = url::Url::parse(&location).is_ok_and(|parsed| parsed.scheme() == "https");
-        if !is_https {
-            continue;
+        {
+            Ok(Some(location)) => {
+                let is_https =
+                    url::Url::parse(&location).is_ok_and(|parsed| parsed.scheme() == "https");
+                if !is_https {
+                    return private_control_response(StatusCode::BAD_GATEWAY.into_response());
+                }
+                return (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [
+                        (header::LOCATION, location),
+                        (header::CACHE_CONTROL, "private, no-store".to_owned()),
+                        (header::REFERRER_POLICY, "no-referrer".to_owned()),
+                        (header::VARY, "Authorization, Cookie".to_owned()),
+                    ],
+                )
+                    .into_response();
+            }
+            Ok(None) => continue,
+            Err(_) => {
+                return private_control_response(StatusCode::BAD_GATEWAY.into_response());
+            }
         }
-        return (
-            StatusCode::TEMPORARY_REDIRECT,
-            [
-                (header::LOCATION, location),
-                (header::CACHE_CONTROL, "private, no-store".to_owned()),
-                (header::REFERRER_POLICY, "no-referrer".to_owned()),
-                (header::VARY, "Authorization, Cookie".to_owned()),
-            ],
-        )
-            .into_response();
     }
     StatusCode::SERVICE_UNAVAILABLE.into_response()
+}
+
+fn has_redirect_preconditions(headers: &HeaderMap) -> bool {
+    [
+        header::IF_MATCH,
+        header::IF_NONE_MATCH,
+        header::IF_UNMODIFIED_SINCE,
+        header::IF_MODIFIED_SINCE,
+        header::IF_RANGE,
+        header::RANGE,
+    ]
+    .iter()
+    .any(|name| headers.contains_key(name))
+}
+
+fn combine_list_header_bytes(headers: &HeaderMap, name: header::HeaderName) -> Option<Vec<u8>> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?;
+    let mut combined = first.as_bytes().to_vec();
+    for value in values {
+        combined.extend_from_slice(b", ");
+        combined.extend_from_slice(value.as_bytes());
+    }
+    Some(combined)
+}
+
+fn single_header_value(
+    headers: &HeaderMap,
+    name: header::HeaderName,
+) -> Result<Option<&HeaderValue>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    Ok(Some(first))
 }
 
 /// Evaluates RFC 9110 conditional and range headers against inventoried object
 /// metadata before issuing a `307` redirect.
 ///
-/// Returns `Some(response)` for terminal `304`, `412`, `416`, or `400`
-/// outcomes so the Hub answers them directly without minting a redirect URL.
+/// Returns `Ok(Some(response))` for terminal `304`, `412`, `416`, or `400`
+/// outcomes so the Hub answers them directly without minting a redirect URL,
+/// `Ok(None)` when the redirect may proceed, and `Err(())` when object metadata
+/// is incomplete so the caller fails closed instead of minting an unchecked
+/// redirect.
 fn evaluate_redirect_preconditions(
     headers: &HeaderMap,
     method: aos_hub_model::delivery_http::DeliveryMethod,
     object: &aos_hub_db::db::SurfaceObjectRecord,
     now_secs: i64,
-) -> Option<Response> {
+) -> Result<Option<Response>, ()> {
     use aos_hub_model::delivery_http::{
         ContentMutability, EntityTag, EntityTagCondition, HttpTimestamp, IfRangeCondition,
         LastModifiedValidator, RequestDecision, RequestPreconditions, SingleByteRange,
         VerifiedRepresentation, evaluate_verified_representation,
     };
 
-    let size = u64::try_from(object.size?).ok()?;
-    let raw_hash = object.content_hash.as_deref()?;
+    let size = u64::try_from(object.size.ok_or(())?).map_err(|_| ())?;
+    let raw_hash = object.content_hash.as_deref().ok_or(())?;
     let quoted_etag = if raw_hash.starts_with('"') && raw_hash.ends_with('"') {
         raw_hash.to_owned()
     } else {
         format!("\"{raw_hash}\"")
     };
-    let etag = EntityTag::parse(&quoted_etag).ok()?;
-    let now = HttpTimestamp::from_unix_seconds(now_secs).ok()?;
+    let etag = EntityTag::parse(&quoted_etag).map_err(|_| ())?;
+    let now = HttpTimestamp::from_unix_seconds(now_secs).map_err(|_| ())?;
     let mutability = if object.object_kind == "immutable" {
         ContentMutability::Immutable
     } else {
@@ -1331,41 +1498,55 @@ fn evaluate_redirect_preconditions(
         aos_hub_model::keymap::content_type(&object.object_key).to_owned(),
         mutability,
     )
-    .ok()?;
+    .map_err(|_| ())?;
 
-    let if_match = match headers
-        .get(header::IF_MATCH)
-        .map(|v| EntityTagCondition::parse_bytes(v.as_bytes()))
+    let if_match = match combine_list_header_bytes(headers, header::IF_MATCH)
+        .map(|v| EntityTagCondition::parse_bytes(&v))
         .transpose()
     {
         Ok(value) => value,
         Err(_) => {
-            return Some(private_control_response(
+            return Ok(Some(private_control_response(
                 StatusCode::BAD_REQUEST.into_response(),
-            ));
+            )));
         }
     };
-    let if_none_match = match headers
-        .get(header::IF_NONE_MATCH)
-        .map(|v| EntityTagCondition::parse_bytes(v.as_bytes()))
+    let if_none_match = match combine_list_header_bytes(headers, header::IF_NONE_MATCH)
+        .map(|v| EntityTagCondition::parse_bytes(&v))
         .transpose()
     {
         Ok(value) => value,
         Err(_) => {
-            return Some(private_control_response(
+            return Ok(Some(private_control_response(
                 StatusCode::BAD_REQUEST.into_response(),
-            ));
+            )));
         }
     };
-    let parse_date = |name: header::HeaderName| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| HttpTimestamp::parse_http_date(v, now).ok())
+    let parse_single_date = |name: header::HeaderName| -> Result<Option<HttpTimestamp>, ()> {
+        let Some(value) = single_header_value(headers, name)? else {
+            return Ok(None);
+        };
+        Ok(value
+            .to_str()
+            .ok()
+            .and_then(|v| HttpTimestamp::parse_http_date(v, now).ok()))
     };
-    let if_unmodified_since = parse_date(header::IF_UNMODIFIED_SINCE);
-    let if_modified_since = parse_date(header::IF_MODIFIED_SINCE);
-    let (if_range, if_range_valid) = match headers.get(header::IF_RANGE) {
+    let Ok(if_unmodified_since) = parse_single_date(header::IF_UNMODIFIED_SINCE) else {
+        return Ok(Some(private_control_response(
+            StatusCode::BAD_REQUEST.into_response(),
+        )));
+    };
+    let Ok(if_modified_since) = parse_single_date(header::IF_MODIFIED_SINCE) else {
+        return Ok(Some(private_control_response(
+            StatusCode::BAD_REQUEST.into_response(),
+        )));
+    };
+    let Ok(if_range_header) = single_header_value(headers, header::IF_RANGE) else {
+        return Ok(Some(private_control_response(
+            StatusCode::BAD_REQUEST.into_response(),
+        )));
+    };
+    let (if_range, if_range_valid) = match if_range_header {
         None => (None, true),
         Some(value) => {
             if let Ok(tag) = EntityTag::parse_bytes(value.as_bytes()) {
@@ -1386,8 +1567,13 @@ fn evaluate_redirect_preconditions(
         if_modified_since,
         if_range,
     )
-    .ok()?;
-    let range = match headers.get(header::RANGE) {
+    .map_err(|_| ())?;
+    let Ok(range_header) = single_header_value(headers, header::RANGE) else {
+        return Ok(Some(private_control_response(
+            StatusCode::BAD_REQUEST.into_response(),
+        )));
+    };
+    let range = match range_header {
         None => None,
         Some(value) => match value
             .to_str()
@@ -1396,9 +1582,9 @@ fn evaluate_redirect_preconditions(
         {
             Some(parsed) => Some(parsed),
             None => {
-                return Some(private_control_response(
+                return Ok(Some(private_control_response(
                     StatusCode::BAD_REQUEST.into_response(),
-                ));
+                )));
             }
         },
     };
@@ -1412,11 +1598,11 @@ fn evaluate_redirect_preconditions(
             if let Ok(value) = HeaderValue::from_bytes(&etag.to_header_bytes()) {
                 response.headers_mut().insert(header::ETAG, value);
             }
-            Some(private_control_response(response))
+            Ok(Some(private_control_response(response)))
         }
-        RequestDecision::PreconditionFailed => Some(private_control_response(
+        RequestDecision::PreconditionFailed => Ok(Some(private_control_response(
             StatusCode::PRECONDITION_FAILED.into_response(),
-        )),
+        ))),
         RequestDecision::RangeNotSatisfiable { complete_length } => {
             let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
             response
@@ -1425,11 +1611,11 @@ fn evaluate_redirect_preconditions(
             if let Ok(value) = HeaderValue::from_str(&format!("bytes */{complete_length}")) {
                 response.headers_mut().insert(header::CONTENT_RANGE, value);
             }
-            Some(private_control_response(response))
+            Ok(Some(private_control_response(response)))
         }
         RequestDecision::ServeFull { .. }
         | RequestDecision::ServePartial { .. }
-        | RequestDecision::NotFound => None,
+        | RequestDecision::NotFound => Ok(None),
     }
 }
 
