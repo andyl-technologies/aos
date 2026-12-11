@@ -1193,6 +1193,7 @@ fn guest_identity_resolution_and_login_shell_ux() {
         group: 0,
         workdir: "/work".to_string(),
         env: Vec::new(),
+        init_mode: aos_sandbox_core::spec::InitMode::Systemd,
     };
 
     let base_cmd = ExecCommand {
@@ -1361,6 +1362,7 @@ fn multi_user_sessions_and_host_side_guest_mapping() {
             group: 0,
             workdir: "/work".to_string(),
             env: Vec::new(),
+            init_mode: aos_sandbox_core::spec::InitMode::Systemd,
         },
         access: vec![
             Grant {
@@ -1572,6 +1574,7 @@ fn live_config_sync_cli_unit_and_helper_contract() {
         group: 0,
         workdir: "/work".to_string(),
         env: Vec::new(),
+        init_mode: aos_sandbox_core::spec::InitMode::Systemd,
     };
     let rendered = unit_argv(&host, &spec);
     let mnt_idx = rendered
@@ -1672,6 +1675,7 @@ fn pr_e_host_profile_path_host_registry_terrane_base_and_snapshots() {
         group: 0,
         workdir: "/work".to_string(),
         env: Vec::new(),
+        init_mode: aos_sandbox_core::spec::InitMode::Systemd,
     };
 
     // 1. Default non-login `exec` PATH places per-user/root profile before
@@ -2026,4 +2030,65 @@ fn pr_e_host_profile_path_host_registry_terrane_base_and_snapshots() {
             name: "heads/snap1".to_string()
         }
     );
+}
+
+#[test]
+fn phase3_ephemeral_init_mode_and_offline_netns_contract() {
+    use aos_sandbox::net_helper::parse_net_up_job;
+    use aos_sandbox_core::spec::{InitMode, Limits, Network, Spec};
+    use aos_sandbox_core::unit::{UnitHost, argv as unit_argv};
+    use serde_json::json;
+
+    let mut spec = Spec {
+        version: 1,
+        name: "build-worker".to_string(),
+        base: "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-aos-sandbox-base".to_string(),
+        roots: Vec::new(),
+        limits: Limits {
+            memory: 512 * 1024 * 1024,
+            cpu: 200,
+            tasks: 256,
+            disk: 256 * 1024 * 1024,
+        },
+        fuse: false,
+        network: Network::default(),
+        attachments: Vec::new(),
+        secrets: Vec::new(),
+        sockets: Vec::new(),
+        caches: Vec::new(),
+        user: 0,
+        group: 0,
+        workdir: "/work".to_string(),
+        env: Vec::new(),
+        init_mode: InitMode::Ephemeral,
+    };
+
+    assert!(spec.network.is_offline());
+    let serialized = spec.to_json();
+    assert_eq!(serialized.get("initMode"), Some(&json!("ephemeral")));
+    let roundtrip = Spec::from_json(&serialized).expect("roundtrip ephemeral spec");
+    assert_eq!(roundtrip.init_mode, InitMode::Ephemeral);
+
+    let host = UnitHost {
+        id: 77,
+        slot: 1,
+        uid_base: 1_073_741_824,
+        init: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-sbx-init".to_string(),
+    };
+    let eph_argv = unit_argv(&host, &spec);
+    assert_eq!(eph_argv.last().map(String::as_str), Some("--ephemeral"));
+
+    // Default `Systemd` mode omits `initMode` from JSON and `--ephemeral` from argv.
+    spec.init_mode = InitMode::Systemd;
+    assert!(spec.to_json().get("initMode").is_none());
+    let sys_argv = unit_argv(&host, &spec);
+    assert_eq!(
+        sys_argv.last().map(String::as_str),
+        Some(host.init.as_str())
+    );
+
+    // Offline net-up job skips IPv4/nftables fields cleanly.
+    let offline_job = parse_net_up_job(&json!({"offline": true})).expect("parse offline net job");
+    assert!(offline_job.offline);
+    assert!(offline_job.script.is_empty());
 }
