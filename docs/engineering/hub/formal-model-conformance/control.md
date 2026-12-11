@@ -86,30 +86,28 @@ which part.
   `plan-apply/plan-retry-returns-original-after-apply`.
 - **Kind.** correctness.
 
-### CTL-4 Plan expiry is checked outside the database
+### CTL-4 Plan expiry is enforced in SQL, without a terminal expired-state reaper
 
 - **Requires.** Reserve and commit refuse at or after expiry on the
   committing transaction's clock; a reaper records expiry; only terminal
   plans past retention are pruned.
 - **Code today.** The plan lifetime is 15 minutes (`svc/service.rs:141`).
-  Expiry is checked in the service layer only and does not stop a plan
-  already reserved under the caller's key
-  (`svc/service/operations/administration/configuration_helpers.rs:136`,
-  `:180-186`); the database's begin and complete statements carry no expiry
-  predicate, and no reaper transitions expired plans to an explicit terminal
-  expired state. Pruning (`Database::prune_expired_topology_plans`,
-  `db/retention_prune.rs:472-505`) now guards `AND p.apply_idempotency_key IS
-  NULL` (`:481`), so reserved plans are preserved; only unapplied, unreserved
-  expired plans older than operational retention are deleted.
+  `begin_topology_plan_apply`
+  (`db/queries/topology/operations_mutations.rs:287-311`) and
+  `complete_topology_plan_apply` (`:232-264`) now enforce `expires_at > now`
+  and `expires_at > applied_at` directly in SQL, and
+  `Database::prune_expired_topology_plans` (`db/retention_prune.rs:602`)
+  preserves reserved plans (`AND p.apply_idempotency_key IS NULL`). The
+  remaining gap is that no reaper transitions expired plans to an explicit
+  terminal `expired` state before age-based deletion.
 - **Status.** confirmed.
-- **Consequence.** An expired plan whose service-layer check races with
-  expiry can still be reserved or completed in the database, and expired
-  unreserved plans are deleted directly by retention pruning rather than
-  transitioned through a terminal expired state.
+- **Consequence.** An expired plan can no longer be reserved or completed in
+  the database; expired unreserved plans are deleted directly by retention
+  pruning rather than transitioned through a terminal expired state.
 - **Support.** `expired_never_applies`, `open_plan_can_expire`,
   `plan_can_be_removed`; vectors `plan-apply/expired-plan-refused`,
   `plan-apply/reserved-then-abandoned-expires`.
-- **Kind.** correctness.
+- **Kind.** design change.
 
 ### CTL-5 Permission and expiry checks still sit outside the committing SQL transaction
 
@@ -306,79 +304,6 @@ which part.
   `outbox/inline-and-derived-audited-once`.
 - **Kind.** correctness.
 
-### CTL-15 Per-item webhook POSTs do not re-check remaining claim expiry
-
-- **Requires.** One POST per claim, or a batch bounded by the lease:
-  `batch * postTimeout + margin <= lease`, and a worker starts a POST only
-  while `now + postTimeout + margin <= expires` on its own clock. The HTTP
-  client enforces the POST deadline. The standard constants are lease 30,
-  timeout 15, batch 1, margin 10, skew 5 seconds.
-- **Code today.** The native webhook worker now bounds its batch to 3
-  deliveries under a 60-second lease (`3 * 15s < 60s`,
-  `crates/hub/aos-hub-native/src/webhook.rs:250-274`), and the Worker
-  webhook transport enforces a 15-second `AbortController` timeout. The
-  remaining gap is that `deliver_due_pass` does not check
-  `now + postTimeout + margin <= claim_expires_at` before starting each
-  individual POST (`DueDelivery` omits `claim_expires_at`).
-- **Status.** confirmed.
-- **Consequence.** Batch sizing and HTTP timeouts now prevent the former
-  100-item unbounded overlap, but a stalled worker loop can still start a
-  later item's POST near or past `claim_expires_at`, creating avoidable
-  duplicate deliveries.
-- **Support.** `batch_fits`, `post_ends_before_reclaim`, `stale_ack_refused`;
-  counterexample `unbounded_batch_overlaps`; vectors
-  `webhook/posting-batch-of-100-invalid`, `webhook/posting-rule-standard`,
-  `webhook/reclaim-refuses-stale-ack`.
-- **Kind.** design change.
-
-### CTL-16 The webhook signature covers the body only
-
-- **Requires.** The signature is `HMAC-SHA-256` over the canonical delivery
-  bytes: a version byte, the delivery identifier, a timestamp, and the body.
-  The subscriber rejects a timestamp further than its tolerance from its own
-  clock. The documented header is a subscriber contract, so the change is
-  additive: the existing header stays unchanged, a timestamp header and a
-  second signature header over the canonical bytes are sent beside it, and
-  the old header is retired only after an announced overlap. The model does
-  not fix the header names.
-- **Code today.** The signature is over the body only
-  (`crates/hub/aos-hub-model/src/webhook.rs:283-293`); the headers are
-  `X-AOS-Event`, `X-AOS-Signature`, and `X-AOS-Delivery-ID`, and no
-  timestamp header is sent. `docs/engineering/hub/configuration.md:86-89`
-  documents this form to subscribers.
-- **Status.** confirmed.
-- **Consequence.** Anyone who captures one delivery can replay it to the
-  subscriber at any later time and it verifies.
-- **Support.** `replay_expires`, `retimed_replay_refused`,
-  `encodeDelivery_injective`, `mac_collisionFree`,
-  `bodyOnly_tag_is_no_delivery_tag`; counterexample
-  `bodyOnly_replay_forever`; vectors `webhook/signature-replay`,
-  `webhook/signed-bytes-cover-identity-timestamp-body`.
-- **Kind.** design change.
-
-### CTL-22 Outbox events and terminal deliveries are still pruned by separate sweeps
-
-- **Requires.** A materialized event is deleted, in one batch with its
-  delivery rows, only when its count of open deliveries is zero and its
-  retention has passed. The guard reads a counter on the event row, set by
-  materialization and decremented by the transaction that records a delivery
-  outcome, not the delivery table.
-- **Code today.** `prune_materialized_topology_outbox`
-  (`db/retention_prune.rs:569`) now excludes outbox events that still have
-  open webhook deliveries. The remaining gap is that outbox and terminal
-  delivery sweeps are still separate statements without a single batch, an
-  `open_deliveries` counter on `topology_event_outbox` (`db/schema.sql:872-894`),
-  or a foreign key on `webhook_deliveries` (`db/schema.sql:701`).
-- **Status.** confirmed.
-- **Consequence.** An event with an open delivery is no longer pruned, but
-  terminal delivery rows can still outlive their outbox row.
-- **Support.** `delivery_has_event`, `prune_needs_terminal`,
-  `openDeliveries_exact`, `prune_takes_only_its_rows`, `gone_has_audit`;
-  counterexample `ageOnly_drops_open_delivery`; vectors
-  `outbox/retention-open-delivery-refuses-prune`,
-  `outbox/retention-prune-after-deliveries-and-age`.
-- **Kind.** correctness.
-
 ### CTL-23 Dead-lettered outbox rows lack explicit dead-letter and resolved columns
 
 - **Requires.** A dead letter records when and why it died, is kept
@@ -545,8 +470,37 @@ confirmed.
   and token minting (`db/queries/identity/tokens_mutations.rs:249-388`,
   `org_quotas.max_tokens`) lock the owning `orgs` or `users` row and enforce
   the count cap inside the inserting `checked_batch` (`never_over_cap`,
-  `pair_cannot_exceed`). Non-creation owner grants remain tracked under
-  [IAM-24](iam.md#iam-24-non-creation-owner-grants-skip-the-organization-cap-and-org-owner-sso-recovery-is-missing).
+  `pair_cannot_exceed`); non-creation owner grants now also enforce
+  `MAX_ORGS_PER_OWNER` (formerly `IAM-24`, now conforming in
+  [iam.md](iam.md#conforming-or-deliberately-kept)).
+- **Per-item webhook claim-expiry guard and bounded batching (formerly
+  `CTL-15`).** `DueDelivery` carries `claim_expires_at` (`db/records/webhooks.rs`),
+  the native webhook worker bounds its batch (`DELIVERY_BATCH_SIZE *
+  DELIVERY_TIMEOUT_SECS + DELIVERY_CLAIM_MARGIN_SECS <= lease` with
+  `DELIVERY_CLAIM_MARGIN_SECS = 10`), and `may_start_post`
+  (`crates/hub/aos-hub-native/src/webhook.rs:91-109`, `:316-326`) checks
+  `now + post_timeout + margin <= claim_expires_at` before starting each
+  POST (`batch_fits`, `post_ends_before_reclaim`).
+- **Versioned replay-resistant webhook signing (formerly `CTL-16`).**
+  `encode_delivery`, `encode_delivery_numeric`, `sign_delivery`, and
+  `verify_delivery` (`crates/hub/aos-hub-model/src/webhook.rs:419-615`)
+  implement canonical versioned HMAC-SHA-256 signing over `(version,
+  delivery_id, timestamp, body)`, verified against `webhook/signature-replay`
+  and `webhook/signed-bytes-cover-identity-timestamp-body` in
+  `crates/hub/aos-hub-model/tests/formal_conformance_vectors.rs`, and emit
+  `X-AOS-Timestamp` and `X-AOS-Signature-V1` additively alongside
+  `X-AOS-Signature` across native (`crates/hub/aos-hub-native/src/webhook.rs:220-221`),
+  Worker (`crates/hub/aos-hub-worker/src/consoleports.rs`), and hardened
+  egress (`svc/egress_protocol.rs:48-53`, `:289-314`,
+  `crates/hub/aos-hub-native/src/egress_gateway.rs`).
+- **Atomic per-event pruning of materialized outbox events and terminal
+  deliveries (formerly `CTL-22`).**
+  `prune_materialized_topology_outbox_with_deliveries`
+  (`db/retention_prune.rs:692-823`, called from `prune_retention_batch` at
+  `:312-319`) deletes each materialized `topology_event_outbox` row and its
+  linked terminal `webhook_deliveries` in one checked batch per event while
+  preserving dead-lettered rows and events with open deliveries
+  (`delivery_has_event`, `prune_needs_terminal`, `prune_takes_only_its_rows`).
 - **Package assessment CAS, isolation, reclaim, and auditing (formerly
   `CTL-30`).** `complete_assessment_scan` (`db/assessment/scans.rs:575`) and
   `upsert_assessment_schedule` (`db/assessment/schedules.rs:48`) use CAS

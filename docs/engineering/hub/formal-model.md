@@ -32,7 +32,8 @@ The library is 400 modules with 6,577 theorems (6,531 not counting rewrite
 lemmas marked `@[simp]`). Its executable has 132 model commands plus
 `programs`, and 1,657 checked-in vectors. The axiom audit covers 74,302
 declarations. `crates/hub/aos-hub-model/tests/formal_conformance_vectors.rs`
-directly replays 129 kernel vectors across 11 suites against `aos-hub-model`.
+directly replays 179 kernel vectors across 16 suites against `aos-hub-model`
+(with 36 explicitly accounted skips for runtime/service-layer vectors).
 
 The model uses only Lean's core library. It is built by the AOS
 [`lean4`](../../../pkgs/toolchain/lean4.nix) package and has no Lake

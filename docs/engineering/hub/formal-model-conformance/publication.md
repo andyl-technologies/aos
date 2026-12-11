@@ -33,41 +33,30 @@ is cited by its last component.
   `write-authority/promotion-fences-old-writer`.
 - **Kind.** correctness.
 
-### PUB-A2 No write in flight is an unbacked absence read
+### PUB-A2 Cache write-ticket absence check on authority promotion remains an unbacked anti-join
 
 - **Requires.** "No write in flight" is a counter on the authority row that
   ticket open, ticket close, and promotion all compare and swap.
   Publications in flight are counted too.
-- **Code today.** Request, confirm, and remove use `NOT EXISTS` over
-  `cache_write_tickets` (`coordination_mutations.rs:249-253`, `:1280-1283`);
-  nothing in that statement covers a registry publication.
+- **Code today.** For registry surfaces, `request_surface_write_promotion`,
+  `confirm_surface_write_authority_fenced`, and
+  `remove_surface_write_authority`
+  (`coordination_mutations.rs:206-290`, `:1257`, `:1492`) now lock the
+  owning `registries` row first and check `NOT EXISTS` over
+  `registry_publications` (`preparing`, `writing_pointers`), mutually
+  serializing against publication creation and retry (`PUB-J1`, now
+  conforming). The remaining gap is that cache surfaces still check
+  `NOT EXISTS` over `cache_write_tickets` without locking `cache_gc_state`
+  or maintaining an in-flight counter on `surface_write_authorities`.
 - **Status.** confirmed.
-- **Consequence.** Under READ COMMITTED a ticket can commit between the read
-  and the promotion's commit; for a registry surface nothing blocks promotion
-  during a publication.
+- **Consequence.** Registry publications and write-authority changes now
+  serialize under `READ COMMITTED`, while a concurrent cache write ticket
+  can still commit between the anti-join read and a cache authority
+  promotion's commit.
 - **Support.** `ticket_blocks_promotion`, `writer_fixed_in_flight`;
   `writeSkew_reached` for the general shape; vector
   `write-authority/promotion-refused-while-write-in-flight`.
 - **Kind.** correctness.
-
-### PUB-A3 A failed authority row can have no exit
-
-- **Requires.** From `failed`, retry, cancel, and a new request all lead to
-  `pending` at the next generation, and the writer returns only after fence
-  and confirm at that generation.
-- **Code today.** `retry_surface_write_authority`
-  (`coordination_mutations.rs:1395`) has no caller in `crates/hub`;
-  `cancel_surface_write_promotion` (`:288`, called from
-  `SVC/service/operations/topology/placements_mutations.rs:766`) requires the
-  observed writer to still be eligible; request requires a reconciled row
-  (`:228`).
-- **Status.** confirmed.
-- **Consequence.** A failed row whose observed writer is no longer eligible
-  has no exit.
-- **Support.** `can_become_ready`, `can_remove`; vectors
-  `write-authority/failed-retry-exits`,
-  `write-authority/failed-cancel-restores-after-fence`.
-- **Kind.** lifetime.
 
 ### PUB-A4 A cancelled candidate is not fenced before the old writer returns
 
@@ -138,53 +127,7 @@ is cited by its last component.
   `publication-manifest/generation-reused-with-other-manifest-refused`.
 - **Kind.** lifetime.
 
-### PUB-M4 A session is never removed with its publication
-
-- **Requires.** A session is dropped with its publication, so a session that
-  admitted a wrong chunk and can never seal does not outlive the
-  publication's deadline.
-- **Code today.** No `DELETE FROM registry_publication_manifest_sessions`
-  exists in `DB/publication_manifest_batch.rs` or
-  `configuration_mutations_registry_publication_class_is_complete.rs`; failed
-  sessions stay indefinitely.
-- **Status.** confirmed.
-- **Consequence.** A session that can never seal stays in the table.
-- **Support.** `can_end`, `drop_refuses_every_token`; vector
-  `publication-manifest/dropped-session-keeps-epochs`.
-- **Kind.** lifetime.
-
 ## Publication
-
-### PUB-P1 The publish lease fences no publication transition
-
-- **Requires.** The pointer phase is a slot plus an epoch on the registry's
-  publication state row, checked in every pointer-phase transaction and never
-  handed over by time alone: recovery fails the holder and advances the
-  epoch, and the slot stays with the failed publication until its pointers
-  are restored. The epoch advances only when the slot's holder is failed.
-  This needs `pointer_publication_id`, `pointer_epoch`, and
-  `pointer_expires_at`.
-- **Code today.** `acquire_publish_lease` (`DB/publish_lease.rs:28-109`) is
-  now atomic and wired for both PostgreSQL and MySQL (`NATIVE/serve_cmd.rs`).
-  However, `publish_leases` remains admission-only (no publication
-  transition checks it), time-based takeover does not fail the prior holder,
-  the SQLite/default configuration uses `InMemoryLease`
-  (`NATIVE/server.rs:152`), and the mirror and seed drivers still enter
-  `writing_pointers` without taking a publish lease
-  (`NATIVE/mirror/hybrid/publication.rs:150-182`,
-  `NATIVE/seed/publication.rs:235-278`).
-- **Status.** confirmed.
-- **Consequence.** A holder that stalls past its lease and resumes writes
-  pointers alongside its successor; a mirror or seed publication can write
-  pointers beside a client's.
-- **Support.** `one_pointer_phase`, `slot_blocks_others`,
-  `stale_token_refused`, `expired_holder_refused`, `slot_simulates`,
-  `slot_stricter_than_lease`, `sibling_failure_keeps_holder`; counterexamples
-  `lapsing_slot_two_pointer_phases`, `sibling_abort_revokes_holder`, and
-  `admission_only_double_write` for the general pattern; vectors
-  `publication/lapsed-slot-is-not-handed-over`,
-  `publication/sibling-abort-keeps-holder-token`.
-- **Kind.** correctness.
 
 ### PUB-P2 A failed publication leaves its pointers installed
 
@@ -210,78 +153,6 @@ is cited by its last component.
   counterexample `abort_without_restore_strands_placement`; vector
   `publication/abort-restores-previous-pointers`.
 - **Kind.** correctness and lifetime.
-
-### PUB-P3 A pull-through mirror registry is served without the watermark comparison
-
-- **Requires.** Hub readers are served mutable paths only from a placement
-  whose watermark names the current head. During a pointer phase the
-  placements being advanced serve no mutable path.
-- **Code today.** The Hub serve route conforms: `readable_surface_placements`
-  under `RegistryCurrentPublication` requires
-  `p.mutable_publication_id = current_publication_id`
-  (`DB/queries/topology/placements_reads.rs:64-87`), selected for every
-  non-immutable registry path (`SVC/placement_read.rs:530-541`). The
-  exception is a `pull_through` mirror registry, which is served `Untracked`
-  with no watermark comparison
-  (`SVC/service/operations/registries/configuration_mutations.rs:338-343`).
-  Readers that go to the store through a CDN were not traced.
-- **Status.** confirmed for the Hub serve route and the pull-through
-  exception; reported for readers behind a CDN.
-- **Consequence.** A pull-through registry's mutable paths can be read from a
-  placement that is mid-advance or behind the head.
-- **Support.** `served_pointers_are_head`, `pending_not_served`,
-  `nothing_partial_discoverable`.
-- **Kind.** correctness.
-
-### PUB-P4 Fallback current-head setters do not retire prior heads and commit releases no pointer slot
-
-- **Requires.** Moving a publication to `ready`, updating
-  `registry_publication_state.current_publication_id`, retiring the previous
-  head row, and releasing the pointer slot occur in one atomic transaction on
-  every publisher path, so no `ready` non-head publication exists and a
-  replayed commit is a no-op.
-- **Code today.** Service, hybrid mirror, and seed commit paths all now use
-  `commit_ready_registry_publication`
-  (`DB/queries/registries/configuration_mutations_registry_publication_class_is_complete.rs:427`),
-  which atomically moves `writing_pointers -> ready`, flips
-  `current_publication_id`, and retires the superseded head to `'retired'`
-  (and release-chain operations in `DB/release_publication.rs` accept
-  committed `'retired'` heads). The remaining gap is that fallback
-  `set_current_registry_publication` paths do not retire prior heads and
-  commit does not yet release a durable pointer slot column (`PUB-P1`).
-- **Status.** confirmed.
-- **Consequence.** Primary client, mirror, and seed commits are atomic and
-  retire superseded heads cleanly, while fallback paths and pointer-slot
-  release remain to be aligned with `PUB-P1`.
-- **Support.** `no_ready_non_head`, `commit_installs_everywhere`,
-  `commit_replay_is_noop`, `head_can_be_replaced`; counterexample
-  `ready_without_flip_is_overtaken`; vector
-  `publication/ready-and-head-are-one-step`.
-- **Kind.** correctness.
-
-### PUB-P5 No deadline or background recovery for a publication
-
-- **Requires.** Every publication has a deadline (24 hours while preparing,
-  a choice of the specification; 300 seconds in the pointer phase) and a
-  recovery path that needs no publisher: expiry, then the restore steps, all
-  row compare-and-swap steps for a job worker.
-- **Code today.** The only writers of `registry_publications.state` are
-  `advance_registry_publication`, `fail_registry_publication`, and
-  `retry_failed_registry_publication`, all called from request handlers, the
-  seed, and the mirror driver. No periodic task transitions a publication and
-  the table has no deadline column (`DB/schema.sql:1102-1130`). A stuck
-  publication blocks index mutations
-  (`DB/queries/registries/index_helpers.rs:929-931`) and registry delete
-  (`DB/registry_delete.rs:234-236`).
-- **Status.** confirmed.
-- **Consequence.** A publication abandoned in `preparing` or
-  `writing_pointers` stays forever, and with it the index and the deletion of
-  its registry.
-- **Support.** `can_retire`, `recovery_simulates_job`,
-  `recovery_job_can_succeed`, `head_can_be_replaced`; counterexample
-  `no_reaper_stuck`; vectors `publication/abandoned-preparing-expires`,
-  `publication/crash-in-pointer-phase-recovered-by-deadline`.
-- **Kind.** lifetime.
 
 ### PUB-P6 Pointer keys are overwritten with no ordering between publications
 
@@ -412,24 +283,6 @@ is cited by its last component.
   `registry/attest-needs-a-fresh-index`.
 - **Kind.** correctness.
 
-### PUB-R1 A timestamp version is recorded before commit
-
-- **Requires.** A timestamp version is recorded in the commit transaction or
-  after it.
-- **Code today.** `timestamp_publication_admission` admits publications in
-  `preparing`, `writing_pointers`, or `ready` (`release_publication.rs:47`),
-  although its rustdoc says the publication must be ready. The service
-  records the row before committing, in a separate transaction
-  (`SVC/service/release_publication.rs:412-432`); the staged path batches it
-  with the freeze (`SVC/service/staged_releases.rs:1093-1108`).
-- **Status.** confirmed.
-- **Consequence.** A publication that then fails leaves its timestamp version
-  consumed.
-- **Support.** `timestamp_committed`; counterexample
-  `early_timestamp_burns_version`; vector
-  `release-chain/timestamp-waits-for-commit`.
-- **Kind.** correctness.
-
 ### PUB-H1 Ledger generation and timestamp version are read from the rows
 
 - **Requires.** The ledger generation and the timestamp version are explicit
@@ -467,18 +320,6 @@ is cited by its last component.
   `release-history/channel-forget-above-floor-refused`,
   `release-history/channel-forget-frontier-refused`.
 - **Kind.** lifetime.
-
-## Staged releases
-
-### PUB-S3 A ready stage state is accepted and never written
-
-- **Requires.** Staged releases have no `ready` state.
-- **Code today.** Guards accept `ready` and no code writes it
-  (`DB/staged_releases.rs:861`, `:946`, `:1103`, `:1177`).
-- **Status.** confirmed.
-- **Consequence.** None known; the state is dead.
-- **Support.** `releasing_only_forward`, `can_be_removed`.
-- **Kind.** design change.
 
 ## Mirror imports
 
@@ -554,38 +395,7 @@ is cited by its last component.
   `mirror-import/lost-publish-then-abort-leaves-nothing`.
 - **Kind.** lifetime.
 
-### PUB-X5 A catalogued object must not be admitted for import again
-
-- **Requires.** An object already in the catalogue is not admitted for
-  import again, and a published row's bytes are at the final key.
-- **Code today.** Not examined.
-- **Status.** reported.
-- **Consequence.** A re-admitted, then aborted, import would delete the bytes
-  of a catalogued object.
-- **Support.** `catalogued_has_bytes`; vector
-  `mirror-import/catalogued-object-not-readmitted`.
-- **Kind.** correctness.
-
 ## The registry as one machine
-
-### PUB-J1 A publication is not a write in flight at the authority
-
-- **Requires.** A publication is created only where the authority has an
-  effective writer that is one of its required placements, and it holds a
-  ticket on the authority row from create until it commits or its failure is
-  retired. While a ticket is open no change of writer is accepted.
-- **Code today.** Request, confirm, and remove check only cache tickets
-  (PUB-A2). Whether creating a publication checks the effective writer was
-  not examined.
-- **Status.** confirmed for the promotion statements; reported for create.
-- **Consequence.** The writer of a registry can change under a publication
-  that is uploading or writing pointers to the old writer.
-- **Support.** `one_effective_writer`, `writer_fixed_in_flight`,
-  `writes_land_at_writer`; vectors
-  `registry/create-needs-an-effective-required-writer`,
-  `registry/writer-change-refused-while-publication-in-flight`,
-  `registry/publication-ticket-is-not-closable-by-others`.
-- **Kind.** correctness.
 
 ### PUB-J2 Index blocking is narrowed to writing_pointers, without a dedicated slot-busy flag column
 
@@ -594,12 +404,11 @@ is cited by its last component.
   index may be installed while publications are only preparing.
 - **Code today.** `registry_index_mutation_guard` now blocks only
   `writing_pointers` publications (not `preparing`), and
-  `advance_registry_publication`
-  (`DB/queries/registries/configuration_mutations_registry_publication_class_is_complete.rs:239`)
-  locks the registry row and batches begin/finalize pointer advances
+  `advance_registry_publication` / `advance_registry_publication_fenced`
+  (`DB/queries/registries/configuration_mutations_registry_publication_class_is_complete.rs:244`,
+  `:274`) lock the registry row and batch begin/finalize pointer advances
   atomically. The remaining gap is that there is no dedicated pointer-slot
-  busy column shared between the publication state and index state rows
-  (`PUB-P1`).
+  busy column shared between the publication state and index state rows.
 - **Status.** confirmed.
 - **Consequence.** A `preparing` publication no longer blocks index installs,
   and `writing_pointers` transitions serialize on the registry row.
@@ -614,37 +423,26 @@ is cited by its last component.
   phase of its publication, so a releasing stage's publication holds the
   slot against the current head. A publication bound to a stage opens its
   pointer phase only through the freeze.
-- **Code today.** `advance_registry_publication`
-  (`DB/queries/registries/configuration_mutations_registry_publication_class_is_complete.rs:239`)
-  now blocks unstaged sibling publications from entering `writing_pointers`
-  while a pre-commit `'releasing'` staged release is active, preventing a
-  sibling from overtaking the frozen stage. The remaining gap is that
-  `begin_staged_release_finalization` (`DB/staged_releases.rs`) still leaves
-  the stage's own publication in `'preparing'` rather than taking the
-  pointer slot in the freeze batch itself.
+- **Code today.** `advance_registry_publication` /
+  `advance_registry_publication_fenced`
+  (`DB/queries/registries/configuration_mutations_registry_publication_class_is_complete.rs:244`,
+  `:274`) now block unstaged sibling publications from entering
+  `writing_pointers` while a pre-commit `'releasing'` staged release is
+  active, preventing a sibling from overtaking the frozen stage. The
+  remaining gap is that `begin_staged_release_finalization`
+  (`DB/staged_releases.rs`) still leaves the stage's own publication in
+  `'preparing'` rather than taking the pointer slot in the freeze batch
+  itself.
 - **Status.** confirmed.
 - **Consequence.** Unstaged siblings can no longer commit past a frozen
   releasing stage, though unifying the freeze and pointer-slot acquisition
-  into one transaction awaits `PUB-P1`.
+  into one transaction remains open.
 - **Support.** `frozen_holds_slot`, `frozen_stage_can_release`,
   `frozen_publication_cannot_fail`, `stale_parent_cannot_open`;
   counterexample `frozen_before_slot_strands_stage`; vectors
   `registry/stage-freeze-takes-the-pointer-slot`,
   `registry/stale-sibling-cannot-overtake-frozen-stage`,
   `registry/stage-publication-opens-only-through-freeze`.
-- **Kind.** lifetime.
-
-### PUB-J5 Discarding or pruning a stage unbinds its publication
-
-- **Requires.** A stage's binding ends with the draft: a discarded or pruned
-  stage's publication is an ordinary publication again and is failed at its
-  deadline.
-- **Code today.** Not examined; the code has no publication deadline
-  (PUB-P5).
-- **Status.** reported.
-- **Consequence.** The publication of a discarded stage would stay unfinished.
-- **Support.** `can_retire`; vector
-  `registry/discarded-stage-unbinds-its-publication`.
 - **Kind.** lifetime.
 
 ## Retention and placements
@@ -739,12 +537,15 @@ is cited by its last component.
   head or of a pinned publication. A removed id is never attached again.
 - **Code today.** `delete_surface_placement`
   (`DB/queries/topology/placements_mutations_apply_snapshot_from_placement.rs:1547`)
-  now locks the owning surface row before evaluating
-  `SOLE_LIVE_COPY_DRAIN_GUARD`, removes the `desired_state = 'offline'`
-  bypass, and protects objects of pinned `'retired'` publications. The
-  remaining gap is that placements still have no `attached` / `draining` /
-  `removed` lifecycle state machine, no drain controller, and no placement-ID
-  non-reuse guard.
+  locks the owning surface row before evaluating `SOLE_LIVE_COPY_DRAIN_GUARD`
+  with `MAX_COPY_VERIFICATION_AGE_SECS` sibling freshness (`RUN-17`), removes
+  the `desired_state = 'offline'` bypass, and protects objects of pinned
+  `'retired'` publications, while `PlacementDrainController`
+  (`SVC/placement_scan.rs:1235`, `NATIVE/serve_cmd.rs:764`) replicates
+  draining placements with SHA-256 verification (`RUN-9`). The remaining gap
+  is that placements still have no full `attached` / `draining` / `removed`
+  lifecycle state machine enforcing catch-up before require and no
+  placement-ID non-reuse guard.
 - **Status.** confirmed.
 - **Consequence.** Concurrent deletion of the last two placements and
   offline-bypass destruction of live or pinned-retired copies are closed,
@@ -901,4 +702,64 @@ is cited by its last component.
   storage writes (`run_with_deadline`), and returns permits cleanly on
   failure or future cancellation via `futures_channel::oneshot` handoffs.
 - The Hub serve route compares the watermark with the head for every
-  non-immutable registry path (confirmed; the exception is PUB-P3).
+  non-immutable registry path, including `pull_through` mirrors once
+  `current_publication_id` exists (formerly `PUB-P3`, confirmed:
+  `SVC/service/operations/registries/configuration_mutations.rs:455-468`).
+- Fenced publish-lease pointer transitions and atomic expired-lease takeover
+  (formerly `PUB-P1`, confirmed): `acquire_publish_lease`
+  (`DB/publish_lease.rs:38-135`) atomically fails stale `writing_pointers`
+  publications (sparing `releasing` staged releases), clears pending
+  watermarks, and drops manifest sessions on takeover;
+  `advance_registry_publication_fenced` (`:274`) and
+  `commit_ready_registry_publication_fenced` (`:765`) fence pointer-phase
+  transitions across RPC, hybrid mirror
+  (`NATIVE/mirror/hybrid/publication.rs:161-234`), and seed
+  (`NATIVE/seed/publication.rs:240-299`) paths; and startup refuses
+  `InMemoryLease` in multi-process, hybrid, and shared-SQL modes
+  (`NATIVE/serve_cmd.rs:325`, `:1591`). Pointer restoration on failure
+  remains tracked under `PUB-P2`.
+- Mutual serialization of registry publications and write-authority changes
+  (formerly `PUB-J1`, confirmed): `request_surface_write_promotion`,
+  `confirm_surface_write_authority_fenced`, and
+  `remove_surface_write_authority` (`DB/queries/runtime/coordination_mutations.rs:206-290`,
+  `:1257`, `:1492`) lock the owning `registries` row first and check
+  `NOT EXISTS` over in-flight `registry_publications`, mutually fencing
+  against publication creation and retry under `READ COMMITTED`.
+- Failed write-authority exits (formerly `PUB-A3`, confirmed):
+  `cancel_surface_write_promotion` (`coordination_mutations.rs:316-356`)
+  allows `failed` rows to exit even when the observed writer became
+  ineligible, `request_surface_write_promotion` (`:250-251`) admits new
+  promotions from `failed`, and `retry_surface_write_authority` (`:1455`) is
+  wired into topology placement mutations and plans (`placements_mutations.rs`,
+  `placements_plans.rs`).
+- Atomic retirement of superseded `ready` heads across all commit and
+  fallback paths (formerly `PUB-P4`, confirmed):
+  `set_current_registry_publication` (`:921`) and
+  `commit_ready_registry_publication` / `commit_ready_registry_publication_fenced`
+  (`:735`, `:765`) atomically retire superseded `ready` heads.
+- Abandoned publication recovery and manifest-session cleanup (formerly
+  `PUB-P5` and `PUB-M4`, confirmed): `fail_abandoned_registry_publications` /
+  `fail_abandoned_registry_publications_at` (`:579`, `:599`), wired into
+  `RetentionPruneController` (`SVC/retention_prune.rs:120`), fail abandoned
+  `preparing` and `writing_pointers` publications past their deadlines
+  (sparing `releasing` stages), clear pending watermarks, and delete
+  associated `registry_publication_manifest_sessions` alongside fail, commit,
+  retire, takeover, and draft discard/prune transitions.
+- Post-commit timestamp admission (formerly `PUB-R1`, confirmed):
+  `timestamp_publication_admission` (`DB/release_publication.rs:34-45`,
+  `:109-116`) enforces `COMMITTED_PUBLICATION_PREDICATE` (`ready`, or
+  `retired` with `completed_at IS NOT NULL`), and both direct
+  (`SVC/service/release_publication.rs`) and staged
+  (`SVC/service/staged_releases.rs`) paths commit the publication before
+  recording timestamps.
+- Stage discard/prune publication unbinding and dead `ready` stage cleanup
+  (formerly `PUB-J5` and `PUB-S3`, confirmed): `discard_staged_release`
+  (`DB/staged_releases.rs:1308-1350`) and `prune_abandoned_staged_releases`
+  (`DB/retention_prune.rs:1369`, `:1494`) fail and unbind preparing
+  publications and drop their manifest sessions, and dead `'ready'` stage
+  state branches have been removed from `DB/staged_releases.rs`.
+- Immutable mirror re-admission refusal (formerly `PUB-X5`, confirmed):
+  `admit_mirror_import` (`DB/mirror_imports.rs:409-510`) refuses re-admitting
+  immutable objects already catalogued as `present` on the target placement
+  via both `mirror_immutable_object_is_catalogued` and an atomic SQL
+  `NOT EXISTS` guard (`catalogued_has_bytes`).
