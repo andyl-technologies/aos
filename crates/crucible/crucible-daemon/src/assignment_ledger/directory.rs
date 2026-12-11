@@ -2,9 +2,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crucible_campaign::{AssignmentId, CampaignCodecError, ExactCheckpointId};
+use crucible_engine::{FormalEventSink, FormalSinkSlot};
 
 use crate::owned_advisory_lock::OwnedAdvisoryLock;
 
@@ -44,6 +46,7 @@ pub struct DirectoryAssignmentLedger {
     authority: crate::anchored_fs::AnchoredDirectory,
     pub(super) writer_lock: OwnedAdvisoryLock,
     retention_state: AssignmentRetentionState,
+    formal_sink: FormalSinkSlot,
 }
 
 impl DirectoryAssignmentLedger {
@@ -77,9 +80,22 @@ impl DirectoryAssignmentLedger {
             authority,
             writer_lock,
             retention_state,
+            formal_sink: FormalSinkSlot::none(),
         };
         ledger.verify_authority()?;
         Ok(ledger)
+    }
+
+    /// Attaches an observation-only [`FormalEventSink`] for attempt CAS tracing.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn FormalEventSink>) -> Self {
+        self.formal_sink.set(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the optional observation-only [`FormalEventSink`].
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        self.formal_sink.set(sink);
     }
 
     /// Returns the physical ledger root.
@@ -385,10 +401,12 @@ impl AssignmentLedger for DirectoryAssignmentLedger {
     ) -> Result<AttemptStateCas, Self::Error> {
         self.verify_authority()?;
         if next.is_some_and(|state| !state.validates_for_key(key)) {
+            emit_attempt_cas_event(&self.formal_sink, key, expected, next, false);
             return Err(corrupt("attempt-state-does-not-match-execution-scope"));
         }
         let current = self.load_attempt(key)?;
         if current != expected {
+            emit_attempt_cas_event(&self.formal_sink, key, expected, next, false);
             return Ok(AttemptStateCas::Conflict { current });
         }
         self.advance_retention_state()?;
@@ -400,6 +418,7 @@ impl AssignmentLedger for DirectoryAssignmentLedger {
             None => remove_mutable(&self.authority, &path)?,
         }
         self.verify_authority()?;
+        emit_attempt_cas_event(&self.formal_sink, key, expected, next, true);
         Ok(AttemptStateCas::Advanced)
     }
 

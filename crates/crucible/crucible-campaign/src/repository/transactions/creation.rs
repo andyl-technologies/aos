@@ -29,7 +29,23 @@ impl CampaignRepository {
             mutation_lock: Mutex::new(()),
             validated_heads: Mutex::new(closure::ValidatedHeadsCache::new()),
             beam_projection_cache: Mutex::new(None),
+            fact_observer: None,
         }
+    }
+
+    /// Attaches an observation-only callback notified after each committed campaign fact.
+    ///
+    /// When absent, repository commits incur zero observer overhead and zero
+    /// perturbation. Any panic inside the callback is isolated via `catch_unwind`.
+    #[must_use]
+    pub fn with_fact_observer(mut self, observer: CampaignFactCommitObserver) -> Self {
+        self.fact_observer = Some(observer);
+        self
+    }
+
+    /// Replaces or clears the optional observation-only fact-commit callback.
+    pub fn set_fact_observer(&mut self, observer: Option<CampaignFactCommitObserver>) {
+        self.fact_observer = observer;
     }
 
     /// Returns the immutable backend shared with other process-local owners.

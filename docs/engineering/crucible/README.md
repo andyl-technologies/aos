@@ -75,6 +75,9 @@ Foundations:
 - [Scheduling](scheduling.md): the single authoritative scheduler.
 - [Formal model](formal-model.md): the Lean 4 specification, axiom audit,
   program boundaries, conformance vectors, and `crucible.formal-oracle.v1`.
+- [Formal model conformance](formal-model-conformance.md): complete M0–M6
+  crate-to-Lean-module conformance matrix, accounted counterexample skip table,
+  and spec-vs-code conformance ledger.
 
 QEMU integration and transport:
 

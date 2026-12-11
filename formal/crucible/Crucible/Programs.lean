@@ -78,10 +78,11 @@ structure Program where
 /-- Every model command an implementation must reproduce, named after its file
 under `vectors/`. -/
 def modelCommands : List String :=
-  ["cnp", "control-lifecycle", "devices", "fault-arena", "fault-signal", "guidance",
-   "node-contract", "order-key", "ram-paging", "ram-tracker", "rng-domain",
-   "rr-boundary", "scheduler", "shmem", "spsc-ring", "temporal-graph",
-   "time-grid", "topology", "trace-profile", "triggers", "vm-lifecycle", "workload"]
+  ["authority", "campaign", "cnp", "control", "control-lifecycle", "debug-gateway",
+   "devices", "fault-arena", "fault-signal", "guidance", "node-contract", "order-key",
+   "ram-paging", "ram-tracker", "rng-domain", "rr-boundary", "scheduler", "shmem",
+   "spsc-ring", "store", "temporal-graph", "time-grid", "topology", "trace-profile",
+   "triggers", "vm-lifecycle", "workload"]
 
 /-- The command that prints this table for the Nix tree-completeness check. -/
 def tableCommand : String := "programs"
@@ -100,9 +101,9 @@ def qemuCrucible : Program where
   role := "Patched QEMU TCG emulator executing unmodified guest kernels under " ++
     "instruction-count virtual time with deterministic stop ceilings."
   modules :=
-    ["Crucible.Core.Time", "Crucible.Core.Trace", "Crucible.Vm.Checkpoint",
-     "Crucible.Vm.HotFork", "Crucible.Vm.RrBoundary"]
-  vectors := ["rr-boundary", "time-grid", "trace-profile", "vm-lifecycle"]
+    ["Crucible.Core.Time", "Crucible.Core.Trace", "Crucible.DebugGateway",
+     "Crucible.Vm.Checkpoint", "Crucible.Vm.HotFork", "Crucible.Vm.RrBoundary"]
+  vectors := ["debug-gateway", "rr-boundary", "time-grid", "trace-profile", "vm-lifecycle"]
   denied :=
     [.readHostClockInCore, .mutateCanonicalState, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]
@@ -163,7 +164,7 @@ def crucibleEngine : Program where
   role := "Single authoritative scheduler, scenario reducer, decision-RNG " ++
     "coordinator, fault engine, and whole-world activation barrier."
   modules :=
-    ["Crucible.Core.Digest", "Crucible.Core.Order", "Crucible.Core.Rng",
+    ["Crucible.Campaign", "Crucible.Core.Digest", "Crucible.Core.Order", "Crucible.Core.Rng",
      "Crucible.Core.Time", "Crucible.Core.Trace",
      "Crucible.Device.Block", "Crucible.Device.IoCore", "Crucible.Device.NetLink",
      "Crucible.Device.Ninep",
@@ -181,7 +182,7 @@ def crucibleEngine : Program where
      "Crucible.NodeContract",
      "Crucible.Workload.Env", "Crucible.Workload.Guidance"]
   vectors :=
-    ["devices", "fault-signal", "guidance", "node-contract", "order-key", "rng-domain",
+    ["campaign", "devices", "fault-signal", "guidance", "node-contract", "order-key", "rng-domain",
      "scheduler", "temporal-graph", "time-grid", "topology", "trace-profile",
      "triggers", "workload"]
   denied :=
@@ -193,8 +194,8 @@ def crucibleStore : Program where
   name := "crucible-store"
   role := "Content-addressed store persisting domain-separated scenarios, " ++
     "checkpoints, extents, observations, findings, and campaign facts."
-  modules := ["Crucible.Core.Digest", "Crucible.Core.Rng", "Crucible.Core.Trace", "Crucible.Ram"]
-  vectors := ["ram-tracker", "rng-domain", "trace-profile"]
+  modules := ["Crucible.Core.Digest", "Crucible.Core.Rng", "Crucible.Core.Trace", "Crucible.Ram", "Crucible.Store"]
+  vectors := ["ram-tracker", "rng-domain", "store", "trace-profile"]
   denied :=
     [.linkGplQemu, .readHostClockInCore, .mutateCanonicalState,
      .holdRunAuthority, .exceedPublishedCeiling]
@@ -205,10 +206,13 @@ def crucibleDaemon : Program where
   role := "Control-plane daemon serving the RPC API, owning the single run " ++
     "authority journal, and coordinating host execution sessions."
   modules :=
-    ["Crucible.Core.Trace", "Crucible.NodeContract", "Crucible.Protocol.Cnp",
+    ["Crucible.Authority", "Crucible.Campaign", "Crucible.Control", "Crucible.Core.Trace",
+     "Crucible.DebugGateway", "Crucible.NodeContract", "Crucible.Protocol.Cnp",
      "Crucible.Ram", "Crucible.Vm.Checkpoint", "Crucible.Vm.HotFork",
      "Crucible.Vm.RamPaging"]
-  vectors := ["cnp", "node-contract", "ram-paging", "ram-tracker", "trace-profile", "vm-lifecycle"]
+  vectors :=
+    ["authority", "campaign", "cnp", "control", "debug-gateway", "node-contract",
+     "ram-paging", "ram-tracker", "trace-profile", "vm-lifecycle"]
   denied :=
     [.linkGplQemu, .mutateCanonicalState, .writeCommittedObject, .exceedPublishedCeiling]
 
@@ -218,11 +222,11 @@ def crucibleCli : Program where
   role := "Operator command-line interface issuing control-plane RPCs and " ++
     "rendering read-only observations, traces, and campaign status."
   modules :=
-    ["Crucible.Core.Trace", "Crucible.Workload", "Crucible.Workload.Env",
+    ["Crucible.Control", "Crucible.Core.Trace", "Crucible.Workload", "Crucible.Workload.Env",
      "Crucible.Workload.Guidance", "Crucible.Workload.Main",
      "Crucible.Workload.NetQueue", "Crucible.Workload.SpatialPacing",
      "Crucible.Workload.Spec", "Crucible.Workload.Storage"]
-  vectors := ["guidance", "trace-profile", "workload"]
+  vectors := ["control", "guidance", "trace-profile", "workload"]
   denied :=
     [.linkGplQemu, .mutateCanonicalState, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]

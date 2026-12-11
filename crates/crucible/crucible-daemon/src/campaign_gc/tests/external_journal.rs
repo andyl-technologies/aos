@@ -161,3 +161,93 @@ fn apply_revalidates_every_basis_then_deletes_and_completes() {
     assert_eq!(replay.status(), CampaignGcApplyStatus::AlreadyComplete);
     assert_eq!(replay.candidates(), report.candidates());
 }
+
+#[test]
+fn campaign_gc_journal_formal_sink_emits_tier_transitions_with_zero_perturbation() {
+    use std::sync::Arc;
+
+    use crucible_engine::{
+        FormalEventSink, FormalTraceEvent, TraceChannel, TraceChannelMask, VecFormalEventSink,
+    };
+
+    struct PanickingStorageGcSink;
+    impl FormalEventSink for PanickingStorageGcSink {
+        fn channel_mask(&self) -> TraceChannelMask {
+            TraceChannel::STORAGE_GC.mask()
+        }
+
+        fn record(&self, _event: FormalTraceEvent) {
+            panic!("observer panic must not perturb campaign GC apply");
+        }
+    }
+
+    fn run_apply(sink: Option<Arc<dyn FormalEventSink>>) -> CampaignGcApplyReport {
+        let mut fixture = apply_fixture(2);
+        let temp = tempfile::TempDir::new().expect("temporary journal parent");
+        let (mut journal, _) =
+            DirectoryCampaignGcJournal::create(temp.path().join("journal"), &fixture.prepared)
+                .expect("create apply journal");
+        if let Some(sink) = sink {
+            journal = journal.with_formal_sink("campaign/gc-test", sink);
+        }
+        let physical = CampaignGcRawPhysicalStore::new("apply-primary", fixture.blobs.as_ref())
+            .expect("apply physical store");
+
+        let report = apply_single_host_campaign_gc(
+            &mut journal,
+            CampaignGcApplySources::new(
+                &fixture.repository,
+                fixture.refs.as_ref(),
+                &mut fixture.ledger,
+                None,
+                None,
+            ),
+            fixture.graph,
+            &[physical],
+        )
+        .expect("apply exact plan");
+        assert_eq!(fixture.blobs.object_count().expect("object count"), 0);
+        assert_eq!(journal.phase(), CampaignGcJournalPhase::Complete);
+        report
+    }
+
+    let baseline = run_apply(None);
+
+    let disabled_sink = Arc::new(VecFormalEventSink::new(TraceChannel::BARRIER.mask()));
+    assert_eq!(run_apply(Some(disabled_sink.clone())), baseline);
+    assert!(disabled_sink.is_empty());
+
+    let active_sink = Arc::new(VecFormalEventSink::new(TraceChannel::STORAGE_GC.mask()));
+    assert_eq!(run_apply(Some(active_sink.clone())), baseline);
+
+    assert_eq!(run_apply(Some(Arc::new(PanickingStorageGcSink))), baseline);
+
+    assert_eq!(
+        active_sink.snapshot(),
+        vec![
+            FormalTraceEvent::CampaignGcTierTransition {
+                campaign_id: String::from("campaign/gc-test"),
+                tier: 0,
+                phase: String::from("applying"),
+                swept_objects: 0,
+            },
+            FormalTraceEvent::CampaignGcTierTransition {
+                campaign_id: String::from("campaign/gc-test"),
+                tier: 1,
+                phase: String::from("complete"),
+                swept_objects: 2,
+            },
+        ]
+    );
+
+    let ndjson = active_sink
+        .to_ndjson()
+        .expect("campaign GC trace serializes to NDJSON");
+    for line in ndjson.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).expect("valid JSON");
+        assert_eq!(
+            value.get("kind").and_then(serde_json::Value::as_str),
+            Some("campaign_gc_tier_transition")
+        );
+    }
+}

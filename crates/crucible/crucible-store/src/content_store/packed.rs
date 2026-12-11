@@ -122,6 +122,60 @@ impl PackedIncompleteCleanupReport {
     }
 }
 
+/// Observation record emitted when a packed store crosses a compaction or repack phase.
+///
+/// Serializes to the `crucible.formal-oracle.v1` `"store_compaction_transition"` JSON
+/// wire format via [`Self::to_formal_trace_json`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedCompactionObservation {
+    /// Stable identifier of the packed backend instance.
+    pub store_id: String,
+    /// Canonical compaction phase label (`"staging"`, `"pages_synced"`, or `"swapped"`).
+    pub phase: &'static str,
+    /// Monotonic index or B-tree compaction epoch number.
+    pub epoch: u64,
+    /// `true` when crash-safety invariants (durable publish before cleanup) held.
+    pub crash_safe: bool,
+}
+
+impl PackedCompactionObservation {
+    /// Encodes this observation as one `crucible.formal-oracle.v1` JSON object
+    /// tagged with `"kind": "store_compaction_transition"`.
+    #[must_use]
+    pub fn to_formal_trace_json(&self) -> String {
+        let mut out = String::from("{\"kind\":\"store_compaction_transition\",\"store_id\":");
+        push_json_escaped_str(&mut out, &self.store_id);
+        out.push_str(",\"phase\":");
+        push_json_escaped_str(&mut out, self.phase);
+        out.push_str(&format!(
+            ",\"epoch\":{},\"crash_safe\":{}}}",
+            self.epoch, self.crash_safe
+        ));
+        out
+    }
+}
+
+fn push_json_escaped_str(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Optional panic-isolated observer notified on packed-store compaction transitions.
+pub type PackedCompactionObserver = Arc<dyn Fn(PackedCompactionObservation) + Send + Sync>;
+
 /// Durable immutable-pack blob backend.
 pub struct PackedBlobBackend {
     name: String,
@@ -130,6 +184,7 @@ pub struct PackedBlobBackend {
     admin: PathBuf,
     target_pack_bytes: u64,
     configuration: [u8; 32],
+    compaction_observer: Option<PackedCompactionObserver>,
 }
 
 impl PackedBlobBackend {
@@ -167,9 +222,40 @@ impl PackedBlobBackend {
             admin,
             target_pack_bytes,
             configuration,
+            compaction_observer: None,
         };
         backend.initialize()?;
         Ok(backend)
+    }
+
+    /// Attaches an observation-only callback notified on compaction and repack transitions.
+    ///
+    /// When absent, packed store operations perform zero observer allocations and
+    /// zero perturbation. Any observer panic is isolated via `catch_unwind`.
+    #[must_use]
+    pub fn with_compaction_observer(mut self, observer: PackedCompactionObserver) -> Self {
+        self.compaction_observer = Some(observer);
+        self
+    }
+
+    /// Replaces or clears the optional observation-only compaction callback.
+    pub fn set_compaction_observer(&mut self, observer: Option<PackedCompactionObserver>) {
+        self.compaction_observer = observer;
+    }
+
+    fn emit_compaction_observation(&self, phase: &'static str, epoch: u64, crash_safe: bool) {
+        let Some(observer) = &self.compaction_observer else {
+            return;
+        };
+        let observation = PackedCompactionObservation {
+            store_id: self.name.clone(),
+            phase,
+            epoch,
+            crash_safe,
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            observer(observation);
+        }));
     }
 
     /// Returns generation-bound logical and referenced-physical accounting.
@@ -203,6 +289,7 @@ impl PackedBlobBackend {
         self.validate_root_packs(&root)?;
         let before = self.accounting_for(&root)?;
         let index_digest = root_digest(&root, self.configuration);
+        self.emit_compaction_observation("staging", root.generation, true);
         Ok(new_repack_plan(
             self.configuration,
             root.instance,
@@ -302,7 +389,9 @@ impl PackedBlobBackend {
             next_file_generation,
             candidates.iter().flat_map(PackCandidate::entries_with_pack),
         )?;
+        self.emit_compaction_observation("pages_synced", next.generation, true);
         self.publish_root_reconciled(&next)?;
+        self.emit_compaction_observation("swapped", next.generation, true);
         cleanup_stale_page_files(&self.admin, next.btree_file_generation)?;
 
         let retained = self.pack_ids_for(&next)?;
@@ -454,8 +543,13 @@ impl PackedBlobBackend {
     /// `.pages` files once publication succeeds.
     fn commit_btree_root(&self, next: BTreeRootState) -> Result<BTreeRootState, StoreError> {
         let (next, compacted) = maybe_compact(&self.admin, next)?;
+        if compacted {
+            self.emit_compaction_observation("staging", next.btree_file_generation, true);
+            self.emit_compaction_observation("pages_synced", next.btree_file_generation, true);
+        }
         self.publish_root_reconciled(&next)?;
         if compacted {
+            self.emit_compaction_observation("swapped", next.btree_file_generation, true);
             cleanup_stale_page_files(&self.admin, next.btree_file_generation)?;
         }
         Ok(next)

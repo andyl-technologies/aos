@@ -59,8 +59,9 @@ pub(crate) enum DebugRelayAccess {
     ReadOnly,
 }
 
+/// Incremental strict allowlist filter enforcing read-only GDB RSP traffic.
 #[derive(Default)]
-struct ReadOnlyGdbFilter {
+pub struct ReadOnlyGdbFilter {
     pending: Vec<u8>,
 }
 
@@ -370,7 +371,22 @@ impl DebugRelayRegistry {
 }
 
 impl ReadOnlyGdbFilter {
-    fn accept(&mut self, bytes: &[u8]) -> Result<Vec<u8>, DebugRelayError> {
+    /// Creates an empty read-only GDB RSP packet filter.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Validates incoming RSP bytes against the strict read-only allowlist and
+    /// returns the complete packets safe to forward to QEMU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DebugRelayError::InvalidReadOnlyPacket`] for malformed framing,
+    /// invalid checksums, or oversized buffers, and
+    /// [`DebugRelayError::ReadOnlyCommand`] for any mutating or non-allowlisted
+    /// GDB command.
+    pub fn accept(&mut self, bytes: &[u8]) -> Result<Vec<u8>, DebugRelayError> {
         let pending_length = self
             .pending
             .len()
@@ -476,7 +492,10 @@ fn decode_packet_payload(encoded: &[u8]) -> Result<Vec<u8>, DebugRelayError> {
     Ok(decoded)
 }
 
-fn read_only_gdb_command(payload: &[u8]) -> bool {
+/// Returns whether a decoded GDB RSP packet payload is permitted on a read-only
+/// canonical debug session.
+#[must_use]
+pub fn read_only_gdb_command(payload: &[u8]) -> bool {
     match payload.first().copied() {
         None | Some(b'?') | Some(b'g') | Some(b'p') | Some(b'm') | Some(b'x') | Some(b'H')
         | Some(b'T') => true,

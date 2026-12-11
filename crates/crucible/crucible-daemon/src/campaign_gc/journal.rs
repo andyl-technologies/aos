@@ -22,9 +22,11 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crucible_campaign::CampaignHash;
+use crucible_engine::{FormalEventSink, FormalSinkSlot, FormalTraceEvent, TraceChannel};
 use thiserror::Error;
 
 use crate::owned_advisory_lock::OwnedAdvisoryLock;
@@ -59,6 +61,17 @@ pub enum CampaignGcJournalPhase {
 }
 
 impl CampaignGcJournalPhase {
+    /// Returns the canonical `snake_case` formal-trace label for this phase.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Applying => "applying",
+            Self::Complete => "complete",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
     const fn tag(self) -> u8 {
         match self {
             Self::Planned => 1,
@@ -77,6 +90,29 @@ impl CampaignGcJournalPhase {
             _ => Err(CampaignGcJournalError::InvalidState),
         }
     }
+}
+
+/// Emits one [`FormalTraceEvent::CampaignGcTierTransition`] event when
+/// `formal_sink` enables [`TraceChannel::STORAGE_GC`].
+///
+/// This helper is strictly observation-only: when no sink is attached or
+/// `STORAGE_GC` is disabled, it performs zero allocations, and any observer
+/// panic is isolated by [`FormalSinkSlot`].
+pub fn emit_campaign_gc_tier_transition(
+    formal_sink: &FormalSinkSlot,
+    campaign_id: &str,
+    tier: u8,
+    phase: CampaignGcJournalPhase,
+    swept_objects: u64,
+) {
+    formal_sink.emit(TraceChannel::STORAGE_GC, || {
+        FormalTraceEvent::CampaignGcTierTransition {
+            campaign_id: campaign_id.to_owned(),
+            tier,
+            phase: phase.as_str().to_owned(),
+            swept_objects,
+        }
+    });
 }
 
 /// Outcome of idempotently creating one external journal directory.
@@ -105,6 +141,8 @@ pub struct DirectoryCampaignGcJournal {
     roots: CampaignGcRootManifest,
     candidates: CampaignGcCandidateManifest,
     phase: CampaignGcJournalPhase,
+    formal_sink: FormalSinkSlot,
+    formal_campaign_id: Option<String>,
 }
 
 impl DirectoryCampaignGcJournal {
@@ -136,6 +174,8 @@ impl DirectoryCampaignGcJournal {
                     roots: prepared.roots().clone(),
                     candidates: prepared.candidates().clone(),
                     phase: CampaignGcJournalPhase::Planned,
+                    formal_sink: FormalSinkSlot::none(),
+                    formal_campaign_id: None,
                 };
                 Ok((journal, CampaignGcJournalCreateDisposition::Created))
             }
@@ -200,7 +240,31 @@ impl DirectoryCampaignGcJournal {
             roots,
             candidates,
             phase,
+            formal_sink: FormalSinkSlot::none(),
+            formal_campaign_id: None,
         })
+    }
+
+    /// Attaches an observation-only [`FormalEventSink`] for GC tier-transition tracing.
+    #[must_use]
+    pub fn with_formal_sink(
+        mut self,
+        campaign_id: impl Into<String>,
+        sink: Arc<dyn FormalEventSink>,
+    ) -> Self {
+        self.formal_campaign_id = Some(campaign_id.into());
+        self.formal_sink.set(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the optional observation-only [`FormalEventSink`].
+    pub fn set_formal_sink(
+        &mut self,
+        campaign_id: Option<String>,
+        sink: Option<Arc<dyn FormalEventSink>>,
+    ) {
+        self.formal_campaign_id = campaign_id;
+        self.formal_sink.set(sink);
     }
 
     /// Returns the exact journal directory.
@@ -305,6 +369,34 @@ impl DirectoryCampaignGcJournal {
         let plan = self.plan.id()?;
         replace_state(&self.root, plan, phase)?;
         self.phase = phase;
+        if self.formal_sink.is_enabled(TraceChannel::STORAGE_GC) {
+            let (tier, swept_objects) = match phase {
+                CampaignGcJournalPhase::Planned
+                | CampaignGcJournalPhase::Applying
+                | CampaignGcJournalPhase::Cancelled => (0, 0),
+                CampaignGcJournalPhase::Complete => {
+                    let tier = if self.candidates.reachable_cache_candidates() > 0 {
+                        2
+                    } else if self.candidates.unreachable_candidates() > 0 {
+                        1
+                    } else {
+                        0
+                    };
+                    (tier, self.plan.candidates().candidates())
+                }
+            };
+            let campaign_id = self
+                .formal_campaign_id
+                .clone()
+                .unwrap_or_else(|| plan.to_hex());
+            emit_campaign_gc_tier_transition(
+                &self.formal_sink,
+                &campaign_id,
+                tier,
+                phase,
+                swept_objects,
+            );
+        }
         Ok(())
     }
 }

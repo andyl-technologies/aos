@@ -70,8 +70,9 @@ pub use namespace::{
     StoreNamespaceOperation,
 };
 pub use packed::{
-    PackedBlobBackend, PackedIncompleteCleanupReport, PackedRepackPlan, PackedRepackPlanId,
-    PackedRepackReport, PackedStorageAccounting,
+    PackedBlobBackend, PackedCompactionObservation, PackedCompactionObserver,
+    PackedIncompleteCleanupReport, PackedRepackPlan, PackedRepackPlanId, PackedRepackReport,
+    PackedStorageAccounting,
 };
 pub use physical_quota::{
     StoreGraphPhysicalQuotaBinders, StorePhysicalQuotaBinder, StorePhysicalQuotaGuard,

@@ -48,6 +48,7 @@ pub use model::{
     AssignmentPublish, AssignmentRecord, AttemptExecutionKey, AttemptExecutionOrigin,
     AttemptRuntimeState, AttemptStateCas, CheckpointPromotionExecutionBasis,
     CompletedFindingCandidate, ExactCheckpointResumeBasis, PausedCheckpointPhase,
+    emit_attempt_cas_event,
 };
 use record_codec::*;
 

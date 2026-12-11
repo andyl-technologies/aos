@@ -18,17 +18,22 @@ use crate::SessionRef;
 const DEBUG_HOLDER_TOMBSTONE_LIMIT: usize = 128;
 
 /// Client-generated idempotency key for one controller acquisition lifetime.
-pub(crate) type DebugControllerHolderId = Uuid;
+pub type DebugControllerHolderId = Uuid;
 
+/// Outcome of releasing one holder on a session's exclusive controller lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DebugHolderRelease {
+pub enum DebugHolderRelease {
+    /// Other holders for the same principal still retain the lease.
     Retained,
+    /// This was the final holder; the controller lease is now free.
     Final,
+    /// The holder was already released in an earlier idempotent request.
     AlreadyReleased,
 }
 
+/// Multi-holder tracker enforcing single-client lease exclusivity per session.
 #[derive(Default)]
-pub(crate) struct DebugControllerHolderRegistry {
+pub struct DebugControllerHolderRegistry {
     sessions: BTreeMap<SessionRef, DebugControllerHolders>,
     released: VecDeque<ReleasedDebugControllerHolder>,
 }
@@ -45,11 +50,19 @@ struct ReleasedDebugControllerHolder {
 }
 
 impl DebugControllerHolderRegistry {
-    pub(crate) fn has_active_session(&self, session: SessionRef) -> bool {
+    /// Returns whether `session` currently has an active controller lease.
+    #[must_use]
+    pub fn has_active_session(&self, session: SessionRef) -> bool {
         self.sessions.contains_key(&session)
     }
 
-    pub(crate) fn authorize(
+    /// Authorizes `holder` against the currently active `lease` for `session`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DebugHolderError::UnknownHolder`] or
+    /// [`DebugHolderError::StaleOrForeignLease`] when authorization fails.
+    pub fn authorize(
         &self,
         session: SessionRef,
         lease: &DebugControllerLease,
@@ -68,7 +81,15 @@ impl DebugControllerHolderRegistry {
         Ok(())
     }
 
-    pub(crate) fn register(
+    /// Registers `holder` under `lease` for `session`, enforcing single-lease
+    /// exclusivity and rejecting previously released holder IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DebugHolderError::ReleasedHolder`] when `holder` was already
+    /// released, or [`DebugHolderError::StaleOrForeignLease`] when a different
+    /// lease currently owns `session`.
+    pub fn register(
         &mut self,
         session: SessionRef,
         lease: DebugControllerLease,
@@ -109,7 +130,14 @@ impl DebugControllerHolderRegistry {
         Ok(())
     }
 
-    pub(crate) fn release(
+    /// Releases `holder` from `lease` for `session`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DebugHolderError::UnknownHolder`] or
+    /// [`DebugHolderError::StaleOrForeignLease`] when `holder` or `lease` is
+    /// not active on `session`.
+    pub fn release(
         &mut self,
         session: SessionRef,
         lease: &DebugControllerLease,
@@ -163,12 +191,16 @@ impl DebugControllerHolderRegistry {
     }
 }
 
+/// Errors returned by [`DebugControllerHolderRegistry`].
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
-pub(crate) enum DebugHolderError {
+pub enum DebugHolderError {
+    /// The presented lease does not match the active controller lease.
     #[error("debug controller holder used a stale or foreign lease")]
     StaleOrForeignLease,
+    /// The holder identity is not registered on this session.
     #[error("debug controller holder identity is unknown")]
     UnknownHolder,
+    /// The holder identity was already released and cannot be reused.
     #[error("debug controller holder identity was already released")]
     ReleasedHolder,
 }

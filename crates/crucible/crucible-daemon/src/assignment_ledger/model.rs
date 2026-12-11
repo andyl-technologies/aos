@@ -773,6 +773,57 @@ impl AttemptRuntimeState {
         }
         promotion_basis.is_none_or(|basis| basis.start_mode().execution_scope() == key.scope())
     }
+
+    /// Returns the canonical `snake_case` formal-trace label for this attempt state.
+    #[must_use]
+    pub const fn formal_state_label(self) -> &'static str {
+        match self {
+            Self::Running { .. } => "running",
+            Self::CheckpointRequested { .. } => "checkpoint_requested",
+            Self::CheckpointPublishing { .. } => "checkpoint_publishing",
+            Self::Paused {
+                phase: PausedCheckpointPhase::Raw,
+                ..
+            } => "paused_raw",
+            Self::Paused {
+                phase: PausedCheckpointPhase::Promoted,
+                ..
+            } => "paused_promoted",
+            Self::CheckpointPromoting { .. } => "checkpoint_promoting",
+            Self::Publishing { .. } => "publishing",
+            Self::Completed { .. } => "completed",
+            Self::Canceled { .. } => "canceled",
+            Self::TerminalFailure { .. } => "terminal_failure",
+        }
+    }
+}
+
+/// Emits one [`crucible_engine::FormalTraceEvent::AuthorityAttemptCas`] event
+/// when `formal_sink` enables [`crucible_engine::TraceChannel::LIFECYCLE`].
+///
+/// This helper is strictly observation-only: when no sink is attached or the
+/// `LIFECYCLE` channel is disabled, it performs zero allocations, and any
+/// panic inside the sink is isolated by [`crucible_engine::FormalSinkSlot`].
+pub fn emit_attempt_cas_event(
+    formal_sink: &crucible_engine::FormalSinkSlot,
+    key: AttemptExecutionKey,
+    expected: Option<AttemptRuntimeState>,
+    next: Option<AttemptRuntimeState>,
+    accepted: bool,
+) {
+    formal_sink.emit(crucible_engine::TraceChannel::LIFECYCLE, || {
+        crucible_engine::FormalTraceEvent::AuthorityAttemptCas {
+            run_id: key.lineage().to_text(),
+            attempt_id: key.attempt().to_text(),
+            expected_state: expected
+                .map_or("absent", AttemptRuntimeState::formal_state_label)
+                .to_owned(),
+            next_state: next
+                .map_or("absent", AttemptRuntimeState::formal_state_label)
+                .to_owned(),
+            accepted,
+        }
+    });
 }
 
 /// Result of conditionally publishing one immutable assignment record.

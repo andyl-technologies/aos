@@ -1,9 +1,11 @@
 //! In-memory assignment ledger implementation for component tests and fake executors.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crucible_campaign::{AssignmentId, CampaignHash, ExactCheckpointId};
+use crucible_engine::{FormalEventSink, FormalSinkSlot};
 
 use super::*;
 
@@ -12,6 +14,7 @@ pub struct MemoryAssignmentLedger {
     assignments: BTreeMap<AssignmentId, AssignmentRecord>,
     attempts: BTreeMap<AttemptExecutionKey, AttemptRuntimeState>,
     retention_generation: AssignmentRetentionGeneration,
+    formal_sink: FormalSinkSlot,
 }
 
 impl Default for MemoryAssignmentLedger {
@@ -26,7 +29,22 @@ impl Default for MemoryAssignmentLedger {
             assignments: BTreeMap::new(),
             attempts: BTreeMap::new(),
             retention_generation: AssignmentRetentionGeneration::from_bytes(generation),
+            formal_sink: FormalSinkSlot::none(),
         }
+    }
+}
+
+impl MemoryAssignmentLedger {
+    /// Attaches an observation-only [`FormalEventSink`] for attempt CAS tracing.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn FormalEventSink>) -> Self {
+        self.formal_sink.set(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the optional observation-only [`FormalEventSink`].
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        self.formal_sink.set(sink);
     }
 }
 
@@ -71,9 +89,11 @@ impl AssignmentLedger for MemoryAssignmentLedger {
     ) -> Result<AttemptStateCas, Self::Error> {
         let current = self.attempts.get(&key).copied();
         if next.is_some_and(|state| !state.validates_for_key(key)) {
+            emit_attempt_cas_event(&self.formal_sink, key, expected, next, false);
             return Ok(AttemptStateCas::Conflict { current });
         }
         if current != expected {
+            emit_attempt_cas_event(&self.formal_sink, key, expected, next, false);
             return Ok(AttemptStateCas::Conflict { current });
         }
         self.retention_generation = AssignmentRetentionGeneration::from_bytes(
@@ -91,6 +111,7 @@ impl AssignmentLedger for MemoryAssignmentLedger {
                 self.attempts.remove(&key);
             }
         }
+        emit_attempt_cas_event(&self.formal_sink, key, expected, next, true);
         Ok(AttemptStateCas::Advanced)
     }
 
