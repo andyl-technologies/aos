@@ -9,9 +9,11 @@
   hostPlatform,
   ...
 }: let
-  src = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  src = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/binutils/binutils-2.15.tar.bz2";
-    sha256 = "1igaw1vps1j0l8zmm4npazjwj287kwxd1rqbbgy39nsrxg9njp5d";
+    hash = "sha256-e5ne66eeNityTbkj1bev1GpNOOkiraQFTq6ZuA3JqpM=";
   };
 in
   builtins.derivation {
@@ -22,7 +24,7 @@ in
       "-c"
       ''
         set -eu
-        export PATH="${prev.coreutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin"
+        export PATH="${prev.coreutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.bzip2}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin"
         export CONFIG_SHELL="${prev.bash}/bin/bash"
 
         # Dummy lex/flex for configure checks
@@ -35,7 +37,10 @@ in
         # Copy source to writable dir — libiberty/regex.c declares
         # 'char *malloc()' (K&R style) which conflicts with glibc 2.3.4's
         # 'void *malloc(size_t)' from stdlib.h. Remove the K&R declarations.
-        cp -r ${src} "$TMPDIR/src"
+        ${unpack {
+          src = src;
+          dest = "$TMPDIR/src";
+        }}
         chmod -R u+w "$TMPDIR/src"
 
         # Pin source helpers that configure or make can execute directly.

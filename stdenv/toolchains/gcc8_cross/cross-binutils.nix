@@ -9,9 +9,11 @@
   hostPlatform,
   ...
 }: let
-  src = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  src = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/binutils/binutils-2.30.tar.xz";
-    sha256 = "11x6da64y0i165nxhyyb6m89ig5n00hnvj6k6pf8wbz5xicrmiig";
+    hash = "sha256-bka4rq4vcno28L2VBeQFdopyIY8XlvDQl1fUUgmHGuY=";
   };
 in
   builtins.derivation {
@@ -23,11 +25,14 @@ in
       ''
         set -eu
         export AUTOCONF=true AUTOHEADER=true ACLOCAL=true AUTOMAKE=true MAKEINFO=true
-        export PATH="${prev.coreutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin:${prev.m4}/bin:${prev.flex}/bin:${prev.bison}/bin:${prev.texinfo}/bin"
+        export PATH="${prev.coreutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.xz}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin:${prev.m4}/bin:${prev.flex}/bin:${prev.bison}/bin:${prev.texinfo}/bin"
         export CONFIG_SHELL="${prev.bash}/bin/bash"
 
         cd "$TMPDIR"
-        cp -r ${src} "$TMPDIR/src"
+        ${unpack {
+          src = src;
+          dest = "$TMPDIR/src";
+        }}
         chmod -R u+w "$TMPDIR/src"
 
         # Pin source helpers that configure or make can execute directly.

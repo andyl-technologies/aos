@@ -11,9 +11,11 @@
   buildPlatform,
   hostPlatform,
 }: let
-  src = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  src = fetchSrc {
     url = "https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz";
-    sha256 = "1a0pl9gq1iny210b0vkrf4lp0hjcks3cmf19hfvi44fgjcjviy2j";
+    hash = "sha256-q1oDF27hBtPw+pDjgdpHjdrkBZGBU8yiSOaCzQxKImk=";
   };
 in
   builtins.derivation {
@@ -27,7 +29,10 @@ in
         export PATH="${prev.coreutils}/bin:${gcc}/bin:${binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.bash}/bin:${prev.patch}/bin"
 
         cd "$TMPDIR"
-        mkdir bzip2-1.0.8 && (cd ${src} && ${prev.tar}/bin/tar cf - .) | (cd bzip2-1.0.8 && ${prev.tar}/bin/tar xf -)
+        ${unpack {
+          src = src;
+          dest = "bzip2-1.0.8";
+        }}
         cd bzip2-1.0.8
         chmod -R u+w .
 

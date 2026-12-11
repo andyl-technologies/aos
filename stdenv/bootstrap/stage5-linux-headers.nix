@@ -15,15 +15,19 @@
   bash, # bash 2.05b (stage 4)
   coreutils, # coreutils-tcc (stage 4)
   gnumake, # GNU Make 3.79.1 from TCC
+  posix-tools,
+  tar,
   buildPlatform,
   ...
 }: let
   system = buildPlatform.system;
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.linuxHeaders.url;
-    sha256 = sources.linuxHeaders.sha256;
+  lib = import ./lib.nix;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.linuxHeaders) url hash;
   };
 in
   builtins.derivation {
@@ -45,7 +49,12 @@ in
           )
         }"
 
-        SRC=${src}
+        ${lib.unpackTarball {
+          inherit posix-tools tar src;
+          topDir = "linux-${sources.linuxHeaders.version}";
+          format = "xz";
+        }}
+        SRC=$TMPDIR/src
 
         # Create output directories
         mkdir $out

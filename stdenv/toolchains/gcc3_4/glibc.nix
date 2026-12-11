@@ -11,14 +11,16 @@
   this,
   ...
 }: let
-  src = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  src = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/glibc/glibc-2.3.4.tar.bz2";
-    sha256 = "13cg3l7szdf0ardqi13gxgg2z9v5yvzv7xpizrg9mcrk125vjx5y";
+    hash = "sha256-u/hqgZMsFNO7nMOEICRj4xlxsBAeBoMBN1NL1Hgqcys=";
   };
 
-  linuxpthreads = builtins.fetchTarball {
+  linuxpthreads = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/glibc/glibc-linuxthreads-2.3.4.tar.bz2";
-    sha256 = "1zlv8zql09fyicf9lh27z73f9afyr3mismhkngnybgqvcfgp7zgj";
+    hash = "sha256-HDEsnJ8z1c32YirzkOVpjpL5UOQRt3lQJKqwieAkmng=";
   };
 in
   builtins.derivation {
@@ -29,16 +31,18 @@ in
       "-c"
       ''
         set -eu
-        export PATH="${prev.coreutils}/bin:${this.gcc}/bin:${this.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin"
+        export PATH="${prev.coreutils}/bin:${this.gcc}/bin:${this.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.bzip2}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin"
         export CONFIG_SHELL="${prev.bash}/bin/bash"
 
         # Copy source to writable location and add linuxthreads
-        cp -r --preserve=timestamps ${src} "$TMPDIR/glibc-2.3.4"
+        ${unpack {
+          src = src;
+          dest = "$TMPDIR/glibc-2.3.4";
+        }}
         chmod -R u+w "$TMPDIR/glibc-2.3.4"
 
         # glibc 2.3.4 needs linuxthreads extracted into the source tree
-        cp -r ${linuxpthreads}/linuxthreads "$TMPDIR/glibc-2.3.4/" 2>/dev/null || true
-        cp -r ${linuxpthreads}/linuxthreads_db "$TMPDIR/glibc-2.3.4/" 2>/dev/null || true
+        bzip2 -dc ${linuxpthreads} | (cd "$TMPDIR/glibc-2.3.4" && tar xf -)
 
         # Include linuxthreads helpers in the source interpreter pass.
         chmod -R u+w "$TMPDIR/glibc-2.3.4"

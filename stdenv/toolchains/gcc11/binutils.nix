@@ -13,13 +13,15 @@
     else prev.perl
   ),
 }: let
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
   scriptFilter = import ../lib/source-script-filter.nix {
     filter = sourceScriptFilter;
   };
 
-  src = builtins.fetchTarball {
+  src = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/binutils/binutils-2.35.tar.xz";
-    sha256 = "0jk31l6w6bd2x067hcqa8zjvx202f85kk5khkidy6pig0p3yx8a8";
+    hash = "sha256-GxFln7SeIOGNtGDURIXwlELIxW1d8WXelGHrCcgwL4U=";
   };
 in
   builtins.derivation {
@@ -31,11 +33,14 @@ in
       ''
         set -eu
         export AUTOCONF=true AUTOHEADER=true ACLOCAL=true AUTOMAKE=true MAKEINFO=true
-        export PATH="${prev.coreutils}/bin:${gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.bash}/bin:${prev.patch}/bin:${prev.m4}/bin:${prev.flex}/bin:${prev.bison}/bin:${prev.autoconf}/bin:${prev.automake}/bin:${prev.texinfo}/bin:${prev.help2man}/bin"
+        export PATH="${prev.coreutils}/bin:${gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.xz}/bin:${prev.diffutils}/bin:${prev.bash}/bin:${prev.patch}/bin:${prev.m4}/bin:${prev.flex}/bin:${prev.bison}/bin:${prev.autoconf}/bin:${prev.automake}/bin:${prev.texinfo}/bin:${prev.help2man}/bin"
         export CONFIG_SHELL="${prev.bash}/bin/bash"
 
         cd "$TMPDIR"
-        mkdir binutils-2.35 && (cd ${src} && ${prev.tar}/bin/tar cf - .) | (cd binutils-2.35 && ${prev.tar}/bin/tar xf -)
+        ${unpack {
+          src = src;
+          dest = "binutils-2.35";
+        }}
         cd binutils-2.35
         chmod -R u+w .
 

@@ -94,6 +94,7 @@
           sed
           tar
           gzip
+          bzip2
           diffutils
           patch
           bash

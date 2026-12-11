@@ -9,9 +9,11 @@
   hostPlatform,
   ...
 }: let
-  src = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  src = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/binutils/binutils-2.25.tar.bz2";
-    sha256 = "sha256:12axyrxx1f74zd338l40s6033vjxm3ifx94lx2sxg4mbksq9xrca";
+    hash = "sha256-It78Zc+j7yozlfqup11jMcbmLqXfrP7T4uwXsIyIKSM=";
   };
 in
   builtins.derivation {
@@ -27,8 +29,10 @@ in
         export CONFIG_SHELL="${prev.bash}/bin/bash"
 
         cd "$TMPDIR"
-        mkdir -p "$TMPDIR/src"
-        (cd ${src} && tar cf - .) | (cd "$TMPDIR/src" && tar xf -)
+        ${unpack {
+          src = src;
+          dest = "$TMPDIR/src";
+        }}
         chmod -R u+w "$TMPDIR/src"
 
         # Pin source helpers that configure or make can execute directly.

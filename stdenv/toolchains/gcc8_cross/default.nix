@@ -82,6 +82,8 @@
         prev.sed
         prev.tar
         prev.gzip
+        prev.bzip2
+        prev.xz
         prev.diffutils
         prev.patch
         prev.bash
@@ -147,6 +149,8 @@
       diffutils = prev.diffutils;
       tar = prev.tar;
       gzip = prev.gzip;
+      bzip2 = prev.bzip2;
+      xz = prev.xz;
       patch = prev.patch;
       isCross = true;
       canExecHost = false;
@@ -226,6 +230,8 @@ in
         help2man
         gperf
         python3
+        xz
+        bzip2
         ;
     };
   }

@@ -30,6 +30,8 @@
   gnumake, # GNU Make (TCC-compiled, stage 4)
   gawk, # GNU awk (TCC-compiled, stage 4)
   diffutils, # diff/cmp (TCC-compiled, stage 4)
+  posix-tools,
+  tar,
   buildPlatform,
   ...
 }: let
@@ -37,14 +39,11 @@
 
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.glibc.url;
-    sha256 = sources.glibc.sha256;
-  };
+  lib = import ./lib.nix;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
 
-  glibc-linuxthreads-src = builtins.fetchTarball {
-    url = sources.glibc.linuxthreads.url;
-    sha256 = sources.glibc.linuxthreads.sha256;
+  src = fetchSrc {
+    inherit (sources.glibc) url hash;
   };
 
   # Each generated syscall input belongs to one make target; a shared
@@ -82,8 +81,10 @@ in
         export MAKE="${gnumake}/bin/make"
 
         # ── Copy source to writable directory ─────────────────────────────
-        cp -r ${src} $TMPDIR/src
-        chmod -R u+w $TMPDIR/src
+        ${lib.unpackTarball {
+          inherit posix-tools tar src;
+          topDir = "glibc-${sources.glibc.version}";
+        }}
 
         SRC=$TMPDIR/src
 

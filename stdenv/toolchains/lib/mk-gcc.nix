@@ -23,21 +23,32 @@
   bootstrap = spec.bootstrap or false;
   runtimeBinutils = spec.runtimeBinutils or prev.binutils;
 
-  basePathDeps = [
-    prev.coreutils
-    prev.gcc
-    prev.binutils
-    prev.gnumake
-    prev.sed
-    prev.grep
-    prev.gawk
-    prev.findutils
-    prev.tar
-    prev.gzip
-    prev.diffutils
-    prev.bash
-    prev.patch
-  ];
+  basePathDeps =
+    [
+      prev.coreutils
+      prev.gcc
+      prev.binutils
+      prev.gnumake
+      prev.sed
+      prev.grep
+      prev.gawk
+      prev.findutils
+      prev.tar
+      prev.gzip
+      prev.diffutils
+      prev.bash
+      prev.patch
+    ]
+    ++ (
+      if prev ? bzip2
+      then [prev.bzip2]
+      else []
+    )
+    ++ (
+      if prev ? xz
+      then [prev.xz]
+      else []
+    );
   pathDeps = spec.pathDeps or (basePathDeps ++ (spec.extraPathDeps or []));
   path = concat ":" (map (dep: "${dep}/bin") pathDeps);
 
@@ -45,14 +56,14 @@
 
   inTreeDeps = spec.inTreeDeps or [];
   unpackInTreeDeps = concat "\n" (map (dep: ''
-      mkdir ${dep.name} && (cd ${dep.src} && ${prev.tar}/bin/tar cf - .) | (cd ${dep.name} && ${prev.tar}/bin/tar xf -)
+      aos_unpack_archive ${dep.src} ${dep.name}
       chmod -R u+w ${dep.name}
     '')
     inTreeDeps);
   unpackCommands =
     spec.unpackCommands
     or ''
-      mkdir ${sourceDir} && (cd ${spec.src} && ${prev.tar}/bin/tar cf - .) | (cd ${sourceDir} && ${prev.tar}/bin/tar xf -)
+      aos_unpack_archive ${spec.src} ${sourceDir}
     '';
 
   sourceScriptFilter = spec.sourceScriptFilter or null;
@@ -142,6 +153,21 @@ in
         export PATH="${path}"
         export CONFIG_SHELL="${prev.bash}/bin/bash"
         export SHELL="$CONFIG_SHELL"
+
+        aos_unpack_archive() {
+          _archive="$1"
+          _dest="$2"
+          rm -rf "$TMPDIR/.aos-unpack"
+          mkdir -p "$TMPDIR/.aos-unpack"
+          case "$_archive" in
+            *.tar.gz|*.tgz)   gzip -dc "$_archive" | (cd "$TMPDIR/.aos-unpack" && ${prev.tar}/bin/tar xf -) ;;
+            *.tar.bz2|*.tbz2) bzip2 -dc "$_archive" | (cd "$TMPDIR/.aos-unpack" && ${prev.tar}/bin/tar xf -) ;;
+            *.tar.xz|*.txz)   xz -dc "$_archive" | (cd "$TMPDIR/.aos-unpack" && ${prev.tar}/bin/tar xf -) ;;
+            *) echo "Unsupported archive format: $_archive" >&2; exit 1 ;;
+          esac
+          mv "$TMPDIR/.aos-unpack"/* "$_dest"
+          rmdir "$TMPDIR/.aos-unpack"
+        }
 
         cd "$TMPDIR"
         ${spec.preUnpack or ""}

@@ -12,24 +12,26 @@
   hostPlatform,
   ...
 }: let
-  gccSrc = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  gccSrc = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/gcc/gcc-8.5.0/gcc-8.5.0.tar.xz";
-    sha256 = "1d4xjxwvxd4zi4hy7z2fqbd8mfddj32x4w5cqw163lz0q1yf1ak4";
+    hash = "sha256-0wiEGlEbuDCmEAOXsAQtskzhH2Qtq26m7kSELlMl7VA=";
   };
 
-  gmpSrc = builtins.fetchTarball {
+  gmpSrc = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/gmp/gmp-6.3.0.tar.xz";
-    sha256 = "1kc3dy4jxand0y118yb9715g9xy1fnzqgkwxy02vd57y2fhg2pcw";
+    hash = "sha256-o8K4AgG4nmhhb0rTC8Zq7kknw85Q4zkpyoGdXENTiJg=";
   };
 
-  mpfrSrc = builtins.fetchTarball {
+  mpfrSrc = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/mpfr/mpfr-4.2.1.tar.xz";
-    sha256 = "1irpgc9aqyhgkwqk7cvib1dgr5v5hf4m0vaaknssyfpkjmab9ydq";
+    hash = "sha256-J3gHNTpnJpeJlpRa8T5Sgp46vXqaW3+yeTiU4Y8fy7I=";
   };
 
-  mpcSrc = builtins.fetchTarball {
+  mpcSrc = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/mpc/mpc-1.3.1.tar.gz";
-    sha256 = "1b6layaybj039fajx8dpy2zvcfy7s02y3y4lficz16vac0fsd0jk";
+    hash = "sha256-q2QkkvXPiCt0qgy3MM1BCoHtzb7IlRg86TDnBsHHWbg=";
   };
 in
   builtins.derivation {
@@ -41,18 +43,30 @@ in
       ''
         set -eu
         export AUTOCONF=true AUTOHEADER=true ACLOCAL=true AUTOMAKE=true MAKEINFO=true
-        export PATH="${prev.coreutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${crossBinutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin:${prev.m4}/bin:${prev.flex}/bin:${prev.bison}/bin:${prev.texinfo}/bin"
+        export PATH="${prev.coreutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${crossBinutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.xz}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin:${prev.m4}/bin:${prev.flex}/bin:${prev.bison}/bin:${prev.texinfo}/bin"
         export CONFIG_SHELL="${prev.bash}/bin/bash"
 
-        cp -r ${gccSrc} "$TMPDIR/gcc-8.5.0"
+        ${unpack {
+          src = gccSrc;
+          dest = "$TMPDIR/gcc-8.5.0";
+        }}
         chmod -R u+w "$TMPDIR/gcc-8.5.0"
 
         # In-tree GMP, MPFR, MPC
-        cp -r ${gmpSrc} "$TMPDIR/gcc-8.5.0/gmp"
+        ${unpack {
+          src = gmpSrc;
+          dest = "$TMPDIR/gcc-8.5.0/gmp";
+        }}
         chmod -R u+w "$TMPDIR/gcc-8.5.0/gmp"
-        cp -r ${mpfrSrc} "$TMPDIR/gcc-8.5.0/mpfr"
+        ${unpack {
+          src = mpfrSrc;
+          dest = "$TMPDIR/gcc-8.5.0/mpfr";
+        }}
         chmod -R u+w "$TMPDIR/gcc-8.5.0/mpfr"
-        cp -r ${mpcSrc} "$TMPDIR/gcc-8.5.0/mpc"
+        ${unpack {
+          src = mpcSrc;
+          dest = "$TMPDIR/gcc-8.5.0/mpc";
+        }}
         chmod -R u+w "$TMPDIR/gcc-8.5.0/mpc"
 
         # Pin source helpers that configure or make can execute directly.

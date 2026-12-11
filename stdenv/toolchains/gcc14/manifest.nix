@@ -50,7 +50,7 @@ in {
     pname = "perl";
     version = "5.38.2";
     url = "https://www.cpan.org/src/5.0/perl-5.38.2.tar.xz";
-    hash = "1rq336jq0bghfvxrc2y7qpnni2snsszgb3nfimba1alrnf5vw42q";
+    hash = "sha256-2REV6QuJZSDoPU3mtS+CVO8rcKjVRf+rMyAOqfHPKeg=";
     freezeAutotoolsTimestamps = false;
     configureEnv = ''
       PWD_CMD="$(type -P pwd)"
@@ -100,7 +100,7 @@ in {
     pname = "texinfo";
     version = "7.1";
     url = "https://mirrors.kernel.org/gnu/texinfo/texinfo-7.1.tar.xz";
-    hash = "045aswlbs2n367k1n3xga6gh7bmjq5mkw8yd3zz3w8cxb0zkk16b";
+    hash = "sha256-3u7J8Z8VngRv34rSIjGYGAbawzLMNy8cdjUErYKzCVM=";
     buildDeps = [
       perl
       help2man
@@ -159,7 +159,7 @@ in {
     pname = "help2man";
     version = "1.49.3";
     url = "https://mirrors.kernel.org/gnu/help2man/help2man-1.49.3.tar.xz";
-    hash = "1hz5jzvgp025wcqlifv23mgb6m8wvk22kgz03g92ha13ympa2i03";
+    hash = "sha256-TX5P3vLspq/geiaCFRzqeHgeCk6PliIULZ9wwIOi/U8=";
     buildDeps = [perl];
     configureInSource = true;
     configureFlags = [
@@ -176,7 +176,7 @@ in {
     pname = "m4";
     version = "1.4.19";
     url = "https://mirrors.kernel.org/gnu/m4/m4-1.4.19.tar.xz";
-    hash = "02xz8gal0fdc4gzjwyiy1557q31xcpg896yc0y6kd8s5jbynvdmf";
+    hash = "sha256-Y67eXG0zttmxNRHNC+LKwEby5w/QoHqpVzoEqCeDr5Y=";
     buildDeps = [
       texinfo
       help2man
@@ -189,7 +189,7 @@ in {
     pname = "flex";
     version = "2.6.4";
     url = "https://github.com/westes/flex/releases/download/v2.6.4/flex-2.6.4.tar.gz";
-    hash = "05gbq5hklzdfvjjc3hyr98hrm8wkr20ds0y3l7c825va798c04qw";
+    hash = "sha256-6HquAyvwfCb4WsDtMlCZjDdiHZX4vXSLMfFbM8Re6ZU=";
     buildDeps = [
       texinfo
       help2man
@@ -209,7 +209,7 @@ in {
     pname = "bison";
     version = "3.8.2";
     url = "https://mirrors.kernel.org/gnu/bison/bison-3.8.2.tar.xz";
-    hash = "0w18vf97c1kddc52ljb2x82rsn9k3mffz3acqybhcjfl2l6apn59";
+    hash = "sha256-m7oCFMz38QecXVkhAEUie89hlRmEDr+oDNOEnP9aW/I=";
     buildDeps = [
       texinfo
       help2man
@@ -238,7 +238,7 @@ in {
     pname = "autoconf";
     version = "2.72";
     url = "https://mirrors.kernel.org/gnu/autoconf/autoconf-2.72.tar.xz";
-    hash = "1r3922ja9g5ziinpqxgfcc51jhrxvjqnrmc5054jgskylflxc1fp";
+    hash = "sha256-uohcExlXjWyU1G6bDc60AUyq/iSQ5Deg28o/JwoiP1o=";
     buildDeps = [
       texinfo
       help2man
@@ -257,7 +257,7 @@ in {
     pname = "automake";
     version = "1.17";
     url = "https://mirrors.kernel.org/gnu/automake/automake-1.17.tar.xz";
-    hash = "1nwgz937zikw5avzhvvzf57i917pq0q05s73wqr28abwqxa3bll8";
+    hash = "sha256-iSDB/EEeE7kL9wTvnbbynVQOdtIyyzssn03EzFmb2ZA=";
     buildDeps = [
       texinfo
       help2man
@@ -281,7 +281,7 @@ in {
     pname = "gperf";
     version = "3.1";
     url = "https://mirrors.kernel.org/gnu/gperf/gperf-3.1.tar.gz";
-    hash = "1cdivawkjb635zkq5qd512d533b47w16bg1xm4sybpzcy65xn37k";
+    hash = "sha256-WIVGuUW7pLcLajphboC0q0ZuPzMCSjUvwhmBEs27OuI=";
     buildDeps = [texinfo];
     makeInfo = "${texinfo}/bin/makeinfo";
     configureFlags = tripletFlags;
@@ -295,7 +295,7 @@ in {
     pname = "python";
     version = "3.8.18";
     url = "https://www.python.org/ftp/python/3.8.18/Python-3.8.18.tar.xz";
-    hash = "1nsgfnq51826mrzq4kfviv871z3zjklpfsfhfwc13hry2abn46y8";
+    hash = "sha256-P/txzTSaMmunsvrcfn34a6V33ZxJF+UqhAGtvadAXj8=";
     freezeAutotoolsTimestamps = false;
     configureScript = ''
       cat > Modules/Setup.local <<'SETUP_EOF'
@@ -385,7 +385,7 @@ in {
     pname = "bash";
     version = "5.2.37";
     url = "https://mirrors.kernel.org/gnu/bash/bash-5.2.37.tar.gz";
-    hash = "012fmryg39p4ynmbg3abp6h1mr2ghbvsjfri66gk1ji3ikbcg01c";
+    hash = "sha256-lZmyLs0dV4etfTt78MWfMSszltHigRdd0fikAU2mIf8=";
     buildDeps = autotoolsDeps;
     makeInfo = "${texinfo}/bin/makeinfo";
     cflags = "-O2 -isystem ${glibc.dev}/include -Wno-error=implicit-function-declaration";
@@ -409,7 +409,7 @@ in {
     pname = "coreutils";
     version = "9.5";
     url = "https://mirrors.kernel.org/gnu/coreutils/coreutils-9.5.tar.xz";
-    hash = "0250l3qc7w4l2lx2ws4wqsd2g2g2q0g6w32d9r7d9pgwqmrj2nkh";
+    hash = "sha256-zTKO3qyS9qZl3p8yPJO3Eq8YWLwuDYjz9xAEaUcKG4o=";
     buildDeps = autotoolsDeps ++ [perl];
     makeInfo = "${texinfo}/bin/makeinfo";
     configureFlags =
@@ -425,7 +425,7 @@ in {
     pname = "gnumake";
     version = "4.4";
     url = "https://mirrors.kernel.org/gnu/make/make-4.4.tar.gz";
-    hash = "0bpq6mvmgfc7zk69zc3i372qhixvljcjak4q15i7spmbnj30a5if";
+    hash = "sha256-WB9NToctp0s5Qch0IViYp9NYAvA3Mr3M7h1KeXkQXRg=";
     buildDeps = autotoolsDeps;
     makeInfo = "${texinfo}/bin/makeinfo";
     configureFlags = tripletNoNls;
@@ -436,7 +436,7 @@ in {
     pname = "sed";
     version = "4.9";
     url = "https://mirrors.kernel.org/gnu/sed/sed-4.9.tar.xz";
-    hash = "170m9hyxnhnxisvmii5z7m8i446ab97kam10rqjylj70dk8wh169";
+    hash = "sha256-biJrcy4c1zlGStaGK9Ghq6QteYKSLaelNRljHSSXUYE=";
     buildDeps = autotoolsDeps;
     makeInfo = "${texinfo}/bin/makeinfo";
     configureFlags = tripletNoNls;
@@ -447,7 +447,7 @@ in {
     pname = "grep";
     version = "3.11";
     url = "https://mirrors.kernel.org/gnu/grep/grep-3.11.tar.xz";
-    hash = "0pm0zpzmmy6lq5ii03y1nqr1sdjalnwp69i5c926c9dm03v7v0bv";
+    hash = "sha256-HbKu3eidDepCsW2VKPiUyNFdrk4ZC1muzHj1qVEnbqs=";
     buildDeps = autotoolsDeps;
     makeInfo = "${texinfo}/bin/makeinfo";
     configureFlags =
@@ -466,7 +466,7 @@ in {
     pname = "gawk";
     version = "5.3.1";
     url = "https://mirrors.kernel.org/gnu/gawk/gawk-5.3.1.tar.xz";
-    hash = "1gl40cia5iyil2gdwwy5lsw5nldswp6f707jbja1zfi1ahy1c3kp";
+    hash = "sha256-aU23ZIEqYjZCPU/0DOt7bExEEwG3KtUCu1wn4AzVb3g=";
     buildDeps = autotoolsDeps;
     makeInfo = "${texinfo}/bin/makeinfo";
     configureFlags = tripletNoNls;
@@ -486,7 +486,7 @@ in {
     pname = "findutils";
     version = "4.10.0";
     url = "https://mirrors.kernel.org/gnu/findutils/findutils-4.10.0.tar.xz";
-    hash = "17psmb481vpq03lmi8l4r4nm99v4yg3ri5bn4gyy0z1zzi63ywan";
+    hash = "sha256-E4fgtn/yR9Kr3pmPkN+/cMFJE5Glnd/suK5ph4nwpPU=";
     buildDeps = autotoolsDeps;
     makeInfo = "${texinfo}/bin/makeinfo";
     configureFlags = tripletNoNls;
@@ -503,7 +503,7 @@ in {
     pname = "diffutils";
     version = "3.10";
     url = "https://mirrors.kernel.org/gnu/diffutils/diffutils-3.10.tar.xz";
-    hash = "13cxlscmjns6dk4yp0nmmyp1ldjkbag68lmgrizcd5dzz00xi8j7";
+    hash = "sha256-kOXpPMck5OvhLt6A3xY0Bjx6hVaSaFkZv+YLVWyb0J4=";
     buildDeps = autotoolsDeps;
     makeInfo = "${texinfo}/bin/makeinfo";
     configureFlags = tripletNoNls;
@@ -517,7 +517,7 @@ in {
     pname = "tar";
     version = "1.35";
     url = "https://mirrors.kernel.org/gnu/tar/tar-1.35.tar.xz";
-    hash = "0cmdg6gq9v04631lfb98xg45la1b0y9r5wyspn97ri11krdlyfqz";
+    hash = "sha256-TWL/NzQux67XSFNTI5MMfPlKz3HDWRiCsmp+pQ8+3BY=";
     buildDeps = autotoolsDeps;
     makeInfo = "${texinfo}/bin/makeinfo";
     configureFlags = tripletNoNls;
@@ -528,7 +528,7 @@ in {
     pname = "gzip";
     version = "1.13";
     url = "https://mirrors.kernel.org/gnu/gzip/gzip-1.13.tar.xz";
-    hash = "093w3a12220gzy00qi9zy52mhjlgyyh7kiimsz5xa00fgf81rbp9";
+    hash = "sha256-dFTraTXbF8ZlVXbC4bD6vv04tNCTbg+H9IzQYs6RoFc=";
     buildDeps = autotoolsDeps;
     makeInfo = "${texinfo}/bin/makeinfo";
     configureFlags = [];
@@ -554,7 +554,7 @@ in {
     pname = "patch";
     version = "2.7.6";
     url = "https://mirrors.kernel.org/gnu/patch/patch-2.7.6.tar.xz";
-    hash = "1yiy0xq1ha193yga0canc9ijw4hbd92c93l7ksqlhmzsn2yph39n";
+    hash = "sha256-rGEL2per4Nn2t8ljJVoR3LGWwl4zfGH5Tkd41jLx2P0=";
     buildDeps = autotoolsDeps;
     makeInfo = "${texinfo}/bin/makeinfo";
     configureFlags = [];

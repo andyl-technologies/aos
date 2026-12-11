@@ -23,15 +23,10 @@
   system = buildPlatform.system;
   sources = import ./sources.nix;
 
-  bash-src = builtins.derivation {
+  bash-src = (import ../fetch-src.nix {inherit system;}) {
     name = "bash-${sources.bash.version}.tar.gz";
-    inherit system;
-    builder = "builtin:fetchurl";
     url = sources.bash.url;
-    outputHash = sources.bash.tarballHash;
-    outputHashMode = "flat";
-    outputHashAlgo = "sha256";
-    preferLocalBuild = true;
+    hash = sources.bash.hash;
   };
 
   # Pre-generated config.h for bash 2.05b on i686-linux with Mes libc (TCC)

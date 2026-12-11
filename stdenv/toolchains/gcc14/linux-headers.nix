@@ -9,15 +9,17 @@
   buildPlatform,
   hostPlatform,
 }: let
-  src = builtins.fetchTarball {
-    # Canonical kernel.org CDN: builtins.fetchTarball takes a single
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  src = fetchSrc {
+    # Canonical kernel.org CDN: builtin:fetchurl takes a single
     # URL with no fallback, and independent mirrors prune old
     # releases from v6.x (csclub.uwaterloo.ca dropped 6.12 and began
     # returning 404 for this pin), while kernel.org retains every
-    # release permanently. Same bytes, so the unpacked-tree hash pin
+    # release permanently. Same bytes, so the hash pin
     # is unchanged.
     url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz";
-    sha256 = "1dnxa60qxkjb8yqadbb1aglj8p57pqkmmg8ikdmlqxlb4vh7vnz3";
+    hash = "sha256-saJWK+VuQq+z+EidTCp6xHKsIwmPHvHB5A2mAfVGJes=";
   };
 in
   builtins.derivation {
@@ -28,7 +30,7 @@ in
       "-c"
       ''
               set -eu
-              export PATH="${prev.coreutils}/bin:${gcc}/bin:${binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.bash}/bin:${prev.patch}/bin"
+              export PATH="${prev.coreutils}/bin:${gcc}/bin:${binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.xz}/bin:${prev.diffutils}/bin:${prev.bash}/bin:${prev.patch}/bin"
 
               # GCC 14 defaults to PIE, but Scrt1.o isn't in the specs dir.
               # Wrap gcc to disable PIE for the kernel host tools (fixdep etc.).
@@ -62,7 +64,10 @@ in
               export PATH="$TMPDIR/fakebin:$PATH"
 
               cd "$TMPDIR"
-              mkdir linux-6.12 && (cd ${src} && ${prev.tar}/bin/tar cf - .) | (cd linux-6.12 && ${prev.tar}/bin/tar xf -)
+              ${unpack {
+          src = src;
+          dest = "linux-6.12";
+        }}
               cd linux-6.12
               chmod -R u+w .
 

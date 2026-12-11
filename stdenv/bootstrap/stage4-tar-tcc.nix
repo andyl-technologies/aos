@@ -16,9 +16,11 @@
   system = buildPlatform.system;
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.tar.url;
-    sha256 = sources.tar.sha256;
+  lib = import ./lib.nix;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.tar) url hash;
   };
 
   # Stub for getdate.y — the real getdate needs yacc which we don't have
@@ -62,7 +64,10 @@ in
 
         export PATH="${bash}/bin:${tinycc}/bin:${posix-tools}/bin"
         CC="${tinycc}/bin/tcc"
-        SRC=${src}
+        ${lib.unpackPosixGz {
+          inherit posix-tools src;
+          topDir = "tar-${sources.tar.version}";
+        }}
 
         mkdir $out
         mkdir $out/bin

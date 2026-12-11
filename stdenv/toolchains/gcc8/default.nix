@@ -103,6 +103,8 @@
           sed
           tar
           gzip
+          bzip2
+          xz
           diffutils
           patch
           bash
@@ -135,6 +137,9 @@
         help2man
         ;
     };
+
+    bzip2 = callPackage ./bzip2.nix {};
+    xz = callPackage ./xz.nix {};
   };
 
   manifestTools = mkManifestTools {
@@ -150,7 +155,7 @@ in
     directory = ./.;
     gccVersion = "8.5.0";
     manifestNames = manifestToolNames;
-    extraToolNames = [];
+    extraToolNames = ["bzip2" "xz"];
     # The private binutils is already complete; filter only its public rebuild.
     binutilsBuildOverrides =
       if hostPlatform.constraints.cpu == "aarch64"

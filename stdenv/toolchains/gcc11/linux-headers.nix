@@ -9,6 +9,8 @@
   buildPlatform,
   hostPlatform,
 }: let
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
   # Header installation has independent per-file targets; avoid serial emulation.
   headerJobs =
     if hostPlatform.constraints.cpu == "aarch64"
@@ -37,9 +39,9 @@
     ''
     else "";
 
-  src = builtins.fetchTarball {
+  src = fetchSrc {
     url = "https://cdn.kernel.org/pub/linux/kernel/v5.x/linux-5.14.tar.xz";
-    sha256 = "15c91flxhankd62xwv02azjxy4hqll4s3jsl5kq8vbhjrz57lcl0";
+    hash = "sha256-fgaLXg0mpisQ5TILJdzldYjLvG94HAkEQhOMnJwycbI=";
   };
 in
   builtins.derivation {
@@ -50,7 +52,7 @@ in
       "-c"
       ''
               set -eu
-              export PATH="${prev.coreutils}/bin:${gcc}/bin:${binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.bash}/bin:${prev.patch}/bin"
+              export PATH="${prev.coreutils}/bin:${gcc}/bin:${binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.xz}/bin:${prev.diffutils}/bin:${prev.bash}/bin:${prev.patch}/bin"
 
               # Linux 5.3+ uses rsync for headers_install. Provide a minimal replacement.
               mkdir -p "$TMPDIR/fakebin"
@@ -76,7 +78,10 @@ in
               export PATH="$TMPDIR/fakebin:$PATH"
 
               cd "$TMPDIR"
-              mkdir linux-5.14 && (cd ${src} && ${prev.tar}/bin/tar cf - .) | (cd linux-5.14 && ${prev.tar}/bin/tar xf -)
+              ${unpack {
+          src = src;
+          dest = "linux-5.14";
+        }}
               cd linux-5.14
               chmod -R u+w .
 

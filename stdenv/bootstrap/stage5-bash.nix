@@ -25,6 +25,7 @@
   diffutils, # diffutils (stage 4)
   gawk, # GNU awk (stage 4)
   tar, # GNU tar (stage 4)
+  posix-tools,
   buildPlatform,
   ...
 }: let
@@ -33,9 +34,10 @@
 
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.bash.url;
-    sha256 = sources.bash.sha256;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.bash) url hash;
   };
 
   # Replacement for psize.sh — the original runs psize.aux which hangs because
@@ -91,8 +93,10 @@ in
         export PATH="$TMPDIR/wrappers:$PATH"
 
         # Copy source to writable directory
-        cp -r ${src} $TMPDIR/src
-        chmod -R u+w $TMPDIR/src
+        ${lib.unpackTarball {
+          inherit posix-tools tar src;
+          topDir = "bash-${sources.bash.version}";
+        }}
         cd $TMPDIR/src
 
         ${lib.freezeAutotoolsMtimes}

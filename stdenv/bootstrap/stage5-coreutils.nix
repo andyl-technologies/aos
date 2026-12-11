@@ -23,6 +23,7 @@
   diffutils, # diffutils (stage 4)
   gawk, # GNU awk (stage 4)
   tar, # GNU tar (stage 4)
+  posix-tools,
   buildPlatform,
   ...
 }: let
@@ -30,9 +31,10 @@
   lib = import ./lib.nix;
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.coreutils.url;
-    sha256 = sources.coreutils.sha256;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.coreutils) url hash;
   };
 in
   builtins.derivation {
@@ -81,8 +83,10 @@ in
         export PATH="$TMPDIR/wrappers:$PATH"
 
         # Copy source to writable directory
-        cp -r ${src} $TMPDIR/src
-        chmod -R u+w $TMPDIR/src
+        ${lib.unpackTarball {
+          inherit posix-tools tar src;
+          topDir = "coreutils-${sources.coreutils.version}";
+        }}
         cd $TMPDIR/src
 
         # Bypass automake sanity check (coreutils-tcc's ls -t is broken)

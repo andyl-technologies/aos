@@ -23,6 +23,7 @@
   diffutils, # diffutils (stage 4)
   gawk, # GNU awk (stage 4)
   tar, # GNU tar (stage 4)
+  posix-tools,
   buildPlatform,
   ...
 }: let
@@ -31,9 +32,10 @@
 
   sources = import ./sources.nix;
 
-  src = builtins.fetchTarball {
-    url = sources.sed.url;
-    sha256 = sources.sed.sha256;
+  fetchSrc = import ../fetch-src.nix {inherit system;};
+
+  src = fetchSrc {
+    inherit (sources.sed) url hash;
   };
 in
   builtins.derivation {
@@ -77,8 +79,10 @@ in
         export PATH="$TMPDIR/wrappers:$PATH"
 
         # Copy source to writable directory
-        cp -r ${src} $TMPDIR/src
-        chmod -R u+w $TMPDIR/src
+        ${lib.unpackTarball {
+          inherit posix-tools tar src;
+          topDir = "sed-${sources.sed.version}";
+        }}
         cd $TMPDIR/src
 
         ${lib.freezeAutotoolsMtimes}
