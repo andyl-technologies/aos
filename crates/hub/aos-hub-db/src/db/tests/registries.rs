@@ -1410,3 +1410,319 @@ async fn advance_registry_publication_fences_concurrent_pointer_writers_unsealed
         "sibling releasing staged release must block preparing->writing_pointers"
     );
 }
+
+#[tokio::test]
+async fn set_current_registry_publication_retires_superseded_ready_heads_atomically() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("fallback-retire", &[], false)
+        .await
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding("local_fs", Some("/tmp/fallback-retire"), None)
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id: binding.id,
+            prefix: "fallback-retire".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    for (pub_id, parent, ch, at) in [
+        ("pub-head-1", None, '1', 100),
+        ("pub-head-2", Some("pub-head-1"), '2', 200),
+    ] {
+        let hash = ch.to_string().repeat(64);
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: pub_id.into(),
+            registry_id,
+            generation: format!("gen-{pub_id}"),
+            manifest_digest: hash.clone(),
+            refs_digest: "f".repeat(64),
+            default_commit: None,
+            parent_publication_id: parent.map(str::to_owned),
+        })
+        .await
+        .unwrap();
+        db.admit_registry_publication_manifest_objects(
+            registry_id,
+            pub_id,
+            &[RegistryPublicationManifestObject {
+                object_key: "HEAD".into(),
+                expected_hash: hash.clone(),
+                expected_size: 16,
+                object_kind: "mutable_pointer".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+            publication_id: pub_id.into(),
+            placement_id: placement.id,
+            required: true,
+            state: "preparing".into(),
+            observed_at: at,
+        })
+        .await
+        .unwrap();
+        let head_obj = db
+            .surface_object_named(SurfaceTarget::Registry(registry_id), "HEAD")
+            .await
+            .unwrap()
+            .unwrap();
+        db.record_registry_publication_object_presence(
+            pub_id,
+            head_obj.id,
+            placement.id,
+            &hash,
+            16,
+            Some("\"etag-head\""),
+            at,
+        )
+        .await
+        .unwrap();
+        assert!(
+            db.advance_registry_publication(pub_id, "preparing", "writing_pointers", at)
+                .await
+                .unwrap()
+        );
+        let current_placement = db.surface_placement(placement.id).await.unwrap().unwrap();
+        let current_placement = db
+            .begin_registry_pointer_advance(
+                pub_id,
+                current_placement.id,
+                current_placement.resource_version,
+                current_placement.watermark_resource_version.unwrap(),
+                at + 1,
+            )
+            .await
+            .unwrap();
+        db.finalize_registry_pointer_advance(
+            pub_id,
+            current_placement.id,
+            current_placement.resource_version,
+            current_placement.watermark_resource_version.unwrap(),
+            at + 2,
+        )
+        .await
+        .unwrap();
+        assert!(
+            db.advance_registry_publication(pub_id, "writing_pointers", "ready", at + 3)
+                .await
+                .unwrap()
+        );
+        let state = db
+            .registry_publication_state(registry_id)
+            .await
+            .unwrap()
+            .unwrap();
+        db.set_current_registry_publication(registry_id, pub_id, Some(state.resource_version))
+            .await
+            .unwrap();
+    }
+
+    // PUB-P4: Fallback `set_current_registry_publication` must have atomically
+    // retired `pub-head-1` when promoting `pub-head-2`.
+    let first = db
+        .registry_publication("pub-head-1")
+        .await
+        .unwrap()
+        .unwrap();
+    let second = db
+        .registry_publication("pub-head-2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.state, "retired");
+    assert!(first.retired_at.is_some());
+    assert_eq!(second.state, "ready");
+}
+
+#[tokio::test]
+async fn fail_abandoned_registry_publications_recovers_stale_rows_and_spares_live_or_releasing() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("abandoned-pubs", &[], false)
+        .await
+        .unwrap();
+
+    for (pub_id, ch, created_at) in [
+        ("pub-old-prep", '1', 100_i64),
+        ("pub-fresh-prep", '2', 9_500_i64),
+        ("pub-old-leased", '3', 100_i64),
+        ("pub-old-releasing", '4', 100_i64),
+    ] {
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: pub_id.into(),
+            registry_id,
+            generation: format!("gen-{pub_id}"),
+            manifest_digest: ch.to_string().repeat(64),
+            refs_digest: "e".repeat(64),
+            default_commit: None,
+            parent_publication_id: None,
+        })
+        .await
+        .unwrap();
+        db.backend
+            .execute(
+                "UPDATE registry_publications SET created_at = ?2 WHERE publication_id = ?1",
+                &vals![pub_id, created_at],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Attach a manifest session to the abandoned publication so PUB-M4 cleanup
+    // is verified as part of PUB-P5 recovery.
+    db.begin_registry_publication_manifest_session(
+        "pub-old-prep",
+        registry_id,
+        &"1".repeat(64),
+        1,
+        "stale-session-token",
+        100,
+    )
+    .await
+    .unwrap();
+
+    // Protect `pub-old-leased` with an unexpired publish lease at `now = 10_000`.
+    assert_eq!(
+        db.acquire_publish_lease(registry_id, "pub-old-leased", 9_900)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Protect `pub-old-releasing` with a `releasing` staged release.
+    db.backend
+        .execute(
+            "INSERT INTO staged_releases
+               (registry_id, stage_id, current_revision, release_id, source_branch,
+                source_commit, inventory_digest, object_count, total_bytes,
+                state, publication_id, created_at, updated_at)
+             VALUES (?1, 'releasing-protect', 1, '1.0.0', 'main', 'c1', 'inv-1',
+                     1, 10, 'releasing', 'pub-old-releasing', 100, 100)",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+
+    let failed = db
+        .fail_abandoned_registry_publications_at(10_000, 1_000, 100)
+        .await
+        .unwrap();
+    assert_eq!(failed, 1);
+
+    assert_eq!(
+        db.registry_publication("pub-old-prep")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "failed"
+    );
+    assert!(
+        db.registry_publication_manifest_session("pub-old-prep")
+            .await
+            .unwrap()
+            .is_none(),
+        "abandoned publication recovery must delete its manifest session"
+    );
+    assert_eq!(
+        db.registry_publication("pub-fresh-prep")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "preparing"
+    );
+    assert_eq!(
+        db.registry_publication("pub-old-leased")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "preparing"
+    );
+    assert_eq!(
+        db.registry_publication("pub-old-releasing")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "preparing"
+    );
+}
+
+#[tokio::test]
+async fn prune_abandoned_staged_releases_fails_bound_preparing_publication_and_drops_session() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("prune-stage-pub", &[], false)
+        .await
+        .unwrap();
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: "pub-draft-abandoned".into(),
+        registry_id,
+        generation: "gen-draft-abandoned".into(),
+        manifest_digest: "7".repeat(64),
+        refs_digest: "8".repeat(64),
+        default_commit: None,
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.begin_registry_publication_manifest_session(
+        "pub-draft-abandoned",
+        registry_id,
+        &"7".repeat(64),
+        1,
+        "draft-session-token",
+        100,
+    )
+    .await
+    .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO staged_releases
+               (registry_id, stage_id, current_revision, release_id, source_branch,
+                source_commit, inventory_digest, object_count, total_bytes,
+                state, publication_id, created_at, updated_at)
+             VALUES (?1, 'abandoned-draft', 1, '1.0.0', 'main', 'c1', 'inv-1',
+                     1, 10, 'draft', 'pub-draft-abandoned', 100, 100)",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+
+    let pruned = db.prune_abandoned_staged_releases(500, 10).await.unwrap();
+    assert_eq!(pruned, 1);
+    assert_eq!(
+        db.registry_publication("pub-draft-abandoned")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "failed"
+    );
+    assert!(
+        db.registry_publication_manifest_session("pub-draft-abandoned")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

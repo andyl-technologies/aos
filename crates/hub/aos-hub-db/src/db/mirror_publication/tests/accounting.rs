@@ -279,11 +279,12 @@ async fn concurrent_accounting_contract(db: &Database) {
         .await
         .unwrap()
         .unwrap();
-    assert!(db
-        .surface_object_usage(overflow.id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.surface_object_usage(overflow.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let plans = ordinary_plans(db, &original, "parallel-underflow", &["nar/shared.nar"]).await;
     db.backend
         .execute(
@@ -364,8 +365,8 @@ async fn ordinary_then_mirror_contract(db: &Database) {
     )
     .await
     .unwrap();
-    assert!(db
-        .record_registry_publication_object_presence_fenced(
+    assert!(
+        db.record_registry_publication_object_presence_fenced(
             "mirror-atomic-publication",
             object.id,
             original.placement_id,
@@ -377,7 +378,8 @@ async fn ordinary_then_mirror_contract(db: &Database) {
             original.binding_resource_version,
         )
         .await
-        .is_err());
+        .is_err()
+    );
     assert!(db.surface_object_usage(object.id).await.unwrap().is_none());
     assert_eq!(db.org_usage(org).await.unwrap().used_bytes, 0);
     let copies: i64 = db
@@ -403,6 +405,13 @@ async fn ordinary_then_mirror_contract(db: &Database) {
     )
     .await
     .unwrap();
+    // Admit the mirror import before ordinary presence lands (modeling a
+    // concurrent race), then verify that after ordinary presence marks the
+    // immutable object `present`, a fresh re-admission is refused (`PUB-X5`)
+    // while committing the already-admitted mirror import adopts the same
+    // logical ledger without double-billing.
+    let progress = build_progress(&original);
+    retain(db, &original, &progress, 103).await;
     db.record_registry_publication_object_presence_fenced(
         "mirror-atomic-publication",
         object.id,
@@ -419,10 +428,19 @@ async fn ordinary_then_mirror_contract(db: &Database) {
     let first = db.surface_object_usage(object.id).await.unwrap().unwrap();
     assert_eq!((first.accounted_bytes, first.resource_version), (11, 1));
 
-    // A distinct independently guarded copy adopts the same logical ledger;
-    // neither physical replacement nor its exact replay adds a second charge.
-    let progress = build_progress(&original);
-    retain(db, &original, &progress, 104).await;
+    let mut duplicate_readmit = original.clone();
+    duplicate_readmit.copy_operation_id = Some("e".repeat(32));
+    duplicate_readmit.job_id = duplicate_readmit.identity().unwrap();
+    assert!(
+        db.admit_mirror_import(&duplicate_readmit, 104)
+            .await
+            .is_err(),
+        "already-present immutable path must refuse fresh mirror re-admission"
+    );
+
+    // A distinct independently guarded copy admitted before presence adopts
+    // the same logical ledger; neither replacement nor replay adds a second
+    // charge.
     db.commit_mirror_import(
         &original,
         &progress,
@@ -494,12 +512,13 @@ async fn manifest_conflict_preserves_unknown_legacy_origin_and_refuses_new_charg
         .get(0)
         .unwrap();
     assert_eq!(origin, None);
-    assert!(db
-        .verified_registry_object_accounting_eligibility(object_id)
-        .await
-        .is_err());
-    assert!(db
-        .record_registry_publication_object_presence(
+    assert!(
+        db.verified_registry_object_accounting_eligibility(object_id)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.record_registry_publication_object_presence(
             "mirror-atomic-publication",
             object_id,
             original.placement_id,
@@ -509,20 +528,22 @@ async fn manifest_conflict_preserves_unknown_legacy_origin_and_refuses_new_charg
             103,
         )
         .await
-        .is_err());
+        .is_err()
+    );
     let progress = build_progress(&original);
     retain(&db, &original, &progress, 104).await;
-    assert!(db
-        .validate_mirror_publication_dispatch(
+    assert!(
+        db.validate_mirror_publication_dispatch(
             &original,
             &progress,
             Some("mirror-atomic-publication"),
             105
         )
         .await
-        .is_err());
-    assert!(db
-        .commit_mirror_import(
+        .is_err()
+    );
+    assert!(
+        db.commit_mirror_import(
             &original,
             &progress,
             &proof(&original, &progress, 105),
@@ -530,7 +551,8 @@ async fn manifest_conflict_preserves_unknown_legacy_origin_and_refuses_new_charg
             105
         )
         .await
-        .is_err());
+        .is_err()
+    );
     assert!(db.surface_object_usage(object_id).await.unwrap().is_none());
     let usage = db.org_usage(org).await.unwrap();
     assert_eq!((usage.used_bytes, usage.object_count), (0, 0));

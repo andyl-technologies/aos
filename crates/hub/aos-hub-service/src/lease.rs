@@ -131,6 +131,13 @@ pub trait PublishLease: BackendBounds {
     /// quota or write failure), and is best-effort: a failure to release is not
     /// fatal because the lease self-expires after [`LEASE_TTL_SECS`].
     async fn release(&self, registry_id: i64, token_id: &str);
+
+    /// Reports whether this lease persists ownership in the SQL `publish_leases`
+    /// table so database publication transitions can fence against it directly
+    /// (`PUB-P1` / `RUN-1`).
+    fn is_database_backed(&self) -> bool {
+        false
+    }
 }
 
 /// One registry's in-memory publish lease (holder + deadline).
@@ -248,6 +255,10 @@ impl PublishLease for DatabasePublishLease {
         if let Err(error) = self.db.release_publish_lease(registry_id, token_id).await {
             tracing::warn!(error = %error, "releasing database publication lease failed");
         }
+    }
+
+    fn is_database_backed(&self) -> bool {
+        true
     }
 }
 
@@ -388,10 +399,12 @@ mod tests {
         assert!(leases.acquire(2, "token-b", 1020).await.is_ok());
         // After the last refresh's deadline passes, the other token may take it
         // (the refresh at t=1010 set the deadline to 1010 + TTL).
-        assert!(leases
-            .acquire(1, "token-b", 1010 + LEASE_TTL_SECS + 1)
-            .await
-            .is_ok());
+        assert!(
+            leases
+                .acquire(1, "token-b", 1010 + LEASE_TTL_SECS + 1)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]

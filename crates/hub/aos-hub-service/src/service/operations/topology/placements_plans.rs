@@ -481,14 +481,17 @@ impl RpcService {
             observed_name,
         ) = match authority {
             Some(authority) => {
-                if authority.reconciliation_state != "ready"
-                    || authority.observed_placement_id != Some(authority.desired_placement_id)
-                    || authority.observed_generation != Some(authority.desired_generation)
-                {
+                // PUB-A3: Allow retrying or superseding a `failed` authority
+                // row, while still refusing a second promotion while another
+                // generation is actively `pending`.
+                let is_reconciled_ready = authority.reconciliation_state == "ready"
+                    && authority.observed_placement_id == Some(authority.desired_placement_id)
+                    && authority.observed_generation == Some(authority.desired_generation);
+                if !is_reconciled_ready && authority.reconciliation_state != "failed" {
                     return Err(RpcError::FailedPrecondition(
-                            "the current write authority must finish reconciling before another promotion"
-                                .to_string(),
-                        ));
+                        "the current write authority must finish reconciling before another promotion"
+                            .to_string(),
+                    ));
                 }
                 let observed_id = authority.observed_placement_id.ok_or_else(|| {
                     RpcError::FailedPrecondition(
@@ -615,7 +618,9 @@ impl RpcService {
         let observed_placement_id = authority.observed_placement_id.ok_or_else(|| {
             RpcError::FailedPrecondition("promotion has no prior observed writer".to_string())
         })?;
-        if authority.desired_placement_id == observed_placement_id {
+        if authority.reconciliation_state == "pending"
+            && authority.desired_placement_id == observed_placement_id
+        {
             return Err(RpcError::FailedPrecondition(
                 "write authority is already returning to its observed writer".to_string(),
             ));

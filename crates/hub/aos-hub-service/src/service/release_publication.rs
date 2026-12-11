@@ -15,17 +15,17 @@ use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::plan::{SurfaceKind, SurfaceRole};
 use aos_release_format::receipt::{
-    ChannelReceipt, PublicationReceipt, SignedEnvelope, StagingTestApproval, CHANNEL_RECEIPT,
-    PUBLICATION_RECEIPT,
+    CHANNEL_RECEIPT, ChannelReceipt, PUBLICATION_RECEIPT, PublicationReceipt, SignedEnvelope,
+    StagingTestApproval,
 };
 
-use aos_hub_db::db::is_release_channel_name;
 use aos_hub_db::db::NewReleaseBundle;
 use aos_hub_db::db::NewReleaseBundlePublication;
 use aos_hub_db::db::NewReleaseChannelOperation;
 use aos_hub_db::db::NewReleasePromotion;
 use aos_hub_db::db::NewReleaseQualification;
 use aos_hub_db::db::NewReleaseTimestampPublication;
+use aos_hub_db::db::is_release_channel_name;
 use aos_hub_model::domain::Permission;
 
 use super::{RpcError, RpcService};
@@ -368,7 +368,7 @@ impl RpcService {
             _ => {
                 return Err(RpcError::invalid(
                     "release receipt environment must be staging or production",
-                ))
+                ));
             }
         };
         let receipt = self
@@ -407,6 +407,13 @@ impl RpcService {
         self.require_permission(&claims, Permission::Publish, &scope)
             .await?;
         let publication_id = req.publication_id.clone();
+        // PUB-R1: Commit the publication before recording the monotonic
+        // timestamp version so a failed commit never burns a version number.
+        self.commit_registry_publication(
+            auth,
+            pb::CommitRegistryPublicationRequest { publication_id },
+        )
+        .await?;
         self.db
             .record_release_timestamp_publication(
                 &NewReleaseTimestampPublication {
@@ -423,11 +430,6 @@ impl RpcService {
             )
             .await
             .map_err(failed_precondition)?;
-        self.commit_registry_publication(
-            auth,
-            pb::CommitRegistryPublicationRequest { publication_id },
-        )
-        .await?;
         Ok(pb::ReleaseTimestampState {
             snapshot_digest: req.snapshot_digest,
             snapshot_version: req.snapshot_version,

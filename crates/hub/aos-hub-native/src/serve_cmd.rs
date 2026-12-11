@@ -322,6 +322,11 @@ pub(crate) async fn run_serve(
             Arc::clone(&app_state.db),
         ));
     }
+    validate_publish_lease_admissibility(
+        hybrid,
+        cli_database_url.as_deref(),
+        app_state.leases.as_ref(),
+    )?;
     app_state.container_rollout = aos_hub_service::container_rollout::ContainerRollout {
         pull: oci_pull_enabled,
         push: oci_push_enabled,
@@ -1540,9 +1545,38 @@ pub(crate) fn uses_database_publish_lease(database_url: Option<&str>) -> bool {
     })
 }
 
+/// Validates startup coordination mechanism admissibility (`RUN-1`).
+///
+/// Multi-process deployments (hybrid topology or shared PostgreSQL/MySQL/MariaDB
+/// backends) require a durable database-backed publish lease so pointer-phase
+/// transitions are fenced in SQL across replicas; process-local `InMemoryLease`
+/// is admissible only for single-process SQLite deployments.
+///
+/// # Errors
+///
+/// Returns an error when a multi-process mode is wired with a non-database
+/// publish lease.
+pub(crate) fn validate_publish_lease_admissibility(
+    hybrid: bool,
+    database_url: Option<&str>,
+    lease: &dyn aos_hub_service::lease::PublishLease,
+) -> Result<()> {
+    let requires_database_lease = hybrid || uses_database_publish_lease(database_url);
+    anyhow::ensure!(
+        !requires_database_lease || lease.is_database_backed(),
+        "multi-process deployment (hybrid or shared SQL backend) requires DatabasePublishLease and refuses process-local InMemoryLease"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod publish_lease_wiring_tests {
-    use super::uses_database_publish_lease;
+    use std::sync::Arc;
+
+    use aos_hub_native::db::Database;
+    use aos_hub_service::lease::{DatabasePublishLease, InMemoryLease};
+
+    use super::{uses_database_publish_lease, validate_publish_lease_admissibility};
 
     #[test]
     fn shared_sql_backends_wire_database_publish_lease() {
@@ -1560,5 +1594,39 @@ mod publish_lease_wiring_tests {
         )));
         assert!(!uses_database_publish_lease(Some("sqlite:///tmp/hub.db")));
         assert!(!uses_database_publish_lease(None));
+    }
+
+    #[tokio::test]
+    async fn multi_process_modes_refuse_in_memory_publish_lease() {
+        let in_memory = InMemoryLease::new();
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let db_lease = DatabasePublishLease::new(db);
+
+        assert!(
+            validate_publish_lease_admissibility(true, Some("postgres://hub/aos"), &in_memory)
+                .is_err()
+        );
+        assert!(
+            validate_publish_lease_admissibility(false, Some("postgres://hub/aos"), &in_memory)
+                .is_err()
+        );
+        assert!(
+            validate_publish_lease_admissibility(false, Some("mysql://hub/aos"), &in_memory)
+                .is_err()
+        );
+        assert!(validate_publish_lease_admissibility(true, None, &in_memory).is_err());
+
+        assert!(
+            validate_publish_lease_admissibility(true, Some("postgres://hub/aos"), &db_lease)
+                .is_ok()
+        );
+        assert!(
+            validate_publish_lease_admissibility(false, Some("mysql://hub/aos"), &db_lease).is_ok()
+        );
+        assert!(validate_publish_lease_admissibility(false, None, &in_memory).is_ok());
+        assert!(
+            validate_publish_lease_admissibility(false, Some("sqlite:///tmp/hub.db"), &in_memory)
+                .is_ok()
+        );
     }
 }

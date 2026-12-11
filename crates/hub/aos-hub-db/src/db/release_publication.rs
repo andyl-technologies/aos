@@ -40,7 +40,11 @@ const COMMITTED_PUBLICATION_PREDICATE: &str = "(publication.state = 'ready'
          AND failed_pp.required = 1
          AND failed_pp.state NOT IN ('ready', 'retired'))))";
 
-/// Builds the timestamp continuity guard shared by staged and ordinary publication.
+/// Builds the committed-only timestamp admission statement (`PUB-R1`).
+///
+/// Only committed publications (`ready`, or `retired` with `completed_at IS
+/// NOT NULL` and no failed required placement) may consume a monotonic
+/// timestamp version, preventing failed publications from burning versions.
 pub(super) fn timestamp_publication_admission(
     input: &NewReleaseTimestampPublication,
     now: i64,
@@ -57,8 +61,7 @@ pub(super) fn timestamp_publication_admission(
                FROM registry_publications publication
               WHERE publication.publication_id = ?6
                 AND publication.registry_id = ?1
-                AND (publication.state IN ('preparing', 'writing_pointers')
-                  OR {COMMITTED_PUBLICATION_PREDICATE})
+                AND {COMMITTED_PUBLICATION_PREDICATE}
                 AND EXISTS (SELECT 1 FROM registry_publication_objects declared
                     JOIN surface_objects object ON object.id = declared.surface_object_id
                    WHERE declared.publication_id = publication.publication_id
@@ -82,6 +85,57 @@ pub(super) fn timestamp_publication_admission(
             input.timestamp_digest,
             input.publication_id,
             now,
+            input.timestamp_path,
+            input.snapshot_path
+        ],
+        1,
+    ))
+}
+
+/// Validates timestamp object bindings and monotonic next-version availability
+/// before freezing a staged release without consuming a timestamp row prior to
+/// publication commit (`PUB-R1`).
+pub(super) fn timestamp_publication_precondition(
+    input: &NewReleaseTimestampPublication,
+) -> Result<CheckedStatement> {
+    validate_timestamp(input)?;
+    Ok(CheckedStatement::exact(
+        format!(
+            "UPDATE registry_publications
+                SET state = state
+              WHERE publication_id = ?6
+                AND registry_id = ?1
+                AND (state IN ('preparing', 'writing_pointers')
+                  OR (state = 'ready'
+                    OR (state = 'retired'
+                      AND completed_at IS NOT NULL
+                      AND NOT EXISTS (
+                        SELECT 1 FROM registry_publication_placements failed_pp
+                         WHERE failed_pp.publication_id = registry_publications.publication_id
+                           AND failed_pp.required = 1
+                           AND failed_pp.state NOT IN ('ready', 'retired')))))
+                AND EXISTS (SELECT 1 FROM registry_publication_objects declared
+                    JOIN surface_objects object ON object.id = declared.surface_object_id
+                   WHERE declared.publication_id = registry_publications.publication_id
+                     AND object.object_key = ?7
+                     AND declared.object_kind = 'mutable_pointer'
+                     AND ('sha256:' || declared.expected_hash) = ?5)
+                AND EXISTS (SELECT 1 FROM registry_publication_objects declared
+                    JOIN surface_objects object ON object.id = declared.surface_object_id
+                   WHERE declared.publication_id = registry_publications.publication_id
+                     AND object.object_key = ?8
+                     AND declared.object_kind = 'immutable'
+                     AND ('sha256:' || declared.expected_hash) = ?2)
+                AND ?4 = COALESCE((SELECT MAX(timestamp_version) + 1
+                    FROM release_timestamp_publications WHERE registry_id = ?1), 1)"
+        ),
+        vals![
+            input.registry_id,
+            input.snapshot_digest,
+            input.snapshot_version,
+            input.timestamp_version,
+            input.timestamp_digest,
+            input.publication_id,
             input.timestamp_path,
             input.snapshot_path
         ],
@@ -1682,15 +1736,8 @@ mod tests {
             &"3".repeat(64),
         )
         .await;
-        db.backend
-            .execute(
-                "UPDATE registry_publications
-                    SET state = 'preparing', completed_at = NULL
-                  WHERE publication_id = 'timestamp-one'",
-                &[],
-            )
-            .await
-            .unwrap();
+        // PUB-R1: Uncommitted (`preparing`, `writing_pointers`) and `failed`
+        // publications must never consume a monotonic timestamp version.
         let first = NewReleaseTimestampPublication {
             registry_id,
             snapshot_digest: format!("sha256:{}", "2".repeat(64)),
@@ -1701,6 +1748,47 @@ mod tests {
             timestamp_path: "tuf/timestamp.json".into(),
             snapshot_path: "tuf/1.snapshot.json".into(),
         };
+        for state in ["preparing", "writing_pointers"] {
+            db.backend
+                .execute(
+                    "UPDATE registry_publications
+                        SET state = ?1, completed_at = NULL
+                      WHERE publication_id = 'timestamp-one'",
+                    &vals![state],
+                )
+                .await
+                .unwrap();
+            assert!(
+                db.record_release_timestamp_publication(&first, 11)
+                    .await
+                    .is_err(),
+                "uncommitted publication in state {state} must not record timestamp"
+            );
+        }
+        db.backend
+            .execute(
+                "UPDATE registry_publications
+                    SET state = 'failed', completed_at = 10
+                  WHERE publication_id = 'timestamp-one'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(
+            db.record_release_timestamp_publication(&first, 11)
+                .await
+                .is_err(),
+            "failed publication must not record timestamp"
+        );
+        db.backend
+            .execute(
+                "UPDATE registry_publications
+                    SET state = 'ready', completed_at = 10
+                  WHERE publication_id = 'timestamp-one'",
+                &[],
+            )
+            .await
+            .unwrap();
         db.record_release_timestamp_publication(&first, 11)
             .await
             .unwrap();
