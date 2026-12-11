@@ -94,7 +94,7 @@ impl Database {
             .backend
             .query_opt(
                 "SELECT d.id, d.delivery_id, d.webhook_id, d.event, d.payload, d.attempts, w.url,
-                        w.secret_version_ref, w.credential_fingerprint
+                        w.secret_version_ref, w.credential_fingerprint, d.claim_expires_at
                    FROM webhook_deliveries d
                    JOIN webhooks w ON w.id = d.webhook_id
                   WHERE d.id = ?1 AND d.claim_token = ?2",
@@ -107,10 +107,12 @@ impl Database {
                 payload.len() <= 1024 * 1024,
                 "webhook delivery payload exceeds limit"
             );
+            let claim_expires_at: Option<i64> = row.get(9)?;
             Ok(DueDelivery {
                 id: row.get(0)?,
                 delivery_id: row.get(1)?,
                 claim_token: claim_token.to_string(),
+                claim_expires_at: claim_expires_at.unwrap_or(0),
                 webhook_id: row.get(2)?,
                 event: row.get(3)?,
                 payload,

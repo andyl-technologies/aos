@@ -277,6 +277,7 @@ mod tests {
         let open = CurrentAuthenticationPolicy {
             providers: Vec::new(),
             instance_owner: false,
+            capturing_org_owner: false,
         };
         assert_eq!(
             open.decide(&SessionAuthentication::Password),
@@ -290,6 +291,7 @@ mod tests {
                 issuer: "https://idp.acme.test".to_string(),
             }],
             instance_owner: false,
+            capturing_org_owner: false,
         };
         assert_eq!(
             single_sso.decide(&SessionAuthentication::Oidc(
@@ -308,7 +310,31 @@ mod tests {
             AuthenticationPolicyDecision::RequireSso("acme")
         );
         assert_eq!(
+            single_sso.decide(&SessionAuthentication::MagicLink),
+            AuthenticationPolicyDecision::RequireSso("acme")
+        );
+        assert_eq!(
             single_sso.decide(&SessionAuthentication::Passkey),
+            AuthenticationPolicyDecision::RequireSso("acme")
+        );
+
+        // Capturing-org owners keep magic-link recovery (`iam-signup/capturing-owner-keeps-magic-link`),
+        // while password and passkey remain refused under enforced SSO.
+        let capturing_owner = CurrentAuthenticationPolicy {
+            providers: single_sso.providers.clone(),
+            instance_owner: false,
+            capturing_org_owner: true,
+        };
+        assert_eq!(
+            capturing_owner.decide(&SessionAuthentication::MagicLink),
+            AuthenticationPolicyDecision::Allowed
+        );
+        assert_eq!(
+            capturing_owner.decide(&SessionAuthentication::Password),
+            AuthenticationPolicyDecision::RequireSso("acme")
+        );
+        assert_eq!(
+            capturing_owner.decide(&SessionAuthentication::Passkey),
             AuthenticationPolicyDecision::RequireSso("acme")
         );
 
@@ -326,6 +352,7 @@ mod tests {
                 },
             ],
             instance_owner: true,
+            capturing_org_owner: false,
         };
         assert_eq!(
             owner_break_glass.decide(&SessionAuthentication::Password),
@@ -339,6 +366,7 @@ mod tests {
         let incompatible = CurrentAuthenticationPolicy {
             providers: owner_break_glass.providers,
             instance_owner: false,
+            capturing_org_owner: false,
         };
         assert_eq!(
             incompatible.decide(&SessionAuthentication::Password),

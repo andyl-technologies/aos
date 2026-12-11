@@ -1,6 +1,6 @@
 //! Registry retention subscriptions, refreshes, manual roots, and retention leases.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest as _, Sha256};
 
 use crate::backend::Statement;
@@ -8,10 +8,11 @@ use crate::db::Database;
 use crate::value::Row;
 
 use super::types::{
-    epoch_assertion_statement, epoch_update_statement, sql_literal, validate_stable_key, validate_store_hash,
     BeginRetentionRefresh, CacheRetentionSubscriptionRecord, CacheRootReasonRecord,
     CreateManualRetentionRoot, ManualRetentionRootRecord, RenewRetentionLease,
     RetentionLeaseRecord, RetentionRefreshReason, SetCacheRetentionSubscriptionTopology,
+    epoch_assertion_statement, epoch_update_statement, sql_literal, validate_stable_key,
+    validate_store_hash,
 };
 
 impl Database {
@@ -35,11 +36,11 @@ impl Database {
         if input.removal_grace_secs < 0 || input.expected_cache_epoch < 0 {
             bail!("retention subscription grace and cache epoch cannot be negative");
         }
-        let selector: serde_json::Value =
-            serde_json::from_str(&input.selector_json).context("parsing retention selector")?;
-        if !selector.is_object() || serde_json::to_string(&selector)? != input.selector_json {
-            bail!("retention selector must be a canonical JSON object");
-        }
+        // Validate the retention selector schema, SemVer requirement syntax,
+        // and canonical JSON byte form directly at the persistence boundary
+        // (`KER-16`, `Hub.Retention.Document.canonicalize_formed`).
+        aos_hub_model::retention::validate_canonical_retention_selector_json(&input.selector_json)
+            .context("validating canonical retention selector")?;
         let computed_digest = hex::encode(Sha256::digest(input.selector_json.as_bytes()));
         if computed_digest != input.selector_digest {
             bail!("retention selector digest does not match its canonical document");
@@ -1346,4 +1347,3 @@ fn row_to_cache_root_reason(row: &Row) -> Result<CacheRootReasonRecord> {
         refreshed_at: row.get(17)?,
     })
 }
-

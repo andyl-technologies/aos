@@ -39,25 +39,36 @@ use crate::db::{Database, DueDelivery};
 use aos_hub_model::secret_version::SecretVersionResolver;
 use aos_hub_model::secret_version::verify_secret_fingerprint;
 
+pub use aos_hub_model::webhook::DEFAULT_SIGNATURE_TOLERANCE_SECS;
+pub use aos_hub_model::webhook::DELIVERY_SIGNATURE_VERSION;
 pub use aos_hub_model::webhook::MAX_ATTEMPTS;
 pub use aos_hub_model::webhook::WebhookEvent;
 pub use aos_hub_model::webhook::backoff_secs;
 pub use aos_hub_model::webhook::sign_body;
 pub use aos_hub_model::webhook::sign_body_bytes;
+pub use aos_hub_model::webhook::sign_delivery;
+pub use aos_hub_model::webhook::sign_delivery_bytes;
+pub use aos_hub_model::webhook::verify_delivery;
+pub use aos_hub_model::webhook::verify_delivery_bytes;
 pub use aos_hub_service::webhook::dispatch;
 
 /// Per-request timeout for a delivery `POST`.
 pub const DELIVERY_TIMEOUT_SECS: u64 = 15;
+
+/// Safety margin, in seconds, required between the worst-case end of a `POST`
+/// and `claim_expires_at` (`Hub.Control.Webhook.Posting.standard.margin`).
+pub const DELIVERY_CLAIM_MARGIN_SECS: u64 = 10;
 
 /// Lease duration, in seconds, acquired when claiming a batch of due deliveries.
 pub const DELIVERY_LEASE_TTL_SECS: i64 = 60;
 
 /// Maximum deliveries claimed per sequential worker pass.
 ///
-/// Strictly bounded so the worst-case sequential posting window
-/// (`DELIVERY_BATCH_SIZE * DELIVERY_TIMEOUT_SECS` = 45s) stays strictly below
-/// [`DELIVERY_LEASE_TTL_SECS`] (60s), preventing lease expiry and duplicate
-/// delivery while earlier items in the batch time out.
+/// Strictly bounded so the worst-case sequential posting window plus safety
+/// margin (`DELIVERY_BATCH_SIZE * DELIVERY_TIMEOUT_SECS + DELIVERY_CLAIM_MARGIN_SECS`
+/// = 55s) fits within [`DELIVERY_LEASE_TTL_SECS`] (60s), preventing lease
+/// expiry and concurrent duplicate delivery while earlier items in the batch
+/// time out (`Hub.Control.Webhook.Posting.Valid`).
 pub const DELIVERY_BATCH_SIZE: u32 = 3;
 
 /// Reports whether a sequential webhook posting batch fits strictly inside its lease.
@@ -76,6 +87,28 @@ pub const fn posting_window_is_admissible(
     worst_case_secs < lease_ttl_secs as u64
 }
 
+/// Reports whether a worker may start a webhook `POST` at `now_secs` without
+/// risking overlap past `claim_expires_at` (`Hub.Control.Webhook.mayPost`:
+/// `now + post_timeout + margin <= claim_expires_at`).
+#[must_use]
+pub const fn may_start_delivery_post(
+    now_secs: i64,
+    post_timeout_secs: u64,
+    margin_secs: u64,
+    claim_expires_at: i64,
+) -> bool {
+    if now_secs < 0 || claim_expires_at <= 0 || post_timeout_secs == 0 {
+        return false;
+    }
+    let Some(budget) = post_timeout_secs.checked_add(margin_secs) else {
+        return false;
+    };
+    let Some(deadline) = (now_secs as u64).checked_add(budget) else {
+        return false;
+    };
+    deadline <= claim_expires_at as u64
+}
+
 const _: () = assert!(
     posting_window_is_admissible(
         DELIVERY_BATCH_SIZE,
@@ -83,6 +116,12 @@ const _: () = assert!(
         DELIVERY_LEASE_TTL_SECS,
     ),
     "webhook batch_size * post_timeout_secs must be strictly less than lease_ttl_secs"
+);
+
+const _: () = assert!(
+    (DELIVERY_BATCH_SIZE as u64) * DELIVERY_TIMEOUT_SECS + DELIVERY_CLAIM_MARGIN_SECS
+        <= DELIVERY_LEASE_TTL_SECS as u64,
+    "webhook batch_size * post_timeout_secs + margin must fit within lease_ttl_secs"
 );
 
 /// Interval, in seconds, between delivery-worker sweeps of the due queue.
@@ -164,13 +203,22 @@ pub async fn deliver_one(
         .await?;
         return Ok(false);
     }
+    let timestamp = u64::try_from(now().max(0)).unwrap_or(0);
     let signature = sign_body_bytes(secret.expose_bytes(), delivery.payload.as_bytes());
+    let signature_v1 = sign_delivery_bytes(
+        secret.expose_bytes(),
+        &delivery.delivery_id,
+        timestamp,
+        delivery.payload.as_bytes(),
+    );
     drop(secret);
     let response = http
         .post(&delivery.url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header("X-AOS-Event", &delivery.event)
         .header("X-AOS-Signature", signature)
+        .header("X-AOS-Signature-V1", signature_v1)
+        .header("X-AOS-Timestamp", timestamp.to_string())
         .header("X-AOS-Delivery-ID", &delivery.delivery_id)
         .timeout(Duration::from_secs(DELIVERY_TIMEOUT_SECS))
         .body(delivery.payload.clone())
@@ -263,6 +311,23 @@ pub async fn deliver_due_pass(
         }
     };
     for delivery in &due {
+        // Re-check remaining claim budget before every POST (`CTL-15`,
+        // `Hub.Control.Webhook.mayPost`) so a slow earlier attempt cannot push
+        // a later item past `claim_expires_at` into concurrent duplicate
+        // delivery after another worker reclaims it.
+        if !may_start_delivery_post(
+            now(),
+            DELIVERY_TIMEOUT_SECS,
+            DELIVERY_CLAIM_MARGIN_SECS,
+            delivery.claim_expires_at,
+        ) {
+            tracing::warn!(
+                delivery_id = delivery.id,
+                claim_expires_at = delivery.claim_expires_at,
+                "skipping webhook delivery POST: remaining claim lease is below timeout plus margin"
+            );
+            continue;
+        }
         if let Err(err) = deliver_one(http, db, secrets, delivery).await {
             tracing::warn!(
                 delivery_id = delivery.id,
@@ -325,5 +390,28 @@ mod tests {
         assert!(!posting_window_is_admissible(1, 15, 0));
         assert!(!posting_window_is_admissible(1, 15, -10));
         assert!(!posting_window_is_admissible(u32::MAX, u64::MAX, i64::MAX));
+    }
+
+    #[test]
+    fn may_start_delivery_post_enforces_post_timeout_plus_margin_before_claim_expiry() {
+        // Standard rule: lease 30, timeout 15, margin 10 -> allowed up to now = 5, refused at 6.
+        assert!(may_start_delivery_post(0, 15, 10, 30));
+        assert!(may_start_delivery_post(5, 15, 10, 30));
+        assert!(!may_start_delivery_post(6, 15, 10, 30));
+        assert!(!may_start_delivery_post(30, 15, 10, 30));
+        // Native constants: batch 3 under 60s lease with 15s timeout + 10s margin.
+        assert!(may_start_delivery_post(
+            35,
+            DELIVERY_TIMEOUT_SECS,
+            DELIVERY_CLAIM_MARGIN_SECS,
+            60,
+        ));
+        assert!(!may_start_delivery_post(
+            36,
+            DELIVERY_TIMEOUT_SECS,
+            DELIVERY_CLAIM_MARGIN_SECS,
+            60,
+        ));
+        assert!(!may_start_delivery_post(100, 15, 10, 0));
     }
 }

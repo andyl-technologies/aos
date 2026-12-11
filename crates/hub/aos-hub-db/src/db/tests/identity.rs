@@ -107,11 +107,12 @@ async fn oidc_flow_cleanup_is_bounded_and_preserves_live_single_use_flows() {
         .unwrap()
         .unwrap();
     assert_eq!(live.redirect_after.as_deref(), Some("/settings"));
-    assert!(db
-        .take_oidc_flow("live", &binding_hash)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.take_oidc_flow("live", &binding_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(db.prune_expired_oidc_flows(unix_now(), 0).await.is_err());
 }
 
@@ -232,8 +233,8 @@ async fn invitations_create_accept_and_expire() {
     .await
     .unwrap();
     assert!(db.has_pending_invitation("new@acme.com").await.unwrap());
-    assert!(db
-        .create_invitation(
+    assert!(
+        db.create_invitation(
             org,
             "new@acme.com",
             &project_scope,
@@ -242,7 +243,8 @@ async fn invitations_create_accept_and_expire() {
             far_future,
         )
         .await
-        .is_err());
+        .is_err()
+    );
     let invitee = db.create_user("new@acme.com", None).await.unwrap();
     let accepted = db
         .accept_invitation("hash-a", org, invitee, "new@acme.com")
@@ -258,11 +260,12 @@ async fn invitations_create_accept_and_expire() {
     );
     assert!(!db.has_pending_invitation("new@acme.com").await.unwrap());
     // A second accept of the same hash is rejected (already accepted).
-    assert!(db
-        .accept_invitation("hash-a", org, invitee, "new@acme.com")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.accept_invitation("hash-a", org, invitee, "new@acme.com")
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(!db.has_pending_invitation("late@acme.com").await.unwrap());
 
     let cancelled_id = db
@@ -282,14 +285,16 @@ async fn invitations_create_accept_and_expire() {
         .unwrap()
         .unwrap()
         .created_at;
-    assert!(db
-        .cancel_invitation(cancelled_id, created_at)
-        .await
-        .unwrap());
-    assert!(!db
-        .has_pending_invitation("cancelled@acme.com")
-        .await
-        .unwrap());
+    assert!(
+        db.cancel_invitation(cancelled_id, created_at)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.has_pending_invitation("cancelled@acme.com")
+            .await
+            .unwrap()
+    );
     db.create_invitation(
         org,
         "cancelled@acme.com",
@@ -301,11 +306,12 @@ async fn invitations_create_accept_and_expire() {
     .await
     .unwrap();
     // Unknown hash is rejected.
-    assert!(db
-        .accept_invitation("hash-missing", org, invitee, "new@acme.com")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.accept_invitation("hash-missing", org, invitee, "new@acme.com")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // An already-expired invitation cannot be accepted.
     let past = unix_now() - 10;
@@ -335,21 +341,23 @@ async fn invitations_create_accept_and_expire() {
         .get(0)
         .unwrap();
     assert!(expired_secret.is_none());
-    assert!(db
-        .backend
-        .query_opt(
-            "SELECT invitation_id FROM live_invitations WHERE invitation_id = ?1",
-            &vals![expired_id],
-        )
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.backend
+            .query_opt(
+                "SELECT invitation_id FROM live_invitations WHERE invitation_id = ?1",
+                &vals![expired_id],
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
     let late = db.create_user("late@acme.com", None).await.unwrap();
-    assert!(db
-        .accept_invitation("hash-b", org, late, "late@acme.com")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.accept_invitation("hash-b", org, late, "late@acme.com")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -576,11 +584,12 @@ async fn repeated_session_validation_preserves_liveness_without_identical_writes
     let secret = db.create_session(user, 3600, 0).await.unwrap();
     let now = unix_now() + 1;
 
-    assert!(db
-        .validate_session_at(&secret, now)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.validate_session_at(&secret, now)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let changes_before: i64 = db
         .backend
         .query_opt("SELECT total_changes()", &[])
@@ -591,11 +600,12 @@ async fn repeated_session_validation_preserves_liveness_without_identical_writes
         .unwrap();
 
     for _ in 0..100 {
-        assert!(db
-            .validate_session_at(&secret, now)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            db.validate_session_at(&secret, now)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
     let changes_after: i64 = db
         .backend
@@ -607,11 +617,12 @@ async fn repeated_session_validation_preserves_liveness_without_identical_writes
         .unwrap();
     assert_eq!(changes_after, changes_before);
 
-    assert!(db
-        .validate_session_at(&secret, now + 1)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.validate_session_at(&secret, now + 1)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let advanced: i64 = db
         .backend
         .query_opt(
@@ -626,11 +637,12 @@ async fn repeated_session_validation_preserves_liveness_without_identical_writes
     assert_eq!(advanced, now + 1);
 
     db.revoke_session(&secret).await.unwrap();
-    assert!(db
-        .validate_session_at(&secret, now + 1)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.validate_session_at(&secret, now + 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -750,10 +762,11 @@ async fn approve_device_is_idempotent_one_token_per_approval() {
         .unwrap();
 
     // First approval mints exactly one token.
-    assert!(db
-        .approve_device(&user_code, principal, &grants)
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code, principal, &grants)
+            .await
+            .unwrap()
+    );
     assert_eq!(db.list_tokens_for(principal).await.unwrap().len(), 1);
     let DevicePollResult::Approved(first_grant) = db.poll_device(&device_code).await.unwrap()
     else {
@@ -761,10 +774,11 @@ async fn approve_device_is_idempotent_one_token_per_approval() {
     };
 
     // A second approval of the same user_code is refused and mints nothing.
-    assert!(!db
-        .approve_device(&user_code, principal, &grants)
-        .await
-        .unwrap());
+    assert!(
+        !db.approve_device(&user_code, principal, &grants)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         db.list_tokens_for(principal).await.unwrap().len(),
         1,
@@ -903,11 +917,12 @@ async fn reviewed_membership_replacement_preserves_incarnation_and_revokes_exact
     )
     .await
     .unwrap();
-    assert!(db
-        .membership_snapshot("user", target_id, &scope)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.membership_snapshot("user", target_id, &scope)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     db.replace_membership_if_current(
         Principal::user(target_id),
@@ -1133,11 +1148,12 @@ async fn deleted_principal_deadens_unrevoked_credentials_and_grants() {
 
     assert!(db.validate_token(&token).await.unwrap().is_none());
     assert!(db.validate_session(&session).await.unwrap().is_none());
-    assert!(db
-        .effective_scopes(Principal::user(user))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.effective_scopes(Principal::user(user))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1176,11 +1192,12 @@ async fn take_webauthn_challenge_is_scoped_by_kind() {
 
     // Submitting that known challenge value through the *assertion* endpoint
     // (wrong kind) consumes nothing and leaves the row intact.
-    assert!(db
-        .take_webauthn_challenge("chal-abc", "assertion")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.take_webauthn_challenge("chal-abc", "assertion")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // The registration challenge is still consumable via its own kind.
     let taken = db
@@ -1189,17 +1206,20 @@ async fn take_webauthn_challenge_is_scoped_by_kind() {
         .unwrap()
         .expect("registration challenge survived the cross-kind attempt");
     assert_eq!(taken.kind, "registration");
-    assert!(taken
-        .registration_binding
-        .unwrap()
-        .matches_session("session-secret", 3));
+    assert!(
+        taken
+            .registration_binding
+            .unwrap()
+            .matches_session("session-secret", 3)
+    );
 
     // And it is single-use: a second take finds nothing.
-    assert!(db
-        .take_webauthn_challenge("chal-abc", "registration")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.take_webauthn_challenge("chal-abc", "registration")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1213,11 +1233,12 @@ async fn registry_identity_creation_does_not_invent_storage() {
         .unwrap();
     let reg = db.registry_by_slug("acme/team/cdn").await.unwrap().unwrap();
     assert_eq!(reg.id, id);
-    assert!(db
-        .list_surface_placements(SurfaceTarget::Registry(id))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.list_surface_placements(SurfaceTarget::Registry(id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1286,9 +1307,11 @@ async fn sibling_surface_scopes_are_isolated_and_slug_reuse_gets_new_identity() 
         .effective_scopes(aos_hub_model::domain::Principal::user(user))
         .await
         .unwrap();
-    assert!(grants_after_delete
-        .iter()
-        .all(|(scope, _)| scope.as_str() != old_scope));
+    assert!(
+        grants_after_delete
+            .iter()
+            .all(|(scope, _)| scope.as_str() != old_scope)
+    );
     let replacement_id = db
         .create_managed_registry(org_id, "infra", "packages", "private", &[], true)
         .await
@@ -1334,11 +1357,12 @@ async fn grant_membership_backstop_rejects_non_canonical_scopes() {
         );
     }
     // The user gained no grant from any rejected call.
-    assert!(db
-        .effective_scopes(Principal::user(user))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.effective_scopes(Principal::user(user))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     for good in ["instance", org_scope.as_str(), project_scope.as_str()] {
         db.grant_membership("user", user, good, Role::Viewer.as_str())
@@ -1423,8 +1447,8 @@ async fn registry_publication_multipart_state_retains_expired_backend_identity()
     )
     .await
     .unwrap();
-    assert!(db
-        .claim_registry_publication_multipart_part(
+    assert!(
+        db.claim_registry_publication_multipart_part(
             "multipart-upload-1",
             1,
             &part_hash,
@@ -1433,9 +1457,10 @@ async fn registry_publication_multipart_state_retains_expired_backend_identity()
             101,
         )
         .await
-        .is_err());
-    assert!(db
-        .claim_registry_publication_multipart_part(
+        .is_err()
+    );
+    assert!(
+        db.claim_registry_publication_multipart_part(
             "multipart-upload-1",
             1,
             &"f".repeat(64),
@@ -1444,7 +1469,8 @@ async fn registry_publication_multipart_state_retains_expired_backend_identity()
             702,
         )
         .await
-        .is_err());
+        .is_err()
+    );
     let claimed = db
         .registry_publication_multipart_upload("multipart-upload-1")
         .await
@@ -1492,15 +1518,16 @@ async fn registry_publication_multipart_state_retains_expired_backend_identity()
         .await
         .unwrap();
     assert_eq!(retry.completion_since, Some(201));
-    assert!(db
-        .begin_registry_publication_multipart_completion(
+    assert!(
+        db.begin_registry_publication_multipart_completion(
             "multipart-upload-1",
             "completion-token-2",
             202,
             0,
         )
         .await
-        .is_err());
+        .is_err()
+    );
     let stolen = db
         .begin_registry_publication_multipart_completion(
             "multipart-upload-1",
@@ -1518,11 +1545,12 @@ async fn registry_publication_multipart_state_retains_expired_backend_identity()
     db.finish_registry_publication_multipart_upload("multipart-upload-1", "aborted", 3)
         .await
         .unwrap();
-    assert!(db
-        .active_registry_publication_multipart_upload(publication_id, object.id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.active_registry_publication_multipart_upload(publication_id, object.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1534,11 +1562,12 @@ async fn session_last_seen_at_moves_monotonically_forward() {
     let base = unix_now();
 
     let later = base + 120;
-    assert!(db
-        .validate_session_at(&secret, later)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.validate_session_at(&secret, later)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let seen_after_later: i64 = db
         .backend
         .query_opt(
@@ -1555,11 +1584,12 @@ async fn session_last_seen_at_moves_monotonically_forward() {
     // A slower replica clock validating the same session must not regress
     // `last_seen_at` backwards.
     let slower_clock = base + 60;
-    assert!(db
-        .validate_session_at(&secret, slower_clock)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.validate_session_at(&secret, slower_clock)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let seen_after_slower: i64 = db
         .backend
         .query_opt(
@@ -1662,8 +1692,8 @@ async fn replace_membership_if_current_blocks_admin_from_granting_or_revoking_ma
         .unwrap();
 
     // Admin cannot grant Maintainer to another user or to themselves.
-    assert!(db
-        .replace_membership_if_current(
+    assert!(
+        db.replace_membership_if_current(
             Principal::user(target),
             &org_scope,
             None,
@@ -1671,13 +1701,14 @@ async fn replace_membership_if_current_blocks_admin_from_granting_or_revoking_ma
             Principal::user(admin),
         )
         .await
-        .is_err());
+        .is_err()
+    );
     let admin_snapshot = db
         .membership_snapshot("user", admin, &org_scope)
         .await
         .unwrap();
-    assert!(db
-        .replace_membership_if_current(
+    assert!(
+        db.replace_membership_if_current(
             Principal::user(admin),
             &org_scope,
             admin_snapshot.as_ref(),
@@ -1685,7 +1716,8 @@ async fn replace_membership_if_current_blocks_admin_from_granting_or_revoking_ma
             Principal::user(admin),
         )
         .await
-        .is_err());
+        .is_err()
+    );
 
     // Admin cannot revoke an Owner, but CAN demote or revoke a Maintainer
     // (rank ceiling on current/revoked roles; permission containment only on desired).
@@ -1693,8 +1725,8 @@ async fn replace_membership_if_current_blocks_admin_from_granting_or_revoking_ma
         .membership_snapshot("user", owner, &org_scope)
         .await
         .unwrap();
-    assert!(db
-        .replace_membership_if_current(
+    assert!(
+        db.replace_membership_if_current(
             Principal::user(owner),
             &org_scope,
             owner_snapshot.as_ref(),
@@ -1702,7 +1734,8 @@ async fn replace_membership_if_current_blocks_admin_from_granting_or_revoking_ma
             Principal::user(admin),
         )
         .await
-        .is_err());
+        .is_err()
+    );
     let maint_snapshot = db
         .membership_snapshot("user", maintainer, &org_scope)
         .await
@@ -1811,10 +1844,11 @@ async fn revoke_token_cascades_to_refresh_token_families() {
         .start_device_authorization("instance", &[Permission::Read])
         .await
         .unwrap();
-    assert!(db
-        .approve_device(&user_code, Principal::user(user), &[])
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code, Principal::user(user), &[])
+            .await
+            .unwrap()
+    );
     let DevicePollResult::Approved(grant) = db.poll_device(&device_code).await.unwrap() else {
         panic!("expected approved device grant");
     };
@@ -1843,6 +1877,129 @@ async fn revoke_token_cascades_to_refresh_token_families() {
 }
 
 #[tokio::test]
+async fn deliver_device_token_fenced_rejects_stale_guard_version() {
+    use aos_hub_model::domain::{Permission, Principal};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let owner = db.create_user("dev-fence@acme.test", None).await.unwrap();
+    let helper = db.create_user("dev-helper@acme.test", None).await.unwrap();
+    let org = db
+        .create_org_with_owner("dev-fence", "Dev Fence", owner)
+        .await
+        .unwrap();
+    let org_scope = db.org_by_id(org).await.unwrap().unwrap().stable_id;
+
+    let (device_code, user_code, _) = db
+        .start_device_authorization(&org_scope, &[Permission::Read])
+        .await
+        .unwrap();
+    assert!(
+        db.approve_device(&user_code, Principal::user(owner), &[])
+            .await
+            .unwrap()
+    );
+
+    let code_hash = aos_hub_model::auth::token::sha256_hex(&device_code);
+    let token_id: String = db
+        .backend
+        .query_opt(
+            "SELECT issued_token_id FROM device_codes WHERE device_code_hash = ?1",
+            &vals![code_hash],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    let stale_versions = db.scope_guard_versions(&org_scope).await.unwrap();
+    let auth = db
+        .live_token_auth_by_id(&token_id, false)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Advance the org's owner_guard_version via a concurrent membership change.
+    db.grant_membership("user", helper, &org_scope, "viewer")
+        .await
+        .unwrap();
+
+    // Delivery using the stale guard snapshot MUST fail in SQL and leave the
+    // device code undelivered.
+    assert!(
+        db.deliver_device_token_fenced(
+            &code_hash,
+            &token_id,
+            &org_scope,
+            &stale_versions,
+            auth,
+            unix_now(),
+        )
+        .await
+        .is_err()
+    );
+    let delivered_at: Option<i64> = db
+        .backend
+        .query_opt(
+            "SELECT delivered_at FROM device_codes WHERE device_code_hash = ?1",
+            &vals![code_hash],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert!(delivered_at.is_none());
+
+    // A fresh poll_device succeeds with current guard versions.
+    assert!(matches!(
+        db.poll_device(&device_code).await.unwrap(),
+        DevicePollResult::Approved(_)
+    ));
+}
+
+#[tokio::test]
+async fn consume_magic_link_and_create_session_is_atomic_and_single_use() {
+    let db = Database::open_in_memory().await.unwrap();
+    let alice = db.create_user("alice-magic@acme.test", None).await.unwrap();
+    let bob = db.create_user("bob-magic@acme.test", None).await.unwrap();
+    let magic = db.create_magic_link("alice-magic@acme.test").await.unwrap();
+
+    // Wrong user cannot consume Alice's link, and the link stays live.
+    assert!(
+        db.consume_magic_link_and_create_session(&magic, bob, 3_600, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        db.peek_magic_link(&magic).await.unwrap().as_deref(),
+        Some("alice-magic@acme.test")
+    );
+
+    // Matching user consumes the link and creates a valid MagicLink session atomically.
+    let session_secret = db
+        .consume_magic_link_and_create_session(&magic, alice, 3_600, 1)
+        .await
+        .unwrap()
+        .expect("magic link should yield a session");
+    let auth = db
+        .validate_session(&session_secret)
+        .await
+        .unwrap()
+        .expect("created session must be valid");
+    assert_eq!(auth.user_id, alice);
+    assert_eq!(auth.authentication, SessionAuthentication::MagicLink);
+
+    // Replaying the spent link returns None.
+    assert!(
+        db.consume_magic_link_and_create_session(&magic, alice, 3_600, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn delete_user_cascades_to_refresh_families_and_pending_device_codes() {
     use aos_hub_model::domain::{Permission, Principal};
 
@@ -1861,10 +2018,11 @@ async fn delete_user_cascades_to_refresh_families_and_pending_device_codes() {
         .start_device_authorization("instance", &[Permission::Read])
         .await
         .unwrap();
-    assert!(db
-        .approve_device(&user_code_a, Principal::user(user), &[])
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code_a, Principal::user(user), &[])
+            .await
+            .unwrap()
+    );
     let DevicePollResult::Approved(grant_a) = db.poll_device(&device_a).await.unwrap() else {
         panic!("expected approved device grant");
     };
@@ -1874,10 +2032,11 @@ async fn delete_user_cascades_to_refresh_families_and_pending_device_codes() {
         .start_device_authorization("instance", &[Permission::Read])
         .await
         .unwrap();
-    assert!(db
-        .approve_device(&user_code_b, Principal::user(user), &[])
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code_b, Principal::user(user), &[])
+            .await
+            .unwrap()
+    );
 
     assert!(db.delete_user(user).await.unwrap());
 
@@ -2001,10 +2160,11 @@ async fn rotate_refresh_token_and_poll_device_enforce_live_token_in_batch() {
         .start_device_authorization("instance", &[Permission::Read])
         .await
         .unwrap();
-    assert!(db
-        .approve_device(&user_code_a, Principal::user(user), &[])
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code_a, Principal::user(user), &[])
+            .await
+            .unwrap()
+    );
     let token_a: String = db
         .backend
         .query_opt(
@@ -2045,10 +2205,11 @@ async fn rotate_refresh_token_and_poll_device_enforce_live_token_in_batch() {
         .start_device_authorization("instance", &[Permission::Read])
         .await
         .unwrap();
-    assert!(db
-        .approve_device(&user_code_b, Principal::user(user), &[])
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code_b, Principal::user(user), &[])
+            .await
+            .unwrap()
+    );
     let DevicePollResult::Approved(grant_b) = db.poll_device(&device_b).await.unwrap() else {
         panic!("expected approved device grant");
     };
@@ -2165,8 +2326,8 @@ async fn create_token_rotate_token_and_approve_device_fence_on_owner_guard_versi
     db.grant_membership("user", co_owner, &org_scope, "owner")
         .await
         .unwrap();
-    assert!(db
-        .create_token_fenced(
+    assert!(
+        db.create_token_fenced(
             Principal::user(user),
             &project_scope,
             &[Permission::Read],
@@ -2175,7 +2336,8 @@ async fn create_token_rotate_token_and_approve_device_fence_on_owner_guard_versi
             &stale_versions,
         )
         .await
-        .is_err());
+        .is_err()
+    );
 
     // 2. Concurrent `owner_guard_version` bump right before `create_token` commits.
     *hook.lock().unwrap() = Some((
@@ -2185,8 +2347,8 @@ async fn create_token_rotate_token_and_approve_device_fence_on_owner_guard_versi
              WHERE scope_key = '{org_scope}'"
         ),
     ));
-    assert!(db
-        .create_token(
+    assert!(
+        db.create_token(
             Principal::user(user),
             &project_scope,
             &[Permission::Read],
@@ -2194,7 +2356,8 @@ async fn create_token_rotate_token_and_approve_device_fence_on_owner_guard_versi
             None,
         )
         .await
-        .is_err());
+        .is_err()
+    );
 
     // 3. Concurrent `owner_guard_version` bump right before `rotate_token` commits.
     let (token_id, _) = db
@@ -2236,10 +2399,11 @@ async fn create_token_rotate_token_and_approve_device_fence_on_owner_guard_versi
              WHERE scope_key = '{org_scope}'"
         ),
     ));
-    assert!(db
-        .approve_device(&user_code, Principal::user(user), &[])
-        .await
-        .is_err());
+    assert!(
+        db.approve_device(&user_code, Principal::user(user), &[])
+            .await
+            .is_err()
+    );
     assert!(
         db.pending_device_request(&user_code)
             .await
@@ -2277,11 +2441,12 @@ async fn session_elevation_fencing_idle_email_and_skew_safe_delete() {
         .unwrap();
     let skew = crate::db::retention_prune::RETENTION_CLOCK_SKEW_GRACE_SECS;
     let idle_death = created_at + IDLE_TIMEOUT_SECS;
-    assert!(db
-        .validate_session_at(&secret, idle_death)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.validate_session_at(&secret, idle_death)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let still_present_in_skew = db
         .backend
         .query_opt("SELECT 1 FROM sessions WHERE id_hash = ?1", &vals![hash])
@@ -2292,11 +2457,12 @@ async fn session_elevation_fencing_idle_email_and_skew_safe_delete() {
         still_present_in_skew,
         "dead session must not be deleted before skew grace expires"
     );
-    assert!(db
-        .validate_session_at(&secret, idle_death + skew)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.validate_session_at(&secret, idle_death + skew)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         db.backend
             .query_opt("SELECT 1 FROM sessions WHERE id_hash = ?1", &vals![hash])
@@ -2305,18 +2471,22 @@ async fn session_elevation_fencing_idle_email_and_skew_safe_delete() {
             .is_some(),
         "dead session at exact skew boundary must not yet be deleted"
     );
-    assert!(db
-        .validate_session_at(&secret, idle_death + skew + 1)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.validate_session_at(&secret, idle_death + skew + 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let deleted_past_skew = db
         .backend
         .query_opt("SELECT 1 FROM sessions WHERE id_hash = ?1", &vals![hash])
         .await
         .unwrap()
         .is_none();
-    assert!(deleted_past_skew, "session past death + skew must be pruned");
+    assert!(
+        deleted_past_skew,
+        "session past death + skew must be pruned"
+    );
 
     // 2. `session_email` and `elevate_session` reject idle-expired sessions,
     //    and `elevate_session` advances `last_seen_at` on live sessions.
@@ -2348,7 +2518,10 @@ async fn session_elevation_fencing_idle_email_and_skew_safe_delete() {
         .unwrap()
         .get(0)
         .unwrap();
-    assert!(bumped_seen >= now, "elevate_session must advance last_seen_at");
+    assert!(
+        bumped_seen >= now,
+        "elevate_session must advance last_seen_at"
+    );
 
     // Backdate past idle timeout: both `session_email` and `elevate_session` must fail closed.
     db.backend
@@ -2417,7 +2590,10 @@ async fn delete_service_account_and_user_cascade_revocations_and_bump_guards() {
     assert!(sa_guard_after > sa_guard_before);
     let sa_revoked_at: Option<i64> = db
         .backend
-        .query_opt("SELECT revoked_at FROM tokens WHERE id = ?1", &vals![sa_token_id])
+        .query_opt(
+            "SELECT revoked_at FROM tokens WHERE id = ?1",
+            &vals![sa_token_id],
+        )
         .await
         .unwrap()
         .unwrap()
@@ -2470,11 +2646,12 @@ async fn delete_service_account_and_user_cascade_revocations_and_bump_guards() {
     let member_guard_after = db.scope_guard_versions(&project_scope).await.unwrap()[0].1;
     assert!(member_guard_after > member_guard_before);
     assert!(db.consume_magic_link(&link).await.unwrap().is_none());
-    assert!(db
-        .take_webauthn_challenge("ch-del-user", "assertion")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.take_webauthn_challenge("ch-del-user", "assertion")
+            .await
+            .unwrap()
+            .is_none()
+    );
     let inv = db.invitation_record(org_id, inv_id).await.unwrap().unwrap();
     assert!(inv.cancelled_at.is_some());
 
@@ -2484,10 +2661,11 @@ async fn delete_service_account_and_user_cascade_revocations_and_bump_guards() {
         .await
         .unwrap();
     let owner_grants = db.effective_scopes(Principal::user(owner)).await.unwrap();
-    assert!(db
-        .approve_device(&dc_user_code, Principal::user(owner), &owner_grants)
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&dc_user_code, Principal::user(owner), &owner_grants)
+            .await
+            .unwrap()
+    );
     let dc_token_id: String = db
         .backend
         .query_opt(
@@ -2528,18 +2706,22 @@ async fn create_token_fenced_with_minter_and_org_max_tokens_quota() {
 
     // IAM-34: Stale/deleted minter incarnation is rejected by `create_token_fenced_with_minter`.
     let guards = db.scope_guard_versions(&org_scope).await.unwrap();
-    assert!(db
-        .create_token_fenced_with_minter(
+    assert!(
+        db.create_token_fenced_with_minter(
             Principal::service_account(sa_id),
             &org_scope,
             &[Permission::Read],
             None,
             None,
             &guards,
-            Some((Principal::user(minter), "00000000-0000-4000-8000-000000000000")),
+            Some((
+                Principal::user(minter),
+                "00000000-0000-4000-8000-000000000000"
+            )),
         )
         .await
-        .is_err());
+        .is_err()
+    );
 
     let minter_inc = db
         .ensure_principal_incarnation(Principal::user(minter))
@@ -2638,10 +2820,11 @@ async fn descendant_grant_keeps_parent_scoped_token_and_refresh_family_alive() {
         .await
         .unwrap();
     let grants = db.effective_scopes(Principal::user(user)).await.unwrap();
-    assert!(db
-        .approve_device(&user_code, Principal::user(user), &grants)
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code, Principal::user(user), &grants)
+            .await
+            .unwrap()
+    );
     let DevicePollResult::Approved(grant) = db.poll_device(&device_code).await.unwrap() else {
         panic!("expected approved device grant");
     };
@@ -2653,10 +2836,8 @@ async fn descendant_grant_keeps_parent_scoped_token_and_refresh_family_alive() {
 
     // Refresh must survive with narrowed Read permission (Publish dropped) rather
     // than falsely revoking the refresh family.
-    let RefreshTokenResult::Rotated(rotated) = db
-        .rotate_refresh_token(&grant.refresh_token)
-        .await
-        .unwrap()
+    let RefreshTokenResult::Rotated(rotated) =
+        db.rotate_refresh_token(&grant.refresh_token).await.unwrap()
     else {
         panic!("expected refresh rotation to survive with descendant grant");
     };

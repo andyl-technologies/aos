@@ -137,10 +137,12 @@ async fn login_submit_inner(
         return Ok(response);
     }
 
-    // Domain capture: offer the org's IdP when one is configured but optional.
+    // Domain capture: offer the org's IdP when one is configured but optional,
+    // or redirect immediately when SSO is enforced (unless the caller is a
+    // capturing-organization owner recovering via magic link).
     if let Some((org_slug, enforce_sso)) = sso_target(&deps, &email).await? {
         let start = sso_start_path(&org_slug, next);
-        if enforce_sso {
+        if enforce_sso && !policy.capturing_org_owner {
             return Ok(Redirect::to(&start).into_response());
         }
         if !magic_mode {
@@ -290,6 +292,7 @@ async fn login_password_inner(
 pub(super) struct CurrentAuthenticationPolicy {
     pub(super) providers: Vec<EnforcedSsoProvider>,
     pub(super) instance_owner: bool,
+    pub(super) capturing_org_owner: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -308,6 +311,12 @@ impl CurrentAuthenticationPolicy {
             return AuthenticationPolicyDecision::Allowed;
         }
         if self.instance_owner && matches!(authentication, SessionAuthentication::Password) {
+            return AuthenticationPolicyDecision::Allowed;
+        }
+        // Capturing-organization owners retain magic-link recovery when SSO is
+        // enforced so a broken IdP cannot lock out the people who can repair it
+        // (`Hub.Iam.Signup.owner_can_always_recover`).
+        if self.capturing_org_owner && matches!(authentication, SessionAuthentication::MagicLink) {
             return AuthenticationPolicyDecision::Allowed;
         }
 
@@ -340,10 +349,18 @@ pub(super) async fn current_authentication_policy(
         Some(user_id) => deps.db.user_is_instance_owner(user_id).await?,
         None => false,
     };
+    let capturing_org_owner = match user_id {
+        Some(user_id) if !providers.is_empty() => {
+            let org_ids: Vec<i64> = providers.iter().map(|provider| provider.org_id).collect();
+            deps.db.user_owns_all_orgs(user_id, &org_ids).await?
+        }
+        _ => false,
+    };
 
     Ok(CurrentAuthenticationPolicy {
         providers,
         instance_owner,
+        capturing_org_owner,
     })
 }
 

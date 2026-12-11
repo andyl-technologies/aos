@@ -22,12 +22,12 @@ use aos_hub_native::auth::extract::AuthState;
 use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::db::{Database, NewSurfacePlacementSpec, SignupPolicy, SurfaceTarget};
 use aos_hub_native::domain::{Permission, Principal, Scope};
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use aos_hub_service::service::ReadAuthorization;
 use aos_hub_service::service::RpcError;
 use aos_hub_service::service::RpcService;
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use sha2::{Digest as _, Sha256};
 use tower::ServiceExt;
 
@@ -401,10 +401,11 @@ async fn native_cache_streams_preserve_session_and_bearer_authorization() {
     // Cache soft-delete leaves both its row and placement intact, making this a
     // stronger regression: the freshly reloaded tombstone must stop the read
     // before placement selection or generated/fallback serving.
-    assert!(db
-        .soft_delete_binary_cache(cache_id, i64::MAX)
-        .await
-        .unwrap());
+    assert!(
+        db.soft_delete_binary_cache(cache_id, i64::MAX)
+            .await
+            .unwrap()
+    );
     match service
         .cache_serve(
             ReadAuthorization::PreauthorizedSession,
@@ -614,13 +615,14 @@ async fn verified_publication_bytes_are_charged_before_visibility() {
         .unwrap();
     let charge = db.surface_object_usage(object.id).await.unwrap().unwrap();
     assert_eq!(charge.accounted_bytes, 4);
-    assert!(db
-        .registry_publication_state(registry.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .current_publication_id
-        .is_none());
+    assert!(
+        db.registry_publication_state(registry.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .current_publication_id
+            .is_none()
+    );
 
     // Exact immutable replay keeps its durable charge; the unuploaded root
     // still prevents this otherwise verified object from becoming visible.
@@ -642,13 +644,14 @@ async fn verified_publication_bytes_are_charged_before_visibility() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(db
-        .registry_publication_state(registry.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .current_publication_id
-        .is_none());
+    assert!(
+        db.registry_publication_state(registry.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .current_publication_id
+            .is_none()
+    );
     assert_eq!(db.org_usage(org.id).await.unwrap().used_bytes, 4);
     assert_eq!(db.org_usage(org.id).await.unwrap().object_count, 1);
 }
@@ -939,10 +942,12 @@ async fn org_export_manifest_redacts_secrets_and_surface_round_trips() {
         .await
         .unwrap();
     let json = serde_json::to_string(&manifest).unwrap();
-    assert!(manifest
-        .registries
-        .iter()
-        .any(|r| r.slug == "acme/infra/prod/cdn"));
+    assert!(
+        manifest
+            .registries
+            .iter()
+            .any(|r| r.slug == "acme/infra/prod/cdn")
+    );
     assert!(
         manifest
             .caches
@@ -950,10 +955,12 @@ async fn org_export_manifest_redacts_secrets_and_surface_round_trips() {
             .any(|c| c.slug == "acme-cache" && c.compression == "zstd"),
         "managed cache missing from export manifest"
     );
-    assert!(manifest
-        .memberships
-        .iter()
-        .any(|m| m.scope == org.stable_id && m.role == "owner"));
+    assert!(
+        manifest
+            .memberships
+            .iter()
+            .any(|m| m.scope == org.stable_id && m.role == "owner")
+    );
     assert_eq!(manifest.tokens.len(), 1);
     assert_eq!(manifest.tokens[0].id, token_id);
     assert_eq!(
@@ -990,7 +997,14 @@ async fn soft_deleted_org_stops_serving_and_purges_after_grace() {
     let _ = &fixture;
 
     let db = Arc::new(Database::open_in_memory().await.unwrap());
-    let org = db.create_org("acme", "Acme").await.unwrap();
+    let owner = db
+        .create_user("restore-owner@acme.test", None)
+        .await
+        .unwrap();
+    let org = db
+        .create_org_with_owner("acme", "Acme", owner)
+        .await
+        .unwrap();
     let _binding =
         common::create_local_binding(&db, org, "primary", dir.path().to_str().unwrap()).await;
     db.create_managed_registry(org, "", "cdn", "public", &[], false)
@@ -1027,7 +1041,7 @@ async fn soft_deleted_org_stops_serving_and_purges_after_grace() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    // Restore brings it back.
+    // Restore brings it back (verified with its live human owner).
     assert!(db.restore_org(org).await.unwrap());
     let resp = app
         .clone()
@@ -1057,11 +1071,12 @@ async fn soft_deleted_org_stops_serving_and_purges_after_grace() {
         .unwrap();
     assert_eq!(purged, vec!["acme".to_string()]);
     // The org (and its cascade) are gone.
-    assert!(db
-        .org_by_slug_including_deleted("acme")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.org_by_slug_including_deleted("acme")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Current Unix time in seconds.
@@ -1076,7 +1091,14 @@ fn unix_now() -> i64 {
 #[tokio::test]
 async fn legacy_link_cache_route_is_absent_and_creates_no_integration() {
     let db = Arc::new(Database::open_in_memory().await.unwrap());
-    let org = db.create_org("acme", "Acme").await.unwrap();
+    let owner = db
+        .create_user("restore-owner@acme.test", None)
+        .await
+        .unwrap();
+    let org = db
+        .create_org_with_owner("acme", "Acme", owner)
+        .await
+        .unwrap();
     common::create_local_binding(&db, org, "primary", "/srv").await;
     db.create_managed_registry(org, "", "pub", "public", &[], false)
         .await
@@ -1097,19 +1119,22 @@ async fn legacy_link_cache_route_is_absent_and_creates_no_integration() {
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{body}");
 
     let registry = db.registry_by_slug("acme/pub").await.unwrap().unwrap();
-    assert!(db
-        .registry_cache_stack_entries(registry.id)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(db
-        .list_registry_retention_subscriptions_topology(registry.id)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(db
-        .list_registry_population_targets(registry.id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.registry_cache_stack_entries(registry.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.list_registry_retention_subscriptions_topology(registry.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.list_registry_population_targets(registry.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

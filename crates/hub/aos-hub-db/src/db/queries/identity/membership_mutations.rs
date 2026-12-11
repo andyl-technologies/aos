@@ -254,6 +254,8 @@ impl Database {
         let expected_role_name = expected.map(|snapshot| snapshot.role.as_str());
         let target_kind = target.kind.as_str();
         let actor_kind = actor.kind.as_str();
+        let enforce_owner_cap = target.kind == aos_hub_model::domain::PrincipalKind::User
+            && desired_role == Some(Role::Owner);
 
         // PostgreSQL needs nullable baseline parameters typed at their first
         // use, even when a later comparison would establish the same type.
@@ -268,6 +270,17 @@ impl Database {
                        SELECT 1 FROM service_accounts target_account
                        JOIN orgs target_org ON target_org.id = target_account.org_id
                         WHERE target_account.id = ?2 AND target_org.deleted_at IS NULL)))
+                AND (?12 = 0 OR kind != 'organization' OR (
+                      SELECT COUNT(*)
+                        FROM memberships owned_orgs
+                        JOIN authorization_scopes owned_scope
+                          ON owned_scope.scope_key = owned_orgs.scope_key
+                       WHERE owned_orgs.principal_kind = 'user'
+                         AND owned_orgs.principal_id = ?2
+                         AND owned_orgs.role = 'owner'
+                         AND owned_scope.kind = 'organization'
+                         AND owned_orgs.scope_key != ?3
+                    ) < ?13)
                 AND ((CAST(?4 AS BIGINT) IS NULL AND NOT EXISTS (
                        SELECT 1 FROM memberships target
                         WHERE target.principal_kind = ?1
@@ -343,10 +356,22 @@ impl Database {
                 desired_role.map(Role::as_str),
                 expected.and_then(|snapshot| snapshot.incarnation_id.as_deref()),
                 requires_maintainer,
+                i64::from(enforce_owner_cap),
+                MAX_ORGS_PER_OWNER,
             ],
         )
         .expecting(1);
-        let mut statements = vec![guard];
+        let mut statements = Vec::with_capacity(3);
+        if enforce_owner_cap {
+            statements.push(CheckedStatement::row_lock(
+                "users",
+                "created_at",
+                "id = ?1 AND deleted_at IS NULL",
+                vals![target.id],
+                1,
+            ));
+        }
+        statements.push(guard);
 
         match (expected, desired_role) {
             (Some(snapshot), Some(role)) => statements.push(
@@ -425,6 +450,16 @@ impl Database {
                 .await?
             {
                 return Err(anyhow::Error::new(MembershipMutationConflictError));
+            }
+            if enforce_owner_cap
+                && self.scope_is_organization(scope).await?
+                && !self.user_already_owns_scope(target.id, scope).await?
+                && self.count_user_owned_orgs(target.id).await? >= MAX_ORGS_PER_OWNER
+            {
+                return Err(OrgOwnerLimitExceeded {
+                    max_orgs: MAX_ORGS_PER_OWNER,
+                }
+                .into());
             }
 
             return Err(error);
@@ -758,11 +793,7 @@ impl Database {
                     )
                     .await?
                     .is_some();
-                if still_matches {
-                    Err(error)
-                } else {
-                    Ok(false)
-                }
+                if still_matches { Err(error) } else { Ok(false) }
             }
         }
     }

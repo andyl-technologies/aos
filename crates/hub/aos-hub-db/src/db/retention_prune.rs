@@ -118,6 +118,12 @@ pub struct RetentionPruneReport {
     pub magic_links: u64,
     /// Expired `webauthn_challenges` rows deleted.
     pub webauthn_challenges: u64,
+    /// Revoked or expired `refresh_token_families` rows deleted.
+    #[serde(default)]
+    pub refresh_token_families: u64,
+    /// Revoked or expired `tokens` rows deleted.
+    #[serde(default)]
+    pub tokens: u64,
     /// Expired unapplied `topology_plans` rows deleted.
     pub topology_plans: u64,
     /// Terminal `topology_operations` rows deleted.
@@ -160,6 +166,8 @@ impl RetentionPruneReport {
             .saturating_add(self.device_codes)
             .saturating_add(self.magic_links)
             .saturating_add(self.webauthn_challenges)
+            .saturating_add(self.refresh_token_families)
+            .saturating_add(self.tokens)
             .saturating_add(self.topology_plans)
             .saturating_add(self.topology_operations)
             .saturating_add(self.webhook_deliveries)
@@ -190,6 +198,8 @@ impl RetentionPruneReport {
             self.device_codes,
             self.magic_links,
             self.webauthn_challenges,
+            self.refresh_token_families,
+            self.tokens,
             self.topology_plans,
             self.topology_operations,
             self.webhook_deliveries,
@@ -219,6 +229,10 @@ impl RetentionPruneReport {
         self.webauthn_challenges = self
             .webauthn_challenges
             .saturating_add(other.webauthn_challenges);
+        self.refresh_token_families = self
+            .refresh_token_families
+            .saturating_add(other.refresh_token_families);
+        self.tokens = self.tokens.saturating_add(other.tokens);
         self.topology_plans = self.topology_plans.saturating_add(other.topology_plans);
         self.topology_operations = self
             .topology_operations
@@ -284,20 +298,25 @@ impl Database {
         let gc_cutoff = now.saturating_sub(policy.gc_retention_secs);
         let abandoned_staged_cutoff = now.saturating_sub(policy.abandoned_staged_release_ttl_secs);
 
-        // 1. Expired authentication artifacts (pruned once expires_at <= now - skew grace).
+        // 1. Expired authentication artifacts (pruned once strictly past skew grace).
         let sessions = self.prune_expired_sessions(now, limit).await?;
         let device_codes = self.prune_expired_device_codes(now, limit).await?;
         let magic_links = self.prune_expired_magic_links(now, limit).await?;
         let webauthn_challenges = self.prune_expired_webauthn_challenges(now, limit).await?;
+        let (refresh_token_families, tokens) = self
+            .prune_expired_tokens_and_refresh_families(now, limit)
+            .await?;
 
         // 2. Operational logs, plans, outbox, and completed job executions.
         let topology_plans = self.prune_expired_topology_plans(op_cutoff, limit).await?;
-        let webhook_deliveries = self
+        let (paired_webhook_deliveries, topology_event_outbox) = self
+            .prune_materialized_topology_outbox_with_deliveries(op_cutoff, limit)
+            .await?;
+        let standalone_webhook_deliveries = self
             .prune_terminal_webhook_deliveries(op_cutoff, limit)
             .await?;
-        let topology_event_outbox = self
-            .prune_materialized_topology_outbox(op_cutoff, limit)
-            .await?;
+        let webhook_deliveries =
+            paired_webhook_deliveries.saturating_add(standalone_webhook_deliveries);
         let worker_job_executions = self.prune_completed_worker_jobs(op_cutoff, limit).await?;
 
         // 3. Superseded OCI provider inventory (entries first, then empty generations).
@@ -350,6 +369,8 @@ impl Database {
             device_codes,
             magic_links,
             webauthn_challenges,
+            refresh_token_families,
+            tokens,
             topology_plans,
             topology_operations,
             webhook_deliveries,
@@ -480,6 +501,94 @@ impl Database {
             .await
     }
 
+    /// Prunes up to `limit` dead `refresh_token_families` rows and up to `limit`
+    /// dead `tokens` rows strictly past the clock-skew grace boundary (`IAM-17`).
+    ///
+    /// Deletes dead child `refresh_token_families` (cascading to their
+    /// `refresh_tokens`) *before* parent `tokens`, and never deletes a consumed
+    /// refresh token of a live family or a token still referenced by any
+    /// surviving refresh family or live uncollected device code.
+    ///
+    /// Returns `(pruned_refresh_token_families, pruned_tokens)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or any database statement
+    /// fails.
+    pub async fn prune_expired_tokens_and_refresh_families(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<(u64, u64)> {
+        use aos_hub_model::auth::token::REFRESH_TOKEN_IDLE_TTL_SECS;
+
+        ensure_batch_limit(limit)?;
+        let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
+        let idle_cutoff = cutoff.saturating_sub(REFRESH_TOKEN_IDLE_TTL_SECS);
+        let rotation_cutoff = cutoff.saturating_sub(super::ROTATION_GRACE_SECS);
+
+        // Delete dead refresh families first (child `refresh_tokens` cascade on
+        // delete). A family is prunable only when it cannot authorize on any
+        // replica within the skew bound: revoked past skew, absolute-expired
+        // past skew, or idle-expired with no live unconsumed refresh token.
+        let families = self
+            .backend
+            .execute(
+                "DELETE FROM refresh_token_families
+                 WHERE id IN (
+                   SELECT id FROM (
+                     SELECT f.id FROM refresh_token_families f
+                     WHERE (f.revoked_at IS NOT NULL AND f.revoked_at < ?1)
+                        OR f.absolute_expires_at < ?1
+                        OR (f.last_used_at < ?2
+                            AND NOT EXISTS (
+                              SELECT 1 FROM refresh_tokens rt
+                              WHERE rt.family_id = f.id
+                                AND rt.consumed_at IS NULL
+                                AND rt.expires_at >= ?1
+                            ))
+                     ORDER BY COALESCE(f.revoked_at, f.absolute_expires_at), f.id
+                     LIMIT ?3
+                   ) AS expired_refresh_families
+                 )",
+                &vals![cutoff, idle_cutoff, limit],
+            )
+            .await?;
+
+        // Delete dead parent tokens only after child refresh families are gone
+        // and no live uncollected device code still points at the token.
+        let tokens = self
+            .backend
+            .execute(
+                "DELETE FROM tokens
+                 WHERE id IN (
+                   SELECT id FROM (
+                     SELECT t.id FROM tokens t
+                     WHERE ((t.revoked_at IS NOT NULL AND t.revoked_at < ?1)
+                         OR (t.expires_at IS NOT NULL AND t.expires_at < ?1)
+                         OR (t.rotated_at IS NOT NULL AND t.rotated_at < ?2))
+                       AND NOT EXISTS (
+                         SELECT 1 FROM refresh_token_families f
+                         WHERE f.token_id = t.id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM device_codes dc
+                         WHERE dc.issued_token_id = t.id
+                           AND dc.delivered_at IS NULL
+                           AND dc.denied = 0
+                           AND dc.expires_at >= ?1
+                       )
+                     ORDER BY COALESCE(t.revoked_at, t.expires_at, t.rotated_at), t.id
+                     LIMIT ?3
+                   ) AS expired_tokens
+                 )",
+                &vals![cutoff, rotation_cutoff, limit],
+            )
+            .await?;
+
+        Ok((families, tokens))
+    }
+
     /// Prunes up to `limit` expired unapplied, unreserved rows from
     /// `topology_plans` that are not referenced by any storage-authority
     /// revision or attestation.
@@ -530,8 +639,14 @@ impl Database {
             .await
     }
 
-    /// Prunes up to `limit` terminal `webhook_deliveries` (`delivered` or
-    /// `failed`) older than `cutoff`.
+    /// Prunes up to `limit` standalone terminal `webhook_deliveries`
+    /// (`delivered` or `failed`) older than `cutoff` that are not still bound
+    /// to a surviving `topology_event_outbox` row.
+    ///
+    /// Deliveries linked to an existing outbox event are pruned atomically with
+    /// their event in [`Self::prune_materialized_topology_outbox_with_deliveries`]
+    /// so terminal delivery rows never outlive or detach from their outbox row
+    /// (`CTL-22`).
     ///
     /// # Errors
     ///
@@ -543,10 +658,15 @@ impl Database {
                 "DELETE FROM webhook_deliveries
                  WHERE id IN (
                    SELECT id FROM (
-                     SELECT id FROM webhook_deliveries
-                     WHERE status IN ('delivered', 'failed')
-                       AND COALESCE(delivered_at, created_at) <= ?1
-                     ORDER BY COALESCE(delivered_at, created_at), id
+                     SELECT d.id FROM webhook_deliveries d
+                     WHERE d.status IN ('delivered', 'failed')
+                       AND COALESCE(d.delivered_at, d.created_at) <= ?1
+                       AND (d.outbox_event_id IS NULL
+                         OR NOT EXISTS (
+                           SELECT 1 FROM topology_event_outbox o
+                           WHERE o.event_id = d.outbox_event_id
+                         ))
+                     ORDER BY COALESCE(d.delivered_at, d.created_at), d.id
                      LIMIT ?2
                    ) AS terminal_webhook_deliveries
                  )",
@@ -555,9 +675,141 @@ impl Database {
             .await
     }
 
+    /// Atomically prunes up to `limit` normally materialized
+    /// `topology_event_outbox` rows older than `cutoff` together with their
+    /// linked terminal `webhook_deliveries` in one checked batch per event
+    /// (`CTL-22`).
+    ///
+    /// Dead-lettered rows (marked with negative `materialized_at` or a
+    /// `topology.outbox.dead_lettered` audit record) and events with any open
+    /// (non-terminal) delivery are preserved. Returns
+    /// `(pruned_deliveries, pruned_outbox_events)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or any database statement
+    /// fails.
+    pub async fn prune_materialized_topology_outbox_with_deliveries(
+        &self,
+        cutoff: i64,
+        limit: i64,
+    ) -> Result<(u64, u64)> {
+        ensure_batch_limit(limit)?;
+        let rows = self
+            .backend
+            .query(
+                "SELECT o.event_id,
+                        (SELECT COUNT(*) FROM webhook_deliveries d
+                         WHERE d.outbox_event_id = o.event_id
+                           AND d.status IN ('delivered', 'failed'))
+                   FROM topology_event_outbox o
+                  WHERE o.materialized_at IS NOT NULL
+                    AND o.materialized_at > 0
+                    AND o.materialized_at <= ?1
+                    AND NOT EXISTS (
+                      SELECT 1 FROM audit_log a
+                      WHERE a.outbox_event_id = o.event_id
+                        AND a.action = 'topology.outbox.dead_lettered'
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1 FROM webhook_deliveries d
+                      WHERE d.outbox_event_id = o.event_id
+                        AND d.status NOT IN ('delivered', 'failed')
+                    )
+                  ORDER BY o.materialized_at, o.event_id
+                  LIMIT ?2",
+                &vals![cutoff, limit],
+            )
+            .await?;
+
+        let mut pruned_deliveries = 0_u64;
+        let mut pruned_outbox = 0_u64;
+        for row in rows {
+            let event_id: String = row.get(0)?;
+            let expected_deliveries: i64 = row.get(1)?;
+            let batch_result = self
+                .backend
+                .checked_batch(&[
+                    Statement::new(
+                        "DELETE FROM webhook_deliveries
+                          WHERE outbox_event_id = ?1
+                            AND status IN ('delivered', 'failed')
+                            AND EXISTS (
+                              SELECT 1 FROM topology_event_outbox o
+                              WHERE o.event_id = ?1
+                                AND o.materialized_at IS NOT NULL
+                                AND o.materialized_at > 0
+                                AND o.materialized_at <= ?2
+                                AND NOT EXISTS (
+                                  SELECT 1 FROM audit_log a
+                                  WHERE a.outbox_event_id = o.event_id
+                                    AND a.action = 'topology.outbox.dead_lettered'
+                                )
+                            )",
+                        vals![event_id, cutoff],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "DELETE FROM topology_event_outbox
+                          WHERE event_id = ?1
+                            AND materialized_at IS NOT NULL
+                            AND materialized_at > 0
+                            AND materialized_at <= ?2
+                            AND NOT EXISTS (
+                              SELECT 1 FROM audit_log a
+                              WHERE a.outbox_event_id = topology_event_outbox.event_id
+                                AND a.action = 'topology.outbox.dead_lettered'
+                            )
+                            AND NOT EXISTS (
+                              SELECT 1 FROM webhook_deliveries d
+                              WHERE d.outbox_event_id = topology_event_outbox.event_id
+                            )",
+                        vals![event_id, cutoff],
+                    )
+                    .expecting(1),
+                ])
+                .await;
+            match batch_result {
+                Ok(()) => {
+                    pruned_outbox = pruned_outbox.saturating_add(1);
+                    pruned_deliveries = pruned_deliveries
+                        .saturating_add(u64::try_from(expected_deliveries.max(0))?);
+                }
+                Err(error) => {
+                    let still_eligible = self
+                        .backend
+                        .query_opt(
+                            "SELECT 1 FROM topology_event_outbox o
+                              WHERE o.event_id = ?1
+                                AND o.materialized_at IS NOT NULL
+                                AND o.materialized_at > 0
+                                AND o.materialized_at <= ?2
+                                AND NOT EXISTS (
+                                  SELECT 1 FROM audit_log a
+                                  WHERE a.outbox_event_id = o.event_id
+                                    AND a.action = 'topology.outbox.dead_lettered'
+                                )
+                                AND NOT EXISTS (
+                                  SELECT 1 FROM webhook_deliveries d
+                                  WHERE d.outbox_event_id = o.event_id
+                                    AND d.status NOT IN ('delivered', 'failed')
+                                )",
+                            &vals![event_id, cutoff],
+                        )
+                        .await?
+                        .is_some();
+                    if still_eligible {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok((pruned_deliveries, pruned_outbox))
+    }
+
     /// Prunes up to `limit` normally materialized rows from
-    /// `topology_event_outbox` older than `cutoff` that have no remaining open
-    /// (non-terminal) `webhook_deliveries` rows.
+    /// `topology_event_outbox` older than `cutoff` together with their terminal
+    /// `webhook_deliveries` rows in one checked batch per event (`CTL-22`).
     ///
     /// Dead-lettered rows (marked with negative `materialized_at` or a
     /// `topology.outbox.dead_lettered` audit record) are never pruned
@@ -567,33 +819,10 @@ impl Database {
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_materialized_topology_outbox(&self, cutoff: i64, limit: i64) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        self.backend
-            .execute(
-                "DELETE FROM topology_event_outbox
-                 WHERE event_id IN (
-                   SELECT event_id FROM (
-                     SELECT o.event_id FROM topology_event_outbox o
-                     WHERE o.materialized_at IS NOT NULL
-                       AND o.materialized_at > 0
-                       AND o.materialized_at <= ?1
-                       AND NOT EXISTS (
-                         SELECT 1 FROM audit_log a
-                         WHERE a.outbox_event_id = o.event_id
-                           AND a.action = 'topology.outbox.dead_lettered'
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM webhook_deliveries d
-                         WHERE d.outbox_event_id = o.event_id
-                           AND d.status NOT IN ('delivered', 'failed')
-                       )
-                     ORDER BY o.materialized_at, o.event_id
-                     LIMIT ?2
-                   ) AS materialized_topology_outbox
-                 )",
-                &vals![cutoff, limit],
-            )
-            .await
+        let (_deliveries, outbox) = self
+            .prune_materialized_topology_outbox_with_deliveries(cutoff, limit)
+            .await?;
+        Ok(outbox)
     }
 
     /// Prunes up to `limit` completed rows from `worker_job_executions` older
@@ -2313,5 +2542,163 @@ mod tests {
             .map(|row| row.get(0).unwrap())
             .collect();
         assert_eq!(surviving, vec!["ev-corrupt-dlq", "ev-legacy-dlq"]);
+    }
+
+    #[tokio::test]
+    async fn prune_expired_tokens_and_refresh_families_respects_skew_and_fk_order() {
+        let db = setup_db().await;
+        let now = 50_000_000_i64;
+        let skew = RETENTION_CLOCK_SKEW_GRACE_SECS;
+        let dead_ts = now - skew - 10;
+        let in_skew_ts = now - 10;
+        let future_ts = now + 86_400;
+        let user_id = db
+            .create_user("tok-prune@example.test", None)
+            .await
+            .unwrap();
+
+        // Seed tokens:
+        // 1. tok-revoked-old (dead past skew, has revoked family) -> prune family + token
+        // 2. tok-revoked-skew (revoked inside skew) -> keep
+        // 3. tok-expired-old (expired past skew) -> prune
+        // 4. tok-live-with-family (live token + live family) -> keep both
+        db.backend
+            .execute(
+                "INSERT INTO tokens
+                   (id, hash, owner_kind, owner_id, scope_key, permissions, created_at,
+                    expires_at, revoked_at, last_used_at, rotated_at)
+                 VALUES
+                   ('tok-revoked-old', 'h1', 'user', ?1, 'instance', '[]', ?2, ?4, ?2, NULL, NULL),
+                   ('tok-revoked-skew', 'h2', 'user', ?1, 'instance', '[]', ?2, ?4, ?3, NULL, NULL),
+                   ('tok-expired-old', 'h3', 'user', ?1, 'instance', '[]', ?2, ?2, NULL, NULL, NULL),
+                   ('tok-live', 'h4', 'user', ?1, 'instance', '[]', ?3, ?4, NULL, NULL, NULL)",
+                &vals![user_id, dead_ts, in_skew_ts, future_ts],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO refresh_token_families
+                   (id, token_id, created_at, last_used_at, absolute_expires_at, revoked_at)
+                 VALUES
+                   ('fam-revoked-old', 'tok-revoked-old', ?1, ?1, ?3, ?1),
+                   ('fam-revoked-skew', 'tok-revoked-skew', ?1, ?2, ?3, ?2),
+                   ('fam-live', 'tok-live', ?2, ?2, ?3, NULL)",
+                &vals![dead_ts, in_skew_ts, future_ts],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO refresh_tokens (hash, family_id, created_at, expires_at, consumed_at)
+                 VALUES
+                   ('rt-dead', 'fam-revoked-old', ?1, ?3, ?1),
+                   ('rt-live-consumed', 'fam-live', ?2, ?3, ?2),
+                   ('rt-live-active', 'fam-live', ?2, ?3, NULL)",
+                &vals![dead_ts, in_skew_ts, future_ts],
+            )
+            .await
+            .unwrap();
+
+        let report = db
+            .prune_retention_batch(now, &RetentionPrunePolicy::default())
+            .await
+            .unwrap();
+        assert_eq!(report.refresh_token_families, 1);
+        assert_eq!(report.tokens, 2);
+
+        let surviving_tokens: Vec<String> = db
+            .backend
+            .query("SELECT id FROM tokens ORDER BY id", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap())
+            .collect();
+        assert_eq!(surviving_tokens, vec!["tok-live", "tok-revoked-skew"]);
+
+        let surviving_rt: Vec<String> = db
+            .backend
+            .query("SELECT hash FROM refresh_tokens ORDER BY hash", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap())
+            .collect();
+        assert_eq!(surviving_rt, vec!["rt-live-active", "rt-live-consumed"]);
+    }
+
+    #[tokio::test]
+    async fn prune_materialized_topology_outbox_with_deliveries_deletes_atomically() {
+        let db = setup_db().await;
+        let org_id = db.create_org("atomic-ob", "Atomic OB").await.unwrap();
+        let webhook_id_1 = db
+            .seed_webhook_for_test(
+                org_id,
+                "https://hooks.example.test/atomic-1",
+                "native://atomic/webhook/v1",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                &[],
+            )
+            .await
+            .unwrap();
+        let webhook_id_2 = db
+            .seed_webhook_for_test(
+                org_id,
+                "https://hooks.example.test/atomic-2",
+                "native://atomic/webhook/v2",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                &[],
+            )
+            .await
+            .unwrap();
+        let old = 1_000_000_i64;
+        db.backend
+            .execute(
+                "INSERT INTO topology_event_outbox
+                   (event_id, event_name, owner_scope_key, resource_kind, resource_stable_id,
+                    actor_kind, actor_label, payload_json, occurred_at, materialized_at)
+                 VALUES
+                   ('ob-ready', 'registry.updated', 'instance', 'registry', 'r1', 'system', 'sys', '{}', ?1, ?1),
+                   ('ob-mixed', 'registry.updated', 'instance', 'registry', 'r2', 'system', 'sys', '{}', ?1, ?1)",
+                &vals![old],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO webhook_deliveries
+                   (delivery_id, outbox_event_id, webhook_id, event, payload, status, attempts,
+                    created_at, delivered_at, next_attempt_at)
+                 VALUES
+                   ('d-ready-1', 'ob-ready', ?1, 'registry.updated', '{}', 'delivered', 1, ?3, ?3, NULL),
+                   ('d-ready-2', 'ob-ready', ?2, 'registry.updated', '{}', 'failed', 6, ?3, NULL, NULL),
+                   ('d-mixed-done', 'ob-mixed', ?1, 'registry.updated', '{}', 'delivered', 1, ?3, ?3, NULL),
+                   ('d-mixed-open', 'ob-mixed', ?2, 'registry.updated', '{}', 'pending', 1, ?3, NULL, ?4)",
+                &vals![webhook_id_1, webhook_id_2, old, old + 60],
+            )
+            .await
+            .unwrap();
+
+        let (pruned_deliveries, pruned_outbox) = db
+            .prune_materialized_topology_outbox_with_deliveries(old + 1, 100)
+            .await
+            .unwrap();
+        assert_eq!(pruned_outbox, 1);
+        assert_eq!(pruned_deliveries, 2);
+
+        // Both `ob-ready` and its two terminal deliveries are gone; `ob-mixed` and both its deliveries remain.
+        let surviving_deliveries: Vec<String> = db
+            .backend
+            .query(
+                "SELECT delivery_id FROM webhook_deliveries ORDER BY delivery_id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap())
+            .collect();
+        assert_eq!(surviving_deliveries, vec!["d-mixed-done", "d-mixed-open"]);
     }
 }

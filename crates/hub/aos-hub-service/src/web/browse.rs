@@ -255,6 +255,20 @@ async fn session_satisfies_auth_policy(
     {
         return true;
     }
+    if matches!(
+        auth.authentication,
+        aos_hub_db::db::SessionAuthentication::MagicLink
+    ) {
+        let org_ids: Vec<i64> = providers.iter().map(|provider| provider.org_id).collect();
+        if svc
+            .db
+            .user_owns_all_orgs(auth.user_id, &org_ids)
+            .await
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
     let first = &providers[0];
     let one_issuer = providers
         .iter()

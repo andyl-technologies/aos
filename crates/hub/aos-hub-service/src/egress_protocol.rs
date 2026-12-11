@@ -9,7 +9,7 @@
 //! boundaries are unambiguous and future contracts cannot be confused with
 //! this one.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use base64::Engine as _;
 use hmac::{Hmac, Mac as _};
 use sha2::{Digest as _, Sha256};
@@ -46,6 +46,11 @@ pub struct SignedRequestParts<'a> {
     pub webhook_signature: Option<&'a str>,
     /// Stable webhook delivery identity used for receiver deduplication.
     pub webhook_delivery_id: Option<&'a str>,
+    /// Optional decimal Unix timestamp sent in `X-AOS-Timestamp`.
+    pub webhook_timestamp: Option<&'a str>,
+    /// Optional versioned replay-resistant `v1=<hex>` signature sent in
+    /// `X-AOS-Signature-V1`.
+    pub webhook_signature_v1: Option<&'a str>,
 }
 
 /// Gateway facts authenticated before the Worker accepts an upstream response.
@@ -281,6 +286,33 @@ fn validate_request(evidence: &SignedRequestParts<'_>) -> Result<()> {
         {
             bail!("hardened-egress webhook delivery id is invalid");
         }
+        let v1_count = [evidence.webhook_timestamp, evidence.webhook_signature_v1]
+            .into_iter()
+            .flatten()
+            .count();
+        if v1_count != 0 && v1_count != 2 {
+            bail!("hardened-egress versioned webhook headers must be supplied together");
+        }
+        if let (Some(timestamp), Some(signature_v1)) =
+            (evidence.webhook_timestamp, evidence.webhook_signature_v1)
+        {
+            if timestamp.is_empty()
+                || timestamp.len() > 20
+                || !timestamp.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                bail!("hardened-egress webhook timestamp is invalid");
+            }
+            let digest_v1 = signature_v1.strip_prefix("v1=").unwrap_or_default();
+            if digest_v1.len() != 64
+                || !digest_v1
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            {
+                bail!("hardened-egress webhook v1 signature is invalid");
+            }
+        }
+    } else if evidence.webhook_timestamp.is_some() || evidence.webhook_signature_v1.is_some() {
+        bail!("hardened-egress versioned webhook headers require base webhook headers");
     }
     Ok(())
 }
@@ -323,6 +355,10 @@ fn encode_request(evidence: &SignedRequestParts<'_>) -> Vec<u8> {
     push_optional(&mut message, evidence.webhook_event);
     push_optional(&mut message, evidence.webhook_signature);
     push_optional(&mut message, evidence.webhook_delivery_id);
+    if evidence.webhook_timestamp.is_some() || evidence.webhook_signature_v1.is_some() {
+        push_optional(&mut message, evidence.webhook_timestamp);
+        push_optional(&mut message, evidence.webhook_signature_v1);
+    }
     message
 }
 
@@ -386,6 +422,8 @@ mod tests {
             webhook_event: None,
             webhook_signature: None,
             webhook_delivery_id: None,
+            webhook_timestamp: None,
+            webhook_signature_v1: None,
         };
         let signature = sign_request(&key, &request).unwrap();
         assert!(verify_request(&key, &request, &signature).is_ok());
@@ -437,6 +475,10 @@ mod tests {
                 "sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             ),
             webhook_delivery_id: Some("delivery_01HZX"),
+            webhook_timestamp: Some("1700000000"),
+            webhook_signature_v1: Some(
+                "v1=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            ),
         };
         let signed = sign_request(&key, &request).unwrap();
         assert!(verify_request(&key, &request, &signed).is_ok());

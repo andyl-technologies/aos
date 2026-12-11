@@ -94,6 +94,13 @@ impl RpcService {
                 RpcError::FailedPrecondition(
                     "an organization must retain at least one human owner".to_string(),
                 )
+            } else if let Some(limit) =
+                error.downcast_ref::<aos_hub_db::db::OrgOwnerLimitExceeded>()
+            {
+                RpcError::ResourceExhausted(format!(
+                    "owned-org limit reached ({} max); contact an instance admin",
+                    limit.max_orgs
+                ))
             } else {
                 RpcError::internal(error)
             }

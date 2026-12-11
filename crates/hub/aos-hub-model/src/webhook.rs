@@ -414,6 +414,14 @@ impl WebhookEvent {
     }
 }
 
+/// Format version byte for canonical webhook delivery signing
+/// (`Hub.Control.Canonical.encodeDelivery`).
+pub const DELIVERY_SIGNATURE_VERSION: u8 = 1;
+
+/// Default replay-window tolerance, in seconds, for verifying timestamped
+/// webhook deliveries (5 minutes).
+pub const DEFAULT_SIGNATURE_TOLERANCE_SECS: u64 = 300;
+
 /// Compute the `X-AOS-Signature` header value for `body` under `secret`.
 ///
 /// Returns `"sha256=<hex>"`, the lowercase-hex HMAC-SHA256 of the raw body
@@ -435,6 +443,172 @@ pub fn sign_body_bytes(secret: &[u8], body: &[u8]) -> String {
     };
     mac.update(body);
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+fn encode_canonical_nat(value: u64, out: &mut Vec<u8>) {
+    let mut digits = [0_u8; 8];
+    let mut len = 0_usize;
+    let mut n = value;
+    loop {
+        digits[len] = (n & 0xff) as u8;
+        len += 1;
+        n >>= 8;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push(len as u8);
+    out.extend_from_slice(&digits[..len]);
+}
+
+fn encode_canonical_blob(bytes: &[u8], out: &mut Vec<u8>) {
+    encode_canonical_nat(bytes.len() as u64, out);
+    out.extend_from_slice(bytes);
+}
+
+/// Encodes a numeric-id webhook delivery into the exact canonical byte string
+/// specified by `Hub.Control.Canonical.encodeDelivery`:
+///
+/// ```text
+/// 0x01 || num(delivery_id) || num(timestamp) || blob(body)
+/// ```
+///
+/// where `num(n)` is `k || d_1 .. d_k` in base 256 (least-significant byte
+/// first, `k = 1` for `n < 256`) and `blob(b)` is `num(len(b)) || b`.
+#[must_use]
+pub fn encode_delivery_numeric(delivery_id: u64, timestamp: u64, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 9 + 9 + 9 + body.len());
+    out.push(DELIVERY_SIGNATURE_VERSION);
+    encode_canonical_nat(delivery_id, &mut out);
+    encode_canonical_nat(timestamp, &mut out);
+    encode_canonical_blob(body, &mut out);
+    out
+}
+
+/// Encodes a string-id webhook delivery into injective self-delimiting
+/// canonical bytes for the `X-AOS-Signature-V1` header:
+///
+/// ```text
+/// 0x01 || blob(delivery_id.as_bytes()) || num(timestamp) || blob(body)
+/// ```
+///
+/// Because every field is self-delimiting and begins with format version byte
+/// `0x01`, two distinct `(delivery_id, timestamp, body)` tuples never share
+/// canonical bytes and a legacy body-only JSON signature is never a valid
+/// versioned signature.
+#[must_use]
+pub fn encode_delivery(delivery_id: &str, timestamp: u64, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 9 + delivery_id.len() + 9 + 9 + body.len());
+    out.push(DELIVERY_SIGNATURE_VERSION);
+    encode_canonical_blob(delivery_id.as_bytes(), &mut out);
+    encode_canonical_nat(timestamp, &mut out);
+    encode_canonical_blob(body, &mut out);
+    out
+}
+
+fn hmac_v1(secret: &[u8], canonical_bytes: &[u8]) -> String {
+    let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(secret) else {
+        return "v1=".to_string();
+    };
+    mac.update(canonical_bytes);
+    format!("v1={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+fn timestamp_within_tolerance(timestamp: u64, now: u64, tolerance_secs: u64) -> bool {
+    timestamp <= now.saturating_add(tolerance_secs)
+        && now <= timestamp.saturating_add(tolerance_secs)
+}
+
+/// Computes the versioned replay-resistant `X-AOS-Signature-V1` header value
+/// (`"v1=<hex>"`) over `(delivery_id, timestamp, body)` under raw key bytes.
+#[must_use]
+pub fn sign_delivery_bytes(
+    secret: &[u8],
+    delivery_id: &str,
+    timestamp: u64,
+    body: &[u8],
+) -> String {
+    hmac_v1(secret, &encode_delivery(delivery_id, timestamp, body))
+}
+
+/// Computes the versioned replay-resistant `X-AOS-Signature-V1` header value
+/// (`"v1=<hex>"`) over `(delivery_id, timestamp, body)` under `secret`.
+#[must_use]
+pub fn sign_delivery(secret: &str, delivery_id: &str, timestamp: u64, body: &[u8]) -> String {
+    sign_delivery_bytes(secret.as_bytes(), delivery_id, timestamp, body)
+}
+
+/// Computes the versioned HMAC-SHA256 tag (`"v1=<hex>"`) for a numeric
+/// delivery identifier matching `Hub.Control.Canonical.encodeDelivery`.
+#[must_use]
+pub fn sign_delivery_numeric_bytes(
+    secret: &[u8],
+    delivery_id: u64,
+    timestamp: u64,
+    body: &[u8],
+) -> String {
+    hmac_v1(
+        secret,
+        &encode_delivery_numeric(delivery_id, timestamp, body),
+    )
+}
+
+/// Verifies a versioned `X-AOS-Signature-V1` header value in constant time and
+/// enforces that `timestamp` lies within `tolerance_secs` of `now`
+/// (`Hub.Control.Webhook.verify`).
+#[must_use]
+pub fn verify_delivery_bytes(
+    secret: &[u8],
+    delivery_id: &str,
+    timestamp: u64,
+    body: &[u8],
+    signature: &str,
+    now: u64,
+    tolerance_secs: u64,
+) -> bool {
+    let expected = sign_delivery_bytes(secret, delivery_id, timestamp, body);
+    aos_core::crypto::constant_time_eq(expected.as_bytes(), signature.as_bytes())
+        && timestamp_within_tolerance(timestamp, now, tolerance_secs)
+}
+
+/// Verifies a versioned `X-AOS-Signature-V1` header value under string
+/// `secret` with replay-window enforcement.
+#[must_use]
+pub fn verify_delivery(
+    secret: &str,
+    delivery_id: &str,
+    timestamp: u64,
+    body: &[u8],
+    signature: &str,
+    now: u64,
+    tolerance_secs: u64,
+) -> bool {
+    verify_delivery_bytes(
+        secret.as_bytes(),
+        delivery_id,
+        timestamp,
+        body,
+        signature,
+        now,
+        tolerance_secs,
+    )
+}
+
+/// Verifies a numeric-id versioned delivery tag in constant time with
+/// replay-window enforcement (`Hub.Control.Webhook.verify`).
+#[must_use]
+pub fn verify_delivery_numeric_bytes(
+    secret: &[u8],
+    delivery_id: u64,
+    timestamp: u64,
+    body: &[u8],
+    signature: &str,
+    now: u64,
+    tolerance_secs: u64,
+) -> bool {
+    let expected = sign_delivery_numeric_bytes(secret, delivery_id, timestamp, body);
+    aos_core::crypto::constant_time_eq(expected.as_bytes(), signature.as_bytes())
+        && timestamp_within_tolerance(timestamp, now, tolerance_secs)
 }
 
 /// The retry delay, in seconds, after `attempts` have already been made.
@@ -549,5 +723,79 @@ mod tests {
         assert_eq!(backoff_secs(3), 80);
         // Eventually saturates at the cap rather than overflowing.
         assert_eq!(backoff_secs(20), MAX_BACKOFF_SECS);
+    }
+
+    #[test]
+    fn versioned_delivery_signature_rejects_replay_and_tampering() {
+        let body = br#"{"type":"release.published"}"#;
+        let sig = sign_delivery("s3cret", "delivery-7", 1_000, body);
+        assert!(sig.starts_with("v1="));
+        assert!(verify_delivery(
+            "s3cret",
+            "delivery-7",
+            1_000,
+            body,
+            &sig,
+            1_010,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        ));
+        // Outside replay window (too old or too far in future).
+        assert!(!verify_delivery(
+            "s3cret",
+            "delivery-7",
+            1_000,
+            body,
+            &sig,
+            1_301,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        ));
+        assert!(!verify_delivery(
+            "s3cret",
+            "delivery-7",
+            1_000,
+            body,
+            &sig,
+            600,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        ));
+        // Retimed timestamp or altered delivery id or altered body fails verification.
+        assert!(!verify_delivery(
+            "s3cret",
+            "delivery-7",
+            1_010,
+            body,
+            &sig,
+            1_010,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        ));
+        assert!(!verify_delivery(
+            "s3cret",
+            "delivery-8",
+            1_000,
+            body,
+            &sig,
+            1_010,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        ));
+        assert!(!verify_delivery(
+            "s3cret",
+            "delivery-7",
+            1_000,
+            b"{}",
+            &sig,
+            1_010,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        ));
+        // Legacy body-only signature is never accepted as a v1 delivery signature.
+        let legacy = sign_body("s3cret", body);
+        assert!(!verify_delivery(
+            "s3cret",
+            "delivery-7",
+            1_000,
+            body,
+            &legacy,
+            1_010,
+            DEFAULT_SIGNATURE_TOLERANCE_SECS,
+        ));
     }
 }

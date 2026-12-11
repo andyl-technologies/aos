@@ -228,6 +228,10 @@ impl EgressGateway {
             optional_header(&headers, "x-aos-egress-upstream-webhook-signature")?;
         let webhook_delivery_id =
             optional_header(&headers, "x-aos-egress-upstream-webhook-delivery-id")?;
+        let webhook_timestamp =
+            optional_header(&headers, "x-aos-egress-upstream-webhook-timestamp")?;
+        let webhook_signature_v1 =
+            optional_header(&headers, "x-aos-egress-upstream-webhook-signature-v1")?;
         let evidence = SignedRequestParts {
             timestamp,
             nonce,
@@ -241,6 +245,8 @@ impl EgressGateway {
             webhook_event,
             webhook_signature,
             webhook_delivery_id,
+            webhook_timestamp,
+            webhook_signature_v1,
         };
         egress_protocol::verify_request(key, &evidence, signature)?;
         let now = aos_hub_model::clock::now_unix_secs();
@@ -322,6 +328,12 @@ impl EgressGateway {
             }
             if let Some(value) = webhook_signature {
                 request = request.header("X-AOS-Signature", value);
+            }
+            if let Some(value) = webhook_signature_v1 {
+                request = request.header("X-AOS-Signature-V1", value);
+            }
+            if let Some(value) = webhook_timestamp {
+                request = request.header("X-AOS-Timestamp", value);
             }
             if let Some(value) = webhook_delivery_id {
                 request = request.header("X-AOS-Delivery-ID", value);
@@ -679,6 +691,8 @@ mod tests {
             webhook_event: None,
             webhook_signature: None,
             webhook_delivery_id: None,
+            webhook_timestamp: None,
+            webhook_signature_v1: None,
         };
         let request_digest = egress_protocol::request_digest(&evidence).unwrap();
         let signature = egress_protocol::sign_request(&key, &evidence).unwrap();
@@ -735,6 +749,8 @@ mod tests {
             webhook_event: Some("release.published"),
             webhook_signature: Some(webhook_signature),
             webhook_delivery_id: Some("delivery_01HZX"),
+            webhook_timestamp: None,
+            webhook_signature_v1: None,
         };
         let signature = egress_protocol::sign_request(&key, &evidence).unwrap();
         let request = Request::builder()
@@ -879,6 +895,8 @@ mod tests {
             webhook_event: None,
             webhook_signature: None,
             webhook_delivery_id: None,
+            webhook_timestamp: None,
+            webhook_signature_v1: None,
         };
         let signature = egress_protocol::sign_request(key, &evidence).unwrap();
         let mut builder = Request::builder()
