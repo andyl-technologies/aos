@@ -233,7 +233,7 @@ pub struct Spec {
     pub version: u64,
     /// Owner-unique sandbox label.
     pub name: String,
-    /// Store path of the read-only base image directory.
+    /// Store path or Terrane reference of the read-only base root tree.
     pub base: String,
     /// Requested Nix store roots.
     pub roots: Vec<String>,
@@ -458,13 +458,13 @@ fn valid_base_ref_fragment(reference: &str) -> bool {
     }
 }
 
-/// Parses a Terrane base-image specifier (`terrane:<ref>` or `terrane:<domain>:<ref>`)
-/// into `(domain, ref)` (`Sandbox.Spec.parseTerraneBaseImage`).
+/// Parses a Terrane base specifier (`terrane:<ref>` or `terrane:<domain>:<ref>`)
+/// into `(domain, ref)` (`Sandbox.Spec.parseTerraneBase`).
 ///
 /// Without an explicit domain, defaults to `"public"`. Validates that both
 /// domain and ref are non-empty and free of whitespace, NUL, or `..` traversal.
 #[must_use]
-pub fn parse_terrane_base_image(raw: &str) -> Option<(String, String)> {
+pub fn parse_terrane_base(raw: &str) -> Option<(String, String)> {
     let rest = raw.strip_prefix("terrane:")?;
     if rest.is_empty() {
         return None;
@@ -481,18 +481,18 @@ pub fn parse_terrane_base_image(raw: &str) -> Option<(String, String)> {
     }
 }
 
-/// Returns whether `raw` is a valid `terrane:[<domain>:]<ref>` base-image specifier
-/// (`Sandbox.Spec.validTerraneBaseImage`).
+/// Returns whether `raw` is a valid `terrane:[<domain>:]<ref>` base specifier
+/// (`Sandbox.Spec.validTerraneBase`).
 #[must_use]
-pub fn valid_terrane_base_image(raw: &str) -> bool {
-    parse_terrane_base_image(raw).is_some()
+pub fn valid_terrane_base(raw: &str) -> bool {
+    parse_terrane_base(raw).is_some()
 }
 
-/// Validates a sandbox base image: either a top-level `/nix/store/<name>` path
-/// or a `terrane:[<domain>:]<ref>` reference (`Sandbox.Spec.validBaseImage`).
+/// Validates a sandbox base: either a top-level `/nix/store/<name>` path
+/// or a `terrane:[<domain>:]<ref>` reference (`Sandbox.Spec.validBase`).
 #[must_use]
-pub fn valid_base_image(input: &str) -> bool {
-    valid_store_path(input) || valid_terrane_base_image(input)
+pub fn valid_base(input: &str) -> bool {
+    valid_store_path(input) || valid_terrane_base(input)
 }
 
 /// Validates a top-level `/nix/store/<name>` store path.
@@ -555,7 +555,7 @@ impl Spec {
         if !valid_name(&self.name) {
             out.push(Problem::Name);
         }
-        if !valid_base_image(&self.base) {
+        if !valid_base(&self.base) {
             out.push(Problem::Base);
         }
         for root in &self.roots {
@@ -1262,33 +1262,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_validates_terrane_base_images() {
+    fn parses_and_validates_terrane_bases() {
         assert_eq!(
-            parse_terrane_base_image("terrane:heads/aos-base"),
+            parse_terrane_base("terrane:heads/aos-base"),
             Some(("public".to_string(), "heads/aos-base".to_string()))
         );
         assert_eq!(
-            parse_terrane_base_image("terrane:public:tags/v1.0"),
+            parse_terrane_base("terrane:public:tags/v1.0"),
             Some(("public".to_string(), "tags/v1.0".to_string()))
         );
         assert_eq!(
-            parse_terrane_base_image("terrane:private/team:heads/dev"),
+            parse_terrane_base("terrane:private/team:heads/dev"),
             Some(("private/team".to_string(), "heads/dev".to_string()))
         );
         let digest = format!("blake3:{}", "a".repeat(64));
         assert_eq!(
-            parse_terrane_base_image(&format!("terrane:{digest}")),
+            parse_terrane_base(&format!("terrane:{digest}")),
             Some(("public".to_string(), digest.clone()))
         );
         assert_eq!(
-            parse_terrane_base_image(&format!("terrane:private/team:{digest}")),
+            parse_terrane_base(&format!("terrane:private/team:{digest}")),
             Some(("private/team".to_string(), digest))
         );
 
-        assert!(valid_base_image(
+        assert!(valid_base(
             "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-base"
         ));
-        assert!(valid_base_image("terrane:heads/aos-base"));
+        assert!(valid_base("terrane:heads/aos-base"));
 
         for bad in [
             "",
@@ -1302,14 +1302,8 @@ mod tests {
             "terrane::heads/main",
             "docker:alpine",
         ] {
-            assert!(
-                !valid_terrane_base_image(bad),
-                "expected `{bad}` to be rejected"
-            );
-            assert!(
-                !valid_base_image(bad),
-                "expected valid_base_image(`{bad}`) to be false"
-            );
+            assert!(!valid_terrane_base(bad), "expected `{bad}` to be rejected");
+            assert!(!valid_base(bad), "expected valid_base(`{bad}`) to be false");
         }
     }
 }

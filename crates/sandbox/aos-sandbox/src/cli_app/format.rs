@@ -124,9 +124,9 @@ pub(super) fn print_limits_human(reply: &Value) {
     {
         println!("host_registry:\t{host_reg}");
     }
-    if let Some(images) = reply.get("images").and_then(Value::as_array) {
-        let list: Vec<&str> = images.iter().filter_map(Value::as_str).collect();
-        println!("images:\t\t{}", list.join(", "));
+    if let Some(bases) = reply.get("bases").and_then(Value::as_array) {
+        let list: Vec<&str> = bases.iter().filter_map(Value::as_str).collect();
+        println!("bases:\t\t{}", list.join(", "));
     }
 }
 

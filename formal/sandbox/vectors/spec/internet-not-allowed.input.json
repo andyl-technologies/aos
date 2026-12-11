@@ -30,7 +30,7 @@
     "maxMemory": 8589934592,
     "maxCpu": 400,
     "maxTasks": 8192,
-    "images": [
+    "bases": [
       "/nix/store/7z1c5l2w9kq3-aos-base-image"
     ],
     "attachRoots": [

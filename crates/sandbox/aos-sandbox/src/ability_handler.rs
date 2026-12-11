@@ -89,8 +89,8 @@ pub struct ConfigModuleInput {
 pub struct SandboxEnsureRequest {
     /// Owner-unique sandbox label.
     pub name: String,
-    /// Nix store path of the read-only base image directory.
-    pub image: String,
+    /// Nix store path or Terrane reference of the read-only base root tree.
+    pub base: String,
     /// Whether the sandbox should be running after reconciliation.
     #[serde(default = "default_true")]
     pub auto_start: bool,
@@ -814,7 +814,7 @@ fn build_spec(req: &SandboxEnsureRequest) -> Result<Spec> {
     Ok(Spec {
         version: 1,
         name: req.name.clone(),
-        base: req.image.clone(),
+        base: req.base.clone(),
         roots: req.roots.clone(),
         limits: Limits {
             memory: req.memory,
@@ -977,7 +977,7 @@ mod tests {
 
     use super::*;
 
-    const TEST_IMAGE: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-sandbox-image";
+    const TEST_BASE: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-sandbox-base";
 
     #[derive(Clone, Debug)]
     struct MockSandbox {
@@ -1206,7 +1206,7 @@ mod tests {
     fn base_request(name: &str) -> SandboxEnsureRequest {
         SandboxEnsureRequest {
             name: name.to_string(),
-            image: TEST_IMAGE.to_string(),
+            base: TEST_BASE.to_string(),
             auto_start: true,
             require_state_pool: false,
             memory: 256 * 1024 * 1024,

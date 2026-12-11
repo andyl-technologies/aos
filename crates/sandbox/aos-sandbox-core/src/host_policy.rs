@@ -9,7 +9,7 @@ use crate::alloc::{UID_SPAN, address as alloc_address, gateway as alloc_gateway}
 use crate::authz::AuthzPolicy;
 use crate::spec::{
     AttachSource, Publish, SchemaError, SecretSource, Spec, Target, as_object, field_err, get_str,
-    get_str_list, get_u32, get_u64, parse_terrane_base_image, valid_store_path,
+    get_str_list, get_u32, get_u64, parse_terrane_base, valid_store_path,
 };
 use crate::text::beneath;
 
@@ -90,8 +90,8 @@ pub struct HostPolicy {
     pub max_cpu: u64,
     /// Maximum per-sandbox tasks limit.
     pub max_tasks: u64,
-    /// Allowed read-only base image directory store paths.
-    pub images: Vec<String>,
+    /// Allowed read-only base root tree store paths or Terrane references.
+    pub bases: Vec<String>,
     /// Allowed host roots for attachments and cache seeds.
     pub attach_roots: Vec<Root>,
     /// Allowed host roots for secret files.
@@ -118,8 +118,8 @@ pub struct HostPolicy {
 /// Policy refusal reason produced by [`HostPolicy::refusals`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// Base image is not in `policy.images`.
-    Image,
+    /// Base root tree is not in `policy.bases`.
+    Base,
     /// Disk quota exceeds `policy.max_disk`.
     Disk,
     /// Memory limit exceeds `policy.max_memory`.
@@ -149,7 +149,7 @@ impl Refusal {
     #[must_use]
     pub fn code(&self) -> (&'static str, Option<String>) {
         match self {
-            Self::Image => ("image", None),
+            Self::Base => ("base", None),
             Self::Disk => ("disk", None),
             Self::Memory => ("memory", None),
             Self::Cpu => ("cpu", None),
@@ -238,13 +238,13 @@ impl HostPolicy {
                 && publish.host_port <= self.publish_high)
     }
 
-    /// Returns whether `base` is permitted by this host policy (`Sandbox.HostPolicy.allowsBaseImage`).
+    /// Returns whether `base` is permitted by this host policy (`Sandbox.HostPolicy.allowsBase`).
     #[must_use]
-    pub fn allows_base_image(&self, base: &str) -> bool {
-        if !self.images.iter().any(|img| img == base) {
+    pub fn allows_base(&self, base: &str) -> bool {
+        if !self.bases.iter().any(|allowed| allowed == base) {
             return false;
         }
-        if let Some((domain, _)) = parse_terrane_base_image(base) {
+        if let Some((domain, _)) = parse_terrane_base(base) {
             self.terrane.enabled
                 && (self.terrane.domains.is_empty()
                     || self.terrane.domains.iter().any(|d| d == &domain))
@@ -260,8 +260,8 @@ impl HostPolicy {
     pub fn refusals(&self, home: &str, admin: bool, spec: &Spec) -> Vec<Refusal> {
         let mut out = Vec::new();
 
-        if !self.allows_base_image(&spec.base) {
-            out.push(Refusal::Image);
+        if !self.allows_base(&spec.base) {
+            out.push(Refusal::Base);
         }
         if spec.limits.disk > self.max_disk {
             out.push(Refusal::Disk);
@@ -424,7 +424,7 @@ impl HostPolicy {
             max_memory: get_u64(obj, "maxMemory")?,
             max_cpu: get_u64(obj, "maxCpu")?,
             max_tasks: get_u64(obj, "maxTasks")?,
-            images: get_str_list(obj, "images")?,
+            bases: get_str_list(obj, "bases")?,
             attach_roots: parse_roots(obj, "attachRoots")?,
             secret_roots: parse_roots(obj, "secretRoots")?,
             socket_roots: parse_roots(obj, "socketRoots")?,
@@ -464,7 +464,7 @@ impl HostPolicy {
             "maxMemory": self.max_memory,
             "maxCpu": self.max_cpu,
             "maxTasks": self.max_tasks,
-            "images": self.images,
+            "bases": self.bases,
             "attachRoots": format_roots(&self.attach_roots),
             "secretRoots": format_roots(&self.secret_roots),
             "socketRoots": format_roots(&self.socket_roots),

@@ -57,7 +57,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aos_sandbox_core::host_policy::TerranePolicy;
 use aos_sandbox_core::layout::{Item, sandbox_dir};
-use aos_sandbox_core::spec::{valid_base_image, valid_store_path};
+use aos_sandbox_core::spec::{valid_base, valid_store_path};
 use serde::{Deserialize, Serialize};
 
 use crate::terrane_bridge::{
@@ -85,7 +85,7 @@ struct OpenHow {
 pub struct TerraneSnapshotManifest {
     /// Archive format schema version ([`SNAPSHOT_SCHEMA`]).
     pub schema: String,
-    /// Sandbox base image identifier (store path or `terrane:...` reference).
+    /// Sandbox base identifier (store path or `terrane:...` reference).
     pub base: String,
     /// Nix store roots recorded when the snapshot was captured.
     pub roots: Vec<String>,
@@ -506,9 +506,9 @@ pub fn restore_snapshot_from_terrane(
                 manifest.schema
             ));
         }
-        if !valid_base_image(&manifest.base) {
+        if !valid_base(&manifest.base) {
             return Err(format!(
-                "invalid base image `{}` in snapshot manifest.json",
+                "invalid base `{}` in snapshot manifest.json",
                 manifest.base
             ));
         }
@@ -1000,7 +1000,7 @@ mod tests {
         .unwrap();
         fs::write(snap_dir.join("work/src/main.rs"), b"fn main() {}\n").unwrap();
 
-        let base = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-base-image";
+        let base = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-sandbox-base";
         let roots = vec!["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-ripgrep".to_string()];
         let meta = stage_snapshot_tree(&snap_dir, base, &roots, 1_735_689_600, &stage_dir).unwrap();
         assert_eq!(meta.schema, SNAPSHOT_SCHEMA);

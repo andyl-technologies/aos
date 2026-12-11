@@ -19,26 +19,26 @@ Enable the native `aos-sandbox` package module in your host configuration:
     enable = true;
     capacity = 16;
     pool = 32 * 1024 * 1024 * 1024;
-    images = [ pkgs.aos-sandbox-base-image ];
+    bases = [ pkgs.aos-sandbox-base ];
     # Optional read-only host APM registry mounted at /run/host/registry inside sandboxes:
     # hostRegistry = "/var/lib/aos/registry";
   };
 }
 ```
 
-You can also build tailored sandbox images directly with `pkgs.mkSandboxImage`
-(which shares AOS's unified OCI container deployment pipeline and
-`aos-sandbox-guest` module):
+You can also compose tailored sandbox base root trees directly with `pkgs.mkSandboxBase`
+(which shares AOS's unified container deployment pipeline and `aos-sandbox-guest` module —
+nothing is packed into a disk image; binaries stay in `/nix/store` and are bind-mounted):
 
 ```nix
 let
-  rustSandbox = pkgs.mkSandboxImage {
+  rustSandbox = pkgs.mkSandboxBase {
     name = "aos-sandbox-rust";
     packages = [ pkgs.ripgrep pkgs.git ];
     modules = [ ./rust-guest-policy.nix ];
   };
 in {
-  aos.sandbox.images = [ pkgs.aos-sandbox-base-image rustSandbox ];
+  aos.sandbox.bases = [ pkgs.aos-sandbox-base rustSandbox ];
 }
 ```
 
@@ -134,8 +134,8 @@ AOS Nix modules in three composable ways:
 3. **Declarative host-side sandboxes (`aos.sandbox.sandboxes.<name>`)**: declare
    persistent sandboxes directly in the host Nix configuration, reconciled on activation
    through the native `aos.abilities.sandbox.operations.ensure` ability (no shell unit).
-   Setting `packages` or `modules` automatically builds a tailored base image via
-   `pkgs.mkSandboxImage` and registers it in `aos.sandbox.images`; `secretFiles` delivers
+   Setting `packages` or `modules` automatically composes a tailored base root tree via
+   `pkgs.mkSandboxBase` and registers it in `aos.sandbox.bases`; `secretFiles` delivers
    read-only host secrets into `/run/host/credentials` for guest `credential.deliver`
    abilities:
 
@@ -263,8 +263,8 @@ aos sandbox refresh consumer art
 # Seed a new sandbox from Terrane (boots guest systemd PID 1 + local in-sandbox nix-daemon)
 aos sandbox create worker --seed-terrane heads/artifacts
 
-# Boot a sandbox directly from an issuer-verified Terrane base image (lazy terrane-fuse mount)
-aos sandbox create pinned --image terrane:public:heads/sandbox-base
+# Boot a sandbox directly from an issuer-verified Terrane base tree (lazy terrane-fuse mount)
+aos sandbox create pinned --base terrane:public:heads/sandbox-base
 
 # Manage guest services and run sandboxed Nix builds inside the sandbox as `sandbox` (UID 1000)
 aos sandbox exec worker -- systemctl is-system-running

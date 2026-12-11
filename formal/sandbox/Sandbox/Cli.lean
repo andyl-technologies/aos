@@ -209,8 +209,8 @@ inductive Kind where
   /-- A host path, absolute or relative. -/
   | path
   | storePath
-  /-- A base image: `/nix/store/<name>` or `terrane:[<domain>:]<ref>`. -/
-  | baseImage
+  /-- A sandbox base: `/nix/store/<name>` or `terrane:[<domain>:]<ref>`. -/
+  | base
   | number
   | size
   | rule
@@ -262,7 +262,7 @@ def accepts : Kind → Text → Bool
   | .name, raw => validName raw
   | .path, raw => !raw.isEmpty && !raw.contains '\x00'
   | .storePath, raw => validStorePath raw
-  | .baseImage, raw => validBaseImage raw
+  | .base, raw => validBase raw
   | .number, raw => (number? raw).isSome
   | .size, raw => (size? raw).isSome
   | .rule, raw => (rule? raw).isSome
@@ -326,7 +326,7 @@ def switch (long : Text) : Flag := ⟨long, none, false⟩
 
 /-- The flags that set a spec, shared by `create` and `configure`. -/
 def specFlags : List Flag :=
-  [one t!"image" .baseImage, many t!"root" .storePath, many t!"config" .path,
+  [one t!"base" .base, many t!"root" .storePath, many t!"config" .path,
    one t!"memory" .size, one t!"cpu" .number, one t!"tasks" .number, one t!"disk" .size,
    one t!"fuse" .switch, one t!"dns" .switch, many t!"allow" .rule, many t!"publish" .publish,
    many t!"cache" .free, many t!"secret-file" .assign, many t!"secret-supplied" .name,

@@ -7,7 +7,7 @@
 use crate::addr::{Cidr, LOCALHOST, parse_dotted};
 use crate::authz::Share;
 use crate::spec::{
-    Proto, Publish, valid_base_image, valid_env_name, valid_env_value, valid_port, valid_store_path,
+    Proto, Publish, valid_base, valid_env_name, valid_env_value, valid_port, valid_store_path,
 };
 use crate::text::{parse_number, valid_name, valid_path};
 
@@ -237,8 +237,8 @@ pub enum ValueKind {
     Path,
     /// `/nix/store/<name>` path.
     StorePath,
-    /// Base image: `/nix/store/<name>` or `terrane:[<domain>:]<ref>`.
-    BaseImage,
+    /// Sandbox base root tree: `/nix/store/<name>` or `terrane:[<domain>:]<ref>`.
+    Base,
     /// Decimal number.
     Number,
     /// Byte size (`K`/`M`/`G`/`T` suffix allowed).
@@ -276,7 +276,7 @@ impl ValueKind {
             Self::Name => "NAME",
             Self::Path => "PATH",
             Self::StorePath => "STORE_PATH",
-            Self::BaseImage => "IMAGE",
+            Self::Base => "BASE",
             Self::Number => "NUMBER",
             Self::Size => "SIZE",
             Self::Rule => "RULE",
@@ -301,7 +301,7 @@ impl ValueKind {
             Self::Name => "identifier (letters, digits, `-`, `_`, `.`)",
             Self::Path => "host filesystem path",
             Self::StorePath => "`/nix/store/<name>` path",
-            Self::BaseImage => "`/nix/store/<name>` or `terrane:[<domain>:]<ref>`",
+            Self::Base => "`/nix/store/<name>` or `terrane:[<domain>:]<ref>`",
             Self::Number => "non-negative decimal integer",
             Self::Size => "byte size with optional K/M/G/T suffix",
             Self::Rule => "egress rule (`internet`, `CIDR[:ports]`, or `sandbox:<name>[:ports]`)",
@@ -351,7 +351,7 @@ pub fn accepts(kind: ValueKind, raw: &str) -> bool {
         ValueKind::Name => valid_name(raw),
         ValueKind::Path => !raw.is_empty() && !raw.contains('\0'),
         ValueKind::StorePath => valid_store_path(raw),
-        ValueKind::BaseImage => valid_base_image(raw),
+        ValueKind::Base => valid_base(raw),
         ValueKind::Number => parse_number(raw).is_some(),
         ValueKind::Size => parse_size(raw).is_some(),
         ValueKind::Rule => parse_rule(raw).is_some(),
@@ -446,7 +446,7 @@ const fn flag_switch(long: &'static str) -> FlagDef {
 }
 
 const CONFIGURE_FLAGS: &[FlagDef] = &[
-    flag_one("image", ValueKind::BaseImage),
+    flag_one("base", ValueKind::Base),
     flag_many("root", ValueKind::StorePath),
     flag_many("config", ValueKind::Path),
     flag_one("memory", ValueKind::Size),
@@ -470,7 +470,7 @@ const CONFIGURE_FLAGS: &[FlagDef] = &[
 ];
 
 const CREATE_FLAGS: &[FlagDef] = &[
-    flag_one("image", ValueKind::BaseImage),
+    flag_one("base", ValueKind::Base),
     flag_many("root", ValueKind::StorePath),
     flag_many("config", ValueKind::Path),
     flag_one("memory", ValueKind::Size),
@@ -1582,7 +1582,7 @@ mod tests {
     fn render_command_help_covers_single_group_two_word_and_completions() {
         let create = render_command_help("aos sandbox", &["create"]).expect("create help");
         assert!(create.contains("Usage: aos sandbox create <name> [flags...]"));
-        assert!(create.contains("--image <IMAGE>"));
+        assert!(create.contains("--base <BASE>"));
         assert!(create.contains("(repeatable)"));
         assert!(create.contains("--json"));
 

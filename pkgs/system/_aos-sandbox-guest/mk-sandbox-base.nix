@@ -1,16 +1,16 @@
-##! Composable AOS sandbox rootfs image builder (`pkgs.mkSandboxImage`).
+##! Composable AOS sandbox base root tree builder (`pkgs.mkSandboxBase`).
 ##!
-##! Builds a plain read-only merged-usr rootfs directory at `$out` (satisfying
+##! Builds a plain read-only merged-usr root directory at `$out` (satisfying
 ##! `Spec.validStorePath`) with guest systemd PID 1, native AOS abilities/APM
 ##! runtime, `aos-sandbox-guest`, and arbitrary user `packages` and Nix
-##! configuration `modules` pre-evaluated into the image's native deployment
+##! configuration `modules` pre-evaluated into the base's native deployment
 ##! bundle.
 {
   lib,
   pkgs,
   ociTools,
 }: {
-  name ? "aos-sandbox-base-image",
+  name ? "aos-sandbox-base",
   version ? "0.4.0",
   packages ? [],
   modules ? [],
@@ -20,7 +20,7 @@
     version = "0.1.0";
   },
   prettyName ? "${osRelease.name} ${osRelease.version} (AOS Sandbox)",
-  description ? "Read-only merged-usr rootfs directory with guest systemd PID 1 and native AOS abilities for local sandboxes",
+  description ? "Read-only merged-usr root tree with guest systemd PID 1 and native AOS abilities for local sandboxes",
 }: let
   buildPackages = pkgs.buildPackages;
   uniqueByPath = lib.uniqueBy (value: builtins.unsafeDiscardStringContext (builtins.toString value));
@@ -86,7 +86,7 @@
         name = "${name}-module-${toString index}.nix";
         text =
           if builtins.isFunction mod
-          then throw "mkSandboxImage: `modules` entries must be store paths, file paths, or `.nix` text strings (got a Nix function at index ${toString index})"
+          then throw "mkSandboxBase: `modules` entries must be store paths, file paths, or `.nix` text strings (got a Nix function at index ${toString index})"
           else builtins.toString mod;
       });
 

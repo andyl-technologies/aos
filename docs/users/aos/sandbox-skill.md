@@ -23,7 +23,7 @@ inside an isolated AOS local sandbox rather than directly on the host.
 
 ## Standard workflow
 
-1. **Create and start** (from a project profile, Terrane base image, or sanitized Git seed):
+1. **Create and start** (from a project profile, Terrane base tree, or sanitized Git seed):
    ```sh
    aos sandbox create work --profile dev --seed-git . --dry-run --json
    aos sandbox create work --profile dev --seed-git .

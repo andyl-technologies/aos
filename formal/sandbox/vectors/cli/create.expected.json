@@ -2,7 +2,7 @@
  "sends": "create",
  "rest": [],
  "flags":
- [{"value": "/nix/store/7z1c5l2w9kq3-aos-base-image", "name": "image"},
+ [{"value": "/nix/store/7z1c5l2w9kq3-aos-base-image", "name": "base"},
   {"value": "2G", "name": "memory"},
   {"value": "200", "name": "cpu"},
   {"value": "internet:443/tcp", "name": "allow"},

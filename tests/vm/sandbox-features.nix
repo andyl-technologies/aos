@@ -20,7 +20,7 @@
     systemName = "server-sandbox-features";
   };
 
-  baseImage = "${pkgs.aos-sandbox-base-image}";
+  sandboxBase = "${pkgs.aos-sandbox-base}";
   pythonPkg = "${pkgs.python3}";
   pythonBin = "${pkgs.python3}/bin/python3";
 in
@@ -36,7 +36,7 @@ in
       import shlex
       import textwrap
 
-      BASE_IMAGE = ${builtins.toJSON baseImage}
+      SANDBOX_BASE = ${builtins.toJSON sandboxBase}
       PY_PKG = ${builtins.toJSON pythonPkg}
       PY = ${builtins.toJSON pythonBin}
 
@@ -119,7 +119,7 @@ in
       # 2. Workspace NAR `--seed` + seeded private build cache (`--cache`).
       alpha_id = int(run_as(
           "alice",
-          f"aos-sandbox create alpha --image {shlex.quote(BASE_IMAGE)} "
+          f"aos-sandbox create alpha --base {shlex.quote(SANDBOX_BASE)} "
           "--seed /var/home/alice/seed-src "
           "--cache /var/cache/build:/var/home/alice/cache-seed "
           "--disk 64M --memory 256M --cpu 100 --tasks 64",
@@ -226,7 +226,7 @@ in
       # Cross-sandbox export attach + deletion conflict guard.
       run_as(
           "alice",
-          f"aos-sandbox create consumer --image {shlex.quote(BASE_IMAGE)} --disk 32M --memory 256M",
+          f"aos-sandbox create consumer --base {shlex.quote(SANDBOX_BASE)} --disk 32M --memory 256M",
       )
       run_as("alice", "aos-sandbox attach --export consumer art alpha/rel1")
       run_as("alice", "aos-sandbox start consumer")
@@ -271,7 +271,7 @@ in
 
       sec_id = int(run_as(
           "alice",
-          f"aos-sandbox create secbox --image {shlex.quote(BASE_IMAGE)} --root {shlex.quote(PY_PKG)} "
+          f"aos-sandbox create secbox --base {shlex.quote(SANDBOX_BASE)} --root {shlex.quote(PY_PKG)} "
           "--secret-file API_KEY=/var/home/alice/api.key "
           "--secret-supplied tok "
           "--socket AGENT_SOCK=/var/home/alice/agent.sock "
@@ -354,7 +354,7 @@ in
       #     b) Dry-run create validation (admitted and rejected cases).
       dry_ok = json.loads(run_as(
           "alice",
-          f"aos-sandbox create drybox --image {shlex.quote(BASE_IMAGE)} --disk 32M --memory 256M --dry-run --json",
+          f"aos-sandbox create drybox --base {shlex.quote(SANDBOX_BASE)} --disk 32M --memory 256M --dry-run --json",
       ))
       assert dry_ok["dry_run"] is True and dry_ok["would_admit"] is True, dry_ok
       assert "drybox" not in run_as("alice", "aos-sandbox list")
@@ -386,7 +386,7 @@ in
       assert json.loads(run_as("alice", "aos-sandbox status --json alpha"))["phase"] == "stopped"
       run_as("alice", "aos-sandbox configure alpha --memory 192M")
       alpha_after_cfg = json.loads(vm.succeed(f"cat /var/lib/aos-sandbox/sandboxes/{alpha_id}/spec.json"))
-      assert alpha_after_cfg["base"] == BASE_IMAGE, f"configure must preserve base image: {alpha_after_cfg}"
+      assert alpha_after_cfg["base"] == SANDBOX_BASE, f"configure must preserve base root tree: {alpha_after_cfg}"
       assert alpha_after_cfg["limits"]["memory"] == 192 * 1024 * 1024, alpha_after_cfg
 
       snap_fork_id = int(run_as("alice", "aos-sandbox fork alpha snapfork --from-snapshot hibsnap").strip())

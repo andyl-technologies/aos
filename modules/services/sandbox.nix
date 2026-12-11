@@ -7,9 +7,9 @@
 ##! This shim:
 ##! - installs `pkgs.aos-sandbox` (which pulls its native package module into
 ##!   host activation) and optional `pkgs.terrane`;
-##! - builds tailored sandbox images via `pkgs.mkSandboxImage` when a
+##! - builds tailored sandbox base root trees via `pkgs.mkSandboxBase` when a
 ##!   declarative sandbox specifies host-time `packages` or `modules`, and
-##!   auto-registers them in `aos.sandbox.images`;
+##!   auto-registers them in `aos.sandbox.bases`;
 ##! - resolves `configFiles` + `configuration` into `configModules` (capped at
 ##!   64 KiB) for the native sandbox ability handler.
 {
@@ -27,18 +27,18 @@
 
   enabledSandboxes = lib.filterAttrs (_: sbx: sbx.enable) cfg.sandboxes;
 
-  # Build a tailored sandbox image via `pkgs.mkSandboxImage` for any declarative
-  # sandbox that requests host-time `packages` or `modules`.
-  tailoredImageFor = name: sbx:
+  # Build a tailored sandbox base root tree via `pkgs.mkSandboxBase` for any
+  # declarative sandbox that requests host-time `packages` or `modules`.
+  tailoredBaseFor = name: sbx:
     if sbx.packages != [] || sbx.modules != []
-    then "${pkgs.mkSandboxImage {
+    then "${pkgs.mkSandboxBase {
       name = "aos-sandbox-${name}";
       packages = sbx.packages;
       modules = sbx.modules;
     }}"
-    else "${pkgs.aos-sandbox-base-image}";
+    else "${pkgs.aos-sandbox-base}";
 
-  tailoredImages = lib.mapAttrs tailoredImageFor enabledSandboxes;
+  tailoredBases = lib.mapAttrs tailoredBaseFor enabledSandboxes;
 
   sanitizeStem = raw: let
     base = builtins.baseNameOf (builtins.toString raw);
@@ -88,11 +88,11 @@ in {
       ]
       ++ lib.optional cfg.terrane.enable pkgs.terrane;
 
-    aos.sandbox.images = lib.mkDefault (
-      lib.unique (["${pkgs.aos-sandbox-base-image}"] ++ builtins.attrValues tailoredImages)
+    aos.sandbox.bases = lib.mkDefault (
+      lib.unique (["${pkgs.aos-sandbox-base}"] ++ builtins.attrValues tailoredBases)
     );
 
-    aos.sandbox._resolvedSandboxImages = tailoredImages;
+    aos.sandbox._resolvedSandboxBases = tailoredBases;
     aos.sandbox._resolvedSandboxConfigModules = lib.mapAttrs resolvedConfigModulesFor enabledSandboxes;
   };
 }

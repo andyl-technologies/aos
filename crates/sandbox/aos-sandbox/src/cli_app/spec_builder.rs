@@ -32,14 +32,14 @@ pub(super) fn build_create_spec(
     limits_reply: &Value,
 ) -> Result<Spec, (i32, String)> {
     let cwd = current_dir_string()?;
-    let default_image = limits_reply
-        .get("images")
+    let default_base = limits_reply
+        .get("bases")
         .and_then(Value::as_array)
         .and_then(|arr| arr.first())
         .and_then(Value::as_str)
         .unwrap_or("");
 
-    let mut spec = default_spec(inv.args[0].clone(), default_image.to_string());
+    let mut spec = default_spec(inv.args[0].clone(), default_base.to_string());
     if let Some(spec_path) = flag_value(inv, "spec") {
         let raw = fs::read_to_string(spec_path)
             .map_err(|e| (2, format!("read --spec `{spec_path}`: {e}")))?;
@@ -302,8 +302,8 @@ fn apply_flag_overrides(
     cwd: &str,
     spec: &mut Spec,
 ) -> Result<(), (i32, String)> {
-    if let Some(img) = flag_value(inv, "image") {
-        spec.base = img.to_string();
+    if let Some(base) = flag_value(inv, "base") {
+        spec.base = base.to_string();
     }
     let root_vals = flag_values(inv, "root");
     if !root_vals.is_empty() {
@@ -527,11 +527,7 @@ fn apply_spec_overlay(spec: &mut Spec, overlay: &Value) -> Result<(), (i32, Stri
     let Some(obj) = overlay.as_object() else {
         return Err((2, "spec/profile must be a JSON object".to_string()));
     };
-    if let Some(base) = obj
-        .get("base")
-        .or_else(|| obj.get("image"))
-        .and_then(Value::as_str)
-    {
+    if let Some(base) = obj.get("base").and_then(Value::as_str) {
         spec.base = base.to_string();
     }
     if let Some(roots) = obj.get("roots").and_then(Value::as_array) {

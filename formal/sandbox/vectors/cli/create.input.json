@@ -2,7 +2,7 @@
   "argv": [
     "create",
     "dev",
-    "--image",
+    "--base",
     "/nix/store/7z1c5l2w9kq3-aos-base-image",
     "--memory=2G",
     "--cpu",

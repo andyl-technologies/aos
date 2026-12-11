@@ -263,7 +263,7 @@ mod tests {
             "aos__subcmd__sandbox__subcmd__snapshot__subcmd__publish",
             "aos__subcmd__sandbox__subcmd__store__subcmd__install",
             "--from-terrane",
-            "--image",
+            "--base",
             "--dry-run",
         ] {
             assert!(

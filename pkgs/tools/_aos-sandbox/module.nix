@@ -34,7 +34,7 @@
     maxMemory = cfg.maxMemory;
     maxCpu = cfg.maxCpu;
     maxTasks = cfg.maxTasks;
-    images = cfg.images;
+    bases = cfg.bases;
     hostRegistry = cfg.hostRegistry;
     attachRoots = cfg.attachRoots;
     secretRoots = cfg.secretRoots;
@@ -168,13 +168,13 @@
     };
   };
 
-  effectiveImageFor = name: sbx:
-    if sbx.image != ""
-    then sbx.image
-    else if cfg._resolvedSandboxImages ? ${name}
-    then cfg._resolvedSandboxImages.${name}
-    else if cfg.images != []
-    then builtins.head cfg.images
+  effectiveBaseFor = name: sbx:
+    if sbx.base != ""
+    then sbx.base
+    else if cfg._resolvedSandboxBases ? ${name}
+    then cfg._resolvedSandboxBases.${name}
+    else if cfg.bases != []
+    then builtins.head cfg.bases
     else "";
 
   resolveInlineModules = name: sbx:
@@ -199,9 +199,9 @@ in {
             type = lib.types.str;
             description = "Declarative sandbox name owned by root.";
           };
-          image = lib.mkOption {
+          base = lib.mkOption {
             type = lib.types.str;
-            description = "Approved base image store path.";
+            description = "Approved base root tree store path or Terrane reference.";
           };
           auto_start = lib.mkOption {
             type = lib.types.bool;
@@ -326,10 +326,10 @@ in {
           }
           {
             assertion = builtins.all (name: let
-              img = effectiveImageFor name enabledSandboxes.${name};
+              base = effectiveBaseFor name enabledSandboxes.${name};
             in
-              img != "" && builtins.elem img cfg.images) (builtins.attrNames enabledSandboxes);
-            message = "every declarative aos.sandbox.sandboxes.<name>.image must be non-empty and listed in aos.sandbox.images";
+              base != "" && builtins.elem base cfg.bases) (builtins.attrNames enabledSandboxes);
+            message = "every declarative aos.sandbox.sandboxes.<name>.base must be non-empty and listed in aos.sandbox.bases";
           }
         ];
 
@@ -590,7 +590,7 @@ in {
             ];
             input = {
               inherit name;
-              image = effectiveImageFor name sbx;
+              base = effectiveBaseFor name sbx;
               auto_start = sbx.autoStart;
               require_state_pool = sbx.requireStatePool;
               memory = sbx.memory;
