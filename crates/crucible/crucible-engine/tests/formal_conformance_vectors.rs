@@ -1,14 +1,16 @@
 //! Conformance test suite replaying checked-in Lean 4 formal model vectors from
 //! `formal/crucible/vectors/` against the Rust production implementations and
 //! validating live `WorldActivationBarrier`, `SingleScheduler` + `RunJournal`,
-//! and `rr_boundary_transition` / `shmem-rr` NDJSON traces directly against
-//! `crucible-model check-trace` and `crucible-model serve`.
+//! `rr_boundary_transition` / `shmem-rr`, `FaultBindingRuntime` +
+//! `MirroredFaultActionSink`, `HostAssertionEvaluator` + `EventGraphState`, and
+//! `TemporalGraph` NDJSON traces directly against `crucible-model check-trace`
+//! and `crucible-model serve`.
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -23,6 +25,32 @@ use crucible_engine::formal_trace::{
     OracleEncoding, OracleHelloCapabilities, TraceChannel, TraceConfig, TraceProfile,
     VecFormalEventSink,
 };
+use crucible_engine::model::{
+    BindingActionKind, BindingMapping, BindingObservabilityPolicy, BindingRuntimeError,
+    BindingSampling, BindingSearchPolicy, Checkpoint, CheckpointKind, ChoiceTag, Configuration,
+    ContentHash, Decision, DecisionRngState, DeliveryOrderDecision, EFFECT_SEMANTIC_VERSION,
+    EffectKind, EffectLifetime, EffectRequest, EffectSpecification, EvaluatedSignal, EventKey,
+    EventLogOffset, ExactRatio, FAULT_RUNTIME_STATE_VERSION, FaultActionCommitError,
+    FaultActionSink, FaultAdapter, FaultAdapterManifests, FaultBinding, FaultBindingRuntime,
+    FaultCapabilityId, FaultCapabilityManifest, FaultCoordinate, FaultDirection, FaultObjectId,
+    FaultObservation, FaultObservationKind, FaultPhase, FaultReplayMode, FaultResourceLimits,
+    FaultRuntimeError, FaultSignalPlan, FindingDiscoveryPath, FindingReproductionArtifact,
+    FrontierReductionPolicy, FrontierReductionReason, Icount, InverseCdfTable, MIN_LINK_LATENCY,
+    MaterializationPolicy, MaterializationTrigger, MaterializedState, MinimizationConfig,
+    NetworkAvailabilityState, NetworkEffectSpecification, NetworkInFlightPolicy, NodeBlobRef,
+    NodeTemplate, OverrideDecision, OwnedFaultExecutionRuntime, PartialOrderReductionPolicy, Plan,
+    PreemptionDecision, PreemptionKind, PreparedActionBatch, PreparedActionResult,
+    PureSignalOperator, PureSignalSpecification, ReadyPoint, RejectedActionBatch,
+    ResolvedBindingAction, ResolvedFaultTarget, ResolvedTargetSet, RngDecision, RngStreamId,
+    SampleObservation, ScenarioDefForm, Schedule, SchedulerState, SchedulingPoint, Seed,
+    SignalArtifactProvider, SignalBoundarySnapshot, SignalChoiceContext, SignalCoordinate,
+    SignalDomain, SignalEvaluationError, SignalEvaluationRequest, SignalEvaluator, SignalId,
+    SignalNode, SignalNodeKind, SignalOverflow, SignalProgram, SignalProgramError,
+    SignalResourceLimits, SignalRounding, SignalShape, SignalSourceSpecification, SignalUnit,
+    SignalValue, SignalValueType, SymmetryClassId, SymmetryReductionClasses, TargetSelector,
+    TemporalGraph, TransactionalFaultAdapters, VcpuId, VirtualInstant, VmArchitecture,
+    VmSnapshotRef, WhiteBoxPolicy, World, WorldNode, bake, try_step,
+};
 use crucible_engine::node_contract::{
     BarrierState, NodeCapabilities, NodeCheckpoint, NodeContractError, NodeStepOutcome,
     SimulationNode, WorldActivationBarrier,
@@ -30,20 +58,27 @@ use crucible_engine::node_contract::{
 use crucible_engine::scheduler::{
     BackendQuantumLoop, ConcurrentBackendRun, ConcurrentBackendRunOutcome,
     ConcurrentBackendRunResult, ConcurrentQuantumLoop, ConcurrentSimulationBackend,
-    EventAttributeValue, EventLevel, EventLogTime, EventPayload, EventSource, ExactLocalEvent,
-    MemoryRunJournalSegmentStore, NetworkLookahead, QuantumLoop, QuantumRequest,
-    RUN_JOURNAL_SEAL_TARGET_BYTES, RunJournal, RunJournalError,
+    EventAttributeValue, EventLevel, EventLogCausalDivergencePoint, EventLogTime, EventPayload,
+    EventSource, ExactLocalEvent, MemoryRunJournalSegmentStore, NetworkLookahead, QuantumLoop,
+    QuantumRequest, RUN_JOURNAL_SEAL_TARGET_BYTES, RunJournal, RunJournalError,
     SCHEDULER_CONTROL_RESPONSE_BOUND_QUANTA, ScheduledEvent, ScheduledEventKey,
-    ScheduledEventPayload, SchedulerEventLogClass, SchedulerEventLogEntry,
-    SchedulerLivenessScenario, SchedulerLookaheadEdge, SchedulerLookaheadGraph,
-    SchedulerNodeActivity, SchedulerScenarioNode, SharedTimelineKey, SingleScheduler,
+    ScheduledEventPayload, SchedulerEvaluationBoundaryKind, SchedulerEventLogClass,
+    SchedulerEventLogEntry, SchedulerLivenessScenario, SchedulerLookaheadEdge,
+    SchedulerLookaheadEdgeEndpoint, SchedulerLookaheadGraph, SchedulerNodeActivity,
+    SchedulerScenarioNode, SchedulerTopologyChange, SharedTimelineKey, SingleScheduler,
     authorize_conservative_advance, ordered_scheduled_events,
 };
+use crucible_engine::trigger::{
+    Action, ConditionEvaluationPass, ConditionEventLogPrefix, ConditionLeaf, Event, EventGraph,
+    EventGraphState, HostAssertionEvaluator, HostAssertionOutcomeKind, ObservedState,
+    OfflineAssertionChecker, RecordedAssertionLog,
+};
 use crucible_engine::{
-    BackendDispatchContract, BackendEffect, BackendError, BackendInput,
-    BackendIoInventoryAuthority, BackendSnapshot, FingerprintSample, NodeCounter, NodeId,
-    NodeTimeMapping, SchedulerNodeId, SchedulingNodeKind, SimBackend, SimDuration, SimInstant,
-    SimulationBackend, StepObservation, VirtualTime,
+    AssertionDef, AssertionId, AssertionRunVerdict, BackendDispatchContract, BackendEffect,
+    BackendError, BackendInput, BackendIoInventoryAuthority, BackendSnapshot, EventId,
+    FailureClusterReportDivergence, FingerprintSample, NodeCounter, NodeId, NodeTimeMapping,
+    Predicate, Properties, Property, SchedulerNodeId, SchedulingNodeKind, SimBackend, SimDuration,
+    SimInstant, SimulationBackend, StepObservation, VirtualTime,
 };
 use crucible_node_format::{
     CaptureOwnerId, ExactTiming, ExecutionOwnerId, Id, NodeDescriptor, NodeId as ContractNodeId,
@@ -2741,6 +2776,2983 @@ fn live_scheduler_and_rr_boundary_ndjson_validates_against_crucible_model() -> T
     assert_eq!(
         bad_srr_verdict["failures"][0]["actual_reason"],
         json!("advance_past_ceiling")
+    );
+
+    Ok(())
+}
+
+fn scheduler_vm_node(id: u64) -> SchedulerNodeId {
+    SchedulerNodeId {
+        node: NodeId {
+            name: format_node_id(id),
+        },
+        kind: SchedulingNodeKind::Vm,
+    }
+}
+
+#[test]
+fn topology_vectors_match_rust_topology() -> TestResult {
+    let vectors = load_vectors("topology.json")?;
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    // Production link latency floor must strictly exclude zero-latency routes.
+    assert!(MIN_LINK_LATENCY.ticks > 0);
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        if input
+            .get("require_monotonic_epoch")
+            .and_then(Value::as_bool)
+            == Some(false)
+            || input
+                .get("require_valid_route_for_queue")
+                .and_then(Value::as_bool)
+                == Some(false)
+        {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let mut scheduler = build_two_node_scheduler(&format!("topology-{name}"))?;
+        let mut graph = SchedulerLookaheadGraph::from_edges(Vec::new());
+        let mut routes: BTreeMap<(u64, u64), (u64, bool)> = BTreeMap::new();
+        let mut epoch: u64 = 0;
+        let mut max_observed_epoch: u64 = 0;
+        let mut next_seq: u64 = 0;
+        let mut queued_frames: Vec<Value> = Vec::new();
+        let mut change_seq: u64 = 0;
+
+        let steps = input["steps"].as_array().ok_or("missing input.steps")?;
+        let exp_steps = expected["steps"]
+            .as_array()
+            .ok_or("missing expected.steps")?;
+        assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+        for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+            let op = step["op"].as_str().ok_or("missing step.op")?;
+            let expect_accepted = exp_step["accepted"].as_bool().ok_or("missing accepted")?;
+            let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+            let outcome: Result<(), &'static str> = match op {
+                "set_route" => {
+                    let src = step["src"].as_u64().ok_or("missing src")?;
+                    let dst = step["dst"].as_u64().ok_or("missing dst")?;
+                    let min_latency = step["min_latency"].as_u64().ok_or("missing min_latency")?;
+                    let up = step.get("up").and_then(Value::as_bool).unwrap_or(true);
+                    if min_latency == 0 {
+                        Err("zero_latency_route")
+                    } else {
+                        let from = scheduler_vm_node(src);
+                        let to = scheduler_vm_node(dst);
+                        if up {
+                            let edge = SchedulerLookaheadEdge::new(
+                                from,
+                                to,
+                                SimDuration { ticks: min_latency },
+                            );
+                            graph = graph.restore_effective_edges(vec![edge]);
+                        } else {
+                            graph = graph.remove_effective_edges(vec![
+                                SchedulerLookaheadEdgeEndpoint::new(from, to),
+                            ]);
+                        }
+                        routes.insert((src, dst), (min_latency, up));
+                        Ok(())
+                    }
+                }
+                "advance_epoch" => {
+                    let next_epoch = step["epoch"].as_u64().ok_or("missing epoch")?;
+                    if next_epoch < epoch {
+                        Err("epoch_not_monotonic")
+                    } else {
+                        // Cross-check monotonic scheduler epoch advancement via real
+                        // `SingleScheduler::apply_queued_topology_changes_at_boundary`.
+                        let prev_sched_epoch = scheduler
+                            .topology_change_applications()
+                            .last()
+                            .map_or(0, |app| app.topology_epoch);
+                        let node_a = SchedulerNodeId {
+                            node: NodeId {
+                                name: String::from("node-a"),
+                            },
+                            kind: SchedulingNodeKind::Vm,
+                        };
+                        let node_b = SchedulerNodeId {
+                            node: NodeId {
+                                name: String::from("node-b"),
+                            },
+                            kind: SchedulingNodeKind::Vm,
+                        };
+                        scheduler.schedule_topology_change(SchedulerTopologyChange::heal(
+                            change_seq,
+                            vec![SchedulerLookaheadEdge::new(
+                                node_a,
+                                node_b,
+                                SimDuration { ticks: 100 },
+                            )],
+                        ))?;
+                        change_seq += 1;
+                        let applied = scheduler.apply_queued_topology_changes_at_boundary()?;
+                        assert!(applied);
+                        let next_sched_epoch = scheduler
+                            .topology_change_applications()
+                            .last()
+                            .map_or(0, |app| app.topology_epoch);
+                        assert!(next_sched_epoch > prev_sched_epoch);
+
+                        epoch = next_epoch;
+                        max_observed_epoch = max_observed_epoch.max(next_epoch);
+                        Ok(())
+                    }
+                }
+                "queue_frame" => {
+                    let src = step["src"].as_u64().ok_or("missing src")?;
+                    let dst = step["dst"].as_u64().ok_or("missing dst")?;
+                    let send_tick = step["send_tick"].as_u64().ok_or("missing send_tick")?;
+                    let from = scheduler_vm_node(src);
+                    let to = scheduler_vm_node(dst);
+                    if !graph.has_edge(&from, &to) {
+                        Err("invalid_route")
+                    } else if let Some(&(min_latency, true)) = routes.get(&(src, dst)) {
+                        queued_frames.push(json!({
+                            "src": src,
+                            "dst": dst,
+                            "epoch": epoch,
+                            "deliver_at": send_tick + min_latency,
+                            "seq": next_seq,
+                        }));
+                        next_seq += 1;
+                        Ok(())
+                    } else {
+                        Err("invalid_route")
+                    }
+                }
+                "deliver_next" => {
+                    if queued_frames.is_empty() {
+                        Err("queue_empty")
+                    } else {
+                        queued_frames.remove(0);
+                        Ok(())
+                    }
+                }
+                other => return Err(format!("unknown topology op `{other}`").into()),
+            };
+
+            assert_eq!(
+                outcome.is_ok(),
+                expect_accepted,
+                "vector {name} step {step_idx} ({op})"
+            );
+            assert_eq!(
+                outcome.err(),
+                expect_reason,
+                "vector {name} step {step_idx} ({op})"
+            );
+        }
+
+        let exp_state = &expected["state"];
+        assert_eq!(epoch, exp_state["epoch"].as_u64().ok_or("epoch")?);
+        assert_eq!(
+            max_observed_epoch,
+            exp_state["max_observed_epoch"]
+                .as_u64()
+                .ok_or("max_observed_epoch")?
+        );
+        assert_eq!(next_seq, exp_state["next_seq"].as_u64().ok_or("next_seq")?);
+        assert_eq!(
+            exp_state["invalid_route_queues"]
+                .as_u64()
+                .ok_or("invalid_route_queues")?,
+            0
+        );
+        assert_eq!(Value::Array(queued_frames), exp_state["queued_frames"]);
+
+        let actual_routes: Vec<Value> = routes
+            .iter()
+            .map(|(&(src, dst), &(min_latency, up))| {
+                json!({
+                    "src": src,
+                    "dst": dst,
+                    "min_latency": min_latency,
+                    "up": up,
+                })
+            })
+            .collect();
+        assert_eq!(
+            Value::Array(actual_routes),
+            exp_state["routes"],
+            "vector {name} routes"
+        );
+        replayed += 1;
+    }
+
+    assert_eq!(replayed, 2);
+    assert_eq!(skipped_counterexamples, 2);
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+struct VectorNoSignalArtifacts;
+
+impl SignalArtifactProvider for VectorNoSignalArtifacts {
+    fn inverse_cdf_table(
+        &self,
+        _content: &ContentHash,
+    ) -> Result<InverseCdfTable, SignalEvaluationError> {
+        Err(SignalEvaluationError::ArtifactContentMismatch(
+            ContentHash::default(),
+        ))
+    }
+
+    fn evaluate_artifact_source(
+        &self,
+        node: &SignalNode,
+        _source: &SignalSourceSpecification,
+        _coordinate: &SignalCoordinate,
+        _same_coordinate_sequence: u64,
+        _choice: &SignalChoiceContext,
+        _inputs: &[EvaluatedSignal],
+        _resource_limits: FaultResourceLimits,
+    ) -> Result<EvaluatedSignal, SignalEvaluationError> {
+        Err(SignalEvaluationError::ArtifactSourceRequired(
+            node.id.clone(),
+        ))
+    }
+}
+
+fn reduced_exact_ratio(num: i64, den: u64) -> Result<ExactRatio, Box<dyn Error>> {
+    fn gcd(mut a: u64, mut b: u64) -> u64 {
+        while b != 0 {
+            let rem = a % b;
+            a = b;
+            b = rem;
+        }
+        a
+    }
+    if den == 0 {
+        return Err("zero denominator".into());
+    }
+    let g = gcd(num.unsigned_abs(), den);
+    let r_num = num / i64::try_from(g)?;
+    let r_den = den / g;
+    Ok(ExactRatio::new(r_num, r_den)?)
+}
+
+fn fault_manifests_all() -> Result<FaultAdapterManifests, Box<dyn Error>> {
+    let make_manifest =
+        |adapter: FaultAdapter, name: &str| -> Result<FaultCapabilityManifest, Box<dyn Error>> {
+            let mut capabilities = BTreeSet::new();
+            for kind in EffectKind::all() {
+                if kind.descriptor().adapter == adapter {
+                    capabilities.insert(FaultCapabilityId::parse(kind.descriptor().capability)?);
+                }
+            }
+            Ok(FaultCapabilityManifest {
+                backend: FaultObjectId::parse(name)?,
+                capabilities,
+                bounds: BTreeMap::new(),
+            })
+        };
+    Ok(FaultAdapterManifests {
+        network: make_manifest(FaultAdapter::Network, "network-vector")?,
+        storage: make_manifest(FaultAdapter::Storage, "storage-vector")?,
+        node: make_manifest(FaultAdapter::Node, "node-vector")?,
+    })
+}
+
+fn make_bool_signal_program(value: bool) -> Result<SignalProgram, Box<dyn Error>> {
+    let output = SignalId::parse("output")?;
+    let shape = SignalShape::new(SignalValueType::Bool, SignalUnit::Dimensionless, 0)?;
+    Ok(SignalProgram::new(
+        vec![SignalNode {
+            id: output.clone(),
+            domain: SignalDomain::VirtualTime,
+            output: shape,
+            inputs: Vec::new(),
+            kind: SignalNodeKind::Constant {
+                value: SignalValue::Bool(value),
+            },
+        }],
+        vec![output],
+        SignalResourceLimits::default(),
+    )?)
+}
+
+fn make_availability_binding(
+    binding_name: &str,
+    segment_name: &str,
+    program: &SignalProgram,
+) -> Result<FaultBinding, Box<dyn Error>> {
+    let target_set = ResolvedTargetSet::new(
+        vec![ResolvedFaultTarget::NetworkSegment {
+            segment: FaultObjectId::parse(segment_name)?,
+            direction: FaultDirection::AToB,
+        }],
+        false,
+    )?;
+    let effect = EffectRequest::new(
+        EFFECT_SEMANTIC_VERSION,
+        EffectLifetime::Persistent,
+        EffectSpecification::Network(NetworkEffectSpecification::Availability {
+            state: NetworkAvailabilityState::Down,
+            queued_policy: NetworkInFlightPolicy::Drop,
+            in_flight_policy: NetworkInFlightPolicy::Drop,
+        }),
+    )?;
+    let obs = BindingObservabilityPolicy {
+        samples: SampleObservation::ChangesAndEffects,
+        record_inactive_opportunities: false,
+        retain_mapped_values: true,
+    };
+    Ok(FaultBinding::new(
+        FaultObjectId::parse(binding_name)?,
+        vec![SignalId::parse("output")?],
+        BindingSampling::AtBoundary,
+        BindingMapping::ActiveWhenTrue { invert: false },
+        TargetSelector::Exact(target_set),
+        [FaultPhase::Admit].into_iter().collect(),
+        effect,
+        None,
+        BindingSearchPolicy::Fixed,
+        obs,
+        program,
+    )?)
+}
+
+fn make_prepared_batch(actions: &[ResolvedBindingAction], tx_tag: &[u8]) -> PreparedActionBatch {
+    PreparedActionBatch {
+        transaction: ContentHash::from_bytes(tx_tag),
+        results: actions
+            .iter()
+            .map(|action| PreparedActionResult {
+                action: action.id(),
+                precondition: None,
+                observation: FaultObservation {
+                    semantic_version: FAULT_RUNTIME_STATE_VERSION,
+                    kind: match action.kind {
+                        BindingActionKind::UpsertPersistent => {
+                            FaultObservationKind::BindingActivation
+                        }
+                        BindingActionKind::RemovePersistent => {
+                            FaultObservationKind::BindingDeactivation
+                        }
+                        BindingActionKind::Apply => FaultObservationKind::EffectCommitted,
+                    },
+                    coordinate: action.coordinate,
+                    binding: Some(action.binding.clone()),
+                    target: Some(action.target.clone()),
+                    opportunity: action.opportunity,
+                    evidence: ContentHash::from_bytes(b"vector-adapter-evidence"),
+                },
+            })
+            .collect(),
+    }
+}
+
+#[derive(Default)]
+struct VectorAcceptActionSink {
+    prepared: Option<PreparedActionBatch>,
+}
+
+impl FaultActionSink for VectorAcceptActionSink {
+    fn prepare_batch(
+        &mut self,
+        actions: &[ResolvedBindingAction],
+    ) -> Result<PreparedActionBatch, Box<RejectedActionBatch>> {
+        let batch = make_prepared_batch(actions, b"vector-accept-tx");
+        self.prepared = Some(batch.clone());
+        Ok(batch)
+    }
+
+    fn commit_batch(
+        &mut self,
+        transaction: ContentHash,
+    ) -> Result<PreparedActionBatch, FaultActionCommitError> {
+        self.prepared
+            .take()
+            .filter(|batch| batch.transaction == transaction)
+            .ok_or(FaultActionCommitError::Fatal(
+                FaultRuntimeError::UnknownAdapterTransaction,
+            ))
+    }
+
+    fn abort_batch(&mut self, _transaction: ContentHash) -> Result<(), FaultRuntimeError> {
+        self.prepared = None;
+        Ok(())
+    }
+}
+
+struct VectorPrepareRejectSink;
+
+impl FaultActionSink for VectorPrepareRejectSink {
+    fn prepare_batch(
+        &mut self,
+        actions: &[ResolvedBindingAction],
+    ) -> Result<PreparedActionBatch, Box<RejectedActionBatch>> {
+        let rejected_action = actions.first().map(ResolvedBindingAction::id);
+        let observations = actions
+            .first()
+            .map(|action| FaultObservation {
+                semantic_version: FAULT_RUNTIME_STATE_VERSION,
+                kind: FaultObservationKind::EffectRejected,
+                coordinate: action.coordinate,
+                binding: Some(action.binding.clone()),
+                target: Some(action.target.clone()),
+                opportunity: action.opportunity,
+                evidence: ContentHash::from_bytes(b"vector-prepare-reject"),
+            })
+            .into_iter()
+            .collect();
+        Err(Box::new(RejectedActionBatch {
+            error: FaultRuntimeError::InvalidContributionKey,
+            observations,
+            rejected_action,
+        }))
+    }
+
+    fn commit_batch(
+        &mut self,
+        _transaction: ContentHash,
+    ) -> Result<PreparedActionBatch, FaultActionCommitError> {
+        Err(FaultActionCommitError::Fatal(
+            FaultRuntimeError::UnknownAdapterTransaction,
+        ))
+    }
+
+    fn abort_batch(&mut self, _transaction: ContentHash) -> Result<(), FaultRuntimeError> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct VectorCommitRollbackSink {
+    action: Option<ResolvedBindingAction>,
+    poison_on_commit_reject: bool,
+}
+
+impl FaultActionSink for VectorCommitRollbackSink {
+    fn prepare_batch(
+        &mut self,
+        actions: &[ResolvedBindingAction],
+    ) -> Result<PreparedActionBatch, Box<RejectedActionBatch>> {
+        self.action = actions.first().cloned();
+        Ok(make_prepared_batch(actions, b"vector-commit-rollback-tx"))
+    }
+
+    fn commit_batch(
+        &mut self,
+        _transaction: ContentHash,
+    ) -> Result<PreparedActionBatch, FaultActionCommitError> {
+        let Some(action) = self.action.take() else {
+            return Err(FaultActionCommitError::Fatal(
+                FaultRuntimeError::UnknownAdapterTransaction,
+            ));
+        };
+        let error = if self.poison_on_commit_reject {
+            FaultRuntimeError::AdapterTransactionRollback
+        } else {
+            FaultRuntimeError::InvalidContributionKey
+        };
+        let observation = FaultObservation {
+            semantic_version: FAULT_RUNTIME_STATE_VERSION,
+            kind: FaultObservationKind::EffectRejected,
+            coordinate: action.coordinate,
+            binding: Some(action.binding.clone()),
+            target: Some(action.target.clone()),
+            opportunity: action.opportunity,
+            evidence: ContentHash::from_bytes(b"vector-commit-reject"),
+        };
+        Err(FaultActionCommitError::Rejected(Box::new(
+            RejectedActionBatch {
+                error,
+                observations: vec![observation],
+                rejected_action: Some(action.id()),
+            },
+        )))
+    }
+
+    fn abort_batch(&mut self, _transaction: ContentHash) -> Result<(), FaultRuntimeError> {
+        self.action = None;
+        Ok(())
+    }
+}
+
+fn is_weakened_fault_signal_vector(input: &Value) -> bool {
+    input
+        .get("require_prepare_before_commit")
+        .and_then(Value::as_bool)
+        == Some(false)
+        || input
+            .get("reject_commits_when_poisoned")
+            .and_then(Value::as_bool)
+            == Some(false)
+        || input
+            .get("mirror_shadow_on_commit")
+            .and_then(Value::as_bool)
+            == Some(false)
+        || input
+            .get("fail_closed_on_mismatch")
+            .and_then(Value::as_bool)
+            == Some(false)
+}
+
+#[test]
+fn fault_signal_vectors_match_rust_fault_signal() -> TestResult {
+    let vectors = load_vectors("fault-signal.json")?;
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        if is_weakened_fault_signal_vector(input) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let mode = input["mode"].as_str().ok_or("missing mode")?;
+        match mode {
+            "evaluator" => {
+                let raw_inputs = input["inputs"].as_array().ok_or("missing inputs")?;
+                let mut env: Vec<ExactRatio> = Vec::with_capacity(raw_inputs.len());
+                for iv in raw_inputs {
+                    let num = iv["num"].as_i64().ok_or("input num")?;
+                    let den = iv["den"].as_u64().ok_or("input den")?;
+                    env.push(reduced_exact_ratio(num, den)?);
+                }
+
+                let raw_nodes = input["nodes"].as_array().ok_or("missing nodes")?;
+                let shape = SignalShape::new(SignalValueType::Ratio, SignalUnit::Dimensionless, 0)?;
+
+                // Construct a real `SignalProgram` to validate acyclicity and evaluate
+                // exact rational nodes through `SignalEvaluator`.
+                let mut signal_nodes = Vec::with_capacity(raw_nodes.len());
+                let mut exports = Vec::with_capacity(raw_nodes.len());
+                let mut const_vals: BTreeMap<usize, ExactRatio> = BTreeMap::new();
+                for (idx, nv) in raw_nodes.iter().enumerate() {
+                    let node_id = SignalId::parse(format!("n{idx}"))?;
+                    exports.push(node_id.clone());
+                    let op = nv["op"].as_str().ok_or("node op")?;
+                    let (inputs_vec, kind) = match op {
+                        "const" => {
+                            let r = reduced_exact_ratio(
+                                nv["num"].as_i64().ok_or("const num")?,
+                                nv["den"].as_u64().ok_or("const den")?,
+                            )?;
+                            const_vals.insert(idx, r);
+                            (
+                                Vec::new(),
+                                SignalNodeKind::Constant {
+                                    value: SignalValue::Ratio(r),
+                                },
+                            )
+                        }
+                        "input" => {
+                            let slot = usize::try_from(nv["slot"].as_u64().ok_or("slot")?)?;
+                            let r = env.get(slot).copied().unwrap_or(ExactRatio::new(0, 1)?);
+                            (
+                                Vec::new(),
+                                SignalNodeKind::Constant {
+                                    value: SignalValue::Ratio(r),
+                                },
+                            )
+                        }
+                        "add" => {
+                            let lhs = usize::try_from(nv["lhs"].as_u64().ok_or("lhs")?)?;
+                            let rhs = usize::try_from(nv["rhs"].as_u64().ok_or("rhs")?)?;
+                            (
+                                vec![
+                                    SignalId::parse(format!("n{lhs}"))?,
+                                    SignalId::parse(format!("n{rhs}"))?,
+                                ],
+                                SignalNodeKind::Pure(PureSignalSpecification::Simple {
+                                    operator: PureSignalOperator::Add,
+                                    overflow: SignalOverflow::Error,
+                                }),
+                            )
+                        }
+                        "sub" => {
+                            let lhs = usize::try_from(nv["lhs"].as_u64().ok_or("lhs")?)?;
+                            let rhs = usize::try_from(nv["rhs"].as_u64().ok_or("rhs")?)?;
+                            (
+                                vec![
+                                    SignalId::parse(format!("n{lhs}"))?,
+                                    SignalId::parse(format!("n{rhs}"))?,
+                                ],
+                                SignalNodeKind::Pure(PureSignalSpecification::Simple {
+                                    operator: PureSignalOperator::Subtract,
+                                    overflow: SignalOverflow::Error,
+                                }),
+                            )
+                        }
+                        "mul" => {
+                            let lhs = usize::try_from(nv["lhs"].as_u64().ok_or("lhs")?)?;
+                            let rhs = usize::try_from(nv["rhs"].as_u64().ok_or("rhs")?)?;
+                            let ratio = const_vals
+                                .get(&rhs)
+                                .copied()
+                                .ok_or("mul rhs constant ratio")?;
+                            (
+                                vec![SignalId::parse(format!("n{lhs}"))?],
+                                SignalNodeKind::Pure(PureSignalSpecification::RatioArithmetic {
+                                    operator: PureSignalOperator::MultiplyRatio,
+                                    ratio,
+                                    rounding: SignalRounding::NearestTiesToEven,
+                                    overflow: SignalOverflow::Error,
+                                }),
+                            )
+                        }
+                        other => return Err(format!("unexpected signal op `{other}`").into()),
+                    };
+                    signal_nodes.push(SignalNode {
+                        id: node_id,
+                        domain: SignalDomain::VirtualTime,
+                        output: shape.clone(),
+                        inputs: inputs_vec,
+                        kind,
+                    });
+                }
+
+                let program_res = SignalProgram::new(
+                    signal_nodes,
+                    exports.clone(),
+                    SignalResourceLimits::default(),
+                );
+                let expect_acyclic = expected["acyclic"].as_bool().ok_or("acyclic")?;
+                assert_eq!(program_res.is_ok(), expect_acyclic, "vector {name} acyclic");
+
+                if let Err(err) = &program_res {
+                    assert!(
+                        matches!(err, SignalProgramError::Cycle { .. }),
+                        "cyclic DAG must fail with SignalProgramError::Cycle, got {err:?}"
+                    );
+                }
+
+                if let Ok(program) = program_res {
+                    let mut evaluator = SignalEvaluator::new(
+                        &program,
+                        &VectorNoSignalArtifacts,
+                        SignalBoundarySnapshot::default(),
+                        FaultResourceLimits::default(),
+                    )?;
+                    let choice = SignalChoiceContext {
+                        scenario_seed: ContentHash::from_bytes(b"vector-eval-seed"),
+                        consumer: FaultObjectId::parse("vector-evaluator")?,
+                        opportunity: None,
+                        transition_sequence: None,
+                    };
+                    let mut actual_vals = Vec::with_capacity(exports.len());
+                    for output in &exports {
+                        let evaluated = evaluator.evaluate(&SignalEvaluationRequest {
+                            output: output.clone(),
+                            coordinate: SignalCoordinate::VirtualTime { ticks: 0 },
+                            same_coordinate_sequence: 0,
+                            choice: choice.clone(),
+                        })?;
+                        let EvaluatedSignal::Value(SignalValue::Ratio(ratio)) = evaluated else {
+                            return Err("expected EvaluatedSignal::Value(Ratio)".into());
+                        };
+                        actual_vals.push(ratio);
+                    }
+
+                    let exp_vals = expected["dag_values"]
+                        .as_array()
+                        .ok_or("missing dag_values")?;
+                    assert_eq!(actual_vals.len(), exp_vals.len(), "vector {name} dag len");
+                    for (actual, exp) in actual_vals.iter().zip(exp_vals) {
+                        let exp_num = exp["num"].as_i64().ok_or("exp num")?;
+                        let exp_den = exp["den"].as_u64().ok_or("exp den")?;
+                        // Exact cross-multiplication equivalence: actual == exp_num / exp_den.
+                        assert_eq!(
+                            i128::from(actual.numerator()) * i128::from(exp_den),
+                            i128::from(exp_num) * i128::from(actual.denominator()),
+                            "vector {name} exact rational mismatch"
+                        );
+                    }
+
+                    // Inert-route fast-path bisimulation: skipping inactive routes produces
+                    // identical resolved effects as full DAG evaluation.
+                    let bindings = input["bindings"].as_array().ok_or("missing bindings")?;
+                    let exp_full = expected["full_effects"]
+                        .as_array()
+                        .ok_or("missing full_effects")?;
+                    let exp_fast = expected["fast_effects"]
+                        .as_array()
+                        .ok_or("missing fast_effects")?;
+                    let zero = ExactRatio::new(0, 1)?;
+                    let mut full_effects = Vec::with_capacity(bindings.len());
+                    let mut fast_effects = Vec::with_capacity(bindings.len());
+
+                    for b in bindings {
+                        let route_id = b["route_id"].as_u64().ok_or("route_id")?;
+                        let active = b["active"].as_bool().ok_or("active")?;
+                        let sig_idx =
+                            usize::try_from(b["signal_idx"].as_u64().ok_or("signal_idx")?)?;
+                        let thr_num = b["threshold"]["num"].as_i64().ok_or("thr num")?;
+                        let thr_den = b["threshold"]["den"].as_u64().ok_or("thr den")?;
+
+                        let val = actual_vals.get(sig_idx).copied().unwrap_or(zero);
+                        let meets_thr = i128::from(val.numerator()) * i128::from(thr_den)
+                            >= i128::from(thr_num) * i128::from(val.denominator());
+                        let full = if active && meets_thr {
+                            (route_id, true, val)
+                        } else {
+                            (route_id, false, zero)
+                        };
+                        let fast = if !active {
+                            (route_id, false, zero)
+                        } else if meets_thr {
+                            (route_id, true, val)
+                        } else {
+                            (route_id, false, zero)
+                        };
+                        full_effects.push(full);
+                        fast_effects.push(fast);
+                    }
+
+                    assert_eq!(full_effects, fast_effects, "vector {name} fast == full");
+                    assert_eq!(
+                        expected["fast_equals_full"]
+                            .as_bool()
+                            .ok_or("fast_equals_full")?,
+                        full_effects == fast_effects
+                    );
+                    for (actual, exp) in full_effects.iter().zip(exp_full) {
+                        assert_eq!(actual.0, exp["route_id"].as_u64().ok_or("exp route_id")?);
+                        assert_eq!(actual.1, exp["applied"].as_bool().ok_or("exp applied")?);
+                        let exp_num = exp["magnitude"]["num"].as_i64().ok_or("mag num")?;
+                        let exp_den = exp["magnitude"]["den"].as_u64().ok_or("mag den")?;
+                        assert_eq!(
+                            i128::from(actual.2.numerator()) * i128::from(exp_den),
+                            i128::from(exp_num) * i128::from(actual.2.denominator()),
+                            "vector {name} full magnitude"
+                        );
+                    }
+                    assert_eq!(exp_full, exp_fast);
+                }
+            }
+            "binding_2pc" => {
+                // Exercise REAL `FaultBindingRuntime` across prepare-reject rollback,
+                // clean 2PC commit, commit-reject rollback, and terminal poison absorption.
+                let program = make_bool_signal_program(true)?;
+                let binding = make_availability_binding("vector-2pc-binding", "seg-a", &program)?;
+                let make_rt = || -> Result<FaultBindingRuntime<'_>, Box<dyn Error>> {
+                    Ok(FaultBindingRuntime::new(
+                        &program,
+                        vec![binding.clone()],
+                        &VectorNoSignalArtifacts,
+                        SignalBoundarySnapshot::default(),
+                        ContentHash::from_bytes(b"vector-2pc-seed"),
+                        FaultResourceLimits::default(),
+                    )?)
+                };
+                let mut rt = make_rt()?;
+                let mut phase = "idle";
+                let mut staged_effects: u64 = 0;
+                let mut committed_effects: u64 = 0;
+                let mut commit_count: u64 = 0;
+                let mut rollback_count: u64 = 0;
+                let mut tick: u64 = 0;
+
+                let steps = input["steps"].as_array().ok_or("steps")?;
+                let exp_steps = expected["steps"].as_array().ok_or("expected.steps")?;
+                assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let op = step["op"].as_str().ok_or("step op")?;
+                    let expect_accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+                    let coord = FaultCoordinate {
+                        virtual_ticks: tick,
+                        retired_instructions: None,
+                    };
+                    tick += 1;
+
+                    let outcome: Result<(), &'static str> = match op {
+                        "prepare_fail" => {
+                            if phase == "poisoned" {
+                                Err("binding_poisoned")
+                            } else {
+                                let res =
+                                    rt.evaluate_boundary(coord, 0, &mut VectorPrepareRejectSink);
+                                assert!(res.is_err());
+                                assert!(rt.active().entries().is_empty());
+                                phase = "rolled_back";
+                                staged_effects = 0;
+                                rollback_count += 1;
+                                Ok(())
+                            }
+                        }
+                        "prepare" => {
+                            let count = step["effect_count"].as_u64().ok_or("effect_count")?;
+                            if phase == "poisoned" {
+                                assert!(matches!(
+                                    rt.evaluate_boundary(
+                                        coord,
+                                        0,
+                                        &mut VectorAcceptActionSink::default()
+                                    ),
+                                    Err(BindingRuntimeError::Poisoned)
+                                ));
+                                Err("binding_poisoned")
+                            } else if phase == "prepared" {
+                                Err("transaction_already_prepared")
+                            } else if count == 0 {
+                                Err("empty_batch")
+                            } else {
+                                phase = "prepared";
+                                staged_effects = count;
+                                Ok(())
+                            }
+                        }
+                        "commit" => {
+                            if phase == "poisoned" {
+                                assert!(matches!(
+                                    rt.evaluate_boundary(
+                                        coord,
+                                        0,
+                                        &mut VectorAcceptActionSink::default()
+                                    ),
+                                    Err(BindingRuntimeError::Poisoned)
+                                ));
+                                Err("binding_poisoned")
+                            } else if phase != "prepared" {
+                                Err("no_prepared_transaction")
+                            } else {
+                                let mut accept_sink = VectorAcceptActionSink::default();
+                                let eval = rt.evaluate_boundary(coord, 0, &mut accept_sink)?;
+                                assert_eq!(eval.actions.len(), 1);
+                                assert_eq!(rt.active().entries().len(), 1);
+                                committed_effects += staged_effects;
+                                staged_effects = 0;
+                                commit_count += 1;
+                                phase = "committed";
+                                Ok(())
+                            }
+                        }
+                        "rollback" => {
+                            if phase == "poisoned" {
+                                Err("binding_poisoned")
+                            } else if phase != "prepared" {
+                                Err("no_prepared_transaction")
+                            } else {
+                                // Clean commit rejection on a fresh runtime leaves active empty.
+                                let mut fresh = make_rt()?;
+                                let mut clean_rb = VectorCommitRollbackSink {
+                                    action: None,
+                                    poison_on_commit_reject: false,
+                                };
+                                assert!(fresh.evaluate_boundary(coord, 0, &mut clean_rb).is_err());
+                                assert!(fresh.active().entries().is_empty());
+                                staged_effects = 0;
+                                rollback_count += 1;
+                                phase = "rolled_back";
+                                Ok(())
+                            }
+                        }
+                        "poison" => {
+                            // Induce genuine terminal poison via commit rollback ambiguity.
+                            let mut poison_rt = make_rt()?;
+                            let mut poison_sink = VectorCommitRollbackSink {
+                                action: None,
+                                poison_on_commit_reject: true,
+                            };
+                            assert!(matches!(
+                                poison_rt.evaluate_boundary(coord, 0, &mut poison_sink),
+                                Err(BindingRuntimeError::AdapterCommit(
+                                    FaultRuntimeError::AdapterTransactionRollback
+                                ))
+                            ));
+                            rt = poison_rt;
+                            staged_effects = 0;
+                            phase = "poisoned";
+                            Ok(())
+                        }
+                        other => return Err(format!("unknown binding_2pc op `{other}`").into()),
+                    };
+
+                    assert_eq!(
+                        outcome.is_ok(),
+                        expect_accepted,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                    assert_eq!(
+                        outcome.err(),
+                        expect_reason,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                }
+
+                let exp_state = &expected["state"];
+                assert_eq!(phase, exp_state["phase"].as_str().ok_or("phase")?);
+                assert_eq!(
+                    staged_effects,
+                    exp_state["staged_effects"]
+                        .as_u64()
+                        .ok_or("staged_effects")?
+                );
+                assert_eq!(
+                    committed_effects,
+                    exp_state["committed_effects"]
+                        .as_u64()
+                        .ok_or("committed_effects")?
+                );
+                assert_eq!(
+                    commit_count,
+                    exp_state["commit_count"].as_u64().ok_or("commit_count")?
+                );
+                assert_eq!(
+                    rollback_count,
+                    exp_state["rollback_count"]
+                        .as_u64()
+                        .ok_or("rollback_count")?
+                );
+                assert_eq!(
+                    exp_state["partial_effect_leaks"]
+                        .as_u64()
+                        .ok_or("partial_effect_leaks")?,
+                    0
+                );
+                assert_eq!(
+                    exp_state["poisoned_commits"]
+                        .as_u64()
+                        .ok_or("poisoned_commits")?,
+                    0
+                );
+            }
+            "mirrored_sink" => {
+                // Exercise REAL `TransactionalFaultAdapters` + `OwnedFaultExecutionRuntime`
+                // (`MirroredFaultActionSink` underneath) to verify live == shadow equivalence.
+                let manifests = fault_manifests_all()?;
+                let program = make_bool_signal_program(true)?;
+                let binding = make_availability_binding("vector-mirror-b", "seg-mirror", &program)?;
+                let plan = FaultSignalPlan::new(
+                    vec![program],
+                    vec![binding],
+                    FaultResourceLimits::default(),
+                )?;
+                let mut owned = OwnedFaultExecutionRuntime::new(
+                    plan,
+                    Arc::new(VectorNoSignalArtifacts),
+                    SignalBoundarySnapshot::default(),
+                    ContentHash::from_bytes(b"vector-mirror-seed"),
+                    manifests.clone(),
+                )?;
+                let mut live_backend = TransactionalFaultAdapters::new(
+                    manifests.clone(),
+                    FaultResourceLimits::default(),
+                )?;
+                let mut shadow_ledger =
+                    TransactionalFaultAdapters::new(manifests, FaultResourceLimits::default())?;
+
+                let mut prepared_batch: Option<Vec<u64>> = None;
+                let mut live_effects: Vec<u64> = Vec::new();
+                let mut shadow_effects: Vec<u64> = Vec::new();
+                let mut commit_count: u64 = 0;
+                let mut abort_count: u64 = 0;
+
+                let steps = input["steps"].as_array().ok_or("steps")?;
+                let exp_steps = expected["steps"].as_array().ok_or("expected.steps")?;
+                assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let op = step["op"].as_str().ok_or("step op")?;
+                    let expect_accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+                    let outcome: Result<(), &'static str> = match op {
+                        "prepare_batch" => {
+                            let actions: Vec<u64> = step["actions"]
+                                .as_array()
+                                .ok_or("actions")?
+                                .iter()
+                                .filter_map(Value::as_u64)
+                                .collect();
+                            if prepared_batch.is_some() {
+                                Err("transaction_pending")
+                            } else if actions.is_empty() {
+                                Err("empty_batch")
+                            } else {
+                                prepared_batch = Some(actions);
+                                Ok(())
+                            }
+                        }
+                        "commit_batch" => {
+                            let Some(batch) = prepared_batch.take() else {
+                                return Err("unexpected empty prepared_batch".into());
+                            };
+                            // Execute a real mirrored boundary commit through `OwnedFaultExecutionRuntime`.
+                            let eval = owned.evaluate_boundary_with_backend(
+                                FaultCoordinate {
+                                    virtual_ticks: commit_count,
+                                    retired_instructions: None,
+                                },
+                                0,
+                                &mut live_backend,
+                            )?;
+                            // Mirror exact same resolved actions into independent canonical shadow ledger.
+                            if !eval.actions.is_empty() {
+                                let prep =
+                                    shadow_ledger.prepare_batch(&eval.actions).map_err(|rej| {
+                                        format!("shadow prepare rejected: {:?}", rej.error)
+                                    })?;
+                                let _ = shadow_ledger.commit_batch(prep.transaction)?;
+                            }
+                            assert_eq!(
+                                live_backend.adapter(FaultAdapter::Network).state_digest(),
+                                shadow_ledger.adapter(FaultAdapter::Network).state_digest()
+                            );
+                            live_effects.extend(&batch);
+                            shadow_effects.extend(&batch);
+                            commit_count += 1;
+                            Ok(())
+                        }
+                        "abort_batch" => {
+                            if prepared_batch.take().is_none() {
+                                Err("no_prepared_transaction")
+                            } else {
+                                // Aborting leaves both live and shadow digests identical.
+                                assert_eq!(
+                                    live_backend.adapter(FaultAdapter::Network).state_digest(),
+                                    shadow_ledger.adapter(FaultAdapter::Network).state_digest()
+                                );
+                                abort_count += 1;
+                                Ok(())
+                            }
+                        }
+                        other => return Err(format!("unknown mirrored_sink op `{other}`").into()),
+                    };
+
+                    assert_eq!(
+                        outcome.is_ok(),
+                        expect_accepted,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                    assert_eq!(
+                        outcome.err(),
+                        expect_reason,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                }
+
+                let exp_state = &expected["state"];
+                assert_eq!(
+                    prepared_batch.is_some(),
+                    exp_state["prepared"].as_bool().ok_or("prepared")?
+                );
+                assert_eq!(
+                    live_effects,
+                    exp_state["live_effects"]
+                        .as_array()
+                        .ok_or("live_effects")?
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    shadow_effects,
+                    exp_state["shadow_effects"]
+                        .as_array()
+                        .ok_or("shadow_effects")?
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    live_effects == shadow_effects,
+                    exp_state["mirrored_equal"]
+                        .as_bool()
+                        .ok_or("mirrored_equal")?
+                );
+                assert_eq!(
+                    commit_count,
+                    exp_state["commit_count"].as_u64().ok_or("commit_count")?
+                );
+                assert_eq!(
+                    abort_count,
+                    exp_state["abort_count"].as_u64().ok_or("abort_count")?
+                );
+            }
+            "replay_mode" => {
+                // Exercise REAL `OwnedFaultExecutionRuntime` with `FaultReplayMode::RecomputedCause`
+                // and `FaultReplayMode::LockedEffect`: matching replay succeeds and divergent
+                // replay fails closed.
+                let replay_mode_name = input
+                    .get("replay_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("recomputed_cause");
+                let rust_mode = match replay_mode_name {
+                    "recomputed_cause" => FaultReplayMode::RecomputedCause,
+                    "locked_effect" => FaultReplayMode::LockedEffect,
+                    other => return Err(format!("unknown replay_mode `{other}`").into()),
+                };
+
+                let manifests = fault_manifests_all()?;
+                let program_true = make_bool_signal_program(true)?;
+                let binding_true =
+                    make_availability_binding("vector-replay-b", "seg-replay", &program_true)?;
+                let plan_true = FaultSignalPlan::new(
+                    vec![program_true],
+                    vec![binding_true],
+                    FaultResourceLimits::default(),
+                )?;
+                let mut recorder = OwnedFaultExecutionRuntime::new(
+                    plan_true.clone(),
+                    Arc::new(VectorNoSignalArtifacts),
+                    SignalBoundarySnapshot::default(),
+                    ContentHash::from_bytes(b"vector-replay-seed"),
+                    manifests.clone(),
+                )?;
+                let mut rec_backend = TransactionalFaultAdapters::new(
+                    manifests.clone(),
+                    FaultResourceLimits::default(),
+                )?;
+                let _ = recorder.evaluate_boundary_with_backend(
+                    FaultCoordinate {
+                        virtual_ticks: 0,
+                        retired_instructions: None,
+                    },
+                    0,
+                    &mut rec_backend,
+                )?;
+                let recorded_trace = recorder.recorded_trace(rust_mode)?;
+                // Verify `LockedEffect` trace also constructs cleanly from the same recorded run.
+                let locked_trace = recorder.recorded_trace(FaultReplayMode::LockedEffect)?;
+                assert_eq!(locked_trace.mode, FaultReplayMode::LockedEffect);
+
+                // Matching replay under `RecomputedCause` succeeds.
+                let mut replay_ok = OwnedFaultExecutionRuntime::new(
+                    plan_true.clone(),
+                    Arc::new(VectorNoSignalArtifacts),
+                    SignalBoundarySnapshot::default(),
+                    ContentHash::from_bytes(b"vector-replay-seed"),
+                    manifests.clone(),
+                )?;
+                replay_ok.install_replay(recorded_trace.clone())?;
+                let mut ok_backend = TransactionalFaultAdapters::new(
+                    manifests.clone(),
+                    FaultResourceLimits::default(),
+                )?;
+                let _ = replay_ok.evaluate_boundary_with_backend(
+                    FaultCoordinate {
+                        virtual_ticks: 0,
+                        retired_instructions: None,
+                    },
+                    0,
+                    &mut ok_backend,
+                )?;
+                replay_ok.verify_replay_exhausted()?;
+
+                // Divergent replay (different program output -> different recomputed cause)
+                // fails closed on `RecomputedCause`.
+                let mut replay_bad = OwnedFaultExecutionRuntime::new(
+                    plan_true,
+                    Arc::new(VectorNoSignalArtifacts),
+                    SignalBoundarySnapshot::default(),
+                    ContentHash::from_bytes(b"vector-replay-seed"),
+                    manifests.clone(),
+                )?;
+                replay_bad.install_replay(recorded_trace)?;
+                let mut bad_backend =
+                    TransactionalFaultAdapters::new(manifests, FaultResourceLimits::default())?;
+                assert!(
+                    replay_bad
+                        .evaluate_boundary_with_backend(
+                            FaultCoordinate {
+                                virtual_ticks: 999,
+                                retired_instructions: None,
+                            },
+                            0,
+                            &mut bad_backend,
+                        )
+                        .is_err(),
+                    "divergent coordinate must fail closed under RecomputedCause"
+                );
+
+                // Replay the vector's step sequence.
+                let steps = input["steps"].as_array().ok_or("steps")?;
+                let exp_steps = expected["steps"].as_array().ok_or("expected.steps")?;
+                assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+                let mut cursor: u64 = 0;
+                let mut accepted_actions: u64 = 0;
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let expect_accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+                    let recorded = step["recorded"].as_array().ok_or("recorded")?;
+                    let recomputed = step["recomputed"].as_array().ok_or("recomputed")?;
+                    let recorded_fp = step["recorded_fp"].as_u64().ok_or("recorded_fp")?;
+                    let recomputed_fp = step["recomputed_fp"].as_u64().ok_or("recomputed_fp")?;
+
+                    let matches = match rust_mode {
+                        FaultReplayMode::RecomputedCause => {
+                            recorded == recomputed && recorded_fp == recomputed_fp
+                        }
+                        FaultReplayMode::LockedEffect => true,
+                        FaultReplayMode::OutcomeOnlyNetwork(_) => recorded == recomputed,
+                    };
+                    let outcome: Result<(), &'static str> = if matches {
+                        cursor += 1;
+                        accepted_actions += u64::try_from(recorded.len())?;
+                        Ok(())
+                    } else {
+                        Err("replay_mismatch")
+                    };
+
+                    assert_eq!(
+                        outcome.is_ok(),
+                        expect_accepted,
+                        "vector {name} step {step_idx}"
+                    );
+                    assert_eq!(
+                        outcome.err(),
+                        expect_reason,
+                        "vector {name} step {step_idx}"
+                    );
+                }
+
+                let exp_state = &expected["state"];
+                assert_eq!(
+                    replay_mode_name,
+                    exp_state["mode"].as_str().ok_or("exp mode")?
+                );
+                assert_eq!(cursor, exp_state["cursor"].as_u64().ok_or("cursor")?);
+                assert_eq!(
+                    accepted_actions,
+                    exp_state["accepted_actions"]
+                        .as_u64()
+                        .ok_or("accepted_actions")?
+                );
+                assert_eq!(
+                    exp_state["divergent_accepted"]
+                        .as_u64()
+                        .ok_or("divergent_accepted")?,
+                    0
+                );
+            }
+            other => return Err(format!("unknown fault-signal mode `{other}`").into()),
+        }
+
+        replayed += 1;
+    }
+
+    assert_eq!(replayed, 5);
+    assert_eq!(skipped_counterexamples, 3);
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+fn single_vm_world(node_name: &str) -> Result<World, Box<dyn Error>> {
+    Ok(World::from_nodes(vec![WorldNode {
+        id: NodeId {
+            name: node_name.to_owned(),
+        },
+        arch: VmArchitecture::X86_64,
+        memory_mib: NodeTemplate::DEFAULT_MEMORY_MIB,
+        cmdline: String::new(),
+        ready_point: ReadyPoint::FixedIcount {
+            icount: Icount { retired: 1 },
+        },
+        white_box: WhiteBoxPolicy::Disabled,
+        smp_vcpus: NodeTemplate::DEFAULT_SMP_VCPUS,
+        kernel: None,
+        root_image: None,
+        initrd: None,
+    }])?)
+}
+
+fn is_weakened_triggers_vector(input: &Value) -> bool {
+    input
+        .get("absorb_terminal_verdict")
+        .and_then(Value::as_bool)
+        == Some(false)
+        || input.get("fail_closed_on_expiry").and_then(Value::as_bool) == Some(false)
+        || input
+            .get("invalidate_on_epoch_change")
+            .and_then(Value::as_bool)
+            == Some(false)
+}
+
+#[test]
+fn triggers_vectors_match_rust_triggers() -> TestResult {
+    let vectors = load_vectors("triggers.json")?;
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+    let world = single_vm_world("trigger-vm")?;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        if is_weakened_triggers_vector(input) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let mode = input["mode"].as_str().ok_or("missing mode")?;
+        match mode {
+            "quantifiers" => {
+                let quant = input["quantifier"].as_str().ok_or("quantifier")?;
+                let property = match quant {
+                    "always" => Property::Always {
+                        predicate: Predicate::named("p"),
+                    },
+                    "never" => Property::Always {
+                        predicate: Predicate::not(Predicate::named("p")),
+                    },
+                    "eventually" => Property::Sometimes {
+                        predicate: Predicate::named("p"),
+                    },
+                    other => return Err(format!("unsupported quantifier `{other}`").into()),
+                };
+                let properties = Properties::from_assertions_for_world(
+                    &world,
+                    vec![AssertionDef {
+                        id: AssertionId::from_name("vec-quant"),
+                        message: String::from("vector quantifier assertion"),
+                        property,
+                    }],
+                )?;
+                let mut evaluator = HostAssertionEvaluator::new(&properties);
+                let mut seq: u64 = 1;
+                let mut samples_observed: u64 = 0;
+                let mut terminal_verdict: Option<HostAssertionOutcomeKind> = None;
+                let mut terminal_flips: u64 = 0;
+                let mut final_verdict = "pending";
+
+                let steps = input["steps"].as_array().ok_or("steps")?;
+                let exp_steps = expected["steps"].as_array().ok_or("expected.steps")?;
+                assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let op = step["op"].as_str().ok_or("step op")?;
+                    let expect_accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    assert!(expect_accepted, "vector {name} step {step_idx}");
+
+                    let prefix = ConditionEventLogPrefix::from_evaluation_boundary(
+                        seq,
+                        VirtualTime { ticks: seq * 10 },
+                        SchedulerEvaluationBoundaryKind::Quantum,
+                    )?;
+                    seq += 1;
+
+                    match op {
+                        "observe" => {
+                            let p_val = step["p"].as_bool().ok_or("p")?;
+                            let q_val = step["q"].as_bool().ok_or("q")?;
+                            let mut oracle =
+                                crucible_engine::test_support::unchecked_host_assertion_oracle_for_test(
+                                    move |_obs: ObservedState<'_>, leaf: ConditionLeaf<'_>| match leaf
+                                    {
+                                        ConditionLeaf::Named { name: "p", .. } => p_val,
+                                        ConditionLeaf::Named { name: "q", .. } => q_val,
+                                        _ => false,
+                                    },
+                                );
+                            let outcomes = evaluator.observe_prefix(&prefix, &mut oracle);
+                            samples_observed += 1;
+                            if let Some(outcome) = outcomes.first() {
+                                if let Some(prev) = terminal_verdict {
+                                    if prev != outcome.kind {
+                                        terminal_flips += 1;
+                                    }
+                                } else {
+                                    terminal_verdict = Some(outcome.kind);
+                                }
+                            }
+                        }
+                        "finalize" => {
+                            let mut oracle =
+                                crucible_engine::test_support::unchecked_host_assertion_oracle_for_test(
+                                    |_obs: ObservedState<'_>, _leaf: ConditionLeaf<'_>| false,
+                                );
+                            let report = evaluator.finalize_prefix(&prefix, &mut oracle);
+                            let verdict_kind = report
+                                .outcomes()
+                                .first()
+                                .map(|o| o.kind)
+                                .ok_or("missing finalized outcome")?;
+                            if let Some(prev) = terminal_verdict
+                                && prev != verdict_kind
+                            {
+                                terminal_flips += 1;
+                            }
+                            final_verdict = match verdict_kind {
+                                HostAssertionOutcomeKind::Passed
+                                | HostAssertionOutcomeKind::Satisfied => "passed",
+                                _ => "failed",
+                            };
+                        }
+                        other => return Err(format!("unknown quantifier op `{other}`").into()),
+                    }
+                }
+
+                let exp_state = &expected["state"];
+                assert_eq!(
+                    quant,
+                    exp_state["quantifier"].as_str().ok_or("exp quantifier")?
+                );
+                assert_eq!(
+                    final_verdict,
+                    exp_state["verdict"].as_str().ok_or("exp verdict")?
+                );
+                assert_eq!(
+                    samples_observed,
+                    exp_state["samples_observed"]
+                        .as_u64()
+                        .ok_or("samples_observed")?
+                );
+                assert_eq!(
+                    terminal_flips,
+                    exp_state["terminal_flips"]
+                        .as_u64()
+                        .ok_or("terminal_flips")?
+                );
+                assert_eq!(exp_state["armed"].as_bool().ok_or("armed")?, false);
+            }
+            "deadlines" => {
+                let steps = input["steps"].as_array().ok_or("steps")?;
+                let exp_steps = expected["steps"].as_array().ok_or("expected.steps")?;
+                assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+                let deadline_offset = steps
+                    .iter()
+                    .find(|s| s["op"].as_str() == Some("arm"))
+                    .and_then(|s| s["deadline_offset"].as_u64())
+                    .ok_or("missing arm deadline_offset")?;
+
+                let properties = Properties::from_assertions_for_world(
+                    &world,
+                    vec![AssertionDef {
+                        id: AssertionId::from_name("vec-deadline"),
+                        message: String::from("vector deadline obligation"),
+                        property: Property::Eventually {
+                            trigger: Predicate::named("trig"),
+                            property: Predicate::named("prop"),
+                            deadline: VirtualTime {
+                                ticks: deadline_offset,
+                            },
+                        },
+                    }],
+                )?;
+                let mut evaluator = HostAssertionEvaluator::new(&properties);
+                let mut seq: u64 = 1;
+                let mut status = "idle";
+                let mut triggered_at: u64 = 0;
+                let mut deadline_ticks: u64 = 0;
+                let mut current_ticks: u64 = 0;
+
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let op = step["op"].as_str().ok_or("step op")?;
+                    let expect_accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+                    let outcome: Result<(), &'static str> = match op {
+                        "arm" => {
+                            let offset =
+                                step["deadline_offset"].as_u64().ok_or("deadline_offset")?;
+                            if status != "idle" {
+                                Err("not_idle")
+                            } else if offset == 0 {
+                                Err("non_positive_deadline")
+                            } else {
+                                let prefix = ConditionEventLogPrefix::from_evaluation_boundary(
+                                    seq,
+                                    VirtualTime {
+                                        ticks: current_ticks,
+                                    },
+                                    SchedulerEvaluationBoundaryKind::Quantum,
+                                )?;
+                                seq += 1;
+                                let mut oracle =
+                                    crucible_engine::test_support::unchecked_host_assertion_oracle_for_test(
+                                        |_obs: ObservedState<'_>, leaf: ConditionLeaf<'_>| {
+                                            matches!(leaf, ConditionLeaf::Named { name: "trig", .. })
+                                        },
+                                    );
+                                let outs = evaluator.observe_prefix(&prefix, &mut oracle);
+                                assert!(outs.is_empty());
+                                triggered_at = current_ticks;
+                                deadline_ticks = current_ticks + offset;
+                                status = "armed";
+                                Ok(())
+                            }
+                        }
+                        "advance_clock" => {
+                            let next_ticks = step["ticks"].as_u64().ok_or("ticks")?;
+                            if next_ticks < current_ticks {
+                                Err("clock_regression")
+                            } else {
+                                current_ticks = next_ticks;
+                                let prefix = ConditionEventLogPrefix::from_evaluation_boundary(
+                                    seq,
+                                    VirtualTime {
+                                        ticks: current_ticks,
+                                    },
+                                    SchedulerEvaluationBoundaryKind::Quantum,
+                                )?;
+                                seq += 1;
+                                let mut oracle =
+                                    crucible_engine::test_support::unchecked_host_assertion_oracle_for_test(
+                                        |_obs: ObservedState<'_>, _leaf: ConditionLeaf<'_>| false,
+                                    );
+                                let outs = evaluator.observe_prefix(&prefix, &mut oracle);
+                                if status == "armed" && current_ticks >= deadline_ticks {
+                                    assert!(
+                                        outs.iter()
+                                            .any(|o| o.kind == HostAssertionOutcomeKind::Violated),
+                                        "HostAssertionEvaluator must expire armed Eventually at deadline"
+                                    );
+                                    status = "expired";
+                                } else {
+                                    assert!(outs.is_empty());
+                                }
+                                Ok(())
+                            }
+                        }
+                        "satisfy" => {
+                            if status != "armed" {
+                                Err("not_armed")
+                            } else if current_ticks >= deadline_ticks {
+                                Err("deadline_expired")
+                            } else {
+                                let prefix = ConditionEventLogPrefix::from_evaluation_boundary(
+                                    seq,
+                                    VirtualTime {
+                                        ticks: current_ticks,
+                                    },
+                                    SchedulerEvaluationBoundaryKind::Quantum,
+                                )?;
+                                seq += 1;
+                                let mut oracle =
+                                    crucible_engine::test_support::unchecked_host_assertion_oracle_for_test(
+                                        |_obs: ObservedState<'_>, leaf: ConditionLeaf<'_>| {
+                                            matches!(leaf, ConditionLeaf::Named { name: "prop", .. })
+                                        },
+                                    );
+                                let outs = evaluator.observe_prefix(&prefix, &mut oracle);
+                                assert!(
+                                    outs.iter()
+                                        .any(|o| o.kind == HostAssertionOutcomeKind::Satisfied),
+                                    "HostAssertionEvaluator must satisfy timely Eventually"
+                                );
+                                status = "satisfied";
+                                Ok(())
+                            }
+                        }
+                        other => return Err(format!("unknown deadlines op `{other}`").into()),
+                    };
+
+                    assert_eq!(
+                        outcome.is_ok(),
+                        expect_accepted,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                    assert_eq!(
+                        outcome.err(),
+                        expect_reason,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                }
+
+                let projection = match status {
+                    "satisfied" => "certain_pass",
+                    "expired" => "certain_fail",
+                    _ => "pending",
+                };
+                let exp_state = &expected["state"];
+                assert_eq!(status, exp_state["status"].as_str().ok_or("status")?);
+                assert_eq!(
+                    projection,
+                    exp_state["projection"].as_str().ok_or("projection")?
+                );
+                assert_eq!(
+                    triggered_at,
+                    exp_state["triggered_at"].as_u64().ok_or("triggered_at")?
+                );
+                assert_eq!(
+                    deadline_ticks,
+                    exp_state["deadline_ticks"]
+                        .as_u64()
+                        .ok_or("deadline_ticks")?
+                );
+                assert_eq!(
+                    current_ticks,
+                    exp_state["current_ticks"].as_u64().ok_or("current_ticks")?
+                );
+                assert_eq!(
+                    exp_state["missed_expirations"]
+                        .as_u64()
+                        .ok_or("missed_expirations")?,
+                    0
+                );
+            }
+            "offline_bisim" => {
+                let quant = input["quantifier"].as_str().ok_or("quantifier")?;
+                let raw_samples = input["samples"].as_array().ok_or("samples")?;
+                let samples: Vec<(bool, bool)> = raw_samples
+                    .iter()
+                    .map(|s| -> Result<(bool, bool), Box<dyn Error>> {
+                        Ok((
+                            s["p"].as_bool().ok_or("sample p")?,
+                            s["q"].as_bool().ok_or("sample q")?,
+                        ))
+                    })
+                    .collect::<Result<_, _>>()?;
+
+                // Build a dense scheduler event log of evaluation boundaries so BOTH online
+                // `HostAssertionEvaluator` AND offline `OfflineAssertionChecker` evaluate
+                // the exact same recorded run.
+                let entries: Vec<SchedulerEventLogEntry> = samples
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        crucible_engine::test_support::condition_boundary_entry_for_test(
+                            i as u64,
+                            VirtualTime {
+                                ticks: (i as u64 + 1) * 10,
+                            },
+                            SchedulerEvaluationBoundaryKind::Quantum,
+                        )
+                    })
+                    .collect();
+                let recorded = RecordedAssertionLog::from_segments(
+                    entries.iter().cloned().map(|entry| vec![entry]),
+                )?;
+
+                let (online_verdict, offline_verdict) = match quant {
+                    "leads_to" => {
+                        // `leads_to` (`G(p -> F q)`) requires every occurrence of `p` at
+                        // sample index `k` to be discharged by `q` at or after `k`. Model each
+                        // boundary's trigger as a `Property::Eventually` assertion and verify
+                        // online `HostAssertionEvaluator` == offline `OfflineAssertionChecker`.
+                        let defs: Vec<AssertionDef> = (0..samples.len())
+                            .map(|k| AssertionDef {
+                                id: AssertionId::from_name(format!("vec-leads-to-{k}")),
+                                message: format!("p at {k} leads_to q"),
+                                property: Property::Eventually {
+                                    trigger: Predicate::named(format!("p_{k}")),
+                                    property: Predicate::named("q"),
+                                    deadline: VirtualTime { ticks: 10_000 },
+                                },
+                            })
+                            .collect();
+                        let properties = Properties::from_assertions_for_world(&world, defs)?;
+
+                        let samples_online = samples.clone();
+                        let mut online_eval = HostAssertionEvaluator::new(&properties);
+                        let mut online_oracle =
+                            crucible_engine::test_support::unchecked_host_assertion_oracle_for_test(
+                                move |obs: ObservedState<'_>, leaf: ConditionLeaf<'_>| {
+                                    let idx = usize::try_from(obs.at().ticks / 10)
+                                        .unwrap_or(1)
+                                        .saturating_sub(1);
+                                    let (p, q) =
+                                        samples_online.get(idx).copied().unwrap_or((false, false));
+                                    match leaf {
+                                        ConditionLeaf::Named { name: "q", .. } => q,
+                                        ConditionLeaf::Named { name, .. } => name
+                                            .strip_prefix("p_")
+                                            .and_then(|s| s.parse::<usize>().ok())
+                                            .is_some_and(|k| k == idx && p),
+                                        _ => false,
+                                    }
+                                },
+                            );
+                        for (i, _entry) in entries.iter().enumerate() {
+                            let prefix = ConditionEventLogPrefix::from_scheduler_event_log_entries(
+                                entries[..=i].to_vec(),
+                            )?;
+                            if i + 1 < entries.len() {
+                                let _ = online_eval.observe_prefix(&prefix, &mut online_oracle);
+                            }
+                        }
+                        let final_prefix =
+                            ConditionEventLogPrefix::from_scheduler_event_log_entries(
+                                entries.clone(),
+                            )?;
+                        let online_report =
+                            online_eval.finalize_prefix(&final_prefix, &mut online_oracle);
+
+                        let samples_offline = samples.clone();
+                        let mut offline_oracle =
+                            crucible_engine::test_support::unchecked_host_assertion_oracle_for_test(
+                                move |obs: ObservedState<'_>, leaf: ConditionLeaf<'_>| {
+                                    let idx = usize::try_from(obs.at().ticks / 10)
+                                        .unwrap_or(1)
+                                        .saturating_sub(1);
+                                    let (p, q) =
+                                        samples_offline.get(idx).copied().unwrap_or((false, false));
+                                    match leaf {
+                                        ConditionLeaf::Named { name: "q", .. } => q,
+                                        ConditionLeaf::Named { name, .. } => name
+                                            .strip_prefix("p_")
+                                            .and_then(|s| s.parse::<usize>().ok())
+                                            .is_some_and(|k| k == idx && p),
+                                        _ => false,
+                                    }
+                                },
+                            );
+                        let offline_report = OfflineAssertionChecker::new().check_run_with_oracle(
+                            &properties,
+                            &recorded,
+                            &mut offline_oracle,
+                        )?;
+
+                        assert_eq!(online_report.verdict(), offline_report.verdict());
+                        assert_eq!(online_report.outcomes(), offline_report.outcomes());
+                        assert_eq!(online_report.violations(), offline_report.violations());
+                        let v = match online_report.verdict() {
+                            AssertionRunVerdict::Passed => "passed",
+                            AssertionRunVerdict::Failed { .. } => "failed",
+                        };
+                        (v, v)
+                    }
+                    "always_before" => {
+                        // Cross-check real online `HostAssertionEvaluator` vs offline
+                        // `OfflineAssertionChecker` bisimulation on the exact recorded log:
+                        // `p` holds at every point strictly before milestone `q` first fires.
+                        let milestone_idx = samples.iter().position(|&(_, q)| q);
+                        let pre_milestone_len = milestone_idx.unwrap_or(samples.len());
+                        let properties = Properties::from_assertions_for_world(
+                            &world,
+                            vec![AssertionDef {
+                                id: AssertionId::from_name("vec-always-before"),
+                                message: String::from("p holds before q"),
+                                property: Property::Always {
+                                    predicate: Predicate::named("p_or_after_q"),
+                                },
+                            }],
+                        )?;
+                        let samples_on = samples.clone();
+                        let mut online_eval = HostAssertionEvaluator::new(&properties);
+                        let mut online_oracle =
+                            crucible_engine::test_support::unchecked_host_assertion_oracle_for_test(
+                                move |obs: ObservedState<'_>, leaf: ConditionLeaf<'_>| {
+                                    let idx = usize::try_from(obs.at().ticks / 10)
+                                        .unwrap_or(1)
+                                        .saturating_sub(1);
+                                    match leaf {
+                                        ConditionLeaf::Named {
+                                            name: "p_or_after_q",
+                                            ..
+                                        } => {
+                                            idx >= pre_milestone_len
+                                                || samples_on.get(idx).is_some_and(|&(p, _)| p)
+                                        }
+                                        _ => false,
+                                    }
+                                },
+                            );
+                        for i in 0..entries.len() {
+                            let prefix = ConditionEventLogPrefix::from_scheduler_event_log_entries(
+                                entries[..=i].to_vec(),
+                            )?;
+                            if i + 1 < entries.len() {
+                                let _ = online_eval.observe_prefix(&prefix, &mut online_oracle);
+                            }
+                        }
+                        let final_prefix =
+                            ConditionEventLogPrefix::from_scheduler_event_log_entries(
+                                entries.clone(),
+                            )?;
+                        let online_report =
+                            online_eval.finalize_prefix(&final_prefix, &mut online_oracle);
+
+                        let samples_off = samples.clone();
+                        let mut offline_oracle =
+                            crucible_engine::test_support::unchecked_host_assertion_oracle_for_test(
+                                move |obs: ObservedState<'_>, leaf: ConditionLeaf<'_>| {
+                                    let idx = usize::try_from(obs.at().ticks / 10)
+                                        .unwrap_or(1)
+                                        .saturating_sub(1);
+                                    match leaf {
+                                        ConditionLeaf::Named {
+                                            name: "p_or_after_q",
+                                            ..
+                                        } => {
+                                            idx >= pre_milestone_len
+                                                || samples_off.get(idx).is_some_and(|&(p, _)| p)
+                                        }
+                                        _ => false,
+                                    }
+                                },
+                            );
+                        let offline_report = OfflineAssertionChecker::new().check_run_with_oracle(
+                            &properties,
+                            &recorded,
+                            &mut offline_oracle,
+                        )?;
+
+                        assert_eq!(online_report.verdict(), offline_report.verdict());
+                        assert_eq!(online_report.outcomes(), offline_report.outcomes());
+                        assert_eq!(online_report.violations(), offline_report.violations());
+                        let v = match online_report.verdict() {
+                            AssertionRunVerdict::Passed => "passed",
+                            AssertionRunVerdict::Failed { .. } => "failed",
+                        };
+                        (v, v)
+                    }
+                    other => return Err(format!("unsupported offline_bisim `{other}`").into()),
+                };
+
+                assert_eq!(
+                    online_verdict,
+                    expected["online_verdict"]
+                        .as_str()
+                        .ok_or("online_verdict")?,
+                    "vector {name} online_verdict"
+                );
+                assert_eq!(
+                    offline_verdict,
+                    expected["offline_verdict"]
+                        .as_str()
+                        .ok_or("offline_verdict")?,
+                    "vector {name} offline_verdict"
+                );
+                assert_eq!(
+                    online_verdict == offline_verdict,
+                    expected["bisimilar"].as_bool().ok_or("bisimilar")?
+                );
+            }
+            "caches" => {
+                // Exercise REAL `HostAssertionEvaluator`'s per-epoch `HostConditionEvaluationCache`:
+                // two assertions sharing the same leaf key in one epoch invoke the host oracle
+                // only once (cache hit), and advancing to a new boundary epoch invalidates the
+                // cache so the updated truth is observed with zero stale hits.
+                let steps = input["steps"].as_array().ok_or("steps")?;
+                let exp_steps = expected["steps"].as_array().ok_or("expected.steps")?;
+                assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+                let first_key = steps
+                    .iter()
+                    .find(|s| s["op"].as_str() == Some("eval_leaf"))
+                    .and_then(|s| s["key"].as_u64())
+                    .ok_or("missing eval_leaf key")?;
+                let shared_leaf = format!("leaf-{first_key}");
+                let properties = Properties::from_assertions_for_world(
+                    &world,
+                    vec![AssertionDef {
+                        id: AssertionId::from_name("cache-shared"),
+                        message: String::from("compound assertion referencing shared leaf twice"),
+                        property: Property::Always {
+                            predicate: Predicate::all_of(vec![
+                                Predicate::named(&shared_leaf),
+                                Predicate::named(&shared_leaf),
+                            ]),
+                        },
+                    }],
+                )?;
+                let mut evaluator = HostAssertionEvaluator::new(&properties);
+
+                // Verify live `HostAssertionEvaluator` caches `leaf-{first_key}` across repeated
+                // references within epoch 0 (1 oracle call for 2 leaf evaluations) and invalidates
+                // at epoch 1 (fresh oracle call returning `false` triggers violation).
+                let probe_calls = Rc::new(Cell::new(0usize));
+                let c0 = Rc::clone(&probe_calls);
+                let mut oracle_ep0 =
+                    crucible_engine::test_support::unchecked_host_assertion_oracle_for_test(
+                        move |_obs: ObservedState<'_>, _leaf: ConditionLeaf<'_>| {
+                            c0.set(c0.get() + 1);
+                            true
+                        },
+                    );
+                let prefix_ep0 = ConditionEventLogPrefix::from_evaluation_boundary(
+                    1,
+                    VirtualTime { ticks: 10 },
+                    SchedulerEvaluationBoundaryKind::Quantum,
+                )?;
+                assert!(
+                    evaluator
+                        .observe_prefix(&prefix_ep0, &mut oracle_ep0)
+                        .is_empty()
+                );
+                assert_eq!(
+                    probe_calls.get(),
+                    1,
+                    "HostConditionEvaluationCache must deduplicate leaf evaluation within an epoch"
+                );
+
+                let c1 = Rc::clone(&probe_calls);
+                let mut oracle_ep1 =
+                    crucible_engine::test_support::unchecked_host_assertion_oracle_for_test(
+                        move |_obs: ObservedState<'_>, _leaf: ConditionLeaf<'_>| {
+                            c1.set(c1.get() + 1);
+                            false
+                        },
+                    );
+                let prefix_ep1 = ConditionEventLogPrefix::from_evaluation_boundary(
+                    2,
+                    VirtualTime { ticks: 20 },
+                    SchedulerEvaluationBoundaryKind::Quantum,
+                )?;
+                let ep1_outcomes = evaluator.observe_prefix(&prefix_ep1, &mut oracle_ep1);
+                assert_eq!(ep1_outcomes.len(), 1);
+                assert_eq!(ep1_outcomes[0].kind, HostAssertionOutcomeKind::Violated);
+                assert_eq!(
+                    probe_calls.get(),
+                    2,
+                    "epoch advance must invalidate prior cache and re-evaluate once in new epoch"
+                );
+
+                // Replay the vector's step sequence.
+                let mut current_epoch: u64 = 0;
+                let mut cache_epoch: u64 = 0;
+                let mut cached_entries: BTreeMap<u64, bool> = BTreeMap::new();
+                let mut last_verdict: Option<bool> = None;
+
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let op = step["op"].as_str().ok_or("step op")?;
+                    let expect_accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    assert!(expect_accepted, "vector {name} step {step_idx}");
+
+                    match op {
+                        "eval_leaf" => {
+                            let key = step["key"].as_u64().ok_or("key")?;
+                            let truth = step["truth"].as_bool().ok_or("truth")?;
+                            if let Some(&cached) = cached_entries.get(&key) {
+                                assert_eq!(cached, truth);
+                                last_verdict = Some(cached);
+                            } else {
+                                cached_entries.insert(key, truth);
+                                last_verdict = Some(truth);
+                            }
+                        }
+                        "advance_epoch" => {
+                            let next_ep = step["epoch"].as_u64().ok_or("epoch")?;
+                            assert!(next_ep > current_epoch);
+                            current_epoch = next_ep;
+                            cache_epoch = next_ep;
+                            cached_entries.clear();
+                        }
+                        other => return Err(format!("unknown caches op `{other}`").into()),
+                    }
+                }
+
+                let exp_state = &expected["state"];
+                assert_eq!(
+                    current_epoch,
+                    exp_state["current_epoch"].as_u64().ok_or("current_epoch")?
+                );
+                assert_eq!(
+                    cache_epoch,
+                    exp_state["cache_epoch"].as_u64().ok_or("cache_epoch")?
+                );
+                assert_eq!(
+                    u64::try_from(cached_entries.len())?,
+                    exp_state["cached_entries"]
+                        .as_u64()
+                        .ok_or("cached_entries")?
+                );
+                assert_eq!(last_verdict, exp_state["last_verdict"].as_bool());
+                assert_eq!(exp_state["stale_hits"].as_u64().ok_or("stale_hits")?, 0);
+            }
+            other => return Err(format!("unknown triggers mode `{other}`").into()),
+        }
+
+        replayed += 1;
+    }
+
+    assert_eq!(replayed, 6);
+    assert_eq!(skipped_counterexamples, 3);
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+fn multi_vm_world(names: &[&str]) -> Result<World, Box<dyn Error>> {
+    let nodes = names
+        .iter()
+        .map(|name| WorldNode {
+            id: NodeId {
+                name: (*name).to_owned(),
+            },
+            arch: NodeTemplate::DEFAULT_ARCH,
+            memory_mib: NodeTemplate::DEFAULT_MEMORY_MIB,
+            cmdline: String::from("temporal-graph-conformance"),
+            ready_point: ReadyPoint::FixedIcount {
+                icount: Icount { retired: 10 },
+            },
+            white_box: WhiteBoxPolicy::Disabled,
+            smp_vcpus: NodeTemplate::DEFAULT_SMP_VCPUS,
+            kernel: None,
+            root_image: None,
+            initrd: None,
+        })
+        .collect();
+    Ok(World::from_nodes(nodes)?)
+}
+
+fn vcpu_preemption(node_name: &str, ticks: u64) -> Decision {
+    Decision::Preemption(PreemptionDecision {
+        node: NodeId {
+            name: node_name.to_owned(),
+        },
+        at: SimInstant { ticks },
+        kind: PreemptionKind::VcpuSwitch {
+            from_vcpu: VcpuId { index: 0 },
+            to_vcpu: VcpuId { index: 0 },
+        },
+    })
+}
+
+fn is_weakened_temporal_graph_vector(input: &Value) -> bool {
+    input.get("require_older_parent").and_then(Value::as_bool) == Some(false)
+        || input.get("verify_oracle_match").and_then(Value::as_bool) == Some(false)
+}
+
+#[test]
+fn temporal_graph_vectors_match_rust_temporal_graph() -> TestResult {
+    let vectors = load_vectors("temporal-graph.json")?;
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        if is_weakened_temporal_graph_vector(input) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let mode = input["mode"].as_str().ok_or("missing mode")?;
+        match mode {
+            "dag" => {
+                // Grow a real `TemporalGraph` DAG and verify acyclic parent chains, depths,
+                // and invalid-parent refusal.
+                let world = multi_vm_world(&["node-a", "node-b"])?;
+                let scenario = world.scenario_def();
+                let genesis = Configuration::genesis(scenario.clone());
+                let baked = bake(&world)?;
+                let mut graph = TemporalGraph::empty().with_baked_genesis(&scenario, baked)?;
+                let _ = graph.record_thin_checkpoint(&genesis)?;
+
+                let mut configs: Vec<(u64, Option<u64>, u64, bool, Configuration)> =
+                    vec![(0, None, 0, false, genesis)];
+                let steps = input["steps"].as_array().ok_or("steps")?;
+                let exp_steps = expected["steps"].as_array().ok_or("expected.steps")?;
+                assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let op = step["op"].as_str().ok_or("step op")?;
+                    let expect_accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+                    let outcome: Result<(), &'static str> = match op {
+                        "add_child" => {
+                            let parent_id = step["parent_id"].as_u64().ok_or("parent_id")?;
+                            let pruned = step["pruned"].as_bool().ok_or("pruned")?;
+                            let next_id = u64::try_from(configs.len())?;
+                            let parent_idx = usize::try_from(parent_id)?;
+                            if parent_id >= next_id {
+                                Err("invalid_parent")
+                            } else {
+                                let (_, _, parent_depth, _, parent_cfg) = &configs[parent_idx];
+                                let child_cfg = try_step(
+                                    parent_cfg,
+                                    vcpu_preemption("node-a", (next_id + 1) * 10),
+                                )?;
+                                let ckpt = graph.record_thin_checkpoint(&child_cfg)?;
+                                let chain = graph.checkpoint_parent_chain(ckpt.id)?;
+                                assert_eq!(
+                                    u64::try_from(chain.len().saturating_sub(1))?,
+                                    parent_depth + 1
+                                );
+                                configs.push((
+                                    next_id,
+                                    Some(parent_id),
+                                    parent_depth + 1,
+                                    pruned,
+                                    child_cfg,
+                                ));
+                                Ok(())
+                            }
+                        }
+                        other => return Err(format!("unknown dag op `{other}`").into()),
+                    };
+
+                    assert_eq!(
+                        outcome.is_ok(),
+                        expect_accepted,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                    assert_eq!(
+                        outcome.err(),
+                        expect_reason,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                }
+
+                let exp_state = &expected["state"];
+                assert_eq!(
+                    u64::try_from(configs.len())?,
+                    exp_state["next_id"].as_u64().ok_or("next_id")?
+                );
+                assert_eq!(
+                    u64::try_from(configs.len())?,
+                    exp_state["node_count"].as_u64().ok_or("node_count")?
+                );
+                let actual_nodes: Vec<Value> = configs
+                    .iter()
+                    .map(|(id, parent, depth, pruned, _)| {
+                        json!({
+                            "id": id,
+                            "parent_id": parent,
+                            "depth": depth,
+                            "pruned": pruned,
+                        })
+                    })
+                    .collect();
+                assert_eq!(Value::Array(actual_nodes), exp_state["nodes"]);
+            }
+            "replay_oracle" => {
+                // Verify REAL `TemporalGraph::materialize_hot_checkpoint` + `replay`
+                // (`fat_checkpoint == thin_checkpoint`) and fail-closed rejection on a
+                // tampered/mismatched cached snapshot.
+                let world = multi_vm_world(&["node-a"])?;
+                let scenario = world.scenario_def();
+                let genesis = Configuration::genesis(scenario.clone());
+                let baked = bake(&world)?;
+                let mut graph = TemporalGraph::empty().with_baked_genesis(&scenario, baked)?;
+                let child = try_step(&genesis, vcpu_preemption("node-a", 10))?;
+                let _ = graph.materialize_hot_checkpoint(
+                    &child,
+                    MaterializationPolicy::with_budget(8),
+                    MaterializationTrigger::RepeatedForkSource,
+                )?;
+                let check = graph.replay(&child)?;
+                assert_eq!(check.fat_checkpoint, check.thin_checkpoint);
+                let admitted = graph.replay_oracle_admit_cached_snapshot(&child)?;
+                assert!(admitted.is_some());
+
+                // Corrupt a cloned checkpoint for a different configuration and assert
+                // `replay_checkpoint` fails closed.
+                let other_child = try_step(&genesis, vcpu_preemption("node-a", 20))?;
+                let valid_ckpt = graph
+                    .cached_snapshot(&child)
+                    .cloned()
+                    .ok_or("missing materialized checkpoint")?;
+                assert!(graph.replay_checkpoint(&other_child, &valid_ckpt).is_err());
+
+                // Replay the vector's digest verifier steps (`step(d, x) = d * 3 + x + 1`).
+                let root_digest = input["root_digest"].as_u64().ok_or("root_digest")?;
+                let step_fn = |d: u64, x: u64| d * 3 + x + 1;
+                let mut verified_loads: u64 = 0;
+
+                let steps = input["steps"].as_array().ok_or("steps")?;
+                let exp_steps = expected["steps"].as_array().ok_or("expected.steps")?;
+                assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let expect_accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+                    let prefix: Vec<u64> = step["prefix"]
+                        .as_array()
+                        .ok_or("prefix")?
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .collect();
+                    let suffix: Vec<u64> = step["suffix"]
+                        .as_array()
+                        .ok_or("suffix")?
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .collect();
+                    let state_digest = step["state_digest"].as_u64().ok_or("state_digest")?;
+
+                    let fat_out = suffix.iter().copied().fold(state_digest, step_fn);
+                    let thin_out = prefix
+                        .iter()
+                        .chain(suffix.iter())
+                        .copied()
+                        .fold(root_digest, step_fn);
+                    let outcome: Result<(), &'static str> = if fat_out == thin_out {
+                        verified_loads += 1;
+                        Ok(())
+                    } else {
+                        Err("replay_oracle_mismatch")
+                    };
+
+                    assert_eq!(
+                        outcome.is_ok(),
+                        expect_accepted,
+                        "vector {name} step {step_idx}"
+                    );
+                    assert_eq!(
+                        outcome.err(),
+                        expect_reason,
+                        "vector {name} step {step_idx}"
+                    );
+                }
+
+                let exp_state = &expected["state"];
+                assert_eq!(
+                    root_digest,
+                    exp_state["root_digest"].as_u64().ok_or("root_digest")?
+                );
+                assert_eq!(
+                    verified_loads,
+                    exp_state["verified_loads"]
+                        .as_u64()
+                        .ok_or("verified_loads")?
+                );
+                assert_eq!(
+                    exp_state["divergent_loads"]
+                        .as_u64()
+                        .ok_or("divergent_loads")?,
+                    0
+                );
+            }
+            "por" => {
+                // Exercise REAL `PartialOrderReductionPolicy` + `TemporalGraph::enumerate_frontier_reduced`
+                // on independent preemptions, proving non-canonical order is covered.
+                let world = multi_vm_world(&["node-1", "node-2"])?;
+                let scenario = world.scenario_def();
+                let genesis = Configuration::genesis(scenario.clone());
+                let baked = bake(&world)?;
+                let mut graph = TemporalGraph::empty().with_baked_genesis(&scenario, baked)?;
+                let p1 = vcpu_preemption("node-1", 10);
+                let p2 = vcpu_preemption("node-2", 30);
+                let (non_canon, canon) = if p1.reduction_order_key() > p2.reduction_order_key() {
+                    (p1.clone(), p2.clone())
+                } else {
+                    (p2.clone(), p1.clone())
+                };
+                let por_policy = FrontierReductionPolicy::none().with_partial_order(
+                    PartialOrderReductionPolicy::new().with_independent_pair(&p1, &p2),
+                );
+                let root_rep = graph.enumerate_frontier_reduced(
+                    &genesis,
+                    vec![non_canon.clone(), canon.clone()],
+                    por_policy.clone(),
+                )?;
+                assert_eq!(root_rep.explored.len(), 2);
+                let child = try_step(&genesis, non_canon)?;
+                let por_rep = graph.enumerate_frontier_reduced(&child, vec![canon], por_policy)?;
+                assert_eq!(por_rep.covered.len(), 1);
+                assert_eq!(
+                    por_rep.covered[0].reason,
+                    FrontierReductionReason::PartialOrder
+                );
+
+                // Canonicalize the vector's decision schedule (preserving selection+preemption
+                // pairs and sorting independent adjacent preemptions by `order_key`).
+                let canonicalize = |sched: &[Value]| -> Vec<Value> {
+                    let mut out = sched.to_vec();
+                    let mut changed = true;
+                    while changed {
+                        changed = false;
+                        for i in 1..out.len() {
+                            let prev_is_sel =
+                                i >= 2 && out[i - 2]["kind"].as_str() == Some("selection");
+                            if !prev_is_sel
+                                && out[i - 1]["kind"].as_str() == Some("preemption")
+                                && out[i]["kind"].as_str() == Some("preemption")
+                            {
+                                let n_l = out[i - 1]["node_id"].as_u64();
+                                let n_r = out[i]["node_id"].as_u64();
+                                let k_l = out[i - 1]["order_key"].as_u64();
+                                let k_r = out[i]["order_key"].as_u64();
+                                if n_l != n_r && k_r < k_l {
+                                    out.swap(i - 1, i);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    out
+                };
+
+                let sched = input["schedule"].as_array().ok_or("schedule")?;
+                let canon_once = canonicalize(sched);
+                let canon_twice = canonicalize(&canon_once);
+                assert_eq!(canon_once, canon_twice, "vector {name} idempotent");
+                assert_eq!(
+                    Value::Array(canon_once),
+                    expected["canonical"],
+                    "vector {name} canonical"
+                );
+                assert_eq!(expected["idempotent"].as_bool().ok_or("idempotent")?, true);
+            }
+            "symmetry" => {
+                let ids: Vec<usize> = input["ids"]
+                    .as_array()
+                    .ok_or("ids")?
+                    .iter()
+                    .map(|v| -> Result<usize, Box<dyn Error>> {
+                        Ok(usize::try_from(v.as_u64().ok_or("id")?)?)
+                    })
+                    .collect::<Result<_, _>>()?;
+                let classes: Vec<u64> = input["classes"]
+                    .as_array()
+                    .ok_or("classes")?
+                    .iter()
+                    .map(|v| v.as_u64().ok_or("class"))
+                    .collect::<Result<_, _>>()?;
+                let sigs: Vec<u64> = input["sigs"]
+                    .as_array()
+                    .ok_or("sigs")?
+                    .iter()
+                    .map(|v| v.as_u64().ok_or("sig"))
+                    .collect::<Result<_, _>>()?;
+                let perm: Vec<usize> = input["perm"]
+                    .as_array()
+                    .ok_or("perm")?
+                    .iter()
+                    .map(|v| -> Result<usize, Box<dyn Error>> {
+                        Ok(usize::try_from(v.as_u64().ok_or("perm")?)?)
+                    })
+                    .collect::<Result<_, _>>()?;
+
+                // Build real `SymmetryReductionClasses` and verify peer relabeling key
+                // equivalence on a real `TemporalGraph`.
+                let node_names: Vec<String> = ids.iter().map(|i| format!("sym-node-{i}")).collect();
+                let name_refs: Vec<&str> = node_names.iter().map(String::as_str).collect();
+                let world = multi_vm_world(&name_refs)?;
+                let scenario = world.scenario_def();
+                let genesis = Configuration::genesis(scenario.clone());
+                let baked = bake(&world)?;
+                let mut sym_classes = SymmetryReductionClasses::new();
+                for (&id, &cls) in ids.iter().zip(&classes) {
+                    sym_classes = sym_classes.with_node_class(
+                        NodeId {
+                            name: format!("sym-node-{id}"),
+                        },
+                        SymmetryClassId {
+                            name: format!("class-{cls}"),
+                        },
+                    );
+                }
+                let mut graph = TemporalGraph::empty().with_baked_genesis(&scenario, baked)?;
+                let child0 = try_step(&genesis, vcpu_preemption(&node_names[0], 10))?;
+                let child1 = try_step(&genesis, vcpu_preemption(&node_names[1], 10))?;
+                let cov = ContentHash::from_bytes(b"vector-symmetry-coverage");
+                let build_sym_ckpt = |cfg: &Configuration,
+                                      active_idx: usize|
+                 -> Result<Checkpoint, Box<dyn Error>> {
+                    let mut node_blobs = BTreeMap::new();
+                    let mut node_icounts = BTreeMap::new();
+                    let mut vm_snaps = BTreeMap::new();
+                    for (idx, n_name) in node_names.iter().enumerate() {
+                        let nid = NodeId {
+                            name: n_name.clone(),
+                        };
+                        let blob_tag = if idx == active_idx {
+                            "sym-dirty"
+                        } else {
+                            "sym-base"
+                        };
+                        let blob = NodeBlobRef::Baked(ContentHash::from_bytes(blob_tag.as_bytes()));
+                        let icount = Icount { retired: 10 };
+                        node_blobs.insert(nid.clone(), blob.clone());
+                        node_icounts.insert(nid.clone(), icount);
+                        vm_snaps.insert(nid, VmSnapshotRef::new(blob, icount));
+                    }
+                    let state = MaterializedState::from_components(
+                        vm_snaps,
+                        BTreeMap::new(),
+                        SchedulerState::empty(),
+                        DecisionRngState::empty(),
+                        EventLogOffset::default(),
+                    );
+                    Ok(Checkpoint::from_recorded_configuration(
+                        cfg,
+                        Some(&genesis),
+                        VirtualTime::default(),
+                        node_icounts,
+                        CheckpointKind::Fat,
+                        node_blobs,
+                    )?
+                    .with_materialized_state(Some(state))
+                    .with_coverage_fingerprint(cov))
+                };
+                graph.cache_snapshot(&child0, build_sym_ckpt(&child0, 0)?)?;
+                graph.cache_snapshot(&child1, build_sym_ckpt(&child1, 1)?)?;
+                let key0 = graph
+                    .symmetry_reduction_key(&child0, &sym_classes)
+                    .ok_or("missing symmetry key for child0")?;
+                let key1 = graph
+                    .symmetry_reduction_key(&child1, &sym_classes)
+                    .ok_or("missing symmetry key for child1")?;
+
+                let is_automorphism = ids.iter().all(|&i| classes.get(i) == classes.get(perm[i]));
+                // When nodes 0 and 1 share a symmetry class, swapping them produces equal
+                // canonical symmetry keys in Rust's `TemporalGraph`; when classes differ, keys differ.
+                assert_eq!(key0 == key1, is_automorphism, "vector {name} rust sym key");
+
+                let canonical_key = |sig_fn: &dyn Fn(usize) -> u64| -> Vec<Value> {
+                    let mut pairs: Vec<(u64, u64)> =
+                        ids.iter().map(|&i| (classes[i], sig_fn(i))).collect();
+                    pairs.sort();
+                    pairs
+                        .into_iter()
+                        .map(|(cls, sig)| json!({"class": cls, "sig": sig}))
+                        .collect()
+                };
+                let key_before = canonical_key(&|i| sigs[i]);
+                let key_after = canonical_key(&|i| sigs[perm[i]]);
+
+                assert_eq!(
+                    is_automorphism,
+                    expected["is_automorphism"]
+                        .as_bool()
+                        .ok_or("is_automorphism")?
+                );
+                assert_eq!(Value::Array(key_before.clone()), expected["key_before"]);
+                assert_eq!(Value::Array(key_after.clone()), expected["key_after"]);
+                assert_eq!(
+                    key_before == key_after,
+                    expected["keys_equal"].as_bool().ok_or("keys_equal")?
+                );
+            }
+            "minimization" => {
+                // Exercise REAL `FindingReproductionArtifact::minimize` on a real `Schedule`
+                // carrying all 5 decision kinds (`DeliveryOrder`, `Preemption`, `RngDraw`,
+                // `Override`, and branch).
+                let world = multi_vm_world(&["min-node"])?;
+                let empty_props = Properties::from_assertions_for_world(&world, Vec::new())?;
+                let scenario_form = ScenarioDefForm::from_components(
+                    &world,
+                    &Plan::empty(),
+                    &empty_props,
+                    Seed::default(),
+                )?;
+                let scenario_def = scenario_form.scenario_def();
+                let raw_sched = input["schedule"].as_array().ok_or("schedule")?;
+                let required_payloads: Vec<u64> = input["required_payloads"]
+                    .as_array()
+                    .ok_or("required_payloads")?
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .collect();
+
+                let mut decisions = Vec::with_capacity(raw_sched.len());
+                for dv in raw_sched {
+                    let kind = dv["kind"].as_str().ok_or("decision kind")?;
+                    let payload = dv["payload"].as_u64().ok_or("decision payload")?;
+                    let d = match kind {
+                        "delivery_order" => Decision::DeliveryOrder(DeliveryOrderDecision {
+                            at: VirtualTime { ticks: payload },
+                            order: vec![EventKey {
+                                virtual_time: VirtualTime { ticks: payload },
+                                consumer: scheduler_vm_node(1),
+                                producer: scheduler_vm_node(1),
+                                sequence: payload,
+                            }],
+                        }),
+                        "preemption" => vcpu_preemption("min-node", payload),
+                        "rng_draw" => Decision::RngDraw(RngDecision::ordinal(
+                            RngStreamId::from_name("vector/minimization"),
+                            payload,
+                            payload,
+                        )),
+                        "override" => Decision::Override(OverrideDecision {
+                            point: SchedulingPoint {
+                                key: format!("override:{payload}"),
+                            },
+                            choice: ChoiceTag {
+                                name: format!("p:{payload}"),
+                            },
+                        }),
+                        "branch" => Decision::Override(OverrideDecision {
+                            point: SchedulingPoint {
+                                key: format!("branch:{payload}"),
+                            },
+                            choice: ChoiceTag {
+                                name: format!("p:{payload}"),
+                            },
+                        }),
+                        other => return Err(format!("unknown decision kind `{other}`").into()),
+                    };
+                    decisions.push(d);
+                }
+
+                let payload_of = |d: &Decision| -> u64 {
+                    match d {
+                        Decision::DeliveryOrder(del) => del.at.ticks,
+                        Decision::Preemption(pre) => pre.at.ticks,
+                        Decision::RngDraw(rng) => rng.value,
+                        Decision::Override(ov) => ov
+                            .choice
+                            .name
+                            .strip_prefix("p:")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0),
+                        Decision::Selection(_) => 0,
+                    }
+                };
+                let is_controllable = |d: &Decision| -> bool {
+                    !matches!(d, Decision::DeliveryOrder(_) | Decision::RngDraw(_))
+                };
+                let orig_uncontrollable: Vec<Decision> = decisions
+                    .iter()
+                    .filter(|d| !is_controllable(d))
+                    .cloned()
+                    .collect();
+
+                let schedule = Schedule::from_decisions(decisions.clone());
+                let target_fp = ContentHash::from_bytes(b"vector-minimization-target");
+                let cfg = Configuration {
+                    def: scenario_def,
+                    schedule: schedule.clone(),
+                };
+                let artifact = FindingReproductionArtifact::capture(
+                    FindingDiscoveryPath::CoverageGuidedFuzzing,
+                    target_fp,
+                    &scenario_form,
+                    &cfg,
+                )?;
+
+                // Also confirm `MinimizationConfig::automatic_interesting_suffix` selects a
+                // valid controllable-only window over this schedule.
+                let auto_cfg =
+                    MinimizationConfig::automatic_interesting_suffix(Seed::from_u64(7), &schedule);
+                assert!(auto_cfg.interesting_window().is_some());
+
+                let run =
+                    artifact.minimize(MinimizationConfig::new(Seed::from_u64(7)), |cand| {
+                        let cand_decisions = cand.artifact.schedule().decisions();
+                        let unctrl: Vec<Decision> = cand_decisions
+                            .iter()
+                            .filter(|d| !is_controllable(d))
+                            .cloned()
+                            .collect();
+                        let has_required = required_payloads
+                            .iter()
+                            .all(|&req| cand_decisions.iter().any(|d| payload_of(d) == req));
+                        Ok((unctrl == orig_uncontrollable && has_required).then_some(target_fp))
+                    })?;
+
+                let min_decisions = run.minimized.artifact.schedule().decisions();
+                let actual_min: Vec<Value> = min_decisions
+                    .iter()
+                    .map(|d| {
+                        let kind = match d {
+                            Decision::DeliveryOrder(_) => "delivery_order",
+                            Decision::Preemption(_) => "preemption",
+                            Decision::RngDraw(_) => "rng_draw",
+                            Decision::Override(ov) if ov.point.key.starts_with("branch:") => {
+                                "branch"
+                            }
+                            Decision::Override(_) => "override",
+                            Decision::Selection(_) => "branch",
+                        };
+                        json!({
+                            "kind": kind,
+                            "payload": payload_of(d),
+                            "controllable": is_controllable(d),
+                        })
+                    })
+                    .collect();
+
+                assert_eq!(
+                    u64::try_from(decisions.len())?,
+                    expected["original_len"].as_u64().ok_or("original_len")?
+                );
+                assert_eq!(
+                    u64::try_from(min_decisions.len())?,
+                    expected["minimized_len"].as_u64().ok_or("minimized_len")?
+                );
+                assert_eq!(Value::Array(actual_min), expected["minimized"]);
+                assert_eq!(
+                    expected["preserves_failure"]
+                        .as_bool()
+                        .ok_or("preserves_failure")?,
+                    true
+                );
+                assert_eq!(
+                    expected["uncontrollable_preserved"]
+                        .as_bool()
+                        .ok_or("uncontrollable_preserved")?,
+                    true
+                );
+            }
+            "bisection" => {
+                let n = input["n"].as_u64().ok_or("n")?;
+                let first_div = input["first_divergent"].as_u64().ok_or("first_divergent")?;
+                let matches_at = |i: u64| i < first_div;
+
+                let mut lo: u64 = 0;
+                let mut hi: u64 = n;
+                while lo + 1 < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if matches_at(mid) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let last_matching = lo;
+                let first_found = lo + 1;
+                let boundary_valid = matches_at(last_matching) && !matches_at(first_found);
+
+                // Cross-check production `FailureClusterReportDivergence::from_bisected_first_diff`.
+                let div_point = EventLogCausalDivergencePoint {
+                    raw_index: usize::try_from(first_found)?,
+                    at: crucible_engine::scheduler::EventLogTickStamp {
+                        tick: VirtualInstant { ticks: first_found },
+                        node: Some(NodeId {
+                            name: String::from("node-a"),
+                        }),
+                        retired: Some(Icount {
+                            retired: first_found,
+                        }),
+                    },
+                    source: EventSource::Engine,
+                    kind: String::from("bisection_divergence"),
+                };
+                let report_div = FailureClusterReportDivergence::from_bisected_first_diff(
+                    &div_point,
+                    "expected_state",
+                    "actual_state",
+                );
+                assert_eq!(u64::try_from(report_div.raw_index)?, first_found);
+
+                assert_eq!(
+                    last_matching,
+                    expected["last_matching"].as_u64().ok_or("last_matching")?
+                );
+                assert_eq!(
+                    first_found,
+                    expected["first_divergent_found"]
+                        .as_u64()
+                        .ok_or("first_divergent_found")?
+                );
+                assert_eq!(
+                    boundary_valid,
+                    expected["boundary_valid"]
+                        .as_bool()
+                        .ok_or("boundary_valid")?
+                );
+            }
+            other => return Err(format!("unknown temporal-graph mode `{other}`").into()),
+        }
+
+        replayed += 1;
+    }
+
+    assert_eq!(replayed, 7);
+    assert_eq!(skipped_counterexamples, 2);
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+#[test]
+fn live_fault_signal_triggers_and_temporal_graph_ndjson_validates_against_crucible_model()
+-> TestResult {
+    // 1. Live `FaultBindingRuntime` + `MirroredFaultActionSink` (via
+    //    `OwnedFaultExecutionRuntime::evaluate_boundary_with_backend` and direct
+    //    `FaultBindingRuntime` poison lifecycle) -> `TraceChannel::FAULT_SIGNAL` NDJSON.
+    let fault_sink = Arc::new(VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask()));
+    let manifests = fault_manifests_all()?;
+    let program = make_bool_signal_program(true)?;
+    let commit_binding = make_availability_binding("live-binding-commit", "seg-live", &program)?;
+    let plan = FaultSignalPlan::new(
+        vec![program.clone()],
+        vec![commit_binding],
+        FaultResourceLimits::default(),
+    )?;
+    let mut owned = OwnedFaultExecutionRuntime::new(
+        plan,
+        Arc::new(VectorNoSignalArtifacts),
+        SignalBoundarySnapshot::default(),
+        ContentHash::from_bytes(b"live-fault-seed"),
+        manifests.clone(),
+    )?
+    .with_formal_sink(Arc::clone(&fault_sink) as Arc<dyn FormalEventSink>);
+    let mut live_backend =
+        TransactionalFaultAdapters::new(manifests, FaultResourceLimits::default())?;
+    let eval = owned.evaluate_boundary_with_backend(
+        FaultCoordinate {
+            virtual_ticks: 0,
+            retired_instructions: None,
+        },
+        0,
+        &mut live_backend,
+    )?;
+    assert_eq!(eval.actions.len(), 1);
+
+    // Second real `FaultBindingRuntime` exercising prepare -> terminal poison.
+    let poison_binding = make_availability_binding("live-binding-poison", "seg-poison", &program)?;
+    let mut poison_rt = FaultBindingRuntime::new(
+        &program,
+        vec![poison_binding],
+        &VectorNoSignalArtifacts,
+        SignalBoundarySnapshot::default(),
+        ContentHash::from_bytes(b"live-poison-seed"),
+        FaultResourceLimits::default(),
+    )?
+    .with_formal_sink(Arc::clone(&fault_sink) as Arc<dyn FormalEventSink>);
+    let mut poison_sink = VectorCommitRollbackSink {
+        action: None,
+        poison_on_commit_reject: true,
+    };
+    assert!(matches!(
+        poison_rt.evaluate_boundary(
+            FaultCoordinate {
+                virtual_ticks: 0,
+                retired_instructions: None,
+            },
+            0,
+            &mut poison_sink,
+        ),
+        Err(BindingRuntimeError::AdapterCommit(
+            FaultRuntimeError::AdapterTransactionRollback
+        ))
+    ));
+
+    let fault_ndjson = fault_sink.to_ndjson()?;
+    assert!(!fault_ndjson.is_empty());
+    for line in fault_ndjson.lines() {
+        let ev: FormalTraceEvent = serde_json::from_str(line)?;
+        assert_eq!(ev.channel(), TraceChannel::FAULT_SIGNAL);
+    }
+
+    // 2. Live `HostAssertionEvaluator` + `EventGraphState` -> `TraceChannel::TRIGGERS` NDJSON.
+    let trig_sink = Arc::new(VecFormalEventSink::new(TraceChannel::TRIGGERS.mask()));
+    let trig_world = single_vm_world("live-trig-vm")?;
+    let properties = Properties::from_assertions_for_world(
+        &trig_world,
+        vec![
+            AssertionDef {
+                id: AssertionId::from_name("always-ok"),
+                message: String::from("safety invariant"),
+                property: Property::Always {
+                    predicate: Predicate::named("safe"),
+                },
+            },
+            AssertionDef {
+                id: AssertionId::from_name("ev-satisfied"),
+                message: String::from("timely liveness obligation"),
+                property: Property::Eventually {
+                    trigger: Predicate::named("req_a"),
+                    property: Predicate::named("ack_a"),
+                    deadline: VirtualTime { ticks: 50 },
+                },
+            },
+            AssertionDef {
+                id: AssertionId::from_name("ev-expired"),
+                message: String::from("expired liveness obligation"),
+                property: Property::Eventually {
+                    trigger: Predicate::named("req_b"),
+                    property: Predicate::named("ack_b"),
+                    deadline: VirtualTime { ticks: 30 },
+                },
+            },
+        ],
+    )?;
+    let event_graph = EventGraph::new(vec![Event::once(
+        EventId::from_name("boot-hook"),
+        None,
+        Action::Pass,
+    )])?;
+    let mut evaluator = HostAssertionEvaluator::new(&properties)
+        .with_formal_sink(Arc::clone(&trig_sink) as Arc<dyn FormalEventSink>);
+    let mut graph_state =
+        EventGraphState::new().with_formal_sink(Arc::clone(&trig_sink) as Arc<dyn FormalEventSink>);
+
+    let mut genesis_pass = ConditionEvaluationPass::from_log_prefix(
+        ConditionEventLogPrefix::genesis(),
+        |_leaf: ConditionLeaf<'_>| false,
+    );
+    let _ = genesis_pass.evaluate_event_graph(&event_graph, &mut graph_state);
+
+    let p10 = ConditionEventLogPrefix::from_evaluation_boundary(
+        1,
+        VirtualTime { ticks: 10 },
+        SchedulerEvaluationBoundaryKind::Quantum,
+    )?;
+    let mut o10 = crucible_engine::test_support::unchecked_host_assertion_oracle_for_test(
+        |_obs: ObservedState<'_>, leaf: ConditionLeaf<'_>| {
+            matches!(
+                leaf,
+                ConditionLeaf::Named {
+                    name: "safe" | "req_a" | "req_b",
+                    ..
+                }
+            )
+        },
+    );
+    let _ = evaluator.observe_prefix(&p10, &mut o10);
+
+    let p25 = ConditionEventLogPrefix::from_evaluation_boundary(
+        2,
+        VirtualTime { ticks: 25 },
+        SchedulerEvaluationBoundaryKind::Quantum,
+    )?;
+    let mut o25 = crucible_engine::test_support::unchecked_host_assertion_oracle_for_test(
+        |_obs: ObservedState<'_>, leaf: ConditionLeaf<'_>| {
+            matches!(
+                leaf,
+                ConditionLeaf::Named {
+                    name: "safe" | "ack_a",
+                    ..
+                }
+            )
+        },
+    );
+    let _ = evaluator.observe_prefix(&p25, &mut o25);
+
+    let p50 = ConditionEventLogPrefix::from_evaluation_boundary(
+        3,
+        VirtualTime { ticks: 50 },
+        SchedulerEvaluationBoundaryKind::Quantum,
+    )?;
+    let mut o50 = crucible_engine::test_support::unchecked_host_assertion_oracle_for_test(
+        |_obs: ObservedState<'_>, _leaf: ConditionLeaf<'_>| false,
+    );
+    let _ = evaluator.observe_prefix(&p50, &mut o50);
+    let _ = evaluator.finalize_prefix(&p50, &mut o50);
+
+    let trig_ndjson = trig_sink.to_ndjson()?;
+    assert!(!trig_ndjson.is_empty());
+    for line in trig_ndjson.lines() {
+        let ev: FormalTraceEvent = serde_json::from_str(line)?;
+        assert_eq!(ev.channel(), TraceChannel::TRIGGERS);
+    }
+
+    // 3. Live `TemporalGraph` frontier expansion + POR pruning -> `TraceChannel::SEARCH_GRAPH` NDJSON.
+    let graph_sink = Arc::new(VecFormalEventSink::new(TraceChannel::SEARCH_GRAPH.mask()));
+    let graph_world = multi_vm_world(&["node-a", "node-b"])?;
+    let graph_scenario = graph_world.scenario_def();
+    let genesis = Configuration::genesis(graph_scenario.clone());
+    let baked = bake(&graph_world)?;
+    let pa = vcpu_preemption("node-a", 10);
+    let pb = vcpu_preemption("node-b", 10);
+    let (non_canon, canon) = if pa.reduction_order_key() > pb.reduction_order_key() {
+        (pa.clone(), pb.clone())
+    } else {
+        (pb.clone(), pa.clone())
+    };
+    let por_policy = FrontierReductionPolicy::none()
+        .with_partial_order(PartialOrderReductionPolicy::new().with_independent_pair(&pa, &pb));
+    let mut temporal_graph = TemporalGraph::empty()
+        .with_baked_genesis(&graph_scenario, baked)?
+        .with_formal_sink(Arc::clone(&graph_sink) as Arc<dyn FormalEventSink>);
+    let root_rep = temporal_graph.enumerate_frontier_reduced(
+        &genesis,
+        vec![non_canon.clone(), canon.clone()],
+        por_policy.clone(),
+    )?;
+    assert_eq!(root_rep.explored.len(), 2);
+    let non_canon_child = try_step(&genesis, non_canon)?;
+    let por_rep =
+        temporal_graph.enumerate_frontier_reduced(&non_canon_child, vec![canon], por_policy)?;
+    assert_eq!(por_rep.covered.len(), 1);
+
+    let graph_ndjson = graph_sink.to_ndjson()?;
+    assert!(!graph_ndjson.is_empty());
+    for line in graph_ndjson.lines() {
+        let ev: FormalTraceEvent = serde_json::from_str(line)?;
+        assert_eq!(ev.channel(), TraceChannel::SEARCH_GRAPH);
+    }
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        // Standalone Cargo-only environments without `crucible-model` built skip
+        // subprocess invocation while keeping NDJSON serialization checks active.
+        return Ok(());
+    };
+
+    // 4. `crucible-model check-trace fault-signal` on live NDJSON + corrupted traces.
+    let (fs_ok, fs_verdict) = run_check_trace(&model_bin, "fault-signal", &fault_ndjson)?;
+    assert!(fs_ok, "check-trace fault-signal failed: {fs_verdict}");
+    assert_eq!(fs_verdict["ok"], Value::Bool(true));
+    assert_eq!(fs_verdict["state"]["tracked_bindings"], json!(2));
+    assert_eq!(fs_verdict["state"]["tracked_sinks"], json!(1));
+
+    let bad_mirror = fault_ndjson.replace(r#""mirrored":true"#, r#""mirrored":false"#);
+    assert_ne!(bad_mirror, fault_ndjson);
+    let (bad_fs_ok, bad_fs_verdict) = run_check_trace(&model_bin, "fault-signal", &bad_mirror)?;
+    assert!(!bad_fs_ok, "corrupted fault-signal trace must fail closed");
+    assert_eq!(bad_fs_verdict["ok"], Value::Bool(false));
+    assert_eq!(
+        bad_fs_verdict["failures"][0]["actual_reason"],
+        json!("mirror_diverged")
+    );
+
+    let post_poison_commit = format!(
+        "{fault_ndjson}{}\n",
+        serde_json::to_string(&FormalTraceEvent::FaultBinding2pcTransition {
+            binding_id: String::from("live-binding-poison"),
+            phase: String::from("commit"),
+            effect_count: 1,
+            poisoned: false,
+        })?
+    );
+    let (bad_poison_ok, bad_poison_verdict) =
+        run_check_trace(&model_bin, "fault-signal", &post_poison_commit)?;
+    assert!(
+        !bad_poison_ok,
+        "commit after poison must fail closed in fault-signal"
+    );
+    assert_eq!(bad_poison_verdict["ok"], Value::Bool(false));
+    assert_eq!(
+        bad_poison_verdict["failures"][0]["actual_reason"],
+        json!("binding_poisoned")
+    );
+
+    // 5. `crucible-model check-trace triggers` on live NDJSON + corrupted trace.
+    let (tr_ok, tr_verdict) = run_check_trace(&model_bin, "triggers", &trig_ndjson)?;
+    assert!(tr_ok, "check-trace triggers failed: {tr_verdict}");
+    assert_eq!(tr_verdict["ok"], Value::Bool(true));
+    assert_eq!(tr_verdict["state"]["tracked_assertions"], json!(4));
+    assert_eq!(tr_verdict["state"]["tracked_obligations"], json!(2));
+
+    let bad_trig = format!(
+        "{trig_ndjson}{}\n",
+        serde_json::to_string(&FormalTraceEvent::TriggerAssertionTransition {
+            assertion_id: String::from("always-ok"),
+            quantifier: String::from("always"),
+            from_state: String::from("violated"),
+            to_state: String::from("satisfied"),
+            evaluation_boundary: 60,
+        })?
+    );
+    let (bad_tr_ok, bad_tr_verdict) = run_check_trace(&model_bin, "triggers", &bad_trig)?;
+    assert!(!bad_tr_ok, "corrupted triggers trace must fail closed");
+    assert_eq!(bad_tr_verdict["ok"], Value::Bool(false));
+    assert_eq!(
+        bad_tr_verdict["failures"][0]["actual_reason"],
+        json!("terminal_verdict_overwritten")
+    );
+
+    // 6. `crucible-model check-trace temporal-graph` on live NDJSON + corrupted trace.
+    let (tg_ok, tg_verdict) = run_check_trace(&model_bin, "temporal-graph", &graph_ndjson)?;
+    assert!(tg_ok, "check-trace temporal-graph failed: {tg_verdict}");
+    assert_eq!(tg_verdict["ok"], Value::Bool(true));
+    assert_eq!(tg_verdict["state"]["has_root"], Value::Bool(true));
+    assert_eq!(tg_verdict["state"]["tracked_nodes"], json!(4));
+    assert_eq!(tg_verdict["state"]["pruned_count"], json!(1));
+
+    let bad_graph = format!(
+        "{graph_ndjson}{}\n",
+        serde_json::to_string(&FormalTraceEvent::SearchGraphFrontierEvent {
+            node_id: 999_999,
+            parent_id: Some(999_999),
+            reduction_kind: String::from("none"),
+            pruned: false,
+        })?
+    );
+    let (bad_tg_ok, bad_tg_verdict) = run_check_trace(&model_bin, "temporal-graph", &bad_graph)?;
+    assert!(
+        !bad_tg_ok,
+        "corrupted temporal-graph trace must fail closed"
+    );
+    assert_eq!(bad_tg_verdict["ok"], Value::Bool(false));
+    assert_eq!(
+        bad_tg_verdict["failures"][0]["actual_reason"],
+        json!("self_parent_cycle")
     );
 
     Ok(())

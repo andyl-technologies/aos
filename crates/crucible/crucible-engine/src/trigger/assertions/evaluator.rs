@@ -14,6 +14,7 @@ pub struct HostAssertionEvaluator {
     terminal_quiescence: Option<SchedulerQuiescence>,
     last_position: Option<HostAssertionPrefixPosition>,
     observed_observable_cursor: Option<HostAssertionObservableCursor>,
+    formal_sink: crate::formal_trace::FormalSinkSlot,
 }
 
 // Deadline crossing needs only the prior point; checkpoint binding needs its
@@ -316,7 +317,28 @@ impl HostAssertionEvaluator {
             terminal_quiescence: None,
             last_position: None,
             observed_observable_cursor: None,
+            formal_sink: crate::formal_trace::FormalSinkSlot::none(),
         }
+    }
+
+    /// Attaches an observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// for zero-perturbation `TRIGGERS` lifecycle and obligation tracing.
+    #[must_use]
+    pub fn with_formal_sink(
+        mut self,
+        sink: std::sync::Arc<dyn crate::formal_trace::FormalEventSink>,
+    ) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// attached to this host assertion evaluator.
+    pub fn set_formal_sink(
+        &mut self,
+        sink: Option<std::sync::Arc<dyn crate::formal_trace::FormalEventSink>>,
+    ) {
+        self.formal_sink.set(sink);
     }
 
     /// Adds authoritative white-box opt-in policies for guest marker evaluation.
@@ -402,6 +424,7 @@ impl HostAssertionEvaluator {
                 &self.white_box_policies,
                 &self.code_points,
                 &self.mem_places,
+                &self.formal_sink,
             ) {
                 outcomes.push(outcome);
             }
@@ -409,12 +432,42 @@ impl HostAssertionEvaluator {
         let start_index = self
             .observed_observable_cursor
             .map_or(0, |cursor| cursor.start_index_for(prefix));
+        let guest_before = if self
+            .formal_sink
+            .is_enabled(crate::formal_trace::TraceChannel::TRIGGERS)
+        {
+            Some(
+                self.guest_marker_states
+                    .iter()
+                    .map(|state| (state.id.clone(), state.lifecycle))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        } else {
+            None
+        };
         outcomes.extend(observe_guest_marker_assertions(
             &mut self.guest_marker_states,
             prefix,
             start_index,
             &self.white_box_policies,
         ));
+        if let Some(before_map) = guest_before {
+            let boundary = prefix.point().at().ticks;
+            for state in &self.guest_marker_states {
+                let from = before_map
+                    .get(&state.id)
+                    .copied()
+                    .unwrap_or(PropertyLifecycleState::Declared);
+                emit_trigger_assertion_transition(
+                    &self.formal_sink,
+                    &state.id,
+                    guest_assertion_quantifier_kind(state.kind),
+                    from,
+                    state.lifecycle,
+                    boundary,
+                );
+            }
+        }
         self.last_position = Some(HostAssertionPrefixPosition::from_prefix(prefix));
         self.observed_observable_cursor = Some(HostAssertionObservableCursor::from_prefix(prefix));
         sort_host_assertion_outcomes(&mut outcomes);
@@ -488,6 +541,7 @@ impl HostAssertionEvaluator {
                     &self.white_box_policies,
                     &self.code_points,
                     &self.mem_places,
+                    &self.formal_sink,
                 ) {
                     outcomes.push(outcome);
                 }
@@ -547,17 +601,33 @@ impl HostAssertionEvaluator {
                     &self.code_points,
                     &self.mem_places,
                     self.terminal_quiescence.as_ref(),
+                    &self.formal_sink,
                 );
             } else {
-                finalize_non_terminal_host_assertion_state(state, prefix, &self.white_box_policies);
+                finalize_non_terminal_host_assertion_state(
+                    state,
+                    prefix,
+                    &self.white_box_policies,
+                    &self.formal_sink,
+                );
             }
         }
+        let boundary = prefix.point().at().ticks;
         for state in &mut self.guest_marker_states {
+            let from = state.lifecycle;
             if is_terminal {
                 finalize_guest_marker_assertion_state(state, prefix.point().at());
             } else {
                 finalize_non_terminal_guest_marker_assertion_state(state, prefix.point().at());
             }
+            emit_trigger_assertion_transition(
+                &self.formal_sink,
+                &state.id,
+                guest_assertion_quantifier_kind(state.kind),
+                from,
+                state.lifecycle,
+                boundary,
+            );
         }
         let outcomes = self
             .states

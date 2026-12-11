@@ -78,10 +78,10 @@ structure Program where
 /-- Every model command an implementation must reproduce, named after its file
 under `vectors/`. -/
 def modelCommands : List String :=
-  ["cnp", "control-lifecycle", "devices", "fault-arena", "guidance",
+  ["cnp", "control-lifecycle", "devices", "fault-arena", "fault-signal", "guidance",
    "node-contract", "order-key", "ram-paging", "ram-tracker", "rng-domain",
-   "rr-boundary", "scheduler", "shmem", "spsc-ring", "time-grid",
-   "trace-profile", "vm-lifecycle", "workload"]
+   "rr-boundary", "scheduler", "shmem", "spsc-ring", "temporal-graph",
+   "time-grid", "topology", "trace-profile", "triggers", "vm-lifecycle", "workload"]
 
 /-- The command that prints this table for the Nix tree-completeness check. -/
 def tableCommand : String := "programs"
@@ -167,13 +167,23 @@ def crucibleEngine : Program where
      "Crucible.Core.Time", "Crucible.Core.Trace",
      "Crucible.Device.Block", "Crucible.Device.IoCore", "Crucible.Device.NetLink",
      "Crucible.Device.Ninep",
+     "Crucible.Engine.FaultSignal.Binding2PC", "Crucible.Engine.FaultSignal.Evaluator",
+     "Crucible.Engine.FaultSignal.MirroredSink", "Crucible.Engine.FaultSignal.ReplayMode",
      "Crucible.Engine.Scheduler.Admission", "Crucible.Engine.Scheduler.Concurrent",
      "Crucible.Engine.Scheduler.HeldStop", "Crucible.Engine.Scheduler.Horizon",
-     "Crucible.Engine.Scheduler.RunJournal", "Crucible.NodeContract",
+     "Crucible.Engine.Scheduler.RunJournal",
+     "Crucible.Engine.TemporalGraph.Bisection", "Crucible.Engine.TemporalGraph.Dag",
+     "Crucible.Engine.TemporalGraph.Minimization", "Crucible.Engine.TemporalGraph.Por",
+     "Crucible.Engine.TemporalGraph.ReplayOracle", "Crucible.Engine.TemporalGraph.Symmetry",
+     "Crucible.Engine.Topology",
+     "Crucible.Engine.Trigger.Caches", "Crucible.Engine.Trigger.Deadlines",
+     "Crucible.Engine.Trigger.OfflineBisim", "Crucible.Engine.Trigger.Quantifiers",
+     "Crucible.NodeContract",
      "Crucible.Workload.Env", "Crucible.Workload.Guidance"]
   vectors :=
-    ["devices", "guidance", "node-contract", "order-key", "rng-domain",
-     "scheduler", "time-grid", "trace-profile", "workload"]
+    ["devices", "fault-signal", "guidance", "node-contract", "order-key", "rng-domain",
+     "scheduler", "temporal-graph", "time-grid", "topology", "trace-profile",
+     "triggers", "workload"]
   denied :=
     [.linkGplQemu, .readHostClockInCore, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]

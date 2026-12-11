@@ -53,6 +53,9 @@ impl TemporalGraph {
         let mut discovered_failures = Vec::new();
         let mut discovered_failure_configurations = BTreeSet::new();
         let mut sampling_sequence_offset = 0;
+        if !root.is_genesis() || self.checkpoint_nodes.len() > 1 {
+            self.emit_search_graph_frontier_event(root.id(), None, "none", false);
+        }
         if let Some(campaign) = campaign.as_mut() {
             campaign.admit_candidate(self, root);
         }

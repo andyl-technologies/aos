@@ -25,6 +25,8 @@ pub struct FaultExecutionRuntime<'a> {
     recorded_work_items: Vec<ResolvedReplayWorkItem>,
     retained_effects: BTreeSet<ContentHash>,
     branch_parent: Option<ContentHash>,
+    formal_sink: crate::formal_trace::FormalSinkSlot,
+    mirror_action_seq: u64,
 }
 
 impl<'a> FaultExecutionRuntime<'a> {
@@ -92,6 +94,8 @@ impl<'a> FaultExecutionRuntime<'a> {
             recorded_work_items: Vec::new(),
             retained_effects: BTreeSet::new(),
             branch_parent: None,
+            formal_sink: crate::formal_trace::FormalSinkSlot::none(),
+            mirror_action_seq: 0,
         })
     }
 
@@ -141,7 +145,25 @@ impl<'a> FaultExecutionRuntime<'a> {
             recorded_work_items: checkpoint.recorded_work_items.clone(),
             retained_effects: checkpoint.retained_effects.clone(),
             branch_parent: checkpoint.branch_parent,
+            formal_sink: crate::formal_trace::FormalSinkSlot::none(),
+            mirror_action_seq: 0,
         })
+    }
+
+    /// Attaches an observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// to this fault execution runtime and its inner [`FaultBindingRuntime`].
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn crate::formal_trace::FormalEventSink>) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// attached to this fault execution runtime and its inner [`FaultBindingRuntime`].
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn crate::formal_trace::FormalEventSink>>) {
+        self.binding_runtime
+            .set_formal_sink(sink.as_ref().map(Arc::clone));
+        self.formal_sink.set(sink);
     }
 
     #[expect(
@@ -154,13 +176,16 @@ impl<'a> FaultExecutionRuntime<'a> {
         program: &'a SignalProgram,
         bindings: Vec<FaultBinding>,
         scenario_seed: ContentHash,
-        binding_runtime: FaultBindingRuntime<'a>,
+        mut binding_runtime: FaultBindingRuntime<'a>,
         adapters: TransactionalFaultAdapters,
         replay: Option<ResolvedEffectTrace>,
         recorded_work_items: Vec<ResolvedReplayWorkItem>,
         retained_effects: BTreeSet<ContentHash>,
         branch_parent: Option<ContentHash>,
+        formal_sink: crate::formal_trace::FormalSinkSlot,
+        mirror_action_seq: u64,
     ) -> Self {
+        binding_runtime.set_formal_sink(formal_sink.cloned_sink());
         Self {
             signal_plan,
             resource_limits,
@@ -173,6 +198,8 @@ impl<'a> FaultExecutionRuntime<'a> {
             recorded_work_items,
             retained_effects,
             branch_parent,
+            formal_sink,
+            mirror_action_seq,
         }
     }
 
@@ -215,14 +242,20 @@ impl<'a> FaultExecutionRuntime<'a> {
     where
         B: FaultActionSink,
     {
-        let mut sink = MirroredFaultActionSink::new(&mut self.adapters, backend);
-        Ok(self.binding_runtime.evaluate_boundary_traced(
+        let mut sink = MirroredFaultActionSink::new(&mut self.adapters, backend)
+            .with_action_seq(self.mirror_action_seq);
+        if let Some(formal_sink) = self.formal_sink.cloned_sink() {
+            sink = sink.with_formal_sink(formal_sink);
+        }
+        let result = self.binding_runtime.evaluate_boundary_traced(
             coordinate,
             same_coordinate_sequence,
             &mut sink,
             self.replay.as_mut(),
             &mut self.recorded_work_items,
-        )?)
+        );
+        self.mirror_action_seq = sink.next_action_seq();
+        Ok(result?)
     }
 
     /// Evaluates every binding matching one exact production opportunity.
@@ -261,14 +294,20 @@ impl<'a> FaultExecutionRuntime<'a> {
     where
         B: FaultActionSink,
     {
-        let mut sink = MirroredFaultActionSink::new(&mut self.adapters, backend);
-        Ok(self.binding_runtime.evaluate_opportunity_traced(
+        let mut sink = MirroredFaultActionSink::new(&mut self.adapters, backend)
+            .with_action_seq(self.mirror_action_seq);
+        if let Some(formal_sink) = self.formal_sink.cloned_sink() {
+            sink = sink.with_formal_sink(formal_sink);
+        }
+        let result = self.binding_runtime.evaluate_opportunity_traced(
             opportunity,
             same_coordinate_sequence,
             &mut sink,
             self.replay.as_mut(),
             &mut self.recorded_work_items,
-        )?)
+        );
+        self.mirror_action_seq = sink.next_action_seq();
+        Ok(result?)
     }
 
     fn preview_boundary(

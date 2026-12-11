@@ -223,3 +223,266 @@ fn facts_through_point_preserves_resumed_event_log_base_sequence() {
     assert_eq!(through_first.base_sequence, 5);
     assert_eq!(through_first.event_log_offset().events, 6);
 }
+
+struct PanickingTriggersSink;
+
+impl crate::formal_trace::FormalEventSink for PanickingTriggersSink {
+    fn channel_mask(&self) -> crate::formal_trace::TraceChannelMask {
+        crate::formal_trace::TraceChannel::TRIGGERS.mask()
+    }
+
+    fn record(&self, _event: crate::formal_trace::FormalTraceEvent) {
+        panic!("observer panic must never perturb trigger or assertion evaluation");
+    }
+}
+
+#[test]
+fn trigger_assertion_and_eventually_obligation_formal_trace_is_zero_perturbation() {
+    use std::sync::Arc;
+
+    use crate::formal_trace::{
+        FormalEventSink, FormalTraceEvent, NoopFormalEventSink, TraceChannel, VecFormalEventSink,
+    };
+
+    let world = World::from_nodes(vec![WorldNode {
+        id: NodeId {
+            name: String::from("vm-a"),
+        },
+        arch: VmArchitecture::X86_64,
+        memory_mib: NodeTemplate::DEFAULT_MEMORY_MIB,
+        cmdline: String::new(),
+        ready_point: ReadyPoint::FixedIcount {
+            icount: Icount { retired: 1 },
+        },
+        white_box: WhiteBoxPolicy::Disabled,
+        smp_vcpus: NodeTemplate::DEFAULT_SMP_VCPUS,
+        kernel: None,
+        root_image: None,
+        initrd: None,
+    }])
+    .unwrap_or_else(|error| panic!("world should build: {error}"));
+
+    let properties = Properties::from_assertions_for_world(
+        &world,
+        vec![
+            AssertionDef {
+                id: AssertionId::from_name("always-ok"),
+                message: String::from("safety invariant must hold"),
+                property: Property::Always {
+                    predicate: Predicate::named("safe"),
+                },
+            },
+            AssertionDef {
+                id: AssertionId::from_name("ev-satisfied"),
+                message: String::from("liveness obligation discharged before deadline"),
+                property: Property::Eventually {
+                    trigger: Predicate::named("req_a"),
+                    property: Predicate::named("ack_a"),
+                    deadline: VirtualTime { ticks: 50 },
+                },
+            },
+            AssertionDef {
+                id: AssertionId::from_name("ev-expired"),
+                message: String::from("liveness obligation misses deadline"),
+                property: Property::Eventually {
+                    trigger: Predicate::named("req_b"),
+                    property: Predicate::named("ack_b"),
+                    deadline: VirtualTime { ticks: 30 },
+                },
+            },
+        ],
+    )
+    .unwrap_or_else(|error| panic!("properties should validate: {error}"));
+
+    let event_graph = EventGraph::new(vec![Event::once(
+        EventId::from_name("boot-hook"),
+        None,
+        Action::Pass,
+    )])
+    .unwrap_or_else(|error| panic!("event graph should validate: {error}"));
+
+    let prefix_at = |sequence: u64, ticks: u64| {
+        ConditionEventLogPrefix::from_evaluation_boundary(
+            sequence,
+            VirtualTime { ticks },
+            crate::SchedulerEvaluationBoundaryKind::Quantum,
+        )
+        .unwrap_or_else(|error| panic!("boundary prefix should build: {error}"))
+    };
+
+    let run_with_sink = |formal_sink: Arc<dyn FormalEventSink>| {
+        let mut evaluator =
+            HostAssertionEvaluator::new(&properties).with_formal_sink(Arc::clone(&formal_sink));
+        let mut graph_state = EventGraphState::new().with_formal_sink(formal_sink);
+
+        // Genesis trigger fire via EventGraphState.
+        let genesis_prefix = ConditionEventLogPrefix::genesis();
+        let mut genesis_pass =
+            ConditionEvaluationPass::from_log_prefix(genesis_prefix, |_leaf: ConditionLeaf<'_>| {
+                false
+            });
+        let firings = genesis_pass.evaluate_event_graph(&event_graph, &mut graph_state);
+
+        // t=10: safe=true, req_a=true (arms ev-satisfied deadline=60), req_b=true (arms ev-expired deadline=40).
+        let p10 = prefix_at(1, 10);
+        let t10 = SearchScheduleNamedPredicateTruths::new()
+            .with_truth(
+                SearchScheduleNamedPredicateKey::new(String::from("safe"), Vec::new()),
+                true,
+            )
+            .with_truth(
+                SearchScheduleNamedPredicateKey::new(String::from("req_a"), Vec::new()),
+                true,
+            )
+            .with_truth(
+                SearchScheduleNamedPredicateKey::new(String::from("req_b"), Vec::new()),
+                true,
+            );
+        let mut o10 = SearchScheduleNamedPredicateHostOracle::new(&t10);
+        let out10 = evaluator.observe_prefix(&p10, &mut o10);
+
+        // t=25: safe=true, ack_a=true (satisfies ev-satisfied before deadline 60).
+        let p25 = prefix_at(2, 25);
+        let t25 = SearchScheduleNamedPredicateTruths::new()
+            .with_truth(
+                SearchScheduleNamedPredicateKey::new(String::from("safe"), Vec::new()),
+                true,
+            )
+            .with_truth(
+                SearchScheduleNamedPredicateKey::new(String::from("ack_a"), Vec::new()),
+                true,
+            );
+        let mut o25 = SearchScheduleNamedPredicateHostOracle::new(&t25);
+        let out25 = evaluator.observe_prefix(&p25, &mut o25);
+
+        // t=50: safe=false (violates always-ok), ev-expired crosses deadline=40 and expires.
+        let p50 = prefix_at(3, 50);
+        let t50 = SearchScheduleNamedPredicateTruths::new();
+        let mut o50 = SearchScheduleNamedPredicateHostOracle::new(&t50);
+        let out50 = evaluator.observe_prefix(&p50, &mut o50);
+
+        let report = evaluator.finalize_prefix(&p50, &mut o50);
+        let checkpoint_bytes = evaluator
+            .checkpoint()
+            .canonical_bytes()
+            .unwrap_or_else(|error| panic!("assertion checkpoint bytes: {error}"));
+        let graph_bytes = graph_state.to_compact_binary();
+
+        (
+            firings,
+            graph_state,
+            graph_bytes,
+            out10,
+            out25,
+            out50,
+            report,
+            checkpoint_bytes,
+        )
+    };
+
+    let sink = Arc::new(VecFormalEventSink::new(TraceChannel::TRIGGERS.mask()));
+    let base = run_with_sink(Arc::new(NoopFormalEventSink));
+    let obs = run_with_sink(Arc::clone(&sink) as Arc<dyn FormalEventSink>);
+    let panicking = run_with_sink(Arc::new(PanickingTriggersSink));
+
+    assert_eq!(base, obs);
+    assert_eq!(base, panicking);
+
+    let events = sink.snapshot();
+    // EventGraphState trigger fire emitted at genesis.
+    assert!(
+        events.contains(&FormalTraceEvent::TriggerAssertionTransition {
+            assertion_id: String::from("boot-hook"),
+            quantifier: String::from("trigger_once"),
+            from_state: String::from("declared"),
+            to_state: String::from("satisfied"),
+            evaluation_boundary: 0,
+        })
+    );
+    // Always assertion: declared -> passing at t=10, then passing -> violated at t=50.
+    assert!(
+        events.contains(&FormalTraceEvent::TriggerAssertionTransition {
+            assertion_id: String::from("always-ok"),
+            quantifier: String::from("always"),
+            from_state: String::from("declared"),
+            to_state: String::from("passing"),
+            evaluation_boundary: 10,
+        })
+    );
+    assert!(
+        events.contains(&FormalTraceEvent::TriggerAssertionTransition {
+            assertion_id: String::from("always-ok"),
+            quantifier: String::from("always"),
+            from_state: String::from("passing"),
+            to_state: String::from("violated"),
+            evaluation_boundary: 50,
+        })
+    );
+    // Eventually satisfied: armed at t=10 (deadline=60), satisfied at t=25.
+    assert!(
+        events.contains(&FormalTraceEvent::EventuallyObligationTransition {
+            obligation_id: String::from("ev-satisfied@10"),
+            action: String::from("armed"),
+            deadline_ticks: 60,
+            current_ticks: 10,
+        })
+    );
+    assert!(
+        events.contains(&FormalTraceEvent::EventuallyObligationTransition {
+            obligation_id: String::from("ev-satisfied@10"),
+            action: String::from("satisfied"),
+            deadline_ticks: 60,
+            current_ticks: 25,
+        })
+    );
+    assert!(
+        events.contains(&FormalTraceEvent::TriggerAssertionTransition {
+            assertion_id: String::from("ev-satisfied"),
+            quantifier: String::from("eventually"),
+            from_state: String::from("failing"),
+            to_state: String::from("satisfied"),
+            evaluation_boundary: 25,
+        })
+    );
+    // Eventually expired: armed at t=10 (deadline=40), expired at deadline=40.
+    assert!(
+        events.contains(&FormalTraceEvent::EventuallyObligationTransition {
+            obligation_id: String::from("ev-expired@10"),
+            action: String::from("armed"),
+            deadline_ticks: 40,
+            current_ticks: 10,
+        })
+    );
+    assert!(
+        events.contains(&FormalTraceEvent::EventuallyObligationTransition {
+            obligation_id: String::from("ev-expired@10"),
+            action: String::from("expired"),
+            deadline_ticks: 40,
+            current_ticks: 40,
+        })
+    );
+    assert!(
+        events.contains(&FormalTraceEvent::TriggerAssertionTransition {
+            assertion_id: String::from("ev-expired"),
+            quantifier: String::from("eventually"),
+            from_state: String::from("failing"),
+            to_state: String::from("violated"),
+            evaluation_boundary: 40,
+        })
+    );
+
+    let ndjson = sink
+        .to_ndjson()
+        .unwrap_or_else(|error| panic!("triggers formal trace should encode as ndjson: {error}"));
+    for line in ndjson.lines() {
+        let value: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|error| panic!("ndjson line should parse as json: {error}"));
+        assert!(matches!(
+            value["kind"].as_str(),
+            Some("trigger_assertion_transition" | "eventually_obligation_transition")
+        ));
+        let decoded: FormalTraceEvent = serde_json::from_str(line)
+            .unwrap_or_else(|error| panic!("ndjson line should deserialize: {error}"));
+        assert_eq!(decoded.channel(), TraceChannel::TRIGGERS);
+    }
+}

@@ -33,6 +33,8 @@ pub struct OwnedFaultExecutionRuntime {
     cached_checkpoint: OnceLock<FaultRuntimeCheckpoint>,
     recorded_effect_count: u64,
     external_effect_count: u64,
+    formal_sink: crate::formal_trace::FormalSinkSlot,
+    mirror_action_seq: u64,
 }
 
 #[derive(Clone)]
@@ -71,6 +73,8 @@ impl Clone for OwnedFaultExecutionRuntime {
             cached_checkpoint: OnceLock::new(),
             recorded_effect_count: self.recorded_effect_count,
             external_effect_count: self.external_effect_count,
+            formal_sink: self.formal_sink.clone(),
+            mirror_action_seq: self.mirror_action_seq,
         }
     }
 }
@@ -166,6 +170,8 @@ impl OwnedFaultExecutionRuntime {
             cached_checkpoint,
             recorded_effect_count: 0,
             external_effect_count: 0,
+            formal_sink: crate::formal_trace::FormalSinkSlot::none(),
+            mirror_action_seq: 0,
         })
     }
 
@@ -230,7 +236,23 @@ impl OwnedFaultExecutionRuntime {
             cached_checkpoint,
             recorded_effect_count,
             external_effect_count: 0,
+            formal_sink: crate::formal_trace::FormalSinkSlot::none(),
+            mirror_action_seq: 0,
         })
+    }
+
+    /// Attaches an observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// to this owned fault execution runtime.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn crate::formal_trace::FormalEventSink>) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// attached to this owned fault execution runtime.
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn crate::formal_trace::FormalEventSink>>) {
+        self.formal_sink.set(sink);
     }
 
     /// Evaluates and commits every due boundary binding through a live backend.
@@ -615,6 +637,8 @@ impl OwnedFaultExecutionRuntime {
             recorded_work_items,
             BTreeSet::new(),
             self.state.branch_parent,
+            self.formal_sink.clone(),
+            self.mirror_action_seq,
         );
 
         let evaluation_result = match opportunity {
@@ -629,6 +653,7 @@ impl OwnedFaultExecutionRuntime {
                 backend,
             ),
         };
+        self.mirror_action_seq = runtime.mirror_action_seq;
 
         // Return moved collections immediately before branching so every Ok and
         // Err path retains ownership of the history and replay trace.
@@ -801,6 +826,8 @@ impl OwnedFaultExecutionRuntime {
             Vec::new(),
             BTreeSet::new(),
             self.state.branch_parent,
+            crate::formal_trace::FormalSinkSlot::none(),
+            0,
         );
 
         let preview_result = match opportunity {
@@ -972,6 +999,8 @@ impl OwnedFaultExecutionRuntime {
             Vec::new(),
             BTreeSet::new(),
             self.state.branch_parent,
+            crate::formal_trace::FormalSinkSlot::none(),
+            0,
         ))
     }
 
