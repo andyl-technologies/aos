@@ -1708,7 +1708,7 @@ mod tests {
         };
 
         // Initialize STORE record.
-        let store_rec = StoreRecord { uuid: [0x77; 16] };
+        let store_rec = StoreRecord::new([0x77; 16]);
         let Ok(store_bytes) = store_rec.encode() else {
             panic!("encode store");
         };
@@ -1878,7 +1878,7 @@ mod tests {
             panic!("open store");
         };
 
-        let store_rec = StoreRecord { uuid: [0x88; 16] };
+        let store_rec = StoreRecord::new([0x88; 16]);
         let Ok(store_bytes) = store_rec.encode() else {
             panic!("encode store");
         };
@@ -2090,7 +2090,7 @@ mod tests {
         let Ok(store) = TypedStore::open(bucket.clone(), nonces.as_ref()).await else {
             panic!("open store");
         };
-        let store_rec = StoreRecord { uuid: [0x99; 16] };
+        let store_rec = StoreRecord::new([0x99; 16]);
         let Ok(store_bytes) = store_rec.encode() else {
             panic!("encode store");
         };
@@ -2226,7 +2226,7 @@ mod tests {
     async fn active_lease_fencing_fails_closed_at_boottime_deadline() {
         let clock = ManualClock::new(500, 1_000);
         let active = ActiveLease {
-            store_record: StoreRecord { uuid: [0x11; 16] },
+            store_record: StoreRecord::new([0x11; 16]),
             lease: Lease {
                 store: [0x11; 16],
                 holder: "gc".to_owned(),
@@ -2255,7 +2255,7 @@ mod tests {
         let Ok(store) = TypedStore::open(bucket.clone(), nonces.as_ref()).await else {
             panic!("open store");
         };
-        let Ok(store_bytes) = (StoreRecord { uuid: [0xA1; 16] }).encode() else {
+        let Ok(store_bytes) = StoreRecord::new([0xA1; 16]).encode() else {
             panic!("encode store");
         };
         let _ = store
@@ -2460,7 +2460,7 @@ mod tests {
             panic!("open store 2");
         };
 
-        let Ok(store_bytes) = (StoreRecord { uuid: [0xB1; 16] }).encode() else {
+        let Ok(store_bytes) = StoreRecord::new([0xB1; 16]).encode() else {
             panic!("encode store");
         };
         let _ = store1
@@ -2500,7 +2500,7 @@ mod tests {
         // Simulate bucket restore replacing `STORE` UUID before c1 renews:
         // renewal MUST fail with `LeaseLost` (`restore_refuses_old`).
         let _ = bucket.delete("STORE").await;
-        let Ok(new_store_bytes) = (StoreRecord { uuid: [0xB2; 16] }).encode() else {
+        let Ok(new_store_bytes) = StoreRecord::new([0xB2; 16]).encode() else {
             panic!("encode new store");
         };
         let _ = bucket.create("STORE", Bytes::from(new_store_bytes)).await;
@@ -2522,7 +2522,7 @@ mod tests {
         let Ok(store) = TypedStore::open(bucket.clone(), nonces.as_ref()).await else {
             panic!("open store");
         };
-        let Ok(store_bytes) = (StoreRecord { uuid: [0xC1; 16] }).encode() else {
+        let Ok(store_bytes) = StoreRecord::new([0xC1; 16]).encode() else {
             panic!("encode store");
         };
         let _ = store
@@ -2683,7 +2683,7 @@ mod tests {
         let Ok(store) = TypedStore::open(bucket.clone(), nonces.as_ref()).await else {
             panic!("open store");
         };
-        let Ok(store_bytes) = (StoreRecord { uuid: [0xD1; 16] }).encode() else {
+        let Ok(store_bytes) = StoreRecord::new([0xD1; 16]).encode() else {
             panic!("encode store");
         };
         let _ = store

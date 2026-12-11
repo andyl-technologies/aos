@@ -31,6 +31,7 @@ CONFORMANCE_DEPS = [
     "//crates/terrane/terrane-format:terrane_format",
     "//crates/terrane/terrane-fuse:terrane_fuse",
     "//crates/terrane/terrane-gc:terrane_gc",
+    "//crates/terrane/terrane-host-ipc:terrane_host_ipc",
     "//crates/terrane/terrane-host-model:terrane_host_model",
     "//crates/terrane/terrane-index:terrane_index",
     "//crates/terrane/terrane-jobs:terrane_jobs",

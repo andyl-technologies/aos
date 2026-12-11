@@ -766,7 +766,7 @@ mod tests {
         let nonce = [0xAB; NONCE_BYTES];
 
         let mut bucket = MemoryBucket::default();
-        let Ok(store_bytes) = (StoreRecord { uuid: [0x55; 16] }).encode() else {
+        let Ok(store_bytes) = StoreRecord::new([0x55; 16]).encode() else {
             panic!("store record");
         };
         bucket
@@ -1448,7 +1448,7 @@ mod tests {
 
         // Populate a multi-domain R2-like bucket: STORE + public + private/alpha + private/beta.
         let mut bucket = R2MockBucket::default();
-        let Ok(store_bytes) = (StoreRecord { uuid: [0x77; 16] }).encode() else {
+        let Ok(store_bytes) = StoreRecord::new([0x77; 16]).encode() else {
             panic!("store record");
         };
         bucket

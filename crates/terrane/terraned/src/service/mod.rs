@@ -555,7 +555,12 @@ impl TerranedService {
                         shelf.tombstones.push((id, tomb, res.modified));
                     }
                 }
-                StoreKey::Store | StoreKey::Probe(_) | StoreKey::Lease => {}
+                StoreKey::Store
+                | StoreKey::Probe(_)
+                | StoreKey::Lease
+                | StoreKey::WalTombstone { .. }
+                | StoreKey::MetaTombstone { .. }
+                | StoreKey::WalQuarantine { .. } => {}
             }
         }
 

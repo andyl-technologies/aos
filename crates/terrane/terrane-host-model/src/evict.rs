@@ -332,24 +332,27 @@ where
     P: Fn(&K) -> bool,
     C: Fn(&K) -> bool,
 {
+    let covered_budget = limit / 2;
     let (prob_victims, prob_rest, prob_examined) =
-        covered_first(&pinned, &covered, limit, &queues.probation, need);
+        covered_first(&pinned, &covered, covered_budget, &queues.probation, need);
     let need_after_prob = need.saturating_sub(items_bytes(&prob_victims));
-    let rem_after_prob = limit.saturating_sub(prob_examined);
+    let rem_covered = covered_budget.saturating_sub(prob_examined);
 
     let (main_victims, main_rest, main_examined) = covered_first(
         &pinned,
         &covered,
-        rem_after_prob,
+        rem_covered,
         &queues.main,
         need_after_prob,
     );
     let need_after_main = need_after_prob.saturating_sub(items_bytes(&main_victims));
-    let rem_after_main = rem_after_prob.saturating_sub(main_examined);
+    let rem_total = limit
+        .saturating_sub(prob_examined)
+        .saturating_sub(main_examined);
 
     let ordinary = plan(
         pinned,
-        rem_after_main,
+        rem_total,
         Queues {
             capacity: queues.capacity,
             probation: prob_rest,

@@ -31,8 +31,6 @@ pub const TIMEOUT_UNLIMITED_SECS: u64 = 1u64 << 32;
 pub enum Timeout {
     /// Cache for the lifetime of the mount (`2^32` seconds on the wire).
     Unlimited,
-    /// Do not cache (`0` seconds on the wire).
-    Zero,
 }
 
 impl Timeout {
@@ -41,7 +39,6 @@ impl Timeout {
     pub const fn seconds(self) -> u64 {
         match self {
             Self::Unlimited => TIMEOUT_UNLIMITED_SECS,
-            Self::Zero => 0,
         }
     }
 
@@ -50,7 +47,6 @@ impl Timeout {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Unlimited => "unlimited",
-            Self::Zero => "zero",
         }
     }
 }
@@ -77,6 +73,39 @@ pub struct FuseConfig {
     pub lease: u64,
     /// Whether non-empty file opens attach a passthrough backing file.
     pub passthrough: bool,
+    /// Owner UID presented when `for_writable_lower` is `true`; ignored when `false`.
+    pub uid: u32,
+    /// Owner GID presented when `for_writable_lower` is `true`; ignored when `false`.
+    pub gid: u32,
+    /// Whether this FUSE mount serves as the read-only lower layer beneath a
+    /// writable overlayfs mount (`Terrane.Fuse.Config.forWritableLower`).
+    ///
+    /// When `false`, attributes are standalone read-only `Mount.attr`
+    /// (`uid = 0, gid = 0, 0444/0555`). When `true`, attributes carry
+    /// `(uid, gid)` and owner-write bits (`0o200`) on regular files and
+    /// directories.
+    pub for_writable_lower: bool,
+}
+
+/// Transforms index-read read-only attributes into the attributes presented by
+/// `terrane-fuse` under `config` (`Terrane.Fuse.applyConfigAttr`).
+#[must_use]
+pub fn apply_config_attr(config: &FuseConfig, mut attr: MountAttr) -> MountAttr {
+    if !config.for_writable_lower {
+        return attr;
+    }
+    match attr.kind {
+        FileKind::Regular | FileKind::Directory => {
+            attr.mode |= 0o200;
+            attr.uid = config.uid;
+            attr.gid = config.gid;
+        }
+        FileKind::Symlink => {
+            attr.uid = config.uid;
+            attr.gid = config.gid;
+        }
+    }
+    attr
 }
 
 /// Host sealed-file environment queried by [`step`] (`Terrane.Fuse.Env`).
@@ -643,6 +672,10 @@ fn attr_at(index: &IndexView<'_>, path: &[Vec<u8>]) -> Option<MountAttr> {
     index.attr_of(entry)
 }
 
+fn attr_at_for(config: &FuseConfig, index: &IndexView<'_>, path: &[Vec<u8>]) -> Option<MountAttr> {
+    attr_at(index, path).map(|attr| apply_config_attr(config, attr))
+}
+
 fn is_dir_at(index: &IndexView<'_>, path: &[Vec<u8>]) -> bool {
     attr_at(index, path).is_some_and(|attr| attr.kind == FileKind::Directory)
 }
@@ -663,7 +696,37 @@ fn sealed_at(index: &IndexView<'_>, path: &[Vec<u8>]) -> Option<Digest> {
 }
 
 /// Executes one pure FUSE state transition matching `Terrane.Fuse.step`.
+///
+/// Once `FUSE_DESTROY` has drained the connection (`state.is_destroyed()`),
+/// every request other than [`Request::Forget`] and [`Request::Destroy`] is
+/// rejected with [`Errno::Io`] without mutating state or calling
+/// [`FuseEnv::obtain`].
 pub fn step(
+    index: &IndexView<'_>,
+    config: &FuseConfig,
+    env: &mut dyn FuseEnv,
+    state: &mut FuseState,
+    request: Request,
+) -> Reply {
+    match request {
+        Request::Forget { ino, count } => {
+            state.forget(ino, count);
+            Reply::Silent
+        }
+        Request::Destroy => {
+            state.destroy();
+            Reply::Ok
+        }
+        other => {
+            if state.is_destroyed() {
+                return Reply::Error(Errno::Io);
+            }
+            step_live(index, config, env, state, other)
+        }
+    }
+}
+
+fn step_live(
     index: &IndexView<'_>,
     config: &FuseConfig,
     env: &mut dyn FuseEnv,
@@ -680,7 +743,7 @@ pub fn step(
             }
             let mut child_path = parent_path;
             child_path.push(name);
-            let Some(attr) = attr_at(index, &child_path) else {
+            let Some(attr) = attr_at_for(config, index, &child_path) else {
                 return Reply::Error(Errno::Absent);
             };
             let ino = state.enter(&child_path);
@@ -691,16 +754,11 @@ pub fn step(
             }
         }
 
-        Request::Forget { ino, count } => {
-            state.forget(ino, count);
-            Reply::Silent
-        }
-
         Request::Getattr { ino } => {
             let Some(path) = state.path(ino) else {
                 return Reply::Error(Errno::Stale);
             };
-            let Some(attr) = attr_at(index, &path) else {
+            let Some(attr) = attr_at_for(config, index, &path) else {
                 return Reply::Error(Errno::Io);
             };
             Reply::Attr {
@@ -795,7 +853,7 @@ pub fn step(
                 let next = offset.saturating_add(idx as u64).saturating_add(1);
                 let mut child_path = path.clone();
                 child_path.push(name.clone());
-                if let Some(attr) = attr_at(index, &child_path) {
+                if let Some(attr) = attr_at_for(config, index, &child_path) {
                     let child_ino = state.enter(&child_path);
                     entries.push((
                         Dirent {
@@ -849,11 +907,22 @@ pub fn step(
                             handle,
                             backing: None,
                         }
-                    } else {
-                        let Some(descriptor) = env.obtain(config.lease, &sealed_id) else {
-                            return Reply::Error(Errno::Io);
-                        };
-                        if config.passthrough && !state.has_cached_opens(ino) {
+                    } else if config.passthrough && !state.has_cached_opens(ino) {
+                        if let Some(existing) = state.backing(ino) {
+                            let backing_id = state.acquire_backing(ino, existing.descriptor);
+                            let handle = state.allocate(Handle::File {
+                                ino,
+                                descriptor: existing.descriptor,
+                                passthrough: true,
+                            });
+                            Reply::Opened {
+                                handle,
+                                backing: Some(backing_id),
+                            }
+                        } else {
+                            let Some(descriptor) = env.obtain(config.lease, &sealed_id) else {
+                                return Reply::Error(Errno::Io);
+                            };
                             let backing_id = state.acquire_backing(ino, descriptor);
                             let handle = state.allocate(Handle::File {
                                 ino,
@@ -864,16 +933,19 @@ pub fn step(
                                 handle,
                                 backing: Some(backing_id),
                             }
-                        } else {
-                            let handle = state.allocate(Handle::File {
-                                ino,
-                                descriptor,
-                                passthrough: false,
-                            });
-                            Reply::Opened {
-                                handle,
-                                backing: None,
-                            }
+                        }
+                    } else {
+                        let Some(descriptor) = env.obtain(config.lease, &sealed_id) else {
+                            return Reply::Error(Errno::Io);
+                        };
+                        let handle = state.allocate(Handle::File {
+                            ino,
+                            descriptor,
+                            passthrough: false,
+                        });
+                        Reply::Opened {
+                            handle,
+                            backing: None,
                         }
                     }
                 }
@@ -934,13 +1006,9 @@ pub fn step(
             name_max: 255,
         }),
 
-        Request::Destroy => {
-            state.destroy();
-            Reply::Ok
-        }
-
         Request::Write { .. } => Reply::Error(Errno::ReadOnly),
         Request::Other => Reply::Error(Errno::NotImplemented),
+        Request::Forget { .. } | Request::Destroy => Reply::Error(Errno::Io),
     }
 }
 
@@ -1006,6 +1074,9 @@ mod tests {
             mode: ReaderMode::Following,
             lease: 1,
             passthrough: true,
+            uid: 0,
+            gid: 0,
+            for_writable_lower: false,
         };
         let mut files = BTreeMap::new();
         files.insert(hello_id, (100, b"hello".to_vec()));
@@ -1117,6 +1188,7 @@ mod tests {
         };
         assert_eq!(b1, Some(1));
         assert_eq!(b2, Some(1));
+        assert_eq!(env.obtain_calls, 1);
         assert_eq!(state.backing(hello_ino).map(|b| b.opens), Some(2));
 
         // Release first handle -> backing kept with opens=1
@@ -1160,6 +1232,49 @@ mod tests {
         assert!(state.open_handles().is_empty());
         assert!(state.active_backings().is_empty());
         assert_eq!(state.cached_open_count(hello_ino), 0);
+
+        // Post-destroy requests other than Forget/Destroy fail with EIO.
+        assert_eq!(
+            step(
+                &view,
+                &cfg,
+                &mut env,
+                &mut state,
+                Request::Getattr { ino: 1 }
+            ),
+            Reply::Error(Errno::Io)
+        );
+        assert_eq!(
+            step(
+                &view,
+                &cfg,
+                &mut env,
+                &mut state,
+                Request::OpenFile {
+                    ino: hello_ino,
+                    writing: false,
+                }
+            ),
+            Reply::Error(Errno::Io)
+        );
+        assert_eq!(env.obtain_calls, 1);
+        assert_eq!(
+            step(
+                &view,
+                &cfg,
+                &mut env,
+                &mut state,
+                Request::Forget {
+                    ino: hello_ino,
+                    count: 1,
+                }
+            ),
+            Reply::Silent
+        );
+        assert_eq!(
+            step(&view, &cfg, &mut env, &mut state, Request::Destroy),
+            Reply::Ok
+        );
         Ok(())
     }
 

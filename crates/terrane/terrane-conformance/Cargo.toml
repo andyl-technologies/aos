@@ -19,6 +19,7 @@ terrane-core.workspace = true
 terrane-format.workspace = true
 terrane-fuse.workspace = true
 terrane-gc.workspace = true
+terrane-host-ipc.workspace = true
 terrane-host-model.workspace = true
 terrane-index.workspace = true
 terrane-jobs.workspace = true

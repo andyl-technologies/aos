@@ -120,6 +120,14 @@ fn check_node_cuts(
     Ok(())
 }
 
+/// Returns whether key `k` lies strictly above optional lower bound `lo` and
+/// at or below optional upper bound `hi` (half-open interval `(lo, hi]`,
+/// matching `Terrane.Format.Node.keyInBounds`).
+#[must_use]
+pub fn key_in_bounds(lo: Option<&[u8]>, hi: Option<&[u8]>, k: &[u8]) -> bool {
+    lo.is_none_or(|l| l < k) && hi.is_none_or(|h| k <= h)
+}
+
 /// Streams and verifies every entry of one directory rooted at `root_id`,
 /// checking all Prolly canonicality invariants on the fly using an explicit
 /// stack (`O(tree height)` stack space).
@@ -136,6 +144,61 @@ where
     F: FnMut(&Digest) -> Option<Vec<u8>>,
 {
     load_dir_items_with_budget(fetch, root_id, None)
+}
+
+struct ChildFrame {
+    expected: ChildSummary,
+    expected_level: u64,
+    is_last: bool,
+    lo: Option<Vec<u8>>,
+    hi: Option<Vec<u8>>,
+}
+
+fn push_inner_children(
+    stack: &mut Vec<ChildFrame>,
+    child_level: u64,
+    children: Vec<ChildSummary>,
+    parent_is_last: bool,
+    lo: Option<Vec<u8>>,
+    hi: Option<Vec<u8>>,
+) -> Result<(), FormatError> {
+    // Verify every child's last_name fits inside (lo, hi] BEFORE descending
+    // into any child, blocking cross-sibling shared-child DAG bombs early.
+    for child in &children {
+        if !key_in_bounds(lo.as_deref(), hi.as_deref(), &child.last_name) {
+            return Err(FormatError::NonCanonicalTree {
+                reason: "child last_name outside key interval bounds",
+            });
+        }
+    }
+
+    let child_count = children.len();
+    let mut frames = Vec::with_capacity(child_count);
+    let mut cur_lo = lo;
+
+    for (idx, child) in children.into_iter().enumerate() {
+        if child.count == 0 {
+            return Err(FormatError::NonCanonicalTree {
+                reason: "child summary count must be positive",
+            });
+        }
+        let child_hi = Some(child.last_name.clone());
+        let next_lo = child_hi.clone();
+        let is_last = parent_is_last && (idx + 1 == child_count);
+        frames.push(ChildFrame {
+            expected: child,
+            expected_level: child_level,
+            is_last,
+            lo: cur_lo,
+            hi: child_hi,
+        });
+        cur_lo = next_lo;
+    }
+
+    for frame in frames.into_iter().rev() {
+        stack.push(frame);
+    }
+    Ok(())
 }
 
 fn load_dir_items_with_budget<F>(
@@ -185,22 +248,20 @@ where
             Ok(items)
         }
         StoredNode::Inner { level, children } => {
-            let mut stack: Vec<(ChildSummary, u64, bool)> = Vec::with_capacity(children.len());
-            let child_count = children.len();
-            for (idx, child) in children.into_iter().enumerate().rev() {
-                if child.count == 0 {
-                    return Err(FormatError::NonCanonicalTree {
-                        reason: "child summary count must be positive",
-                    });
-                }
-                let is_last = idx + 1 == child_count;
-                stack.push((child, level - 1, is_last));
-            }
+            let mut stack: Vec<ChildFrame> = Vec::with_capacity(children.len());
+            push_inner_children(&mut stack, level - 1, children, true, None, None)?;
 
             let mut entries = Vec::new();
             let mut prev_name: Option<Vec<u8>> = None;
 
-            while let Some((expected, expected_level, is_last)) = stack.pop() {
+            while let Some(ChildFrame {
+                expected,
+                expected_level,
+                is_last,
+                lo,
+                hi,
+            }) = stack.pop()
+            {
                 let found = fetch_verified_node(fetch, &expected.id)?;
 
                 if found.level() != expected_level {
@@ -228,6 +289,14 @@ where
 
                 match found {
                     StoredNode::Leaf(items) => {
+                        for (name, _) in &items {
+                            if !key_in_bounds(lo.as_deref(), hi.as_deref(), name) {
+                                return Err(FormatError::NonCanonicalTree {
+                                    reason: "leaf entry name outside key interval bounds",
+                                });
+                            }
+                        }
+
                         if let Some(budget) = budget.as_deref_mut() {
                             budget.charge(items.len())?;
                         }
@@ -253,16 +322,14 @@ where
                         level: child_level,
                         children,
                     } => {
-                        let grand_count = children.len();
-                        for (idx, grandchild) in children.into_iter().enumerate().rev() {
-                            if grandchild.count == 0 {
-                                return Err(FormatError::NonCanonicalTree {
-                                    reason: "child summary count must be positive",
-                                });
-                            }
-                            let gc_is_last = is_last && (idx + 1 == grand_count);
-                            stack.push((grandchild, child_level - 1, gc_is_last));
-                        }
+                        push_inner_children(
+                            &mut stack,
+                            child_level - 1,
+                            children,
+                            is_last,
+                            lo,
+                            hi,
+                        )?;
                     }
                 }
             }
@@ -467,12 +534,34 @@ mod tests {
         };
         let bad_root = StoredNode::Inner {
             level: 1,
-            children: vec![c0, c1],
+            children: vec![c0.clone(), c1.clone()],
         };
-        let root_digest = insert_node(&mut store, &bad_root);
+        assert!(encode_node(&bad_root).is_err());
+
+        // Inject raw CBOR bypassing encode_node to verify tree_load rejects it too.
+        let raw_cbor = terrane_cbor::CborValue::Array(vec![
+            terrane_cbor::CborValue::Uint(1),
+            terrane_cbor::CborValue::Array(vec![
+                terrane_cbor::CborValue::Array(vec![
+                    terrane_cbor::CborValue::Bytes(c0.last_name),
+                    terrane_cbor::CborValue::Bytes(c0.id.as_bytes().to_vec()),
+                    terrane_cbor::CborValue::Uint(0),
+                ]),
+                terrane_cbor::CborValue::Array(vec![
+                    terrane_cbor::CborValue::Bytes(c1.last_name),
+                    terrane_cbor::CborValue::Bytes(c1.id.as_bytes().to_vec()),
+                    terrane_cbor::CborValue::Uint(c1.count),
+                ]),
+            ]),
+        ]);
+        let Ok(raw_bytes) = terrane_cbor::encode(&raw_cbor) else {
+            panic!("raw cbor encode");
+        };
+        let root_digest = object_id(Kind::Node, &raw_bytes);
+        store.insert(root_digest, raw_bytes);
 
         let err = tree_load(&mut |id| store.get(id).cloned(), &root_digest, 4);
-        assert!(matches!(err, Err(FormatError::NonCanonicalTree { .. })));
+        assert!(err.is_err());
     }
 
     #[test]

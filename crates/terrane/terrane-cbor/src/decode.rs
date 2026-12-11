@@ -7,8 +7,16 @@
 use crate::error::CborError;
 use crate::value::CborValue;
 
+/// Maximum CBOR nesting depth accepted by [`decode`], matching
+/// `Terrane.Cbor.maxCborDepth`.
+///
+/// Scalars (`Uint`, `Bytes`, `Text`) and empty containers (`Array([])`,
+/// `Map([])`) have depth `1`; each enclosing non-empty `Array` or `Map` adds
+/// `1`.
+pub const MAX_CBOR_DEPTH: usize = 32;
+
 /// Default maximum container nesting depth accepted by [`decode`].
-pub const DEFAULT_MAX_DEPTH: usize = 64;
+pub const DEFAULT_MAX_DEPTH: usize = MAX_CBOR_DEPTH;
 
 /// Maximum initial element capacity pre-allocated for a single container.
 ///
@@ -124,20 +132,29 @@ pub fn decode(input: &[u8]) -> Result<CborValue, CborError> {
     decode_with_max_depth(input, DEFAULT_MAX_DEPTH)
 }
 
-/// Decodes one canonical CBOR value with an explicit maximum container nesting depth.
+/// Decodes one canonical CBOR value with an explicit maximum nesting depth.
 ///
-/// A `max_depth` of `0` allows only scalar items (`Uint`, `Bytes`, `Text`).
-/// Each enclosing `Array` or `Map` consumes one level of depth.
+/// Depth follows `Terrane.Cbor.Value.depth`: scalars (`Uint`, `Bytes`, `Text`)
+/// and empty containers have depth `1`, and each enclosing non-empty `Array` or
+/// `Map` adds `1`. A `max_depth` of `0` rejects all inputs.
 ///
 /// # Errors
 ///
-/// Returns a [`CborError`] on any canonicality violation, truncation, trailing
-/// byte, or nesting deeper than `max_depth`.
+/// Returns a [`CborError`] on any canonicality violation, invalid UTF-8 in a
+/// text string, truncation, trailing byte, or nesting deeper than `max_depth`.
 pub fn decode_with_max_depth(input: &[u8], max_depth: usize) -> Result<CborValue, CborError> {
+    if max_depth == 0 {
+        return Err(CborError::DepthLimitExceeded { max_depth });
+    }
+
     let mut cursor = Cursor::new(input);
     let mut frames: Vec<Frame> = Vec::new();
 
     let root = 'outer: loop {
+        if frames.len() >= max_depth {
+            return Err(CborError::DepthLimitExceeded { max_depth });
+        }
+
         // When the top frame is a map waiting for its next entry key, read and
         // validate that key before decoding the entry's value.
         if let Some(Frame::Map {
@@ -179,32 +196,35 @@ pub fn decode_with_max_depth(input: &[u8], max_depth: usize) -> Result<CborValue
                         remaining,
                     });
                 }
-                let payload = cursor.read_exact(len)?.to_vec();
+                let slice = cursor.read_exact(len)?;
                 if major == 2 {
-                    Some(CborValue::Bytes(payload))
+                    Some(CborValue::Bytes(slice.to_vec()))
                 } else {
-                    Some(CborValue::Text(payload))
+                    if std::str::from_utf8(slice).is_err() {
+                        return Err(CborError::InvalidUtf8);
+                    }
+                    Some(CborValue::Text(slice.to_vec()))
                 }
             }
             4 => {
-                if frames.len() >= max_depth {
-                    return Err(CborError::DepthLimitExceeded { max_depth });
-                }
                 let remaining = cursor.remaining();
                 let count =
                     usize::try_from(argument).map_err(|_| CborError::LengthExceedsInput {
                         declared: argument,
                         remaining,
                     })?;
-                if count > remaining {
-                    return Err(CborError::LengthExceedsInput {
-                        declared: argument,
-                        remaining,
-                    });
-                }
                 if count == 0 {
                     Some(CborValue::Array(Vec::new()))
                 } else {
+                    if frames.len() + 1 >= max_depth {
+                        return Err(CborError::DepthLimitExceeded { max_depth });
+                    }
+                    if count > remaining {
+                        return Err(CborError::LengthExceedsInput {
+                            declared: argument,
+                            remaining,
+                        });
+                    }
                     frames.push(Frame::Array {
                         remaining: count,
                         items: Vec::with_capacity(count.min(MAX_INITIAL_CAPACITY)),
@@ -213,25 +233,25 @@ pub fn decode_with_max_depth(input: &[u8], max_depth: usize) -> Result<CborValue
                 }
             }
             5 => {
-                if frames.len() >= max_depth {
-                    return Err(CborError::DepthLimitExceeded { max_depth });
-                }
                 let remaining = cursor.remaining();
                 let count =
                     usize::try_from(argument).map_err(|_| CborError::LengthExceedsInput {
                         declared: argument,
                         remaining,
                     })?;
-                // Every map entry requires at least one key byte and one value byte.
-                if count > remaining / 2 {
-                    return Err(CborError::LengthExceedsInput {
-                        declared: argument,
-                        remaining,
-                    });
-                }
                 if count == 0 {
                     Some(CborValue::Map(Vec::new()))
                 } else {
+                    if frames.len() + 1 >= max_depth {
+                        return Err(CborError::DepthLimitExceeded { max_depth });
+                    }
+                    // Every map entry requires at least one key byte and one value byte.
+                    if count > remaining / 2 {
+                        return Err(CborError::LengthExceedsInput {
+                            declared: argument,
+                            remaining,
+                        });
+                    }
                     frames.push(Frame::Map {
                         remaining: count,
                         entries: Vec::with_capacity(count.min(MAX_INITIAL_CAPACITY)),
@@ -322,7 +342,7 @@ mod tests {
             CborValue::Uint(4_294_967_296),
             CborValue::Uint(u64::MAX),
             CborValue::Bytes(vec![0xDE, 0xAD]),
-            CborValue::Text(vec![0xFF, 0xFE]),
+            CborValue::text_from_str("terrane"),
             CborValue::Map(vec![
                 (0, CborValue::Array(vec![])),
                 (24, CborValue::Map(vec![])),
@@ -340,27 +360,66 @@ mod tests {
 
     #[test]
     fn rejects_depth_limit() {
-        // 64 nested arrays containing uint 0: depth 64 succeeds, depth 63 fails.
-        let mut bytes = vec![0x81; DEFAULT_MAX_DEPTH];
-        bytes.push(0x00);
+        // 31 nested arrays containing uint 0 has Value.depth == 32 == MAX_CBOR_DEPTH.
+        let mut at_limit = vec![0x81; MAX_CBOR_DEPTH - 1];
+        at_limit.push(0x00);
 
-        assert!(decode(&bytes).is_ok());
+        let Ok(decoded) = decode(&at_limit) else {
+            panic!("depth 32 must decode");
+        };
+        assert_eq!(decoded.depth(), MAX_CBOR_DEPTH);
+        assert!(decoded.is_well_formed());
+        assert_eq!(encode(&decoded), Ok(at_limit.clone()));
+
         assert_eq!(
-            decode_with_max_depth(&bytes, DEFAULT_MAX_DEPTH - 1),
+            decode_with_max_depth(&at_limit, MAX_CBOR_DEPTH - 1),
             Err(CborError::DepthLimitExceeded {
-                max_depth: DEFAULT_MAX_DEPTH - 1
+                max_depth: MAX_CBOR_DEPTH - 1
             })
         );
 
-        // 65 nested arrays fails default limit without stack overflow.
-        let mut too_deep = vec![0x81; DEFAULT_MAX_DEPTH + 1];
+        // 32 nested arrays containing uint 0 has Value.depth == 33 > MAX_CBOR_DEPTH.
+        let mut too_deep = vec![0x81; MAX_CBOR_DEPTH];
         too_deep.push(0x00);
         assert_eq!(
             decode(&too_deep),
             Err(CborError::DepthLimitExceeded {
-                max_depth: DEFAULT_MAX_DEPTH
+                max_depth: MAX_CBOR_DEPTH
             })
         );
+
+        // Empty array nested 31 times has depth 32; 32 times has depth 33.
+        let mut empty_at_limit = vec![0x81; MAX_CBOR_DEPTH - 1];
+        empty_at_limit.push(0x80);
+        let Ok(empty_decoded) = decode(&empty_at_limit) else {
+            panic!("empty array at depth 32 must decode");
+        };
+        assert_eq!(empty_decoded.depth(), MAX_CBOR_DEPTH);
+
+        let mut empty_too_deep = vec![0x81; MAX_CBOR_DEPTH];
+        empty_too_deep.push(0x80);
+        assert_eq!(
+            decode(&empty_too_deep),
+            Err(CborError::DepthLimitExceeded {
+                max_depth: MAX_CBOR_DEPTH
+            })
+        );
+
+        // max_depth 0 rejects even scalars.
+        assert_eq!(
+            decode_with_max_depth(&[0x00], 0),
+            Err(CborError::DepthLimitExceeded { max_depth: 0 })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_text() {
+        // Major 3, length 2, bytes 0xFF 0xFE.
+        assert_eq!(decode(&[0x62, 0xFF, 0xFE]), Err(CborError::InvalidUtf8));
+
+        let invalid = CborValue::Text(vec![0xFF, 0xFE]);
+        assert!(!invalid.is_well_formed());
+        assert_eq!(encode(&invalid), Err(CborError::InvalidUtf8));
     }
 
     #[test]

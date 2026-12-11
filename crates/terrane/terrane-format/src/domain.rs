@@ -2,12 +2,22 @@
 //!
 //! A store is partitioned into the shared `public` domain and any number of
 //! isolated `private/<name>` domains. A private domain name must satisfy
-//! [`terrane_core::base::valid_utf8_name`] before it may appear in a store key
-//! or listing prefix.
+//! `Terrane.Domains.Domain.valid`: `1..=63` bytes of `[a-z0-9.-]`, distinct
+//! from `"public"`, and passing [`terrane_core::base::valid_utf8_name`].
 
 use terrane_core::base::valid_utf8_name;
 
 use crate::error::FormatError;
+
+/// Maximum byte length of a private disclosure domain name (`63`).
+pub const MAX_PRIVATE_DOMAIN_LEN: usize = 63;
+
+/// Returns whether `b` is permitted inside a private disclosure domain name
+/// (`Terrane.Domains.domainByteOk`: `[a-z0-9.-]`).
+#[must_use]
+pub const fn domain_byte_ok(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-'
+}
 
 /// A disclosure domain in a Terrane store (`Terrane.Domains.Domain`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -26,24 +36,29 @@ impl Domain {
     ///
     /// # Errors
     ///
-    /// Returns [`FormatError::InvalidKey`] if `name` fails [`valid_utf8_name`].
+    /// Returns [`FormatError::InvalidKey`] if `name` fails [`Self::is_valid`].
     pub fn private_from_str(name: &str) -> Result<Self, FormatError> {
         let domain = Self::Private(name.as_bytes().to_vec());
         if domain.is_valid() {
             Ok(domain)
         } else {
             Err(FormatError::InvalidKey {
-                reason: "private domain name must satisfy valid_utf8_name",
+                reason: "private domain name must be 1..=63 bytes of [a-z0-9.-], != \"public\", and valid_utf8_name",
             })
         }
     }
 
-    /// Returns whether this domain may appear in a store key (`Terrane.Format.Keys.domainValid`).
+    /// Returns whether this domain may appear in a store key (`Terrane.Domains.Domain.valid`).
     #[must_use]
     pub fn is_valid(&self) -> bool {
         match self {
             Self::Public => true,
-            Self::Private(name) => valid_utf8_name(name),
+            Self::Private(name) => {
+                (1..=MAX_PRIVATE_DOMAIN_LEN).contains(&name.len())
+                    && name != b"public"
+                    && name.iter().all(|&b| domain_byte_ok(b))
+                    && valid_utf8_name(name)
+            }
         }
     }
 
@@ -70,7 +85,7 @@ impl Domain {
         match self {
             Self::Public => Ok("public".to_owned()),
             Self::Private(name) => {
-                if !valid_utf8_name(name) {
+                if !self.is_valid() {
                     return Err(FormatError::InvalidKey {
                         reason: "private domain name is invalid",
                     });
@@ -102,13 +117,22 @@ mod tests {
         assert!(Domain::Public.is_valid());
         assert_eq!(Domain::Public.parts(), vec![b"public".to_vec()]);
 
-        let team = Domain::Private(b"team-a".to_vec());
+        let team = Domain::Private(b"team-a.1".to_vec());
         assert!(team.is_valid());
-        assert_eq!(team.parts(), vec![b"private".to_vec(), b"team-a".to_vec()]);
-        assert_eq!(team.render(), Ok("private/team-a".to_owned()));
+        assert_eq!(
+            team.parts(),
+            vec![b"private".to_vec(), b"team-a.1".to_vec()]
+        );
+        assert_eq!(team.render(), Ok("private/team-a.1".to_owned()));
 
-        assert!(!Domain::Private(b"a/b".to_vec()).is_valid());
+        assert!(Domain::Private(vec![b'a'; 63]).is_valid());
+        assert!(!Domain::Private(vec![b'a'; 64]).is_valid());
+        assert!(!Domain::Private(b"public".to_vec()).is_valid());
+        assert!(!Domain::Private(b"TeamA".to_vec()).is_valid());
+        assert!(!Domain::Private(b"team_a".to_vec()).is_valid());
+        assert!(!Domain::Private(b".".to_vec()).is_valid());
         assert!(!Domain::Private(b"..".to_vec()).is_valid());
+        assert!(!Domain::Private(b"a/b".to_vec()).is_valid());
         assert!(!Domain::Private(b"".to_vec()).is_valid());
         assert!(!Domain::Private(vec![0xFF]).is_valid());
 

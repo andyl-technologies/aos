@@ -8367,6 +8367,7 @@ dependencies = [
  "terrane-format",
  "terrane-fuse",
  "terrane-gc",
+ "terrane-host-ipc",
  "terrane-host-model",
  "terrane-index",
  "terrane-jobs",
@@ -8469,6 +8470,7 @@ dependencies = [
  "tempfile",
  "terrane-cbor",
  "terrane-core",
+ "terrane-format",
  "terrane-host-model",
  "thiserror 2.0.18",
 ]

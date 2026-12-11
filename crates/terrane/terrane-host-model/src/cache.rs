@@ -279,6 +279,14 @@ pub enum CacheOp<K> {
         /// Expiry timestamp.
         expiry: u64,
     },
+    /// Extend a live lease's expiry so long-lived mounts stay pinned without
+    /// teardown (`Terrane.Host.Cache.Op.renewLease`).
+    RenewLease {
+        /// Lease identifier to extend.
+        lease: u64,
+        /// Requested new expiry timestamp (`now < expiry`, sets `max(old, expiry)`).
+        expiry: u64,
+    },
     /// Release a live lease, transitioning it into its grace period.
     Release {
         /// Lease identifier.
@@ -410,6 +418,23 @@ where
                     released: false,
                 },
             );
+            Some(next)
+        }
+        CacheOp::RenewLease { lease, expiry } => {
+            if !state
+                .leases
+                .iter()
+                .any(|l| l.id == *lease && l.live(state.now))
+                || state.now >= *expiry
+            {
+                return None;
+            }
+            let mut next = state.clone();
+            for item in &mut next.leases {
+                if item.id == *lease && item.live(state.now) {
+                    item.expiry = item.expiry.max(*expiry);
+                }
+            }
             Some(next)
         }
         CacheOp::Release { id } => {
