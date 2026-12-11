@@ -153,22 +153,33 @@ pub(super) async fn begin_pointers(
     if publication.state == "ready" {
         return Ok(());
     }
+    let at = now();
+    // PUB-P1: Acquire the durable publish lease before entering
+    // `writing_pointers` so mirror pointer flips serialize against client,
+    // seed, and peer-replica publishers in SQL.
+    if let Some(holder) = db
+        .acquire_publish_lease(publication.registry_id, &publication.publication_id, at)
+        .await?
+    {
+        anyhow::bail!("mirror publish lease is held by {holder}");
+    }
     let current = db
         .registry_publication(&publication.publication_id)
         .await?
         .context("mirror publication disappeared")?;
     if current.state == "preparing" {
         ensure!(
-            db.registry_publication_class_is_complete(&publication.publication_id, "immutable",)
+            db.registry_publication_class_is_complete(&publication.publication_id, "immutable")
                 .await?,
             "mirror immutable publication barrier is incomplete"
         );
         ensure!(
-            db.advance_registry_publication(
+            db.advance_registry_publication_fenced(
                 &publication.publication_id,
                 "preparing",
                 "writing_pointers",
-                now(),
+                at,
+                Some(&publication.publication_id),
             )
             .await?,
             "mirror pointer phase changed concurrently"
@@ -205,6 +216,7 @@ pub(super) async fn finish(
             .surface_placement(placement_id)
             .await?
             .context("mirror writer disappeared")?;
+        let at = now();
         db.finalize_registry_pointer_advance(
             &publication.publication_id,
             placement_id,
@@ -212,18 +224,19 @@ pub(super) async fn finish(
             placement
                 .watermark_resource_version
                 .context("mirror watermark missing")?,
-            now(),
+            at,
         )
         .await?;
         let state = db
             .registry_publication_state(publication.registry_id)
             .await?
             .context("mirror publication state disappeared")?;
-        db.commit_ready_registry_publication(
+        db.commit_ready_registry_publication_fenced(
             publication.registry_id,
             &publication.publication_id,
             state.resource_version,
-            now(),
+            at,
+            Some(&publication.publication_id),
         )
         .await?;
         return Ok(());

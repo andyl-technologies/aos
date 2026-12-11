@@ -193,11 +193,15 @@ impl Database {
     /// Requests promotion or credential rotation with an authority CAS.
     ///
     /// The candidate may equal the current placement when only the immutable
-    /// binding revision changes.
+    /// binding revision changes. Serializes against in-flight registry
+    /// publications by locking the owning `registries` row first (`PUB-A2` /
+    /// `PUB-J1`), and also allows superseding a `failed` authority row with a
+    /// newly eligible candidate (`PUB-A3`).
     ///
     /// # Errors
     ///
-    /// Returns an error for a stale authority or an ineligible candidate.
+    /// Returns an error for a stale authority, an active publication or cache
+    /// write ticket, or an ineligible candidate.
     #[allow(clippy::too_many_arguments)]
     pub async fn request_surface_write_promotion(
         &self,
@@ -214,9 +218,26 @@ impl Database {
             "write authority incarnation id",
             64,
         )?;
-        let affected = self
-            .backend
-            .execute(
+        let authority = self
+            .surface_write_authority_by_id(authority_id)
+            .await?
+            .ok_or_else(|| {
+                SurfaceWriteAuthorityMutationFailure::new(
+                    "write authority is stale or the requested writer is ineligible",
+                )
+            })?;
+        let mut statements = Vec::with_capacity(2);
+        if let Some(registry_id) = authority.registry_id {
+            statements.push(
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    vals![registry_id],
+                )
+                .expecting(1),
+            );
+        }
+        statements.push(
+            Statement::new(
                 "UPDATE surface_write_authorities
              SET desired_placement_id = ?5,
                  desired_write_spec_version = ?6,
@@ -226,7 +247,8 @@ impl Database {
                  resource_version = resource_version + 1, updated_at = ?8
              WHERE id = ?1 AND incarnation_id = ?2 AND resource_version = ?3
                AND observed_placement_id = ?4
-               AND desired_generation = observed_generation
+               AND (desired_generation = observed_generation
+                 OR reconciliation_state = 'failed')
                AND EXISTS (SELECT 1 FROM surface_placements p
                  JOIN surface_placement_observations po ON po.placement_id = p.id
                  JOIN surface_placement_write_capabilities pc
@@ -252,8 +274,10 @@ impl Database {
                  WHERE t.cache_id = surface_write_authorities.cache_id
                    AND (t.active_cache_slot = 1 OR
                      (t.state = 'completed' AND t.covered_inventory_generation IS NULL)))
-               ",
-                &vals![
+               AND NOT EXISTS (SELECT 1 FROM registry_publications pub
+                 WHERE pub.registry_id = surface_write_authorities.registry_id
+                   AND pub.state IN ('preparing', 'writing_pointers'))",
+                vals![
                     authority_id,
                     expected_incarnation_id,
                     expected_version,
@@ -264,13 +288,13 @@ impl Database {
                     unix_now()
                 ],
             )
-            .await?;
-        if affected != 1 {
-            return Err(SurfaceWriteAuthorityMutationFailure::new(
+            .expecting(1),
+        );
+        self.backend.checked_batch(&statements).await.map_err(|_| {
+            SurfaceWriteAuthorityMutationFailure::new(
                 "write authority is stale or the requested writer is ineligible",
             )
-            .into());
-        }
+        })?;
         self.surface_write_authority_by_id(authority_id)
             .await?
             .context("updated write authority disappeared")
@@ -280,7 +304,10 @@ impl Database {
     ///
     /// Cancellation is itself reconciled under a new generation. Effective
     /// writes therefore remain fenced until the controller confirms the
-    /// restored tuple at that generation.
+    /// restored tuple at that generation. A `failed` authority row may always
+    /// exit back to `pending` even if its previously observed writer has since
+    /// become ineligible (`PUB-A3`); confirmation still enforces full writer
+    /// eligibility before returning to `ready`.
     ///
     /// # Errors
     ///
@@ -304,25 +331,26 @@ impl Database {
              WHERE id = ?1 AND resource_version = ?2
                AND observed_placement_id IS NOT NULL
                AND reconciliation_state IN ('pending', 'failed')
-               AND EXISTS (SELECT 1 FROM surface_placements p
-                 JOIN surface_placement_observations po ON po.placement_id = p.id
-                 JOIN surface_placement_write_capabilities pc
-                   ON pc.placement_id = p.id
-                  AND pc.placement_write_spec_version = p.write_spec_version
-                  AND pc.binding_write_revision = surface_write_authorities.observed_binding_write_revision
-                 JOIN binding_write_revisions br
-                   ON br.binding_id = pc.binding_id
-                  AND br.revision = pc.binding_write_revision
-                 JOIN binding_write_observations bo
-                   ON bo.binding_id = br.binding_id
-                  AND bo.revision = br.revision
-                 WHERE p.id = surface_write_authorities.observed_placement_id
-                   AND p.write_spec_version = surface_write_authorities.observed_write_spec_version
-                   AND p.kind = 'complete' AND p.desired_state = 'active'
-                   AND po.state = 'ready' AND po.completeness = 'complete'
-                   AND br.writes_supported = 1 AND bo.state = 'valid'
-                   AND (p.requires_conditional_writes = 0
-                     OR br.conditional_writes_supported = 1))",
+               AND (reconciliation_state = 'failed'
+                 OR EXISTS (SELECT 1 FROM surface_placements p
+                   JOIN surface_placement_observations po ON po.placement_id = p.id
+                   JOIN surface_placement_write_capabilities pc
+                     ON pc.placement_id = p.id
+                    AND pc.placement_write_spec_version = p.write_spec_version
+                    AND pc.binding_write_revision = surface_write_authorities.observed_binding_write_revision
+                   JOIN binding_write_revisions br
+                     ON br.binding_id = pc.binding_id
+                    AND br.revision = pc.binding_write_revision
+                   JOIN binding_write_observations bo
+                     ON bo.binding_id = br.binding_id
+                    AND bo.revision = br.revision
+                   WHERE p.id = surface_write_authorities.observed_placement_id
+                     AND p.write_spec_version = surface_write_authorities.observed_write_spec_version
+                     AND p.kind = 'complete' AND p.desired_state = 'active'
+                     AND po.state = 'ready' AND po.completeness = 'complete'
+                     AND br.writes_supported = 1 AND bo.state = 'valid'
+                     AND (p.requires_conditional_writes = 0
+                       OR br.conditional_writes_supported = 1)))",
                 &vals![authority_id, expected_version, unix_now()],
             )
             .await?;
@@ -1308,7 +1336,9 @@ impl Database {
         if let Some(fence) = fence {
             statements.push(Self::controller_lease_guard_statement(fence)?);
         }
-        statements.push(lock_authority);
+        // Lock `registries` before `surface_write_authorities` to match the
+        // global lock order shared with publication creation and promotion
+        // requests under READ COMMITTED.
         if let Some(registry_id) = authority.registry_id {
             statements.push(
                 Statement::new(
@@ -1318,6 +1348,7 @@ impl Database {
                 .expecting(1),
             );
         }
+        statements.push(lock_authority);
         statements.push(mutation);
         self.backend.checked_batch(&statements).await.map_err(|_| {
             SurfaceWriteAuthorityMutationFailure::new(
@@ -1449,13 +1480,15 @@ impl Database {
     /// Removes a fully reconciled authority to make the surface explicitly read-only.
     ///
     /// The observed generation is part of the delete fence so a stale plan
-    /// cannot erase a newly promoted or retried writer. Placement rows remain
-    /// intact and may continue serving eligible reads.
+    /// cannot erase a newly promoted or retried writer. Locks the owning
+    /// `registries` row first and refuses removal while a registry publication
+    /// is in `preparing` or `writing_pointers` (`PUB-A2` / `PUB-J1`).
+    /// Placement rows remain intact and may continue serving eligible reads.
     ///
     /// # Errors
     ///
-    /// Returns an error on database failure. A stale, pending, failed, or
-    /// already-removed authority returns `false`.
+    /// Returns an error on database failure. A stale, pending, failed,
+    /// publication-blocked, or already-removed authority returns `false`.
     pub async fn remove_surface_write_authority(
         &self,
         authority_id: i64,
@@ -1468,9 +1501,21 @@ impl Database {
             "write authority incarnation id",
             64,
         )?;
-        Ok(self
-            .backend
-            .execute(
+        let Some(authority) = self.surface_write_authority_by_id(authority_id).await? else {
+            return Ok(false);
+        };
+        let mut statements = Vec::with_capacity(2);
+        if let Some(registry_id) = authority.registry_id {
+            statements.push(
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    vals![registry_id],
+                )
+                .expecting(1),
+            );
+        }
+        statements.push(
+            Statement::new(
                 "DELETE FROM surface_write_authorities
                  WHERE id = ?1 AND incarnation_id = ?2 AND resource_version = ?3
                    AND reconciliation_state = 'ready'
@@ -1482,15 +1527,30 @@ impl Database {
                      WHERE t.cache_id = surface_write_authorities.cache_id
                        AND (t.active_cache_slot = 1 OR
                          (t.state = 'completed' AND t.covered_inventory_generation IS NULL)))
-                   ",
-                &vals![
+                   AND NOT EXISTS (SELECT 1 FROM registry_publications pub
+                     WHERE pub.registry_id = surface_write_authorities.registry_id
+                       AND pub.state IN ('preparing', 'writing_pointers'))",
+                vals![
                     authority_id,
                     expected_incarnation_id,
                     expected_version,
                     expected_observed_generation
                 ],
             )
-            .await?
-            == 1)
+            .expecting(1),
+        );
+        match self.backend.checked_batch(&statements).await {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let message = format!("{error:#}");
+                if message.contains("checked batch expected")
+                    || message.contains("checked lock group expected")
+                {
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 }

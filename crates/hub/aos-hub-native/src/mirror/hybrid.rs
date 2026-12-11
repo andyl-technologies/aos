@@ -6,16 +6,16 @@
 //! guard receipt can be read. Neither scheduler leases nor retries invent a new
 //! source, destination or effect identity.
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::db::Database;
 use aos_hub_db::db::RegistryRecord;
 use aos_hub_db::db::SurfaceTarget;
+use aos_hub_db::mirror_work::MIRROR_MAX_PARTS_PER_STEP;
+use aos_hub_db::mirror_work::MIRROR_PART_BYTES;
 use aos_hub_db::mirror_work::MirrorOriginal;
 use aos_hub_db::mirror_work::MirrorProgress;
 use aos_hub_db::mirror_work::MirrorStep;
 use aos_hub_db::mirror_work::MirrorVerification;
-use aos_hub_db::mirror_work::MIRROR_MAX_PARTS_PER_STEP;
-use aos_hub_db::mirror_work::MIRROR_PART_BYTES;
 use aos_hub_db::storage_work::StorageWorkOperation;
 use aos_hub_db::storage_work::StorageWorkOutcome;
 
@@ -243,6 +243,19 @@ async fn admit_object_inner(
         path.len() <= 512,
         "new mirror catalogue paths must fit 512 UTF-8 bytes"
     );
+    // PUB-X5: Never re-admit an immutable path that is already catalogued and
+    // `present` on the target placement; a subsequent abort could otherwise
+    // delete bytes belonging to a catalogued object.
+    if !aos_hub_model::keymap::is_mutable_path(path)
+        && db
+            .mirror_immutable_object_is_catalogued(registry.id, selected.placement.id, path)
+            .await?
+    {
+        anyhow::bail!(
+            "immutable mirror path '{path}' is already catalogued and present on placement {}",
+            selected.placement.id
+        );
+    }
     let source = &selected.source;
     let placement = &selected.placement;
     let binding = &selected.binding;
@@ -764,9 +777,26 @@ pub async fn sync_full_mirror(
         copied += publish_group(db, work, nars, &publication.publication_id).await?;
         copied += publish_group(db, work, leaves, &publication.publication_id).await?;
         copied += publish_group(db, work, narinfos, &publication.publication_id).await?;
-        publication::begin_pointers(db, &publication, placement_id).await?;
-        copied += publish_group(db, work, pointers, &publication.publication_id).await?;
-        publication::finish(db, &publication, placement_id).await?;
+        let pointer_phase: Result<usize> = async {
+            publication::begin_pointers(db, &publication, placement_id).await?;
+            let pointer_copied =
+                publish_group(db, work, pointers, &publication.publication_id).await?;
+            publication::finish(db, &publication, placement_id).await?;
+            Ok(pointer_copied)
+        }
+        .await;
+        if let Err(error) = db
+            .release_publish_lease(publication.registry_id, &publication.publication_id)
+            .await
+        {
+            tracing::warn!(
+                registry_id = publication.registry_id,
+                publication_id = %publication.publication_id,
+                error = %format!("{error:#}"),
+                "releasing mirror publish lease failed"
+            );
+        }
+        copied += pointer_phase?;
         use aos_hub_service::fetch::SurfaceProvider as _;
         let provider = crate::storage_work::HybridSurfaceProvider::new(
             std::sync::Arc::clone(db),
@@ -1064,8 +1094,10 @@ pub async fn fetch_through(
     }
     // Mutable live pointers need upstream freshness rather than permanent
     // cache admission. Their typed live-read projection is a separate workflow.
-    ensure!(matches!(super::pull_class(path), super::PullClass::VerifiedObject),
-        "hybrid pull-through currently requires a verifiable loose object or NAR/narinfo; live pointers and packs need storage-side projection");
+    ensure!(
+        matches!(super::pull_class(path), super::PullClass::VerifiedObject),
+        "hybrid pull-through currently requires a verifiable loose object or NAR/narinfo; live pointers and packs need storage-side projection"
+    );
     let Some(bytes) = fetch.fetch(path).await? else {
         return Ok(false);
     };

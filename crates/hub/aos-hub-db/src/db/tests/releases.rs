@@ -772,7 +772,37 @@ async fn confirm_surface_write_authority_blocks_while_registry_publication_activ
         .unwrap();
     assert_eq!(pending.reconciliation_state, "pending");
 
-    // Open an active `preparing` registry publication on this registry.
+    // PUB-A2 / PUB-J1: While a write-authority promotion is in flight
+    // (`pending` or `failed`), creating a new registry publication must fail
+    // closed so publication creation cannot race with writer promotion.
+    let blocked_pub_input = NewRegistryPublication {
+        publication_id: "auth-fence-blocked-during-pending".into(),
+        registry_id,
+        generation: "gen-auth-fence-blocked".into(),
+        manifest_digest: "c".repeat(64),
+        refs_digest: "d".repeat(64),
+        default_commit: None,
+        parent_publication_id: None,
+    };
+    assert!(
+        db.create_registry_publication(&blocked_pub_input)
+            .await
+            .is_err(),
+        "publication creation must fail while write-authority promotion is pending"
+    );
+
+    // Confirm the promotion so the authority returns to `ready`, then verify
+    // that an active publication blocks request, confirm, and remove.
+    let ready_authority = db
+        .confirm_surface_write_authority(
+            pending.id,
+            pending.resource_version,
+            pending.desired_generation,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready_authority.reconciliation_state, "ready");
+
     let publication_id = "auth-fence-pub-001";
     db.create_registry_publication(&NewRegistryPublication {
         publication_id: publication_id.into(),
@@ -786,45 +816,127 @@ async fn confirm_surface_write_authority_blocks_while_registry_publication_activ
     .await
     .unwrap();
 
-    // PUB-A2/PUB-J1: confirming write authority while a publication is
-    // `preparing` or `writing_pointers` must fail closed.
+    // PUB-A2 / PUB-J1: Requesting promotion or removing write authority while
+    // a publication is `preparing` must fail closed.
     assert!(
-        db.confirm_surface_write_authority(
-            pending.id,
-            pending.resource_version,
-            pending.desired_generation,
+        db.request_surface_write_promotion(
+            ready_authority.id,
+            &ready_authority.incarnation_id,
+            ready_authority.resource_version,
+            placement.id,
+            placement.id,
+            placement.write_spec_version,
+            write_rev.revision,
         )
         .await
-        .is_err()
+        .is_err(),
+        "request_surface_write_promotion must fail while a publication is preparing"
+    );
+    assert!(
+        !db.remove_surface_write_authority(
+            ready_authority.id,
+            &ready_authority.incarnation_id,
+            ready_authority.resource_version,
+            ready_authority.observed_generation.unwrap(),
+        )
+        .await
+        .unwrap(),
+        "remove_surface_write_authority must refuse while a publication is preparing"
     );
 
+    // Same guards must hold in `writing_pointers`.
     assert!(
         db.advance_registry_publication(publication_id, "preparing", "writing_pointers", 11)
             .await
             .unwrap()
     );
     assert!(
+        db.request_surface_write_promotion(
+            ready_authority.id,
+            &ready_authority.incarnation_id,
+            ready_authority.resource_version,
+            placement.id,
+            placement.id,
+            placement.write_spec_version,
+            write_rev.revision,
+        )
+        .await
+        .is_err(),
+        "request_surface_write_promotion must fail while a publication is writing_pointers"
+    );
+    assert!(
+        !db.remove_surface_write_authority(
+            ready_authority.id,
+            &ready_authority.incarnation_id,
+            ready_authority.resource_version,
+            ready_authority.observed_generation.unwrap(),
+        )
+        .await
+        .unwrap(),
+        "remove_surface_write_authority must refuse while a publication is writing_pointers"
+    );
+
+    // Defense-in-depth: even if a pending authority row already existed while
+    // a publication was active, `confirm_surface_write_authority` also fails
+    // closed until the publication reaches a terminal state.
+    db.backend
+        .execute(
+            "UPDATE surface_write_authorities
+                SET desired_binding_write_revision = ?2,
+                    desired_generation = desired_generation + 1,
+                    reconciliation_state = 'pending',
+                    resource_version = resource_version + 1
+              WHERE id = ?1",
+            &vals![ready_authority.id, write_rev.revision],
+        )
+        .await
+        .unwrap();
+    let synthetic_pending = db
+        .surface_write_authority_by_id(ready_authority.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
         db.confirm_surface_write_authority(
-            pending.id,
-            pending.resource_version,
-            pending.desired_generation,
+            synthetic_pending.id,
+            synthetic_pending.resource_version,
+            synthetic_pending.desired_generation,
         )
         .await
         .is_err()
     );
 
-    // Once the publication is terminal (`failed`), authority confirmation succeeds.
+    // Once the publication is terminal (`failed`), authority confirmation succeeds,
+    // and while failed authority exists, retrying the failed publication is also
+    // blocked until authority settles.
     db.fail_registry_publication(publication_id, 12)
         .await
         .unwrap();
+    assert!(
+        db.retry_failed_registry_publication(publication_id, 13)
+            .await
+            .is_err(),
+        "retrying a failed publication must fail while write-authority promotion is pending"
+    );
     let confirmed = db
         .confirm_surface_write_authority(
-            pending.id,
-            pending.resource_version,
-            pending.desired_generation,
+            synthetic_pending.id,
+            synthetic_pending.resource_version,
+            synthetic_pending.desired_generation,
         )
         .await
         .unwrap();
     assert_eq!(confirmed.reconciliation_state, "ready");
     assert_eq!(confirmed.observed_placement_id, Some(placement.id));
+    assert!(
+        db.remove_surface_write_authority(
+            confirmed.id,
+            &confirmed.incarnation_id,
+            confirmed.resource_version,
+            confirmed.observed_generation.unwrap(),
+        )
+        .await
+        .unwrap(),
+        "remove_surface_write_authority must succeed once no publication is active"
+    );
 }

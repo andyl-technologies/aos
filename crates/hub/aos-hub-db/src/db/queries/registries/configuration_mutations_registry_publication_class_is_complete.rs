@@ -231,17 +231,53 @@ impl Database {
         Ok(record)
     }
 
-    /// Advances a publication state by compare-and-set.
+    /// Advances a publication state by compare-and-set without a SQL publish
+    /// lease fence.
+    ///
+    /// Prefer [`Self::advance_registry_publication_fenced`] when a durable
+    /// `publish_leases` row guards pointer-phase transitions.
     ///
     /// # Errors
     ///
-    /// Returns an error for an invalid transition, unmet required placements, stale state, or database failure.
+    /// Returns an error for an invalid transition, unmet required placements,
+    /// stale state, or database failure.
     pub async fn advance_registry_publication(
         &self,
         publication_id: &str,
         expected_state: &str,
         next_state: &str,
         at: i64,
+    ) -> Result<bool> {
+        self.advance_registry_publication_fenced(
+            publication_id,
+            expected_state,
+            next_state,
+            at,
+            None,
+        )
+        .await
+    }
+
+    /// Advances a publication state by compare-and-set, optionally fenced by a
+    /// live `publish_leases` row (`PUB-P1` / `CO-1`).
+    ///
+    /// When `lease_token` is `Some(token)`, pointer-phase transitions require
+    /// an unexpired `publish_leases` row matching `(registry_id, token)` with
+    /// `deadline > at` inside the committing SQL transaction. Terminal
+    /// transitions (`ready`, `failed`, `retired`) also remove any leftover
+    /// `registry_publication_manifest_sessions` row (`PUB-M4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid transition, malformed lease token,
+    /// unmet required placements, or database failure.
+    pub async fn advance_registry_publication_fenced(
+        &self,
+        publication_id: &str,
+        expected_state: &str,
+        next_state: &str,
+        at: i64,
+        lease_token: Option<&str>,
     ) -> Result<bool> {
         let valid = matches!(
             (expected_state, next_state),
@@ -255,6 +291,10 @@ impl Database {
         if !valid {
             bail!("invalid publication state transition {expected_state}->{next_state}");
         }
+        if let Some(token) = lease_token {
+            validate_key_bytes(token, "publication lease token", 128)?;
+        }
+
         if expected_state == "preparing" && next_state == "writing_pointers" {
             let Some(pub_row) = self
                 .backend
@@ -268,10 +308,106 @@ impl Database {
             };
             let registry_id: i64 = pub_row.get(0)?;
             // Lock the owning registry row so concurrent pointer-phase
-            // transitions on the same registry serialize under READ COMMITTED,
-            // preventing two simultaneous `writing_pointers` publications,
-            // sibling `releasing` staged releases, or unsealed manifest
-            // sessions from entering pointer mutation.
+            // transitions and lease takeovers on the same registry serialize
+            // under READ COMMITTED, preventing two simultaneous
+            // `writing_pointers` publications, sibling `releasing` staged
+            // releases, lapsed lease holders, or unsealed manifest sessions
+            // from entering pointer mutation.
+            let update_stmt = if let Some(token) = lease_token {
+                Statement::new(
+                    "UPDATE registry_publications
+                     SET state = 'writing_pointers'
+                     WHERE publication_id = ?1 AND registry_id = ?2
+                       AND state = 'preparing'
+                       AND EXISTS (
+                         SELECT 1 FROM publish_leases pl
+                          WHERE pl.registry_id = ?2
+                            AND pl.holder_token_id = ?3
+                            AND pl.deadline > ?4)
+                       AND NOT EXISTS (
+                         SELECT 1 FROM (
+                           SELECT registry_id, publication_id, state
+                           FROM registry_publications
+                         ) other_pub
+                         WHERE other_pub.registry_id = ?2
+                           AND other_pub.publication_id <> ?1
+                           AND other_pub.state = 'writing_pointers')
+                       AND NOT EXISTS (
+                         SELECT 1 FROM staged_releases sibling_stage
+                         WHERE sibling_stage.registry_id = ?2
+                           AND sibling_stage.state = 'releasing'
+                           AND (sibling_stage.publication_id IS NULL
+                             OR (sibling_stage.publication_id <> ?1
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM (
+                                   SELECT publication_id, state, completed_at
+                                   FROM registry_publications
+                                 ) sibling_pub
+                                 WHERE sibling_pub.publication_id = sibling_stage.publication_id
+                                   AND (sibling_pub.state = 'ready'
+                                     OR (sibling_pub.state = 'retired'
+                                       AND sibling_pub.completed_at IS NOT NULL))))))
+                       AND NOT EXISTS (
+                         SELECT 1 FROM registry_publication_manifest_sessions session
+                         WHERE session.publication_id = ?1
+                           AND session.state <> 'sealed')
+                       AND NOT EXISTS (
+                         SELECT 1 FROM staged_release_revisions revision
+                         JOIN staged_releases stage
+                           ON stage.registry_id = revision.registry_id
+                          AND stage.stage_id = revision.stage_id
+                         WHERE revision.publication_id = ?1
+                           AND (revision.revision <> stage.current_revision
+                             OR stage.state <> 'releasing'))",
+                    vals![publication_id, registry_id, token, at],
+                )
+                .expecting(1)
+            } else {
+                Statement::new(
+                    "UPDATE registry_publications
+                     SET state = 'writing_pointers'
+                     WHERE publication_id = ?1 AND registry_id = ?2
+                       AND state = 'preparing'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM (
+                           SELECT registry_id, publication_id, state
+                           FROM registry_publications
+                         ) other_pub
+                         WHERE other_pub.registry_id = ?2
+                           AND other_pub.publication_id <> ?1
+                           AND other_pub.state = 'writing_pointers')
+                       AND NOT EXISTS (
+                         SELECT 1 FROM staged_releases sibling_stage
+                         WHERE sibling_stage.registry_id = ?2
+                           AND sibling_stage.state = 'releasing'
+                           AND (sibling_stage.publication_id IS NULL
+                             OR (sibling_stage.publication_id <> ?1
+                               AND NOT EXISTS (
+                                 SELECT 1 FROM (
+                                   SELECT publication_id, state, completed_at
+                                   FROM registry_publications
+                                 ) sibling_pub
+                                 WHERE sibling_pub.publication_id = sibling_stage.publication_id
+                                   AND (sibling_pub.state = 'ready'
+                                     OR (sibling_pub.state = 'retired'
+                                       AND sibling_pub.completed_at IS NOT NULL))))))
+                       AND NOT EXISTS (
+                         SELECT 1 FROM registry_publication_manifest_sessions session
+                         WHERE session.publication_id = ?1
+                           AND session.state <> 'sealed')
+                       AND NOT EXISTS (
+                         SELECT 1 FROM staged_release_revisions revision
+                         JOIN staged_releases stage
+                           ON stage.registry_id = revision.registry_id
+                          AND stage.stage_id = revision.stage_id
+                         WHERE revision.publication_id = ?1
+                           AND (revision.revision <> stage.current_revision
+                             OR stage.state <> 'releasing'))",
+                    vals![publication_id, registry_id],
+                )
+                .expecting(1)
+            };
+
             let batch_result = self
                 .backend
                 .checked_batch(&[
@@ -282,49 +418,7 @@ impl Database {
                         vals![registry_id],
                         1,
                     ),
-                    Statement::new(
-                        "UPDATE registry_publications
-                         SET state = 'writing_pointers'
-                         WHERE publication_id = ?1 AND registry_id = ?2
-                           AND state = 'preparing'
-                           AND NOT EXISTS (
-                             SELECT 1 FROM (
-                               SELECT registry_id, publication_id, state
-                               FROM registry_publications
-                             ) other_pub
-                             WHERE other_pub.registry_id = ?2
-                               AND other_pub.publication_id <> ?1
-                               AND other_pub.state = 'writing_pointers')
-                           AND NOT EXISTS (
-                             SELECT 1 FROM staged_releases sibling_stage
-                             WHERE sibling_stage.registry_id = ?2
-                               AND sibling_stage.state = 'releasing'
-                               AND (sibling_stage.publication_id IS NULL
-                                 OR (sibling_stage.publication_id <> ?1
-                                   AND NOT EXISTS (
-                                     SELECT 1 FROM (
-                                       SELECT publication_id, state, completed_at
-                                       FROM registry_publications
-                                     ) sibling_pub
-                                     WHERE sibling_pub.publication_id = sibling_stage.publication_id
-                                       AND (sibling_pub.state = 'ready'
-                                         OR (sibling_pub.state = 'retired'
-                                           AND sibling_pub.completed_at IS NOT NULL))))))
-                           AND NOT EXISTS (
-                             SELECT 1 FROM registry_publication_manifest_sessions session
-                             WHERE session.publication_id = ?1
-                               AND session.state <> 'sealed')
-                           AND NOT EXISTS (
-                             SELECT 1 FROM staged_release_revisions revision
-                             JOIN staged_releases stage
-                               ON stage.registry_id = revision.registry_id
-                              AND stage.stage_id = revision.stage_id
-                             WHERE revision.publication_id = ?1
-                               AND (revision.revision <> stage.current_revision
-                                 OR stage.state <> 'releasing'))",
-                        vals![publication_id, registry_id],
-                    )
-                    .expecting(1),
+                    update_stmt,
                 ])
                 .await;
             return match batch_result {
@@ -341,37 +435,90 @@ impl Database {
                 }
             };
         }
-        Ok(self
-            .backend
-            .execute(
+
+        let update_stmt = if let Some(token) = lease_token {
+            Statement::new(
                 "UPDATE registry_publications SET state = ?3,
-               completed_at = CASE WHEN ?3 IN ('ready','failed') THEN ?4 ELSE completed_at END,
-               retired_at = CASE WHEN ?3 = 'retired' THEN ?4 ELSE retired_at END
-             WHERE publication_id = ?1 AND state = ?2
-               AND (?3 <> 'ready' OR (EXISTS (
-                 SELECT 1 FROM registry_publication_placements pp
-                 WHERE pp.publication_id = ?1 AND pp.required = 1)
-                 AND NOT EXISTS (
-                   SELECT 1 FROM registry_publication_placements pp
-                   JOIN surface_placement_effective p ON p.id = pp.placement_id
-                   WHERE pp.publication_id = ?1 AND pp.required = 1
-                     AND (pp.state <> 'ready'
-                       OR p.mutable_publication_id <> ?1
-                       OR p.mutable_publication_id IS NULL))))
-               AND (?3 <> 'retired' OR NOT EXISTS (
-                 SELECT 1 FROM registry_publication_state ps
-                 WHERE ps.current_publication_id = ?1)) ",
-                &vals![publication_id, expected_state, next_state, at],
+                   completed_at = CASE WHEN ?3 IN ('ready','failed') THEN ?4 ELSE completed_at END,
+                   retired_at = CASE WHEN ?3 = 'retired' THEN ?4 ELSE retired_at END
+                 WHERE publication_id = ?1 AND state = ?2
+                   AND EXISTS (
+                     SELECT 1 FROM publish_leases pl
+                      WHERE pl.registry_id = registry_publications.registry_id
+                        AND pl.holder_token_id = ?5
+                        AND pl.deadline > ?4)
+                   AND (?3 <> 'ready' OR (EXISTS (
+                     SELECT 1 FROM registry_publication_placements pp
+                     WHERE pp.publication_id = ?1 AND pp.required = 1)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM registry_publication_placements pp
+                       JOIN surface_placement_effective p ON p.id = pp.placement_id
+                       WHERE pp.publication_id = ?1 AND pp.required = 1
+                         AND (pp.state <> 'ready'
+                           OR p.mutable_publication_id <> ?1
+                           OR p.mutable_publication_id IS NULL))))
+                   AND (?3 <> 'retired' OR NOT EXISTS (
+                     SELECT 1 FROM registry_publication_state ps
+                     WHERE ps.current_publication_id = ?1))",
+                vals![publication_id, expected_state, next_state, at, token],
             )
-            .await?
-            == 1)
+            .expecting(1)
+        } else {
+            Statement::new(
+                "UPDATE registry_publications SET state = ?3,
+                   completed_at = CASE WHEN ?3 IN ('ready','failed') THEN ?4 ELSE completed_at END,
+                   retired_at = CASE WHEN ?3 = 'retired' THEN ?4 ELSE retired_at END
+                 WHERE publication_id = ?1 AND state = ?2
+                   AND (?3 <> 'ready' OR (EXISTS (
+                     SELECT 1 FROM registry_publication_placements pp
+                     WHERE pp.publication_id = ?1 AND pp.required = 1)
+                     AND NOT EXISTS (
+                       SELECT 1 FROM registry_publication_placements pp
+                       JOIN surface_placement_effective p ON p.id = pp.placement_id
+                       WHERE pp.publication_id = ?1 AND pp.required = 1
+                         AND (pp.state <> 'ready'
+                           OR p.mutable_publication_id <> ?1
+                           OR p.mutable_publication_id IS NULL))))
+                   AND (?3 <> 'retired' OR NOT EXISTS (
+                     SELECT 1 FROM registry_publication_state ps
+                     WHERE ps.current_publication_id = ?1))",
+                vals![publication_id, expected_state, next_state, at],
+            )
+            .expecting(1)
+        };
+
+        let cleanup_session = Statement::new(
+            "DELETE FROM registry_publication_manifest_sessions
+              WHERE publication_id = ?1",
+            vals![publication_id],
+        )
+        .unchecked();
+        let batch_result = self
+            .backend
+            .checked_batch(&[update_stmt, cleanup_session])
+            .await;
+        match batch_result {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let message = format!("{error:#}");
+                if message.contains("checked batch expected")
+                    || message.contains("checked lock group expected")
+                {
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     /// Fails an incomplete publication and every frozen placement atomically.
     ///
     /// A placement whose mutable pointers may have advanced remains failed and
     /// therefore ineligible for reads until reconciliation restores a complete
-    /// ready publication. The method never rewinds a publication watermark.
+    /// ready publication. The method never rewinds a publication watermark and
+    /// drops any associated `registry_publication_manifest_sessions` row
+    /// (`PUB-M4`).
     ///
     /// # Errors
     ///
@@ -411,12 +558,173 @@ impl Database {
                     vals![publication_id, at],
                 )
                 .unchecked(),
+                // PUB-M4: Drop any associated manifest admission session so
+                // failed sessions never leak indefinitely.
+                Statement::new(
+                    "DELETE FROM registry_publication_manifest_sessions
+                     WHERE publication_id = ?1",
+                    vals![publication_id],
+                )
+                .unchecked(),
             ])
             .await
     }
 
+    /// Fails up to `limit` abandoned incomplete publications older than
+    /// `cutoff` using the current wall clock for publish-lease checks (`PUB-P5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an out-of-range limit or a database failure.
+    pub async fn fail_abandoned_registry_publications(
+        &self,
+        cutoff: i64,
+        limit: i64,
+    ) -> Result<u64> {
+        self.fail_abandoned_registry_publications_at(unix_now(), cutoff, limit)
+            .await
+    }
+
+    /// Fails up to `limit` abandoned `preparing` or `writing_pointers`
+    /// publications created at or before `cutoff` (`PUB-P5`).
+    ///
+    /// Publications bound to a `releasing` staged release or guarded by an
+    /// unexpired `publish_leases` row at `now` are never failed. Each
+    /// candidate is re-validated under the owning `registries` row lock so
+    /// concurrent commits or lease renewals cannot race with recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid clock or limit, or on database failure.
+    pub async fn fail_abandoned_registry_publications_at(
+        &self,
+        now: i64,
+        cutoff: i64,
+        limit: i64,
+    ) -> Result<u64> {
+        if now < 0 {
+            bail!("abandoned publication recovery time must be non-negative");
+        }
+        if !(1..=super::retention_prune::MAX_PRUNE_BATCH_SIZE).contains(&limit) {
+            bail!(
+                "abandoned publication recovery limit must be between 1 and {}",
+                super::retention_prune::MAX_PRUNE_BATCH_SIZE
+            );
+        }
+        let rows = self
+            .backend
+            .query(
+                "SELECT pub.publication_id, pub.registry_id
+                   FROM registry_publications pub
+                  WHERE pub.state IN ('preparing', 'writing_pointers')
+                    AND pub.created_at <= ?1
+                    AND NOT EXISTS (
+                      SELECT 1 FROM staged_releases stage
+                       WHERE stage.publication_id = pub.publication_id
+                         AND stage.state = 'releasing'
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1 FROM publish_leases pl
+                       WHERE pl.registry_id = pub.registry_id
+                         AND pl.deadline > ?2
+                         AND (pub.state = 'writing_pointers'
+                           OR pl.holder_token_id = pub.publication_id)
+                    )
+                  ORDER BY pub.created_at, pub.publication_id
+                  LIMIT ?3",
+                &vals![cutoff, now, limit],
+            )
+            .await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+
+        let mut failed = 0_u64;
+        for row in &rows {
+            let publication_id: String = row.get(0)?;
+            let registry_id: i64 = row.get(1)?;
+            let batch_result = self
+                .backend
+                .checked_batch(&[
+                    Statement::new(
+                        "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                        vals![registry_id],
+                    )
+                    .expecting(1),
+                    Statement::new(
+                        "UPDATE registry_publications
+                            SET state = 'failed', completed_at = ?3
+                          WHERE publication_id = ?1
+                            AND registry_id = ?2
+                            AND state IN ('preparing', 'writing_pointers')
+                            AND created_at <= ?4
+                            AND NOT EXISTS (
+                              SELECT 1 FROM staged_releases stage
+                               WHERE stage.publication_id = ?1
+                                 AND stage.state = 'releasing'
+                            )
+                            AND NOT EXISTS (
+                              SELECT 1 FROM publish_leases pl
+                               WHERE pl.registry_id = ?2
+                                 AND pl.deadline > ?3
+                                 AND (registry_publications.state = 'writing_pointers'
+                                   OR pl.holder_token_id = ?1)
+                            )",
+                        vals![publication_id, registry_id, now, cutoff],
+                    )
+                    .expecting(1),
+                    Statement::new(
+                        "UPDATE registry_publication_placements
+                            SET state = 'failed', observed_at = ?2
+                          WHERE publication_id = ?1 AND state <> 'ready'",
+                        vals![publication_id, now],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "UPDATE registry_placement_publication_watermarks
+                            SET pending_publication_id = NULL,
+                                observed_at = ?2,
+                                resource_version = resource_version + 1
+                          WHERE pending_publication_id = ?1",
+                        vals![publication_id, now],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "DELETE FROM registry_publication_manifest_sessions
+                          WHERE publication_id = ?1",
+                        vals![publication_id],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "DELETE FROM publish_leases
+                          WHERE registry_id = ?1
+                            AND holder_token_id = ?2
+                            AND deadline <= ?3",
+                        vals![registry_id, publication_id, now],
+                    )
+                    .unchecked(),
+                ])
+                .await;
+            match batch_result {
+                Ok(()) => failed = failed.saturating_add(1),
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    if !message.contains("checked batch expected")
+                        && !message.contains("checked lock group expected")
+                    {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(failed)
+    }
+
     /// Atomically marks a `writing_pointers` publication `ready` and promotes
     /// it to the registry's authoritative current head in one checked batch.
+    ///
+    /// Prefer [`Self::commit_ready_registry_publication_fenced`] when a durable
+    /// `publish_leases` row guards pointer-phase transitions.
     ///
     /// # Errors
     ///
@@ -431,94 +739,185 @@ impl Database {
         expected_state_version: i64,
         at: i64,
     ) -> Result<RegistryPublicationStateRecord> {
+        self.commit_ready_registry_publication_fenced(
+            registry_id,
+            publication_id,
+            expected_state_version,
+            at,
+            None,
+        )
+        .await
+    }
+
+    /// Atomically marks a `writing_pointers` publication `ready`, promotes it
+    /// to the registry's authoritative current head, retires superseded `ready`
+    /// heads, cleans up its manifest session (`PUB-M4`), and — when
+    /// `lease_token` is supplied — fences the commit on a live `publish_leases`
+    /// row (`PUB-P1` / `CO-1`) and releases that lease in the same transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the publication is not in `writing_pointers`, if the
+    /// publish lease is missing/expired/owned by another holder, if any
+    /// required placement is not `ready` with its watermark pointing at
+    /// `publication_id`, if the head CAS (`expected_state_version`) is stale,
+    /// or on database failure.
+    pub async fn commit_ready_registry_publication_fenced(
+        &self,
+        registry_id: i64,
+        publication_id: &str,
+        expected_state_version: i64,
+        at: i64,
+        lease_token: Option<&str>,
+    ) -> Result<RegistryPublicationStateRecord> {
         validate_key_bytes(publication_id, "publication id", 64)?;
-        self.backend
-            .checked_batch(&[
+        if let Some(token) = lease_token {
+            validate_key_bytes(token, "publication lease token", 128)?;
+        }
+
+        let mark_ready = if let Some(token) = lease_token {
+            Statement::new(
+                "UPDATE registry_publications
+                 SET state = 'ready', completed_at = ?3
+                 WHERE publication_id = ?1 AND registry_id = ?2
+                   AND state = 'writing_pointers'
+                   AND EXISTS (
+                     SELECT 1 FROM publish_leases pl
+                      WHERE pl.registry_id = ?2
+                        AND pl.holder_token_id = ?4
+                        AND pl.deadline > ?3)
+                   AND EXISTS (
+                     SELECT 1 FROM registry_publication_placements pp
+                     WHERE pp.publication_id = ?1 AND pp.required = 1)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM registry_publication_placements pp
+                     JOIN surface_placement_effective p ON p.id = pp.placement_id
+                     WHERE pp.publication_id = ?1 AND pp.required = 1
+                       AND (pp.state <> 'ready'
+                         OR p.mutable_publication_id <> ?1
+                         OR p.mutable_publication_id IS NULL))",
+                vals![publication_id, registry_id, at, token],
+            )
+            .expecting(1)
+        } else {
+            Statement::new(
+                "UPDATE registry_publications
+                 SET state = 'ready', completed_at = ?3
+                 WHERE publication_id = ?1 AND registry_id = ?2
+                   AND state = 'writing_pointers'
+                   AND EXISTS (
+                     SELECT 1 FROM registry_publication_placements pp
+                     WHERE pp.publication_id = ?1 AND pp.required = 1)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM registry_publication_placements pp
+                     JOIN surface_placement_effective p ON p.id = pp.placement_id
+                     WHERE pp.publication_id = ?1 AND pp.required = 1
+                       AND (pp.state <> 'ready'
+                         OR p.mutable_publication_id <> ?1
+                         OR p.mutable_publication_id IS NULL))",
+                vals![publication_id, registry_id, at],
+            )
+            .expecting(1)
+        };
+
+        let mut statements = vec![
+            // Serialize commit against concurrent lease takeover and pointer
+            // phase transitions under READ COMMITTED.
+            Statement::new(
+                "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                vals![registry_id],
+            )
+            .expecting(1),
+            mark_ready,
+            Statement::new(
+                "UPDATE registry_publication_state
+                 SET current_publication_id = ?2,
+                     next_ordinal = CASE WHEN next_ordinal <= (SELECT ordinal
+                       FROM registry_publications WHERE publication_id = ?2)
+                       THEN (SELECT ordinal + 1 FROM registry_publications WHERE publication_id = ?2)
+                       ELSE next_ordinal END,
+                     resource_version = resource_version + 1,
+                     updated_at = ?4
+                 WHERE registry_id = ?1 AND resource_version = ?3 AND EXISTS (
+                   SELECT 1 FROM registry_publications pub
+                   WHERE pub.publication_id = ?2 AND pub.registry_id = ?1 AND pub.state = 'ready'
+                     AND ((registry_publication_state.current_publication_id IS NULL
+                           AND pub.parent_publication_id IS NULL)
+                       OR (pub.parent_publication_id = registry_publication_state.current_publication_id
+                         AND pub.ordinal > (SELECT current.ordinal FROM registry_publications current
+                           WHERE current.publication_id = registry_publication_state.current_publication_id)))
+                     AND EXISTS (SELECT 1 FROM registry_publication_placements pp
+                       WHERE pp.publication_id = pub.publication_id AND pp.required = 1)
+                     AND NOT EXISTS (SELECT 1 FROM registry_publication_placements pp
+                       JOIN surface_placement_effective p ON p.id = pp.placement_id
+                       WHERE pp.publication_id = pub.publication_id AND pp.required = 1
+                         AND (pp.state <> 'ready'
+                           OR p.mutable_publication_id <> pub.publication_id
+                           OR p.mutable_publication_id IS NULL)))",
+                vals![registry_id, publication_id, expected_state_version, at],
+            )
+            .expecting(1),
+            // Atomically retire any previous ready head publication for this
+            // registry in the same transaction so only one publication head
+            // remains `ready`.
+            Statement::new(
+                "UPDATE registry_publications
+                 SET state = 'retired',
+                     retired_at = CASE WHEN completed_at IS NOT NULL AND ?3 < completed_at
+                       THEN completed_at ELSE ?3 END
+                 WHERE registry_id = ?1
+                   AND publication_id <> ?2
+                   AND state = 'ready'",
+                vals![registry_id, publication_id, at],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE registry_publication_placements
+                 SET state = 'retired', observed_at = ?3
+                 WHERE registry_id = ?1
+                   AND publication_id <> ?2
+                   AND state = 'ready'
+                   AND EXISTS (
+                     SELECT 1 FROM registry_publications pub
+                     WHERE pub.publication_id = registry_publication_placements.publication_id
+                       AND pub.state = 'retired')",
+                vals![registry_id, publication_id, at],
+            )
+            .unchecked(),
+            // PUB-M4: Drop any manifest admission session row once committed.
+            Statement::new(
+                "DELETE FROM registry_publication_manifest_sessions
+                 WHERE publication_id = ?1",
+                vals![publication_id],
+            )
+            .unchecked(),
+        ];
+
+        if let Some(token) = lease_token {
+            statements.push(
                 Statement::new(
-                    "UPDATE registry_publications
-                     SET state = 'ready', completed_at = ?3
-                     WHERE publication_id = ?1 AND registry_id = ?2
-                       AND state = 'writing_pointers'
-                       AND EXISTS (
-                         SELECT 1 FROM registry_publication_placements pp
-                         WHERE pp.publication_id = ?1 AND pp.required = 1)
-                       AND NOT EXISTS (
-                         SELECT 1 FROM registry_publication_placements pp
-                         JOIN surface_placement_effective p ON p.id = pp.placement_id
-                         WHERE pp.publication_id = ?1 AND pp.required = 1
-                           AND (pp.state <> 'ready'
-                             OR p.mutable_publication_id <> ?1
-                             OR p.mutable_publication_id IS NULL))",
-                    vals![publication_id, registry_id, at],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE registry_publication_state
-                     SET current_publication_id = ?2,
-                         next_ordinal = CASE WHEN next_ordinal <= (SELECT ordinal
-                           FROM registry_publications WHERE publication_id = ?2)
-                           THEN (SELECT ordinal + 1 FROM registry_publications WHERE publication_id = ?2)
-                           ELSE next_ordinal END,
-                         resource_version = resource_version + 1,
-                         updated_at = ?4
-                     WHERE registry_id = ?1 AND resource_version = ?3 AND EXISTS (
-                       SELECT 1 FROM registry_publications pub
-                       WHERE pub.publication_id = ?2 AND pub.registry_id = ?1 AND pub.state = 'ready'
-                         AND ((registry_publication_state.current_publication_id IS NULL
-                               AND pub.parent_publication_id IS NULL)
-                           OR (pub.parent_publication_id = registry_publication_state.current_publication_id
-                             AND pub.ordinal > (SELECT current.ordinal FROM registry_publications current
-                               WHERE current.publication_id = registry_publication_state.current_publication_id)))
-                         AND EXISTS (SELECT 1 FROM registry_publication_placements pp
-                           WHERE pp.publication_id = pub.publication_id AND pp.required = 1)
-                         AND NOT EXISTS (SELECT 1 FROM registry_publication_placements pp
-                           JOIN surface_placement_effective p ON p.id = pp.placement_id
-                           WHERE pp.publication_id = pub.publication_id AND pp.required = 1
-                             AND (pp.state <> 'ready'
-                               OR p.mutable_publication_id <> pub.publication_id
-                               OR p.mutable_publication_id IS NULL)))",
-                    vals![registry_id, publication_id, expected_state_version, at],
-                )
-                .expecting(1),
-                // Atomically retire any previous ready head publication for this
-                // registry in the same transaction so only one publication head
-                // remains `ready`.
-                Statement::new(
-                    "UPDATE registry_publications
-                     SET state = 'retired',
-                         retired_at = CASE WHEN completed_at IS NOT NULL AND ?3 < completed_at
-                           THEN completed_at ELSE ?3 END
-                     WHERE registry_id = ?1
-                       AND publication_id <> ?2
-                       AND state = 'ready'",
-                    vals![registry_id, publication_id, at],
+                    "DELETE FROM publish_leases
+                     WHERE registry_id = ?1 AND holder_token_id = ?2",
+                    vals![registry_id, token],
                 )
                 .unchecked(),
-                Statement::new(
-                    "UPDATE registry_publication_placements
-                     SET state = 'retired', observed_at = ?3
-                     WHERE registry_id = ?1
-                       AND publication_id <> ?2
-                       AND state = 'ready'
-                       AND EXISTS (
-                         SELECT 1 FROM registry_publications pub
-                         WHERE pub.publication_id = registry_publication_placements.publication_id
-                           AND pub.state = 'retired')",
-                    vals![registry_id, publication_id, at],
-                )
-                .unchecked(),
-            ])
-            .await?;
+            );
+        }
+
+        self.backend.checked_batch(&statements).await?;
         self.registry_publication_state(registry_id)
             .await?
             .context("publication state disappeared")
     }
 
-    /// Compare-and-sets the one authoritative current ready publication for a registry.
+    /// Compare-and-sets the one authoritative current ready publication for a
+    /// registry, atomically retiring any superseded `ready` head (`PUB-P4`) and
+    /// cleaning up any leftover manifest session (`PUB-M4`).
     ///
     /// # Errors
     ///
-    /// Returns an error for a stale version, non-ready/cross-registry publication, or database failure.
+    /// Returns an error for a stale version, non-ready/cross-registry
+    /// publication, or database failure.
     pub async fn set_current_registry_publication(
         &self,
         registry_id: i64,
@@ -550,63 +949,116 @@ impl Database {
             }
         }
         let now = unix_now();
-        let affected = if let Some(version) = expected_version {
-            self.backend
-                .execute(
-                    "UPDATE registry_publication_state SET current_publication_id = ?2,
-                    next_ordinal = CASE WHEN next_ordinal <= (SELECT ordinal
-                      FROM registry_publications WHERE publication_id = ?2)
-                      THEN (SELECT ordinal + 1 FROM registry_publications WHERE publication_id = ?2)
-                      ELSE next_ordinal END,
-                    resource_version = resource_version + 1, updated_at = ?4
-                 WHERE registry_id = ?1 AND resource_version = ?3 AND EXISTS (
-                   SELECT 1 FROM registry_publications pub
-                   WHERE pub.publication_id = ?2 AND pub.registry_id = ?1 AND pub.state = 'ready'
-                     AND ((registry_publication_state.current_publication_id IS NULL
-                           AND pub.parent_publication_id IS NULL)
-                       OR (pub.parent_publication_id = registry_publication_state.current_publication_id
-                         AND pub.ordinal > (SELECT current.ordinal FROM registry_publications current
-                           WHERE current.publication_id = registry_publication_state.current_publication_id)))
-                     AND EXISTS (SELECT 1 FROM registry_publication_placements pp
-                       WHERE pp.publication_id = pub.publication_id AND pp.required = 1)
-                     AND NOT EXISTS (SELECT 1 FROM registry_publication_placements pp
-                       JOIN surface_placement_effective p ON p.id = pp.placement_id
-                       WHERE pp.publication_id = pub.publication_id AND pp.required = 1
-                         AND (pp.state <> 'ready'
-                           OR p.mutable_publication_id <> pub.publication_id
-                           OR p.mutable_publication_id IS NULL)))",
-                    &vals![registry_id, publication_id, version, now],
-                )
-                .await?
+        let head_stmt = if let Some(version) = expected_version {
+            Statement::new(
+                "UPDATE registry_publication_state SET current_publication_id = ?2,
+                next_ordinal = CASE WHEN next_ordinal <= (SELECT ordinal
+                  FROM registry_publications WHERE publication_id = ?2)
+                  THEN (SELECT ordinal + 1 FROM registry_publications WHERE publication_id = ?2)
+                  ELSE next_ordinal END,
+                resource_version = resource_version + 1, updated_at = ?4
+             WHERE registry_id = ?1 AND resource_version = ?3 AND EXISTS (
+               SELECT 1 FROM registry_publications pub
+               WHERE pub.publication_id = ?2 AND pub.registry_id = ?1 AND pub.state = 'ready'
+                 AND ((registry_publication_state.current_publication_id IS NULL
+                       AND pub.parent_publication_id IS NULL)
+                   OR (pub.parent_publication_id = registry_publication_state.current_publication_id
+                     AND pub.ordinal > (SELECT current.ordinal FROM registry_publications current
+                       WHERE current.publication_id = registry_publication_state.current_publication_id)))
+                 AND EXISTS (SELECT 1 FROM registry_publication_placements pp
+                   WHERE pp.publication_id = pub.publication_id AND pp.required = 1)
+                 AND NOT EXISTS (SELECT 1 FROM registry_publication_placements pp
+                   JOIN surface_placement_effective p ON p.id = pp.placement_id
+                   WHERE pp.publication_id = pub.publication_id AND pp.required = 1
+                     AND (pp.state <> 'ready'
+                       OR p.mutable_publication_id <> pub.publication_id
+                       OR p.mutable_publication_id IS NULL)))",
+                vals![registry_id, publication_id, version, now],
+            )
+            .expecting(1)
         } else {
-            self.backend
-                .execute(
-                    "INSERT INTO registry_publication_state
-                 (registry_id, current_publication_id, next_ordinal, updated_at)
-                 SELECT ?1, pub.publication_id, pub.ordinal + 1, ?3
-                 FROM registry_publications pub
-                 WHERE pub.publication_id = ?2 AND pub.registry_id = ?1 AND pub.state = 'ready'
-                   AND pub.parent_publication_id IS NULL
-                   AND EXISTS (SELECT 1 FROM registry_publication_placements pp
-                     WHERE pp.publication_id = pub.publication_id AND pp.required = 1)
-                   AND NOT EXISTS (SELECT 1 FROM registry_publication_placements pp
-                     JOIN surface_placement_effective p ON p.id = pp.placement_id
-                     WHERE pp.publication_id = pub.publication_id AND pp.required = 1
-                       AND (pp.state <> 'ready'
-                         OR p.mutable_publication_id <> pub.publication_id
-                         OR p.mutable_publication_id IS NULL))",
-                    &vals![registry_id, publication_id, now],
-                )
-                .await?
+            Statement::new(
+                "INSERT INTO registry_publication_state
+             (registry_id, current_publication_id, next_ordinal, updated_at)
+             SELECT ?1, pub.publication_id, pub.ordinal + 1, ?3
+             FROM registry_publications pub
+             WHERE pub.publication_id = ?2 AND pub.registry_id = ?1 AND pub.state = 'ready'
+               AND pub.parent_publication_id IS NULL
+               AND EXISTS (SELECT 1 FROM registry_publication_placements pp
+                 WHERE pp.publication_id = pub.publication_id AND pp.required = 1)
+               AND NOT EXISTS (SELECT 1 FROM registry_publication_placements pp
+                 JOIN surface_placement_effective p ON p.id = pp.placement_id
+                 WHERE pp.publication_id = pub.publication_id AND pp.required = 1
+                   AND (pp.state <> 'ready'
+                     OR p.mutable_publication_id <> pub.publication_id
+                     OR p.mutable_publication_id IS NULL))",
+                vals![registry_id, publication_id, now],
+            )
+            .expecting(1)
         };
-        if affected != 1 {
-            bail!("current publication CAS is stale or publication is not ready on this registry");
+        let batch_result = self
+            .backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    vals![registry_id],
+                )
+                .expecting(1),
+                head_stmt,
+                // PUB-P4: Atomically retire superseded ready heads on fallback
+                // head promotion too, matching `commit_ready_registry_publication`.
+                Statement::new(
+                    "UPDATE registry_publications
+                     SET state = 'retired',
+                         retired_at = CASE WHEN completed_at IS NOT NULL AND ?3 < completed_at
+                           THEN completed_at ELSE ?3 END
+                     WHERE registry_id = ?1
+                       AND publication_id <> ?2
+                       AND state = 'ready'",
+                    vals![registry_id, publication_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE registry_publication_placements
+                     SET state = 'retired', observed_at = ?3
+                     WHERE registry_id = ?1
+                       AND publication_id <> ?2
+                       AND state = 'ready'
+                       AND EXISTS (
+                         SELECT 1 FROM registry_publications pub
+                         WHERE pub.publication_id = registry_publication_placements.publication_id
+                           AND pub.state = 'retired')",
+                    vals![registry_id, publication_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "DELETE FROM registry_publication_manifest_sessions
+                     WHERE publication_id = ?1",
+                    vals![publication_id],
+                )
+                .unchecked(),
+            ])
+            .await;
+        if let Err(error) = batch_result {
+            let message = format!("{error:#}");
+            if message.contains("checked batch expected")
+                || message.contains("checked lock group expected")
+            {
+                bail!(
+                    "current publication CAS is stale or publication is not ready on this registry"
+                );
+            }
+            return Err(error);
         }
-        let row = self.backend.query_opt(
-            "SELECT registry_id, current_publication_id, next_ordinal, resource_version, updated_at
-             FROM registry_publication_state WHERE registry_id = ?1",
-            &vals![registry_id],
-        ).await?.context("publication state disappeared")?;
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT registry_id, current_publication_id, next_ordinal, resource_version, updated_at
+                 FROM registry_publication_state WHERE registry_id = ?1",
+                &vals![registry_id],
+            )
+            .await?
+            .context("publication state disappeared")?;
         Ok(RegistryPublicationStateRecord {
             registry_id: row.get(0)?,
             current_publication_id: row.get(1)?,

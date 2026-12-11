@@ -400,10 +400,47 @@ impl Database {
         Ok(())
     }
 
-    /// Retains one new original before the first storage effect.
+    /// Reports whether an immutable object at `object_key` is already catalogued
+    /// as `present` on `placement_id` for `registry_id` (`PUB-X5`).
     ///
     /// # Errors
-    /// Returns an error for stale authority, substituted identity or SQL failure.
+    ///
+    /// Returns an error on database failure.
+    pub async fn mirror_immutable_object_is_catalogued(
+        &self,
+        registry_id: i64,
+        placement_id: i64,
+        object_key: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .backend
+            .query_opt(
+                "SELECT 1
+                   FROM surface_objects obj
+                   JOIN object_placements op ON op.surface_object_id = obj.id
+                  WHERE obj.registry_id = ?1
+                    AND obj.object_key = ?2
+                    AND obj.lifecycle_state = 'active'
+                    AND obj.object_kind = 'immutable'
+                    AND op.placement_id = ?3
+                    AND op.state = 'present'
+                  LIMIT 1",
+                &vals![registry_id, object_key, placement_id],
+            )
+            .await?
+            .is_some())
+    }
+
+    /// Retains one new original before the first storage effect.
+    ///
+    /// Refuses re-admitting an immutable path that is already catalogued and
+    /// `present` on the target placement (`PUB-X5`), so an aborted re-import
+    /// can never threaten catalogued destination bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for stale authority, an already-catalogued immutable
+    /// object on the target placement, substituted identity, or SQL failure.
     pub async fn admit_mirror_import(
         &self,
         original: &MirrorOriginal,
@@ -415,6 +452,23 @@ impl Database {
             "fresh mirror admission requires a retained Native business operation"
         );
         ensure!(now > 0, "mirror admission time is invalid");
+        let is_immutable = !aos_hub_model::keymap::is_mutable_path(&original.path);
+        if is_immutable
+            && self.mirror_import(&original.job_id).await?.is_none()
+            && self
+                .mirror_immutable_object_is_catalogued(
+                    original.registry_id,
+                    original.placement_id,
+                    &original.path,
+                )
+                .await?
+        {
+            anyhow::bail!(
+                "immutable mirror path '{}' is already catalogued and present on placement {}",
+                original.path,
+                original.placement_id
+            );
+        }
         let original_json = serde_json::to_string(original)?;
         ensure!(
             original_json.len() <= 64 * 1024,
@@ -428,7 +482,7 @@ impl Database {
                 (external.binding_kind.as_str(), 0_i64)
             });
         let mut statements = Self::mirror_external_authority_locks(original)?;
-        statements.push(CheckedStatement::unchecked(
+        let insert_sql = if is_immutable {
             "INSERT INTO mirror_import_objects
                  (job_id, registry_id, original_digest, original_json, state, created_at, updated_at, source_path, source_path_digest, copy_operation_id)
              SELECT ?1, ?2, ?3, ?4, 'admitted', ?5, ?5, ?15, ?16, ?17
@@ -441,7 +495,32 @@ impl Database {
                              AND p.prefix = ?12 AND p.effective_write_enabled = 1
                              AND b.id = ?13 AND b.resource_version = ?14
                              AND b.kind = ?18 AND b.is_instance_default = ?19)
-             ON CONFLICT(job_id) DO NOTHING",
+               AND NOT EXISTS (SELECT 1 FROM surface_objects obj
+                               JOIN object_placements op ON op.surface_object_id = obj.id
+                               WHERE obj.registry_id = ?2
+                                 AND obj.object_key = ?15
+                                 AND obj.lifecycle_state = 'active'
+                                 AND obj.object_kind = 'immutable'
+                                 AND op.placement_id = ?9
+                                 AND op.state = 'present')
+             ON CONFLICT(job_id) DO NOTHING"
+        } else {
+            "INSERT INTO mirror_import_objects
+                 (job_id, registry_id, original_digest, original_json, state, created_at, updated_at, source_path, source_path_digest, copy_operation_id)
+             SELECT ?1, ?2, ?3, ?4, 'admitted', ?5, ?5, ?15, ?16, ?17
+             WHERE EXISTS (SELECT 1 FROM registries r JOIN mirror_sources m ON m.registry_id = r.id
+                           WHERE r.id = ?2 AND r.resource_version = ?6
+                             AND m.resource_version = ?7 AND m.upstream_url = ?8)
+               AND EXISTS (SELECT 1 FROM surface_placement_effective p JOIN bindings b ON b.id = p.binding_id
+                           WHERE p.id = ?9 AND p.registry_id = ?2
+                             AND p.resource_version = ?10 AND p.write_spec_version = ?11
+                             AND p.prefix = ?12 AND p.effective_write_enabled = 1
+                             AND b.id = ?13 AND b.resource_version = ?14
+                             AND b.kind = ?18 AND b.is_instance_default = ?19)
+             ON CONFLICT(job_id) DO NOTHING"
+        };
+        statements.push(CheckedStatement::unchecked(
+            insert_sql,
             vals![
                 original.job_id,
                 original.registry_id,
