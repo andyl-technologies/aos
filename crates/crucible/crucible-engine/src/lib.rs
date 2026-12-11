@@ -100,11 +100,12 @@ pub use example_corpus::{
     verify_partition_recovery_default_runs,
 };
 pub use formal_trace::{
-    ChannelRequirement, DEFAULT_DISK_PAYLOAD_PREFIX_BYTES, DEFAULT_NET_PAYLOAD_PREFIX_BYTES,
-    FORMAL_ORACLE_SCHEMA_VERSION, FULL_DEBUG_PAYLOAD_PREFIX_BYTES, FormalEventSink,
+    AbstractDedupMode, AdversarialSeed, ChannelRequirement, DEFAULT_DISK_PAYLOAD_PREFIX_BYTES,
+    DEFAULT_NET_PAYLOAD_PREFIX_BYTES, FORMAL_ORACLE_SCHEMA_VERSION,
+    FULL_DEBUG_PAYLOAD_PREFIX_BYTES, ForkInterest, FormalEventSink, FormalOracleLineagePin,
     FormalTraceCapabilityError, FormalTraceEvent, NoopFormalEventSink, OracleEncoding,
-    OracleHelloCapabilities, ParseTraceNameError, TraceChannel, TraceChannelMask, TraceConfig,
-    TraceProfile, VecFormalEventSink,
+    OracleGuidance, OracleHelloCapabilities, ParseTraceNameError, TraceChannel, TraceChannelMask,
+    TraceConfig, TraceProfile, VecFormalEventSink,
 };
 pub use local_backend::{SimBackend, SimBackendState};
 pub use model::FAILURE_TRIAGE_REPLAY_EVIDENCE_SCHEMA_VERSION;
@@ -208,8 +209,8 @@ pub use model::{
     WorldIoCoreConfig, WorldIoNode, WorldIoNodeKind, WorldLookaheadEdge, WorldNinePLatency,
     WorldNode, WorldNodeDef, WorldStaticTopology, WorldVmNodes, WorldWorkloadConfigTree,
     app_random_branch_decisions, bake, instantiate, lint_guidance_determinism_source,
-    materialize_search_plans, preemption_branch_choices, reduce, try_step,
-    validate_preemption_branch_schedule,
+    materialize_search_plans, order_drop_candidates_by_causal_relevance, preemption_branch_choices,
+    reduce, try_step, validate_preemption_branch_schedule,
 };
 pub use node_contract::{
     BarrierState, NodeCapabilities, NodeCheckpoint, NodeContractError, NodeStepOutcome,

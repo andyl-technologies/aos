@@ -179,17 +179,25 @@ impl FindingReproductionArtifact {
 
         let mut attempts = Vec::new();
         let mut minimized = original.clone();
-        let candidates = minimization_candidates(
-            config,
+        let candidate_limit = minimization_candidate_limit(&original.artifact);
+
+        // When a formal oracle supplies causally relevant decision sequence
+        // indices, probe shedding all irrelevant steps first. If that preserves
+        // the target failure, we only need to check strictly shorter subsets of
+        // the surviving causally relevant steps, preserving exact shortest
+        // minimization output while avoiding probes over irrelevant steps.
+        let mut tested_shed_schedule: Option<ContentHash> = None;
+        let mut causal_phase_completed = false;
+        if let Some((surviving_kept, shed_candidate)) = causal_irrelevant_shed_candidate(
+            &config,
             original.artifact.id(),
             original.artifact.schedule(),
-            minimization_candidate_limit(&original.artifact),
-        )?;
-
-        for (sequence, candidate) in candidates.into_iter().enumerate() {
+        )? {
+            let shed_schedule_hash = shed_candidate.schedule.content_hash();
+            tested_shed_schedule = Some(shed_schedule_hash);
             let configuration = Configuration {
                 def: original.artifact.scenario_def(),
-                schedule: candidate.schedule,
+                schedule: shed_candidate.schedule,
             };
             let finding = FindingReproductionArtifact::capture(
                 original.discovery_path,
@@ -200,9 +208,9 @@ impl FindingReproductionArtifact {
             let observed_fingerprint = failure_fingerprint(&finding)?;
             let accepted_candidate = observed_fingerprint == Some(target);
             attempts.push(MinimizationAttempt {
-                sequence: sequence as u64,
-                removed_indices: candidate.removed_indices,
-                removed_decisions: candidate.removed_decisions,
+                sequence: attempts.len() as u64,
+                removed_indices: shed_candidate.removed_indices,
+                removed_decisions: shed_candidate.removed_decisions,
                 candidate_artifact: finding.artifact.id(),
                 candidate_schedule: finding.artifact.schedule().content_hash(),
                 replayed_state: finding.replay.state,
@@ -212,13 +220,91 @@ impl FindingReproductionArtifact {
 
             if accepted_candidate {
                 minimized = finding;
-                break;
+                causal_phase_completed = true;
+                let shorter_candidates = causal_shorter_subset_candidates(
+                    &config,
+                    original.artifact.id(),
+                    original.artifact.schedule(),
+                    &surviving_kept,
+                    candidate_limit.saturating_sub(1),
+                );
+                for candidate in shorter_candidates {
+                    let configuration = Configuration {
+                        def: original.artifact.scenario_def(),
+                        schedule: candidate.schedule,
+                    };
+                    let finding = FindingReproductionArtifact::capture(
+                        original.discovery_path,
+                        target,
+                        original.artifact.scenario_form(),
+                        &configuration,
+                    )?;
+                    let observed_fingerprint = failure_fingerprint(&finding)?;
+                    let accepted_shorter = observed_fingerprint == Some(target);
+                    attempts.push(MinimizationAttempt {
+                        sequence: attempts.len() as u64,
+                        removed_indices: candidate.removed_indices,
+                        removed_decisions: candidate.removed_decisions,
+                        candidate_artifact: finding.artifact.id(),
+                        candidate_schedule: finding.artifact.schedule().content_hash(),
+                        replayed_state: finding.replay.state,
+                        observed_fingerprint,
+                        accepted: accepted_shorter,
+                    });
+                    if accepted_shorter {
+                        minimized = finding;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !causal_phase_completed {
+            let candidates = minimization_candidates(
+                &config,
+                original.artifact.id(),
+                original.artifact.schedule(),
+                candidate_limit,
+            )?;
+
+            for candidate in candidates {
+                if tested_shed_schedule == Some(candidate.schedule.content_hash()) {
+                    continue;
+                }
+                let configuration = Configuration {
+                    def: original.artifact.scenario_def(),
+                    schedule: candidate.schedule,
+                };
+                let finding = FindingReproductionArtifact::capture(
+                    original.discovery_path,
+                    target,
+                    original.artifact.scenario_form(),
+                    &configuration,
+                )?;
+                let observed_fingerprint = failure_fingerprint(&finding)?;
+                let accepted_candidate = observed_fingerprint == Some(target);
+                attempts.push(MinimizationAttempt {
+                    sequence: attempts.len() as u64,
+                    removed_indices: candidate.removed_indices,
+                    removed_decisions: candidate.removed_decisions,
+                    candidate_artifact: finding.artifact.id(),
+                    candidate_schedule: finding.artifact.schedule().content_hash(),
+                    replayed_state: finding.replay.state,
+                    observed_fingerprint,
+                    accepted: accepted_candidate,
+                });
+
+                if accepted_candidate {
+                    minimized = finding;
+                    break;
+                }
             }
         }
 
         Ok(MinimizationRun {
             seed: config.seed,
             interesting_window: config.interesting_window(),
+            causally_relevant_seqs: config.causally_relevant_seqs,
             target_fingerprint: target,
             original,
             minimized,

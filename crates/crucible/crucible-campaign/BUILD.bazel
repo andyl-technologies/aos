@@ -21,6 +21,7 @@ CAMPAIGN_DEPS = [
     "@aos_crates//:num-integer",
     "@aos_crates//:num-traits",
     "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
     "@aos_crates//:thiserror",
     "@aos_crates//:unicode-normalization",
 ]
@@ -51,7 +52,6 @@ rust_test(
     crate = ":crucible_campaign",
     deps = [
         "//crates/crucible/crucible-test-support:crucible_test_support",
-        "@aos_crates//:serde_json",
         "@aos_crates//:tempfile",
     ],
 )

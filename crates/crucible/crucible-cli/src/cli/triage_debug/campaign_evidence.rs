@@ -689,6 +689,7 @@ pub(super) fn build_campaign_triage_minimization(
                 minimization: crucible_model::MinimizationRun {
                     seed: minimized.artifact.seed(),
                     interesting_window: None,
+                    causally_relevant_seqs: None,
                     target_fingerprint: item.report.finding.finding_fingerprint,
                     original,
                     minimized,

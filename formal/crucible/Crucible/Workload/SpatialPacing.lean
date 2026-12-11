@@ -1,4 +1,5 @@
 import Crucible.Workload.Env
+import Crucible.Workload.Guidance
 import Crucible.Workload.NetQueue
 import Crucible.Workload.Spec
 import Lean.Data.Json
@@ -34,6 +35,9 @@ topology, `tests/crucible/phase9-spatial-network-workload-vm.nix`):
 * `SpatialPacing.allowBdpOvershoot_violates_inv`: weakened-rule counterexample
   proving that disabling the BDP guard allows a reachable state with
   `inFlightBytes > bdpBytes`.
+* `SpatialPacing.spatialPacing_guidance_margins_nonneg_under_inv`: whenever
+  `Inv s` holds, `bdp_headroom ≥ 0`, `queue_headroom ≥ 0`, and every reported
+  guidance margin is non-negative.
 -/
 
 namespace Crucible.Workload.SpatialPacing
@@ -521,5 +525,252 @@ def stateJson (s : State) : Json :=
      ("reordered_frames", Json.num s.reorderedFrames),
      ("last_marker_tag", Json.str s.lastMarkerTag),
      ("last_marker_value", Json.num s.lastMarkerValue)]
+
+/-! ## Part 7: Lean-guided exploration (`WorkloadGuidance`) -/
+
+/-- Buckets in-flight byte utilization relative to the active BDP ceiling so
+abstract state keys collapse minor byte jitter while separating BDP cliffs. -/
+def inflightBucket (w : InFlightWindow) : String :=
+  if w.bdpBytes == 0 then
+    "zero_bdp"
+  else if w.inFlightBytes == 0 then
+    "empty"
+  else if w.inFlightBytes * 4 >= w.bdpBytes * 3 then
+    "critical"
+  else if w.inFlightBytes * 2 >= w.bdpBytes then
+    "high"
+  else
+    "low"
+
+/-- Deterministic canonical abstract-state key summarizing beam identity,
+link status, BDP utilization bucket, per-class queue depths, and fault status. -/
+def abstractStateKey (s : State) : String :=
+  let linkTag := if s.linkUp then "up" else "down"
+  let faultTag := if s.activeFaults.isEmpty then "clean" else "fault"
+  s!"beam={s.handover.activeBeam}|link={linkTag}|inflight={inflightBucket s.window}|hq={s.queue.highQueue.length}|lq={s.queue.lowQueue.length}|fault={faultTag}"
+
+/-- Canonical snake_case transition kind for a projected `SpatialPacing.Action`. -/
+def transitionKind : Action → String
+  | .linkUpdate _ _ _ _ _ _ _ => "link_update"
+  | .enqueueFrame _ priority _ => if priority == 0 then "enqueue_high" else "enqueue_low"
+  | .emitFrame _ priority _ _ => if priority == 0 then "emit_high" else "emit_low"
+  | .deliverFrame _ priority _ _ => if priority == 0 then "deliver_high" else "deliver_low"
+  | .dropFrame _ _ => "drop_frame"
+  | .reorderFrame _ => "reorder_frame"
+  | .faultUpdate _ _ _ active => if active then "fault_activate" else "fault_clear"
+  | .guestMarker _ tag _ => s!"guest_marker:{tag}"
+  | .nodeLifecycle _ phase => s!"node_lifecycle:{phase}"
+
+/-- Signed headroom remaining before the BDP in-flight ceiling is breached. -/
+def bdpHeadroom (s : State) : Int :=
+  (s.window.bdpBytes : Int) - (s.window.inFlightBytes : Int)
+
+/-- Signed headroom remaining before the combined transmit queue fills. -/
+def queueHeadroom (s : State) : Int :=
+  (s.queue.maxDepth : Int) - (s.queue.depth : Int)
+
+/-- Signed available token-bucket pacing headroom. -/
+def tokenHeadroom (s : State) : Int :=
+  (s.bucket.tokens : Int)
+
+/-- Safety-invariant headroom margins reported to Crucible's guided search. -/
+def invariantMargins (s : State) : List InvariantMargin :=
+  [{ name := "bdp_headroom", margin := bdpHeadroom s },
+   { name := "queue_headroom", margin := queueHeadroom s },
+   { name := "token_headroom", margin := tokenHeadroom s }]
+
+/-- Deterministic fork-anchor interest heuristic highlighting BDP cliffs,
+beam handovers, and 2-class priority contention. -/
+def forkInterest (s : State) : ForkInterest :=
+  let nearBdpCliff :=
+    s.window.bdpBytes > 0 && s.window.inFlightBytes > 0 &&
+      (s.window.inFlightBytes * 4 >= s.window.bdpBytes * 3 ||
+        s.window.bdpBytes - s.window.inFlightBytes ≤ 256)
+  let priorityContention :=
+    !s.queue.highQueue.isEmpty && !s.queue.lowQueue.isEmpty
+  let beamHandoff := s.handover.beamEpoch > 0
+  let highTags : List String :=
+    (if nearBdpCliff then ["near_bdp_cliff"] else []) ++
+    (if priorityContention then ["priority_contention"] else []) ++
+    (if beamHandoff then ["beam_handoff"] else [])
+  if !highTags.isEmpty then
+    let score :=
+      850 +
+      (if nearBdpCliff then 50 else 0) +
+      (if priorityContention then 25 else 0) +
+      (if beamHandoff then 25 else 0)
+    { priority := score
+      tags := highTags
+      recommendedAnchor := true }
+  else if !s.linkUp || !s.activeFaults.isEmpty then
+    { priority := 700
+      tags := (if !s.linkUp then ["link_down"] else []) ++
+              (if !s.activeFaults.isEmpty then ["fault_active"] else [])
+      recommendedAnchor := true }
+  else if s.window.inFlightBytes > 0 || s.queue.depth > 0 then
+    { priority := 400
+      tags := ["active_traffic"]
+      recommendedAnchor := false }
+  else
+    { priority := 100
+      tags := ["idle"]
+      recommendedAnchor := false }
+
+/-- Deterministic adversarial seeds driving `SpatialPacing` directly onto the
+BDP cliff, handover priority contention, and post-handover duplicate boundary. -/
+def adversarialSeeds : List AdversarialSeed :=
+  [{ seedId := "spatial-pacing/bdp-cliff"
+     targetInvariant := "bdp_inflight_ceiling"
+     tags := ["near_bdp_cliff", "bdp_saturation"]
+     events :=
+       [.linkStateChange
+          { virtualTimeTicks := 10
+            linkId := "sat-ground-0"
+            up := true
+            bandwidthBps := 1000000
+            rttUs := 4000
+            lossPpm := 0
+            beamId := "beam-0" },
+        .netFrame
+          { virtualTimeTicks := 20
+            srcNode := "sat-tx"
+            dstNode := "ground-rx"
+            linkId := "sat-ground-0"
+            priority := 0
+            seq := 1
+            bytes := 256
+            action := "emit" },
+        .netFrame
+          { virtualTimeTicks := 30
+            srcNode := "sat-tx"
+            dstNode := "ground-rx"
+            linkId := "sat-ground-0"
+            priority := 0
+            seq := 2
+            bytes := 200
+            action := "emit" }] },
+   { seedId := "spatial-pacing/handover-priority-contention"
+     targetInvariant := "strict_priority_class0_first"
+     tags := ["beam_handoff", "priority_contention"]
+     events :=
+       [.linkStateChange
+          { virtualTimeTicks := 10
+            linkId := "sat-ground-0"
+            up := true
+            bandwidthBps := 2000000
+            rttUs := 4000
+            lossPpm := 0
+            beamId := "beam-a" },
+        .guestMarker
+          { virtualTimeTicks := 20
+            nodeId := "sat-tx"
+            tag := "enqueue_high"
+            value := 10 },
+        .guestMarker
+          { virtualTimeTicks := 21
+            nodeId := "sat-tx"
+            tag := "enqueue_bulk"
+            value := 11 },
+        .appliedFault
+          { virtualTimeTicks := 25
+            faultId := "rain-fade-handover"
+            target := "sat-ground-0"
+            kind := "loss"
+            active := true },
+        .linkStateChange
+          { virtualTimeTicks := 30
+            linkId := "sat-ground-0"
+            up := true
+            bandwidthBps := 2000000
+            rttUs := 4000
+            lossPpm := 50000
+            beamId := "beam-b" }] },
+   { seedId := "spatial-pacing/handover-duplicate-delivery"
+     targetInvariant := "handover_delivery_continuity"
+     tags := ["beam_handoff", "duplicate_delivery"]
+     events :=
+       [.linkStateChange
+          { virtualTimeTicks := 10
+            linkId := "sat-ground-0"
+            up := true
+            bandwidthBps := 8000000
+            rttUs := 4000
+            lossPpm := 0
+            beamId := "beam-a" },
+        .netFrame
+          { virtualTimeTicks := 20
+            srcNode := "sat-tx"
+            dstNode := "ground-rx"
+            linkId := "sat-ground-0"
+            priority := 0
+            seq := 1
+            bytes := 256
+            action := "emit" },
+        .netFrame
+          { virtualTimeTicks := 30
+            srcNode := "sat-tx"
+            dstNode := "ground-rx"
+            linkId := "sat-ground-0"
+            priority := 0
+            seq := 1
+            bytes := 256
+            action := "deliver" },
+        .linkStateChange
+          { virtualTimeTicks := 40
+            linkId := "sat-ground-0"
+            up := true
+            bandwidthBps := 8000000
+            rttUs := 4000
+            lossPpm := 0
+            beamId := "beam-b" }] }]
+
+/-- Reports whether an action causally affects link, queue, BDP, fault, or
+handover state. Benign informational markers (`"heartbeat"`, `"noop"`,
+`"metrics"`, `"log"`) are filtered out. -/
+def causallyRelevant (_s : State) : Action → Bool
+  | .linkUpdate _ _ _ _ _ _ _ => true
+  | .enqueueFrame _ _ _ => true
+  | .emitFrame _ _ _ _ => true
+  | .deliverFrame _ _ _ _ => true
+  | .dropFrame _ _ => true
+  | .reorderFrame _ => true
+  | .faultUpdate _ _ _ _ => true
+  | .nodeLifecycle _ _ => true
+  | .guestMarker _ tag _ =>
+    !(tag == "heartbeat" || tag == "noop" || tag == "metrics" || tag == "log")
+
+/-- Proven `WorkloadGuidance` configuration paired with `SpatialPacing.spec`. -/
+def guidance : WorkloadGuidance State Action where
+  abstractStateKey := abstractStateKey
+  transitionKind := transitionKind
+  invariantMargins := invariantMargins
+  forkInterest := forkInterest
+  adversarialSeeds := adversarialSeeds
+  causallyRelevant := causallyRelevant
+
+/-- Whenever `SpatialPacing.Inv s` holds, both `bdp_headroom` and
+`queue_headroom` (and every margin emitted by `guidance.invariantMargins s`)
+are non-negative. -/
+theorem spatialPacing_guidance_margins_nonneg_under_inv (s : State) (hinv : Inv s) :
+    0 ≤ bdpHeadroom s ∧ 0 ≤ queueHeadroom s ∧
+      ∀ m ∈ guidance.invariantMargins s, 0 ≤ m.margin := by
+  have hbdp : 0 ≤ bdpHeadroom s := by
+    have hwin : s.window.inFlightBytes ≤ s.window.bdpBytes := hinv.window_inv
+    unfold bdpHeadroom
+    omega
+  have hq : 0 ≤ queueHeadroom s := by
+    have hqueue : s.queue.depth ≤ s.queue.maxDepth := hinv.queue_inv
+    unfold queueHeadroom
+    omega
+  have htok : 0 ≤ tokenHeadroom s := by
+    unfold tokenHeadroom
+    omega
+  refine ⟨hbdp, hq, ?_⟩
+  intro m hm
+  simp only [guidance, invariantMargins, List.mem_cons, List.not_mem_nil, or_false] at hm
+  rcases hm with rfl | rfl | rfl
+  · exact hbdp
+  · exact hq
+  · exact htok
 
 end Crucible.Workload.SpatialPacing

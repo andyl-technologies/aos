@@ -13,3 +13,4 @@ def main (args : List String) : IO UInt32 :=
     Crucible.Workload.SpatialPacing.stateJson
     args
     (resetState := Crucible.Workload.SpatialPacing.initFromJson)
+    (guidance? := some Crucible.Workload.SpatialPacing.guidance)
