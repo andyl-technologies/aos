@@ -162,23 +162,43 @@ pub async fn sign_pcr_policy(
     })
 }
 
+/// Inputs for signing a finalized UKI's ready-phase PCR 11 measurement sidecar.
+pub struct UkiMeasurementSpec<'a> {
+    /// Unsigned image assembly metadata carrying signer role policy.
+    pub assembly: &'a UnsignedImageAssemblyV1,
+    /// Path to the finalized signed UKI binary.
+    pub finalized_uki: &'a Path,
+    /// Predicted SHA-256 PCR 11 value for the `ready` boot phase.
+    pub expected_ready_pcr11: Sha256Digest,
+    /// Path to the PEM-encoded PCR policy public key.
+    pub pcr_public_key: &'a Path,
+    /// Scratch directory for writing the measurement and detached signature files.
+    pub scratch: &'a Path,
+    /// Pinned OpenSSL binary used to verify the detached signature.
+    pub openssl: &'a PinnedTool,
+    /// External detached-signature signer implementation.
+    pub signer: &'a dyn ImageSigner,
+    /// Request authorizer for image signing intents.
+    pub authorizer: &'a dyn ImageRequestAuthorizer,
+}
+
 /// Signs a finalized UKI's exact digest and ready-phase PCR 11 prediction.
 ///
 /// # Errors
 ///
 /// Returns an error for an unauthorized request, malformed provider response,
 /// public-key mismatch, invalid signature, or an existing output.
-#[allow(clippy::too_many_arguments)]
-pub async fn sign_uki_measurement(
-    assembly: &UnsignedImageAssemblyV1,
-    finalized_uki: &Path,
-    expected_ready_pcr11: Sha256Digest,
-    pcr_public_key: &Path,
-    scratch: &Path,
-    openssl: &PinnedTool,
-    signer: &dyn ImageSigner,
-    authorizer: &dyn ImageRequestAuthorizer,
-) -> Result<UkiMeasurementV1> {
+pub async fn sign_uki_measurement(spec: &UkiMeasurementSpec<'_>) -> Result<UkiMeasurementV1> {
+    let UkiMeasurementSpec {
+        assembly,
+        finalized_uki,
+        expected_ready_pcr11,
+        pcr_public_key,
+        scratch,
+        openssl,
+        signer,
+        authorizer,
+    } = *spec;
     let measurement = scratch.join("uki.measurement");
     let signature = scratch.join("uki.measurement.sig");
     let (_, uki_digest) = digest_regular_file(finalized_uki)?;

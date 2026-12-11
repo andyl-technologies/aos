@@ -73,6 +73,14 @@ pub async fn build_disk_formats(
         .await?;
     verify_zstd_round_trip(&raw_zstd, logical_size, logical_digest, scratch, zstd).await?;
 
+    let round_trip = LogicalDiskExpectation {
+        logical_disk,
+        expected_size: logical_size,
+        expected_digest: logical_digest,
+        scratch,
+        qemu_img,
+    };
+
     let qcow2 = output_directory.join("aos.qcow2");
     convert(
         qemu_img,
@@ -83,16 +91,7 @@ pub async fn build_disk_formats(
     )
     .await?;
     require_bounded(&qcow2, converted_download_budget_bytes)?;
-    verify_qemu_round_trip(
-        &qcow2,
-        "qcow2",
-        logical_disk,
-        logical_size,
-        logical_digest,
-        scratch,
-        qemu_img,
-    )
-    .await?;
+    verify_qemu_round_trip(&qcow2, "qcow2", &round_trip).await?;
 
     let vmdk = output_directory.join("aos.vmdk");
     convert(
@@ -105,16 +104,7 @@ pub async fn build_disk_formats(
     .await?;
     normalize_vmdk_cid(&vmdk, logical_digest)?;
     require_bounded(&vmdk, converted_download_budget_bytes)?;
-    verify_qemu_round_trip(
-        &vmdk,
-        "vmdk",
-        logical_disk,
-        logical_size,
-        logical_digest,
-        scratch,
-        qemu_img,
-    )
-    .await?;
+    verify_qemu_round_trip(&vmdk, "vmdk", &round_trip).await?;
 
     let vhd = output_directory.join("aos.vhd");
     convert(
@@ -127,16 +117,7 @@ pub async fn build_disk_formats(
     .await?;
     normalize_vhd_footers(&vhd, logical_digest)?;
     require_bounded(&vhd, converted_download_budget_bytes)?;
-    verify_qemu_round_trip(
-        &vhd,
-        "vpc",
-        logical_disk,
-        logical_size,
-        logical_digest,
-        scratch,
-        qemu_img,
-    )
-    .await?;
+    verify_qemu_round_trip(&vhd, "vpc", &round_trip).await?;
 
     Ok(DiskFormatsV1 {
         raw_zstd,
@@ -193,16 +174,27 @@ async fn verify_zstd_round_trip(
     require_reconstruction(&reconstructed, expected_size, expected_digest)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Reference raw disk identity and scratch tools for QEMU format round-trip checks.
+struct LogicalDiskExpectation<'a> {
+    logical_disk: &'a Path,
+    expected_size: u64,
+    expected_digest: Sha256Digest,
+    scratch: &'a Path,
+    qemu_img: &'a PinnedTool,
+}
+
 async fn verify_qemu_round_trip(
     encoded: &Path,
     format: &str,
-    logical_disk: &Path,
-    expected_size: u64,
-    expected_digest: Sha256Digest,
-    scratch: &Path,
-    qemu_img: &PinnedTool,
+    expectation: &LogicalDiskExpectation<'_>,
 ) -> Result<()> {
+    let LogicalDiskExpectation {
+        logical_disk,
+        expected_size,
+        expected_digest,
+        scratch,
+        qemu_img,
+    } = *expectation;
     if format == "qcow2" {
         let _ = qemu_img
             .run(

@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use aos_release_format::canonical;
 use aos_release_format::multiparty::{
-    SignatureShareV1, SigningRequestV1, ThresholdArtifactKind, aggregate_tuf_signatures,
+    SignatureShareV1, SigningRequestV1, ThresholdArtifactKind, TufSigningRequestParams,
+    aggregate_tuf_signatures,
 };
 use aos_release_format::tuf::{
     ImmutableTufSetV1, TufEnvelopeV1, TufReleaseExpectation, TufRole, TufRootTrust,
@@ -30,26 +31,32 @@ pub(super) fn run_multiparty(
     printer: &aos_cli_ui::output::Printer,
 ) -> Result<()> {
     let has_shares = !args.signature_shares.is_empty();
-    let targets_req = SigningRequestV1::for_tuf(
-        &ctx.plan,
-        ctx.plan_digest,
-        Some(ctx.manifest_payload_digest),
-        TufRole::Targets,
-        args.targets_version,
-        &canonical::to_vec(&ctx.targets_unsigned)?,
-        plan_requirement(&ctx.plan, TufRole::Targets)?,
-        ctx.destination_binding.clone(),
-    )?;
-    let delegated_req = SigningRequestV1::for_tuf(
-        &ctx.plan,
-        ctx.plan_digest,
-        Some(ctx.manifest_payload_digest),
-        ctx.delegated_role,
-        args.delegated_version,
-        &canonical::to_vec(&ctx.delegated_unsigned)?,
-        plan_requirement(&ctx.plan, ctx.delegated_role)?,
-        ctx.destination_binding.clone(),
-    )?;
+    let destination = ctx
+        .destination_binding
+        .as_ref()
+        .map(|(name, surface)| (name.as_str(), *surface));
+    let targets_payload = canonical::to_vec(&ctx.targets_unsigned)?;
+    let targets_req = SigningRequestV1::for_tuf(&TufSigningRequestParams {
+        plan: &ctx.plan,
+        plan_digest: ctx.plan_digest,
+        manifest_digest: Some(ctx.manifest_payload_digest),
+        role: TufRole::Targets,
+        metadata_version: args.targets_version,
+        metadata_payload_bytes: &targets_payload,
+        requirement: plan_requirement(&ctx.plan, TufRole::Targets)?,
+        destination,
+    })?;
+    let delegated_payload = canonical::to_vec(&ctx.delegated_unsigned)?;
+    let delegated_req = SigningRequestV1::for_tuf(&TufSigningRequestParams {
+        plan: &ctx.plan,
+        plan_digest: ctx.plan_digest,
+        manifest_digest: Some(ctx.manifest_payload_digest),
+        role: ctx.delegated_role,
+        metadata_version: args.delegated_version,
+        metadata_payload_bytes: &delegated_payload,
+        requirement: plan_requirement(&ctx.plan, ctx.delegated_role)?,
+        destination,
+    })?;
 
     if args.prepare_only && !has_shares {
         persist_signing_requests(
@@ -131,16 +138,17 @@ pub(super) fn run_multiparty(
         &targets,
         &delegated,
     )?;
-    let snapshot_req = SigningRequestV1::for_tuf(
-        &ctx.plan,
-        ctx.plan_digest,
-        Some(ctx.manifest_payload_digest),
-        TufRole::Snapshot,
-        args.snapshot_version,
-        &canonical::to_vec(&snapshot_unsigned)?,
-        plan_requirement(&ctx.plan, TufRole::Snapshot)?,
-        ctx.destination_binding,
-    )?;
+    let snapshot_payload = canonical::to_vec(&snapshot_unsigned)?;
+    let snapshot_req = SigningRequestV1::for_tuf(&TufSigningRequestParams {
+        plan: &ctx.plan,
+        plan_digest: ctx.plan_digest,
+        manifest_digest: Some(ctx.manifest_payload_digest),
+        role: TufRole::Snapshot,
+        metadata_version: args.snapshot_version,
+        metadata_payload_bytes: &snapshot_payload,
+        requirement: plan_requirement(&ctx.plan, TufRole::Snapshot)?,
+        destination,
+    })?;
 
     if args.prepare_only {
         if !partitioned.snapshot.is_empty() {

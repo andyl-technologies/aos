@@ -131,20 +131,35 @@ pub(super) fn session_key(
     }
 }
 
+/// Parameters for looking up or establishing a cached SSH session.
+pub(super) struct SessionConnectParams<'a> {
+    pub(super) sessions_cache: &'a Mutex<BTreeMap<SessionKey, CachedSession>>,
+    pub(super) idle_timeout: Duration,
+    pub(super) connect_timeout: Duration,
+    pub(super) io_timeout: Duration,
+    pub(super) host_key_policy: HostKeyPolicy,
+    pub(super) host: &'a str,
+    pub(super) port: u16,
+    pub(super) username: Option<&'a str>,
+    pub(super) auth: Option<&'a Credential>,
+}
+
 /// Synchronous helper executed on the blocking pool to fetch or establish
 /// a cached SSH session.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn get_or_create_session(
-    sessions_cache: &Mutex<BTreeMap<SessionKey, CachedSession>>,
-    idle_timeout: Duration,
-    connect_timeout: Duration,
-    io_timeout: Duration,
-    host_key_policy: HostKeyPolicy,
-    host: &str,
-    port: u16,
-    username: Option<&str>,
-    auth: Option<&Credential>,
+    params: &SessionConnectParams<'_>,
 ) -> Result<Arc<Mutex<Session>>> {
+    let SessionConnectParams {
+        sessions_cache,
+        idle_timeout,
+        connect_timeout,
+        io_timeout,
+        host_key_policy,
+        host,
+        port,
+        username,
+        auth,
+    } = *params;
     let key = session_key(host, port, username, auth);
     let now = Instant::now();
 

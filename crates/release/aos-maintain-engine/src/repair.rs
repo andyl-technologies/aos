@@ -84,23 +84,36 @@ pub(super) fn pending(store: &StateStore, run: &PackageUpdateRunV1) -> Result<Op
         .map(|(task, result)| proposal(task, result)))
 }
 
+/// Inputs for confirming and applying a retained repair proposal.
+pub(super) struct AcceptRepairRequest<'a> {
+    pub(super) store: &'a StateStore,
+    pub(super) plan: &'a PackageUpdatePlanV1,
+    pub(super) proposal: &'a Proposal,
+    pub(super) confirmation: &'a str,
+    pub(super) confinement: &'a dyn ConfinementProvider,
+    pub(super) verbose: u8,
+    pub(super) quiet: bool,
+}
+
 /// Applies one exact confirmed proposal and records a new cumulative attempt.
 ///
 /// # Errors
 ///
 /// Returns an error for a digest mismatch, unsafe patch shape, out-of-scope or
 /// forbidden edit, apply failure, invalid inventory, or changed candidate race.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn accept(
-    store: &StateStore,
-    plan: &PackageUpdatePlanV1,
+    request: &AcceptRepairRequest<'_>,
     run: &mut PackageUpdateRunV1,
-    proposal: &Proposal,
-    confirmation: &str,
-    confinement: &dyn ConfinementProvider,
-    verbose: u8,
-    quiet: bool,
 ) -> Result<RepairAttemptV1> {
+    let AcceptRepairRequest {
+        store,
+        plan,
+        proposal,
+        confirmation,
+        confinement,
+        verbose,
+        quiet,
+    } = *request;
     let patch = proposal
         .result
         .patch

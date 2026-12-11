@@ -20,7 +20,7 @@ use super::io::{MAX_STATE_DOCUMENT_BYTES, now_unix};
 
 impl StateStore {
     /// Reads and verifies the complete authoritative journal prefix.
-    pub(in crate) fn read_journal(&self, run_id: &str) -> Result<Vec<JournalEvent>> {
+    pub(crate) fn read_journal(&self, run_id: &str) -> Result<Vec<JournalEvent>> {
         let directory = self.run_directory(run_id)?;
         let path = directory.join("journal.ndjson");
         let bytes = match fs::read(&path) {
@@ -45,7 +45,7 @@ impl StateStore {
     }
 
     /// Appends one legal transition and updates the validated run projection.
-    pub(in crate) fn transition(
+    pub(crate) fn transition(
         &self,
         run: &mut PackageUpdateRunV1,
         next: RunState,
@@ -71,24 +71,26 @@ impl StateStore {
                 .context("journal length overflow")?
                 .saturating_add(1);
             let previous = events.last().map(|event| event.record_digest);
-            let event = JournalEvent::new(
-                sequence,
-                previous,
-                run.run_id.clone(),
-                Some(run.attempt),
-                aos_package_maintenance::identity::OperationId::parse("state-transition")?,
+            let event = JournalEvent::new(aos_package_maintenance::workflow::JournalEventInput {
+                journal_sequence: sequence,
+                previous_record_digest: previous,
+                run_id: run.run_id.clone(),
+                attempt: Some(run.attempt),
+                operation: aos_package_maintenance::identity::OperationId::parse(
+                    "state-transition",
+                )?,
                 actor,
-                EventBindings {
+                bindings: EventBindings {
                     plan: Some(run.plan_digest),
                     tree: None,
                     head: None,
                 },
-                JournalPayload::Transition {
+                payload: JournalPayload::Transition {
                     from: run.state,
                     to: next,
                 },
-                format!("unix:{now_unix}"),
-            )?;
+                observed_at: format!("unix:{now_unix}"),
+            })?;
             self.append_journal_event(run.run_id.as_str(), &event)?;
             run.state = next;
             run.updated_at_unix = now_unix;
@@ -102,7 +104,7 @@ impl StateStore {
     ///
     /// Returns an error when the journal disagrees with the run or the event
     /// cannot be appended atomically.
-    pub(in crate) fn effect_intent(
+    pub(crate) fn effect_intent(
         &self,
         run: &PackageUpdateRunV1,
         operation: &str,
@@ -123,7 +125,7 @@ impl StateStore {
     ///
     /// Returns an error when the intent is absent or mismatched, the journal
     /// disagrees with the run, or the event cannot be appended atomically.
-    pub(in crate) fn effect_result(
+    pub(crate) fn effect_result(
         &self,
         run: &PackageUpdateRunV1,
         operation: &str,
@@ -170,14 +172,14 @@ impl StateStore {
                 .context("journal length overflow")?
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("journal sequence overflow"))?;
-            let event = JournalEvent::new(
-                sequence,
-                events.last().map(|event| event.record_digest),
-                run.run_id.clone(),
-                Some(run.attempt),
-                aos_package_maintenance::identity::OperationId::parse(operation)?,
+            let event = JournalEvent::new(aos_package_maintenance::workflow::JournalEventInput {
+                journal_sequence: sequence,
+                previous_record_digest: events.last().map(|event| event.record_digest),
+                run_id: run.run_id.clone(),
+                attempt: Some(run.attempt),
+                operation: aos_package_maintenance::identity::OperationId::parse(operation)?,
                 actor,
-                EventBindings {
+                bindings: EventBindings {
                     plan: Some(run.plan_digest),
                     tree: run.accepted_candidate,
                     head: run.candidate_commit.as_ref().map(|commit| {
@@ -188,8 +190,8 @@ impl StateStore {
                     }),
                 },
                 payload,
-                format!("unix:{}", now_unix()?),
-            )?;
+                observed_at: format!("unix:{}", now_unix()?),
+            })?;
             self.append_journal_event(run.run_id.as_str(), &event)?;
             Ok(sequence)
         })

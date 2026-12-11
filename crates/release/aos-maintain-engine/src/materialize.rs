@@ -17,9 +17,7 @@ use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
 use aos_core::Sha256Digest;
 use aos_package_maintenance::PACKAGE_UPDATE_MATERIALIZATION_V1;
-use aos_package_maintenance::plan::{
-    PackageUpdatePlanV1, PackageUpdateUnitPlan, SemanticMutation,
-};
+use aos_package_maintenance::plan::{PackageUpdatePlanV1, PackageUpdateUnitPlan, SemanticMutation};
 use aos_package_maintenance::run::{MaterializationRecordV1, PackageUpdateRunV1};
 use aos_package_maintenance::workflow::{ActorClass, RunState, TaskStatus};
 
@@ -59,6 +57,17 @@ pub(super) fn adopt_candidate(
     patch::checked_adopted_patch(root, plan)
 }
 
+/// Execution context for deterministic candidate materialization.
+pub(super) struct MaterializeContext<'a> {
+    pub(super) store: &'a StateStore,
+    pub(super) plan: &'a PackageUpdatePlanV1,
+    pub(super) confinement: &'a dyn ConfinementProvider,
+    pub(super) verbose: u8,
+    pub(super) quiet: bool,
+    pub(super) printer: &'a Printer,
+    pub(super) stream: &'a super::JsonlStream,
+}
+
 /// Advances a worktree-ready run through deterministic materialization.
 ///
 /// # Errors
@@ -66,17 +75,19 @@ pub(super) fn adopt_candidate(
 /// Returns an error for ambiguous interrupted state, unsafe redirects, source
 /// transfer failure, semantic compare-and-swap failure, out-of-scope diff, or
 /// post-mutation inventory mismatch.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute(
-    store: &StateStore,
-    plan: &PackageUpdatePlanV1,
+    ctx: &MaterializeContext<'_>,
     run: &mut PackageUpdateRunV1,
-    confinement: &dyn ConfinementProvider,
-    verbose: u8,
-    quiet: bool,
-    printer: &Printer,
-    stream: &super::JsonlStream,
 ) -> Result<MaterializationRecordV1> {
+    let MaterializeContext {
+        store,
+        plan,
+        confinement,
+        verbose,
+        quiet,
+        printer,
+        stream,
+    } = *ctx;
     if matches!(run.state, RunState::PolicyValid | RunState::QuickGated) {
         return patch::verified_record(store, run);
     }

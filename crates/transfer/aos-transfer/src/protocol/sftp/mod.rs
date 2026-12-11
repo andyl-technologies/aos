@@ -125,17 +125,17 @@ impl SftpProtocol {
         let auth = auth.cloned();
 
         tokio::task::spawn_blocking(move || {
-            session::get_or_create_session(
-                &sessions,
+            session::get_or_create_session(&session::SessionConnectParams {
+                sessions_cache: &sessions,
                 idle_timeout,
                 connect_timeout,
                 io_timeout,
                 host_key_policy,
-                &host,
+                host: &host,
                 port,
-                username.as_deref(),
-                auth.as_ref(),
-            )
+                username: username.as_deref(),
+                auth: auth.as_ref(),
+            })
         })
         .await
         .context("SFTP session task panicked")?

@@ -275,6 +275,29 @@ struct JournalDigestInput<'a> {
     observed_at: &'a str,
 }
 
+/// Input parameters for constructing a verified [`JournalEvent`].
+#[derive(Clone, Debug)]
+pub struct JournalEventInput {
+    /// Monotonic 1-based journal sequence number.
+    pub journal_sequence: u64,
+    /// Record digest of the immediately preceding journal entry, if any.
+    pub previous_record_digest: Option<Sha256Digest>,
+    /// Maintenance run identity.
+    pub run_id: RunId,
+    /// Optional attempt counter for retryable operations.
+    pub attempt: Option<u32>,
+    /// Typed controller operation.
+    pub operation: OperationId,
+    /// Actor class responsible for the event.
+    pub actor: ActorClass,
+    /// Immutable object bindings available at this boundary.
+    pub bindings: EventBindings,
+    /// Durable event data.
+    pub payload: JournalPayload,
+    /// Wall-clock observation for explanation, never event ordering.
+    pub observed_at: String,
+}
+
 impl JournalEvent {
     /// Constructs and signs one journal event from an already verified prefix.
     ///
@@ -282,30 +305,19 @@ impl JournalEvent {
     ///
     /// Returns an error when the event fields are invalid or canonical digest
     /// construction fails.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        journal_sequence: u64,
-        previous_record_digest: Option<Sha256Digest>,
-        run_id: RunId,
-        attempt: Option<u32>,
-        operation: OperationId,
-        actor: ActorClass,
-        bindings: EventBindings,
-        payload: JournalPayload,
-        observed_at: String,
-    ) -> Result<Self> {
+    pub fn new(input: JournalEventInput) -> Result<Self> {
         let mut event = Self {
             schema: MAINTENANCE_JOURNAL_EVENT_V1.to_string(),
-            journal_sequence,
-            previous_record_digest,
+            journal_sequence: input.journal_sequence,
+            previous_record_digest: input.previous_record_digest,
             record_digest: Sha256Digest::of_bytes([]),
-            run_id,
-            attempt,
-            operation,
-            actor,
-            bindings,
-            payload,
-            observed_at,
+            run_id: input.run_id,
+            attempt: input.attempt,
+            operation: input.operation,
+            actor: input.actor,
+            bindings: input.bindings,
+            payload: input.payload,
+            observed_at: input.observed_at,
         };
         event.record_digest = event.computed_digest()?;
         event.verify()?;
