@@ -2013,3 +2013,210 @@ async fn no_entry_breakpoint_after_prior_event_uses_current_boundary() {
         }]
     );
 }
+
+#[test]
+fn observe_lifecycle_transition_emits_lifecycle_events_with_zero_perturbation() {
+    struct PanickingLifecycleSink;
+    impl crucible_engine::FormalEventSink for PanickingLifecycleSink {
+        fn channel_mask(&self) -> crucible_engine::TraceChannelMask {
+            crucible_engine::TraceChannel::LIFECYCLE.mask()
+        }
+
+        fn record(&self, _event: crucible_engine::FormalTraceEvent) {
+            panic!("observer panic must not perturb lifecycle transition");
+        }
+    }
+
+    let empty_slot = crucible_engine::FormalSinkSlot::none();
+    let mut disabled_slot = crucible_engine::FormalSinkSlot::none();
+    let disabled_sink = Arc::new(crucible_engine::VecFormalEventSink::new(
+        crucible_engine::TraceChannel::BARRIER.mask(),
+    ));
+    disabled_slot.set(Some(disabled_sink.clone()));
+
+    let mut active_slot = crucible_engine::FormalSinkSlot::none();
+    let active_sink = Arc::new(crucible_engine::VecFormalEventSink::new(
+        crucible_engine::TraceChannel::LIFECYCLE.mask(),
+    ));
+    active_slot.set(Some(active_sink.clone()));
+
+    let mut panicking_slot = crucible_engine::FormalSinkSlot::none();
+    panicking_slot.set(Some(Arc::new(PanickingLifecycleSink)));
+
+    let sequence = [
+        (LifecycleStateKind::Loaded, SessionCommandKind::Start, false),
+        (
+            LifecycleStateKind::Paused,
+            SessionCommandKind::Continue,
+            false,
+        ),
+        (LifecycleStateKind::Running, SessionCommandKind::Pause, true),
+        (LifecycleStateKind::Paused, SessionCommandKind::Start, true),
+        (LifecycleStateKind::Paused, SessionCommandKind::Stop, false),
+    ];
+
+    for (state, command, read_only) in sequence {
+        let baseline = lifecycle_transition(state, command);
+        assert_eq!(
+            observe_lifecycle_transition(&empty_slot, "sess-1", state, command, read_only),
+            baseline
+        );
+        assert_eq!(
+            observe_lifecycle_transition(&disabled_slot, "sess-1", state, command, read_only),
+            baseline
+        );
+        assert_eq!(
+            observe_lifecycle_transition(&active_slot, "sess-1", state, command, read_only),
+            baseline
+        );
+        assert_eq!(
+            observe_lifecycle_transition(&panicking_slot, "sess-1", state, command, read_only),
+            baseline
+        );
+    }
+
+    assert!(disabled_sink.is_empty());
+    let expected_events = vec![
+        crucible_engine::FormalTraceEvent::SessionLifecycleTransition {
+            session_id: String::from("sess-1"),
+            from_state: String::from("loaded"),
+            to_state: String::from("paused"),
+            read_only: false,
+        },
+        crucible_engine::FormalTraceEvent::SessionLifecycleTransition {
+            session_id: String::from("sess-1"),
+            from_state: String::from("paused"),
+            to_state: String::from("running"),
+            read_only: false,
+        },
+        crucible_engine::FormalTraceEvent::SessionLifecycleTransition {
+            session_id: String::from("sess-1"),
+            from_state: String::from("running"),
+            to_state: String::from("paused"),
+            read_only: true,
+        },
+        crucible_engine::FormalTraceEvent::SessionLifecycleTransition {
+            session_id: String::from("sess-1"),
+            from_state: String::from("paused"),
+            to_state: String::from("stopped"),
+            read_only: false,
+        },
+    ];
+    assert_eq!(active_sink.snapshot(), expected_events);
+
+    let ndjson = active_sink
+        .to_ndjson()
+        .expect("lifecycle trace should serialize to NDJSON");
+    for line in ndjson.lines() {
+        let value: serde_json::Value =
+            serde_json::from_str(line).expect("NDJSON line should parse as JSON");
+        assert_eq!(
+            value.get("kind").and_then(serde_json::Value::as_str),
+            Some("session_lifecycle_transition")
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_actor_formal_sink_emits_lifecycle_transitions_without_perturbation() {
+    struct PanickingLifecycleSink;
+    impl crucible_engine::FormalEventSink for PanickingLifecycleSink {
+        fn channel_mask(&self) -> crucible_engine::TraceChannelMask {
+            crucible_engine::TraceChannel::LIFECYCLE.mask()
+        }
+
+        fn record(&self, _event: crucible_engine::FormalTraceEvent) {
+            panic!("observer panic must not perturb SessionActor");
+        }
+    }
+
+    async fn run_scenario(
+        sink: Option<Arc<dyn crucible_engine::FormalEventSink>>,
+    ) -> SessionRunReport {
+        let (tx, rx) = mpsc::channel(8);
+        let engine = SessionTestRig::from_seed(71, ScriptedStepLoop::default()).engine;
+        let mut actor = SessionActor::new(engine, rx);
+        if let Some(sink) = sink {
+            actor = actor.with_formal_sink("session/m6", sink);
+        }
+        let mut transitions = actor.state_transition_stream();
+        let handle = tokio::spawn(async move { actor.run().await });
+
+        tx.send(SessionCommand::Start).await.expect("send start");
+        let t1 = transitions
+            .recv()
+            .await
+            .expect("loaded -> paused")
+            .expect("loaded -> paused frame");
+        assert!(matches!(t1.to_state, EngineState::Paused { .. }));
+
+        tx.send(SessionCommand::Step {
+            mode: StepMode::Quantum,
+        })
+        .await
+        .expect("send step");
+        let t2 = transitions
+            .recv()
+            .await
+            .expect("paused -> running")
+            .expect("paused -> running frame");
+        assert!(matches!(t2.to_state, EngineState::Running));
+        let t3 = transitions
+            .recv()
+            .await
+            .expect("running -> paused")
+            .expect("running -> paused frame");
+        assert!(matches!(t3.to_state, EngineState::Paused { .. }));
+
+        tx.send(SessionCommand::Stop).await.expect("send stop");
+        drop(tx);
+
+        handle
+            .await
+            .expect("actor task joins")
+            .expect("actor completes cleanly")
+    }
+
+    let baseline = run_scenario(None).await;
+
+    let observed_sink = Arc::new(crucible_engine::VecFormalEventSink::new(
+        crucible_engine::TraceChannel::LIFECYCLE.mask(),
+    ));
+    let observed = run_scenario(Some(observed_sink.clone())).await;
+
+    let panicked = run_scenario(Some(Arc::new(PanickingLifecycleSink))).await;
+
+    assert_eq!(observed, baseline);
+    assert_eq!(panicked, baseline);
+
+    let events = observed_sink.snapshot();
+    assert_eq!(
+        events,
+        vec![
+            crucible_engine::FormalTraceEvent::SessionLifecycleTransition {
+                session_id: String::from("session/m6"),
+                from_state: String::from("loaded"),
+                to_state: String::from("paused"),
+                read_only: false,
+            },
+            crucible_engine::FormalTraceEvent::SessionLifecycleTransition {
+                session_id: String::from("session/m6"),
+                from_state: String::from("paused"),
+                to_state: String::from("running"),
+                read_only: false,
+            },
+            crucible_engine::FormalTraceEvent::SessionLifecycleTransition {
+                session_id: String::from("session/m6"),
+                from_state: String::from("running"),
+                to_state: String::from("paused"),
+                read_only: false,
+            },
+            crucible_engine::FormalTraceEvent::SessionLifecycleTransition {
+                session_id: String::from("session/m6"),
+                from_state: String::from("paused"),
+                to_state: String::from("stopped"),
+                read_only: false,
+            },
+        ]
+    );
+}

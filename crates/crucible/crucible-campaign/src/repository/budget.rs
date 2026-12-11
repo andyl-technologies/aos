@@ -196,6 +196,108 @@ mod tests {
         assert!(checkpoint.closure_objects < MAX_CAMPAIGN_CLOSURE_OBJECTS - 1);
         assert_eq!(checkpoint.ancestry_depth, 2);
     }
+
+    #[test]
+    fn fact_commit_observer_emits_campaign_fact_committed_with_zero_perturbation() {
+        fn run_grants(
+            observer: Option<CampaignFactCommitObserver>,
+        ) -> (CampaignSnapshotId, CampaignBudgetProjection) {
+            let (mut repository, lineage, policy) = super::super::tests::fixture();
+            repository.set_fact_observer(observer);
+            let created = repository
+                .create(
+                    "fact-observer-campaign",
+                    &lineage,
+                    &policy,
+                    &BTreeMap::new(),
+                )
+                .expect("create campaign");
+            let mut parent = created.snapshot_id();
+
+            for ordinal in 0_u64..2 {
+                let request = ControlRequest {
+                    command: CampaignCommandId::from_hash(CampaignHash::derive(
+                        "test.fact-observer",
+                        &ordinal.to_be_bytes(),
+                    )),
+                    expected_snapshot: parent,
+                    action: CampaignControlAction::GrantBudget(
+                        crate::BudgetGrant::new(2, 5).expect("grant"),
+                    ),
+                };
+                parent = repository
+                    .apply_control("fact-observer-campaign", &request)
+                    .expect("grant successor")
+                    .new_snapshot;
+            }
+            let budget = repository
+                .budget_projection("fact-observer-campaign")
+                .expect("budget projection");
+            (parent, budget)
+        }
+
+        let baseline = run_grants(None);
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&observed);
+        let with_observer = run_grants(Some(Arc::new(move |event| {
+            sink.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event);
+        })));
+        assert_eq!(with_observer, baseline);
+
+        let with_panicking_observer = run_grants(Some(Arc::new(|_event| {
+            panic!("observer panic must not perturb campaign commit");
+        })));
+        assert_eq!(with_panicking_observer, baseline);
+
+        let events = observed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].fact_kind, "control_requested");
+        assert_eq!(events[0].sequence, 2);
+        assert_eq!(events[0].budget_spent, 0);
+        assert_eq!(events[0].budget_limit, 5);
+        assert_eq!(events[1].fact_kind, "control_requested");
+        assert_eq!(events[1].sequence, 3);
+        assert_eq!(events[1].budget_spent, 0);
+        assert_eq!(events[1].budget_limit, 10);
+
+        for event in &events {
+            let wire = event
+                .to_formal_trace_json()
+                .expect("serialize campaign_fact_committed");
+            let value: serde_json::Value =
+                serde_json::from_str(&wire).expect("parse campaign_fact_committed JSON");
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some("campaign_fact_committed")
+            );
+            assert_eq!(
+                value.get("fact_kind").and_then(serde_json::Value::as_str),
+                Some(event.fact_kind.as_str())
+            );
+            assert_eq!(
+                value.get("sequence").and_then(serde_json::Value::as_u64),
+                Some(event.sequence)
+            );
+            assert_eq!(
+                value
+                    .get("budget_spent")
+                    .and_then(serde_json::Value::as_u64),
+                Some(event.budget_spent)
+            );
+            assert_eq!(
+                value
+                    .get("budget_limit")
+                    .and_then(serde_json::Value::as_u64),
+                Some(event.budget_limit)
+            );
+        }
+    }
 }
 
 /// Reports campaign grants and spending at one authenticated snapshot.

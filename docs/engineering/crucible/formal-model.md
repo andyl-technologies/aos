@@ -22,8 +22,15 @@ bisimulation, 2PC binding transactions, `MirroredFaultActionSink`, and
 epoch-invalidated leaf caches), temporal search graph (acyclic DAG, fat-vs-thin
 replay-oracle equivalence, POR canonicalization idempotence, fail-closed
 symmetry orbit equivalence, controllable-only schedule minimization, and
-divergence bisection), trace coverage policy, and nine-program privilege and
-license boundaries.
+divergence bisection), durable storage (`Crucible.Store`), daemon run authority
+and GC (`Crucible.Authority`), persistent campaigns and exact integer planner
+math (`Crucible.Campaign`), session lifecycle and read-only GDB control
+(`Crucible.Control`), GPL two-phase `DebugGateway` backend replacement
+(`Crucible.DebugGateway`), trace coverage policy, and nine-program privilege
+and license boundaries. See
+[Formal model conformance](formal-model-conformance.md) for the crate-to-module
+conformance matrix, accounted counterexample skip table, and spec-vs-code
+conformance ledger.
 
 [`Crucible.lean`](../../../formal/crucible/Crucible.lean) is the root of the
 library. Every theorem is machine-checked on build (`autoImplicit = false`,
@@ -47,8 +54,8 @@ Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`). Platform
 and cryptographic assumptions are stated explicitly as definitions and theorem
 hypotheses rather than axioms.
 
-Across M0, M1, M2, M3, M4 Part 1, and M5 Part 1 Backfill B, the audit covers
-13,286 `Crucible` declarations across 54 modules.
+Across M0 through M6, the audit covers 15,989 `Crucible` declarations across
+59 modules (531 public theorems, zero `sorry`).
 
 ## Program table and boundary theorems
 
@@ -58,14 +65,14 @@ observer, and run-authority boundaries:
 
 | Program | Role | Must never | Modules | Commands |
 | --- | --- | --- | --- | --- |
-| `qemu-crucible` | Patched QEMU TCG emulator executing unmodified guest kernels under instruction-count virtual time. | Read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Vm.Checkpoint`, `Crucible.Vm.HotFork`, `Crucible.Vm.RrBoundary` | `rr-boundary`, `time-grid`, `trace-profile`, `vm-lifecycle` |
+| `qemu-crucible` | Patched QEMU TCG emulator executing unmodified guest kernels under instruction-count virtual time. | Read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.DebugGateway`, `Crucible.Vm.Checkpoint`, `Crucible.Vm.HotFork`, `Crucible.Vm.RrBoundary` | `debug-gateway`, `rr-boundary`, `time-grid`, `trace-profile`, `vm-lifecycle` |
 | `crucible-qemu-plugin` | In-QEMU TCG plugin enforcing virtual-time ceilings, idle parking, shared-memory ring I/O, and white-box markers. | Read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Order`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Protocol.Control`, `Crucible.Protocol.FaultArena`, `Crucible.Protocol.Shmem`, `Crucible.Protocol.SpscRing`, `Crucible.Vm.Guest`, `Crucible.Vm.IdlePlan`, `Crucible.Vm.Registration`, `Crucible.Vm.RrBoundary` | `control-lifecycle`, `fault-arena`, `order-key`, `rr-boundary`, `shmem`, `spsc-ring`, `time-grid`, `trace-profile`, `vm-lifecycle` |
 | `crucible-guest` | Optional guest-side helper emitting white-box doorbell markers. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Vm.Guest` | `time-grid`, `trace-profile`, `vm-lifecycle` |
 | `crucible-qemu-host` | Apache-licensed host process supervising `qemu-crucible` over the versioned control socket and shared-memory ABI. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Order`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Device.Block`, `Crucible.Device.IoCore`, `Crucible.Device.NetLink`, `Crucible.Device.Ninep`, `Crucible.NodeContract`, `Crucible.Protocol.Control`, `Crucible.Protocol.FaultArena`, `Crucible.Protocol.Shmem`, `Crucible.Protocol.SpscRing`, `Crucible.Ram`, `Crucible.Vm.Checkpoint`, `Crucible.Vm.HotFork`, `Crucible.Vm.IdlePlan`, `Crucible.Vm.RamPaging`, `Crucible.Vm.Registration`, `Crucible.Vm.RrBoundary` | `control-lifecycle`, `devices`, `fault-arena`, `node-contract`, `order-key`, `ram-paging`, `ram-tracker`, `rr-boundary`, `shmem`, `spsc-ring`, `time-grid`, `trace-profile`, `vm-lifecycle` |
-| `crucible-engine` | Single authoritative scheduler, scenario reducer, decision-RNG coordinator, fault engine, and activation barrier. | Link GPL QEMU, read host clock in core, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Digest`, `Crucible.Core.Order`, `Crucible.Core.Rng`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Device.Block`, `Crucible.Device.IoCore`, `Crucible.Device.NetLink`, `Crucible.Device.Ninep`, `Crucible.Engine.FaultSignal.Binding2PC`, `Crucible.Engine.FaultSignal.Evaluator`, `Crucible.Engine.FaultSignal.MirroredSink`, `Crucible.Engine.FaultSignal.ReplayMode`, `Crucible.Engine.Scheduler.Admission`, `Crucible.Engine.Scheduler.Concurrent`, `Crucible.Engine.Scheduler.HeldStop`, `Crucible.Engine.Scheduler.Horizon`, `Crucible.Engine.Scheduler.RunJournal`, `Crucible.Engine.TemporalGraph.Bisection`, `Crucible.Engine.TemporalGraph.Dag`, `Crucible.Engine.TemporalGraph.Minimization`, `Crucible.Engine.TemporalGraph.Por`, `Crucible.Engine.TemporalGraph.ReplayOracle`, `Crucible.Engine.TemporalGraph.Symmetry`, `Crucible.Engine.Topology`, `Crucible.Engine.Trigger.Caches`, `Crucible.Engine.Trigger.Deadlines`, `Crucible.Engine.Trigger.OfflineBisim`, `Crucible.Engine.Trigger.Quantifiers`, `Crucible.NodeContract`, `Crucible.Workload.Env`, `Crucible.Workload.Guidance` | `devices`, `fault-signal`, `guidance`, `node-contract`, `order-key`, `rng-domain`, `scheduler`, `temporal-graph`, `time-grid`, `topology`, `trace-profile`, `triggers`, `workload` |
-| `crucible-store` | Content-addressed store persisting domain-separated scenarios, checkpoints, extents, observations, findings, and campaign facts. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, or exceed published ceilings. | `Crucible.Core.Digest`, `Crucible.Core.Rng`, `Crucible.Core.Trace`, `Crucible.Ram` | `ram-tracker`, `rng-domain`, `trace-profile` |
-| `crucible-daemon` | Control-plane daemon serving the RPC API and owning the single run-authority journal. | Link GPL QEMU, mutate canonical state, write committed objects, or exceed published ceilings. | `Crucible.Core.Trace`, `Crucible.NodeContract`, `Crucible.Protocol.Cnp`, `Crucible.Ram`, `Crucible.Vm.Checkpoint`, `Crucible.Vm.HotFork`, `Crucible.Vm.RamPaging` | `cnp`, `node-contract`, `ram-paging`, `ram-tracker`, `trace-profile`, `vm-lifecycle` |
-| `crucible-cli` | Operator CLI issuing control-plane RPCs and rendering read-only observations and traces. | Link GPL QEMU, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Trace`, `Crucible.Workload`, `Crucible.Workload.Env`, `Crucible.Workload.Guidance`, `Crucible.Workload.Main`, `Crucible.Workload.NetQueue`, `Crucible.Workload.SpatialPacing`, `Crucible.Workload.Spec`, `Crucible.Workload.Storage` | `guidance`, `trace-profile`, `workload` |
+| `crucible-engine` | Single authoritative scheduler, scenario reducer, decision-RNG coordinator, fault engine, and activation barrier. | Link GPL QEMU, read host clock in core, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Campaign`, `Crucible.Core.Digest`, `Crucible.Core.Order`, `Crucible.Core.Rng`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Device.Block`, `Crucible.Device.IoCore`, `Crucible.Device.NetLink`, `Crucible.Device.Ninep`, `Crucible.Engine.FaultSignal.Binding2PC`, `Crucible.Engine.FaultSignal.Evaluator`, `Crucible.Engine.FaultSignal.MirroredSink`, `Crucible.Engine.FaultSignal.ReplayMode`, `Crucible.Engine.Scheduler.Admission`, `Crucible.Engine.Scheduler.Concurrent`, `Crucible.Engine.Scheduler.HeldStop`, `Crucible.Engine.Scheduler.Horizon`, `Crucible.Engine.Scheduler.RunJournal`, `Crucible.Engine.TemporalGraph.Bisection`, `Crucible.Engine.TemporalGraph.Dag`, `Crucible.Engine.TemporalGraph.Minimization`, `Crucible.Engine.TemporalGraph.Por`, `Crucible.Engine.TemporalGraph.ReplayOracle`, `Crucible.Engine.TemporalGraph.Symmetry`, `Crucible.Engine.Topology`, `Crucible.Engine.Trigger.Caches`, `Crucible.Engine.Trigger.Deadlines`, `Crucible.Engine.Trigger.OfflineBisim`, `Crucible.Engine.Trigger.Quantifiers`, `Crucible.NodeContract`, `Crucible.Workload.Env`, `Crucible.Workload.Guidance` | `campaign`, `devices`, `fault-signal`, `guidance`, `node-contract`, `order-key`, `rng-domain`, `scheduler`, `temporal-graph`, `time-grid`, `topology`, `trace-profile`, `triggers`, `workload` |
+| `crucible-store` | Content-addressed store persisting domain-separated scenarios, checkpoints, extents, observations, findings, and campaign facts. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, or exceed published ceilings. | `Crucible.Core.Digest`, `Crucible.Core.Rng`, `Crucible.Core.Trace`, `Crucible.Ram`, `Crucible.Store` | `ram-tracker`, `rng-domain`, `store`, `trace-profile` |
+| `crucible-daemon` | Control-plane daemon serving the RPC API and owning the single run-authority journal. | Link GPL QEMU, mutate canonical state, write committed objects, or exceed published ceilings. | `Crucible.Authority`, `Crucible.Campaign`, `Crucible.Control`, `Crucible.Core.Trace`, `Crucible.DebugGateway`, `Crucible.NodeContract`, `Crucible.Protocol.Cnp`, `Crucible.Ram`, `Crucible.Vm.Checkpoint`, `Crucible.Vm.HotFork`, `Crucible.Vm.RamPaging` | `authority`, `campaign`, `cnp`, `control`, `debug-gateway`, `node-contract`, `ram-paging`, `ram-tracker`, `trace-profile`, `vm-lifecycle` |
+| `crucible-cli` | Operator CLI issuing control-plane RPCs and rendering read-only observations and traces. | Link GPL QEMU, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Control`, `Crucible.Core.Trace`, `Crucible.Workload`, `Crucible.Workload.Env`, `Crucible.Workload.Guidance`, `Crucible.Workload.Main`, `Crucible.Workload.NetQueue`, `Crucible.Workload.SpatialPacing`, `Crucible.Workload.Spec`, `Crucible.Workload.Storage` | `control`, `guidance`, `trace-profile`, `workload` |
 | `cnp-provider` | Pluggable CNP/1 simulation node provider (QEMU-SIM, `gem5 + DMTCP`, or opt-in quantized KVM). | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Time`, `Crucible.NodeContract`, `Crucible.Protocol.Cnp` | `cnp`, `node-contract`, `time-grid` |
 
 Three shared foundation modules (`Crucible.Core.Machine`,
@@ -638,9 +645,63 @@ Campaign hosts can also query guidance metadata out-of-band via `query`:
   `bisect_unique_first_divergent_of_monotone`, and the weakened counterexample
   `wrongMidpoint_misses_boundary`.
 
+## M6 Part 1 modules: Store, authority, campaign, control, and debug gateway
+
+- **[`Crucible.Store`](../../../formal/crucible/Crucible/Store.lean)**:
+  models CoW `BTreeIndex` compaction (`maybe_compact`) crash-prefix safety
+  (`crash_before_root_swap_preserves_committed_root`), `WriteBackJournal`
+  children-before-journal completeness (`journal_children_present`),
+  non-aliasing fenced physical repair (`repair_rejects_aliased_source_dest`),
+  and `PageGranularRamStore` flush-before-manifest publication
+  (`manifest_requires_flushed_pages`), together with `Inv.reach`,
+  `can_reach_compacted`, `can_reach_journaled_repaired_and_manifest`, and the
+  weakened counterexamples `swapRootBeforeWrite_corrupts_index` and
+  `journalBeforeChildren_dangles`.
+- **[`Crucible.Authority`](../../../formal/crucible/Crucible/Authority.lean)**:
+  models the five-class `RunArena` partition and cross-tier `StateRootV0`
+  equivalence (`state_root_v0_cross_tier_equivalent`), `RunAuthorityJournal`
+  pre-retirement reverse-dependency startup reap, `AttemptRuntimeState`
+  sole-writer CAS + ambiguous-error recovery, 9-phase hot-fork child
+  reconciliation (`reconcile_phase_monotonic`), 7-tier `CampaignGc` global lock
+  order and non-resumable `Applying` journal, deadlock-free dual-journal
+  `CampaignTransfer` canonical lock ordering (`dual_journal_transfer_ordered`),
+  and the `ExactCheckpoint` raw-to-promoted resume gate
+  (`resume_requires_promoted_checkpoint`), with `Inv.reach`,
+  `can_reach_promoted_resume`, `can_reach_gc_complete`, and the weakened
+  counterexamples `resumeUnpromotedCheckpoint_leaks_raw` and
+  `resumeApplyingGc_corrupts_sweep`.
+- **[`Crucible.Campaign`](../../../formal/crucible/Crucible/Campaign.lean)**:
+  models all 19 `CampaignFact` variants (`CampaignFactKind.all_length`,
+  `CampaignFactKind.all_nodup`) with idempotent CAS
+  (`duplicate_fact_idempotent`), `CampaignMode::Strict` fleet equivalence
+  (`strict_planning_view_worker_invariant`), atomic `CampaignBudgetLedger`
+  bounds (`budget_never_exceeds_limit`), and exact integer
+  `ProgressiveWidening` / `PuctScore` / `StatisticalRational` SMC arithmetic
+  (`widening_monotone`, `puct_deterministic`, `smc_bounds_valid`), with
+  `Inv.reach`, `can_reach_fact_and_budget_spent`, and the weakened
+  counterexamples `overspendBudget_violates_cap` and
+  `workerCountInPlanningView_breaks_fleet_equivalence`.
+- **[`Crucible.Control`](../../../formal/crucible/Crucible/Control.lean)**:
+  models the total 4-state, 21-command `SessionLifecycle` transition table
+  (`lifecycle_transition`, `can_reach_stopped_from_any`), read-only observer
+  non-interference (`observer_cannot_mutate_state`), multi-holder
+  `DebugController` lease exclusivity (`at_most_one_lease_holder`), and the
+  strict `ReadOnlyGdbFilter` packet allowlist (`mutating_gdb_packet_rejected`),
+  with `Inv.reach`, `can_reach_paused_leased_and_stopped`, and the weakened
+  counterexamples `allowSecondLease_breaks_exclusivity` and
+  `allowMutatingGdbPacket_corrupts_readonly`.
+- **[`Crucible.DebugGateway`](../../../formal/crucible/Crucible/DebugGateway.lean)**:
+  models the GPL-side `DebugGateway` two-phase atomic backend replacement
+  protocol (staging -> verify & hydrate -> atomic swap -> release old, plus
+  active-preserving rollback), proving `Inv.reach`, `generation_monotonic`,
+  `generation_monotonic_star`, `no_half_swapped_backend`,
+  `abort_preserves_active_backend`, `can_reach_atomic_swap_complete`,
+  `can_reach_rollback_preserves_active`, and the weakened counterexample
+  `partialSwap_exposes_inconsistent_backend`.
+
 ## Trace profiles and `crucible.formal-oracle.v1`
 
-`crucible-model` exposes both offline conformance vectors (23 vector files, 133
+`crucible-model` exposes both offline conformance vectors (28 vector files, 162
 cases total) and a live oracle protocol implemented in
 [`Reference/Protocol.lean`](../../../formal/crucible/Reference/Protocol.lean):
 
@@ -666,6 +727,10 @@ crucible-model serve [--framing ndjson|length-prefixed] MODEL
 | `fault-signal` | `fault_signal` | `fault_binding_2pc_transition`, `fault_mirror_action_synced`, and abstract `"op"` commands |
 | `triggers` | `triggers` | `trigger_assertion_transition`, `eventually_obligation_transition`, and abstract `"op"` commands |
 | `temporal-graph` | `search_graph` | `search_graph_frontier_event` and abstract `"op"` commands |
+| `storage-gc` | `storage_gc` | `store_compaction_transition`, `campaign_gc_tier_transition`, and abstract `"op"` commands |
+| `authority` | `lifecycle` | `authority_attempt_cas` and abstract `"op"` commands |
+| `campaign` | `campaign` | `campaign_fact_committed` and abstract `"op"` commands |
+| `control-session` | `lifecycle` | `session_lifecycle_transition`, `debug_gateway_swap`, and abstract `"op"` commands |
 | `spatial-pacing` (also standalone `spatial-pacing-oracle`) | `net_frames` (optional: `fault_signal`, `guest_markers`, `lifecycle`) | `net_frame_observed`, `link_state_changed`, `applied_fault_observed`, `guest_marker_observed`, `node_lifecycle_observed`, `disk_op_observed` |
 
 ### Wire framing

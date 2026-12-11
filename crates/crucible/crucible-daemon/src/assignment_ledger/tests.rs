@@ -1268,6 +1268,187 @@ fn paused_phase_round_trips_and_rejects_promoted_with_promotion_basis() {
     assert!(decode_attempt_state(&encode_attempt_state(key, invalid_promoted)).is_err());
 }
 
+#[test]
+fn assignment_ledger_formal_sink_emits_authority_attempt_cas_with_zero_perturbation() {
+    use std::sync::Arc;
+
+    use crucible_engine::{
+        FormalEventSink, FormalTraceEvent, TraceChannel, TraceChannelMask, VecFormalEventSink,
+    };
+
+    struct PanickingLifecycleSink;
+    impl FormalEventSink for PanickingLifecycleSink {
+        fn channel_mask(&self) -> TraceChannelMask {
+            TraceChannel::LIFECYCLE.mask()
+        }
+
+        fn record(&self, _event: FormalTraceEvent) {
+            panic!("observer panic must not perturb assignment ledger CAS");
+        }
+    }
+
+    let req = request(0x41, 0x51, 1);
+    let key = AttemptExecutionKey::new(req.lineage(), req.attempt());
+    let running = AttemptRuntimeState::Running {
+        execution_basis: req.execution_basis_digest(),
+        origin: AttemptExecutionOrigin::Initial,
+        daemon_epoch: req.daemon_epoch(),
+        execution: execution(0x61),
+    };
+    let paused_raw = AttemptRuntimeState::Paused {
+        execution_basis: req.execution_basis_digest(),
+        origin: AttemptExecutionOrigin::Initial,
+        daemon_epoch: req.daemon_epoch(),
+        execution: execution(0x61),
+        checkpoint: checkpoint(0x71),
+        phase: PausedCheckpointPhase::Raw,
+        promotion_basis: Some(CheckpointPromotionExecutionBasis::new(
+            req.resources(),
+            req.retention(),
+            req.retention_policy(),
+        )),
+    };
+    let promoting = AttemptRuntimeState::CheckpointPromoting {
+        execution_basis: req.execution_basis_digest(),
+        origin: AttemptExecutionOrigin::Initial,
+        daemon_epoch: req.daemon_epoch(),
+        execution: execution(0x61),
+        source_checkpoint: checkpoint(0x71),
+        promoted_checkpoint: checkpoint(0x72),
+        promotion_basis: Some(CheckpointPromotionExecutionBasis::new(
+            req.resources(),
+            req.retention(),
+            req.retention_policy(),
+        )),
+    };
+    let paused_promoted = AttemptRuntimeState::Paused {
+        execution_basis: req.execution_basis_digest(),
+        origin: AttemptExecutionOrigin::Initial,
+        daemon_epoch: req.daemon_epoch(),
+        execution: execution(0x61),
+        checkpoint: checkpoint(0x72),
+        phase: PausedCheckpointPhase::Promoted,
+        promotion_basis: None,
+    };
+
+    fn drive_cas(
+        ledger: &mut MemoryAssignmentLedger,
+        key: AttemptExecutionKey,
+        states: [AttemptRuntimeState; 4],
+    ) -> Vec<AttemptStateCas> {
+        let [running, paused_raw, promoting, paused_promoted] = states;
+        vec![
+            ledger
+                .compare_exchange_attempt(key, None, Some(running))
+                .expect("none -> running"),
+            ledger
+                .compare_exchange_attempt(key, Some(running), Some(paused_raw))
+                .expect("running -> paused_raw"),
+            // Stale expected state must conflict without mutating the ledger.
+            ledger
+                .compare_exchange_attempt(key, Some(running), Some(paused_promoted))
+                .expect("stale cas conflict"),
+            ledger
+                .compare_exchange_attempt(key, Some(paused_raw), Some(promoting))
+                .expect("paused_raw -> checkpoint_promoting"),
+            ledger
+                .compare_exchange_attempt(key, Some(promoting), Some(paused_promoted))
+                .expect("checkpoint_promoting -> paused_promoted"),
+        ]
+    }
+
+    let states = [running, paused_raw, promoting, paused_promoted];
+    let mut baseline_ledger = MemoryAssignmentLedger::default();
+    let baseline = drive_cas(&mut baseline_ledger, key, states);
+
+    let disabled_sink = Arc::new(VecFormalEventSink::new(TraceChannel::BARRIER.mask()));
+    let mut disabled_ledger =
+        MemoryAssignmentLedger::default().with_formal_sink(disabled_sink.clone());
+    assert_eq!(drive_cas(&mut disabled_ledger, key, states), baseline);
+    assert!(disabled_sink.is_empty());
+
+    let active_sink = Arc::new(VecFormalEventSink::new(TraceChannel::LIFECYCLE.mask()));
+    let mut active_ledger = MemoryAssignmentLedger::default().with_formal_sink(active_sink.clone());
+    assert_eq!(drive_cas(&mut active_ledger, key, states), baseline);
+
+    let mut panicking_ledger =
+        MemoryAssignmentLedger::default().with_formal_sink(Arc::new(PanickingLifecycleSink));
+    assert_eq!(drive_cas(&mut panicking_ledger, key, states), baseline);
+
+    assert_eq!(
+        active_ledger.load_attempt(key).expect("load"),
+        Some(paused_promoted)
+    );
+    assert_eq!(
+        panicking_ledger.load_attempt(key).expect("load"),
+        Some(paused_promoted)
+    );
+
+    let expected_events = vec![
+        FormalTraceEvent::AuthorityAttemptCas {
+            run_id: key.lineage().to_text(),
+            attempt_id: key.attempt().to_text(),
+            expected_state: String::from("absent"),
+            next_state: String::from("running"),
+            accepted: true,
+        },
+        FormalTraceEvent::AuthorityAttemptCas {
+            run_id: key.lineage().to_text(),
+            attempt_id: key.attempt().to_text(),
+            expected_state: String::from("running"),
+            next_state: String::from("paused_raw"),
+            accepted: true,
+        },
+        FormalTraceEvent::AuthorityAttemptCas {
+            run_id: key.lineage().to_text(),
+            attempt_id: key.attempt().to_text(),
+            expected_state: String::from("running"),
+            next_state: String::from("paused_promoted"),
+            accepted: false,
+        },
+        FormalTraceEvent::AuthorityAttemptCas {
+            run_id: key.lineage().to_text(),
+            attempt_id: key.attempt().to_text(),
+            expected_state: String::from("paused_raw"),
+            next_state: String::from("checkpoint_promoting"),
+            accepted: true,
+        },
+        FormalTraceEvent::AuthorityAttemptCas {
+            run_id: key.lineage().to_text(),
+            attempt_id: key.attempt().to_text(),
+            expected_state: String::from("checkpoint_promoting"),
+            next_state: String::from("paused_promoted"),
+            accepted: true,
+        },
+    ];
+    assert_eq!(active_sink.snapshot(), expected_events);
+
+    let ndjson = active_sink
+        .to_ndjson()
+        .expect("authority CAS trace serializes to NDJSON");
+    for line in ndjson.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).expect("valid JSON");
+        assert_eq!(
+            value.get("kind").and_then(serde_json::Value::as_str),
+            Some("authority_attempt_cas")
+        );
+    }
+
+    // Verify DirectoryAssignmentLedger emits identical CAS transitions as well.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir_sink = Arc::new(VecFormalEventSink::new(TraceChannel::LIFECYCLE.mask()));
+    let mut dir_ledger = DirectoryAssignmentLedger::open(dir.path().join("ledger"))
+        .expect("open directory ledger")
+        .with_formal_sink(dir_sink.clone());
+    assert_eq!(
+        dir_ledger
+            .compare_exchange_attempt(key, None, Some(running))
+            .expect("dir none -> running"),
+        AttemptStateCas::Advanced
+    );
+    assert_eq!(dir_sink.snapshot(), vec![expected_events[0].clone()]);
+}
+
 fn execution(byte: u8) -> ExecutionId {
     ExecutionId::from_bytes([byte; 16]).expect("execution")
 }

@@ -3345,6 +3345,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
@@ -3472,6 +3473,7 @@ version = "0.1.0"
 dependencies = [
  "crucible-control-server",
  "crucible-qemu-protocol",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.18",
 ]
@@ -3581,6 +3583,7 @@ dependencies = [
  "crucible-sqlite-heap",
  "rusqlite",
  "rustix",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.18",
  "zeroize",

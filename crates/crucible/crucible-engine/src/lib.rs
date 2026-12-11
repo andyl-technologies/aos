@@ -103,9 +103,9 @@ pub use formal_trace::{
     AbstractDedupMode, AdversarialSeed, ChannelRequirement, DEFAULT_DISK_PAYLOAD_PREFIX_BYTES,
     DEFAULT_NET_PAYLOAD_PREFIX_BYTES, FORMAL_ORACLE_SCHEMA_VERSION,
     FULL_DEBUG_PAYLOAD_PREFIX_BYTES, ForkInterest, FormalEventSink, FormalOracleLineagePin,
-    FormalTraceCapabilityError, FormalTraceEvent, NoopFormalEventSink, OracleEncoding,
-    OracleGuidance, OracleHelloCapabilities, ParseTraceNameError, TraceChannel, TraceChannelMask,
-    TraceConfig, TraceProfile, VecFormalEventSink,
+    FormalSinkSlot, FormalTraceCapabilityError, FormalTraceEvent, NoopFormalEventSink,
+    OracleEncoding, OracleGuidance, OracleHelloCapabilities, ParseTraceNameError, TraceChannel,
+    TraceChannelMask, TraceConfig, TraceProfile, VecFormalEventSink,
 };
 pub use local_backend::{SimBackend, SimBackendState};
 pub use model::FAILURE_TRIAGE_REPLAY_EVIDENCE_SCHEMA_VERSION;

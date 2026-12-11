@@ -19,6 +19,8 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 use std::collections::BTreeSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 
 use thiserror::Error;
 
@@ -184,6 +186,203 @@ impl DebugGateway {
     pub fn observe_acknowledged_rsp(&mut self, packet: &[u8]) {
         self.rsp_state.observe(packet);
     }
+
+    /// Registers a validated candidate QEMU endpoint and notifies an optional
+    /// panic-isolated swap observer on success.
+    ///
+    /// When `observer` is `None`, this delegates directly to [`Self::prepare_backend`]
+    /// with zero allocation and zero perturbation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DebugGatewayError::CandidateAlreadyPrepared`] when another
+    /// candidate must first be committed or aborted.
+    pub fn prepare_backend_observed(
+        &mut self,
+        endpoint: QemuRspEndpoint,
+        gateway_id: &str,
+        observer: Option<&DebugGatewaySwapObserver>,
+    ) -> Result<PreparedBackend, DebugGatewayError> {
+        let prepared = self.prepare_backend(endpoint)?;
+        emit_swap_observation(
+            observer,
+            gateway_id,
+            DebugGatewaySwapPhase::Prepare,
+            prepared.generation.0,
+            true,
+        );
+        Ok(prepared)
+    }
+
+    /// Atomically promotes a prepared backend and notifies an optional
+    /// panic-isolated swap observer on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DebugGatewayError::UnknownPreparedGeneration`] when the token
+    /// is stale or foreign.
+    pub fn commit_backend_observed(
+        &mut self,
+        generation: BackendGeneration,
+        gateway_id: &str,
+        observer: Option<&DebugGatewaySwapObserver>,
+    ) -> Result<Option<PreparedBackend>, DebugGatewayError> {
+        let replaced = self.commit_backend(generation)?;
+        emit_swap_observation(
+            observer,
+            gateway_id,
+            DebugGatewaySwapPhase::Commit,
+            generation.0,
+            true,
+        );
+        Ok(replaced)
+    }
+
+    /// Aborts a prepared candidate without disturbing the active backend and
+    /// notifies an optional panic-isolated swap observer on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DebugGatewayError::UnknownPreparedGeneration`] when the token
+    /// is stale or foreign.
+    pub fn abort_backend_observed(
+        &mut self,
+        generation: BackendGeneration,
+        gateway_id: &str,
+        observer: Option<&DebugGatewaySwapObserver>,
+    ) -> Result<PreparedBackend, DebugGatewayError> {
+        let aborted = self.abort_backend(generation)?;
+        emit_swap_observation(
+            observer,
+            gateway_id,
+            DebugGatewaySwapPhase::Abort,
+            aborted.generation.0,
+            true,
+        );
+        Ok(aborted)
+    }
+
+    /// Drops the active backend and notifies an optional panic-isolated swap
+    /// observer when an active backend was present.
+    pub fn deactivate_backend_observed(
+        &mut self,
+        gateway_id: &str,
+        observer: Option<&DebugGatewaySwapObserver>,
+    ) -> Option<PreparedBackend> {
+        let deactivated = self.deactivate_backend();
+        if let Some(backend) = &deactivated {
+            emit_swap_observation(
+                observer,
+                gateway_id,
+                DebugGatewaySwapPhase::ReleaseOld,
+                backend.generation.0,
+                true,
+            );
+        }
+        deactivated
+    }
+}
+
+/// Canonical backend-replacement phase observed on a [`DebugGateway`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DebugGatewaySwapPhase {
+    /// A candidate backend was prepared for atomic promotion.
+    Prepare,
+    /// A prepared candidate backend passed validation and hydration.
+    Verify,
+    /// A prepared backend was atomically promoted to active.
+    Commit,
+    /// A prepared backend was aborted without disturbing the active backend.
+    Abort,
+    /// The displaced or inactive backend was released.
+    ReleaseOld,
+}
+
+impl DebugGatewaySwapPhase {
+    /// Returns the canonical `snake_case` formal-trace label for this swap phase.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prepare => "prepare",
+            Self::Verify => "verify",
+            Self::Commit => "commit",
+            Self::Abort => "abort",
+            Self::ReleaseOld => "release_old",
+        }
+    }
+}
+
+/// Observation record emitted when a [`DebugGateway`] crosses a swap phase.
+///
+/// Serializes to the `crucible.formal-oracle.v1` `"debug_gateway_swap"` JSON
+/// wire format via [`Self::to_formal_trace_json`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugGatewaySwapObservation {
+    /// Stable identifier of the debug gateway instance.
+    pub gateway_id: String,
+    /// Canonical swap phase label.
+    pub phase: DebugGatewaySwapPhase,
+    /// Monotonic backend replacement generation number.
+    pub generation: u64,
+    /// `true` when the transition preserved atomic GDB transport continuity.
+    pub atomic: bool,
+}
+
+impl DebugGatewaySwapObservation {
+    /// Encodes this observation as one `crucible.formal-oracle.v1` JSON object
+    /// tagged with `"kind": "debug_gateway_swap"`.
+    #[must_use]
+    pub fn to_formal_trace_json(&self) -> String {
+        let mut out = String::from("{\"kind\":\"debug_gateway_swap\",\"gateway_id\":");
+        push_json_escaped_str(&mut out, &self.gateway_id);
+        out.push_str(",\"phase\":");
+        push_json_escaped_str(&mut out, self.phase.as_str());
+        out.push_str(&format!(
+            ",\"generation\":{},\"atomic\":{}}}",
+            self.generation, self.atomic
+        ));
+        out
+    }
+}
+
+/// Optional panic-isolated observer notified on debug-gateway backend swaps.
+pub type DebugGatewaySwapObserver = Arc<dyn Fn(DebugGatewaySwapObservation) + Send + Sync>;
+
+fn emit_swap_observation(
+    observer: Option<&DebugGatewaySwapObserver>,
+    gateway_id: &str,
+    phase: DebugGatewaySwapPhase,
+    generation: u64,
+    atomic: bool,
+) {
+    let Some(observer) = observer else {
+        return;
+    };
+    let observation = DebugGatewaySwapObservation {
+        gateway_id: gateway_id.to_owned(),
+        phase,
+        generation,
+        atomic,
+    };
+    let _ = catch_unwind(AssertUnwindSafe(|| observer(observation)));
+}
+
+fn push_json_escaped_str(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 /// GDB RSP state replayed after an atomic QEMU backend swap.
@@ -624,5 +823,120 @@ mod tests {
         assert_eq!(units.len(), RSP_MAX_BUFFERED_BYTES);
         assert!(units.iter().all(|unit| *unit == RspUnit::Ack));
         assert_eq!(decoder.buffered_len(), 0);
+    }
+
+    #[test]
+    fn debug_gateway_swap_observer_emits_wire_json_with_zero_perturbation() {
+        use std::sync::{Mutex, PoisonError};
+
+        fn run_swap_sequence(observer: Option<&DebugGatewaySwapObserver>) -> DebugGateway {
+            let mut gw = DebugGateway::new();
+            let ep1 = QemuRspEndpoint::new("/tmp/qemu-1.sock")
+                .unwrap_or_else(|error| panic!("valid endpoint: {error}"));
+            let ep2 = QemuRspEndpoint::new("/tmp/qemu-2.sock")
+                .unwrap_or_else(|error| panic!("valid endpoint: {error}"));
+            let ep3 = QemuRspEndpoint::new("/tmp/qemu-3.sock")
+                .unwrap_or_else(|error| panic!("valid endpoint: {error}"));
+
+            let first = gw
+                .prepare_backend_observed(ep1, "gw-0", observer)
+                .unwrap_or_else(|error| panic!("prepare ep1: {error}"));
+            assert!(
+                gw.commit_backend_observed(first.generation, "gw-0", observer)
+                    .unwrap_or_else(|error| panic!("commit ep1: {error}"))
+                    .is_none()
+            );
+
+            let second = gw
+                .prepare_backend_observed(ep2, "gw-0", observer)
+                .unwrap_or_else(|error| panic!("prepare ep2: {error}"));
+            let aborted = gw
+                .abort_backend_observed(second.generation, "gw-0", observer)
+                .unwrap_or_else(|error| panic!("abort ep2: {error}"));
+            assert_eq!(aborted.generation, second.generation);
+
+            let third = gw
+                .prepare_backend_observed(ep3, "gw-0", observer)
+                .unwrap_or_else(|error| panic!("prepare ep3: {error}"));
+            let replaced = gw
+                .commit_backend_observed(third.generation, "gw-0", observer)
+                .unwrap_or_else(|error| panic!("commit ep3: {error}"));
+            assert_eq!(replaced.map(|b| b.generation), Some(first.generation));
+
+            let dropped = gw.deactivate_backend_observed("gw-0", observer);
+            assert_eq!(dropped.map(|b| b.generation), Some(third.generation));
+            gw
+        }
+
+        let baseline = run_swap_sequence(None);
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&recorded);
+        let observer: DebugGatewaySwapObserver = Arc::new(move |obs| {
+            sink.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(obs);
+        });
+        assert_eq!(run_swap_sequence(Some(&observer)), baseline);
+
+        let panicking: DebugGatewaySwapObserver = Arc::new(|_obs| {
+            panic!("observer panic must not perturb debug gateway swap");
+        });
+        assert_eq!(run_swap_sequence(Some(&panicking)), baseline);
+
+        let events = recorded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            events,
+            vec![
+                DebugGatewaySwapObservation {
+                    gateway_id: String::from("gw-0"),
+                    phase: DebugGatewaySwapPhase::Prepare,
+                    generation: 1,
+                    atomic: true,
+                },
+                DebugGatewaySwapObservation {
+                    gateway_id: String::from("gw-0"),
+                    phase: DebugGatewaySwapPhase::Commit,
+                    generation: 1,
+                    atomic: true,
+                },
+                DebugGatewaySwapObservation {
+                    gateway_id: String::from("gw-0"),
+                    phase: DebugGatewaySwapPhase::Prepare,
+                    generation: 2,
+                    atomic: true,
+                },
+                DebugGatewaySwapObservation {
+                    gateway_id: String::from("gw-0"),
+                    phase: DebugGatewaySwapPhase::Abort,
+                    generation: 2,
+                    atomic: true,
+                },
+                DebugGatewaySwapObservation {
+                    gateway_id: String::from("gw-0"),
+                    phase: DebugGatewaySwapPhase::Prepare,
+                    generation: 3,
+                    atomic: true,
+                },
+                DebugGatewaySwapObservation {
+                    gateway_id: String::from("gw-0"),
+                    phase: DebugGatewaySwapPhase::Commit,
+                    generation: 3,
+                    atomic: true,
+                },
+                DebugGatewaySwapObservation {
+                    gateway_id: String::from("gw-0"),
+                    phase: DebugGatewaySwapPhase::ReleaseOld,
+                    generation: 3,
+                    atomic: true,
+                },
+            ]
+        );
+
+        let expected_first = "{\"kind\":\"debug_gateway_swap\",\"gateway_id\":\"gw-0\",\"phase\":\"prepare\",\"generation\":1,\"atomic\":true}";
+        assert_eq!(events[0].to_formal_trace_json(), expected_first);
     }
 }

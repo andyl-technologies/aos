@@ -32,7 +32,12 @@ pub struct StatisticalRational {
 }
 
 impl StatisticalRational {
-    pub(crate) fn new(numerator: u128, denominator: u128) -> Result<Self, CampaignCodecError> {
+    /// Builds and reduces a nonnegative rational.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError::InvalidValue`] when `denominator` is zero.
+    pub fn new(numerator: u128, denominator: u128) -> Result<Self, CampaignCodecError> {
         if denominator == 0 {
             return Err(CampaignCodecError::InvalidValue {
                 reason: "statistical rational denominator is zero",
@@ -52,7 +57,13 @@ impl StatisticalRational {
         }
     }
 
-    pub(crate) fn checked_multiply(self, other: Self) -> Result<Self, CampaignCodecError> {
+    /// Multiplies two reduced rationals with cross-cancellation and overflow checking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError::InvalidValue`] if the reduced product
+    /// numerator or denominator overflows `u128`.
+    pub fn checked_multiply(self, other: Self) -> Result<Self, CampaignCodecError> {
         let left_divisor = greatest_common_divisor_u128(self.numerator, other.denominator);
         let right_divisor = greatest_common_divisor_u128(other.numerator, self.denominator);
         let numerator = (self.numerator / left_divisor)
