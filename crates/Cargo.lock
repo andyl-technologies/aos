@@ -199,6 +199,7 @@ dependencies = [
  "anyhow",
  "aos-activation",
  "aos-core",
+ "aos-fs",
  "crucible-engine",
  "crucible-guest",
  "rustix",
@@ -3290,7 +3291,6 @@ dependencies = [
  "crucible-sqlite-heap",
  "crucible-store",
  "crucible-test-support",
- "ed25519-dalek",
  "num-bigint",
  "num-integer",
  "num-traits",
@@ -3305,6 +3305,9 @@ dependencies = [
 name = "crucible-cli"
 version = "0.1.0"
 dependencies = [
+ "aos-crypto",
+ "aos-fs",
+ "aos-http",
  "aws-credential-types",
  "aws-sdk-s3",
  "clap",
@@ -3334,7 +3337,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml 0.8.23",
- "url",
  "zeroize",
 ]
 
@@ -3342,13 +3344,9 @@ dependencies = [
 name = "crucible-control-api"
 version = "0.1.0"
 dependencies = [
- "blake3",
- "ciborium",
  "crucible-engine",
  "crucible-qemu-protocol",
  "crucible-session",
- "serde",
- "serde_json",
  "thiserror 2.0.18",
 ]
 
@@ -3356,6 +3354,7 @@ dependencies = [
 name = "crucible-control-client"
 version = "0.1.0"
 dependencies = [
+ "aos-http",
  "axum",
  "bytes",
  "crucible-control-api",
@@ -3376,6 +3375,8 @@ dependencies = [
 name = "crucible-control-server"
 version = "0.1.0"
 dependencies = [
+ "aos-core",
+ "aos-fs",
  "axum",
  "bytes",
  "crucible-control-api",
@@ -3388,11 +3389,9 @@ dependencies = [
  "http-body-util",
  "hyper-util",
  "rcgen",
- "rustix",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -3404,12 +3403,14 @@ dependencies = [
 name = "crucible-daemon"
 version = "0.1.0"
 dependencies = [
+ "aos-core",
+ "aos-crypto",
+ "aos-fs",
  "aos-linux-project-quota",
  "blake3",
  "ciborium",
  "crucible-campaign",
  "crucible-control-api",
- "crucible-control-client",
  "crucible-control-server",
  "crucible-device",
  "crucible-engine",
@@ -3422,8 +3423,6 @@ dependencies = [
  "crucible-store",
  "crucible-store-s3",
  "crucible-test-support",
- "ed25519-dalek",
- "rand 0.9.4",
  "rustix",
  "serde",
  "serde_json",
@@ -3439,7 +3438,6 @@ name = "crucible-determinism"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -3458,6 +3456,7 @@ dependencies = [
 name = "crucible-engine"
 version = "0.1.0"
 dependencies = [
+ "aos-fs",
  "blake3",
  "ciborium",
  "crucible-campaign",
@@ -3505,7 +3504,6 @@ dependencies = [
  "crucible-node-format",
  "libc",
  "rustix",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
@@ -3619,6 +3617,8 @@ name = "crucible-store"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "aos-crypto",
+ "aos-fs",
  "blake3",
  "crucible-ram",
  "crucible-sqlite-heap",
@@ -3637,7 +3637,6 @@ dependencies = [
  "aws-config",
  "aws-sdk-s3",
  "crucible-store",
- "thiserror 2.0.18",
  "tokio",
 ]
 
