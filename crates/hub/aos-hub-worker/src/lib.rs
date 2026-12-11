@@ -149,8 +149,6 @@ mod bridge_dispatch;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod maintenance;
 
-#[cfg(target_arch = "wasm32")]
-mod authority_issuer_storage;
 #[cfg(any(test, target_arch = "wasm32"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) mod binding_custody;
@@ -174,37 +172,11 @@ mod direct_guard;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod direct_upload;
 #[cfg(target_arch = "wasm32")]
-mod oci_cleanup;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-#[path = "oci_cleanup/permission.rs"]
-mod oci_cleanup_permission_tests;
-#[cfg(any(test, target_arch = "wasm32"))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-mod oci_cleanup_state;
-#[cfg(any(test, target_arch = "wasm32"))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-mod oci_document_effect;
-#[cfg(any(test, target_arch = "wasm32"))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-mod oci_manifest_ingress;
-#[cfg(target_arch = "wasm32")]
-mod oci_projection;
-#[cfg(test)]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-#[path = "oci_projection/lifetime.rs"]
-mod oci_projection_lifetime;
-#[cfg(target_arch = "wasm32")]
-mod oci_sdk_emulation;
-#[cfg(target_arch = "wasm32")]
 pub use direct_upload::HybridDirectUpload;
 #[cfg(all(target_arch = "wasm32", feature = "do-e2e"))]
 mod e2e_surface;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod edgeratelimit;
-#[cfg(any(test, target_arch = "wasm32"))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub mod external_object;
 #[cfg(all(any(target_arch = "wasm32", test), feature = "worker-only"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod frozen_surface_access;
@@ -212,22 +184,10 @@ mod frozen_surface_access;
 pub mod handlers;
 #[cfg(target_arch = "wasm32")]
 mod hybrid;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-#[path = "external_object/request_capacity/progress.rs"]
-mod provider_response_progress_tests;
 
 #[cfg(any(test, target_arch = "wasm32"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod runtime_gate;
-
-#[cfg(target_arch = "wasm32")]
-mod mirror_live;
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-#[path = "mirror_live/batch.rs"]
-mod mirror_live_batch_tests;
 
 #[cfg(target_arch = "wasm32")]
 mod digest;
@@ -235,22 +195,6 @@ mod digest;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod documentation_projection;
 
-#[cfg(target_arch = "wasm32")]
-pub mod hybrid_authority;
-#[cfg(target_arch = "wasm32")]
-pub mod hybrid_authority_issuer;
-#[cfg(any(test, target_arch = "wasm32"))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-mod hybrid_authority_issuer_clock;
-#[cfg(any(test, target_arch = "wasm32"))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-mod hybrid_authority_issuer_deadline;
-#[cfg(any(test, target_arch = "wasm32"))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-mod hybrid_authority_not_before;
-#[cfg(any(test, target_arch = "wasm32"))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-mod hybrid_authority_state;
 #[cfg(target_arch = "wasm32")]
 pub mod hybrid_binding;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -273,8 +217,6 @@ mod validated_cache;
 // is unit-tested on the native target too — see [`placeholder`].
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod hybrid_front;
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-mod mirror_import;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub(crate) mod pitr;
 #[cfg(feature = "worker-only")]
@@ -284,11 +226,6 @@ mod private_namespace;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) mod r2_adapter;
 
-#[cfg(all(any(test, target_arch = "wasm32"), feature = "worker-only"))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-mod oci_inventory_plan;
-#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
-mod oci_inventory_surface;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 mod remotebackend;
 #[cfg(feature = "worker-only")]

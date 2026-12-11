@@ -122,112 +122,11 @@ pub(super) fn origin_fetch_timeout(env: &Env) -> Duration {
 /// object-store operation.
 pub async fn fetch(request: Request, env: &Env, context: &worker::Context) -> Result<Response> {
     let path = request.url()?.path().to_owned();
-    if path == aos_hub_db::storage_authority::external_object::oci::cleanup::OCI_CLEANUP_PATH {
-        return crate::external_object::fetch_oci_cleanup(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::external_object::oci::source::OCI_SOURCE_PATH {
-        return crate::external_object::fetch_oci_source(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::external_object::oci::control::EXTERNAL_OCI_PATH {
-        return crate::external_object::fetch_oci(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::external_object::stage::EXTERNAL_STAGE_PATH {
-        return crate::external_object::fetch_stage(request, env).await;
-    }
-    if path == crate::external_object::PATH {
-        return crate::external_object::fetch(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::external_object::copy::control::EXTERNAL_COPY_PATH {
-        return crate::external_object::fetch_copy(request, env).await;
-    }
-    if path
-        == aos_hub_db::storage_authority::external_object::copy::metadata::EXTERNAL_COPY_METADATA_PATH
-    {
-        return crate::external_object::fetch_copy_metadata(request, env).await;
-    }
-    if path == "/__hub/lease-scale-acquire" {
-        #[cfg(feature = "do-e2e")]
-        return crate::external_object::fetch_lease_scale(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
     if path == STORAGE_WORK_PATH {
         return storage_work::execute_storage_work(request, env, context).await;
     }
-    if path == aos_hub_db::oci_projection::guard::OCI_PROJECTION_PATH {
-        return crate::oci_projection::fetch(request, env).await;
-    }
-    if path == aos_hub_db::oci_cleanup::MANAGED_OCI_CLEANUP_PATH {
-        return crate::oci_cleanup::fetch(request, env).await;
-    }
-    if path == aos_hub_db::hybrid_ingress::live::candidate::query::LIVE_QUERY_CANDIDATE_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_live::candidate::query::fetch(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::hybrid_ingress::live::candidate::LIVE_CANDIDATE_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_live::candidate::fetch(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_candidate::MIRROR_CANDIDATE_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::candidate::fetch(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_candidate::query::MIRROR_CANDIDATE_QUERY_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::membership::candidate_fetch(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_guard::MIRROR_EXTERNAL_FUNCTIONAL_GUARD_LOOKUP_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::guard_proof::fetch(request, env, false).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_guard::batch::MIRROR_EXTERNAL_FUNCTIONAL_GUARD_BATCH_LOOKUP_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::guard_proof::batch::fetch(request, env, false).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_guard::MIRROR_GUARD_LOOKUP_PATH {
-        return crate::mirror_import::guard_proof::fetch(request, env, false).await;
-    }
-    if path == aos_hub_db::mirror_guard::batch::MIRROR_GUARD_BATCH_LOOKUP_PATH {
-        return crate::mirror_import::guard_proof::batch::fetch(request, env, false).await;
-    }
-    if path == aos_hub_db::mirror_guard::batch::MIRROR_CANDIDATE_GUARD_BATCH_LOOKUP_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::guard_proof::batch::fetch(request, env, true).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_guard::MIRROR_CANDIDATE_GUARD_LOOKUP_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::guard_proof::fetch(request, env, true).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
     if path == STORAGE_CAPABILITIES_PATH {
         return storage_work::storage_capabilities(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::control::STORAGE_AUTHORITY_CONTROL_PATH {
-        return crate::hybrid_authority::control(request, env).await;
     }
     if path == STORAGE_BINDING_CONTROL_PATH {
         return storage_work::control_storage_binding(request, env).await;
@@ -245,15 +144,6 @@ pub async fn fetch(request: Request, env: &Env, context: &worker::Context) -> Re
         || path == aos_hub_db::direct_upload::DIRECT_AUTHORITY_LOOKUP_PATH
     {
         return crate::direct_guard::fetch(request, env).await;
-    }
-    if path == crate::direct_upload::conformance::PATH {
-        return crate::direct_upload::conformance::fetch(request, env).await;
-    }
-    if path == crate::direct_upload::qualification::QUALIFICATION_PATH {
-        return crate::direct_upload::qualification::fetch(request, env).await;
-    }
-    if path == aos_hub_db::direct_upload::DIRECT_WORKER_DEPLOYMENT_PATH {
-        return crate::direct_upload::deployment::fetch(request, env).await;
     }
     if path.starts_with("/_internal/storage/") {
         return Response::error("not found", 404);

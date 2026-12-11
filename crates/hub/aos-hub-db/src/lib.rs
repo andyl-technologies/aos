@@ -77,9 +77,7 @@ pub mod mirror_inspection;
 pub mod mirror_membership;
 pub mod mirror_tree_inventory;
 pub mod mirror_work;
-pub mod oci_cleanup;
 pub mod oci_projection;
-pub mod oci_sdk_emulation;
 #[cfg(feature = "database")]
 pub mod snapshot;
 pub mod storage_authority;

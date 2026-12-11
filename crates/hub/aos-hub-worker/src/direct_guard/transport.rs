@@ -421,10 +421,10 @@ pub(crate) async fn promote_external(
             }
             let mut copied = Vec::with_capacity(parts.len());
             for page_start in
-                (0..parts.len()).step_by(crate::external_object::MAX_PENDING_DESTINATION_PARTS)
+                (0..parts.len()).step_by(super::copy_parts::MAX_PENDING_DESTINATION_PARTS)
             {
                 let page_end = page_start
-                    .saturating_add(crate::external_object::MAX_PENDING_DESTINATION_PARTS)
+                    .saturating_add(super::copy_parts::MAX_PENDING_DESTINATION_PARTS)
                     .min(parts.len());
                 turn.operation = Operation::ReadCopiedParts {
                     after: u32::try_from(page_start)?,
@@ -489,64 +489,15 @@ pub(crate) async fn promote_external(
 /// # Errors
 /// Returns the original eligibility, preparation, capacity and executor errors.
 async fn execute_destination(
-    env: &Env,
-    admission: &DirectUploadAdmission,
-    placement_id: WireInteger,
-    operation_id: String,
-    operation: aos_hub_db::storage_authority::external_object::stage::ExternalStageOperation,
-    context: &DirectRequestContext,
-    signal: Option<worker::web_sys::AbortSignal>,
+    _env: &Env,
+    _admission: &DirectUploadAdmission,
+    _placement_id: WireInteger,
+    _operation_id: String,
+    _operation: aos_hub_db::storage_authority::external_object::stage::ExternalStageOperation,
+    _context: &DirectRequestContext,
+    _signal: Option<worker::web_sys::AbortSignal>,
 ) -> Result<aos_hub_db::storage_authority::external_object::stage::ExternalStageResult> {
-    use aos_hub_db::storage_authority::external_object::stage::ExternalStageRequest;
-    use futures_util::future::LocalBoxFuture;
-
-    let policy = crate::direct_upload::provider_capacity::policy::installed(env)?;
-    let expires_at = context.foreground.expires_at;
-    // The executor repeats every lease, permission and publication check
-    // after the slot; this only stops a wait the original window cannot use.
-    let fresh = || {
-        ensure!(
-            !signal.as_ref().is_some_and(|signal| signal.aborted()),
-            "direct external publication canceled"
-        );
-        let latest = crate::direct_upload::config::guard_latest_now(env)?;
-        context.foreground.validate_at(latest)?;
-        Ok(())
-    };
-    let prepare = || -> LocalBoxFuture<'_, Result<ExternalStageRequest>> {
-        Box::pin(crate::external_object::prepare_stage_request_with_cutoff(
-            env,
-            admission,
-            placement_id,
-            operation_id.clone(),
-            operation.clone(),
-            expires_at,
-        ))
-    };
-
-    fresh()?;
-    let work = crate::external_object::prepare_stage_identity_with_cutoff(
-        env,
-        admission,
-        placement_id,
-        operation_id.clone(),
-        operation.clone(),
-        expires_at,
-    )
-    .await?;
-    let capacity = crate::external_object::BeginCapacity {
-        policy: policy.as_ref(),
-        class: crate::direct_upload::provider_capacity::Class::Foreground,
-        fresh: &fresh,
-        prepare: &prepare,
-    };
-    crate::external_object::execute_stage_reserving_before_begin(
-        env,
-        &work,
-        signal.clone(),
-        capacity,
-    )
-    .await
+    anyhow::bail!("external direct upload storage is unavailable")
 }
 
 /// Releases the physical owner after retaining Native's exact signed commit.

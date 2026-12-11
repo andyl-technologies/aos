@@ -36,24 +36,9 @@ pub(crate) mod broker;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod config;
 #[cfg(target_arch = "wasm32")]
-pub(crate) mod conformance;
-#[cfg(target_arch = "wasm32")]
-pub(crate) mod deployment;
-#[cfg(target_arch = "wasm32")]
 pub(crate) mod managed;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) mod provider_capacity;
-#[cfg(target_arch = "wasm32")]
-pub(crate) mod qualification;
-#[cfg(any(test, target_arch = "wasm32"))]
-mod qualification_actor;
-#[cfg(any(test, target_arch = "wasm32"))]
-pub(crate) mod qualification_attempt;
-#[cfg(any(test, target_arch = "wasm32"))]
-pub(crate) mod qualification_failure;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "qualification/protocol.rs"]
-mod qualification_protocol;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod storage;
 #[cfg(target_arch = "wasm32")]
@@ -67,6 +52,3 @@ pub(crate) use broker::fetch;
 pub(crate) use effects::reap_expired_session;
 #[cfg(target_arch = "wasm32")]
 pub use storage::HybridDirectUpload;
-
-#[cfg(all(feature = "do-e2e", any(test, target_arch = "wasm32")))]
-pub(crate) mod verification_observation;

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 
-use crate::{indexing, mirror_live_install, snapshot_input};
+use crate::{indexing, snapshot_input};
 
 #[derive(Parser)]
 #[command(name = "aos-hub", version, about = "AOS registry hub server")]
@@ -34,70 +34,6 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Capture or verify an offline SQLite database archive.
     Snapshot(snapshot_input::SnapshotArgs),
-    /// Reconcile reviewed physical authority metadata with the paired Worker.
-    AuthorityControlSync {
-        /// Permanent authority identity already approved through the root API.
-        #[arg(long)]
-        authority_id: String,
-        /// Actual configured Worker guard namespace identity.
-        #[arg(long, env = "HUB_EXTERNAL_GUARD_NAMESPACE_ID")]
-        guard_namespace_id: String,
-        /// Actual configured Worker storage executor identity.
-        #[arg(long, env = "HUB_EXTERNAL_STORAGE_EXECUTOR_ID")]
-        executor_identity: String,
-        /// HTTPS origin of the paired Worker.
-        #[arg(long, env = "HUB_HYBRID_WORKER_URL")]
-        worker_url: String,
-        /// Immutable paired deployment identity.
-        #[arg(long, env = "HUB_DEPLOYMENT_ID")]
-        deployment_id: String,
-        /// Owner-private file containing the existing storage control HMAC key.
-        #[arg(long, env = "HUB_STORAGE_WORK_KEY_FILE")]
-        storage_work_key_file: PathBuf,
-        /// Optional base URL of the dedicated Native or Worker authority issuer.
-        #[arg(
-            long,
-            env = "HUB_AUTHORITY_ISSUER_URL",
-            requires_all = [
-                "issuer_installation_file",
-                "issuer_publisher_key_file",
-                "issuer_key_id",
-                "issuer_public_key_file",
-            ]
-        )]
-        issuer_url: Option<String>,
-        /// JSON file containing the immutable `IssuerInstallation` for the live issuer.
-        #[arg(
-            long,
-            env = "HUB_AUTHORITY_ISSUER_INSTALLATION_FILE",
-            requires = "issuer_url"
-        )]
-        issuer_installation_file: Option<PathBuf>,
-        /// Owner-private file containing the publisher HMAC key for the live issuer.
-        #[arg(
-            long,
-            env = "HUB_AUTHORITY_PUBLISHER_KEY_FILE",
-            requires = "issuer_url"
-        )]
-        issuer_publisher_key_file: Option<PathBuf>,
-        /// Key ID of the live issuer's pinned Ed25519 signing key.
-        #[arg(long, env = "HUB_AUTHORITY_ISSUER_KEY_ID", requires = "issuer_url")]
-        issuer_key_id: Option<String>,
-        /// File containing the live issuer's pinned Ed25519 verifying key hex.
-        #[arg(
-            long,
-            env = "HUB_AUTHORITY_ISSUER_PUBLIC_KEY_FILE",
-            requires = "issuer_url"
-        )]
-        issuer_public_key_file: Option<PathBuf>,
-        /// Qualified absolute clock uncertainty in seconds for issuer reply verification.
-        #[arg(
-            long,
-            env = "HUB_AUTHORITY_CLOCK_UNCERTAINTY_SECS",
-            default_value_t = 2
-        )]
-        issuer_clock_uncertainty_secs: i64,
-    },
     /// Run the hub server.
     Serve(Box<ServeArgs>),
     /// Re-encrypt sealed database secrets (such as OIDC client secrets) under
@@ -190,14 +126,6 @@ pub(crate) enum WorkerCommand {
     DeployHybrid(HybridDeployArgs),
     /// Install a hybrid Worker with explicit protected Native-matched secrets.
     InstallHybrid(HybridDeployArgs),
-    /// Publish independent acceptance for the exact unchanged deployed Worker.
-    ActivateHybridDirectUpload(ActivateHybridDirectArgs),
-    /// Publish reviewed mirror and optional pack acceptance without redeploying.
-    ActivateHybridMirror(ActivateHybridMirrorArgs),
-    /// Publish separately reviewed live delivery acceptance without redeploying.
-    ActivateHybridMirrorLive(mirror_live_install::Args),
-    /// Capture current protected direct upload bindings for independent review.
-    InspectHybridDirectUpload(InspectHybridDirectArgs),
     /// Provision provider resources, deploy the Worker, and set its secrets.
     ///
     /// Provider-specific only: `HubDb` applies the closed schema on first use.
@@ -250,56 +178,16 @@ pub(crate) struct HybridConfigArgs {
     /// Include an assets binding for an adjacent assets directory.
     #[arg(long)]
     pub(crate) serve_assets: bool,
-    /// Read reviewed secret-free managed R2 direct upload coordinates from JSON.
+    /// Read secret-free managed R2 direct upload coordinates from JSON.
     #[arg(long)]
     pub(crate) direct_upload_profile_file: Option<PathBuf>,
-    /// Read reviewed direct upload transport clock coordinates from JSON.
-    #[arg(long)]
-    pub(crate) direct_upload_clock_file: Option<PathBuf>,
-    /// Read independently signed Worker runtime acceptance from closed JSON.
-    #[arg(long)]
-    pub(crate) direct_upload_acceptance_file: Option<PathBuf>,
-    /// Read the independently trusted Ed25519 reviewer public key as hex text.
-    #[arg(long, requires = "direct_upload_kv_source")]
-    pub(crate) direct_upload_qualification_public_key_file: Option<PathBuf>,
-    /// Select the purpose-specific Cloudflare KV acceptance namespace ID.
-    #[arg(
-        long,
-        group = "direct_upload_kv_source",
-        requires = "direct_upload_qualification_public_key_file"
-    )]
-    pub(crate) direct_upload_acceptance_namespace_id: Option<String>,
-    /// Auto-provision the direct-upload acceptance KV namespace during hybrid deploy.
-    #[arg(
-        long,
-        group = "direct_upload_kv_source",
-        requires = "direct_upload_qualification_public_key_file"
-    )]
-    pub(crate) auto_provision_direct_upload_kv: bool,
-    /// Read the independently installed mirror reviewer public key as hex text.
-    #[arg(long, requires = "mirror_kv_source")]
-    pub(crate) mirror_qualification_public_key_file: Option<PathBuf>,
-    /// Select the mirror and pack acceptance KV namespace ID.
-    #[arg(
-        long,
-        group = "mirror_kv_source",
-        requires = "mirror_qualification_public_key_file"
-    )]
-    pub(crate) mirror_acceptance_namespace_id: Option<String>,
-    /// Auto-provision the mirror acceptance KV namespace during hybrid deploy.
-    #[arg(
-        long,
-        group = "mirror_kv_source",
-        requires = "mirror_qualification_public_key_file"
-    )]
-    pub(crate) auto_provision_mirror_kv: bool,
     /// Select the dedicated bulk verification queue name.
     #[arg(long, requires_all = ["direct_upload_metadata_queue", "direct_upload_maximum_parallel_objects"])]
     pub(crate) direct_upload_bulk_queue: Option<String>,
     /// Select the separate semantic metadata verification queue name.
     #[arg(long, requires_all = ["direct_upload_bulk_queue", "direct_upload_maximum_parallel_objects"])]
     pub(crate) direct_upload_metadata_queue: Option<String>,
-    /// Set the bounded queue concurrency ceiling to measure and accept.
+    /// Set the bounded queue concurrency ceiling.
     #[arg(long, requires_all = ["direct_upload_bulk_queue", "direct_upload_metadata_queue"])]
     pub(crate) direct_upload_maximum_parallel_objects: Option<u32>,
     /// Set the global bulk queue invocation ceiling independently of isolate pools.
@@ -314,42 +202,12 @@ pub(crate) struct HybridConfigArgs {
     /// Set metadata batch size; default to the isolate aggregate object ceiling.
     #[arg(long, requires = "direct_upload_metadata_queue")]
     pub(crate) direct_upload_metadata_maximum_batch_size: Option<u32>,
-    /// Enable the separately authenticated hosted SDK measurement endpoint.
-    #[arg(long)]
-    pub(crate) direct_upload_conformance: bool,
-    /// Enable separately authenticated isolated qualification fixtures.
-    #[arg(long, requires_all = ["direct_upload_qualification_maximum_provider_requests", "direct_upload_qualification_maximum_object_bytes"])]
-    pub(crate) direct_upload_qualification: bool,
-    /// Set the fixed candidate provider request capacity before measurement.
-    #[arg(long, requires = "direct_upload_qualification")]
-    pub(crate) direct_upload_qualification_maximum_provider_requests: Option<u32>,
-    /// Set the fixed candidate object size bound before measurement.
-    #[arg(long, requires = "direct_upload_qualification")]
-    pub(crate) direct_upload_qualification_maximum_object_bytes: Option<u64>,
     /// Base for three account-unique rate-limit namespace IDs.
     #[arg(long, default_value_t = 1000)]
     pub(crate) rate_limit_namespace_base: u32,
     /// Bare DNS hostnames served through Layer-7 delivery (`HUB_LAYER7_DELIVERY_HOSTS`).
     #[arg(long = "layer7-delivery-host")]
     pub(crate) layer7_delivery_hosts: Vec<String>,
-    /// JSON file for `HUB_EXTERNAL_OBJECT_CONSUMER`.
-    #[arg(long)]
-    pub(crate) external_object_consumer_file: Option<PathBuf>,
-    /// JSON file for `HUB_EXTERNAL_DELETE_CONSUMER`.
-    #[arg(long)]
-    pub(crate) external_delete_consumer_file: Option<PathBuf>,
-    /// Guard Durable Object namespace ID (`HUB_EXTERNAL_GUARD_NAMESPACE_ID`).
-    #[arg(long)]
-    pub(crate) external_guard_namespace_id: Option<String>,
-    /// Storage executor identifier (`HUB_EXTERNAL_STORAGE_EXECUTOR_ID`).
-    #[arg(long)]
-    pub(crate) external_storage_executor_id: Option<String>,
-    /// JSON file for `HUB_EXTERNAL_OCI_CONSUMER`.
-    #[arg(long)]
-    pub(crate) external_oci_consumer_file: Option<PathBuf>,
-    /// JSON file for `HUB_EXTERNAL_MIRROR_CONSUMER`.
-    #[arg(long)]
-    pub(crate) external_mirror_consumer_file: Option<PathBuf>,
     /// Disable Workers Observability (`[observability]` block).
     #[arg(long)]
     pub(crate) no_observability: bool,
@@ -365,39 +223,11 @@ impl HybridConfigArgs {
     pub(crate) fn to_extras(&self) -> Result<aos_hub_native::cloudflare::HybridDeployExtras> {
         use aos_hub_native::cloudflare;
 
-        let read_optional_json = |path: &Option<PathBuf>, label: &str| -> Result<Option<String>> {
-            path.as_ref()
-                .map(|p| {
-                    std::fs::read_to_string(p)
-                        .with_context(|| format!("reading {label} at {}", p.display()))
-                })
-                .transpose()
-        };
         Ok(cloudflare::HybridDeployExtras {
             rate_limit_namespaces: cloudflare::RateLimitNamespaces::from_base(
                 self.rate_limit_namespace_base,
             )?,
             layer7_delivery_hosts: self.layer7_delivery_hosts.clone(),
-            external_s3: cloudflare::HybridExternalS3Config {
-                object_consumer: read_optional_json(
-                    &self.external_object_consumer_file,
-                    "external object consumer",
-                )?,
-                delete_consumer: read_optional_json(
-                    &self.external_delete_consumer_file,
-                    "external delete consumer",
-                )?,
-                guard_namespace_id: self.external_guard_namespace_id.clone(),
-                storage_executor_id: self.external_storage_executor_id.clone(),
-                oci_consumer: read_optional_json(
-                    &self.external_oci_consumer_file,
-                    "external OCI consumer",
-                )?,
-                mirror_consumer: read_optional_json(
-                    &self.external_mirror_consumer_file,
-                    "external mirror consumer",
-                )?,
-            },
             observability: !self.no_observability,
             head_sampling_rate: self.head_sampling_rate,
             logpush: self.logpush,
@@ -407,39 +237,6 @@ impl HybridConfigArgs {
     pub(crate) fn to_config(&self) -> Result<aos_hub_native::cloudflare::HybridDeployConfig> {
         use aos_hub_native::cloudflare;
 
-        let trust = match (
-            &self.direct_upload_qualification_public_key_file,
-            &self.direct_upload_acceptance_namespace_id,
-        ) {
-            (Some(path), Some(namespace)) => Some(
-                cloudflare::HybridDirectUploadTrustConfig::from_public_key_file(
-                    path,
-                    namespace.clone(),
-                )?,
-            ),
-            (Some(path), None) => {
-                Some(cloudflare::HybridDirectUploadTrustConfig::from_public_key_file_auto_kv(path)?)
-            }
-            (None, None) => None,
-            (None, Some(_)) => {
-                anyhow::bail!("direct reviewer key must be selected with acceptance namespace")
-            }
-        };
-        let mirror_trust = match (
-            &self.mirror_qualification_public_key_file,
-            &self.mirror_acceptance_namespace_id,
-        ) {
-            (Some(path), Some(namespace)) => Some(
-                cloudflare::HybridMirrorTrustConfig::from_public_key_file(path, namespace.clone())?,
-            ),
-            (Some(path), None) => {
-                Some(cloudflare::HybridMirrorTrustConfig::from_public_key_file_auto_kv(path)?)
-            }
-            (None, None) => None,
-            (None, Some(_)) => {
-                anyhow::bail!("mirror reviewer key must be selected with acceptance namespace")
-            }
-        };
         let queues = match (
             &self.direct_upload_bulk_queue,
             &self.direct_upload_metadata_queue,
@@ -448,11 +245,10 @@ impl HybridConfigArgs {
             (Some(bulk), Some(metadata), Some(maximum_parallel_objects)) => {
                 let bulk_invocations = self
                     .direct_upload_bulk_maximum_concurrent_invocations
-                    .context(
-                        "direct bulk queue requires an independently selected invocation ceiling",
-                    )?;
-                let metadata_invocations = self.direct_upload_metadata_maximum_concurrent_invocations
-                    .context("direct metadata queue requires an independently selected invocation ceiling")?;
+                    .unwrap_or(1);
+                let metadata_invocations = self
+                    .direct_upload_metadata_maximum_concurrent_invocations
+                    .unwrap_or(1);
                 let delivery_policy = |batch: u32, invocations: u32| {
                     aos_hub_db::direct_upload::DirectQueueDeliveryPolicy {
                         maximum_batch_size: aos_hub_db::direct_upload::WireInteger::new(u64::from(
@@ -463,8 +259,6 @@ impl HybridConfigArgs {
                         ),
                     }
                 };
-                // Default to the whole bounded bulk share; a value that cannot
-                // convert is refused by queue validation.
                 let bulk_share = aos_hub_db::direct_upload::direct_bulk_class_limit(u64::from(
                     maximum_parallel_objects,
                 ));
@@ -488,25 +282,7 @@ impl HybridConfigArgs {
             }
             (None, None, None) => None,
             _ => anyhow::bail!(
-                "direct bulk/metadata queues and measured concurrency must be selected together"
-            ),
-        };
-        let qualification = match (
-            self.direct_upload_qualification,
-            self.direct_upload_qualification_maximum_provider_requests,
-            self.direct_upload_qualification_maximum_object_bytes,
-        ) {
-            (true, Some(requests), Some(bytes)) => {
-                Some(cloudflare::HybridDirectUploadQualificationConfig {
-                    maximum_provider_requests: aos_hub_db::direct_upload::WireInteger::new(
-                        u64::from(requests),
-                    ),
-                    maximum_object_bytes: aos_hub_db::direct_upload::WireInteger::new(bytes),
-                })
-            }
-            (false, None, None) => None,
-            _ => anyhow::bail!(
-                "direct isolated qualification requires explicit opt-in and both candidate bounds"
+                "direct bulk/metadata queues and concurrency must be selected together"
             ),
         };
         Ok(cloudflare::HybridDeployConfig {
@@ -522,21 +298,7 @@ impl HybridConfigArgs {
                 .as_deref()
                 .map(cloudflare::HybridDirectUploadDeployConfig::from_file)
                 .transpose()?,
-            direct_upload_clock: self
-                .direct_upload_clock_file
-                .as_deref()
-                .map(cloudflare::HybridDirectUploadClockConfig::from_file)
-                .transpose()?,
-            direct_upload_trust: trust,
-            mirror_trust,
             direct_upload_queues: queues,
-            direct_upload_acceptance: self
-                .direct_upload_acceptance_file
-                .as_deref()
-                .map(cloudflare::HybridDirectUploadAcceptanceConfig::from_file)
-                .transpose()?,
-            direct_upload_conformance: self.direct_upload_conformance,
-            direct_upload_qualification: qualification,
         })
     }
 }
@@ -563,9 +325,6 @@ pub(crate) struct HybridDeployArgs {
     /// Read the matching persistent scoped S3 secret key from a private file.
     #[arg(long, requires = "direct_upload_access_key_id_file")]
     pub(crate) direct_upload_secret_access_key_file: Option<PathBuf>,
-    /// Read the separate hosted measurement control key from a private file.
-    #[arg(long)]
-    pub(crate) direct_upload_conformance_key_file: Option<PathBuf>,
 }
 
 impl HybridDeployArgs {
@@ -577,45 +336,8 @@ impl HybridDeployArgs {
             direct_upload_journal_key_file: self.direct_upload_journal_key_file.clone(),
             direct_upload_access_key_id_file: self.direct_upload_access_key_id_file.clone(),
             direct_upload_secret_access_key_file: self.direct_upload_secret_access_key_file.clone(),
-            direct_upload_conformance_key_file: self.direct_upload_conformance_key_file.clone(),
         }
     }
-}
-
-#[derive(Args)]
-pub(crate) struct ActivateHybridDirectArgs {
-    #[command(flatten)]
-    pub(crate) config: HybridConfigArgs,
-    /// Authenticate current protected Worker bindings with the existing guard key.
-    #[arg(long)]
-    pub(crate) direct_upload_guard_key_file: PathBuf,
-}
-
-#[derive(Args)]
-pub(crate) struct ActivateHybridMirrorArgs {
-    #[command(flatten)]
-    pub(crate) config: HybridConfigArgs,
-    /// Authenticate the unchanged deployment with the existing Native-matched guard role.
-    #[arg(long)]
-    pub(crate) direct_upload_guard_key_file: PathBuf,
-    /// Read independently reviewed and signed hosted mirror evidence from JSON.
-    #[arg(long)]
-    pub(crate) mirror_acceptance_file: PathBuf,
-    /// Read separately signed pack evidence linked to this exact mirror artifact.
-    #[arg(long)]
-    pub(crate) mirror_pack_acceptance_file: Option<PathBuf>,
-}
-
-#[derive(Args)]
-pub(crate) struct InspectHybridDirectArgs {
-    #[command(flatten)]
-    pub(crate) config: HybridConfigArgs,
-    /// Authenticate current protected Worker bindings with the existing guard key.
-    #[arg(long)]
-    pub(crate) direct_upload_guard_key_file: PathBuf,
-    /// Read exact independently selected external profiles to inspect from JSON.
-    #[arg(long)]
-    pub(crate) direct_upload_external_selectors_file: Option<PathBuf>,
 }
 
 /// The provider selector for `worker` subcommands that take no other options.
@@ -961,27 +683,6 @@ pub(crate) struct ServeArgs {
     /// Read the independent physical guard challenge and reply key.
     #[arg(long, env = "HUB_DIRECT_UPLOAD_GUARD_KEY_FILE")]
     pub(crate) direct_upload_guard_key_file: Option<PathBuf>,
-    /// Read exact current External OCI profile and Worker identity pins.
-    #[arg(long, env = "HUB_EXTERNAL_OCI_PINS_FILE")]
-    pub(crate) external_oci_pins_file: Option<PathBuf>,
-    /// Read independently signed External OCI workflow acceptance artifacts.
-    #[arg(long, env = "HUB_EXTERNAL_OCI_ACCEPTANCE_FILE")]
-    pub(crate) external_oci_acceptance_file: Option<PathBuf>,
-    /// Read separately trusted External OCI reviewer public keys.
-    #[arg(long, env = "HUB_EXTERNAL_OCI_REVIEW_KEYS_FILE")]
-    pub(crate) external_oci_review_keys_file: Option<PathBuf>,
-    /// Read the existing External object guard role key, distinct from storage work.
-    #[arg(long, env = "HUB_EXTERNAL_OBJECT_GUARD_KEY_FILE")]
-    pub(crate) external_object_guard_key_file: Option<PathBuf>,
-    /// Opt in to independently reviewed emulator-only OCI document SDK use.
-    #[arg(long, env = "HUB_OCI_SDK_EMULATOR_ACCEPTANCE_FILE")]
-    pub(crate) oci_sdk_emulator_acceptance_file: Option<PathBuf>,
-    /// Read separately trusted OCI emulator reviewer public keys.
-    #[arg(long, env = "HUB_OCI_SDK_EMULATOR_REVIEW_KEYS_FILE")]
-    pub(crate) oci_sdk_emulator_review_keys_file: Option<PathBuf>,
-    /// Read the existing independent OCI physical guard role key.
-    #[arg(long, env = "HUB_OCI_SDK_EMULATOR_GUARD_KEY_FILE")]
-    pub(crate) oci_sdk_emulator_guard_key_file: Option<PathBuf>,
     /// PEM certificate chain for native TLS termination.
     #[arg(long, env = "HUB_TLS_CERTIFICATE_FILE")]
     pub(crate) tls_certificate_file: Option<PathBuf>,

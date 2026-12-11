@@ -30,16 +30,9 @@ pub async fn sync_due_mirrors(
             let work = work.cloned();
             async move {
                 let result = match work.as_ref() {
-                    Some(work) => {
-                        crate::mirror::hybrid::sync_full_mirror_with_lease(
-                            &db,
-                            work,
-                            &registry,
-                            &lease_token,
-                            now,
-                        )
-                        .await
-                    }
+                    Some(_) => Err(anyhow::anyhow!(
+                        "hybrid full mirror sync is unavailable on this runtime"
+                    )),
                     None => {
                         crate::mirror::sync_full_mirror_with_lease(
                             &db,

@@ -786,65 +786,18 @@ async fn claimed_opener_authorizes_only_its_real_claim_key() {
 }
 
 #[tokio::test]
-async fn versioned_delete_uses_the_reviewed_frozen_claim_and_rejects_changed_receipts() {
+async fn external_claimed_deleter_fails_closed_without_worker_requests() {
     use crate::storage_work::HybridSurfaceWrites;
-    use aos_hub_service::surface_write::SurfaceDeleteOutcome;
-    use aos_hub_service::surface_write::SurfaceDeletePrecondition;
     use aos_hub_service::surface_write::SurfaceWriteProvider as _;
 
-    for reply in [
-        Reply::DeleteAcknowledged,
-        Reply::DeleteWrongVersion,
-        Reply::DeleteRevokeCredential,
-        Reply::DeleteLostReply,
-    ] {
-        let fixture = fixture_with_inventory(true).await;
-        let (client, requests, task) = worker(&fixture, reply).await;
-        let client = Arc::new(client);
-        let writes = HybridSurfaceWrites::new(Arc::clone(&fixture.db), Arc::clone(&client));
-        let deleter = writes
-            .claimed_placement_deleter(&fixture.claim.frozen_access(), &fixture.claim)
-            .await
-            .unwrap();
-        let expected = SurfaceDeletePrecondition {
-            etag: fixture.claim.expected_strong_etag.clone(),
-            content_hash: Some(fixture.claim.expected_hash.to_string()),
-            size: Some(i64::try_from(fixture.claim.expected_size).unwrap()),
-            expected_provider_version: fixture.claim.expected_provider_version.clone(),
-            expected_incarnation: None,
-        };
-        let result = deleter
-            .delete_if_matches_claimed(
-                &fixture.claim.object_key,
-                &expected,
-                &fixture.claim.action_id,
-            )
-            .await;
-        if matches!(reply, Reply::DeleteAcknowledged) {
-            assert!(matches!(
-                result.unwrap(),
-                SurfaceDeleteOutcome::ConditionalDeleteAcknowledged { .. }
-            ));
-        } else {
-            assert!(result.is_err());
-        }
-        // The only external call is signed metadata. There is no Native object
-        // body read, credential resolution, or retry after ambiguous admission.
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
-        assert!(deleter.delete(&fixture.claim.object_key).await.is_err());
-        let mut changed = expected;
-        changed.expected_provider_version = Some("replacement".into());
-        assert!(
-            deleter
-                .delete_if_matches_claimed(
-                    &fixture.claim.object_key,
-                    &changed,
-                    &fixture.claim.action_id
-                )
-                .await
-                .is_err()
-        );
-        assert_eq!(requests.load(Ordering::SeqCst), 1);
-        task.abort();
-    }
+    let fixture = fixture_with_inventory(true).await;
+    let (client, requests, task) = worker(&fixture, Reply::DeleteAcknowledged).await;
+    let client = Arc::new(client);
+    let writes = HybridSurfaceWrites::new(Arc::clone(&fixture.db), Arc::clone(&client));
+    let result = writes
+        .claimed_placement_deleter(&fixture.claim.frozen_access(), &fixture.claim)
+        .await;
+    assert!(result.is_err());
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    task.abort();
 }
