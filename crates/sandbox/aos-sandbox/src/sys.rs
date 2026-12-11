@@ -1312,19 +1312,18 @@ fn copy_xattrs(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Opens `rel` beneath `root_dir` using Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`.
-///
-/// # Errors
-/// Returns an I/O error if opening `root_dir` or resolving `rel` beneath it fails.
-pub fn openat2_beneath(root_dir: &Path, rel: &str, open_flags: u64) -> io::Result<OwnedFd> {
+fn openat2_with_resolve(
+    root_dir: &Path,
+    rel: &str,
+    open_flags: u64,
+    resolve_flags: u64,
+) -> io::Result<OwnedFd> {
     #[repr(C)]
     struct OpenHow {
         flags: u64,
         mode: u64,
         resolve: u64,
     }
-    const RESOLVE_BENEATH: u64 = 0x08;
-    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
 
     let c_root = CString::new(root_dir.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in root path"))?;
@@ -1347,7 +1346,7 @@ pub fn openat2_beneath(root_dir: &Path, rel: &str, open_flags: u64) -> io::Resul
     let how = OpenHow {
         flags: open_flags | (libc::O_CLOEXEC as u64),
         mode: 0,
-        resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+        resolve: resolve_flags,
     };
     // SAFETY: Raw Linux `openat2` syscall with valid `OpenHow` struct and open anchor FD.
     let fd = unsafe {
@@ -1364,6 +1363,44 @@ pub fn openat2_beneath(root_dir: &Path, rel: &str, open_flags: u64) -> io::Resul
     }
     // SAFETY: `openat2` returned a valid newly opened file descriptor.
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// Opens `rel` beneath `root_dir` using Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`.
+///
+/// # Errors
+/// Returns an I/O error if opening `root_dir` or resolving `rel` beneath it fails.
+pub fn openat2_beneath(root_dir: &Path, rel: &str, open_flags: u64) -> io::Result<OwnedFd> {
+    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    openat2_with_resolve(
+        root_dir,
+        rel,
+        open_flags,
+        RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+    )
+}
+
+/// Opens `rel` beneath `root_dir` using Linux
+/// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`,
+/// rejecting every symlink along the path.
+///
+/// # Errors
+/// Returns an I/O error if opening `root_dir`, traversing symlinks, escaping
+/// `root_dir`, or opening `rel` fails.
+pub fn openat2_beneath_no_symlinks(
+    root_dir: &Path,
+    rel: &str,
+    open_flags: u64,
+) -> io::Result<OwnedFd> {
+    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    openat2_with_resolve(
+        root_dir,
+        rel,
+        open_flags,
+        RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+    )
 }
 
 /// Resolves each policy [`aos_sandbox_core::host_policy::Root`] against `home`

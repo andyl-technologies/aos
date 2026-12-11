@@ -884,10 +884,12 @@ fn ensure_xfs_base_dir(base_path: &Path) -> io::Result<PathBuf> {
     let bases_dir = Path::new(STATE_ROOT).join(".bases");
     let target = bases_dir.join(store_name);
     if target.is_dir() {
+        let _ = fs::set_permissions(&bases_dir, fs::Permissions::from_mode(0o700));
         return Ok(target);
     }
 
     fs::create_dir_all(&bases_dir)?;
+    fs::set_permissions(&bases_dir, fs::Permissions::from_mode(0o700))?;
     let tmp = bases_dir.join(format!(
         ".{}.tmp.{}",
         store_name.to_string_lossy(),
@@ -997,7 +999,7 @@ fn mount_terrane_base(
         .commit_hex
         .strip_prefix("blake3:")
         .unwrap_or(&resolved.commit_hex);
-    let staged = ensure_xfs_terrane_base_dir(&resolved, digest_hex)
+    let staged = ensure_xfs_terrane_base_dir(&domain, &resolved, digest_hex)
         .map_err(|e| (1, format!("stage XFS Terrane base `{base}`: {e}")))?;
     run_mount_cmd(&[
         "--bind",
@@ -1141,21 +1143,50 @@ fn teardown_terrane_base_fuse(rdir: &Path) {
     let _ = fs::remove_file(&lease_path);
 }
 
-fn ensure_xfs_terrane_base_dir(
-    resolved: &ResolvedTree,
-    digest_hex: &str,
-) -> Result<PathBuf, String> {
+/// Computes a deterministic, injective directory name under `<STATE_ROOT>/.bases`
+/// keyed by both Terrane disclosure `domain` and commit `digest_hex` so distinct
+/// private domains never share a materialized base directory.
+///
+/// # Errors
+/// Returns an error if `domain` is not a valid Terrane disclosure domain or
+/// `digest_hex` is not a non-empty hexadecimal string.
+pub fn terrane_xfs_base_dir_name(domain: &str, digest_hex: &str) -> Result<String, String> {
     if digest_hex.is_empty() || !digest_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("invalid Terrane commit digest `{digest_hex}`"));
     }
+    if domain == "public" {
+        return Ok(format!("terrane-public-{digest_hex}"));
+    }
+    if let Some(name) = domain.strip_prefix("private/")
+        && !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Ok(format!("terrane-private-{name}-{digest_hex}"));
+    }
+    Err(format!("invalid Terrane disclosure domain `{domain}`"))
+}
+
+fn ensure_xfs_terrane_base_dir(
+    domain: &str,
+    resolved: &ResolvedTree,
+    digest_hex: &str,
+) -> Result<PathBuf, String> {
+    let dir_name = terrane_xfs_base_dir_name(domain, digest_hex)?;
     let bases_dir = Path::new(STATE_ROOT).join(".bases");
-    let target = bases_dir.join(format!("terrane-{digest_hex}"));
+    let target = bases_dir.join(&dir_name);
     if target.is_dir() {
+        let _ = fs::set_permissions(&bases_dir, fs::Permissions::from_mode(0o700));
         return Ok(target);
     }
 
     fs::create_dir_all(&bases_dir).map_err(|e| format!("mkdir {}: {e}", bases_dir.display()))?;
-    let tmp = bases_dir.join(format!(".terrane-{digest_hex}.tmp.{}", std::process::id()));
+    fs::set_permissions(&bases_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod {}: {e}", bases_dir.display()))?;
+    let tmp = bases_dir.join(format!(".{dir_name}.tmp.{}", std::process::id()));
     if tmp.exists() {
         make_tree_removable(&tmp);
         let _ = fs::remove_dir_all(&tmp);
@@ -1292,4 +1323,36 @@ pub fn read_stdin_json() -> Result<Value, (i32, String)> {
         return Ok(Value::Object(serde_json::Map::new()));
     }
     serde_json::from_str(&raw).map_err(|e| (2, format!("parse stdin job: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::terrane_xfs_base_dir_name;
+
+    #[test]
+    fn terrane_xfs_base_dir_name_isolates_domains_and_validates_inputs() {
+        let digest = "a".repeat(64);
+        let pub_dir = terrane_xfs_base_dir_name("public", &digest).expect("public dir");
+        let team_a = terrane_xfs_base_dir_name("private/team-a", &digest).expect("team-a dir");
+        let team_b = terrane_xfs_base_dir_name("private/team-b", &digest).expect("team-b dir");
+
+        assert_eq!(pub_dir, format!("terrane-public-{digest}"));
+        assert_eq!(team_a, format!("terrane-private-team-a-{digest}"));
+        assert_eq!(team_b, format!("terrane-private-team-b-{digest}"));
+        assert_ne!(pub_dir, team_a);
+        assert_ne!(team_a, team_b);
+
+        for (bad_domain, bad_digest) in [
+            ("private/..", digest.as_str()),
+            ("private/a/b", digest.as_str()),
+            ("other", digest.as_str()),
+            ("public", ""),
+            ("public", "not-hex!"),
+        ] {
+            assert!(
+                terrane_xfs_base_dir_name(bad_domain, bad_digest).is_err(),
+                "expected ({bad_domain}, {bad_digest}) to be rejected"
+            );
+        }
+    }
 }
