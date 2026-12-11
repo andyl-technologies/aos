@@ -70,6 +70,8 @@ mod verification_capacity;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use broker::fetch;
 #[cfg(target_arch = "wasm32")]
+pub(crate) use effects::reap_expired_session;
+#[cfg(target_arch = "wasm32")]
 pub use storage::HybridDirectUpload;
 
 #[cfg(all(feature = "do-e2e", any(test, target_arch = "wasm32")))]

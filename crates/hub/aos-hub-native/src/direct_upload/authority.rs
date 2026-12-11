@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::backend::CheckedStatement;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::DirectBaselineRetention;
@@ -447,6 +447,39 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
         metadata_phase: Option<DirectPositiveMetadataPhase>,
         now: i64,
     ) -> Result<()> {
+        if matches!(
+            record.state,
+            DirectSessionState::Committed | DirectSessionState::Aborted
+        ) || action == DirectLogicalAction::Abort
+        {
+            return Ok(());
+        }
+        let post_permit = record.state == DirectSessionState::StagedVerified
+            && record.complete_intent.is_some()
+            && record.baselines.len() == record.admission.placements.len();
+        if metadata_phase == Some(DirectPositiveMetadataPhase::Commit)
+            || (metadata_phase == Some(DirectPositiveMetadataPhase::Freeze) && post_permit)
+        {
+            ensure!(
+                action == DirectLogicalAction::Complete && post_permit,
+                "direct held-positive metadata original absent"
+            );
+            let stage = record
+                .stage_evidence
+                .as_ref()
+                .context("direct held-positive stage absent")?;
+            stage.validate_against(&record.admission, &self.deployment)?;
+            let recovering_positive = u64::try_from(now)? >= record.admission.expires_at.get()
+                || self
+                    .acceptances
+                    .profiles(&self.deployment, &self.origin, u64::try_from(now)?)
+                    .is_err();
+            if recovering_positive {
+                self.lookup_stage(context, record, stage, now).await?;
+            }
+            return Ok(());
+        }
+
         let target = self
             .resolve_target(
                 claims,
@@ -460,48 +493,18 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
             target.scope == record.owner_scope_key,
             "direct original target scope changed"
         );
-        if matches!(
-            record.state,
-            DirectSessionState::Committed | DirectSessionState::Aborted
-        ) || matches!(
-            action,
-            DirectLogicalAction::Status | DirectLogicalAction::Abort
-        ) {
+        if action == DirectLogicalAction::Status {
             return Ok(());
         }
-        let recovering_positive = metadata_phase.is_some()
-            && (u64::try_from(now)? >= record.admission.expires_at.get()
-                || self
-                    .acceptances
-                    .profiles(&self.deployment, &self.origin, u64::try_from(now)?)
-                    .is_err());
         if metadata_phase.is_none() && action == DirectLogicalAction::Complete {
             self.ensure_new_effect_accounting(&record.admission.intent)
                 .await?;
         }
-        let profiles = if recovering_positive {
-            ensure!(
-                action == DirectLogicalAction::Complete
-                    && record.state == DirectSessionState::StagedVerified
-                    && record.complete_intent.is_some()
-                    && record.baselines.len() == record.admission.placements.len(),
-                "direct held-positive metadata original absent"
-            );
-            let stage = record
-                .stage_evidence
-                .as_ref()
-                .context("direct held-positive stage absent")?;
-            stage.validate_against(&record.admission, &self.deployment)?;
-            self.lookup_stage(context, record, stage, now).await?;
-            self.acceptances
-                .retained_profiles(&self.deployment, &self.origin)?
-        } else {
-            ensure!(
-                u64::try_from(now)? < record.admission.expires_at.get(),
-                "direct original admission expired"
-            );
-            self.current_profiles(context, now).await?
-        };
+        ensure!(
+            u64::try_from(now)? < record.admission.expires_at.get(),
+            "direct original admission expired"
+        );
+        let profiles = self.current_profiles(context, now).await?;
         ensure!(
             target.placements.len() == record.admission.placements.len(),
             "direct required placement set changed"
@@ -540,7 +543,7 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
         settled: &[DirectSettledPlacement],
         now: i64,
     ) -> Result<DirectBaselinePreparation> {
-        use futures_util::{stream, StreamExt as _, TryStreamExt as _};
+        use futures_util::{StreamExt as _, TryStreamExt as _, stream};
         use std::collections::BTreeSet;
 
         ensure!(
@@ -765,7 +768,7 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
 
     async fn verify_final(
         &self,
-        claims: &Claims,
+        _claims: &Claims,
         context: &DirectRequestContext,
         record: &DirectUploadSessionRecord,
         evidence: &DirectCompletionEvidence,
@@ -787,7 +790,7 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
                 "direct final guard order differs"
             );
         }
-        use futures_util::{stream, StreamExt as _, TryStreamExt as _};
+        use futures_util::{StreamExt as _, TryStreamExt as _, stream};
         let lookups = guards
             .iter()
             .map(|guard| self.lookup_final(context, record, guard, now))
@@ -798,22 +801,12 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
             .await?;
         let fresh_now = self.current_time()?;
         context.validate(&self.deployment, &self.origin, u64::try_from(fresh_now)?)?;
-        let mut statements = self
-            .db
-            .direct_iam_statements(
-                claims,
-                &record.owner_scope_key,
-                target_permission(record),
-                fresh_now,
-            )
-            .await?;
-        statements.extend(self.final_statements(record, evidence, fresh_now).await?);
-        Ok(statements)
+        self.final_statements(record, evidence, fresh_now).await
     }
 
     async fn verify_abort(
         &self,
-        claims: &Claims,
+        _claims: &Claims,
         context: &DirectRequestContext,
         record: &DirectUploadSessionRecord,
         evidence: &DirectAbortEvidence,
@@ -837,15 +830,7 @@ impl DirectUploadAuthority for NativeDirectUploadAuthority {
         .await?;
         let fresh_now = self.current_time()?;
         context.validate(&self.deployment, &self.origin, u64::try_from(fresh_now)?)?;
-        let mut statements = self
-            .db
-            .direct_iam_statements(
-                claims,
-                &record.owner_scope_key,
-                target_permission(record),
-                fresh_now,
-            )
-            .await?;
+        let mut statements = Vec::new();
         match &record.owner {
             DirectSqlOwner::Cache { ticket_id, .. } => {
                 let ticket = self

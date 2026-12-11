@@ -18,7 +18,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use aos_hub_db::storage_work::StorageObjectIdentity;
 use aos_hub_model::storage::PartTag;
 use futures_util::lock::{Mutex, OwnedMutexGuard};
@@ -26,15 +26,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use wasm_bindgen::JsValue;
 use worker::{
-    durable_object, DurableObject, Env, Headers, Method, Request, RequestInit, Response, State,
+    DurableObject, Env, Headers, Method, Request, RequestInit, Response, State, durable_object,
 };
 
 const BINDING: &str = "HYBRID_OBJECT_GUARD";
 const KEY_HEADER: &str = "x-aos-hybrid-object-key";
 
 use crate::hybrid_object_state::{
+    DEFAULT_DISPATCH_LAG_SECS, DeleteReceipt, Mutation, MutationKind, MutationOutcome,
+    MutationReceipt, PendingIntent, ReadbackObservation, ReadbackSettlement, StoredPending,
     matches_delete_observation, observe_when_ready, recover_delete, recover_mutation,
-    DeleteReceipt, Mutation, MutationKind, MutationOutcome, MutationReceipt,
+    settle_unknown_pending_delete, settle_unknown_pending_mutation,
 };
 pub(crate) use crate::hybrid_object_state::{DeleteClaim, DeleteOutcome};
 
@@ -46,12 +48,24 @@ struct CompleteRequest {
     parts: Vec<PartTag>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     managed_effect: Option<aos_hub_db::hybrid_ingress::OciDocumentEffect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_size: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OperationRequest {
     operation_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptCheckRequest {
+    operation_id: String,
+    expected_sha256: String,
+    expected_size: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -66,6 +80,9 @@ enum GuardReply {
     },
     Head {
         object: Option<StorageObjectIdentity>,
+    },
+    Receipt {
+        outcome: Option<MutationOutcome>,
     },
 }
 
@@ -190,8 +207,12 @@ impl DurableObject for HybridObjectGuard {
             return crate::direct_guard::physical_fetch(&mut request, &self.env, &self.state).await;
         }
         if path == crate::direct_guard::INLINE_TURN_PATH {
-            return crate::direct_guard::inline_physical_fetch(&mut request, &self.env, &self.state)
-                .await;
+            return crate::direct_guard::inline_physical_fetch(
+                &mut request,
+                &self.env,
+                &self.state,
+            )
+            .await;
         }
         if matches!(
             path.as_str(),
@@ -210,15 +231,50 @@ impl DurableObject for HybridObjectGuard {
         let bucket = self
             .env
             .bucket(aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT)?;
+        // Automatically repair any stale pending fence whose receipt already
+        // exists, and settle undispatched or post-lag unknown intents before
+        // admitting any operation on this key.
+        self.repair_pending_state(Some(&bucket), &key).await?;
         let result = match request.url()?.path() {
+            "/check-receipt" if request.method() == Method::Post => {
+                let check: ReceiptCheckRequest = request.json().await?;
+                let mutation = mutation(
+                    &key,
+                    &check.operation_id,
+                    MutationKind::MultipartCompletion,
+                    &(&check.expected_sha256, check.expected_size),
+                )?;
+                let receipt = self
+                    .state
+                    .storage()
+                    .get::<MutationReceipt>(&receipt_key(&mutation))
+                    .await?;
+                let outcome = match receipt {
+                    Some(receipt) => {
+                        let pending = self.pending_mutation().await?;
+                        let legacy = self.pending_delete().await?;
+                        recover_mutation(
+                            &mutation,
+                            Some(&receipt),
+                            pending.as_ref().map(|item| &item.intent),
+                            legacy.as_ref().map(|item| &item.intent),
+                        )
+                        .map_err(storage_error)?
+                    }
+                    None => None,
+                };
+                GuardReply::Receipt { outcome }
+            }
             // This is an internal metadata RPC: POST preserves its JSON reply,
             // unlike HTTP HEAD, whose response body may be stripped.
             "/head" if request.method() == Method::Post => {
                 let pending = self.pending_mutation().await?;
                 let legacy = self.pending_delete().await?;
-                let object = observe_when_ready(pending.as_ref(), legacy.as_ref(), || {
-                    crate::surface::hybrid_r2_head(bucket, &key)
-                })
+                let object = observe_when_ready(
+                    pending.as_ref().map(|item| &item.intent),
+                    legacy.as_ref().map(|item| &item.intent),
+                    || crate::surface::hybrid_r2_head(bucket, &key),
+                )
                 .await
                 .map_err(storage_error)?;
                 GuardReply::Head {
@@ -234,12 +290,25 @@ impl DurableObject for HybridObjectGuard {
                 let operation: OperationRequest = request.json().await?;
                 let mutation =
                     mutation(&key, &operation.operation_id, MutationKind::EmptyPut, &())?;
-                if self.begin_mutation(&mutation).await?.is_none() {
-                    crate::surface::hybrid_r2_put(bucket, &key, &[])
-                        .await
-                        .map_err(storage_error)?;
-                    self.finish_mutation(mutation, MutationOutcome::Acknowledged)
-                        .await?;
+                match self
+                    .begin_mutation_with_expectation(&mutation, None, Some(0))
+                    .await?
+                {
+                    Some(MutationOutcome::Acknowledged) => {}
+                    Some(MutationOutcome::NotPerformed) => {
+                        return Response::error("empty put settled as not performed", 409);
+                    }
+                    Some(_) => {
+                        return Response::error("invalid empty put receipt", 500);
+                    }
+                    None => {
+                        self.mark_mutation_dispatched(&mutation).await?;
+                        crate::surface::hybrid_r2_put(bucket, &key, &[])
+                            .await
+                            .map_err(storage_error)?;
+                        self.finish_mutation(mutation, MutationOutcome::Acknowledged)
+                            .await?;
+                    }
                 }
                 GuardReply::Acknowledged
             }
@@ -259,6 +328,16 @@ impl DurableObject for HybridObjectGuard {
                         MutationKind::MultipartCompletion,
                         &(&completion.upload_id, &completion.parts, effect),
                     )?
+                } else if let (Some(sha256), Some(size)) = (
+                    completion.expected_sha256.as_ref(),
+                    completion.expected_size,
+                ) {
+                    mutation(
+                        &key,
+                        &completion.operation_id,
+                        MutationKind::MultipartCompletion,
+                        &(sha256, size),
+                    )?
                 } else {
                     mutation(
                         &key,
@@ -267,7 +346,14 @@ impl DurableObject for HybridObjectGuard {
                         &(&completion.upload_id, &completion.parts),
                     )?
                 };
-                let outcome = match self.begin_mutation(&mutation).await? {
+                let outcome = match self
+                    .begin_mutation_with_expectation(
+                        &mutation,
+                        completion.expected_sha256.clone(),
+                        completion.expected_size,
+                    )
+                    .await?
+                {
                     Some(outcome) => outcome,
                     None => {
                         let (etag, settled_owner) = if let Some(effect) = &completion.managed_effect
@@ -281,10 +367,14 @@ impl DurableObject for HybridObjectGuard {
                                     let key = &key;
                                     let upload_id = &completion.upload_id;
                                     let parts = &completion.parts;
+                                    let mutation = &mutation;
                                     async move {
                                         accepted
                                             .verify_anchor(&self.env, Some(effect.expires_at))
                                             .await?;
+                                        self.mark_mutation_dispatched(mutation)
+                                            .await
+                                            .map_err(|err| anyhow::anyhow!("{err}"))?;
                                         complete_document_sdk(
                                             &self.state,
                                             _permit,
@@ -303,6 +393,7 @@ impl DurableObject for HybridObjectGuard {
                             .map(|(etag, owner)| (etag, Some(owner)))
                             .map_err(storage_error)?
                         } else {
+                            self.mark_mutation_dispatched(&mutation).await?;
                             (
                                 crate::surface::hybrid_r2_complete(
                                     bucket,
@@ -339,12 +430,25 @@ impl DurableObject for HybridObjectGuard {
                     MutationKind::StagingDelete,
                     &(),
                 )?;
-                if self.begin_mutation(&mutation).await?.is_none() {
-                    crate::surface::hybrid_r2_delete(bucket, &key)
-                        .await
-                        .map_err(storage_error)?;
-                    self.finish_mutation(mutation, MutationOutcome::Acknowledged)
-                        .await?;
+                match self
+                    .begin_mutation_with_expectation(&mutation, None, None)
+                    .await?
+                {
+                    Some(MutationOutcome::Acknowledged) => {}
+                    Some(MutationOutcome::NotPerformed) => {
+                        return Response::error("staging delete settled as not performed", 409);
+                    }
+                    Some(_) => {
+                        return Response::error("invalid staging delete receipt", 500);
+                    }
+                    None => {
+                        self.mark_mutation_dispatched(&mutation).await?;
+                        crate::surface::hybrid_r2_delete(bucket, &key)
+                            .await
+                            .map_err(storage_error)?;
+                        self.finish_mutation(mutation, MutationOutcome::Acknowledged)
+                            .await?;
+                    }
                 }
                 GuardReply::Acknowledged
             }
@@ -355,6 +459,21 @@ impl DurableObject for HybridObjectGuard {
 
     async fn alarm(&self) -> worker::Result<Response> {
         let _permit = acquire_gate(Arc::clone(&self.gate)).await;
+        if let Some(key) = self.state.storage().get::<String>("pending-key").await? {
+            if let Ok(bucket) = self
+                .env
+                .bucket(aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT)
+            {
+                self.repair_pending_state(Some(&bucket), &key).await?;
+            }
+            let still_pending =
+                self.pending_mutation().await?.is_some() || self.pending_delete().await?.is_some();
+            if still_pending {
+                self.schedule_recovery_alarm().await?;
+            } else {
+                let _ = self.state.storage().delete("pending-key").await;
+            }
+        }
         if self
             .state
             .storage()
@@ -375,18 +494,126 @@ impl HybridObjectGuard {
         Ok(expected.to_string() == self.state.id().to_string())
     }
 
-    async fn pending_delete(&self) -> worker::Result<Option<DeleteClaim>> {
-        self.state.storage().get("pending-delete").await
+    async fn pending_delete(&self) -> worker::Result<Option<PendingIntent<DeleteClaim>>> {
+        Ok(self
+            .state
+            .storage()
+            .get::<StoredPending<DeleteClaim>>("pending-delete")
+            .await?
+            .map(StoredPending::into_pending_intent))
     }
 
-    async fn pending_mutation(&self) -> worker::Result<Option<Mutation>> {
-        self.state.storage().get("pending-mutation").await
+    async fn pending_mutation(&self) -> worker::Result<Option<PendingIntent<Mutation>>> {
+        Ok(self
+            .state
+            .storage()
+            .get::<StoredPending<Mutation>>("pending-mutation")
+            .await?
+            .map(StoredPending::into_pending_intent))
+    }
+
+    async fn schedule_recovery_alarm(&self) -> worker::Result<()> {
+        let delay = u64::try_from(DEFAULT_DISPATCH_LAG_SECS.saturating_add(1)).unwrap_or(16);
+        self.state
+            .storage()
+            .set_alarm(Duration::from_secs(delay))
+            .await
+    }
+
+    /// Repairs stale pending fences on entry to every operation and alarm turn.
+    ///
+    /// 1. If a terminal receipt for `pending` already exists (crash between
+    ///    `write_receipt` and `clear_pending`), clears `pending` immediately.
+    /// 2. If `pending` is still `Reserved` (never dispatched), records a
+    ///    durable `NotPerformed` receipt and clears `pending`.
+    /// 3. If `pending` is `Dispatched` and `bucket` is available, attempts
+    ///    bounded `dispatch_lag` read-back settlement via
+    ///    [`settle_unknown_pending_mutation`] / [`settle_unknown_pending_delete`].
+    async fn repair_pending_state(
+        &self,
+        bucket: Option<&worker::Bucket>,
+        key: &str,
+    ) -> worker::Result<()> {
+        let now = aos_hub_model::clock::now_unix_secs();
+
+        if let Some(pending) = self.pending_mutation().await? {
+            let rkey = receipt_key(&pending.intent);
+            if let Some(receipt) = self.state.storage().get::<MutationReceipt>(&rkey).await? {
+                if receipt.mutation == pending.intent {
+                    self.state.storage().delete("pending-mutation").await?;
+                }
+            } else if pending.can_clear_undispatched() {
+                self.finish_mutation(pending.intent, MutationOutcome::NotPerformed)
+                    .await?;
+            } else if let Some(bucket) = bucket {
+                let observed = readback_observation(bucket, key, pending.expected_sha256.is_some())
+                    .await
+                    .map_err(storage_error)?;
+                let settlement = settle_unknown_pending_mutation(
+                    &pending,
+                    observed.as_ref(),
+                    now,
+                    DEFAULT_DISPATCH_LAG_SECS,
+                )
+                .map_err(storage_error)?;
+                if let ReadbackSettlement::Settled(outcome) = settlement {
+                    self.finish_mutation(pending.intent, outcome).await?;
+                }
+            }
+        }
+
+        if let Some(pending) = self.pending_delete().await? {
+            let rkey = format!("delete-receipt:{}", pending.intent.claim_id);
+            if let Some(receipt) = self.state.storage().get::<DeleteReceipt>(&rkey).await? {
+                if receipt.claim == pending.intent {
+                    self.state.storage().delete("pending-delete").await?;
+                }
+            } else if pending.can_clear_undispatched() {
+                self.finish_delete(pending.intent, DeleteOutcome::NotPerformed)
+                    .await?;
+            } else if let Some(bucket) = bucket
+                && pending.dispatch_lag_elapsed(now, DEFAULT_DISPATCH_LAG_SECS)
+            {
+                let head = crate::surface::hybrid_r2_head(bucket.clone(), key)
+                    .await
+                    .map_err(storage_error)?;
+                if let ReadbackSettlement::Settled(outcome) = settle_unknown_pending_delete(
+                    &pending,
+                    head.as_ref(),
+                    now,
+                    DEFAULT_DISPATCH_LAG_SECS,
+                ) {
+                    self.finish_delete(pending.intent, outcome).await?;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     pub(crate) async fn begin_mutation(
         &self,
         mutation: &Mutation,
     ) -> worker::Result<Option<MutationOutcome>> {
+        self.begin_mutation_with_expectation(mutation, None, None)
+            .await
+    }
+
+    pub(crate) async fn begin_mutation_with_expectation(
+        &self,
+        mutation: &Mutation,
+        expected_sha256: Option<String>,
+        expected_size: Option<u64>,
+    ) -> worker::Result<Option<MutationOutcome>> {
+        if let Ok(bucket) = self
+            .env
+            .bucket(aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT)
+        {
+            self.repair_pending_state(Some(&bucket), &mutation.key)
+                .await?;
+        } else {
+            self.repair_pending_state(None, &mutation.key).await?;
+        }
         let receipt = self
             .state
             .storage()
@@ -397,22 +624,46 @@ impl HybridObjectGuard {
         let replay = recover_mutation(
             mutation,
             receipt.as_ref(),
-            pending.as_ref(),
-            legacy.as_ref(),
+            pending.as_ref().map(|item| &item.intent),
+            legacy.as_ref().map(|item| &item.intent),
         )
         .map_err(storage_error)?;
         if replay.is_some() {
-            if pending.as_ref() == Some(mutation) {
+            if pending.as_ref().map(|item| &item.intent) == Some(mutation) {
                 self.state.storage().delete("pending-mutation").await?;
             }
         } else {
+            let intent = PendingIntent::reserved(mutation.clone())
+                .with_expected_content(expected_sha256, expected_size);
             // Persist before dispatch: process eviction must not unlock a late effect.
             self.state
                 .storage()
-                .put("pending-mutation", mutation)
+                .put("pending-key", &mutation.key)
                 .await?;
+            self.state
+                .storage()
+                .put("pending-mutation", &intent)
+                .await?;
+            self.schedule_recovery_alarm().await?;
         }
         Ok(replay)
+    }
+
+    /// Marks an already-reserved pending mutation as dispatched with the
+    /// current Unix timestamp immediately before initiating provider I/O.
+    pub(crate) async fn mark_mutation_dispatched(&self, mutation: &Mutation) -> worker::Result<()> {
+        let Some(mut pending) = self.pending_mutation().await? else {
+            return Err(worker::Error::RustError(
+                "pending mutation disappeared before dispatch".into(),
+            ));
+        };
+        if pending.intent != *mutation {
+            return Err(worker::Error::RustError(
+                "pending mutation changed before dispatch".into(),
+            ));
+        }
+        pending.mark_dispatched_at(aos_hub_model::clock::now_unix_secs());
+        self.state.storage().put("pending-mutation", &pending).await
     }
 
     pub(crate) async fn finish_mutation(
@@ -425,10 +676,44 @@ impl HybridObjectGuard {
             .storage()
             .put(&receipt_key(&receipt.mutation), &receipt)
             .await?;
-        // A crash between these writes leaves a replayable receipt and its fence.
-        // Never let replay/late recovery clear a different operation's fence.
-        if self.pending_mutation().await?.as_ref() == Some(&receipt.mutation) {
+        // A crash between these writes is repaired automatically on the next
+        // entry by `repair_pending_state`. Never clear another operation's fence.
+        if self
+            .pending_mutation()
+            .await?
+            .as_ref()
+            .map(|item| &item.intent)
+            == Some(&receipt.mutation)
+        {
             self.state.storage().delete("pending-mutation").await?;
+        }
+        Ok(())
+    }
+
+    async fn finish_delete(
+        &self,
+        claim: DeleteClaim,
+        outcome: DeleteOutcome,
+    ) -> worker::Result<()> {
+        let rkey = format!("delete-receipt:{}", claim.claim_id);
+        self.state
+            .storage()
+            .put(
+                &rkey,
+                DeleteReceipt {
+                    claim: claim.clone(),
+                    outcome,
+                },
+            )
+            .await?;
+        if self
+            .pending_delete()
+            .await?
+            .as_ref()
+            .map(|item| &item.intent)
+            == Some(&claim)
+        {
+            self.state.storage().delete("pending-delete").await?;
         }
         Ok(())
     }
@@ -453,20 +738,20 @@ impl HybridObjectGuard {
 
         // Keep receipts per claim so a frequently reused object key never
         // grows one storage value past Durable Object limits.
-        let receipt_key = format!("delete-receipt:{}", claim.claim_id);
-        let receipt = self
-            .state
-            .storage()
-            .get::<DeleteReceipt>(&receipt_key)
-            .await?;
+        let rkey = format!("delete-receipt:{}", claim.claim_id);
+        let receipt = self.state.storage().get::<DeleteReceipt>(&rkey).await?;
         let pending = self.pending_delete().await?;
 
         // Recovery runs before any provider call. A pending claim without a
         // terminal receipt may still have an outstanding R2 request.
-        if let Some(outcome) =
-            recover_delete(&claim, receipt.as_ref(), pending.as_ref()).map_err(storage_error)?
+        if let Some(outcome) = recover_delete(
+            &claim,
+            receipt.as_ref(),
+            pending.as_ref().map(|item| &item.intent),
+        )
+        .map_err(storage_error)?
         {
-            if pending.as_ref() == Some(&claim) {
+            if pending.as_ref().map(|item| &item.intent) == Some(&claim) {
                 self.state.storage().delete("pending-delete").await?;
             }
             #[cfg(feature = "do-e2e")]
@@ -479,28 +764,32 @@ impl HybridObjectGuard {
         // GC observation shares the mutation boundary. A provider HEAD (even
         // absence) cannot authorize GC while an older write/delete may finish.
         let mutation = self.pending_mutation().await?;
-        let head = observe_when_ready(mutation.as_ref(), pending.as_ref(), || async {
-            #[cfg(feature = "do-e2e")]
-            let call = trace
-                .as_ref()
-                .and_then(|trace| trace.call(crate::managed_gc_sdk_observer::Method::Head));
-            let result = crate::surface::hybrid_r2_head(bucket.clone(), key).await;
-            #[cfg(feature = "do-e2e")]
-            if let Some(call) = call {
-                use crate::managed_gc_sdk_observer::Outcome;
-                let outcome = match &result {
-                    Ok(Some(head)) => Outcome::Object {
-                        size: head.size,
-                        etag: head.etag.clone(),
-                        version: head.version.clone(),
-                    },
-                    Ok(None) => Outcome::Absent,
-                    Err(_) => Outcome::Unknown,
-                };
-                call.finish(outcome);
-            }
-            result
-        })
+        let head = observe_when_ready(
+            mutation.as_ref().map(|item| &item.intent),
+            pending.as_ref().map(|item| &item.intent),
+            || async {
+                #[cfg(feature = "do-e2e")]
+                let call = trace
+                    .as_ref()
+                    .and_then(|trace| trace.call(crate::managed_gc_sdk_observer::Method::Head));
+                let result = crate::surface::hybrid_r2_head(bucket.clone(), key).await;
+                #[cfg(feature = "do-e2e")]
+                if let Some(call) = call {
+                    use crate::managed_gc_sdk_observer::Outcome;
+                    let outcome = match &result {
+                        Ok(Some(head)) => Outcome::Object {
+                            size: head.size,
+                            etag: head.etag.clone(),
+                            version: head.version.clone(),
+                        },
+                        Ok(None) => Outcome::Absent,
+                        Err(_) => Outcome::Unknown,
+                    };
+                    call.finish(outcome);
+                }
+                result
+            },
+        )
         .await
         .map_err(storage_error)?;
         let outcome = match head {
@@ -509,7 +798,12 @@ impl HybridObjectGuard {
                 DeleteOutcome::PreconditionFailed
             }
             Some(_) => {
-                self.state.storage().put("pending-delete", &claim).await?;
+                let mut intent = PendingIntent::reserved(claim.clone());
+                self.state.storage().put("pending-key", &key).await?;
+                self.state.storage().put("pending-delete", &intent).await?;
+                self.schedule_recovery_alarm().await?;
+                intent.mark_dispatched_at(aos_hub_model::clock::now_unix_secs());
+                self.state.storage().put("pending-delete", &intent).await?;
                 #[cfg(feature = "do-e2e")]
                 let call = trace
                     .as_ref()
@@ -531,25 +825,51 @@ impl HybridObjectGuard {
             }
         };
 
-        self.state
-            .storage()
-            .put(
-                &receipt_key,
-                DeleteReceipt {
-                    claim,
-                    outcome: outcome.clone(),
-                },
-            )
-            .await?;
-        if matches!(outcome, DeleteOutcome::Deleted { .. }) {
-            self.state.storage().delete("pending-delete").await?;
-        }
+        self.finish_delete(claim, outcome.clone()).await?;
         #[cfg(feature = "do-e2e")]
         if let Some(trace) = &trace {
             trace.finish();
         }
         Ok(outcome)
     }
+}
+
+/// Reads bounded provider metadata (and full SHA-256 when required for
+/// `MultipartCompletion` read-back settlement).
+async fn readback_observation(
+    bucket: &worker::Bucket,
+    key: &str,
+    verify_sha256: bool,
+) -> Result<Option<ReadbackObservation>> {
+    let Some(head) = crate::surface::hybrid_r2_head(bucket.clone(), key).await? else {
+        return Ok(None);
+    };
+    let verified_sha256 = if verify_sha256
+        && head.size <= aos_hub_db::hybrid_ingress::MAX_HYBRID_OCI_CHUNK_BYTES as u64
+    {
+        if let Some(object) = bucket.get(key).execute().await? {
+            if let Some(body) = object.body() {
+                let bytes = body.bytes().await?;
+                if bytes.len() as u64 == head.size {
+                    Some(hex::encode(Sha256::digest(&bytes)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(Some(ReadbackObservation {
+        size: head.size,
+        etag: head.etag,
+        version: head.version,
+        verified_sha256,
+    }))
 }
 
 fn mutation<T: Serialize>(
@@ -668,30 +988,76 @@ pub(crate) async fn head(env: &Env, key: &str) -> Result<Option<crate::r2_adapte
 
 /// Stages bytes in R2 and commits the visible object through its guard.
 ///
-/// Each invocation stages a new multipart upload (or allocates a new empty-PUT
-/// operation ID). Repeating this helper is not a logical idempotency protocol:
-/// an unknown earlier effect fences the key and rejects the new attempt.
+/// Each invocation allocates a fresh operation ID. Callers needing receipt-cache
+/// replay on retries should use [`put_with_operation`] with a stable ID.
 pub(crate) async fn put(env: &Env, key: &str, bytes: &[u8]) -> Result<()> {
+    put_with_operation(env, key, bytes, &uuid::Uuid::new_v4().to_string()).await
+}
+
+/// Stages bytes in R2 and commits the visible object with a caller-supplied
+/// deterministic `operation_id` so retries hit the durable receipt cache.
+///
+/// # Errors
+///
+/// Returns an error for oversized payloads, an unknown prior mutation, a
+/// conflicting receipt payload, or provider/storage failures.
+pub(crate) async fn put_with_operation(
+    env: &Env,
+    key: &str,
+    bytes: &[u8],
+    operation_id: &str,
+) -> Result<()> {
     if bytes.is_empty() {
-        return put_empty_with_operation(env, key, &uuid::Uuid::new_v4().to_string()).await;
+        return put_empty_with_operation(env, key, operation_id).await;
     }
     anyhow::ensure!(
         bytes.len() <= aos_hub_db::hybrid_ingress::MAX_HYBRID_OCI_CHUNK_BYTES,
         "hybrid object body exceeds the upload limit"
     );
+    let expected_sha256 = hex::encode(Sha256::digest(bytes));
+    let expected_size = bytes.len() as u64;
+    let check_body = serde_json::to_string(&ReceiptCheckRequest {
+        operation_id: operation_id.into(),
+        expected_sha256: expected_sha256.clone(),
+        expected_size,
+    })?;
+    if let GuardReply::Receipt {
+        outcome: Some(outcome),
+    } = call(
+        env,
+        key,
+        "/check-receipt",
+        Method::Post,
+        JsValue::from_str(&check_body),
+    )
+    .await?
+    {
+        return match outcome {
+            MutationOutcome::MultipartCompleted { .. } => Ok(()),
+            MutationOutcome::NotPerformed => {
+                bail!("hybrid object put settled as not performed")
+            }
+            _ => bail!("unexpected cached put receipt outcome"),
+        };
+    }
+
     let bucket = env.bucket(aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT)?;
     let upload_id = crate::surface::hybrid_r2_create_multipart(bucket.clone(), key).await?;
     let staged =
         crate::surface::hybrid_r2_upload_part(bucket.clone(), key, &upload_id, 1, bytes).await;
     let result = match staged {
-        Ok(etag) => complete(
+        Ok(etag) => complete_effect(
             env,
             key,
+            operation_id,
             &upload_id,
             &[PartTag {
                 part_number: 1,
                 etag,
             }],
+            None,
+            Some(expected_sha256),
+            Some(expected_size),
         )
         .await
         .map(|_| ()),
@@ -786,7 +1152,17 @@ pub(crate) async fn complete_oci_document(
     effect: &aos_hub_db::hybrid_ingress::OciDocumentEffect,
 ) -> Result<String> {
     let operation_id = format!("complete:{}", hex::encode(Sha256::digest(upload_id)));
-    complete_effect(env, key, &operation_id, upload_id, parts, Some(effect)).await
+    complete_effect(
+        env,
+        key,
+        &operation_id,
+        upload_id,
+        parts,
+        Some(effect),
+        None,
+        None,
+    )
+    .await
 }
 
 /// Commits an empty object with a caller-retained replay identity.
@@ -836,7 +1212,7 @@ pub(crate) async fn complete_with_operation(
     upload_id: &str,
     parts: &[PartTag],
 ) -> Result<String> {
-    complete_effect(env, key, operation_id, upload_id, parts, None).await
+    complete_effect(env, key, operation_id, upload_id, parts, None, None, None).await
 }
 
 async fn complete_effect(
@@ -846,12 +1222,16 @@ async fn complete_effect(
     upload_id: &str,
     parts: &[PartTag],
     managed_effect: Option<&aos_hub_db::hybrid_ingress::OciDocumentEffect>,
+    expected_sha256: Option<String>,
+    expected_size: Option<u64>,
 ) -> Result<String> {
     let body = serde_json::to_string(&CompleteRequest {
         managed_effect: managed_effect.cloned(),
         operation_id: operation_id.into(),
         upload_id: upload_id.to_owned(),
         parts: parts.to_vec(),
+        expected_sha256,
+        expected_size,
     })?;
     let reply = call(
         env,

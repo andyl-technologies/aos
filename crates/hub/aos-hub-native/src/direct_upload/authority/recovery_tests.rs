@@ -734,7 +734,7 @@ async fn recovery_contract(postgres_url: Option<String>) {
     )
     .await;
     assert!(!denied.errors.is_empty());
-    assert!(!dispatch(&service, &claims, &origin, promote, 15)
+    assert!(!dispatch(&service, &claims, &origin, promote.clone(), 15)
         .await
         .errors
         .is_empty());
@@ -823,17 +823,20 @@ async fn recovery_contract(postgres_url: Option<String>) {
         .unwrap();
     let mut revoked_context = context(&origin, 21);
     revoked_context.public_path = "/aos.hub.v1.DirectUploadService/CompleteBatch".into();
-    let revoked = service
+    // Pre-permit operations still fail when IAM membership is revoked.
+    let revoked_promote = service
         .dispatch(
             &claims,
             &DirectLogicalRequestEnvelope {
                 context: revoked_context,
-                request: commit.clone(),
+                request: promote.clone(),
             },
             current_time().unwrap() as i64,
         )
         .await;
-    assert!(revoked.is_err() || revoked.is_ok_and(|reply| !reply.errors.is_empty()));
+    assert!(
+        revoked_promote.is_err() || revoked_promote.is_ok_and(|reply| !reply.errors.is_empty())
+    );
     db.grant_membership("user", user, "instance", "owner")
         .await
         .unwrap();
@@ -908,8 +911,16 @@ async fn recovery_contract(postgres_url: Option<String>) {
             DirectSessionState::StagedVerified | DirectSessionState::Committed
         ));
     }
+    // Post-permit Commit settles cleanly even if the actor's IAM membership
+    // was revoked after promotion was already permitted and finalized (UP-3).
+    db.revoke_membership("user", user, "instance")
+        .await
+        .unwrap();
     let completed = dispatch(&service, &claims, &origin, commit.clone(), 19).await;
     assert!(completed.errors.is_empty(), "{:?}", completed.errors);
+    db.grant_membership("user", user, "instance", "owner")
+        .await
+        .unwrap();
     assert_eq!(
         db.direct_upload_session("deployment-1", &admission.session_id)
             .await

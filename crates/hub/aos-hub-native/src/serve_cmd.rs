@@ -844,14 +844,17 @@ pub(crate) async fn run_serve(
     }
     {
         let inventory_db = Arc::clone(&inventory_db);
-        let direct_upload_reap_hook = Arc::new(
+        let mut direct_upload_reap_hook =
             aos_hub_native::direct_upload::reap_hook::NativeDirectUploadReapHook::new(
                 Arc::clone(&inventory_db),
                 Arc::clone(&app_state.secret_versions),
                 app_state.http.clone(),
             )
-            .with_surface_writers(Arc::clone(&inventory_writers)),
-        );
+            .with_surface_writers(Arc::clone(&inventory_writers));
+        if let Some((_, _, work)) = &hybrid_runtime {
+            direct_upload_reap_hook = direct_upload_reap_hook.with_storage_work(Arc::clone(work));
+        }
+        let direct_upload_reap_hook = Arc::new(direct_upload_reap_hook);
         let direct_upload_reaper = Arc::new(
             aos_hub_service::direct_upload_reaper::DirectUploadReaper::new(Arc::clone(
                 &inventory_db,
@@ -960,8 +963,7 @@ pub(crate) async fn run_serve(
                                 "OCI untracked repair controller pass failed"
                             );
                         }
-                        if let Err(error) =
-                            conditional_delete_probes.run_due(now_secs(), 10).await
+                        if let Err(error) = conditional_delete_probes.run_due(now_secs(), 10).await
                         {
                             tracing::warn!(
                                 error = %format!("{error:#}"),

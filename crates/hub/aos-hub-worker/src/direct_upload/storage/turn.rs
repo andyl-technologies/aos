@@ -4,14 +4,14 @@
 //! the caller can return a dispatch permit. Refused operations retain only their
 //! advanced clock floor, so invalid requests cannot roll the observed clock back.
 
-use anyhow::{ensure, Result};
-use aos_hub_db::direct_upload::{encode_direct_control, WireInteger};
+use anyhow::{Result, ensure};
+use aos_hub_db::direct_upload::{WireInteger, encode_direct_control};
 use serde::Serialize;
 use wasm_bindgen::JsValue;
 use worker::Storage;
 
 const CLOCK: &str = "clock-floor/v1";
-const MAX_RECORDS: usize = 3;
+const MAX_RECORDS: usize = 4;
 
 pub(super) struct Turn<'a> {
     storage: &'a Storage,

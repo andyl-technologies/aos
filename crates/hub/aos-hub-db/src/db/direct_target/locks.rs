@@ -127,6 +127,15 @@ impl Database {
         scope: &str,
         actor: &DirectActorSlot,
     ) -> Result<Vec<CheckedStatement>> {
+        self.direct_owner_locks_inner(scope, actor, true).await
+    }
+
+    async fn direct_owner_locks_inner(
+        &self,
+        scope: &str,
+        actor: &DirectActorSlot,
+        pin_incarnation: bool,
+    ) -> Result<Vec<CheckedStatement>> {
         let rows = self.backend.query(
             "SELECT scope.scope_key, scope.org_id FROM authorization_scopes scope
              JOIN authorization_scope_ancestors ancestry ON ancestry.ancestor_scope_key = scope.scope_key
@@ -185,12 +194,21 @@ impl Database {
                 vals![scope],
             ));
         }
-        result.push(lock(
-            table,
-            "principal_incarnation",
-            "id = ?1 AND principal_incarnation = ?2",
-            vals![actor_id, &actor.incarnation],
-        ));
+        if pin_incarnation {
+            result.push(lock(
+                table,
+                "principal_incarnation",
+                "id = ?1 AND principal_incarnation = ?2",
+                vals![actor_id, &actor.incarnation],
+            ));
+        } else {
+            result.push(lock(
+                table,
+                "principal_incarnation",
+                "id = ?1",
+                vals![actor_id],
+            ));
+        }
         Ok(result)
     }
 
@@ -430,9 +448,10 @@ impl DirectAuthorityBatch<'_> {
     ) -> Result<DirectPlan> {
         let mut locks = self
             .db
-            .direct_owner_locks(
+            .direct_owner_locks_inner(
                 &self.record.owner_scope_key,
                 &self.record.admission.actor_slot,
+                !settlement,
             )
             .await?;
         locks.extend(self.db.direct_target_parent_locks(self.record).await?);

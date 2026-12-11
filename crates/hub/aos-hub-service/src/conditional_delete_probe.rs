@@ -293,6 +293,25 @@ async fn probe_schedule(
 
         writer.write(key, &second).await?;
         let second_evidence = exact_evidence(fetch, key, &second).await?;
+        if deleter.conditional_delete_requires_provider_version()
+            && second_evidence
+                .provider_version
+                .as_deref()
+                .is_none_or(|version| version == "null")
+        {
+            return Ok(ProbeState::Invalid);
+        }
+        // Whenever the provider returns provider versions, two distinct writes
+        // must produce distinct versions (`v1 != v2`) so overwrites are
+        // distinguishable by upload incarnation.
+        if first_evidence.provider_version.is_some() || second_evidence.provider_version.is_some() {
+            if first_evidence.provider_version.is_none()
+                || second_evidence.provider_version.is_none()
+                || first_evidence.provider_version == second_evidence.provider_version
+            {
+                return Ok(ProbeState::Invalid);
+            }
+        }
         let mut negative_precondition = precondition(&first_evidence);
         if second_evidence.provider_version.is_some() {
             // Exercise If-Match against the actual current version, rather

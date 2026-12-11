@@ -3,12 +3,15 @@
 //! This endpoint exists only in `do-e2e` builds. It uses synthetic originals and
 //! never dispatches a provider effect or qualifies a production storage profile.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::*;
 use serde::Deserialize;
 use worker::{Env, Request, Response};
 
-use super::{call, journal::Effect, journal::PartRecord, Operation, Reply};
+use super::{
+    Operation, Reply, call,
+    journal::{Effect, EffectSide, PartRecord},
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,10 +46,29 @@ async fn exercise(request: &mut Request, env: &Env) -> Result<()> {
         probe.key.starts_with(".aos-direct-guard-fixture/") && valid_direct_path(&probe.key),
         "direct journal fixture key differs"
     );
-    let original = crate::direct_guard::fixture::reservation(
+    let mut original = crate::direct_guard::fixture::reservation(
         &env.var("HUB_DEPLOYMENT_ID")?.to_string(),
         &probe.key,
     );
+    let fixture_part = DirectPart {
+        part_number: 1,
+        offset: WireInteger::new(0),
+        byte_size: WireInteger::new(1),
+        sha256: original.admission.intent.expected_sha256.clone(),
+        checksum: DirectPartChecksum {
+            algorithm: DirectChecksumAlgorithm::Md5,
+            value: "ndTkYSaMgDT1yFZOFVxnpg==".into(),
+        },
+    };
+    let fixture_observed = DirectManifestPart {
+        part: fixture_part.clone(),
+        etag: "\"fixture-etag\"".into(),
+    };
+    original.complete.manifests[0].manifest_digest = canonical_manifest_digest(
+        &original.admission.intent,
+        &original.complete.manifests[0].placement,
+        &[fixture_observed.clone()],
+    )?;
     let admission = &original.admission;
     let effect = Effect::new("ab".repeat(32), &"journal fixture effect", false)?;
     let nonce = "cd".repeat(32);
@@ -69,6 +91,7 @@ async fn exercise(request: &mut Request, env: &Env) -> Result<()> {
                         Operation::Begin {
                             effect: effect.clone(),
                             nonce: nonce.clone(),
+                            side: EffectSide::Lifecycle,
                         }
                     )
                     .await?,
@@ -82,16 +105,7 @@ async fn exercise(request: &mut Request, env: &Env) -> Result<()> {
                 placement: original.complete.manifests[0].placement.clone(),
                 grant_id: "ef".repeat(32),
                 grant_revision: WireInteger::new(1),
-                part: DirectPart {
-                    part_number: 1,
-                    offset: WireInteger::new(0),
-                    byte_size: WireInteger::new(1),
-                    sha256: admission.intent.expected_sha256.clone(),
-                    checksum: DirectPartChecksum {
-                        algorithm: DirectChecksumAlgorithm::Md5,
-                        value: "ndTkYSaMgDT1yFZOFVxnpg==".into(),
-                    },
-                },
+                part: fixture_part,
                 issued_at: WireInteger::new(now),
                 expires_at: WireInteger::new(now + 60),
                 observed: None,
@@ -103,10 +117,7 @@ async fn exercise(request: &mut Request, env: &Env) -> Result<()> {
                 operation_id: "12".repeat(32),
                 grant_id: part.grant_id,
                 grant_revision: part.grant_revision,
-                observed: DirectManifestPart {
-                    part: part.part,
-                    etag: "\"fixture-etag\"".into(),
-                },
+                observed: fixture_observed,
             };
             call(
                 env,
@@ -158,6 +169,7 @@ async fn exercise(request: &mut Request, env: &Env) -> Result<()> {
                     Operation::Begin {
                         effect: effect.clone(),
                         nonce: "34".repeat(32),
+                        side: EffectSide::Lifecycle,
                     }
                 )
                 .await
@@ -212,6 +224,7 @@ async fn exercise(request: &mut Request, env: &Env) -> Result<()> {
                 Operation::Begin {
                     effect,
                     nonce: "90".repeat(32),
+                    side: EffectSide::Lifecycle,
                 },
             )
             .await?

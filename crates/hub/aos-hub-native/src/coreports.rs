@@ -2391,11 +2391,13 @@ impl core_sw::SurfaceWrite for S3Write {
             .filter(|etag| !etag.is_empty())
             .context("s3 identity-checked deletion requires a strong ETag")?;
         let etag = core_sw::strong_if_match_etag(etag)?;
-        let url = self.surface.object_url(
-            S3Method::Delete,
-            path,
-            aos_hub_model::clock::now_unix_secs(),
-        )?;
+        let now = aos_hub_model::clock::now_unix_secs();
+        let url = match expected.expected_provider_version.as_deref() {
+            Some(version) => self
+                .surface
+                .versioned_conditional_delete_url(path, version, &etag, now, 300)?,
+            None => self.surface.object_url(S3Method::Delete, path, now)?,
+        };
         let response = send_s3_request(
             &self.http,
             reqwest::Method::DELETE,

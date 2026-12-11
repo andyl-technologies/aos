@@ -4,7 +4,12 @@ use aos_hub_db::hybrid_ingress::HybridNarinfoProjection;
 use aos_hub_db::hybrid_ingress::HybridObjectProjection;
 
 use super::*;
+use crate::direct_upload::native_provider::NativeBaseline;
 use crate::direct_upload::native_targets::NativeVerifiedPlacement;
+
+/// Bounded wait (seconds) after provider dispatch before read-back settlement
+/// may conclude that an unobserved mutation was not performed.
+pub(crate) const DEFAULT_DISPATCH_LAG_SECS: i64 = 15;
 
 impl NativeDirectUpload {
     pub(super) async fn schedule(self: &Arc<Self>, claims: Claims, session_id: &str) -> Result<()> {
@@ -43,6 +48,15 @@ impl NativeDirectUpload {
             if !self.settle_unknown(&mut record, &mut state).await? {
                 return Ok(());
             }
+        }
+        if state.complete.is_none() {
+            if state.state == DirectSessionState::Creating && state.pending.is_none() {
+                let now = aos_hub_model::clock::now_unix_secs();
+                self.targets.authorize(claims, &state.original, now).await?;
+                self.ensure_staging_uploads(&mut record, &mut state, now)
+                    .await?;
+            }
+            return Ok(());
         }
         if !promotion_latched(&state) {
             self.targets
@@ -95,6 +109,7 @@ impl NativeDirectUpload {
                         Ok(object) => {
                             state.destinations[index].staging_object = Some(object);
                             state.pending = None;
+                            state.pending_dispatched_at = None;
                         }
                         Err(error) => {
                             self.unknown(&mut record, &mut state).await?;
@@ -152,24 +167,23 @@ impl NativeDirectUpload {
             state.state = DirectSessionState::StagedVerified;
             self.save(&mut record, &state, Vec::new()).await?;
 
+            let mut pending_baseline: Option<Option<NativeBaseline>> = None;
             if matches!(state.original.owner, NativeTargetOwner::Cache { .. }) {
-                if !state.baseline_checked {
+                let baseline = if state.baseline_checked {
+                    state.baseline.clone()
+                } else {
                     let provider = self.provider(&state.original.placements[0], "read").await?;
-                    state.baseline = provider
+                    provider
                         .inspect(&state.original.path, aos_hub_model::clock::now_unix_secs())
-                        .await?;
-                    state.baseline_checked = true;
-                    self.save(&mut record, &state, Vec::new()).await?;
-                }
-                let prior =
-                    state
-                        .baseline
-                        .as_ref()
-                        .map(|baseline| aos_hub_db::db::WriteObjectIdentity {
-                            size: baseline.size,
-                            sha256: baseline.sha256.clone(),
-                            strong_etag: Some(baseline.etag.clone()),
-                        });
+                        .await?
+                };
+                let prior = baseline
+                    .as_ref()
+                    .map(|baseline| aos_hub_db::db::WriteObjectIdentity {
+                        size: baseline.size,
+                        sha256: baseline.sha256.clone(),
+                        strong_etag: Some(baseline.etag.clone()),
+                    });
                 self.targets
                     .activate_cache(
                         claims,
@@ -178,12 +192,13 @@ impl NativeDirectUpload {
                         aos_hub_model::clock::now_unix_secs(),
                     )
                     .await?;
+                pending_baseline = Some(baseline);
             }
 
-            // Final pre-promotion authority and pin check: once promotion is
-            // latched in SQL, subsequent copy/commit steps settle without
-            // re-asserting mutable placement/binding/actor pins or expiry.
-            self.permit_promotion(claims, &mut record, &mut state)
+            // Final pre-promotion authority and pin check: persist `baseline_checked`
+            // ONLY atomically with the promotion latch so pre-permit quota or pin
+            // failures remain cleanly abortable and reapable.
+            self.permit_promotion(claims, &mut record, &mut state, pending_baseline)
                 .await?;
         }
 
@@ -219,6 +234,7 @@ impl NativeDirectUpload {
                     Ok(object) => {
                         state.destinations[index].final_object = Some(object);
                         state.pending = None;
+                        state.pending_dispatched_at = None;
                     }
                     Err(error) => {
                         self.unknown(&mut record, &mut state).await?;
@@ -241,6 +257,7 @@ impl NativeDirectUpload {
                         Ok(upload) => {
                             state.destinations[index].final_upload = Some(upload);
                             state.pending = None;
+                            state.pending_dispatched_at = None;
                         }
                         Err(error) => {
                             self.unknown(&mut record, &mut state).await?;
@@ -283,6 +300,7 @@ impl NativeDirectUpload {
                                     etag,
                                 });
                             state.pending = None;
+                            state.pending_dispatched_at = None;
                         }
                         Err(error) => {
                             self.unknown(&mut record, &mut state).await?;
@@ -315,6 +333,7 @@ impl NativeDirectUpload {
                     Ok(object) => {
                         state.destinations[index].final_object = Some(object);
                         state.pending = None;
+                        state.pending_dispatched_at = None;
                     }
                     Err(error) => {
                         self.unknown(&mut record, &mut state).await?;
@@ -411,6 +430,7 @@ impl NativeDirectUpload {
         ensure!(now < state.original.expires_at, "Native upload expired");
         self.targets.authorize(claims, &state.original, now).await?;
         state.pending = Some(format!("{}:{operation}", self.process_id));
+        state.pending_dispatched_at = Some(now);
         let fences = self
             .targets
             .authority_statements(
@@ -423,11 +443,15 @@ impl NativeDirectUpload {
     }
 
     /// Latches promotion permission under current pins before any final-key write.
+    ///
+    /// Persists `baseline_checked` atomically with `Promoting` so pre-permit
+    /// quota or pin failures never wedge the session against abort or reap.
     async fn permit_promotion(
         &self,
         claims: &Claims,
         record: &mut NativeDirectUploadRecord,
         state: &mut NativeUploadState,
+        baseline: Option<Option<NativeBaseline>>,
     ) -> Result<()> {
         ensure!(
             state.pending.is_none(),
@@ -441,6 +465,10 @@ impl NativeDirectUpload {
             .targets
             .authority_statements(claims, &state.original, now)
             .await?;
+        if let Some(baseline) = baseline {
+            state.baseline = baseline;
+            state.baseline_checked = true;
+        }
         state.state = DirectSessionState::Promoting;
         self.save(record, state, fences).await
     }
@@ -458,6 +486,7 @@ impl NativeDirectUpload {
             "Native provider operation remains uncertain"
         );
         state.pending = Some(format!("{}:{operation}", self.process_id));
+        state.pending_dispatched_at = Some(aos_hub_model::clock::now_unix_secs());
         self.save(record, state, Vec::new()).await
     }
 
@@ -470,8 +499,8 @@ impl NativeDirectUpload {
         self.save(record, state, Vec::new()).await
     }
 
-    /// Attempts read-back settlement for a `BlockedUnknown` write by inspecting
-    /// whether the exact verified object landed (or confirming an abort).
+    /// Attempts read-back settlement for a `BlockedUnknown` write using the
+    /// default bounded [`DEFAULT_DISPATCH_LAG_SECS`] wait.
     ///
     /// Returns `Ok(true)` when uncertainty was resolved and persisted so the
     /// caller can resume settlement, or `Ok(false)` when the outcome remains
@@ -480,6 +509,18 @@ impl NativeDirectUpload {
         &self,
         record: &mut NativeDirectUploadRecord,
         state: &mut NativeUploadState,
+    ) -> Result<bool> {
+        self.settle_unknown_with_lag(record, state, DEFAULT_DISPATCH_LAG_SECS)
+            .await
+    }
+
+    /// Attempts read-back settlement for a `BlockedUnknown` write after enforcing
+    /// a bounded `dispatch_lag_secs` wait since `pending_dispatched_at`.
+    pub(crate) async fn settle_unknown_with_lag(
+        &self,
+        record: &mut NativeDirectUploadRecord,
+        state: &mut NativeUploadState,
+        dispatch_lag_secs: i64,
     ) -> Result<bool> {
         if state.state != DirectSessionState::BlockedUnknown {
             return Ok(false);
@@ -491,7 +532,40 @@ impl NativeDirectUpload {
             return Ok(false);
         };
         let now = aos_hub_model::clock::now_unix_secs();
+        if state
+            .pending_dispatched_at
+            .is_some_and(|ts| now.saturating_sub(ts) < dispatch_lag_secs)
+        {
+            return Ok(false);
+        }
+        let lag_elapsed = state
+            .pending_dispatched_at
+            .is_some_and(|ts| now.saturating_sub(ts) >= dispatch_lag_secs);
         match operation {
+            NativePendingOperation::CreateStage(index) => {
+                if !lag_elapsed {
+                    return Ok(false);
+                }
+                let Some(pin) = state.original.placements.get(index).cloned() else {
+                    return Ok(false);
+                };
+                let Some(destination) = state.destinations.get(index) else {
+                    return Ok(false);
+                };
+                if destination.staging_object.is_some() {
+                    return Ok(false);
+                }
+                let staging_path = destination.staging_path.clone();
+                let provider = self.provider_for_settlement(&pin, "read").await?;
+                if provider.head(&staging_path, now).await?.is_some() {
+                    return Ok(false);
+                }
+                state.pending = None;
+                state.pending_dispatched_at = None;
+                state.state = DirectSessionState::Creating;
+                self.save(record, state, Vec::new()).await?;
+                Ok(true)
+            }
             NativePendingOperation::CompleteStage(index) => {
                 let Some(pin) = state.original.placements.get(index).cloned() else {
                     return Ok(false);
@@ -502,7 +576,16 @@ impl NativeDirectUpload {
                 let staging_path = destination.staging_path.clone();
                 let provider = self.provider_for_settlement(&pin, "read").await?;
                 let Some(head) = provider.head(&staging_path, now).await? else {
-                    return Ok(false);
+                    if !lag_elapsed {
+                        return Ok(false);
+                    }
+                    // Settled as notPerformed after dispatch_lag: clear pending so
+                    // completion can retry or the session can abort cleanly.
+                    state.pending = None;
+                    state.pending_dispatched_at = None;
+                    state.state = DirectSessionState::CompletingStaging;
+                    self.save(record, state, Vec::new()).await?;
+                    return Ok(true);
                 };
                 if provider
                     .verify(&staging_path, &head, &state.original.intent, false, now)
@@ -513,6 +596,7 @@ impl NativeDirectUpload {
                 }
                 state.destinations[index].staging_object = Some(head);
                 state.pending = None;
+                state.pending_dispatched_at = None;
                 state.state = DirectSessionState::CompletingStaging;
                 self.save(record, state, Vec::new()).await?;
                 Ok(true)
@@ -528,17 +612,77 @@ impl NativeDirectUpload {
                 let final_path = state.original.path.clone();
                 let provider = self.provider_for_settlement(&pin, "read").await?;
                 let Some(head) = provider.head(&final_path, now).await? else {
-                    return Ok(false);
+                    if !lag_elapsed {
+                        return Ok(false);
+                    }
+                    // Settled as notPerformed after dispatch_lag: clear pending so
+                    // promotion can retry cleanly.
+                    state.pending = None;
+                    state.pending_dispatched_at = None;
+                    state.state = DirectSessionState::Promoting;
+                    self.save(record, state, Vec::new()).await?;
+                    return Ok(true);
                 };
                 if provider
                     .verify(&final_path, &head, &state.original.intent, false, now)
                     .await
-                    .is_err()
+                    .is_ok()
                 {
+                    state.destinations[index].final_object = Some(head);
+                    state.pending = None;
+                    state.pending_dispatched_at = None;
+                    state.state = DirectSessionState::Promoting;
+                    self.save(record, state, Vec::new()).await?;
+                    return Ok(true);
+                }
+                // If the prior baseline object is still unchanged at `final_path`
+                // after `dispatch_lag`, the new write was not performed.
+                if lag_elapsed
+                    && state
+                        .baseline
+                        .as_ref()
+                        .is_some_and(|baseline| baseline.etag == head.etag)
+                {
+                    state.pending = None;
+                    state.pending_dispatched_at = None;
+                    state.state = DirectSessionState::Promoting;
+                    self.save(record, state, Vec::new()).await?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            NativePendingOperation::CreateFinal(index) => {
+                if !lag_elapsed {
                     return Ok(false);
                 }
-                state.destinations[index].final_object = Some(head);
+                let Some(destination) = state.destinations.get(index) else {
+                    return Ok(false);
+                };
+                if destination.final_object.is_some() {
+                    return Ok(false);
+                }
+                // An uncommitted final multipart upload has no visible side
+                // effect; clear pending so promotion creates a fresh upload.
                 state.pending = None;
+                state.pending_dispatched_at = None;
+                state.state = DirectSessionState::Promoting;
+                self.save(record, state, Vec::new()).await?;
+                Ok(true)
+            }
+            NativePendingOperation::CopyFinal { index, .. } => {
+                if !lag_elapsed {
+                    return Ok(false);
+                }
+                let Some(destination) = state.destinations.get(index) else {
+                    return Ok(false);
+                };
+                if destination.final_object.is_some() || destination.final_upload.is_none() {
+                    return Ok(false);
+                }
+                // UploadPartCopy into an uncommitted multipart upload replaces
+                // the same part number idempotently without visible effects.
+                state.pending = None;
+                state.pending_dispatched_at = None;
                 state.state = DirectSessionState::Promoting;
                 self.save(record, state, Vec::new()).await?;
                 Ok(true)
@@ -564,13 +708,11 @@ impl NativeDirectUpload {
                     state.destinations[index].staging_upload = None;
                 }
                 state.pending = None;
+                state.pending_dispatched_at = None;
                 state.state = DirectSessionState::Aborting;
                 self.save(record, state, Vec::new()).await?;
                 Ok(true)
             }
-            NativePendingOperation::CreateStage(_)
-            | NativePendingOperation::CreateFinal(_)
-            | NativePendingOperation::CopyFinal { .. } => Ok(false),
         }
     }
 
@@ -629,6 +771,7 @@ impl NativeDirectUpload {
             }
             state.destinations[index].staging_upload = None;
             state.pending = None;
+            state.pending_dispatched_at = None;
             self.save(&mut record, &state, Vec::new()).await?;
         }
         let statements = self

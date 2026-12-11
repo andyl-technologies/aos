@@ -9,6 +9,7 @@ struct VersionedProvider {
     versions: Mutex<Vec<(u64, Vec<u8>)>>,
     ignores_condition: bool,
     omits_version: bool,
+    constant_version: bool,
 }
 
 #[async_trait]
@@ -41,7 +42,13 @@ impl SurfaceFetch for VersionedProvider {
                 sha256: Sha256::digest(bytes).into(),
                 size: bytes.len() as i64,
                 strong_etag: Some(format!("\"{}\"", hex::encode(Sha256::digest(bytes)))),
-                provider_version: (!self.omits_version).then(|| format!("version-{version}")),
+                provider_version: (!self.omits_version).then(|| {
+                    if self.constant_version {
+                        "version-constant".into()
+                    } else {
+                        format!("version-{version}")
+                    }
+                }),
             }))
     }
 
@@ -134,4 +141,16 @@ async fn versioned_probe_qualifies_conditions_and_cleans_both_originals() {
     // No replacement write or conditional delete was dispatched. The reserved
     // first probe stays retained rather than using an unconditional fallback.
     assert_eq!(versionless.versions.lock().unwrap().len(), 1);
+
+    // NEW-EFF-2: A provider returning a constant version across two writes
+    // (v1 == v2) must fail qualification as Invalid.
+    let constant = VersionedProvider {
+        constant_version: true,
+        ..Default::default()
+    };
+    let result = probe_schedule(&constant, &constant, &constant, key)
+        .await
+        .unwrap();
+    assert_eq!(result.state, ProbeState::Invalid);
+    assert!(constant.versions.lock().unwrap().is_empty());
 }

@@ -5,6 +5,7 @@
 //! provider failure returns an error so the reaper fails closed and retries
 //! cleanup before finalizing the row to `aborted`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, ensure};
@@ -18,10 +19,12 @@ use aos_hub_service::storage_credential::{
 };
 use aos_hub_service::surface_write::SurfaceWriteProvider;
 use async_trait::async_trait;
+use sha2::{Digest as _, Sha256};
 
 use super::native_provider::NativeS3Upload;
 use super::native_state::NativeUploadState;
 use super::native_targets::NativePlacementPin;
+use crate::storage_work::RemoteStorageWorkClient;
 
 /// Cleans up expired direct-upload staging uploads and staging objects on the
 /// underlying storage provider before SQL expiration finalizes them to
@@ -31,6 +34,7 @@ pub struct NativeDirectUploadReapHook {
     credentials: DatabaseStorageCredentialResolver,
     http: reqwest::Client,
     surface_writers: Option<Arc<dyn SurfaceWriteProvider>>,
+    storage_work: Option<Arc<RemoteStorageWorkClient>>,
 }
 
 impl NativeDirectUploadReapHook {
@@ -47,6 +51,7 @@ impl NativeDirectUploadReapHook {
             credentials,
             http,
             surface_writers: None,
+            storage_work: None,
         }
     }
 
@@ -55,6 +60,16 @@ impl NativeDirectUploadReapHook {
     #[must_use]
     pub fn with_surface_writers(mut self, writers: Arc<dyn SurfaceWriteProvider>) -> Self {
         self.surface_writers = Some(writers);
+        self
+    }
+
+    /// Attaches the hybrid storage-work client so expired hybrid direct-upload
+    /// sessions abort open R2 multipart uploads, delete closed R2 stages,
+    /// release `direct_guard` reservations, and settle their Worker DO journal
+    /// before SQL finalization.
+    #[must_use]
+    pub fn with_storage_work(mut self, work: Arc<RemoteStorageWorkClient>) -> Self {
+        self.storage_work = Some(work);
         self
     }
 
@@ -139,6 +154,65 @@ impl DirectUploadReapHook for NativeDirectUploadReapHook {
         else {
             return Ok(());
         };
+
+        let abort_operation_id = record
+            .abort_intent
+            .as_ref()
+            .map(|intent| intent.operation_id.clone())
+            .unwrap_or_else(|| {
+                let mut hasher = Sha256::new();
+                hasher.update(b"aos.direct-upload.reap-abort.v1\0");
+                hasher.update(session.deployment_id.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(session.session_id.as_bytes());
+                hex::encode(hasher.finalize())
+            });
+
+        // In hybrid deployments, settle the Worker DO journal, abort open R2
+        // multipart uploads, delete closed R2 stages, and release direct_guard
+        // reservations before finalizing SQL.
+        let mut external_open_uploads: HashMap<u64, String> = HashMap::new();
+        if let Some(work) = self.storage_work.as_ref()
+            && !record.admission.placements.is_empty()
+        {
+            let mut anchor = None;
+            for placement in &record.admission.placements {
+                let placement_id = i64::try_from(placement.placement_id.get())?;
+                let binding_id = i64::try_from(placement.binding_id.get())?;
+                let row = self
+                    .db
+                    .surface_placement(placement_id)
+                    .await?
+                    .context("expired direct session placement absent")?;
+                let binding = self
+                    .db
+                    .binding(binding_id)
+                    .await?
+                    .context("expired direct session binding absent")?;
+                if binding.kind == "deployment_r2" {
+                    anchor = Some((row, binding));
+                    break;
+                }
+                if anchor.is_none() {
+                    anchor = Some((row, binding));
+                }
+            }
+            if let Some((row, binding)) = anchor {
+                let open = work
+                    .reap_direct_upload(
+                        &row,
+                        &binding,
+                        record.admission.clone(),
+                        abort_operation_id,
+                        now,
+                    )
+                    .await?;
+                for (placement_id, upload_id) in open {
+                    external_open_uploads.insert(placement_id, upload_id);
+                }
+            }
+        }
+
         for placement in &record.admission.placements {
             let staging_key = direct_staging_key(&record.admission.session_id, placement)?;
             let binding_id = i64::try_from(placement.binding_id.get())?;
@@ -149,6 +223,12 @@ impl DirectUploadReapHook for NativeDirectUploadReapHook {
                 .context("expired direct session binding absent")?;
 
             if matches!(binding.kind.as_str(), "s3" | "r2") {
+                if let Some(upload_id) = external_open_uploads.get(&placement.placement_id.get()) {
+                    let Some(writer) = self.direct_s3_provider(placement, "write").await? else {
+                        anyhow::bail!("expired direct session S3 writer unavailable");
+                    };
+                    writer.abort(&staging_key, upload_id, now).await?;
+                }
                 let Some(reader) = self.direct_s3_provider(placement, "read").await? else {
                     continue;
                 };
@@ -158,29 +238,25 @@ impl DirectUploadReapHook for NativeDirectUploadReapHook {
                     };
                     writer.delete(&staging_key, &object.etag, now).await?;
                 }
-            } else if binding.kind == "deployment_r2" {
+            } else if binding.kind == "deployment_r2" && self.storage_work.is_none() {
                 let placement_id = i64::try_from(placement.placement_id.get())?;
-                if let (Some(writers), Some(row)) = (
-                    self.surface_writers.as_ref(),
-                    self.db.surface_placement(placement_id).await?,
-                ) {
-                    let prefix = row.prefix.trim_matches('/');
-                    let relative_key = if prefix.is_empty() {
-                        Some(staging_key.as_str())
-                    } else {
-                        staging_key
-                            .strip_prefix(prefix)
-                            .and_then(|rest| rest.strip_prefix('/'))
-                    };
-                    if let Some(relative_key) = relative_key {
-                        let delete_generation =
-                            i64::try_from(placement.write_credential.generation.get())?;
-                        let deleter = writers
-                            .placement_deleter(&row, binding.resource_version, delete_generation)
-                            .await?;
-                        deleter.delete(relative_key).await?;
-                    }
-                }
+                let writers = self
+                    .surface_writers
+                    .as_ref()
+                    .context("expired direct session deployment_r2 writer unavailable")?;
+                let row = self
+                    .db
+                    .surface_placement(placement_id)
+                    .await?
+                    .context("expired direct session deployment_r2 placement absent")?;
+                let delete_generation = i64::try_from(placement.write_credential.generation.get())?;
+                let deleter = writers
+                    .placement_deleter(&row, binding.resource_version, delete_generation)
+                    .await?;
+                // Direct-upload staging keys are already bucket-relative under
+                // `.aos-direct-upload/`; pass them verbatim rather than
+                // stripping `row.prefix` or silently skipping mismatches.
+                deleter.delete(&staging_key).await?;
             }
         }
         Ok(())
@@ -237,5 +313,306 @@ impl DirectUploadReapHook for NativeDirectUploadReapHook {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aos_hub_db::db::{DirectSqlOwner, NewSurfacePlacementSpec, SurfaceTarget};
+    use aos_hub_db::direct_upload::*;
+    use aos_hub_model::secret_version::ResolvedSecretVersion;
+    use aos_hub_service::surface_write::{SurfaceWrite, SurfaceWriteProvider};
+    use std::sync::Mutex;
+
+    struct NoopSecrets;
+
+    #[async_trait]
+    impl SecretVersionResolver for NoopSecrets {
+        async fn resolve(&self, _reference: &str) -> Result<ResolvedSecretVersion> {
+            anyhow::bail!("unexpected secret resolution in deployment_r2 test")
+        }
+    }
+
+    struct RecordingDeleter {
+        deleted: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl SurfaceWrite for RecordingDeleter {
+        async fn write(&self, _path: &str, _bytes: &[u8]) -> Result<()> {
+            anyhow::bail!("unexpected write")
+        }
+
+        async fn delete(&self, path: &str) -> Result<()> {
+            self.deleted.lock().unwrap().push(path.to_owned());
+            Ok(())
+        }
+    }
+
+    struct RecordingWriters {
+        deleted: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl SurfaceWriteProvider for RecordingWriters {
+        async fn placement_writer(
+            &self,
+            _placement: &aos_hub_db::db::SurfacePlacementRecord,
+        ) -> Result<Box<dyn SurfaceWrite>> {
+            anyhow::bail!("unexpected placement_writer")
+        }
+
+        async fn placement_writer_at_revision(
+            &self,
+            _placement: &aos_hub_db::db::SurfacePlacementRecord,
+            _revision: &aos_hub_db::db::BindingWriteRevisionRecord,
+        ) -> Result<Box<dyn SurfaceWrite>> {
+            anyhow::bail!("unexpected placement_writer_at_revision")
+        }
+
+        async fn placement_deleter(
+            &self,
+            _placement: &aos_hub_db::db::SurfacePlacementRecord,
+            _expected_binding_resource_version: i64,
+            _delete_credential_generation: i64,
+        ) -> Result<Box<dyn SurfaceWrite>> {
+            Ok(Box::new(RecordingDeleter {
+                deleted: Arc::clone(&self.deleted),
+            }))
+        }
+
+        async fn frozen_placement_deleter(
+            &self,
+            _access: &aos_hub_model::storage::FrozenSurfaceAccess,
+        ) -> Result<Box<dyn SurfaceWrite>> {
+            anyhow::bail!("unexpected frozen_placement_deleter")
+        }
+    }
+
+    #[tokio::test]
+    async fn deployment_r2_reap_hook_deletes_staging_key_even_with_unrelated_placement_prefix() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let org_id = db.create_org("reap-org", "Reap Org").await.unwrap();
+        let user_id = db.create_user("reap@example.test", None).await.unwrap();
+        db.grant_membership("user", user_id, "instance", "owner")
+            .await
+            .unwrap();
+        let (token_id, _) = db
+            .create_token(
+                aos_hub_model::domain::Principal::user(user_id),
+                "instance",
+                &[aos_hub_model::domain::Permission::Publish],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let incarnation = db
+            .principal_incarnation(aos_hub_model::domain::Principal::user(user_id))
+            .await
+            .unwrap()
+            .unwrap();
+        let actor_slot = DirectActorSlot {
+            kind: DirectActorKind::User,
+            numeric_id: WireInteger::new(u64::try_from(user_id).unwrap()),
+            incarnation,
+        };
+        let registry_id = db
+            .create_managed_registry(org_id, "", "reap-reg", "private", &[], false)
+            .await
+            .unwrap();
+        let registry = db.registry_by_id(registry_id).await.unwrap().unwrap();
+        let binding = db
+            .ensure_instance_default_binding("deployment_r2", None, Some("bucket"))
+            .await
+            .unwrap();
+        db.grant_consumer_scope(
+            aos_hub_db::db::GrantResource::Binding {
+                id: binding.id,
+                stable_id: &binding.stable_id,
+            },
+            &registry.owner_scope_key,
+            "instance_default",
+            "system:test",
+            "reap-hook-test",
+        )
+        .await
+        .unwrap();
+        let placement_row = db
+            .create_surface_placement(&NewSurfacePlacementSpec {
+                surface: SurfaceTarget::Registry(registry_id),
+                name: "primary".into(),
+                binding_id: binding.id,
+                prefix: "oci/my-nonmatching-prefix".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 0,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        db.observe_surface_placement(placement_row.id, "ready", "complete", 1)
+            .await
+            .unwrap();
+        db.bind_surface_placement_write_capability(placement_row.id, 1)
+            .await
+            .unwrap();
+        db.create_surface_write_authority(
+            SurfaceTarget::Registry(registry_id),
+            "reap-hook-writer",
+            placement_row.id,
+            placement_row.resource_version,
+            placement_row.write_spec_version,
+            1,
+        )
+        .await
+        .unwrap();
+        let placement_row = db
+            .surface_placement(placement_row.id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let repo_name = aos_oci_types::RepositoryName::parse("app/image").unwrap();
+        let repo = db
+            .ensure_oci_repository(registry_id, &repo_name, 50)
+            .await
+            .unwrap();
+        let digest_hex = "55".repeat(32);
+        let digest = aos_oci_types::Sha256Digest::parse(&format!("sha256:{digest_hex}")).unwrap();
+        let upload = db
+            .begin_direct_oci_upload(&aos_hub_db::db::BeginDirectOciUpload {
+                deployment_id: "deploy-1".into(),
+                actor: actor_slot.clone(),
+                client_operation_id: "44".repeat(32),
+                registry_id,
+                registry_stable_id: registry.stable_id.clone(),
+                repository_id: repo.id,
+                repository_name: "app/image".into(),
+                expected_digest: digest,
+                expected_size: 16,
+                authorization_token_id: token_id,
+                expires_at: 100,
+                now: 50,
+            })
+            .await
+            .unwrap();
+
+        let credential = |purpose: &str| DirectCredentialRevision {
+            purpose: purpose.into(),
+            credential_id: "cred-1".into(),
+            generation: WireInteger::new(1),
+            secret_version_ref: "env:TEST".into(),
+            credential_fingerprint: "11".repeat(32),
+        };
+        let placement = DirectPlacement {
+            placement_id: WireInteger::new(u64::try_from(placement_row.id).unwrap()),
+            placement_resource_version: WireInteger::new(
+                u64::try_from(placement_row.resource_version).unwrap(),
+            ),
+            write_spec_version: WireInteger::new(
+                u64::try_from(placement_row.write_spec_version).unwrap(),
+            ),
+            binding_id: WireInteger::new(u64::try_from(binding.id).unwrap()),
+            binding_resource_version: WireInteger::new(
+                u64::try_from(binding.resource_version).unwrap(),
+            ),
+            binding_write_revision: WireInteger::new(1),
+            final_key: format!(
+                "oci/my-nonmatching-prefix/{}",
+                aos_hub_db::db::oci_blob_object_key(digest)
+            ),
+            staging_prefix: ".aos-direct-upload/deployment".into(),
+            private_stage_policy: DirectPrivateStagePolicyRef {
+                policy_id: "private-stage".into(),
+                policy_digest: "22".repeat(32),
+                namespace: "bucket".into(),
+            },
+            protected_profile_digest: "33".repeat(32),
+            checksum_algorithm: DirectChecksumAlgorithm::Md5,
+            physical: DirectPhysicalContext::DeploymentR2 {
+                deployment_id: "deploy-1".into(),
+                bucket_namespace: "bucket".into(),
+            },
+            write_credential: credential("write"),
+            read_credential: credential("read"),
+            presign_credential: credential("presign"),
+        };
+        let mut admission = DirectUploadAdmission {
+            session_id: "reap-session-1".into(),
+            principal_id: upload.writer_id.clone(),
+            actor_slot,
+            intent: DirectUploadIntent {
+                version: 1,
+                client_operation_id: "44".repeat(32),
+                target: DirectUploadTarget::OciBlob {
+                    upload_id: upload.id.clone(),
+                },
+                expected_sha256: digest_hex,
+                byte_size: WireInteger::new(16),
+                part_size: WireInteger::new(MIN_DIRECT_PART_BYTES),
+                dependency_phase: DirectDependencyPhase::Content,
+                transfer_mode: DirectTransferMode::DirectRequired,
+            },
+            logical_fingerprint: String::new(),
+            expires_at: WireInteger::new(100),
+            placements: vec![placement.clone()],
+        };
+        admission.logical_fingerprint = admission.fingerprint("deploy-1").unwrap();
+        let expected_staging_key = direct_staging_key(&admission.session_id, &placement).unwrap();
+
+        db.admit_direct_upload(
+            "deploy-1",
+            &admission,
+            &registry.scope_key,
+            &DirectSqlOwner::Oci,
+            52,
+        )
+        .await
+        .unwrap();
+
+        let expired = ExpiredDirectUploadSession {
+            deployment_id: "deploy-1".into(),
+            session_id: admission.session_id.clone(),
+            logical_fingerprint: admission.logical_fingerprint.clone(),
+            state: "abort_pending".into(),
+            resource_version: 2,
+            expires_at: 100,
+            target_kind: "oci_blob".into(),
+            cache_id: None,
+            cache_ticket_id: None,
+            oci_upload_id: Some(upload.id),
+            existing_abort_operation_id: Some("66".repeat(32)),
+        };
+
+        // Without surface_writers or storage_work, deployment_r2 cleanup MUST fail closed.
+        let hook_without_writers = NativeDirectUploadReapHook::new(
+            Arc::clone(&db),
+            Arc::new(NoopSecrets),
+            reqwest::Client::new(),
+        );
+        assert!(
+            hook_without_writers
+                .on_expired_direct_session(&expired, 500)
+                .await
+                .is_err()
+        );
+
+        // With surface_writers, even though row.prefix ("caches/my-nonmatching-prefix")
+        // does not prefix `.aos-direct-upload/...`, the exact staging key is deleted.
+        let deleted = Arc::new(Mutex::new(Vec::new()));
+        let hook = NativeDirectUploadReapHook::new(
+            Arc::clone(&db),
+            Arc::new(NoopSecrets),
+            reqwest::Client::new(),
+        )
+        .with_surface_writers(Arc::new(RecordingWriters {
+            deleted: Arc::clone(&deleted),
+        }));
+        hook.on_expired_direct_session(&expired, 500).await.unwrap();
+        assert_eq!(*deleted.lock().unwrap(), vec![expected_staging_key]);
     }
 }

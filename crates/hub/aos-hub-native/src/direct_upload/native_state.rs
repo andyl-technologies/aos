@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::direct_upload::*;
 use serde::{Deserialize, Serialize};
 
@@ -85,6 +85,10 @@ pub(crate) struct NativeUploadState {
     pub abort: Option<DirectAbortRequest>,
     /// Process and operation marker retained before each provider mutation.
     pub pending: Option<String>,
+    /// Unix timestamp (seconds) recorded when `pending` was dispatched.
+    /// Used to enforce a bounded `dispatch_lag` before read-back settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_dispatched_at: Option<i64>,
     /// Bounded parsed metadata produced only after full source verification.
     pub projection: Option<aos_hub_db::hybrid_ingress::HybridObjectProjection>,
     /// Full-object SHA-256 independently measured from a closed stage.

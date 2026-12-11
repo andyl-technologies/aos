@@ -28,6 +28,7 @@ pub(crate) const BINDING: &str = "HYBRID_DIRECT_UPLOAD";
 const SIGNATURE: &str = "x-aos-direct-journal-signature";
 const DOMAIN: &[u8] = b"aos.direct-upload.durable-journal.v1\0";
 const CLEANUP_AT: &str = "cleanup-at/v1";
+const PENDING: &str = "pending/v1";
 const SETTLED: &str = "settled/v1";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -45,6 +46,8 @@ pub(crate) enum Operation {
     Begin {
         effect: Effect,
         nonce: String,
+        #[serde(default)]
+        side: journal::EffectSide,
     },
     Finish {
         operation_id: String,
@@ -271,22 +274,51 @@ impl HybridDirectUpload {
         match message.operation {
             Operation::Admit => Ok(Reply::Acknowledged),
             Operation::MarkSettled => {
-                let has_complete = pending
-                    .read::<DirectCompleteRequest>("complete/v1")
-                    .await?
-                    .is_some();
+                let complete = pending.read::<DirectCompleteRequest>("complete/v1").await?;
+                let has_complete = complete.is_some();
                 let has_abort = pending
                     .read::<DirectAbortRequest>("abort/v1")
                     .await?
                     .is_some();
                 let existing_settled = pending.read::<journal::JournalOutcome>(SETTLED).await?;
-                let pending_mutations = count_pending_effects(pending.storage(), true).await?;
+                let active_pending = pending
+                    .read::<Option<journal::PendingMutation>>(PENDING)
+                    .await?
+                    .flatten();
+                let pending_mutations = count_pending_effects(pending.storage(), true)
+                    .await?
+                    .saturating_add(usize::from(active_pending.is_some()));
                 let outcome = journal::resolve_settlement_outcome(
                     has_complete,
                     has_abort,
                     pending_mutations,
                     existing_settled,
                 )?;
+                if outcome == journal::JournalOutcome::Committed {
+                    let complete = complete.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("direct settlement lacks terminal marker")
+                    })?;
+                    let mut dispositions = Vec::with_capacity(admission.placements.len());
+                    for placement in &admission.placements {
+                        let cleanup_id = journal::stage_cleanup_operation_id(
+                            admission,
+                            placement.placement_id,
+                            &complete.operation_id,
+                        )?;
+                        let disposition =
+                            match pending.read::<Effect>(&effect_key(&cleanup_id)?).await? {
+                                Some(effect) if effect.pending_attempt.is_none() => {
+                                    effect.terminal.and_then(|value| {
+                                        serde_json::from_value::<journal::StagingDisposition>(value)
+                                            .ok()
+                                    })
+                                }
+                                _ => None,
+                            };
+                        dispositions.push(disposition);
+                    }
+                    journal::check_committed_staging_dispositions(admission, &dispositions)?;
+                }
                 if existing_settled.is_none() {
                     pending.write(SETTLED, &outcome)?;
                 }
@@ -295,17 +327,61 @@ impl HybridDirectUpload {
                 *alarm_deadline = Some(deadline);
                 Ok(Reply::Acknowledged)
             }
-            Operation::Begin { effect, nonce } => {
+            Operation::Begin {
+                effect,
+                nonce,
+                side,
+            } => {
+                let settled = pending.read::<journal::JournalOutcome>(SETTLED).await?;
+                let has_abort = pending
+                    .read::<DirectAbortRequest>("abort/v1")
+                    .await?
+                    .is_some();
+                let active_pending = pending
+                    .read::<Option<journal::PendingMutation>>(PENDING)
+                    .await?
+                    .flatten();
                 let key = effect_key(&effect.operation_id)?;
-                let original = pending.read(&key).await?.unwrap_or_else(|| effect.clone());
+                let existing: Option<Effect> = pending.read(&key).await?;
+                let has_terminal_receipt = existing
+                    .as_ref()
+                    .is_some_and(|item| item.terminal.is_some());
+                journal::check_begin_allowed(
+                    settled,
+                    has_abort,
+                    active_pending.as_ref(),
+                    &effect,
+                    &nonce,
+                    side,
+                    has_terminal_receipt,
+                )?;
+                let original = existing.unwrap_or_else(|| effect.clone());
                 let (next, terminal) = original.begin(&effect, &nonce)?;
                 if terminal.is_none() {
-                    // Retain the attempt under its own key before permitting dispatch.
-                    pending.write(
-                        &format!("attempt/v1/{}/{}", effect.operation_id, nonce),
-                        &next,
-                    )?;
-                    pending.write(&key, &next)?;
+                    let is_same_attempt =
+                        original.pending_attempt.as_deref() == Some(nonce.as_str());
+                    if !is_same_attempt {
+                        // Retain the attempt under its own key before permitting dispatch.
+                        pending.write(
+                            &format!("attempt/v1/{}/{}", effect.operation_id, nonce),
+                            &next,
+                        )?;
+                        pending.write(&key, &next)?;
+                        if !effect.immutable_read {
+                            pending.write(
+                                PENDING,
+                                &Some(journal::PendingMutation {
+                                    operation_id: effect.operation_id.clone(),
+                                    nonce,
+                                }),
+                            )?;
+                        }
+                    }
+                } else if active_pending
+                    .as_ref()
+                    .is_some_and(|active| active.operation_id == effect.operation_id)
+                {
+                    pending.write(PENDING, &Option::<journal::PendingMutation>::None)?;
                 }
                 Ok(Reply::Begin { terminal })
             }
@@ -320,6 +396,16 @@ impl HybridDirectUpload {
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("direct dispatched effect absent"))?;
                 pending.write(&key, &effect.finish(&nonce, terminal)?)?;
+                let active_pending = pending
+                    .read::<Option<journal::PendingMutation>>(PENDING)
+                    .await?
+                    .flatten();
+                if active_pending
+                    .as_ref()
+                    .is_some_and(|active| active.operation_id == operation_id)
+                {
+                    pending.write(PENDING, &Option::<journal::PendingMutation>::None)?;
+                }
                 Ok(Reply::Acknowledged)
             }
             Operation::ReadEffect { operation_id } => Ok(Reply::Effect {
@@ -388,9 +474,10 @@ impl HybridDirectUpload {
                 );
                 let key = part_key(part.placement.placement_id, part.part.part_number);
                 if let Some(existing) = pending.read::<PartRecord>(&key).await? {
-                    let mut original = existing;
-                    original.observed = None;
-                    ensure!(original == part, "direct grant original changed");
+                    let next = existing.register_next(&part)?;
+                    if next != existing {
+                        pending.write(&key, &next)?;
+                    }
                 } else {
                     pending.write(&key, &part)?;
                 }
@@ -447,6 +534,10 @@ impl HybridDirectUpload {
                             && manifest.part_count == admission.intent.part_count()?,
                         "direct Complete placement differs"
                     );
+                    let parts =
+                        load_all_parts(pending.storage(), admission, placement.placement_id)
+                            .await?;
+                    journal::verify_manifest_matches(&admission.intent, manifest, &parts)?;
                 }
                 if let Some(original) = pending.read::<DirectCompleteRequest>("complete/v1").await?
                 {
@@ -568,6 +659,60 @@ fn part_key(placement_id: WireInteger, part: u32) -> String {
     format!("part/v1/{}/{part:05}", placement_id.get())
 }
 
+async fn load_all_parts(
+    storage: &Storage,
+    admission: &DirectUploadAdmission,
+    placement_id: WireInteger,
+) -> Result<Vec<PartRecord>> {
+    let expected = admission.intent.part_count()?;
+    let mut all = Vec::with_capacity(expected as usize);
+    let prefix = format!("part/v1/{}/", placement_id.get());
+    let mut after = 0_u32;
+    while after < expected {
+        let start = part_key(placement_id, after.saturating_add(1));
+        let limit = (expected - after).min(64) as usize;
+        let page = storage
+            .list_with_options(
+                ListOptions::new()
+                    .prefix(&prefix)
+                    .start(&start)
+                    .limit(limit),
+            )
+            .await?;
+        let entries = js_sys::try_iter(&page.entries())
+            .map_err(|_| anyhow::anyhow!("direct retained page iteration failed"))?
+            .ok_or_else(|| anyhow::anyhow!("direct retained page not iterable"))?;
+        let mut fetched = 0_usize;
+        for entry in entries {
+            let entry = js_sys::Array::from(
+                &entry.map_err(|_| anyhow::anyhow!("direct retained entry iteration failed"))?,
+            );
+            let key = entry
+                .get(0)
+                .as_string()
+                .ok_or_else(|| anyhow::anyhow!("direct part key malformed"))?;
+            let raw = entry
+                .get(1)
+                .as_string()
+                .ok_or_else(|| anyhow::anyhow!("direct retained part malformed"))?;
+            let part: PartRecord = serde_json::from_str(&raw)?;
+            ensure!(
+                part.placement.placement_id == placement_id
+                    && part.part.part_number == after + 1
+                    && key == part_key(placement_id, part.part.part_number),
+                "direct journal manifest mismatch"
+            );
+            after += 1;
+            fetched += 1;
+            all.push(part);
+        }
+        if fetched < limit {
+            break;
+        }
+    }
+    Ok(all)
+}
+
 pub(crate) async fn read<T: serde::de::DeserializeOwned>(
     storage: &Storage,
     key: &str,
@@ -651,6 +796,32 @@ where
     Fut: std::future::Future<Output = Result<T>>,
     T: Serialize + serde::de::DeserializeOwned,
 {
+    effect_for_side(
+        env,
+        admission,
+        operation_id,
+        intent,
+        immutable_read,
+        journal::EffectSide::Lifecycle,
+        dispatch,
+    )
+    .await
+}
+
+pub(crate) async fn effect_for_side<F, Fut, T>(
+    env: &Env,
+    admission: &DirectUploadAdmission,
+    operation_id: String,
+    intent: &impl Serialize,
+    immutable_read: bool,
+    side: journal::EffectSide,
+    dispatch: F,
+) -> Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+    T: Serialize + serde::de::DeserializeOwned,
+{
     let nonce = journal::digest(&uuid::Uuid::new_v4().to_string())?;
     let effect = Effect::new(operation_id.clone(), intent, immutable_read)?;
     let Reply::Begin { terminal } = call(
@@ -659,6 +830,7 @@ where
         Operation::Begin {
             effect,
             nonce: nonce.clone(),
+            side,
         },
     )
     .await?

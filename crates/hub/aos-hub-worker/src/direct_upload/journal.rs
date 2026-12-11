@@ -42,6 +42,155 @@ pub(crate) enum JournalOutcome {
     Aborted,
 }
 
+/// Identifies which side of the session lifecycle a journaled effect belongs to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EffectSide {
+    /// Initial stage creation or general session lifecycle mutation.
+    #[default]
+    Lifecycle,
+    /// Completion-side effect (such as `close-stage`, `verify-stage`, or
+    /// post-commit staging cleanup) that is closed once `abort/v1` is retained.
+    Completion,
+    /// Abort-side effect (`abort-stage` or closed-stage deletion on abort)
+    /// that remains permitted after `abort/v1` is retained.
+    Abort,
+}
+
+/// Active pending mutation marker stored at `pending/v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingMutation {
+    /// Operation identity of the in-flight mutation.
+    pub(crate) operation_id: String,
+    /// Unique attempt nonce of the active dispatch.
+    pub(crate) nonce: String,
+}
+
+/// Recorded disposition of a placement's staging object after SQL commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum StagingDisposition {
+    /// Closed staging object was deleted from storage.
+    Deleted {
+        /// Placement whose staging object was deleted.
+        placement_id: WireInteger,
+    },
+    /// Closed staging object was already absent on cleanup (`NotFound`).
+    AlreadyAbsent {
+        /// Placement whose staging object was already absent.
+        placement_id: WireInteger,
+    },
+    /// External bucket relies on its private-stage lifecycle policy because
+    /// the Worker holds no external delete credential.
+    LifecycleDeferred {
+        /// External placement covered by private-stage lifecycle cleanup.
+        placement_id: WireInteger,
+    },
+}
+
+impl StagingDisposition {
+    /// Returns the placement identifier this disposition applies to.
+    #[must_use]
+    pub(crate) fn placement_id(&self) -> WireInteger {
+        match self {
+            Self::Deleted { placement_id }
+            | Self::AlreadyAbsent { placement_id }
+            | Self::LifecycleDeferred { placement_id } => *placement_id,
+        }
+    }
+}
+
+/// Computes the deterministic journal operation ID for post-commit staging cleanup.
+///
+/// # Errors
+///
+/// Returns an error if the canonical journal digest cannot be computed.
+pub(crate) fn stage_cleanup_operation_id(
+    admission: &DirectUploadAdmission,
+    placement_id: WireInteger,
+    complete_operation: &str,
+) -> Result<String> {
+    digest(&(
+        &admission.session_id,
+        &admission.logical_fingerprint,
+        placement_id,
+        complete_operation,
+        "cleanup-stage",
+    ))
+}
+
+/// Enforces journal-level guards on `Operation::Begin` before admitting an effect.
+///
+/// # Errors
+///
+/// Returns an error when:
+/// - `settled/v1` is already present (`already_settled`);
+/// - a non-abort effect attempts to start after `abort/v1` is retained (`side_closed`);
+/// - another mutation is already recorded in `pending/v1` (`effect_busy`).
+pub(crate) fn check_begin_allowed(
+    settled: Option<JournalOutcome>,
+    has_abort: bool,
+    active_pending: Option<&PendingMutation>,
+    effect: &Effect,
+    nonce: &str,
+    side: EffectSide,
+    has_terminal_receipt: bool,
+) -> Result<()> {
+    ensure!(settled.is_none(), "direct journal already settled");
+    if side != EffectSide::Abort {
+        ensure!(!has_abort, "direct journal side closed");
+    }
+    if let Some(active) = active_pending {
+        let same_idempotent_attempt = active.operation_id == effect.operation_id
+            && (active.nonce == nonce || has_terminal_receipt);
+        ensure!(
+            same_idempotent_attempt,
+            "direct journal has pending effects"
+        );
+    }
+    Ok(())
+}
+
+/// Verifies that every placement in a committed upload has recorded its staging
+/// object disposition before `Operation::MarkSettled` marks the journal settled.
+///
+/// # Errors
+///
+/// Returns an error if any placement is missing disposition evidence or carries
+/// a mismatched placement identifier.
+pub(crate) fn check_committed_staging_dispositions(
+    admission: &DirectUploadAdmission,
+    dispositions: &[Option<StagingDisposition>],
+) -> Result<()> {
+    ensure!(
+        dispositions.len() == admission.placements.len(),
+        "direct committed staging disposition absent"
+    );
+    for (placement, disposition) in admission.placements.iter().zip(dispositions) {
+        let Some(disposition) = disposition else {
+            anyhow::bail!("direct committed staging disposition absent");
+        };
+        ensure!(
+            disposition.placement_id() == placement.placement_id,
+            "direct committed staging disposition absent"
+        );
+        if matches!(
+            placement.physical,
+            DirectPhysicalContext::DeploymentR2 { .. }
+        ) {
+            ensure!(
+                matches!(
+                    disposition,
+                    StagingDisposition::Deleted { .. } | StagingDisposition::AlreadyAbsent { .. }
+                ),
+                "direct committed staging disposition absent"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Resolves the effective monotonic turn timestamp against a persisted floor.
 ///
 /// Small isolate clock regressions (`<= MAX_BENIGN_CLOCK_REGRESSION_SECONDS`)
@@ -206,6 +355,38 @@ pub(crate) fn resolve_settlement_outcome(
     Ok(outcome)
 }
 
+/// Acknowledges every guard commit, disposes of every placement's closed staging
+/// object, and only then records `MarkSettled` in the durable journal.
+///
+/// Fails closed on any error: if guard acknowledgement or staging deletion fails
+/// for any placement, `mark_settled` is NOT invoked so the session remains
+/// unsettled for retry.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) async fn settle_committed_session<AckF, AckFut, CleanF, CleanFut, MarkF, MarkFut>(
+    placement_ids: &[WireInteger],
+    acknowledge_guards: AckF,
+    mut cleanup_staging: CleanF,
+    mark_settled: MarkF,
+) -> Result<()>
+where
+    AckF: FnOnce() -> AckFut,
+    AckFut: std::future::Future<Output = Result<()>>,
+    CleanF: FnMut(WireInteger) -> CleanFut,
+    CleanFut: std::future::Future<Output = Result<StagingDisposition>>,
+    MarkF: FnOnce() -> MarkFut,
+    MarkFut: std::future::Future<Output = Result<()>>,
+{
+    acknowledge_guards().await?;
+    for &placement_id in placement_ids {
+        let disposition = cleanup_staging(placement_id).await?;
+        ensure!(
+            disposition.placement_id() == placement_id,
+            "direct committed staging disposition absent"
+        );
+    }
+    mark_settled().await
+}
+
 /// Releases every physical guard reservation for an aborted session before
 /// recording `MarkSettled` in the session's durable journal.
 ///
@@ -222,14 +403,14 @@ pub(crate) async fn settle_aborted_session<ReadF, ReadFut, RelF, RelFut, MarkF, 
 where
     ReadF: FnOnce() -> ReadFut,
     ReadFut: std::future::Future<Output = Result<Option<DirectCompleteRequest>>>,
-    RelF: for<'a> FnMut(WireInteger, &'a DirectCompleteRequest) -> RelFut,
+    RelF: FnMut(WireInteger, DirectCompleteRequest) -> RelFut,
     RelFut: std::future::Future<Output = Result<()>>,
     MarkF: FnOnce() -> MarkFut,
     MarkFut: std::future::Future<Output = Result<()>>,
 {
     if let Some(complete) = read_original().await? {
         for &placement_id in placement_ids {
-            release_reservation(placement_id, &complete).await?;
+            release_reservation(placement_id, complete.clone()).await?;
         }
     }
     mark_settled().await
@@ -267,7 +448,11 @@ pub(crate) fn refusal_category(error: &anyhow::Error) -> &'static str {
         "direct reports frozen" => "reports_frozen",
         "direct abort already retained" => "abort_retained",
         "direct complete already retained" => "complete_retained",
+        "direct journal already settled" => "already_settled",
+        "direct journal side closed" => "side_closed",
         "direct journal has pending effects" => "effect_busy",
+        "direct journal manifest mismatch" => "manifest_mismatch",
+        "direct committed staging disposition absent" => "staging_uncleaned",
         "direct settlement lacks terminal marker" => "marker_missing",
         "direct settlement markers conflict" => "marker_conflict",
         "direct settled outcome changed" => "outcome_changed",
@@ -338,6 +523,9 @@ impl Effect {
         if let Some(terminal) = &self.terminal {
             return Ok((self.clone(), Some(terminal.clone())));
         }
+        if self.pending_attempt.as_deref() == Some(nonce) {
+            return Ok((self.clone(), None));
+        }
         ensure!(
             self.pending_attempt.is_none() || self.immutable_read,
             "direct effect outcome unknown"
@@ -373,7 +561,7 @@ impl Effect {
 }
 
 /// Exact delegated part identity and immutable first exposure horizon.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PartRecord {
     pub(crate) session: DirectSessionRef,
@@ -387,6 +575,41 @@ pub(crate) struct PartRecord {
 }
 
 impl PartRecord {
+    /// Validates an incoming grant registration against an existing retained
+    /// grant, permitting idempotent replay or monotonic expiry refresh while
+    /// the part has not yet been reported.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if immutable part geometry changes, if a reported part
+    /// is modified, or if a refresh fails to advance `grant_revision` by one
+    /// with a strictly extended expiry inside the 300-second window.
+    pub(crate) fn register_next(&self, candidate: &Self) -> Result<Self> {
+        let mut original = self.clone();
+        original.observed = None;
+        if original == *candidate {
+            return Ok(self.clone());
+        }
+        let next_revision = self
+            .grant_revision
+            .get()
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("direct grant revision overflow"))?;
+        ensure!(
+            self.observed.is_none()
+                && self.session == candidate.session
+                && self.placement == candidate.placement
+                && self.part == candidate.part
+                && candidate.observed.is_none()
+                && candidate.grant_revision.get() == next_revision
+                && candidate.issued_at.get() >= self.issued_at.get()
+                && candidate.expires_at.get() > self.expires_at.get()
+                && candidate.expires_at.get() - candidate.issued_at.get() <= 300,
+            "direct grant original changed"
+        );
+        Ok(candidate.clone())
+    }
+
     pub(crate) fn validate_report(&self, report: &DirectPartReport) -> Result<()> {
         ensure!(
             report.session == self.session
@@ -403,6 +626,48 @@ impl PartRecord {
         );
         Ok(())
     }
+}
+
+/// Validates that a placement's reported parts match the submitted manifest
+/// commitment before freezing `complete/v1`.
+///
+/// # Errors
+///
+/// Returns an error if any part is missing, unreported, out of order, or
+/// hashes to a different manifest digest.
+pub(crate) fn verify_manifest_matches(
+    intent: &DirectUploadIntent,
+    manifest: &DirectManifestCommitment,
+    parts: &[PartRecord],
+) -> Result<()> {
+    let expected = intent.part_count()?;
+    ensure!(
+        manifest.part_count == expected && parts.len() == expected as usize,
+        "direct journal manifest mismatch"
+    );
+    let mut hasher = DirectManifestHasher::new(intent, &manifest.placement)?;
+    for (index, record) in parts.iter().enumerate() {
+        let observed = record
+            .observed
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("direct journal manifest mismatch"))?;
+        ensure!(
+            record.placement == manifest.placement
+                && observed.part.part_number as usize == index + 1,
+            "direct journal manifest mismatch"
+        );
+        hasher
+            .push(observed)
+            .map_err(|_| anyhow::anyhow!("direct journal manifest mismatch"))?;
+    }
+    let computed = hasher
+        .finish()
+        .map_err(|_| anyhow::anyhow!("direct journal manifest mismatch"))?;
+    ensure!(
+        computed == manifest.manifest_digest,
+        "direct journal manifest mismatch"
+    );
+    Ok(())
 }
 
 pub(crate) fn digest<T: Serialize>(value: &T) -> Result<String> {
@@ -933,5 +1198,321 @@ mod tests {
             *events.lock().unwrap(),
             vec!["release:10", "release:20", "mark_settled"]
         );
+    }
+
+    #[test]
+    fn begin_guards_enforce_settled_side_closed_and_pending_busy() {
+        let effect = Effect::new("11".repeat(32), &"close-stage", false).unwrap();
+        let other = Effect::new("22".repeat(32), &"other-op", false).unwrap();
+        let nonce_a = "aa".repeat(32);
+        let nonce_b = "bb".repeat(32);
+
+        // Fresh unsettled journal with no abort and no pending allows Begin.
+        check_begin_allowed(
+            None,
+            false,
+            None,
+            &effect,
+            &nonce_a,
+            EffectSide::Completion,
+            false,
+        )
+        .unwrap();
+
+        // Already settled refuses Begin.
+        let err = check_begin_allowed(
+            Some(JournalOutcome::Committed),
+            false,
+            None,
+            &effect,
+            &nonce_a,
+            EffectSide::Completion,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(refusal_category(&err), "already_settled");
+
+        // Retained abort closes Lifecycle and Completion sides, while permitting Abort side.
+        let err = check_begin_allowed(
+            None,
+            true,
+            None,
+            &effect,
+            &nonce_a,
+            EffectSide::Completion,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(refusal_category(&err), "side_closed");
+        assert!(
+            check_begin_allowed(
+                None,
+                true,
+                None,
+                &effect,
+                &nonce_a,
+                EffectSide::Lifecycle,
+                false
+            )
+            .is_err()
+        );
+        check_begin_allowed(
+            None,
+            true,
+            None,
+            &effect,
+            &nonce_a,
+            EffectSide::Abort,
+            false,
+        )
+        .unwrap();
+
+        // Active pending mutation fences any different operation or different nonce,
+        // while allowing the exact idempotent (operation_id, nonce) attempt or terminal replay.
+        let active = PendingMutation {
+            operation_id: effect.operation_id.clone(),
+            nonce: nonce_a.clone(),
+        };
+        let err = check_begin_allowed(
+            None,
+            false,
+            Some(&active),
+            &other,
+            &nonce_b,
+            EffectSide::Completion,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(refusal_category(&err), "effect_busy");
+        assert!(
+            check_begin_allowed(
+                None,
+                false,
+                Some(&active),
+                &effect,
+                &nonce_b,
+                EffectSide::Completion,
+                false,
+            )
+            .is_err()
+        );
+        check_begin_allowed(
+            None,
+            false,
+            Some(&active),
+            &effect,
+            &nonce_a,
+            EffectSide::Completion,
+            false,
+        )
+        .unwrap();
+        check_begin_allowed(
+            None,
+            false,
+            Some(&active),
+            &effect,
+            &nonce_b,
+            EffectSide::Completion,
+            true,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn verify_manifest_matches_rejects_missing_unreported_or_tampered_parts() {
+        let admission = crate::direct_guard::fixture::reservation("fixture", "object").admission;
+        let placement_ref = admission.placements[0].public_ref("fixture").unwrap();
+        let part = DirectPart {
+            part_number: 1,
+            offset: WireInteger::new(0),
+            byte_size: admission.intent.byte_size,
+            sha256: admission.intent.expected_sha256.clone(),
+            checksum: DirectPartChecksum {
+                algorithm: DirectChecksumAlgorithm::Md5,
+                value: "ndTkYSaMgDT1yFZOFVxnpg==".into(),
+            },
+        };
+        let observed = DirectManifestPart {
+            part: part.clone(),
+            etag: "\"part-1-etag\"".into(),
+        };
+        let manifest = DirectManifestCommitment {
+            placement: placement_ref.clone(),
+            manifest_digest: canonical_manifest_digest(
+                &admission.intent,
+                &placement_ref,
+                std::slice::from_ref(&observed),
+            )
+            .unwrap(),
+            part_count: 1,
+        };
+        let record = PartRecord {
+            session: DirectSessionRef {
+                session_id: admission.session_id.clone(),
+                logical_fingerprint: admission.logical_fingerprint.clone(),
+            },
+            placement: placement_ref,
+            grant_id: "11".repeat(32),
+            grant_revision: WireInteger::new(1),
+            part,
+            issued_at: WireInteger::new(100),
+            expires_at: WireInteger::new(400),
+            observed: Some(observed),
+        };
+
+        // Matching reported parts pass.
+        verify_manifest_matches(&admission.intent, &manifest, std::slice::from_ref(&record))
+            .unwrap();
+
+        // Missing part fails.
+        let err = verify_manifest_matches(&admission.intent, &manifest, &[]).unwrap_err();
+        assert_eq!(refusal_category(&err), "manifest_mismatch");
+
+        // Unreported part fails.
+        let mut unreported = record.clone();
+        unreported.observed = None;
+        assert!(verify_manifest_matches(&admission.intent, &manifest, &[unreported]).is_err());
+
+        // Tampered manifest digest fails.
+        let mut tampered = manifest;
+        tampered.manifest_digest = "ff".repeat(32);
+        let err = verify_manifest_matches(&admission.intent, &tampered, &[record]).unwrap_err();
+        assert_eq!(refusal_category(&err), "manifest_mismatch");
+    }
+
+    #[test]
+    fn part_record_register_next_allows_monotonic_expiry_refresh_and_rejects_mutations() {
+        let admission = crate::direct_guard::fixture::reservation("fixture", "object").admission;
+        let placement_ref = admission.placements[0].public_ref("fixture").unwrap();
+        let part = DirectPart {
+            part_number: 1,
+            offset: WireInteger::new(0),
+            byte_size: admission.intent.byte_size,
+            sha256: admission.intent.expected_sha256.clone(),
+            checksum: DirectPartChecksum {
+                algorithm: DirectChecksumAlgorithm::Md5,
+                value: "ndTkYSaMgDT1yFZOFVxnpg==".into(),
+            },
+        };
+        let original = PartRecord {
+            session: DirectSessionRef {
+                session_id: admission.session_id.clone(),
+                logical_fingerprint: admission.logical_fingerprint.clone(),
+            },
+            placement: placement_ref,
+            grant_id: "11".repeat(32),
+            grant_revision: WireInteger::new(1),
+            part: part.clone(),
+            issued_at: WireInteger::new(1_000),
+            expires_at: WireInteger::new(1_300),
+            observed: None,
+        };
+
+        // Exact idempotent replay succeeds.
+        assert_eq!(original.register_next(&original).unwrap(), original);
+
+        // Monotonic refresh extending expiry within 300s succeeds.
+        let mut refreshed = original.clone();
+        refreshed.grant_id = "22".repeat(32);
+        refreshed.grant_revision = WireInteger::new(2);
+        refreshed.issued_at = WireInteger::new(1_305);
+        refreshed.expires_at = WireInteger::new(1_605);
+        assert_eq!(original.register_next(&refreshed).unwrap(), refreshed);
+
+        // Skipping revision fails.
+        let mut skipped = refreshed.clone();
+        skipped.grant_revision = WireInteger::new(3);
+        assert!(original.register_next(&skipped).is_err());
+
+        // Refresh window > 300s fails.
+        let mut too_long = refreshed.clone();
+        too_long.expires_at = WireInteger::new(1_606);
+        assert!(original.register_next(&too_long).is_err());
+
+        // Refresh after part report is already observed fails.
+        let mut reported = original.clone();
+        reported.observed = Some(DirectManifestPart {
+            part,
+            etag: "\"etag\"".into(),
+        });
+        assert!(reported.register_next(&refreshed).is_err());
+    }
+
+    #[tokio::test]
+    async fn committed_session_deletes_staging_before_mark_settled_and_verifies_dispositions() {
+        use std::sync::{Arc, Mutex};
+
+        let admission = crate::direct_guard::fixture::reservation("fixture", "object").admission;
+        let placement_id = admission.placements[0].placement_id;
+
+        // MarkSettled must reject missing or deferred staging disposition on DeploymentR2.
+        let err = check_committed_staging_dispositions(&admission, &[None]).unwrap_err();
+        assert_eq!(refusal_category(&err), "staging_uncleaned");
+        assert!(
+            check_committed_staging_dispositions(
+                &admission,
+                &[Some(StagingDisposition::LifecycleDeferred { placement_id })],
+            )
+            .is_err()
+        );
+        check_committed_staging_dispositions(
+            &admission,
+            &[Some(StagingDisposition::Deleted { placement_id })],
+        )
+        .unwrap();
+        check_committed_staging_dispositions(
+            &admission,
+            &[Some(StagingDisposition::AlreadyAbsent { placement_id })],
+        )
+        .unwrap();
+
+        // settle_committed_session orders guard ack -> staging delete -> mark_settled.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let e_ack = Arc::clone(&events);
+        let e_clean = Arc::clone(&events);
+        let e_mark = Arc::clone(&events);
+        settle_committed_session(
+            &[placement_id],
+            move || async move {
+                e_ack.lock().unwrap().push("ack_guards".to_string());
+                Ok(())
+            },
+            move |pid| {
+                let e_clean = Arc::clone(&e_clean);
+                async move {
+                    e_clean
+                        .lock()
+                        .unwrap()
+                        .push(format!("delete_stage:{}", pid.get()));
+                    Ok(StagingDisposition::Deleted { placement_id: pid })
+                }
+            },
+            move || async move {
+                e_mark.lock().unwrap().push("mark_settled".to_string());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["ack_guards", "delete_stage:1", "mark_settled"]
+        );
+
+        // If staging deletion fails, MarkSettled MUST NOT run.
+        let marked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let marked_ref = Arc::clone(&marked);
+        let err = settle_committed_session(
+            &[placement_id],
+            || async { Ok(()) },
+            |_pid| async { anyhow::bail!("R2 delete failed") },
+            move || async move {
+                marked_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(!marked.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
