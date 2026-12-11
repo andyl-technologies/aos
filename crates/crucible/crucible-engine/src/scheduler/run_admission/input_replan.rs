@@ -118,6 +118,20 @@ impl SingleScheduler {
                 icount: Icount { retired: target },
             },
         };
+        let quantum_index = self.quanta;
+        let epoch = revision.get();
+        let reason = if held_delivery.is_some() {
+            "held_delivery_replan"
+        } else {
+            "physical_input_boundary"
+        };
+        self.emit_scheduler_formal_event(|| {
+            crate::formal_trace::FormalTraceEvent::SchedulerAdmissionReplan {
+                quantum_index,
+                epoch,
+                reason: reason.to_owned(),
+            }
+        });
         Ok(refreshed)
     }
 

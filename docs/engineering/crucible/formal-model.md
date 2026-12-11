@@ -2,8 +2,13 @@
 
 The Lean 4 project in [`formal/crucible/`](../../../formal/crucible/lakefile.toml)
 is the executable specification of Crucible's deterministic simulation core,
-universal simulation node contract (`WorldActivationBarrier`), trace coverage
-policy, and nine-program privilege and license boundaries.
+universal simulation node contract (`WorldActivationBarrier`), host/plugin
+process boundary (`NodeSlot` rendezvous, bounded SPSC rings, `ControlLifecycle`,
+QEMU's 8-state `RRCrucibleSimExecState` and `qemu_crucible_fault_active_mask`),
+authoritative scheduler spine (conservative horizon, parallel host-worker
+confluence, sealed RUN admission, fail-closed held-stop poisoning, and 8 MiB
+Run Journal sealing), trace coverage policy, and nine-program privilege and
+license boundaries.
 
 [`Crucible.lean`](../../../formal/crucible/Crucible.lean) is the root of the
 library. Every theorem is machine-checked on build (`autoImplicit = false`,
@@ -27,7 +32,8 @@ Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`). Platform
 and cryptographic assumptions are stated explicitly as definitions and theorem
 hypotheses rather than axioms.
 
-In M0, the audit covers 1,594 `Crucible` declarations across 9 modules.
+Across M0 and M1, the audit covers 4,616 `Crucible` declarations across 18
+modules.
 
 ## Program table and boundary theorems
 
@@ -37,11 +43,11 @@ observer, and run-authority boundaries:
 
 | Program | Role | Must never | Modules | Commands |
 | --- | --- | --- | --- | --- |
-| `qemu-crucible` | Patched QEMU TCG emulator executing unmodified guest kernels under instruction-count virtual time. | Read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Time`, `Crucible.Core.Trace` | `time-grid`, `trace-profile` |
-| `crucible-qemu-plugin` | In-QEMU TCG plugin enforcing virtual-time ceilings, idle parking, shared-memory ring I/O, and white-box markers. | Read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Order`, `Crucible.Core.Time`, `Crucible.Core.Trace` | `order-key`, `time-grid`, `trace-profile` |
+| `qemu-crucible` | Patched QEMU TCG emulator executing unmodified guest kernels under instruction-count virtual time. | Read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Vm.RrBoundary` | `rr-boundary`, `time-grid`, `trace-profile` |
+| `crucible-qemu-plugin` | In-QEMU TCG plugin enforcing virtual-time ceilings, idle parking, shared-memory ring I/O, and white-box markers. | Read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Order`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Protocol.Control`, `Crucible.Protocol.Shmem`, `Crucible.Protocol.SpscRing`, `Crucible.Vm.RrBoundary` | `control-lifecycle`, `order-key`, `rr-boundary`, `shmem`, `spsc-ring`, `time-grid`, `trace-profile` |
 | `crucible-guest` | Optional guest-side helper emitting white-box doorbell markers. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Time`, `Crucible.Core.Trace` | `time-grid`, `trace-profile` |
-| `crucible-qemu-host` | Apache-licensed host process supervising `qemu-crucible` over the versioned control socket and shared-memory ABI. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Order`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.NodeContract` | `node-contract`, `order-key`, `time-grid`, `trace-profile` |
-| `crucible-engine` | Single authoritative scheduler, scenario reducer, decision-RNG coordinator, fault engine, and activation barrier. | Link GPL QEMU, read host clock in core, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Digest`, `Crucible.Core.Order`, `Crucible.Core.Rng`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.NodeContract` | `node-contract`, `order-key`, `rng-domain`, `time-grid`, `trace-profile` |
+| `crucible-qemu-host` | Apache-licensed host process supervising `qemu-crucible` over the versioned control socket and shared-memory ABI. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Order`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.NodeContract`, `Crucible.Protocol.Control`, `Crucible.Protocol.Shmem`, `Crucible.Protocol.SpscRing`, `Crucible.Vm.RrBoundary` | `control-lifecycle`, `node-contract`, `order-key`, `rr-boundary`, `shmem`, `spsc-ring`, `time-grid`, `trace-profile` |
+| `crucible-engine` | Single authoritative scheduler, scenario reducer, decision-RNG coordinator, fault engine, and activation barrier. | Link GPL QEMU, read host clock in core, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Digest`, `Crucible.Core.Order`, `Crucible.Core.Rng`, `Crucible.Core.Time`, `Crucible.Core.Trace`, `Crucible.Engine.Scheduler.Admission`, `Crucible.Engine.Scheduler.Concurrent`, `Crucible.Engine.Scheduler.HeldStop`, `Crucible.Engine.Scheduler.Horizon`, `Crucible.Engine.Scheduler.RunJournal`, `Crucible.NodeContract` | `node-contract`, `order-key`, `rng-domain`, `scheduler`, `time-grid`, `trace-profile` |
 | `crucible-store` | Content-addressed store persisting domain-separated scenarios, checkpoints, extents, observations, findings, and campaign facts. | Link GPL QEMU, read host clock in core, mutate canonical state, hold run authority, or exceed published ceilings. | `Crucible.Core.Digest`, `Crucible.Core.Rng`, `Crucible.Core.Trace` | `rng-domain`, `trace-profile` |
 | `crucible-daemon` | Control-plane daemon serving the RPC API and owning the single run-authority journal. | Link GPL QEMU, mutate canonical state, write committed objects, or exceed published ceilings. | `Crucible.Core.Trace`, `Crucible.NodeContract` | `node-contract`, `trace-profile` |
 | `crucible-cli` | Operator CLI issuing control-plane RPCs and rendering read-only observations and traces. | Link GPL QEMU, mutate canonical state, hold run authority, write committed objects, or exceed published ceilings. | `Crucible.Core.Trace` | `trace-profile` |
@@ -141,10 +147,89 @@ is a 6-part model of `WorldActivationBarrier` matching
    demonstrating that omitting reverse rollback on partial activation failure
    leaves an active node leaked inside a `rolledBack` barrier.
 
+## M1 modules: Process boundary and scheduler spine
+
+### Host/plugin process boundary (`Crucible.Protocol.*`, `Crucible.Vm.RrBoundary`)
+
+- **[`Crucible.Protocol.Shmem`](../../../formal/crucible/Crucible/Protocol/Shmem.lean)**:
+  models the `NodeSlot` host/plugin shared-memory rendezvous (`wake_signal`,
+  `host_publication_signal`, published `ceiling`, `reached`, `idleWake`,
+  `publishGen`, and `NodeStatus` `running | idle | paused | stopped`) matching
+  `crates/crucible/crucible-qemu-shmem/src/shmem/frame_node/`. Proves
+  `Inv.reach`, `ceiling_non_overrun` (`reached ≤ ceiling`),
+  `idle_status_preserved_on_retain`, **lost-wakeup impossibility**
+  (`no_lost_wakeup_plugin`, `no_lost_wakeup_host`), `CanReach` liveness
+  (`can_reach_running_from_any_live`, `can_reach_stopped`), and the weakened
+  counterexample `clearWakeBeforeCheck_loses_wakeup`.
+- **[`Crucible.Protocol.SpscRing`](../../../formal/crucible/Crucible/Protocol/SpscRing.lean)**:
+  models the bounded lock-free Lamport SPSC ring (`RingHeader`, monotonic
+  `head`/`tail`, modular slot indexing, and reversible hot-fork producer and
+  consumer admission barriers) matching
+  `crates/crucible/crucible-qemu-shmem/src/shmem/ring_coverage.rs`. Proves
+  `Inv.reach`, `live_count_bounded` (`head ≤ tail ∧ tail - head ≤ capacity`),
+  exact FIFO preservation (`fifo_prefix_exact`, `drained_eq_pushed`),
+  `can_reach_empty`, and the weakened counterexample
+  `omitCapacityGuard_overwrites_unread_slot`.
+- **[`Crucible.Protocol.Control`](../../../formal/crucible/Crucible/Protocol/Control.lean)**:
+  models the 8-state `ControlLifecycle` state machine matching
+  `crates/crucible/crucible-qemu-protocol/src/lifecycle.rs`, including
+  `ControlFrameDuringRun` separation (`control_frame_during_run_rejected`),
+  nonzero `SetupAck` rejection (`non_ready_setup_ack_rejected`), terminal
+  `Quit` (`quit_is_terminal`), reachability (`normal_lifecycle_reaches_quit`,
+  `can_reach_quit_from_any`), and the weakened counterexample
+  `allowControlFrameDuringRun_corrupts_run_phase`.
+- **[`Crucible.Vm.RrBoundary`](../../../formal/crucible/Crucible/Vm/RrBoundary.lean)**:
+  models QEMU's exact 8-state `RRCrucibleSimExecState` (`0..7`), durable
+  control-boundary generations (`request`, `ack`, `complete`, `scheduleToken`),
+  wake-claim ABA epochs, and `qemu_crucible_fault_active_mask` conservativity
+  matching `accel/tcg/tcg-accel-ops-rr.h` and
+  `crates/crucible/crucible-qemu-host/src/supervision/rr_control_boundary_trace.rs`.
+  Proves `Inv.reach`, `RrExecState.discriminant_injective`,
+  `generation_monotonic_order`, `fault_mask_conservative` (no false negatives
+  on fast-path inline fault checks), deadlock-free completion
+  (`can_reach_control_complete`, `can_reach_idle_settled`), and the weakened
+  ABA counterexample `skipAbaGenCheck_loses_published_generation`.
+
+### Authoritative scheduler spine (`Crucible.Engine.Scheduler.*`)
+
+- **[`Crucible.Engine.Scheduler.Horizon`](../../../formal/crucible/Crucible/Engine/Scheduler/Horizon.lean)**:
+  models `SchedulerIcountRounding::ConservativeFloor` and
+  `SCHEDULER_CONTROL_RESPONSE_BOUND_QUANTA = 1`. Proves
+  `conservativeFloor_le_target`, `conservativeFloor_ceiling_safe`
+  (`publishedCeiling ≤ minPendingDelivery`), `restrictedWith` absorption,
+  `Inv.reach`, `can_reach_control_applied`, and the weakened `ExactCeil`
+  overshoot counterexample `exactCeil_can_overshoot_pending_delivery`.
+- **[`Crucible.Engine.Scheduler.Concurrent`](../../../formal/crucible/Crucible/Engine/Scheduler/Concurrent.lean)**:
+  models `SchedulerConcurrentRunSet` parallel host-worker execution vs serial
+  1-worker execution. Proves **`host_worker_confluence`** (any permutation of
+  independent worker completions yields a bit-identical committed `WorldState`
+  and canonical `DeliveryKey`-ordered event log), `parallel_equals_serial`,
+  and the weakened arrival-order counterexample `commitInArrivalOrder_diverges`.
+- **[`Crucible.Engine.Scheduler.Admission`](../../../formal/crucible/Crucible/Engine/Scheduler/Admission.lean)**:
+  models `PreparedRunAdmission` sealing and input-boundary replanning. Proves
+  `Inv.reach`, `dispatch_never_exceeds_semantic_horizon`,
+  `stale_epoch_replan_rejected`, `cannot_widen_beyond_semantic_horizon`,
+  `can_reach_idle`, and the weakened counterexample
+  `ignoreEpochOnReplan_accepts_stale_plan`.
+- **[`Crucible.Engine.Scheduler.HeldStop`](../../../formal/crucible/Crucible/Engine/Scheduler/HeldStop.lean)**:
+  models `HeldHostStop` committed guest-stop settlement and fail-closed
+  poisoning. Proves `Inv.reach`, `poisoned_blocks_resume`,
+  `poisoned_blocks_settle`, `poisoned_is_non_checkpointable`,
+  `failed_release_with_mutation_poisons`, `can_reach_clear_via_teardown`, and
+  the weakened counterexample `allowResumeWhenPoisoned_resumes_poisoned_stop`.
+- **[`Crucible.Engine.Scheduler.RunJournal`](../../../formal/crucible/Crucible/Engine/Scheduler/RunJournal.lean)**:
+  models single-writer `RunJournal` 8 MiB (`8 * 1024 * 1024` bytes)
+  size-and-stop-only sealing. Proves `seal_target_is_8mib`, `Inv.reach`,
+  `checkpoint_preserves_journal`, `pause_preserves_journal`,
+  `fork_preserves_journal`, `wall_clock_invariance`,
+  `worker_count_invariance`, `sealing_invariant_under_non_sealing_ops`,
+  `can_reach_stopped`, and the weakened counterexample
+  `sealOnPause_breaks_segment_invariance`.
+
 ## Trace profiles and `crucible.formal-oracle.v1`
 
-`crucible-model` exposes both offline conformance vectors and a live oracle
-protocol implemented in
+`crucible-model` exposes both offline conformance vectors (11 vector files, 55
+cases total) and a live oracle protocol implemented in
 [`Reference/Protocol.lean`](../../../formal/crucible/Reference/Protocol.lean):
 
 ```text
@@ -154,6 +239,15 @@ crucible-model record DIRECTORY
 crucible-model check-trace [--framing ndjson|length-prefixed] MODEL
 crucible-model serve [--framing ndjson|length-prefixed] MODEL
 ```
+
+### Live oracle models
+
+| Oracle model | Required channels | Accepted live `FormalTraceEvent` / QEMU trace `"kind"` prefixes |
+| --- | --- | --- |
+| `node-contract` | `barrier` | `barrier_*` (`WorldActivationBarrier` lifecycle events) and abstract `"op"` commands |
+| `shmem-rr` | `shmem_rr` | `shmem_*` (`NodeSlot`, SPSC ring, control lifecycle), `rr_boundary_*`, `crucible_sim_rr_control_boundary`, and abstract `"op"` commands |
+| `rr-boundary` | `shmem_rr` | `crucible_sim_rr_control_boundary`, `rr_boundary_transition`, `rr_boundary_exec_state`, `rr_boundary_fault_mask`, and abstract `"op"` commands |
+| `scheduler` | `scheduler` | `scheduler_*` (horizon, concurrent run set, admission, held stop, 8 MiB run journal) and abstract `"op"` commands |
 
 ### Wire framing
 
@@ -170,7 +264,8 @@ and every subsequent frame uses the negotiated framing.
 ### `serve` operations
 
 - `hello`: verifies `"protocol": "crucible.formal-oracle.v1"`, negotiates
-  `"framing"` (`"ndjson"` or `"length_prefixed"`), and reports supported ops.
+  `"framing"` (`"ndjson"` or `"length_prefixed"`), and reports supported ops
+  plus `required_channels`.
 - `reset`: reinitializes the model state from `"config"` and resets
   `step_count` to `0`.
 - `step`: validates and applies `"event"`, returning `{"ok": true, ...}` on

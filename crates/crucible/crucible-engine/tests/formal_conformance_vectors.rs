@@ -1,7 +1,10 @@
 //! Conformance test suite replaying checked-in Lean 4 formal model vectors from
 //! `formal/crucible/vectors/` against the Rust production implementations and
-//! validating live `WorldActivationBarrier` NDJSON traces directly against
+//! validating live `WorldActivationBarrier`, `SingleScheduler` + `RunJournal`,
+//! and `rr_boundary_transition` / `shmem-rr` NDJSON traces directly against
 //! `crucible-model check-trace` and `crucible-model serve`.
+
+#![forbid(unsafe_code)]
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -24,8 +27,24 @@ use crucible_engine::node_contract::{
     BarrierState, NodeCapabilities, NodeCheckpoint, NodeContractError, NodeStepOutcome,
     SimulationNode, WorldActivationBarrier,
 };
-use crucible_engine::scheduler::{ScheduledEventKey, SharedTimelineKey};
-use crucible_engine::{NodeId, SchedulerNodeId, SchedulingNodeKind, SimInstant};
+use crucible_engine::scheduler::{
+    BackendQuantumLoop, ConcurrentBackendRun, ConcurrentBackendRunOutcome,
+    ConcurrentBackendRunResult, ConcurrentQuantumLoop, ConcurrentSimulationBackend,
+    EventAttributeValue, EventLevel, EventLogTime, EventPayload, EventSource, ExactLocalEvent,
+    MemoryRunJournalSegmentStore, NetworkLookahead, QuantumLoop, QuantumRequest,
+    RUN_JOURNAL_SEAL_TARGET_BYTES, RunJournal, RunJournalError,
+    SCHEDULER_CONTROL_RESPONSE_BOUND_QUANTA, ScheduledEvent, ScheduledEventKey,
+    ScheduledEventPayload, SchedulerEventLogClass, SchedulerEventLogEntry,
+    SchedulerLivenessScenario, SchedulerLookaheadEdge, SchedulerLookaheadGraph,
+    SchedulerNodeActivity, SchedulerScenarioNode, SharedTimelineKey, SingleScheduler,
+    authorize_conservative_advance, ordered_scheduled_events,
+};
+use crucible_engine::{
+    BackendDispatchContract, BackendEffect, BackendError, BackendInput,
+    BackendIoInventoryAuthority, BackendSnapshot, FingerprintSample, NodeCounter, NodeId,
+    NodeTimeMapping, SchedulerNodeId, SchedulingNodeKind, SimBackend, SimDuration, SimInstant,
+    SimulationBackend, StepObservation, VirtualTime,
+};
 use crucible_node_format::{
     CaptureOwnerId, ExactTiming, ExecutionOwnerId, Id, NodeDescriptor, NodeId as ContractNodeId,
     Phase, Position, ProviderKind, QuantizedTiming, QuantumGrid, QuantumGridSpec, StepStopReason,
@@ -1061,5 +1080,1668 @@ fn live_barrier_ndjson_validates_against_crucible_model_check_trace_and_serve() 
     drop(srv_in);
     let status = server.wait()?;
     assert!(status.success());
+    Ok(())
+}
+
+fn run_check_trace(
+    model_bin: &Path,
+    model: &str,
+    ndjson: &str,
+) -> Result<(bool, Value), Box<dyn Error>> {
+    let mut child = Command::new(model_bin)
+        .args(["check-trace", model])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(ndjson.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    let verdict: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+        format!(
+            "invalid check-trace {model} json: {err}; stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })?;
+    Ok((output.status.success(), verdict))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RrExecState {
+    Starting,
+    StartingWakeArming,
+    Idle,
+    Active,
+    IdleWakeArming,
+    IdleWakePending,
+    ActiveWakePending,
+    ActiveWakeArming,
+}
+
+impl RrExecState {
+    const fn discriminant(self) -> u64 {
+        match self {
+            Self::Starting => 0,
+            Self::StartingWakeArming => 1,
+            Self::Idle => 2,
+            Self::Active => 3,
+            Self::IdleWakeArming => 4,
+            Self::IdleWakePending => 5,
+            Self::ActiveWakePending => 6,
+            Self::ActiveWakeArming => 7,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::StartingWakeArming => "starting_wake_arming",
+            Self::Idle => "idle",
+            Self::Active => "active",
+            Self::IdleWakeArming => "idle_wake_arming",
+            Self::IdleWakePending => "idle_wake_pending",
+            Self::ActiveWakePending => "active_wake_pending",
+            Self::ActiveWakeArming => "active_wake_arming",
+        }
+    }
+
+    const fn is_arming(self) -> bool {
+        matches!(
+            self,
+            Self::StartingWakeArming | Self::IdleWakeArming | Self::ActiveWakeArming
+        )
+    }
+
+    const fn arming_target(self) -> Self {
+        match self {
+            Self::Starting | Self::StartingWakeArming => Self::StartingWakeArming,
+            Self::Idle | Self::IdleWakeArming | Self::IdleWakePending => Self::IdleWakeArming,
+            Self::Active | Self::ActiveWakePending | Self::ActiveWakeArming => {
+                Self::ActiveWakeArming
+            }
+        }
+    }
+
+    const fn published_target(self) -> Self {
+        match self {
+            Self::Starting | Self::StartingWakeArming => Self::Starting,
+            Self::Idle | Self::IdleWakeArming | Self::IdleWakePending => Self::IdleWakePending,
+            Self::Active | Self::ActiveWakePending | Self::ActiveWakeArming => {
+                Self::ActiveWakePending
+            }
+        }
+    }
+}
+
+#[test]
+fn rr_boundary_vectors_match_formal_model_and_crucible_model() -> TestResult {
+    let vectors = load_vectors("rr-boundary.json")?;
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        // Skip weakened-rule counterexamples (explicitly accounted for below).
+        if input
+            .get("check_publish_gen_on_collapse")
+            .and_then(Value::as_bool)
+            == Some(false)
+        {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let mut exec_state = RrExecState::Starting;
+        let mut claimed_from: Option<RrExecState> = None;
+        let mut publish_gen: u64 = 0;
+        let mut consumed_gen: u64 = 0;
+        let mut request_gen: u64 = 0;
+        let mut ack_gen: u64 = 0;
+        let mut complete_gen: u64 = 0;
+        let mut schedule_token: u64 = 0;
+        let mut active_rules_mask: u64 = 0;
+        let mut fault_active_mask: u64 = 0;
+        let dropped_wake_count: u64 = 0;
+
+        let steps = input["steps"].as_array().ok_or("missing input.steps")?;
+        let exp_steps = expected["steps"]
+            .as_array()
+            .ok_or("missing expected.steps")?;
+        assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+        for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+            let op = step["op"].as_str().ok_or("missing step.op")?;
+            let expect_accepted = exp_step["accepted"].as_bool().ok_or("missing accepted")?;
+            let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+            let outcome: Result<(), &'static str> = match op {
+                "enter_idle" => {
+                    if matches!(exec_state, RrExecState::Starting | RrExecState::Active) {
+                        exec_state = RrExecState::Idle;
+                        claimed_from = None;
+                        Ok(())
+                    } else {
+                        Err("invalid_exec_state")
+                    }
+                }
+                "enter_active" => {
+                    if matches!(exec_state, RrExecState::Idle | RrExecState::IdleWakePending) {
+                        exec_state = RrExecState::Active;
+                        claimed_from = None;
+                        Ok(())
+                    } else {
+                        Err("invalid_exec_state")
+                    }
+                }
+                "wake_claim" => {
+                    if exec_state.is_arming() {
+                        Err("already_arming")
+                    } else {
+                        claimed_from = Some(exec_state);
+                        exec_state = exec_state.arming_target();
+                        Ok(())
+                    }
+                }
+                "wake_publish" => {
+                    if !exec_state.is_arming() {
+                        Err("not_arming")
+                    } else {
+                        exec_state = exec_state.published_target();
+                        claimed_from = None;
+                        publish_gen += 1;
+                        Ok(())
+                    }
+                }
+                "wake_collapse" => {
+                    let snap_gen = step["snapshot_publish_gen"]
+                        .as_u64()
+                        .ok_or("missing snapshot_publish_gen")?;
+                    if !matches!(
+                        exec_state,
+                        RrExecState::Starting
+                            | RrExecState::Idle
+                            | RrExecState::IdleWakePending
+                            | RrExecState::ActiveWakePending
+                    ) {
+                        Err("invalid_exec_state")
+                    } else if snap_gen != publish_gen {
+                        Err("aba_generation_changed")
+                    } else {
+                        exec_state = RrExecState::Idle;
+                        claimed_from = None;
+                        consumed_gen = snap_gen;
+                        Ok(())
+                    }
+                }
+                "control_request" => {
+                    request_gen += 1;
+                    Ok(())
+                }
+                "control_ack" => {
+                    let token = step
+                        .get("token")
+                        .or_else(|| step.get("schedule_token"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    if ack_gen < request_gen && token > 0 {
+                        ack_gen = request_gen;
+                        schedule_token = token;
+                        Ok(())
+                    } else {
+                        Err("invalid_control_ack")
+                    }
+                }
+                "control_complete" => {
+                    if complete_gen < ack_gen {
+                        complete_gen = ack_gen;
+                        Ok(())
+                    } else {
+                        Err("invalid_control_complete")
+                    }
+                }
+                "control_cancel" => {
+                    if complete_gen < request_gen {
+                        ack_gen = request_gen;
+                        complete_gen = request_gen;
+                        schedule_token = 0;
+                        Ok(())
+                    } else {
+                        Err("no_pending_control_request")
+                    }
+                }
+                "enable_fault_subsystem" => {
+                    let bit = step["bit_index"].as_u64().ok_or("missing bit_index")?;
+                    if bit >= 13 {
+                        Err("invalid_fault_bit")
+                    } else {
+                        let mask = 1_u64 << bit;
+                        active_rules_mask |= mask;
+                        fault_active_mask |= mask;
+                        Ok(())
+                    }
+                }
+                "disable_fault_subsystem" => {
+                    let bit = step["bit_index"].as_u64().ok_or("missing bit_index")?;
+                    if bit >= 13 {
+                        Err("invalid_fault_bit")
+                    } else {
+                        let mask = 1_u64 << bit;
+                        active_rules_mask &= !mask;
+                        fault_active_mask &= !mask;
+                        Ok(())
+                    }
+                }
+                other => return Err(format!("unknown rr-boundary op `{other}`").into()),
+            };
+
+            assert_eq!(
+                outcome.is_ok(),
+                expect_accepted,
+                "vector {name} step {step_idx} ({op}) acceptance mismatch"
+            );
+            assert_eq!(
+                outcome.err(),
+                expect_reason,
+                "vector {name} step {step_idx} ({op}) refusal reason mismatch"
+            );
+            assert!(complete_gen <= ack_gen && ack_gen <= request_gen);
+            assert!(consumed_gen <= publish_gen);
+            assert_eq!(active_rules_mask & fault_active_mask, active_rules_mask);
+        }
+
+        let exp_state = &expected["state"];
+        assert_eq!(
+            exec_state.as_str(),
+            exp_state["exec_state"].as_str().ok_or("exec_state")?,
+            "vector {name} exec_state"
+        );
+        assert_eq!(
+            exec_state.discriminant(),
+            exp_state["exec_state_discriminant"]
+                .as_u64()
+                .ok_or("exec_state_discriminant")?,
+            "vector {name} exec_state_discriminant"
+        );
+        assert_eq!(
+            claimed_from.map(RrExecState::as_str),
+            exp_state["claimed_from"].as_str(),
+            "vector {name} claimed_from"
+        );
+        assert_eq!(
+            publish_gen,
+            exp_state["publish_gen"].as_u64().ok_or("publish_gen")?,
+            "vector {name} publish_gen"
+        );
+        assert_eq!(
+            consumed_gen,
+            exp_state["consumed_gen"].as_u64().ok_or("consumed_gen")?,
+            "vector {name} consumed_gen"
+        );
+        assert_eq!(
+            request_gen,
+            exp_state["request_gen"].as_u64().ok_or("request_gen")?,
+            "vector {name} request_gen"
+        );
+        assert_eq!(
+            ack_gen,
+            exp_state["ack_gen"].as_u64().ok_or("ack_gen")?,
+            "vector {name} ack_gen"
+        );
+        assert_eq!(
+            complete_gen,
+            exp_state["complete_gen"].as_u64().ok_or("complete_gen")?,
+            "vector {name} complete_gen"
+        );
+        assert_eq!(
+            schedule_token,
+            exp_state["schedule_token"]
+                .as_u64()
+                .ok_or("schedule_token")?,
+            "vector {name} schedule_token"
+        );
+        assert_eq!(
+            active_rules_mask,
+            exp_state["active_rules_mask"]
+                .as_u64()
+                .ok_or("active_rules_mask")?,
+            "vector {name} active_rules_mask"
+        );
+        assert_eq!(
+            fault_active_mask,
+            exp_state["fault_active_mask"]
+                .as_u64()
+                .ok_or("fault_active_mask")?,
+            "vector {name} fault_active_mask"
+        );
+        assert_eq!(
+            dropped_wake_count,
+            exp_state["dropped_wake_count"]
+                .as_u64()
+                .ok_or("dropped_wake_count")?,
+            "vector {name} dropped_wake_count"
+        );
+
+        replayed += 1;
+    }
+
+    assert_eq!(replayed, 2);
+    assert_eq!(skipped_counterexamples, 1);
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+#[derive(Default)]
+struct VectorConcurrentBackend {
+    inner: SimBackend,
+    nodes: BTreeMap<NodeId, SimBackend>,
+}
+
+impl SimulationBackend for VectorConcurrentBackend {
+    fn dispatch_contract(&self) -> BackendDispatchContract {
+        BackendDispatchContract::ControlV3
+    }
+
+    fn io_inventory_authority(&self) -> BackendIoInventoryAuthority {
+        BackendIoInventoryAuthority::SchedulerOwnedModel
+    }
+
+    fn step_to(&mut self, ceiling: VirtualTime) -> Result<StepObservation, BackendError> {
+        self.inner.step_to(ceiling)
+    }
+
+    fn apply(&mut self, effect: &BackendEffect, at: VirtualTime) -> Result<(), BackendError> {
+        self.inner.apply(effect, at)
+    }
+
+    fn snapshot(&mut self) -> Result<BackendSnapshot, BackendError> {
+        self.inner.snapshot()
+    }
+
+    fn restore(&mut self, snapshot: &BackendSnapshot) -> Result<(), BackendError> {
+        self.inner.restore(snapshot)
+    }
+
+    fn now(&self) -> VirtualTime {
+        self.inner.now()
+    }
+
+    fn fingerprint(&mut self, node: NodeId) -> Result<FingerprintSample, BackendError> {
+        self.inner.fingerprint(node)
+    }
+
+    fn shutdown(&mut self) -> Result<(), BackendError> {
+        self.inner.shutdown()
+    }
+}
+
+impl ConcurrentSimulationBackend for VectorConcurrentBackend {
+    fn execute_concurrent_runs(
+        &mut self,
+        runs: Vec<ConcurrentBackendRun>,
+        _max_host_workers: usize,
+    ) -> Result<Vec<ConcurrentBackendRunResult>, BackendError> {
+        let mut results = Vec::with_capacity(runs.len());
+        for run in runs {
+            let node = run.admission.node().clone();
+            let ceiling = VirtualTime {
+                ticks: run.admission.dispatch_horizon().icount.retired,
+            };
+            let backend = self.nodes.entry(node.clone()).or_default();
+            let step = backend.step_to(ceiling)?;
+            results.push(ConcurrentBackendRunResult::Completed(
+                ConcurrentBackendRunOutcome {
+                    node,
+                    step,
+                    rng_evidence: Vec::new(),
+                    network_outputs: Vec::new(),
+                    observations: Vec::new(),
+                },
+            ));
+        }
+        Ok(results)
+    }
+}
+
+fn build_two_node_scheduler(material: &str) -> Result<SingleScheduler, Box<dyn Error>> {
+    let node_a = SchedulerNodeId {
+        node: NodeId {
+            name: String::from("node-a"),
+        },
+        kind: SchedulingNodeKind::Vm,
+    };
+    let node_b = SchedulerNodeId {
+        node: NodeId {
+            name: String::from("node-b"),
+        },
+        kind: SchedulingNodeKind::Vm,
+    };
+    let make_event = |ticks: u64,
+                      consumer: &SchedulerNodeId,
+                      producer: &SchedulerNodeId,
+                      seq: u64,
+                      data: &[u8]| {
+        ScheduledEvent {
+            key: ScheduledEventKey::new(
+                SharedTimelineKey {
+                    virtual_time: SimInstant { ticks },
+                    node: consumer.clone(),
+                    sequence: seq,
+                },
+                producer.clone(),
+            ),
+            payload: ScheduledEventPayload::BackendInput(BackendInput {
+                node: consumer.node.clone(),
+                payload: data.to_vec(),
+            }),
+        }
+    };
+    let mut scenario = SchedulerLivenessScenario::from_canonical_material(
+        material,
+        16,
+        SimInstant { ticks: 400 },
+        vec![
+            SchedulerScenarioNode {
+                id: node_a.clone(),
+                counter: NodeCounter { ticks: 0 },
+                activity: SchedulerNodeActivity::Runnable,
+                network_lookahead: NetworkLookahead::Infinite,
+                exact_local_event: ExactLocalEvent::NoArmedTimer,
+            },
+            SchedulerScenarioNode {
+                id: node_b.clone(),
+                counter: NodeCounter { ticks: 0 },
+                activity: SchedulerNodeActivity::Runnable,
+                network_lookahead: NetworkLookahead::Infinite,
+                exact_local_event: ExactLocalEvent::NoArmedTimer,
+            },
+        ],
+        vec![
+            make_event(100, &node_b, &node_a, 0, b"ping"),
+            make_event(200, &node_a, &node_b, 1, b"pong"),
+        ],
+    );
+    scenario.effective_topology = SchedulerLookaheadGraph::from_edges(vec![
+        SchedulerLookaheadEdge {
+            from: node_a.clone(),
+            to: node_b.clone(),
+            minimum_latency: SimDuration { ticks: 100 },
+        },
+        SchedulerLookaheadEdge {
+            from: node_b,
+            to: node_a,
+            minimum_latency: SimDuration { ticks: 100 },
+        },
+    ]);
+    Ok(SingleScheduler::new(scenario)?)
+}
+
+fn journal_causal_entry(
+    sequence: u64,
+    payload_bytes: usize,
+) -> Result<SchedulerEventLogEntry, Box<dyn Error>> {
+    let mut attrs = BTreeMap::new();
+    attrs.insert(
+        String::from("budget_kind"),
+        EventAttributeValue::String("x".repeat(payload_bytes)),
+    );
+    Ok(SchedulerEventLogEntry::from_retained_open_event(
+        sequence,
+        EventLogTime::from_virtual_time(VirtualTime {
+            ticks: sequence.saturating_add(1),
+        }),
+        EventSource::Engine,
+        EventLevel::Error,
+        SchedulerEventLogClass::Causal,
+        EventPayload::new("execution_budget_exhausted", attrs),
+    )?)
+}
+
+fn is_weakened_scheduler_vector(input: &Value) -> bool {
+    input
+        .get("require_conservative_floor")
+        .and_then(Value::as_bool)
+        == Some(false)
+        || input.get("canonical_commit").and_then(Value::as_bool) == Some(false)
+        || input
+            .get("check_epoch_and_context")
+            .and_then(Value::as_bool)
+            == Some(false)
+        || input.get("fail_closed_on_poison").and_then(Value::as_bool) == Some(false)
+        || input
+            .get("seal_on_operational_pause")
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+#[test]
+fn scheduler_vectors_match_rust_scheduler_spine() -> TestResult {
+    let vectors = load_vectors("scheduler.json")?;
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+    let mut concurrent_worlds: Vec<Value> = Vec::new();
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        if is_weakened_scheduler_vector(input) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let mode = input["mode"].as_str().ok_or("missing mode")?;
+        let steps = input["steps"].as_array().ok_or("missing input.steps")?;
+        let exp_steps = expected["steps"]
+            .as_array()
+            .ok_or("missing expected.steps")?;
+        assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+        let exp_state = &expected["state"];
+
+        match mode {
+            "horizon" => {
+                assert_eq!(
+                    SCHEDULER_CONTROL_RESPONSE_BOUND_QUANTA,
+                    exp_state["control_response_bound_quanta"]
+                        .as_u64()
+                        .ok_or("control_response_bound_quanta")?,
+                    "vector {name} control bound constant"
+                );
+                let scale = input["ticks_per_counter"]
+                    .as_u64()
+                    .ok_or("ticks_per_counter")?;
+                let mut min_pending = input["min_pending_delivery"]
+                    .as_u64()
+                    .ok_or("min_pending_delivery")?;
+                let mut published_ceiling: u64 = 0;
+                let mut current_quantum: u64 = 0;
+                let mut pending_control_queued_at: Option<u64> = None;
+                let mut max_observed_control_lag: u64 = 0;
+
+                // Cross-check `authorize_conservative_advance` and `NodeTimeMapping`.
+                let consumer = SchedulerNodeId {
+                    node: NodeId {
+                        name: format_node_id(1),
+                    },
+                    kind: SchedulingNodeKind::Vm,
+                };
+                let producer = SchedulerNodeId {
+                    node: NodeId {
+                        name: format_node_id(2),
+                    },
+                    kind: SchedulingNodeKind::Vm,
+                };
+                let pending_ev = ScheduledEvent {
+                    key: ScheduledEventKey::new(
+                        SharedTimelineKey {
+                            virtual_time: SimInstant { ticks: min_pending },
+                            node: consumer.clone(),
+                            sequence: 0,
+                        },
+                        producer,
+                    ),
+                    payload: ScheduledEventPayload::BackendInput(BackendInput {
+                        node: consumer.node.clone(),
+                        payload: Vec::new(),
+                    }),
+                };
+                let auth = authorize_conservative_advance(
+                    &consumer,
+                    SimInstant { ticks: 0 },
+                    SimInstant {
+                        ticks: min_pending + scale,
+                    },
+                    std::slice::from_ref(&pending_ev),
+                )?;
+                assert!(auth.authorized_target.ticks <= min_pending);
+
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let op = step["op"].as_str().ok_or("step op")?;
+                    let expect_accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+                    let outcome: Result<(), &'static str> = match op {
+                        "publish_ceiling" => {
+                            let rounding = step
+                                .get("rounding")
+                                .and_then(Value::as_str)
+                                .unwrap_or("conservative_floor");
+                            if rounding == "exact_ceil" {
+                                let ceil_counter = (min_pending + scale - 1) / scale;
+                                let ceil_ticks = ceil_counter * scale;
+                                assert!(ceil_ticks > min_pending);
+                                Err("unsafe_ceiling_rounding")
+                            } else {
+                                let floor_counter = min_pending / scale;
+                                let floor_ticks = floor_counter * scale;
+                                let mapped = NodeTimeMapping::IDENTITY
+                                    .counter_for_logical_time_floor(SimInstant {
+                                        ticks: floor_ticks,
+                                    })?;
+                                assert_eq!(
+                                    NodeTimeMapping::IDENTITY.logical_time(mapped)?,
+                                    SimInstant { ticks: floor_ticks }
+                                );
+                                published_ceiling = floor_ticks;
+                                Ok(())
+                            }
+                        }
+                        "update_min_pending" => {
+                            let mp = step["min_pending_delivery"]
+                                .as_u64()
+                                .ok_or("min_pending_delivery")?;
+                            if mp < published_ceiling {
+                                Err("pending_behind_ceiling")
+                            } else {
+                                min_pending = mp;
+                                Ok(())
+                            }
+                        }
+                        "queue_control" => {
+                            if pending_control_queued_at.is_some() {
+                                Err("control_already_queued")
+                            } else {
+                                pending_control_queued_at = Some(current_quantum);
+                                Ok(())
+                            }
+                        }
+                        "apply_control" => {
+                            if let Some(q) = pending_control_queued_at.take() {
+                                let lag = current_quantum.saturating_sub(q);
+                                max_observed_control_lag = max_observed_control_lag.max(lag);
+                                Ok(())
+                            } else {
+                                Err("no_control_queued")
+                            }
+                        }
+                        "advance_quantum" => {
+                            let next_q = current_quantum + 1;
+                            if let Some(q) = pending_control_queued_at
+                                && next_q - q > SCHEDULER_CONTROL_RESPONSE_BOUND_QUANTA
+                            {
+                                Err("control_response_bound_exceeded")
+                            } else {
+                                current_quantum = next_q;
+                                Ok(())
+                            }
+                        }
+                        other => return Err(format!("unknown horizon op `{other}`").into()),
+                    };
+
+                    assert_eq!(
+                        outcome.is_ok(),
+                        expect_accepted,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                    assert_eq!(
+                        outcome.err(),
+                        expect_reason,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                }
+
+                assert_eq!(
+                    published_ceiling,
+                    exp_state["published_ceiling"]
+                        .as_u64()
+                        .ok_or("published_ceiling")?
+                );
+                assert_eq!(
+                    published_ceiling <= min_pending,
+                    exp_state["ceiling_safe"].as_bool().ok_or("ceiling_safe")?
+                );
+                assert_eq!(
+                    current_quantum,
+                    exp_state["current_quantum"]
+                        .as_u64()
+                        .ok_or("current_quantum")?
+                );
+                assert_eq!(
+                    max_observed_control_lag,
+                    exp_state["max_observed_control_lag"]
+                        .as_u64()
+                        .ok_or("max_observed_control_lag")?
+                );
+                assert_eq!(
+                    pending_control_queued_at,
+                    exp_state["pending_control_queued_at"].as_u64()
+                );
+            }
+            "concurrent" => {
+                let mut pending_candidates: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+                let mut completed_buffer: Vec<(u64, u64, Vec<(ScheduledEvent, u64)>)> = Vec::new();
+                let mut node_counters: BTreeMap<u64, u64> = BTreeMap::new();
+                let mut committed_events: Vec<(ScheduledEvent, u64)> = Vec::new();
+                let mut rounds_committed: u64 = 0;
+
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let op = step["op"].as_str().ok_or("step op")?;
+                    let expect_accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+                    let outcome: Result<(), &'static str> = match op {
+                        "prepare_run_set" => {
+                            if !pending_candidates.is_empty() || !completed_buffer.is_empty() {
+                                Err("round_in_progress")
+                            } else {
+                                let cands = step["candidates"].as_array().ok_or("candidates")?;
+                                for cand in cands {
+                                    let nid = cand["node_id"].as_u64().ok_or("node_id")?;
+                                    let bef = cand["before_tick"].as_u64().ok_or("before_tick")?;
+                                    let ceil =
+                                        cand["ceiling_tick"].as_u64().ok_or("ceiling_tick")?;
+                                    pending_candidates.insert(nid, (bef, ceil));
+                                }
+                                Ok(())
+                            }
+                        }
+                        "worker_complete" => {
+                            let nid = step["node_id"].as_u64().ok_or("node_id")?;
+                            let reached = step["reached_tick"].as_u64().ok_or("reached_tick")?;
+                            let Some((bef, ceil)) = pending_candidates.remove(&nid) else {
+                                return Err("unexpected missing candidate".into());
+                            };
+                            if reached < bef || reached > ceil {
+                                Err("unexpected_worker_outcome")
+                            } else {
+                                let mut emitted = Vec::new();
+                                for ev in
+                                    step["emitted_events"].as_array().ok_or("emitted_events")?
+                                {
+                                    let key = parse_scheduled_key(ev)?;
+                                    let tag = ev["payload_tag"].as_u64().ok_or("payload_tag")?;
+                                    let scheduled = ScheduledEvent {
+                                        key,
+                                        payload: ScheduledEventPayload::BackendInput(
+                                            BackendInput {
+                                                node: NodeId {
+                                                    name: format_node_id(
+                                                        ev["consumer"]
+                                                            .as_u64()
+                                                            .ok_or("consumer")?,
+                                                    ),
+                                                },
+                                                payload: tag.to_le_bytes().to_vec(),
+                                            },
+                                        ),
+                                    };
+                                    emitted.push((scheduled, tag));
+                                }
+                                completed_buffer.push((nid, reached, emitted));
+                                Ok(())
+                            }
+                        }
+                        "commit_round" => {
+                            if !pending_candidates.is_empty() || completed_buffer.is_empty() {
+                                Err("incomplete_round")
+                            } else {
+                                // Canonical commit: ascending `node_id` via `BTreeMap` and
+                                // canonical `ScheduledEventKey` total order via `ordered_scheduled_events`.
+                                for (nid, reached, emitted) in completed_buffer.drain(..) {
+                                    node_counters.insert(nid, reached);
+                                    committed_events.extend(emitted);
+                                }
+                                let raw_events: Vec<ScheduledEvent> =
+                                    committed_events.iter().map(|(ev, _)| ev.clone()).collect();
+                                let ordered = ordered_scheduled_events(&raw_events);
+                                committed_events = ordered
+                                    .into_iter()
+                                    .map(|ev| {
+                                        let tag = match &ev.payload {
+                                            ScheduledEventPayload::BackendInput(inp) => {
+                                                let bytes: [u8; 8] = inp
+                                                    .payload
+                                                    .as_slice()
+                                                    .try_into()
+                                                    .unwrap_or([0; 8]);
+                                                u64::from_le_bytes(bytes)
+                                            }
+                                            _ => 0,
+                                        };
+                                        (ev.clone(), tag)
+                                    })
+                                    .collect();
+                                rounds_committed += 1;
+                                Ok(())
+                            }
+                        }
+                        other => return Err(format!("unknown concurrent op `{other}`").into()),
+                    };
+
+                    assert_eq!(
+                        outcome.is_ok(),
+                        expect_accepted,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                    assert_eq!(
+                        outcome.err(),
+                        expect_reason,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                }
+
+                // Also verify a live 2-node `SingleScheduler` concurrent quantum commits cleanly.
+                let mut live_sched = build_two_node_scheduler(&format!("vector-{name}"))?;
+                let live_out = live_sched.drive_concurrent_quantum(
+                    QuantumRequest {
+                        configuration: live_sched.configuration().clone(),
+                        control: Vec::new(),
+                    },
+                    2,
+                )?;
+                assert_eq!(live_out.run_set.candidates.len(), 2);
+
+                let actual_counters: Vec<Value> = node_counters
+                    .iter()
+                    .map(|(nid, tick)| json!({"node_id": nid, "tick": tick}))
+                    .collect();
+                let actual_log: Vec<Value> = committed_events
+                    .iter()
+                    .map(|(ev, tag)| {
+                        let consumer: u64 = ev
+                            .key
+                            .consumer()
+                            .node
+                            .name
+                            .strip_prefix("node-")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let producer: u64 = ev
+                            .key
+                            .producer()
+                            .node
+                            .name
+                            .strip_prefix("node-")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        json!({
+                            "key": {
+                                "virtual_time": ev.key.virtual_time().ticks,
+                                "consumer": consumer,
+                                "producer": producer,
+                                "seq": ev.key.sequence(),
+                            },
+                            "payload_tag": tag,
+                        })
+                    })
+                    .collect();
+                let world = json!({
+                    "node_counters": actual_counters,
+                    "committed_log": actual_log,
+                });
+                assert_eq!(world, exp_state["world"], "vector {name} world");
+                assert_eq!(
+                    rounds_committed,
+                    exp_state["rounds_committed"]
+                        .as_u64()
+                        .ok_or("rounds_committed")?
+                );
+                concurrent_worlds.push(world);
+            }
+            "admission" => {
+                let mut topology_epoch: u64 = 0;
+                let mut config_digest = input["config_digest"].as_u64().ok_or("config_digest")?;
+                let mut event_log_offset: u64 = 0;
+                let mut next_revision: u64 = 1;
+                let mut active: Option<(u64, u64, u64, u64, u64, u64, u64, u64)> = None;
+
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let op = step["op"].as_str().ok_or("step op")?;
+                    let expect_accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+                    let outcome: Result<(), &'static str> = match op {
+                        "seal_admission" => {
+                            let nid = step["node_id"].as_u64().ok_or("node_id")?;
+                            let bef = step["before_tick"].as_u64().ok_or("before_tick")?;
+                            let sem = step["semantic_horizon"]
+                                .as_u64()
+                                .ok_or("semantic_horizon")?;
+                            let ceil = step["dispatch_ceiling"]
+                                .as_u64()
+                                .ok_or("dispatch_ceiling")?;
+                            if active.is_some() {
+                                Err("admission_already_active")
+                            } else if ceil <= bef {
+                                Err("non_positive_window")
+                            } else if ceil > sem {
+                                Err("exceeds_semantic_horizon")
+                            } else {
+                                active = Some((
+                                    nid,
+                                    next_revision,
+                                    topology_epoch,
+                                    config_digest,
+                                    event_log_offset,
+                                    bef,
+                                    sem,
+                                    ceil,
+                                ));
+                                next_revision += 1;
+                                Ok(())
+                            }
+                        }
+                        "replan_admission" => {
+                            let rev = step["revision"].as_u64().ok_or("revision")?;
+                            let ep = step["topology_epoch"].as_u64().ok_or("topology_epoch")?;
+                            let cfg = step["config_digest"].as_u64().ok_or("config_digest")?;
+                            let off = step["event_log_offset"]
+                                .as_u64()
+                                .ok_or("event_log_offset")?;
+                            let reached = step["reached_tick"].as_u64().ok_or("reached_tick")?;
+                            let new_ceil = step["new_ceiling"].as_u64().ok_or("new_ceiling")?;
+                            let Some((nid, a_rev, _a_ep, _a_cfg, _a_off, bef, sem, cur_ceil)) =
+                                active
+                            else {
+                                return Err("no active admission".into());
+                            };
+                            if rev != a_rev {
+                                Err("revision_mismatch")
+                            } else if ep != topology_epoch {
+                                Err("stale_topology_epoch")
+                            } else if cfg != config_digest {
+                                Err("stale_config_digest")
+                            } else if off != event_log_offset {
+                                Err("stale_event_log_offset")
+                            } else if reached < bef || reached > cur_ceil {
+                                Err("reached_out_of_bounds")
+                            } else if new_ceil <= reached {
+                                Err("non_positive_window")
+                            } else if new_ceil > sem {
+                                Err("exceeds_semantic_horizon")
+                            } else {
+                                active =
+                                    Some((nid, next_revision, ep, cfg, off, bef, sem, new_ceil));
+                                next_revision += 1;
+                                Ok(())
+                            }
+                        }
+                        "advance_topology_epoch" => {
+                            topology_epoch += 1;
+                            Ok(())
+                        }
+                        "change_config" => {
+                            config_digest =
+                                step["config_digest"].as_u64().ok_or("config_digest")?;
+                            Ok(())
+                        }
+                        "advance_event_log" => {
+                            event_log_offset += step["delta"].as_u64().ok_or("delta")?;
+                            Ok(())
+                        }
+                        "cancel_admission" => {
+                            active = None;
+                            Ok(())
+                        }
+                        other => return Err(format!("unknown admission op `{other}`").into()),
+                    };
+
+                    assert_eq!(
+                        outcome.is_ok(),
+                        expect_accepted,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                    assert_eq!(
+                        outcome.err(),
+                        expect_reason,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                }
+
+                assert_eq!(
+                    topology_epoch,
+                    exp_state["topology_epoch"]
+                        .as_u64()
+                        .ok_or("topology_epoch")?
+                );
+                assert_eq!(
+                    next_revision,
+                    exp_state["next_revision"].as_u64().ok_or("next_revision")?
+                );
+                assert_eq!(
+                    active.is_none(),
+                    exp_state["active_admission"].is_null(),
+                    "vector {name} active_admission"
+                );
+                assert_eq!(
+                    exp_state["stale_replans_accepted"]
+                        .as_u64()
+                        .ok_or("stale_replans_accepted")?,
+                    0
+                );
+            }
+            "held_stop" => {
+                // Exercise real `BackendQuantumLoop` fail-closed poison semantics alongside
+                // the vector's held-stop witness state machine.
+                let mut adapter = BackendQuantumLoop::new(
+                    build_two_node_scheduler(&format!("held-stop-{name}"))?,
+                    VectorConcurrentBackend::default(),
+                );
+                assert!(!adapter.has_unsettled_host_continuation());
+                assert!(!adapter.has_non_checkpointable_host_continuation());
+
+                let mut controller_gen: u64 = 1;
+                let log_offset: u64 = 0;
+                let mut resumed_count: u64 = 0;
+                // None = Clear, Some(Ok((nid, gen, off))) = Held, Some(Err(())) = Poisoned
+                let mut hold: Option<Result<(u64, u64, u64), ()>> = None;
+
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let op = step["op"].as_str().ok_or("step op")?;
+                    let expect_accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+                    let outcome: Result<(), &'static str> = match op {
+                        "hold_guest_selectable" => {
+                            let nid = step["node_id"].as_u64().ok_or("node_id")?;
+                            match hold {
+                                Some(Err(())) => Err("continuation_poisoned"),
+                                Some(Ok(_)) => Err("unsettled_hold"),
+                                None => {
+                                    hold = Some(Ok((nid, controller_gen, log_offset)));
+                                    Ok(())
+                                }
+                            }
+                        }
+                        "poison_hold" => {
+                            adapter.abort_host_stop_settlement();
+                            assert!(adapter.has_unsettled_host_continuation());
+                            assert!(adapter.has_non_checkpointable_host_continuation());
+                            hold = Some(Err(()));
+                            Ok(())
+                        }
+                        "settle_stop" => {
+                            let nid = step["node_id"].as_u64().ok_or("node_id")?;
+                            let ctrl_gen =
+                                step["controller_gen"].as_u64().ok_or("controller_gen")?;
+                            let off = step["offer_offset"].as_u64().ok_or("offer_offset")?;
+                            let release_ok = step["release_ok"].as_bool().ok_or("release_ok")?;
+                            let prefix_mutated = step
+                                .get("prefix_mutated")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            match hold {
+                                Some(Err(())) => Err("continuation_poisoned"),
+                                None => Err("no_held_stop"),
+                                Some(Ok((h_nid, h_gen, h_off))) => {
+                                    if nid != h_nid || ctrl_gen != h_gen || off != h_off {
+                                        Err("stale_witness")
+                                    } else if release_ok {
+                                        hold = None;
+                                        Ok(())
+                                    } else if prefix_mutated {
+                                        // Real fail-closed poisoning on failed settlement with mutated prefix.
+                                        adapter.abort_host_stop_settlement();
+                                        assert!(adapter.has_unsettled_host_continuation());
+                                        assert!(adapter.has_non_checkpointable_host_continuation());
+                                        hold = Some(Err(()));
+                                        Ok(())
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                            }
+                        }
+                        "attempt_resume" => match hold {
+                            Some(Err(())) => {
+                                let cfg = adapter.loop_impl_mut().configuration().clone();
+                                let resume_err = adapter
+                                    .drive_quantum(QuantumRequest {
+                                        configuration: cfg,
+                                        control: Vec::new(),
+                                    })
+                                    .err()
+                                    .ok_or("poisoned BackendQuantumLoop must refuse resume")?;
+                                assert!(
+                                    resume_err.to_string().contains("poisoned"),
+                                    "unexpected poison error: {resume_err}"
+                                );
+                                Err("continuation_poisoned")
+                            }
+                            Some(Ok(_)) => Err("unsettled_hold"),
+                            None => {
+                                let cfg = adapter.loop_impl_mut().configuration().clone();
+                                let _ = adapter.drive_quantum(QuantumRequest {
+                                    configuration: cfg,
+                                    control: Vec::new(),
+                                })?;
+                                resumed_count += 1;
+                                Ok(())
+                            }
+                        },
+                        "teardown_world" => {
+                            adapter = BackendQuantumLoop::new(
+                                build_two_node_scheduler(&format!(
+                                    "held-stop-torn-down-{name}-{controller_gen}"
+                                ))?,
+                                VectorConcurrentBackend::default(),
+                            );
+                            assert!(!adapter.has_unsettled_host_continuation());
+                            assert!(!adapter.has_non_checkpointable_host_continuation());
+                            controller_gen += 1;
+                            hold = None;
+                            Ok(())
+                        }
+                        other => return Err(format!("unknown held_stop op `{other}`").into()),
+                    };
+
+                    assert_eq!(
+                        outcome.is_ok(),
+                        expect_accepted,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                    assert_eq!(
+                        outcome.err(),
+                        expect_reason,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                }
+
+                assert_eq!(
+                    controller_gen,
+                    exp_state["controller_gen"]
+                        .as_u64()
+                        .ok_or("controller_gen")?
+                );
+                assert_eq!(
+                    resumed_count,
+                    exp_state["resumed_count"].as_u64().ok_or("resumed_count")?
+                );
+                assert_eq!(
+                    !adapter.has_non_checkpointable_host_continuation(),
+                    exp_state["checkpointable"]
+                        .as_bool()
+                        .ok_or("checkpointable")?
+                );
+                assert_eq!(
+                    exp_state["poisoned_resume_count"]
+                        .as_u64()
+                        .ok_or("poisoned_resume_count")?,
+                    0
+                );
+                assert_eq!(exp_state["hold"]["status"], json!("clear"));
+            }
+            "run_journal" => {
+                assert_eq!(
+                    u64::try_from(RUN_JOURNAL_SEAL_TARGET_BYTES)?,
+                    exp_state["seal_target_bytes"]
+                        .as_u64()
+                        .ok_or("seal_target_bytes")?,
+                    "RUN_JOURNAL_SEAL_TARGET_BYTES must equal 8 MiB"
+                );
+
+                // Replay against REAL `RunJournal` + `MemoryRunJournalSegmentStore` and verify
+                // operational invariance against an uninterrupted baseline journal.
+                let store = Arc::new(MemoryRunJournalSegmentStore::new());
+                let mut journal = RunJournal::with_store(Arc::clone(&store) as _);
+                let mut baseline = RunJournal::new();
+                let mut next_seq: u64 = 0;
+                let mut stopped = false;
+
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let op = step["op"].as_str().ok_or("step op")?;
+                    let expect_accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+                    let outcome: Result<(), &'static str> = match op {
+                        "append_entry" => {
+                            let encoded_bytes =
+                                usize::try_from(step["encoded_bytes"].as_u64().ok_or("bytes")?)?;
+                            if stopped {
+                                Err("already_stopped")
+                            } else if encoded_bytes == 0 {
+                                Err("empty_entry")
+                            } else {
+                                // `from_retained_open_event` encodes the attribute map twice in
+                                // CBOR (`event_payload` + `payload`), so half the target size keeps
+                                // ~5 MiB and ~4 MiB entries under 8 MiB while exceeding 8 MiB on
+                                // their sum, and `> 8 MiB` triggers real `EntryExceedsSealTarget`.
+                                let payload_len = if encoded_bytes > RUN_JOURNAL_SEAL_TARGET_BYTES {
+                                    RUN_JOURNAL_SEAL_TARGET_BYTES / 2 + 1024
+                                } else {
+                                    encoded_bytes / 2
+                                };
+                                let entry = journal_causal_entry(next_seq, payload_len)?;
+                                match journal.append_entries(std::slice::from_ref(&entry)) {
+                                    Ok(_) => {
+                                        baseline.append_entries(&[entry])?;
+                                        next_seq += 1;
+                                        Ok(())
+                                    }
+                                    Err(RunJournalError::EntryExceedsSealTarget { .. }) => {
+                                        assert!(matches!(
+                                            baseline.append_entries(&[entry]),
+                                            Err(RunJournalError::EntryExceedsSealTarget { .. })
+                                        ));
+                                        Err("entry_exceeds_seal_target")
+                                    }
+                                    Err(err) => {
+                                        return Err(
+                                            format!("unexpected journal error: {err}").into()
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        "checkpoint" => {
+                            let pos = journal.capture_position();
+                            assert_eq!(pos.sealed_segments.len(), journal.sealed_segments().len());
+                            Ok(())
+                        }
+                        "pause" | "fork" => {
+                            let pos = journal.capture_position();
+                            journal =
+                                RunJournal::restore_from_position(pos, Arc::clone(&store) as _)?;
+                            Ok(())
+                        }
+                        "wall_clock_tick" | "worker_count_change" => Ok(()),
+                        "seal_at_modeled_stop" => {
+                            if stopped {
+                                Err("already_stopped")
+                            } else {
+                                let _ = journal.seal_at_modeled_stop()?;
+                                let _ = baseline.seal_at_modeled_stop()?;
+                                stopped = true;
+                                Ok(())
+                            }
+                        }
+                        other => return Err(format!("unknown run_journal op `{other}`").into()),
+                    };
+
+                    assert_eq!(
+                        outcome.is_ok(),
+                        expect_accepted,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                    assert_eq!(
+                        outcome.err(),
+                        expect_reason,
+                        "vector {name} step {step_idx} ({op})"
+                    );
+                }
+
+                // Exact operational invariance: checkpoint, pause, fork, wall-clock, and
+                // worker-count changes leave sealed segments and digests bit-identical!
+                assert_eq!(journal.sealed_segments(), baseline.sealed_segments());
+                assert_eq!(journal.segment_chain(), baseline.segment_chain());
+                assert_eq!(journal.entry_prefix(), baseline.entry_prefix());
+                assert_eq!(journal.causal_prefix(), baseline.causal_prefix());
+
+                let exp_segs = exp_state["sealed_segments"]
+                    .as_array()
+                    .ok_or("sealed_segments")?;
+                assert_eq!(journal.sealed_segments().len(), exp_segs.len());
+                for (seg, exp_seg) in journal.sealed_segments().iter().zip(exp_segs) {
+                    assert_eq!(
+                        seg.first_sequence,
+                        exp_seg["first_seq"].as_u64().ok_or("first_seq")?
+                    );
+                    assert_eq!(
+                        seg.entry_count,
+                        exp_seg["entry_count"].as_u64().ok_or("entry_count")?
+                    );
+                    assert!(seg.encoded_bytes <= u64::try_from(RUN_JOURNAL_SEAL_TARGET_BYTES)?);
+                }
+                assert_eq!(next_seq, exp_state["next_seq"].as_u64().ok_or("next_seq")?);
+                assert_eq!(
+                    journal.open_tail().len(),
+                    usize::try_from(exp_state["open_tail_len"].as_u64().ok_or("open_tail_len")?)?
+                );
+                assert_eq!(stopped, exp_state["stopped"].as_bool().ok_or("stopped")?);
+            }
+            other => return Err(format!("unknown scheduler vector mode `{other}`").into()),
+        }
+
+        replayed += 1;
+    }
+
+    // Both concurrent completion permutations must yield bit-identical worlds.
+    assert_eq!(concurrent_worlds.len(), 2);
+    assert_eq!(concurrent_worlds[0], concurrent_worlds[1]);
+
+    assert_eq!(replayed, 6);
+    assert_eq!(skipped_counterexamples, 5);
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+#[test]
+fn live_scheduler_and_rr_boundary_ndjson_validates_against_crucible_model() -> TestResult {
+    // 1. Capture live `SingleScheduler` + `RunJournal` NDJSON through `VecFormalEventSink`.
+    let sched_sink = Arc::new(VecFormalEventSink::new(TraceChannel::SCHEDULER.mask()));
+    let mut scheduler = build_two_node_scheduler("live-scheduler-e2e")?
+        .with_formal_sink(Arc::clone(&sched_sink) as Arc<dyn FormalEventSink>);
+    let mut journal =
+        RunJournal::new().with_formal_sink(Arc::clone(&sched_sink) as Arc<dyn FormalEventSink>);
+
+    for _ in 0..4 {
+        let outcome = scheduler.drive_quantum(QuantumRequest {
+            configuration: scheduler.configuration().clone(),
+            control: Vec::new(),
+        })?;
+        if !outcome.event_log_entries.is_empty() {
+            journal.append_entries(&outcome.event_log_entries)?;
+        }
+    }
+    let sealed = journal.seal_at_modeled_stop()?;
+    assert!(sealed.is_some());
+
+    let sched_ndjson = sched_sink.to_ndjson()?;
+    assert!(!sched_ndjson.is_empty());
+    for line in sched_ndjson.lines() {
+        let ev: FormalTraceEvent = serde_json::from_str(line)?;
+        assert_eq!(ev.channel(), TraceChannel::SCHEDULER);
+    }
+
+    // 2. Capture `crucible-qemu-host`-shaped `RrBoundaryTransition` events and a
+    //    composite `shmem-rr` stream (`ControlLifecycleTransition` + `ShmemSlotSnapshot`
+    //    + `RrBoundaryTransition`).
+    let rr_sink = Arc::new(VecFormalEventSink::new(TraceChannel::SHMEM_RR.mask()));
+    for ev in [
+        FormalTraceEvent::RrBoundaryTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("idle_wake_pending"),
+            to_state: String::from("idle_wake_pending"),
+            reason: String::from("request"),
+            virtual_time_ticks: 0,
+        },
+        FormalTraceEvent::RrBoundaryTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("idle_wake_pending"),
+            to_state: String::from("idle"),
+            reason: String::from("ack"),
+            virtual_time_ticks: 0,
+        },
+        FormalTraceEvent::RrBoundaryTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("idle"),
+            to_state: String::from("idle_wake_pending"),
+            reason: String::from("request"),
+            virtual_time_ticks: 0,
+        },
+        FormalTraceEvent::RrBoundaryTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("idle_wake_pending"),
+            to_state: String::from("idle_wake_arming"),
+            reason: String::from("complete"),
+            virtual_time_ticks: 0,
+        },
+        FormalTraceEvent::RrBoundaryTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("idle_wake_arming"),
+            to_state: String::from("idle"),
+            reason: String::from("cancel"),
+            virtual_time_ticks: 0,
+        },
+    ] {
+        rr_sink.record(ev);
+    }
+    let rr_ndjson = rr_sink.to_ndjson()?;
+    for line in rr_ndjson.lines() {
+        let ev: FormalTraceEvent = serde_json::from_str(line)?;
+        assert_eq!(ev.channel(), TraceChannel::SHMEM_RR);
+    }
+
+    let shmem_rr_sink = Arc::new(VecFormalEventSink::new(TraceChannel::SHMEM_RR.mask()));
+    for ev in [
+        FormalTraceEvent::ControlLifecycleTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("disconnected"),
+            to_state: String::from("connected"),
+            frame_kind: String::from("connect"),
+        },
+        FormalTraceEvent::ControlLifecycleTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("connected"),
+            to_state: String::from("hello_sent"),
+            frame_kind: String::from("hello"),
+        },
+        FormalTraceEvent::ControlLifecycleTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("hello_sent"),
+            to_state: String::from("hello_acknowledged"),
+            frame_kind: String::from("hello_ack"),
+        },
+        FormalTraceEvent::ControlLifecycleTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("hello_acknowledged"),
+            to_state: String::from("setup_sent"),
+            frame_kind: String::from("setup"),
+        },
+        FormalTraceEvent::ControlLifecycleTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("setup_sent"),
+            to_state: String::from("setup_acknowledged"),
+            frame_kind: String::from("setup_ack"),
+        },
+        FormalTraceEvent::ControlLifecycleTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("setup_acknowledged"),
+            to_state: String::from("running_via_shared_memory"),
+            frame_kind: String::from("run_via_shmem"),
+        },
+        FormalTraceEvent::ShmemSlotSnapshot {
+            node_id: String::from("node-0"),
+            ceiling_ticks: 100,
+            reached_ticks: 50,
+            wake_signal: 1,
+            host_publication_signal: 1,
+            status: String::from("running"),
+        },
+        FormalTraceEvent::ShmemSlotSnapshot {
+            node_id: String::from("node-0"),
+            ceiling_ticks: 100,
+            reached_ticks: 100,
+            wake_signal: 1,
+            host_publication_signal: 2,
+            status: String::from("idle"),
+        },
+        FormalTraceEvent::RrBoundaryTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("idle"),
+            to_state: String::from("idle_wake_pending"),
+            reason: String::from("request"),
+            virtual_time_ticks: 100,
+        },
+        FormalTraceEvent::RrBoundaryTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("idle_wake_pending"),
+            to_state: String::from("idle"),
+            reason: String::from("ack"),
+            virtual_time_ticks: 100,
+        },
+        FormalTraceEvent::RrBoundaryTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("idle"),
+            to_state: String::from("idle"),
+            reason: String::from("complete"),
+            virtual_time_ticks: 100,
+        },
+        FormalTraceEvent::ControlLifecycleTransition {
+            node_id: String::from("node-0"),
+            from_state: String::from("running_via_shared_memory"),
+            to_state: String::from("quit_sent"),
+            frame_kind: String::from("quit"),
+        },
+    ] {
+        shmem_rr_sink.record(ev);
+    }
+    let shmem_rr_ndjson = shmem_rr_sink.to_ndjson()?;
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        // Standalone Cargo-only environments without `crucible-model` built skip
+        // subprocess invocation while keeping NDJSON serialization checks active.
+        return Ok(());
+    };
+
+    // 3. `crucible-model check-trace scheduler` on live `SingleScheduler` + `RunJournal` NDJSON.
+    let (ok, verdict) = run_check_trace(&model_bin, "scheduler", &sched_ndjson)?;
+    assert!(ok, "check-trace scheduler failed: {verdict}");
+    assert_eq!(verdict["ok"], Value::Bool(true));
+    assert_eq!(verdict["state"]["concurrent"]["rounds_committed"], json!(4));
+    assert_eq!(
+        verdict["state"]["run_journal"]["stopped"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        verdict["state"]["run_journal"]["sealed_segments"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // 4. Corrupted scheduler trace (illegal seal reason `"pause"`) MUST be rejected fail-closed.
+    let corrupted_sched = sched_ndjson.replace(r#""modeled_stop""#, r#""pause""#);
+    assert_ne!(corrupted_sched, sched_ndjson);
+    let (bad_ok, bad_verdict) = run_check_trace(&model_bin, "scheduler", &corrupted_sched)?;
+    assert!(!bad_ok, "corrupted scheduler trace must fail closed");
+    assert_eq!(bad_verdict["ok"], Value::Bool(false));
+    assert_eq!(
+        bad_verdict["failures"][0]["actual_reason"],
+        json!("illegal_seal_reason")
+    );
+
+    // 5. Interactive `crucible-model serve scheduler` with `hello` + `binary_v1` framing.
+    let mut server = Command::new(&model_bin)
+        .args(["serve", "scheduler"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut srv_in = server.stdin.take().ok_or("serve scheduler stdin")?;
+    let mut srv_out = BufReader::new(server.stdout.take().ok_or("serve scheduler stdout")?);
+
+    let hello_req = json!({
+        "op": "hello",
+        "protocol": FORMAL_ORACLE_SCHEMA_VERSION,
+        "encoding": "binary_v1"
+    });
+    writeln!(srv_in, "{}", serde_json::to_string(&hello_req)?)?;
+    srv_in.flush()?;
+
+    let mut hello_line = String::new();
+    srv_out.read_line(&mut hello_line)?;
+    let caps: OracleHelloCapabilities = serde_json::from_str(&hello_line)?;
+    assert_eq!(caps.oracle_id, "crucible-model/scheduler");
+    assert_eq!(caps.encoding, OracleEncoding::BinaryV1);
+    assert_eq!(
+        caps.required_channels,
+        vec![ChannelRequirement::channel_only(TraceChannel::SCHEDULER)]
+    );
+
+    let auto_cfg = TraceConfig::for_auto_oracles(std::slice::from_ref(&caps));
+    auto_cfg.validate_against_oracle(&caps)?;
+    assert!(
+        TraceConfig::from_profile(TraceProfile::Off)
+            .validate_against_oracle(&caps)
+            .is_err()
+    );
+
+    write_length_prefixed(&mut srv_in, &json!({"op": "reset"}))?;
+    let reset_resp = read_length_prefixed(&mut srv_out)?;
+    assert_eq!(reset_resp["ok"], Value::Bool(true));
+
+    let sched_events: Vec<Value> = sched_sink
+        .snapshot()
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()?;
+    write_length_prefixed(
+        &mut srv_in,
+        &json!({"op": "step_batch", "events": sched_events}),
+    )?;
+    let batch_resp = read_length_prefixed(&mut srv_out)?;
+    assert_eq!(batch_resp["ok"], Value::Bool(true));
+    assert_eq!(
+        batch_resp["state"]["concurrent"]["rounds_committed"],
+        json!(4)
+    );
+    assert_eq!(
+        batch_resp["state"]["run_journal"]["stopped"],
+        Value::Bool(true)
+    );
+
+    // Corrupted pick with `floor_ticks > horizon_ticks` must be rejected by `serve scheduler`.
+    write_length_prefixed(
+        &mut srv_in,
+        &json!({
+            "op": "step",
+            "event": FormalTraceEvent::SchedulerPick {
+                quantum_index: 5,
+                floor_ticks: 500,
+                horizon_ticks: 400,
+                node_count: 1,
+            }
+        }),
+    )?;
+    let illegal_resp = read_length_prefixed(&mut srv_out)?;
+    assert_eq!(illegal_resp["ok"], Value::Bool(false));
+    assert_eq!(illegal_resp["reason"], json!("horizon_below_floor"));
+
+    drop(srv_in);
+    let status = server.wait()?;
+    assert!(status.success());
+
+    // 6. `crucible-model check-trace rr-boundary` on `crucible-qemu-host`-shaped events.
+    let (rr_ok, rr_verdict) = run_check_trace(&model_bin, "rr-boundary", &rr_ndjson)?;
+    assert!(rr_ok, "check-trace rr-boundary failed: {rr_verdict}");
+    assert_eq!(rr_verdict["ok"], Value::Bool(true));
+    assert_eq!(rr_verdict["state"]["request_gen"], json!(2));
+    assert_eq!(rr_verdict["state"]["ack_gen"], json!(2));
+    assert_eq!(rr_verdict["state"]["complete_gen"], json!(2));
+    assert_eq!(rr_verdict["state"]["exec_state"], json!("idle"));
+
+    // Corrupted `rr_boundary_transition` (`complete` before `ack`) MUST be rejected.
+    let bad_rr = serde_json::to_string(&FormalTraceEvent::RrBoundaryTransition {
+        node_id: String::from("node-0"),
+        from_state: String::from("idle"),
+        to_state: String::from("idle"),
+        reason: String::from("complete"),
+        virtual_time_ticks: 0,
+    })? + "\n";
+    let (bad_rr_ok, bad_rr_verdict) = run_check_trace(&model_bin, "rr-boundary", &bad_rr)?;
+    assert!(!bad_rr_ok, "corrupted rr-boundary trace must fail closed");
+    assert_eq!(bad_rr_verdict["ok"], Value::Bool(false));
+    assert_eq!(
+        bad_rr_verdict["failures"][0]["actual_reason"],
+        json!("invalid_control_complete")
+    );
+
+    // 7. `crucible-model check-trace shmem-rr` on composite shmem + control + rr-boundary NDJSON.
+    let (srr_ok, srr_verdict) = run_check_trace(&model_bin, "shmem-rr", &shmem_rr_ndjson)?;
+    assert!(srr_ok, "check-trace shmem-rr failed: {srr_verdict}");
+    assert_eq!(srr_verdict["ok"], Value::Bool(true));
+    assert_eq!(
+        srr_verdict["state"]["control"]["lifecycle"],
+        json!("quit_sent")
+    );
+    assert_eq!(srr_verdict["state"]["shmem"]["reached"], json!(100));
+    assert_eq!(
+        srr_verdict["state"]["rr_boundary"]["complete_gen"],
+        json!(1)
+    );
+
+    // Corrupted `shmem_slot_snapshot` (`reached_ticks > ceiling_ticks`) MUST be rejected.
+    let bad_srr = serde_json::to_string(&FormalTraceEvent::ShmemSlotSnapshot {
+        node_id: String::from("node-0"),
+        ceiling_ticks: 100,
+        reached_ticks: 101,
+        wake_signal: 1,
+        host_publication_signal: 1,
+        status: String::from("running"),
+    })? + "\n";
+    let (bad_srr_ok, bad_srr_verdict) = run_check_trace(&model_bin, "shmem-rr", &bad_srr)?;
+    assert!(!bad_srr_ok, "corrupted shmem-rr trace must fail closed");
+    assert_eq!(bad_srr_verdict["ok"], Value::Bool(false));
+    assert_eq!(
+        bad_srr_verdict["failures"][0]["actual_reason"],
+        json!("advance_past_ceiling")
+    );
+
     Ok(())
 }

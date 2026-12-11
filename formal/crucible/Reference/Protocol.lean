@@ -360,8 +360,9 @@ def checkTrace (model : OracleModel) (framing : Framing) : IO UInt32 := do
       else
         let (eventJson, expectedOk, expectedReason?) :=
           match record.getObjVal? "event" with
-          | .ok ev => (ev, fieldOr Bool record "expected_ok" true, fieldOpt String record "expected_reason")
-          | .error _ => (record, true, none)
+          | .ok (.obj m) =>
+            (.obj m, fieldOr Bool record "expected_ok" true, fieldOpt String record "expected_reason")
+          | _ => (record, true, none)
         match ← session.step eventJson with
         | .error message =>
           failures := failures.push <| Json.mkObj

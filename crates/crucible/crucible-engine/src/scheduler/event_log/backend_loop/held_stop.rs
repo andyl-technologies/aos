@@ -179,12 +179,39 @@ impl<B, I> BackendQuantumLoop<SingleScheduler, B, I> {
         !clean_zero_peer_selectable
     }
 
+    /// Attaches an observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// to the wrapped [`SingleScheduler`] and its [`RunJournal`].
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn crate::formal_trace::FormalEventSink>) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// attached to the wrapped [`SingleScheduler`] and its [`RunJournal`].
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn crate::formal_trace::FormalEventSink>>) {
+        self.loop_impl.set_formal_sink(sink);
+    }
+
     /// Poisons a failed logical settlement before another RUN or checkpoint.
     ///
     /// Held evidence remains retained for whole-world teardown and diagnostics;
     /// this operation never replies, resumes, drains peers, or creates receipts.
     pub fn abort_host_stop_settlement(&mut self) {
         self.continuation_poisoned = true;
+        self.loop_impl.emit_scheduler_formal_event(|| {
+            let node_id = self
+                .held_host_continuation
+                .as_ref()
+                .and_then(|state| state.source_stop.as_ref())
+                .map(|stop| stop.node.node.name.clone())
+                .unwrap_or_default();
+            crate::formal_trace::FormalTraceEvent::SchedulerHeldStop {
+                node_id,
+                reason: String::from("aborted_settlement"),
+                poisoned: true,
+            }
+        });
     }
 
     /// Returns the committed canonical guest stop, when it can be offered.
@@ -342,6 +369,13 @@ where
                     || self.loop_impl.event_log_offset() != witness.offer_log_offset
                 {
                     self.continuation_poisoned = true;
+                    self.loop_impl.emit_scheduler_formal_event(|| {
+                        crate::formal_trace::FormalTraceEvent::SchedulerHeldStop {
+                            node_id: witness.node().name.clone(),
+                            reason: String::from("settlement_prefix_mutated"),
+                            poisoned: true,
+                        }
+                    });
                 }
                 return Err(error);
             }

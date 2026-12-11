@@ -177,6 +177,21 @@ where
                 next.drive_concurrent_authoritative_quantum_limited(request, maximum_runs)?;
             return self.complete_host_control_only(next, outcome);
         }
+        prepared.next.emit_scheduler_formal_event(|| {
+            let floor_ticks = prepared.next.frontier.ticks;
+            let horizon_ticks = prepared
+                .runs
+                .iter()
+                .map(|run| run.plan.projected_target_time.ticks)
+                .max()
+                .unwrap_or(floor_ticks);
+            crate::formal_trace::FormalTraceEvent::SchedulerPick {
+                quantum_index: prepared.next.quanta,
+                floor_ticks,
+                horizon_ticks,
+                node_count: prepared.runs.len(),
+            }
+        });
         let mut runs = Vec::with_capacity(prepared.runs.len());
         for planned in &prepared.runs {
             runs.push(ConcurrentBackendRun {
@@ -911,6 +926,20 @@ where
                             controller_generation: self.held_stop_generation,
                             physical_pause: VirtualTime { ticks: reached },
                             kind,
+                        });
+                        staged_scheduler.emit_scheduler_formal_event(|| {
+                            let node_id = source_stop
+                                .as_ref()
+                                .map(|stop| stop.node.node.name.clone())
+                                .unwrap_or_default();
+                            let stop_reason = match kind {
+                                HeldHostStopKind::GuestSelectable => "guest_selectable",
+                            };
+                            crate::formal_trace::FormalTraceEvent::SchedulerHeldStop {
+                                node_id,
+                                reason: stop_reason.to_owned(),
+                                poisoned: false,
+                            }
                         });
                     }
                     if self.parallel_choice_free_boot

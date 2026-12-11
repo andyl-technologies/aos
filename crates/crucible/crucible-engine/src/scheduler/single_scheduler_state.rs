@@ -217,8 +217,36 @@ impl SingleScheduler {
             lock_held: false,
             last_advance: None,
             last_topology_recompute: false,
+            formal_sink: crate::formal_trace::FormalSinkSlot::none(),
         };
         Ok(scheduler)
+    }
+
+    /// Attaches an observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// to this scheduler and its underlying [`RunJournal`].
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn crate::formal_trace::FormalEventSink>) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// attached to this scheduler and its underlying [`RunJournal`].
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn crate::formal_trace::FormalEventSink>>) {
+        self.event_log
+            .set_formal_sink(sink.as_ref().map(Arc::clone));
+        self.formal_sink.set(sink);
+    }
+
+    /// Emits a channel-gated scheduler formal trace event without perturbing
+    /// simulation state or propagating observer panics.
+    #[inline]
+    pub(super) fn emit_scheduler_formal_event(
+        &self,
+        make: impl FnOnce() -> crate::formal_trace::FormalTraceEvent,
+    ) {
+        self.formal_sink
+            .emit(crate::formal_trace::TraceChannel::SCHEDULER, make);
     }
 
     /// Returns the current scheduler configuration.
