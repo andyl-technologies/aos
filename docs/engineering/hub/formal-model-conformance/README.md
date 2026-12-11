@@ -58,7 +58,6 @@ severity and by the evidence recorded for each item.
 | 9 | [CACHE-3](cache.md#pipeline), [CACHE-6](cache.md#pipeline), [CACHE-15](cache.md#pipeline), [CACHE-25](cache.md#pipeline), [CACHE-31](cache.md#cache-31-placement-copies-now-take-write-tickets-fail-closed-but-lack-copy-rows-and-read-back-on-abort), [CACHE-32](cache.md#cache-32-placement-copies-order-archives-and-references-first-but-ticket-begin-does-not-verify-destination-presence), [CACHE-40](cache.md#cache-40-possiblycompleted-multipart-aborts-now-settle-immutable-objects-while-mutable-pointers-still-refuse) | Delete arrival-bound waits (`CACHE-2`), owner-fenced deletion leases (`CACHE-7`), per-location quota + durable leak ledgers (`CACHE-18`, `CACHE-26`, `CACHE-29`, `CACHE-33`), non-starving inventory (`CACHE-19`), and cache multipart rows + create-expiry aborts (`CACHE-38`, `CACHE-39`) are now closed; attempt-counter ticket coverage, frozen mark roots, orphan archive sweeps, destination SQL presence checks on replication, and mutable-pointer `PossiblyCompleted` aborts remain open. | confirmed |
 | 10 | [OCI-14](oci.md#oci-14-registry-deletion-blocks-on-active-claims-and-staging-cleanup-without-a-provider-write-arrival-bound-wait), [OCI-1](oci.md#oci-1-the-lock-and-fence-remain-separate-tables-from-oci_registry_state), [OCI-3](oci.md#oci-3-the-planner-still-runs-a-post-traversal-unreferenced_since-reconciliation-step), [OCI-8](oci.md#oci-8-repair-plan-execution-is-wired-in-native-only-not-in-worker) | OCI epoch advances (`OCI-2`), `marked` restorable GC state and dead-action exit (`OCI-7`, `OCI-9`), claim-lease expiry (`OCI-5`), plan cancellation (`OCI-19`), tag-move rewrites (`OCI-10`), and scoped upload/GC cleanup (`OCI-16`) are closed; registry deletion still lacks a provider-write arrival-bound wait before empty inventory, and GC lock/fence columns remain separate from `oci_registry_state`. | confirmed |
 | 11 | [IAM-1](iam.md#iam-1-the-request-gate-is-several-reads), [IAM-2](iam.md#iam-2-memberships-do-not-record-the-incarnation-they-were-granted-to), [IAM-3](iam.md#iam-3-token-live-authority-filtering-still-evaluates-against-token-scope-on-some-paths), [IAM-8](iam.md#iam-8-guard-versions-remain-per-scope-rather-than-one-instance-wide-counter), [IAM-33](iam.md#iam-33-principal-and-credential-cascades-are-hardened-but-protocol-to-identity-coupling-is-still-partial) | Atomic OIDC flow completion (`IAM-12`) and passkey `owner_incarnation` + soft-delete counter retention (`IAM-36`) are now closed; single-snapshot request gate, membership incarnation columns, per-target token narrowing, instance-wide guard counters, and remaining protocol-to-identity purge coupling remain open. | confirmed |
-| 12 | [AUTH-13](authority.md#auth-13-nothing-is-ever-pruned), [AUTH-14](authority.md#auth-14-a-retained-journal-cannot-be-continued-in-a-reused-namespace), [AUTH-15](authority.md#auth-15-clock-sessions-are-not-numbered-and-the-worker-issuer-lacks-session-recovery-markers) | Watermark challenge nonce binding (`AUTH-10`) and standalone native issuer ledger receipts (`AUTH-11`) are now closed, leaving zero open storage-authority correctness items (only lifetime/design-change items: receipt/revision pruning, retained-journal namespace attachment, and Worker numbered clock sessions). | confirmed |
 
 On the evidence recorded, these findings rank below the table above. Each
 row says why.
@@ -70,11 +69,18 @@ row says why.
 
 ## Executable conformance vectors
 
-`crates/hub/aos-hub-model/tests/formal_conformance_vectors.rs` currently
-replays **180 vectors** across **16 suites** in `formal/hub/vectors/` directly
-against `aos-hub-model`, with **35** explicitly accounted skips for vectors
-whose semantics belong to database, HTTP, OCI routing, or service-layer crates
-outside `aos-hub-model`.
+All **19** checked-in model vector suites in `formal/hub/vectors/` are replayed
+directly against real Rust code:
+
+- `crates/hub/aos-hub-model/tests/formal_conformance_vectors.rs` replays
+  **170 vectors** across **16 suites** directly against `aos-hub-model`, with
+  **34** explicitly accounted skips for vectors whose semantics belong to
+  database, HTTP, OCI routing, or service-layer crates outside `aos-hub-model`.
+- `crates/hub/aos-hub-db/tests/formal_conformance_vectors.rs` replays
+  `ingress.json` (14/14), `work-plan.json` (18/18), and `key-rotation.json`
+  (3/3) against `aos-hub-db`.
+- `crates/hub/aos-hub-native/src/storage_work.rs` replays `rolling-deploy.json`
+  (5/5) against `aos-hub-native`.
 
 ## Pages
 
@@ -82,9 +88,7 @@ Items are numbered within their area and keep their numbers when the
 specification is revised. A number that is absent is not in use and is not
 reassigned. Each page has a matching page of theorems in
 [What is proved](../formal-model-theorems/README.md). Compound kinds
-(`correctness and lifetime`) are counted under `Correctness`; entries whose
-primary kind is `design change` with a deployment-specific note (`AUTH-15`)
-are counted under `Design change`.
+(`correctness and lifetime`) are counted under `Correctness`.
 
 | Page | Area | Items | Correctness | Lifetime | Design change | Entries |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -94,11 +98,10 @@ are counted under `Design change`.
 | [iam.md](iam.md) | Authorization and identity | `IAM-` | 6 | 0 | 4 | 10 |
 | [kernels.md](kernels.md) | Retention and delivery kernels | `KER-` | 0 | 0 | 1 | 1 |
 | [lifecycle.md](lifecycle.md) | Lifecycle | `LIFE-` | 5 | 5 | 6 | 16 |
-| [authority.md](authority.md) | Storage authority | `AUTH-` | 0 | 2 | 2 | 4 |
 | [cache.md](cache.md) | Binary cache | `CACHE-` | 6 | 3 | 7 | 16 |
 | [oci.md](oci.md) | OCI registry | `OCI-` | 3 | 2 | 0 | 5 |
 | [upload.md](upload.md) | Direct upload | `UP-` | 4 | 2 | 1 | 7 |
 | [publication.md](publication.md) | Publication | `PUB-` | 11 | 10 | 4 | 25 |
 | [control.md](control.md) | Control plane | `CTL-` | 11 | 0 | 7 | 18 |
 | [runtime.md](runtime.md) | Runtime | `RUN-` | 4 | 0 | 5 | 9 |
-| **Total** | | | **57** | **31** | **51** | **139** |
+| **Total** | | | **57** | **29** | **49** | **135** |

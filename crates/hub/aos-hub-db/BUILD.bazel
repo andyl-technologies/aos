@@ -209,3 +209,19 @@ rust_test(
         "@aos_crates//:tempfile",
     ],
 )
+
+rust_test(
+    name = "formal_conformance_vectors",
+    srcs = ["tests/formal_conformance_vectors.rs"],
+    data = ["//formal/hub/vectors:vectors"],
+    edition = "2024",
+    deps = [
+        ":aos_hub_db",
+        "//crates/core/aos-crypto:aos_crypto",
+    ] + aos_crates_deps([
+        "anyhow",
+        "serde_json",
+        "tempfile",
+        "tokio",
+    ]),
+)

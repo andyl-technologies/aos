@@ -13,12 +13,9 @@ import Hub.Publish.ChannelHistory
 import Hub.Publish.Release
 import Hub.Publish.History
 import Hub.Publish.Staged
-import Hub.Publish.Mirror
-import Hub.Publish.PackAdmission
 import Hub.Publish.LeaseShape
 import Hub.Publish.SlotLease
 import Hub.Publish.SessionLease
-import Hub.Publish.SchedulerLease
 import Hub.Publish.RecoveryJob
 import Hub.Publish.PointerEffect
 import Hub.Publish.Upkeep
@@ -34,7 +31,6 @@ import Hub.Publish.Registry
 import Hub.Publish.RegistryShape
 import Hub.Publish.RegistryInvariant
 import Hub.Publish.RegistryCounterexample
-import Hub.Publish.MirrorEffect
 import Hub.Publish.RegistryLivenessSteps
 import Hub.Publish.RegistryLivenessRecovery
 import Hub.Publish.RegistryLiveness
@@ -43,12 +39,6 @@ import Hub.Publish.RegistryUpkeepInvariant
 import Hub.Publish.RegistryUpkeepStored
 import Hub.Publish.RegistryUpkeepSafety
 import Hub.Publish.RegistryUpkeepCounterexample
-import Hub.Publish.RegistryRestore
-import Hub.Publish.RegistryRestoreInvariant
-import Hub.Publish.RegistryRestoreSafety
-import Hub.Publish.RegistryRestoreCounterexample
-import Hub.Publish.RegistryRollout
-import Hub.Publish.RegistryRolloutInvariant
 import Hub.Publish.Placements
 import Hub.Publish.PlacementsInvariant
 import Hub.Publish.PlacementsSafety
@@ -76,21 +66,16 @@ upgraded.
   has an exit too.
 * `Hub.Publish.Index`, `Snapshot`: the registry index and release artifact
   snapshots.
-* `Hub.Publish.Channel`, `Release`, `Staged`, `Mirror`: the channel row, the
-  release chain, the staged release, and the mirror import.
-* `Hub.Publish.PackAdmission`: two-tier tenant-fair body and validation
-  admission for registry Git pack uploads, queue caps, deadlines, and
-  leak-free cancellation.
+* `Hub.Publish.Channel`, `Release`, `Staged`: the channel row, the
+  release chain, and the staged release.
 
 ## The patterns the rows instantiate
 
-* `Hub.Publish.LeaseShape`, `SlotLease`, `SessionLease`, `SchedulerLease`:
-  the pointer slot, the manifest session epoch, and the mirror scheduler
-  epoch are fenced leases (`Hub.Lease`).
+* `Hub.Publish.LeaseShape`, `SlotLease`, `SessionLease`:
+  the pointer slot and manifest session epoch are fenced leases (`Hub.Lease`).
 * `Hub.Publish.RecoveryJob`: recovery of a failed publication is a durable
   job (`Hub.Job`).
-* `Hub.Publish.PointerEffect`, `MirrorEffect`: a pointer write in transit,
-  and a mirror import's write to its stage or final key, are effects behind
+* `Hub.Publish.PointerEffect`: a pointer write in transit is an effect behind
   the per-key guard (`Hub.Effect`).
 
 ## Bounded state
@@ -124,9 +109,4 @@ upgraded.
   `RegistryUpkeepStored`, `RegistryUpkeepSafety`,
   `RegistryUpkeepCounterexample`: pruning in the registry, where a
   publication is pinned by the rows that name it.
-* `Hub.Publish.RegistryRestore`, `RegistryRestoreInvariant`,
-  `RegistryRestoreSafety`, `RegistryRestoreCounterexample`: the whole
-  registry and the mirror import across a database restore.
-* `Hub.Publish.RegistryRollout`, `RegistryRolloutInvariant`: format versions
-  of every row across a rolling deploy.
 -/

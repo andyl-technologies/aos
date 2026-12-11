@@ -1,4 +1,5 @@
 import Hub.Machine
+import Hub.Iam.Ceiling
 import Hub.Iam.IdentityUsable
 import Hub.Iam.Ending
 import Hub.Iam.Devices
@@ -191,6 +192,8 @@ structure Event where
   registrant : Option Nat := none
   /-- A passkey being removed from its user. -/
   forgets : Option Nat := none
+  /-- The acting principal authorizing a direct membership grant or revocation. -/
+  actor : Option Nat := none
 
 /-! ## Which steps travel together -/
 
@@ -526,13 +529,52 @@ def carried (tm : Timing) (j : State) (e : Event) : Bool :=
     Linked.carried Tokens.standing j.tokens (commit tm j e).tokens
       (Identity.tokenUsable (commit tm j e).identity.core) j.tokenLinks
 
+/-- The role a principal currently holds at `scope` under its current
+incarnation, if any. -/
+def currentRole (s : Identity.State) (principal : Nat) (scope : Scope) : Option Role :=
+  let inc := Identity.incarnationOf s principal
+  (s.core.memberships.find? fun m =>
+    decide (m.principal = principal) && decide (m.incarnation = inc) && decide (m.scope = scope)).map
+    (·.role)
+
+/-- Whether an event is an IdP login role-mapping rather than a direct
+membership management write by an acting principal. -/
+def isLoginMapping (e : Event) : Bool :=
+  match e.owners with
+  | some (.loginMapping _ _ _) => true
+  | _ => false
+
+/-- Ceiling rule (`Hub.Iam.Ceiling`): every direct membership grant or
+revocation names an acting principal whose grants at the target scope satisfy
+`Ceiling.mayManage` (holds `members.manage`, outranks the replaced and desired
+roles, and holds every permission the desired role confers). -/
+def ceilingRule (j : State) (e : Event) : Bool :=
+  match e.identity with
+  | some (.grant principal scope role) =>
+    if isLoginMapping e then true
+    else
+      match e.actor, Gate.contextOf j.identity.core scope with
+      | some actor, some ctx =>
+        Ceiling.mayManage
+          (Gate.grantsOf j.identity.core actor (Identity.incarnationOf j.identity actor))
+          ctx (currentRole j.identity principal scope) (some role)
+      | _, _ => false
+  | some (.revoke principal scope) =>
+    match e.actor, Gate.contextOf j.identity.core scope with
+    | some actor, some ctx =>
+      Ceiling.mayManage
+        (Gate.grantsOf j.identity.core actor (Identity.incarnationOf j.identity actor))
+        ctx (currentRole j.identity principal scope) none
+    | _, _ => false
+  | _ => true
+
 /-- The rules about which rows are created and used together. On their own
 they describe the product of the machines without the agreement between
 their rows; `Hub.Iam.Joined.uncoupled_rotates_refused_family` shows what that
 product admits. -/
 def paired (tm : Timing) (j : State) (e : Event) : Bool :=
   familyRule tm j e && sessionRule j e && deviceRule j e && artifactRule j e && tokenRule j e &&
-    ownersRule j e && passkeyRule j e
+    ownersRule j e && passkeyRule j e && ceilingRule j e
 
 /-- Every rule about which steps travel together. -/
 def sync (tm : Timing) (j : State) (e : Event) : Bool :=
@@ -780,8 +822,88 @@ theorem Allowed.rules {j : State} {e : Event} (allowed : Allowed tm j e) :
       carried tm j e = true ∧ passkeyRule j e = true := by
   have rule := allowed.synchronized
   simp only [sync, paired, Bool.and_eq_true] at rule
-  exact ⟨rule.1.1.1.1.1.1.1, rule.1.1.1.1.1.1.2, rule.1.1.1.1.1.2, rule.1.1.1.1.2, rule.1.1.1.2,
-    rule.1.1.2, rule.2, rule.1.2⟩
+  exact ⟨rule.1.1.1.1.1.1.1.1, rule.1.1.1.1.1.1.1.2, rule.1.1.1.1.1.1.2, rule.1.1.1.1.1.2,
+    rule.1.1.1.1.2, rule.1.1.1.2, rule.2, rule.1.1.2⟩
+
+/-- Every allowed joint transaction satisfies the membership-management ceiling. -/
+theorem Allowed.ceiling {j : State} {e : Event} (allowed : Allowed tm j e) :
+    ceilingRule j e = true := by
+  have rule := allowed.synchronized
+  simp only [sync, paired, Bool.and_eq_true] at rule
+  exact rule.1.2
+
+/-- A direct membership grant or revocation in the composite IAM machine never
+creates authority: whatever `principal` can do at a context `targetCtx` whose
+ancestor closure contains the written scope's ancestors after the step, either
+`principal` or the acting principal `actor` could already do before. -/
+theorem membership_step_no_new_authority {j : State} {e : Event} (allowed : Allowed tm j e)
+    {target : Nat} {scope : Scope} {role : Role}
+    (isGrant : e.identity = some (.grant target scope role))
+    (direct : isLoginMapping e = false) :
+    ∃ actor ctx,
+      e.actor = some actor ∧
+        Gate.contextOf j.identity.core scope = some ctx ∧
+        Ceiling.mayManage
+          (Gate.grantsOf j.identity.core actor (Identity.incarnationOf j.identity actor))
+          ctx (currentRole j.identity target scope) (some role) = true ∧
+        ∀ (principal : Nat) (permission : Permission) (targetCtx : Context),
+          (∀ s ∈ ctx.ancestors, s ∈ targetCtx.ancestors) →
+          allow
+            (Gate.grantsOf (apply tm j e).identity.core principal
+              (Identity.incarnationOf (apply tm j e).identity principal))
+            permission targetCtx = true →
+          allow
+            (Gate.grantsOf j.identity.core principal (Identity.incarnationOf j.identity principal))
+            permission targetCtx = true ∨
+            allow
+              (Gate.grantsOf j.identity.core actor (Identity.incarnationOf j.identity actor))
+              permission targetCtx = true := by
+  have ceil := allowed.ceiling
+  simp only [ceilingRule, isGrant, direct, Bool.false_eq_true, ↓reduceIte] at ceil
+  cases hactor : e.actor with
+  | none => simp [hactor] at ceil
+  | some actor =>
+    cases hctx : Gate.contextOf j.identity.core scope with
+    | none => simp [hactor, hctx] at ceil
+    | some ctx =>
+      simp only [hactor, hctx] at ceil
+      refine ⟨actor, ctx, rfl, rfl, ceil, ?_⟩
+      intro principal permission targetCtx sub after
+      have idEq :
+          (apply tm j e).identity = Identity.apply tm j.identity (.grant target scope role) := by
+        simp [apply, settle, commit, partApply, isGrant]
+      rw [idEq] at after
+      have incEq :
+          Identity.incarnationOf (Identity.apply tm j.identity (.grant target scope role)) principal =
+            Identity.incarnationOf j.identity principal := rfl
+      rw [incEq] at after
+      obtain ⟨grant, held, covered, conferred⟩ := allow_iff.mp after
+      have held' :
+          grant ∈
+            Gate.grantsOf j.identity.core principal (Identity.incarnationOf j.identity principal) ∨
+          grant = (scope, role) := by
+        simp only [Identity.apply, Identity.coreAfter, Identity.coreEvents, Identity.applyCore,
+          List.foldl, Gate.apply, Gate.grantsOf, Gate.others, List.filter_append, List.map_append,
+          List.mem_append, List.mem_map, List.mem_filter, Bool.and_eq_true, decide_eq_true_eq] at held
+        rcases held with ⟨m, ⟨⟨inOld, _⟩, mine⟩, rfl⟩ | ⟨m, ⟨inNew, _⟩, rfl⟩
+        · exact .inl (by
+            simp only [Gate.grantsOf, List.mem_map, List.mem_filter, Bool.and_eq_true,
+              decide_eq_true_eq]
+            exact ⟨m, ⟨inOld, mine⟩, rfl⟩)
+        · simp only [List.mem_singleton] at inNew
+          subst inNew
+          exact .inr rfl
+      rcases held' with old | rfl
+      · exact .inl (allow_iff.mpr ⟨grant, old, covered, conferred⟩)
+      · have actorHoldsAtScope :
+            allow
+              (Gate.grantsOf j.identity.core actor (Identity.incarnationOf j.identity actor))
+              permission ctx = true := by
+          have parts := Ceiling.mayManage_iff.mp ceil
+          have contained := parts.2.2.2 role rfl
+          simp only [Ceiling.contains, List.all_eq_true] at contained
+          exact contained permission conferred
+        exact .inr (allow_inherits sub actorHoldsAtScope)
 
 /-- The identity machine's state after a transaction is its own step's. -/
 theorem apply_identity (tm : Timing) (j : State) (e : Event) :
