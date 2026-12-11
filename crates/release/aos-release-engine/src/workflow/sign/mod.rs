@@ -3,7 +3,7 @@
 //! Distributed threshold signers on separate machines or HSMs cannot all be
 //! invoked synchronously from one coordinator host. This module implements the
 //! porcelain workflow around canonical [`SigningRequestV1`] and
-//! [`SignatureShareV1`] envelopes:
+//! [`aos_release_format::multiparty::SignatureShareV1`] envelopes:
 //!
 //! - `status` inspects every pending signing request in the work directory
 //!   (`finalized/signing/` and `publish/<slug>/signing/`) and reports collected
@@ -17,45 +17,31 @@
 //! - `collect` validates and atomically installs co-signer share file(s) into
 //!   the matching work-directory signing slot using no-clobber installation.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+mod slots;
+mod tally;
+
+use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
 use aos_release_coordinator::config::{MaintainerConfig, RoleKey, SigningMode};
 use aos_release_coordinator::signer::ExternalSigner;
-use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
-use aos_release_format::multiparty::{
-    SignatureShareV1, SigningRequestV1, ThresholdArtifactKind, verify_share,
-};
-use aos_release_format::signing::{SignerRole, TrustedEd25519Key};
+use aos_release_format::multiparty::{SigningRequestV1, ThresholdArtifactKind};
+use aos_release_format::signing::TrustedEd25519Key;
 use aos_release_format::state::ReleaseState;
-use serde::Serialize;
 
 use super::super::{capture, sign_share};
 use super::observe;
-use super::planner::ThresholdSigningFacts;
 use super::steps::Driver;
-use super::workdir::{self, WorkDir};
 use super::{Session, confirm_action, status};
 use crate::options::{
-    ReleaseSignCollectArgs, ReleaseSignCommand, ReleaseSignContributeArgs, ReleaseSignPrepareArgs,
-    ReleaseWorkArgs,
+    ReleaseSignCommand, ReleaseSignContributeArgs, ReleaseSignPrepareArgs, ReleaseWorkArgs,
 };
 
-/// Verified signature shares discovered beside one prepared signing request.
-#[derive(Debug)]
-pub(super) struct ShareTally {
-    /// Validated canonical request on disk.
-    pub(super) request: SigningRequestV1,
-    /// Exact SHA-256 of the canonical request.
-    pub(super) request_digest: Sha256Digest,
-    /// Work-directory path of the request file.
-    pub(super) request_path: PathBuf,
-    /// Distinct verified `(key_id, share_path)` pairs in ascending `key_id` order.
-    pub(super) verified_shares: Vec<(String, PathBuf)>,
-}
+use slots::run_collect;
+use tally::collect_status_entries;
+pub(super) use tally::{observe_request_dir, signing_facts};
 
 /// Dispatches `aos maintain release sign <subcommand>`.
 ///
@@ -69,137 +55,6 @@ pub(super) async fn run(command: &ReleaseSignCommand, printer: &Printer) -> Resu
         ReleaseSignCommand::Contribute(args) => run_contribute(args, printer).await,
         ReleaseSignCommand::Collect(args) => run_collect(args, printer),
     }
-}
-
-/// Inspects a single signing directory for a prepared request and its valid shares.
-///
-/// Returns `Ok(None)` when the request file for `kind` does not exist yet.
-/// Shares that fail verification or belong to another request are ignored
-/// during read-only tallying; `sign collect` and the leaf step commands reject
-/// any invalid share fail-closed.
-///
-/// # Errors
-///
-/// Returns an error when the request file exists but is malformed, or when the
-/// signing directory cannot be read.
-pub(super) fn observe_request_dir(
-    config: &MaintainerConfig,
-    directory: &Path,
-    kind: ThresholdArtifactKind,
-) -> Result<Option<ShareTally>> {
-    let request_path = directory.join(kind.request_filename());
-    if !request_path.is_file() {
-        return Ok(None);
-    }
-    let request = sign_share::read_canonical_request(&request_path)?;
-    if request.artifact_kind != kind {
-        bail!(
-            "{} carries artifact kind {}, expected {kind}",
-            request_path.display(),
-            request.artifact_kind
-        );
-    }
-    let request_digest = request.digest()?;
-
-    let mut verified_shares = Vec::new();
-    if let Ok((trusted_keys, identities)) = role_keys_and_identities(config, request.role) {
-        let key_map: BTreeMap<&str, &TrustedEd25519Key> = trusted_keys
-            .iter()
-            .map(|key| (key.key_id.as_str(), key))
-            .collect();
-        let mut seen = BTreeSet::new();
-        for path in observe::files_matching(directory, kind.share_prefix(), ".json")? {
-            let Ok(share) = sign_share::read_canonical_share(&path) else {
-                continue;
-            };
-            let Some(trusted_key) = key_map.get(share.key_id.as_str()) else {
-                continue;
-            };
-            let Some(identity) = identities.get(&share.key_id) else {
-                continue;
-            };
-            if verify_share(&request, &share, trusted_key, identity).is_ok()
-                && seen.insert(share.key_id.clone())
-            {
-                verified_shares.push((share.key_id, path));
-            }
-        }
-    }
-    verified_shares.sort_by(|left, right| left.0.cmp(&right.0));
-
-    Ok(Some(ShareTally {
-        request,
-        request_digest,
-        request_path,
-        verified_shares,
-    }))
-}
-
-/// Computes planner [`ThresholdSigningFacts`] for one signing request slot.
-///
-/// # Errors
-///
-/// Returns an error when an existing request file is unreadable or malformed.
-pub(super) fn signing_facts(
-    config: &MaintainerConfig,
-    directory: &Path,
-    kind: ThresholdArtifactKind,
-    default_threshold: u16,
-    multiparty_configured: bool,
-) -> Result<ThresholdSigningFacts> {
-    match observe_request_dir(config, directory, kind)? {
-        Some(tally) => Ok(ThresholdSigningFacts {
-            multiparty: true,
-            prepared: true,
-            collected_shares: u16::try_from(tally.verified_shares.len())?,
-            threshold: tally.request.threshold,
-        }),
-        None => Ok(ThresholdSigningFacts {
-            multiparty: multiparty_configured,
-            prepared: false,
-            collected_shares: 0,
-            threshold: default_threshold,
-        }),
-    }
-}
-
-/// Loads all configured Ed25519 public keys and pinned identities for `role`.
-///
-/// # Errors
-///
-/// Returns an error when the role is absent from `config` or any public key
-/// file cannot be read or decoded.
-pub(super) fn role_keys_and_identities(
-    config: &MaintainerConfig,
-    role: SignerRole,
-) -> Result<(Vec<TrustedEd25519Key>, BTreeMap<String, String>)> {
-    let role_keys = config.role_keys(role)?;
-    let mut trusted = Vec::with_capacity(role_keys.keys.len());
-    let mut identities = BTreeMap::new();
-    for key in role_keys.keys {
-        let bytes = capture::control_file(&key.public_key, "configured signer public key")?;
-        trusted.push(TrustedEd25519Key::from_encoded(&key.key_id, &bytes)?);
-        identities.insert(key.key_id, key.verification_identity);
-    }
-    Ok((trusted, identities))
-}
-
-#[derive(Serialize)]
-struct SignStatusEntry {
-    artifact_kind: ThresholdArtifactKind,
-    role: SignerRole,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    destination: Option<String>,
-    request_path: String,
-    request_digest: Sha256Digest,
-    payload_digest: Sha256Digest,
-    threshold: u16,
-    collected: usize,
-    remaining: usize,
-    collected_key_ids: Vec<String>,
-    eligible_key_ids: Vec<String>,
-    ready: bool,
-    completed: bool,
 }
 
 fn run_status(args: &ReleaseWorkArgs, printer: &Printer) -> Result<()> {
@@ -262,96 +117,6 @@ fn run_status(args: &ReleaseWorkArgs, printer: &Printer) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn collect_status_entries(
-    session: &Session,
-    observation: &observe::Observation,
-) -> Result<Vec<SignStatusEntry>> {
-    let work = &session.work;
-    let mut entries = Vec::new();
-    let finalized = matches!(
-        observation.release.global,
-        Some(
-            ReleaseState::Finalized
-                | ReleaseState::Published
-                | ReleaseState::Rolling
-                | ReleaseState::Complete
-        )
-    );
-
-    if let Some(tally) = observe_request_dir(
-        &session.config,
-        &work.finalized_signing(),
-        ThresholdArtifactKind::ReleaseManifest,
-    )? {
-        entries.push(entry_from_tally(work, tally, None, finalized));
-    }
-
-    for destination in status::ordered(&session.plan.destinations) {
-        let name = destination.name.as_str();
-        let tuf_done = work.tuf_metadata(name).is_dir();
-        for kind in [
-            ThresholdArtifactKind::TufTargets,
-            ThresholdArtifactKind::TufDelegated,
-            ThresholdArtifactKind::TufSnapshot,
-        ] {
-            if let Some(tally) =
-                observe_request_dir(&session.config, &work.destination_signing(name), kind)?
-            {
-                entries.push(entry_from_tally(
-                    work,
-                    tally,
-                    Some(name.to_owned()),
-                    tuf_done,
-                ));
-            }
-        }
-        let ts_done = work.refreshed_timestamp(name).is_file();
-        if let Some(tally) = observe_request_dir(
-            &session.config,
-            &work.timestamp_signing(name),
-            ThresholdArtifactKind::TufTimestamp,
-        )? {
-            entries.push(entry_from_tally(
-                work,
-                tally,
-                Some(name.to_owned()),
-                ts_done,
-            ));
-        }
-    }
-    Ok(entries)
-}
-
-fn entry_from_tally(
-    work: &WorkDir,
-    tally: ShareTally,
-    destination: Option<String>,
-    completed: bool,
-) -> SignStatusEntry {
-    let collected = tally.verified_shares.len();
-    let threshold = usize::from(tally.request.threshold);
-    let remaining = threshold.saturating_sub(collected);
-    SignStatusEntry {
-        artifact_kind: tally.request.artifact_kind,
-        role: tally.request.role,
-        destination,
-        request_path: work.relative(&tally.request_path),
-        request_digest: tally.request_digest,
-        payload_digest: tally.request.payload_digest,
-        threshold: tally.request.threshold,
-        collected,
-        remaining,
-        collected_key_ids: tally
-            .verified_shares
-            .into_iter()
-            .map(|(key_id, _)| key_id)
-            .collect(),
-        eligible_key_ids: tally.request.eligible_key_ids,
-        ready: remaining == 0,
-        completed,
-    }
 }
 
 async fn run_prepare(args: &ReleaseSignPrepareArgs, printer: &Printer) -> Result<()> {
@@ -676,199 +441,6 @@ fn request_summary(
     lines
 }
 
-struct PendingSlot {
-    request: SigningRequestV1,
-    request_digest: Sha256Digest,
-    directory: PathBuf,
-    destination: Option<String>,
-}
-
-fn discover_pending_slots(session: &Session) -> Result<Vec<PendingSlot>> {
-    let work = &session.work;
-    let mut slots = Vec::new();
-
-    let mut try_add = |directory: PathBuf,
-                       kind: ThresholdArtifactKind,
-                       destination: Option<String>|
-     -> Result<()> {
-        let path = directory.join(kind.request_filename());
-        if !path.is_file() {
-            return Ok(());
-        }
-        let request = sign_share::read_canonical_request(&path)?;
-        if request.artifact_kind != kind {
-            bail!(
-                "{} carries unexpected artifact kind {}",
-                path.display(),
-                request.artifact_kind
-            );
-        }
-        let request_digest = request.digest()?;
-        slots.push(PendingSlot {
-            request,
-            request_digest,
-            directory,
-            destination,
-        });
-        Ok(())
-    };
-
-    try_add(
-        work.finalized_signing(),
-        ThresholdArtifactKind::ReleaseManifest,
-        None,
-    )?;
-    for destination in status::ordered(&session.plan.destinations) {
-        let name = destination.name.as_str();
-        for kind in [
-            ThresholdArtifactKind::TufTargets,
-            ThresholdArtifactKind::TufDelegated,
-            ThresholdArtifactKind::TufSnapshot,
-        ] {
-            try_add(work.destination_signing(name), kind, Some(name.to_owned()))?;
-        }
-        try_add(
-            work.timestamp_signing(name),
-            ThresholdArtifactKind::TufTimestamp,
-            Some(name.to_owned()),
-        )?;
-    }
-
-    Ok(slots)
-}
-
-fn run_collect(args: &ReleaseSignCollectArgs, printer: &Printer) -> Result<()> {
-    let session = Session::open(args.config.as_deref(), args.work.as_deref())?;
-    let slots = discover_pending_slots(&session)?;
-    if slots.is_empty() {
-        bail!(
-            "no pending signing requests exist in {}; run aos maintain release sign prepare first",
-            session.work.root().display()
-        );
-    }
-
-    let mut staged_installs: Vec<(usize, SignatureShareV1, PathBuf)> = Vec::new();
-    let mut planned_targets = BTreeSet::new();
-
-    for source in &args.shares {
-        let share = sign_share::read_canonical_share(source)
-            .with_context(|| format!("reading signature share {}", source.display()))?;
-        let slot_index = slots
-            .iter()
-            .position(|slot| {
-                slot.request_digest == share.request_digest
-                    && slot.request.artifact_kind == share.artifact_kind
-            })
-            .with_context(|| {
-                format!(
-                    "signature share {} (kind {}, request {}) matches no pending signing request in {}",
-                    source.display(),
-                    share.artifact_kind,
-                    share.request_digest,
-                    session.work.root().display()
-                )
-            })?;
-        let slot = &slots[slot_index];
-        let (trusted_keys, identities) =
-            role_keys_and_identities(&session.config, slot.request.role)?;
-        let trusted_key = trusted_keys
-            .iter()
-            .find(|key| key.key_id == share.key_id)
-            .with_context(|| {
-                format!(
-                    "key {} in {} is not configured under [signer.roles] for {:?}",
-                    share.key_id,
-                    source.display(),
-                    slot.request.role
-                )
-            })?;
-        let expected_identity = identities.get(&share.key_id).with_context(|| {
-            format!(
-                "key {} lacks a pinned verification identity in maintainer configuration",
-                share.key_id
-            )
-        })?;
-        verify_share(&slot.request, &share, trusted_key, expected_identity)?;
-
-        let destination_path = slot
-            .directory
-            .join(slot.request.artifact_kind.share_filename(&share.key_id));
-        if !planned_targets.insert(destination_path.clone()) {
-            bail!(
-                "duplicate signature share for key {} on {} in --share arguments",
-                share.key_id,
-                slot.request.artifact_kind
-            );
-        }
-        if destination_path.exists() {
-            bail!(
-                "signature share for key {} is already installed at {}; refusing to overwrite",
-                share.key_id,
-                session.work.relative(&destination_path)
-            );
-        }
-        staged_installs.push((slot_index, share, destination_path));
-    }
-
-    let mut installed_records = Vec::with_capacity(staged_installs.len());
-    let mut touched_slots = BTreeSet::new();
-    for (slot_index, share, target_path) in staged_installs {
-        let bytes = canonical::to_vec(&share)?;
-        workdir::write_new_file(&target_path, &bytes)?;
-        touched_slots.insert(slot_index);
-        installed_records.push(serde_json::json!({
-            "artifact_kind": share.artifact_kind,
-            "key_id": share.key_id,
-            "request_digest": share.request_digest,
-            "installed_to": session.work.relative(&target_path),
-        }));
-    }
-
-    let mut progress = Vec::new();
-    for slot_index in touched_slots {
-        let slot = &slots[slot_index];
-        let tally =
-            observe_request_dir(&session.config, &slot.directory, slot.request.artifact_kind)?
-                .context("pending signing request disappeared during collect")?;
-        let collected = tally.verified_shares.len();
-        let threshold = usize::from(slot.request.threshold);
-        let remaining = threshold.saturating_sub(collected);
-        progress.push(serde_json::json!({
-            "artifact_kind": slot.request.artifact_kind,
-            "destination": slot.destination,
-            "collected": collected,
-            "threshold": slot.request.threshold,
-            "remaining": remaining,
-            "ready": remaining == 0,
-        }));
-        let scope = slot
-            .destination
-            .as_deref()
-            .map_or_else(|| "release".to_owned(), str::to_owned);
-        if remaining == 0 {
-            printer.success(&format!(
-                "{} [{}]: threshold met ({collected}/{threshold}); run aos maintain release advance to continue",
-                slot.request.artifact_kind, scope
-            ));
-        } else {
-            printer.info(&format!(
-                "{} [{}]: {collected}/{threshold} shares collected ({remaining} more needed)",
-                slot.request.artifact_kind, scope
-            ));
-        }
-    }
-
-    if printer.json_if_active(&serde_json::json!({
-        "schema_version": "aos.release.sign-collect/v1",
-        "release_id": session.plan.release_id,
-        "installed": installed_records,
-        "progress": progress,
-    })) {
-        return Ok(());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
-#[path = "sign_tests.rs"]
+#[path = "../sign_tests.rs"]
 mod tests;

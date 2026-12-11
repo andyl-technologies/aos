@@ -17,7 +17,9 @@ use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
-use aos_release_format::multiparty::{SigningRequestV1, aggregate_tuf_signatures};
+use aos_release_format::multiparty::{
+    SigningRequestV1, TufSigningRequestParams, aggregate_tuf_signatures,
+};
 use aos_release_format::plan::ReleasePlan;
 use aos_release_format::signing::{
     SIGNING_REQUEST_DOMAIN, SignatureAlgorithm, SignerRole, SigningContext, SigningOperation,
@@ -257,16 +259,16 @@ async fn refresh(args: &ReleaseTimestampRefreshArgs, printer: &Printer) -> Resul
         .context("release plan lacks the timestamp signer policy")?;
     super::tuf::require_policy_match(&root.signed, &plan, TufRole::Timestamp)?;
 
-    let expected_request = SigningRequestV1::for_tuf(
-        &plan,
+    let expected_request = SigningRequestV1::for_tuf(&TufSigningRequestParams {
+        plan: &plan,
         plan_digest,
-        None,
-        TufRole::Timestamp,
-        args.version,
-        &payload,
+        manifest_digest: None,
+        role: TufRole::Timestamp,
+        metadata_version: args.version,
+        metadata_payload_bytes: &payload,
         requirement,
-        Some((destination.name.clone(), destination.surface)),
-    )?;
+        destination: Some((destination.name.as_str(), destination.surface)),
+    })?;
 
     if args.prepare_only {
         let request_digest = expected_request.digest()?;

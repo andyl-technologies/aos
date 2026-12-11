@@ -251,16 +251,16 @@ pub(super) async fn execute(
     let worker_guard = async_guard.clone_handle();
 
     let outcome = tokio::task::spawn_blocking(move || {
-        execute_blocking(
-            &root,
+        execute_blocking(BlockingHashRefresh {
+            root,
             owner_rel,
             original,
             hash_count,
             evaluation_roots,
             check,
             verbose,
-            worker_guard,
-        )
+            guard: worker_guard,
+        })
     })
     .await
     .context("hash refresh worker panicked")??;
@@ -270,9 +270,8 @@ pub(super) async fn execute(
     Ok(outcome)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_blocking(
-    root: &Path,
+struct BlockingHashRefresh {
+    root: PathBuf,
     owner_rel: String,
     original: String,
     hash_count: usize,
@@ -280,7 +279,19 @@ fn execute_blocking(
     check: bool,
     verbose: u8,
     guard: OwnerRestoreGuard,
-) -> Result<HashRefreshOutcome> {
+}
+
+fn execute_blocking(params: BlockingHashRefresh) -> Result<HashRefreshOutcome> {
+    let BlockingHashRefresh {
+        root,
+        owner_rel,
+        original,
+        hash_count,
+        evaluation_roots,
+        check,
+        verbose,
+        guard,
+    } = params;
     let nix = NixCli::new(verbose);
     let cancel = guard.cancel_flag();
     let mut candidate = original;

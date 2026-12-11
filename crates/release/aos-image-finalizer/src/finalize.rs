@@ -175,6 +175,15 @@ pub async fn prepare_filesystems(
     }
 
     let certificate_digest = digest_regular_file(&module_certificate)?.1;
+    let module_signing = ModuleSigningContext {
+        assembly,
+        certificate: &module_certificate,
+        certificate_digest,
+        openssl: &openssl,
+        scratch: &module_scratch,
+        signer,
+        authorizer,
+    };
     let mut signing_operations = Vec::new();
     for (scope, tree) in [
         ("root", &root_tree),
@@ -182,20 +191,7 @@ pub async fn prepare_filesystems(
         ("recovery-a", &recovery_a_tree),
         ("recovery-b", &recovery_b_tree),
     ] {
-        signing_operations.extend(
-            sign_tree_modules(
-                assembly,
-                scope,
-                tree,
-                &module_certificate,
-                certificate_digest,
-                &openssl,
-                &module_scratch,
-                signer,
-                authorizer,
-            )
-            .await?,
-        );
+        signing_operations.extend(sign_tree_modules(&module_signing, scope, tree).await?);
     }
 
     let root_filesystem = output.join("root.img");
@@ -267,18 +263,31 @@ pub async fn prepare_filesystems(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Shared signing tools, certificate identity, and external signer for kernel modules.
+struct ModuleSigningContext<'a> {
+    assembly: &'a UnsignedImageAssemblyV1,
+    certificate: &'a Path,
+    certificate_digest: aos_release_format::digest::Sha256Digest,
+    openssl: &'a PinnedTool,
+    scratch: &'a Path,
+    signer: &'a dyn ImageSigner,
+    authorizer: &'a dyn ImageRequestAuthorizer,
+}
+
 async fn sign_tree_modules(
-    assembly: &UnsignedImageAssemblyV1,
+    ctx: &ModuleSigningContext<'_>,
     scope: &str,
     tree: &Path,
-    certificate: &Path,
-    certificate_digest: aos_release_format::digest::Sha256Digest,
-    openssl: &PinnedTool,
-    scratch: &Path,
-    signer: &dyn ImageSigner,
-    authorizer: &dyn ImageRequestAuthorizer,
 ) -> Result<Vec<SignatureResponse>> {
+    let ModuleSigningContext {
+        assembly,
+        certificate,
+        certificate_digest,
+        openssl,
+        scratch,
+        signer,
+        authorizer,
+    } = *ctx;
     let modules = kernel_modules(tree)?;
     let mut responses = Vec::with_capacity(modules.len());
     for (index, module) in modules.into_iter().enumerate() {
