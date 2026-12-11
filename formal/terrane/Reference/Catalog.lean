@@ -883,21 +883,28 @@ private def runMultimap (j : Json) : Except String Json := do
     let bloomBits ← optFieldAs? (α := Nat) j "bloomBits" 16
     let staleRoot ← optFieldAs? (α := Bool) j "staleRoot" false
     let forgedBloom ← optFieldAs? (α := Bool) j "forgedBloom" false
+    let forgedShards ← optFieldAs? (α := String) j "forgedShards" ""
     let tree := Multimap.normalize recs
     let treeRoot := Multimap.multimapRoot tree
     let (hc0, shards) := Multimap.buildHotcacheWithShards treeRoot tree bloomBits shardSize
+    let hc :=
+      if staleRoot then { hc0 with root := mkDigest "stale-root" }
+      else if forgedBloom then { hc0 with bloom := List.replicate bloomBits false }
+      else if forgedShards == "omit" then { hc0 with shards := hc0.shards.drop 1 }
+      else if forgedShards == "bounds" then
+        { hc0 with shards := hc0.shards.map fun z =>
+            { z with minKey := utf8 "zzz", maxKey := utf8 "zzz" } }
+      else hc0
     let manifest : Multimap.Manifest := {
       catalogId := defaultCatalogId, domain := .public, seq := 1, treeRoot := treeRoot,
       packDirRoot := mkDigest "pd-1", watermarks := [],
       recallRoot := mkDigest "rec-1",
-      hotcacheHash := Multimap.hotcacheDigest hc0,
+      -- When testing forgedShards, match hotcacheHash to the forged Hotcache so
+      -- ONLY shardTreeRoot hc.shards == manifest.treeRoot rejects it!
+      hotcacheHash := if forgedShards != "" then Multimap.hotcacheDigest hc else Multimap.hotcacheDigest hc0,
       compactorEpoch := 1, createdAt := 100
     }
     let fetchShard := Multimap.shardStoreOf shards
-    let hc :=
-      if staleRoot then { hc0 with root := mkDigest "stale-root" }
-      else if forgedBloom then { hc0 with bloom := List.replicate bloomBits false }
-      else hc0
     let queries ← j.getObjValAs? (List Json) "queries"
     let mut rows : List Json := []
     for qj in queries do

@@ -1851,24 +1851,82 @@ theorem decodeRecord_eq_some_iff (bs : Bytes) (r : Record) :
     decodeRecord bs = some r ↔ recordLayout.Valid r ∧ encodeRecord r = bs :=
   Format.Layout.decode_eq_some_iff recordLayout_exact bs r
 
-/-- Domain separation tag for the canonical BLAKE3 commitment `multimapRoot`. -/
-def multimapRootDomain : Bytes := ascii "terrane-multimap-root-v1"
+/-- Composite key bytes used for Bloom hashing and zone-map range checks:
+`ns ++ [0x00] ++ key`. -/
+def compositeKey (ns key : Bytes) : Bytes :=
+  ns ++ 0x00 :: key
 
-theorem multimapRootDomain_no_zero : (0 : UInt8) ∉ multimapRootDomain := by decide
+/-- Canonical CBOR encoding of one `Record` for content-addressed shard hashing,
+unified directly onto `Core.recordLayout.toValue` so shard wire layout and
+`multimapRoot` share one single authoritative `Record` encoding. -/
+def recordValue (r : Record) : Cbor.Value :=
+  recordLayout.toValue r
 
-/-- Domain-separated preimage committed by `multimapRoot`. -/
-def multimapRootPreimage (m : Multimap) : Bytes :=
-  multimapRootDomain ++ 0x00 :: Cbor.encode (.array (m.map recordLayout.toValue))
+/-- Concrete canonical CBOR `Format.Layout` for an external multimap shard
+(`List Record`). -/
+def shardLayout : Format.Layout (List Record) where
+  toValue rs := .array (rs.map recordLayout.toValue)
+  fromValue
+    | .array vs => Format.traverse recordLayout.fromValue vs
+    | _ => none
 
-/-- Canonical commitment over a `Multimap` under an arbitrary byte-string hash
-function `h`. -/
-def multimapRootWith (h : Bytes → Bytes) (m : Multimap) : Digest :=
-  ⟨h (multimapRootPreimage m)⟩
+theorem shardLayout_exact : shardLayout.Exact := by
+  intro v rs h
+  simp only [shardLayout] at h ⊢
+  split at h
+  · simp only [Format.traverse_inv recordLayout_exact h]
+  · cases h
 
-/-- Canonical BLAKE3 Merkle commitment over a `Multimap`, replacing any
-unconstrained `l1Root` oracle across all catalog read/verify entrypoints. -/
-def multimapRoot (m : Multimap) : Digest :=
-  multimapRootWith Blake3.hash256 m
+def encodeShard (rs : List Record) : Bytes := shardLayout.encode rs
+def decodeShard (bs : Bytes) : Option (List Record) := shardLayout.decode bs
+
+theorem decodeShard_eq_some_iff (bs : Bytes) (rs : List Record) :
+    decodeShard bs = some rs ↔ shardLayout.Valid rs ∧ encodeShard rs = bs :=
+  Format.Layout.decode_eq_some_iff shardLayout_exact bs rs
+
+/-- Domain separation tag for external multimap shard digests. -/
+def shardDomain : Bytes := ascii "terrane-shard-v1"
+
+theorem shardDomain_no_zero : (0 : UInt8) ∉ shardDomain := by decide
+
+/-- Exact preimage bytes hashed for an external multimap shard digest. -/
+def shardPreimage (rs : List Record) : Bytes :=
+  shardDomain ++ 0x00 :: Cbor.encode (shardLayout.toValue rs)
+
+/-- Content-addressed digest of an external multimap shard (`List Record`) under
+an arbitrary byte-string hash `h`. -/
+def shardDigestWith (h : Bytes → Bytes) (rs : List Record) : Digest :=
+  ⟨h (shardPreimage rs)⟩
+
+/-- Content-addressed BLAKE3 digest of an external multimap shard (`List Record`). -/
+def shardDigest (rs : List Record) : Digest :=
+  shardDigestWith Blake3.hash256 rs
+
+/-- Executable validity check for a single `Record` under `recordLayout`
+(enforcing CBOR `< Cbor.limit` on `attestedAt`, all byte lengths, and
+`compositeKey ns key`, plus exact `recordLayout.fromValue` round-trip). -/
+def recordValid (r : Record) : Bool :=
+  (recordLayout.toValue r).wellFormed &&
+    (recordLayout.fromValue (recordLayout.toValue r) == some r) &&
+    decide ((compositeKey r.rkey.ns r.rkey.key).length < Cbor.limit)
+
+theorem recordValid_iff {r : Record} :
+    recordValid r = true ↔
+      recordLayout.Valid r ∧ (compositeKey r.rkey.ns r.rkey.key).length < Cbor.limit := by
+  simp [recordValid, Format.Layout.Valid, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]
+
+/-- Executable CBOR well-formedness & layout validity check over a `Multimap`:
+guarantees `m.length < Cbor.limit`, `recordLayout.Valid r`, and
+`(compositeKey r.rkey.ns r.rkey.key).length < Cbor.limit` for every `r ∈ m`,
+closing CBOR `2^64` wrap-around collisions on shards and `multimapRoot`. -/
+def isValid (m : Multimap) : Bool :=
+  decide (m.length < Cbor.limit) && m.all recordValid
+
+theorem isValid_iff {m : Multimap} :
+    isValid m = true ↔
+      m.length < Cbor.limit ∧
+        ∀ r ∈ m, recordLayout.Valid r ∧ (compositeKey r.rkey.ns r.rkey.key).length < Cbor.limit := by
+  simp [isValid, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, recordValid_iff]
 
 private theorem map_recordLayout_wf {m : Multimap} (hLen : m.length < Cbor.limit)
     (hValid : ∀ r ∈ m, recordLayout.Valid r) :
@@ -1902,57 +1960,1206 @@ private theorem map_recordLayout_inj : ∀ {xs ys : List Record},
       (fun r hr => vx r (List.mem_cons_of_mem _ hr))
       (fun r hr => vy r (List.mem_cons_of_mem _ hr)) h.2)
 
-/-- Executable validity check for a single `Record` under `recordLayout`
-(enforcing CBOR `< Cbor.limit` on `attestedAt` and all byte lengths, plus
-exact `recordLayout.fromValue` round-trip). -/
-def recordValid (r : Record) : Bool :=
-  (recordLayout.toValue r).wellFormed &&
-    (recordLayout.fromValue (recordLayout.toValue r) == some r)
-
-theorem recordValid_iff {r : Record} :
-    recordValid r = true ↔ recordLayout.Valid r := by
-  simp [recordValid, Format.Layout.Valid, Bool.and_eq_true, beq_iff_eq]
-
-/-- Executable CBOR well-formedness & layout validity check over a `Multimap`:
-guarantees `m.length < Cbor.limit` and `recordLayout.Valid r` for every `r ∈ m`,
-closing the CBOR `2^64` `attestedAt` wrap-around collision on `multimapRoot`! -/
-def isValid (m : Multimap) : Bool :=
-  decide (m.length < Cbor.limit) && m.all recordValid
-
-theorem isValid_iff {m : Multimap} :
-    isValid m = true ↔ m.length < Cbor.limit ∧ ∀ r ∈ m, recordLayout.Valid r := by
-  simp [isValid, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, recordValid_iff]
-
-/-- Under any injective hash function `h`, two valid multimaps producing the same
-`multimapRootWith h` are strictly identical. -/
-theorem multimapRootWith_injective {h : Bytes → Bytes} (inj : Blake3.HashInjective h)
-    {a b : Multimap} (haLen : a.length < Cbor.limit) (hbLen : b.length < Cbor.limit)
-    (va : ∀ r ∈ a, recordLayout.Valid r) (vb : ∀ r ∈ b, recordLayout.Valid r)
-    (same : multimapRootWith h a = multimapRootWith h b) : a = b := by
-  have hPre := inj (Digest.mk.inj same)
-  obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective
-    multimapRootDomain_no_zero multimapRootDomain_no_zero hPre
-  have hVal := Cbor.encode_injective (map_recordLayout_wf haLen va) (map_recordLayout_wf hbLen vb) hEnc
-  exact map_recordLayout_inj va vb (Cbor.Value.array.inj hVal)
-
-/-- Direct corollary of `multimapRootWith_injective` discharged by executable `isValid`. -/
-theorem multimapRootWith_injective_of_isValid {h : Bytes → Bytes} (inj : Blake3.HashInjective h)
-    {a b : Multimap} (va : isValid a = true) (vb : isValid b = true)
-    (same : multimapRootWith h a = multimapRootWith h b) : a = b := by
+/-- **Non-Vacuous Injectivity for `shardDigestWith`:**
+Under any injective byte-string hash `h` (`Blake3.HashInjective h`), two
+`isValid` shards with equal `shardDigestWith h` are IDENTICAL — an attacker
+cannot substitute a forged shard under an authenticated `ZoneShardMeta.nodeId`! -/
+theorem shardDigestWith_injective_of_isValid {h : Bytes → Bytes} (hinj : Blake3.HashInjective h)
+    {a b : List Record} (va : isValid a = true) (vb : isValid b = true)
+    (same : shardDigestWith h a = shardDigestWith h b) : a = b := by
   have ⟨haLen, haRecs⟩ := isValid_iff.mp va
   have ⟨hbLen, hbRecs⟩ := isValid_iff.mp vb
-  exact multimapRootWith_injective inj haLen hbLen haRecs hbRecs same
+  have hPre : shardPreimage a = shardPreimage b := hinj (Digest.mk.inj same)
+  obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective shardDomain_no_zero shardDomain_no_zero hPre
+  have hVal := Cbor.encode_injective
+    (map_recordLayout_wf haLen fun r hr => (haRecs r hr).1)
+    (map_recordLayout_wf hbLen fun r hr => (hbRecs r hr).1) hEnc
+  exact map_recordLayout_inj (fun r hr => (haRecs r hr).1) (fun r hr => (hbRecs r hr).1)
+    (Cbor.Value.array.inj hVal)
 
-/-- Concrete pair-collision dichotomy for `multimapRoot`: two `isValid`
-multimaps with equal BLAKE3 root are identical unless their exact
-`multimapRootPreimage`s collide under `Blake3.hash256`. -/
+/-- Exact-preimage collision corollary for `shardDigestWith` under any hash `h`. -/
+theorem shardDigestWith_eq_or_collides {h : Bytes → Bytes} {a b : List Record}
+    (va : isValid a = true) (vb : isValid b = true)
+    (same : shardDigestWith h a = shardDigestWith h b) :
+    a = b ∨ Blake3.Collides h (shardPreimage a) (shardPreimage b) := by
+  by_cases hPre : shardPreimage a = shardPreimage b
+  · exact .inl (shardDigestWith_injective_of_isValid Blake3.hashInjective_id va vb
+      (congrArg Digest.mk hPre))
+  · exact .inr ⟨hPre, Digest.mk.inj same⟩
+
+/-- Exact-preimage collision corollary for concrete BLAKE3 `shardDigest`. -/
+theorem shardDigest_eq_or_collides {a b : List Record}
+    (va : isValid a = true) (vb : isValid b = true)
+    (same : shardDigest a = shardDigest b) :
+    a = b ∨ Blake3.Collides Blake3.hash256 (shardPreimage a) (shardPreimage b) :=
+  shardDigestWith_eq_or_collides va vb same
+
+/-- Compact zone-map metadata stored inside `Hotcache` and committed by the
+Prolly Merkle root `shardTreeRoot`: carries ONLY `(minKey, maxKey, nodeId)` —
+NO inline copy of the shard's records! -/
+structure ZoneShardMeta where
+  minKey : Bytes
+  maxKey : Bytes
+  nodeId : Digest
+  deriving DecidableEq, Repr
+
+/-- Whether `k` lies within `[z.minKey, z.maxKey]` lexicographically. -/
+def ZoneShardMeta.contains (z : ZoneShardMeta) (k : Bytes) : Bool :=
+  decide (¬ (k < z.minKey)) && decide (¬ (z.maxKey < k))
+
+/-- Whether a `ZoneShardMeta` has non-inverted interval bounds (`minKey ≤ maxKey`)
+and a 32-byte shard digest. -/
+def ZoneShardMeta.wellFormed (z : ZoneShardMeta) : Bool :=
+  decide (¬ (z.maxKey < z.minKey)) && (z.nodeId.bytes.length == 32)
+
+/-- Whether a `ZoneShardMeta` list has well-formed, monotonically ordered
+intervals (`minKey ≤ maxKey`, and `a.maxKey ≤ b.minKey` across adjacent shards). -/
+def shardsOrdered : List ZoneShardMeta → Bool
+  | [] => true
+  | [z] => z.wellFormed
+  | a :: b :: rest =>
+    a.wellFormed && decide (¬ (b.minKey < a.maxKey)) && shardsOrdered (b :: rest)
+
+def zoneShardMetaToValue (z : ZoneShardMeta) : Cbor.Value :=
+  .array [.bytes z.minKey, .bytes z.maxKey, Format.digestValue z.nodeId]
+
+def zoneShardMetaFromValue : Cbor.Value → Option ZoneShardMeta
+  | .array [.bytes minK, .bytes maxK, nidV] =>
+    (Format.readDigest nidV).map fun nid => ⟨minK, maxK, nid⟩
+  | _ => none
+
+theorem zoneShardMeta_exact :
+    ∀ v z, zoneShardMetaFromValue v = some z → zoneShardMetaToValue z = v := by
+  intro v z h
+  unfold zoneShardMetaFromValue at h
+  split at h
+  · obtain ⟨nid, hNid, rfl⟩ := Option.map_eq_some_iff.mp h
+    simp only [zoneShardMetaToValue, Format.digestValue_of_readDigest hNid]
+  · cases h
+
+/-- Concrete canonical CBOR `Format.Layout` for `ZoneShardMeta`. -/
+def zoneShardMetaLayout : Format.Layout ZoneShardMeta where
+  toValue := zoneShardMetaToValue
+  fromValue := zoneShardMetaFromValue
+
+theorem zoneShardMetaLayout_exact : zoneShardMetaLayout.Exact :=
+  zoneShardMeta_exact
+
+/-- Executable CBOR-length validity of a `ZoneShardMeta`. -/
+def zoneShardMetaValid (z : ZoneShardMeta) : Bool :=
+  decide (z.minKey.length < Cbor.limit) &&
+    decide (z.maxKey.length < Cbor.limit) &&
+    decide (z.nodeId.bytes.length < Cbor.limit)
+
+/-- Executable CBOR-length validity of a `List ZoneShardMeta` committed by
+`shardTreeRootWith`. -/
+def shardsValid (zs : List ZoneShardMeta) : Bool :=
+  decide (zs.length < Cbor.limit) && zs.all zoneShardMetaValid
+
+theorem shardsValid_iff {zs : List ZoneShardMeta} :
+    shardsValid zs = true ↔
+      zs.length < Cbor.limit ∧
+        ∀ z ∈ zs, z.minKey.length < Cbor.limit ∧ z.maxKey.length < Cbor.limit ∧
+          z.nodeId.bytes.length < Cbor.limit := by
+  simp [shardsValid, zoneShardMetaValid, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
+    and_assoc]
+
+/-- Computes one `(ZoneShardMeta, chunk)` pair for a non-empty chunk under hash
+`h`, binding `nodeId := shardDigestWith h chunk` to the shard's full content. -/
+def makeZoneShardPairWith (h : Bytes → Bytes) (chunk : List Record) :
+    Option (ZoneShardMeta × List Record) :=
+  match chunk with
+  | [] => none
+  | first :: rest =>
+    let ck0 := compositeKey first.rkey.ns first.rkey.key
+    let minK := rest.foldl (fun acc r =>
+      let ck := compositeKey r.rkey.ns r.rkey.key
+      if ck < acc then ck else acc) ck0
+    let maxK := rest.foldl (fun acc r =>
+      let ck := compositeKey r.rkey.ns r.rkey.key
+      if acc < ck then ck else acc) ck0
+    let nid := shardDigestWith h chunk
+    some (⟨minK, maxK, nid⟩, chunk)
+
+/-- Computes one `(ZoneShardMeta, chunk)` pair under BLAKE3. -/
+def makeZoneShardPair (chunk : List Record) : Option (ZoneShardMeta × List Record) :=
+  makeZoneShardPairWith Blake3.hash256 chunk
+
+theorem filterMap_makeZoneShardPairWith_flatten (h : Bytes → Bytes) (chunks : List (List Record)) :
+    ((chunks.filterMap (makeZoneShardPairWith h)).map Prod.snd).flatten = chunks.flatten := by
+  induction chunks with
+  | nil => rfl
+  | cons c cs ih =>
+    cases c with
+    | nil =>
+      simp only [List.filterMap_cons, makeZoneShardPairWith, List.flatten_cons, List.nil_append]
+      exact ih
+    | cons r rs =>
+      simp only [List.filterMap_cons, makeZoneShardPairWith, List.map_cons, List.flatten_cons, ih]
+
+private theorem bytes_le_trans_core {a b c : Bytes} (ab : ¬ (b < a)) (bc : ¬ (c < b)) : ¬ (c < a) := by
+  intro ca
+  rcases bytes_lt_trichotomy b a with h | rfl | h
+  · exact ab h
+  · exact bc ca
+  · exact bc (List.lt_trans ca h)
+
+theorem makeZoneShardPairWith_covers {h : Bytes → Bytes} {chunk : List Record} {z : ZoneShardMeta}
+    {out : List Record} (built : makeZoneShardPairWith h chunk = some (z, out))
+    {r : Record} (mem : r ∈ chunk) :
+    z.contains (compositeKey r.rkey.ns r.rkey.key) = true ∧
+      z.nodeId = shardDigestWith h chunk ∧ out = chunk := by
+  cases chunk with
+  | nil => cases built
+  | cons first rest =>
+    simp only [makeZoneShardPairWith, Option.some.injEq, Prod.mk.injEq] at built
+    obtain ⟨rfl, rfl⟩ := built
+    have foldMin : ∀ (rs : List Record) (init : Bytes),
+        (¬ (init < rs.foldl (fun acc x =>
+            let ck := compositeKey x.rkey.ns x.rkey.key; if ck < acc then ck else acc) init)) ∧
+        ∀ x ∈ rs, ¬ (compositeKey x.rkey.ns x.rkey.key <
+            rs.foldl (fun acc y =>
+              let ck := compositeKey y.rkey.ns y.rkey.key; if ck < acc then ck else acc) init) := by
+      intro rs
+      induction rs with
+      | nil => intro init; exact ⟨List.lt_irrefl _, fun _ hm => by cases hm⟩
+      | cons hd tl ih =>
+        intro init
+        simp only [List.foldl_cons]
+        split
+        · rename_i hlt
+          have ⟨hHd, hTl⟩ := ih (compositeKey hd.rkey.ns hd.rkey.key)
+          refine ⟨bytes_le_trans_core hHd (List.lt_asymm hlt), fun x hx => ?_⟩
+          rcases List.mem_cons.mp hx with rfl | hmem
+          · exact hHd
+          · exact hTl x hmem
+        · rename_i hNotLt
+          have ⟨hInit, hTl⟩ := ih init
+          refine ⟨hInit, fun x hx => ?_⟩
+          rcases List.mem_cons.mp hx with rfl | hmem
+          · exact bytes_le_trans_core hInit hNotLt
+          · exact hTl x hmem
+    have foldMax : ∀ (rs : List Record) (init : Bytes),
+        (¬ (rs.foldl (fun acc x =>
+            let ck := compositeKey x.rkey.ns x.rkey.key; if acc < ck then ck else acc) init < init)) ∧
+        ∀ x ∈ rs, ¬ (rs.foldl (fun acc y =>
+            let ck := compositeKey y.rkey.ns y.rkey.key; if acc < ck then ck else acc) init <
+            compositeKey x.rkey.ns x.rkey.key) := by
+      intro rs
+      induction rs with
+      | nil => intro init; exact ⟨List.lt_irrefl _, fun _ hm => by cases hm⟩
+      | cons hd tl ih =>
+        intro init
+        simp only [List.foldl_cons]
+        split
+        · rename_i hlt
+          have ⟨hHd, hTl⟩ := ih (compositeKey hd.rkey.ns hd.rkey.key)
+          refine ⟨bytes_le_trans_core (List.lt_asymm hlt) hHd, fun x hx => ?_⟩
+          rcases List.mem_cons.mp hx with rfl | hmem
+          · exact hHd
+          · exact hTl x hmem
+        · rename_i hNotLt
+          have ⟨hInit, hTl⟩ := ih init
+          refine ⟨hInit, fun x hx => ?_⟩
+          rcases List.mem_cons.mp hx with rfl | hmem
+          · exact bytes_le_trans_core hNotLt hInit
+          · exact hTl x hmem
+    have ⟨hMin0, hMinR⟩ := foldMin rest (compositeKey first.rkey.ns first.rkey.key)
+    have ⟨hMax0, hMaxR⟩ := foldMax rest (compositeKey first.rkey.ns first.rkey.key)
+    refine ⟨?_, rfl, rfl⟩
+    simp only [ZoneShardMeta.contains, Bool.and_eq_true, decide_eq_true_eq]
+    rcases List.mem_cons.mp mem with rfl | hRest
+    · exact ⟨hMin0, hMax0⟩
+    · exact ⟨hMinR r hRest, hMaxR r hRest⟩
+
+theorem makeZoneShardPairWith_endpoints {h : Bytes → Bytes} {chunk : List Record}
+    {z : ZoneShardMeta} {out : List Record}
+    (built : makeZoneShardPairWith h chunk = some (z, out)) :
+    (∃ r ∈ chunk, compositeKey r.rkey.ns r.rkey.key = z.minKey) ∧
+      (∃ r ∈ chunk, compositeKey r.rkey.ns r.rkey.key = z.maxKey) ∧
+      ¬ (z.maxKey < z.minKey) ∧
+      z.nodeId = shardDigestWith h chunk ∧ out = chunk := by
+  cases chunk with
+  | nil => cases built
+  | cons first rest =>
+    simp only [makeZoneShardPairWith, Option.some.injEq, Prod.mk.injEq] at built
+    obtain ⟨rfl, rfl⟩ := built
+    have foldMinMem : ∀ (rs : List Record) (init : Bytes) (src : Record),
+        src ∈ first :: rest → compositeKey src.rkey.ns src.rkey.key = init →
+        (∀ x ∈ rs, x ∈ first :: rest) →
+        ∃ r ∈ first :: rest, compositeKey r.rkey.ns r.rkey.key =
+          rs.foldl (fun acc x =>
+            let ck := compositeKey x.rkey.ns x.rkey.key; if ck < acc then ck else acc) init := by
+      intro rs
+      induction rs with
+      | nil => intro _ src hSrc hEq _; exact ⟨src, hSrc, hEq⟩
+      | cons hd tl ih =>
+        intro init src hSrc hEq hSub
+        simp only [List.foldl_cons]
+        split
+        · exact ih _ hd (hSub hd List.mem_cons_self) rfl
+            (fun x hx => hSub x (List.mem_cons_of_mem _ hx))
+        · exact ih _ src hSrc hEq (fun x hx => hSub x (List.mem_cons_of_mem _ hx))
+    have foldMaxMem : ∀ (rs : List Record) (init : Bytes) (src : Record),
+        src ∈ first :: rest → compositeKey src.rkey.ns src.rkey.key = init →
+        (∀ x ∈ rs, x ∈ first :: rest) →
+        ∃ r ∈ first :: rest, compositeKey r.rkey.ns r.rkey.key =
+          rs.foldl (fun acc x =>
+            let ck := compositeKey x.rkey.ns x.rkey.key; if acc < ck then ck else acc) init := by
+      intro rs
+      induction rs with
+      | nil => intro _ src hSrc hEq _; exact ⟨src, hSrc, hEq⟩
+      | cons hd tl ih =>
+        intro init src hSrc hEq hSub
+        simp only [List.foldl_cons]
+        split
+        · exact ih _ hd (hSub hd List.mem_cons_self) rfl
+            (fun x hx => hSub x (List.mem_cons_of_mem _ hx))
+        · exact ih _ src hSrc hEq (fun x hx => hSub x (List.mem_cons_of_mem _ hx))
+    obtain ⟨rMin, hrMin, hEqMin⟩ := foldMinMem rest _ first List.mem_cons_self rfl
+      (fun x hx => List.mem_cons_of_mem _ hx)
+    have hMax := foldMaxMem rest _ first List.mem_cons_self rfl
+      (fun x hx => List.mem_cons_of_mem _ hx)
+    have hBuiltSelf : makeZoneShardPairWith h (first :: rest) =
+        some (⟨rest.foldl (fun acc r => let ck := compositeKey r.rkey.ns r.rkey.key; if ck < acc then ck else acc)
+              (compositeKey first.rkey.ns first.rkey.key),
+            rest.foldl (fun acc r => let ck := compositeKey r.rkey.ns r.rkey.key; if acc < ck then ck else acc)
+              (compositeKey first.rkey.ns first.rkey.key),
+            shardDigestWith h (first :: rest)⟩, first :: rest) := rfl
+    have hCov := (makeZoneShardPairWith_covers hBuiltSelf hrMin).1
+    simp only [ZoneShardMeta.contains, Bool.and_eq_true, decide_eq_true_eq] at hCov
+    exact ⟨⟨rMin, hrMin, hEqMin⟩, hMax, by rw [← hEqMin]; exact hCov.2, rfl, rfl⟩
+
+/-! ## Canonical Prolly Sharding & Merkle Tree Root (`shardTreeRoot` / `multimapRoot`) -/
+
+/-- Domain separation tag for the canonical Prolly Merkle root commitment `multimapRoot`
+(`shardTreeRoot`). -/
+def multimapRootDomain : Bytes := ascii "terrane-multimap-root-v1"
+
+theorem multimapRootDomain_no_zero : (0 : UInt8) ∉ multimapRootDomain := by decide
+
+/-- Domain separation tag for internal Prolly Merkle nodes of a multimap shard tree. -/
+def multimapInnerDomain : Bytes := ascii "terrane-multimap-inner-v1"
+
+theorem multimapInnerDomain_no_zero : (0 : UInt8) ∉ multimapInnerDomain := by decide
+
+private def u32le (bytes : Bytes) : Nat :=
+  (bytes.take 4).foldr (fun b acc => b.toNat + 256 * acc) 0
+
+/-- Content-defined Prolly boundary predicate for multimap sharding and inner
+tree levels (1-in-64 natural boundary rate, matching `Format.Node.boundary`). -/
+def multimapBoundary (level : Nat) (name : Bytes) : Bool :=
+  decide (u32le (Blake3.hash256 (ascii "terrane-boundary-v1" ++ 0x00 :: UInt8.ofNat level :: name)) < 67108864)
+
+/-- Canonical Prolly tree shape parameters for multimap sharding and inner
+Merkle levels: at most 256 items per node, natural cuts on levels 0..7. -/
+def multimapProfile : Prolly.Profile :=
+  ⟨256, 8, multimapBoundary⟩
+
+/-- Canonical Prolly leaf chunks of `m`: cuts `m` using `multimapProfile.limit`
+and level-0 natural boundary `multimapProfile.ends 0 (primaryKeyBytes r.rkey)`. -/
+def prollyLeafChunks (m : Multimap) : List (List Record) :=
+  Prolly.cut multimapProfile.limit (fun r => multimapProfile.ends 0 (primaryKeyBytes r.rkey)) m
+
+/-- Canonical Prolly leaf `(ZoneShardMeta, chunk)` pairs of `m` under hash `h`. -/
+def prollyLeafShardsWith (h : Bytes → Bytes) (m : Multimap) : List (ZoneShardMeta × List Record) :=
+  (prollyLeafChunks m).filterMap (makeZoneShardPairWith h)
+
+/-- Canonical Prolly leaf `(ZoneShardMeta, chunk)` pairs of `m` under BLAKE3. -/
+def prollyLeafShards (m : Multimap) : List (ZoneShardMeta × List Record) :=
+  prollyLeafShardsWith Blake3.hash256 m
+
+/-- `prollyLeafChunks` partitions `m` exactly without loss or reordering. -/
+theorem prollyLeafChunks_flatten (m : Multimap) : (prollyLeafChunks m).flatten = m :=
+  Prolly.cut_flatten multimapProfile.limit _ m
+
+/-- `prollyLeafShardsWith` partitions `m` exactly without loss or reordering. -/
+theorem prollyLeafShards_flatten (h : Bytes → Bytes) (m : Multimap) :
+    ((prollyLeafShardsWith h m).map Prod.snd).flatten = m := by
+  unfold prollyLeafShardsWith
+  rw [filterMap_makeZoneShardPairWith_flatten, prollyLeafChunks_flatten]
+
+/-- **Incremental Prolly Sharding Locality (`prolly_incremental_locality`):**
+Replacing any contiguous run of records `run` with `run'` before a level-0
+natural boundary `x` (`multimapProfile.ends 0 (primaryKeyBytes x.rkey) = true`)
+leaves EVERY completed Prolly leaf shard before `run` and EVERY Prolly leaf
+shard after `x` bit-for-bit identical! -/
+theorem prolly_incremental_locality (h : Bytes → Bytes)
+    (before run run' gap after : List Record) {x : Record}
+    (natural : multimapProfile.ends 0 (primaryKeyBytes x.rkey) = true) :
+    ∃ kept old new,
+      prollyLeafShardsWith h (before ++ run ++ gap ++ x :: after) =
+        kept ++ old ++ prollyLeafShardsWith h after ∧
+      prollyLeafShardsWith h (before ++ run' ++ gap ++ x :: after) =
+        kept ++ new ++ prollyLeafShardsWith h after ∧
+      (kept.map Prod.snd).flatten ++ (old.map Prod.snd).flatten = before ++ run ++ gap ++ [x] ∧
+      (kept.map Prod.snd).flatten ++ (new.map Prod.snd).flatten = before ++ run' ++ gap ++ [x] := by
+  let ends0 : Record → Bool := fun r => multimapProfile.ends 0 (primaryKeyBytes r.rkey)
+  obtain ⟨kC, oC, nC, h1, h2, hF1, hF2⟩ :=
+    Prolly.cut_local (ends := ends0) multimapProfile.limit before run run' gap after natural
+  refine ⟨kC.filterMap (makeZoneShardPairWith h),
+    oC.filterMap (makeZoneShardPairWith h),
+    nC.filterMap (makeZoneShardPairWith h), ?_, ?_, ?_, ?_⟩
+  · unfold prollyLeafShardsWith prollyLeafChunks
+    rw [h1, List.filterMap_append, List.filterMap_append]
+  · unfold prollyLeafShardsWith prollyLeafChunks
+    rw [h2, List.filterMap_append, List.filterMap_append]
+  · rw [filterMap_makeZoneShardPairWith_flatten, filterMap_makeZoneShardPairWith_flatten, hF1]
+  · rw [filterMap_makeZoneShardPairWith_flatten, filterMap_makeZoneShardPairWith_flatten, hF2]
+
+/-- Canonical CBOR encoding of one inner Prolly node child `(maxKey, childDigest)`. -/
+def shardInnerChildToValue (c : Bytes × Digest) : Cbor.Value :=
+  .array [.bytes c.1, .bytes c.2.bytes]
+
+/-- Preimage for the empty shard tree (`level = 0`, empty item list). -/
+def shardEmptyPreimage : Bytes :=
+  multimapRootDomain ++ 0x00 :: Cbor.encode (.array [.uint 0, .array []])
+
+/-- Domain-separated preimage for a level-1 leaf-summary node over `List ZoneShardMeta`. -/
+def shardLevel1Preimage (domain : Bytes) (zs : List ZoneShardMeta) : Bytes :=
+  domain ++ 0x00 :: Cbor.encode (.array [.uint 1, .array (zs.map zoneShardMetaToValue)])
+
+/-- Domain-separated preimage for a level-`L` (`L ≥ 2`) inner node over
+`List (Bytes × Digest)`. -/
+def shardInnerPreimage (domain : Bytes) (level : Nat) (children : List (Bytes × Digest)) : Bytes :=
+  domain ++ 0x00 :: Cbor.encode (.array [.uint level, .array (children.map shardInnerChildToValue)])
+
+/-- Upper bound on Prolly inner-tree stacking steps (`naturalLevels + min n 128`,
+which is strictly `< 2^64` unconditionally while covering up to `2^128` shards). -/
+def shardTreeFuel (n : Nat) : Nat :=
+  multimapProfile.naturalLevels + min n 128
+
+/-- Stacks canonical Prolly inner levels `level ≥ 2` over `(maxKey, digest)`
+summaries until a single node remains, committing the root with
+`multimapRootDomain` and every intermediate node with `multimapInnerDomain`. -/
+def shardTreeStackWith (h : Bytes → Bytes) :
+    Nat → Nat → List (Bytes × Digest) → Digest
+  | 0, level, nodes =>
+    ⟨h (shardInnerPreimage multimapRootDomain level nodes)⟩
+  | fuel + 1, level, nodes =>
+    let chunks := Prolly.cut multimapProfile.limit (fun p => multimapProfile.ends level p.1) nodes
+    match chunks with
+    | [] => ⟨h (shardInnerPreimage multimapRootDomain level nodes)⟩
+    | [_] => ⟨h (shardInnerPreimage multimapRootDomain level nodes)⟩
+    | _ :: _ :: _ =>
+      let next : List (Bytes × Digest) := chunks.map fun chunk =>
+        let lastK := (chunk.getLast?.map Prod.fst).getD []
+        (lastK, ⟨h (shardInnerPreimage multimapInnerDomain level chunk)⟩)
+      shardTreeStackWith h fuel (level + 1) next
+
+/-- Canonical Prolly/Merkle root digest over a `List ZoneShardMeta` under hash `h`.
+Authenticates the exact ordered sequence of `(minKey, maxKey, nodeId)` entries
+directly in `Manifest.treeRoot`. -/
+def shardTreeRootWith (h : Bytes → Bytes) (shards : List ZoneShardMeta) : Digest :=
+  match shards with
+  | [] => ⟨h shardEmptyPreimage⟩
+  | _ :: _ =>
+    let chunks := Prolly.cut multimapProfile.limit (fun z => multimapProfile.ends 1 z.maxKey) shards
+    match chunks with
+    | [] => ⟨h (shardLevel1Preimage multimapRootDomain shards)⟩
+    | [_] => ⟨h (shardLevel1Preimage multimapRootDomain shards)⟩
+    | _ :: _ :: _ =>
+      let level1 : List (Bytes × Digest) := chunks.map fun chunk =>
+        let lastK := (chunk.getLast?.map ZoneShardMeta.maxKey).getD []
+        (lastK, ⟨h (shardLevel1Preimage multimapInnerDomain chunk)⟩)
+      shardTreeStackWith h (shardTreeFuel shards.length) 2 level1
+
+/-- Canonical BLAKE3 Prolly/Merkle root digest over `List ZoneShardMeta`. -/
+def shardTreeRoot (shards : List ZoneShardMeta) : Digest :=
+  shardTreeRootWith Blake3.hash256 shards
+
+/-- Canonical Prolly/Merkle commitment over a `Multimap` under hash `h`:
+hashes the exact `ZoneShardMeta` list of `prollyLeafShardsWith h m` via
+`shardTreeRootWith h`, authenticating `Hotcache.shards` directly! -/
+def multimapRootWith (h : Bytes → Bytes) (m : Multimap) : Digest :=
+  shardTreeRootWith h ((prollyLeafShardsWith h m).map Prod.fst)
+
+/-- Canonical BLAKE3 Prolly/Merkle commitment over a `Multimap`. -/
+def multimapRoot (m : Multimap) : Digest :=
+  multimapRootWith Blake3.hash256 m
+
+/-! ## Injectivity & Constructive Collision Soundness of `shardTreeRoot` and `multimapRoot` -/
+
+private theorem wellFormedItems_of_all {α : Type} (f : α → Cbor.Value) :
+    ∀ (xs : List α), (∀ x ∈ xs, (f x).wellFormed = true) →
+      Cbor.wellFormedItems (xs.map f) = true
+  | [], _ => rfl
+  | hd :: tl, hAll => by
+    simp only [List.map_cons, Cbor.wellFormedItems, hAll hd List.mem_cons_self, Bool.true_and]
+    exact wellFormedItems_of_all f tl fun x hx => hAll x (List.mem_cons_of_mem _ hx)
+
+private theorem zoneShardMetaToValue_wf {z : ZoneShardMeta}
+    (hMin : z.minKey.length < Cbor.limit) (hMax : z.maxKey.length < Cbor.limit)
+    (hId : z.nodeId.bytes.length < Cbor.limit) :
+    (zoneShardMetaToValue z).wellFormed = true := by
+  simp only [zoneShardMetaToValue, Format.digestValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
+    List.length_cons, List.length_nil, Bool.and_eq_true, decide_eq_true_eq]
+  exact ⟨by decide, hMin, hMax, hId, trivial⟩
+
+private theorem shardInnerChildToValue_wf {c : Bytes × Digest}
+    (hK : c.1.length < Cbor.limit) (hD : c.2.bytes.length < Cbor.limit) :
+    (shardInnerChildToValue c).wellFormed = true := by
+  simp only [shardInnerChildToValue, Cbor.Value.wellFormed, Cbor.wellFormedItems,
+    List.length_cons, List.length_nil, Bool.and_eq_true, decide_eq_true_eq]
+  exact ⟨by decide, hK, hD, trivial⟩
+
+private theorem shardLevel1_value_wf {zs : List ZoneShardMeta} (hv : shardsValid zs = true) :
+    (Cbor.Value.array [.uint 1, .array (zs.map zoneShardMetaToValue)]).wellFormed = true := by
+  obtain ⟨hLen, hAll⟩ := shardsValid_iff.mp hv
+  simp only [Cbor.Value.wellFormed, Cbor.wellFormedItems, List.length_cons, List.length_nil,
+    List.length_map, Bool.and_eq_true, decide_eq_true_eq]
+  refine ⟨by decide, by decide, ⟨hLen, wellFormedItems_of_all zoneShardMetaToValue zs fun z hz => ?_⟩, trivial⟩
+  obtain ⟨hMin, hMax, hId⟩ := hAll z hz
+  exact zoneShardMetaToValue_wf hMin hMax hId
+
+private theorem shardInner_value_wf {level : Nat} {nodes : List (Bytes × Digest)}
+    (hLevel : level < Cbor.limit) (hLen : nodes.length < Cbor.limit)
+    (hAll : ∀ c ∈ nodes, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit) :
+    (Cbor.Value.array [.uint level, .array (nodes.map shardInnerChildToValue)]).wellFormed = true := by
+  simp only [Cbor.Value.wellFormed, Cbor.wellFormedItems, List.length_cons, List.length_nil,
+    List.length_map, Bool.and_eq_true, decide_eq_true_eq]
+  refine ⟨by decide, hLevel, ⟨hLen, wellFormedItems_of_all shardInnerChildToValue nodes fun c hc => ?_⟩, trivial⟩
+  obtain ⟨hK, hD⟩ := hAll c hc
+  exact shardInnerChildToValue_wf hK hD
+
+private theorem zoneShardMetaToValue_inj : ∀ {xs ys : List ZoneShardMeta},
+    xs.map zoneShardMetaToValue = ys.map zoneShardMetaToValue → xs = ys
+  | [], [], _ => rfl
+  | _ :: _, [], h => by cases h
+  | [], _ :: _, h => by cases h
+  | ⟨m₁, x₁, ⟨d₁⟩⟩ :: xs, ⟨m₂, x₂, ⟨d₂⟩⟩ :: ys, h => by
+    simp only [List.map_cons, List.cons.injEq, zoneShardMetaToValue, Format.digestValue,
+      Cbor.Value.array.injEq, Cbor.Value.bytes.injEq] at h
+    obtain ⟨⟨rfl, rfl, rfl, _⟩, hTl⟩ := h
+    exact congrArg _ (zoneShardMetaToValue_inj hTl)
+
+private theorem shardInnerChildToValue_inj : ∀ {xs ys : List (Bytes × Digest)},
+    xs.map shardInnerChildToValue = ys.map shardInnerChildToValue → xs = ys
+  | [], [], _ => rfl
+  | _ :: _, [], h => by cases h
+  | [], _ :: _, h => by cases h
+  | (k₁, ⟨d₁⟩) :: xs, (k₂, ⟨d₂⟩) :: ys, h => by
+    simp only [List.map_cons, List.cons.injEq, shardInnerChildToValue,
+      Cbor.Value.array.injEq, Cbor.Value.bytes.injEq] at h
+    obtain ⟨⟨rfl, rfl, _⟩, hTl⟩ := h
+    exact congrArg _ (shardInnerChildToValue_inj hTl)
+
+private theorem shardInnerPreimage_inj {dom : Bytes} (hNoZero : (0 : UInt8) ∉ dom)
+    {l₁ l₂ : Nat} {ns₁ ns₂ : List (Bytes × Digest)}
+    (hl₁ : l₁ < Cbor.limit) (hl₂ : l₂ < Cbor.limit)
+    (hLen₁ : ns₁.length < Cbor.limit) (hLen₂ : ns₂.length < Cbor.limit)
+    (hAll₁ : ∀ c ∈ ns₁, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit)
+    (hAll₂ : ∀ c ∈ ns₂, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit)
+    (hEq : shardInnerPreimage dom l₁ ns₁ = shardInnerPreimage dom l₂ ns₂) :
+    l₁ = l₂ ∧ ns₁ = ns₂ := by
+  obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective hNoZero hNoZero hEq
+  have hVal := Cbor.encode_injective
+    (shardInner_value_wf hl₁ hLen₁ hAll₁) (shardInner_value_wf hl₂ hLen₂ hAll₂) hEnc
+  simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.uint.injEq] at hVal
+  exact ⟨hVal.1, shardInnerChildToValue_inj hVal.2.1⟩
+
+private theorem list_len_le_flatten_core {α : Type} : ∀ {xs : List α} {xss : List (List α)},
+    xs ∈ xss → xs.length ≤ xss.flatten.length
+  | _, [], h => by cases h
+  | xs, hd :: tl, h => by
+    simp only [List.flatten_cons, List.length_append]
+    rcases List.mem_cons.mp h with rfl | hTl
+    · exact Nat.le_add_right _ _
+    · exact Nat.le_trans (list_len_le_flatten_core hTl) (Nat.le_add_left _ _)
+
+private theorem getLast?_mem {α : Type} : ∀ {xs : List α} {x : α},
+    xs.getLast? = some x → x ∈ xs
+  | [], _, h => by cases h
+  | [a], x, h => by simp at h; subst h; exact List.mem_cons_self
+  | _ :: b :: tl, x, h => by
+    simp only [List.getLast?_cons_cons] at h
+    exact List.mem_cons_of_mem _ (getLast?_mem h)
+
+private theorem shardTreeStackWith_shape (h : Bytes → Bytes)
+    (hBound : ∀ bs, (h bs).length < Cbor.limit) :
+    ∀ (fuel level : Nat) (nodes : List (Bytes × Digest)),
+      level + fuel < Cbor.limit →
+      nodes.length < Cbor.limit →
+      (∀ c ∈ nodes, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit) →
+      ∃ L top, level ≤ L ∧ L ≤ level + fuel ∧
+        top.length < Cbor.limit ∧
+        (∀ c ∈ top, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit) ∧
+        shardTreeStackWith h fuel level nodes = ⟨h (shardInnerPreimage multimapRootDomain L top)⟩
+  | 0, level, nodes, _, hLen, hAll =>
+    ⟨level, nodes, Nat.le_refl _, Nat.le_refl _, hLen, hAll, rfl⟩
+  | fuel + 1, level, nodes, hLvl, hLen, hAll => by
+    unfold shardTreeStackWith
+    dsimp only
+    cases hCut : Prolly.cut multimapProfile.limit (fun p => multimapProfile.ends level p.1) nodes with
+    | nil => exact ⟨level, nodes, Nat.le_refl _, Nat.le_add_right _ _, hLen, hAll, rfl⟩
+    | cons c1 rest =>
+      cases rest with
+      | nil => exact ⟨level, nodes, Nat.le_refl _, Nat.le_add_right _ _, hLen, hAll, rfl⟩
+      | cons c2 more =>
+        have hFlat : (c1 :: c2 :: more).flatten = nodes := by
+          rw [← hCut]; exact Prolly.cut_flatten _ _ _
+        have hCutLen : (c1 :: c2 :: more).length ≤ nodes.length := by
+          rw [← hCut]; exact Prolly.cut_length _ _ _
+        let next : List (Bytes × Digest) := (c1 :: c2 :: more).map fun chunk =>
+          ((chunk.getLast?.map Prod.fst).getD [], Digest.mk (h (shardInnerPreimage multimapInnerDomain level chunk)))
+        have hNextLen : next.length < Cbor.limit := by
+          simp only [next, List.length_map]; omega
+        have hNextAll : ∀ c ∈ next, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit := by
+          intro c hc
+          obtain ⟨chunk, hChunkIn, rfl⟩ := List.mem_map.mp hc
+          refine ⟨?_, hBound _⟩
+          cases hLast : chunk.getLast? with
+          | none => simp [Cbor.limit]
+          | some p =>
+            have hpIn : p ∈ nodes := by
+              rw [← hFlat]
+              exact List.mem_flatten.mpr ⟨chunk, hChunkIn, getLast?_mem hLast⟩
+            simpa using (hAll p hpIn).1
+        obtain ⟨L, top, hLe1, hLe2, hTopLen, hTopAll, hEq⟩ :=
+          shardTreeStackWith_shape h hBound fuel (level + 1) next (by omega) hNextLen hNextAll
+        exact ⟨L, top, by omega, by omega, hTopLen, hTopAll, hEq⟩
+
+private theorem shardTreeStackWith_eq_or_collides (h : Bytes → Bytes)
+    (hBound : ∀ bs, (h bs).length < Cbor.limit) :
+    ∀ (fuel₁ fuel₂ level : Nat) (ns₁ ns₂ : List (Bytes × Digest)),
+      level + fuel₁ < Cbor.limit → level + fuel₂ < Cbor.limit →
+      ns₁.length < Cbor.limit → ns₂.length < Cbor.limit →
+      (∀ c ∈ ns₁, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit) →
+      (∀ c ∈ ns₂, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit) →
+      shardTreeStackWith h fuel₁ level ns₁ = shardTreeStackWith h fuel₂ level ns₂ →
+      ns₁ = ns₂ ∨ ∃ a b, Blake3.Collides h a b := by
+  intro fuel₁
+  induction fuel₁ with
+  | zero =>
+    intro fuel₂ level ns₁ ns₂ hL1 hL2 hLen1 hLen2 hAll1 hAll2 hSame
+    obtain ⟨L₂, top₂, hLe2, hUB2, hTopLen2, hTopAll2, hEq2⟩ :=
+      shardTreeStackWith_shape h hBound fuel₂ level ns₂ hL2 hLen2 hAll2
+    simp only [shardTreeStackWith] at hSame
+    rw [hEq2] at hSame
+    by_cases hPre : shardInnerPreimage multimapRootDomain level ns₁ =
+        shardInnerPreimage multimapRootDomain L₂ top₂
+    · obtain ⟨hEqL, hEqTop⟩ := shardInnerPreimage_inj multimapRootDomain_no_zero
+        (by omega) (by omega) hLen1 hTopLen2 hAll1 hTopAll2 hPre
+      cases fuel₂ with
+      | zero =>
+        simp only [shardTreeStackWith] at hEq2
+        by_cases hP0 : shardInnerPreimage multimapRootDomain level ns₁ =
+            shardInnerPreimage multimapRootDomain level ns₂
+        · exact .inl (shardInnerPreimage_inj multimapRootDomain_no_zero
+            (by omega) (by omega) hLen1 hLen2 hAll1 hAll2 hP0).2
+        · exact .inr ⟨_, _, hP0, Digest.mk.inj (hSame.trans hEq2.symm)⟩
+      | succ f2 =>
+        unfold shardTreeStackWith at hEq2
+        dsimp only at hEq2
+        cases hCut2 : Prolly.cut multimapProfile.limit (fun p => multimapProfile.ends level p.1) ns₂ with
+        | nil =>
+          rw [hCut2] at hEq2
+          by_cases hP0 : shardInnerPreimage multimapRootDomain level ns₁ =
+              shardInnerPreimage multimapRootDomain level ns₂
+          · exact .inl (shardInnerPreimage_inj multimapRootDomain_no_zero
+              (by omega) (by omega) hLen1 hLen2 hAll1 hAll2 hP0).2
+          · exact .inr ⟨_, _, hP0, Digest.mk.inj (hSame.trans hEq2.symm)⟩
+        | cons c1 rest2 =>
+          cases rest2 with
+          | nil =>
+            rw [hCut2] at hEq2
+            by_cases hP0 : shardInnerPreimage multimapRootDomain level ns₁ =
+                shardInnerPreimage multimapRootDomain level ns₂
+            · exact .inl (shardInnerPreimage_inj multimapRootDomain_no_zero
+                (by omega) (by omega) hLen1 hLen2 hAll1 hAll2 hP0).2
+            · exact .inr ⟨_, _, hP0, Digest.mk.inj (hSame.trans hEq2.symm)⟩
+          | cons c2 more2 =>
+            rw [hCut2] at hEq2
+            have hFlat2 : (c1 :: c2 :: more2).flatten = ns₂ := by
+              rw [← hCut2]; exact Prolly.cut_flatten _ _ _
+            have hCutLen2 : (c1 :: c2 :: more2).length ≤ ns₂.length := by
+              rw [← hCut2]; exact Prolly.cut_length _ _ _
+            let next2 : List (Bytes × Digest) := (c1 :: c2 :: more2).map fun chunk =>
+              ((chunk.getLast?.map Prod.fst).getD [], Digest.mk (h (shardInnerPreimage multimapInnerDomain level chunk)))
+            have hNextLen2 : next2.length < Cbor.limit := by simp only [next2, List.length_map]; omega
+            have hNextAll2 : ∀ c ∈ next2, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit := by
+              intro c hc
+              obtain ⟨chunk, hChunkIn, rfl⟩ := List.mem_map.mp hc
+              refine ⟨?_, hBound _⟩
+              cases hLast : chunk.getLast? with
+              | none => simp [Cbor.limit]
+              | some p =>
+                have hpIn : p ∈ ns₂ := by
+                  rw [← hFlat2]; exact List.mem_flatten.mpr ⟨chunk, hChunkIn, getLast?_mem hLast⟩
+                simpa using (hAll2 p hpIn).1
+            obtain ⟨L2', top2', hLe2', hUB2', hTopLen2', hTopAll2', hEq2'⟩ :=
+              shardTreeStackWith_shape h hBound f2 (level + 1) next2 (by omega) hNextLen2 hNextAll2
+            have hEqD : h (shardInnerPreimage multimapRootDomain level ns₁) =
+                h (shardInnerPreimage multimapRootDomain L2' top2') :=
+              Digest.mk.inj ((hSame.trans hEq2.symm).trans hEq2')
+            have hNePre : shardInnerPreimage multimapRootDomain level ns₁ ≠
+                shardInnerPreimage multimapRootDomain L2' top2' := by
+              intro hEqP
+              have hEqL' := (shardInnerPreimage_inj multimapRootDomain_no_zero
+                (by omega) (by omega) hLen1 hTopLen2' hAll1 hTopAll2' hEqP).1
+              omega
+            exact .inr ⟨_, _, hNePre, hEqD⟩
+    · exact .inr ⟨_, _, hPre, Digest.mk.inj hSame⟩
+  | succ f1 ih =>
+    intro fuel₂ level ns₁ ns₂ hL1 hL2 hLen1 hLen2 hAll1 hAll2 hSame
+    have hStopCase :
+        shardTreeStackWith h (f1 + 1) level ns₁ = ⟨h (shardInnerPreimage multimapRootDomain level ns₁)⟩ →
+        ns₁ = ns₂ ∨ ∃ a b, Blake3.Collides h a b := by
+      intro hStop1
+      rw [hStop1] at hSame
+      cases fuel₂ with
+      | zero =>
+        simp only [shardTreeStackWith] at hSame
+        by_cases hP : shardInnerPreimage multimapRootDomain level ns₁ =
+            shardInnerPreimage multimapRootDomain level ns₂
+        · exact .inl (shardInnerPreimage_inj multimapRootDomain_no_zero
+            (by omega) (by omega) hLen1 hLen2 hAll1 hAll2 hP).2
+        · exact .inr ⟨_, _, hP, Digest.mk.inj hSame⟩
+      | succ f2 =>
+        unfold shardTreeStackWith at hSame
+        dsimp only at hSame
+        cases hCut2 : Prolly.cut multimapProfile.limit (fun p => multimapProfile.ends level p.1) ns₂ with
+        | nil =>
+          rw [hCut2] at hSame
+          by_cases hP : shardInnerPreimage multimapRootDomain level ns₁ =
+              shardInnerPreimage multimapRootDomain level ns₂
+          · exact .inl (shardInnerPreimage_inj multimapRootDomain_no_zero
+              (by omega) (by omega) hLen1 hLen2 hAll1 hAll2 hP).2
+          · exact .inr ⟨_, _, hP, Digest.mk.inj hSame⟩
+        | cons c1 rest2 =>
+          cases rest2 with
+          | nil =>
+            rw [hCut2] at hSame
+            by_cases hP : shardInnerPreimage multimapRootDomain level ns₁ =
+                shardInnerPreimage multimapRootDomain level ns₂
+            · exact .inl (shardInnerPreimage_inj multimapRootDomain_no_zero
+                (by omega) (by omega) hLen1 hLen2 hAll1 hAll2 hP).2
+            · exact .inr ⟨_, _, hP, Digest.mk.inj hSame⟩
+          | cons c2 more2 =>
+            rw [hCut2] at hSame
+            have hFlat2 : (c1 :: c2 :: more2).flatten = ns₂ := by
+              rw [← hCut2]; exact Prolly.cut_flatten _ _ _
+            have hCutLen2 : (c1 :: c2 :: more2).length ≤ ns₂.length := by
+              rw [← hCut2]; exact Prolly.cut_length _ _ _
+            let next2 : List (Bytes × Digest) := (c1 :: c2 :: more2).map fun chunk =>
+              ((chunk.getLast?.map Prod.fst).getD [], Digest.mk (h (shardInnerPreimage multimapInnerDomain level chunk)))
+            have hNextLen2 : next2.length < Cbor.limit := by simp only [next2, List.length_map]; omega
+            have hNextAll2 : ∀ c ∈ next2, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit := by
+              intro c hc
+              obtain ⟨chunk, hChunkIn, rfl⟩ := List.mem_map.mp hc
+              refine ⟨?_, hBound _⟩
+              cases hLast : chunk.getLast? with
+              | none => simp [Cbor.limit]
+              | some p =>
+                have hpIn : p ∈ ns₂ := by
+                  rw [← hFlat2]; exact List.mem_flatten.mpr ⟨chunk, hChunkIn, getLast?_mem hLast⟩
+                simpa using (hAll2 p hpIn).1
+            obtain ⟨L2', top2', hLe2', hUB2', hTopLen2', hTopAll2', hEq2'⟩ :=
+              shardTreeStackWith_shape h hBound f2 (level + 1) next2 (by omega) hNextLen2 hNextAll2
+            rw [hEq2'] at hSame
+            have hNePre : shardInnerPreimage multimapRootDomain level ns₁ ≠
+                shardInnerPreimage multimapRootDomain L2' top2' := by
+              intro hEqP
+              have hEqL' := (shardInnerPreimage_inj multimapRootDomain_no_zero
+                (by omega) (by omega) hLen1 hTopLen2' hAll1 hTopAll2' hEqP).1
+              omega
+            exact .inr ⟨_, _, hNePre, Digest.mk.inj hSame⟩
+    cases hCut1 : Prolly.cut multimapProfile.limit (fun p => multimapProfile.ends level p.1) ns₁ with
+    | nil => exact hStopCase (by simp [shardTreeStackWith, hCut1])
+    | cons a1 rest1 =>
+      cases rest1 with
+      | nil => exact hStopCase (by simp [shardTreeStackWith, hCut1])
+      | cons a2 more1 =>
+        have hFlat1 : (a1 :: a2 :: more1).flatten = ns₁ := by
+          rw [← hCut1]; exact Prolly.cut_flatten _ _ _
+        have hCutLen1 : (a1 :: a2 :: more1).length ≤ ns₁.length := by
+          rw [← hCut1]; exact Prolly.cut_length _ _ _
+        let next1 : List (Bytes × Digest) := (a1 :: a2 :: more1).map fun chunk =>
+          ((chunk.getLast?.map Prod.fst).getD [], Digest.mk (h (shardInnerPreimage multimapInnerDomain level chunk)))
+        have hNextLen1 : next1.length < Cbor.limit := by simp only [next1, List.length_map]; omega
+        have hNextAll1 : ∀ c ∈ next1, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit := by
+          intro c hc
+          obtain ⟨chunk, hChunkIn, rfl⟩ := List.mem_map.mp hc
+          refine ⟨?_, hBound _⟩
+          cases hLast : chunk.getLast? with
+          | none => simp [Cbor.limit]
+          | some p =>
+            have hpIn : p ∈ ns₁ := by
+              rw [← hFlat1]; exact List.mem_flatten.mpr ⟨chunk, hChunkIn, getLast?_mem hLast⟩
+            simpa using (hAll1 p hpIn).1
+        have hStep1 : shardTreeStackWith h (f1 + 1) level ns₁ = shardTreeStackWith h f1 (level + 1) next1 := by
+          simp [shardTreeStackWith, hCut1, next1]
+        rw [hStep1] at hSame
+        have hStop2Case :
+            shardTreeStackWith h fuel₂ level ns₂ = ⟨h (shardInnerPreimage multimapRootDomain level ns₂)⟩ →
+            ns₁ = ns₂ ∨ ∃ a b, Blake3.Collides h a b := by
+          intro hStop2
+          rw [hStop2] at hSame
+          obtain ⟨L1', top1', hLe1', hUB1', hTopLen1', hTopAll1', hEq1'⟩ :=
+            shardTreeStackWith_shape h hBound f1 (level + 1) next1 (by omega) hNextLen1 hNextAll1
+          rw [hEq1'] at hSame
+          have hNePre : shardInnerPreimage multimapRootDomain L1' top1' ≠
+              shardInnerPreimage multimapRootDomain level ns₂ := by
+            intro hEqP
+            have hEqL' := (shardInnerPreimage_inj multimapRootDomain_no_zero
+              (by omega) (by omega) hTopLen1' hLen2 hTopAll1' hAll2 hEqP).1
+            omega
+          exact .inr ⟨_, _, hNePre, Digest.mk.inj hSame⟩
+        cases fuel₂ with
+        | zero => exact hStop2Case rfl
+        | succ f2 =>
+          cases hCut2 : Prolly.cut multimapProfile.limit (fun p => multimapProfile.ends level p.1) ns₂ with
+          | nil => exact hStop2Case (by simp [shardTreeStackWith, hCut2])
+          | cons b1 rest2 =>
+            cases rest2 with
+            | nil => exact hStop2Case (by simp [shardTreeStackWith, hCut2])
+            | cons b2 more2 =>
+              have hFlat2 : (b1 :: b2 :: more2).flatten = ns₂ := by
+                rw [← hCut2]; exact Prolly.cut_flatten _ _ _
+              have hCutLen2 : (b1 :: b2 :: more2).length ≤ ns₂.length := by
+                rw [← hCut2]; exact Prolly.cut_length _ _ _
+              let next2 : List (Bytes × Digest) := (b1 :: b2 :: more2).map fun chunk =>
+                ((chunk.getLast?.map Prod.fst).getD [], Digest.mk (h (shardInnerPreimage multimapInnerDomain level chunk)))
+              have hNextLen2 : next2.length < Cbor.limit := by simp only [next2, List.length_map]; omega
+              have hNextAll2 : ∀ c ∈ next2, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit := by
+                intro c hc
+                obtain ⟨chunk, hChunkIn, rfl⟩ := List.mem_map.mp hc
+                refine ⟨?_, hBound _⟩
+                cases hLast : chunk.getLast? with
+                | none => simp [Cbor.limit]
+                | some p =>
+                  have hpIn : p ∈ ns₂ := by
+                    rw [← hFlat2]; exact List.mem_flatten.mpr ⟨chunk, hChunkIn, getLast?_mem hLast⟩
+                  simpa using (hAll2 p hpIn).1
+              have hStep2 : shardTreeStackWith h (f2 + 1) level ns₂ = shardTreeStackWith h f2 (level + 1) next2 := by
+                simp [shardTreeStackWith, hCut2, next2]
+              rw [hStep2] at hSame
+              rcases ih f2 (level + 1) next1 next2 (by omega) (by omega) hNextLen1 hNextLen2
+                  hNextAll1 hNextAll2 hSame with hNextEq | hCol
+              · have hChunksEq :
+                    ∀ (cs₁ cs₂ : List (List (Bytes × Digest))),
+                      (∀ c ∈ cs₁, c.length < Cbor.limit ∧ ∀ p ∈ c, p.1.length < Cbor.limit ∧ p.2.bytes.length < Cbor.limit) →
+                      (∀ c ∈ cs₂, c.length < Cbor.limit ∧ ∀ p ∈ c, p.1.length < Cbor.limit ∧ p.2.bytes.length < Cbor.limit) →
+                      cs₁.map (fun chunk => ((chunk.getLast?.map Prod.fst).getD [], Digest.mk (h (shardInnerPreimage multimapInnerDomain level chunk)))) =
+                      cs₂.map (fun chunk => ((chunk.getLast?.map Prod.fst).getD [], Digest.mk (h (shardInnerPreimage multimapInnerDomain level chunk)))) →
+                      cs₁ = cs₂ ∨ ∃ a b, Blake3.Collides h a b := by
+                  intro cs₁
+                  induction cs₁ with
+                  | nil =>
+                    intro cs₂ _ _ hM; cases cs₂ with
+                    | nil => exact .inl rfl
+                    | cons _ _ => cases hM
+                  | cons u us ihCs =>
+                    intro cs₂ hV1 hV2 hM
+                    cases cs₂ with
+                    | nil => cases hM
+                    | cons v vs =>
+                      simp only [List.map_cons, List.cons.injEq, Prod.mk.injEq, Digest.mk.injEq] at hM
+                      obtain ⟨⟨_, hHashEq⟩, hTlEq⟩ := hM
+                      by_cases hPreEq : shardInnerPreimage multimapInnerDomain level u =
+                          shardInnerPreimage multimapInnerDomain level v
+                      · have ⟨hULen, hUAll⟩ := hV1 u List.mem_cons_self
+                        have ⟨hVLen, hVAll⟩ := hV2 v List.mem_cons_self
+                        have hUV : u = v := (shardInnerPreimage_inj multimapInnerDomain_no_zero
+                          (by omega) (by omega) hULen hVLen hUAll hVAll hPreEq).2
+                        subst hUV
+                        rcases ihCs vs (fun c hc => hV1 c (List.mem_cons_of_mem _ hc))
+                            (fun c hc => hV2 c (List.mem_cons_of_mem _ hc)) hTlEq with rfl | hC
+                        · exact .inl rfl
+                        · exact .inr hC
+                      · exact .inr ⟨_, _, hPreEq, hHashEq⟩
+                have hCs1Valid : ∀ c ∈ (a1 :: a2 :: more1),
+                    c.length < Cbor.limit ∧ ∀ p ∈ c, p.1.length < Cbor.limit ∧ p.2.bytes.length < Cbor.limit := by
+                  intro c hc
+                  have hLe := list_len_le_flatten_core hc
+                  rw [hFlat1] at hLe
+                  exact ⟨by omega, fun p hp => hAll1 p (hFlat1 ▸ List.mem_flatten.mpr ⟨c, hc, hp⟩)⟩
+                have hCs2Valid : ∀ c ∈ (b1 :: b2 :: more2),
+                    c.length < Cbor.limit ∧ ∀ p ∈ c, p.1.length < Cbor.limit ∧ p.2.bytes.length < Cbor.limit := by
+                  intro c hc
+                  have hLe := list_len_le_flatten_core hc
+                  rw [hFlat2] at hLe
+                  exact ⟨by omega, fun p hp => hAll2 p (hFlat2 ▸ List.mem_flatten.mpr ⟨c, hc, hp⟩)⟩
+                rcases hChunksEq _ _ hCs1Valid hCs2Valid hNextEq with hEqCs | hCol
+                · exact .inl (by rw [← hFlat1, hEqCs, hFlat2])
+                · exact .inr hCol
+              · exact .inr hCol
+
+/-- **Constructive Prolly Shard-Tree Root Soundness (`shardTreeRootWith_eq_or_collides`):**
+For ANY two CBOR-valid `List ZoneShardMeta` with equal `shardTreeRootWith h`,
+either `s₁ = s₂` strictly OR there is an explicit `Blake3.Collides h` witness! -/
+theorem shardTreeRootWith_eq_or_collides {h : Bytes → Bytes}
+    (hBound : ∀ bs, (h bs).length < Cbor.limit)
+    {s₁ s₂ : List ZoneShardMeta}
+    (v₁ : shardsValid s₁ = true) (v₂ : shardsValid s₂ = true)
+    (same : shardTreeRootWith h s₁ = shardTreeRootWith h s₂) :
+    s₁ = s₂ ∨ ∃ a b, Blake3.Collides h a b := by
+  have hEmptyWf : (Cbor.Value.array [.uint 0, .array []]).wellFormed = true := by decide
+  have hFuelLt : ∀ n, 2 + shardTreeFuel n < Cbor.limit := by
+    intro n
+    have hLe : shardTreeFuel n ≤ 136 := by dsimp [shardTreeFuel, multimapProfile]; omega
+    have hLim : 140 < Cbor.limit := by decide
+    omega
+  have hLevel1Inj : ∀ {dom : Bytes}, (0 : UInt8) ∉ dom →
+      ∀ {xs ys : List ZoneShardMeta}, shardsValid xs = true → shardsValid ys = true →
+      shardLevel1Preimage dom xs = shardLevel1Preimage dom ys → xs = ys := by
+    intro dom hNZ xs ys hvx hvy hEq
+    obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective hNZ hNZ hEq
+    have hVal := Cbor.encode_injective (shardLevel1_value_wf hvx) (shardLevel1_value_wf hvy) hEnc
+    simp only [Cbor.Value.array.injEq, List.cons.injEq] at hVal
+    exact zoneShardMetaToValue_inj hVal.2.1
+  have hNe0_1 : ∀ {xs : List ZoneShardMeta}, shardsValid xs = true →
+      shardEmptyPreimage ≠ shardLevel1Preimage multimapRootDomain xs := by
+    intro xs hvx hEq
+    obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective
+      multimapRootDomain_no_zero multimapRootDomain_no_zero hEq
+    have hVal := Cbor.encode_injective hEmptyWf (shardLevel1_value_wf hvx) hEnc
+    simp at hVal
+  have hNe0_ge2 : ∀ {L : Nat} {top : List (Bytes × Digest)},
+      2 ≤ L → L < Cbor.limit → top.length < Cbor.limit →
+      (∀ c ∈ top, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit) →
+      shardEmptyPreimage ≠ shardInnerPreimage multimapRootDomain L top := by
+    intro L top hGe2 hL hTL hTA hEq
+    obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective
+      multimapRootDomain_no_zero multimapRootDomain_no_zero hEq
+    have hVal := Cbor.encode_injective hEmptyWf (shardInner_value_wf hL hTL hTA) hEnc
+    simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.uint.injEq] at hVal
+    omega
+  have hNe1_ge2 : ∀ {xs : List ZoneShardMeta} {L : Nat} {top : List (Bytes × Digest)},
+      shardsValid xs = true → 2 ≤ L → L < Cbor.limit → top.length < Cbor.limit →
+      (∀ c ∈ top, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit) →
+      shardLevel1Preimage multimapRootDomain xs ≠ shardInnerPreimage multimapRootDomain L top := by
+    intro xs L top hvx hGe2 hL hTL hTA hEq
+    obtain ⟨_, hEnc⟩ := Ident.zero_terminated_injective
+      multimapRootDomain_no_zero multimapRootDomain_no_zero hEq
+    have hVal := Cbor.encode_injective (shardLevel1_value_wf hvx) (shardInner_value_wf hL hTL hTA) hEnc
+    simp only [Cbor.Value.array.injEq, List.cons.injEq, Cbor.Value.uint.injEq] at hVal
+    omega
+  have hShardTreeShape : ∀ (s : List ZoneShardMeta), shardsValid s = true → s ≠ [] →
+      shardTreeRootWith h s = ⟨h (shardLevel1Preimage multimapRootDomain s)⟩ ∨
+      ∃ L top, 2 ≤ L ∧ L < Cbor.limit ∧ top.length < Cbor.limit ∧
+        (∀ c ∈ top, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit) ∧
+        shardTreeRootWith h s = ⟨h (shardInnerPreimage multimapRootDomain L top)⟩ := by
+    intro s hs hNe
+    cases s with
+    | nil => exact absurd rfl hNe
+    | cons z zs =>
+      unfold shardTreeRootWith
+      dsimp only
+      cases hCut : Prolly.cut multimapProfile.limit (fun z => multimapProfile.ends 1 z.maxKey) (z :: zs) with
+      | nil => exact .inl rfl
+      | cons c1 rest =>
+        cases rest with
+        | nil => exact .inl rfl
+        | cons c2 more =>
+          obtain ⟨hSLen, hSAll⟩ := shardsValid_iff.mp hs
+          have hFlat : (c1 :: c2 :: more).flatten = z :: zs := by
+            rw [← hCut]; exact Prolly.cut_flatten _ _ _
+          have hCutLen : (c1 :: c2 :: more).length ≤ (z :: zs).length := by
+            rw [← hCut]; exact Prolly.cut_length _ _ _
+          let l1 : List (Bytes × Digest) := (c1 :: c2 :: more).map fun chunk =>
+            ((chunk.getLast?.map ZoneShardMeta.maxKey).getD [], Digest.mk (h (shardLevel1Preimage multimapInnerDomain chunk)))
+          have hL1Len : l1.length < Cbor.limit := by simp only [l1, List.length_map]; omega
+          have hL1All : ∀ c ∈ l1, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit := by
+            intro c hc
+            obtain ⟨chunk, hChunkIn, rfl⟩ := List.mem_map.mp hc
+            refine ⟨?_, hBound _⟩
+            cases hLast : chunk.getLast? with
+            | none => simp [Cbor.limit]
+            | some zm =>
+              have hzmIn : zm ∈ z :: zs := by
+                rw [← hFlat]; exact List.mem_flatten.mpr ⟨chunk, hChunkIn, getLast?_mem hLast⟩
+              simpa using (hSAll zm hzmIn).2.1
+          obtain ⟨L, top, hGe2, hUB, hTopLen, hTopAll, hEq⟩ :=
+            shardTreeStackWith_shape h hBound (shardTreeFuel (z :: zs).length) 2 l1
+              (hFuelLt _) hL1Len hL1All
+          exact .inr ⟨L, top, hGe2, by have := hFuelLt (z :: zs).length; omega, hTopLen, hTopAll, hEq⟩
+  cases s₁ with
+  | nil =>
+    cases s₂ with
+    | nil => exact .inl rfl
+    | cons z₂ zs₂ =>
+      have hNil : shardTreeRootWith h [] = ⟨h shardEmptyPreimage⟩ := rfl
+      rw [hNil] at same
+      rcases hShardTreeShape (z₂ :: zs₂) v₂ (by simp) with h1 | ⟨L, top, hGe2, hL, hTL, hTA, h2⟩
+      · rw [h1] at same
+        exact .inr ⟨_, _, hNe0_1 v₂, Digest.mk.inj same⟩
+      · rw [h2] at same
+        exact .inr ⟨_, _, hNe0_ge2 hGe2 hL hTL hTA, Digest.mk.inj same⟩
+  | cons z₁ zs₁ =>
+    cases s₂ with
+    | nil =>
+      have hNil : shardTreeRootWith h [] = ⟨h shardEmptyPreimage⟩ := rfl
+      rw [hNil] at same
+      rcases hShardTreeShape (z₁ :: zs₁) v₁ (by simp) with h1 | ⟨L, top, hGe2, hL, hTL, hTA, h2⟩
+      · rw [h1] at same
+        exact .inr ⟨_, _, Ne.symm (hNe0_1 v₁), Digest.mk.inj same⟩
+      · rw [h2] at same
+        exact .inr ⟨_, _, Ne.symm (hNe0_ge2 hGe2 hL hTL hTA), Digest.mk.inj same⟩
+    | cons z₂ zs₂ =>
+      have hStop1Case :
+          shardTreeRootWith h (z₁ :: zs₁) = ⟨h (shardLevel1Preimage multimapRootDomain (z₁ :: zs₁))⟩ →
+          z₁ :: zs₁ = z₂ :: zs₂ ∨ ∃ a b, Blake3.Collides h a b := by
+        intro h1
+        rw [h1] at same
+        rcases hShardTreeShape (z₂ :: zs₂) v₂ (by simp) with h2 | ⟨L, top, hGe2, hL, hTL, hTA, h2⟩
+        · rw [h2] at same
+          by_cases hP : shardLevel1Preimage multimapRootDomain (z₁ :: zs₁) =
+              shardLevel1Preimage multimapRootDomain (z₂ :: zs₂)
+          · exact .inl (hLevel1Inj multimapRootDomain_no_zero v₁ v₂ hP)
+          · exact .inr ⟨_, _, hP, Digest.mk.inj same⟩
+        · rw [h2] at same
+          exact .inr ⟨_, _, hNe1_ge2 v₁ hGe2 hL hTL hTA, Digest.mk.inj same⟩
+      cases hCut1 : Prolly.cut multimapProfile.limit (fun z => multimapProfile.ends 1 z.maxKey) (z₁ :: zs₁) with
+      | nil => exact hStop1Case (by simp [shardTreeRootWith, hCut1])
+      | cons a1 rest1 =>
+        cases rest1 with
+        | nil => exact hStop1Case (by simp [shardTreeRootWith, hCut1])
+        | cons a2 more1 =>
+          have hStop2Case :
+              shardTreeRootWith h (z₂ :: zs₂) = ⟨h (shardLevel1Preimage multimapRootDomain (z₂ :: zs₂))⟩ →
+              z₁ :: zs₁ = z₂ :: zs₂ ∨ ∃ a b, Blake3.Collides h a b := by
+            intro h2
+            rw [h2] at same
+            rcases hShardTreeShape (z₁ :: zs₁) v₁ (by simp) with h1 | ⟨L, top, hGe2, hL, hTL, hTA, h1⟩
+            · rw [h1] at same
+              by_cases hP : shardLevel1Preimage multimapRootDomain (z₁ :: zs₁) =
+                  shardLevel1Preimage multimapRootDomain (z₂ :: zs₂)
+              · exact .inl (hLevel1Inj multimapRootDomain_no_zero v₁ v₂ hP)
+              · exact .inr ⟨_, _, hP, Digest.mk.inj same⟩
+            · rw [h1] at same
+              exact .inr ⟨_, _, Ne.symm (hNe1_ge2 v₂ hGe2 hL hTL hTA), Digest.mk.inj same⟩
+          cases hCut2 : Prolly.cut multimapProfile.limit (fun z => multimapProfile.ends 1 z.maxKey) (z₂ :: zs₂) with
+          | nil => exact hStop2Case (by simp [shardTreeRootWith, hCut2])
+          | cons b1 rest2 =>
+            cases rest2 with
+            | nil => exact hStop2Case (by simp [shardTreeRootWith, hCut2])
+            | cons b2 more2 =>
+              obtain ⟨hLen1, hAll1⟩ := shardsValid_iff.mp v₁
+              obtain ⟨hLen2, hAll2⟩ := shardsValid_iff.mp v₂
+              have hFlat1 : (a1 :: a2 :: more1).flatten = z₁ :: zs₁ := by
+                rw [← hCut1]; exact Prolly.cut_flatten _ _ _
+              have hFlat2 : (b1 :: b2 :: more2).flatten = z₂ :: zs₂ := by
+                rw [← hCut2]; exact Prolly.cut_flatten _ _ _
+              have hCutLen1 : (a1 :: a2 :: more1).length ≤ (z₁ :: zs₁).length := by
+                rw [← hCut1]; exact Prolly.cut_length _ _ _
+              have hCutLen2 : (b1 :: b2 :: more2).length ≤ (z₂ :: zs₂).length := by
+                rw [← hCut2]; exact Prolly.cut_length _ _ _
+              let l1 : List (Bytes × Digest) := (a1 :: a2 :: more1).map fun chunk =>
+                ((chunk.getLast?.map ZoneShardMeta.maxKey).getD [], Digest.mk (h (shardLevel1Preimage multimapInnerDomain chunk)))
+              let l2 : List (Bytes × Digest) := (b1 :: b2 :: more2).map fun chunk =>
+                ((chunk.getLast?.map ZoneShardMeta.maxKey).getD [], Digest.mk (h (shardLevel1Preimage multimapInnerDomain chunk)))
+              have hL1Len : l1.length < Cbor.limit := by simp only [l1, List.length_map]; omega
+              have hL2Len : l2.length < Cbor.limit := by simp only [l2, List.length_map]; omega
+              have hL1All : ∀ c ∈ l1, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit := by
+                intro c hc
+                obtain ⟨chunk, hChunkIn, rfl⟩ := List.mem_map.mp hc
+                refine ⟨?_, hBound _⟩
+                cases hLast : chunk.getLast? with
+                | none => simp [Cbor.limit]
+                | some zm =>
+                  have hzmIn : zm ∈ z₁ :: zs₁ := by
+                    rw [← hFlat1]; exact List.mem_flatten.mpr ⟨chunk, hChunkIn, getLast?_mem hLast⟩
+                  simpa using (hAll1 zm hzmIn).2.1
+              have hL2All : ∀ c ∈ l2, c.1.length < Cbor.limit ∧ c.2.bytes.length < Cbor.limit := by
+                intro c hc
+                obtain ⟨chunk, hChunkIn, rfl⟩ := List.mem_map.mp hc
+                refine ⟨?_, hBound _⟩
+                cases hLast : chunk.getLast? with
+                | none => simp [Cbor.limit]
+                | some zm =>
+                  have hzmIn : zm ∈ z₂ :: zs₂ := by
+                    rw [← hFlat2]; exact List.mem_flatten.mpr ⟨chunk, hChunkIn, getLast?_mem hLast⟩
+                  simpa using (hAll2 zm hzmIn).2.1
+              have hSameStack :
+                  shardTreeStackWith h (shardTreeFuel (z₁ :: zs₁).length) 2 l1 =
+                  shardTreeStackWith h (shardTreeFuel (z₂ :: zs₂).length) 2 l2 := by
+                simpa [shardTreeRootWith, hCut1, hCut2, l1, l2] using same
+              rcases shardTreeStackWith_eq_or_collides h hBound _ _ 2 l1 l2
+                  (hFuelLt _) (hFuelLt _) hL1Len hL2Len hL1All hL2All hSameStack with hEqL1 | hCol
+              · have hChunksEq :
+                    ∀ (cs₁ cs₂ : List (List ZoneShardMeta)),
+                      (∀ c ∈ cs₁, shardsValid c = true) →
+                      (∀ c ∈ cs₂, shardsValid c = true) →
+                      cs₁.map (fun chunk => ((chunk.getLast?.map ZoneShardMeta.maxKey).getD [], Digest.mk (h (shardLevel1Preimage multimapInnerDomain chunk)))) =
+                      cs₂.map (fun chunk => ((chunk.getLast?.map ZoneShardMeta.maxKey).getD [], Digest.mk (h (shardLevel1Preimage multimapInnerDomain chunk)))) →
+                      cs₁ = cs₂ ∨ ∃ a b, Blake3.Collides h a b := by
+                  intro cs₁
+                  induction cs₁ with
+                  | nil =>
+                    intro cs₂ _ _ hM; cases cs₂ with
+                    | nil => exact .inl rfl
+                    | cons _ _ => cases hM
+                  | cons u us ihCs =>
+                    intro cs₂ hV1 hV2 hM
+                    cases cs₂ with
+                    | nil => cases hM
+                    | cons v vs =>
+                      simp only [List.map_cons, List.cons.injEq, Prod.mk.injEq, Digest.mk.injEq] at hM
+                      obtain ⟨⟨_, hHashEq⟩, hTlEq⟩ := hM
+                      by_cases hPreEq : shardLevel1Preimage multimapInnerDomain u =
+                          shardLevel1Preimage multimapInnerDomain v
+                      · have hUV : u = v := hLevel1Inj multimapInnerDomain_no_zero
+                          (hV1 u List.mem_cons_self) (hV2 v List.mem_cons_self) hPreEq
+                        subst hUV
+                        rcases ihCs vs (fun c hc => hV1 c (List.mem_cons_of_mem _ hc))
+                            (fun c hc => hV2 c (List.mem_cons_of_mem _ hc)) hTlEq with rfl | hC
+                        · exact .inl rfl
+                        · exact .inr hC
+                      · exact .inr ⟨_, _, hPreEq, hHashEq⟩
+                have hCs1Valid : ∀ c ∈ (a1 :: a2 :: more1), shardsValid c = true := by
+                  intro c hc
+                  have hLe := list_len_le_flatten_core hc
+                  rw [hFlat1] at hLe
+                  exact shardsValid_iff.mpr ⟨by omega, fun zm hzm =>
+                    hAll1 zm (hFlat1 ▸ List.mem_flatten.mpr ⟨c, hc, hzm⟩)⟩
+                have hCs2Valid : ∀ c ∈ (b1 :: b2 :: more2), shardsValid c = true := by
+                  intro c hc
+                  have hLe := list_len_le_flatten_core hc
+                  rw [hFlat2] at hLe
+                  exact shardsValid_iff.mpr ⟨by omega, fun zm hzm =>
+                    hAll2 zm (hFlat2 ▸ List.mem_flatten.mpr ⟨c, hc, hzm⟩)⟩
+                rcases hChunksEq _ _ hCs1Valid hCs2Valid hEqL1 with hEqCs | hCol
+                · exact .inl (by rw [← hFlat1, hEqCs, hFlat2])
+                · exact .inr hCol
+              · exact .inr hCol
+
+/-- **Prolly Shard-Tree Root Injectivity (`shardTreeRootWith_injective`):**
+Under any injective length-bounded hash `h`, two CBOR-valid `List ZoneShardMeta`
+with equal `shardTreeRootWith h` are strictly identical! -/
+theorem shardTreeRootWith_injective {h : Bytes → Bytes} (inj : Blake3.HashInjective h)
+    (hBound : ∀ bs, (h bs).length < Cbor.limit)
+    {s₁ s₂ : List ZoneShardMeta}
+    (v₁ : shardsValid s₁ = true) (v₂ : shardsValid s₂ = true)
+    (same : shardTreeRootWith h s₁ = shardTreeRootWith h s₂) : s₁ = s₂ := by
+  rcases shardTreeRootWith_eq_or_collides hBound v₁ v₂ same with rfl | ⟨a, b, hNe, hEq⟩
+  · rfl
+  · exact absurd (inj hEq) hNe
+
+/-- Concrete BLAKE3 constructive collision dichotomy for `shardTreeRoot`. -/
+theorem shardTreeRoot_eq_or_collides {s₁ s₂ : List ZoneShardMeta}
+    (v₁ : shardsValid s₁ = true) (v₂ : shardsValid s₂ = true)
+    (same : shardTreeRoot s₁ = shardTreeRoot s₂) :
+    s₁ = s₂ ∨ ∃ a b, Blake3.Collides Blake3.hash256 a b :=
+  shardTreeRootWith_eq_or_collides
+    (fun _ => by rw [Blake3.hash256_length]; decide) v₁ v₂ same
+
+/-- Any `isValid` multimap produces a `shardsValid` canonical Prolly leaf-shard
+metadata list under any length-bounded hash `h`. -/
+theorem prollyLeafShardsWith_shardsValid {h : Bytes → Bytes}
+    (hBound : ∀ bs, (h bs).length < Cbor.limit)
+    {m : Multimap} (vm : isValid m = true) :
+    shardsValid ((prollyLeafShardsWith h m).map Prod.fst) = true := by
+  obtain ⟨hMLen, hMRecs⟩ := isValid_iff.mp vm
+  have hCutLen : (prollyLeafChunks m).length ≤ m.length := Prolly.cut_length _ _ _
+  have hMapLen : ((prollyLeafShardsWith h m).map Prod.fst).length ≤ m.length := by
+    rw [List.length_map]
+    exact Nat.le_trans (List.length_filterMap_le _ _) hCutLen
+  refine shardsValid_iff.mpr ⟨by omega, fun z hz => ?_⟩
+  obtain ⟨⟨z', chunk⟩, hPairIn, hZeq⟩ := List.mem_map.mp hz
+  dsimp only at hZeq
+  subst hZeq
+  obtain ⟨rawChunk, hChunkIn, hBuilt⟩ := List.mem_filterMap.mp hPairIn
+  obtain ⟨⟨rMin, hrMin, hEqMin⟩, ⟨rMax, hrMax, hEqMax⟩, _, hNid, _⟩ :=
+    makeZoneShardPairWith_endpoints hBuilt
+  have hFlat : (prollyLeafChunks m).flatten = m := prollyLeafChunks_flatten m
+  have hrMinIn : rMin ∈ m := hFlat ▸ List.mem_flatten.mpr ⟨rawChunk, hChunkIn, hrMin⟩
+  have hrMaxIn : rMax ∈ m := hFlat ▸ List.mem_flatten.mpr ⟨rawChunk, hChunkIn, hrMax⟩
+  exact ⟨hEqMin ▸ (hMRecs rMin hrMinIn).2, hEqMax ▸ (hMRecs rMax hrMaxIn).2, hNid ▸ hBound _⟩
+
+/-- Every leaf chunk produced by `prollyLeafShardsWith h m` for an `isValid`
+multimap `m` is itself `isValid`. -/
+theorem prollyLeafShardsWith_chunk_isValid {h : Bytes → Bytes} {m : Multimap}
+    (vm : isValid m = true) {pair : ZoneShardMeta × List Record}
+    (hMem : pair ∈ prollyLeafShardsWith h m) :
+    isValid pair.2 = true := by
+  obtain ⟨hMLen, hMRecs⟩ := isValid_iff.mp vm
+  obtain ⟨rawChunk, hChunkIn, hBuilt⟩ := List.mem_filterMap.mp hMem
+  obtain ⟨_, _, _, _, hOut⟩ := makeZoneShardPairWith_endpoints hBuilt
+  rw [hOut]
+  have hFlat : (prollyLeafChunks m).flatten = m := prollyLeafChunks_flatten m
+  have hLe := list_len_le_flatten_core hChunkIn
+  rw [hFlat] at hLe
+  exact isValid_iff.mpr ⟨by omega, fun r hr => hMRecs r (hFlat ▸ List.mem_flatten.mpr ⟨rawChunk, hChunkIn, hr⟩)⟩
+
+/-- **Constructive Multimap Root Soundness (`multimapRootWith_eq_or_collides`):**
+Two `isValid` multimaps with equal Prolly `multimapRootWith h` are strictly
+identical OR yield an explicit `Blake3.Collides h` witness! -/
+theorem multimapRootWith_eq_or_collides {h : Bytes → Bytes}
+    (hBound : ∀ bs, (h bs).length < Cbor.limit)
+    {a b : Multimap} (va : isValid a = true) (vb : isValid b = true)
+    (same : multimapRootWith h a = multimapRootWith h b) :
+    a = b ∨ ∃ x y, Blake3.Collides h x y := by
+  rcases shardTreeRootWith_eq_or_collides hBound
+      (prollyLeafShardsWith_shardsValid hBound va)
+      (prollyLeafShardsWith_shardsValid hBound vb) same with hMetaEq | hCol
+  · have hPairsEq : ∀ (ps₁ ps₂ : List (ZoneShardMeta × List Record)),
+        (∀ p ∈ ps₁, isValid p.2 = true ∧ p.1.nodeId = shardDigestWith h p.2) →
+        (∀ p ∈ ps₂, isValid p.2 = true ∧ p.1.nodeId = shardDigestWith h p.2) →
+        ps₁.map Prod.fst = ps₂.map Prod.fst →
+        ps₁.map Prod.snd = ps₂.map Prod.snd ∨ ∃ x y, Blake3.Collides h x y := by
+      intro ps₁
+      induction ps₁ with
+      | nil =>
+        intro ps₂ _ _ hM; cases ps₂ with
+        | nil => exact .inl rfl
+        | cons _ _ => cases hM
+      | cons p1 rest1 ih =>
+        intro ps₂ hV1 hV2 hM
+        cases ps₂ with
+        | nil => cases hM
+        | cons p2 rest2 =>
+          simp only [List.map_cons, List.cons.injEq] at hM
+          obtain ⟨hZ, hTl⟩ := hM
+          have ⟨hVal1, hDig1⟩ := hV1 p1 List.mem_cons_self
+          have ⟨hVal2, hDig2⟩ := hV2 p2 List.mem_cons_self
+          have hSameDig : shardDigestWith h p1.2 = shardDigestWith h p2.2 := by
+            rw [← hDig1, hZ, hDig2]
+          rcases shardDigestWith_eq_or_collides hVal1 hVal2 hSameDig with hChunkEq | hCol
+          · rcases ih rest2 (fun p hp => hV1 p (List.mem_cons_of_mem _ hp))
+                (fun p hp => hV2 p (List.mem_cons_of_mem _ hp)) hTl with hRestEq | hCol
+            · exact .inl (by simp [hChunkEq, hRestEq])
+            · exact .inr hCol
+          · exact .inr ⟨_, _, hCol⟩
+    have hPsOk : ∀ {m : Multimap}, isValid m = true →
+        ∀ p ∈ prollyLeafShardsWith h m, isValid p.2 = true ∧ p.1.nodeId = shardDigestWith h p.2 := by
+      intro m vm p hp
+      obtain ⟨raw, _, hBuilt⟩ := List.mem_filterMap.mp hp
+      obtain ⟨_, _, _, hNid, hOut⟩ := makeZoneShardPairWith_endpoints hBuilt
+      exact ⟨prollyLeafShardsWith_chunk_isValid vm hp, by rw [hOut]; exact hNid⟩
+    rcases hPairsEq _ _ (hPsOk va) (hPsOk vb) hMetaEq with hSndEq | hCol
+    · have hFlatEq := congrArg List.flatten hSndEq
+      rw [prollyLeafShards_flatten, prollyLeafShards_flatten] at hFlatEq
+      exact .inl hFlatEq
+    · exact .inr hCol
+  · exact .inr hCol
+
+/-- Under any injective length-bounded hash function `h`, two `isValid`
+multimaps producing the same Prolly `multimapRootWith h` are strictly identical. -/
+theorem multimapRootWith_injective {h : Bytes → Bytes} (inj : Blake3.HashInjective h)
+    (hBound : ∀ bs, (h bs).length < Cbor.limit)
+    {a b : Multimap} (va : isValid a = true) (vb : isValid b = true)
+    (same : multimapRootWith h a = multimapRootWith h b) : a = b := by
+  rcases multimapRootWith_eq_or_collides hBound va vb same with rfl | ⟨x, y, hNe, hEq⟩
+  · rfl
+  · exact absurd (inj hEq) hNe
+
+/-- Direct alias of `multimapRootWith_injective` for `isValid` multimaps. -/
+theorem multimapRootWith_injective_of_isValid {h : Bytes → Bytes} (inj : Blake3.HashInjective h)
+    (hBound : ∀ bs, (h bs).length < Cbor.limit)
+    {a b : Multimap} (va : isValid a = true) (vb : isValid b = true)
+    (same : multimapRootWith h a = multimapRootWith h b) : a = b :=
+  multimapRootWith_injective inj hBound va vb same
+
+/-- Concrete constructive collision dichotomy for BLAKE3 `multimapRoot`:
+two `isValid` multimaps with equal Prolly BLAKE3 root are strictly identical OR
+yield an explicit `Blake3.Collides Blake3.hash256` witness! -/
 theorem multimapRoot_eq_or_collides {a b : Multimap}
     (va : isValid a = true) (vb : isValid b = true)
     (same : multimapRoot a = multimapRoot b) :
-    a = b ∨ Blake3.Collides Blake3.hash256 (multimapRootPreimage a) (multimapRootPreimage b) := by
-  by_cases hPre : multimapRootPreimage a = multimapRootPreimage b
-  · exact .inl (multimapRootWith_injective_of_isValid Blake3.hashInjective_id va vb (congrArg Digest.mk hPre))
-  · exact .inr ⟨hPre, congrArg Digest.bytes same⟩
+    a = b ∨ ∃ x y, Blake3.Collides Blake3.hash256 x y :=
+  multimapRootWith_eq_or_collides
+    (fun _ => by rw [Blake3.hash256_length]; decide) va vb same
 
 /-- Concrete canonical CBOR `Format.Layout` for `PackLocation`:
 - `.main domain packId nonce`: `[0, domain, packId(32B), nonce(16B)]`

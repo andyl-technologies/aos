@@ -2554,7 +2554,7 @@ theorem hotcacheAuthorizedCanonicalizeClosure_equiv
                 have hLook : Multimap.hotcacheLookup manifest hc fetchShard nixNamespace storeHash =
                     some (Multimap.lookup l1 nixNamespace storeHash) := by
                   rw [hHcEq]
-                  exact Multimap.hotcache_lookup_equiv manifest l1 hCan hVal hPos shardSize
+                  exact Multimap.hotcache_lookup_equiv manifest l1 hCan hVal hRoot hPos shardSize
                     (hHcEq ▸ hHcValid) (hHcEq ▸ hHcHash) (hShEq ▸ hStore) nixNamespace storeHash
                 rw [hLook]
                 dsimp only
