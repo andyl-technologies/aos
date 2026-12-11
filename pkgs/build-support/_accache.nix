@@ -7,8 +7,9 @@
 }: {
   compilers,
   roots,
-  cacheDir,
+  cacheDir ? null,
   stateDir,
+  reapiSocket ? null,
   readRoots ? ["."],
   # Recipe-owned contracts for LLVM options absent from accache's built-ins.
   llvmOptions ? {},
@@ -83,11 +84,17 @@
       }
     ];
   };
-in {
-  ACCACHE_DIR = cacheDir;
-  ACCACHE_STATE_DIR = stateDir;
-  ACCACHE_MANIFEST = "${manifest}/manifest.json";
-  RUSTC_WRAPPER = "${accache}/bin/accache";
-  CMAKE_C_COMPILER_LAUNCHER = "${accache}/bin/accache";
-  CMAKE_CXX_COMPILER_LAUNCHER = "${accache}/bin/accache";
-}
+in
+  lib.optionalAttrs (cacheDir != null) {
+    ACCACHE_DIR = cacheDir;
+  }
+  // lib.optionalAttrs (reapiSocket != null) {
+    ACCACHE_REAPI_SOCKET = reapiSocket;
+  }
+  // {
+    ACCACHE_STATE_DIR = stateDir;
+    ACCACHE_MANIFEST = "${manifest}/manifest.json";
+    RUSTC_WRAPPER = "${accache}/bin/accache";
+    CMAKE_C_COMPILER_LAUNCHER = "${accache}/bin/accache";
+    CMAKE_CXX_COMPILER_LAUNCHER = "${accache}/bin/accache";
+  }

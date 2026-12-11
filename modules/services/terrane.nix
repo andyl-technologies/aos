@@ -740,6 +740,12 @@ in {
         default = null;
         description = "Optional clean non-root absolute path to a token bundle used to emit authenticated `ns = \"access\"` LRU touch entries.";
       };
+
+      reapiUnixSocket = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional clean absolute Unix-domain socket path (e.g. `/run/aos-reapi.sock`) where `terraned` exposes HTTP/2 gRPC REAPI v2 with Bazel `:authority` normalization.";
+      };
     };
 
     catalog = {
@@ -1522,7 +1528,7 @@ in {
               ReadWritePaths = [localStorePath];
             };
           script = ''
-            exec ${pkgs.terrane}/bin/terraned --config /etc/terrane/config.toml
+            exec ${pkgs.terrane}/bin/terraned --config /etc/terrane/config.toml${lib.optionalString (cfg.gateway.reapiUnixSocket != null) " --reapi-unix-socket ${lib.escapeShellArg cfg.gateway.reapiUnixSocket}"}
           '';
         };
       })
