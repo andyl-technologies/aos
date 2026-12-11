@@ -15,6 +15,9 @@
 //! implementations remain private and can only be assembled through the
 //! admitted [`StoreGraph`] configuration algebra.
 
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 mod admin;
@@ -309,4 +312,14 @@ pub trait MutableRefBackend: Send + Sync {
         expected: Option<ContentId>,
         next: ContentId,
     ) -> Result<RefCasOutcome, StoreError>;
+}
+
+/// Reads bytes from `file` at `offset`, retrying on `EINTR`.
+pub(crate) fn read_at_retry(file: &File, output: &mut [u8], offset: u64) -> io::Result<usize> {
+    loop {
+        match file.read_at(output, offset) {
+            Err(source) if source.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
 }

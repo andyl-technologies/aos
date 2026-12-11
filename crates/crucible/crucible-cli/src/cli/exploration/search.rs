@@ -127,14 +127,16 @@ pub(crate) fn run_search_workflow_with_graph(
         "scenario-assertions"
     };
     run_search_workflow_with_graph_and_failure_oracle(
-        thin_plan,
-        backend_plan,
-        ergonomics_plan,
-        plan,
-        root,
+        SearchWorkflowRequest {
+            thin_plan,
+            backend_plan,
+            ergonomics_plan,
+            plan,
+            root,
+            failure_oracle: &failure_oracle,
+            failure_oracle_label,
+        },
         graph,
-        &failure_oracle,
-        failure_oracle_label,
     )
 }
 
@@ -159,6 +161,18 @@ where
     merged
 }
 
+/// Borrowed inputs for executing one local-double search workflow with a failure oracle.
+#[cfg(any(test, feature = "test-double"))]
+pub(crate) struct SearchWorkflowRequest<'a> {
+    pub(crate) thin_plan: &'a CliThinWrapperPlan,
+    pub(crate) backend_plan: &'a BackendSelectionPlan,
+    pub(crate) ergonomics_plan: Option<&'a DeterminismErgonomicsPlan>,
+    pub(crate) plan: &'a SearchDriverPlan,
+    pub(crate) root: &'a crucible_engine::Configuration,
+    pub(crate) failure_oracle: &'a SearchFailureOracle,
+    pub(crate) failure_oracle_label: &'a str,
+}
+
 #[cfg(test)]
 // crucible-lint: allow rust-allow -- local exception is documented at the allow site.
 #[allow(clippy::too_many_arguments)]
@@ -173,30 +187,24 @@ pub(crate) fn run_local_double_search_workflow_with_graph_and_failure_oracle(
     failure_oracle_label: &str,
 ) -> Result<BackendCommandOutcome, CliError> {
     run_search_workflow_with_graph_and_failure_oracle(
-        thin_plan,
-        backend_plan,
-        ergonomics_plan,
-        plan,
-        root,
+        SearchWorkflowRequest {
+            thin_plan,
+            backend_plan,
+            ergonomics_plan,
+            plan,
+            root,
+            failure_oracle,
+            failure_oracle_label,
+        },
         graph,
-        failure_oracle,
-        failure_oracle_label,
     )
     .map(|(outcome, _)| outcome)
 }
 
 #[cfg(any(test, feature = "test-double"))]
-// crucible-lint: allow rust-allow -- local exception is documented at the allow site.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_search_workflow_with_graph_and_failure_oracle(
-    thin_plan: &CliThinWrapperPlan,
-    backend_plan: &BackendSelectionPlan,
-    ergonomics_plan: Option<&DeterminismErgonomicsPlan>,
-    plan: &SearchDriverPlan,
-    root: &crucible_engine::Configuration,
+    request: SearchWorkflowRequest<'_>,
     graph: &mut ValidationDag,
-    failure_oracle: &SearchFailureOracle,
-    failure_oracle_label: &str,
 ) -> Result<
     (
         BackendCommandOutcome,
@@ -204,6 +212,15 @@ pub(crate) fn run_search_workflow_with_graph_and_failure_oracle(
     ),
     CliError,
 > {
+    let SearchWorkflowRequest {
+        thin_plan,
+        backend_plan,
+        ergonomics_plan,
+        plan,
+        root,
+        failure_oracle,
+        failure_oracle_label,
+    } = request;
     let sampling_config =
         crucible_engine::SearchReplayOracleSamplingConfig::new(1, 1, "cli-local-double-search")
             .map_err(|error| backend_error(format!("local-double search setup failed: {error}")))?;

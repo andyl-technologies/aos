@@ -25,17 +25,22 @@ where
             save_plan.at.label()
         )));
     };
-    let (boundary, breakpoint_id) = run_save_predicate_to_boundary(
-        client,
-        session,
-        save_selector_breakpoint_spec(selector)?,
-        command_id,
-        acknowledged_commands,
-        state_updates,
-        "paused save selector breakpoint boundary",
-        true,
-    )
-    .await?;
+    let (boundary, breakpoint_id) = {
+        let mut trace = ControlCommandTrace {
+            command_id,
+            acknowledged_commands,
+            state_updates,
+        };
+        run_save_predicate_to_boundary(
+            client,
+            session,
+            save_selector_breakpoint_spec(selector)?,
+            &mut trace,
+            "paused save selector breakpoint boundary",
+            true,
+        )
+        .await?
+    };
     let firings_response = send_save_workflow_command(
         client,
         session,
@@ -72,15 +77,11 @@ where
     Ok((boundary, firing))
 }
 
-// crucible-lint: allow rust-allow -- the save boundary keeps command identity, exact acknowledgements, state updates, selector context, and quiescence policy explicit.
-#[allow(clippy::too_many_arguments)]
-pub(in super::super) async fn run_save_predicate_to_boundary<C>(
+pub(super) async fn run_save_predicate_to_boundary<C>(
     client: &C,
     session: SessionRef,
     spec: BreakpointSpec,
-    command_id: &mut u64,
-    acknowledged_commands: &mut Vec<SessionCommandKind>,
-    state_updates: &mut Vec<String>,
+    trace: &mut ControlCommandTrace<'_>,
     description: &str,
     guard_at_quiescence: bool,
 ) -> Result<(crucible_control_api::SessionSummary, BreakpointId), CliError>
@@ -90,13 +91,13 @@ where
     let response = send_save_workflow_command(
         client,
         session,
-        command_id,
+        trace.command_id,
         SessionCommand::SetBreakpoint {
             spec,
             reply: CommandReply::discard(),
         },
-        acknowledged_commands,
-        state_updates,
+        trace.acknowledged_commands,
+        trace.state_updates,
     )
     .await?;
     let mut breakpoint_id = response.breakpoint_id.ok_or_else(|| {
@@ -106,13 +107,13 @@ where
         let response = send_save_workflow_command(
             client,
             session,
-            command_id,
+            trace.command_id,
             SessionCommand::SetBreakpoint {
                 spec: BreakpointSpec::suspend_once(crucible_engine::Predicate::quiescent()),
                 reply: CommandReply::discard(),
             },
-            acknowledged_commands,
-            state_updates,
+            trace.acknowledged_commands,
+            trace.state_updates,
         )
         .await?;
         Some(response.breakpoint_id.ok_or_else(|| {
@@ -125,10 +126,10 @@ where
     send_save_workflow_command(
         client,
         session,
-        command_id,
+        trace.command_id,
         SessionCommand::step(StepMode::Quantum),
-        acknowledged_commands,
-        state_updates,
+        trace.acknowledged_commands,
+        trace.state_updates,
     )
     .await?;
     let primed = wait_for_save_workflow_advanced_paused(
@@ -141,9 +142,9 @@ where
     let priming_firings = query_save_breakpoint_firings(
         client,
         session,
-        command_id,
-        acknowledged_commands,
-        state_updates,
+        trace.command_id,
+        trace.acknowledged_commands,
+        trace.state_updates,
     )
     .await?;
     let target_fired_during_priming = priming_firings
@@ -157,13 +158,13 @@ where
         let response = send_save_workflow_command(
             client,
             session,
-            command_id,
+            trace.command_id,
             SessionCommand::SetBreakpoint {
                 spec: BreakpointSpec::suspend_once(crucible_engine::Predicate::quiescent()),
                 reply: CommandReply::discard(),
             },
-            acknowledged_commands,
-            state_updates,
+            trace.acknowledged_commands,
+            trace.state_updates,
         )
         .await?;
         breakpoint_id = response.breakpoint_id.ok_or_else(|| {
@@ -179,13 +180,13 @@ where
         let response = send_save_workflow_command(
             client,
             session,
-            command_id,
+            trace.command_id,
             SessionCommand::SetBreakpoint {
                 spec: BreakpointSpec::suspend_once(crucible_engine::Predicate::quiescent()),
                 reply: CommandReply::discard(),
             },
-            acknowledged_commands,
-            state_updates,
+            trace.acknowledged_commands,
+            trace.state_updates,
         )
         .await?;
         response.breakpoint_id.ok_or_else(|| {
@@ -195,10 +196,10 @@ where
     send_save_workflow_command(
         client,
         session,
-        command_id,
+        trace.command_id,
         SessionCommand::Continue,
-        acknowledged_commands,
-        state_updates,
+        trace.acknowledged_commands,
+        trace.state_updates,
     )
     .await?;
     let boundary =
