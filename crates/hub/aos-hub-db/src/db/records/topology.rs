@@ -983,6 +983,27 @@ pub struct NewTopologyOperation {
     pub progress_total: Option<i64>,
 }
 
+/// Hard upper bound on claim/reclaim attempts for one `topology_operations`
+/// row before it lapses to `failed` (`CO-13`, `CO-15`).
+pub const MAX_TOPOLOGY_OPERATION_CLAIMS: u32 = 18;
+
+/// Durable owner lease record for a claimed `topology_operations` row (`CO-13`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopologyOperationClaim {
+    /// Claimed `topology_operations.operation_id`.
+    pub operation_id: String,
+    /// Incarnation- and claim-counter-bound owner fencing token.
+    pub claim_token: String,
+    /// One-based claim/reclaim count enforced against [`MAX_TOPOLOGY_OPERATION_CLAIMS`].
+    pub claim_count: u32,
+    /// `topology_operations.resource_version` held by this claim.
+    pub operation_resource_version: i64,
+    /// Unix timestamp (seconds) of the latest claim or heartbeat renewal.
+    pub heartbeat_at: i64,
+    /// Unix timestamp (seconds) when this owner's lease expires.
+    pub lease_expires_at: i64,
+}
+
 /// One immutable topology event awaiting audit and webhook materialization.
 #[derive(Debug, Clone)]
 pub struct TopologyEventOutboxRecord {

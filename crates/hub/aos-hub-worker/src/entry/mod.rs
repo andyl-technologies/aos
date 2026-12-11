@@ -38,7 +38,7 @@ use aos_hub_service::kv::KvStore as _;
 use crate::RequestShardingMode;
 use crate::consoleports::WorkerEgressClient;
 
-use self::jobs::run_job_envelope;
+use self::jobs::{record_job_envelope, run_job_envelope};
 
 /// The Wrangler secret holding the HS256 JWT signing secret.
 pub(self) const HUB_JWT_SECRET: &str = "HUB_JWT_SECRET";
@@ -321,7 +321,11 @@ async fn request_execution_route(
     let path = url.path();
     let request_method = req.method();
     let method = request_method.as_ref();
-    if path.starts_with("/_internal/") || path.starts_with("/_admin/") {
+    if path.starts_with("/_internal/")
+        || path.starts_with("/_admin/")
+        || path == "/healthz"
+        || path == "/-/health"
+    {
         return Ok(None);
     }
     if let Some(repository) = crate::requestshard::oci_repository_from_path(path) {
@@ -458,6 +462,9 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
                 Ok(envelope) => envelope,
                 Err(error) => return Response::error(format!("job decode: {error}"), 400),
             };
+            if let Err(error) = record_job_envelope(&envelope, None, &env).await {
+                return Response::error(format!("job: {error}"), 500);
+            }
             match run_job_envelope(&envelope, None, &env).await {
                 Ok(()) => Response::ok("ok"),
                 Err(error) => Response::error(format!("job: {error}"), 500),
@@ -519,6 +526,27 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
     }
 
     if hybrid {
+        let ingress_key_wired = env
+            .secret("HUB_HYBRID_INGRESS_KEY")
+            .ok()
+            .is_some_and(|secret| !secret.to_string().trim().is_empty());
+        let storage_work_guard_wired = env
+            .secret("HUB_STORAGE_WORK_KEY")
+            .ok()
+            .is_some_and(|secret| !secret.to_string().trim().is_empty())
+            && env.durable_object("HYBRID_OBJECT_GUARD").is_ok();
+        if let Err(error) = crate::runtime_gate::validate_worker_startup_mechanisms(
+            &crate::runtime_gate::WorkerMechanismWiring {
+                hybrid: true,
+                coordinator_publish_lease_wired: false,
+                worker_jobs_sql_wired: false,
+                hybrid_ingress_key_wired: ingress_key_wired,
+                storage_work_guard_wired,
+            },
+        ) {
+            worker::console_error!("hybrid startup mechanism manifest refused: {error:#}");
+            return Response::error("hybrid coordination mechanism manifest invalid", 503);
+        }
         return crate::hybrid::fetch(req, &env, &ctx).await;
     }
 

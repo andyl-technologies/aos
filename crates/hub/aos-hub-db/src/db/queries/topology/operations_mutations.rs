@@ -1029,9 +1029,12 @@ impl Database {
 
         // A claimed controller may checkpoint evidence while staying running;
         // the version and monotonic-progress predicates still fence stale writers.
-        let affected = self
-            .backend
-            .execute(
+        let is_terminal = matches!(state, "succeeded" | "failed" | "cancelled");
+        let next_version = expected_version
+            .checked_add(1)
+            .context("topology operation resource version overflowed")?;
+        let mut statements = vec![
+            Statement::new(
                 "UPDATE topology_operations SET state = ?3, progress_current = ?4,
                 progress_total = COALESCE(?5, progress_total), detail_json = ?6, error = ?7,
                 started_at = ?8, finished_at = ?9,
@@ -1043,7 +1046,7 @@ impl Database {
                     OR ?4 = COALESCE(?5, progress_total))
                AND ((state = 'pending' AND ?3 IN ('running', 'cancelled'))
                  OR (state = 'running' AND ?3 IN ('running', 'succeeded', 'failed', 'cancelled'))) ",
-                &vals![
+                vals![
                     operation_id,
                     expected_version,
                     state,
@@ -1055,10 +1058,399 @@ impl Database {
                     finished_at
                 ],
             )
-            .await?;
-        if affected != 1 {
+            .expecting(1),
+        ];
+        if is_terminal {
+            statements.push(
+                Statement::new(
+                    "DELETE FROM placement_scan_claims WHERE operation_id = ?1",
+                    vals![operation_id],
+                )
+                .unchecked(),
+            );
+        } else if state == "running" {
+            statements.push(
+                Statement::new(
+                    "UPDATE placement_scan_claims
+                        SET operation_resource_version = ?3
+                      WHERE operation_id = ?1
+                        AND operation_resource_version = ?2",
+                    vals![operation_id, expected_version, next_version],
+                )
+                .unchecked(),
+            );
+        }
+        if self.backend.checked_batch(&statements).await.is_err() {
             bail!("topology operation is missing or its resource version is stale");
         }
+        self.topology_operation(operation_id)
+            .await?
+            .context("updated topology operation disappeared")
+    }
+
+    /// Claims a pending or stale-running `topology_operations` row with a
+    /// durable incarnation- and claim-counter-bound owner lease in
+    /// `placement_scan_claims` (`CO-13`, `CO-15`).
+    ///
+    /// If reclaiming an expired row would exceed
+    /// [`MAX_TOPOLOGY_OPERATION_CLAIMS`], the operation is atomically lapsed to
+    /// `state = 'failed'` and `Ok(None)` is returned so a crashing worker
+    /// cannot reclaim the job forever.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid lease, post-restore quarantine, or
+    /// database failure.
+    pub async fn claim_topology_operation_with_owner(
+        &self,
+        operation_id: &str,
+        operation_kind: &str,
+        expected_version: i64,
+        lease_seconds: i64,
+    ) -> Result<Option<(TopologyOperationRecord, TopologyOperationClaim)>> {
+        if lease_seconds <= 0 {
+            bail!("topology operation claim lease must be positive");
+        }
+        self.require_not_restore_quarantined().await?;
+        let now = unix_now();
+        let lease_expires_at = now
+            .checked_add(lease_seconds)
+            .context("topology operation claim expiry overflowed")?;
+        let claimed_version = expected_version
+            .checked_add(1)
+            .context("topology operation claim version overflowed")?;
+
+        // Inspect any existing owner claim row to prevent stealing an active
+        // lease and to enforce the monotonic `max_claims` lapse cap (`CO-15`).
+        let existing_claim = self
+            .backend
+            .query_opt(
+                "SELECT claim_token, lease_expires_at
+                   FROM placement_scan_claims
+                  WHERE operation_id = ?1",
+                &vals![operation_id],
+            )
+            .await?;
+        let prior_claims = if let Some(row) = existing_claim {
+            let existing_token: String = row.get(0)?;
+            let existing_expiry: i64 = row.get(1)?;
+            if existing_expiry > now {
+                return Ok(None);
+            }
+            parse_topology_claim_count(&existing_token)
+        } else {
+            0
+        };
+
+        let next_claims = prior_claims.saturating_add(1);
+        if next_claims > MAX_TOPOLOGY_OPERATION_CLAIMS {
+            let _ = self
+                .backend
+                .checked_batch(&[
+                    Statement::new(
+                        "UPDATE topology_operations
+                            SET state = 'failed',
+                                error = 'topology operation claim limit exhausted',
+                                finished_at = ?3,
+                                resource_version = resource_version + 1
+                          WHERE operation_id = ?1
+                            AND operation_kind = ?4
+                            AND resource_version = ?2
+                            AND state = 'running'",
+                        vals![operation_id, expected_version, now, operation_kind],
+                    )
+                    .expecting(1),
+                    Statement::new(
+                        "DELETE FROM placement_scan_claims WHERE operation_id = ?1",
+                        vals![operation_id],
+                    )
+                    .unchecked(),
+                ])
+                .await;
+            return Ok(None);
+        }
+
+        let incarnation = self.deployment_incarnation().await?;
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let claim_token = format_topology_claim_token(incarnation, next_claims, &nonce)?;
+        let stale_before = now.saturating_sub(lease_seconds);
+
+        let batch = self
+            .backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE topology_operations
+                        SET state = 'running',
+                            started_at = ?3,
+                            finished_at = NULL,
+                            error = NULL,
+                            resource_version = resource_version + 1
+                      WHERE operation_id = ?1
+                        AND operation_kind = ?5
+                        AND resource_version = ?2
+                        AND (state = 'pending'
+                             OR (state = 'running'
+                                 AND ((EXISTS (SELECT 1 FROM placement_scan_claims c
+                                                WHERE c.operation_id = topology_operations.operation_id
+                                                  AND c.lease_expires_at <= ?3))
+                                      OR (NOT EXISTS (SELECT 1 FROM placement_scan_claims c
+                                                       WHERE c.operation_id = topology_operations.operation_id)
+                                          AND started_at <= ?4))))",
+                    vals![
+                        operation_id,
+                        expected_version,
+                        now,
+                        stale_before,
+                        operation_kind
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "DELETE FROM placement_scan_claims WHERE operation_id = ?1",
+                    vals![operation_id],
+                )
+                .unchecked(),
+                Statement::new(
+                    "INSERT INTO placement_scan_claims
+                       (operation_id, claim_token, operation_resource_version,
+                        heartbeat_at, lease_expires_at)
+                     SELECT operation_id, ?3, resource_version, ?4, ?5
+                       FROM topology_operations
+                      WHERE operation_id = ?1
+                        AND resource_version = ?2
+                        AND state = 'running'",
+                    vals![
+                        operation_id,
+                        claimed_version,
+                        claim_token,
+                        now,
+                        lease_expires_at
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await;
+
+        if batch.is_err() {
+            return Ok(None);
+        }
+
+        let Some(operation) = self.topology_operation(operation_id).await? else {
+            return Ok(None);
+        };
+        let claim = TopologyOperationClaim {
+            operation_id: operation_id.to_owned(),
+            claim_token,
+            claim_count: next_claims,
+            operation_resource_version: claimed_version,
+            heartbeat_at: now,
+            lease_expires_at,
+        };
+        Ok(Some((operation, claim)))
+    }
+
+    /// Reads the current owner claim record for a running `topology_operations`
+    /// row, if one is held (`CO-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn topology_operation_claim(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<TopologyOperationClaim>> {
+        let Some(row) = self
+            .backend
+            .query_opt(
+                "SELECT claim_token, operation_resource_version, heartbeat_at, lease_expires_at
+                   FROM placement_scan_claims
+                  WHERE operation_id = ?1",
+                &vals![operation_id],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let claim_token: String = row.get(0)?;
+        let claim_count = parse_topology_claim_count(&claim_token);
+        Ok(Some(TopologyOperationClaim {
+            operation_id: operation_id.to_owned(),
+            claim_token,
+            claim_count,
+            operation_resource_version: row.get(1)?,
+            heartbeat_at: row.get(2)?,
+            lease_expires_at: row.get(3)?,
+        }))
+    }
+
+    /// Renews a live `topology_operations` owner lease under its exact
+    /// `claim_token`, `operation_resource_version`, and active deployment
+    /// incarnation (`CO-13`).
+    ///
+    /// Returns `Ok(true)` if the lease was extended, or `Ok(false)` if the
+    /// claim expired, was reclaimed by another owner, or was fenced by a
+    /// restore.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid lease duration or database failure.
+    pub async fn renew_topology_operation_claim(
+        &self,
+        operation_id: &str,
+        expected_version: i64,
+        claim_token: &str,
+        lease_seconds: i64,
+    ) -> Result<bool> {
+        if lease_seconds <= 0 {
+            bail!("topology operation renewal lease must be positive");
+        }
+        let now = unix_now();
+        let next_expiry = now
+            .checked_add(lease_seconds)
+            .context("topology operation renewal expiry overflowed")?;
+        let incarnation_str = super::claim_token_incarnation(claim_token)?.to_string();
+        let updated = self
+            .backend
+            .execute(
+                "UPDATE placement_scan_claims
+                    SET heartbeat_at = ?4, lease_expires_at = ?5
+                  WHERE operation_id = ?1
+                    AND claim_token = ?2
+                    AND operation_resource_version = ?3
+                    AND lease_expires_at > ?4
+                    AND NOT EXISTS (
+                      SELECT 1 FROM instance_config
+                       WHERE config_key = 'restore_reconciliation_pending'
+                         AND value IN ('1', 'true', 'on')
+                    )
+                    AND COALESCE(
+                      (SELECT value FROM instance_config
+                        WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    ) = ?6",
+                &vals![
+                    operation_id,
+                    claim_token,
+                    expected_version,
+                    now,
+                    next_expiry,
+                    incarnation_str
+                ],
+            )
+            .await?;
+        Ok(updated == 1)
+    }
+
+    /// Commits a `topology_operations` state transition fenced by the caller's
+    /// active owner `claim_token` and unexpired lease (`CO-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the owner claim is missing, expired, superseded by
+    /// another worker, or if the state transition is invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_topology_operation_fenced(
+        &self,
+        operation_id: &str,
+        expected_version: i64,
+        claim_token: &str,
+        state: &str,
+        progress_current: i64,
+        progress_total: Option<i64>,
+        detail_json: &str,
+        error: Option<&str>,
+        started_at: Option<i64>,
+        finished_at: Option<i64>,
+    ) -> Result<TopologyOperationRecord> {
+        if expected_version <= 0 {
+            bail!("operation resource version must be positive");
+        }
+        if !matches!(state, "running" | "succeeded" | "failed" | "cancelled") {
+            bail!("invalid topology operation state '{state}'");
+        }
+        validate_json_value(detail_json, "operation detail")?;
+        let now = unix_now();
+        let incarnation_str = super::claim_token_incarnation(claim_token)?.to_string();
+        let next_version = expected_version
+            .checked_add(1)
+            .context("topology operation resource version overflowed")?;
+        let is_terminal = matches!(state, "succeeded" | "failed" | "cancelled");
+
+        let mut statements = vec![
+            Statement::new(
+                "UPDATE topology_operations
+                    SET state = ?3, progress_current = ?4,
+                        progress_total = COALESCE(?5, progress_total),
+                        detail_json = ?6, error = ?7,
+                        started_at = ?8, finished_at = ?9,
+                        resource_version = resource_version + 1
+                  WHERE operation_id = ?1
+                    AND resource_version = ?2
+                    AND state = 'running'
+                    AND progress_current <= ?4
+                    AND (progress_total IS NULL OR CAST(?5 AS BIGINT) IS NULL OR progress_total = ?5)
+                    AND (?3 <> 'succeeded' OR COALESCE(?5, progress_total) IS NULL
+                         OR ?4 = COALESCE(?5, progress_total))
+                    AND EXISTS (
+                      SELECT 1 FROM placement_scan_claims claim
+                       WHERE claim.operation_id = ?1
+                         AND claim.claim_token = ?10
+                         AND claim.operation_resource_version = ?2
+                         AND claim.lease_expires_at > ?11
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1 FROM instance_config
+                       WHERE config_key = 'restore_reconciliation_pending'
+                         AND value IN ('1', 'true', 'on')
+                    )
+                    AND COALESCE(
+                      (SELECT value FROM instance_config
+                        WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    ) = ?12",
+                vals![
+                    operation_id,
+                    expected_version,
+                    state,
+                    progress_current,
+                    progress_total,
+                    detail_json,
+                    error,
+                    started_at,
+                    finished_at,
+                    claim_token,
+                    now,
+                    incarnation_str
+                ],
+            )
+            .expecting(1),
+        ];
+        if is_terminal {
+            statements.push(
+                Statement::new(
+                    "DELETE FROM placement_scan_claims
+                      WHERE operation_id = ?1 AND claim_token = ?2",
+                    vals![operation_id, claim_token],
+                )
+                .expecting(1),
+            );
+        } else {
+            statements.push(
+                Statement::new(
+                    "UPDATE placement_scan_claims
+                        SET operation_resource_version = ?3
+                      WHERE operation_id = ?1
+                        AND claim_token = ?2
+                        AND operation_resource_version = ?4",
+                    vals![operation_id, claim_token, next_version, expected_version],
+                )
+                .expecting(1),
+            );
+        }
+        self.backend
+            .checked_batch(&statements)
+            .await
+            .context("topology operation owner claim is stale or expired")?;
         self.topology_operation(operation_id)
             .await?
             .context("updated topology operation disappeared")
@@ -1665,4 +2057,21 @@ impl Database {
         }
         Ok((materialized, delivery_ids))
     }
+}
+
+fn format_topology_claim_token(incarnation: u64, claim_count: u32, nonce: &str) -> Result<String> {
+    let suffix = format!("c{claim_count}-{nonce}");
+    super::format_incarnation_claim_token(incarnation, &suffix)
+}
+
+fn parse_topology_claim_count(claim_token: &str) -> u32 {
+    if let Some((_, suffix)) = super::parse_incarnation_claim_token(claim_token)
+        && let Some(rest) = suffix.strip_prefix('c')
+        && let Some((count_str, _nonce)) = rest.split_once('-')
+        && let Ok(count) = count_str.parse::<u32>()
+        && count > 0
+    {
+        return count;
+    }
+    1
 }

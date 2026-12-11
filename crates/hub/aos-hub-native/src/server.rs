@@ -1093,14 +1093,44 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
     if let Err(err) = state.db.ping().await {
         return internal(err);
     }
+    if let Err(err) = state.db.require_schema_identity().await {
+        tracing::warn!(
+            error = %format!("{err:#}"),
+            "readiness probe detected schema identity or serving-window drift"
+        );
+        let mut response =
+            (StatusCode::SERVICE_UNAVAILABLE, "degraded (schema drift)\n").into_response();
+        response
+            .headers_mut()
+            .insert("x-aos-schema-drift", HeaderValue::from_static("1"));
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, max-age=0"),
+        );
+        return response;
+    }
     let body = if let Some(supervisor) = &state.supervisor {
         let report = supervisor.health(aos_hub_model::clock::now_unix_secs());
         if !report.healthy {
-            let body = format!(
-                "degraded (unhealthy tasks: {})\n",
-                report.unhealthy_tasks.join(", ")
+            let body = if report.schema_drifted {
+                "degraded (schema drift)\n".to_string()
+            } else {
+                format!(
+                    "degraded (unhealthy tasks: {})\n",
+                    report.unhealthy_tasks.join(", ")
+                )
+            };
+            let mut response = (StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+            if report.schema_drifted {
+                response
+                    .headers_mut()
+                    .insert("x-aos-schema-drift", HeaderValue::from_static("1"));
+            }
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, max-age=0"),
             );
-            return (StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+            return response;
         }
         format!("ok ({} tasks)\n", report.total_tasks)
     } else {
@@ -2151,5 +2181,60 @@ mod hybrid_ingress_tests {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    async fn healthz_fails_readiness_with_503_on_schema_identity_or_floor_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("healthz-drift.sqlite");
+        let db = Arc::new(Database::open(&db_path).await.unwrap());
+        let state = Arc::new(AppState::new(Arc::clone(&db), "http://127.0.0.1:8080".into()).await);
+        let app = router(state).await;
+
+        let make_health_req = |path: &str| {
+            axum::http::Request::builder()
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8080")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+
+        for path in ["/healthz", "/-/health"] {
+            let resp = app.clone().oneshot(make_health_req(path)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // Raise minimum_serving_generation above this binary's generation -> immediate 503.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO instance_config (config_key, value) VALUES ('minimum_serving_generation', '999999')
+             ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .unwrap();
+        for path in ["/healthz", "/-/health"] {
+            let resp = app.clone().oneshot(make_health_req(path)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp.headers()["x-aos-schema-drift"], "1");
+        }
+
+        // Restore floor, then drift hub_schema_identity -> immediate 503.
+        conn.execute(
+            "DELETE FROM instance_config WHERE config_key = 'minimum_serving_generation'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE hub_schema_identity SET identity = 'aos-hub/canonical-serving/999999'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        for path in ["/healthz", "/-/health"] {
+            let resp = app.clone().oneshot(make_health_req(path)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp.headers()["x-aos-schema-drift"], "1");
+        }
     }
 }

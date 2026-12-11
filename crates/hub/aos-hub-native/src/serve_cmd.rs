@@ -334,7 +334,7 @@ pub(crate) async fn run_serve(
         true,
     );
     validate_startup_mechanism_manifest(
-        DeploymentTopologyMode::from_runtime(hybrid, cli_database_url.as_deref()),
+        deployment_topology_mode_from_runtime(hybrid, cli_database_url.as_deref()),
         &startup_manifest,
     )?;
     app_state.container_rollout = aos_hub_service::container_rollout::ContainerRollout {
@@ -1605,84 +1605,27 @@ pub(crate) fn validate_publish_lease_admissibility(
 ) -> Result<()> {
     let manifest = build_startup_mechanism_manifest(hybrid, database_url, lease, true);
     validate_startup_mechanism_manifest(
-        DeploymentTopologyMode::from_runtime(hybrid, database_url),
+        deployment_topology_mode_from_runtime(hybrid, database_url),
         &manifest,
     )
 }
 
-/// Deployment topology class governing startup exclusion admissibility (`RUN-1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DeploymentTopologyMode {
-    /// Single-process local SQLite deployment.
-    SingleProcessSqlite,
-    /// Multi-process replicated SQL deployment (PostgreSQL / MySQL / MariaDB).
-    ReplicatedSql,
-    /// Hybrid Cloudflare Worker + Native origin deployment.
-    Hybrid,
-}
+pub(crate) use aos_hub_db::coordination_manifest::{
+    CoordinationMechanismDeclaration, DeploymentTopologyMode, MechanismGuardEvidence,
+    MechanismKind, validate_startup_mechanism_manifest,
+};
 
-impl DeploymentTopologyMode {
-    #[must_use]
-    pub(crate) fn from_runtime(hybrid: bool, database_url: Option<&str>) -> Self {
-        if hybrid {
-            Self::Hybrid
-        } else if uses_database_publish_lease(database_url) {
-            Self::ReplicatedSql
-        } else {
-            Self::SingleProcessSqlite
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn requires_fenced_exclusion(self) -> bool {
-        matches!(self, Self::ReplicatedSql | Self::Hybrid)
-    }
-}
-
-/// Role of a declared runtime mechanism (`RUN-1`, `RUN-12`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MechanismKind {
-    /// Safety-critical mutual exclusion or replay fence.
-    Exclusion,
-    /// Process-local performance or DoS optimization (tolerated in all modes).
-    ProcessLocalOptimization,
-}
-
-/// Evidence describing one SQL/storage guard protecting a mechanism's commit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MechanismGuardEvidence {
-    /// Durable table/column or conditional-write predicate backing the guard.
-    pub name: &'static str,
-    /// `true` if the guard relies solely on an earlier observation rather than
-    /// a condition checked in the committing statement.
-    pub observation_only: bool,
-}
-
-/// Self-declared evidence record for one coordination mechanism (`RUN-1`, `RUN-12`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CoordinationMechanismDeclaration {
-    /// Stable mechanism name reported in startup diagnostics.
-    pub name: &'static str,
-    /// Whether this mechanism enforces exclusion or is an optimization.
-    pub kind: MechanismKind,
-    /// Whether the exclusion state is durably persisted outside process memory.
-    pub durable: bool,
-    /// Guards evaluated in the committing transaction.
-    pub guards: Vec<MechanismGuardEvidence>,
-    /// Whether the committing write carries and verifies the ownership token.
-    pub token_carried_in_commit: bool,
-}
-
-impl CoordinationMechanismDeclaration {
-    /// Classifies whether this mechanism is genuinely fenced per `RUN-1`/`RUN-12`:
-    /// durable, at least one guard, no observation-only guard, and token carried
-    /// in the committing statement.
-    #[must_use]
-    pub(crate) fn is_fenced(&self) -> bool {
-        self.durable
-            && !self.guards.is_empty()
-            && !self.guards.iter().any(|guard| guard.observation_only)
-            && self.token_carried_in_commit
+#[must_use]
+pub(crate) fn deployment_topology_mode_from_runtime(
+    hybrid: bool,
+    database_url: Option<&str>,
+) -> DeploymentTopologyMode {
+    if hybrid {
+        DeploymentTopologyMode::Hybrid
+    } else if uses_database_publish_lease(database_url) {
+        DeploymentTopologyMode::ReplicatedSql
+    } else {
+        DeploymentTopologyMode::SingleProcessSqlite
     }
 }
 
@@ -1811,34 +1754,6 @@ pub(crate) fn build_startup_mechanism_manifest(
         });
     }
     mechanisms
-}
-
-/// Evaluates the `RUN-1`/`RUN-12` startup admissibility rule across all
-/// declared coordination mechanisms, failing closed with an explicit list of
-/// offending mechanisms in multi-process or hybrid topologies.
-///
-/// # Errors
-///
-/// Returns an error naming every exclusion mechanism that fails to classify as
-/// fenced when `mode.requires_fenced_exclusion()` is true.
-pub(crate) fn validate_startup_mechanism_manifest(
-    mode: DeploymentTopologyMode,
-    mechanisms: &[CoordinationMechanismDeclaration],
-) -> Result<()> {
-    if !mode.requires_fenced_exclusion() {
-        return Ok(());
-    }
-    let offenders: Vec<&str> = mechanisms
-        .iter()
-        .filter(|mechanism| mechanism.kind == MechanismKind::Exclusion && !mechanism.is_fenced())
-        .map(|mechanism| mechanism.name)
-        .collect();
-    anyhow::ensure!(
-        offenders.is_empty(),
-        "multi-process deployment ({mode:?}) refuses unfenced exclusion mechanism(s): {}",
-        offenders.join(", ")
-    );
-    Ok(())
 }
 
 #[cfg(test)]

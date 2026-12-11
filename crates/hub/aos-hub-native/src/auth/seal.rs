@@ -183,6 +183,21 @@ pub async fn reseal_database_secrets(
     encrypt_sealer: &dyn SecretSealer,
     force: bool,
 ) -> Result<ResealReport> {
+    // When a durable sealing-key rotation record exists (`LIFE-9`), refuse to
+    // seal rows under a key that has not been promoted to `active_key_id`
+    // (for example, an `Announced` pending key that serving replicas have not
+    // yet acknowledged holding).
+    if let Some(rotation) = db.sealing_key_rotation_record().await? {
+        let active = encrypt_sealer.active_key_id().unwrap_or(DEFAULT_KEY_ID);
+        anyhow::ensure!(
+            rotation.active_key_id == active,
+            "refusing to reseal under key '{active}' while durable rotation record (gen {}, phase {:?}) has active_key_id '{}'",
+            rotation.generation,
+            rotation.phase,
+            rotation.active_key_id
+        );
+    }
+
     let mut report = ResealReport::default();
 
     // 1. Re-seal OIDC IdP client secrets.
@@ -251,6 +266,46 @@ pub async fn reseal_database_secrets(
     }
 
     Ok(report)
+}
+
+/// Executes [`reseal_database_secrets`] against a database tracked by a durable
+/// sealing-key rotation record (`LIFE-9`), transitioning `Resealing -> Stable`
+/// once every live row is verified under `encrypt_sealer.active_key_id()`.
+///
+/// Refuses to run when no durable rotation record is in
+/// [`SealingKeyRotationPhase::Resealing`](aos_hub_db::db::SealingKeyRotationPhase::Resealing),
+/// when `encrypt_sealer.active_key_id()` does not match the record's
+/// `active_key_id`, or when concurrent writers left unrotated rows.
+///
+/// # Errors
+///
+/// Returns an error if the durable rotation record is absent or not resealing,
+/// if any secret fails to unseal/reseal, if concurrent modifications prevented
+/// draining every retiring key, or on database failure.
+pub async fn reseal_database_secrets_with_rotation(
+    db: &crate::db::Database,
+    decrypt_sealer: &dyn SecretSealer,
+    encrypt_sealer: &dyn SecretSealer,
+    force: bool,
+    now: i64,
+) -> Result<(ResealReport, aos_hub_db::db::SealingKeyRotationRecord)> {
+    let rotation = db
+        .sealing_key_rotation_record()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("durable sealing key rotation record is not initialized"))?;
+    anyhow::ensure!(
+        rotation.phase == aos_hub_db::db::SealingKeyRotationPhase::Resealing,
+        "durable sealing key rotation must be in resealing phase (found {:?})",
+        rotation.phase
+    );
+    let report = reseal_database_secrets(db, decrypt_sealer, encrypt_sealer, force).await?;
+    anyhow::ensure!(
+        report.skipped_concurrent == 0,
+        "cannot settle sealing key rotation while {} row(s) experienced concurrent writes; re-run reseal",
+        report.skipped_concurrent
+    );
+    let settled = db.complete_sealing_key_reseal(now).await?;
+    Ok((report, settled))
 }
 
 /// Resolves the 32-byte instance key per the [module docs](self) ordering.
@@ -1397,5 +1452,59 @@ mod tests {
         assert_eq!(second.rotated, 0);
         assert_eq!(second.already_current, 1);
         assert_eq!(second.skipped_concurrent, 0);
+    }
+
+    #[tokio::test]
+    async fn reseal_database_secrets_enforces_durable_rotation_state_machine() {
+        use std::collections::BTreeSet;
+
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let k1 = AesGcmSealer::with_key_id("k1", &[0x11; 32]).unwrap();
+        let k2 = AesGcmSealer::with_key_id("k2", &[0x22; 32]).unwrap();
+        let mut both = std::collections::BTreeMap::new();
+        both.insert("k1".to_string(), vec![0x11; 32]);
+        both.insert("k2".to_string(), vec![0x22; 32]);
+        let dual_k2 = AesGcmSealer::with_keyring("k2", both).unwrap();
+
+        let sealed = k1.seal("draft-signing-secret").unwrap();
+        db.instance_config_set("draft_signing_key", &sealed)
+            .await
+            .unwrap();
+
+        db.init_sealing_key_rotation("k1", 100).await.unwrap();
+        db.register_sealing_replica("replica-1", 100).await.unwrap();
+        db.announce_sealing_key_rotation("k2", 101).await.unwrap();
+
+        // While Announced (replicas have not acknowledged k2), resealing under k2 is refused.
+        assert!(
+            reseal_database_secrets(&db, &dual_k2, &dual_k2, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            reseal_database_secrets_with_rotation(&db, &dual_k2, &dual_k2, false, 102)
+                .await
+                .is_err()
+        );
+
+        let held: BTreeSet<String> = ["k1", "k2"].into_iter().map(str::to_owned).collect();
+        db.acknowledge_sealing_replica_keyring("replica-1", &held, 102)
+            .await
+            .unwrap();
+        db.begin_sealing_key_reseal(103).await.unwrap();
+
+        let (report, settled) =
+            reseal_database_secrets_with_rotation(&db, &dual_k2, &dual_k2, false, 104)
+                .await
+                .unwrap();
+        assert_eq!(report.rotated, 1);
+        assert_eq!(
+            settled.phase,
+            aos_hub_db::db::SealingKeyRotationPhase::Stable
+        );
+        assert_eq!(settled.active_key_id, "k2");
+        assert!(settled.retiring_key_ids.contains("k1"));
+        let current = db.sealed_draft_signing_key().await.unwrap().unwrap();
+        assert_eq!(k2.unseal(&current).unwrap(), "draft-signing-secret");
     }
 }
