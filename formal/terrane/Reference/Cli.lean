@@ -640,13 +640,17 @@ def effectToJson : Procedure.Effect String → Json
   | .putEndorsement site target labelKey labelValue =>
     Json.mkObj [("do", "putEndorsement"), ("site", siteToJson site), ("target", target),
       ("labelKey", nameToJson labelKey), ("labelValue", nameToJson labelValue)]
-  | .putSnapshot site target snapshotSeq =>
-    Json.mkObj [("do", "putSnapshot"), ("site", siteToJson site), ("target", target),
-      ("snapshotSeq", snapshotSeq)]
+  | .putRecall site target global =>
+    Json.mkObj [("do", "putRecall"), ("site", siteToJson site), ("target", target),
+      ("global", global)]
   | .putShard site members =>
     Json.mkObj [("do", "putShard"), ("site", siteToJson site), ("members", toJson members)]
   | .putManifest site manifestSeq =>
     Json.mkObj [("do", "putManifest"), ("site", siteToJson site), ("manifestSeq", manifestSeq)]
+  | .putSnapshot site epoch seq =>
+    Json.mkObj [("do", "putSnapshot"), ("site", siteToJson site), ("epoch", epoch), ("seq", seq)]
+  | .putTimestamp site seq =>
+    Json.mkObj [("do", "putTimestamp"), ("site", siteToJson site), ("seq", seq)]
 
 /-- Reads a field that may be omitted when empty. -/
 def listField (j : Json) (field : String) : Except String (List Json) :=
@@ -688,10 +692,12 @@ def commandFromJson (j : Json) : Except String (Procedure.Command String) := do
       (Reference.Tree.utf8 (← j.getObjValAs? String "labelKey"))
       (Reference.Tree.utf8 (← j.getObjValAs? String "labelValue"))
   | "recall" =>
-    return .recall (← object "target") (← j.getObjValAs? Nat "snapshotSeq")
+    let global := (j.getObjValAs? Bool "global").toOption.getD false
+    return .recall (← object "target") global
   | "compact" =>
+    let epoch := (j.getObjValAs? Nat "epoch").toOption.getD 1
     return .compact (← j.getObjValAs? (List (List String)) "shards")
-      (← j.getObjValAs? Nat "manifestSeq")
+      epoch (← j.getObjValAs? Nat "manifestSeq")
   | other => throw s!"unknown command {other}"
 
 /-- A refusal's name. -/

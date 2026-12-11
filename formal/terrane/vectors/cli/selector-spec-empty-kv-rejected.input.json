@@ -1,0 +1,7 @@
+{
+  "args": [
+    "status",
+    "--selector",
+    "tier:1:origin.k="
+  ]
+}

@@ -449,7 +449,7 @@ theorem disjoint_from_catalog_key {wk : WalKey} {ck : Format.Keys.CatalogKey}
     simp only [Format.Keys.CatalogKey.domain?, Format.Keys.CatalogKey.relParts] at hParts
     cases hD : wk.domain <;> simp [hD, domainParts] at hParts <;> exact absurd hParts.1 (by decide)
   | manifest _ _ _ | manifestLatest _ | hotcache _ _ | hotcacheShard _ _
-  | packDir _ _ | snapshot _ _ | timestamp _ | endorsement _ _ _
+  | packDir _ _ | snapshot _ _ _ | timestamp _ | endorsement _ _ _
   | «recall» _ _ | compactLease _ =>
     simp only [Format.Keys.CatalogKey.domain?, Format.Keys.CatalogKey.relParts] at hParts
     have ⟨_, hTail⟩ := domainParts_append_inj hParts

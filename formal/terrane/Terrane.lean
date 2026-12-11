@@ -147,7 +147,7 @@ reproduce, the user it runs as, and what it must never hold.
 5. `Authz`, `Trust`, `Domains`: tokens, who may do what, whose content a view
    shows, and what a caller can learn about content it may not read.
 6. `Format.*`: the bytes of every stored object and every key.
-7. `Wire`, `Wire.Gateway`, `Edge`: the 13-route HTTP protocol, the gateway's
+7. `Wire`, `Wire.Gateway`, `Edge`: the 15-route HTTP protocol, the gateway's
    decision for each request, and the stateless edge reader.
 8. `Host.*`: the cache on one machine, sealing, eviction, and recovery.
 9. `Surface`, `Overlay`, `Mount`, `Format.Index`, `Fuse`, `Composefs`,

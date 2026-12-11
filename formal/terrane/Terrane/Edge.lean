@@ -110,16 +110,18 @@ def serveHotcacheGet (reader : Reader) (home : Bytes) (shelves : Domain → Shel
       match cat.manifest, cat.snapshot with
       | some manifest, some snap =>
         let env := reader.routerEnv domain now request proof
+        let extra := uncompactedRecalls reader cat
         let picked :=
           match cat.hotcache with
           | some (hc, shards) =>
             hotcacheAuthorizedSelect reader.hash env token proof.signature manifest hc
               (Multimap.shardStoreOf shards) reader.budget [] snap cat.timestamp
               reader.policies reader.localLabels cat.endorsements reader.closureOf sel ns key
+              false extra
           | none =>
             authorizedSelect reader.hash env token proof.signature manifest cat.l1
               reader.budget [] snap cat.timestamp reader.policies reader.localLabels
-              cat.endorsements reader.closureOf sel ns key
+              cat.endorsements reader.closureOf sel ns key false extra
         match picked with
         | none => elsewhere home
         | some v => ⟨.ok, .catalogRow (variantToRow key v)⟩
@@ -357,7 +359,8 @@ theorem hotcache_matches_home (config : Config) {domain : Domain} {ns key : Byte
               cases hSel : authorizedSelect config.hash (config.toReader.routerEnv domain now request proof)
                   token proof.signature manifest (shelves domain).catalog.l1 config.budget []
                   snap (shelves domain).catalog.timestamp config.policies config.localLabels
-                  (shelves domain).catalog.endorsements config.closureOf sel ns key false with
+                  (shelves domain).catalog.endorsements config.closureOf sel ns key false
+                  (uncompactedRecalls config.toReader (shelves domain).catalog) with
               | none => simp [hSel, elsewhere] at hit
               | some v => simp [hSel] at hit ⊢; exact .inl hit
             | some hcPair =>
@@ -367,7 +370,8 @@ theorem hotcache_matches_home (config : Config) {domain : Domain} {ns key : Byte
                   (config.toReader.routerEnv domain now request proof)
                   token proof.signature manifest hc (Multimap.shardStoreOf shards) config.budget []
                   snap (shelves domain).catalog.timestamp config.policies config.localLabels
-                  (shelves domain).catalog.endorsements config.closureOf sel ns key false with
+                  (shelves domain).catalog.endorsements config.closureOf sel ns key false
+                  (uncompactedRecalls config.toReader (shelves domain).catalog) with
               | none => simp [hSelHc, elsewhere] at hit
               | some v =>
                 simp only [hSelHc] at hit
@@ -378,6 +382,7 @@ theorem hotcache_matches_home (config : Config) {domain : Domain} {ns key : Byte
                     (Multimap.shardStoreOf shards) config.budget snap
                     (shelves domain).catalog.timestamp config.policies config.localLabels
                     (shelves domain).catalog.endorsements config.closureOf sel ns key false
+                    (uncompactedRecalls config.toReader (shelves domain).catalog)
                     hRoot hCan hVal hSelHc with hGwSel | hCol
                 · rw [hGwSel]
                   exact .inl hit
@@ -424,6 +429,7 @@ theorem hotcache_hit_sound {domain : Domain} {ns key : Bytes} {token : Authz.Tok
         reader.catalogId domain sel.freshness sel.localFloorSeq now snap
         (shelves domain).catalog.timestamp = true ∧
       isRecalled snap.recalls v = false ∧
+      isRecalled (uncompactedRecalls reader (shelves domain).catalog) v = false ∧
       row = variantToRow key v := by
   unfold serveHotcacheGet at hit
   cases hPSel : request.parsedSelector reader with
@@ -448,21 +454,24 @@ theorem hotcache_hit_sound {domain : Domain} {ns key : Bytes} {token : Authz.Tok
             cases hSel : authorizedSelect reader.hash (reader.routerEnv domain now request proof)
                 token proof.signature m (shelves domain).catalog.l1 reader.budget []
                 snap (shelves domain).catalog.timestamp reader.policies reader.localLabels
-                (shelves domain).catalog.endorsements reader.closureOf sel ns key false with
+                (shelves domain).catalog.endorsements reader.closureOf sel ns key false
+                (uncompactedRecalls reader (shelves domain).catalog) with
             | none => simp [hSel, elsewhere] at hit
             | some v =>
               simp only [hSel, Response.mk.injEq, Body.catalogRow.injEq, true_and] at hit
               have hSnd := authorizedSelect_sound hSel
+              have ⟨hRecSnap, hRecExtra⟩ := isRecalled_effectiveRecalls_false
+                hSnd.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
               exact ⟨sel, m, snap, v, rfl, rfl, rfl, hWalsNil, hSnd.2.2.2.1, hSnd.2.2.2.2.1,
-                hSnd.2.2.2.2.2.1,
-                hSnd.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1, hit.symm⟩
+                hSnd.2.2.2.2.2.1, hRecSnap, hRecExtra, hit.symm⟩
           | some hcPair =>
             obtain ⟨hc, shards⟩ := hcPair
             simp only [hHc] at hit
             cases hSel : hotcacheAuthorizedSelect reader.hash (reader.routerEnv domain now request proof)
                 token proof.signature m hc (Multimap.shardStoreOf shards) reader.budget []
                 snap (shelves domain).catalog.timestamp reader.policies reader.localLabels
-                (shelves domain).catalog.endorsements reader.closureOf sel ns key false with
+                (shelves domain).catalog.endorsements reader.closureOf sel ns key false
+                (uncompactedRecalls reader (shelves domain).catalog) with
             | none => simp [hSel, elsewhere] at hit
             | some v =>
               simp only [hSel, Response.mk.injEq, Body.catalogRow.injEq, true_and] at hit
@@ -481,9 +490,10 @@ theorem hotcache_hit_sound {domain : Domain} {ns key : Bytes} {token : Authz.Tok
                       · cases hSel
                       · split at hSel
                         · have hSelSnd := deny_overrides_all_positive hSel
+                          have ⟨hRecSnap, hRecExtra⟩ := isRecalled_effectiveRecalls_false hSelSnd.2.2.1
                           simp only [Bool.not_eq_true', Bool.not_eq_false] at hAdm hFreshPol
                           exact ⟨sel, m, snap, v, rfl, rfl, rfl, hWalsNil, hAdm, hFreshPol,
-                            hSelSnd.2.1, hSelSnd.2.2.1, hit.symm⟩
+                            hSelSnd.2.1, hRecSnap, hRecExtra, hit.symm⟩
                         · cases hSel
 
 /-- **Active Caller Token Revocation on Edge (`revoked_caller_token_refused`):**

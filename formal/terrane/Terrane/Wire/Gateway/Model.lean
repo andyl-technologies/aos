@@ -845,8 +845,15 @@ multi-variant `GET /v1/<domain>/catalog/<ns>/<key>?all=1`. -/
 def variantToVariantRow (v : Variant) : CatalogVariantRow :=
   ⟨v.variantId, v.contentId, v.kind, v.attestedAt, v.metadata, v.labels⟩
 
+/-- Uncompacted domain and global recalls that must take effect immediately on
+every catalog read (even when `terrane-compact` has not yet emitted a new
+snapshot). -/
+def uncompactedRecalls (reader : Reader) (cat : DomainCatalog) : RecallSet :=
+  ⟨reader.globalRecalls.entries ++ cat.recalls.entries⟩
+
 /-- Evaluates `Provenance.authorizedSelect` against one domain shelf with
-explicit `reloadedAfterGap` and parsed selector `sel`. -/
+explicit `reloadedAfterGap` and parsed selector `sel`, enforcing both compacted
+`snap.recalls` and uncompacted `reader.globalRecalls` / `cat.recalls`. -/
 def selectOnShelf (reader : Reader) (shelf : Shelf) (now : Nat)
     (token : Authz.Token) (proof : Proof) (request : Request) (sel : Selector)
     (domain : Domain) (ns key : Bytes) (reloadedAfterGap : Bool) : Option Variant :=
@@ -857,10 +864,12 @@ def selectOnShelf (reader : Reader) (shelf : Shelf) (now : Nat)
     authorizedSelect reader.hash env token proof.signature manifest cat.l1
       reader.budget cat.wals snap cat.timestamp reader.policies reader.localLabels
       cat.endorsements reader.closureOf sel ns key reloadedAfterGap
+      (uncompactedRecalls reader cat)
   | _, _ => none
 
 /-- Evaluates `Provenance.authorizedSelectAll` against one domain shelf with
-explicit `reloadedAfterGap` and parsed selector `sel`. -/
+explicit `reloadedAfterGap` and parsed selector `sel`, enforcing both compacted
+`snap.recalls` and uncompacted `reader.globalRecalls` / `cat.recalls`. -/
 def selectAllOnShelf (reader : Reader) (shelf : Shelf) (now : Nat)
     (token : Authz.Token) (proof : Proof) (request : Request) (sel : Selector)
     (domain : Domain) (ns key : Bytes) (reloadedAfterGap : Bool) : Option (List Variant) :=
@@ -871,6 +880,7 @@ def selectAllOnShelf (reader : Reader) (shelf : Shelf) (now : Nat)
     authorizedSelectAll reader.hash env token proof.signature manifest cat.l1
       reader.budget cat.wals snap cat.timestamp reader.policies reader.localLabels
       cat.endorsements reader.closureOf sel ns key reloadedAfterGap
+      (uncompactedRecalls reader cat)
   | _, _ => none
 
 /-- Whether `shelf`'s L0 WAL overlay detects a genuine `.gapDetected` against
@@ -935,7 +945,8 @@ def serveCatalogGet (reader : Reader) (shelves : Domain → Shelf)
         else absent
 
 /-- Evaluates `Provenance.authorizedPrefixScan` against one domain shelf with
-explicit `reloadedAfterGap` and parsed selector `sel`. -/
+explicit `reloadedAfterGap` and parsed selector `sel`, enforcing both compacted
+`snap.recalls` and uncompacted `reader.globalRecalls` / `cat.recalls`. -/
 def scanOnShelf (reader : Reader) (shelf : Shelf) (now : Nat)
     (token : Authz.Token) (proof : Proof) (request : Request) (sel : Selector)
     (domain : Domain) (ns pre : Bytes) (reloadedAfterGap : Bool) : Option (List (Bytes × Variant)) :=
@@ -946,6 +957,7 @@ def scanOnShelf (reader : Reader) (shelf : Shelf) (now : Nat)
     authorizedPrefixScan reader.hash env token proof.signature manifest cat.l1
       reader.budget cat.wals snap cat.timestamp reader.policies reader.localLabels
       cat.endorsements reader.closureOf sel ns pre reloadedAfterGap
+      (uncompactedRecalls reader cat)
   | _, _ => none
 
 /-- Applies keyset pagination `(after, limit)` to sorted prefix-scan results. -/
@@ -1048,16 +1060,20 @@ def Reader.signFoundPack (reader : Reader) (domain : Domain) (pack : Digest)
   | .wal writer nonce _ => reader.signWal (.deltaPack domain writer pack nonce) expires
 
 /-- Handles `GET /v1/<domain>/wal/<writer>`: verifies `(writer_id, writer)` in
-`token.root.claims` and returns `(nextSeq, expectedPrevWalHash)` from
+`token.root.claims`, refreshes stale cached shelves via `readThroughOnMiss`
+when `backing` is configured, and returns `(nextSeq, expectedPrevWalHash)` from
 `DomainCatalog.walNextExpected writer` (via `walWriterProjection`, leaking ZERO
 global manifest state or other writers' WALs!), or `409 conflict` when the
 writer's WAL chain is gapped or corrupt. -/
-def serveWalHead (shelves : Domain → Shelf) (token : Authz.Token)
-    (domain : Domain) (writer : Bytes) : Response :=
+def serveWalHead (shelves : Domain → Shelf) (backing : Option (Domain → Shelf))
+    (token : Authz.Token) (domain : Domain) (writer : Bytes) : Response :=
   if !decide ((Authz.writerIdClaimKey, writer) ∈ token.root.claims) then
     ⟨.invalid, .none⟩
   else
-    match (shelves domain).catalog.walNextExpected writer with
+    let shelf := match backing with
+      | none => shelves domain
+      | some b => readThroughOnMiss (shelves domain) (b domain)
+    match shelf.catalog.walNextExpected writer with
     | some (nextSeq, prevHash) => ⟨.ok, .walHead nextSeq prevHash⟩
     | none => ⟨.conflict, .none⟩
 
@@ -1104,7 +1120,7 @@ def serveRead (reader : Reader) (readable : List Domain) (shelves : Domain → S
                 else none)⟩
       else ⟨.invalid, .none⟩
   | .walHead domain writer =>
-    serveWalHead shelves token domain writer
+    serveWalHead shelves backing token domain writer
   | .catalogGet domain ns key allVariants =>
     serveCatalogGet reader shelves backing now token proof request domain ns key allVariants
   | .catalogScan domain ns pre limit after =>

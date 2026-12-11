@@ -854,29 +854,41 @@ end Cache
 
 /-! ## On-Disk Crash-Recovery State Table CBOR Layouts (`state/leases`, `state/expected-verity`) -/
 
-private def leaseRowToValue (row : Nat × Nat × List Digest) : Cbor.Value :=
-  .array [.uint row.1, .uint row.2.1, .array (row.2.2.map Format.digestValue)]
+private def leaseRowToValue (row : Cache.Lease Digest) : Cbor.Value :=
+  .array [.uint row.id, .uint row.expiry, .uint (if row.released then 1 else 0),
+    .array (row.keys.map Format.digestValue)]
 
-private def leaseRowFromValue : Cbor.Value → Option (Nat × Nat × List Digest)
-  | .array [.uint leaseId, .uint expiry, .array ids] =>
-    (Format.traverse Format.readDigest ids).map fun digests => (leaseId, expiry, digests)
+private def leaseRowFromValue : Cbor.Value → Option (Cache.Lease Digest)
+  | .array [.uint leaseId, .uint expiry, .uint 0, .array ids] =>
+    (Format.traverse Format.readDigest ids).map fun digests =>
+      ⟨leaseId, digests, expiry, false⟩
+  | .array [.uint leaseId, .uint expiry, .uint 1, .array ids] =>
+    (Format.traverse Format.readDigest ids).map fun digests =>
+      ⟨leaseId, digests, expiry, true⟩
   | _ => none
 
-private theorem leaseRowFromValue_exact (v : Cbor.Value) (row : Nat × Nat × List Digest)
+private theorem leaseRowFromValue_exact (v : Cbor.Value) (row : Cache.Lease Digest)
     (h : leaseRowFromValue v = some row) : leaseRowToValue row = v := by
   unfold leaseRowFromValue at h
   split at h
   · simp only [Option.map_eq_some_iff] at h
     obtain ⟨digests, hTrav, rfl⟩ := h
     simp [leaseRowToValue, Format.traverse_inv (fun _ _ hr => Format.digestValue_of_readDigest hr) hTrav]
+  · simp only [Option.map_eq_some_iff] at h
+    obtain ⟨digests, hTrav, rfl⟩ := h
+    simp [leaseRowToValue, Format.traverse_inv (fun _ _ hr => Format.digestValue_of_readDigest hr) hTrav]
   · cases h
 
 /-- Canonical CBOR `Format.Layout` for on-disk `state/leases`:
-`[ [leaseId, expiry, [pinnedId32B, ...]], ... ]`. -/
-def leaseTableLayout : Format.Layout (List (Nat × Nat × List Digest)) where
+`[ [leaseId, expiry, released (0|1), [pinnedId32B, ...]], ... ]`.
+Persists `released` so released-in-grace leases survive crash recovery without
+resurrecting as active leases, and rejects duplicate `leaseId` entries. -/
+def leaseTableLayout : Format.Layout (List (Cache.Lease Digest)) where
   toValue rows := .array (rows.map leaseRowToValue)
   fromValue
-    | .array vs => Format.traverse leaseRowFromValue vs
+    | .array vs =>
+      (Format.traverse leaseRowFromValue vs).filter fun rows =>
+        decide (rows.map (·.id)).Nodup
     | _ => none
 
 /-- `leaseTableLayout` is exact: every accepted CBOR value re-encodes identically. -/
@@ -885,7 +897,34 @@ theorem leaseTableLayout_exact : leaseTableLayout.Exact := by
   unfold leaseTableLayout at h ⊢
   dsimp only at h ⊢
   split at h
-  · simp [Format.traverse_inv leaseRowFromValue_exact h]
+  · cases hTrav : Format.traverse leaseRowFromValue _ with
+    | none => rw [hTrav] at h; cases h
+    | some parsed =>
+      rw [hTrav] at h
+      simp only [Option.filter, decide_eq_true_eq] at h
+      split at h
+      · cases h
+        simp [Format.traverse_inv leaseRowFromValue_exact hTrav]
+      · cases h
+  · cases h
+
+/-- Every lease table decoded by `leaseTableLayout` has strictly unique `leaseId`s. -/
+theorem leaseTableLayout_nodup {v : Cbor.Value} {rows : List (Cache.Lease Digest)}
+    (h : leaseTableLayout.fromValue v = some rows) :
+    (rows.map (·.id)).Nodup := by
+  unfold leaseTableLayout at h
+  dsimp only at h
+  split at h
+  · cases hTrav : Format.traverse leaseRowFromValue _ with
+    | none => rw [hTrav] at h; cases h
+    | some parsed =>
+      rw [hTrav] at h
+      simp only [Option.filter] at h
+      split at h
+      · rename_i hNodup
+        cases h
+        exact of_decide_eq_true hNodup
+      · cases h
   · cases h
 
 private def verityRowToValue (row : Digest × Digest) : Cbor.Value :=
@@ -908,11 +947,15 @@ private theorem verityRowFromValue_exact (v : Cbor.Value) (row : Digest × Diges
   · cases h
 
 /-- Canonical CBOR `Format.Layout` for on-disk `state/expected-verity`:
-`[ [sealedFileBlake3Id32B, sha256FsVerityDigest32B], ... ]`. -/
+`[ [sealedFileBlake3Id32B, sha256FsVerityDigest32B], ... ]`.
+Rejects duplicate `sealedFileBlake3Id32B` keys so conflicting fs-verity digests
+can never coexist for the same sealed file. -/
 def verityTableLayout : Format.Layout (List (Digest × Digest)) where
   toValue rows := .array (rows.map verityRowToValue)
   fromValue
-    | .array vs => Format.traverse verityRowFromValue vs
+    | .array vs =>
+      (Format.traverse verityRowFromValue vs).filter fun rows =>
+        decide (rows.map Prod.fst).Nodup
     | _ => none
 
 /-- `verityTableLayout` is exact: every accepted CBOR value re-encodes identically. -/
@@ -921,7 +964,35 @@ theorem verityTableLayout_exact : verityTableLayout.Exact := by
   unfold verityTableLayout at h ⊢
   dsimp only at h ⊢
   split at h
-  · simp [Format.traverse_inv verityRowFromValue_exact h]
+  · cases hTrav : Format.traverse verityRowFromValue _ with
+    | none => rw [hTrav] at h; cases h
+    | some parsed =>
+      rw [hTrav] at h
+      simp only [Option.filter, decide_eq_true_eq] at h
+      split at h
+      · cases h
+        simp [Format.traverse_inv verityRowFromValue_exact hTrav]
+      · cases h
+  · cases h
+
+/-- Every expected-verity table decoded by `verityTableLayout` has strictly unique
+sealed file IDs. -/
+theorem verityTableLayout_nodup {v : Cbor.Value} {rows : List (Digest × Digest)}
+    (h : verityTableLayout.fromValue v = some rows) :
+    (rows.map Prod.fst).Nodup := by
+  unfold verityTableLayout at h
+  dsimp only at h
+  split at h
+  · cases hTrav : Format.traverse verityRowFromValue _ with
+    | none => rw [hTrav] at h; cases h
+    | some parsed =>
+      rw [hTrav] at h
+      simp only [Option.filter] at h
+      split at h
+      · rename_i hNodup
+        cases h
+        exact of_decide_eq_true hNodup
+      · cases h
   · cases h
 
 end Terrane.Host.Recover

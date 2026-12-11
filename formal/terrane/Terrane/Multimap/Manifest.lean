@@ -13,7 +13,7 @@ Compacted L1 state is published as immutable, sequentially numbered manifests:
 <domain>/catalog/hotcache/<digest64>.cbor             bundled Hotcache metadata + Bloom
 <domain>/catalog/shards/<nodeId64>.cbor               external multimap shard
 <domain>/catalog/pack-dir/<nodeId64>.cbor             consolidated pack-directory node
-<domain>/provenance/snapshots/<seq20>.cbor            signed Snapshot
+<domain>/provenance/snapshots/<epoch20>-<seq20>.cbor  signed Snapshot
 <domain>/provenance/timestamp.cbor                    signed Timestamp role
 <domain>/provenance/endorsements/<target64>/<id64>.cbor  signed Endorsement
 <domain>/leases/compact                               per-domain compaction lease (store_now)
@@ -2237,7 +2237,7 @@ inductive CompactorOp where
   | writeHotcache (domain : Domain) (digest : Digest) (payload : Bytes)
   | writeShard (domain : Domain) (nodeId : Digest) (payload : Bytes)
   | writePackDir (domain : Domain) (nodeId : Digest) (payload : Bytes)
-  | writeSnapshot (domain : Domain) (seq : Nat) (payload : Bytes)
+  | writeSnapshot (domain : Domain) (epoch seq : Nat) (payload : Bytes)
   | createTimestamp (domain : Domain) (payload : Bytes)
   | refreshTimestamp (domain : Domain) (tag : Nat) (payload : Bytes)
   | commitManifest (domain : Domain) (epoch seq : Nat) (payload : Bytes)
@@ -2255,7 +2255,7 @@ def CompactorOp.toRequest : CompactorOp → Store.Request Bytes Bytes
   | .writeHotcache d dig p => .create (CatalogKey.hotcache d dig).render p
   | .writeShard d nid p => .create (CatalogKey.hotcacheShard d nid).render p
   | .writePackDir d nid p => .create (CatalogKey.packDir d nid).render p
-  | .writeSnapshot d seq p => .create (CatalogKey.snapshot d seq).render p
+  | .writeSnapshot d epoch seq p => .create (CatalogKey.snapshot d epoch seq).render p
   | .createTimestamp d p => .create (CatalogKey.timestamp d).render p
   | .refreshTimestamp d tag p => .swap (CatalogKey.timestamp d).render tag p
   | .commitManifest d epoch seq p => .create (manifestKey d epoch seq) p
@@ -2273,7 +2273,7 @@ def CompactorOp.writeDomain? : CompactorOp → Option Domain
   | .read _ => none
   | .writeImmutablePack d _ _ _ | .writeImmutablePackIndex d _ _ _
   | .writeHotcache d _ _ | .writeShard d _ _ | .writePackDir d _ _
-  | .writeSnapshot d _ _ | .createTimestamp d _ | .refreshTimestamp d _ _
+  | .writeSnapshot d _ _ _ | .createTimestamp d _ | .refreshTimestamp d _ _
   | .commitManifest d _ _ _ | .createLatestHint d _ | .updateLatestHint d _ _
   | .createLease d _ | .swapLease d _ _ => some d
 
@@ -2299,7 +2299,7 @@ theorem compactor_op_domain_confined {op : CompactorOp} {d : Domain}
   | read _ => cases hDom
   | writeImmutablePack d' _ _ _ | writeImmutablePackIndex d' _ _ _
   | writeHotcache d' _ _ | writeShard d' _ _ | writePackDir d' _ _
-  | writeSnapshot d' _ _ | createTimestamp d' _ | refreshTimestamp d' _ _
+  | writeSnapshot d' _ _ _ | createTimestamp d' _ | refreshTimestamp d' _ _
   | createLease d' _ | swapLease d' _ _ =>
     cases hDom
     exact join_domain_prefix d _ (by simp [CatalogKey.relParts])
@@ -2342,7 +2342,7 @@ theorem compactor_preserves_existing (bucket : Store.Bucket Bytes Bytes) (op : C
   | read _ =>
     simp only [CompactorOp.toRequest, Store.Bucket.apply]; split <;> exact present
   | writeImmutablePack _ _ _ _ | writeImmutablePackIndex _ _ _ _ | writeHotcache _ _ _
-  | writeShard _ _ _ | writePackDir _ _ _ | writeSnapshot _ _ _ | createTimestamp _ _
+  | writeShard _ _ _ | writePackDir _ _ _ | writeSnapshot _ _ _ _ | createTimestamp _ _
   | commitManifest _ _ _ _ | createLatestHint _ _ | createLease _ _ =>
     simp only [CompactorOp.toRequest, Store.Bucket.apply]
     split
