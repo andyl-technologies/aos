@@ -60,29 +60,34 @@ recorded it.
   `work-result/bad-cursor-refused`.
 - **Kind.** correctness.
 
-### RUN-8 Worker queue jobs verify and renew claims before effects, while record-first creation and in-transaction effects remain open
+### RUN-8 Worker queue jobs enforce record-first claiming and fenced follow-ups, while external effects still run outside the completion transaction
 
 - **Requires.** A job row exists before any message for it. A delivery claims
   an existing row in one statement and never creates one. The effect and its
   follow-up rows are written in the transaction that completes the row under
   its claim number.
-- **Code today.** `claim_worker_job` (`crates/hub/aos-hub-db/src/db/worker_jobs.rs:50-162`)
-  atomically acquires incarnation-bound claims (`format_incarnation_claim_token`,
-  `RUN-14`), and `WorkerJobEffectFence::assert_live`
-  (`crates/hub/aos-hub-worker/src/entry/jobs.rs:351-409`) verifies and renews
-  the durable claim lease via `renew_worker_job_claim` (`worker_jobs.rs:166`,
-  `:212`) before each job side effect while rejecting post-restore quarantine.
-  The remaining gaps are that `claim_worker_job` still creates rows on
-  delivery via `INSERT ... ON CONFLICT DO NOTHING` (`worker_jobs.rs:71-78`),
-  external effects still execute between `assert_live` and
-  `complete_worker_job` rather than inside the committing SQL transaction,
-  and completed rows prune on a fixed 14-day horizon
-  (`crates/hub/aos-hub-db/src/db/retention_prune.rs:540-562`).
+- **Code today.** Queue producers now persist `worker_job_executions` rows
+  before enqueueing Cloudflare Queue messages (`record_worker_job` /
+  `record_worker_jobs` / `record_worker_jobs_under_claim` at
+  `crates/hub/aos-hub-db/src/db/worker_jobs.rs:71`, `:114`, `:158`, wired
+  through `crates/hub/aos-hub-worker/src/workerqueue.rs:28`, `:73`, `:92`
+  and `crates/hub/aos-hub-worker/src/entry/jobs.rs:303`), `claim_worker_job`
+  (`worker_jobs.rs:244-295`) claims an existing row in a single `UPDATE`
+  statement refusing unrecorded deliveries (`WorkerJobClaim::Unrecorded`,
+  `:53`) and enforcing `MAX_WORKER_JOB_CLAIMS = 18` (`:22`, `:56`),
+  `WorkerJobEffectFence::assert_live` (`entry/jobs.rs:435`) verifies and
+  renews the incarnation-bound claim before effects, and
+  `complete_worker_job_with_follow_ups` (`worker_jobs.rs:505`) writes
+  follow-up job rows atomically inside the fenced completion transaction.
+  The remaining gaps are that external side effects (provider/HTTP calls)
+  still execute between `assert_live` and `complete_worker_job` rather than
+  inside the committing SQL transaction, and completed rows prune on a fixed
+  14-day horizon (`crates/hub/aos-hub-db/src/db/retention_prune.rs:540-562`).
 - **Status.** confirmed.
-- **Consequence.** Pre-effect claim verification and renewal prevent stale
-  reclaimed consumers from launching new side effects, while a stall during
-  an already-dispatched external call or redelivery after 14-day pruning
-  remains outside `complete_worker_job`.
+- **Consequence.** Unrecorded queue deliveries can no longer be executed and
+  follow-up jobs commit atomically with claim-fenced completion, while a
+  stall during an already-dispatched external call or redelivery after
+  14-day pruning remains outside `complete_worker_job`.
 - **Support.** `applied_once`, `serial_execution`,
   `redelivery_after_done_refused`, `delivery_without_record_refused`,
   `takeover_fences_completion`; counterexamples
@@ -127,7 +132,7 @@ recorded it.
   explicitly, so that the redelivery bound plus the skew is at most the
   retention of completed execution records and the inequality is a property
   of the deployment. With record-first executions
-  ([RUN-8](#run-8-worker-queue-jobs-verify-and-renew-claims-before-effects-while-record-first-creation-and-in-transaction-effects-remain-open))
+  ([RUN-8](#run-8-worker-queue-jobs-enforce-record-first-claiming-and-fenced-follow-ups-while-external-effects-still-run-outside-the-completion-transaction))
   safety does not depend on the bound; it keeps a pruned row from having a
   message left.
 - **Code today.** Both checked-in `crates/hub/aos-hub-worker/wrangler.toml`
@@ -146,7 +151,7 @@ recorded it.
   `queue-job/prune-only-after-retention`.
 - **Kind.** design change.
 
-### RUN-12 Native startup declares mechanism evidence, while Worker startup declarations and build-time guard verification remain open
+### RUN-12 Native and Worker startups validate shared mechanism manifests, while mechanical build-time guard verification remains open
 
 - **Requires.** Each coordination mechanism declares whether its state is
   durable, the guards of the transaction that performs its protected write
@@ -154,22 +159,24 @@ recorded it.
   mechanism counts as fenced only with all of: durable, at least one guard,
   no guard backed by observation alone, token carried. Startup evaluates the
   admissibility rule on the classification derived from the declaration.
-- **Code today.** Native startup now constructs and validates
-  `CoordinationMechanismDeclaration` / `MechanismGuardEvidence` via
-  `build_startup_mechanism_manifest` and
-  `validate_startup_mechanism_manifest`
-  (`crates/hub/aos-hub-native/src/serve_cmd.rs:330`, `:336`, `:1642-1842`,
-  formerly `RUN-1`, now conforming), covering `publish_lease`,
-  `controller_leases`, `placement_scan_claims`, `worker_job_executions`,
-  `request_rate_limiter`, and `hybrid_ingress_replay`. The remaining gaps are
-  that Worker-only startup does not yet evaluate an equivalent mechanism
-  manifest, and declarations are hand-authored rather than mechanically
+- **Code today.** Shared startup coordination-mechanism manifest evaluation
+  now lives in `crates/hub/aos-hub-db/src/coordination_manifest.rs:24-120`
+  (`DeploymentTopologyMode`, `CoordinationMechanismDeclaration`,
+  `MechanismGuardEvidence`, `validate_startup_mechanism_manifest`) and is
+  wired fail-closed into both Native startup
+  (`crates/hub/aos-hub-native/src/serve_cmd.rs:1633`, covering
+  `publish_lease`, `controller_leases`, `placement_scan_claims`,
+  `worker_job_executions`, `request_rate_limiter`, and
+  `hybrid_ingress_replay`) and Worker-only / Hybrid startup
+  (`crates/hub/aos-hub-worker/src/runtime_gate.rs:124-305`, enforced in
+  `crates/hub/aos-hub-worker/src/entry/router.rs:414`). The remaining gap is
+  that manifest declarations are still hand-authored rather than mechanically
   verified against SQL commit statements at build time (see also
-  [RUN-8](#run-8-worker-queue-jobs-verify-and-renew-claims-before-effects-while-record-first-creation-and-in-transaction-effects-remain-open)).
+  [RUN-8](#run-8-worker-queue-jobs-enforce-record-first-claiming-and-fenced-follow-ups-while-external-effects-still-run-outside-the-completion-transaction)).
 - **Status.** confirmed.
-- **Consequence.** Native multi-process and hybrid startups now fail closed
-  from derived mechanism evidence, while Worker-only manifest checks and
-  automated guard-evidence verification remain open.
+- **Consequence.** Both Native and Worker startups now fail closed from
+  shared derived mechanism evidence, while automated build-time verification
+  of declared guards against SQL statements remains open.
 - **Support.** `classify_fenced_iff`, `derived_surveyed`,
   `surveyed_offenders`, `derived_start_refuses`, `dropping_token_refused`;
   vectors `mechanism-evidence/surveyed-replicated-publish-lease-observed`,
@@ -235,7 +242,7 @@ recorded it.
 - **Code today.** Effects verify and renew claims via
   `WorkerJobEffectFence::assert_live` before dispatch, but still execute
   outside `complete_worker_job`, as in
-  [RUN-8](#run-8-worker-queue-jobs-verify-and-renew-claims-before-effects-while-record-first-creation-and-in-transaction-effects-remain-open).
+  [RUN-8](#run-8-worker-queue-jobs-enforce-record-first-claiming-and-fenced-follow-ups-while-external-effects-still-run-outside-the-completion-transaction).
 - **Status.** confirmed for `WorkerJobEffectFence`; reported across two
   binary versions.
 - **Consequence.** During a rolling deploy an item whose external side effect
