@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::backend::{CheckedStatement, Statement};
 use crate::value::Row;
 
-use super::{ControllerLeaseFence, Database, SurfaceTarget, unix_now};
+use super::{AtomicPlanCommit, ControllerLeaseFence, Database, SurfaceTarget, unix_now};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -996,6 +996,65 @@ impl Database {
             == 1)
     }
 
+    /// Updates a binary cache's identity fields under CAS and atomically
+    /// commits its reviewed control plan in one checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid vocabulary, stale version or incompatible
+    /// public routes, an expired/consumed plan, or database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_update_binary_cache_plan(
+        &self,
+        id: i64,
+        expected_version: i64,
+        name: &str,
+        visibility: &str,
+        nix_priority: i64,
+        compression: &str,
+        want_mass_query: bool,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        if !matches!(visibility, "public" | "internal" | "private") {
+            bail!("invalid binary-cache visibility");
+        }
+        if !matches!(compression, "zstd" | "xz" | "none") {
+            bail!("invalid binary-cache compression");
+        }
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        self.backend
+            .checked_batch(&[
+                plan_commit,
+                Statement::new(
+                    "UPDATE binary_caches SET name = ?3, visibility = ?4, priority = ?5,
+                 compression = ?6, want_mass_query = ?7,
+                 resource_version = resource_version + 1, updated_at = ?8
+                 WHERE id = ?1 AND resource_version = ?2 AND deleted_at IS NULL
+                   AND (?4 = 'public' OR NOT EXISTS (
+                     SELECT 1 FROM routes r
+                     WHERE r.cache_id = ?1 AND r.enabled = 1
+                       AND r.access_policy_kind = 'public'))
+                   AND (?4 <> 'private' OR NOT EXISTS (
+                     SELECT 1 FROM routes r
+                     WHERE r.cache_id = ?1 AND r.enabled = 1
+                       AND r.access_policy_kind IN ('external_provider', 'private_network')
+                       AND r.access_policy_json NOT LIKE '%\"restricted\":true%'))",
+                    vals![
+                        id,
+                        expected_version,
+                        name,
+                        visibility,
+                        nix_priority,
+                        compression,
+                        want_mass_query,
+                        commit.applied_at
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await
+    }
+
     /// Atomically changes a binary cache's visibility and disables every
     /// enabled route that the new visibility does not admit
     /// (`Hub.Delivery.Access.lockDown`, `KER-4`).
@@ -1157,6 +1216,49 @@ impl Database {
             )
             .await?
             == 1)
+    }
+
+    /// Tombstones an unreferenced binary cache under CAS and atomically commits
+    /// its reviewed control plan in one checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the cache version changed, live dependencies
+    /// remain, the plan is expired/consumed/invalid, or on database failure.
+    pub async fn apply_delete_binary_cache_plan(
+        &self,
+        id: i64,
+        expected_version: i64,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        self.backend
+            .checked_batch(&[
+                plan_commit,
+                Statement::new(
+                    "UPDATE binary_caches SET deleted_at = ?3, purge_after = ?3,
+                 resource_version = resource_version + 1, updated_at = ?3
+                 WHERE id = ?1 AND resource_version = ?2 AND deleted_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM surface_placements p WHERE p.cache_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM routes r WHERE r.cache_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM cache_retention_subscriptions s
+                     WHERE s.cache_id = ?1 AND s.retired_at IS NULL)
+                   AND NOT EXISTS (SELECT 1 FROM cache_population_targets t
+                     WHERE t.cache_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                     WHERE ticket.cache_id = ?1 AND (ticket.active_cache_slot = 1 OR
+                       (ticket.state = 'completed'
+                         AND ticket.covered_inventory_generation IS NULL)))
+                   AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
+                     WHERE session.state NOT IN ('committed', 'aborted')
+                       AND (session.cache_id = ?1
+                         OR session.cache_ticket_id IN (
+                           SELECT ticket_id FROM cache_write_tickets WHERE cache_id = ?1)))",
+                    vals![id, expected_version, commit.applied_at],
+                )
+                .expecting(1),
+            ])
+            .await
     }
 
     /// Appends and selects a new purpose-scoped storage credential revision.

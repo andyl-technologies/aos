@@ -11,8 +11,6 @@ impl RpcService {
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
         let scope = parse_authorization_scope(&req.scope)?;
-        self.require_permission(&claims, Permission::MembersManage, &scope)
-            .await?;
         let desired_role = if req.role.is_empty() {
             None
         } else {
@@ -21,6 +19,30 @@ impl RpcService {
                     .ok_or_else(|| RpcError::invalid(format!("unknown role '{}'", req.role)))?,
             )
         };
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<MembershipPlanInput>(
+                &claims,
+                "set_membership",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let existing_version = existing.baseline_role.as_deref().unwrap_or("absent");
+            if existing.principal_kind != req.principal_kind
+                || existing.principal_ref != req.principal_ref
+                || existing.scope != scope.as_str()
+                || existing.desired_role.as_deref() != desired_role.map(Role::as_str)
+                || req.expected_resource_version != existing_version
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "idempotency key was already used with a different set_membership request"
+                        .into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
+        self.require_permission(&claims, Permission::MembersManage, &scope)
+            .await?;
         let principal_id = self
             .resolve_existing_principal_id(&req.principal_kind, &req.principal_ref)
             .await?;
@@ -102,13 +124,34 @@ impl RpcService {
                 "ttl_secs must be 0 or between 1 and {INVITATION_MAX_TTL_SECS}"
             )));
         }
+        let scope = parse_authorization_scope(&req.scope)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<InvitationCreatePlanInput>(
+                &claims,
+                "create_invitation",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.org_slug != req.org_slug
+                || existing.email != email
+                || existing.scope != scope.as_str()
+                || existing.role != role.as_str()
+                || existing.ttl_secs != ttl_secs
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "idempotency key was already used with a different create_invitation request"
+                        .into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let org = self
             .db
             .org_by_slug(&req.org_slug)
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("organization"))?;
-        let scope = parse_authorization_scope(&req.scope)?;
         let context = self
             .db
             .authorization_context(scope.as_str())
@@ -194,6 +237,25 @@ impl RpcService {
         req: pb::PlanCancelInvitationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<InvitationCancelPlanInput>(
+                &claims,
+                "cancel_invitation",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.org_slug != req.org_slug
+                || existing.invitation_id != req.invitation_id
+                || existing.baseline_resource_version != req.expected_resource_version
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "idempotency key was already used with a different cancel_invitation request"
+                        .into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let org = self
             .db
             .org_by_slug(&req.org_slug)

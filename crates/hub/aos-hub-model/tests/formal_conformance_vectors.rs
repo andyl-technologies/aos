@@ -8,7 +8,7 @@
 //! into a single report, and asserts both zero mismatches and exact
 //! replayed/skipped counts so vectors cannot be silently dropped.
 //!
-//! # Covered suites (179 replayed, 36 explicitly accounted skips)
+//! # Covered suites (180 replayed, 35 explicitly accounted skips)
 //!
 //! - `semver.json` (13/13) — [`CanonicalSemver`]
 //! - `retention-requirement.json` (14/14) — [`RetentionSemverRequirement`]
@@ -33,10 +33,10 @@
 //! - `route-match.json` (10/14; 4 skipped) — `delivery` path parsing, longest-prefix
 //!   matching, capability classification (`op == "match"`), and hash-partition
 //!   selection (`op == "partition"`); skips 4 access/authorize cases
-//! - `target-decode.json` (12/14; 2 skipped) — [`RouteAdvertisementPath::parse_raw_target`],
+//! - `target-decode.json` (13/14; 1 skipped) — [`RouteAdvertisementPath::parse_raw_target`],
 //!   [`RouteAdvertisementBasePath::parse`], [`longest_prefix_match`], and
-//!   [`classify_capability`]; skips 1 non-NFC `"identity"` normalizer case and
-//!   1 four-class `"oci"` capability case (tracked in `KER-13`)
+//!   [`classify_capability`] (all four classes including `Oci`); skips 1
+//!   non-NFC `"identity"` normalizer case
 //! - `oci-path.json` (1/14; 13 skipped) — [`classify_capability`] for registry
 //!   image paths; skips 13 OCI Distribution grammar, method-action, and route
 //!   admission cases owned by `aos-hub-service::oci`
@@ -93,8 +93,8 @@ use aos_hub_model::webhook::{
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-const EXPECTED_TOTAL_REPLAYED: usize = 179;
-const EXPECTED_TOTAL_SKIPPED: usize = 36;
+const EXPECTED_TOTAL_REPLAYED: usize = 180;
+const EXPECTED_TOTAL_SKIPPED: usize = 35;
 
 #[derive(Default)]
 struct SuiteCounts {
@@ -254,7 +254,7 @@ fn replays_all_hub_model_formal_conformance_vectors() {
     let target_decode = replay_target_decode(&root, &mut failures);
     assert_eq!(
         (target_decode.replayed, target_decode.skipped),
-        (12, 2),
+        (13, 1),
         "target-decode.json"
     );
     totals.accumulate(target_decode);
@@ -1546,6 +1546,7 @@ fn replay_route_match_case(input: &Value, surface: DeliverySurfaceKind) -> Value
         Ok(None) => json!({ "route": null }),
         Ok(Some(matched)) => {
             let capability = match classify_capability(surface, matched.relative_path) {
+                DeliveryCapability::Oci => "oci",
                 DeliveryCapability::Git => "git",
                 DeliveryCapability::NixCache => "nix_cache",
                 DeliveryCapability::Web => "web",
@@ -2107,14 +2108,6 @@ fn replay_target_decode(root: &Path, failures: &mut Vec<String>) -> SuiteCounts 
             continue;
         }
 
-        // `aos_hub_model::delivery::classify_capability` models three classes
-        // (`Git`, `NixCache`, `Web`); OCI classification lives in
-        // `aos-hub-service` (tracked under KER-13).
-        if expected.get("class").and_then(Value::as_str) == Some("oci") {
-            counts.skipped += 1;
-            continue;
-        }
-
         counts.replayed += 1;
         let actual = replay_target_decode_case(input);
         record_comparison(failures, "target-decode", name, expected, &actual);
@@ -2200,6 +2193,7 @@ fn replay_target_decode_case(input: &Value) -> Value {
         }
         Ok(Some(matched)) => {
             let class = match classify_capability(surface, matched.relative_path) {
+                DeliveryCapability::Oci => "oci",
                 DeliveryCapability::Git => "git",
                 DeliveryCapability::NixCache => "nix_cache",
                 DeliveryCapability::Web => "web",
@@ -2247,6 +2241,7 @@ fn replay_oci_path(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
         };
         let path = input["path"].as_str().expect("oci-path path");
         let class = match classify_capability(surface, path) {
+            DeliveryCapability::Oci => "oci",
             DeliveryCapability::Git => "git",
             DeliveryCapability::NixCache => "nix_cache",
             DeliveryCapability::Web => "web",

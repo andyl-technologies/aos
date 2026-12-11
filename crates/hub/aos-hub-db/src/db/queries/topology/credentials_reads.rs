@@ -5,8 +5,11 @@ use super::*;
 impl Database {
     /// Look up a WebAuthn credential by its base64url credential id.
     ///
-    /// Returns `Ok(None)` when no credential with that id is registered or
-    /// when its owning user has been soft-deleted (`u.deleted_at IS NULL`).
+    /// Returns `Ok(None)` when no active credential with that id is registered,
+    /// when the passkey was removed (`c.deleted_at IS NOT NULL`), when its
+    /// owning user has been soft-deleted (`u.deleted_at IS NULL`), or when the
+    /// passkey's recorded `owner_incarnation` does not match the user's current
+    /// `principal_incarnation` (`IAM-36`).
     ///
     /// # Errors
     ///
@@ -18,10 +21,15 @@ impl Database {
         self.backend
             .query_opt(
                 "SELECT c.id, c.user_id, c.credential_id, c.public_key, c.sign_count,
-                        c.transports, c.label, c.created_at, c.last_used_at
-                 FROM webauthn_credentials c
-                 JOIN users u ON u.id = c.user_id
-                WHERE c.credential_id = ?1 AND u.deleted_at IS NULL",
+                        c.transports, c.label, c.created_at, c.last_used_at,
+                        c.owner_incarnation
+                  FROM webauthn_credentials c
+                  JOIN users u ON u.id = c.user_id
+                 WHERE c.credential_id = ?1
+                   AND c.deleted_at IS NULL
+                   AND u.deleted_at IS NULL
+                   AND c.owner_incarnation IS NOT NULL
+                   AND c.owner_incarnation = u.principal_incarnation",
                 &vals![credential_id],
             )
             .await

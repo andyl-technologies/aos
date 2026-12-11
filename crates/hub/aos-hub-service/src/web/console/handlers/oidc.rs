@@ -180,7 +180,7 @@ async fn oidc_callback_inner(
         return Ok(oidc_callback_error(&deps, session_indicator, started, &clear_binding).await);
     };
     let active_user_id = active_session.as_ref().map(|session| session.auth.user_id);
-    let login = match crate::auth::oidc::complete_login_for_session(
+    let verified = match crate::auth::oidc::verify_callback(
         &deps.db,
         deps.sealer.as_ref(),
         deps.http.as_ref(),
@@ -191,7 +191,7 @@ async fn oidc_callback_inner(
     )
     .await
     {
-        Ok(login) => login,
+        Ok(verified) => verified,
         Err(err)
             if err
                 .downcast_ref::<crate::auth::oidc::CrossAccountLoginError>()
@@ -215,11 +215,13 @@ async fn oidc_callback_inner(
             );
         }
     };
-    if !allows_oidc_session_transition(active_user_id, login.user_id) {
+    if let Some(existing_user_id) = verified.existing_user_id()
+        && !allows_oidc_session_transition(active_user_id, existing_user_id)
+    {
         let mut response = sso_error(
             &deps,
             "Sign out before signing in as a different account.",
-            safe_return_path(login.redirect_after.as_deref()),
+            safe_return_path(verified.redirect_after()),
             session_indicator,
             started,
         )
@@ -228,28 +230,58 @@ async fn oidc_callback_inner(
         return Ok(response);
     }
 
-    let Some(email) = deps.db.user_email(login.user_id).await? else {
+    let Some(email) = verified.policy_email() else {
         return Ok(oidc_callback_error(&deps, session_indicator, started, &clear_binding).await);
     };
-    let policy = current_authentication_policy(&deps, &email, Some(login.user_id)).await?;
+    let mut policy =
+        current_authentication_policy(&deps, email, verified.existing_user_id()).await?;
+    if verified.enforce_sso()
+        && !policy
+            .providers
+            .iter()
+            .any(|provider| provider.org_id == verified.org_id())
+        && let Some(org) = deps.db.org_by_id(verified.org_id()).await?
+    {
+        policy.providers.push(aos_hub_db::db::EnforcedSsoProvider {
+            org_id: org.id,
+            org_slug: org.slug,
+            issuer: verified.issuer().to_string(),
+        });
+    }
     if let Some(mut response) = authentication_policy_response(
-        policy.decide(&SessionAuthentication::Oidc(login.issuer.clone())),
-        safe_return_path(login.redirect_after.as_deref()),
+        policy.decide(&SessionAuthentication::Oidc(verified.issuer().to_string())),
+        safe_return_path(verified.redirect_after()),
     ) {
         append_set_cookie(&mut response, &clear_binding)?;
         return Ok(response);
     }
     // A fresh SSO sign-in is a re-authentication: the session is sudo-capable.
+    // Consume the staged OIDC flow, persist the user/identity, and mint the
+    // session in one atomic SQL checked batch (`IAM-12`).
     let lifetime = effective_session_lifetime(&deps).await;
-    let secret = deps
-        .db
-        .create_session_with_authentication(
-            login.user_id,
-            lifetime,
-            1,
-            &SessionAuthentication::Oidc(login.issuer),
-        )
-        .await?;
+    let (login, secret) = match crate::auth::oidc::commit_verified_login(
+        &deps.db,
+        verified,
+        Some(aos_hub_db::db::OidcSessionSpec {
+            ttl_secs: lifetime,
+            auth_level: 1,
+        }),
+    )
+    .await
+    {
+        Ok((login, Some(secret))) => (login, secret),
+        Ok((_, None)) => {
+            return Ok(
+                oidc_callback_error(&deps, session_indicator, started, &clear_binding).await,
+            );
+        }
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "oidc callback commit failed");
+            return Ok(
+                oidc_callback_error(&deps, session_indicator, started, &clear_binding).await,
+            );
+        }
+    };
     let cookie = set_cookie_header(&secret, lifetime);
     // Honor the staged redirect only for same-origin relative paths (a leading
     // single `/`), so a forged `next` can never bounce the browser off-site.

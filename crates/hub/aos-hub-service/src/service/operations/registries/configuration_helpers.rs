@@ -131,82 +131,6 @@ impl RpcService {
         })
     }
 
-    /// Creates a managed registry attributed to an already-reserved plan.
-    ///
-    /// The registry is created at the canonical path `{org}/{project_path}/{name}`
-    /// with the given visibility and no implicit physical placement. Requires
-    /// [`Permission::RegistryConfigure`] on the org scope.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RpcError::Unauthenticated`] for a missing/invalid bearer JWT,
-    /// [`RpcError::PermissionDenied`] when the caller lacks `registry.configure`
-    /// on the org scope, [`RpcError::NotFound`] for an unknown org,
-    /// [`RpcError::InvalidArgument`] for a missing name or bad
-    /// visibility, [`RpcError::AlreadyExists`] when a registry occupies the
-    /// canonical path, and [`RpcError::Internal`] on database failure.
-    pub(in crate::service) async fn create_registry_from_plan(
-        &self,
-        auth: Option<&str>,
-        req: pb::PlanCreateRegistryRequest,
-        plan_id: &str,
-    ) -> Result<pb::RegistryResponse, RpcError> {
-        let claims = self.require_claims(auth)?;
-        let org = self.org_or_not_found(&req.org_slug).await?;
-        self.require_permission(
-            &claims,
-            Permission::RegistryConfigure,
-            &Scope::parse(&org.stable_id),
-        )
-        .await?;
-        if req.name.is_empty() {
-            return Err(RpcError::invalid("registry name is required"));
-        }
-        let visibility = match req.visibility.as_str() {
-            "" => "private",
-            v @ ("public" | "internal" | "private") => v,
-            other => return Err(RpcError::invalid(format!("invalid visibility '{other}'"))),
-        };
-        let crawl_policy = self
-            .db
-            .instance_config_get("default_crawl_policy")
-            .await
-            .map_err(RpcError::internal)?
-            .as_deref()
-            .and_then(|value| aos_hub_model::crawl::CrawlPolicy::parse(value).ok())
-            .unwrap_or_default();
-        let id = self
-            .db
-            .create_managed_registry_from_plan(
-                org.id,
-                &req.project_path,
-                &req.name,
-                visibility,
-                &req.trust_keys,
-                true,
-                crawl_policy.as_str(),
-                plan_id,
-            )
-            .await
-            .map_err(|e| RpcError::AlreadyExists(format!("{e:#}")))?;
-        let record = self
-            .db
-            .registry_by_scope(&org.slug, &req.project_path, &req.name)
-            .await
-            .map_err(RpcError::internal)?
-            .ok_or_else(|| {
-                RpcError::internal(anyhow::anyhow!("registry {id} vanished after creation"))
-            })?;
-        let status = self
-            .db
-            .index_status(record.id)
-            .await
-            .map_err(RpcError::internal)?;
-        Ok(pb::RegistryResponse {
-            registry: Some(self.registry_message(&record, status).await?),
-        })
-    }
-
     /// Load a registry by slug only when it is publicly visible.
     ///
     /// The shared anonymous-visibility gate for the `robots.txt`/`llms.txt`
@@ -234,9 +158,10 @@ impl RpcService {
             return Ok(None);
         }
         if let Some(org_id) = registry.org_id
-            && !matches!(self.db.org_is_active(org_id).await, Ok(true)) {
-                return Ok(None);
-            }
+            && !matches!(self.db.org_is_active(org_id).await, Ok(true))
+        {
+            return Ok(None);
+        }
         Ok(Some(registry))
     }
 
@@ -508,14 +433,18 @@ impl RpcService {
                     byte_size: object.expected_size,
                     kind: object.object_kind,
                     media_type: publication_media_type(&object.object_key).into(),
-                    upload_url: if object.expected_size <= max_complete_upload { {
+                    upload_url: if object.expected_size <= max_complete_upload {
+                        {
                             format!(
                                 "{}/aos.hub.v1.PublishService/UploadObject/{}/{}",
                                 self.external_url.trim_end_matches('/'),
                                 publication_id,
                                 object.surface_object_id
                             )
-                        } } else { Default::default() },
+                        }
+                    } else {
+                        Default::default()
+                    },
                     verified: object.verified,
                 })
                 .collect()

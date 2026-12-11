@@ -138,6 +138,7 @@ impl Database {
             Statement::new(
                 "UPDATE topology_plans SET applied_at = ?2, apply_result_json = ?3
              WHERE plan_id = ?1 AND scope = 'instance' AND applied_at IS NULL
+               AND expired_at IS NULL
                AND apply_idempotency_key = ?4 AND actor_kind = ?5 AND actor_id = ?6
                AND input_versions_json = ?7 AND confirmation_hash = ?8
                AND (actor_incarnation = ?9 OR (actor_incarnation IS NULL AND ?9 IS NULL))

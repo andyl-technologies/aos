@@ -14,11 +14,12 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyOrganizationMutationRequest,
     ) -> Result<pb::OrganizationResponse, RpcError> {
+        const KIND: &str = "create_organization";
         if let Some(response) = self
             .replayed_control_result(
                 auth,
                 &req.plan_id,
-                "create_organization",
+                KIND,
                 Some(&req.confirmation_hash),
                 &req.idempotency_key,
             )
@@ -26,70 +27,123 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "create_organization",
+        let (plan, input): (_, OrganizationCreatePlanInput) = self
+            .load_control_plan(auth, &req.plan_id, KIND, Some(&req.confirmation_hash))
+            .await?;
+        let claims = self.require_claims(auth)?;
+        let owner_user_id = claims_principal(&claims)
+            .filter(|principal| principal.kind == PrincipalKind::User)
+            .map(|principal| principal.id)
+            .ok_or_else(|| {
+                RpcError::PermissionDenied(
+                    "organizations must be created by a human user so a founder owner is assigned"
+                        .to_string(),
+                )
+            })?;
+        let slug = input.request.slug.trim();
+        let display_name = input.request.display_name.trim();
+        if display_name.is_empty() {
+            return Err(RpcError::invalid("displayName is required"));
+        }
+        iam::validate_org_slug(slug)
+            .map_err(|error| RpcError::invalid(format!("organization slug: {error}")))?;
+        if self.db.signup_policy().await.map_err(RpcError::internal)?
+            == aos_hub_db::db::SignupPolicy::InviteOnly
+            && !self.signup_permitted(&claims).await?
+        {
+            return Err(RpcError::PermissionDenied(
+                "organization creation is invite-only on this instance".to_string(),
+            ));
+        }
+        self.enforce_signup_domain(&claims).await?;
+        let rl_key = format!("{}:{}", claims.owner_kind, claims.owner_id);
+        if let RateDecision::Limited { retry_after } = self
+            .ratelimit
+            .check(RateClass::CreateOrg, &rl_key, clock::now_unix_secs())
+            .await
+        {
+            return Err(RpcError::ResourceExhausted(format!(
+                "org creation rate limit exceeded; retry after {retry_after}s"
+            )));
+        }
+
+        let incarnation = uuid::Uuid::new_v4();
+        let now = clock::now_unix_secs();
+        let org = aos_hub_db::db::OrgRecord {
+            id: aos_hub_db::db::portable_relational_id(incarnation),
+            stable_id: format!("org:{}", incarnation.simple()),
+            slug: slug.to_string(),
+            name: display_name.to_string(),
+            created_at: now,
+            updated_at: now,
+            resource_version: 1,
+        };
+        let response = pb::OrganizationResponse {
+            organization: Some(organization_message(&org)),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let event_id = control_audit_event_id("org:create", &plan.plan_id);
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
             &req.idempotency_key,
             Some(&req.confirmation_hash),
-        )
-        .await?;
-        let (plan, input): (_, OrganizationCreatePlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "create_organization",
-                Some(&req.confirmation_hash),
-            )
-            .await?;
-        let response = if let Some(org) = self
+            &result_json,
+            now,
+        )?;
+        if let Err(error) = self
             .db
-            .org_by_slug_including_deleted(&input.request.slug)
+            .apply_create_organization_plan(
+                &org,
+                owner_user_id,
+                Some(MAX_ORGS_PER_OWNER),
+                &commit,
+                &claims.sub,
+                &event_id,
+            )
             .await
-            .map_err(RpcError::internal)?
         {
-            if org.name != input.request.display_name
-                || !self
-                    .db
-                    .org_matches_creation_plan(org.id, &plan.plan_id)
-                    .await
-                    .map_err(RpcError::internal)?
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
             {
-                return Err(RpcError::FailedPrecondition(
-                    "organization identity was claimed after planning".to_string(),
+                return Ok(replayed);
+            }
+            if error
+                .downcast_ref::<aos_hub_db::db::OrgOwnerLimitExceeded>()
+                .is_some()
+            {
+                return Err(RpcError::ResourceExhausted(format!(
+                    "owned-org limit reached ({MAX_ORGS_PER_OWNER} max); contact an instance admin"
+                )));
+            }
+            if !self
+                .db
+                .principal_is_live("user", owner_user_id)
+                .await
+                .map_err(RpcError::internal)?
+            {
+                return Err(RpcError::PermissionDenied(
+                    "creating user is no longer live".into(),
                 ));
             }
-            // Organization creation and founder owner membership commit in the
-            // same transaction, so an exact plan recovery already holds the
-            // founder grant.
-            pb::OrganizationResponse {
-                organization: Some(organization_message(&org)),
-            }
-        } else {
-            self.create_organization_from_plan(auth, input.request, &plan.plan_id)
-                .await?
-        };
-        let claims = self.require_claims(auth)?;
-        if let Some(organization) = response.organization.as_ref()
-            && let Err(error) = self
+            if self
                 .db
-                .record_audit(
-                    &claims.owner_kind,
-                    Some(claims.owner_id),
-                    &claims.sub,
-                    "topology.organization.create",
-                    &organization.stable_id,
-                    None,
-                    None,
-                    None,
-                    Some(&organization.slug),
-                )
+                .org_by_slug_including_deleted(slug)
                 .await
-        {
-            tracing::warn!(error = %format!("{error:#}"), "recording organization creation audit");
+                .map_err(RpcError::internal)?
+                .is_some()
+            {
+                return Err(RpcError::AlreadyExists(format!("{error:#}")));
+            }
+            return Err(RpcError::FailedPrecondition(format!("{error:#}")));
         }
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 
@@ -104,11 +158,12 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyOrganizationMutationRequest,
     ) -> Result<pb::OrganizationResponse, RpcError> {
+        const KIND: &str = "update_organization";
         if let Some(response) = self
             .replayed_control_result(
                 auth,
                 &req.plan_id,
-                "update_organization",
+                KIND,
                 Some(&req.confirmation_hash),
                 &req.idempotency_key,
             )
@@ -117,82 +172,68 @@ impl RpcService {
             return Ok(response);
         }
         let (plan, input): (_, OrganizationUpdatePlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "update_organization",
-                Some(&req.confirmation_hash),
-            )
+            .load_control_plan(auth, &req.plan_id, KIND, Some(&req.confirmation_hash))
             .await?;
         let mut org = self.org_or_not_found(&input.request.slug).await?;
         let claims = self.require_claims(auth)?;
-        // Authorize before reserving the plan so a denied retry cannot strand it.
         self.require_permission(
             &claims,
             Permission::MembersManage,
             &Scope::parse(&org.stable_id),
         )
         .await?;
-        if let Err(error) = self
-            .begin_control_plan_apply(
-                auth,
-                &req.plan_id,
-                "update_organization",
-                &req.idempotency_key,
-                Some(&req.confirmation_hash),
-            )
-            .await
-        {
-            if let Some(response) = self
-                .replayed_control_result(
-                    auth,
-                    &req.plan_id,
-                    "update_organization",
-                    Some(&req.confirmation_hash),
-                    &req.idempotency_key,
-                )
-                .await?
-            {
-                return Ok(response);
-            }
-            return Err(error);
-        }
         if org.id != input.org_id {
             return Err(RpcError::FailedPrecondition(
                 "organization identity changed after planning".to_string(),
             ));
         }
-        let exact_recovery = org.resource_version == input.baseline_resource_version + 1
-            && org.name == input.request.display_name
-            && self
-                .db
-                .org_matches_mutation_plan(org.id, &plan.plan_id)
-                .await
-                .map_err(RpcError::internal)?;
-        if !exact_recovery {
-            if org.resource_version != input.baseline_resource_version
-                || !self
-                    .db
-                    .update_org_profile(
-                        org.id,
-                        &input.request.display_name,
-                        input.baseline_resource_version,
-                        &plan.plan_id,
-                    )
-                    .await
-                    .map_err(RpcError::internal)?
-            {
-                return Err(RpcError::FailedPrecondition(
-                    "organization changed after planning".to_string(),
-                ));
-            }
-            org = self.org_or_not_found(&input.request.slug).await?;
+        if org.resource_version != input.baseline_resource_version {
+            return Err(RpcError::FailedPrecondition(
+                "organization changed after planning".to_string(),
+            ));
         }
+        let now = clock::now_unix_secs();
+        org.name = input.request.display_name.clone();
+        org.resource_version += 1;
+        org.updated_at = now;
         let response = pb::OrganizationResponse {
             organization: Some(organization_message(&org)),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+        )?;
+        if let Err(error) = self
+            .db
+            .apply_update_organization_plan(
+                org.id,
+                &input.request.display_name,
+                input.baseline_resource_version,
+                &commit,
+            )
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "organization changed after planning: {error:#}"
+            )));
+        }
         Ok(response)
     }
 
@@ -207,11 +248,12 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyOrganizationMutationRequest,
     ) -> Result<pb::DeleteTopologyResourceResponse, RpcError> {
+        const KIND: &str = "delete_organization";
         if let Some(response) = self
             .replayed_control_result(
                 auth,
                 &req.plan_id,
-                "delete_organization",
+                KIND,
                 Some(&req.confirmation_hash),
                 &req.idempotency_key,
             )
@@ -219,21 +261,8 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "delete_organization",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, OrganizationDeletePlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "delete_organization",
-                Some(&req.confirmation_hash),
-            )
+            .load_control_plan(auth, &req.plan_id, KIND, Some(&req.confirmation_hash))
             .await?;
         let org = self
             .db
@@ -249,49 +278,53 @@ impl RpcService {
                 "organization identity changed after planning".to_string(),
             ));
         }
-        let exact_recovery = org.resource_version == input.baseline_resource_version + 1
-            && self
-                .db
-                .org_matches_mutation_plan(org.id, &plan.plan_id)
-                .await
-                .map_err(RpcError::internal)?;
-        if !exact_recovery
-            && (org.resource_version != input.baseline_resource_version
-                || !self
-                    .db
-                    .soft_delete_org_at_version(
-                        org.id,
-                        ORGANIZATION_DELETE_GRACE_SECS,
-                        input.baseline_resource_version,
-                        &plan.plan_id,
-                    )
-                    .await
-                    .map_err(RpcError::internal)?)
-        {
+        if org.resource_version != input.baseline_resource_version {
             return Err(RpcError::FailedPrecondition(
                 "organization changed after planning".to_string(),
             ));
         }
+        let now = clock::now_unix_secs();
+        let response = pb::DeleteTopologyResourceResponse { deleted: true };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let event_id = control_audit_event_id("org:delete", &plan.plan_id);
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+        )?;
         if let Err(error) = self
             .db
-            .record_audit(
-                &claims.owner_kind,
-                Some(claims.owner_id),
-                &claims.sub,
-                "topology.organization.delete",
+            .apply_delete_organization_plan(
+                org.id,
                 &org.stable_id,
-                None,
-                None,
-                None,
-                Some(&org.slug),
+                &org.slug,
+                ORGANIZATION_DELETE_GRACE_SECS,
+                input.baseline_resource_version,
+                &commit,
+                &claims.sub,
+                &event_id,
             )
             .await
         {
-            tracing::warn!(error = %format!("{error:#}"), "recording organization deletion audit");
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "organization changed after planning: {error:#}"
+            )));
         }
-        let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 }

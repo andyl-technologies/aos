@@ -375,11 +375,12 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyBinaryCacheMutationRequest,
     ) -> Result<pb::BinaryCacheResponse, RpcError> {
+        const KIND: &str = "create_binary_cache";
         if let Some(response) = self
             .replayed_control_result(
                 auth,
                 &req.plan_id,
-                "create_binary_cache",
+                KIND,
                 Some(&req.confirmation_hash),
                 &req.idempotency_key,
             )
@@ -387,50 +388,94 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "create_binary_cache",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
+        let (plan, input): (_, BinaryCacheMutationPlanInput) = self
+            .load_control_plan(auth, &req.plan_id, KIND, Some(&req.confirmation_hash))
+            .await?;
+        let claims = self.require_claims(auth)?;
+        let org = self
+            .db
+            .org_by_id(input.org_id)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| RpcError::not_found("binary-cache owner scope"))?;
+        self.require_permission(
+            &claims,
+            Permission::RegistryConfigure,
+            &Scope::parse(&org.stable_id),
         )
         .await?;
-        let (plan, input): (_, BinaryCacheMutationPlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "create_binary_cache",
-                Some(&req.confirmation_hash),
-            )
-            .await?;
         let desired = input
             .request
             .desired
             .ok_or_else(|| RpcError::invalid("plan desired state is missing"))?;
-        let id = self
-            .db
-            .create_binary_cache(
-                Some(input.org_id),
-                &desired.slug,
-                &desired.name,
-                &desired.visibility,
-                i64::from(desired.nix_priority),
-                &desired.compression,
-                desired.want_mass_query,
-            )
-            .await
-            .map_err(|error| RpcError::AlreadyExists(format!("{error:#}")))?;
-        let cache = self
-            .db
-            .binary_cache_by_id(id)
-            .await
-            .map_err(RpcError::internal)?
-            .ok_or_else(|| RpcError::internal(anyhow::anyhow!("created cache disappeared")))?;
+        let incarnation = uuid::Uuid::new_v4();
+        let cache_id = aos_hub_db::db::portable_relational_id(incarnation);
+        let stable_id = format!("cache:{}", incarnation.simple());
+        let now = clock::now_unix_secs();
+        let cache = aos_hub_db::db::BinaryCache {
+            id: cache_id,
+            stable_id: stable_id.clone(),
+            scope_key: stable_id,
+            owner_scope_key: org.stable_id.clone(),
+            org_id: Some(org.id),
+            slug: desired.slug,
+            name: desired.name,
+            visibility: desired.visibility,
+            priority: i64::from(desired.nix_priority),
+            compression: desired.compression,
+            want_mass_query: desired.want_mass_query,
+            created_at: now,
+            deleted_at: None,
+            purge_after: None,
+            resource_version: 1,
+            updated_at: 0,
+        };
         let response = pb::BinaryCacheResponse {
             cache: Some(self.binary_cache_message(&cache, true).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+        )?;
+        if let Err(error) = self
+            .db
+            .apply_create_binary_cache_plan(&cache, &commit)
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            if self
+                .db
+                .binary_cache_by_slug(&cache.slug)
+                .await
+                .map_err(RpcError::internal)?
+                .is_some()
+                || self
+                    .db
+                    .registry_by_slug(&cache.slug)
+                    .await
+                    .map_err(RpcError::internal)?
+                    .is_some()
+            {
+                return Err(RpcError::AlreadyExists(format!("{error:#}")));
+            }
+            return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+        }
         Ok(response)
     }
 
@@ -444,11 +489,12 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyBinaryCacheMutationRequest,
     ) -> Result<pb::BinaryCacheResponse, RpcError> {
+        const KIND: &str = "update_binary_cache";
         if let Some(response) = self
             .replayed_control_result(
                 auth,
                 &req.plan_id,
-                "update_binary_cache",
+                KIND,
                 Some(&req.confirmation_hash),
                 &req.idempotency_key,
             )
@@ -456,25 +502,13 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "update_binary_cache",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, BinaryCacheMutationPlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "update_binary_cache",
-                Some(&req.confirmation_hash),
-            )
+            .load_control_plan(auth, &req.plan_id, KIND, Some(&req.confirmation_hash))
             .await?;
-        let cache = self
+        let mut cache = self
             .binary_cache_or_not_found(&input.request.stable_id)
             .await?;
+        let claims = self.require_claims(auth)?;
         self.require_cache_admin(auth, &cache).await?;
         let desired = input
             .request
@@ -484,9 +518,34 @@ impl RpcService {
             &input.request.expected_resource_version,
             cache.resource_version,
         )?;
-        let changed = self
+        if cache.resource_version != expected {
+            return Err(RpcError::FailedPrecondition(
+                "binary cache changed after planning".to_string(),
+            ));
+        }
+        let now = clock::now_unix_secs();
+        cache.name = desired.name.clone();
+        cache.visibility = desired.visibility.clone();
+        cache.priority = i64::from(desired.nix_priority);
+        cache.compression = desired.compression.clone();
+        cache.want_mass_query = desired.want_mass_query;
+        cache.resource_version += 1;
+        cache.updated_at = now;
+        let response = pb::BinaryCacheResponse {
+            cache: Some(self.binary_cache_message(&cache, true).await?),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+        )?;
+        if let Err(error) = self
             .db
-            .update_binary_cache_identity(
+            .apply_update_binary_cache_plan(
                 cache.id,
                 expected,
                 &desired.name,
@@ -494,22 +553,26 @@ impl RpcService {
                 i64::from(desired.nix_priority),
                 &desired.compression,
                 desired.want_mass_query,
+                &commit,
             )
             .await
-            .map_err(RpcError::internal)?;
-        if !changed {
-            return Err(RpcError::FailedPrecondition(
-                "binary cache changed after planning".to_string(),
-            ));
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "binary cache changed after planning: {error:#}"
+            )));
         }
-        let cache = self
-            .binary_cache_or_not_found(&input.request.stable_id)
-            .await?;
-        let response = pb::BinaryCacheResponse {
-            cache: Some(self.binary_cache_message(&cache, true).await?),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 
@@ -523,11 +586,12 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyDeleteTopologyResourceRequest,
     ) -> Result<pb::DeleteTopologyResourceResponse, RpcError> {
+        const KIND: &str = "delete_binary_cache";
         if let Some(response) = self
             .replayed_control_result(
                 auth,
                 &req.plan_id,
-                "delete_binary_cache",
+                KIND,
                 Some(&req.confirmation_hash),
                 &req.idempotency_key,
             )
@@ -535,37 +599,47 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "delete_binary_cache",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, BinaryCacheDeletePlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "delete_binary_cache",
-                Some(&req.confirmation_hash),
-            )
+            .load_control_plan(auth, &req.plan_id, KIND, Some(&req.confirmation_hash))
             .await?;
         let cache = self.binary_cache_or_not_found(&input.stable_id).await?;
+        let claims = self.require_claims(auth)?;
         self.require_cache_admin(auth, &cache).await?;
-        let deleted = self
-            .db
-            .delete_binary_cache_identity(input.cache_id, input.expected_resource_version)
-            .await
-            .map_err(RpcError::internal)?;
-        if !deleted {
-            return Err(RpcError::FailedPrecondition(
-                "binary cache changed or still has live dependencies".to_string(),
-            ));
-        }
         let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+        )?;
+        if let Err(error) = self
+            .db
+            .apply_delete_binary_cache_plan(
+                input.cache_id,
+                input.expected_resource_version,
+                &commit,
+            )
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "binary cache changed or still has live dependencies: {error:#}"
+            )));
+        }
         Ok(response)
     }
 

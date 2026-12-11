@@ -17,6 +17,11 @@ impl RpcService {
         req: pb::PlanSetIdentityProviderRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if !req.idempotency_key.is_empty()
+            && let Some(replayed) = self.replayed_identity_provider_plan(&claims, &req).await?
+        {
+            return Ok(replayed);
+        }
         let org = self
             .db
             .org_by_slug(&req.org_slug)
@@ -33,9 +38,6 @@ impl RpcService {
             return Err(RpcError::invalid(
                 "client_secret requires replace_client_secret=true",
             ));
-        }
-        if let Some(replayed) = self.replayed_identity_provider_plan(&claims, &req).await? {
-            return Ok(replayed);
         }
         let existing = self
             .db
@@ -136,6 +138,13 @@ impl RpcService {
         req: pb::PlanRemoveIdentityProviderRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if !req.idempotency_key.is_empty()
+            && let Some(replayed) = self
+                .replayed_identity_provider_remove_plan(&claims, &req)
+                .await?
+        {
+            return Ok(replayed);
+        }
         let org = self
             .db
             .org_by_slug(&req.org_slug)
@@ -145,12 +154,6 @@ impl RpcService {
         let scope = Scope::parse(&org.stable_id);
         self.require_permission(&claims, Permission::IamAdmin, &scope)
             .await?;
-        if let Some(replayed) = self
-            .replayed_identity_provider_remove_plan(&claims, &req)
-            .await?
-        {
-            return Ok(replayed);
-        }
         let current = self
             .db
             .idp_config(org.id)

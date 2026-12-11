@@ -310,6 +310,8 @@ pub enum DeliverySurfaceKind {
 /// A delivery capability selected from a surface-relative path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryCapability {
+    /// OCI Distribution API protocol data (`v2` and `v2/...`).
+    Oci,
     /// Dumb-HTTP Git and registry release/channel machine data.
     Git,
     /// Nix binary-cache protocol data.
@@ -319,11 +321,17 @@ pub enum DeliveryCapability {
 }
 
 /// Classifies a canonical surface-relative path into its route capability.
+///
+/// The three machine-data namespaces (`Oci`, `NixCache`, `Git`) are pairwise
+/// disjoint, so classification is independent of check order.
 #[must_use]
 pub fn classify_capability(
     surface: DeliverySurfaceKind,
     relative_path: &str,
 ) -> DeliveryCapability {
+    if is_oci_path(relative_path) {
+        return DeliveryCapability::Oci;
+    }
     if is_nix_cache_path(relative_path) {
         return DeliveryCapability::NixCache;
     }
@@ -331,6 +339,10 @@ pub fn classify_capability(
         return DeliveryCapability::Git;
     }
     DeliveryCapability::Web
+}
+
+fn is_oci_path(path: &str) -> bool {
+    path == "v2" || path.starts_with("v2/")
 }
 
 fn is_nix_cache_path(path: &str) -> bool {
@@ -770,6 +782,22 @@ mod tests {
                 "cache nix path {path}"
             );
         }
+        for path in ["v2", "v2/", "v2/app/tags/list", "v2/token"] {
+            assert_eq!(
+                classify_capability(DeliverySurfaceKind::Registry, path),
+                DeliveryCapability::Oci,
+                "registry oci path {path}"
+            );
+            assert_eq!(
+                classify_capability(DeliverySurfaceKind::BinaryCache, path),
+                DeliveryCapability::Oci,
+                "cache oci path {path}"
+            );
+        }
+        assert_eq!(
+            classify_capability(DeliverySurfaceKind::Registry, "v2beta/app"),
+            DeliveryCapability::Web
+        );
     }
 
     #[test]

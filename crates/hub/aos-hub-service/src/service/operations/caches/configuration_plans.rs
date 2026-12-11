@@ -27,6 +27,27 @@ impl RpcService {
             desired.nix_priority = 40;
         }
         Self::validate_binary_cache_spec(desired)?;
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<BinaryCacheMutationPlanInput>(
+                &claims,
+                "create_binary_cache",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.request != req {
+                return Err(RpcError::FailedPrecondition(
+                    "idempotency key was already used with a different create_binary_cache request"
+                        .into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
+        let desired = req
+            .desired
+            .as_ref()
+            .ok_or_else(|| RpcError::invalid("desired is required"))?;
         if self
             .db
             .binary_cache_by_slug(&desired.slug)
@@ -44,7 +65,6 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("binary-cache owner scope"))?;
-        let claims = self.require_claims(auth)?;
         self.require_permission(
             &claims,
             Permission::RegistryConfigure,
@@ -77,6 +97,46 @@ impl RpcService {
         auth: Option<&str>,
         mut req: pb::PlanBinaryCacheMutationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<BinaryCacheMutationPlanInput>(
+                &claims,
+                "update_binary_cache",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let matches = existing.request.stable_id == req.stable_id
+                && existing.request.expected_resource_version == req.expected_resource_version
+                && existing.request.update_mask == req.update_mask
+                && match (existing.request.desired.as_ref(), req.desired.as_ref()) {
+                    (Some(existing_desired), Some(patch)) => {
+                        (patch.slug.is_empty() || patch.slug == existing_desired.slug)
+                            && (patch.owner_scope_key.is_empty()
+                                || patch.owner_scope_key == existing_desired.owner_scope_key)
+                            && req.update_mask.iter().all(|field| match field.as_str() {
+                                "name" => existing_desired.name == patch.name,
+                                "visibility" => existing_desired.visibility == patch.visibility,
+                                "nix_priority" => {
+                                    existing_desired.nix_priority == patch.nix_priority
+                                }
+                                "compression" => existing_desired.compression == patch.compression,
+                                "want_mass_query" => {
+                                    existing_desired.want_mass_query == patch.want_mass_query
+                                }
+                                _ => false,
+                            })
+                    }
+                    _ => false,
+                };
+            if !matches {
+                return Err(RpcError::FailedPrecondition(
+                    "idempotency key was already used with a different update_binary_cache request"
+                        .into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let cache = self.binary_cache_or_not_found(&req.stable_id).await?;
         self.require_cache_admin(auth, &cache).await?;
         let patch = req
@@ -155,7 +215,6 @@ impl RpcService {
                 "binary cache resource version is stale".to_string(),
             ));
         }
-        let claims = self.require_claims(auth)?;
         let plan_idempotency_key = req.idempotency_key.clone();
         let input = BinaryCacheMutationPlanInput {
             request: req,
@@ -190,6 +249,28 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanDeleteTopologyResourceRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<BinaryCacheDeletePlanInput>(
+                &claims,
+                "delete_binary_cache",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let expected_matches = req
+                .expected_resource_version
+                .as_deref()
+                .and_then(|value| value.parse::<i64>().ok())
+                == Some(existing.expected_resource_version);
+            if existing.stable_id != req.stable_id || !expected_matches {
+                return Err(RpcError::FailedPrecondition(
+                    "idempotency key was already used with a different delete_binary_cache request"
+                        .into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let cache = self.binary_cache_or_not_found(&req.stable_id).await?;
         self.require_cache_admin(auth, &cache).await?;
         let expected = parse_resource_version(
@@ -211,7 +292,6 @@ impl RpcService {
         let confirmation = hex::encode(Sha256::digest(
             format!("delete-binary-cache\0{}\0{expected}", cache.stable_id).as_bytes(),
         ));
-        let claims = self.require_claims(auth)?;
         self.create_control_plan(
             &claims, "delete_binary_cache", &cache.scope_key, &input,
             &req.idempotency_key,

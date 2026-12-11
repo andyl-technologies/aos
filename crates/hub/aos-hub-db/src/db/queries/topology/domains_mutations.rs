@@ -464,17 +464,10 @@ impl Database {
         baseline_resource_version: Option<i64>,
         baseline_incarnation_id: Option<&str>,
         scope: &str,
-        plan_id: &str,
-        apply_idempotency_key: &str,
-        result_json: &str,
-        actor_kind: &str,
-        actor_id: Option<i64>,
+        commit: &AtomicPlanCommit<'_>,
         actor_label: &str,
         audit_event_id: &str,
     ) -> Result<()> {
-        validate_key_bytes(apply_idempotency_key, "apply idempotency key", 128)?;
-        validate_key_bytes(audit_event_id, "audit event id", 64)?;
-        validate_json_value(result_json, "apply result")?;
         let mutation = match baseline_resource_version {
             Some(version) => Statement::new(
                 "UPDATE org_domains SET txt_challenge = ?3, verified_at = NULL,
@@ -488,7 +481,7 @@ impl Database {
                     record.org_id,
                     record.txt_challenge,
                     record.incarnation_id,
-                    plan_id,
+                    commit.plan_id,
                     version,
                     baseline_incarnation_id
                 ],
@@ -504,7 +497,7 @@ impl Database {
                     record.org_id,
                     record.txt_challenge,
                     record.incarnation_id,
-                    plan_id
+                    commit.plan_id
                 ],
             )
             .expecting(1),
@@ -514,11 +507,7 @@ impl Database {
             "domain.claim",
             &record.domain,
             scope,
-            plan_id,
-            apply_idempotency_key,
-            result_json,
-            actor_kind,
-            actor_id,
+            commit,
             actor_label,
             audit_event_id,
         )
@@ -537,11 +526,7 @@ impl Database {
         incarnation_id: &str,
         verified_at: i64,
         scope: &str,
-        plan_id: &str,
-        apply_idempotency_key: &str,
-        result_json: &str,
-        actor_kind: &str,
-        actor_id: Option<i64>,
+        commit: &AtomicPlanCommit<'_>,
         actor_label: &str,
         audit_event_id: &str,
     ) -> Result<()> {
@@ -558,7 +543,7 @@ impl Database {
                 record.org_id,
                 record.txt_challenge,
                 incarnation_id,
-                plan_id,
+                commit.plan_id,
                 verified_at,
                 record.resource_version,
                 record.incarnation_id
@@ -570,11 +555,7 @@ impl Database {
             "domain.verify",
             &record.domain,
             scope,
-            plan_id,
-            apply_idempotency_key,
-            result_json,
-            actor_kind,
-            actor_id,
+            commit,
             actor_label,
             audit_event_id,
         )

@@ -854,38 +854,49 @@ pub async fn begin_assertion_with_credentials(
     })
 }
 
-/// Finish an assertion ceremony, returning the authenticated user id.
+/// A cryptographically verified passkey assertion ready to commit atomically.
 ///
-/// Steps (W3C §7.2):
+/// Returned by [`verify_assertion`] before consuming the staged WebAuthn
+/// challenge so handlers can run session-pinning and SSO policy checks before
+/// [`commit_assertion_with_session`] atomically consumes the challenge, advances
+/// `sign_count` under `owner_incarnation`, and inserts the browser session.
+#[derive(Debug, Clone)]
+pub struct VerifiedAssertion {
+    challenge: String,
+    credential_row_id: i64,
+    user_id: i64,
+    owner_incarnation: String,
+    asserted_sign_count: i64,
+}
+
+impl VerifiedAssertion {
+    /// Returns the authenticated passkey owner's user id.
+    #[must_use]
+    pub fn user_id(&self) -> i64 {
+        self.user_id
+    }
+}
+
+/// Verifies a passkey assertion without consuming the staged challenge yet.
 ///
-/// 1. Look up the credential by its presented id; an unknown credential is
-///    rejected.
-/// 2. Consume the staged challenge (single-use; expiry + kind enforced).
-/// 3. Verify `clientDataJSON` (`type == webauthn.get`, challenge matches,
-///    origin matches).
-/// 4. Verify `authenticatorData` (`rpIdHash`, `UP`).
-/// 5. Verify the signature over `authenticatorData || SHA-256(clientDataJSON)`
-///    with the stored COSE public key.
-/// 6. **Enforce signature-counter monotonicity**: if the stored counter is
-///    non-zero and the asserted counter is `<=` it, reject as a *cloned
-///    authenticator*. A pair of zeros is allowed (some authenticators never
-///    increment).
-/// 7. Advance the stored counter and stamp `last_used_at`.
-///
-/// Returns the credential's owning user id; the caller mints the session.
+/// Loads the active credential for a live user matching `owner_incarnation`,
+/// peeks the unexpired assertion challenge, verifies `clientDataJSON`,
+/// `authenticatorData`, the COSE signature, and signature-counter monotonicity.
 ///
 /// # Errors
 ///
-/// Returns an error when the credential is unknown, the challenge is
-/// unknown/expired/replayed, any `clientDataJSON`/`authenticatorData` check
-/// fails, the signature is invalid, or the counter regressed (clone detection).
-pub async fn finish_assertion(
+/// Returns an error when the credential is unknown/removed/mismatched
+/// incarnation, the challenge is unknown/expired/replayed, any
+/// `clientDataJSON`/`authenticatorData` check fails, the signature is invalid,
+/// or the counter regressed (clone detection).
+pub async fn verify_assertion(
     db: &Database,
     rp_id: &str,
     expected_origin: &str,
     response: &AssertionResponse,
-) -> Result<i64> {
-    // 1. Resolve the credential for a live (non-deleted) user.
+) -> Result<VerifiedAssertion> {
+    // 1. Resolve the active credential for a live user matching its recorded
+    //    `owner_incarnation` (`IAM-36`).
     let credential = db
         .webauthn_credential_by_id(&response.credential_id)
         .await?
@@ -923,24 +934,99 @@ pub async fn finish_assertion(
         );
     }
 
-    // 7. Atomically consume the challenge, advance sign_count via CAS, check
-    //    user liveness, and stamp last_used_at in ONE checked batch.
+    Ok(VerifiedAssertion {
+        challenge: staged.challenge,
+        credential_row_id: credential.id,
+        user_id: credential.user_id,
+        owner_incarnation: credential.owner_incarnation,
+        asserted_sign_count: asserted,
+    })
+}
+
+/// Atomically commits a [`VerifiedAssertion`] and mints a
+/// `SessionAuthentication::Passkey` browser session in one checked SQL batch.
+///
+/// # Errors
+///
+/// Returns an error if the challenge was replayed or expired, the passkey was
+/// removed, the user was deleted or changed incarnation, the signature counter
+/// regressed/raced, or on database failure.
+pub async fn commit_assertion_with_session(
+    db: &Database,
+    verified: &VerifiedAssertion,
+    ttl_secs: i64,
+    auth_level: i64,
+) -> Result<String> {
+    db.complete_webauthn_assertion_and_create_session(
+        &verified.challenge,
+        KIND_ASSERTION,
+        verified.credential_row_id,
+        verified.user_id,
+        &verified.owner_incarnation,
+        verified.asserted_sign_count,
+        ttl_secs,
+        auth_level,
+    )
+    .await?
+    .ok_or_else(|| {
+        anyhow!(
+            "assertion challenge was replayed/expired, user was deleted or changed incarnation, or signature counter regressed/raced"
+        )
+    })
+}
+
+/// Finish an assertion ceremony, returning the authenticated user id.
+///
+/// Steps (W3C §7.2):
+///
+/// 1. Look up the credential by its presented id; an unknown credential is
+///    rejected.
+/// 2. Consume the staged challenge (single-use; expiry + kind enforced).
+/// 3. Verify `clientDataJSON` (`type == webauthn.get`, challenge matches,
+///    origin matches).
+/// 4. Verify `authenticatorData` (`rpIdHash`, `UP`).
+/// 5. Verify the signature over `authenticatorData || SHA-256(clientDataJSON)`
+///    with the stored COSE public key.
+/// 6. **Enforce signature-counter monotonicity**: if the stored counter is
+///    non-zero and the asserted counter is `<=` it, reject as a *cloned
+///    authenticator*. A pair of zeros is allowed (some authenticators never
+///    increment).
+/// 7. Advance the stored counter and stamp `last_used_at`.
+///
+/// Returns the credential's owning user id; the caller mints the session.
+///
+/// # Errors
+///
+/// Returns an error when the credential is unknown, the challenge is
+/// unknown/expired/replayed, any `clientDataJSON`/`authenticatorData` check
+/// fails, the signature is invalid, or the counter regressed (clone detection).
+pub async fn finish_assertion(
+    db: &Database,
+    rp_id: &str,
+    expected_origin: &str,
+    response: &AssertionResponse,
+) -> Result<i64> {
+    let verified = verify_assertion(db, rp_id, expected_origin, response).await?;
+
+    // Atomically consume the challenge, advance sign_count via CAS, check
+    // user liveness + owner_incarnation, and stamp last_used_at in ONE batch.
     if !db
         .complete_webauthn_assertion(
-            &staged.challenge,
+            &verified.challenge,
             KIND_ASSERTION,
-            credential.id,
-            credential.user_id,
-            asserted,
+            verified.credential_row_id,
+            verified.user_id,
+            &verified.owner_incarnation,
+            verified.asserted_sign_count,
         )
         .await?
     {
         bail!(
-            "assertion challenge was replayed/expired, user was deleted, or signature counter regressed/raced"
+            "assertion challenge was replayed/expired, user was deleted or changed incarnation, or signature counter regressed/raced"
         );
     }
 
-    Ok(credential.user_id)
+    Ok(verified.user_id)
 }
 
 /// `serde` shim that accepts a CBOR byte string as `Vec<u8>`.

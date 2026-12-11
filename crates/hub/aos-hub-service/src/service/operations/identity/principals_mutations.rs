@@ -30,14 +30,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, IdentityProviderSetPlanInput) = self
             .load_control_plan(auth, &req.plan_id, KIND, Some(&req.confirmation_hash))
             .await?;
@@ -60,26 +52,43 @@ impl RpcService {
         };
         let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
         let event_id = control_audit_event_id("idp:set", &plan.plan_id);
-        self.db
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+        )?;
+        if let Err(error) = self
+            .db
             .apply_identity_provider_set_plan(
                 &config,
                 input.baseline_resource_version,
                 input.baseline_incarnation_id.as_deref(),
                 scope.as_str(),
-                &plan.plan_id,
-                &req.idempotency_key,
-                &result_json,
-                &claims.owner_kind,
-                Some(claims.owner_id),
+                &commit,
                 &claims.sub,
                 &event_id,
             )
             .await
-            .map_err(|error| {
-                RpcError::FailedPrecondition(format!(
-                    "identity provider changed after planning: {error:#}"
-                ))
-            })?;
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "identity provider changed after planning: {error:#}"
+            )));
+        }
         Ok(response)
     }
 
@@ -109,14 +118,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, IdentityProviderRemovePlanInput) = self
             .load_control_plan(auth, &req.plan_id, KIND, Some(&req.confirmation_hash))
             .await?;
@@ -135,26 +136,43 @@ impl RpcService {
         let response = pb::DeleteTopologyResourceResponse { deleted: true };
         let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
         let event_id = control_audit_event_id("idp:remove", &plan.plan_id);
-        self.db
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+        )?;
+        if let Err(error) = self
+            .db
             .apply_identity_provider_remove_plan(
                 org.id,
                 input.baseline_resource_version,
                 input.baseline_incarnation_id.as_deref(),
                 scope.as_str(),
-                &plan.plan_id,
-                &req.idempotency_key,
-                &result_json,
-                &claims.owner_kind,
-                Some(claims.owner_id),
+                &commit,
                 &claims.sub,
                 &event_id,
             )
             .await
-            .map_err(|error| {
-                RpcError::FailedPrecondition(format!(
-                    "identity provider changed after planning: {error:#}"
-                ))
-            })?;
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "identity provider changed after planning: {error:#}"
+            )));
+        }
         Ok(response)
     }
 }

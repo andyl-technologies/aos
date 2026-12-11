@@ -75,11 +75,7 @@ impl Database {
         baseline_resource_version: Option<i64>,
         baseline_incarnation_id: Option<&str>,
         scope: &str,
-        plan_id: &str,
-        apply_idempotency_key: &str,
-        result_json: &str,
-        actor_kind: &str,
-        actor_id: Option<i64>,
+        commit: &AtomicPlanCommit<'_>,
         actor_label: &str,
         audit_event_id: &str,
     ) -> Result<()> {
@@ -88,10 +84,9 @@ impl Database {
             .incarnation_id
             .as_deref()
             .context("reviewed identity-provider mutation has no incarnation")?;
-        validate_key_bytes(apply_idempotency_key, "apply idempotency key", 128)?;
         validate_key_bytes(audit_event_id, "audit event id", 64)?;
-        validate_json_value(result_json, "apply result")?;
-        let now = unix_now();
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        let now = commit.applied_at;
         let mutation = match baseline_resource_version {
             Some(version) => Statement::new(
                 "UPDATE org_idp_configs SET
@@ -119,7 +114,7 @@ impl Database {
                     config.enforce_sso,
                     config.default_role,
                     incarnation_id,
-                    plan_id,
+                    commit.plan_id,
                     now,
                     version,
                     baseline_incarnation_id
@@ -150,13 +145,14 @@ impl Database {
                     config.default_role,
                     now,
                     incarnation_id,
-                    plan_id
+                    commit.plan_id
                 ],
             )
             .expecting(1),
         };
         self.backend
             .checked_batch(&[
+                plan_commit,
                 mutation,
                 Statement::new(
                     "INSERT INTO audit_log
@@ -165,20 +161,13 @@ impl Database {
                      VALUES (?1, ?2, ?3, ?4, ?5, 'idp.set', ?6, NULL, ?7)",
                     vals![
                         audit_event_id,
-                        plan_id,
-                        actor_kind,
-                        actor_id,
+                        commit.plan_id,
+                        commit.actor_kind,
+                        commit.actor_id,
                         sanitize_log_text(actor_label),
                         sanitize_log_text(scope),
                         now
                     ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE topology_plans SET applied_at = ?4, apply_result_json = ?3
-                       WHERE plan_id = ?1 AND apply_idempotency_key = ?2
-                         AND applied_at IS NULL",
-                    vals![plan_id, apply_idempotency_key, result_json, now],
                 )
                 .expecting(1),
             ])
@@ -197,20 +186,16 @@ impl Database {
         expected_resource_version: i64,
         expected_incarnation_id: Option<&str>,
         scope: &str,
-        plan_id: &str,
-        apply_idempotency_key: &str,
-        result_json: &str,
-        actor_kind: &str,
-        actor_id: Option<i64>,
+        commit: &AtomicPlanCommit<'_>,
         actor_label: &str,
         audit_event_id: &str,
     ) -> Result<()> {
-        validate_key_bytes(apply_idempotency_key, "apply idempotency key", 128)?;
         validate_key_bytes(audit_event_id, "audit event id", 64)?;
-        validate_json_value(result_json, "apply result")?;
-        let now = unix_now();
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        let now = commit.applied_at;
         self.backend
             .checked_batch(&[
+                plan_commit,
                 Statement::new(
                     "DELETE FROM org_idp_configs
                       WHERE org_id = ?1 AND resource_version = ?2
@@ -226,19 +211,13 @@ impl Database {
                  VALUES (?1, ?2, ?3, ?4, ?5, 'idp.remove', ?6, NULL, ?7)",
                     vals![
                         audit_event_id,
-                        plan_id,
-                        actor_kind,
-                        actor_id,
+                        commit.plan_id,
+                        commit.actor_kind,
+                        commit.actor_id,
                         sanitize_log_text(actor_label),
                         sanitize_log_text(scope),
                         now
                     ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE topology_plans SET applied_at = ?4, apply_result_json = ?3
-                   WHERE plan_id = ?1 AND apply_idempotency_key = ?2 AND applied_at IS NULL",
-                    vals![plan_id, apply_idempotency_key, result_json, now],
                 )
                 .expecting(1),
             ])
@@ -296,11 +275,12 @@ impl Database {
         // to this verifier, so an ambiguous legacy row never crosses verifier
         // namespaces.
         if self.issuer_has_single_verifier(issuer, verifier_id).await?
-            && let Some(user_id) = self.legacy_identity_user(issuer, subject).await? {
-                self.insert_oidc_identity(verifier_id, issuer, subject, user_id, email, now)
-                    .await?;
-                return Ok(Some(IdentityLink::Existing(user_id)));
-            }
+            && let Some(user_id) = self.legacy_identity_user(issuer, subject).await?
+        {
+            self.insert_oidc_identity(verifier_id, issuer, subject, user_id, email, now)
+                .await?;
+            return Ok(Some(IdentityLink::Existing(user_id)));
+        }
         // 2. Auto-link a verified email on a captured domain to an existing user.
         let captured_email = if email_verified {
             match email {
@@ -321,11 +301,12 @@ impl Database {
             None
         };
         if let Some(address) = captured_email
-            && let Some(user_id) = self.user_by_email(address).await? {
-                self.insert_oidc_identity(verifier_id, issuer, subject, user_id, email, now)
-                    .await?;
-                return Ok(Some(IdentityLink::Linked(user_id)));
-            }
+            && let Some(user_id) = self.user_by_email(address).await?
+        {
+            self.insert_oidc_identity(verifier_id, issuer, subject, user_id, email, now)
+                .await?;
+            return Ok(Some(IdentityLink::Linked(user_id)));
+        }
         // 3. JIT-provision a brand-new user + identity.
         if !allow_jit {
             return Ok(None);
@@ -362,7 +343,11 @@ impl Database {
             .transpose()
     }
 
-    async fn legacy_identity_user(&self, issuer: &str, subject: &str) -> Result<Option<i64>> {
+    pub(in crate::db) async fn legacy_identity_user(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<i64>> {
         self.backend
             .query_opt(
                 "SELECT user_id FROM user_identities WHERE issuer = ?1 AND subject = ?2",

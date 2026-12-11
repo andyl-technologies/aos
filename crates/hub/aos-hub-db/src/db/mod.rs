@@ -561,6 +561,9 @@ pub fn portable_relational_id(incarnation: uuid::Uuid) -> i64 {
 /// Version 28 appends retained inline Visibility pointer originals.
 /// Version 29 appends normalized package assessment inventories, scans, heads,
 /// alerts, schedules, and dispositions.
+/// Version 30 appends passkey `owner_incarnation` and soft-delete counter
+/// retention columns on `webauthn_credentials`, plus terminal `expired_at` on
+/// `topology_plans`.
 pub const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
     include_str!("002-r2-gc-incarnation.sql"),
@@ -591,6 +594,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("migration-0019-oci-deletion-evidence-fields.sql"),
     include_str!("migration-0020-direct-inline-objects.sql"),
     include_str!("migration-0020-package-assessment.sql"),
+    include_str!("migration-0021-iam-passkey-incarnation.sql"),
 ];
 
 /// Immutable lineage prefix shared across all canonical serving schema versions.
@@ -609,7 +613,7 @@ pub const MIN_SERVING_SCHEMA_VERSION: usize = 1;
 ///
 /// Historical development ledgers are incompatible even when their integer
 /// version happens to match a production migration.
-pub const SCHEMA_IDENTITY: &str = "aos-hub/canonical-serving/29";
+pub const SCHEMA_IDENTITY: &str = "aos-hub/canonical-serving/30";
 
 /// Returns every migration's individual SQL statements, in order.
 ///
@@ -1088,7 +1092,7 @@ const POPULATION_COLUMNS: &str = "id, cache_id, registry_id, trigger_kind, requi
 const PLAN_COLUMNS: &str = "plan_id, plan_kind, actor_kind, actor_id, actor_label,
     scope, input_versions_json, effects_json, warnings_json, confirmation_hash,
     request_idempotency_key, request_digest, apply_idempotency_key, apply_result_json,
-    created_at, expires_at, applied_at, actor_incarnation";
+    created_at, expires_at, applied_at, actor_incarnation, expired_at";
 const OPERATION_COLUMNS: &str = "operation_id, operation_kind, authorization_scope_key,
     control_permission, primary_target_kind, primary_target_stable_id,
     primary_target_generation_key, primary_target_configuration_digest,
@@ -1258,6 +1262,7 @@ fn row_to_topology_plan(row: &Row) -> Result<TopologyPlanRecord> {
         expires_at: row.get(15)?,
         applied_at: row.get(16)?,
         actor_incarnation: row.get(17)?,
+        expired_at: row.get(18)?,
     })
 }
 
@@ -1375,6 +1380,7 @@ fn row_to_webauthn_credential(row: &Row) -> Result<WebauthnCredentialRecord> {
         label: row.get(6)?,
         created_at: row.get(7)?,
         last_used_at: row.get(8)?,
+        owner_incarnation: row.get(9)?,
     })
 }
 
@@ -1445,7 +1451,7 @@ fn row_to_binding_read_summary(row: &Row) -> Result<BindingReadSummary> {
 /// `"{org}/{project_path}/{name}"`, collapsing to `"{org}/{name}"` when
 /// `project_path` is empty. The `project_path` is normalized of leading
 /// and trailing slashes so `"infra/"` and `"/infra"` build identically.
-fn canonical_slug(org_slug: &str, project_path: &str, name: &str) -> String {
+pub fn canonical_slug(org_slug: &str, project_path: &str, name: &str) -> String {
     let project_path = project_path.trim_matches('/');
     if project_path.is_empty() {
         format!("{org_slug}/{name}")
@@ -2181,7 +2187,8 @@ pub fn snapshot_schema_identity(generation: usize) -> Result<&'static str> {
         25 => Ok("aos-hub/canonical-serving/25"),
         27 => Ok("aos-hub/canonical-serving/27"),
         28 => Ok("aos-hub/canonical-serving/28"),
-        29 => Ok(SCHEMA_IDENTITY),
+        29 => Ok("aos-hub/canonical-serving/29"),
+        30 => Ok(SCHEMA_IDENTITY),
         _ => anyhow::bail!("unsupported snapshot schema generation"),
     }
 }
