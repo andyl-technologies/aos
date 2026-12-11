@@ -895,14 +895,23 @@ def tombstoneSubsumesTombstone (pol : RetentionPolicy) (t v : Variant) : Bool :=
     (decide (v.attestedAt < t.attestedAt) ||
       ((v.attestedAt == t.attestedAt) && decide (t.variantId.bytes < v.variantId.bytes)))
 
+/-- Strict variant dominance tie-breaker matching `Provenance.variantBetter t v`:
+strictly newer `attestedAt`, or equal `attestedAt` with lexicographically smaller
+`variantId.bytes`. -/
+def tombstoneBeats (t v : Variant) : Bool :=
+  decide (v.attestedAt < t.attestedAt) ||
+    ((v.attestedAt == t.attestedAt) && decide (t.variantId.bytes < v.variantId.bytes))
+
 /-- Whether a `.tombstone` variant `t` must remain protected while `live` still
 contains a surviving `.live` variant `v` for `(t.ns, t.key)`:
 1. **Priority gate (`pol.evictionPriority v ≤ pol.evictionPriority t`):** an
    untrusted/lower-priority writer (`evictionPriority t < evictionPriority v`)
    can NEVER permanently pin tombstones against higher-priority trusted keys.
 2. **Same-priority anti-resurrection (`pol.evictionPriority v = pol.evictionPriority t`):**
-   guards `t` while any older or equal-timestamp `.live` variant `v`
-   (`v.attestedAt ≤ t.attestedAt`) survives for `(ns, key)`.
+   guards `t` while any beaten `.live` variant `v` (`tombstoneBeats t v`, matching
+   `Provenance.variantBetter t v`) survives for `(ns, key)`, so a losing
+   same-timestamp tombstone (`v.variantId.bytes < t.variantId.bytes`) is not
+   unnecessarily pinned.
 3. **Cross-tier fallback anti-resurrection (`pol.evictionPriority v < pol.evictionPriority t`):**
    guards higher-priority tombstone `t` while ANY lower-priority `.live` variant
    `v` survives for `(ns, key)` (even if `v.attestedAt > t.attestedAt`), so
@@ -914,7 +923,7 @@ def tombstoneGuardsLive (pol : RetentionPolicy) (live : List Variant) (t : Varia
       (v.kind == .live) && (v.ns == t.ns) && (v.key == t.key) &&
         (decide (pol.evictionPriority v < pol.evictionPriority t) ||
           ((pol.evictionPriority v == pol.evictionPriority t) &&
-            decide (v.attestedAt ≤ t.attestedAt)))
+            tombstoneBeats t v))
 
 /-- Effective compaction retention policy augmenting `pol.protectedByLive` with
 `tombstoneGuardsLive pol` so no `.tombstone` is ever evicted while a same-priority
@@ -1131,9 +1140,10 @@ theorem retention_preserves_protected (pol : RetentionPolicy) (recalls : RecallS
 
 /-- **Same-Priority Tombstone Anti-Resurrection (`retention_tombstone_outlives_older_live`):**
 Under any monotone protection policy, a non-recalled, non-subsumed `.tombstone`
-`t ∈ variants` is NEVER evicted while ANY older (or same-timestamp) `.live`
-variant `v` of same-or-lower priority (`pol.evictionPriority v ≤ pol.evictionPriority t`)
-for `(t.ns, t.key)` still survives in `plan.survivingVariants`! -/
+`t ∈ variants` is NEVER evicted while ANY beaten `.live` variant `v`
+(`tombstoneBeats t v = true`, matching `Provenance.variantBetter t v`) of
+same-or-lower priority (`pol.evictionPriority v ≤ pol.evictionPriority t`) for
+`(t.ns, t.key)` still survives in `plan.survivingVariants`! -/
 theorem retention_tombstone_outlives_older_live (pol : RetentionPolicy) (recalls : RecallSet)
     (touches : List AccessTouch) (now : Nat) (variants : List Variant)
     (hMono : ProtectedMonotone pol)
@@ -1143,7 +1153,7 @@ theorem retention_tombstone_outlives_older_live (pol : RetentionPolicy) (recalls
     (hvSurv : v ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants)
     (hvKind : v.kind = .live) (hSameNs : v.ns = t.ns) (hSameKey : v.key = t.key)
     (hPrio : pol.evictionPriority v ≤ pol.evictionPriority t)
-    (hOlder : v.attestedAt ≤ t.attestedAt) :
+    (hBetter : tombstoneBeats t v = true) :
     t ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants := by
   unfold planCompactionRetention at hvSurv ⊢
   dsimp only at hvSurv ⊢
@@ -1171,7 +1181,7 @@ theorem retention_tombstone_outlives_older_live (pol : RetentionPolicy) (recalls
     by_cases hLt : pol.evictionPriority v < pol.evictionPriority t
     · simp [hvKind, hSameNs, hSameKey, hLt]
     · have hEq : pol.evictionPriority v = pol.evictionPriority t := by omega
-      simp [hvKind, hSameNs, hSameKey, hEq, hOlder]
+      simp [hvKind, hSameNs, hSameKey, hEq, hBetter]
   have hEffProt : effPol.protectedByLive surv t = true := by
     show pol.protectedByLive surv t || tombstoneGuardsLive pol surv t = true
     rw [hGuard]

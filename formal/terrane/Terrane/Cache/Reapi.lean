@@ -2366,6 +2366,7 @@ def reapiRetentionPolicy (cas : Store) (direct : Bytes → Option ActionOutputs)
     if ns == reapiAcNamespace then 0
     else if ns == reapiCasNamespace then 1
     else 2
+  evictionPriority := fun v => if isTrustedVariant v then 1 else 0
 
 /-- `reapiRetentionPolicy`'s protection predicate is monotone in the live set. -/
 theorem reapiRetentionPolicy_monotone (cas : Store) (direct : Bytes → Option ActionOutputs)
@@ -2622,5 +2623,69 @@ theorem untrusted_corrupt_entry_cannot_freeze_reapi_gc
           (fun x hx => hSub x (Multimap.Retention.sweepNamespace_subset effPol tMap now live ns hx)) hvS
   exact hDrop orderedNss afterTomb hNsIn
     (fun x hx => (List.mem_filter.mp (List.mem_filter.mp hx).1).1) hvSurv
+
+/-- **REAPI Untrusted-Tombstone Non-Pinning & Cross-Tier Anti-Resurrection
+(`reapi_untrusted_tombstone_cannot_pin_trusted`):**
+Because `reapiRetentionPolicy` assigns `evictionPriority = 1` to trusted
+variants and `0` to untrusted variants:
+1. An untrusted tombstone `t` (`isTrustedVariant t = false`) in `reapi-ac` or
+   `reapi-cas` can NEVER pin a key whose live variants are trusted
+   (`isTrustedVariant v = true`), and is evicted once its idle TTL expires.
+2. A non-recalled, non-subsumed trusted tombstone `t` (`isTrustedVariant t = true`)
+   ALWAYS outlives any surviving untrusted live variant `v` for `(t.ns, t.key)`,
+   even when `v.attestedAt > t.attestedAt`! -/
+theorem reapi_untrusted_tombstone_cannot_pin_trusted
+    (cas : Store) (direct : Bytes → Option ActionOutputs)
+    (parseDir : Bytes → Option (List BlobDigest × List BlobDigest)) (depth : Nat)
+    (resultBytesOf : Variant → Option Bytes)
+    (blobDigestOf : Variant → Option BlobDigest)
+    (acRetention casRetention : Multimap.Retention.NsRetention)
+    (sizeOf : Variant → Nat) (isTrustedVariant : Variant → Bool)
+    (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
+    (now : Nat) (variants : List Variant) :
+    (∀ t, t.kind = .tombstone → isTrustedVariant t = false →
+      (∀ v ∈ variants, v.kind = .live → v.ns = t.ns → v.key = t.key → isTrustedVariant v = true) →
+      ∀ ttl, ((reapiRetentionPolicy cas direct parseDir depth resultBytesOf blobDigestOf
+          acRetention casRetention sizeOf isTrustedVariant).byNs t.ns).ttl = some ttl →
+        Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches touches) t + ttl ≤ now →
+        t ∉ (Multimap.Retention.planCompactionRetention
+          (reapiRetentionPolicy cas direct parseDir depth resultBytesOf blobDigestOf
+            acRetention casRetention sizeOf isTrustedVariant)
+          recalls touches now variants).survivingVariants) ∧
+    (∀ t v, t ∈ variants → isRecalled recalls t = false → t.kind = .tombstone →
+      isTrustedVariant t = true →
+      (∀ u ∈ variants, isRecalled recalls u = false →
+        Multimap.Retention.tombstoneSubsumesTombstone
+          (reapiRetentionPolicy cas direct parseDir depth resultBytesOf blobDigestOf
+            acRetention casRetention sizeOf isTrustedVariant) u t = false) →
+      v ∈ (Multimap.Retention.planCompactionRetention
+        (reapiRetentionPolicy cas direct parseDir depth resultBytesOf blobDigestOf
+          acRetention casRetention sizeOf isTrustedVariant)
+        recalls touches now variants).survivingVariants →
+      v.kind = .live → v.ns = t.ns → v.key = t.key → isTrustedVariant v = false →
+      t ∈ (Multimap.Retention.planCompactionRetention
+        (reapiRetentionPolicy cas direct parseDir depth resultBytesOf blobDigestOf
+          acRetention casRetention sizeOf isTrustedVariant)
+        recalls touches now variants).survivingVariants) := by
+  let pol := reapiRetentionPolicy cas direct parseDir depth resultBytesOf blobDigestOf
+    acRetention casRetention sizeOf isTrustedVariant
+  refine ⟨?_, ?_⟩
+  · intro t htKind htUntrust hAllTrust ttl hTtl hExp
+    have hUnprot : ∀ live, pol.protectedByLive live t = false := fun live => by
+      simp [pol, reapiRetentionPolicy, reapiProtectedByLive, htKind]
+    have hHigher : ∀ v ∈ variants, v.kind = .live → v.ns = t.ns → v.key = t.key →
+        pol.evictionPriority t < pol.evictionPriority v := by
+      intro v hv hL hN hK
+      have hTv := hAllTrust v hv hL hN hK
+      simp [pol, reapiRetentionPolicy, htUntrust, hTv]
+    exact (Multimap.Retention.untrusted_tombstone_cannot_pin_trusted_key pol recalls touches now
+      variants htKind hUnprot hHigher).2 ttl hTtl hExp
+  · intro t v htMem htNotRec htKind htTrust hNotSub hvSurv hvKind hNs hKey hvUntrust
+    have hLower : pol.evictionPriority v < pol.evictionPriority t := by
+      simp [pol, reapiRetentionPolicy, htTrust, hvUntrust]
+    exact Multimap.Retention.trusted_tombstone_blocks_cross_tier_resurrection pol recalls touches
+      now variants (reapiRetentionPolicy_monotone cas direct parseDir depth resultBytesOf
+        blobDigestOf acRetention casRetention sizeOf isTrustedVariant)
+      htMem htNotRec htKind hNotSub hvSurv hvKind hNs hKey hLower
 
 end Terrane.Cache.Reapi
