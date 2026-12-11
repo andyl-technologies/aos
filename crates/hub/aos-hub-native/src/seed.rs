@@ -200,8 +200,10 @@ pub async fn seed_dev_with_snapshots(
     let hash = crate::auth::password::hash_password(DEMO_PASSWORD)?;
     db.set_user_password(user_id, &hash).await?;
 
-    // Org + org-root project, with the demo user as Owner.
-    let org_id = db.create_org(DEMO_ORG, "Demo Org").await?;
+    // Org + founder owner membership in one atomic transaction, then org-root project.
+    let org_id = db
+        .create_org_with_owner(DEMO_ORG, "Demo Org", user_id)
+        .await?;
     db.create_project(org_id, "", "Demo Org root").await?;
     let principal = Principal::user(user_id);
     let org_scope = db
@@ -209,13 +211,6 @@ pub async fn seed_dev_with_snapshots(
         .await?
         .context("seed organization disappeared")?
         .stable_id;
-    db.grant_membership(
-        principal.kind.as_str(),
-        principal.id,
-        Scope::parse(&org_scope).as_str(),
-        Role::Owner.as_str(),
-    )
-    .await?;
 
     // Development storage uses the deployment-owned default local binding.
     // Seeding must not redefine that binding to point at a seed-only root;

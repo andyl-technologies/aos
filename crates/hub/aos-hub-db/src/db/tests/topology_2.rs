@@ -1065,6 +1065,84 @@ async fn topology_plan_apply_fences_in_flight_reentry_and_mismatched_completion_
 }
 
 #[tokio::test]
+async fn expired_topology_plan_refused_in_sql_begin_and_complete() {
+    let db = Database::open_in_memory().await.unwrap();
+    let now = unix_now();
+
+    // 1. An already-expired plan cannot be reserved via `begin_topology_plan_apply`.
+    db.create_topology_plan(&NewTopologyPlan {
+        plan_id: "plan-expired-begin".to_string(),
+        plan_kind: "update_registry".to_string(),
+        actor_kind: "system".to_string(),
+        actor_id: None,
+        actor_label: "tester".to_string(),
+        actor_incarnation: None,
+        scope: "instance".to_string(),
+        input_versions_json: "{}".to_string(),
+        effects_json: "[]".to_string(),
+        warnings_json: "[]".to_string(),
+        confirmation_hash: None,
+        request_idempotency_key: None,
+        expires_at: now + 60,
+    })
+    .await
+    .unwrap();
+    db.backend
+        .execute(
+            "UPDATE topology_plans SET created_at = ?1, expires_at = ?2 WHERE plan_id = 'plan-expired-begin'",
+            &vals![now - 10, now - 1],
+        )
+        .await
+        .unwrap();
+    let begin_err = db
+        .begin_topology_plan_apply("plan-expired-begin", "key-exp-1")
+        .await
+        .expect_err("begin_topology_plan_apply must reject expired plans in SQL");
+    assert!(format!("{begin_err:#}").contains("expired"));
+
+    // 2. A reserved plan cannot be completed at or after its `expires_at` deadline.
+    let deadline = now + 60;
+    db.create_topology_plan(&NewTopologyPlan {
+        plan_id: "plan-expired-complete".to_string(),
+        plan_kind: "update_registry".to_string(),
+        actor_kind: "system".to_string(),
+        actor_id: None,
+        actor_label: "tester".to_string(),
+        actor_incarnation: None,
+        scope: "instance".to_string(),
+        input_versions_json: "{}".to_string(),
+        effects_json: "[]".to_string(),
+        warnings_json: "[]".to_string(),
+        confirmation_hash: None,
+        request_idempotency_key: None,
+        expires_at: deadline,
+    })
+    .await
+    .unwrap();
+    db.begin_topology_plan_apply("plan-expired-complete", "key-exp-2")
+        .await
+        .unwrap();
+    let complete_err = db
+        .complete_topology_plan_apply(
+            "plan-expired-complete",
+            "key-exp-2",
+            "{\"ok\":true}",
+            deadline,
+        )
+        .await
+        .expect_err("complete_topology_plan_apply must reject plans at or after expiry in SQL");
+    assert!(format!("{complete_err:#}").contains("expired"));
+    assert!(
+        db.topology_plan("plan-expired-complete")
+            .await
+            .unwrap()
+            .unwrap()
+            .applied_at
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn create_surface_placement_serializes_overlapping_prefixes_on_binding() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("placement-overlap.sqlite");

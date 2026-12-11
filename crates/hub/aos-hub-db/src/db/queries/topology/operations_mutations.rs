@@ -219,14 +219,16 @@ impl Database {
 
     /// Atomically consumes a plan and records its replayable response.
     ///
-    /// Repeating the same key and response is successful. Reusing the plan
-    /// with another key or result is rejected, so an apply retry can never
-    /// silently become a different mutation.
+    /// Enforces `expires_at > applied_at` directly in SQL (`CTL-4`) so an
+    /// expired plan can never commit even if the service-layer check was
+    /// stale. Repeating the same key and response after completion remains
+    /// idempotent. Reusing the plan with another key or result is rejected, so
+    /// an apply retry can never silently become a different mutation.
     ///
     /// # Errors
     ///
-    /// Returns an error for an empty key, malformed response JSON, a conflicting
-    /// replay, an unknown plan, or database failure.
+    /// Returns an error for an empty key, malformed response JSON, an expired
+    /// plan, a conflicting replay, an unknown plan, or database failure.
     pub async fn complete_topology_plan_apply(
         &self,
         plan_id: &str,
@@ -241,7 +243,8 @@ impl Database {
             .execute(
                 "UPDATE topology_plans SET applied_at = ?4,
                  apply_idempotency_key = ?2, apply_result_json = ?3
-                 WHERE plan_id = ?1 AND apply_idempotency_key = ?2 AND applied_at IS NULL",
+                 WHERE plan_id = ?1 AND apply_idempotency_key = ?2
+                   AND applied_at IS NULL AND expires_at > ?4",
                 &vals![plan_id, idempotency_key, result_json, applied_at],
             )
             .await?;
@@ -258,36 +261,44 @@ impl Database {
         {
             return Ok(());
         }
+        if current.applied_at.is_none() && current.expires_at <= applied_at {
+            bail!("topology plan has expired");
+        }
         bail!(
             "topology plan is unreserved, reserved by another key, or already applied with a different result"
         )
     }
 
-    /// Durably reserves one plan for an idempotent apply attempt.
+    /// Durably reserves one unexpired plan for an idempotent apply attempt.
     ///
-    /// The reservation is written before the domain mutation and is strictly
-    /// non-reentrant: a second concurrent attempt with the same
+    /// Enforces `expires_at > now` directly in SQL (`CTL-4`) so an expired
+    /// plan can never be reserved even if the service-layer check raced with
+    /// expiry. The reservation is written before the domain mutation and is
+    /// strictly non-reentrant: a second concurrent attempt with the same
     /// `idempotency_key` while the first is in flight is rejected rather than
     /// allowed to double-mutate. Callers may inspect the terminal outcome via
     /// [`Self::topology_plan`] when a retry races with completion.
     ///
     /// # Errors
     ///
-    /// Returns an error for an empty key, unknown/consumed plan, an already
-    /// in-flight reservation, a conflicting reservation, or database failure.
+    /// Returns an error for an empty key, unknown/expired/consumed plan, an
+    /// already in-flight reservation, a conflicting reservation, or database
+    /// failure.
     pub async fn begin_topology_plan_apply(
         &self,
         plan_id: &str,
         idempotency_key: &str,
     ) -> Result<()> {
         validate_key_bytes(idempotency_key, "apply idempotency key", 128)?;
+        let now = unix_now();
         let changed = self
             .backend
             .execute(
                 "UPDATE topology_plans SET apply_idempotency_key = ?2
                  WHERE plan_id = ?1 AND applied_at IS NULL
-                   AND apply_idempotency_key IS NULL",
-                &vals![plan_id, idempotency_key],
+                   AND apply_idempotency_key IS NULL
+                   AND expires_at > ?3",
+                &vals![plan_id, idempotency_key, now],
             )
             .await?;
         if changed == 1 {
@@ -297,6 +308,9 @@ impl Database {
             .topology_plan(plan_id)
             .await?
             .context("topology plan does not exist")?;
+        if current.applied_at.is_none() && current.expires_at <= now {
+            bail!("topology plan has expired");
+        }
         if current.applied_at.is_none()
             && current.apply_idempotency_key.as_deref() == Some(idempotency_key)
         {

@@ -105,6 +105,273 @@ impl Database {
         Ok(())
     }
 
+    /// Atomically consumes a staged WebAuthn registration challenge and inserts
+    /// the newly attested passkey credential in one checked batch.
+    ///
+    /// Returns `Ok(true)` when both statements committed, or `Ok(false)` when
+    /// the challenge was already consumed/expired or the user is no longer
+    /// live. Propagates unique-constraint or other database failures.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `sign_count` is negative, the credential id is
+    /// already registered, or on database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_webauthn_registration(
+        &self,
+        challenge: &str,
+        kind: &str,
+        user_id: i64,
+        credential_id: &str,
+        public_key: &str,
+        sign_count: i64,
+        transports: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<bool> {
+        if sign_count < 0 {
+            bail!("webauthn signature counter must be non-negative");
+        }
+        let now = unix_now();
+        let result = self
+            .backend
+            .checked_batch(&[
+                Statement::new(
+                    "DELETE FROM webauthn_challenges
+                      WHERE challenge = ?1 AND kind = ?2 AND user_id = ?3
+                        AND expires_at > ?4",
+                    vals![challenge, kind, user_id, now],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO webauthn_credentials
+                       (user_id, credential_id, public_key, sign_count, transports, label, created_at)
+                     SELECT u.id, ?2, ?3, ?4, ?5, ?6, ?7
+                       FROM users u
+                      WHERE u.id = ?1 AND u.deleted_at IS NULL",
+                    vals![
+                        user_id,
+                        credential_id,
+                        public_key,
+                        sign_count,
+                        transports,
+                        label,
+                        now
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await;
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let duplicate = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM webauthn_credentials WHERE credential_id = ?1",
+                        &vals![credential_id],
+                    )
+                    .await?
+                    .is_some();
+                if duplicate {
+                    return Err(error);
+                }
+                let challenge_live = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM webauthn_challenges
+                          WHERE challenge = ?1 AND kind = ?2 AND user_id = ?3
+                            AND expires_at > ?4",
+                        &vals![challenge, kind, user_id, now],
+                    )
+                    .await?
+                    .is_some();
+                let user_live = self.principal_is_live("user", user_id).await?;
+                if !challenge_live || !user_live {
+                    return Ok(false);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically consumes a staged WebAuthn assertion challenge, verifies
+    /// signature-counter monotonicity (`new_sign_count > stored` or `0 -> 0`)
+    /// and user liveness (`u.deleted_at IS NULL`), and updates both
+    /// `sign_count` and `last_used_at` in one checked batch.
+    ///
+    /// Returns `Ok(true)` when the ceremony committed, or `Ok(false)` when the
+    /// challenge was missing/expired/replayed, the user was deleted, or the
+    /// signature counter regressed/raced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `new_sign_count` is negative or on database failure.
+    pub async fn complete_webauthn_assertion(
+        &self,
+        challenge: &str,
+        kind: &str,
+        credential_row_id: i64,
+        user_id: i64,
+        new_sign_count: i64,
+    ) -> Result<bool> {
+        if new_sign_count < 0 {
+            bail!("webauthn signature counter must be non-negative");
+        }
+        let now = unix_now();
+        let result = self
+            .backend
+            .checked_batch(&[
+                Statement::new(
+                    "DELETE FROM webauthn_challenges
+                      WHERE challenge = ?1 AND kind = ?2 AND expires_at > ?3",
+                    vals![challenge, kind, now],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE webauthn_credentials
+                        SET sign_count = ?2, last_used_at = ?3
+                      WHERE id = ?1 AND user_id = ?4
+                        AND (sign_count < ?2 OR (sign_count = 0 AND ?2 = 0))
+                        AND EXISTS (
+                          SELECT 1 FROM users u
+                           WHERE u.id = ?4 AND u.deleted_at IS NULL
+                        )",
+                    vals![credential_row_id, new_sign_count, now, user_id],
+                )
+                .expecting(1),
+            ])
+            .await;
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let eligible = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM webauthn_challenges ch
+                           JOIN webauthn_credentials c ON c.id = ?3 AND c.user_id = ?4
+                           JOIN users u ON u.id = c.user_id
+                          WHERE ch.challenge = ?1 AND ch.kind = ?2 AND ch.expires_at > ?5
+                            AND u.deleted_at IS NULL
+                            AND (c.sign_count < ?6 OR (c.sign_count = 0 AND ?6 = 0))",
+                        &vals![
+                            challenge,
+                            kind,
+                            credential_row_id,
+                            user_id,
+                            now,
+                            new_sign_count
+                        ],
+                    )
+                    .await?
+                    .is_some();
+                if eligible { Err(error) } else { Ok(false) }
+            }
+        }
+    }
+
+    /// Atomically consumes a live email magic link and creates a
+    /// [`SessionAuthentication::MagicLink`] session for `user_id` in one
+    /// checked batch.
+    ///
+    /// Guarantees that consuming a magic link and creating its session cannot
+    /// split across a crash (`IAM-12`). Also verifies inside the batch that
+    /// `user_id` is live, matches `owner_incarnation`, and owns the link's
+    /// bound email address (primary email or verified mailbox). Returns
+    /// `Ok(Some(session_secret))` on commit, or `Ok(None)` when the link is
+    /// unknown, already consumed, expired, or bound to another account.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn consume_magic_link_and_create_session(
+        &self,
+        magic_secret: &str,
+        user_id: i64,
+        ttl_secs: i64,
+        auth_level: i64,
+    ) -> Result<Option<String>> {
+        if !self.principal_is_live("user", user_id).await? {
+            return Ok(None);
+        }
+        let owner_incarnation = self
+            .ensure_principal_incarnation(aos_hub_model::domain::Principal::user(user_id))
+            .await?;
+        let token_hash = aos_hub_model::auth::token::sha256_hex(magic_secret);
+        let session_secret = aos_hub_model::auth::session::new_session_secret();
+        let session_hash = aos_hub_model::auth::token::sha256_hex(&session_secret);
+        let now = unix_now();
+        let (method, provider) = SessionAuthentication::MagicLink.database_values();
+        let result = self
+            .backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE magic_links SET consumed_at = ?2
+                      WHERE token_hash = ?1 AND consumed_at IS NULL AND expires_at > ?2
+                        AND EXISTS (
+                          SELECT 1 FROM users u
+                           WHERE u.id = ?3 AND u.deleted_at IS NULL
+                             AND u.principal_incarnation = ?4
+                             AND (u.email = magic_links.email
+                               OR EXISTS (
+                                 SELECT 1 FROM user_mailboxes mb
+                                  WHERE mb.user_id = u.id
+                                    AND mb.email = magic_links.email
+                               ))
+                        )",
+                    vals![token_hash, now, user_id, owner_incarnation],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO sessions
+                       (id_hash, user_id, created_at, last_seen_at, expires_at, auth_level,
+                        last_authenticated_at, authentication_method, authentication_provider,
+                        owner_incarnation)
+                     SELECT ?1, u.id, ?3, ?3, ?4, ?5, ?3, ?6, ?7, u.principal_incarnation
+                       FROM users u
+                      WHERE u.id = ?2 AND u.deleted_at IS NULL
+                        AND u.principal_incarnation = ?8",
+                    vals![
+                        session_hash,
+                        user_id,
+                        now,
+                        now + ttl_secs,
+                        auth_level,
+                        method,
+                        provider,
+                        owner_incarnation
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await;
+        match result {
+            Ok(()) => Ok(Some(session_secret)),
+            Err(error) => {
+                let link_usable = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM magic_links
+                          WHERE token_hash = ?1 AND consumed_at IS NULL AND expires_at > ?2
+                            AND EXISTS (
+                              SELECT 1 FROM users u
+                               WHERE u.id = ?3 AND u.deleted_at IS NULL
+                                 AND u.principal_incarnation = ?4
+                                 AND (u.email = magic_links.email
+                                   OR EXISTS (
+                                     SELECT 1 FROM user_mailboxes mb
+                                      WHERE mb.user_id = u.id
+                                        AND mb.email = magic_links.email
+                                   ))
+                            )",
+                        &vals![token_hash, now, user_id, owner_incarnation],
+                    )
+                    .await?
+                    .is_some();
+                if link_usable { Err(error) } else { Ok(None) }
+            }
+        }
+    }
+
     /// Lists storage-credential probes eligible for a controller claim.
     ///
     /// # Errors

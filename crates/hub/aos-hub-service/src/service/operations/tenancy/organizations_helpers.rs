@@ -70,16 +70,21 @@ impl RpcService {
         // exceed MAX_ORGS_PER_OWNER or leave an ownerless organization.
         let owner_user_id = claims_principal(&claims)
             .filter(|principal| principal.kind == PrincipalKind::User)
-            .map(|principal| principal.id);
-        let max_orgs_per_owner = owner_user_id.map(|_| MAX_ORGS_PER_OWNER);
+            .map(|principal| principal.id)
+            .ok_or_else(|| {
+                RpcError::PermissionDenied(
+                    "organizations must be created by a human user so a founder owner is assigned"
+                        .to_string(),
+                )
+            })?;
         let id = match self
             .db
             .create_org_from_plan_for_owner(
                 &req.slug,
                 &req.display_name,
                 plan_id,
-                owner_user_id,
-                max_orgs_per_owner,
+                Some(owner_user_id),
+                Some(MAX_ORGS_PER_OWNER),
             )
             .await
         {
@@ -93,12 +98,11 @@ impl RpcService {
                         "owned-org limit reached ({MAX_ORGS_PER_OWNER} max); contact an instance admin"
                     )));
                 }
-                if let Some(user_id) = owner_user_id
-                    && !self
-                        .db
-                        .principal_is_live("user", user_id)
-                        .await
-                        .map_err(RpcError::internal)?
+                if !self
+                    .db
+                    .principal_is_live("user", owner_user_id)
+                    .await
+                    .map_err(RpcError::internal)?
                 {
                     return Err(RpcError::PermissionDenied(
                         "creating user is no longer live".into(),

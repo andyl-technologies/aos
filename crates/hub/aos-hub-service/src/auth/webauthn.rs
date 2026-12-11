@@ -717,12 +717,13 @@ pub async fn finish_registration(
     response: &RegistrationResponse,
     label: Option<&str>,
 ) -> Result<String> {
-    // 0. Parse clientDataJSON first so we know which challenge to consume.
+    // 0. Parse clientDataJSON first so we know which challenge to validate.
     let client_data = parse_client_data(&response.client_data_json)?;
 
-    // 1. Consume the staged challenge (single-use; expiry + kind enforced).
+    // 1. Peek the staged challenge without consuming it yet so verification
+    //    precedes the single atomic consume-and-insert transaction (`IAM-36`).
     let staged = db
-        .take_webauthn_challenge(&client_data.challenge, KIND_REGISTRATION)
+        .peek_webauthn_challenge(&client_data.challenge, KIND_REGISTRATION)
         .await?
         .ok_or_else(|| anyhow!("unknown, expired, or replayed registration challenge"))?;
     if staged.user_id != Some(user_id) {
@@ -746,7 +747,7 @@ pub async fn finish_registration(
         );
     }
 
-    // 3. Verify clientDataJSON against the freshly-consumed challenge.
+    // 3. Verify clientDataJSON against the staged challenge.
     verify_client_data(
         &client_data,
         TYPE_CREATE,
@@ -761,18 +762,25 @@ pub async fn finish_registration(
         .attested_cred_data
         .ok_or_else(|| anyhow!("registration authenticatorData carries no attested credential"))?;
 
-    // 5. Persist the credential (base64url id, base64 COSE key).
+    // 5. Atomically consume the challenge and persist the credential in one
+    //    checked batch so a crash or replay cannot split the ceremony.
     let credential_id = B64URL.encode(&attested.credential_id);
     let public_key = B64STD.encode(&attested.public_key_cbor);
-    db.add_webauthn_credential(
-        user_id,
-        &credential_id,
-        &public_key,
-        i64::from(auth_data.sign_count),
-        None,
-        label,
-    )
-    .await?;
+    if !db
+        .complete_webauthn_registration(
+            &staged.challenge,
+            KIND_REGISTRATION,
+            user_id,
+            &credential_id,
+            &public_key,
+            i64::from(auth_data.sign_count),
+            None,
+            label,
+        )
+        .await?
+    {
+        bail!("unknown, expired, or replayed registration challenge");
+    }
     Ok(credential_id)
 }
 
@@ -877,16 +885,17 @@ pub async fn finish_assertion(
     expected_origin: &str,
     response: &AssertionResponse,
 ) -> Result<i64> {
-    // 1. Resolve the credential (also yields the user — usernameless).
+    // 1. Resolve the credential for a live (non-deleted) user.
     let credential = db
         .webauthn_credential_by_id(&response.credential_id)
         .await?
         .ok_or_else(|| anyhow!("no passkey registered with that credential id"))?;
 
-    // 2. Parse + consume the staged challenge.
+    // 2. Parse + peek the staged challenge without consuming it yet so all
+    //    verification precedes the atomic commit (`IAM-36`).
     let client_data = parse_client_data(&response.client_data_json)?;
     let staged = db
-        .take_webauthn_challenge(&client_data.challenge, KIND_ASSERTION)
+        .peek_webauthn_challenge(&client_data.challenge, KIND_ASSERTION)
         .await?
         .ok_or_else(|| anyhow!("unknown, expired, or replayed assertion challenge"))?;
 
@@ -914,16 +923,22 @@ pub async fn finish_assertion(
         );
     }
 
-    // 7. Atomically advance the counter via CAS + stamp last_used.
+    // 7. Atomically consume the challenge, advance sign_count via CAS, check
+    //    user liveness, and stamp last_used_at in ONE checked batch.
     if !db
-        .update_credential_sign_count(credential.id, asserted)
+        .complete_webauthn_assertion(
+            &staged.challenge,
+            KIND_ASSERTION,
+            credential.id,
+            credential.user_id,
+            asserted,
+        )
         .await?
     {
         bail!(
-            "signature counter regressed or raced ({asserted} against stored); possible cloned authenticator"
+            "assertion challenge was replayed/expired, user was deleted, or signature counter regressed/raced"
         );
     }
-    db.touch_credential(credential.id).await?;
 
     Ok(credential.user_id)
 }
@@ -1278,6 +1293,68 @@ mod tests {
         // A later assertion at counter 3 is a regression -> cloned authenticator.
         let err = assert_login(&db, &auth, 3, ORIGIN, None, false).await;
         assert!(err.is_err());
+    }
+
+    #[tokio::test]
+    async fn deleted_user_passkey_assertion_is_rejected() {
+        let db = Database::open_in_memory().await.unwrap();
+        let user = db.create_user("deleted-pk@x.com", None).await.unwrap();
+        let auth = SoftAuthenticator::ed25519(b"ed-cred-del");
+        let cred_id = register(&db, user, &auth).await.unwrap();
+
+        assert!(db.delete_user(user).await.unwrap());
+        assert!(
+            db.webauthn_credential_by_id(&cred_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "deleted user credentials must be invisible to lookup"
+        );
+        assert!(
+            assert_login(&db, &auth, 1, ORIGIN, None, false)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn assertion_updates_counter_and_last_used_atomically_and_consumes_challenge() {
+        let db = Database::open_in_memory().await.unwrap();
+        let user = db.create_user("atomic-pk@x.com", None).await.unwrap();
+        let auth = SoftAuthenticator::ed25519(b"ed-cred-atomic");
+        let cred_id = register(&db, user, &auth).await.unwrap();
+
+        let challenge = begin_assertion(&db, RP_ID).await.unwrap().challenge;
+        let auth_data = auth.authenticator_data(RP_ID, 4, false);
+        let cdj = client_data_json(TYPE_GET, &challenge, ORIGIN);
+        let message = signed_message(&auth_data, &cdj);
+        let signature = auth.sign(&message);
+        let response = AssertionResponse {
+            credential_id: cred_id.clone(),
+            client_data_json: cdj,
+            authenticator_data: auth_data,
+            signature,
+        };
+
+        let got = finish_assertion(&db, RP_ID, ORIGIN, &response)
+            .await
+            .unwrap();
+        assert_eq!(got, user);
+
+        let stored = db
+            .webauthn_credential_by_id(&cred_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.sign_count, 4);
+        assert!(stored.last_used_at.is_some());
+
+        // Replaying the exact assertion fails because the challenge was consumed atomically.
+        assert!(
+            finish_assertion(&db, RP_ID, ORIGIN, &response)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
