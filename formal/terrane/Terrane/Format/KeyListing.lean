@@ -480,7 +480,7 @@ theorem list_packDir {key : CatalogKey} {d : Domain} (valid : key.valid = true)
 /-- Listing with `<domain>/provenance/snapshots/` returns exactly that domain's Snapshots. -/
 theorem list_snapshots {key : CatalogKey} {d : Domain} (valid : key.valid = true)
     (named : domainValid d = true) :
-    snapshotsPrefix d <+: key.render ↔ ∃ seq, key = .snapshot d seq := by
+    snapshotsPrefix d <+: key.render ↔ ∃ epoch seq, key = .snapshot d epoch seq := by
   have clean : NoSlash (domainParts d ++ [provenancePart, snapshotsPart]) :=
     (domainParts_noSlash named).append (.cons (by decide) (.cons (by decide) .nil))
   rw [snapshotsPrefix, CatalogKey.listed_iff valid (by simp) clean]
@@ -496,13 +496,13 @@ theorem list_snapshots {key : CatalogKey} {d : Domain} (valid : key.valid = true
     · exact absurd hRel.1 (by decide)
     · exact absurd hRel.1 (by decide)
     · exact absurd hRel.1 (by decide)
-    · exact ⟨_, rfl⟩
+    · exact ⟨_, _, rfl⟩
     · exact absurd hRel.2.1 (by decide)
     · exact absurd hRel.2.1 (by decide)
     · exact absurd hRel.2.1 (by decide)
     · exact absurd hRel.1 (by decide)
-  · rintro ⟨seq, rfl⟩
-    exact ⟨[seqText seq ++ cborSuffix], by simp,
+  · rintro ⟨epoch, seq, rfl⟩
+    exact ⟨[seqText epoch ++ [0x2D] ++ seqText seq ++ cborSuffix], by simp,
       by simp [CatalogKey.parts, CatalogKey.domain?, CatalogKey.relParts]⟩
 
 /-- Listing with `<domain>/provenance/endorsements/<target64>/` returns exactly

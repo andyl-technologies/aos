@@ -325,18 +325,27 @@ theorem walHead_matches_nextExpected (reader : Reader) (readable' : List Domain)
     (now : Nat) (token : Authz.Token) (proof : Proof) (request : Request)
     (domain : Domain) (writer : Bytes)
     (hClaim : (Authz.writerIdClaimKey, writer) ∈ token.root.claims) :
+    let shelf := match backing with
+      | none => shelves domain
+      | some b => readThroughOnMiss (shelves domain) (b domain)
     (∀ nextSeq prevHash,
-      (shelves domain).catalog.walNextExpected writer = some (nextSeq, prevHash) →
+      shelf.catalog.walNextExpected writer = some (nextSeq, prevHash) →
       serveRead reader readable' shelves backing now token proof request
         (.walHead domain writer) = ⟨.ok, .walHead nextSeq prevHash⟩) ∧
-    ((shelves domain).catalog.walNextExpected writer = none →
+    (shelf.catalog.walNextExpected writer = none →
       serveRead reader readable' shelves backing now token proof request
         (.walHead domain writer) = ⟨.conflict, .none⟩) := by
-  constructor
-  · intro nextSeq prevHash hNext
-    simp [serveRead, serveWalHead, hClaim, hNext]
-  · intro hNone
-    simp [serveRead, serveWalHead, hClaim, hNone]
+  cases backing <;> dsimp only
+  · constructor
+    · intro nextSeq prevHash hNext
+      simp [serveRead, serveWalHead, hClaim, hNext]
+    · intro hNone
+      simp [serveRead, serveWalHead, hClaim, hNone]
+  · constructor
+    · intro nextSeq prevHash hNext
+      simp [serveRead, serveWalHead, hClaim, hNext]
+    · intro hNone
+      simp [serveRead, serveWalHead, hClaim, hNone]
 
 /-- Non-interference on the wire across ALL 15 routes. Two gateways with the
 same replay state whose stores (and optional backing stores) agree on:
@@ -883,8 +892,9 @@ private theorem selectOnShelf_sound {shelf : Shelf} {sel : Selector} {domain : D
         token proof.signature manifest shelf.catalog.l1
         reader.budget shelf.catalog.wals snap shelf.catalog.timestamp
         reader.policies reader.localLabels shelf.catalog.endorsements
-        reader.closureOf sel ns key reloaded = some v ∧
-      isRecalled snap.recalls v = false := by
+        reader.closureOf sel ns key reloaded (uncompactedRecalls reader shelf.catalog) = some v ∧
+      isRecalled snap.recalls v = false ∧
+      isRecalled (uncompactedRecalls reader shelf.catalog) v = false := by
   unfold selectOnShelf at hSel
   cases hM : shelf.catalog.manifest with
   | none => simp [hM] at hSel
@@ -893,14 +903,16 @@ private theorem selectOnShelf_sound {shelf : Shelf} {sel : Selector} {domain : D
     | none => simp [hM, hS] at hSel
     | some snap =>
       simp only [hM, hS] at hSel
-      exact ⟨manifest, snap, rfl, rfl, hSel,
-        (authorizedSelect_sound hSel).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1⟩
+      have ⟨hRecSnap, hRecExtra⟩ := isRecalled_effectiveRecalls_false
+        (authorizedSelect_sound hSel).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+      exact ⟨manifest, snap, rfl, rfl, hSel, hRecSnap, hRecExtra⟩
 
 /-- Every `catalogGet` response is backed by `Provenance.authorizedSelect` over
 an authenticated manifest, snapshot, L1 multimap, and L0 WAL overlay (either on
 the cached/read-through shelf or after a `.gapDetected` retry against `backing`),
 and returns a variant that is authenticated, fresh, selector-admitted, and
-never recalled. -/
+never recalled (neither in `snap.recalls` nor in uncompacted `reader.globalRecalls`
+/ `shelf.catalog.recalls`). -/
 theorem catalog_read_sound {domain : Domain} {ns key : Bytes} {row : CatalogRow}
     (answered : serveRead reader readable' shelves backing now token proof request
       (.catalogGet domain ns key) = ⟨.ok, .catalogRow row⟩) :
@@ -913,9 +925,10 @@ theorem catalog_read_sound {domain : Domain} {ns key : Bytes} {row : CatalogRow}
         token proof.signature manifest shelf.catalog.l1
         reader.budget shelf.catalog.wals snap shelf.catalog.timestamp
         reader.policies reader.localLabels shelf.catalog.endorsements
-        reader.closureOf sel ns key reloaded = some v ∧
+        reader.closureOf sel ns key reloaded (uncompactedRecalls reader shelf.catalog) = some v ∧
       row = variantToRow key v ∧
-      isRecalled snap.recalls v = false := by
+      isRecalled snap.recalls v = false ∧
+      isRecalled (uncompactedRecalls reader shelf.catalog) v = false := by
   simp only [serveRead, serveCatalogGet] at answered
   cases hPSel : request.parsedSelector reader with
   | none => simp [hPSel] at answered
@@ -926,8 +939,8 @@ theorem catalog_read_sound {domain : Domain} {ns key : Bytes} {row : CatalogRow}
     | some v =>
       change (match selectOnShelf reader shelf₁ now token proof request sel domain ns key false with | some v => _ | none => _) = _ at answered
       simp only [h1, Response.mk.injEq, Body.catalogRow.injEq, true_and] at answered
-      obtain ⟨m, s, hM, hS, hA, hRec⟩ := selectOnShelf_sound h1
-      exact ⟨sel, shelf₁, false, m, s, v, rfl, hM, hS, hA, answered.symm, hRec⟩
+      obtain ⟨m, s, hM, hS, hA, hRecSnap, hRecExtra⟩ := selectOnShelf_sound h1
+      exact ⟨sel, shelf₁, false, m, s, v, rfl, hM, hS, hA, answered.symm, hRecSnap, hRecExtra⟩
     | none =>
       change (match selectOnShelf reader shelf₁ now token proof request sel domain ns key false with | some v => _ | none => _) = _ at answered
       simp only [h1] at answered
@@ -944,17 +957,35 @@ theorem catalog_read_sound {domain : Domain} {ns key : Bytes} {row : CatalogRow}
           | some v =>
             change (match selectOnShelf reader ref now token proof request sel domain ns key true with | some v => _ | none => _) = _ at answered
             simp only [h2, Response.mk.injEq, Body.catalogRow.injEq, true_and] at answered
-            obtain ⟨m, s, hM, hS, hA, hRec⟩ := selectOnShelf_sound h2
-            exact ⟨sel, ref, true, m, s, v, rfl, hM, hS, hA, answered.symm, hRec⟩
+            obtain ⟨m, s, hM, hS, hA, hRecSnap, hRecExtra⟩ := selectOnShelf_sound h2
+            exact ⟨sel, ref, true, m, s, v, rfl, hM, hS, hA, answered.symm, hRecSnap, hRecExtra⟩
       · simp [absent] at answered
+
+/-- **Immediate Uncompacted Recall Enforcement (`gateway_immediate_recall_hides_variant`):**
+An uncompacted recall in `reader.globalRecalls` OR `shelf.catalog.recalls`
+immediately hides any matching variant `v` on `catalogGet` (even when
+`terrane-compact` is offline and `snap.recalls` has not yet compacted the recall):
+neither `selectOnShelf` nor `serveRead ... (.catalogGet ...)` can ever return `v`. -/
+theorem gateway_immediate_recall_hides_variant {shelf : Shelf} {sel : Selector}
+    {domain : Domain} {ns key : Bytes} {reloaded : Bool} {v : Variant}
+    (hRecalled : isRecalled reader.globalRecalls v = true ∨
+      isRecalled shelf.catalog.recalls v = true) :
+    selectOnShelf reader shelf now token proof request sel domain ns key reloaded ≠ some v := by
+  intro hSel
+  obtain ⟨_, _, _, _, _, _, hExtra⟩ := selectOnShelf_sound hSel
+  have hUncomp : isRecalled (uncompactedRecalls reader shelf.catalog) v = true := by
+    simp only [uncompactedRecalls, isRecalled, List.any_append, Bool.or_eq_true]
+    exact hRecalled
+  rw [hUncomp] at hExtra
+  cases hExtra
 
 /-- **Multi-Variant Catalog Query Soundness (`catalogGet_allVariants_sound`):**
 Every `200 OK` response from `GET /v1/<domain>/catalog/<ns>/<key>?all=1`
 (`Route.catalogGet domain ns key true`) passed `Provenance.authorizedSelectAll`
 (token validation, per-key `catalogKeyAuthorized`, `selectorAdmittedByToken`,
 `freshnessPolicyAllowed`, `checkFreshness`, manifest/snapshot binding, and
-deny-overrides recalls) and returns ALL tier-admitted non-recalled variants in
-`Body.catalogVariants`. -/
+deny-overrides recalls including uncompacted domain/global recalls) and returns
+ALL tier-admitted non-recalled variants in `Body.catalogVariants`. -/
 theorem catalogGet_allVariants_sound {domain : Domain} {ns key : Bytes}
     {rows : List CatalogVariantRow}
     (answered : serveRead reader readable' shelves backing now token proof request
@@ -968,9 +999,10 @@ theorem catalogGet_allVariants_sound {domain : Domain} {ns key : Bytes}
         token proof.signature manifest shelf.catalog.l1
         reader.budget shelf.catalog.wals snap shelf.catalog.timestamp
         reader.policies reader.localLabels shelf.catalog.endorsements
-        reader.closureOf sel ns key reloaded = some vs ∧
+        reader.closureOf sel ns key reloaded (uncompactedRecalls reader shelf.catalog) = some vs ∧
       rows = vs.map variantToVariantRow ∧
       ∀ v ∈ vs, v.ns = ns ∧ v.key = key ∧ isRecalled snap.recalls v = false ∧
+        isRecalled (uncompactedRecalls reader shelf.catalog) v = false ∧
         ∃ t ∈ sortTiersDesc sel.tiers, v.satisfiesTier sel.requiredLocal t = true := by
   have hSelectAllSound : ∀ {sh : Shelf} {sel : Selector} {reloaded : Bool} {vs : List Variant},
       selectAllOnShelf reader sh now token proof request sel domain ns key reloaded = some vs →
@@ -978,8 +1010,9 @@ theorem catalogGet_allVariants_sound {domain : Domain} {ns key : Bytes}
         authorizedSelectAll reader.hash (reader.routerEnv domain now request proof)
           token proof.signature m sh.catalog.l1 reader.budget sh.catalog.wals s
           sh.catalog.timestamp reader.policies reader.localLabels sh.catalog.endorsements
-          reader.closureOf sel ns key reloaded = some vs ∧
+          reader.closureOf sel ns key reloaded (uncompactedRecalls reader sh.catalog) = some vs ∧
         ∀ v ∈ vs, v.ns = ns ∧ v.key = key ∧ isRecalled s.recalls v = false ∧
+          isRecalled (uncompactedRecalls reader sh.catalog) v = false ∧
           ∃ t ∈ sortTiersDesc sel.tiers, v.satisfiesTier sel.requiredLocal t = true := by
     intro sh sel reloaded vs hAll
     unfold selectAllOnShelf at hAll
@@ -991,7 +1024,10 @@ theorem catalogGet_allVariants_sound {domain : Domain} {ns key : Bytes}
       | some s =>
         simp only [hM, hS] at hAll
         have hSnd := authorizedSelectAll_sound hAll
-        exact ⟨m, s, rfl, rfl, hAll, hSnd.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2⟩
+        refine ⟨m, s, rfl, rfl, hAll, fun v hv => ?_⟩
+        obtain ⟨hNs, hKey, hEff, hTier⟩ := hSnd.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2 v hv
+        have ⟨hSnap, hExtra⟩ := isRecalled_effectiveRecalls_false hEff
+        exact ⟨hNs, hKey, hSnap, hExtra, hTier⟩
   simp only [serveRead, serveCatalogGet, ite_true] at answered
   cases hPSel : request.parsedSelector reader with
   | none => simp [hPSel] at answered
@@ -1142,7 +1178,7 @@ private theorem scanOnShelf_sound {shelf : Shelf} {sel : Selector} {domain : Dom
         token proof.signature manifest shelf.catalog.l1
         reader.budget shelf.catalog.wals snap shelf.catalog.timestamp
         reader.policies reader.localLabels shelf.catalog.endorsements
-        reader.closureOf sel ns pre reloaded = some pairs ∧
+        reader.closureOf sel ns pre reloaded (uncompactedRecalls reader shelf.catalog) = some pairs ∧
       ∀ p ∈ pairs, isRecalled snap.recalls p.2 = false ∧ Store.bytesPrefix pre p.1 = true := by
   unfold scanOnShelf at hScan
   cases hM : shelf.catalog.manifest with
@@ -1154,7 +1190,7 @@ private theorem scanOnShelf_sound {shelf : Shelf} {sel : Selector} {domain : Dom
       simp only [hM, hS] at hScan
       refine ⟨manifest, snap, rfl, rfl, hScan, fun p hp => ?_⟩
       have hRec := authorizedPrefixScan_never_returns_recalled hScan hp
-      exact ⟨hRec.1, hRec.2.2.2⟩
+      exact ⟨(isRecalled_effectiveRecalls_false hRec.1).1, hRec.2.2.2⟩
 
 /-- Every `catalogScan` response is backed by `Provenance.authorizedPrefixScan`,
 enforces `rows.length ≤ limit`, filters strictly past `after` when supplied,
@@ -1172,7 +1208,7 @@ theorem prefix_scan_sound {domain : Domain} {ns pre : Bytes} {limit : Nat}
         token proof.signature manifest shelf.catalog.l1
         reader.budget shelf.catalog.wals snap shelf.catalog.timestamp
         reader.policies reader.localLabels shelf.catalog.endorsements
-        reader.closureOf sel ns pre reloaded = some pairs ∧
+        reader.closureOf sel ns pre reloaded (uncompactedRecalls reader shelf.catalog) = some pairs ∧
       rows.length ≤ limit ∧
       ∀ row ∈ rows,
         (∀ cursor, after = some cursor → cursor < row.key) ∧

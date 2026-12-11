@@ -125,12 +125,20 @@ inductive Effect (α : Type) where
   | appendCatalogWal (site : Site) (ns : Bytes) (key : Bytes) (target : α)
   /-- Write one immutable provenance endorsement for `target`. -/
   | putEndorsement (site : Site) (target : α) (labelKey : Bytes) (labelValue : Bytes)
-  /-- Publish one signed snapshot carrying an updated `RecallSet`. -/
-  | putSnapshot (site : Site) (target : α) (snapshotSeq : Nat)
+  /-- Write one immutable recall record (`CatalogKey.recall` when `global = false`,
+  or `CatalogKey.globalRecall` when `global = true`), requiring only an admin
+  token and never `terrane-compact`'s Snapshot signing key. -/
+  | putRecall (site : Site) (target : α) (global : Bool)
   /-- Upload one immutable L1 Prolly shard during compaction. -/
   | putShard (site : Site) (members : List α)
   /-- Upload one immutable L1 compaction manifest referencing uploaded shards. -/
   | putManifest (site : Site) (manifestSeq : Nat)
+  /-- Publish one epoch-keyed signed Snapshot (`CatalogKey.snapshot d epoch seq`)
+  during compaction (exclusive to `terrane-compact`). -/
+  | putSnapshot (site : Site) (epoch : Nat) (seq : Nat)
+  /-- Refresh the signed Timestamp (`CatalogKey.timestamp d`) referencing `seq`
+  during compaction (exclusive to `terrane-compact`). -/
+  | putTimestamp (site : Site) (seq : Nat)
   deriving DecidableEq, Repr
 
 variable {α : Type}
@@ -232,11 +240,12 @@ inductive Finish (α : Type) where
   | catalogWal (ns : Bytes) (key : Bytes) (target : α)
   /-- One immutable provenance endorsement write (`endorse`). -/
   | endorse (target : α) (labelKey : Bytes) (labelValue : Bytes)
-  /-- One signed snapshot publish carrying an updated `RecallSet` (`recall`). -/
-  | recall (target : α) (snapshotSeq : Nat)
-  /-- Compaction: upload immutable L1 shards, then publish one immutable manifest
-  (never deleting WALs or packs). -/
-  | compact (shards : List (List α)) (manifestSeq : Nat)
+  /-- One immutable domain or global recall write (`recall`). -/
+  | recall (target : α) (global : Bool)
+  /-- Compaction (`terrane-compact`): upload immutable L1 shards, publish one
+  immutable manifest, publish one epoch-keyed signed Snapshot, and refresh the
+  signed Timestamp (never deleting WALs or packs). -/
+  | compact (shards : List (List α)) (epoch : Nat) (manifestSeq : Nat)
   deriving DecidableEq, Repr
 
 /-- A WAL/L1 mutating procedure, by phase. -/
@@ -275,9 +284,11 @@ def Steps.finish (s : Steps α) : List (Effect α) :=
   | .refWal ref op => [.appendWal s.site ref op]
   | .catalogWal ns key target => [.appendCatalogWal s.site ns key target]
   | .endorse target labelKey labelValue => [.putEndorsement s.site target labelKey labelValue]
-  | .recall target snapshotSeq => [.putSnapshot s.site target snapshotSeq]
-  | .compact shards manifestSeq =>
-    shards.map (.putShard s.site) ++ [.putManifest s.site manifestSeq]
+  | .recall target global => [.putRecall s.site target global]
+  | .compact shards epoch manifestSeq =>
+    shards.map (.putShard s.site) ++
+      [.putManifest s.site manifestSeq, .putSnapshot s.site epoch manifestSeq,
+       .putTimestamp s.site manifestSeq]
 
 /-- Phases 2 to 4. -/
 def Steps.rest (s : Steps α) : List (Effect α) :=
@@ -344,8 +355,8 @@ theorem Steps.after_append (s : Steps α) :
   | refWal ref op => simp [Effect.isAppend]
   | catalogWal ns key target => simp [Effect.isAppend]
   | endorse target lk lv => simp [Effect.isAppend]
-  | «recall» target seq => simp [Effect.isAppend]
-  | compact shards seq =>
+  | «recall» target global => simp [Effect.isAppend]
+  | compact shards epoch seq =>
     rw [dropWhile_skip]
     · simp [Effect.isAppend]
     · intro e he
@@ -365,7 +376,7 @@ theorem Steps.append_once (s : Steps α) : (s.effects.filter (·.isAppend)).leng
   | catalogWal _ _ _ => simp [Effect.isAppend]
   | endorse _ _ _ => simp [Effect.isAppend]
   | «recall» _ _ => simp [Effect.isAppend]
-  | compact shards _ =>
+  | compact shards _ _ =>
     have hShards : (shards.map (Effect.putShard s.site)).filter Effect.isAppend = [] :=
       List.filter_eq_nil_iff.mpr fun e he => by
         obtain ⟨_, _, rfl⟩ := List.mem_map.mp he; simp [Effect.isAppend]
@@ -401,9 +412,10 @@ theorem Steps.reads_before_has (s : Steps α) :
     | none => simp [hFin] at inFinish
     | refWal _ _ | catalogWal _ _ _ | endorse _ _ _ | «recall» _ _ =>
       simp only [hFin, List.mem_singleton] at inFinish; subst inFinish; rfl
-    | compact shards _ =>
-      simp only [hFin, List.mem_append, List.mem_map, List.mem_singleton] at inFinish
-      rcases inFinish with ⟨_, _, rfl⟩ | rfl <;> rfl
+    | compact shards _ _ =>
+      simp only [hFin, List.mem_append, List.mem_map, List.mem_cons, List.not_mem_nil,
+        or_false] at inFinish
+      rcases inFinish with ⟨_, _, rfl⟩ | rfl | rfl | rfl <;> rfl
 
 /-- The objects a phase-3 list uploads are the packs' members. -/
 theorem uploaded_uploads (site : Site) : ∀ packs : List (List α),
@@ -433,7 +445,7 @@ theorem Steps.uploaded_eq (s : Steps α) : uploaded s.effects = s.packs.flatten 
     cases s.finishOp with
     | none | refWal _ _ | catalogWal _ _ _ | endorse _ _ _ | «recall» _ _ =>
       simp [Effect.members]
-    | compact shards _ =>
+    | compact shards _ _ =>
       have hSh : (shards.map (Effect.putShard s.site)).flatMap Effect.members = [] :=
         List.flatMap_eq_nil_iff.mpr fun e he => by
           obtain ⟨_, _, rfl⟩ := List.mem_map.mp he; rfl
@@ -473,24 +485,26 @@ theorem walPublish_crash_safe (s : Steps α) {p : List (Effect α)} (hPref : p <
     rcases List.mem_append.mp hIn with hf | hs
     · exact hFrontNoAppend e hf
     · rw [List.mem_singleton] at hs; subst hs; rfl
-  | «recall» target seq =>
+  | «recall» target global =>
     simp only [hOp] at hSplit
     left; intro e he
-    have hIn : e ∈ front ++ [.putSnapshot s.site target seq] := by
+    have hIn : e ∈ front ++ [.putRecall s.site target global] := by
       dsimp only [front]; rw [← hSplit]; exact List.mem_append_left tail he
     rcases List.mem_append.mp hIn with hf | hs
     · exact hFrontNoAppend e hf
     · rw [List.mem_singleton] at hs; subst hs; rfl
-  | compact shards seq =>
+  | compact shards epoch seq =>
     simp only [hOp] at hSplit
     left; intro e he
-    have hIn : e ∈ front ++ (shards.map (.putShard s.site) ++ [.putManifest s.site seq]) := by
+    have hIn : e ∈ front ++ (shards.map (.putShard s.site) ++
+        [.putManifest s.site seq, .putSnapshot s.site epoch seq, .putTimestamp s.site seq]) := by
       dsimp only [front]; rw [← hSplit]; exact List.mem_append_left tail he
     rcases List.mem_append.mp hIn with hf | hRest
     · exact hFrontNoAppend e hf
     · rcases List.mem_append.mp hRest with hSh | hM
       · obtain ⟨_, _, rfl⟩ := List.mem_map.mp hSh; rfl
-      · rw [List.mem_singleton] at hM; subst hM; rfl
+      · simp only [List.mem_cons, List.not_mem_nil, or_false] at hM
+        rcases hM with rfl | rfl | rfl <;> rfl
   | refWal ref op =>
     simp only [hOp] at hSplit
     cases tail with
@@ -582,11 +596,13 @@ inductive Command (α : Type) where
   | promote (ns : Bytes) (key : Bytes) (target : α)
   /-- `endorse`: write one immutable provenance endorsement for `target`. -/
   | endorse (target : α) (labelKey : Bytes) (labelValue : Bytes)
-  /-- `recall`: publish one signed snapshot with updated `RecallSet`. -/
-  | recall (target : α) (snapshotSeq : Nat)
-  /-- `compact`: upload L1 shards followed by one L1 manifest, never deleting
-  WALs or packs. -/
-  | compact (shards : List (List α)) (manifestSeq : Nat)
+  /-- `recall`: write one immutable domain or global recall record (requiring
+  only an admin token, never `terrane-compact`'s Snapshot signing key). -/
+  | recall (target : α) (global : Bool)
+  /-- `compact`: upload L1 shards followed by one L1 manifest, one epoch-keyed
+  signed Snapshot, and one signed Timestamp refresh, never deleting WALs or
+  packs. -/
+  | compact (shards : List (List α)) (epoch : Nat) (manifestSeq : Nat)
 
 /-- Why a procedure is not started. -/
 inductive Refusal where
@@ -716,12 +732,12 @@ def plan (w : World α) : Command α → Except Refusal (Steps α)
     else
       .ok { before := [], site := .home, asked := [], origin := none,
             packs := [], finishOp := .endorse target labelKey labelValue }
-  | .recall target snapshotSeq =>
+  | .recall target global =>
     .ok { before := [], site := .home, asked := [], origin := none,
-          packs := [], finishOp := .recall target snapshotSeq }
-  | .compact shards manifestSeq =>
+          packs := [], finishOp := .recall target global }
+  | .compact shards epoch manifestSeq =>
     .ok { before := [], site := .home, asked := [], origin := none,
-          packs := [], finishOp := .compact shards manifestSeq }
+          packs := [], finishOp := .compact shards epoch manifestSeq }
 
 /-- The effects of a command, in order, or why it is not started. -/
 def procedure (w : World α) (command : Command α) : Except Refusal (List (Effect α)) :=
@@ -752,7 +768,7 @@ theorem procedure_after_append (h : procedure w command = .ok effects) :
   cases s.finishOp with
   | refWal ref op => exact .inr (.inl ⟨s.site, ref, op, rfl⟩)
   | catalogWal ns key target => exact .inr (.inr ⟨s.site, ns, key, target, rfl⟩)
-  | none | endorse _ _ _ | «recall» _ _ | compact _ _ => exact .inl rfl
+  | none | endorse _ _ _ | «recall» _ _ | compact _ _ _ => exact .inl rfl
 
 /-- A procedure appends at most one WAL segment. -/
 theorem procedure_append_once (h : procedure w command = .ok effects) :
@@ -810,7 +826,7 @@ theorem procedure_uploads_asked (h : procedure w command = .ok effects) :
   obtain ⟨s, planned, rfl⟩ := procedure_steps h
   have covered : ∀ o ∈ s.packs.flatten, o ∈ s.asked := by
     cases command with
-    | init | «recall» _ _ | compact _ _ =>
+    | init | «recall» _ _ | compact _ _ _ =>
       simp only [plan, Except.ok.injEq] at planned; subst planned; simp
     | commit ref new objects =>
       simp only [plan] at planned
@@ -907,15 +923,24 @@ theorem promote_crash_safe {ns key : Bytes} {target : α}
     exact walPublish_crash_safe _ hPref
 
 /-- **Compaction Never Deletes (`compact_never_deletes`):**
-`procedure w (.compact shards manifestSeq)` emits strictly `putShard` effects
-followed by one `putManifest` effect — never appending WAL segments, never
-uploading delta packs, and never deleting any WAL segment or pack! -/
-theorem compact_never_deletes (shards : List (List α)) (manifestSeq : Nat) :
-    procedure w (.compact shards manifestSeq) =
-      .ok (shards.map (Effect.putShard .home) ++ [Effect.putManifest .home manifestSeq]) ∧
-    ∀ e ∈ shards.map (Effect.putShard .home) ++ [Effect.putManifest .home manifestSeq],
+`procedure w (.compact shards epoch manifestSeq)` emits strictly `putShard`
+effects followed by one `putManifest`, one epoch-keyed `putSnapshot`, and one
+`putTimestamp` effect — never appending WAL segments, never uploading delta
+packs, and never deleting any WAL segment or pack! -/
+theorem compact_never_deletes (shards : List (List α)) (epoch manifestSeq : Nat) :
+    procedure w (.compact shards epoch manifestSeq) =
+      .ok (shards.map (Effect.putShard .home) ++
+        [Effect.putManifest .home manifestSeq,
+         Effect.putSnapshot .home epoch manifestSeq,
+         Effect.putTimestamp .home manifestSeq]) ∧
+    ∀ e ∈ shards.map (Effect.putShard .home) ++
+        [Effect.putManifest .home manifestSeq,
+         Effect.putSnapshot .home epoch manifestSeq,
+         Effect.putTimestamp .home manifestSeq],
       (∃ members ∈ shards, e = Effect.putShard .home members) ∨
-        e = Effect.putManifest .home manifestSeq := by
+        e = Effect.putManifest .home manifestSeq ∨
+        e = Effect.putSnapshot .home epoch manifestSeq ∨
+        e = Effect.putTimestamp .home manifestSeq := by
   refine ⟨?_, ?_⟩
   · simp [procedure, plan, Except.map, Steps.effects, Steps.rest, Steps.ask, Steps.copy,
       Steps.finish, uploads]
@@ -923,7 +948,7 @@ theorem compact_never_deletes (shards : List (List α)) (manifestSeq : Nat) :
     rcases List.mem_append.mp he with hSh | hM
     · obtain ⟨members, hm, rfl⟩ := List.mem_map.mp hSh
       exact .inl ⟨members, hm, rfl⟩
-    · rw [List.mem_singleton] at hM
+    · simp only [List.mem_cons, List.not_mem_nil, or_false] at hM
       exact .inr hM
 
 /-! ## Fork and init -/
@@ -1020,7 +1045,7 @@ theorem forTransport_no_upload_after_append (transport : Transport)
       simp only [List.filter_cons, List.filter_nil, gatewayEffect, ↓reduceIte,
         List.dropWhile_cons, Effect.isAppend, Bool.not_false, List.dropWhile_nil,
         List.not_mem_nil] at mem
-    | compact shards _ =>
+    | compact shards _ _ =>
       have hSh : ∀ e ∈ (shards.map (Effect.putShard s.site)).filter gatewayEffect,
           (!e.isAppend) = true := by
         intro e he
@@ -1140,7 +1165,7 @@ theorem plan_descends {s : Steps α} {ref : Name} {head : α} {parents : List α
     (appends : s.finishOp = .refWal ref (.advance head parents)) :
     ∀ old ∈ parents, w.ancestor old head = true := by
   cases command with
-  | init | «recall» _ _ | compact _ _ =>
+  | init | «recall» _ _ | compact _ _ _ =>
     simp only [plan, Except.ok.injEq] at planned; subst planned; cases appends
   | promote ns key target =>
     simp only [plan] at planned

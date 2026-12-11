@@ -1056,7 +1056,7 @@ private def runMultimap (j : Json) : Except String Json := do
       ("hotcache", .hotcache domain d1),
       ("hotcacheShard", .hotcacheShard domain d2),
       ("packDir", .packDir domain d3),
-      ("snapshot", .snapshot domain seq),
+      ("snapshot", .snapshot domain epoch seq),
       ("timestamp", .timestamp domain),
       ("endorsement", .endorsement domain d4 d5),
       ("compactLease", .compactLease domain)

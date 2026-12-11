@@ -563,7 +563,10 @@ def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
         let tokId := tok.id Ident.id (Format.Token.scheme verify nowhere)
         pure (⟨.tokenId tokId tok.root.expiry, bytes "revoked", 0⟩ : Provenance.RecallEntry)
       let explicitRecalls ← (fieldOr (List Json) cj "recalls" []).mapM parseRecallEntryJson
-      let recalls : RecallSet := ⟨Provenance.canonicalizeRecalls (revokedToks ++ explicitRecalls)⟩
+      let uncompactedRecalls ← (fieldOr (List Json) cj "uncompactedRecalls" []).mapM parseRecallEntryJson
+      let snapRecalls : RecallSet := ⟨Provenance.canonicalizeRecalls (revokedToks ++ explicitRecalls)⟩
+      let catRecalls : RecallSet :=
+        ⟨Provenance.canonicalizeRecalls (revokedToks ++ explicitRecalls ++ uncompactedRecalls)⟩
       let (manifest?, snap?, ts?) :=
         match manifestSeq? with
         | none => (none, none, none)
@@ -581,12 +584,12 @@ def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
             treeRoot := Multimap.multimapRoot l1
             packDirRoot := Wal.genesisHash
             watermarks := watermarks
-            recallRoot := recalls.root
+            recallRoot := snapRecalls.root
             hotcacheHash := Multimap.hotcacheDigest hc
             compactorEpoch := epoch
             createdAt := 0
           }
-          let baseSnap := Snapshot.ofManifest m recalls snapKey []
+          let baseSnap := Snapshot.ofManifest m snapRecalls snapKey []
           let snap := { baseSnap with signature := sign snapKey (Snapshot.preimage baseSnap) }
           let ts? := (optional Nat cj "timestampAt").map fun t =>
             let baseTs : Timestamp := {
@@ -609,7 +612,7 @@ def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
         l1 := l1
         hotcache := some (hc, hcShards)
         wals := walSlots
-        recalls := recalls
+        recalls := catRecalls
       }
   return { packs, tombstones, catalog, walPacks, walTombstones }
 

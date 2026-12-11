@@ -760,8 +760,21 @@ def timingProblems (timing : Collect.Catalog.CatalogTiming) : List Problem :=
       timing.readerTtl + 2 * timing.listLag < timing.grace then []
    else [.graceTooShort])
 
+/-- Whether a parsed `Provenance.FreshnessMode` satisfies `[catalog].minFreshness`
+(when present: `.monotonic` is rejected and `.strict age` requires `age ≤ floor`). -/
+def freshnessAllowedByCatalog (catalog : Option CatalogConfig)
+    (mode : Provenance.FreshnessMode) : Bool :=
+  Provenance.freshnessPolicyAllowed (catalog.bind (·.minFreshness)) mode
+
+/-- Whether a structured selector string parses via `Cli.selector?` AND its
+embedded freshness mode satisfies `[catalog].minFreshness`. -/
+def selectorAllowedByCatalog (catalog : Option CatalogConfig) (raw : Text) : Bool :=
+  match selector? raw with
+  | none => false
+  | some sel => freshnessAllowedByCatalog catalog sel.freshness
+
 /-- What is wrong with the optional gateway listening configuration. -/
-def gatewayProblems : Option GatewayListen → List Problem
+def gatewayProblems (catalog : Option CatalogConfig) : Option GatewayListen → List Problem
   | none => []
   | some gw =>
     (if gw.address.isEmpty then [.badGatewayAddress] else []) ++
@@ -774,7 +787,7 @@ def gatewayProblems : Option GatewayListen → List Problem
       | none => []) ++
     (if gw.maxPack = 0 then [.zeroMaxPack] else []) ++
     (match gw.defaultSelector with
-      | some s => if (selector? s).isSome then [] else [.badGatewaySelector]
+      | some s => if selectorAllowedByCatalog catalog s then [] else [.badGatewaySelector]
       | none => []) ++
     (if gw.maxScanLimit = 0 then [.zeroMaxScanLimit] else []) ++
     (match gw.accessTouchTokenFile with
@@ -816,16 +829,29 @@ def exposureFreshnessOk (catalog : Option CatalogConfig) (freshness : Option Tex
   | some raw =>
     match freshness? raw with
     | none => false
-    | some mode =>
-      match catalog.bind (·.minFreshness), mode with
-      | some _, .monotonic => false
-      | some floor, .strict age => decide (age ≤ floor)
-      | none, _ => true
+    | some mode => freshnessAllowedByCatalog catalog mode
+
+/-- Whether an exposure's optional selector string parses, satisfies
+`[catalog].minFreshness`, and agrees with `e.freshness` whenever both are set. -/
+def exposureSelectorOk (catalog : Option CatalogConfig) (e : Exposure) : Bool :=
+  match e.selector with
+  | none => true
+  | some raw =>
+    match selector? raw with
+    | none => false
+    | some sel =>
+      freshnessAllowedByCatalog catalog sel.freshness &&
+        match e.freshness with
+        | none => true
+        | some fRaw =>
+          match freshness? fRaw with
+          | none => true
+          | some fm => sel.freshness == fm
 
 /-- What is wrong with exposures' optional catalog routing and quota fields. -/
 def exposureCatalogProblems (catalog : Option CatalogConfig) (exposures : List Exposure) :
     List Problem :=
-  each exposures (fun e => match e.selector with | none => false | some s => (selector? s).isNone)
+  each exposures (fun e => !exposureSelectorOk catalog e)
     (fun e => .badExposureSelector e.endpoint) ++
   each exposures (fun e => !exposureFreshnessOk catalog e.freshness)
     (fun e => .badExposureFreshness e.endpoint) ++
@@ -875,7 +901,7 @@ def problems (config : Config) : List Problem :=
     (if config.stagingAge = 0 then [.zeroStagingAge] else []) ++
     domainCachesProblems config.caches ++
     legacyCacheProblems config.cache config.caches config.exposures ++
-    gatewayProblems config.gateway ++
+    gatewayProblems config.catalog config.gateway ++
     ipcDirProblems config.ipcDir ++
     catalogProblems config.catalog ++
     exposureCatalogProblems config.catalog config.exposures ++
@@ -904,6 +930,11 @@ theorem Valid.issuers (valid : Valid config) : issuerProblems config.issuers = [
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
   exact valid.1.1.1.1.1.1.1.1.1.1.1.1.1.2
 
+/-- A valid configuration has no legacy host cache problem. -/
+theorem Valid.cache (valid : Valid config) : cacheProblems config.cache = [] := by
+  simp only [Valid, problems, List.append_eq_nil_iff] at valid
+  exact valid.1.1.1.1.1.1.1.1.1.1.1.1.2
+
 /-- A valid configuration has no exposure problem. -/
 theorem Valid.exposures (valid : Valid config) :
     exposureProblems config.cache config.caches config.exposures = [] := by
@@ -922,7 +953,7 @@ theorem Valid.legacyCache (valid : Valid config) :
   exact valid.1.1.1.1.1.1.2
 
 /-- A valid configuration has no gateway listener problem. -/
-theorem Valid.gateway (valid : Valid config) : gatewayProblems config.gateway = [] := by
+theorem Valid.gateway (valid : Valid config) : gatewayProblems config.catalog config.gateway = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
   exact valid.1.1.1.1.1.2
 
@@ -1147,20 +1178,45 @@ theorem valid_mount_cache_isolated (valid : Valid config) :
         rw [← hm]; exact List.mem_filter.mpr ⟨otherMem, otherMounted⟩
       exact (hAllFirst other hOtherIn).trans (hAllFirst exposure hExpIn).symm
 
+/-- When configured, the legacy host cache has a clean non-root absolute
+directory, a positive byte limit, and (when set) a clean non-root absolute
+`tokenFile`. -/
+theorem valid_cache (valid : Valid config) :
+    ∀ c, config.cache = some c →
+      nonRootAbsolute c.directory = true ∧ 0 < c.limit ∧
+        (∀ p, c.tokenFile = some p → nonRootAbsolute p = true) := by
+  have clean := valid.cache
+  intro c eq
+  rw [eq] at clean
+  simp only [cacheProblems, List.append_eq_nil_iff] at clean
+  obtain ⟨⟨dirOk, limOk⟩, tokOk⟩ := clean
+  refine ⟨?_, ?_, ?_⟩
+  · by_cases h : nonRootAbsolute c.directory = true
+    · exact h
+    · simp [h] at dirOk
+  · exact Nat.pos_of_ne_zero fun z => by simp [z] at limOk
+  · intro p hp
+    rw [hp] at tokOk
+    by_cases h : nonRootAbsolute p = true
+    · exact h
+    · simp [h] at tokOk
+
 /-- Per-domain caches satisfy `Host.System.QuotaSetup`'s invariants: valid
 domains, clean non-root absolute directories, distinct non-zero project IDs,
 distinct domains, distinct directories, no prefix-nested directories, positive
-byte limits, and positive inode limits. -/
+byte limits, positive inode limits, and clean non-root absolute `tokenFile`s
+(when configured). -/
 theorem valid_domain_caches (valid : Valid config) :
     (∀ c ∈ config.caches, domainValid c.domain = true ∧ nonRootAbsolute c.directory = true ∧
-      c.projectId ≠ 0 ∧ 0 < c.limit ∧ 0 < c.maxInodes) ∧
+      c.projectId ≠ 0 ∧ 0 < c.limit ∧ 0 < c.maxInodes ∧
+      (∀ p, c.tokenFile = some p → nonRootAbsolute p = true)) ∧
     (config.caches.map (·.projectId)).Nodup ∧
     (config.caches.map (·.domain)).Nodup ∧
     (config.caches.map (·.directory)).Nodup ∧
     (∀ c1 ∈ config.caches, ∀ c2 ∈ config.caches, dirNested c1.directory c2.directory = false) := by
   have clean := valid.domainCaches
   simp only [domainCachesProblems, List.append_eq_nil_iff, List.map_eq_nil_iff] at clean
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨doms, dirs⟩, projNz⟩, limNz⟩, inodesNz⟩, projNodup⟩, domNodup⟩, dirNodup⟩, noNested⟩, _⟩ := clean
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨doms, dirs⟩, projNz⟩, limNz⟩, inodesNz⟩, projNodup⟩, domNodup⟩, dirNodup⟩, noNested⟩, tokFiles⟩ := clean
   refine ⟨fun c mem => ?_, ?_, ?_, repeated_nil dirNodup, fun c1 m1 c2 m2 => ?_⟩
   · have hDom := each_nil doms c mem
     have hDir := each_nil dirs c mem
@@ -1168,7 +1224,17 @@ theorem valid_domain_caches (valid : Valid config) :
     have hLim := each_nil limNz c mem
     have hInodes := each_nil inodesNz c mem
     simp only [Bool.not_eq_false', beq_eq_false_iff_ne] at hDom hDir hProj hLim hInodes
-    exact ⟨hDom, hDir, hProj, Nat.pos_of_ne_zero hLim, Nat.pos_of_ne_zero hInodes⟩
+    refine ⟨hDom, hDir, hProj, Nat.pos_of_ne_zero hLim, Nat.pos_of_ne_zero hInodes, fun p hp => ?_⟩
+    by_cases hOk : nonRootAbsolute p = true
+    · exact hOk
+    · have hIn : Problem.badCacheTokenFile p ∈
+          config.caches.filterMap (fun c =>
+            match c.tokenFile with
+            | some path => if nonRootAbsolute path then none else some (.badCacheTokenFile path)
+            | none => none) :=
+        List.mem_filterMap.mpr ⟨c, mem, by simp [hp, hOk]⟩
+      rw [tokFiles] at hIn
+      cases hIn
   · by_cases h : (config.caches.map (·.projectId)).Nodup
     · exact h
     · simp [h] at projNodup
@@ -1186,15 +1252,17 @@ theorem valid_domain_caches (valid : Valid config) :
 
 /-- When configured, the gateway listener has a non-empty bind address,
 paired TLS paths that are clean non-root absolute paths, a positive maximum
-pack size, a valid default selector (when set), a positive `maxScanLimit`, and
-a clean non-root absolute `accessTouchTokenFile` (when set). -/
+pack size, a valid default selector satisfying `[catalog].minFreshness` (when
+set), a positive `maxScanLimit`, and a clean non-root absolute
+`accessTouchTokenFile` (when set). -/
 theorem valid_gateway (valid : Valid config) :
     ∀ gw, config.gateway = some gw →
       gw.address ≠ [] ∧ gw.tlsCert.isSome = gw.tlsKey.isSome ∧
         (∀ p, gw.tlsCert = some p → nonRootAbsolute p = true) ∧
         (∀ p, gw.tlsKey = some p → nonRootAbsolute p = true) ∧
         0 < gw.maxPack ∧
-        (∀ s, gw.defaultSelector = some s → (selector? s).isSome = true) ∧
+        (∀ s, gw.defaultSelector = some s →
+          ∃ sel, selector? s = some sel ∧ freshnessAllowedByCatalog config.catalog sel.freshness = true) ∧
         0 < gw.maxScanLimit ∧
         (∀ p, gw.accessTouchTokenFile = some p → nonRootAbsolute p = true) := by
   have clean := valid.gateway
@@ -1221,9 +1289,12 @@ theorem valid_gateway (valid : Valid config) :
   · exact Nat.pos_of_ne_zero fun zero => by simp [zero] at packOk
   · intro s hs
     rw [hs] at selOk
-    by_cases h : (selector? s).isSome = true
-    · exact h
-    · simp [h] at selOk
+    cases hSel : selector? s with
+    | none => simp [selectorAllowedByCatalog, hSel] at selOk
+    | some sel =>
+      by_cases hF : freshnessAllowedByCatalog config.catalog sel.freshness = true
+      · exact ⟨sel, rfl, hF⟩
+      · simp [selectorAllowedByCatalog, hSel, hF] at selOk
   · exact Nat.pos_of_ne_zero fun zero => by simp [zero] at scanOk
   · intro p hp
     rw [hp] at touchOk
@@ -1387,11 +1458,16 @@ theorem valid_catalog (valid : Valid config) :
     · cases hRtNd
 
 /-- Every exposure's optional catalog fields are valid: selectors parse,
-freshness parses and respects `[catalog].minFreshness`, and `quotaBytes` is set
-only on cache surfaces and is strictly positive. -/
+respect `[catalog].minFreshness`, and agree with `exposure.freshness` when both
+are set; freshness parses and respects `[catalog].minFreshness`; and
+`quotaBytes` is set only on cache surfaces and is strictly positive. -/
 theorem valid_exposure_catalog (valid : Valid config) :
     ∀ exposure ∈ config.exposures,
-      (∀ s, exposure.selector = some s → (selector? s).isSome = true) ∧
+      (∀ s, exposure.selector = some s →
+        ∃ sel, selector? s = some sel ∧
+          freshnessAllowedByCatalog config.catalog sel.freshness = true ∧
+          ∀ fRaw fm, exposure.freshness = some fRaw → freshness? fRaw = some fm →
+            sel.freshness = fm) ∧
       exposureFreshnessOk config.catalog exposure.freshness = true ∧
       (∀ q, exposure.quotaBytes = some q → exposure.surface.expires = true ∧ 0 < q) := by
   have clean := valid.exposureCatalog
@@ -1401,8 +1477,15 @@ theorem valid_exposure_catalog (valid : Valid config) :
   refine ⟨?_, ?_, ?_⟩
   · intro s hs
     have ok := each_nil hSel exposure mem
-    simp only [hs, Option.isNone_eq_false_iff, Option.isSome_iff_exists] at ok ⊢
-    exact ok
+    simp only [Bool.not_eq_false', exposureSelectorOk, hs] at ok
+    cases hParse : selector? s with
+    | none => simp [hParse] at ok
+    | some sel =>
+      simp only [hParse, Bool.and_eq_true] at ok
+      refine ⟨sel, rfl, ok.1, fun fRaw fm hExpF hFm => ?_⟩
+      have hMatch := ok.2
+      simp only [hExpF, hFm, beq_iff_eq] at hMatch
+      exact hMatch
   · have ok := each_nil hFresh exposure mem
     simpa using ok
   · intro q hq

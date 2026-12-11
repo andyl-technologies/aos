@@ -1,127 +1,92 @@
-{
-  "compactLeaseKey": "private/team-a/leases/compact",
-  "keys": [
-    {
-      "disjointFromFormatKey": true,
-      "disjointFromWalKey": true,
-      "keyClass": "immutable",
-      "kind": "manifest",
-      "rendered": "private/team-a/manifests/00000000000000000001-00000000000000000042.manifest",
-      "roundtripOk": true,
-      "valid": true
-    },
-    {
-      "disjointFromFormatKey": true,
-      "disjointFromWalKey": true,
-      "keyClass": "swap",
-      "kind": "manifestLatest",
-      "rendered": "private/team-a/manifests/_latest",
-      "roundtripOk": true,
-      "valid": true
-    },
-    {
-      "disjointFromFormatKey": true,
-      "disjointFromWalKey": true,
-      "keyClass": "immutable",
-      "kind": "hotcache",
-      "rendered": "private/team-a/catalog/hotcache/4d0b9a91cd76733f7e4e161cabf18f36c3be779a1127d836a1bf43331e588c4c.cbor",
-      "roundtripOk": true,
-      "valid": true
-    },
-    {
-      "disjointFromFormatKey": true,
-      "disjointFromWalKey": true,
-      "keyClass": "immutable",
-      "kind": "hotcacheShard",
-      "rendered": "private/team-a/catalog/shards/ce32a14d7bbb2edc238a921b7701835222a383b8a3011a7f895f24999451026c.cbor",
-      "roundtripOk": true,
-      "valid": true
-    },
-    {
-      "disjointFromFormatKey": true,
-      "disjointFromWalKey": true,
-      "keyClass": "immutable",
-      "kind": "packDir",
-      "rendered": "private/team-a/catalog/pack-dir/970172191c62a0b6d74320c8580951ad1fd473865fb074e33341f31838ee5670.cbor",
-      "roundtripOk": true,
-      "valid": true
-    },
-    {
-      "disjointFromFormatKey": true,
-      "disjointFromWalKey": true,
-      "keyClass": "immutable",
-      "kind": "snapshot",
-      "rendered": "private/team-a/provenance/snapshots/00000000000000000042.cbor",
-      "roundtripOk": true,
-      "valid": true
-    },
-    {
-      "disjointFromFormatKey": true,
-      "disjointFromWalKey": true,
-      "keyClass": "swap",
-      "kind": "timestamp",
-      "rendered": "private/team-a/provenance/timestamp.cbor",
-      "roundtripOk": true,
-      "valid": true
-    },
-    {
-      "disjointFromFormatKey": true,
-      "disjointFromWalKey": true,
-      "keyClass": "immutable",
-      "kind": "endorsement",
-      "rendered": "private/team-a/provenance/endorsements/131e6bcd1b58f2641f9bbbed0777bb22375bce3716393893477812697b40bcdd/ba79a8f770876a407bf4505cfb7e5e55fdd4115d94a6eb6dc224183546bcbff8.cbor",
-      "roundtripOk": true,
-      "valid": true
-    },
-    {
-      "disjointFromFormatKey": true,
-      "disjointFromWalKey": true,
-      "keyClass": "swap",
-      "kind": "compactLease",
-      "rendered": "private/team-a/leases/compact",
-      "roundtripOk": true,
-      "valid": true
-    }
-  ],
-  "malformedChecks": [
-    {
-      "key": "public/manifests/00000000000000000000.manifest",
-      "rejected": true
-    },
-    {
-      "key": "public/manifests/18446744073709551616.manifest",
-      "rejected": true
-    },
-    {
-      "key": "public/manifests/00000000000000000000-00000000000000000001.manifest",
-      "rejected": true
-    },
-    {
-      "key": "public/manifests/00000000000000000001-00000000000000000000.manifest",
-      "rejected": true
-    },
-    {
-      "key": "public/manifests/18446744073709551616-00000000000000000001.manifest",
-      "rejected": true
-    },
-    {
-      "key": "public/catalog/hotcache/ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789.cbor",
-      "rejected": true
-    },
-    {
-      "key": "public/catalog/shards/short.cbor",
-      "rejected": true
-    },
-    {
-      "key": "public/leases/compact/",
-      "rejected": true
-    },
-    {
-      "key": "public//leases/compact",
-      "rejected": true
-    }
-  ],
-  "parseCompactLeaseOk": true,
-  "restoreClearsPerDomainLease": true,
-  "restorePreservesManifestKey": true
-}
+{"restorePreservesManifestKey": true,
+ "restoreClearsPerDomainLease": true,
+ "parseCompactLeaseOk": true,
+ "malformedChecks":
+ [{"rejected": true, "key": "public/manifests/00000000000000000000.manifest"},
+  {"rejected": true, "key": "public/manifests/18446744073709551616.manifest"},
+  {"rejected": true,
+   "key":
+   "public/manifests/00000000000000000000-00000000000000000001.manifest"},
+  {"rejected": true,
+   "key":
+   "public/manifests/00000000000000000001-00000000000000000000.manifest"},
+  {"rejected": true,
+   "key":
+   "public/manifests/18446744073709551616-00000000000000000001.manifest"},
+  {"rejected": true,
+   "key":
+   "public/catalog/hotcache/ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789.cbor"},
+  {"rejected": true, "key": "public/catalog/shards/short.cbor"},
+  {"rejected": true, "key": "public/leases/compact/"},
+  {"rejected": true, "key": "public//leases/compact"}],
+ "keys":
+ [{"valid": true,
+   "roundtripOk": true,
+   "rendered":
+   "private/team-a/manifests/00000000000000000001-00000000000000000042.manifest",
+   "kind": "manifest",
+   "keyClass": "immutable",
+   "disjointFromWalKey": true,
+   "disjointFromFormatKey": true},
+  {"valid": true,
+   "roundtripOk": true,
+   "rendered": "private/team-a/manifests/_latest",
+   "kind": "manifestLatest",
+   "keyClass": "swap",
+   "disjointFromWalKey": true,
+   "disjointFromFormatKey": true},
+  {"valid": true,
+   "roundtripOk": true,
+   "rendered":
+   "private/team-a/catalog/hotcache/4d0b9a91cd76733f7e4e161cabf18f36c3be779a1127d836a1bf43331e588c4c.cbor",
+   "kind": "hotcache",
+   "keyClass": "immutable",
+   "disjointFromWalKey": true,
+   "disjointFromFormatKey": true},
+  {"valid": true,
+   "roundtripOk": true,
+   "rendered":
+   "private/team-a/catalog/shards/ce32a14d7bbb2edc238a921b7701835222a383b8a3011a7f895f24999451026c.cbor",
+   "kind": "hotcacheShard",
+   "keyClass": "immutable",
+   "disjointFromWalKey": true,
+   "disjointFromFormatKey": true},
+  {"valid": true,
+   "roundtripOk": true,
+   "rendered":
+   "private/team-a/catalog/pack-dir/970172191c62a0b6d74320c8580951ad1fd473865fb074e33341f31838ee5670.cbor",
+   "kind": "packDir",
+   "keyClass": "immutable",
+   "disjointFromWalKey": true,
+   "disjointFromFormatKey": true},
+  {"valid": true,
+   "roundtripOk": true,
+   "rendered":
+   "private/team-a/provenance/snapshots/00000000000000000001-00000000000000000042.cbor",
+   "kind": "snapshot",
+   "keyClass": "immutable",
+   "disjointFromWalKey": true,
+   "disjointFromFormatKey": true},
+  {"valid": true,
+   "roundtripOk": true,
+   "rendered": "private/team-a/provenance/timestamp.cbor",
+   "kind": "timestamp",
+   "keyClass": "swap",
+   "disjointFromWalKey": true,
+   "disjointFromFormatKey": true},
+  {"valid": true,
+   "roundtripOk": true,
+   "rendered":
+   "private/team-a/provenance/endorsements/131e6bcd1b58f2641f9bbbed0777bb22375bce3716393893477812697b40bcdd/ba79a8f770876a407bf4505cfb7e5e55fdd4115d94a6eb6dc224183546bcbff8.cbor",
+   "kind": "endorsement",
+   "keyClass": "immutable",
+   "disjointFromWalKey": true,
+   "disjointFromFormatKey": true},
+  {"valid": true,
+   "roundtripOk": true,
+   "rendered": "private/team-a/leases/compact",
+   "kind": "compactLease",
+   "keyClass": "swap",
+   "disjointFromWalKey": true,
+   "disjointFromFormatKey": true}],
+ "compactLeaseKey": "private/team-a/leases/compact"}

@@ -1,24 +1,6 @@
-{
-  "effects": [
-    {
-      "do": "putShard",
-      "members": [
-        "s1",
-        "s2"
-      ],
-      "site": "home"
-    },
-    {
-      "do": "putShard",
-      "members": [
-        "s3"
-      ],
-      "site": "home"
-    },
-    {
-      "do": "putManifest",
-      "manifestSeq": 42,
-      "site": "home"
-    }
-  ]
-}
+{"effects":
+ [{"site": "home", "members": ["s1", "s2"], "do": "putShard"},
+  {"site": "home", "members": ["s3"], "do": "putShard"},
+  {"site": "home", "manifestSeq": 42, "do": "putManifest"},
+  {"site": "home", "seq": 42, "epoch": 3, "do": "putSnapshot"},
+  {"site": "home", "seq": 42, "do": "putTimestamp"}]}

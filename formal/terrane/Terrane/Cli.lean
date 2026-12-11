@@ -666,6 +666,11 @@ private theorem parseFreshnessBytes_strict_pos {raw : Bytes} {n : Nat}
       · cases h
     · cases h
 
+/-- Maximum raw byte length accepted by `parseSelectorSpec` (matching the wire
+`Terrane-Selector` 4 KiB budget so oversized selectors fail cleanly at CLI/config
+parse time). -/
+def maxSelectorSpecBytes : Nat := 4096
+
 /-- Parses a structured `--selector SPEC` string into a canonical
 `Provenance.Selector`.
 
@@ -677,9 +682,9 @@ Grammar (semicolon-separated clauses, no empty clauses):
 * `local:<key>=<value>` adds a required local-policy label.
 * `fresh:<monotonic|strict:N>` sets `freshness` (at most once; `0 < N`).
 
-Requires at least one `tier:` clause. -/
+Requires at least one `tier:` clause and at most `maxSelectorSpecBytes` bytes. -/
 def parseSelectorSpec (bs : Bytes) : Option Provenance.Selector :=
-  if bs.isEmpty || bs.contains 0x00 || !validUtf8 bs then none
+  if bs.isEmpty || maxSelectorSpecBytes < bs.length || bs.contains 0x00 || !validUtf8 bs then none
   else
     let clauses := splitBytesOn 0x3B bs
     let rec step (cs : List Bytes)
@@ -796,7 +801,8 @@ local-scoped `requiredLocal` entries, and strictly positive strict freshness
 windows (`0 < maxAge`). -/
 theorem parseSelectorSpec_valid {bs : Bytes} {sel : Provenance.Selector}
     (h : parseSelectorSpec bs = some sel) :
-    sel.tiers ≠ [] ∧
+    bs.length ≤ maxSelectorSpecBytes ∧
+      sel.tiers ≠ [] ∧
       (∀ t ∈ sel.tiers, ∀ l ∈ t.requiredLabels,
         validUtf8Name l.key = true ∧ !l.value.isEmpty = true ∧
           validUtf8 l.value = true ∧ (0x00 : UInt8) ∉ l.value) ∧
@@ -806,8 +812,11 @@ theorem parseSelectorSpec_valid {bs : Bytes} {sel : Provenance.Selector}
   unfold parseSelectorSpec at h
   split at h
   · cases h
-  · exact parseSelectorSpec_step_valid _ [] [] none
-      (fun _ hm => by cases hm) (fun _ hm => by cases hm) (fun _ hm => by cases hm) h
+  · rename_i hOk
+    simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hOk
+    exact ⟨Nat.le_of_not_lt hOk.1.1.2,
+      parseSelectorSpec_step_valid _ [] [] none
+        (fun _ hm => by cases hm) (fun _ hm => by cases hm) (fun _ hm => by cases hm) h⟩
 
 /-- Reads a structured provenance selector specification for `--selector SPEC`. -/
 def selector? (raw : Text) : Option Provenance.Selector :=

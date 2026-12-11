@@ -356,16 +356,37 @@ def selectFromTiers (requiredLocal : List ScopedLabel) (recalls : RecallSet)
     | none =>
       classifyEmptyTier false (!tierAll.isEmpty)) orderedTiers
 
-/-- Core deterministic authenticated label router over derived `Variant`s. -/
+/-- Effective recall set enforced on catalog reads: compacted snapshot recalls
+plus any uncompacted domain/global recalls (`extraRecalls`). -/
+def effectiveRecalls (snap : Snapshot) (extraRecalls : RecallSet := ⟨[]⟩) : RecallSet :=
+  ⟨snap.recalls.entries ++ extraRecalls.entries⟩
+
+/-- `isRecalled` distributes over `effectiveRecalls`. -/
+theorem isRecalled_effectiveRecalls_iff (snap : Snapshot) (extraRecalls : RecallSet) (v : Variant) :
+    isRecalled (effectiveRecalls snap extraRecalls) v =
+      (isRecalled snap.recalls v || isRecalled extraRecalls v) := by
+  simp [effectiveRecalls, isRecalled, List.any_append]
+
+/-- Being non-recalled under `effectiveRecalls` means non-recalled under both
+`snap.recalls` and `extraRecalls`. -/
+theorem isRecalled_effectiveRecalls_false {snap : Snapshot} {extraRecalls : RecallSet}
+    {v : Variant} (h : isRecalled (effectiveRecalls snap extraRecalls) v = false) :
+    isRecalled snap.recalls v = false ∧ isRecalled extraRecalls v = false := by
+  rw [isRecalled_effectiveRecalls_iff, Bool.or_eq_false_iff] at h
+  exact h
+
+/-- Core deterministic authenticated label router over derived `Variant`s,
+enforcing both compacted `snap.recalls` and live uncompacted `extraRecalls`. -/
 def select (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
-    (variants : List Variant) (sel : Selector) (ns key : Bytes) : Option Variant :=
+    (variants : List Variant) (sel : Selector) (ns key : Bytes)
+    (extraRecalls : RecallSet := ⟨[]⟩) : Option Variant :=
   if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     none
   else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
       sel.freshness sel.localFloorSeq env.now snap ts then
     none
   else
-    selectFromTiers sel.requiredLocal snap.recalls
+    selectFromTiers sel.requiredLocal (effectiveRecalls snap extraRecalls)
       (variants.filter fun v => v.ns == ns && v.key == key)
       (sortTiersDesc sel.tiers)
 
@@ -662,7 +683,8 @@ def authorizedSelect (hash : Hash) (env : RouterEnv)
     (endorsements : List Endorsement)
     (closureOf : Multimap.Record → Option Digest)
     (sel : Selector) (ns key : Bytes)
-    (reloadedAfterGap : Bool := false) : Option Variant :=
+    (reloadedAfterGap : Bool := false)
+    (extraRecalls : RecallSet := ⟨[]⟩) : Option Variant :=
   if !Wal.validCatalogNamespace ns ||
      !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
@@ -693,7 +715,7 @@ def authorizedSelect (hash : Hash) (env : RouterEnv)
     | some l0Entries =>
       let overlaid := Multimap.overlayAttributed hash env.authScheme l1 l0Entries
       let variants := overlaid.map (variantOfRecord env policies localLabels endorsements closureOf)
-      select env snap ts variants sel ns key
+      select env snap ts variants sel ns key extraRecalls
 
 /-- Walks tiers in descending priority order and returns ALL non-recalled
 variants (both `.live` and `.tombstone`) admitted by the first non-empty
@@ -716,9 +738,11 @@ def selectAllFromTiers (req : List ScopedLabel) (recalls : RecallSet)
         if tier.allowFallbackOnMiss then selectAllFromTiers req recalls keyVariants rest else []
 
 /-- Selects all non-recalled variants admitted by `sel`'s winning tier for
-`(ns, key)`, after verifying snapshot freshness and server freshness policy. -/
+`(ns, key)`, after verifying snapshot freshness and server freshness policy,
+enforcing both compacted `snap.recalls` and live uncompacted `extraRecalls`. -/
 def selectAllAdmittedVariants (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
-    (variants : List Variant) (sel : Selector) (ns key : Bytes) : Option (List Variant) :=
+    (variants : List Variant) (sel : Selector) (ns key : Bytes)
+    (extraRecalls : RecallSet := ⟨[]⟩) : Option (List Variant) :=
   if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys
       env.catalogId env.domain sel.freshness sel.localFloorSeq env.now snap ts then
     none
@@ -726,7 +750,8 @@ def selectAllAdmittedVariants (env : RouterEnv) (snap : Snapshot) (ts : Option T
     none
   else
     let keyVariants := variants.filter fun v => v.ns == ns && v.key == key
-    some (selectAllFromTiers sel.requiredLocal snap.recalls keyVariants (sortTiersDesc sel.tiers))
+    some (selectAllFromTiers sel.requiredLocal (effectiveRecalls snap extraRecalls)
+      keyVariants (sortTiersDesc sel.tiers))
 
 /-- **End-to-End Authorized Multi-Variant Catalog Query (`authorizedSelectAll`):**
 Enforces the EXACT same token, per-key `catalogKeyAuthorized`,
@@ -746,7 +771,8 @@ def authorizedSelectAll (hash : Hash) (env : RouterEnv)
     (endorsements : List Endorsement)
     (closureOf : Multimap.Record → Option Digest)
     (sel : Selector) (ns key : Bytes)
-    (reloadedAfterGap : Bool := false) : Option (List Variant) :=
+    (reloadedAfterGap : Bool := false)
+    (extraRecalls : RecallSet := ⟨[]⟩) : Option (List Variant) :=
   if !Wal.validCatalogNamespace ns ||
      !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
@@ -777,7 +803,7 @@ def authorizedSelectAll (hash : Hash) (env : RouterEnv)
     | some l0Entries =>
       let overlaid := Multimap.overlayAttributed hash env.authScheme l1 l0Entries
       let variants := overlaid.map (variantOfRecord env policies localLabels endorsements closureOf)
-      selectAllAdmittedVariants env snap ts variants sel ns key
+      selectAllAdmittedVariants env snap ts variants sel ns key extraRecalls
 
 /-! ## Helper Lemmas & Central Router Theorems -/
 
@@ -1012,13 +1038,14 @@ theorem select_respects_freshness {env : RouterEnv} {snap : Snapshot} {ts : Opti
 revoked variant is EVER returned by `select`, and every returned variant
 satisfies one of the selector's explicitly permitted tiers AND freshness. -/
 theorem deny_overrides_all_positive {env : RouterEnv} {snap : Snapshot} {ts : Option Timestamp}
-    {variants : List Variant} {sel : Selector} {ns key : Bytes} {v : Variant}
-    (picked : select env snap ts variants sel ns key = some v) :
+    {variants : List Variant} {sel : Selector} {ns key : Bytes} {extraRecalls : RecallSet}
+    {v : Variant}
+    (picked : select env snap ts variants sel ns key extraRecalls = some v) :
     freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
       checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts = true ∧
-      isRecalled snap.recalls v = false ∧ v ∈ variants ∧ v.ns = ns ∧ v.key = key ∧
-      ∃ t ∈ sortTiersDesc sel.tiers, v.satisfiesTier sel.requiredLocal t = true := by
+      isRecalled (effectiveRecalls snap extraRecalls) v = false ∧ v ∈ variants ∧ v.ns = ns ∧
+      v.key = key ∧ ∃ t ∈ sortTiersDesc sel.tiers, v.satisfiesTier sel.requiredLocal t = true := by
   unfold select at picked
   split at picked
   · cases picked
@@ -1106,8 +1133,8 @@ theorem tier_barrier_blocks_recall_fallback {env : RouterEnv} {snap : Snapshot}
         have hRec := allRecalled v hv.1.1 hv.1.2.1 hv.1.2.2 hv.2
         simp [hRec]
       refine selectTiered_respects_recall_barrier ?_ barrier
-      simp only [hAdmEmpty, hNonEmpty, pickBestVariant, classifyEmptyTier, Bool.not_false,
-        Bool.false_eq_true, ↓reduceIte]
+      simp only [effectiveRecalls, List.append_nil, hAdmEmpty, hNonEmpty, pickBestVariant,
+        classifyEmptyTier, Bool.not_false, Bool.false_eq_true, ↓reduceIte]
 
 private theorem isEmpty_eq_of_sameSet {α : Type} {xs ys : List α}
     (same : ∀ x, x ∈ xs ↔ x ∈ ys) : xs.isEmpty = ys.isEmpty := by
@@ -1444,9 +1471,10 @@ theorem authorizedSelect_sound {hash : Hash} {env : RouterEnv}
     {endorsements : List Endorsement}
     {closureOf : Multimap.Record → Option Digest}
     {sel : Selector} {ns key : Bytes} {v : Variant}
-    {reloadedAfterGap : Bool}
+    {reloadedAfterGap : Bool} {extraRecalls : RecallSet}
     (picked : authorizedSelect hash env token possession manifest l1 budget pulledByWriter
-      snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap = some v) :
+      snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap
+      extraRecalls = some v) :
     Format.Token.wellFormed token = true ∧
       Format.Token.withinLimits token (Format.Token.encode token).length = true ∧
       catalogKeyAuthorized env token possession ns key = true ∧
@@ -1467,7 +1495,7 @@ theorem authorizedSelect_sound {hash : Hash} {env : RouterEnv}
       Multimap.isCanonical l1 = true ∧
       Multimap.isValid l1 = true ∧
       (pulledByWriter.map Prod.fst).Nodup ∧
-      isRecalled snap.recalls v = false ∧
+      isRecalled (effectiveRecalls snap extraRecalls) v = false ∧
       ∃ t ∈ sortTiersDesc sel.tiers, v.satisfiesTier sel.requiredLocal t = true := by
   unfold authorizedSelect at picked
   split at picked
@@ -1682,8 +1710,10 @@ theorem authorizedSelectAll_sound {hash : Hash} {env : RouterEnv}
     {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
     {endorsements : List Endorsement} {closureOf : Multimap.Record → Option Digest}
     {sel : Selector} {ns key : Bytes} {vs : List Variant} {reloadedAfterGap : Bool}
+    {extraRecalls : RecallSet}
     (ok : authorizedSelectAll hash env token possession manifest l1 budget pulledByWriter
-      snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap = some vs) :
+      snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap
+      extraRecalls = some vs) :
     Format.Token.wellFormed token = true ∧
       Format.Token.withinLimits token (Format.Token.encode token).length = true ∧
       catalogKeyAuthorized env token possession ns key = true ∧
@@ -1704,7 +1734,8 @@ theorem authorizedSelectAll_sound {hash : Hash} {env : RouterEnv}
       Multimap.isCanonical l1 = true ∧
       Multimap.isValid l1 = true ∧
       (pulledByWriter.map Prod.fst).Nodup ∧
-      ∀ v ∈ vs, v.ns = ns ∧ v.key = key ∧ isRecalled snap.recalls v = false ∧
+      ∀ v ∈ vs, v.ns = ns ∧ v.key = key ∧
+        isRecalled (effectiveRecalls snap extraRecalls) v = false ∧
         ∃ t ∈ sortTiersDesc sel.tiers, v.satisfiesTier sel.requiredLocal t = true := by
   unfold authorizedSelectAll at ok
   split at ok
@@ -1781,7 +1812,8 @@ def hotcacheAuthorizedSelect (hash : Hash) (env : RouterEnv)
     (endorsements : List Endorsement)
     (closureOf : Multimap.Record → Option Digest)
     (sel : Selector) (ns key : Bytes)
-    (reloadedAfterGap : Bool := false) : Option Variant :=
+    (reloadedAfterGap : Bool := false)
+    (extraRecalls : RecallSet := ⟨[]⟩) : Option Variant :=
   if !Wal.validCatalogNamespace ns ||
      !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
@@ -1813,7 +1845,7 @@ def hotcacheAuthorizedSelect (hash : Hash) (env : RouterEnv)
           (Multimap.recordOfAttributed hash env.authScheme))
       let keyRecs := Multimap.merge l1KeyRecs l0KeyRecs
       let keyVariants := keyRecs.map (variantOfRecord env policies localLabels endorsements closureOf)
-      select env snap ts keyVariants sel ns key
+      select env snap ts keyVariants sel ns key extraRecalls
     | _, _ => none
 
 /-- **Hotcache Authorization Request Validity:** Whenever
@@ -1936,6 +1968,7 @@ theorem hotcacheAuthorizedSelect_equiv (hash : Hash) (env : RouterEnv)
     (policies : List QuorumPolicy) (localLabels : Multimap.Record → List (Bytes × Bytes))
     (endorsements : List Endorsement) (closureOf : Multimap.Record → Option Digest)
     (sel : Selector) (ns key : Bytes) (reloadedAfterGap : Bool := false)
+    (extraRecalls : RecallSet := ⟨[]⟩)
     (hBuilt : Multimap.buildHotcacheWithShards manifest.treeRoot l1 bloomBits shardSize =
       (hc, externalShards))
     (hRoot : Multimap.multimapRoot l1 = manifest.treeRoot)
@@ -1947,10 +1980,10 @@ theorem hotcacheAuthorizedSelect_equiv (hash : Hash) (env : RouterEnv)
     (hStore : ∀ p ∈ externalShards, fetchShard p.1 = some p.2) :
     hotcacheAuthorizedSelect hash env token possession manifest hc fetchShard budget
       pulledByWriter snap ts policies localLabels endorsements closureOf sel ns key
-      reloadedAfterGap =
+      reloadedAfterGap extraRecalls =
     authorizedSelect hash env token possession manifest l1 budget
       pulledByWriter snap ts policies localLabels endorsements closureOf sel ns key
-      reloadedAfterGap := by
+      reloadedAfterGap extraRecalls := by
   have hHcEq : hc = (Multimap.buildHotcacheWithShards manifest.treeRoot l1 bloomBits shardSize).1 := by
     rw [hBuilt]
   have hShEq : externalShards =
@@ -2012,14 +2045,17 @@ theorem hotcacheAuthorizedSelect_hit_matches_authorizedSelect_untrusted
     (policies : List QuorumPolicy) (localLabels : Multimap.Record → List (Bytes × Bytes))
     (endorsements : List Endorsement) (closureOf : Multimap.Record → Option Digest)
     (sel : Selector) (ns key : Bytes) (reloadedAfterGap : Bool := false)
+    (extraRecalls : RecallSet := ⟨[]⟩)
     {v : Variant}
     (hRoot : Multimap.multimapRoot l1 = manifest.treeRoot)
     (hCan : Multimap.isCanonical l1 = true)
     (hVal : Multimap.isValid l1 = true)
     (hHit : hotcacheAuthorizedSelect hash env token possession manifest hc fetchShard budget
-      [] snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap = some v) :
+      [] snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap
+      extraRecalls = some v) :
     authorizedSelect hash env token possession manifest l1 budget
-      [] snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap = some v ∨
+      [] snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap
+      extraRecalls = some v ∨
       Blake3.CollidesIn Blake3.hash256
         (Multimap.hotcacheLookupPreimages hc fetchShard ns key)
         (Multimap.multimapPreimages l1) := by
@@ -2144,12 +2180,13 @@ theorem mem_sortedUniqueKeys {x : Bytes} {ks : List Bytes} :
 `select` per key, returning sorted `(key, winningVariant)` pairs (powering
 `refs` listing, OCI `tags/list` / `referrers`, and Actions `restore-keys`). -/
 def selectPrefix (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
-    (variants : List Variant) (sel : Selector) (ns keyPrefix : Bytes) :
+    (variants : List Variant) (sel : Selector) (ns keyPrefix : Bytes)
+    (extraRecalls : RecallSet := ⟨[]⟩) :
     List (Bytes × Variant) :=
   let keys := sortedUniqueKeys
     ((variants.filter fun v => v.ns == ns && Store.bytesPrefix keyPrefix v.key).map Variant.key)
   keys.filterMap fun k =>
-    (select env snap ts variants sel ns k).map fun v => (k, v)
+    (select env snap ts variants sel ns k extraRecalls).map fun v => (k, v)
 
 /-- Upfront token gate for `authorizedPrefixScan`: verifies full
 `Authz.authorize` on `⟨env.domain, none, .read⟩` for `ns = "refs"` (matching
@@ -2186,7 +2223,8 @@ def authorizedPrefixScan (hash : Hash) (env : RouterEnv)
     (endorsements : List Endorsement)
     (closureOf : Multimap.Record → Option Digest)
     (sel : Selector) (ns keyPrefix : Bytes)
-    (reloadedAfterGap : Bool := false) : Option (List (Bytes × Variant)) :=
+    (reloadedAfterGap : Bool := false)
+    (extraRecalls : RecallSet := ⟨[]⟩) : Option (List (Bytes × Variant)) :=
   if !Wal.validCatalogNamespace ns ||
      !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
@@ -2220,7 +2258,7 @@ def authorizedPrefixScan (hash : Hash) (env : RouterEnv)
     | some l0Entries =>
       let overlaid := Multimap.overlayAttributed hash env.authScheme l1 l0Entries
       let variants := overlaid.map (variantOfRecord env policies localLabels endorsements closureOf)
-      let rows := selectPrefix env snap ts variants sel ns keyPrefix
+      let rows := selectPrefix env snap ts variants sel ns keyPrefix extraRecalls
       let authorizedRows :=
         if ns == Authz.refsSpace then
           rows.filter fun p => catalogKeyPermitted env token ns p.1
@@ -2365,9 +2403,11 @@ theorem authorizedPrefixScan_mem_select {hash : Hash} {env : RouterEnv}
     {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
     {endorsements : List Endorsement} {closureOf : Multimap.Record → Option Digest}
     {sel : Selector} {ns keyPrefix : Bytes} {reloadedAfterGap : Bool}
+    {extraRecalls : RecallSet}
     {rows : List (Bytes × Variant)}
     (ok : authorizedPrefixScan hash env token possession manifest l1 budget pulledByWriter
-      snap ts policies localLabels endorsements closureOf sel ns keyPrefix reloadedAfterGap = some rows) :
+      snap ts policies localLabels endorsements closureOf sel ns keyPrefix reloadedAfterGap
+      extraRecalls = some rows) :
     ∃ l0Entries,
       collectValidatedWalEntries env.sigScheme env.authScheme env.issuers
         budget env.catalogId env.domain manifest pulledByWriter reloadedAfterGap = some l0Entries ∧
@@ -2377,7 +2417,7 @@ theorem authorizedPrefixScan_mem_select {hash : Hash} {env : RouterEnv}
         select env snap ts
           ((Multimap.overlayAttributed hash env.authScheme l1 l0Entries).map
             (variantOfRecord env policies localLabels endorsements closureOf))
-          sel ns k = some v := by
+          sel ns k extraRecalls = some v := by
   unfold authorizedPrefixScan at ok
   split at ok
   · cases ok
@@ -2572,11 +2612,13 @@ theorem authorizedPrefixScan_never_returns_recalled {hash : Hash} {env : RouterE
     {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
     {endorsements : List Endorsement} {closureOf : Multimap.Record → Option Digest}
     {sel : Selector} {ns keyPrefix : Bytes} {reloadedAfterGap : Bool}
+    {extraRecalls : RecallSet}
     {rows : List (Bytes × Variant)}
     (ok : authorizedPrefixScan hash env token possession manifest l1 budget pulledByWriter
-      snap ts policies localLabels endorsements closureOf sel ns keyPrefix reloadedAfterGap = some rows)
+      snap ts policies localLabels endorsements closureOf sel ns keyPrefix reloadedAfterGap
+      extraRecalls = some rows)
     {k : Bytes} {v : Variant} (mem : (k, v) ∈ rows) :
-    isRecalled snap.recalls v = false ∧
+    isRecalled (effectiveRecalls snap extraRecalls) v = false ∧
       v.ns = ns ∧ v.key = k ∧ Store.bytesPrefix keyPrefix k = true := by
   obtain ⟨_, _, hMemIff⟩ := authorizedPrefixScan_mem_select ok
   obtain ⟨hPre, _, hSel⟩ := (hMemIff k v).mp mem

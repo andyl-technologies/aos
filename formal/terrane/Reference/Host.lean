@@ -456,12 +456,25 @@ def runIpcAndStateLayouts (j : Json) : Except String Json := do
   let cacheRespsOk := cacheResps.all fun r =>
     System.cacheIpcResponseLayout.decode (System.cacheIpcResponseLayout.encode r) == some r
   let cacheRespFdFlags := cacheResps.map (·.passesFd)
-  let leaseRows : List (Nat × Nat × List Digest) := [(7, 1700000300, [fid1, fid2])]
+  let leaseRows : List (Cache.Lease Digest) :=
+    [⟨7, [fid1, fid2], 1700000300, false⟩,
+     ⟨8, [fid2], 1700000900, true⟩]
   let leaseBytes := Recover.leaseTableLayout.encode leaseRows
   let leaseOk := Recover.leaseTableLayout.decode leaseBytes == some leaseRows
-  let verityRows : List (Digest × Digest) := [(fid1, verityDig)]
+  let dupLeaseBytes := Recover.leaseTableLayout.encode
+    [⟨7, [fid1], 1700000300, false⟩, ⟨7, [fid2], 1700000400, true⟩]
+  let dupLeaseRejected := (Recover.leaseTableLayout.decode dupLeaseBytes).isNone
+  let verityRows : List (Digest × Digest) := [(fid1, verityDig), (fid2, verityDig)]
   let verityBytes := Recover.verityTableLayout.encode verityRows
   let verityOk := Recover.verityTableLayout.decode verityBytes == some verityRows
+  let dupVerityBytes := Recover.verityTableLayout.encode [(fid1, verityDig), (fid1, fid2)]
+  let dupVerityRejected := (Recover.verityTableLayout.decode dupVerityBytes).isNone
+  let ipcBadDigestRejected :=
+    (System.sealerIpcRequestLayout.decode (Cbor.encode (.array [.uint 1, .bytes [0x01, 0x02]]))).isNone
+  let ipcBadTagRejected :=
+    (System.cacheIpcRequestLayout.decode (Cbor.encode (.array [.uint 99]))).isNone
+  let ipcBadBoolRejected :=
+    (System.sealerIpcRequestLayout.decode (Cbor.encode (.array [.uint 3, .uint 2]))).isNone
   return Json.mkObj [
     ("sealerSocketPath", Json.str (text sealSock)),
     ("publicCacheSocketPath", Json.str (text pubSock)),
@@ -475,8 +488,13 @@ def runIpcAndStateLayouts (j : Json) : Except String Json := do
     ("cacheResponsePassesFd", toJson cacheRespFdFlags),
     ("leaseTableRoundTrip", Json.bool leaseOk),
     ("leaseTableCborLen", toJson leaseBytes.length),
+    ("leaseDuplicateIdRejected", Json.bool dupLeaseRejected),
     ("verityTableRoundTrip", Json.bool verityOk),
-    ("verityTableCborLen", toJson verityBytes.length)
+    ("verityTableCborLen", toJson verityBytes.length),
+    ("verityDuplicateKeyRejected", Json.bool dupVerityRejected),
+    ("ipcBadDigestRejected", Json.bool ipcBadDigestRejected),
+    ("ipcBadTagRejected", Json.bool ipcBadTagRejected),
+    ("ipcBadBoolRejected", Json.bool ipcBadBoolRejected)
   ]
 
 def run (j : Json) : Except String Json := do
