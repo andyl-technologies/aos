@@ -365,6 +365,12 @@ impl Database {
                          WHERE registry_id = ?1 AND state IN('active', 'completing'))
                        AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions
                          WHERE registry_id = ?1 AND state IN('preparing', 'committing'))
+                       AND NOT EXISTS (SELECT 1 FROM oci_leases
+                         WHERE registry_id = ?1 AND expires_at > ?3)
+                       AND NOT EXISTS (SELECT 1 FROM oci_blob_claims
+                         WHERE registry_id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks
+                         WHERE registry_id = ?1)
                        AND NOT EXISTS (SELECT 1 FROM oci_gc_runs
                          WHERE registry_id = ?1
                            AND (state = 'applying'
@@ -377,6 +383,15 @@ impl Database {
                     vals![registry_id, expected_registry_resource_version, now],
                 )
                 .expecting(1),
+                Statement::new(
+                    "UPDATE oci_gc_runs
+                     SET state = 'aborted', finished_at = ?2,
+                         last_error = 'superseded by purge fence after review expiry',
+                         resource_version = resource_version + 1
+                     WHERE registry_id = ?1 AND state = 'planned' AND expires_at <= ?2",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
                 Statement::new(
                     "INSERT INTO oci_registry_purge_fences
                        (registry_id, actor_id, idempotency_key,
@@ -573,6 +588,13 @@ impl Database {
                   AND capability.binding_write_revision = inventory.binding_write_revision
                  WHERE entry.registry_id = ?1 AND entry.classification = 'untracked'
                    AND entry.deleted_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM oci_blob_claims claim
+                     WHERE claim.registry_id = entry.registry_id
+                       AND claim.digest = entry.object_digest)
+                   AND NOT EXISTS (SELECT 1 FROM oci_blobs stored_blob
+                     WHERE stored_blob.registry_id = entry.registry_id
+                       AND stored_blob.digest = entry.object_digest
+                       AND stored_blob.lifecycle_state = 'active')
                    AND (CAST(?2 AS VARCHAR) IS NULL OR entry.generation_id > ?2
                      OR (entry.generation_id = ?2 AND entry.object_key > ?3))
                  ORDER BY entry.generation_id, entry.object_key LIMIT ?4",
@@ -750,18 +772,24 @@ impl Database {
                      OR credential.validation_state = 'valid')
                    AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
                      WHERE registry_lock.registry_id = entry.registry_id)
-                   AND (?7 = 'delete' OR NOT EXISTS (
+                   AND NOT EXISTS (
                      SELECT 1 FROM oci_registry_purge_fences purge_fence
                      WHERE purge_fence.registry_id = entry.registry_id
-                       AND purge_fence.state = 'collecting'))",
+                       AND purge_fence.state = 'collecting')
+                   AND NOT EXISTS (SELECT 1 FROM oci_blob_claims claim
+                     WHERE claim.registry_id = entry.registry_id
+                       AND claim.digest = entry.object_digest)
+                   AND NOT EXISTS (SELECT 1 FROM oci_blobs stored_blob
+                     WHERE stored_blob.registry_id = entry.registry_id
+                       AND stored_blob.digest = entry.object_digest
+                       AND stored_blob.lifecycle_state = 'active')",
                 &vals![
                     input.registry_id,
                     input.placement_id,
                     input.inventory_generation_id,
                     input.object_key,
                     input.expected_mutation_epoch,
-                    oldest_capability,
-                    input.repair_kind.as_str()
+                    oldest_capability
                 ],
             )
             .await?
@@ -803,15 +831,11 @@ impl Database {
                      WHERE registry_id = ?1 AND mutation_epoch = ?2
                        AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
                          WHERE registry_lock.registry_id = ?1)
-                       AND (?3 = 'delete' OR NOT EXISTS (
+                       AND NOT EXISTS (
                          SELECT 1 FROM oci_registry_purge_fences purge_fence
                          WHERE purge_fence.registry_id = ?1
-                           AND purge_fence.state = 'collecting'))",
-                    vals![
-                        input.registry_id,
-                        input.expected_mutation_epoch,
-                        input.repair_kind.as_str()
-                    ],
+                           AND purge_fence.state = 'collecting')",
+                    vals![input.registry_id, input.expected_mutation_epoch],
                 )
                 .expecting(1),
                 Statement::new(
@@ -845,10 +869,17 @@ impl Database {
                      AND registry_state.mutation_epoch = ?28)
                    AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
                      WHERE registry_lock.registry_id = ?2)
-                   AND (?24 = 'delete' OR NOT EXISTS (
+                   AND NOT EXISTS (
                      SELECT 1 FROM oci_registry_purge_fences purge_fence
                      WHERE purge_fence.registry_id = ?2
-                       AND purge_fence.state = 'collecting'))
+                       AND purge_fence.state = 'collecting')
+                   AND NOT EXISTS (SELECT 1 FROM oci_blob_claims claim
+                     WHERE claim.registry_id = ?2
+                       AND claim.digest = ?20)
+                   AND NOT EXISTS (SELECT 1 FROM oci_blobs stored_blob
+                     WHERE stored_blob.registry_id = ?2
+                       AND stored_blob.digest = ?20
+                       AND stored_blob.lifecycle_state = 'active')
                    AND NOT EXISTS (
                      SELECT 1 FROM staged_release_objects staged_object
                      JOIN staged_release_revisions staged_revision
@@ -990,15 +1021,11 @@ impl Database {
                      WHERE registry_id = ?1 AND mutation_epoch = ?2
                        AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
                          WHERE registry_lock.registry_id = ?1)
-                       AND (?3 = 'delete' OR NOT EXISTS (
+                       AND NOT EXISTS (
                          SELECT 1 FROM oci_registry_purge_fences purge_fence
                          WHERE purge_fence.registry_id = ?1
-                           AND purge_fence.state = 'collecting'))",
-                    vals![
-                        current.registry_id,
-                        current.captured_mutation_epoch,
-                        current.repair_kind.as_str()
-                    ],
+                           AND purge_fence.state = 'collecting')",
+                    vals![current.registry_id, current.captured_mutation_epoch],
                 )
                 .expecting(1),
                 Statement::new(
@@ -1010,10 +1037,17 @@ impl Database {
                    AND expires_at > ?7 AND captured_mutation_epoch = ?6
                    AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
                      WHERE registry_lock.registry_id = oci_untracked_repair_plans.registry_id)
-                   AND (repair_kind = 'delete' OR NOT EXISTS (
+                   AND NOT EXISTS (
                      SELECT 1 FROM oci_registry_purge_fences purge_fence
                      WHERE purge_fence.registry_id = oci_untracked_repair_plans.registry_id
-                       AND purge_fence.state = 'collecting'))
+                       AND purge_fence.state = 'collecting')
+                   AND NOT EXISTS (SELECT 1 FROM oci_blob_claims claim
+                     WHERE claim.registry_id = oci_untracked_repair_plans.registry_id
+                       AND claim.digest = oci_untracked_repair_plans.object_digest)
+                   AND NOT EXISTS (SELECT 1 FROM oci_blobs stored_blob
+                     WHERE stored_blob.registry_id = oci_untracked_repair_plans.registry_id
+                       AND stored_blob.digest = oci_untracked_repair_plans.object_digest
+                       AND stored_blob.lifecycle_state = 'active')
                    AND NOT EXISTS (
                      SELECT 1 FROM staged_release_objects staged_object
                      JOIN staged_release_revisions staged_revision
@@ -1125,6 +1159,56 @@ impl Database {
         self.oci_untracked_repair_plan_for_actor(&input.plan_id, &input.actor_id)
             .await?
             .context("OCI untracked repair plan disappeared after apply")
+    }
+
+    /// Explicitly aborts an unapplied, pending, or failed untracked-object
+    /// repair plan and releases any credential hold so it cannot deadlock
+    /// purge-fence acquisition or registry deletion.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed inputs, an absent/unowned plan, a stale
+    /// resource version, an already-claimed or terminal plan, or database
+    /// failure.
+    pub async fn abort_oci_untracked_repair_plan(
+        &self,
+        plan_id: &str,
+        actor_id: &str,
+        expected_resource_version: i64,
+        reason: &str,
+        now: i64,
+    ) -> Result<OciUntrackedRepairPlanRecord> {
+        validate_key_bytes(plan_id, "OCI repair plan id", 64)?;
+        validate_key_bytes(actor_id, "OCI repair actor id", 128)?;
+        if expected_resource_version < 1 || now <= 0 {
+            bail!("OCI untracked repair abort identity is invalid");
+        }
+        let reason = crate::db::sanitize_log_text(reason);
+        self.backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE oci_untracked_repair_plans
+                     SET state = 'aborted',
+                         finished_at = COALESCE(finished_at, ?4),
+                         last_error = ?5,
+                         resource_version = resource_version + 1
+                     WHERE id = ?1 AND actor_id = ?2
+                       AND resource_version = ?3
+                       AND state IN ('planned', 'pending', 'failed')",
+                    vals![plan_id, actor_id, expected_resource_version, now, reason],
+                )
+                .expecting(1),
+                Statement::new(
+                    "DELETE FROM oci_untracked_repair_credential_holds
+                     WHERE plan_id = ?1",
+                    vals![plan_id],
+                )
+                .unchecked(),
+            ])
+            .await?;
+        self.oci_untracked_repair_plan_for_actor(plan_id, actor_id)
+            .await?
+            .context("OCI untracked repair plan disappeared after abort")
     }
 }
 

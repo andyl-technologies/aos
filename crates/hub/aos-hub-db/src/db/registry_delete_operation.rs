@@ -415,7 +415,7 @@ impl Database {
 fn fence_statements(
     input: &PrepareRegistryDeletion<'_>,
     captured_mutation_epoch: i64,
-) -> [crate::backend::CheckedStatement; 5] {
+) -> [crate::backend::CheckedStatement; 6] {
     let next_mutation_epoch = captured_mutation_epoch.saturating_add(1);
     [
         Statement::new(
@@ -464,6 +464,12 @@ fn fence_statements(
                  WHERE registry_id = ?1 AND state IN('active', 'completing'))
                AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions
                  WHERE registry_id = ?1 AND state IN('preparing', 'committing'))
+               AND NOT EXISTS (SELECT 1 FROM oci_leases
+                 WHERE registry_id = ?1 AND expires_at > ?4)
+               AND NOT EXISTS (SELECT 1 FROM oci_blob_claims
+                 WHERE registry_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks
+                 WHERE registry_id = ?1)
                AND NOT EXISTS (SELECT 1 FROM oci_gc_runs
                  WHERE registry_id = ?1
                    AND (state = 'applying'
@@ -481,6 +487,15 @@ fn fence_statements(
             ],
         )
         .expecting(1),
+        Statement::new(
+            "UPDATE oci_gc_runs
+             SET state = 'aborted', finished_at = ?2,
+                 last_error = 'superseded by purge fence after review expiry',
+                 resource_version = resource_version + 1
+             WHERE registry_id = ?1 AND state = 'planned' AND expires_at <= ?2",
+            vals![input.registry_id, input.now],
+        )
+        .unchecked(),
         Statement::new(
             "INSERT INTO oci_registry_purge_fences
                (registry_id, actor_id, idempotency_key,

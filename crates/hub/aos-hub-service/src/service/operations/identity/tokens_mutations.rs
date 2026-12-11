@@ -78,14 +78,6 @@ impl RpcService {
             }
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, AccessTokenIssuePlanInput) = self
             .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
@@ -127,23 +119,45 @@ impl RpcService {
                 ),
                 other => other,
             })?;
+        self.require_token_quota_available(owner, &scope).await?;
+        let actor = self.current_principal(&claims).await?;
+        let minter_incarnation = self
+            .db
+            .principal_incarnation(actor)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| RpcError::FailedPrecondition("token minter is no longer live".into()))?;
+        self.begin_control_plan_apply(
+            auth,
+            &req.plan_id,
+            PLAN_KIND,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+        )
+        .await?;
         let expires_at =
             (input.ttl_secs > 0).then_some(clock::now_unix_secs().saturating_add(input.ttl_secs));
         let (token_id, secret) = self
             .db
-            .create_token_fenced(
+            .create_token_fenced_with_minter(
                 owner,
                 &input.scope,
                 &permissions,
                 input.comment.as_deref(),
                 expires_at,
                 &guard_versions,
+                Some((actor, &minter_incarnation)),
             )
             .await
             .map_err(|error| {
-                RpcError::FailedPrecondition(format!(
-                    "token issuance authority changed after planning: {error:#}"
-                ))
+                let message = format!("{error:#}");
+                if message.contains("org token quota") {
+                    RpcError::ResourceExhausted(message)
+                } else {
+                    RpcError::FailedPrecondition(format!(
+                        "token issuance authority changed after planning: {message}"
+                    ))
+                }
             })?;
         let response = pb::AccessTokenResponse { token_id, secret };
         let persisted = pb::AccessTokenResponse {

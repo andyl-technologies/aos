@@ -6,7 +6,8 @@ use sqlx::{PgConnection, PgPool};
 use crate::backend::schema_lineage::MAX_SCHEMA_IDENTITY_BYTES;
 use crate::backend::schema_lineage::RESET_REQUIRED;
 use crate::backend::schema_lineage::SchemaAdmission;
-use crate::backend::schema_lineage::admit_serving;
+use crate::backend::schema_lineage::ServingVersionWindow;
+use crate::backend::schema_lineage::admit_serving_window;
 use crate::db::HISTORICAL_SCHEMA_IDENTITY;
 use crate::db::MIGRATIONS;
 use crate::db::SCHEMA_IDENTITY;
@@ -15,8 +16,54 @@ use crate::dialect::Dialect;
 
 // This application namespace exists before any schema bookkeeping table.
 const MIGRATION_LOCK: i64 = 0x414f_535f_5343_484d;
+// Dedicated session advisory lock serializing post-migration data backfills.
+const BACKFILL_LOCK: i64 = 0x414f_535f_4241_434b;
 
-pub(super) async fn migrate(pool: &PgPool) -> Result<()> {
+pub(super) async fn acquire_backfill_lock(
+    pool: &PgPool,
+) -> Result<Box<dyn crate::backend::MigrationBackfillGuard>> {
+    use sqlx::Connection as _;
+
+    let mut connection = pool.acquire().await?.detach();
+    if let Err(error) = sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(BACKFILL_LOCK)
+        .execute(&mut connection)
+        .await
+    {
+        let _ = connection.close().await;
+        return Err(error.into());
+    }
+    Ok(Box::new(PostgresBackfillGuard { connection }))
+}
+
+struct PostgresBackfillGuard {
+    connection: PgConnection,
+}
+
+#[async_trait::async_trait]
+impl crate::backend::MigrationBackfillGuard for PostgresBackfillGuard {
+    async fn release(mut self: Box<Self>) -> Result<()> {
+        use sqlx::Connection as _;
+
+        let unlock = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
+            .bind(BACKFILL_LOCK)
+            .fetch_one(&mut self.connection)
+            .await;
+        let close = self.connection.close().await;
+        ensure!(
+            unlock?,
+            "PostgreSQL startup backfill advisory lock was not released"
+        );
+        close?;
+        Ok(())
+    }
+}
+
+pub(super) async fn migrate_with_window(pool: &PgPool, window: ServingVersionWindow) -> Result<()> {
+    ensure!(
+        window.target_version <= MIGRATIONS.len(),
+        "{RESET_REQUIRED}"
+    );
     let mut transaction = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(MIGRATION_LOCK)
@@ -36,14 +83,16 @@ pub(super) async fn migrate(pool: &PgPool) -> Result<()> {
         .bind(&selected)
         .execute(&mut *transaction)
         .await?;
-    let admission = inspect(&mut transaction).await.context(RESET_REQUIRED)?;
-    if admission.applied < MIGRATIONS.len() {
+    let admission = inspect(&mut transaction, window)
+        .await
+        .context(RESET_REQUIRED)?;
+    if admission.needs_migration(window.target_version) {
         if admission.applied == 0 {
             sqlx::query(&Dialect::Postgres.translate(SCHEMA_VERSION_DDL)?.sql)
                 .execute(&mut *transaction)
                 .await?;
         }
-        for script in &MIGRATIONS[admission.applied..] {
+        for script in &MIGRATIONS[admission.applied..window.target_version] {
             for statement in crate::backend::split_statements(script) {
                 sqlx::query(&Dialect::Postgres.translate(&statement)?.sql)
                     .execute(&mut *transaction)
@@ -62,7 +111,7 @@ pub(super) async fn migrate(pool: &PgPool) -> Result<()> {
                 "fresh serving identity did not settle"
             );
             sqlx::query("INSERT INTO schema_version(version) VALUES ($1)")
-                .bind(i64::try_from(MIGRATIONS.len())?)
+                .bind(i64::try_from(window.target_version)?)
                 .execute(&mut *transaction)
                 .await?;
         } else {
@@ -75,7 +124,7 @@ pub(super) async fn migrate(pool: &PgPool) -> Result<()> {
                 "forward PostgreSQL serving identity did not settle"
             );
             let updated = sqlx::query("UPDATE schema_version SET version=$1 WHERE version=$2")
-                .bind(i64::try_from(MIGRATIONS.len())?)
+                .bind(i64::try_from(window.target_version)?)
                 .bind(i64::try_from(admission.applied)?)
                 .execute(&mut *transaction)
                 .await?;
@@ -85,21 +134,25 @@ pub(super) async fn migrate(pool: &PgPool) -> Result<()> {
             );
         }
     }
+    let current = inspect(&mut transaction, window).await?;
     ensure!(
-        inspect(&mut transaction).await?.applied == MIGRATIONS.len(),
+        window.admits_settled(current.applied),
         "PostgreSQL schema migration did not settle"
     );
     transaction.commit().await?;
     Ok(())
 }
 
-async fn inspect(connection: &mut PgConnection) -> Result<SchemaAdmission> {
+async fn inspect(
+    connection: &mut PgConnection,
+    window: ServingVersionWindow,
+) -> Result<SchemaAdmission> {
     // Count every user relation, routine and type in the selected schema. A
     // relation-only check would incorrectly initialize over a function/type.
     let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() UNION ALL SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=current_schema() UNION ALL SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=current_schema())")
         .fetch_one(&mut *connection).await?;
     if empty {
-        return admit_serving(true, &[], &[]);
+        return admit_serving_window(true, &[], &[], window);
     }
     let tables: Vec<String> = sqlx::query_scalar("SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relkind='r' AND c.relname IN ('schema_version','hub_schema_identity') ORDER BY c.relname LIMIT 3")
         .fetch_all(&mut *connection).await?;
@@ -122,5 +175,5 @@ async fn inspect(connection: &mut PgConnection) -> Result<SchemaAdmission> {
     let versions: Vec<i64> = sqlx::query_scalar("SELECT version FROM schema_version LIMIT 2")
         .fetch_all(&mut *connection)
         .await?;
-    admit_serving(false, &versions, &identities)
+    admit_serving_window(false, &versions, &identities, window)
 }

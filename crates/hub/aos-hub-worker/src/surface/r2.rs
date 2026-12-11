@@ -1284,14 +1284,12 @@ impl R2SurfaceWriteProvider {
         }
     }
 
-    /// Attaches the Worker [`Env`] so claimed conditional deletes on the
-    /// deployment R2 bucket route through the object-scoped
+    /// Attaches the Worker [`Env`] so writes, multipart completions, and
+    /// deletions on the deployment R2 bucket route through the object-scoped
     /// [`crate::hybrid_object::HybridObjectGuard`] durable object.
     #[must_use]
     pub fn with_guard_env(mut self, env: Env) -> Self {
-        if env.durable_object("HYBRID_OBJECT_GUARD").is_ok() {
-            self.guard_env = Some(env);
-        }
+        self.guard_env = Some(env);
         self
     }
 }
@@ -1478,11 +1476,21 @@ impl SurfaceWrite for R2Write {
 
     async fn write(&self, path: &str, bytes: &[u8]) -> Result<()> {
         let key = keymap::r2_key(&self.prefix, path);
+        if let Some(env) = self.guard_env.as_ref() {
+            return crate::hybrid_object::put(env, &key, bytes).await;
+        }
         self.contract.put(&key, bytes).await
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
-        let key = keymap::r2_key(&self.prefix, path);
+        let key = if aos_hub_db::storage_work::admitted_direct_staging_path(path) {
+            path.to_owned()
+        } else {
+            keymap::r2_key(&self.prefix, path)
+        };
+        if let Some(env) = self.guard_env.as_ref() {
+            return crate::hybrid_object::delete_staging(env, &key).await;
+        }
         self.contract.delete(&key).await
     }
 
@@ -1491,6 +1499,12 @@ impl SurfaceWrite for R2Write {
         path: &str,
         expected: &aos_hub_service::surface_write::SurfaceDeletePrecondition,
     ) -> Result<aos_hub_service::surface_write::SurfaceDeleteOutcome> {
+        if self.guard_env.is_some() {
+            let claim_id = format!("r2-del:{}", uuid::Uuid::new_v4().simple());
+            return self
+                .delete_if_matches_claimed(path, expected, &claim_id)
+                .await;
+        }
         let key = keymap::r2_key(&self.prefix, path);
         self.contract.delete_if_matches(&key, expected).await
     }
@@ -1502,36 +1516,54 @@ impl SurfaceWrite for R2Write {
         claim_id: &str,
     ) -> Result<aos_hub_service::surface_write::SurfaceDeleteOutcome> {
         let key = keymap::r2_key(&self.prefix, path);
-        if let (Some(env), Some(etag), Some(size), Some(version)) = (
-            self.guard_env.as_ref(),
-            expected.etag.as_deref().filter(|value| !value.is_empty()),
-            expected.size.and_then(|value| u64::try_from(value).ok()),
-            expected.expected_provider_version.clone(),
-        ) {
+        if let Some(env) = self.guard_env.as_ref() {
+            // Fail closed when guard metadata is incomplete; never silently
+            // fall back to unguarded `R2Contract` on a guarded deployment bucket.
+            let etag = expected
+                .etag
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .context("guarded R2 deletion requires a strong ETag")?;
+            let size = expected
+                .size
+                .and_then(|value| u64::try_from(value).ok())
+                .context("guarded R2 deletion requires a reviewed object size")?;
+            let version = expected
+                .expected_provider_version
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .context("guarded R2 deletion requires an upload version")?;
+            anyhow::ensure!(
+                aos_hub_db::storage_work::valid_provider_version(version),
+                "guarded R2 deletion received an invalid upload version"
+            );
             let canonical_etag = aos_hub_model::delivery_http::strong_if_match_etag(etag)?;
             let claim = crate::hybrid_object::DeleteClaim {
                 claim_id: claim_id.to_owned(),
                 expected_etag: canonical_etag,
                 expected_size: size,
                 expected_hash: expected.content_hash.clone(),
-                expected_provider_version: Some(version),
+                expected_provider_version: Some(version.to_owned()),
             };
             let outcome = crate::hybrid_object::delete_if_matches(env, &key, &claim).await?;
-            return Ok(match outcome {
-                crate::hybrid_object::DeleteOutcome::Deleted { .. } => {
+            return match outcome {
+                crate::hybrid_object::DeleteOutcome::Deleted { .. } => Ok(
                     aos_hub_service::surface_write::SurfaceDeleteOutcome::ConditionalDeleteAcknowledged {
                         etag: etag.to_owned(),
-                    }
-                }
+                    },
+                ),
                 crate::hybrid_object::DeleteOutcome::NotFound => {
-                    aos_hub_service::surface_write::SurfaceDeleteOutcome::NotFound
+                    Ok(aos_hub_service::surface_write::SurfaceDeleteOutcome::NotFound)
                 }
-                crate::hybrid_object::DeleteOutcome::PreconditionFailed => {
+                crate::hybrid_object::DeleteOutcome::PreconditionFailed => Ok(
                     aos_hub_service::surface_write::SurfaceDeleteOutcome::PreconditionFailed {
                         detail: "backend object identity changed after inventory".to_string(),
-                    }
+                    },
+                ),
+                crate::hybrid_object::DeleteOutcome::NotPerformed => {
+                    anyhow::bail!("guarded R2 deletion was settled as not performed")
                 }
-            });
+            };
         }
         self.contract.delete_if_matches(&key, expected).await
     }
@@ -1561,6 +1593,9 @@ impl SurfaceWrite for R2Write {
         parts: &[PartTag],
     ) -> Result<String> {
         let key = keymap::r2_key(&self.prefix, path);
+        if let Some(env) = self.guard_env.as_ref() {
+            return crate::hybrid_object::complete(env, &key, upload_id, parts).await;
+        }
         self.contract
             .complete_multipart(&key, upload_id, parts)
             .await

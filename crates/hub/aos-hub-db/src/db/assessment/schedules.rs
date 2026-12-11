@@ -66,6 +66,25 @@ impl Database {
             bail!("schedule interval_seconds must be between 300 and 2592000");
         }
 
+        if let Some(sa_id) = service_account_id {
+            let valid_sa = self
+                .backend
+                .query_opt(
+                    "SELECT 1 FROM service_accounts sa
+                     JOIN registries r ON r.id = ?1
+                     JOIN orgs o ON o.id = r.org_id
+                     WHERE sa.id = ?2 AND sa.org_id = r.org_id AND o.deleted_at IS NULL",
+                    &vals![registry_id, sa_id],
+                )
+                .await?
+                .is_some();
+            if !valid_sa {
+                bail!(
+                    "service account {sa_id} does not belong to registry {registry_id}'s organization"
+                );
+            }
+        }
+
         let sorted_profiles: Vec<AssessmentProfile> = profiles
             .iter()
             .copied()
@@ -99,7 +118,13 @@ impl Database {
                          SET profiles_json = ?1, interval_seconds = ?2, enabled = ?3,
                              service_account_id = ?4, next_due_at = ?5, revision = ?6,
                              created_by = ?7, updated_at = ?8
-                         WHERE schedule_id = ?9 AND revision = ?10",
+                         WHERE schedule_id = ?9 AND revision = ?10
+                           AND (CAST(?4 AS BIGINT) IS NULL OR EXISTS (
+                             SELECT 1 FROM service_accounts sa
+                             JOIN registries r ON r.id = assessment_schedules.registry_id
+                             JOIN orgs o ON o.id = r.org_id
+                             WHERE sa.id = ?4 AND sa.org_id = r.org_id AND o.deleted_at IS NULL
+                           ))",
                         vals![
                             profiles_json,
                             interval_seconds,
@@ -163,7 +188,14 @@ impl Database {
                     "INSERT INTO assessment_schedules
                         (schedule_id, registry_id, name, profiles_json, interval_seconds, enabled,
                          service_account_id, next_due_at, revision, created_by, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)",
+                     SELECT ?1, r.id, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10
+                       FROM registries r
+                      WHERE r.id = ?2
+                        AND (CAST(?7 AS BIGINT) IS NULL OR EXISTS (
+                          SELECT 1 FROM service_accounts sa
+                          JOIN orgs o ON o.id = r.org_id
+                          WHERE sa.id = ?7 AND sa.org_id = r.org_id AND o.deleted_at IS NULL
+                        ))",
                     vals![
                         schedule_id,
                         registry_id,

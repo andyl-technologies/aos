@@ -4,13 +4,13 @@
 //! New Delete uses ordinary accepted provider permission and terminal SQL, not
 //! an OCI anchor artifact. Cold positive replay performs no provider operation.
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aos_hub_db::oci_cleanup::*;
 use aos_hub_db::storage_work::StorageObjectIdentity;
 use aos_hub_db::storage_work::StorageWorkKey;
 use futures_util::{
-    lock::{Mutex, OwnedMutexGuard},
     FutureExt as _,
+    lock::{Mutex, OwnedMutexGuard},
 };
 use js_sys::{Function, Object, Promise, Reflect};
 use sha2::{Digest as _, Sha256};
@@ -302,6 +302,7 @@ async fn physical_reply(
         "Managed cleanup new turn unexpectedly replayed"
     );
     check()?;
+    guard.mark_mutation_dispatched(&record.mutation).await?;
     // The existing pending fence is permanent. The owner retains its actual
     // full-key turn and provider capacity through SDK promise settlement.
     invoke(

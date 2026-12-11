@@ -553,6 +553,60 @@ impl Database {
             )
             .unchecked(),
             Statement::new(
+                "UPDATE magic_links SET consumed_at = ?2
+                  WHERE consumed_at IS NULL
+                    AND email IN (
+                      SELECT email FROM users WHERE id = ?1
+                      UNION
+                      SELECT email FROM user_mailboxes WHERE user_id = ?1
+                    )",
+                vals![user_id, now].to_vec(),
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM webauthn_challenges WHERE user_id = ?1",
+                vals![user_id].to_vec(),
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM live_invitations
+                  WHERE invitation_id IN (
+                    SELECT id FROM invitations
+                     WHERE accepted_at IS NULL AND cancelled_at IS NULL
+                       AND email IN (
+                         SELECT email FROM users WHERE id = ?1
+                         UNION
+                         SELECT email FROM user_mailboxes WHERE user_id = ?1
+                       )
+                  )",
+                vals![user_id].to_vec(),
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE invitations SET cancelled_at = ?2, secret_enc = NULL
+                  WHERE accepted_at IS NULL AND cancelled_at IS NULL
+                    AND email IN (
+                      SELECT email FROM users WHERE id = ?1
+                      UNION
+                      SELECT email FROM user_mailboxes WHERE user_id = ?1
+                    )",
+                vals![user_id, now].to_vec(),
+            )
+            .unchecked(),
+            // Bump `owner_guard_version` on every scope where the user held any
+            // membership (not only owned org scopes) before removing the rows so
+            // any concurrent fenced mint or membership mutation observes the change.
+            Statement::new(
+                "UPDATE authorization_scopes
+                    SET owner_guard_version = owner_guard_version + 1
+                  WHERE scope_key IN (
+                    SELECT scope_key FROM memberships
+                     WHERE principal_kind = 'user' AND principal_id = ?1
+                  )",
+                vals![user_id].to_vec(),
+            )
+            .unchecked(),
+            Statement::new(
                 "DELETE FROM memberships
                       WHERE principal_kind = 'user' AND principal_id = ?1",
                 vals![user_id],

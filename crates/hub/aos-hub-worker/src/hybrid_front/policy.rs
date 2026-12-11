@@ -10,6 +10,95 @@ pub(crate) const PUBLICATION_REVISION_HEADER: &str = "x-aos-publication-revision
 /// Optional header carrying the surface's visibility revision.
 pub(crate) const VISIBILITY_REVISION_HEADER: &str = "x-aos-visibility-revision";
 
+/// Returns whether `name` is an internal browse-revision header that must be
+/// stripped from untrusted client requests before forwarding to origin and
+/// stripped from final public responses.
+#[must_use]
+pub(crate) fn is_internal_revision_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case(PUBLICATION_REVISION_HEADER)
+        || name.eq_ignore_ascii_case(VISIBILITY_REVISION_HEADER)
+}
+
+/// Returns the cache storage key for a cacheable origin response, reusing the
+/// exact `lookup_key` computed from trusted server-side revision state.
+///
+/// Refuses to store any response whose origin-emitted visibility revision
+/// indicates a non-public surface, and never mutates `lookup_key` into a
+/// divergent suffix that `read_cache` could never hit.
+#[must_use]
+pub(crate) fn cache_store_key<'a>(
+    lookup_key: &'a str,
+    response_headers: &HeaderMap,
+) -> Option<&'a str> {
+    let response_revision = BrowseCacheRevision::from_headers(response_headers);
+    if let Some(visibility) = response_revision.visibility
+        && visibility.eq_ignore_ascii_case("private")
+    {
+        return None;
+    }
+    Some(lookup_key)
+}
+
+/// Builds the exact root-page browse cache key to purge for an instance
+/// visibility revision.
+#[must_use]
+pub(crate) fn instance_browse_purge_key(
+    origin: &url::Url,
+    deployment: &str,
+    prior_visibility: Option<&str>,
+) -> String {
+    let mut url = origin.clone();
+    url.set_path("/");
+    url.set_query(None);
+    browse_cache_key_url(
+        url,
+        deployment,
+        BrowseCacheRevision {
+            publication: None,
+            visibility: prior_visibility,
+        },
+    )
+}
+
+/// Builds the exact browse cache URL keys to purge for a registry (and the
+/// instance root) using the active server-side `prior_revision` before a KV
+/// revision bump overwrites it.
+#[must_use]
+pub(crate) fn registry_browse_purge_keys(
+    origin: &url::Url,
+    deployment: &str,
+    slug: &str,
+    prior_revision: BrowseCacheRevision<'_>,
+) -> Vec<String> {
+    let mut keys = Vec::with_capacity(8);
+    keys.push(instance_browse_purge_key(
+        origin,
+        deployment,
+        prior_revision.visibility,
+    ));
+    let mut url = origin.clone();
+    for path in [
+        format!("/{slug}/"),
+        format!("/{slug}/-/packages"),
+        format!("/{slug}/-/images"),
+        format!("/{slug}/-/containers"),
+        // Query-bearing container detail pages are deliberately not
+        // cached; purging the canonical index prevents stale discovery.
+        format!("/{slug}/-/channels"),
+        format!("/{slug}/-/releases"),
+        format!("/{slug}/-/health"),
+    ] {
+        url.set_path(&path);
+        url.set_query(None);
+        keys.push(browse_cache_key_url(
+            url.clone(),
+            deployment,
+            prior_revision,
+        ));
+    }
+    keys
+}
+
 /// Publication generation and visibility revision context bound into browse
 /// cache keys so making a surface private or advancing publication invalidates
 /// cached responses immediately.

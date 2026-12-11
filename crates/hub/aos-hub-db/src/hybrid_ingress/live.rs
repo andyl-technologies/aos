@@ -267,14 +267,7 @@ impl HybridIngressKey {
     ) -> Result<HybridLiveDeliveryTarget, HybridIngressError> {
         validate_assertion(request)?;
         validate_intrinsic_lifetime(request)?;
-        let bytes = aos_crypto::envelope::verify_hmac_sha256_compact_domain_bounded(
-            &self.bytes,
-            DOMAIN,
-            compact,
-            Some(6144),
-            Some(4096),
-        )
-        .map_err(map_envelope_error)?;
+        let bytes = self.verify_compact_domain_bounded(DOMAIN, compact, Some(6144), Some(4096))?;
         let target = correlate_recorded_grant(&bytes, request)?;
         if latest_now < request.issued_at || latest_now >= request.expires_at {
             return Err(HybridIngressError::InvalidTime);

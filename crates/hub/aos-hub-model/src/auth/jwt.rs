@@ -243,6 +243,22 @@ impl JwtKeys {
         mac.finalize().into_bytes().to_vec()
     }
 
+    /// Derives a deterministic, unguessable 64-hex-character lease token bound
+    /// to a domain separator and caller/operation material.
+    ///
+    /// Identical caller retries derive the same token so a lost begin response
+    /// can resume without a lease lockout, while distinct callers derive
+    /// unrelated tokens that cannot hijack or read another caller's active lease.
+    #[must_use]
+    pub fn derive_scoped_lease_token(&self, domain: &str, material: &[u8]) -> String {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.secret)
+            .unwrap_or_else(|_| unreachable!("HMAC-SHA256 accepts any key length"));
+        mac.update(domain.as_bytes());
+        mac.update(&[0]);
+        mac.update(material);
+        hex::encode(mac.finalize().into_bytes())
+    }
+
     /// Mints a signed access token for a validated provisioning token.
     ///
     /// The claims copy the owner, scope, and permission verbs from `auth`.

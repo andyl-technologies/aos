@@ -83,6 +83,10 @@ impl Mutation {
     }
 }
 
+/// Bounded wait (seconds) after provider dispatch before read-back settlement
+/// may conclude that an unobserved mutation was not performed.
+pub(crate) const DEFAULT_DISPATCH_LAG_SECS: i64 = 15;
+
 /// Retains the provider acknowledgement needed to replay a visible effect.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -94,6 +98,9 @@ pub(crate) enum MutationOutcome {
     MultipartCompleted {
         etag: String,
     },
+    /// Settled conclusively as not performed (e.g., pre-dispatch crash or
+    /// bounded read-back absence after [`DEFAULT_DISPATCH_LAG_SECS`]).
+    NotPerformed,
 }
 
 /// Persists an exact provider attempt and its terminal acknowledgement.
@@ -155,7 +162,8 @@ pub(crate) fn recover_mutation(
         }
         let valid_outcome = matches!(
             (&mutation.kind, &receipt.outcome),
-            (MutationKind::Mirror, MutationOutcome::Mirror { .. })
+            (_, MutationOutcome::NotPerformed)
+                | (MutationKind::Mirror, MutationOutcome::Mirror { .. })
                 | (
                     MutationKind::MultipartCompletion,
                     MutationOutcome::MultipartCompleted { .. }
@@ -189,9 +197,13 @@ pub(crate) struct DeleteClaim {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum DeleteOutcome {
-    Deleted { etag: String },
+    Deleted {
+        etag: String,
+    },
     NotFound,
     PreconditionFailed,
+    /// Settled conclusively as not performed without modifying storage.
+    NotPerformed,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -248,8 +260,9 @@ fn default_dispatched_stage() -> DispatchStage {
     DispatchStage::Dispatched
 }
 
-/// Wraps a pending intent with its dispatch mark, defaulting legacy records
-/// without a `stage` field fail-closed to [`DispatchStage::Dispatched`].
+/// Wraps a pending intent with its dispatch mark and dispatch timestamp,
+/// defaulting legacy records without a `stage` field fail-closed to
+/// [`DispatchStage::Dispatched`] with `dispatched_at = None`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingIntent<T> {
@@ -258,6 +271,15 @@ pub(crate) struct PendingIntent<T> {
     /// Whether provider I/O was initiated for this intent.
     #[serde(default = "default_dispatched_stage")]
     pub stage: DispatchStage,
+    /// Unix timestamp (seconds) recorded immediately before provider dispatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatched_at: Option<i64>,
+    /// Optional expected full-object SHA-256 for bounded read-back settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    /// Optional expected object length for bounded read-back settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_size: Option<u64>,
 }
 
 impl<T> PendingIntent<T> {
@@ -266,18 +288,79 @@ impl<T> PendingIntent<T> {
         Self {
             intent,
             stage: DispatchStage::Reserved,
+            dispatched_at: None,
+            expected_sha256: None,
+            expected_size: None,
         }
     }
 
-    /// Marks the pending intent as dispatched immediately before provider I/O.
+    /// Attaches expected content digest and length for read-back settlement.
+    #[must_use]
+    pub(crate) fn with_expected_content(
+        mut self,
+        sha256: Option<String>,
+        size: Option<u64>,
+    ) -> Self {
+        self.expected_sha256 = sha256;
+        self.expected_size = size;
+        self
+    }
+
+    /// Marks the pending intent as dispatched without a timestamp (legacy helper).
+    #[cfg(test)]
     pub(crate) fn mark_dispatched(&mut self) {
         self.stage = DispatchStage::Dispatched;
     }
 
-    /// Reports whether this pending intent may be rolled back cleanly after a
-    /// pre-dispatch failure without requiring provider settlement.
+    /// Marks the pending intent as dispatched at Unix timestamp `now` seconds.
+    pub(crate) fn mark_dispatched_at(&mut self, now: i64) {
+        self.stage = DispatchStage::Dispatched;
+        self.dispatched_at = Some(now);
+    }
+
+    /// Reports whether this pending intent may be settled as `NotPerformed`
+    /// without requiring provider read-back because provider I/O never started.
     pub(crate) fn can_clear_undispatched(&self) -> bool {
         self.stage == DispatchStage::Reserved
+    }
+
+    /// Reports whether the bounded `dispatch_lag_secs` window has elapsed
+    /// since `dispatched_at`. Legacy dispatched intents without `dispatched_at`
+    /// fail closed (`false`).
+    pub(crate) fn dispatch_lag_elapsed(&self, now: i64, dispatch_lag_secs: i64) -> bool {
+        match self.stage {
+            DispatchStage::Reserved => true,
+            DispatchStage::Dispatched => self
+                .dispatched_at
+                .is_some_and(|ts| now.saturating_sub(ts) >= dispatch_lag_secs),
+        }
+    }
+}
+
+/// Decodes either a new [`PendingIntent`] wrapper or a legacy unwrapped `T`
+/// stored directly under `pending-mutation` / `pending-delete`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum StoredPending<T> {
+    /// Current wrapped record carrying dispatch stage and timestamp.
+    Wrapped(PendingIntent<T>),
+    /// Legacy unwrapped record; decoded fail-closed as dispatched without timestamp.
+    Legacy(T),
+}
+
+impl<T> StoredPending<T> {
+    /// Normalizes the stored record into a [`PendingIntent`].
+    pub(crate) fn into_pending_intent(self) -> PendingIntent<T> {
+        match self {
+            Self::Wrapped(pending) => pending,
+            Self::Legacy(intent) => PendingIntent {
+                intent,
+                stage: DispatchStage::Dispatched,
+                dispatched_at: None,
+                expected_sha256: None,
+                expected_size: None,
+            },
+        }
     }
 }
 
@@ -362,6 +445,73 @@ pub(crate) fn settle_unknown_mutation(
         MutationKind::Mirror | MutationKind::StagingDelete => {
             Ok(ReadbackSettlement::RemainsUnknown)
         }
+    }
+}
+
+/// Attempts bounded read-back settlement of a [`PendingIntent<Mutation>`],
+/// settling undispatched `Reserved` intents immediately as
+/// [`MutationOutcome::NotPerformed`] and enforcing `dispatch_lag_secs` before
+/// concluding absence (`NotPerformed` / `Acknowledged`) for `Dispatched` intents.
+///
+/// # Errors
+///
+/// Returns an error if the observed strong ETag is malformed.
+pub(crate) fn settle_unknown_pending_mutation(
+    pending: &PendingIntent<Mutation>,
+    observed: Option<&ReadbackObservation>,
+    now: i64,
+    dispatch_lag_secs: i64,
+) -> Result<ReadbackSettlement<MutationOutcome>> {
+    if pending.can_clear_undispatched() {
+        return Ok(ReadbackSettlement::Settled(MutationOutcome::NotPerformed));
+    }
+    let positive = settle_unknown_mutation(
+        &pending.intent,
+        pending.expected_sha256.as_deref(),
+        pending.expected_size,
+        observed,
+    )?;
+    if matches!(positive, ReadbackSettlement::Settled(_)) {
+        return Ok(positive);
+    }
+    if !pending.dispatch_lag_elapsed(now, dispatch_lag_secs) {
+        return Ok(ReadbackSettlement::RemainsUnknown);
+    }
+    if observed.is_none() {
+        return Ok(match pending.intent.kind {
+            MutationKind::EmptyPut | MutationKind::MultipartCompletion => {
+                ReadbackSettlement::Settled(MutationOutcome::NotPerformed)
+            }
+            MutationKind::StagingDelete => {
+                ReadbackSettlement::Settled(MutationOutcome::Acknowledged)
+            }
+            MutationKind::Mirror => ReadbackSettlement::RemainsUnknown,
+        });
+    }
+    Ok(ReadbackSettlement::RemainsUnknown)
+}
+
+/// Attempts bounded read-back settlement of a [`PendingIntent<DeleteClaim>`].
+pub(crate) fn settle_unknown_pending_delete(
+    pending: &PendingIntent<DeleteClaim>,
+    observed: Option<&crate::r2_adapter::R2HeadObject>,
+    now: i64,
+    dispatch_lag_secs: i64,
+) -> ReadbackSettlement<DeleteOutcome> {
+    if pending.can_clear_undispatched() {
+        return ReadbackSettlement::Settled(DeleteOutcome::NotPerformed);
+    }
+    if !pending.dispatch_lag_elapsed(now, dispatch_lag_secs) {
+        return ReadbackSettlement::RemainsUnknown;
+    }
+    match observed {
+        None => ReadbackSettlement::Settled(DeleteOutcome::Deleted {
+            etag: pending.intent.expected_etag.clone(),
+        }),
+        Some(head) if matches_delete_observation(&pending.intent, head) => {
+            ReadbackSettlement::Settled(DeleteOutcome::NotPerformed)
+        }
+        Some(_) => ReadbackSettlement::RemainsUnknown,
     }
 }
 
@@ -824,6 +974,120 @@ mod tests {
         assert_eq!(
             super::settle_unknown_mutation(&delete, None, None, None).unwrap(),
             super::ReadbackSettlement::RemainsUnknown
+        );
+    }
+
+    #[test]
+    fn pending_intent_readback_enforces_dispatch_lag_and_not_performed_settlement() {
+        use super::{
+            DEFAULT_DISPATCH_LAG_SECS, DeleteOutcome, MutationOutcome, PendingIntent,
+            ReadbackSettlement, StoredPending, settle_unknown_pending_delete,
+            settle_unknown_pending_mutation,
+        };
+
+        // Undispatched Reserved intent settles immediately as NotPerformed (EFF-11).
+        let reserved = PendingIntent::reserved(mutation(MutationKind::EmptyPut, "res-1"));
+        assert_eq!(
+            settle_unknown_pending_mutation(&reserved, None, 100, DEFAULT_DISPATCH_LAG_SECS)
+                .unwrap(),
+            ReadbackSettlement::Settled(MutationOutcome::NotPerformed)
+        );
+
+        // Dispatched intent before dispatch_lag remains unknown on absence.
+        let mut dispatched = PendingIntent::reserved(mutation(MutationKind::EmptyPut, "disp-1"));
+        dispatched.mark_dispatched_at(100);
+        assert_eq!(
+            settle_unknown_pending_mutation(
+                &dispatched,
+                None,
+                100 + DEFAULT_DISPATCH_LAG_SECS - 1,
+                DEFAULT_DISPATCH_LAG_SECS,
+            )
+            .unwrap(),
+            ReadbackSettlement::RemainsUnknown
+        );
+
+        // After dispatch_lag, absence settles EmptyPut as NotPerformed and StagingDelete as Acknowledged.
+        assert_eq!(
+            settle_unknown_pending_mutation(
+                &dispatched,
+                None,
+                100 + DEFAULT_DISPATCH_LAG_SECS,
+                DEFAULT_DISPATCH_LAG_SECS,
+            )
+            .unwrap(),
+            ReadbackSettlement::Settled(MutationOutcome::NotPerformed)
+        );
+        let mut del_stage =
+            PendingIntent::reserved(mutation(MutationKind::StagingDelete, "del-stage-1"));
+        del_stage.mark_dispatched_at(100);
+        assert_eq!(
+            settle_unknown_pending_mutation(
+                &del_stage,
+                None,
+                100 + DEFAULT_DISPATCH_LAG_SECS,
+                DEFAULT_DISPATCH_LAG_SECS,
+            )
+            .unwrap(),
+            ReadbackSettlement::Settled(MutationOutcome::Acknowledged)
+        );
+
+        // Legacy unwrapped Mutation decodes fail-closed as Dispatched with dispatched_at = None.
+        let raw_legacy =
+            serde_json::to_value(mutation(MutationKind::EmptyPut, "legacy-1")).unwrap();
+        let decoded: StoredPending<Mutation> = serde_json::from_value(raw_legacy).unwrap();
+        let legacy_pending = decoded.into_pending_intent();
+        assert!(!legacy_pending.can_clear_undispatched());
+        assert!(!legacy_pending.dispatch_lag_elapsed(999_999, DEFAULT_DISPATCH_LAG_SECS));
+
+        // DeleteClaim settlement: Reserved -> NotPerformed, post-lag None -> Deleted,
+        // post-lag same incarnation -> NotPerformed, post-lag different incarnation -> RemainsUnknown.
+        let del_claim = claim("del-claim-1");
+        let reserved_del = PendingIntent::reserved(del_claim.clone());
+        assert_eq!(
+            settle_unknown_pending_delete(&reserved_del, None, 100, DEFAULT_DISPATCH_LAG_SECS),
+            ReadbackSettlement::Settled(DeleteOutcome::NotPerformed)
+        );
+        let mut dispatched_del = PendingIntent::reserved(del_claim.clone());
+        dispatched_del.mark_dispatched_at(100);
+        assert_eq!(
+            settle_unknown_pending_delete(
+                &dispatched_del,
+                None,
+                100 + DEFAULT_DISPATCH_LAG_SECS,
+                DEFAULT_DISPATCH_LAG_SECS,
+            ),
+            ReadbackSettlement::Settled(DeleteOutcome::Deleted {
+                etag: del_claim.expected_etag.clone()
+            })
+        );
+        let same_head = crate::r2_adapter::R2HeadObject {
+            size: del_claim.expected_size,
+            etag: del_claim.expected_etag.clone(),
+            version: del_claim.expected_provider_version.clone().unwrap(),
+        };
+        assert_eq!(
+            settle_unknown_pending_delete(
+                &dispatched_del,
+                Some(&same_head),
+                100 + DEFAULT_DISPATCH_LAG_SECS,
+                DEFAULT_DISPATCH_LAG_SECS,
+            ),
+            ReadbackSettlement::Settled(DeleteOutcome::NotPerformed)
+        );
+        let replaced_head = crate::r2_adapter::R2HeadObject {
+            size: del_claim.expected_size,
+            etag: del_claim.expected_etag,
+            version: "newer-upload-version".into(),
+        };
+        assert_eq!(
+            settle_unknown_pending_delete(
+                &dispatched_del,
+                Some(&replaced_head),
+                100 + DEFAULT_DISPATCH_LAG_SECS,
+                DEFAULT_DISPATCH_LAG_SECS,
+            ),
+            ReadbackSettlement::RemainsUnknown
         );
     }
 }

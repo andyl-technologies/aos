@@ -328,6 +328,20 @@ pub enum StorageWorkOperation {
         /// Exact surface-relative staging key recorded in the upload session.
         path: String,
     },
+    /// Removes one expired or terminal direct-upload staging object from R2.
+    DeleteDirectStaging {
+        /// Exact bucket-relative direct-upload staging key under `.aos-direct-upload/`.
+        path: String,
+    },
+    /// Reaps an expired direct-upload session on the Worker side (aborting open
+    /// R2 multipart uploads, deleting materialized R2 staging objects, releasing
+    /// `direct_guard` reservations, and settling the `HybridDirectUpload` DO).
+    ReapDirectUpload {
+        /// Exact frozen admission record from Native SQL.
+        admission: crate::direct_upload::DirectUploadAdmission,
+        /// Deterministic abort operation identifier for the reap pass.
+        abort_operation_id: String,
+    },
     /// Removes one SQL-reviewed object only while its provider identity matches.
     DeleteIfMatches {
         /// Exact surface-relative object path frozen by the deletion claim.
@@ -461,7 +475,10 @@ impl StorageWorkOperation {
                 ..
             } => &["delete"],
             Self::DeleteIfMatches { .. } => &["delete", "read"],
-            Self::DeleteOciStaging { .. } | Self::DeleteProbe { .. } => &["delete"],
+            Self::DeleteOciStaging { .. }
+            | Self::DeleteDirectStaging { .. }
+            | Self::DeleteProbe { .. }
+            | Self::ReapDirectUpload { .. } => &["delete"],
         }
     }
 
@@ -493,6 +510,8 @@ impl StorageWorkOperation {
             Self::CopyObject { .. } => "copy_object",
             Self::ComposeOciBlob { .. } => "compose_oci_blob",
             Self::DeleteOciStaging { .. } => "delete_oci_staging",
+            Self::DeleteDirectStaging { .. } => "delete_direct_staging",
+            Self::ReapDirectUpload { .. } => "reap_direct_upload",
             Self::DeleteIfMatches { .. } => "delete_if_matches",
             Self::PutMetadata { .. } => "put_metadata",
             Self::VerifyPreparedGitIndex { .. } => "verify_prepared_git_index_v1",
@@ -806,6 +825,14 @@ pub enum StorageWorkOutcome {
     },
     /// R2 acknowledged idempotent removal of one unreachable staging object.
     OciStagingDeleted,
+    /// R2 acknowledged idempotent removal of one direct-upload staging object.
+    DirectStagingDeleted,
+    /// Worker reaped an expired direct-upload session's R2 stages, guards, and DO journal.
+    DirectUploadReaped {
+        /// Any open external S3 `(placement_id, upload_id)` multipart uploads to abort on Native.
+        #[serde(default)]
+        external_open_uploads: Vec<(u64, String)>,
+    },
     /// The object guard removed the exact reviewed provider identity.
     ObjectDeleted {
         /// Strong ETag matched before the serialized deletion.
@@ -923,11 +950,9 @@ impl StorageWorkKey {
         if body.len() > MAX_PLAN_BYTES {
             return Err(StorageWorkError::InvalidPlan);
         }
-        let tag = aos_crypto::envelope::hmac_sha256_parts(
-            &self.bytes,
-            &[b"aos-storage-work-v1\0", body],
-        )
-        .map_err(|_| StorageWorkError::WeakKey)?;
+        let tag =
+            aos_crypto::envelope::hmac_sha256_parts(&self.bytes, &[b"aos-storage-work-v1\0", body])
+                .map_err(|_| StorageWorkError::WeakKey)?;
         Ok(encode_hex(&tag))
     }
 
@@ -1353,6 +1378,21 @@ impl StorageWorkPlan {
                     return Err(StorageWorkError::InvalidPlan);
                 }
             }
+            StorageWorkOperation::DeleteDirectStaging { path } => {
+                if !admitted_direct_staging_path(path) {
+                    return Err(StorageWorkError::InvalidPlan);
+                }
+            }
+            StorageWorkOperation::ReapDirectUpload {
+                admission,
+                abort_operation_id,
+            } => {
+                if admission.validate(&self.deployment_id).is_err()
+                    || !crate::direct_upload::valid_direct_digest(abort_operation_id)
+                {
+                    return Err(StorageWorkError::InvalidPlan);
+                }
+            }
             StorageWorkOperation::DeleteIfMatches {
                 path,
                 claim_id,
@@ -1545,6 +1585,17 @@ pub fn admitted_narinfo_path(path: &str) -> bool {
 pub fn admitted_oci_blob_path(path: &str) -> bool {
     path.strip_prefix("oci/blobs/sha256/")
         .is_some_and(|digest| aos_core::digest::is_lower_hex_len(digest, 64))
+}
+
+/// Returns whether a path is an exact direct-upload staging key.
+#[must_use]
+pub fn admitted_direct_staging_path(path: &str) -> bool {
+    valid_relative_path(path, false)
+        && path.len() <= 1024
+        && path.ends_with("/payload")
+        && path
+            .split('/')
+            .any(|segment| segment == ".aos-direct-upload")
 }
 
 /// Returns whether a path is an exact service-owned conditional-delete probe key.

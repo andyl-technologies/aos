@@ -26,7 +26,19 @@ use aos_release_format::digest::Sha256Digest;
 
 use crate::backend::CheckedStatement;
 
-use super::{Database, validate_key_bytes};
+use super::{Database, portable_relational_id, validate_key_bytes};
+
+/// SQL predicate matching a committed registry publication head, including one
+/// retired by a newer committed publication (`state = 'retired'` with
+/// `completed_at IS NOT NULL` and no failed/unready required placement).
+const COMMITTED_PUBLICATION_PREDICATE: &str = "(publication.state = 'ready'
+  OR (publication.state = 'retired'
+    AND publication.completed_at IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM registry_publication_placements failed_pp
+       WHERE failed_pp.publication_id = publication.publication_id
+         AND failed_pp.required = 1
+         AND failed_pp.state NOT IN ('ready', 'retired'))))";
 
 /// Builds the timestamp continuity guard shared by staged and ordinary publication.
 pub(super) fn timestamp_publication_admission(
@@ -35,7 +47,8 @@ pub(super) fn timestamp_publication_admission(
 ) -> Result<CheckedStatement> {
     validate_timestamp(input)?;
     Ok(CheckedStatement::exact(
-        "INSERT INTO release_timestamp_publications
+        format!(
+            "INSERT INTO release_timestamp_publications
                (registry_id, snapshot_digest, snapshot_version,
                 timestamp_version, timestamp_digest, publication_id,
                 committed_at)
@@ -44,7 +57,8 @@ pub(super) fn timestamp_publication_admission(
                FROM registry_publications publication
               WHERE publication.publication_id = ?6
                 AND publication.registry_id = ?1
-                AND publication.state IN ('preparing', 'writing_pointers', 'ready')
+                AND (publication.state IN ('preparing', 'writing_pointers')
+                  OR {COMMITTED_PUBLICATION_PREDICATE})
                 AND EXISTS (SELECT 1 FROM registry_publication_objects declared
                     JOIN surface_objects object ON object.id = declared.surface_object_id
                    WHERE declared.publication_id = publication.publication_id
@@ -58,7 +72,8 @@ pub(super) fn timestamp_publication_admission(
                      AND declared.object_kind = 'immutable'
                      AND ('sha256:' || declared.expected_hash) = ?2)
                 AND ?4 = COALESCE((SELECT MAX(timestamp_version) + 1
-                    FROM release_timestamp_publications WHERE registry_id = ?1), 1)",
+                    FROM release_timestamp_publications WHERE registry_id = ?1), 1)"
+        ),
         vals![
             input.registry_id,
             input.snapshot_digest,
@@ -422,16 +437,18 @@ impl Database {
 
         self.backend
             .checked_batch(&[CheckedStatement::exact(
-                "INSERT INTO release_bundles
-                   (bundle_digest, registry_id, release_id, manifest_digest,
-                    registry_base_commit, staging_deployment_id,
-                    production_deployment_id, created_at)
-                 SELECT ?1, publication.registry_id, ?3, ?4, ?5, ?6, ?7, ?9
-                   FROM registry_publications publication
-                  WHERE publication.publication_id = ?8
-                    AND publication.registry_id = ?2
-                    AND publication.state = 'ready'
-                    AND publication.default_commit = ?5",
+                format!(
+                    "INSERT INTO release_bundles
+                       (bundle_digest, registry_id, release_id, manifest_digest,
+                        registry_base_commit, staging_deployment_id,
+                        production_deployment_id, created_at)
+                     SELECT ?1, publication.registry_id, ?3, ?4, ?5, ?6, ?7, ?9
+                       FROM registry_publications publication
+                      WHERE publication.publication_id = ?8
+                        AND publication.registry_id = ?2
+                        AND {COMMITTED_PUBLICATION_PREDICATE}
+                        AND publication.default_commit = ?5"
+                ),
                 vals![
                     input.bundle_digest,
                     input.registry_id,
@@ -466,7 +483,8 @@ impl Database {
         if input.environment != "staging" || input.staging_receipt_digest.is_some() {
             bail!("release publication admission is staging-only");
         }
-        let sql = "INSERT INTO release_bundle_publications
+        let sql = format!(
+            "INSERT INTO release_bundle_publications
                (bundle_digest, registry_id, environment, publication_id,
                 deployment_id, receipt_digest, receipt_json,
                 staging_receipt_digest, committed_at)
@@ -477,8 +495,9 @@ impl Database {
                  ON publication.publication_id = ?4
                 AND publication.registry_id = bundle.registry_id
               WHERE bundle.bundle_digest = ?1 AND bundle.registry_id = ?2
-                AND publication.state = 'ready'
-                AND ?5 = bundle.staging_deployment_id AND CAST(?8 AS VARCHAR) IS NULL";
+                AND {COMMITTED_PUBLICATION_PREDICATE}
+                AND ?5 = bundle.staging_deployment_id AND CAST(?8 AS VARCHAR) IS NULL"
+        );
         self.backend
             .checked_batch(&[CheckedStatement::exact(
                 sql,
@@ -649,23 +668,25 @@ impl Database {
         self.backend
             .checked_batch(&[
                 CheckedStatement::exact(
-                    "INSERT INTO release_bundle_publications
-                   (bundle_digest, registry_id, environment, publication_id,
-                    deployment_id, receipt_digest, receipt_json,
-                    staging_receipt_digest, committed_at)
-                 SELECT bundle.bundle_digest, bundle.registry_id, 'production',
-                        ?4, ?5, ?6, ?7, ?8, ?9
-                   FROM release_bundles bundle
-                   JOIN registry_publications publication
-                     ON publication.publication_id = ?4
-                    AND publication.registry_id = bundle.registry_id
-                   JOIN release_qualifications qualification
-                     ON qualification.bundle_digest = bundle.bundle_digest
-                    AND qualification.staging_receipt_digest = ?8
-                    AND qualification.qualification_digest = ?10
-                  WHERE bundle.bundle_digest = ?1 AND bundle.registry_id = ?2
-                    AND publication.state = 'ready'
-                    AND ?5 = bundle.production_deployment_id",
+                    format!(
+                        "INSERT INTO release_bundle_publications
+                           (bundle_digest, registry_id, environment, publication_id,
+                            deployment_id, receipt_digest, receipt_json,
+                            staging_receipt_digest, committed_at)
+                         SELECT bundle.bundle_digest, bundle.registry_id, 'production',
+                                ?4, ?5, ?6, ?7, ?8, ?9
+                           FROM release_bundles bundle
+                           JOIN registry_publications publication
+                             ON publication.publication_id = ?4
+                            AND publication.registry_id = bundle.registry_id
+                           JOIN release_qualifications qualification
+                             ON qualification.bundle_digest = bundle.bundle_digest
+                            AND qualification.staging_receipt_digest = ?8
+                            AND qualification.qualification_digest = ?10
+                          WHERE bundle.bundle_digest = ?1 AND bundle.registry_id = ?2
+                            AND {COMMITTED_PUBLICATION_PREDICATE}
+                            AND ?5 = bundle.production_deployment_id"
+                    ),
                     vals![
                         publication.bundle_digest,
                         publication.registry_id,
@@ -772,61 +793,77 @@ impl Database {
         // Every statement binds ?1 registry, ?2 channel, ?3 manifest,
         // ?4 authorizing receipt, and ?5 executing deployment so that the
         // shared evidence predicate reads the same parameters everywhere.
-        // When the registry has a fresh signed index, also verify that the
-        // target release is attested in `releases` at `bundle.registry_base_commit`.
+        // Lock the owning registry row first so concurrent channel advances
+        // and channel creation serialize inside the transaction.
+        // Once a registry has ever been indexed (or its index is stale,
+        // pending, or failed), fail closed unless a fresh signed index
+        // attests the release at `bundle.registry_base_commit`.
         let new_generation = input.prior_generation + 1;
-        let mut statements = vec![CheckedStatement::exact(
-            format!(
-                "INSERT INTO release_channel_advances
-                   (registry_id, channel, prior_generation, new_generation,
-                    first_partition, last_partition, manifest_digest,
-                    publication_receipt_digest, operation_digest, receipt_json,
-                    committed_at)
-                 SELECT bundle.registry_id, ?2, ?6, ?7, ?8, ?9,
-                        bundle.manifest_digest, ?4, ?10, ?11, ?12
-                   FROM release_bundles bundle
-                  WHERE bundle.registry_id = ?1 AND bundle.manifest_digest = ?3
-                    AND bundle.release_id = ?13 AND bundle.registry_base_commit = ?14
-                    AND {CHANNEL_ADVANCE_EVIDENCE}
-                    AND (NOT EXISTS (
-                          SELECT 1 FROM registry_index idx
-                           WHERE idx.registry_id = ?1 AND idx.state = 'fresh')
-                      OR EXISTS (
-                          SELECT 1 FROM releases r
-                           WHERE r.registry_id = ?1
-                             AND r.semver = bundle.release_id
-                             AND r.commit_oid = bundle.registry_base_commit))
-                    AND ?6 = COALESCE((SELECT MAX(new_generation)
-                        FROM release_channel_advances
-                        WHERE registry_id = ?1 AND channel = ?2), 0)"
+        let mut statements = vec![
+            CheckedStatement::row_lock(
+                "registries",
+                "resource_version",
+                "id = ?1",
+                vals![input.registry_id],
+                1,
             ),
-            vals![
-                input.registry_id,
-                input.channel,
-                input.manifest_digest,
-                input.publication_receipt_digest,
-                input.deployment_id,
-                input.prior_generation,
-                new_generation,
-                input.first_partition,
-                input.last_partition,
-                input.operation_digest,
-                input.receipt_json,
-                now,
-                bundle_release_id,
-                bundle_base_commit
-            ],
-            1,
-        )];
+            CheckedStatement::exact(
+                format!(
+                    "INSERT INTO release_channel_advances
+                       (registry_id, channel, prior_generation, new_generation,
+                        first_partition, last_partition, manifest_digest,
+                        publication_receipt_digest, operation_digest, receipt_json,
+                        committed_at)
+                     SELECT bundle.registry_id, ?2, ?6, ?7, ?8, ?9,
+                            bundle.manifest_digest, ?4, ?10, ?11, ?12
+                       FROM release_bundles bundle
+                      WHERE bundle.registry_id = ?1 AND bundle.manifest_digest = ?3
+                        AND bundle.release_id = ?13 AND bundle.registry_base_commit = ?14
+                        AND {CHANNEL_ADVANCE_EVIDENCE}
+                        AND (
+                          NOT EXISTS (
+                            SELECT 1 FROM registry_index idx
+                             WHERE idx.registry_id = ?1
+                               AND (idx.state <> 'empty'
+                                 OR idx.indexed_at IS NOT NULL
+                                 OR idx.last_indexed_commit IS NOT NULL))
+                          OR (EXISTS (
+                                SELECT 1 FROM registry_index idx
+                                 WHERE idx.registry_id = ?1 AND idx.state = 'fresh')
+                              AND EXISTS (
+                                SELECT 1 FROM releases r
+                                 WHERE r.registry_id = ?1
+                                   AND r.semver = bundle.release_id
+                                   AND r.commit_oid = bundle.registry_base_commit)))
+                        AND ?6 = COALESCE((SELECT MAX(new_generation)
+                            FROM release_channel_advances
+                            WHERE registry_id = ?1 AND channel = ?2), 0)"
+                ),
+                vals![
+                    input.registry_id,
+                    input.channel,
+                    input.manifest_digest,
+                    input.publication_receipt_digest,
+                    input.deployment_id,
+                    input.prior_generation,
+                    new_generation,
+                    input.first_partition,
+                    input.last_partition,
+                    input.operation_digest,
+                    input.receipt_json,
+                    now,
+                    bundle_release_id,
+                    bundle_base_commit
+                ],
+                1,
+            ),
+        ];
         // A freshly bootstrapped registry (or a new per-train channel) has no
         // row in `channels` until its first authorized channel advance. Ensure
-        // the row exists inside the same atomic batch before the checked UPDATE
-        // advances its frontier and activates it.
-        let next_channel_id = self
-            .max_id("channels")
-            .await?
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("channel id overflowed"))?;
+        // the row exists inside the same atomic batch with a collision-free
+        // relational id before the checked UPDATE advances its frontier and
+        // activates it.
+        let next_channel_id = portable_relational_id(uuid::Uuid::new_v4());
         statements.push(CheckedStatement::unchecked(
             format!(
                 "INSERT INTO channels (id, registry_id, name, frontier, active)
@@ -2467,5 +2504,429 @@ mod tests {
                 .unwrap();
             assert_eq!(copied, 1, "interruption after {cut} statements");
         }
+    }
+
+    #[tokio::test]
+    async fn release_chain_ops_succeed_on_committed_publication_retired_by_newer_head() {
+        let db = Database::open_in_memory().await.unwrap();
+        let org_id = db.create_org("retired-head", "Retired Head").await.unwrap();
+        let registry_id = db
+            .create_managed_registry(org_id, "", "main", "public", &[], false)
+            .await
+            .unwrap();
+        let org = db.org_by_id(org_id).await.unwrap().unwrap();
+        let binding_id = db
+            .create_topology_binding(
+                Some(org_id),
+                "retired-head-binding",
+                &org.stable_id,
+                "registry",
+                "r2",
+                None,
+                Some("retired-head-bucket"),
+                Some("registry"),
+                Some("https"),
+                Some("dns"),
+                Some(b"storage.example.invalid"),
+                Some(443),
+                Some("auto"),
+                Some("private"),
+            )
+            .await
+            .unwrap();
+        let placement = db
+            .create_surface_placement(&crate::db::NewSurfacePlacementSpec {
+                surface: crate::db::SurfaceTarget::Registry(registry_id),
+                name: "primary".into(),
+                binding_id,
+                prefix: "p1".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 0,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+
+        let commit_head = |pub_id: &'static str,
+                           generation: &'static str,
+                           parent: Option<&'static str>,
+                           manifest_char: char,
+                           commit: &'static str,
+                           snap_version: i64,
+                           snap_hash: &'static str,
+                           ts_hash: &'static str,
+                           at: i64| {
+            let db = &db;
+            let placement_id = placement.id;
+            async move {
+                db.create_registry_publication(&NewRegistryPublication {
+                    publication_id: pub_id.into(),
+                    registry_id,
+                    generation: generation.into(),
+                    manifest_digest: manifest_char.to_string().repeat(64),
+                    refs_digest: "f".repeat(64),
+                    default_commit: Some(commit.into()),
+                    parent_publication_id: parent.map(str::to_owned),
+                })
+                .await
+                .unwrap();
+                db.set_registry_publication_placement(
+                    &crate::db::SetRegistryPublicationPlacement {
+                        publication_id: pub_id.into(),
+                        placement_id,
+                        required: true,
+                        state: "preparing".into(),
+                        observed_at: at,
+                    },
+                )
+                .await
+                .unwrap();
+                let snapshot_path = format!("tuf/{snap_version}.snapshot.json");
+                db.admit_registry_publication_manifest_objects(
+                    registry_id,
+                    pub_id,
+                    &[
+                        crate::db::RegistryPublicationManifestObject {
+                            object_key: snapshot_path,
+                            expected_hash: snap_hash.to_string(),
+                            expected_size: 10,
+                            object_kind: "immutable".into(),
+                        },
+                        crate::db::RegistryPublicationManifestObject {
+                            object_key: "tuf/timestamp.json".into(),
+                            expected_hash: ts_hash.to_string(),
+                            expected_size: 10,
+                            object_kind: "mutable_pointer".into(),
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+                for obj in db
+                    .registry_publication_upload_objects(pub_id)
+                    .await
+                    .unwrap()
+                {
+                    db.record_registry_publication_object_presence(
+                        pub_id,
+                        obj.surface_object_id,
+                        placement_id,
+                        &obj.expected_hash,
+                        obj.expected_size,
+                        Some("\"etag\""),
+                        at,
+                    )
+                    .await
+                    .unwrap();
+                }
+                assert!(
+                    db.advance_registry_publication(pub_id, "preparing", "writing_pointers", at)
+                        .await
+                        .unwrap()
+                );
+                let current_p = db.surface_placement(placement_id).await.unwrap().unwrap();
+                let writing_p = db
+                    .begin_registry_pointer_advance(
+                        pub_id,
+                        placement_id,
+                        current_p.resource_version,
+                        current_p.watermark_resource_version.unwrap(),
+                        at,
+                    )
+                    .await
+                    .unwrap();
+                db.finalize_registry_pointer_advance(
+                    pub_id,
+                    placement_id,
+                    writing_p.resource_version,
+                    writing_p.watermark_resource_version.unwrap(),
+                    at,
+                )
+                .await
+                .unwrap();
+                let state = db
+                    .registry_publication_state(registry_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                db.commit_ready_registry_publication(
+                    registry_id,
+                    pub_id,
+                    state.resource_version,
+                    at,
+                )
+                .await
+                .unwrap();
+            }
+        };
+
+        let commit_one = "c".repeat(64);
+        let commit_two = "d".repeat(64);
+        let commit_three = "e".repeat(64);
+        let snap_hash = "1".repeat(64);
+        let ts_hash = "2".repeat(64);
+        let snap_hash2 = "3".repeat(64);
+        let ts_hash2 = "4".repeat(64);
+        let snap_hash3 = "5".repeat(64);
+        let ts_hash3 = "6".repeat(64);
+
+        commit_head(
+            "pub-1",
+            "gen-1",
+            None,
+            '1',
+            Box::leak(commit_one.clone().into_boxed_str()),
+            1,
+            Box::leak(snap_hash.clone().into_boxed_str()),
+            Box::leak(ts_hash.clone().into_boxed_str()),
+            10,
+        )
+        .await;
+        // Supersede pub-1 with pub-2, and pub-2 with pub-3, so BOTH pub-1 and
+        // pub-2 are committed retired heads (`state = 'retired'`, `completed_at IS NOT NULL`).
+        commit_head(
+            "pub-2",
+            "gen-2",
+            Some("pub-1"),
+            '2',
+            Box::leak(commit_two.clone().into_boxed_str()),
+            2,
+            Box::leak(snap_hash2.clone().into_boxed_str()),
+            Box::leak(ts_hash2.clone().into_boxed_str()),
+            20,
+        )
+        .await;
+        commit_head(
+            "pub-3",
+            "gen-3",
+            Some("pub-2"),
+            '3',
+            Box::leak(commit_three.clone().into_boxed_str()),
+            3,
+            Box::leak(snap_hash3.clone().into_boxed_str()),
+            Box::leak(ts_hash3.clone().into_boxed_str()),
+            21,
+        )
+        .await;
+
+        let pub1 = db.registry_publication("pub-1").await.unwrap().unwrap();
+        let pub2 = db.registry_publication("pub-2").await.unwrap().unwrap();
+        assert_eq!(pub1.state, "retired");
+        assert!(pub1.completed_at.is_some());
+        assert_eq!(pub2.state, "retired");
+        assert!(pub2.completed_at.is_some());
+
+        // NEW-PUB-1: all 4 release-chain ops must succeed against retired committed pub-1.
+        db.record_release_timestamp_publication(
+            &NewReleaseTimestampPublication {
+                registry_id,
+                snapshot_digest: format!("sha256:{snap_hash}"),
+                snapshot_version: 1,
+                timestamp_version: 1,
+                timestamp_digest: format!("sha256:{ts_hash}"),
+                publication_id: "pub-1".into(),
+                timestamp_path: "tuf/timestamp.json".into(),
+                snapshot_path: "tuf/1.snapshot.json".into(),
+            },
+            25,
+        )
+        .await
+        .unwrap();
+
+        let bundle = NewReleaseBundle {
+            bundle_digest: "a".repeat(64),
+            registry_id,
+            release_id: "2026.06.0".into(),
+            manifest_digest: "b".repeat(64),
+            registry_base_commit: commit_one,
+            staging_deployment_id: "staging-deployment".into(),
+            production_deployment_id: "production-deployment".into(),
+        };
+        db.admit_release_bundle(&bundle, "pub-1", 26).await.unwrap();
+
+        let staging = NewReleaseBundlePublication {
+            bundle_digest: bundle.bundle_digest.clone(),
+            registry_id,
+            environment: "staging".into(),
+            publication_id: "pub-1".into(),
+            deployment_id: "staging-deployment".into(),
+            receipt_digest: "5".repeat(64),
+            receipt_json: "{\"environment\":\"staging\"}".into(),
+            staging_receipt_digest: None,
+        };
+        db.record_release_bundle_publication(&staging, 27)
+            .await
+            .unwrap();
+
+        let qualification = NewReleaseQualification {
+            bundle_digest: bundle.bundle_digest.clone(),
+            staging_receipt_digest: "5".repeat(64),
+            staging_receipt_json: "{\"environment\":\"staging\"}".into(),
+            qualification_digest: "6".repeat(64),
+            receipt_json: "{\"qualified\":true}".into(),
+        };
+        db.record_release_qualification(&qualification, 28)
+            .await
+            .unwrap();
+
+        let production = NewReleaseBundlePublication {
+            bundle_digest: bundle.bundle_digest.clone(),
+            registry_id,
+            environment: "production".into(),
+            publication_id: "pub-2".into(),
+            deployment_id: "production-deployment".into(),
+            receipt_digest: "7".repeat(64),
+            receipt_json: "{\"environment\":\"production\"}".into(),
+            staging_receipt_digest: Some("5".repeat(64)),
+        };
+        let promotion = NewReleasePromotion {
+            bundle_digest: bundle.bundle_digest.clone(),
+            staging_receipt_digest: "5".repeat(64),
+            qualification_digest: "6".repeat(64),
+            production_receipt_digest: "7".repeat(64),
+        };
+        db.promote_release_bundle(&production, &promotion, 29)
+            .await
+            .unwrap();
+
+        // A failed-then-retired publication with an unready required placement must still be rejected.
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: "pub-failed-retired".into(),
+            registry_id,
+            generation: "gen-failed".into(),
+            manifest_digest: "9".repeat(64),
+            refs_digest: "f".repeat(64),
+            default_commit: Some("e".repeat(64)),
+            parent_publication_id: Some("pub-3".into()),
+        })
+        .await
+        .unwrap();
+        db.set_registry_publication_placement(&crate::db::SetRegistryPublicationPlacement {
+            publication_id: "pub-failed-retired".into(),
+            placement_id: placement.id,
+            required: true,
+            state: "preparing".into(),
+            observed_at: 30,
+        })
+        .await
+        .unwrap();
+        db.fail_registry_publication("pub-failed-retired", 31)
+            .await
+            .unwrap();
+        assert!(
+            db.advance_registry_publication("pub-failed-retired", "failed", "retired", 32)
+                .await
+                .unwrap()
+        );
+        let rejected_bundle = NewReleaseBundle {
+            bundle_digest: "8".repeat(64),
+            registry_id,
+            release_id: "2026.07.0".into(),
+            manifest_digest: "9".repeat(64),
+            registry_base_commit: "e".repeat(64),
+            staging_deployment_id: "staging-deployment".into(),
+            production_deployment_id: "production-deployment".into(),
+        };
+        assert!(
+            db.admit_release_bundle(&rejected_bundle, "pub-failed-retired", 33)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_advance_fails_closed_on_non_fresh_index_and_survives_empty_channel_snapshot() {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry_id = db
+            .register_registry("pub-c2-new-pub-4", &[], false)
+            .await
+            .unwrap();
+        ready_publication(&db, registry_id, "src-pub", "src-gen", '1', &"a".repeat(40)).await;
+        let bundle = NewReleaseBundle {
+            bundle_digest: "1".repeat(64),
+            registry_id,
+            release_id: "2026.04.0".into(),
+            manifest_digest: "2".repeat(64),
+            registry_base_commit: "a".repeat(40),
+            staging_deployment_id: "staging-deployment".into(),
+            production_deployment_id: "production-deployment".into(),
+        };
+        db.admit_release_bundle(&bundle, "src-pub", 10)
+            .await
+            .unwrap();
+        db.record_release_bundle_publication(
+            &NewReleaseBundlePublication {
+                bundle_digest: bundle.bundle_digest.clone(),
+                registry_id,
+                environment: "staging".into(),
+                publication_id: "src-pub".into(),
+                deployment_id: "staging-deployment".into(),
+                receipt_digest: "3".repeat(64),
+                receipt_json: "{}".into(),
+                staging_receipt_digest: None,
+            },
+            11,
+        )
+        .await
+        .unwrap();
+
+        let op = NewReleaseChannelOperation {
+            registry_id,
+            deployment_id: "staging-deployment".into(),
+            channel: "edge".into(),
+            prior_generation: 0,
+            first_partition: 0,
+            last_partition: 255,
+            manifest_digest: bundle.manifest_digest.clone(),
+            publication_receipt_digest: "3".repeat(64),
+            operation_digest: "4".repeat(64),
+            receipt_json: "{}".into(),
+        };
+
+        // PUB-C2: stale, pending, and failed index states must all fail closed.
+        for state in ["stale", "pending", "failed"] {
+            db.backend
+                .execute(
+                    "UPDATE registry_index SET state = ?2 WHERE registry_id = ?1",
+                    &vals![registry_id, state],
+                )
+                .await
+                .unwrap();
+            assert!(
+                db.advance_release_channel(&op, 12).await.is_err(),
+                "channel advance must fail closed when registry_index is '{state}'"
+            );
+        }
+
+        // Fresh signed index attesting the release allows advance.
+        let snapshot = crate::db::IndexSnapshot {
+            commit: "a".repeat(40),
+            name: "pub-c2-new-pub-4".into(),
+            releases: vec![crate::db::ReleaseRow {
+                semver: "2026.04.0".into(),
+                tag_oid: "1".repeat(40),
+                commit_oid: "a".repeat(40),
+                signer: Some("maint".into()),
+                tagged_at: Some(10),
+                pack_present: true,
+            }],
+            ..Default::default()
+        };
+        db.apply_snapshot(registry_id, &snapshot).await.unwrap();
+        db.advance_release_channel(&op, 13).await.unwrap();
+
+        // NEW-PUB-4: re-applying a snapshot without channels must NOT deactivate
+        // the ledger-advanced `edge` channel.
+        db.apply_snapshot(registry_id, &snapshot).await.unwrap();
+        let active_channels = db.list_channels(registry_id).await.unwrap();
+        assert!(
+            active_channels
+                .iter()
+                .any(|c| c.name == "edge" && c.frontier.as_deref() == Some("2026.04.0")),
+            "ledger-advanced channel must remain active after snapshot without channels"
+        );
     }
 }

@@ -209,6 +209,11 @@ impl RpcService {
         let scope = parse_authorization_scope(&record.scope)?;
         self.require_permission(&claims, Permission::MembersManage, &scope)
             .await?;
+        let invited_role = Role::parse(&record.role).ok_or_else(|| {
+            RpcError::FailedPrecondition("invitation carries an unknown role".into())
+        })?;
+        self.require_membership_grant_ceiling(&claims, &scope, Some(invited_role), None)
+            .await?;
         let version = invitation_resource_version(&record)?;
         if req.expected_resource_version != version {
             return Err(RpcError::FailedPrecondition(

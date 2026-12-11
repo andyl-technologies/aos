@@ -536,9 +536,14 @@ pub enum HybridIngressError {
 }
 
 /// Signs and verifies requests from one configured hybrid ingress trust domain.
+///
+/// Always signs outgoing assertions and delivery grants with the primary key,
+/// while verification accepts signatures produced by either the primary key or
+/// any retained `previous_keys` so secret rotation rolls out without downtime.
 #[derive(Clone)]
 pub struct HybridIngressKey {
     bytes: Vec<u8>,
+    previous_keys: Vec<Vec<u8>>,
 }
 
 impl std::fmt::Debug for HybridIngressKey {
@@ -546,6 +551,7 @@ impl std::fmt::Debug for HybridIngressKey {
         formatter
             .debug_struct("HybridIngressKey")
             .field("bytes", &"[REDACTED]")
+            .field("previous_key_count", &self.previous_keys.len())
             .finish()
     }
 }
@@ -563,7 +569,180 @@ impl HybridIngressKey {
         }
         Ok(Self {
             bytes: bytes.to_vec(),
+            previous_keys: Vec::new(),
         })
+    }
+
+    /// Creates a multi-key signer and verifier that signs with `primary` and
+    /// verifies against `primary` followed by every key in `previous`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HybridIngressError::WeakKey`] when `primary` or any entry in
+    /// `previous` contains fewer than 32 bytes.
+    pub fn with_previous_keys<P, I>(
+        primary: impl AsRef<[u8]>,
+        previous: I,
+    ) -> Result<Self, HybridIngressError>
+    where
+        P: AsRef<[u8]>,
+        I: IntoIterator<Item = P>,
+    {
+        let mut key = Self::new(primary)?;
+        for prev in previous {
+            let prev = prev.as_ref();
+            if prev.len() < 32 {
+                return Err(HybridIngressError::WeakKey);
+            }
+            if prev != key.bytes.as_slice()
+                && !key.previous_keys.iter().any(|k| k.as_slice() == prev)
+            {
+                key.previous_keys.push(prev.to_vec());
+            }
+        }
+        Ok(key)
+    }
+
+    /// Parses one primary key and optional previous verification key(s) from
+    /// raw secret bytes (single secret, comma-separated UTF-8 secrets, or
+    /// newline-separated UTF-8 secrets).
+    ///
+    /// Raw binary single-key secrets (32+ bytes) remain fully supported even if
+    /// they happen to contain comma or newline bytes: multi-key splitting only
+    /// applies when the entire input is valid UTF-8 and every separated token
+    /// is at least 32 bytes of printable non-whitespace ASCII.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HybridIngressError::WeakKey`] when any parsed key contains
+    /// fewer than 32 bytes.
+    pub fn from_keyring_bytes(raw: &[u8]) -> Result<Self, HybridIngressError> {
+        if let Some((primary, rest)) = parse_multi_key_text(raw) {
+            return Self::with_previous_keys(primary, rest);
+        }
+        Self::new(raw)
+    }
+
+    /// Combines a primary key payload (single key or multi-key list) with an
+    /// optional secondary previous-key payload (single key or multi-key list).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HybridIngressError::WeakKey`] when any primary or previous key
+    /// contains fewer than 32 bytes.
+    pub fn from_primary_and_optional_previous(
+        primary_raw: &[u8],
+        previous_raw: Option<&[u8]>,
+    ) -> Result<Self, HybridIngressError> {
+        let mut key = Self::from_keyring_bytes(primary_raw)?;
+        if let Some(prev_raw) = previous_raw {
+            let extra = if let Some((first, rest)) = parse_multi_key_text(prev_raw) {
+                let mut all = Vec::with_capacity(1 + rest.len());
+                all.push(first);
+                all.extend(rest);
+                all
+            } else {
+                vec![prev_raw]
+            };
+            for prev in extra {
+                if prev.len() < 32 {
+                    return Err(HybridIngressError::WeakKey);
+                }
+                if prev != key.bytes.as_slice()
+                    && !key
+                        .previous_keys
+                        .iter()
+                        .any(|existing| existing.as_slice() == prev)
+                {
+                    key.previous_keys.push(prev.to_vec());
+                }
+            }
+        }
+        Ok(key)
+    }
+
+    /// Returns the number of retained previous verification keys.
+    #[must_use]
+    pub fn previous_key_count(&self) -> usize {
+        self.previous_keys.len()
+    }
+
+    /// Verifies a compact HMAC-SHA256 envelope against the primary key and, on
+    /// [`HybridIngressError::InvalidSignature`], falls back across retained
+    /// `previous_keys`.
+    pub(crate) fn verify_compact_bounded(
+        &self,
+        compact: &str,
+        max_payload_bytes: usize,
+    ) -> Result<Vec<u8>, HybridIngressError> {
+        match aos_crypto::envelope::verify_hmac_sha256_compact_bounded(
+            &self.bytes,
+            compact,
+            max_payload_bytes,
+        )
+        .map_err(map_envelope_error)
+        {
+            Ok(payload) => Ok(payload),
+            Err(HybridIngressError::InvalidSignature) => {
+                for prev in &self.previous_keys {
+                    match aos_crypto::envelope::verify_hmac_sha256_compact_bounded(
+                        prev,
+                        compact,
+                        max_payload_bytes,
+                    )
+                    .map_err(map_envelope_error)
+                    {
+                        Ok(payload) => return Ok(payload),
+                        Err(HybridIngressError::InvalidSignature) => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(HybridIngressError::InvalidSignature)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Verifies a domain-separated compact HMAC-SHA256 envelope against the
+    /// primary key and, on [`HybridIngressError::InvalidSignature`], falls back
+    /// across retained `previous_keys`.
+    pub(crate) fn verify_compact_domain_bounded(
+        &self,
+        domain: &[u8],
+        compact: &str,
+        max_compact_bytes: Option<usize>,
+        max_payload_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, HybridIngressError> {
+        match aos_crypto::envelope::verify_hmac_sha256_compact_domain_bounded(
+            &self.bytes,
+            domain,
+            compact,
+            max_compact_bytes,
+            max_payload_bytes,
+        )
+        .map_err(map_envelope_error)
+        {
+            Ok(payload) => Ok(payload),
+            Err(HybridIngressError::InvalidSignature) => {
+                for prev in &self.previous_keys {
+                    match aos_crypto::envelope::verify_hmac_sha256_compact_domain_bounded(
+                        prev,
+                        domain,
+                        compact,
+                        max_compact_bytes,
+                        max_payload_bytes,
+                    )
+                    .map_err(map_envelope_error)
+                    {
+                        Ok(payload) => return Ok(payload),
+                        Err(HybridIngressError::InvalidSignature) => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(HybridIngressError::InvalidSignature)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Signs one fully populated request assertion.
@@ -622,9 +801,7 @@ impl HybridIngressKey {
         path_and_query: &str,
         now: i64,
     ) -> Result<HybridIngressAssertion, HybridIngressError> {
-        let payload =
-            aos_crypto::envelope::verify_hmac_sha256_compact_bounded(&self.bytes, compact, 16 * 1024)
-                .map_err(map_envelope_error)?;
+        let payload = self.verify_compact_bounded(compact, 16 * 1024)?;
 
         let assertion: HybridIngressAssertion =
             serde_json::from_slice(&payload).map_err(|_| HybridIngressError::Malformed)?;
@@ -690,14 +867,12 @@ impl HybridIngressKey {
         if !matches!(assertion.method.as_str(), "GET" | "HEAD") {
             return Err(HybridIngressError::RequestMismatch);
         }
-        let payload = aos_crypto::envelope::verify_hmac_sha256_compact_domain_bounded(
-            &self.bytes,
+        let payload = self.verify_compact_domain_bounded(
             b"aos-hybrid-delivery-v1\0",
             compact,
             None,
             Some(4096),
-        )
-        .map_err(map_envelope_error)?;
+        )?;
 
         let grant: HybridDeliveryGrant =
             serde_json::from_slice(&payload).map_err(|_| HybridIngressError::Malformed)?;
@@ -878,6 +1053,32 @@ fn decode_compact_frame(
     let parts = aos_crypto::envelope::decode_compact_unverified(compact, Some(maximum))
         .map_err(map_envelope_error)?;
     Ok((parts.payload_encoded, parts.payload, parts.mac))
+}
+
+fn parse_multi_key_text(raw: &[u8]) -> Option<(&[u8], Vec<&[u8]>)> {
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    let is_token = |segment: &str| {
+        segment.len() >= 32
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic() && byte != b',')
+    };
+    let parts: Vec<&str> = if text.contains(',') {
+        text.split(',').map(str::trim).collect()
+    } else if text.contains('\n') {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect()
+    } else {
+        return None;
+    };
+    if parts.len() < 2 || !parts.iter().all(|part| is_token(part)) {
+        return None;
+    }
+    let primary = parts[0].as_bytes();
+    let previous = parts[1..].iter().map(|part| part.as_bytes()).collect();
+    Some((primary, previous))
 }
 
 #[cfg(test)]
@@ -1250,6 +1451,182 @@ mod tests {
                 br#"{"external":true,"completion_only":true,"provider_permission":true}"#
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn hybrid_ingress_key_rotation_overlap_accepts_old_and_new_and_rejects_after_drop() {
+        let old_secret = "a".repeat(64);
+        let new_secret = "b".repeat(64);
+        let old_only = HybridIngressKey::new(&old_secret).unwrap();
+        let new_only = HybridIngressKey::new(&new_secret).unwrap();
+        let overlapping = HybridIngressKey::with_previous_keys(&new_secret, [&old_secret]).unwrap();
+        assert_eq!(overlapping.previous_key_count(), 1);
+
+        let request = assertion();
+        let signed_by_old = old_only.sign(&request).unwrap();
+        let signed_by_new = new_only.sign(&request).unwrap();
+        let signed_by_overlapping = overlapping.sign(&request).unwrap();
+
+        // Overlapping keyring signs with primary (`new_secret`).
+        assert_eq!(
+            new_only.verify(
+                &signed_by_overlapping,
+                &request.deployment_id,
+                &request.method,
+                &request.path_and_query,
+                b"body",
+                110,
+            ),
+            Ok(request.clone())
+        );
+        assert_eq!(
+            old_only.verify(
+                &signed_by_overlapping,
+                &request.deployment_id,
+                &request.method,
+                &request.path_and_query,
+                b"body",
+                110,
+            ),
+            Err(HybridIngressError::InvalidSignature)
+        );
+
+        // Overlapping keyring verifies BOTH old-signed and new-signed assertions.
+        assert_eq!(
+            overlapping.verify(
+                &signed_by_old,
+                &request.deployment_id,
+                &request.method,
+                &request.path_and_query,
+                b"body",
+                110,
+            ),
+            Ok(request.clone())
+        );
+        assert_eq!(
+            overlapping.verify(
+                &signed_by_new,
+                &request.deployment_id,
+                &request.method,
+                &request.path_and_query,
+                b"body",
+                110,
+            ),
+            Ok(request.clone())
+        );
+
+        // Delivery grants also verify across rotation overlap.
+        let mut get_req = request.clone();
+        get_req.method = "GET".into();
+        let delivery_target = HybridDeliveryTarget {
+            object_key: "tenant/objects/blob".into(),
+            external_binding: None,
+            object_size: 16,
+            object_etag: "\"etag-1\"".into(),
+            content_type: "application/octet-stream".into(),
+            cache_control: "private, no-store".into(),
+            producer_document: false,
+            planned_response: None,
+        };
+        let old_grant = old_only
+            .sign_delivery(&get_req, delivery_target.clone())
+            .unwrap();
+        let new_grant = new_only
+            .sign_delivery(&get_req, delivery_target.clone())
+            .unwrap();
+        assert_eq!(
+            overlapping.verify_delivery(&old_grant, &get_req, 110),
+            Ok(delivery_target.clone())
+        );
+        assert_eq!(
+            overlapping.verify_delivery(&new_grant, &get_req, 110),
+            Ok(delivery_target)
+        );
+
+        // Once the old key is dropped, old-signed tokens and grants fail closed.
+        assert_eq!(
+            new_only.verify(
+                &signed_by_old,
+                &request.deployment_id,
+                &request.method,
+                &request.path_and_query,
+                b"body",
+                110,
+            ),
+            Err(HybridIngressError::InvalidSignature)
+        );
+        assert_eq!(
+            new_only.verify_delivery(&old_grant, &get_req, 110),
+            Err(HybridIngressError::InvalidSignature)
+        );
+
+        // Comma-separated, newline-separated, secondary-file, and raw binary key parsing.
+        let comma =
+            HybridIngressKey::from_keyring_bytes(format!("{new_secret},{old_secret}").as_bytes())
+                .unwrap();
+        assert_eq!(comma.previous_key_count(), 1);
+        assert!(
+            comma
+                .verify(
+                    &signed_by_old,
+                    &request.deployment_id,
+                    &request.method,
+                    &request.path_and_query,
+                    b"body",
+                    110,
+                )
+                .is_ok()
+        );
+
+        let lines = HybridIngressKey::from_keyring_bytes(
+            format!("{new_secret}\n{old_secret}\n").as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(lines.previous_key_count(), 1);
+        assert!(
+            lines
+                .verify(
+                    &signed_by_old,
+                    &request.deployment_id,
+                    &request.method,
+                    &request.path_and_query,
+                    b"body",
+                    110,
+                )
+                .is_ok()
+        );
+
+        let combined = HybridIngressKey::from_primary_and_optional_previous(
+            new_secret.as_bytes(),
+            Some(old_secret.as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(combined.previous_key_count(), 1);
+        assert!(
+            combined
+                .verify(
+                    &signed_by_old,
+                    &request.deployment_id,
+                    &request.method,
+                    &request.path_and_query,
+                    b"body",
+                    110,
+                )
+                .is_ok()
+        );
+
+        // Raw 32-byte binary secret containing `,` and `\n` stays a single key.
+        let mut binary_secret = [0x42u8; 32];
+        binary_secret[5] = b',';
+        binary_secret[12] = b'\n';
+        let raw_bin = HybridIngressKey::from_keyring_bytes(&binary_secret).unwrap();
+        assert_eq!(raw_bin.previous_key_count(), 0);
+
+        // Weak previous key is rejected.
+        assert_eq!(
+            HybridIngressKey::with_previous_keys(&new_secret, ["too-short"]).unwrap_err(),
+            HybridIngressError::WeakKey
         );
     }
 }

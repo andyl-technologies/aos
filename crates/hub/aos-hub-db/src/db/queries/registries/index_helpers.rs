@@ -52,8 +52,13 @@ impl Database {
                 .await?
                 .map(|status| status.generation),
         };
+        let effective_roster_version = roster_version.or(snapshot.roster_version);
         let roster_floor_stmts = self
-            .key_roster_floor_guard_statements(registry_id, &snapshot.roster, roster_version)
+            .key_roster_floor_guard_statements(
+                registry_id,
+                &snapshot.roster,
+                effective_roster_version,
+            )
             .await?;
         let registry = self
             .registry_by_id(registry_id)
@@ -684,11 +689,33 @@ impl Database {
             ));
         }
 
+        // Preserve ledger-advanced channels recorded in `release_channel_advances`
+        // so an indexer snapshot that omits them or carries a null frontier
+        // cannot deactivate or rewind an authorized channel advance.
         stmts.push(Statement::new(
-            "UPDATE channels SET active = 0 WHERE registry_id = ?1",
+            "UPDATE channels SET active = 0
+             WHERE registry_id = ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM release_channel_advances advance
+                 WHERE advance.registry_id = channels.registry_id
+                   AND advance.channel = channels.name
+               )",
             vals![registry_id].to_vec(),
         ));
         for channel in &snapshot.channels {
+            if channel.frontier.is_none()
+                && self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM release_channel_advances
+                         WHERE registry_id = ?1 AND channel = ?2 LIMIT 1",
+                        &vals![registry_id, channel.name],
+                    )
+                    .await?
+                    .is_some()
+            {
+                continue;
+            }
             let channel_id = if let Some(row) = self
                 .backend
                 .query_opt(

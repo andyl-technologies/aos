@@ -254,24 +254,131 @@ impl RpcService {
         upload_id: &str,
     ) -> SurfaceWriteOutcome {
         match self
-            .resolve_cache_upload_ticket(auth, slug, path, upload_id, false)
+            .resolve_cache_upload_ticket(auth, slug, path, upload_id, true)
             .await
         {
             Ok(Some((_cache, ticket, writer))) => {
-                let Some(backend_upload_id) = ticket.backend_upload_id.as_deref() else {
-                    return SurfaceWriteOutcome::NotWritable("multipart ticket is not initialized");
-                };
-                match writer.abort_multipart(path, backend_upload_id).await {
-                    Ok(
-                        aos_hub_model::storage::MultipartAbortOutcome::Aborted
-                        | aos_hub_model::storage::MultipartAbortOutcome::Absent,
-                    ) => {}
-                    Ok(aos_hub_model::storage::MultipartAbortOutcome::PossiblyCompleted) => {
-                        return SurfaceWriteOutcome::NotWritable(
-                            "multipart abort is uncertain; durable recovery retains the fence",
-                        );
+                if let Some(backend_upload_id) = ticket.backend_upload_id.clone() {
+                    match writer.abort_multipart(path, &backend_upload_id).await {
+                        Ok(
+                            aos_hub_model::storage::MultipartAbortOutcome::Aborted
+                            | aos_hub_model::storage::MultipartAbortOutcome::Absent,
+                        ) => {}
+                        Ok(aos_hub_model::storage::MultipartAbortOutcome::PossiblyCompleted) => {
+                            let placement =
+                                match self.db.surface_placement(ticket.placement_id).await {
+                                    Ok(Some(placement)) => placement,
+                                    Ok(None) => {
+                                        return SurfaceWriteOutcome::NotWritable(
+                                            "cache write placement disappeared",
+                                        );
+                                    }
+                                    Err(error) => return internal_write(error),
+                                };
+                            let inventory = match self.surface.placement_fetcher(&placement).await {
+                                Ok(fetch) => fetch,
+                                Err(error) => return internal_write(error),
+                            };
+                            match inventory.inventory_evidence(path).await {
+                                Ok(None) => {}
+                                Ok(Some(observed)) => {
+                                    let matches_prior =
+                                        ticket.prior_object.as_ref().is_some_and(|prior| {
+                                            prior.size == observed.size
+                                                && crate::cache_scan::sha256_hash_matches(
+                                                    &prior.sha256,
+                                                    &observed.sha256,
+                                                )
+                                                && prior.strong_etag.as_deref().is_none_or(
+                                                    |expected| {
+                                                        observed.strong_etag.as_deref()
+                                                            == Some(expected)
+                                                    },
+                                                )
+                                        });
+                                    if !matches_prior {
+                                        let matches_admitted = observed.size
+                                            == ticket.declared_size
+                                            && ticket.uploaded_size == ticket.declared_size
+                                            && ticket.intended_object_hash.as_deref().is_none_or(
+                                                |expected| {
+                                                    crate::cache_scan::sha256_hash_matches(
+                                                        expected,
+                                                        &observed.sha256,
+                                                    )
+                                                },
+                                            );
+                                        if matches_admitted {
+                                            let now = clock::now_unix_secs();
+                                            let completing = if ticket.state == "completing" {
+                                                ticket
+                                            } else {
+                                                match self
+                                                    .db
+                                                    .begin_cache_multipart_completion(
+                                                        &ticket.ticket_id,
+                                                        ticket.resource_version,
+                                                        now,
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(updated) => updated,
+                                                    Err(error) => return internal_write(error),
+                                                }
+                                            };
+                                            let reconciled =
+                                                if completing.observed_final_size.is_some() {
+                                                    completing
+                                                } else {
+                                                    match self
+                                                        .db
+                                                        .reconcile_cache_write_ticket_size(
+                                                            &completing.ticket_id,
+                                                            completing.resource_version,
+                                                            observed.size,
+                                                            now,
+                                                        )
+                                                        .await
+                                                    {
+                                                        Ok(updated) => updated,
+                                                        Err(error) => return internal_write(error),
+                                                    }
+                                                };
+                                            return match self
+                                                .db
+                                                .complete_cache_write_ticket(
+                                                    &reconciled.ticket_id,
+                                                    reconciled.resource_version,
+                                                    now,
+                                                )
+                                                .await
+                                            {
+                                                Ok(()) => {
+                                                    if let Err(error) = writer
+                                                        .settle_multipart(path, &backend_upload_id)
+                                                        .await
+                                                    {
+                                                        tracing::warn!(
+                                                            upload_id = %backend_upload_id,
+                                                            error = %format!("{error:#}"),
+                                                            "settled multipart marker cleanup failed"
+                                                        );
+                                                    }
+                                                    SurfaceWriteOutcome::Created
+                                                }
+                                                Err(error) => internal_write(error),
+                                            };
+                                        }
+                                        return SurfaceWriteOutcome::NotWritable(
+                                            "multipart abort is uncertain; durable recovery retains the fence",
+                                        );
+                                    }
+                                }
+                                Err(error) => return internal_write(error),
+                            }
+                        }
+                        Err(error) => return internal_write(error),
                     }
-                    Err(error) => return internal_write(error),
                 }
                 return match self
                     .db

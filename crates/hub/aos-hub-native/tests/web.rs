@@ -464,6 +464,8 @@ async fn registry_machine_paths_require_a_typed_publication() {
     // to exist on a placement; the typed publication transaction must record
     // exact object presence and atomically advance the current generation.
     let (status, _, _) = get(&app, "/demo/channels/stable/").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = get(&app, "/demo/channels/stable").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _, _) = get(&app, "/demo/channels/stable/00").await;
     assert_eq!(status, StatusCode::NOT_FOUND);

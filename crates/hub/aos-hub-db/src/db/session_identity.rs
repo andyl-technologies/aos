@@ -72,7 +72,7 @@ impl Database {
         let expires_at: i64 = row.get(2)?;
         let latest = unix_now().max(now);
         Ok(latest < expires_at
-            && latest.saturating_sub(last_seen_at) <= IDLE_TIMEOUT_SECS
-            && latest.saturating_sub(created_at) <= ABSOLUTE_LIFETIME_SECS)
+            && latest < last_seen_at.saturating_add(IDLE_TIMEOUT_SECS)
+            && latest < created_at.saturating_add(ABSOLUTE_LIFETIME_SECS))
     }
 }

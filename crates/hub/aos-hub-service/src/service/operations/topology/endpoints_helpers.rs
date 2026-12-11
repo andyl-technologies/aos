@@ -487,6 +487,23 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("network policy revision"))?;
+        if req.scheme == "http" && update {
+            let has_non_anonymous = self
+                .db
+                .endpoint_has_non_anonymous_machine_routes(&req.stable_id)
+                .await
+                .map_err(RpcError::internal)?;
+            if has_non_anonymous {
+                aos_hub_db::db::validate_endpoint_cleartext_posture(
+                    &req.scheme,
+                    true,
+                    &boundary.kind,
+                    new_boundary.spec.protected_transport_required,
+                    false,
+                )
+                .map_err(|error| RpcError::invalid(format!("{error:#}")))?;
+            }
+        }
         let new_boundary_revision = Self::delivery_boundary_revision_plan_seal(new_boundary);
         if ((!update && new_boundary_revision.lifecycle_state != "active")
             || (update

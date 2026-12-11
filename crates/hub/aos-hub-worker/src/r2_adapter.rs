@@ -162,6 +162,15 @@ where
             .filter(|etag| !etag.is_empty())
             .context("R2 identity-checked deletion requires a strong ETag")?;
         let expected_etag = strong_if_match_etag(supplied_etag)?;
+        let expected_version = expected
+            .expected_provider_version
+            .as_deref()
+            .filter(|version| !version.is_empty())
+            .context("R2 identity-checked deletion requires an upload version")?;
+        anyhow::ensure!(
+            aos_hub_db::storage_work::valid_provider_version(expected_version),
+            "R2 identity-checked deletion received an invalid upload version"
+        );
 
         let Some(current) = self.head(key).await? else {
             return Ok(SurfaceDeleteOutcome::NotFound);
@@ -170,10 +179,7 @@ where
         let size_matches = expected
             .size
             .is_none_or(|size| u64::try_from(size).ok() == Some(current.size));
-        let version_matches = expected
-            .expected_provider_version
-            .as_deref()
-            .is_none_or(|version| current.version == version);
+        let version_matches = current.version == expected_version;
         if current_etag != expected_etag || !size_matches || !version_matches {
             return Ok(SurfaceDeleteOutcome::PreconditionFailed {
                 detail: "backend object identity changed after inventory".to_string(),
@@ -533,7 +539,7 @@ mod tests {
             etag: etag.map(str::to_string),
             content_hash: None,
             size,
-            expected_provider_version: None,
+            expected_provider_version: Some("fixture-upload-version".into()),
         }
     }
 
@@ -603,6 +609,19 @@ mod tests {
             SurfaceDeleteOutcome::PreconditionFailed { .. }
         ));
         assert_eq!(*version_mismatch.adapter.calls.borrow(), vec!["head:k"]);
+
+        // NEW-EFF-1 / EFF-5: missing expected_provider_version fails closed
+        // without issuing any R2 head or delete call.
+        let missing_version = fake(4, b"body".to_vec());
+        let mut no_version = precondition(Some("fixture-etag"), Some(4));
+        no_version.expected_provider_version = None;
+        assert!(
+            missing_version
+                .delete_if_matches("k", &no_version)
+                .await
+                .is_err()
+        );
+        assert!(missing_version.adapter.calls.borrow().is_empty());
 
         let version_match = fake(4, b"body".to_vec());
         let mut exact_version = precondition(Some("fixture-etag"), Some(4));

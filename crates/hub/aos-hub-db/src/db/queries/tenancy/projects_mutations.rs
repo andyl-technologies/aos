@@ -362,14 +362,16 @@ impl Database {
 
     /// Deletes one service account when its current name still matches.
     ///
-    /// Direct memberships are removed in the same transaction. Owned tokens
-    /// remain as audit metadata but immediately become unusable because token
-    /// validation requires a live principal.
+    /// Atomically bumps `owner_guard_version` on every scope where the service
+    /// account held memberships, hard-revokes all owned tokens and refresh
+    /// token families, denies any uncollected device codes referencing those
+    /// tokens, removes direct memberships, and deletes the account row.
     ///
     /// # Errors
     ///
     /// Returns an error on database failure.
     pub async fn delete_service_account(&self, id: i64, expected_name: &str) -> Result<()> {
+        let now = unix_now();
         self.backend
             .checked_batch(&[
                 Statement::new(
@@ -377,6 +379,43 @@ impl Database {
                     vals![id, expected_name],
                 )
                 .expecting(1),
+                Statement::new(
+                    "UPDATE authorization_scopes
+                        SET owner_guard_version = owner_guard_version + 1
+                      WHERE scope_key IN (
+                        SELECT scope_key FROM memberships
+                         WHERE principal_kind = 'service_account' AND principal_id = ?1
+                      )",
+                    vals![id],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE tokens SET revoked_at = ?2
+                      WHERE owner_kind = 'service_account' AND owner_id = ?1
+                        AND revoked_at IS NULL",
+                    vals![id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE refresh_token_families SET revoked_at = ?2
+                      WHERE revoked_at IS NULL
+                        AND token_id IN (
+                          SELECT id FROM tokens
+                           WHERE owner_kind = 'service_account' AND owner_id = ?1
+                        )",
+                    vals![id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE device_codes SET denied = 1
+                      WHERE delivered_at IS NULL AND denied = 0
+                        AND issued_token_id IN (
+                          SELECT id FROM tokens
+                           WHERE owner_kind = 'service_account' AND owner_id = ?1
+                        )",
+                    vals![id],
+                )
+                .unchecked(),
                 Statement::new(
                     "DELETE FROM memberships
                      WHERE principal_kind = 'service_account' AND principal_id = ?1",

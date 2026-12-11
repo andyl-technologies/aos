@@ -35,7 +35,8 @@ pub(crate) async fn execute(
         let (outcome, source_bytes) = validate_control(&fetcher, plan, control).await?;
         plan.validate(&deployment_id, aos_hub_model::clock::now_unix_secs())?;
         if let StorageWorkOperation::PutPreparedControl { path, .. } = &plan.operation {
-            put_control(env, &plan.object_key(path)?, control).await?;
+            let op_id = plan.operation_id.as_deref().unwrap_or(&plan.plan_id);
+            put_control(env, &plan.object_key(path)?, control, op_id).await?;
         }
         (outcome, source_bytes)
     } else {
@@ -76,10 +77,10 @@ pub(crate) async fn execute(
 
 /// Stages larger prepared bundles in bounded parts while preserving the same
 /// physical-key completion fence. This does not expand ordinary upload grants.
-async fn put_control(env: &Env, key: &str, bytes: &[u8]) -> Result<()> {
+async fn put_control(env: &Env, key: &str, bytes: &[u8], operation_id: &str) -> Result<()> {
     let chunk_bytes = aos_hub_db::hybrid_ingress::MAX_HYBRID_OCI_CHUNK_BYTES;
     if bytes.len() <= chunk_bytes {
-        return crate::hybrid_object::put(env, key, bytes).await;
+        return crate::hybrid_object::put_with_operation(env, key, bytes, operation_id).await;
     }
     anyhow::ensure!(
         bytes.len() <= aos_hub_db::storage_work::prepared_control::MAX_CONTROL_BYTES,

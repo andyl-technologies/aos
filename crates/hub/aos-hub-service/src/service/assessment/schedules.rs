@@ -79,6 +79,10 @@ impl RpcService {
             ));
         }
         let service_account_id = (req.service_account_id > 0).then_some(req.service_account_id);
+        if let Some(sa_id) = service_account_id {
+            self.require_schedule_service_account_org(&registry, sa_id)
+                .await?;
+        }
         let input = UpsertSchedulePlan {
             registry_id: registry.id,
             slug: registry.slug.clone(),
@@ -136,14 +140,6 @@ impl RpcService {
             return Ok(response);
         }
 
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_UPSERT_SCHEDULE,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, UpsertSchedulePlan) = self
             .load_control_plan(
                 auth,
@@ -153,9 +149,26 @@ impl RpcService {
             )
             .await?;
         let registry = self.registry_or_not_found(&input.slug).await?;
+        if registry.id != input.registry_id {
+            return Err(RpcError::FailedPrecondition(
+                "registry identity changed after planning".into(),
+            ));
+        }
         let claims = self
             .authorize_assessment(auth, &registry, Permission::AssessmentScheduleManage)
             .await?;
+        if let Some(sa_id) = input.service_account_id {
+            self.require_schedule_service_account_org(&registry, sa_id)
+                .await?;
+        }
+        self.begin_control_plan_apply(
+            auth,
+            &req.plan_id,
+            PLAN_UPSERT_SCHEDULE,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+        )
+        .await?;
         let schedule = self
             .db
             .upsert_assessment_schedule(
@@ -171,6 +184,17 @@ impl RpcService {
             .await
             .map_err(|err| RpcError::invalid(format!("{err:#}")))?;
 
+        self.record_assessment_audit(
+            &claims,
+            &registry,
+            Some(&plan.plan_id),
+            "assessment.schedule.upsert",
+            &format!(
+                "schedule_id={} name={} revision={}",
+                schedule.schedule_id, schedule.name, schedule.revision
+            ),
+        )
+        .await;
         let response = pb::AssessmentScheduleResponse {
             schedule: Some(schedule_to_pb(&registry.slug, schedule)),
         };
@@ -247,14 +271,6 @@ impl RpcService {
             return Ok(response);
         }
 
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_DELETE_SCHEDULE,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, DeleteSchedulePlan) = self
             .load_control_plan(
                 auth,
@@ -264,13 +280,35 @@ impl RpcService {
             )
             .await?;
         let registry = self.registry_or_not_found(&input.slug).await?;
-        self.authorize_assessment(auth, &registry, Permission::AssessmentScheduleManage)
+        if registry.id != input.registry_id {
+            return Err(RpcError::FailedPrecondition(
+                "registry identity changed after planning".into(),
+            ));
+        }
+        let claims = self
+            .authorize_assessment(auth, &registry, Permission::AssessmentScheduleManage)
             .await?;
+        self.begin_control_plan_apply(
+            auth,
+            &req.plan_id,
+            PLAN_DELETE_SCHEDULE,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+        )
+        .await?;
         let deleted = self
             .db
             .delete_assessment_schedule(registry.id, &input.schedule_id)
             .await
             .map_err(RpcError::internal)?;
+        self.record_assessment_audit(
+            &claims,
+            &registry,
+            Some(&plan.plan_id),
+            "assessment.schedule.delete",
+            &format!("schedule_id={} deleted={deleted}", input.schedule_id),
+        )
+        .await;
         let response = pb::DeleteAssessmentScheduleResponse {
             schedule_id: input.schedule_id,
             deleted,

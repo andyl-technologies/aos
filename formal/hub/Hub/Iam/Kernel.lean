@@ -33,9 +33,10 @@ wins" rule: it would make revoking a narrow grant *widen* access.
 `role_grants` in `crates/hub/aos-hub-model/src/domain/iam.rs` and must stay
 equal to it. `Role.rank` orders roles for the membership-management ceiling
 only. Permission sets are not monotone in rank: a maintainer publishes,
-advances channels, and manages the key roster, and an admin does none of
-those (`rank_does_not_order_grants`). Separation of release authority from
-administrative authority rests on that, so it is proved over the table.
+advances channels, manages the key roster, and reviews assessment dispositions,
+and an admin does none of those (`rank_does_not_order_grants`). Separation of
+release authority from administrative authority rests on that, so it is proved
+over the table.
 
 **A credential attenuates; it never amplifies.** A bearer credential is
 checked on three sides: the permissions stored with the credential, the
@@ -83,17 +84,18 @@ nothing.
 * `allow_inherits`: access to a scope is access to everything beneath it.
 * `owner_confers_all`, `owner_on_ancestor_allows`: an owner grant on an
   ancestor allows every permission.
-* `viewer_observes_only`, `developer_observes_or_self_tokens`: viewers and
-  developers cannot change anything but (for developers) their own tokens.
+* `viewer_observes_only`, `developer_observes_or_self_service`: viewers only
+  observe; developers only observe, manage their own tokens, request assessment
+  scans, or acknowledge assessment alerts.
 * `developer_cannot_publish`, `admin_cannot_publish`,
-  `admin_cannot_administer_iam`, `only_owner_administers_iam`,
-  `only_owner_holds_cache_leases`, `publishers`: the separations the design
-  rests on.
+  `admin_cannot_review_dispositions`, `admin_cannot_administer_iam`,
+  `only_owner_administers_iam`, `only_owner_holds_cache_leases`, `publishers`,
+  `disposition_reviewers`: the separations the design rests on.
 * `viewer_sub_developer`, `developer_sub_maintainer`, `developer_sub_admin`,
   `every_role_sub_owner`: the inclusions that do hold between roles.
 * `rank_does_not_order_grants`: a higher rank does not imply a larger
   permission set.
-* `roleGrants_sizes`: the table has 36, 31, 13, 10, and 9 permissions.
+* `roleGrants_sizes`: the table has 41, 35, 17, 13, and 10 permissions.
 * `Permission.parse_name`: every permission parses from its own wire name.
 * `tokenAllows_iff`: what a bearer's claims cover.
 * `authorize_within_claims`, `authorize_within_stored`,
@@ -370,6 +372,16 @@ inductive Permission where
   | cacheGcExecute
   /-- Manage only leases owned by the calling service account. -/
   | cacheLeaseSelf
+  /-- Read package assessment inventories, status, scan receipts, alerts, schedules, and dispositions. -/
+  | assessmentRead
+  /-- Request, cancel, or retry package assessment scans. -/
+  | assessmentScan
+  /-- Manage recurring package assessment schedules. -/
+  | assessmentScheduleManage
+  /-- Acknowledge package assessment alert episodes. -/
+  | assessmentAlertAcknowledge
+  /-- Create or revoke reviewed package security dispositions. -/
+  | assessmentDispositionReview
   /-- Read the audit log. -/
   | auditRead
   /-- Full IAM administration. -/
@@ -412,6 +424,11 @@ def Permission.name : Permission → String
   | .cacheGcPlan => "cache.gc.plan"
   | .cacheGcExecute => "cache.gc.execute"
   | .cacheLeaseSelf => "cache.lease.self"
+  | .assessmentRead => "assessment.read"
+  | .assessmentScan => "assessment.scan"
+  | .assessmentScheduleManage => "assessment.schedule.manage"
+  | .assessmentAlertAcknowledge => "assessment.alert.acknowledge"
+  | .assessmentDispositionReview => "assessment.disposition.review"
   | .auditRead => "audit.read"
   | .iamAdmin => "iam.admin"
 
@@ -423,18 +440,20 @@ def Permission.all : List Permission :=
    .domainRead, .domainManage, .networkPolicyRead, .networkPolicyManage, .networkPolicyGrant,
    .endpointRead, .endpointManage, .endpointGrant, .gatewayRead, .gatewayManage, .gatewayGrant,
    .routeRead, .routeManage, .topologyReconcile, .cacheRetentionManage, .cacheGcPlan,
-   .cacheGcExecute, .cacheLeaseSelf, .auditRead, .iamAdmin]
+   .cacheGcExecute, .cacheLeaseSelf, .assessmentRead, .assessmentScan, .assessmentScheduleManage,
+   .assessmentAlertAcknowledge, .assessmentDispositionReview, .auditRead, .iamAdmin]
 
 /-- The permission with the given canonical wire name. Aliases and unknown
 names have none. -/
 def Permission.parse (name : String) : Option Permission :=
   Permission.all.find? fun permission => permission.name == name
 
-/-- Whether a permission only observes: registry read and the topology reads.
-Every other permission changes something or exposes the audit log. -/
+/-- Whether a permission only observes: registry read, topology reads, and
+assessment read. Every other permission changes something or exposes the audit
+log. -/
 def Permission.observes : Permission → Bool
   | .read | .bindingRead | .placementRead | .placementPolicyRead | .domainRead
-  | .networkPolicyRead | .endpointRead | .gatewayRead | .routeRead => true
+  | .networkPolicyRead | .endpointRead | .gatewayRead | .routeRead | .assessmentRead => true
   | _ => false
 
 /-- The permissions a role confers. This is the role table; it is transcribed
@@ -448,17 +467,20 @@ def roleGrants : Role → List Permission
      .networkPolicyRead, .networkPolicyManage, .networkPolicyGrant, .endpointRead,
      .endpointManage, .endpointGrant, .gatewayRead, .gatewayManage, .gatewayGrant,
      .routeRead, .routeManage, .topologyReconcile, .cacheRetentionManage, .cacheGcPlan,
-     .cacheGcExecute, .auditRead]
+     .cacheGcExecute, .assessmentRead, .assessmentScan, .assessmentScheduleManage,
+     .assessmentAlertAcknowledge, .auditRead]
   | .maintainer =>
     [.read, .tokensSelf, .publish, .channelAdvance, .keysManage, .bindingRead, .placementRead,
      .placementPolicyRead, .domainRead, .networkPolicyRead, .endpointRead, .gatewayRead,
-     .routeRead]
+     .routeRead, .assessmentRead, .assessmentScan, .assessmentAlertAcknowledge,
+     .assessmentDispositionReview]
   | .developer =>
     [.read, .tokensSelf, .bindingRead, .placementRead, .placementPolicyRead, .domainRead,
-     .networkPolicyRead, .endpointRead, .gatewayRead, .routeRead]
+     .networkPolicyRead, .endpointRead, .gatewayRead, .routeRead, .assessmentRead,
+     .assessmentScan, .assessmentAlertAcknowledge]
   | .viewer =>
     [.read, .bindingRead, .placementRead, .placementPolicyRead, .domainRead,
-     .networkPolicyRead, .endpointRead, .gatewayRead, .routeRead]
+     .networkPolicyRead, .endpointRead, .gatewayRead, .routeRead, .assessmentRead]
 
 /-- Whether a role confers a permission. -/
 def confers (role : Role) (permission : Permission) : Bool :=
@@ -574,10 +596,12 @@ theorem viewer_observes_only :
     ∀ permission ∈ roleGrants .viewer, permission.observes = true := by
   decide
 
-/-- A developer can only observe and manage its own tokens. -/
-theorem developer_observes_or_self_tokens :
+/-- A developer can only observe, manage its own tokens, request assessment
+scans, and acknowledge assessment alerts. -/
+theorem developer_observes_or_self_service :
     ∀ permission ∈ roleGrants .developer,
-      permission.observes = true ∨ permission = .tokensSelf := by
+      permission.observes = true ∨ permission = .tokensSelf ∨
+        permission = .assessmentScan ∨ permission = .assessmentAlertAcknowledge := by
   decide
 
 /-- A developer cannot publish, advance a channel, or manage keys. -/
@@ -591,6 +615,12 @@ authority does not include release authority. -/
 theorem admin_cannot_publish :
     confers .admin .publish = false ∧ confers .admin .channelAdvance = false ∧
       confers .admin .keysManage = false := by
+  decide
+
+/-- An admin cannot review package assessment dispositions: disposition review
+stays separated with release authority. -/
+theorem admin_cannot_review_dispositions :
+    confers .admin .assessmentDispositionReview = false := by
   decide
 
 /-- An admin cannot administer IAM. -/
@@ -610,6 +640,13 @@ theorem only_owner_holds_cache_leases (role : Role) :
 /-- Exactly the owner and maintainer roles publish. -/
 theorem publishers (role : Role) :
     confers role .publish = true ↔ role = .owner ∨ role = .maintainer := by
+  cases role <;> decide
+
+/-- Exactly the owner and maintainer roles review package assessment
+dispositions. -/
+theorem disposition_reviewers (role : Role) :
+    confers role .assessmentDispositionReview = true ↔
+      role = .owner ∨ role = .maintainer := by
   cases role <;> decide
 
 /-- Everything a viewer may do, a developer may do. -/
@@ -643,9 +680,9 @@ theorem rank_does_not_order_grants :
 
 /-- The sizes of the five permission sets. -/
 theorem roleGrants_sizes :
-    (roleGrants .owner).length = 36 ∧ (roleGrants .admin).length = 31 ∧
-      (roleGrants .maintainer).length = 13 ∧ (roleGrants .developer).length = 10 ∧
-      (roleGrants .viewer).length = 9 := by
+    (roleGrants .owner).length = 41 ∧ (roleGrants .admin).length = 35 ∧
+      (roleGrants .maintainer).length = 17 ∧ (roleGrants .developer).length = 13 ∧
+      (roleGrants .viewer).length = 10 := by
   decide
 
 /-- Every permission parses from its own wire name, so the names are distinct. -/

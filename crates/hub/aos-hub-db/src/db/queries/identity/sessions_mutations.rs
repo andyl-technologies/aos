@@ -125,6 +125,8 @@ impl Database {
     ///
     /// Returns an error on database failure.
     pub async fn session_email(&self, secret: &str) -> Result<Option<String>> {
+        use aos_hub_model::auth::session::{ABSOLUTE_LIFETIME_SECS, IDLE_TIMEOUT_SECS};
+
         let hash = aos_hub_model::auth::token::sha256_hex(secret);
         let now = unix_now();
         let Some(row) = self
@@ -132,10 +134,14 @@ impl Database {
             .query_opt(
                 "SELECT u.email, s.user_id, s.owner_incarnation
                  FROM sessions s JOIN users u ON u.id = s.user_id
-                 WHERE s.id_hash = ?1 AND s.expires_at > ?2 AND u.deleted_at IS NULL
+                 WHERE s.id_hash = ?1
+                   AND s.expires_at > ?2
+                   AND s.last_seen_at + ?3 > ?2
+                   AND s.created_at + ?4 > ?2
+                   AND u.deleted_at IS NULL
                    AND s.owner_incarnation IS NOT NULL
                    AND s.owner_incarnation = u.principal_incarnation",
-                &vals![hash, now],
+                &vals![hash, now, IDLE_TIMEOUT_SECS, ABSOLUTE_LIFETIME_SECS],
             )
             .await
             .context("loading session email")?
@@ -182,30 +188,39 @@ impl Database {
         Ok(())
     }
 
-    /// Elevate a session to sudo: set `auth_level = 1` and stamp
-    /// `last_authenticated_at = now`.
-    ///
-    /// A no-op when the secret is unknown.
+    /// Elevate a live session to sudo: set `auth_level = 1`, stamp
+    /// `last_authenticated_at = now`, and advance `last_seen_at` monotonically.
     ///
     /// # Errors
     ///
-    /// Returns an error on database failure.
+    /// Returns an error when the session is unknown, expired, idle-dead,
+    /// belongs to a deleted/recycled user, or on database failure.
     pub async fn elevate_session(&self, secret: &str) -> Result<()> {
         self.elevate_session_with_authentication(secret, &SessionAuthentication::LegacyLocal)
             .await
     }
 
-    /// Elevates a session and replaces its retained authentication evidence.
+    /// Elevates a live session and replaces its retained authentication evidence.
+    ///
+    /// Guards the single-row update with every `Hub.Iam.Session.live` predicate
+    /// (absolute deadline, idle timeout, absolute lifetime, and live matching
+    /// owner incarnation) and advances `last_seen_at` monotonically so an
+    /// expired, revoked, or idle-dead session cannot be resurrected by
+    /// re-authentication.
     ///
     /// # Errors
     ///
-    /// Returns an error when the evidence is malformed or on database failure.
+    /// Returns an error when the evidence is malformed, the session is not live
+    /// for an active owner, or on database failure.
     pub async fn elevate_session_with_authentication(
         &self,
         secret: &str,
         authentication: &SessionAuthentication,
     ) -> Result<()> {
+        use aos_hub_model::auth::session::{ABSOLUTE_LIFETIME_SECS, IDLE_TIMEOUT_SECS};
+
         let hash = aos_hub_model::auth::token::sha256_hex(secret);
+        let now = unix_now();
         let (method, provider) = authentication.database_values();
         if let Some(provider) = provider {
             anyhow::ensure!(
@@ -216,15 +231,39 @@ impl Database {
             );
         }
         self.backend
-            .execute(
+            .checked_batch(&[Statement::new(
                 "UPDATE sessions
-                    SET auth_level = 1, last_authenticated_at = ?2,
-                        authentication_method = ?3, authentication_provider = ?4,
+                    SET auth_level = 1,
+                        last_authenticated_at = ?2,
+                        last_seen_at = CASE
+                            WHEN last_seen_at IS NULL OR last_seen_at < ?2 THEN ?2
+                            ELSE last_seen_at
+                        END,
+                        authentication_method = ?3,
+                        authentication_provider = ?4,
                         reauthentication_generation = reauthentication_generation + 1
-                  WHERE id_hash = ?1",
-                &vals![hash, unix_now(), method, provider],
+                  WHERE id_hash = ?1
+                    AND expires_at > ?2
+                    AND last_seen_at + ?5 > ?2
+                    AND created_at + ?6 > ?2
+                    AND owner_incarnation IS NOT NULL
+                    AND EXISTS (
+                          SELECT 1 FROM users u
+                           WHERE u.id = sessions.user_id
+                             AND u.deleted_at IS NULL
+                             AND u.principal_incarnation = sessions.owner_incarnation)",
+                vals![
+                    hash,
+                    now,
+                    method,
+                    provider,
+                    IDLE_TIMEOUT_SECS,
+                    ABSOLUTE_LIFETIME_SECS
+                ],
             )
-            .await?;
+            .expecting(1)])
+            .await
+            .context("session is unknown, expired, or its owner is no longer live")?;
         Ok(())
     }
 }

@@ -3,29 +3,71 @@
 use super::*;
 
 impl Database {
-    /// The number of active (non-revoked) tokens owned by any principal in an
-    /// org.
+    /// The number of active (non-revoked, non-expired) tokens belonging to an
+    /// org — either bound to a scope owned by the org or owned by one of the
+    /// org's service accounts.
     ///
-    /// Counts tokens whose owner is the org's service accounts; user-owned
-    /// tokens are not scoped to a single org, so the per-org token quota
-    /// governs the org's service-account publishers (the CI surface). Used by
-    /// the token-mint quota gate.
+    /// Used by the per-org `org_quotas.max_tokens` gate.
     ///
     /// # Errors
     ///
     /// Returns an error on database failure.
     pub async fn org_active_token_count(&self, org_id: i64) -> Result<i64> {
+        let now = unix_now();
         self.backend
             .query_opt(
-                "SELECT COUNT(*) FROM tokens
-                 WHERE owner_kind = 'service_account'
-                   AND revoked_at IS NULL
-                   AND owner_id IN (SELECT id FROM service_accounts WHERE org_id = ?1)",
-                &vals![org_id],
+                "SELECT COUNT(*) FROM tokens t
+                 JOIN authorization_scopes s ON s.scope_key = t.scope_key
+                 WHERE t.revoked_at IS NULL
+                   AND (t.expires_at IS NULL OR t.expires_at > ?2)
+                   AND (
+                     s.org_id = ?1
+                     OR (t.owner_kind = 'service_account'
+                         AND t.owner_id IN (SELECT id FROM service_accounts WHERE org_id = ?1))
+                   )",
+                &vals![org_id, now],
             )
             .await?
             .context("token count query returned no row")?
             .get(0)
+    }
+
+    /// Returns the sorted unique organization IDs whose `max_tokens` quota
+    /// applies to a token owned by `owner` and bound to `scope`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn token_quota_org_ids(
+        &self,
+        owner: aos_hub_model::domain::Principal,
+        scope: &str,
+    ) -> Result<Vec<i64>> {
+        let mut org_ids = std::collections::BTreeSet::new();
+        if let Some(row) = self
+            .backend
+            .query_opt(
+                "SELECT org_id FROM authorization_scopes
+                  WHERE scope_key = ?1 AND retired_at IS NULL",
+                &vals![scope],
+            )
+            .await?
+            && let Some(org_id) = row.get::<Option<i64>>(0)?
+        {
+            org_ids.insert(org_id);
+        }
+        if owner.kind == aos_hub_model::domain::PrincipalKind::ServiceAccount
+            && let Some(row) = self
+                .backend
+                .query_opt(
+                    "SELECT org_id FROM service_accounts WHERE id = ?1",
+                    &vals![owner.id],
+                )
+                .await?
+        {
+            org_ids.insert(row.get::<i64>(0)?);
+        }
+        Ok(org_ids.into_iter().collect())
     }
 
     /// List token *metadata* (never the hash/secret) for an org's service
@@ -165,7 +207,8 @@ impl Database {
     /// # Errors
     ///
     /// Returns an error on invalid scope, insufficient owner grants, a changed
-    /// `owner_guard_version`, or database failure.
+    /// `owner_guard_version`, an exhausted `org_quotas.max_tokens` cap, or
+    /// database failure.
     pub async fn create_token_fenced(
         &self,
         owner: aos_hub_model::domain::Principal,
@@ -174,6 +217,44 @@ impl Database {
         comment: Option<&str>,
         expires_at: Option<i64>,
         guard_versions: &[(String, i64)],
+    ) -> Result<(String, String)> {
+        self.create_token_fenced_with_minter(
+            owner,
+            scope,
+            permissions,
+            comment,
+            expires_at,
+            guard_versions,
+            None,
+        )
+        .await
+    }
+
+    /// Mint a provisioning token fenced by `owner_guard_version` values, an
+    /// optional separate minter principal incarnation, and any applicable
+    /// `org_quotas.max_tokens` cap.
+    ///
+    /// When `minter` is `Some((principal, incarnation))` and differs from
+    /// `owner`, the committing SQL batch verifies that the minter principal is
+    /// still live with the exact `incarnation` observed during authorization.
+    /// Owning organization rows are locked before evaluating `max_tokens` so
+    /// concurrent mints cannot race past the quota under `READ COMMITTED`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid scope, insufficient owner grants, a changed
+    /// `owner_guard_version` or minter incarnation, an exhausted per-org
+    /// `max_tokens` quota, or database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_token_fenced_with_minter(
+        &self,
+        owner: aos_hub_model::domain::Principal,
+        scope: &str,
+        permissions: &[aos_hub_model::domain::Permission],
+        comment: Option<&str>,
+        expires_at: Option<i64>,
+        guard_versions: &[(String, i64)],
+        minter: Option<(aos_hub_model::domain::Principal, &str)>,
     ) -> Result<(String, String)> {
         if !aos_hub_model::domain::Scope::is_canonical(scope) {
             bail!("invalid stable authorization scope");
@@ -186,6 +267,19 @@ impl Database {
             .await?
         {
             bail!("token owner does not identify a live principal");
+        }
+        if let Some((minter_principal, minter_incarnation)) = minter {
+            if !self
+                .principal_is_live(minter_principal.kind.as_str(), minter_principal.id)
+                .await?
+                || self
+                    .principal_incarnation(minter_principal)
+                    .await?
+                    .as_deref()
+                    != Some(minter_incarnation)
+            {
+                bail!("token minter is no longer live");
+            }
         }
         let context = self
             .authorization_context(scope)
@@ -203,6 +297,11 @@ impl Database {
         let id = uuid::Uuid::new_v4().to_string();
         let perms_json = serde_json::to_string(&permission_names(permissions))?;
         let canonical_scope = aos_hub_model::domain::Scope::parse(scope);
+        let now = unix_now();
+        let quota_org_ids = self
+            .token_quota_org_ids(owner, canonical_scope.as_str())
+            .await?;
+
         let mut sql = String::from(
             "INSERT INTO tokens
              (id, hash, owner_kind, owner_id, scope_key, permissions, comment, created_at,
@@ -229,11 +328,34 @@ impl Database {
             canonical_scope.as_str(),
             perms_json,
             comment,
-            unix_now(),
+            now,
             expires_at,
             owner_incarnation,
         ]
         .to_vec();
+        if let Some((minter_principal, minter_incarnation)) = minter
+            && minter_principal != owner
+        {
+            let kind_param = params.len() + 1;
+            params.push(crate::value::Value::Text(
+                minter_principal.kind.as_str().to_string(),
+            ));
+            let id_param = params.len() + 1;
+            params.push(crate::value::Value::Int(minter_principal.id));
+            let inc_param = params.len() + 1;
+            params.push(crate::value::Value::Text(minter_incarnation.to_string()));
+            sql.push_str(&format!(
+                " AND ((?{kind_param} = 'user' AND EXISTS ( \
+                       SELECT 1 FROM users mu WHERE mu.id = ?{id_param} \
+                         AND mu.deleted_at IS NULL \
+                         AND mu.principal_incarnation = CAST(?{inc_param} AS TEXT))) \
+                   OR (?{kind_param} = 'service_account' AND EXISTS ( \
+                       SELECT 1 FROM service_accounts ms \
+                       JOIN orgs mo ON mo.id = ms.org_id \
+                        WHERE ms.id = ?{id_param} AND mo.deleted_at IS NULL \
+                          AND ms.principal_incarnation = CAST(?{inc_param} AS TEXT))))"
+            ));
+        }
         append_guard_version_predicates(
             &mut sql,
             &mut params,
@@ -241,10 +363,54 @@ impl Database {
             guard_versions,
             "a",
         )?;
-        self.backend
-            .checked_batch(&[Statement::new(sql, params).expecting(1)])
-            .await
-            .context("token scope or owner grants changed before token creation")?;
+        for org_id in &quota_org_ids {
+            let org_param = params.len() + 1;
+            params.push(crate::value::Value::Int(*org_id));
+            sql.push_str(&format!(
+                " AND NOT EXISTS ( \
+                    SELECT 1 FROM org_quotas q \
+                     WHERE q.org_id = ?{org_param} \
+                       AND q.max_tokens IS NOT NULL \
+                       AND ( \
+                         SELECT COUNT(*) FROM tokens existing \
+                           JOIN authorization_scopes es ON es.scope_key = existing.scope_key \
+                          WHERE existing.revoked_at IS NULL \
+                            AND (existing.expires_at IS NULL OR existing.expires_at > ?8) \
+                            AND ( \
+                              es.org_id = q.org_id \
+                              OR (existing.owner_kind = 'service_account' \
+                                  AND existing.owner_id IN ( \
+                                    SELECT id FROM service_accounts WHERE org_id = q.org_id \
+                                  )) \
+                            ) \
+                       ) >= q.max_tokens \
+                  )"
+            ));
+        }
+
+        let mut statements = Vec::with_capacity(quota_org_ids.len() + 1);
+        for org_id in &quota_org_ids {
+            statements.push(CheckedStatement::row_lock(
+                "orgs",
+                "updated_at",
+                "id = ?1 AND deleted_at IS NULL",
+                vals![*org_id],
+                1,
+            ));
+        }
+        statements.push(Statement::new(sql, params).expecting(1));
+
+        let batch_result = self.backend.checked_batch(&statements).await;
+        if let Err(error) = batch_result {
+            for org_id in &quota_org_ids {
+                if let Some(max_tokens) = self.org_quota(*org_id).await?.max_tokens
+                    && self.org_active_token_count(*org_id).await? >= max_tokens
+                {
+                    bail!("org token quota of {max_tokens} reached");
+                }
+            }
+            return Err(error).context("token scope or owner grants changed before token creation");
+        }
         Ok((id, secret))
     }
 
@@ -310,6 +476,12 @@ impl Database {
                     "UPDATE refresh_token_families SET revoked_at = ?2
                       WHERE token_id = ?1 AND revoked_at IS NULL",
                     vals![token_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE device_codes SET denied = 1
+                      WHERE issued_token_id = ?1 AND delivered_at IS NULL AND denied = 0",
+                    vals![token_id],
                 )
                 .unchecked(),
             ])
@@ -514,11 +686,16 @@ impl Database {
         let token_id: String = row.get(3)?;
         let absolute_expires_at: i64 = row.get(4)?;
         let revoked_at: Option<i64> = row.get(5)?;
+        // Match `Hub.Iam.Refresh.outcome`: a revoked family always returns
+        // `Invalid` before reuse detection runs.
+        if revoked_at.is_some() {
+            return Ok(RefreshTokenResult::Invalid);
+        }
         if consumed_at.is_some() {
             self.revoke_refresh_family(&family_id, now).await?;
             return Ok(RefreshTokenResult::Reused);
         }
-        if revoked_at.is_some() || expires_at <= now || absolute_expires_at <= now {
+        if expires_at <= now || absolute_expires_at <= now {
             return Ok(RefreshTokenResult::Invalid);
         }
         let Some(auth) = self.live_token_auth_by_id(&token_id, false).await? else {
@@ -581,6 +758,19 @@ impl Database {
                 refresh_expires_in: next_expires_at - now,
             })),
             Err(error) => {
+                let family_revoked = self
+                    .backend
+                    .query_opt(
+                        "SELECT revoked_at FROM refresh_token_families WHERE id = ?1",
+                        &vals![family_id],
+                    )
+                    .await?
+                    .and_then(|row| row.get::<Option<i64>>(0).ok())
+                    .flatten()
+                    .is_some();
+                if family_revoked {
+                    return Ok(RefreshTokenResult::Invalid);
+                }
                 let consumed = self
                     .backend
                     .query_opt(
@@ -595,21 +785,10 @@ impl Database {
                     self.revoke_refresh_family(&family_id, now).await?;
                     return Ok(RefreshTokenResult::Reused);
                 }
-                let family_revoked = self
-                    .backend
-                    .query_opt(
-                        "SELECT revoked_at FROM refresh_token_families WHERE id = ?1",
-                        &vals![family_id],
-                    )
+                if self
+                    .live_token_auth_by_id(&token_id, false)
                     .await?
-                    .and_then(|row| row.get::<Option<i64>>(0).ok())
-                    .flatten()
-                    .is_some();
-                if family_revoked
-                    || self
-                        .live_token_auth_by_id(&token_id, false)
-                        .await?
-                        .is_none()
+                    .is_none()
                 {
                     self.revoke_refresh_family(&family_id, now).await?;
                     Ok(RefreshTokenResult::Invalid)
@@ -843,23 +1022,69 @@ impl Database {
         Ok(true)
     }
 
-    /// Deny a device grant by its `user_code`.
+    /// Deny a device grant by its `user_code`, including withdrawing an
+    /// approval that has not yet been collected by [`Database::poll_device`].
     ///
-    /// Returns `Ok(false)` when the code is unknown or already resolved.
+    /// Atomically marks `denied = 1` when `delivered_at IS NULL AND denied = 0`
+    /// and revokes any uncollected backing token (and refresh families) already
+    /// minted for this device code. Returns `Ok(false)` when the code is
+    /// unknown, already denied, or already collected.
     ///
     /// # Errors
     ///
     /// Returns an error on database failure.
     pub async fn deny_device(&self, user_code: &str) -> Result<bool> {
-        let n = self
+        let now = unix_now();
+        let result = self
             .backend
-            .execute(
-                "UPDATE device_codes SET denied = 1
-             WHERE user_code = ?1 AND approved_by_user IS NULL AND denied = 0",
-                &vals![user_code],
-            )
-            .await?;
-        Ok(n > 0)
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE device_codes SET denied = 1
+                      WHERE user_code = ?1 AND delivered_at IS NULL AND denied = 0",
+                    vals![user_code],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE tokens SET revoked_at = ?2
+                      WHERE revoked_at IS NULL
+                        AND id IN (
+                          SELECT issued_token_id FROM device_codes
+                           WHERE user_code = ?1 AND issued_token_id IS NOT NULL
+                        )",
+                    vals![user_code, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE refresh_token_families SET revoked_at = ?2
+                      WHERE revoked_at IS NULL
+                        AND token_id IN (
+                          SELECT issued_token_id FROM device_codes
+                           WHERE user_code = ?1 AND issued_token_id IS NOT NULL
+                        )",
+                    vals![user_code, now],
+                )
+                .unchecked(),
+            ])
+            .await;
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let still_deniable = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM device_codes
+                          WHERE user_code = ?1 AND delivered_at IS NULL AND denied = 0",
+                        &vals![user_code],
+                    )
+                    .await?
+                    .is_some();
+                if still_deniable {
+                    Err(error)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
     }
 
     /// Poll a device grant by its device-code secret.

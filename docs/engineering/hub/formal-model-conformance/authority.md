@@ -12,28 +12,6 @@ Paths are abbreviated: `db/` is `crates/hub/aos-hub-db/src/`, `worker/` is
 
 ## The issuer and its leases
 
-### AUTH-1 The re-admission cutoff omits the dispatch pause
-
-- **Requires.** Re-admission after a denial waits until the largest issued
-  lease expiry plus the dispatch pause has passed on the issuer's qualified
-  clock.
-- **Code today.** The comparison is `earliest >= largest_issued_expiry`
-  (`db/storage_authority/lease/state.rs:71-82`, the comparison at `:79`, used
-  at `:219`). The pause is not in the comparison; the doc comments require no
-  await between the check and the provider call and leave the rest to
-  operator qualification. The code has no constant for the pause.
-- **Status.** confirmed.
-- **Consequence.** A guard that checked its lease just before expiry and
-  calls the provider after any pause can act after the next generation was
-  admitted.
-- **Support.** `no_epoch_overlap`, `bounded_revocation`; counterexample
-  `early_reopen_overlaps`; vectors
-  `authority-issuer/zero-dispatch-pause-is-current-code` (the code's
-  behavior, a pause of zero), `authority-issuer/readmit-before-cutoff-refused`,
-  `authority-system/readmit-before-cutoff-without-rule`,
-  `authority-system/readmit-before-cutoff-refused`.
-- **Kind.** correctness. The 5 second pause is a proposal.
-
 ### AUTH-5 Installation cannot tell a used namespace from an unused one
 
 - **Requires.** Installation takes the reused-namespace flag, refuses a used
@@ -98,7 +76,7 @@ Paths are abbreviated: `db/` is `crates/hub/aos-hub-db/src/`, `worker/` is
   `authority-issuer/attach-*`.
 - **Kind.** lifetime.
 
-### AUTH-15 Clock sessions are not numbered, and the Worker issuer has none
+### AUTH-15 Clock sessions are not numbered, and the Worker issuer lacks session recovery markers
 
 - **Requires.** The journal records a session number, a clean-shutdown
   marker, and a ceiling. A start is accepted only with the marker. After an
@@ -112,14 +90,18 @@ Paths are abbreviated: `db/` is `crates/hub/aos-hub-db/src/`, `worker/` is
   (`native/authority_journal/recovery.rs:322-345`) requires
   `observed_at - uncertainty >= max(expected_ceiling, largest_issued_expiry)`.
   It names sessions by random 64-hex strings and keeps every recovery record
-  for ever to prevent reuse. The Worker issuer has no sessions: an in-memory
-  `last_clock` and a durable `clock_floor` only.
-- **Status.** confirmed for the native issuer. reported for the Worker
-  issuer, whose files were not cited.
+  for ever to prevent reuse. The Worker issuer now persists a durable
+  `issuer-clock-floor-v1` including post-signing clock floors
+  (`worker/hybrid_authority_issuer_clock.rs`, `hybrid_authority_issuer.rs`),
+  and the native reconciler enforces a monotonic reply clock floor
+  (`native/storage_work/authority/reconcile.rs`), but the Worker issuer still
+  lacks numbered clock sessions, a clean-shutdown marker, a ceiling, and
+  reviewed unclean-stop recovery.
+- **Status.** confirmed.
 - **Consequence.** The native issuer's recovery records grow without bound.
-  The Worker issuer is sound only while a durable object's clock is always
-  qualified; a restart on an unqualified clock can admit an epoch while an
-  older lease is unexpired.
+  The Worker issuer's clock floor now survives restarts and post-signing
+  observations, but full session-numbered unclean-restart recovery remains
+  open.
 - **Support.** `sessions_separated`, `issue_clock_monotone`,
   `admitted_after_expiry`, `unclean_start_refused`,
   `stopped_issuer_signs_nothing`, `recover_beyond_recorded`,
@@ -141,7 +123,7 @@ Paths are abbreviated: `db/` is `crates/hub/aos-hub-db/src/`, `worker/` is
   `native/storage_work/authority/reconcile.rs`;
   `require_matching_authority_watermark` only errors
   (`db/db/storage_authority.rs:823-838`) and the reconciler blocks
-  (`native/storage_work/authority/reconcile.rs:58-80`).
+  (`native/storage_work/authority/reconcile.rs`).
 - **Status.** confirmed.
 - **Consequence.** After a restore behind the ledger the only path is a new
   denial, which is refused when the head forks at the predecessor
@@ -151,26 +133,6 @@ Paths are abbreviated: `db/` is `crates/hub/aos-hub-db/src/`, `worker/` is
   `authority-admission/restored-fork-refused-then-adopted`.
 - **Kind.** lifetime.
 
-### AUTH-3 Decisions compare only the desired generation
-
-- **Requires.** The SQL head row carries the desired digest, and every
-  decision is a compare-and-swap on the generation and the digest of the row
-  it updates.
-- **Code today.** The transaction pre-reads generation, digest, and retired
-  (`db/db/storage_authority.rs:690-703`); the batch compares only
-  `COALESCE(desired_generation, 0)` (`:733-738`); acknowledge compares
-  `desired_generation` and uses `EXISTS` on the revisions table for the
-  digest (`:285-291`).
-- **Status.** confirmed.
-- **Consequence.** Sound today only because revisions are immutable and
-  keyed by authority and generation. Adoption (AUTH-2) ends that
-  immutability, and a decision reviewed against a superseded revision of the
-  same generation would then be accepted.
-- **Support.** `guards_backed` of `Hub.Authority.Admission`;
-  `one_revision_per_generation`; vector
-  `authority-admission/decide-stale-head-refused`.
-- **Kind.** correctness once AUTH-2 lands.
-
 ### AUTH-10 A watermark answer is not bound to the read that asked for it
 
 - **Requires.** An acknowledgement or an adoption carries a watermark
@@ -178,7 +140,7 @@ Paths are abbreviated: `db/` is `crates/hub/aos-hub-db/src/`, `worker/` is
   database write consumes the nonce, and a reconciler crash voids every
   nonce.
 - **Code today.** The native reconciler reads the watermark immediately
-  before acknowledging (`native/storage_work/authority/reconcile.rs:45-113`),
+  before acknowledging (`native/storage_work/authority/reconcile.rs`),
   but nothing binds the answer to the read.
 - **Status.** reported. The reconciler's lines were read; the absence of a
   binding anywhere else was not confirmed.
@@ -195,29 +157,26 @@ Paths are abbreviated: `db/` is `crates/hub/aos-hub-db/src/`, `worker/` is
 
 ## The stores together
 
-### AUTH-11 A control operation has no single order across the three stores
+### AUTH-11 Hybrid reconciliation is now issuer-coupled, while the standalone native issuer still lacks ledger receipts
 
 - **Requires.** One order: the ledger records the decision; the issuer
   applies a publication or a denial only for a mark the ledger recorded; the
   database acknowledges only a fresh watermark that the issuer's journal has
   reached. Usable admission then means all three stores hold the same mark.
-- **Code today.** Three paths that do not connect. Native reconcile
-  (`native/storage_work/authority/reconcile.rs:45-113`) goes database, ledger
-  `/control`, fresh watermark, database acknowledgement, and never contacts
-  an issuer. The Worker issuer
-  (`worker/hybrid_authority_issuer.rs:147-244`) calls the ledger's
-  `/issuer-reserve` first, then prepares and compare-and-swaps its journal;
-  it has no database acknowledgement, and if the reconcile path wrote the
-  ledger first its reservation fails with "issuer reservation is missing"
-  (`worker/hybrid_authority.rs:417-425`) with no repair code. The native
-  issuer (`native/authority_server/mod.rs:306-321`, `:399-430`) calls neither
-  the ledger nor the database; production code constructs only `Issue`
-  requests for it.
+- **Code today.** `synchronize_storage_authority_with_issuer`
+  (`native/storage_work/authority/reconcile.rs:170`) is now wired into
+  `AuthorityControlSync` and `RemoteStorageWorkClient` (`native/main.rs`),
+  bootstrapping uninstalled generation-1 issuers via
+  `IssuerOperation::Install` with ledger-before-issuer reconciliation before
+  database acknowledgement. The remaining gap is that the standalone native
+  issuer server (`native/authority_server/mod.rs:306-321`, `:399-430`) still
+  applies `Publish`/`Deny` without verifying a ledger receipt outside the
+  hybrid reconciler flow.
 - **Status.** confirmed.
-- **Consequence.** On the native path the database can acknowledge a denial
-  that no issuer has applied, so admission reads as closed while the issuer
-  can still sign leases. On the Worker path a ledger write by the reconciler leaves the issuer unable
-  to reserve, with nothing that repairs it.
+- **Consequence.** Hybrid authority control operations now follow the single
+  ledger -> issuer -> database acknowledgement order without wedging fresh
+  Worker issuers, while standalone native issuer direct control calls remain
+  unlinked to a ledger receipt.
 - **Support.** `signed_was_recorded`, `issuer_never_ahead`,
   `issuer_behind_or_agreed`, `acknowledged_was_applied`,
   `usable_issuer_agrees`, `agreement_reachable`, `settlement_reachable`,
@@ -294,6 +253,16 @@ These were read and match the specification:
   publish and a denial gap. The specification places no requirement on it:
   safety is carried by the ledger's and the database's guards for every
   message.
+- Re-admission cutoff includes the 5-second dispatch pause (formerly
+  `AUTH-1`, confirmed): `DEFAULT_DISPATCH_PAUSE_SECS = 5` is enforced in
+  `admission_cutoff` (`db/storage_authority/lease/state.rs:59`, `:73-74`,
+  `:93-100`, `:112-128`; `worker/hybrid_authority_issuer.rs:583-591`,
+  `no_epoch_overlap`, `bounded_revocation`).
+- Admission decision CAS checks revision digest and retirement state
+  (formerly `AUTH-3`, confirmed): `prepare_admission`
+  (`db/db/storage_authority.rs:726-764`) compares
+  `revision.specification_digest = ?4 AND revision.state != 'retired'`
+  (`guards_backed`, `one_revision_per_generation`).
 - Control and issuer request timeliness (formerly `AUTH-9`, confirmed):
   `MAX_FUTURE_CLOCK_SKEW_SECONDS = 5` is enforced uniformly across authority
   control requests (`db/storage_authority/control.rs:51`, `:459-466`) and

@@ -198,16 +198,30 @@ impl Database {
                     | PlacementReadRequirement::RegistryCurrentPublication(key) => Some(key),
                     PlacementReadRequirement::Untracked => object_key,
                 };
-                if allow_shards && let Some(key) = effective_key {
-                    let partition_key = self.surface_object_partition_key(surface, key).await?;
+                if allow_shards
+                    && let Some(key) = effective_key
+                    && let Some(partition_key) =
+                        self.surface_object_partition_key(surface, key).await?
+                {
                     let (_, bucket) = aos_hub_model::delivery::hash_range_v1(&partition_key);
-                    let bucket = i64::from(bucket);
-                    for group in groups.iter().filter(|group| {
-                        group.purpose == "hash_range"
-                            && group.range_start.is_some_and(|start| start <= bucket)
-                            && group.range_end.is_some_and(|end| bucket < end)
-                    }) {
-                        push_group(&group.group_id, Some(bucket), true);
+                    let hash_groups: Vec<(&str, aos_hub_model::delivery::HashRange)> = groups
+                        .iter()
+                        .filter(|group| group.purpose == "hash_range")
+                        .filter_map(|group| {
+                            let start = u32::try_from(group.range_start?).ok()?;
+                            let end = u32::try_from(group.range_end?).ok()?;
+                            let range = aos_hub_model::delivery::HashRange { start, end };
+                            range.is_valid().then_some((group.group_id.as_str(), range))
+                        })
+                        .collect();
+                    let ranges: Vec<_> = hash_groups.iter().map(|(_, range)| *range).collect();
+                    if let Some(selected_range) =
+                        aos_hub_model::delivery::select_hash_range(&ranges, bucket)
+                        && let Some((group_id, _)) = hash_groups
+                            .iter()
+                            .find(|(_, range)| *range == selected_range)
+                    {
+                        push_group(group_id, Some(i64::from(bucket)), true);
                     }
                 }
                 for group in groups
@@ -257,7 +271,7 @@ impl Database {
         &self,
         surface: SurfaceTarget,
         object_key: &str,
-    ) -> Result<[u8; 32]> {
+    ) -> Result<Option<[u8; 32]>> {
         let (registry_id, cache_id) = surface.ids();
         let row = self
             .backend
@@ -273,9 +287,9 @@ impl Database {
             && let Some(bytes) = row.get::<Option<Vec<u8>>>(0)?
             && let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice())
         {
-            return Ok(key);
+            return Ok(Some(key));
         }
-        Ok(sha2::Sha256::digest(object_key.as_bytes()).into())
+        Ok(None)
     }
 
     async fn readable_surface_placements_with_kinds(

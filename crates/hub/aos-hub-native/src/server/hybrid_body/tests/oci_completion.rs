@@ -61,7 +61,7 @@ async fn current_registry() -> (Arc<Database>, String) {
             logical_id: "completion-local".into(),
         },
         &aos_hub_db::db::NetworkPolicyRevisionSpec {
-            protected_transport_required: false,
+            protected_transport_required: true,
             trusted_ingress_kind: "none".into(),
             trusted_ingress_configuration: "{}".into(),
             source_allowlist_cidrs: Some(r#"["127.0.0.1/32","::1/128"]"#.into()),
@@ -72,7 +72,7 @@ async fn current_registry() -> (Arc<Database>, String) {
     )
     .await
     .unwrap();
-    db.reconcile_network_policy_revision(LOCAL_BOUNDARY_ID, 1, "verified", false, "none", None, 1)
+    db.reconcile_network_policy_revision(LOCAL_BOUNDARY_ID, 1, "verified", true, "none", None, 1)
         .await
         .unwrap();
     let default_cas = aos_hub_db::db::NetworkPolicyDefaultCas {

@@ -550,7 +550,7 @@ async fn seed_hub_routes(
                     logical_id: "seed-local".to_string(),
                 },
                 &aos_hub_db::db::NetworkPolicyRevisionSpec {
-                    protected_transport_required: false,
+                    protected_transport_required: true,
                     trusted_ingress_kind: "none".to_string(),
                     trusted_ingress_configuration: "{}".to_string(),
                     source_allowlist_cidrs: Some(cidr),
@@ -564,7 +564,7 @@ async fn seed_hub_routes(
                 SEED_LOCAL_BOUNDARY_ID,
                 1,
                 "verified",
-                false,
+                true,
                 "none",
                 None,
                 1,

@@ -13,40 +13,20 @@ the code and the model, not reproduced on a running system.
   the write it protects.
 - **Code today.** The controller lease does this
   (`crates/hub/aos-hub-db/src/db/controller_leases.rs:79-107`, confirmed) and
-  is the model's template. The publish lease, the registry index build lease,
-  and the Worker job claim are reported to gate admission only. See
-  [PUB-P1](publication.md#pub-p1-the-publish-lease-fences-no-publication-transition),
-  [PUB-I1](publication.md#pub-i1-index-install-does-not-check-the-build-owner), and
-  [RUN-8](runtime.md#run-8-queue-executions-create-the-row-on-delivery).
-- **Status.** reported for the three admission-only leases.
+  is the model's template, and registry index install now compares its
+  starting generation (`PUB-I1`). However, `publish_leases` still gates
+  admission only (zero publication transitions check it,
+  [PUB-P1](publication.md#pub-p1-the-publish-lease-fences-no-publication-transition)),
+  and Worker queue job effects still execute outside `complete_worker_job`
+  without the claim token
+  ([RUN-8](runtime.md#run-8-queue-claim-is-atomic-but-rows-are-still-created-on-delivery-and-effects-run-unfenced)).
+- **Status.** confirmed.
 - **Consequence.** A holder that stalls past its expiry and resumes writes
   alongside its successor.
 - **Support.** `admission_only_double_write`; `fenced_out`,
   `one_writer_per_generation`; `lease/takeover-fences-old-holder`,
   `lease-timed/stalled-holder-fenced-after-takeover`.
 - **Kind.** correctness.
-
-### CO-5 The OCI collection lock has no expiry
-
-- **Requires.** Every lock expires or has an owner-recoverable release.
-- **Code today.** `oci_gc_registry_locks` still has only `registry_id`,
-  `run_id`, and `acquired_at`, with no `expires_at` or owner token column
-  (`crates/hub/aos-hub-db/src/db/schema.sql:2548-2552`). `finalize_ready_oci_gc`
-  and `finalize_failed_oci_gc_generation`
-  (`crates/hub/aos-hub-db/src/db/oci_gc/worker.rs:896-1377`) now enforce a
-  bounded lock expiry (`OCI_GC_FAILED_RUN_LOCK_EXPIRY_SECONDS`) and release
-  `oci_gc_registry_locks` on terminal failures once every placement action is
-  in `confirmed_absent` or `failed`. Runs that stall with non-terminal
-  (`pending` or `claimed`) placement actions still have no lock-level expiry
-  or owner-recoverable release.
-- **Status.** confirmed.
-- **Consequence.** With [OCI-7](oci.md#oci-7-an-applying-collection-run-has-no-exit),
-  terminal failed runs now release their registry lock after the expiry
-  window, but a run stalled with non-terminal actions can still hold the
-  registry lock indefinitely.
-- **Support.** `no_expiry_stuck`; `reacquirable`, `reacquired_eventually`;
-  `lease/crash-then-takeover`, `lease-timed/crash-then-takeover-at-expiry`.
-- **Kind.** lifetime.
 
 ### CO-7 No stop-early rule for effects the database cannot fence
 
@@ -79,9 +59,8 @@ the code and the model, not reproduced on a running system.
   epoch", lists the mutation classes that advance the epoch and includes the
   creation, completion, or cancellation of an object-mutation fence
   (confirmed). Ticket begin still does not advance the epoch (PostgreSQL
-  apply now serializes against it via lock-first; see
-  [sql.md](sql.md#conforming) and
-  [SQL-7](sql.md#sql-7-on-mysql-a-lock-first-guard-must-be-read-by-a-locking-read)).
+  apply now serializes against it via lock-first on both PostgreSQL and MySQL;
+  see [sql.md](sql.md#conforming)).
   Ticket activate and abort are reported not to advance it.
 - **Status.** reported.
 - **Consequence.** A plan captured before a writer starts to depend on an
@@ -108,41 +87,48 @@ the code and the model, not reproduced on a running system.
 
 ## Jobs
 
-### CO-13 Claimed rows without an owner or a reclaim path
+### CO-13 Claimed rows without an owner or renewal
 
 - **Requires.** Every claimed job records an owner and an expiry, is
   reclaimable, and fences the previous owner by its claim counter.
-- **Code today.** Topology operations are claimed by `resource_version` with
-  a start-time cutoff, no owner recorded, never renewed
-  (`crates/hub/aos-hub-db/src/db/queries/topology/domains_mutations.rs:265-269`;
-  120 seconds at `crates/hub/aos-hub-service/src/topology_probe.rs:1701`),
-  confirmed. `object_deletion_jobs` has `state` and `started_at` and no
-  owner, token, or expiry column in the part of the definition that was read
-  (`crates/hub/aos-hub-db/src/db/schema.sql:3390-3420`), partly confirmed.
-  Pin-resolution jobs left `running` are reported to have no reclaim path;
-  see [CTL-7](control.md#ctl-7-pin-jobs-are-not-reclaimable).
-- **Status.** confirmed for topology operations; reported otherwise.
-- **Consequence.** A row with no owner and no expiry is either stuck after a
-  crash or, if re-issued on a timer, run twice.
+- **Code today.** Pin-resolution stale reclaim is now implemented
+  ([control.md](control.md#conforming), formerly `CTL-7`), and
+  `reclaim_stale_cache_gc_deletion_jobs` reclaims timed-out `running`
+  deletion jobs while hiding fresh running jobs from peer replicas
+  (`crates/hub/aos-hub-db/src/db/gc_topology/deletion_jobs.rs`). However,
+  `object_deletion_jobs` (`crates/hub/aos-hub-db/src/db/schema.sql:3390-3425`)
+  still lacks explicit owner, claim-token, and `lease_expires_at` columns,
+  and topology operations (`domains_mutations.rs:265-269`, 120 seconds at
+  `topology_probe.rs:1701`) still record no owner and have no renewal.
+- **Status.** confirmed.
+- **Consequence.** Stale pin and cache deletion jobs are now reclaimable,
+  but without an owner token and claim counter a reclaimed worker is not
+  uniformly fenced on external effects.
 - **Support.** `Ownerless.ownerless_dilemma`; `claimed_can_exit`,
   `reclaim_fences_old_owner`; `job/crash-reclaim-same-request`,
   `job/stale-owner-completion-refused`,
   `job-timed/crashed-owner-reclaimed-after-lease`.
 - **Kind.** lifetime.
 
-### CO-14 Request identity is per delivery, not per attempt
+### CO-14 Request identity is per delivery, not per attempt, and deletion reclaim burns attempt count
 
 - **Requires.** Request identity is the pair of job and attempt. A reclaim
   re-issues the same request; only a recorded failure starts a new one. An
   owner records a failure only for an attempt it knows had no effect or is
   safe to repeat, and otherwise lets the claim expire.
 - **Code today.** Webhook `attempts` increments when a failure is recorded
-  (`crates/hub/aos-hub-native/src/webhook.rs:185-196`, confirmed). The
-  delivery identifier sent to the receiver is reported to be stable for the
-  whole delivery.
-- **Status.** reported for the identifier.
-- **Consequence.** A receiver cannot tell a repeat of one attempt from a new
-  attempt.
+  (`crates/hub/aos-hub-native/src/webhook.rs:185-196`, confirmed), while the
+  delivery identifier sent to the receiver is stable per delivery rather than
+  per `(job, attempt)`. Similarly, `reclaim_stale_cache_gc_deletion_jobs`
+  (`crates/hub/aos-hub-db/src/db/gc_topology/deletion_jobs.rs`) increments
+  `attempt_count` on crash reclaim and mints a fresh `request_id` on next
+  claim instead of re-issuing the same request under a separate `maxClaims`
+  bound.
+- **Status.** confirmed for cache deletion reclaim and webhook attempts;
+  reported for the webhook delivery identifier.
+- **Consequence.** A receiver or guard cannot distinguish a crash-reclaim
+  repeat of one attempt from a new attempt, and crash reclaims burn the
+  deletion job's retry budget.
 - **Support.** `claim_keeps_request`, `heartbeat_keeps_request`,
   `fail_new_request`; `job/crash-reclaim-same-request`,
   `job/fail-backoff-retry`.
@@ -299,4 +285,11 @@ collector and seed identifiers
 `inventory_claim_token` salts the hash with a fresh UUIDv4 nonce on each
 acquisition
 (`crates/hub/aos-hub-service/src/oci_inventory_controller.rs:1734-1739`,
-confirmed).
+confirmed). Stalled applying OCI collection runs (formerly `CO-5`) now have
+both automatic 24-hour stalled-action failure recovery and operator
+cancellation (`cancel_stalled_applying_oci_gc_run`,
+`crates/hub/aos-hub-db/src/db/oci_gc/cancel.rs:120`,
+`crates/hub/aos-hub-db/src/db/oci_gc/worker.rs:1340-1451`,
+`crates/hub/aos-hub-service/src/oci_gc_controller.rs:157`, confirmed),
+releasing `oci_gc_registry_locks` cleanly without route-change epoch
+wedging.

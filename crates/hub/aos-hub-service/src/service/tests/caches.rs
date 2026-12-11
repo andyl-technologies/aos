@@ -1148,7 +1148,9 @@ async fn abort_registry_publication_multipart_handles_partial_backends_and_possi
         "aborted"
     );
 
-    // CACHE-40b: PossiblyCompleted + verified matching immutable bytes -> settles aborted.
+    // CACHE-40b / NEW-CACHE-4: PossiblyCompleted + verified matching immutable
+    // bytes -> records object presence & charges org_usage before settling.
+    let usage_before_verified = db.org_usage(org_id).await.unwrap().used_bytes;
     let verified = seed_upload("mp-abort-verified", true).await;
     service
         .abort_registry_publication_multipart_record(Some(&auth), verified)
@@ -1162,6 +1164,29 @@ async fn abort_registry_publication_multipart_handles_partial_backends_and_possi
             .state,
         "aborted"
     );
+    let presence_state: Option<String> = db
+        .fixture_backend()
+        .query_opt(
+            "SELECT state FROM object_placements
+             WHERE surface_object_id = ?1 AND placement_id = ?2",
+            &[
+                aos_hub_db::value::Value::Int(obj.id),
+                aos_hub_db::value::Value::Int(p1.id),
+            ],
+        )
+        .await
+        .unwrap()
+        .map(|row| row.get(0).unwrap());
+    assert_eq!(
+        presence_state.as_deref(),
+        Some("present"),
+        "matching immutable bytes observed during PossiblyCompleted abort must record presence"
+    );
+    assert_eq!(
+        db.org_usage(org_id).await.unwrap().used_bytes,
+        usage_before_verified + payload_size,
+        "matching immutable bytes observed during PossiblyCompleted abort must charge org_usage"
+    );
 
     // CACHE-40c: PossiblyCompleted + mismatched bytes on read-back -> fails closed.
     let mismatch = seed_upload("mp-abort-mismatch", true).await;
@@ -1172,6 +1197,544 @@ async fn abort_registry_publication_multipart_handles_partial_backends_and_possi
     assert!(matches!(err, RpcError::FailedPrecondition(_)));
     assert_eq!(
         db.registry_publication_multipart_upload("mp-abort-mismatch")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "active"
+    );
+}
+
+#[tokio::test]
+async fn manifest_session_begin_resumes_same_caller_fences_competing_and_masks_sealed_token() {
+    let (service, db, _lease, auth1) = injected_service(vec![], vec![]).await;
+    let org_id = db.create_org("mres", "Manifest Resume").await.unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "main", "public", &[], false)
+        .await
+        .unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "mres-binding",
+            &org.stable_id,
+            "registry",
+            "r2",
+            None,
+            Some("mres-bucket"),
+            Some("registry"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "p1".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "UPDATE surface_placement_observations
+             SET state = 'ready', completeness = 'complete'
+             WHERE placement_id = ?1",
+            &[aos_hub_db::value::Value::Int(placement.id)],
+        )
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO binding_credential_revisions
+             (binding_id, purpose, generation, secret_version_ref, validation_state,
+              validated_at, credential_fingerprint, created_by, created_at)
+             VALUES (?1, 'write', 1, 'secret://write', 'valid', 1, 'w-fp', 'test', 1)",
+            &[aos_hub_db::value::Value::Int(binding_id)],
+        )
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO binding_credential_heads
+             (binding_id, purpose, current_generation, updated_at)
+             VALUES (?1, 'write', 1, 1)",
+            &[aos_hub_db::value::Value::Int(binding_id)],
+        )
+        .await
+        .unwrap();
+    let rev = db
+        .create_binding_write_revision(&aos_hub_db::db::NewBindingWriteRevision {
+            binding_id,
+            write_credential_generation: 1,
+            writes_supported: true,
+            conditional_writes_supported: false,
+            revision_fingerprint: "rfp".into(),
+            capability_fingerprint: "cfp".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding_id, rev.revision, "valid", None, None)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(placement.id, rev.revision)
+        .await
+        .unwrap();
+
+    // Create a second distinct admin caller (`auth2`) with Publish permission.
+    let user2 = db.create_user("caller2@example.test", None).await.unwrap();
+    db.grant_membership("user", user2, "instance", Role::Owner.as_str())
+        .await
+        .unwrap();
+    let token2_auth = crate::service::authentication::provisioned_test_auth(
+        &db,
+        Principal::user(user2),
+        Scope::root(),
+        &[Permission::Publish],
+    )
+    .await;
+    let jwt2 = service.jwt_keys.mint(&token2_auth, 900).unwrap();
+    let auth2 = format!("Bearer {jwt2}");
+
+    let obj = pb::RegistryPublicationObjectInput {
+        media_type: "text/plain; charset=utf-8".into(),
+        path: "HEAD".into(),
+        sha256: "a".repeat(64),
+        byte_size: 16,
+        kind: "mutable_pointer".into(),
+    };
+    let manifest_digest =
+        crate::service::publication_manifest::canonical_registry_publication_manifest_digest(&[
+            obj.clone(),
+        ])
+        .unwrap();
+    let begin_req = pb::BeginRegistryPublicationManifestRequest {
+        registry: "mres/main".into(),
+        generation: "gen-resume".into(),
+        refs_digest: "b".repeat(64),
+        default_commit: String::new(),
+        parent_publication_id: String::new(),
+        manifest_digest,
+        object_count: 1,
+    };
+
+    // NEW-PUB-6: same caller retrying BeginRegistryPublicationManifest resumes
+    // cleanly without a 15-minute lockout and receives the same lease token.
+    let first = service
+        .begin_registry_publication_manifest(Some(&auth1), begin_req.clone())
+        .await
+        .unwrap();
+    let retry = service
+        .begin_registry_publication_manifest(Some(&auth1), begin_req.clone())
+        .await
+        .unwrap();
+    assert_eq!(retry.publication_id, first.publication_id);
+    assert_eq!(retry.lease_token, first.lease_token);
+    assert!(!first.lease_token.is_empty());
+
+    // PUB-M1: a competing caller hitting the unexpired session MUST be rejected.
+    let competing = service
+        .begin_registry_publication_manifest(Some(&auth2), begin_req.clone())
+        .await;
+    assert!(matches!(competing, Err(RpcError::FailedPrecondition(_))));
+
+    // Append and seal.
+    let chunk_digest =
+        crate::service::publication_manifest::registry_publication_manifest_chunk_digest(&[
+            obj.clone()
+        ])
+        .unwrap();
+    service
+        .append_registry_publication_manifest(
+            Some(&auth1),
+            pb::AppendRegistryPublicationManifestRequest {
+                publication_id: first.publication_id.clone(),
+                lease_token: first.lease_token.clone(),
+                chunk_index: 0,
+                chunk_digest,
+                objects: vec![obj],
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .seal_registry_publication_manifest(
+            Some(&auth1),
+            pb::SealRegistryPublicationManifestRequest {
+                publication_id: first.publication_id.clone(),
+                lease_token: first.lease_token.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Resuming a sealed session masks `lease_token`, and idempotent seal read-back
+    // succeeds with empty token while rejecting a mismatched non-empty token.
+    let sealed = service
+        .begin_registry_publication_manifest(Some(&auth1), begin_req)
+        .await
+        .unwrap();
+    assert_eq!(sealed.state, "sealed");
+    assert!(sealed.lease_token.is_empty());
+    service
+        .seal_registry_publication_manifest(
+            Some(&auth1),
+            pb::SealRegistryPublicationManifestRequest {
+                publication_id: first.publication_id.clone(),
+                lease_token: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let stale_seal = service
+        .seal_registry_publication_manifest(
+            Some(&auth1),
+            pb::SealRegistryPublicationManifestRequest {
+                publication_id: first.publication_id,
+                lease_token: "wrong-stale-token".into(),
+            },
+        )
+        .await;
+    assert!(matches!(stale_seal, Err(RpcError::FailedPrecondition(_))));
+}
+
+#[tokio::test]
+async fn binary_cache_abort_upload_handles_uninitialized_and_possibly_completed() {
+    let payload = b"cache-mp-completed-bytes".to_vec();
+    let payload_size = i64::try_from(payload.len()).unwrap();
+    let payload_hash = hex::encode(Sha256::digest(&payload));
+
+    let (service, db, _lease, auth) = injected_service(
+        vec![
+            // Case 2: PossiblyCompleted + absent -> abort succeeds
+            FetchBehavior::Missing,
+            // Case 3: PossiblyCompleted + matching completed object -> settles completed
+            FetchBehavior::Evidence {
+                bytes: payload.clone(),
+                strong_etag: "\"etag-cache-match\"".into(),
+            },
+            // Case 4: PossiblyCompleted + unexpected bytes -> fails closed
+            FetchBehavior::Evidence {
+                bytes: b"unexpected-cache-bytes".to_vec(),
+                strong_etag: "\"etag-cache-bad\"".into(),
+            },
+        ],
+        vec![
+            // Case 1: uninitialized (no backend_upload_id -> writer fetched, abort_multipart skipped)
+            WriteBehavior::Success,
+            // Case 2: PossiblyCompleted -> Missing
+            WriteBehavior::AbortPossiblyCompleted,
+            // Case 3: PossiblyCompleted -> matching bytes
+            WriteBehavior::AbortPossiblyCompleted,
+            // Case 4: PossiblyCompleted -> unexpected bytes
+            WriteBehavior::AbortPossiblyCompleted,
+        ],
+    )
+    .await;
+
+    let org_id = db.create_org("cabort", "Cache Abort").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let cache_id = db
+        .create_binary_cache(
+            Some(org_id),
+            "cabort/cache",
+            "Cache Abort",
+            "public",
+            40,
+            "zstd",
+            true,
+        )
+        .await
+        .unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "cabort-binding",
+            &org.stable_id,
+            "binary_cache",
+            "r2",
+            None,
+            Some("cabort-bucket"),
+            Some("cache"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::BinaryCache(cache_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "p1".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "UPDATE surface_placement_observations
+             SET state = 'ready', completeness = 'complete'
+             WHERE placement_id = ?1",
+            &[aos_hub_db::value::Value::Int(placement.id)],
+        )
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO binding_credential_revisions
+             (binding_id, purpose, generation, secret_version_ref, validation_state,
+              validated_at, credential_fingerprint, created_by, created_at)
+             VALUES (?1, 'write', 1, 'secret://write', 'valid', 1, 'w-fp', 'test', 1)",
+            &[aos_hub_db::value::Value::Int(binding_id)],
+        )
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO binding_credential_heads
+             (binding_id, purpose, current_generation, updated_at)
+             VALUES (?1, 'write', 1, 1)",
+            &[aos_hub_db::value::Value::Int(binding_id)],
+        )
+        .await
+        .unwrap();
+    let rev = db
+        .create_binding_write_revision(&aos_hub_db::db::NewBindingWriteRevision {
+            binding_id,
+            write_credential_generation: 1,
+            writes_supported: true,
+            conditional_writes_supported: false,
+            revision_fingerprint: "rfp".into(),
+            capability_fingerprint: "cfp".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding_id, rev.revision, "valid", None, None)
+        .await
+        .unwrap();
+    let ws = db.binding_write_state(binding_id).await.unwrap().unwrap();
+    db.set_current_binding_write_revision(binding_id, rev.revision, ws.resource_version)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(placement.id, rev.revision)
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO surface_write_authorities
+               (incarnation_id, cache_id, desired_placement_id, desired_write_spec_version,
+                desired_binding_write_revision, desired_generation, observed_placement_id,
+                observed_write_spec_version, observed_binding_write_revision,
+                observed_generation, reconciliation_state, created_at, updated_at)
+             VALUES ('auth-cabort', ?1, ?2, 1, ?3, 1, ?2, 1, ?3, 1, 'ready', 1, 1)",
+            &[
+                aos_hub_db::value::Value::Int(cache_id),
+                aos_hub_db::value::Value::Int(placement.id),
+                aos_hub_db::value::Value::Int(rev.revision),
+            ],
+        )
+        .await
+        .unwrap();
+    let placement = db.surface_placement(placement.id).await.unwrap().unwrap();
+
+    let seed_ticket =
+        |ticket_id: &str, path: &str, backend_upload_id: Option<&str>, uploaded: i64| {
+            let db = Arc::clone(&db);
+            let ticket_id = ticket_id.to_string();
+            let path = path.to_string();
+            let backend_upload_id = backend_upload_id.map(str::to_owned);
+            let payload_hash = payload_hash.clone();
+            async move {
+                let now = aos_hub_model::clock::now_unix_secs();
+                db.fixture_backend()
+                    .execute(
+                        "UPDATE org_usage SET used_bytes = used_bytes + ?2 WHERE org_id = ?1",
+                        &[
+                            aos_hub_db::value::Value::Int(org_id),
+                            aos_hub_db::value::Value::Int(payload_size),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                db.fixture_backend()
+                    .execute(
+                        "INSERT INTO cache_write_tickets
+                       (ticket_id, cache_id, object_key, declared_size, uploaded_size,
+                        upload_kind, placement_id, placement_resource_version,
+                        placement_write_spec_version, binding_id, binding_resource_version,
+                        binding_write_revision, write_credential_purpose,
+                        write_credential_generation, starting_inventory_generation,
+                        backend_upload_id, intended_object_hash,
+                        quota_org_id, quota_delta_bytes, quota_delta_objects, quota_state,
+                        state, active_cache_slot, expires_at, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'multipart', ?6, ?7, 1, ?8, 1, ?9,
+                             'write', 1, 1, ?10, ?11, ?12, ?4, 0, 'reserved',
+                             'active', 1, ?13, ?14)",
+                        &[
+                            aos_hub_db::value::Value::Text(ticket_id.clone()),
+                            aos_hub_db::value::Value::Int(cache_id),
+                            aos_hub_db::value::Value::Text(path),
+                            aos_hub_db::value::Value::Int(payload_size),
+                            aos_hub_db::value::Value::Int(uploaded),
+                            aos_hub_db::value::Value::Int(placement.id),
+                            aos_hub_db::value::Value::Int(placement.resource_version),
+                            aos_hub_db::value::Value::Int(binding_id),
+                            aos_hub_db::value::Value::Int(rev.revision),
+                            match backend_upload_id {
+                                Some(id) => aos_hub_db::value::Value::Text(id),
+                                None => aos_hub_db::value::Value::Null,
+                            },
+                            aos_hub_db::value::Value::Text(payload_hash.clone()),
+                            aos_hub_db::value::Value::Int(org_id),
+                            aos_hub_db::value::Value::Int(now + 300),
+                            aos_hub_db::value::Value::Int(now),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                if uploaded == payload_size {
+                    db.fixture_backend()
+                        .execute(
+                            "INSERT INTO cache_write_ticket_parts
+                           (ticket_id, part_number, admitted_size, body_digest, state, etag)
+                         VALUES (?1, 1, ?2, ?3, 'confirmed', '\"part-1\"')",
+                            &[
+                                aos_hub_db::value::Value::Text(ticket_id),
+                                aos_hub_db::value::Value::Int(payload_size),
+                                aos_hub_db::value::Value::Text(payload_hash.clone()),
+                            ],
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+
+    // Case 1 (CACHE-39): uninitialized ticket (backend_upload_id = None) aborts cleanly.
+    seed_ticket("cache-mp-uninit", "nar/uninit.nar.zst", None, 0).await;
+    assert!(matches!(
+        service
+            .abort_upload(
+                Some(&auth),
+                "cabort/cache",
+                "nar/uninit.nar.zst",
+                "cache-mp-uninit"
+            )
+            .await,
+        crate::service::SurfaceWriteOutcome::Created
+    ));
+    assert_eq!(
+        db.cache_write_ticket("cache-mp-uninit")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborted"
+    );
+
+    // Case 2 (CACHE-40): PossiblyCompleted + absent -> settles aborted and refunds quota.
+    seed_ticket(
+        "cache-mp-absent",
+        "nar/absent.nar.zst",
+        Some("backend-absent"),
+        0,
+    )
+    .await;
+    assert!(matches!(
+        service
+            .abort_upload(
+                Some(&auth),
+                "cabort/cache",
+                "nar/absent.nar.zst",
+                "cache-mp-absent"
+            )
+            .await,
+        crate::service::SurfaceWriteOutcome::Created
+    ));
+    assert_eq!(
+        db.cache_write_ticket("cache-mp-absent")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborted"
+    );
+    assert_eq!(db.org_usage(org_id).await.unwrap().used_bytes, 0);
+
+    // Case 3 (CACHE-40 / NEW-CACHE-4): PossiblyCompleted + matching completed object
+    // -> settles completed and retains org_usage charge instead of dropping uncatalogued bytes.
+    seed_ticket(
+        "cache-mp-settled",
+        "nar/settled.nar.zst",
+        Some("backend-settled"),
+        payload_size,
+    )
+    .await;
+    assert!(matches!(
+        service
+            .abort_upload(
+                Some(&auth),
+                "cabort/cache",
+                "nar/settled.nar.zst",
+                "cache-mp-settled"
+            )
+            .await,
+        crate::service::SurfaceWriteOutcome::Created
+    ));
+    assert_eq!(
+        db.cache_write_ticket("cache-mp-settled")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "completed"
+    );
+    assert_eq!(db.org_usage(org_id).await.unwrap().used_bytes, payload_size);
+
+    // Case 4 (CACHE-40): PossiblyCompleted + unexpected bytes -> fails closed retaining fence.
+    seed_ticket(
+        "cache-mp-bad",
+        "nar/bad.nar.zst",
+        Some("backend-bad"),
+        payload_size,
+    )
+    .await;
+    assert!(matches!(
+        service
+            .abort_upload(
+                Some(&auth),
+                "cabort/cache",
+                "nar/bad.nar.zst",
+                "cache-mp-bad"
+            )
+            .await,
+        crate::service::SurfaceWriteOutcome::NotWritable(_)
+    ));
+    assert_eq!(
+        db.cache_write_ticket("cache-mp-bad")
             .await
             .unwrap()
             .unwrap()

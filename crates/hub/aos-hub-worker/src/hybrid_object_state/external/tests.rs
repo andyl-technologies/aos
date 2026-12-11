@@ -697,3 +697,122 @@ async fn bounded_readback_settles_verified_unknown_intent_and_fails_closed_on_in
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn stale_pending_with_existing_receipt_is_repaired_on_entry_to_other_operations() {
+    let mut journal = Journal::default();
+    let first = put("crash-after-receipt-op");
+    let second = put("subsequent-op");
+
+    // Simulate a crash between `write_receipt` and `clear_pending` for `first`.
+    journal.pin_scope(first.scope()).await.unwrap();
+    journal.write_pending(&first).await.unwrap();
+    journal
+        .write_receipt(&ExternalReceipt {
+            mutation: first.clone(),
+            outcome: ExternalOutcome::PutAcknowledged,
+        })
+        .await
+        .unwrap();
+    assert_eq!(journal.durable.borrow().pending.as_ref(), Some(&first));
+
+    // Entering `observe` repairs the stale fence automatically instead of failing closed.
+    let observed = observe(&mut journal, first.scope(), || async { Ok("ok") })
+        .await
+        .unwrap();
+    assert_eq!(observed, "ok");
+    assert!(journal.durable.borrow().pending.is_none());
+
+    // Re-seed the same crash state and verify an unrelated mutation (`second`)
+    // also repairs `first`'s stale fence automatically.
+    journal.durable.borrow_mut().pending = Some(first);
+    let outcome = mutate(&mut journal, &second, || async {
+        Ok(ExternalOutcome::PutAcknowledged)
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome, ExternalOutcome::PutAcknowledged);
+    assert!(journal.durable.borrow().pending.is_none());
+}
+
+#[tokio::test]
+async fn external_readback_settles_reserved_and_post_lag_absent_as_not_performed() {
+    struct StagedJournal {
+        inner: Journal,
+        stage: Option<(crate::hybrid_object_state::DispatchStage, Option<i64>)>,
+    }
+
+    impl ExternalJournal for StagedJournal {
+        async fn scope(&mut self) -> Result<Option<ExternalObjectScope>> {
+            self.inner.scope().await
+        }
+        async fn pin_scope(&mut self, scope: &ExternalObjectScope) -> Result<()> {
+            self.inner.pin_scope(scope).await
+        }
+        async fn pending(&mut self) -> Result<Option<ExternalMutation>> {
+            self.inner.pending().await
+        }
+        async fn receipt(&mut self, operation_id: &str) -> Result<Option<ExternalReceipt>> {
+            self.inner.receipt(operation_id).await
+        }
+        async fn write_pending(&mut self, mutation: &ExternalMutation) -> Result<()> {
+            self.inner.write_pending(mutation).await
+        }
+        async fn write_receipt(&mut self, receipt: &ExternalReceipt) -> Result<()> {
+            self.inner.write_receipt(receipt).await
+        }
+        async fn clear_pending(&mut self, mutation: &ExternalMutation) -> Result<()> {
+            self.stage = None;
+            self.inner.clear_pending(mutation).await
+        }
+        async fn pending_stage(
+            &mut self,
+        ) -> Result<Option<(crate::hybrid_object_state::DispatchStage, Option<i64>)>> {
+            Ok(self.stage)
+        }
+    }
+
+    // 1. Undispatched Reserved intent settles immediately as NotPerformed without calling readback.
+    let mut journal = StagedJournal {
+        inner: Journal::default(),
+        stage: Some((crate::hybrid_object_state::DispatchStage::Reserved, None)),
+    };
+    let reserved_op = put("reserved-crash-op");
+    journal.pin_scope(reserved_op.scope()).await.unwrap();
+    journal.write_pending(&reserved_op).await.unwrap();
+    let probes = Cell::new(0);
+    let settled = settle_unknown_by_readback_at(&mut journal, &reserved_op, 1, 100, 15, |_| {
+        probes.set(probes.get() + 1);
+        async { Ok(ExternalReadback::Indeterminate) }
+    })
+    .await
+    .unwrap();
+    assert_eq!(settled, Some(ExternalOutcome::NotPerformed));
+    assert_eq!(probes.get(), 0);
+    assert!(journal.inner.durable.borrow().pending.is_none());
+
+    // 2. Dispatched intent with Absent fails closed before dispatch_lag and settles NotPerformed after.
+    let dispatched_op = put("dispatched-absent-op");
+    journal.write_pending(&dispatched_op).await.unwrap();
+    journal.stage = Some((
+        crate::hybrid_object_state::DispatchStage::Dispatched,
+        Some(1_000),
+    ));
+    assert_eq!(
+        settle_unknown_by_readback_at(&mut journal, &dispatched_op, 1, 1_010, 15, |_| async {
+            Ok(ExternalReadback::Absent)
+        })
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        settle_unknown_by_readback_at(&mut journal, &dispatched_op, 1, 1_015, 15, |_| async {
+            Ok(ExternalReadback::Absent)
+        })
+        .await
+        .unwrap(),
+        Some(ExternalOutcome::NotPerformed)
+    );
+    assert!(journal.inner.durable.borrow().pending.is_none());
+}

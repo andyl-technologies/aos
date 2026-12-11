@@ -20,7 +20,7 @@ use super::routing::{
     canonical_request_path, configured_control_authority, delivery_audience,
     is_reserved_control_path, is_route_browse_path, private_control_response,
     public_browse_delivery_path, registry_document_path, request_endpoint, require_route_access,
-    serve_resolved_delivery,
+    serve_resolved_delivery, strip_route_base_path,
 };
 use super::rpc_routes::topology::*;
 use super::transport::{error_response, validate_connect_headers};
@@ -218,15 +218,19 @@ fn connect_unary_headers_are_required_and_strict() {
 fn raw_delivery_path_parser_rejects_ambiguous_ascii_encodings() {
     for invalid in [
         "/a%2fb", "/a%252fb", "/a%5cb", "/a%2eb", "/a%00b", "/a%", "/a%0g", "/a\\b", "/a//b",
-        "/a/../b", "/a/./b",
+        "/a/../b", "/a/./b", "/a/", "/acme/prod/", "/a#frag", "/#frag",
     ] {
         assert!(
             canonical_request_path(invalid).is_err(),
             "accepted {invalid}"
         );
     }
+    assert_eq!(canonical_request_path("/").as_deref(), Ok("/"));
     assert_eq!(canonical_request_path("/caf%C3%A9").as_deref(), Ok("/café"));
     assert_eq!(canonical_request_path("/café").as_deref(), Ok("/café"));
+    assert_eq!(strip_route_base_path("/acme", "/acme/"), None);
+    assert_eq!(strip_route_base_path("/acme", "/acme"), Some(""));
+    assert_eq!(strip_route_base_path("/acme", "/acme/HEAD"), Some("HEAD"));
 }
 
 #[test]
@@ -343,6 +347,14 @@ fn documentation_responses_distinguish_mutable_selectors_from_content_addresses(
         selected.headers().get(header::ETAG),
         Some(&HeaderValue::from_static("\"selected\""))
     );
+    assert_eq!(
+        selected.headers().get("x-aos-publication-revision"),
+        Some(&HeaderValue::from_static("selected"))
+    );
+    assert_eq!(
+        selected.headers().get("x-aos-visibility-revision"),
+        Some(&HeaderValue::from_static("public"))
+    );
 
     let content_addressed = browse_response(Rendered::ImmutableJson {
         body: "{}".into(),
@@ -357,6 +369,16 @@ fn documentation_responses_distinguish_mutable_selectors_from_content_addresses(
     assert_eq!(
         content_addressed.headers().get(header::ETAG),
         Some(&HeaderValue::from_static("\"digest\""))
+    );
+    assert_eq!(
+        content_addressed
+            .headers()
+            .get("x-aos-publication-revision"),
+        Some(&HeaderValue::from_static("digest"))
+    );
+    assert_eq!(
+        content_addressed.headers().get("x-aos-visibility-revision"),
+        Some(&HeaderValue::from_static("public"))
     );
 }
 
@@ -637,6 +659,18 @@ fn capability_classifier_separates_registry_git_nix_and_web() {
     assert_eq!(
         delivery_audience(registry, "-/packages"),
         DeliveryAudience::Web
+    );
+    // Bare `/images`, `/tuf`, and `/publication-receipts` classify as Web so
+    // Registry `GET /images` reaches the HTML browse page (`NEW-KER-2`).
+    assert_eq!(delivery_audience(registry, "images"), DeliveryAudience::Web);
+    assert_eq!(delivery_audience(registry, "tuf"), DeliveryAudience::Web);
+    assert_eq!(
+        delivery_audience(registry, "publication-receipts"),
+        DeliveryAudience::Web
+    );
+    assert_eq!(
+        delivery_audience(registry, "images/sha256/abc.qcow2"),
+        DeliveryAudience::Git
     );
     assert_eq!(
         delivery_audience(aos_hub_db::db::SurfaceTarget::BinaryCache(2), "objects/aa"),
@@ -1244,6 +1278,7 @@ async fn non_public_or_attested_route_on_public_surface_never_emits_public_cache
         audience: DeliveryAudience::NixCache,
         attested,
         verified_local_boundary: None,
+        scheme: Some("https".into()),
     };
 
     // Baseline: unattested public route on a public surface emits public Cache-Control.
@@ -1595,6 +1630,7 @@ async fn hub_redirect_enforces_boundary_https_method_presence_policy_and_precond
         audience: DeliveryAudience::NixCache,
         attested: false,
         verified_local_boundary: None,
+        scheme: Some("https".into()),
     };
 
     // 1. Boundary confinement: external_provider and unconfined private_network are refused.
@@ -1798,5 +1834,216 @@ async fn hub_redirect_enforces_boundary_https_method_presence_policy_and_precond
     assert_ne!(
         head_location, expected_get,
         "HEAD redirect must never sign a GET SigV4 URL"
+    );
+
+    // 6. Inbound cleartext HTTP request on hub_redirect is refused at request time (KER-10).
+    let mut http_route = make_redirect("public", Some(https_placement.id), None, key);
+    http_route.scheme = Some("http".into());
+    let http_resp = serve_resolved_delivery(
+        Arc::clone(&svc),
+        Method::GET,
+        HeaderMap::new(),
+        http_route,
+        None,
+    )
+    .await;
+    assert_eq!(http_resp.status(), StatusCode::FORBIDDEN);
+    assert!(http_resp.headers().get(header::LOCATION).is_none());
+
+    // 7. Duplicate conditional headers are combined/rejected properly (KER-10):
+    // 7a. Multiple If-None-Match headers are combined (second header matches -> 304).
+    let mut multi_inm = HeaderMap::new();
+    multi_inm.append(header::IF_NONE_MATCH, HeaderValue::from_static("\"other\""));
+    multi_inm.append(
+        header::IF_NONE_MATCH,
+        HeaderValue::from_str(&format!("\"{hash}\"")).unwrap(),
+    );
+    let multi_inm_resp = serve_resolved_delivery(
+        Arc::clone(&svc),
+        Method::GET,
+        multi_inm,
+        make_redirect("public", Some(https_placement.id), None, key),
+        None,
+    )
+    .await;
+    assert_eq!(multi_inm_resp.status(), StatusCode::NOT_MODIFIED);
+
+    // 7b. Duplicate Range header is rejected with 400 Bad Request.
+    let mut dup_range = HeaderMap::new();
+    dup_range.append(header::RANGE, HeaderValue::from_static("bytes=0-10"));
+    dup_range.append(header::RANGE, HeaderValue::from_static("bytes=20-30"));
+    let dup_range_resp = serve_resolved_delivery(
+        Arc::clone(&svc),
+        Method::GET,
+        dup_range,
+        make_redirect("public", Some(https_placement.id), None, key),
+        None,
+    )
+    .await;
+    assert_eq!(dup_range_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 8. Missing object metadata refuses to mint 307 when preconditions are supplied (KER-10).
+    let no_meta_key = "nar/no-meta-precondition.nar.zst";
+    db.create_surface_object(&SetSurfaceObject {
+        surface: SurfaceTarget::BinaryCache(cache_id),
+        object_key: no_meta_key.into(),
+        content_hash: None,
+        size: None,
+        object_kind: "immutable".into(),
+        mutable_publication_id: None,
+    })
+    .await
+    .unwrap();
+    let mut missing_meta_headers = HeaderMap::new();
+    missing_meta_headers.insert(header::IF_MATCH, HeaderValue::from_static("\"any\""));
+    let missing_meta_resp = serve_resolved_delivery(
+        Arc::clone(&svc),
+        Method::GET,
+        missing_meta_headers,
+        make_redirect("public", Some(https_placement.id), None, no_meta_key),
+        None,
+    )
+    .await;
+    assert_eq!(missing_meta_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(missing_meta_resp.headers().get(header::LOCATION).is_none());
+}
+
+#[tokio::test]
+async fn registry_hub_redirect_never_presigns_unverified_signed_image_path() {
+    use aos_hub_db::db::{NewSurfacePlacementSpec, SetSurfaceObject, SurfaceTarget};
+    use aos_hub_model::secret_version::BoundSecretVersionResolver;
+    use sha2::{Digest as _, Sha256};
+
+    let (mut service, db) = crate::service::cache_upload_tests::delivery_test_service().await;
+    let secret_ref = "vault://img-redir/presign/v1";
+    let secret_value = b"AKIAIOSFODNN7EXAMPLE:wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY:us-east-1";
+    let fingerprint = hex::encode(Sha256::digest(secret_value));
+    let resolver =
+        BoundSecretVersionResolver::new_bytes([(secret_ref.to_owned(), secret_value.to_vec())])
+            .unwrap();
+    service = service.with_secret_versions(Arc::new(resolver));
+    let svc = Arc::new(service);
+
+    let org_id = db.create_org("img-redir", "Img Redir").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "img-reg", "public", &[], false)
+        .await
+        .unwrap();
+    let https_binding = db
+        .create_topology_binding(
+            Some(org_id),
+            "binding:img-redir-https",
+            &org.stable_id,
+            "img-redir-https",
+            "s3",
+            None,
+            Some("reg-bucket"),
+            Some("root"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.test"),
+            Some(443),
+            Some("us-east-1"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let cred = db
+        .set_binding_credential_revision(
+            https_binding,
+            "presign",
+            secret_ref,
+            0,
+            &fingerprint,
+            "test",
+        )
+        .await
+        .unwrap();
+    db.validate_binding_credential_revision(
+        https_binding,
+        "presign",
+        cred.generation,
+        "valid",
+        None,
+        1,
+    )
+    .await
+    .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id: https_binding,
+            prefix: "p1".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    db.observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    // Seed a raw unpublished object under `images/sha256/...` without any
+    // verified signed release / system image catalog row (NEW-KER-1).
+    let unverified_path = format!("images/sha256/{}.qcow2", "a".repeat(64));
+    db.create_surface_object(&SetSurfaceObject {
+        surface: SurfaceTarget::Registry(registry_id),
+        object_key: unverified_path.clone(),
+        content_hash: Some(format!("sha256:{}", "a".repeat(64))),
+        size: Some(128),
+        object_kind: "immutable".into(),
+        mutable_publication_id: None,
+    })
+    .await
+    .unwrap();
+
+    let resolved = ResolvedRoute {
+        route: aos_hub_db::db::InboundRouteRecord {
+            id: "route:img-redir".into(),
+            configuration_generation: 1,
+            configuration_digest: "d".repeat(64),
+            base_path: String::new(),
+            surface: SurfaceTarget::Registry(registry_id),
+            target_slug: "img-reg".into(),
+            mode: "hub_redirect".into(),
+            access_policy_kind: "public".into(),
+            access_boundary_id: None,
+            access_boundary_revision: None,
+            external_provider_kind: None,
+            external_provider_resource_id: None,
+            external_provider_revision: None,
+            placement_id: Some(placement.id),
+            placement_policy_revision_id: None,
+            serves_git: true,
+            serves_cache: false,
+            serves_web: true,
+            serves_oci: false,
+            ready: true,
+        },
+        surface_path: unverified_path,
+        audience: DeliveryAudience::Git,
+        attested: false,
+        verified_local_boundary: None,
+        scheme: Some("https".into()),
+    };
+
+    let resp = serve_resolved_delivery(
+        Arc::clone(&svc),
+        Method::GET,
+        HeaderMap::new(),
+        resolved,
+        None,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(
+        resp.headers().get(header::LOCATION).is_none(),
+        "Registry hub_redirect must never presign an unverified images/ path"
     );
 }

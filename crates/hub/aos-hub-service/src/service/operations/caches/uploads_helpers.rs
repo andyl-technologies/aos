@@ -309,6 +309,7 @@ impl RpcService {
                 },
             )
             .collect::<Vec<_>>();
+        let mut completed_placements = std::collections::BTreeSet::new();
         for backend in backends {
             let placement = self
                 .db
@@ -353,7 +354,26 @@ impl RpcService {
                                 && crate::cache_scan::sha256_hash_matches(
                                     &object.expected_hash,
                                     &observed.sha256,
-                                ) => {}
+                                ) =>
+                        {
+                            // Immutable bytes are already durably present on
+                            // this placement; record presence and charge
+                            // `org_usage` so completed bytes are never dropped
+                            // uncatalogued.
+                            self.db
+                                .record_registry_publication_object_presence(
+                                    &upload.publication_id,
+                                    object.surface_object_id,
+                                    backend.placement_id,
+                                    &object.expected_hash,
+                                    observed.size,
+                                    observed.strong_etag.as_deref(),
+                                    clock::now_unix_secs(),
+                                )
+                                .await
+                                .map_err(RpcError::internal)?;
+                            completed_placements.insert(backend.placement_id);
+                        }
                         Some(_) => {
                             return Err(RpcError::FailedPrecondition(
                                 "multipart abort observed an unexpected object at target key"
@@ -364,10 +384,26 @@ impl RpcService {
                 }
             }
         }
+        let required_placements = self
+            .db
+            .registry_publication_placement_records(&upload.publication_id)
+            .await
+            .map_err(RpcError::internal)?
+            .into_iter()
+            .filter(|placement| placement.required)
+            .map(|placement| placement.placement_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        let final_state = if !required_placements.is_empty()
+            && required_placements.is_subset(&completed_placements)
+        {
+            "completed"
+        } else {
+            "aborted"
+        };
         self.db
             .finish_registry_publication_multipart_upload(
                 &upload.upload_id,
-                "aborted",
+                final_state,
                 clock::now_unix_secs(),
             )
             .await

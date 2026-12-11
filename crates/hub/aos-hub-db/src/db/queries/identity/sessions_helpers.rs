@@ -43,17 +43,34 @@ impl Database {
         let created_at: i64 = row.get(4)?;
         let last_seen_at: i64 = row.get(5)?;
         let expires_at: i64 = row.get(3)?;
+        // Strict inequality matches `Hub.Iam.Session.live`: a session is live
+        // iff `now < expires_at && now < last_seen_at + idle && now < created_at + absolute`.
         let dead = now >= expires_at
-            || now.saturating_sub(last_seen_at) > IDLE_TIMEOUT_SECS
-            || now.saturating_sub(created_at) > ABSOLUTE_LIFETIME_SECS;
+            || now >= last_seen_at.saturating_add(IDLE_TIMEOUT_SECS)
+            || now >= created_at.saturating_add(ABSOLUTE_LIFETIME_SECS);
         if dead {
-            self.backend
-                .execute(
-                    "DELETE FROM sessions WHERE id_hash = ?1 AND user_id = ?2
-                       AND owner_incarnation = ?3 AND created_at = ?4 AND expires_at = ?5",
-                    &vals![hash, user_id, owner_incarnation, created_at, expires_at],
-                )
-                .await?;
+            // Respect `Hub.Iam.Session.prunable_dead`: never delete a dead row
+            // until it is strictly past its death boundary by the clock-skew
+            // grace margin so a slower replica within skew is never cut off.
+            let skew = crate::db::retention_prune::RETENTION_CLOCK_SKEW_GRACE_SECS;
+            let prunable = now > expires_at.saturating_add(skew)
+                || now
+                    > last_seen_at
+                        .saturating_add(IDLE_TIMEOUT_SECS)
+                        .saturating_add(skew)
+                || now
+                    > created_at
+                        .saturating_add(ABSOLUTE_LIFETIME_SECS)
+                        .saturating_add(skew);
+            if prunable {
+                self.backend
+                    .execute(
+                        "DELETE FROM sessions WHERE id_hash = ?1 AND user_id = ?2
+                           AND owner_incarnation = ?3 AND created_at = ?4 AND expires_at = ?5",
+                        &vals![hash, user_id, owner_incarnation, created_at, expires_at],
+                    )
+                    .await?;
+            }
             return Ok(None);
         }
 

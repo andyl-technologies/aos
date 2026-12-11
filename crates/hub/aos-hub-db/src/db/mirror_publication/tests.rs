@@ -1130,6 +1130,11 @@ async fn resize_contract(db: &Database) {
     )
     .await
     .unwrap();
+    assert!(
+        db.advance_registry_publication("pointer-first", "writing_pointers", "ready", 104)
+            .await
+            .unwrap()
+    );
     db.retire_acknowledged_mirror_import(&original, &progress)
         .await
         .unwrap();

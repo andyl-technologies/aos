@@ -18,7 +18,8 @@ use sqlx::{Connection as _, MySqlConnection, MySqlPool, Row as _};
 use crate::backend::schema_lineage::MAX_SCHEMA_IDENTITY_BYTES;
 use crate::backend::schema_lineage::RESET_REQUIRED;
 use crate::backend::schema_lineage::SchemaAdmission;
-use crate::backend::schema_lineage::admit_serving;
+use crate::backend::schema_lineage::ServingVersionWindow;
+use crate::backend::schema_lineage::admit_serving_window;
 use crate::db::MIGRATIONS;
 use crate::db::SCHEMA_IDENTITY;
 use crate::db::SCHEMA_VERSION_DDL;
@@ -27,6 +28,14 @@ use crate::dialect::Dialect;
 /// Explicit identity stamped up front during fresh MySQL initialization until
 /// every baseline migration script settles at `MIGRATIONS.len()`.
 const MYSQL_INIT_IN_PROGRESS_IDENTITY: &str = "aos-hub/canonical-serving/init-in-progress";
+
+/// Canonical sorted list of tracking tables created by
+/// [`bootstrap_fresh_mysql_tracking`].
+const MYSQL_TRACKING_TABLES: [&str; 3] = [
+    "hub_schema_identity",
+    "hub_schema_version",
+    "schema_version",
+];
 
 /// MySQL/MariaDB server error codes that represent an already-committed DDL or
 /// baseline seed statement when resuming an interrupted fresh initialization.
@@ -47,7 +56,14 @@ enum MysqlInspection {
     Serving(SchemaAdmission),
 }
 
-pub(super) async fn migrate(pool: &MySqlPool) -> Result<()> {
+pub(super) async fn migrate_with_window(
+    pool: &MySqlPool,
+    window: ServingVersionWindow,
+) -> Result<()> {
+    ensure!(
+        window.target_version <= MIGRATIONS.len(),
+        "{RESET_REQUIRED}"
+    );
     let mut connection = pool.acquire().await?.detach();
     let database: String = sqlx::query_scalar("SELECT DATABASE()")
         .fetch_one(&mut connection)
@@ -65,7 +81,7 @@ pub(super) async fn migrate(pool: &MySqlPool) -> Result<()> {
         "Hub schema initialization lock was not acquired"
     );
 
-    let result = migrate_held(&mut connection).await;
+    let result = migrate_held(&mut connection, window).await;
     let release = sqlx::query_scalar::<_, Option<i64>>("SELECT RELEASE_LOCK(?)")
         .bind(&lock)
         .fetch_one(&mut connection)
@@ -82,31 +98,100 @@ pub(super) async fn migrate(pool: &MySqlPool) -> Result<()> {
     Ok(())
 }
 
-async fn migrate_held(connection: &mut MySqlConnection) -> Result<()> {
-    let state = inspect(connection).await.context(RESET_REQUIRED)?;
+pub(super) async fn acquire_backfill_lock(
+    pool: &MySqlPool,
+) -> Result<Box<dyn crate::backend::MigrationBackfillGuard>> {
+    let mut connection = pool.acquire().await?.detach();
+    let database: String = match sqlx::query_scalar("SELECT DATABASE()")
+        .fetch_one(&mut connection)
+        .await
+    {
+        Ok(name) => name,
+        Err(error) => {
+            let _ = connection.close().await;
+            return Err(error.into());
+        }
+    };
+    let lock = format!(
+        "aos-hub-backfill:{}",
+        &hex::encode(Sha256::digest(database.as_bytes()))[..46]
+    );
+    let acquired: Option<i64> = match sqlx::query_scalar("SELECT GET_LOCK(?,30)")
+        .bind(&lock)
+        .fetch_one(&mut connection)
+        .await
+    {
+        Ok(acquired) => acquired,
+        Err(error) => {
+            let _ = connection.close().await;
+            return Err(error.into());
+        }
+    };
+    if acquired != Some(1) {
+        let _ = connection.close().await;
+        anyhow::bail!("Hub startup backfill lock was not acquired");
+    }
+    Ok(Box::new(MysqlBackfillGuard { connection, lock }))
+}
+
+struct MysqlBackfillGuard {
+    connection: MySqlConnection,
+    lock: String,
+}
+
+#[async_trait::async_trait]
+impl crate::backend::MigrationBackfillGuard for MysqlBackfillGuard {
+    async fn release(mut self: Box<Self>) -> Result<()> {
+        let release = sqlx::query_scalar::<_, Option<i64>>("SELECT RELEASE_LOCK(?)")
+            .bind(&self.lock)
+            .fetch_one(&mut self.connection)
+            .await;
+        let close = self.connection.close().await;
+        ensure!(
+            release? == Some(1),
+            "Hub startup backfill lock was not released"
+        );
+        close?;
+        Ok(())
+    }
+}
+
+async fn migrate_held(
+    connection: &mut MySqlConnection,
+    window: ServingVersionWindow,
+) -> Result<()> {
+    let state = inspect(connection, window).await.context(RESET_REQUIRED)?;
     match state {
         MysqlInspection::FreshEmpty => {
             bootstrap_fresh_mysql_tracking(connection).await?;
-            run_mysql_scripts(connection, 0, true, false).await?;
+            run_mysql_scripts(connection, 0, window.target_version, true, false).await?;
             finalize_fresh_mysql_identity(connection).await?;
         }
         MysqlInspection::PartialInitResume { applied } => {
-            if applied < MIGRATIONS.len() {
-                run_mysql_scripts(connection, applied, true, true).await?;
+            if applied < window.target_version {
+                run_mysql_scripts(connection, applied, window.target_version, true, true).await?;
             }
             finalize_fresh_mysql_identity(connection).await?;
         }
         MysqlInspection::Serving(admission) => {
-            if admission.applied < MIGRATIONS.len() {
-                run_mysql_scripts(connection, admission.applied, false, false).await?;
+            if admission.needs_migration(window.target_version) {
+                run_mysql_scripts(
+                    connection,
+                    admission.applied,
+                    window.target_version,
+                    false,
+                    false,
+                )
+                .await?;
                 update_serving_mysql_identity(connection).await?;
             }
         }
     }
     ensure!(
         matches!(
-            inspect(connection).await?,
-            MysqlInspection::Serving(SchemaAdmission { applied }) if applied == MIGRATIONS.len()
+            inspect(connection, window).await?,
+            MysqlInspection::Serving(SchemaAdmission { applied })
+                if window.admits_settled(applied)
         ),
         "MySQL-family schema migration did not settle"
     );
@@ -141,11 +226,12 @@ async fn bootstrap_fresh_mysql_tracking(connection: &mut MySqlConnection) -> Res
 async fn run_mysql_scripts(
     connection: &mut MySqlConnection,
     start_version: usize,
+    target_version: usize,
     is_fresh_init: bool,
     resuming_partial_init: bool,
 ) -> Result<()> {
     let mut current_version = start_version;
-    for (offset, script) in MIGRATIONS[start_version..].iter().enumerate() {
+    for (offset, script) in MIGRATIONS[start_version..target_version].iter().enumerate() {
         let script_index = start_version + offset;
         let tolerate_partial_resume = resuming_partial_init && offset == 0;
         for statement in crate::backend::split_statements(script) {
@@ -234,23 +320,77 @@ async fn advance_mysql_version(
     Ok(())
 }
 
-async fn inspect(connection: &mut MySqlConnection) -> Result<MysqlInspection> {
+async fn inspect(
+    connection: &mut MySqlConnection,
+    window: ServingVersionWindow,
+) -> Result<MysqlInspection> {
     let empty: i64 = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() UNION ALL SELECT 1 FROM information_schema.routines WHERE routine_schema=DATABASE() UNION ALL SELECT 1 FROM information_schema.triggers WHERE trigger_schema=DATABASE() UNION ALL SELECT 1 FROM information_schema.events WHERE event_schema=DATABASE())")
         .fetch_one(&mut *connection).await?;
     if empty == 1 {
         return Ok(MysqlInspection::FreshEmpty);
     }
+
+    // Check for an interrupted `bootstrap_fresh_mysql_tracking` run: MySQL DDL
+    // commits implicitly, so a crash after 1, 2, or 3 `CREATE TABLE IF NOT EXISTS`
+    // statements (before the seed transaction commits) leaves only empty
+    // tracking tables with zero application tables or non-table objects.
+    let all_base_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE' ORDER BY table_name LIMIT 4",
+    )
+    .fetch_all(&mut *connection)
+    .await?;
+    let has_non_base_objects: i64 = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type<>'BASE TABLE' UNION ALL SELECT 1 FROM information_schema.routines WHERE routine_schema=DATABASE() UNION ALL SELECT 1 FROM information_schema.triggers WHERE trigger_schema=DATABASE() UNION ALL SELECT 1 FROM information_schema.events WHERE event_schema=DATABASE())",
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    if has_non_base_objects == 0
+        && !all_base_tables.is_empty()
+        && all_base_tables
+            .iter()
+            .all(|name| MYSQL_TRACKING_TABLES.contains(&name.as_str()))
+    {
+        let schema_version_rows = if all_base_tables.iter().any(|name| name == "schema_version") {
+            sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM schema_version LIMIT 1)")
+                .fetch_one(&mut *connection)
+                .await? as usize
+        } else {
+            0
+        };
+        let hub_schema_version_rows = if all_base_tables
+            .iter()
+            .any(|name| name == "hub_schema_version")
+        {
+            sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM hub_schema_version LIMIT 1)")
+                .fetch_one(&mut *connection)
+                .await? as usize
+        } else {
+            0
+        };
+        let hub_schema_identity_rows = if all_base_tables
+            .iter()
+            .any(|name| name == "hub_schema_identity")
+        {
+            sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM hub_schema_identity LIMIT 1)")
+                .fetch_one(&mut *connection)
+                .await? as usize
+        } else {
+            0
+        };
+        if let Some(fresh) = classify_interrupted_fresh_bootstrap(
+            &all_base_tables,
+            false,
+            schema_version_rows,
+            hub_schema_version_rows,
+            hub_schema_identity_rows,
+        ) {
+            return Ok(fresh);
+        }
+    }
+
     let tables: Vec<String> = sqlx::query_scalar("SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE() AND table_type='BASE TABLE' AND table_name IN ('schema_version','hub_schema_identity','hub_schema_version') ORDER BY table_name LIMIT 4")
         .fetch_all(&mut *connection).await?;
-    ensure!(
-        tables
-            == [
-                "hub_schema_identity",
-                "hub_schema_version",
-                "schema_version"
-            ],
-        "{RESET_REQUIRED}"
-    );
+    ensure!(tables == MYSQL_TRACKING_TABLES, "{RESET_REQUIRED}");
     let lengths: Vec<i64> = sqlx::query_scalar(
         "SELECT CAST(octet_length(identity) AS SIGNED) FROM hub_schema_identity LIMIT 2",
     )
@@ -274,13 +414,41 @@ async fn inspect(connection: &mut MySqlConnection) -> Result<MysqlInspection> {
         .into_iter()
         .map(|row| Ok((row.try_get::<i64, _>(0)?, row.try_get::<i64, _>(1)?)))
         .collect::<Result<Vec<(i64, i64)>>>()?;
-    classify_mysql_state(&versions, &keyed_pairs, &identities)
+    classify_mysql_state(&versions, &keyed_pairs, &identities, window)
+}
+
+/// Classifies an interrupted [`bootstrap_fresh_mysql_tracking`] run as
+/// resumable [`MysqlInspection::FreshEmpty`] when only a subset of the three
+/// tracking tables exist, every present tracking table is empty, and no
+/// application tables or non-table objects exist.
+fn classify_interrupted_fresh_bootstrap(
+    all_base_tables: &[String],
+    has_non_base_objects: bool,
+    schema_version_rows: usize,
+    hub_schema_version_rows: usize,
+    hub_schema_identity_rows: usize,
+) -> Option<MysqlInspection> {
+    if has_non_base_objects || all_base_tables.is_empty() {
+        return None;
+    }
+    let only_tracking_tables = all_base_tables
+        .iter()
+        .all(|name| MYSQL_TRACKING_TABLES.contains(&name.as_str()));
+    if !only_tracking_tables {
+        return None;
+    }
+    if schema_version_rows == 0 && hub_schema_version_rows == 0 && hub_schema_identity_rows == 0 {
+        Some(MysqlInspection::FreshEmpty)
+    } else {
+        None
+    }
 }
 
 fn classify_mysql_state(
     versions: &[i64],
     keyed_versions: &[(i64, i64)],
     identities: &[String],
+    window: ServingVersionWindow,
 ) -> Result<MysqlInspection> {
     ensure!(
         keyed_versions.len() == 1 && keyed_versions[0].0 == 1 && versions == [keyed_versions[0].1],
@@ -288,11 +456,11 @@ fn classify_mysql_state(
     );
     if identities == [MYSQL_INIT_IN_PROGRESS_IDENTITY] {
         let applied = usize::try_from(versions[0]).map_err(|_| anyhow::anyhow!(RESET_REQUIRED))?;
-        ensure!(applied <= MIGRATIONS.len(), "{RESET_REQUIRED}");
+        ensure!(applied <= window.target_version, "{RESET_REQUIRED}");
         return Ok(MysqlInspection::PartialInitResume { applied });
     }
-    Ok(MysqlInspection::Serving(admit_serving(
-        false, versions, identities,
+    Ok(MysqlInspection::Serving(admit_serving_window(
+        false, versions, identities, window,
     )?))
 }
 
@@ -343,6 +511,7 @@ mod tests {
 
     #[test]
     fn classifies_partial_init_resume_serving_and_incompatible_mysql_states() {
+        let current_window = ServingVersionWindow::current();
         // Fresh init interrupted at script 0, mid-way, or after all scripts before final stamp.
         for applied in [0usize, 1, 12, MIGRATIONS.len()] {
             let v = i64::try_from(applied).unwrap();
@@ -351,6 +520,7 @@ mod tests {
                     &[v],
                     &[(1, v)],
                     &[MYSQL_INIT_IN_PROGRESS_IDENTITY.to_owned()],
+                    current_window,
                 )
                 .unwrap(),
                 MysqlInspection::PartialInitResume { applied }
@@ -364,13 +534,20 @@ mod tests {
                 &[too_high],
                 &[(1, too_high)],
                 &[MYSQL_INIT_IN_PROGRESS_IDENTITY.to_owned()],
+                current_window,
             )
             .is_err()
         );
 
         // Serving databases bearing lineage prefix or versioned canonical identity admit cleanly.
         assert_eq!(
-            classify_mysql_state(&[28], &[(1, 28)], &[SCHEMA_LINEAGE.to_owned()]).unwrap(),
+            classify_mysql_state(
+                &[28],
+                &[(1, 28)],
+                &[SCHEMA_LINEAGE.to_owned()],
+                current_window,
+            )
+            .unwrap(),
             MysqlInspection::Serving(SchemaAdmission { applied: 28 })
         );
         assert_eq!(
@@ -378,6 +555,7 @@ mod tests {
                 &[i64::try_from(MIGRATIONS.len()).unwrap()],
                 &[(1, i64::try_from(MIGRATIONS.len()).unwrap())],
                 &[SCHEMA_IDENTITY.to_owned()],
+                current_window,
             )
             .unwrap(),
             MysqlInspection::Serving(SchemaAdmission {
@@ -385,14 +563,151 @@ mod tests {
             })
         );
 
-        // Version 0 under serving identity, historical baseline, or mismatched ledgers fail closed.
-        assert!(classify_mysql_state(&[0], &[(1, 0)], &[SCHEMA_IDENTITY.to_owned()]).is_err());
-        assert!(
-            classify_mysql_state(&[2], &[(1, 2)], &[HISTORICAL_SCHEMA_IDENTITY.to_owned()])
-                .is_err()
+        // Rolling-upgrade forward-compat window admits DB 1 generation ahead and rejects +2.
+        let ahead = MIGRATIONS.len() + 1;
+        let ahead_i64 = i64::try_from(ahead).unwrap();
+        let rolling = ServingVersionWindow::with_forward_compat(MIGRATIONS.len(), ahead).unwrap();
+        assert_eq!(
+            classify_mysql_state(
+                &[ahead_i64],
+                &[(1, ahead_i64)],
+                &[format!("{SCHEMA_LINEAGE}/{ahead}")],
+                rolling,
+            )
+            .unwrap(),
+            MysqlInspection::Serving(SchemaAdmission { applied: ahead })
         );
-        assert!(classify_mysql_state(&[5], &[(1, 4)], &[SCHEMA_IDENTITY.to_owned()]).is_err());
-        assert!(classify_mysql_state(&[5], &[(2, 5)], &[SCHEMA_IDENTITY.to_owned()]).is_err());
+        assert!(rolling.admits_settled(ahead));
+        let too_ahead = ahead + 1;
+        let too_ahead_i64 = i64::try_from(too_ahead).unwrap();
+        assert!(
+            classify_mysql_state(
+                &[too_ahead_i64],
+                &[(1, too_ahead_i64)],
+                &[format!("{SCHEMA_LINEAGE}/{too_ahead}")],
+                rolling,
+            )
+            .is_err()
+        );
+
+        // Version 0 under serving identity, historical baseline, or mismatched ledgers fail closed.
+        assert!(
+            classify_mysql_state(
+                &[0],
+                &[(1, 0)],
+                &[SCHEMA_IDENTITY.to_owned()],
+                current_window
+            )
+            .is_err()
+        );
+        assert!(
+            classify_mysql_state(
+                &[2],
+                &[(1, 2)],
+                &[HISTORICAL_SCHEMA_IDENTITY.to_owned()],
+                current_window,
+            )
+            .is_err()
+        );
+        assert!(
+            classify_mysql_state(
+                &[5],
+                &[(1, 4)],
+                &[SCHEMA_IDENTITY.to_owned()],
+                current_window
+            )
+            .is_err()
+        );
+        assert!(
+            classify_mysql_state(
+                &[5],
+                &[(2, 5)],
+                &[SCHEMA_IDENTITY.to_owned()],
+                current_window
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn interrupted_bootstrap_fresh_mysql_tracking_resumes_at_every_table_creation_point() {
+        // Crash after 1st CREATE TABLE (`schema_version`), 0 rows.
+        assert_eq!(
+            classify_interrupted_fresh_bootstrap(&["schema_version".into()], false, 0, 0, 0),
+            Some(MysqlInspection::FreshEmpty)
+        );
+        // Crash after 2nd CREATE TABLE (`schema_version`, `hub_schema_version`), 0 rows.
+        assert_eq!(
+            classify_interrupted_fresh_bootstrap(
+                &["hub_schema_version".into(), "schema_version".into()],
+                false,
+                0,
+                0,
+                0,
+            ),
+            Some(MysqlInspection::FreshEmpty)
+        );
+        // Crash after 3rd CREATE TABLE before seed transaction commits, 0 rows in all 3.
+        assert_eq!(
+            classify_interrupted_fresh_bootstrap(
+                &[
+                    "hub_schema_identity".into(),
+                    "hub_schema_version".into(),
+                    "schema_version".into(),
+                ],
+                false,
+                0,
+                0,
+                0,
+            ),
+            Some(MysqlInspection::FreshEmpty)
+        );
+
+        // Refuses recovery if any non-tracking application table exists.
+        assert_eq!(
+            classify_interrupted_fresh_bootstrap(
+                &["schema_version".into(), "users".into()],
+                false,
+                0,
+                0,
+                0,
+            ),
+            None
+        );
+        // Refuses recovery if any view, routine, trigger, or event exists.
+        assert_eq!(
+            classify_interrupted_fresh_bootstrap(&["schema_version".into()], true, 0, 0, 0),
+            None
+        );
+        // Refuses recovery if any tracking table already contains rows.
+        assert_eq!(
+            classify_interrupted_fresh_bootstrap(&["schema_version".into()], false, 1, 0, 0),
+            None
+        );
+        assert_eq!(
+            classify_interrupted_fresh_bootstrap(
+                &["hub_schema_version".into(), "schema_version".into()],
+                false,
+                0,
+                1,
+                0,
+            ),
+            None
+        );
+        assert_eq!(
+            classify_interrupted_fresh_bootstrap(
+                &[
+                    "hub_schema_identity".into(),
+                    "hub_schema_version".into(),
+                    "schema_version".into(),
+                ],
+                false,
+                0,
+                0,
+                1,
+            ),
+            None
+        );
     }
 
     #[test]
