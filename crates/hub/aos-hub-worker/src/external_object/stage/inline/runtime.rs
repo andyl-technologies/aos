@@ -518,7 +518,6 @@ fn writable(head: &Head, authority: &Authority) -> Result<()> {
     head.validate(&authority.object, &authority.scope)?;
     ensure!(
         head.pending.is_none()
-            && head.observation.is_none()
             && head.copy.is_none()
             && head.oci.is_none()
             && head.mirror.is_none()

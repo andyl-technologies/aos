@@ -191,20 +191,6 @@ async fn physical_reply(
         storage.get("pending-delete").await?;
     crate::hybrid_object_state::ensure_ready(pending.as_ref(), deleting.as_ref())?;
 
-    // Entry follows authentication, exact key selection and journal readiness,
-    // while the physical key gate is held. This covers only the loader interval.
-    #[cfg(feature = "do-e2e")]
-    let qualified = {
-        let trace = crate::oci_profile_load_observer::from_env(&guard.env, lookup, _request_sha256);
-        let result =
-            crate::oci_sdk_emulation::OciProviderConfig::load_observed(&guard.env, trace.as_ref())
-                .await;
-        if let Some(trace) = trace {
-            trace.finish(&result);
-        }
-        result?
-    };
-    #[cfg(not(feature = "do-e2e"))]
     let qualified = crate::oci_sdk_emulation::OciProviderConfig::load(&guard.env).await?;
     qualified
         .verify_anchor(&guard.env, Some(lookup.expires_at))

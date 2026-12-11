@@ -123,11 +123,11 @@
 
 pub mod keymap;
 
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(all(any(target_arch = "wasm32", test), feature = "worker-only"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod worker_jobs;
 
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(all(any(target_arch = "wasm32", test), feature = "worker-only"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod cache_rescan;
 
@@ -142,10 +142,10 @@ mod delivery_ingress;
 // The method-agnostic nested-console bridge seam is compiled for the Worker
 // and for native unit tests. Keeping the Workers request conversion outside
 // this module makes the routing boundary testable without a JS runtime.
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(all(any(target_arch = "wasm32", test), feature = "worker-only"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod bridge_dispatch;
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(all(any(target_arch = "wasm32", test), feature = "worker-only"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod maintenance;
 
@@ -158,10 +158,10 @@ pub(crate) mod binding_custody;
 pub mod bridge;
 #[cfg(target_arch = "wasm32")]
 pub mod consoleports;
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(all(any(target_arch = "wasm32", test), feature = "worker-only"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod coordinator_protocol;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod coordinatorobj;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod direct_digest;
@@ -183,9 +183,9 @@ mod oci_cleanup_state;
 #[cfg(any(test, target_arch = "wasm32"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod oci_document_effect;
-#[cfg(any(test, all(target_arch = "wasm32", feature = "do-e2e")))]
+#[cfg(any(test, target_arch = "wasm32"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-mod oci_profile_load_observer;
+mod oci_manifest_ingress;
 #[cfg(target_arch = "wasm32")]
 mod oci_projection;
 #[cfg(test)]
@@ -198,15 +198,15 @@ mod oci_sdk_emulation;
 pub use direct_upload::HybridDirectUpload;
 #[cfg(all(target_arch = "wasm32", feature = "do-e2e"))]
 mod e2e_surface;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod edgeratelimit;
 #[cfg(any(test, target_arch = "wasm32"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub mod external_object;
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(all(any(target_arch = "wasm32", test), feature = "worker-only"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod frozen_surface_access;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod handlers;
 #[cfg(target_arch = "wasm32")]
 mod hybrid;
@@ -259,7 +259,7 @@ pub mod hybrid_object;
 #[cfg(any(test, target_arch = "wasm32"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod hybrid_object_state;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod indexer;
 #[cfg(any(target_arch = "wasm32", test))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -273,39 +273,38 @@ mod validated_cache;
 mod hybrid_front;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod mirror_import;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub(crate) mod pitr;
+#[cfg(feature = "worker-only")]
 pub mod placeholder;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod private_namespace;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) mod r2_adapter;
 
-#[cfg(any(test, all(target_arch = "wasm32", feature = "do-e2e")))]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-mod managed_gc_sdk_observer;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(all(any(test, target_arch = "wasm32"), feature = "worker-only"))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod oci_inventory_plan;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 mod oci_inventory_surface;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 mod remotebackend;
+#[cfg(feature = "worker-only")]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod remoteprotocol;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod requestshard;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod secretversions;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod sqldobackend;
 #[cfg(target_arch = "wasm32")]
 pub mod surface;
 #[cfg(target_arch = "wasm32")]
 pub mod tracinglog;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod workerkv;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod workerqueue;
 
 /// Derives the stable identity of one registry's current index input.
@@ -319,6 +318,7 @@ pub mod workerqueue;
 /// after an earlier source returned an unchanged or stale surface.
 /// The format domain also changes when an upgrade adds derived projections;
 /// otherwise a finished build would bypass the indexer's completeness checks.
+#[cfg(feature = "worker-only")]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn registry_index_build_id(
     registry_id: i64,
@@ -346,7 +346,7 @@ fn registry_index_build_id(
 }
 
 /// Keeps deferred index runs retryable instead of recording a completed no-op.
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(all(any(test, target_arch = "wasm32"), feature = "worker-only"))]
 fn completed_index_outcome(
     outcome: aos_hub_service::indexer::IndexOutcome,
 ) -> anyhow::Result<aos_hub_service::indexer::IndexOutcome> {
@@ -357,7 +357,7 @@ fn completed_index_outcome(
     Ok(outcome)
 }
 
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(all(any(test, target_arch = "wasm32"), feature = "worker-only"))]
 fn oci_inventory_follow_up(
     envelope: &aos_hub_service::jobs::JobEnvelope,
     cursor: Option<String>,
@@ -369,7 +369,7 @@ fn oci_inventory_follow_up(
 
 /// Follow-up topology passes one deletion wakeup may chain before the
 /// operation waits for the next scheduled topology tick.
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(all(any(test, target_arch = "wasm32"), feature = "worker-only"))]
 const MAX_REGISTRY_DELETION_FOLLOW_UPS: u32 = 120;
 
 /// Builds the next topology pass while a registry deletion can continue.
@@ -379,7 +379,7 @@ const MAX_REGISTRY_DELETION_FOLLOW_UPS: u32 = 120;
 /// deterministic child of its parent, and the chain is bounded so an
 /// operation waiting on another collector falls back to the scheduled tick
 /// instead of spinning the queue.
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(all(any(test, target_arch = "wasm32"), feature = "worker-only"))]
 fn registry_deletion_follow_up(
     envelope: &aos_hub_service::jobs::JobEnvelope,
     follow_up_due: bool,
@@ -399,7 +399,7 @@ fn registry_deletion_follow_up(
         .map(Some)
 }
 
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(all(any(test, target_arch = "wasm32"), feature = "worker-only"))]
 fn parse_oci_capability(value: Option<&str>) -> Option<bool> {
     match value {
         None | Some("true") => Some(true),
@@ -408,7 +408,7 @@ fn parse_oci_capability(value: Option<&str>) -> Option<bool> {
     }
 }
 
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(all(any(test, target_arch = "wasm32"), feature = "worker-only"))]
 fn scheduled_maintenance_jobs(
     rollout: aos_hub_service::container_rollout::ContainerRollout,
 ) -> Vec<aos_hub_service::jobs::Job> {
@@ -430,7 +430,7 @@ fn scheduled_maintenance_jobs(
 }
 
 /// Controls which requests the outer Worker may move onto execution shards.
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(all(any(test, target_arch = "wasm32"), feature = "worker-only"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestShardingMode {
     Off,
@@ -438,7 +438,7 @@ enum RequestShardingMode {
     On,
 }
 
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(all(any(test, target_arch = "wasm32"), feature = "worker-only"))]
 impl RequestShardingMode {
     /// Returns whether a route with the given mutability may use a shard.
     fn allows(self, read_only: bool) -> bool {
@@ -450,7 +450,7 @@ impl RequestShardingMode {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "worker-only"))]
 mod index_build_identity_tests {
     use super::{
         MAX_REGISTRY_DELETION_FOLLOW_UPS, RequestShardingMode, completed_index_outcome,
@@ -650,5 +650,8 @@ mod index_build_identity_tests {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 mod entry;
+
+#[cfg(all(target_arch = "wasm32", not(feature = "worker-only")))]
+mod hybrid_entry;

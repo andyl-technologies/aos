@@ -317,7 +317,6 @@ fn inline_visible_receipt_projects_closed_copy_source_and_rejects_tampering() {
         configuration: "44".repeat(32),
         floor,
         pending: None,
-        observation: None,
         visible_receipt: Some(visible.clone()),
         receipts: LeaseInteger::new(0).unwrap(),
         incarnation: WireInteger::new(1),

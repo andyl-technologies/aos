@@ -232,21 +232,13 @@ pub(super) async fn managed_promote(
         Some(&owner.selected.manifest),
     )
     .await?;
-    let observed = crate::direct_upload::observation::Object::new(
-        &turn.admission.session_id,
-        &turn.admission.logical_fingerprint,
-        &turn.admission.intent,
-        turn.placement_id,
-        &turn.complete.operation_id,
-    );
-    managed::verify_class_observed(
+    managed::verify_class(
         env,
         &source_key,
         closed,
         &turn.admission.intent,
         &parts,
         crate::direct_upload::provider_capacity::Class::Foreground,
-        Some(observed.clone()),
     )
     .await?;
 
@@ -264,11 +256,10 @@ pub(super) async fn managed_promote(
         &(&owner.binding, &owner.source),
         || async {
             dispatch_time(qualified, turn, permission)?;
-            managed::create_checked_observed(
+            managed::create_checked(
                 env,
                 &placement.final_key,
                 turn.admission.intent.byte_size.get() == 0,
-                Some(observed.clone()),
                 || dispatch_time(qualified, turn, permission),
             )
             .await
@@ -290,7 +281,7 @@ pub(super) async fn managed_promote(
                 &(&owner.binding, &owner.source, &upload_id, part),
                 || async {
                     dispatch_time(qualified, turn, permission)?;
-                    managed::copy_part_checked_observed(
+                    managed::copy_part_checked(
                         env,
                         &source_key,
                         closed,
@@ -298,7 +289,6 @@ pub(super) async fn managed_promote(
                         &upload_id,
                         &turn.admission.intent,
                         part,
-                        Some(observed.clone()),
                         || dispatch_time(qualified, turn, permission),
                     )
                     .await
@@ -317,12 +307,11 @@ pub(super) async fn managed_promote(
             &(&owner.binding, &owner.source, &upload_id, &copied),
             || async {
                 dispatch_time(qualified, turn, permission)?;
-                managed::complete_checked_observed(
+                managed::complete_checked(
                     env,
                     &placement.final_key,
                     &upload_id,
                     &copied,
-                    Some(observed.clone()),
                     || dispatch_time(qualified, turn, permission),
                 )
                 .await

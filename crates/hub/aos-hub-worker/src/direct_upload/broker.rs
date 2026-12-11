@@ -472,6 +472,7 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
                                             .iter()
                                             .map(|placement| placement.placement_id)
                                             .collect::<Vec<_>>();
+                                        let context_ref = &context;
                                         journal::settle_aborted_session(
                                             &placement_ids,
                                             || async {
@@ -490,18 +491,15 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
                                                     ),
                                                 }
                                             },
-                                            |placement_id, complete| {
-                                                let context = &context;
-                                                async move {
-                                                    crate::direct_guard::release_aborted_reservation(
-                                                        env,
-                                                        admission,
-                                                        &complete,
-                                                        placement_id,
-                                                        context,
-                                                    )
-                                                    .await
-                                                }
+                                            |placement_id, complete| async move {
+                                                crate::direct_guard::release_aborted_reservation(
+                                                    env,
+                                                    admission,
+                                                    &complete,
+                                                    placement_id,
+                                                    context_ref,
+                                                )
+                                                .await
                                             },
                                             || async {
                                                 storage::call(

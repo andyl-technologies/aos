@@ -27,7 +27,6 @@ use crate::{
     oci_projection::lifetime::{Owner, Scope},
 };
 
-mod observation;
 mod permission;
 
 pub(crate) const PHYSICAL_PATH: &str = "/terminal-oci-cleanup";
@@ -141,7 +140,6 @@ pub(crate) async fn physical_fetch(
                 .context("Managed cleanup physical role absent")?,
             &[PHYSICAL_DOMAIN, &body].concat(),
         )?;
-        let trace = observation::Trace::start(&guard.env, &work, &body);
         let gate = loop {
             work.validate(&work.deployment_id, config::guard_latest_now(&guard.env)?)?;
             if let Some(gate) = gate.try_lock_owned() {
@@ -149,10 +147,9 @@ pub(crate) async fn physical_fetch(
             }
             worker::Delay::from(Duration::from_millis(50)).await;
         };
-        let reply = physical_reply(guard, &work, gate, &trace).await?;
+        let reply = physical_reply(guard, &work, gate).await?;
         work.validate(&work.deployment_id, config::guard_latest_now(&guard.env)?)?;
         let response = signed_reply(&work, &reply, &role)?;
-        trace.finish();
         Ok(response)
     }
     .await;
@@ -169,7 +166,6 @@ async fn physical_reply(
     guard: &HybridObjectGuard,
     work: &ManagedOciCleanupRequest,
     gate: OwnedMutexGuard<()>,
-    trace: &observation::Trace,
 ) -> Result<ManagedOciCleanupReply> {
     let storage = guard.state.storage();
     let record_key = format!("terminal-oci-cleanup:{}", work.original.fingerprint()?);
@@ -210,7 +206,6 @@ async fn physical_reply(
         work,
         Rc::clone(&owner),
         &check,
-        trace,
     )
     .await?;
     ensure!(
@@ -244,7 +239,6 @@ async fn physical_reply(
         work,
         Rc::clone(&owner),
         &check,
-        trace,
     )
     .await?;
     // Attach cancellation ownership before rejecting any returned identity.
@@ -294,7 +288,6 @@ async fn physical_reply(
         "Managed cleanup source does not match immutable SQL chunk bytes"
     );
     check()?;
-    trace.read_complete(bytes, &actual_sha256, &object);
     storage.put(&record_key, &record).await?;
     check()?;
     ensure!(
@@ -313,7 +306,6 @@ async fn physical_reply(
         work,
         Rc::clone(&owner),
         &check,
-        trace,
     )
     .await?;
     guard
@@ -333,7 +325,6 @@ async fn invoke<R: 'static>(
     work: &ManagedOciCleanupRequest,
     owner: Rc<Owner<R>>,
     check: &impl Fn() -> Result<()>,
-    trace: &observation::Trace,
 ) -> Result<JsValue> {
     check()?;
     let function: Function = Reflect::get(object, &JsValue::from_str(method))
@@ -343,18 +334,16 @@ async fn invoke<R: 'static>(
     let arguments = arguments.iter().cloned().collect::<js_sys::Array>();
     check()?;
     provider_capacity::record_dispatch();
-    let call = trace.call(method);
     let promise: Promise = function
         .apply(object, &arguments)
         .map_err(|_| anyhow::anyhow!("Managed cleanup SDK dispatch failed"))?
         .dyn_into()
         .map_err(|_| anyhow::anyhow!("Managed cleanup SDK promise unavailable"))?;
     let returned_body = method == "get";
-    let deletion = method == "delete";
     let pending = async move {
-        let result = JsFuture::from(promise).await;
-        call.finish(deletion, &result);
-        result.map_err(|_| "Managed cleanup SDK acknowledgement unknown")
+        JsFuture::from(promise)
+            .await
+            .map_err(|_| "Managed cleanup SDK acknowledgement unknown")
     }
     .shared();
     let retained = pending.clone();

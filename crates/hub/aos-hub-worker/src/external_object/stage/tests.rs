@@ -425,7 +425,6 @@ impl Fixture {
             )
             .unwrap(),
             pending: None,
-            observation: None,
             visible_receipt: None,
             receipts: integer(0),
             incarnation: WireInteger::new(0),
@@ -1069,13 +1068,8 @@ mod recovery;
 #[path = "tests/closed.rs"]
 mod closed;
 
-#[path = "tests/observation.rs"]
-mod observation;
-
 #[path = "tests/boxed_journal.rs"]
 mod boxed_journal;
-
-mod semantic_observation;
 
 #[tokio::test]
 async fn fresh_stage_admission_refuses_an_existing_oci_owner_before_dispatch() {

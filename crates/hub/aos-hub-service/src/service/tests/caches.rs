@@ -123,20 +123,10 @@ async fn commit_advances_a_fully_reused_publication_without_uploads() {
             let request = pb::CommitRegistryPublicationRequest {
                 publication_id: publication_id.into(),
             };
-            let (refused, sql, summary) =
-                aos_hub_db::application_body_observation::observe_with_publication_phases(
-                    service.commit_registry_publication(Some(&auth), request.clone()),
-                )
+            let refused = service
+                .commit_registry_publication(Some(&auth), request)
                 .await;
             assert!(matches!(refused, Err(RpcError::FailedPrecondition(_))));
-            assert!(sql.is_none());
-            let summary = summary.unwrap();
-            summary.validate_original(&request).unwrap();
-            assert_eq!(summary.terminal_outcome(),
-                    aos_hub_db::application_body_observation::publication::TerminalOutcome::ReturnedError);
-            let encoded = serde_json::to_value(summary).unwrap();
-            assert_eq!(encoded["phases"].as_array().unwrap().len(), 1);
-            assert_eq!(encoded["phases"][0]["phase"], "authorized");
             assert!(
                 db.registry_publication(publication_id)
                     .await
@@ -197,29 +187,10 @@ async fn commit_advances_a_fully_reused_publication_without_uploads() {
     let request = pb::CommitRegistryPublicationRequest {
         publication_id: publication_id.into(),
     };
-    let (committed, sql, summary) =
-        aos_hub_db::application_body_observation::observe_with_publication_phases(
-            service.commit_registry_publication(Some(&auth), request.clone()),
-        )
-        .await;
-    let committed = committed.unwrap();
-    assert!(sql.is_none());
-    let summary = summary.unwrap();
-    summary.validate_original(&request).unwrap();
-    assert_eq!(
-        summary.terminal_outcome(),
-        aos_hub_db::application_body_observation::publication::TerminalOutcome::ReturnedSuccess
-    );
-    let encoded = serde_json::to_value(summary).unwrap();
-    let phases = encoded["phases"].as_array().unwrap();
-    assert!(phases.iter().any(
-        |phase| phase["phase"] == "mutable_objects_promoted" && phase["completedItems"] == "1"
-    ));
-    assert!(
-        phases
-            .iter()
-            .any(|phase| phase["phase"] == "response_materialized")
-    );
+    let committed = service
+        .commit_registry_publication(Some(&auth), request)
+        .await
+        .unwrap();
 
     let usage = db.org_usage(org_id).await.unwrap();
     assert_eq!((usage.used_bytes, usage.object_count), (16, 2));
@@ -246,43 +217,12 @@ async fn commit_advances_a_fully_reused_publication_without_uploads() {
     let request = pb::GetRegistryPublicationRequest {
         publication_id: publication_id.into(),
     };
-    let raw = serde_json::to_vec(&request).unwrap();
-    let (shown, projection) =
-        aos_hub_db::application_body_observation::observe_with_sql_projection(async {
-            let encoder = aos_hub_db::application_body_observation::rpc::request::<
-                pb::GetRegistryPublicationRequest,
-                pb::RegistryPublication,
-            >(&request, &raw);
-            let shown = service
-                .get_registry_publication(Some(&auth), request.clone())
-                .await
-                .unwrap();
-            let evidence =
-                aos_hub_db::application_body_observation::rpc::reply(encoder, &shown).unwrap();
-            assert_eq!(evidence.constructor, "publication_get");
-            shown
-        })
-        .await;
-    let projection = serde_json::to_value(projection.unwrap()).unwrap();
-    let checkpoints = projection["checkpoints"].as_array().unwrap();
-    assert_eq!(checkpoints.len(), 1);
-    let observed = &checkpoints[0]["observation"];
-    assert_eq!(observed["operation"], "publication_get");
-    assert_eq!(observed["publicationId"], publication_id);
-    assert_eq!(observed["state"], "ready");
-    assert_eq!(
-        observed["reply"]["sha256"],
-        aos_hub_db::application_body_observation::image(&serde_json::to_vec(&shown).unwrap())
-            .sha256
-    );
-
-    let (refused, refused_projection) =
-        aos_hub_db::application_body_observation::observe_with_sql_projection(async {
-            service.get_registry_publication(None, request).await
-        })
-        .await;
+    let shown = service
+        .get_registry_publication(Some(&auth), request.clone())
+        .await
+        .unwrap();
+    let refused = service.get_registry_publication(None, request).await;
     assert!(refused.is_err());
-    assert!(refused_projection.is_none());
     assert_eq!(shown.objects.len(), 2);
     assert_eq!(
         db.registry_publication_state(registry_id)

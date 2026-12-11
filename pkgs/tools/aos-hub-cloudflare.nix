@@ -60,9 +60,11 @@ mkDerivation {
     {
       name = "install";
       script = ''
-        mkdir -p "$out/bin" "$out/share/aos-hub/worker"
+        mkdir -p "$out/bin" "$out/share/aos-hub/worker" "$out/share/aos-hub/worker-only"
         cp ${aos-hub-worker-dist}/shim.mjs ${aos-hub-worker-dist}/index.wasm \
           "$out/share/aos-hub/worker/"
+        cp ${aos-hub-worker-dist.passthru.workerOnly}/shim.mjs ${aos-hub-worker-dist.passthru.workerOnly}/index.wasm \
+          "$out/share/aos-hub/worker-only/"
 
         # The static-asset bundle Cloudflare serves from its CDN edge (the
         # `[assets]` directory the generated wrangler.toml points at). Copied
@@ -76,6 +78,7 @@ mkDerivation {
         cat > "$out/bin/aos-hub" <<EOF
         #!${bash}/bin/bash
         export AOS_HUB_WORKER_DIST="$out/share/aos-hub/worker"
+        export AOS_HUB_WORKER_ONLY_DIST="$out/share/aos-hub/worker-only"
         export AOS_HUB_WRANGLER="${miniflare}/bin/wrangler"
         export PATH="${nodejs}/bin:\$PATH"
         exec ${aos-hub}/bin/aos-hub "\$@"

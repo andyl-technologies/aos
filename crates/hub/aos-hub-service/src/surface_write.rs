@@ -39,10 +39,17 @@ use md5::{Digest as _, Md5};
 
 use crate::fetch::SurfaceListedEvidence;
 use crate::fetch::SurfaceObjectEvidence;
+#[cfg(feature = "full-service")]
 use aos_hub_db::backend::BackendBounds;
+#[cfg(not(feature = "full-service"))]
+use crate::fetch::BackendBounds;
+#[cfg(feature = "full-service")]
 use aos_hub_db::db::BindingWriteRevisionRecord;
+#[cfg(feature = "full-service")]
 use aos_hub_db::db::OciUploadChunkRecord;
+#[cfg(feature = "full-service")]
 use aos_hub_db::db::SurfacePlacementRecord;
+#[cfg(feature = "full-service")]
 use aos_hub_db::db::TopologyOperationRecord;
 
 /// Immutable backend identity required by a physical deletion request.
@@ -415,6 +422,7 @@ pub struct PlacementCopyPolicy {
 }
 
 /// Resolves the [`SurfaceWrite`] for one explicit physical placement.
+#[cfg(feature = "full-service")]
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]

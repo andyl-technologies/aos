@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 
-use aos_hub_service::kv::KvStore as _;
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use sha2::{Digest as _, Sha256};
 use worker::{Cache, Env, Request, Response, ResponseBody, Result};
@@ -11,6 +10,22 @@ use super::policy::{MAX_CACHE_AGE_SECS, MAX_CACHE_BODY_BYTES};
 use super::{FrontTransport, OriginShield, Refusal, ShieldLimits};
 
 const CACHE_EXPIRY_HEADER: &str = "x-aos-front-cache-expires";
+const KV_SESSIONS: &str = "SESSIONS";
+const BROWSE_INSTANCE_REVISION_KEY: &str = "__aos_browse_rev:instance";
+
+fn browse_registry_revision_key(slug: &str) -> String {
+    format!("__aos_browse_rev:registry:{slug}")
+}
+
+async fn read_kv_revision(env: &Env, key: &str) -> Option<String> {
+    let kv = env.kv(KV_SESSIONS).ok()?;
+    kv.get(key)
+        .text()
+        .await
+        .ok()
+        .flatten()
+        .filter(|value| !value.is_empty())
+}
 
 thread_local! {
     static ORIGIN_SHIELD: RefCell<OriginShield> = RefCell::new(OriginShield::new(ShieldLimits::default()));
@@ -78,19 +93,18 @@ pub(crate) async fn proxy(request: Request, env: &Env, phase: Option<&str>) -> R
     response = response.with_headers(cleaned_headers);
     if invalidates_browse
         && (200..300).contains(&response.status_code())
-        && let Ok(kv_binding) = env.kv(crate::handlers::bindings::KV_SESSIONS)
+        && let Ok(kv_binding) = env.kv(KV_SESSIONS)
     {
-        let kv = crate::workerkv::WorkerKv::new(kv_binding);
         let next_rev = uuid::Uuid::new_v4().simple().to_string();
-        if let Err(error) = kv
-            .put(
-                crate::entry::BROWSE_INSTANCE_REVISION_KEY,
-                next_rev.as_bytes(),
-                None,
-            )
-            .await
-        {
-            worker::console_error!("hybrid_front_browse_revision_bump_failed: {error:#}");
+        match kv_binding.put(BROWSE_INSTANCE_REVISION_KEY, next_rev) {
+            Ok(builder) => {
+                if let Err(error) = builder.execute().await {
+                    worker::console_error!("hybrid_front_browse_revision_bump_failed: {error}");
+                }
+            }
+            Err(error) => {
+                worker::console_error!("hybrid_front_browse_revision_bump_failed: {error}");
+            }
         }
     }
     Ok(response)
@@ -111,13 +125,11 @@ async fn read_trusted_browse_revision(
     ) else {
         return (None, None);
     };
-    let visibility =
-        crate::entry::read_kv_revision(env, crate::entry::BROWSE_INSTANCE_REVISION_KEY).await;
+    let visibility = read_kv_revision(env, BROWSE_INSTANCE_REVISION_KEY).await;
     let publication = match route {
         crate::requestshard::AnonymousBrowseRoute::Instance => None,
         crate::requestshard::AnonymousBrowseRoute::Registry(slug) => {
-            crate::entry::read_kv_revision(env, &crate::entry::browse_registry_revision_key(slug))
-                .await
+            read_kv_revision(env, &browse_registry_revision_key(slug)).await
         }
     };
     (publication, visibility)
@@ -233,6 +245,7 @@ async fn write_cache(key: &str, response: &mut Response) -> Result<()> {
     let Some(store_key) = super::cache_store_key(key, &response_headers) else {
         return Ok(());
     };
+    let store_key = store_key.to_owned();
     let cached = response.cloned()?;
     let headers = cached.headers().clone();
     headers.delete(super::PUBLICATION_REVISION_HEADER)?;

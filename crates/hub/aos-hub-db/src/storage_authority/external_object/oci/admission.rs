@@ -7,17 +7,21 @@
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{
-    control::{ExternalOciRequest, OciControl},
-    OciActorOriginal, OciBytes, OciUploadOriginal, OciWriterOriginal,
-};
+use super::control::{ExternalOciRequest, OciControl};
+#[cfg(feature = "database")]
+use super::{OciActorOriginal, OciBytes, OciUploadOriginal, OciWriterOriginal};
+#[cfg(feature = "database")]
 use crate::db::Database;
+#[cfg(feature = "database")]
 use crate::db::OciSha256State;
+#[cfg(feature = "database")]
 use crate::db::OciUploadRecord;
 
+#[cfg(feature = "database")]
 mod current;
 
 /// Exact real reservation and current actor prepared before any Worker body read.
+#[cfg(feature = "database")]
 #[derive(Clone, Debug)]
 pub struct ExternalOciStagePreparation {
     /// Current existing upload; staging writer was atomically reserved first.
@@ -40,6 +44,7 @@ pub struct ExternalOciStagePreparation {
     pub expected: Option<OciBytes>,
 }
 
+#[cfg(feature = "database")]
 impl ExternalOciStagePreparation {
     /// Derives the private key for one genuine reserved upload position.
     ///
