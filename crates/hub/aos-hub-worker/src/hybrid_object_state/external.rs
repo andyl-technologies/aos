@@ -356,6 +356,10 @@ pub(crate) enum ExternalOutcome {
         /// Conclusive no-effect rejection category, excluding response details.
         class: ExternalRejection,
     },
+    /// Settled conclusively as not performed (e.g., undispatched crash recovery
+    /// or bounded read-back absence after `dispatch_lag`), freeing the key
+    /// while preserving a durable receipt for the original `operation_id`.
+    NotPerformed,
 }
 
 /// Bounds nonsecret classes of conclusive provider rejection.
@@ -448,6 +452,19 @@ pub(crate) trait ExternalJournal {
     async fn clear_undispatched_pending(&mut self, mutation: &ExternalMutation) -> Result<()> {
         self.clear_pending(mutation).await
     }
+
+    /// Returns the dispatch stage and optional Unix dispatch timestamp of the
+    /// currently pending intent, defaulting fail-closed to dispatched without a
+    /// timestamp for journals that do not persist dispatch metadata.
+    ///
+    /// # Errors
+    /// Returns an error for unavailable storage.
+    async fn pending_stage(&mut self) -> Result<Option<(super::DispatchStage, Option<i64>)>> {
+        Ok(self
+            .pending()
+            .await?
+            .map(|_| (super::DispatchStage::Dispatched, None)))
+    }
 }
 
 /// Maximum read-back probes performed during one bounded settlement attempt.
@@ -475,8 +492,31 @@ pub(crate) enum ExternalReadback {
     },
     /// Provider conclusively reported a terminal outcome compatible with the effect.
     ConclusiveOutcome(ExternalOutcome),
+    /// Provider HEAD observed absence at the key.
+    ///
+    /// Absence settles a pending write as [`ExternalOutcome::NotPerformed`]
+    /// (or a pending probe delete as [`ExternalOutcome::ProbeDeleted`]) ONLY
+    /// once the bounded `dispatch_lag` has elapsed since `dispatched_at`.
+    Absent,
     /// Read-back could not prove whether the dispatched operation succeeded.
     Indeterminate,
+}
+
+/// Repairs a stale `pending` fence when a terminal receipt for `pending`
+/// ALREADY exists in storage (recovering cleanly from a crash between
+/// `write_receipt` and `clear_pending` without fencing unrelated operations).
+async fn repair_pending<J: ExternalJournal>(journal: &mut J) -> Result<()> {
+    if let Some(pending) = journal.pending().await?
+        && let Some(receipt) = journal.receipt(pending.operation_id()).await?
+    {
+        ensure!(
+            receipt.mutation == pending,
+            "external pending intent disagrees with retained receipt"
+        );
+        validate_outcome(&pending.effect, &receipt.outcome)?;
+        journal.clear_pending(&pending).await?;
+    }
+    Ok(())
 }
 
 /// Executes an external mutation with an explicit pre-dispatch boundary.
@@ -501,6 +541,7 @@ where
         std::future::Future<Output = std::result::Result<ExternalOutcome, ExternalDispatchFailure>>,
 {
     pin(journal, &mutation.scope).await?;
+    repair_pending(journal).await?;
     if let Some(receipt) = journal.receipt(&mutation.operation_id).await? {
         ensure!(
             receipt.mutation == *mutation,
@@ -541,13 +582,9 @@ where
     Ok(outcome)
 }
 
-/// Attempts bounded read-back settlement of an unknown pending external intent.
-///
-/// Probes `readback` at most `max_attempts` times (bounded by
-/// [`MAX_READBACK_SETTLEMENT_ATTEMPTS`]). Only exact verified read-back proof or
-/// a conclusive compatible provider outcome records a receipt and clears the
-/// fence; indeterminate or mismatched observations fail closed and leave the
-/// pending fence intact.
+/// Attempts bounded read-back settlement of an unknown pending external intent
+/// using the default [`DEFAULT_DISPATCH_LAG_SECS`](super::DEFAULT_DISPATCH_LAG_SECS)
+/// wait.
 ///
 /// # Errors
 /// Returns an error for invalid attempt bounds, scope/pending mismatch,
@@ -556,6 +593,42 @@ pub(crate) async fn settle_unknown_by_readback<J, F, Fut>(
     journal: &mut J,
     mutation: &ExternalMutation,
     max_attempts: usize,
+    readback: F,
+) -> Result<Option<ExternalOutcome>>
+where
+    J: ExternalJournal,
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<ExternalReadback>>,
+{
+    settle_unknown_by_readback_at(
+        journal,
+        mutation,
+        max_attempts,
+        aos_hub_model::clock::now_unix_secs(),
+        super::DEFAULT_DISPATCH_LAG_SECS,
+        readback,
+    )
+    .await
+}
+
+/// Attempts bounded read-back settlement of an unknown pending external intent
+/// at clock `now` enforcing `dispatch_lag_secs` before absence settlement.
+///
+/// Probes `readback` at most `max_attempts` times (bounded by
+/// [`MAX_READBACK_SETTLEMENT_ATTEMPTS`]). An undispatched `Reserved` intent
+/// settles immediately with a durable [`ExternalOutcome::NotPerformed`] receipt.
+/// Only exact verified read-back proof, post-lag absence, or a conclusive
+/// compatible provider outcome records a receipt and clears the fence.
+///
+/// # Errors
+/// Returns an error for invalid attempt bounds, scope/pending mismatch,
+/// invalid ETag/outcome evidence, or journal/probe failure.
+pub(crate) async fn settle_unknown_by_readback_at<J, F, Fut>(
+    journal: &mut J,
+    mutation: &ExternalMutation,
+    max_attempts: usize,
+    now: i64,
+    dispatch_lag_secs: i64,
     mut readback: F,
 ) -> Result<Option<ExternalOutcome>>
 where
@@ -568,6 +641,7 @@ where
         "external readback settlement attempt bound is invalid"
     );
     pin(journal, &mutation.scope).await?;
+    repair_pending(journal).await?;
     if let Some(receipt) = journal.receipt(&mutation.operation_id).await? {
         ensure!(
             receipt.mutation == *mutation,
@@ -582,6 +656,24 @@ where
     ensure!(
         journal.pending().await?.as_ref() == Some(mutation),
         "external unknown settlement requires a matching pending intent"
+    );
+
+    let stage_info = journal.pending_stage().await?;
+    if matches!(stage_info, Some((super::DispatchStage::Reserved, _))) {
+        let outcome = ExternalOutcome::NotPerformed;
+        journal
+            .write_receipt(&ExternalReceipt {
+                mutation: mutation.clone(),
+                outcome: outcome.clone(),
+            })
+            .await?;
+        journal.clear_pending(mutation).await?;
+        return Ok(Some(outcome));
+    }
+    let lag_elapsed = matches!(
+        stage_info,
+        Some((super::DispatchStage::Dispatched, Some(ts)))
+            if now.saturating_sub(ts) >= dispatch_lag_secs
     );
 
     for attempt in 0..max_attempts {
@@ -609,6 +701,13 @@ where
                 validate_outcome(effect, &outcome)?;
                 Some(outcome)
             }
+            (
+                ExternalReadback::Absent,
+                ExternalEffect::Put { .. } | ExternalEffect::CompleteMultipart { .. },
+            ) if lag_elapsed => Some(ExternalOutcome::NotPerformed),
+            (ExternalReadback::Absent, ExternalEffect::DeleteProbe) if lag_elapsed => {
+                Some(ExternalOutcome::ProbeDeleted)
+            }
             _ => None,
         };
         if let Some(outcome) = settled {
@@ -627,10 +726,8 @@ where
 
 /// Executes an effect under a durable fence or replays its exact terminal result.
 ///
-/// The DO adapter must hold its gate throughout this function, including all
-/// storage and provider awaits. A failed effect closure leaves a pending fence;
-/// a timeout or HEAD cannot prove settlement. Conditional DELETE first dispatch
-/// is disabled until the full external coordination contract is qualified.
+/// Delegates to [`mutate_with_dispatch_mark`], treating closure errors as
+/// post-dispatch unknown outcomes that retain the pending fence until settled.
 ///
 /// # Errors
 /// Returns an error for identity changes, unknown outcomes, disabled DELETE,
@@ -645,45 +742,17 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<ExternalOutcome>>,
 {
-    pin(journal, &mutation.scope).await?;
-    if let Some(receipt) = journal.receipt(&mutation.operation_id).await? {
-        ensure!(
-            receipt.mutation == *mutation,
-            "external operation changed scope or payload"
-        );
-        validate_outcome(&mutation.effect, &receipt.outcome)?;
-        if journal.pending().await?.as_ref() == Some(mutation) {
-            journal.clear_pending(mutation).await?;
-        }
-        return Ok(receipt.outcome);
-    }
-    ensure!(
-        journal.pending().await?.is_none(),
-        "external mutation outcome is unknown; provider settlement is required"
-    );
-    ensure!(
-        !matches!(mutation.effect, ExternalEffect::ConditionalDelete { .. }),
-        "external conditional DELETE dispatch is not qualified"
-    );
-
-    journal.write_pending(mutation).await?;
-    let outcome = effect().await?;
-    validate_outcome(&mutation.effect, &outcome)?;
-    journal
-        .write_receipt(&ExternalReceipt {
-            mutation: mutation.clone(),
-            outcome: outcome.clone(),
-        })
-        .await?;
-    journal.clear_pending(mutation).await?;
-    Ok(outcome)
+    mutate_with_dispatch_mark(journal, mutation, || async {
+        effect().await.map_err(ExternalDispatchFailure::Unknown)
+    })
+    .await
 }
 
 /// Observes a provider only when the pinned journal contains no unknown effect.
 ///
 /// # Errors
 /// Returns an error before provider I/O for a scope conflict or pending effect,
-/// or propagates journal/provider failures. Observation never repairs a fence.
+/// or propagates journal/provider failures.
 pub(crate) async fn observe<J, F, Fut, T>(
     journal: &mut J,
     scope: &ExternalObjectScope,
@@ -695,6 +764,7 @@ where
     Fut: std::future::Future<Output = Result<T>>,
 {
     pin(journal, scope).await?;
+    repair_pending(journal).await?;
     ensure!(
         journal.pending().await?.is_none(),
         "external mutation outcome is unknown; provider settlement is required"
@@ -713,7 +783,7 @@ async fn pin<J: ExternalJournal>(journal: &mut J, scope: &ExternalObjectScope) -
 
 fn validate_outcome(effect: &ExternalEffect, outcome: &ExternalOutcome) -> Result<()> {
     match (effect, outcome) {
-        (_, ExternalOutcome::Rejected { .. }) => Ok(()),
+        (_, ExternalOutcome::Rejected { .. } | ExternalOutcome::NotPerformed) => Ok(()),
         (ExternalEffect::Put { .. }, ExternalOutcome::PutAcknowledged)
         | (ExternalEffect::DeleteProbe, ExternalOutcome::ProbeDeleted) => Ok(()),
         (

@@ -319,45 +319,41 @@ pub async fn reap_expired_direct_uploads_with_cursor(
             after_expires_at = candidate.expires_at;
             after_session_id.clone_from(&candidate.session_id);
 
-            let settled = if let Some(hook) = hook {
-                let claimed = match db
-                    .claim_expired_direct_upload_session_for_abort(candidate, cutoff, now)
-                    .await
-                {
-                    Ok(Some(claimed)) => claimed,
-                    Ok(None) => {
-                        report.direct_sessions_raced =
-                            report.direct_sessions_raced.saturating_add(1);
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            deployment_id = %candidate.deployment_id,
-                            session_id = %candidate.session_id,
-                            error = %format!("{error:#}"),
-                            "failed to claim expired direct upload session for abort"
-                        );
-                        report.direct_sessions_failed =
-                            report.direct_sessions_failed.saturating_add(1);
-                        continue;
-                    }
-                };
-                if let Err(error) = hook.on_expired_direct_session(&claimed, now).await {
-                    tracing::warn!(
-                        deployment_id = %claimed.deployment_id,
-                        session_id = %claimed.session_id,
-                        error = %format!("{error:#}"),
-                        "direct upload cleanup hook failed; retaining non-terminal abort state for retry"
-                    );
-                    report.hook_failures = report.hook_failures.saturating_add(1);
+            let claimed = match db
+                .claim_expired_direct_upload_session_for_abort(candidate, cutoff, now)
+                .await
+            {
+                Ok(Some(claimed)) => claimed,
+                Ok(None) => {
+                    report.direct_sessions_raced = report.direct_sessions_raced.saturating_add(1);
                     continue;
                 }
-                db.reap_expired_direct_upload_session(&claimed, cutoff, now)
-                    .await
-            } else {
-                db.reap_expired_direct_upload_session(candidate, cutoff, now)
-                    .await
+                Err(error) => {
+                    tracing::warn!(
+                        deployment_id = %candidate.deployment_id,
+                        session_id = %candidate.session_id,
+                        error = %format!("{error:#}"),
+                        "failed to claim expired direct upload session for abort"
+                    );
+                    report.direct_sessions_failed = report.direct_sessions_failed.saturating_add(1);
+                    continue;
+                }
             };
+            if let Some(hook) = hook
+                && let Err(error) = hook.on_expired_direct_session(&claimed, now).await
+            {
+                tracing::warn!(
+                    deployment_id = %claimed.deployment_id,
+                    session_id = %claimed.session_id,
+                    error = %format!("{error:#}"),
+                    "direct upload cleanup hook failed; retaining non-terminal abort state for retry"
+                );
+                report.hook_failures = report.hook_failures.saturating_add(1);
+                continue;
+            }
+            let settled = db
+                .reap_expired_direct_upload_session(&claimed, cutoff, now)
+                .await;
 
             match settled {
                 Ok(true) => {
@@ -432,48 +428,41 @@ pub async fn reap_expired_direct_uploads_with_cursor(
                 continue;
             }
 
-            let settled = if let Some(hook) = hook {
-                let claimed = match db
-                    .claim_expired_native_direct_upload_for_abort(candidate)
-                    .await
-                {
-                    Ok(Some(claimed)) => claimed,
-                    Ok(None) => {
-                        report.native_uploads_raced = report.native_uploads_raced.saturating_add(1);
-                        continue;
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            deployment_id = %candidate.deployment_id,
-                            session_id = %candidate.session_id,
-                            error = %format!("{error:#}"),
-                            "failed to claim expired native direct upload for abort"
-                        );
-                        report.native_uploads_failed =
-                            report.native_uploads_failed.saturating_add(1);
-                        continue;
-                    }
-                };
-                if let Err(error) = hook.on_expired_native_upload(&claimed, now).await {
-                    tracing::warn!(
-                        deployment_id = %claimed.deployment_id,
-                        session_id = %claimed.session_id,
-                        error = %format!("{error:#}"),
-                        "native direct upload cleanup hook failed; retaining non-terminal abort state for retry"
-                    );
-                    report.hook_failures = report.hook_failures.saturating_add(1);
+            let claimed = match db
+                .claim_expired_native_direct_upload_for_abort(candidate)
+                .await
+            {
+                Ok(Some(claimed)) => claimed,
+                Ok(None) => {
+                    report.native_uploads_raced = report.native_uploads_raced.saturating_add(1);
                     continue;
                 }
-                db.reap_expired_native_direct_upload(&claimed, meta.cache_ticket_id.as_deref(), now)
-                    .await
-            } else {
-                db.reap_expired_native_direct_upload(
-                    candidate,
-                    meta.cache_ticket_id.as_deref(),
-                    now,
-                )
-                .await
+                Err(error) => {
+                    tracing::warn!(
+                        deployment_id = %candidate.deployment_id,
+                        session_id = %candidate.session_id,
+                        error = %format!("{error:#}"),
+                        "failed to claim expired native direct upload for abort"
+                    );
+                    report.native_uploads_failed = report.native_uploads_failed.saturating_add(1);
+                    continue;
+                }
             };
+            if let Some(hook) = hook
+                && let Err(error) = hook.on_expired_native_upload(&claimed, now).await
+            {
+                tracing::warn!(
+                    deployment_id = %claimed.deployment_id,
+                    session_id = %claimed.session_id,
+                    error = %format!("{error:#}"),
+                    "native direct upload cleanup hook failed; retaining non-terminal abort state for retry"
+                );
+                report.hook_failures = report.hook_failures.saturating_add(1);
+                continue;
+            }
+            let settled = db
+                .reap_expired_native_direct_upload(&claimed, meta.cache_ticket_id.as_deref(), now)
+                .await;
 
             match settled {
                 Ok(true) => {

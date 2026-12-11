@@ -372,8 +372,23 @@ impl NativeDirectUpload {
             );
         }
         let caller = self.targets.current_actor(claims).await?;
+        let allow_incarnation_bump = !check_authority
+            && (promotion_latched(&state)
+                || matches!(
+                    state.state,
+                    DirectSessionState::Committed
+                        | DirectSessionState::Aborting
+                        | DirectSessionState::Aborted
+                        | DirectSessionState::BlockedUnknown
+                ));
+        let actor_matches = if allow_incarnation_bump {
+            caller.kind == state.original.actor.kind
+                && caller.numeric_id == state.original.actor.numeric_id
+        } else {
+            caller == state.original.actor
+        };
         ensure!(
-            caller == state.original.actor,
+            actor_matches,
             DirectUploadRefusal {
                 code: DirectItemErrorCode::Denied
             }
@@ -479,16 +494,18 @@ impl NativeDirectUpload {
                                 )
                                 .await?;
                         }
-                        if state.complete.is_some()
-                            && ((state.pending.is_none()
-                                && (!terminal(state.state)
-                                    || (state.state == DirectSessionState::Committed
-                                        && state.destinations.iter().any(|destination| {
-                                            destination.staging_object.is_some()
-                                        }))))
-                                || (state.state == DirectSessionState::BlockedUnknown
-                                    && state.pending.is_some()))
-                        {
+                        let needs_unknown_settlement = state.state
+                            == DirectSessionState::BlockedUnknown
+                            && state.pending.is_some();
+                        let needs_completion_advance = state.complete.is_some()
+                            && state.pending.is_none()
+                            && (!terminal(state.state)
+                                || (state.state == DirectSessionState::Committed
+                                    && state
+                                        .destinations
+                                        .iter()
+                                        .any(|destination| destination.staging_object.is_some())));
+                        if needs_unknown_settlement || needs_completion_advance {
                             self.schedule(claims.clone(), &state.session.session_id)
                                 .await?;
                         }
@@ -573,7 +590,11 @@ impl NativeDirectUpload {
                 state.original.intent == intent && state.original.actor == actor,
                 conflict()
             );
-            let (_, state) = self.load(claims, &state.session).await?;
+            let (mut record, mut state) = self.load(claims, &state.session).await?;
+            if state.state == DirectSessionState::Creating && state.pending.is_none() {
+                self.ensure_staging_uploads(&mut record, &mut state, now)
+                    .await?;
+            }
             return state.status(None);
         }
         let target = self
@@ -627,6 +648,7 @@ impl NativeDirectUpload {
             complete: None,
             abort: None,
             pending: None,
+            pending_dispatched_at: None,
             projection: None,
             verified_sha256: None,
             verified_size: None,
@@ -658,10 +680,25 @@ impl NativeDirectUpload {
             resource_version: 1,
         };
         record = self.db.create_native_direct_upload(&record).await?;
-        if intent.byte_size.get() > 0 {
+        self.ensure_staging_uploads(&mut record, &mut state, now)
+            .await?;
+        state.status(None)
+    }
+
+    pub(super) async fn ensure_staging_uploads(
+        &self,
+        record: &mut NativeDirectUploadRecord,
+        state: &mut NativeUploadState,
+        now: i64,
+    ) -> Result<()> {
+        if state.original.intent.byte_size.get() > 0 {
             for index in 0..state.destinations.len() {
+                if state.destinations[index].staging_upload.is_some() {
+                    continue;
+                }
                 state.pending = Some(format!("{}:create-stage-{index}", self.process_id));
-                self.save(&mut record, &state, Vec::new()).await?;
+                state.pending_dispatched_at = Some(now);
+                self.save(record, state, Vec::new()).await?;
                 let result = self
                     .provider(&state.original.placements[index], "write")
                     .await?
@@ -671,19 +708,19 @@ impl NativeDirectUpload {
                     Ok(upload) => {
                         state.destinations[index].staging_upload = Some(upload);
                         state.pending = None;
+                        state.pending_dispatched_at = None;
                     }
                     Err(error) => {
                         state.state = DirectSessionState::BlockedUnknown;
-                        self.save(&mut record, &state, Vec::new()).await?;
+                        self.save(record, state, Vec::new()).await?;
                         return Err(error);
                     }
                 }
-                self.save(&mut record, &state, Vec::new()).await?;
+                self.save(record, state, Vec::new()).await?;
             }
         }
         state.state = DirectSessionState::Active;
-        self.save(&mut record, &state, Vec::new()).await?;
-        state.status(None)
+        self.save(record, state, Vec::new()).await
     }
 
     async fn grant(

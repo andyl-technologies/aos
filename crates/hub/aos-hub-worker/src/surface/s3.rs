@@ -683,7 +683,12 @@ impl SurfaceWrite for S3Write {
             .context("s3 identity-checked deletion requires a strong ETag")?;
         let etag = aos_hub_model::delivery_http::strong_if_match_etag(etag)?;
         let now = aos_hub_model::clock::now_unix_secs();
-        let url = self.surface.object_url(S3Method::Delete, path, now)?;
+        let url = match expected.expected_provider_version.as_deref() {
+            Some(version) => self
+                .surface
+                .versioned_conditional_delete_url(path, version, &etag, now, 300)?,
+            None => self.surface.object_url(S3Method::Delete, path, now)?,
+        };
         let response = self
             .egress
             .send(&url, "DELETE", None, None, None, Some(&etag), None)

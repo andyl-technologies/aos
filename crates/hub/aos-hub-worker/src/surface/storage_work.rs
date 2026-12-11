@@ -8,8 +8,8 @@ use sha2::{Digest as _, Sha256};
 use worker::Env;
 
 use aos_hub_db::storage_work::{
-    StorageBindingPublication, StorageObjectIdentity, StorageWorkOperation, StorageWorkOutcome,
-    StorageWorkPlan, StorageWorkResult, MAX_METADATA_BYTES,
+    MAX_METADATA_BYTES, StorageBindingPublication, StorageObjectIdentity, StorageWorkOperation,
+    StorageWorkOutcome, StorageWorkPlan, StorageWorkResult,
 };
 use aos_hub_service::fetch::SurfaceFetch;
 use aos_hub_service::s3surface::{Method as S3Method, S3Surface};
@@ -19,12 +19,12 @@ use crate::consoleports::WorkerEgressClient;
 use crate::keymap;
 use crate::r2_adapter::{R2Contract, R2HeadObject};
 
-use super::metadata_batch;
 use super::inspect::{
     hash_oci_range, inspect_documentation, inspect_git_object, inspect_git_objects,
     inspect_oci_range, read_bounded_source,
 };
-use super::r2::{r2_copy_stream, R2SurfaceFetch, WorkerR2BucketAdapter};
+use super::metadata_batch;
+use super::r2::{R2SurfaceFetch, WorkerR2BucketAdapter, r2_copy_stream};
 use super::s3::{S3SurfaceFetch, S3Write};
 
 /// Executes admitted external-storage work through the same S3 signing path
@@ -779,8 +779,32 @@ pub(crate) async fn execute_r2_storage_work(
         }
         StorageWorkOperation::DeleteOciStaging { path } => {
             let object_key = plan.object_key(path)?;
-            crate::hybrid_object::delete_staging(env, &object_key).await?;
+            let op_id = plan.operation_id.as_deref().unwrap_or(&plan.plan_id);
+            crate::hybrid_object::delete_staging_with_operation(env, &object_key, op_id).await?;
             (StorageWorkOutcome::OciStagingDeleted, 0)
+        }
+        StorageWorkOperation::DeleteDirectStaging { path } => {
+            anyhow::ensure!(
+                aos_hub_db::storage_work::admitted_direct_staging_path(path),
+                "direct staging path is not admitted"
+            );
+            let op_id = plan.operation_id.as_deref().unwrap_or(&plan.plan_id);
+            crate::hybrid_object::delete_staging_with_operation(env, path, op_id).await?;
+            (StorageWorkOutcome::DirectStagingDeleted, 0)
+        }
+        StorageWorkOperation::ReapDirectUpload {
+            admission,
+            abort_operation_id,
+        } => {
+            let external_open_uploads =
+                crate::direct_upload::reap_expired_session(env, admission, abort_operation_id)
+                    .await?;
+            (
+                StorageWorkOutcome::DirectUploadReaped {
+                    external_open_uploads,
+                },
+                0,
+            )
         }
         StorageWorkOperation::DeleteIfMatches {
             path,
@@ -808,6 +832,9 @@ pub(crate) async fn execute_r2_storage_work(
                 crate::hybrid_object::DeleteOutcome::PreconditionFailed => {
                     StorageWorkOutcome::DeletePreconditionFailed
                 }
+                crate::hybrid_object::DeleteOutcome::NotPerformed => {
+                    anyhow::bail!("guarded R2 deletion was settled as not performed")
+                }
             };
             (outcome, 0)
         }
@@ -819,7 +846,8 @@ pub(crate) async fn execute_r2_storage_work(
             use base64::Engine as _;
             let object_key = plan.object_key(path)?;
             let bytes = base64::engine::general_purpose::STANDARD.decode(content_base64)?;
-            crate::hybrid_object::put(env, &object_key, &bytes).await?;
+            let op_id = plan.operation_id.as_deref().unwrap_or(&plan.plan_id);
+            crate::hybrid_object::put_with_operation(env, &object_key, &bytes, op_id).await?;
             (StorageWorkOutcome::MetadataWritten, 0)
         }
         StorageWorkOperation::PutProbe {
@@ -829,12 +857,14 @@ pub(crate) async fn execute_r2_storage_work(
             use base64::Engine as _;
             let object_key = plan.object_key(path)?;
             let bytes = base64::engine::general_purpose::STANDARD.decode(content_base64)?;
-            crate::hybrid_object::put(env, &object_key, &bytes).await?;
+            let op_id = plan.operation_id.as_deref().unwrap_or(&plan.plan_id);
+            crate::hybrid_object::put_with_operation(env, &object_key, &bytes, op_id).await?;
             (StorageWorkOutcome::ProbeAcknowledged, 0)
         }
         StorageWorkOperation::DeleteProbe { path } => {
             let object_key = plan.object_key(path)?;
-            crate::hybrid_object::delete_staging(env, &object_key).await?;
+            let op_id = plan.operation_id.as_deref().unwrap_or(&plan.plan_id);
+            crate::hybrid_object::delete_staging_with_operation(env, &object_key, op_id).await?;
             (StorageWorkOutcome::ProbeAcknowledged, 0)
         }
         StorageWorkOperation::CreateMultipart { path } => {
@@ -952,7 +982,8 @@ async fn compose_oci_blob(
             expected_sha256 == hex::encode(Sha256::digest(b"")),
             "empty OCI blob digest differs from its signed plan"
         );
-        crate::hybrid_object::put(env, object_key, &[]).await?;
+        let op_id = format!("oci-empty:{expected_sha256}");
+        crate::hybrid_object::put_with_operation(env, object_key, &[], &op_id).await?;
     } else {
         let upload_id = contract.create_multipart(object_key).await?;
         let materialized = async {
@@ -1029,7 +1060,6 @@ async fn compose_oci_blob(
     })
 }
 
-
 fn storage_object_identity(key: String, head: R2HeadObject) -> StorageObjectIdentity {
     StorageObjectIdentity {
         key,
@@ -1055,4 +1085,3 @@ pub(crate) fn storage_work_result(
         outcome,
     }
 }
-

@@ -5,8 +5,8 @@
 
 use std::sync::Arc;
 
-use anyhow::{ensure, Context as _, Result};
-use futures_util::{stream, StreamExt};
+use anyhow::{Context as _, Result, ensure};
+use futures_util::{StreamExt, stream};
 
 use aos_hub_db::db::{Database, DirectCommit, DirectUploadSessionRecord};
 use aos_hub_db::direct_upload::*;
@@ -191,8 +191,34 @@ impl DirectUploadService {
                     .map(|(index, session)| async move {
                         let observation = aos_hub_db::application_body_observation::sql_projection::dynamic::Started::new();
                         let result = async {
-                            let mut record =
-                                self.load_owned(context, &session.session, actor).await?;
+                            let mut record = if *action == DirectLogicalAction::Abort
+                                || *complete_step == Some(DirectCompleteStep::Freeze)
+                            {
+                                let loaded = self
+                                    .load_owned_for_settlement(context, &session.session, actor)
+                                    .await?;
+                                let post_permit = loaded.state == DirectSessionState::StagedVerified
+                                    && loaded.complete_intent.is_some()
+                                    && loaded.baselines.len() == loaded.admission.placements.len();
+                                if *action != DirectLogicalAction::Abort
+                                    && !post_permit
+                                    && !matches!(
+                                        loaded.state,
+                                        DirectSessionState::Committed
+                                            | DirectSessionState::Aborted
+                                    )
+                                {
+                                    ensure!(
+                                        loaded.admission.actor_slot == *actor,
+                                        DirectUploadRefusal {
+                                            code: DirectItemErrorCode::Denied
+                                        }
+                                    );
+                                }
+                                loaded
+                            } else {
+                                self.load_owned(context, &session.session, actor).await?
+                            };
                             authority
                                 .authorize_session(
                                     claims,
@@ -446,7 +472,9 @@ impl DirectUploadService {
                                 session_id: item.session_id.clone(),
                                 logical_fingerprint: item.logical_fingerprint.clone(),
                             };
-                            let record = self.load_owned(context, &session, actor).await?;
+                            let record = self
+                                .load_owned_for_settlement(context, &session, actor)
+                                .await?;
                             authority
                                 .authorize_session(
                                     claims,
@@ -530,7 +558,9 @@ impl DirectUploadService {
                     .iter()
                     .map(|item| async move {
                         let result = async {
-                            let record = self.load_owned(context, &item.session, actor).await?;
+                            let record = self
+                                .load_owned_for_settlement(context, &item.session, actor)
+                                .await?;
                             authority
                                 .authorize_session(
                                     claims,
@@ -547,9 +577,18 @@ impl DirectUploadService {
                                 let statements = authority
                                     .verify_abort(claims, context, &record, item, now)
                                     .await?;
+                                let expects_target_statements = item.outcome
+                                    == DirectAbortOutcome::Aborted
+                                    && !matches!(
+                                        record.owner,
+                                        aos_hub_db::db::DirectSqlOwner::Publication
+                                    );
                                 ensure!(
-                                    (item.outcome == DirectAbortOutcome::Aborted)
-                                        == !statements.is_empty(),
+                                    if item.outcome == DirectAbortOutcome::Aborted {
+                                        !expects_target_statements || !statements.is_empty()
+                                    } else {
+                                        statements.is_empty()
+                                    },
                                     "direct abort target settlement plan mismatch"
                                 );
                                 statements
@@ -564,7 +603,8 @@ impl DirectUploadService {
                                     now,
                                 )
                                 .await?;
-                            self.load_owned(context, &item.session, actor).await
+                            self.load_owned_for_settlement(context, &item.session, actor)
+                                .await
                         }
                         .await;
                         (item, result)
@@ -696,7 +736,9 @@ impl DirectUploadService {
         // Both futures can become ready before a delayed executor polls
         // select. A SQL result never extends reply authority.
         let after_commit = self.refresh_time(claims, context, now)?;
-        let committed = self.load_owned(context, session, actor).await?;
+        let committed = self
+            .load_owned_for_settlement(context, session, actor)
+            .await?;
         self.refresh_time(claims, context, after_commit)?;
         Ok(committed)
     }
@@ -746,6 +788,30 @@ impl DirectUploadService {
         );
         Ok(record)
     }
+
+    /// Loads an existing session owned by the same principal for post-permit
+    /// commit or abort without failing when the actor's incarnation has bumped.
+    async fn load_owned_for_settlement(
+        &self,
+        context: &DirectRequestContext,
+        session: &DirectSessionRef,
+        actor: &DirectActorSlot,
+    ) -> Result<DirectUploadSessionRecord> {
+        let record = self
+            .db
+            .direct_upload_session(&context.deployment_id, &session.session_id)
+            .await?
+            .context("direct original unavailable")?;
+        ensure!(
+            record.admission.actor_slot.kind == actor.kind
+                && record.admission.actor_slot.numeric_id == actor.numeric_id
+                && record.admission.logical_fingerprint == session.logical_fingerprint,
+            DirectUploadRefusal {
+                code: DirectItemErrorCode::Denied
+            }
+        );
+        Ok(record)
+    }
 }
 
 /// One Commit original after independent final verification.
@@ -762,10 +828,7 @@ enum FinalCommit {
 }
 
 /// One Authorize item before its prepared baselines, if any, are retained.
-type PreparedAuthorization = Result<(
-    DirectUploadSessionRecord,
-    Option<DirectBaselinePreparation>,
-)>;
+type PreparedAuthorization = Result<(DirectUploadSessionRecord, Option<DirectBaselinePreparation>)>;
 
 /// One Authorize item with the permissions it may return.
 type Authorization = Result<(

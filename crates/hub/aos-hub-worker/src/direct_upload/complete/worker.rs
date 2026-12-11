@@ -12,6 +12,8 @@ use crate::direct_upload::{
     broker::{created, current, fresh_context_at, logical_with_clock, parallelism},
     config::{QualifiedConfig, guard_latest_now},
     control::LogicalReply,
+    journal::{self, EffectSide, StagingDisposition},
+    managed,
     storage::{self, Operation, Reply},
     verification::{self, VerificationJob},
 };
@@ -116,27 +118,53 @@ impl Runtime for WorkerRuntime<'_> {
         committed: &LogicalReply,
         public_bytes: &[u8],
     ) -> Result<()> {
-        for guard in &item.guards {
-            committed
-                .context
-                .foreground
-                .validate_at(guard_latest_now(self.env)?)?;
-            crate::direct_guard::acknowledge_native_commit(
-                self.env,
-                &item.ready.admission,
-                &item.ready.complete,
-                guard,
-                &committed.context,
-                public_bytes,
-                &committed.signed.body,
-                &committed.signed.signature,
-            )
-            .await?;
-        }
-        // Schedule bounded post-settlement DO cleanup after receipt replay grace.
-        // Propagate errors so an unsettled journal cannot silently pass acknowledgement.
-        storage::call(self.env, &item.ready.admission, Operation::MarkSettled).await?;
-        Ok(())
+        let placement_ids = item
+            .ready
+            .admission
+            .placements
+            .iter()
+            .map(|placement| placement.placement_id)
+            .collect::<Vec<_>>();
+        journal::settle_committed_session(
+            &placement_ids,
+            || async {
+                for guard in &item.guards {
+                    committed
+                        .context
+                        .foreground
+                        .validate_at(guard_latest_now(self.env)?)?;
+                    crate::direct_guard::acknowledge_native_commit(
+                        self.env,
+                        &item.ready.admission,
+                        &item.ready.complete,
+                        guard,
+                        &committed.context,
+                        public_bytes,
+                        &committed.signed.body,
+                        &committed.signed.signature,
+                    )
+                    .await?;
+                }
+                Ok(())
+            },
+            |placement_id| async move {
+                cleanup_committed_stage(
+                    self.env,
+                    &item.ready.admission,
+                    &item.ready.complete,
+                    placement_id,
+                )
+                .await
+            },
+            || async {
+                // Schedule bounded post-settlement DO cleanup after receipt replay grace.
+                // Propagate errors so an unsettled journal cannot silently pass acknowledgement.
+                storage::call(self.env, &item.ready.admission, Operation::MarkSettled)
+                    .await
+                    .map(|_| ())
+            },
+        )
+        .await
     }
 }
 
@@ -315,7 +343,12 @@ async fn promote(
             .iter()
             .find(|value| value.binding == baseline.binding)
             .ok_or_else(|| anyhow::anyhow!("direct Native baseline permission absent"))?;
-        current(qualified, &permission.context, &ready.admission)?;
+        let latest = qualified.latest_now()?;
+        permission.context.foreground.validate_at(latest)?;
+        ensure!(
+            latest < allowed.expires_at.get(),
+            "direct final promotion permission expired"
+        );
         let (evidence, guard) = match placement.physical {
             DirectPhysicalContext::DeploymentR2 { .. } => {
                 crate::direct_guard::promote_managed(
@@ -371,4 +404,43 @@ async fn promote(
         }
     }
     finish(ready, &permission.context).map(Some)
+}
+
+/// Deletes the closed staging object for a committed placement and records its
+/// durable disposition in the `HybridDirectUpload` journal before `MarkSettled`.
+async fn cleanup_committed_stage(
+    env: &Env,
+    admission: &DirectUploadAdmission,
+    complete: &DirectCompleteRequest,
+    placement_id: WireInteger,
+) -> Result<StagingDisposition> {
+    let placement = storage::placement(admission, placement_id)?;
+    let key = direct_staging_key(&admission.session_id, placement)?;
+    let operation_id =
+        journal::stage_cleanup_operation_id(admission, placement_id, &complete.operation_id)?;
+    storage::effect_for_side(
+        env,
+        admission,
+        operation_id.clone(),
+        &(complete, placement_id, &key),
+        false,
+        EffectSide::Completion,
+        || async {
+            match &placement.physical {
+                DirectPhysicalContext::DeploymentR2 { .. } => {
+                    if managed::head(env, &key).await?.is_none() {
+                        return Ok(StagingDisposition::AlreadyAbsent { placement_id });
+                    }
+                    let guard_op = format!("direct-commit-cleanup:{operation_id}");
+                    crate::hybrid_object::delete_staging_with_operation(env, &key, &guard_op)
+                        .await?;
+                    Ok(StagingDisposition::Deleted { placement_id })
+                }
+                DirectPhysicalContext::External { .. } => {
+                    Ok(StagingDisposition::LifecycleDeferred { placement_id })
+                }
+            }
+        },
+    )
+    .await
 }

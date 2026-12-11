@@ -18,7 +18,7 @@ use super::{
     complete,
     config::QualifiedConfig,
     control::{self, Transport},
-    effects::{abort_one_with_signal, begin_with_signal, grant},
+    effects::{abort_has_unknown_effect, abort_one_with_signal, begin_with_signal, grant},
     journal,
     storage::{self, Operation, Reply},
 };
@@ -369,28 +369,77 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
                     let context = &context;
                     let signal = request.inner().signal();
                     Some(async move {
-                        (
-                            &abort.operation_id,
-                            abort_one_with_signal(
-                                env,
-                                qualified,
-                                admission,
-                                abort,
-                                context,
-                                Some(signal),
-                            )
-                            .await,
+                        let result = abort_one_with_signal(
+                            env,
+                            qualified,
+                            admission,
+                            abort,
+                            context,
+                            Some(signal),
                         )
+                        .await;
+                        (abort, admission, result)
                     })
                 }),
                 maximum,
             )
             .await;
             let mut outcomes = Vec::new();
-            for (identity, result) in finished {
+            for (abort, admission, result) in finished {
                 match result {
-                    Ok(evidence) => outcomes.push(evidence),
-                    Err(error) => response.errors.push(item_error(identity, &error)),
+                    Ok(evidence) => {
+                        // Release every physical guard reservation BEFORE SQL
+                        // marks the session terminal `aborted`. A crash or
+                        // release failure leaves SQL non-terminal (`abort_pending`)
+                        // for clean recovery instead of stranding the guard.
+                        let release_result: Result<()> = async {
+                            let complete =
+                                match storage::call(env, admission, Operation::ReadOriginal).await?
+                                {
+                                    Reply::Original { complete, .. } => complete,
+                                    _ => anyhow::bail!("direct abort original reply invalid"),
+                                };
+                            if let Some(complete) = complete {
+                                for placement in &admission.placements {
+                                    crate::direct_guard::release_aborted_reservation(
+                                        env,
+                                        admission,
+                                        &complete,
+                                        placement.placement_id,
+                                        &context,
+                                    )
+                                    .await?;
+                                }
+                            }
+                            Ok(())
+                        }
+                        .await;
+                        match release_result {
+                            Ok(()) => outcomes.push(evidence),
+                            Err(error) => {
+                                response
+                                    .errors
+                                    .push(item_error(&abort.operation_id, &error));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if abort_has_unknown_effect(env, admission, abort).await {
+                            // Transition SQL from `abort_pending` to
+                            // `abort_unknown` so background reaping cannot
+                            // overwrite an uncertain provider abort.
+                            outcomes.push(DirectAbortEvidence {
+                                session: abort.session.clone(),
+                                operation_id: abort.operation_id.clone(),
+                                outcome: DirectAbortOutcome::Unknown,
+                                receipt_digest: None,
+                            });
+                        } else {
+                            response
+                                .errors
+                                .push(item_error(&abort.operation_id, &error));
+                        }
+                    }
                 }
             }
             if !outcomes.is_empty() {
@@ -441,15 +490,18 @@ async fn execute(request: &mut Request, env: &Env) -> Result<DirectUploadRespons
                                                     ),
                                                 }
                                             },
-                                            |placement_id, complete| async move {
-                                                crate::direct_guard::release_aborted_reservation(
-                                                    env,
-                                                    admission,
-                                                    complete,
-                                                    placement_id,
-                                                    &context,
-                                                )
-                                                .await
+                                            |placement_id, complete| {
+                                                let context = &context;
+                                                async move {
+                                                    crate::direct_guard::release_aborted_reservation(
+                                                        env,
+                                                        admission,
+                                                        &complete,
+                                                        placement_id,
+                                                        context,
+                                                    )
+                                                    .await
+                                                }
                                             },
                                             || async {
                                                 storage::call(
