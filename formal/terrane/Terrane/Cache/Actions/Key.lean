@@ -1,304 +1,195 @@
 import Terrane.Cache.Layout
+import Terrane.Wal.Segment
 
 /-!
-# GitHub Actions cache keys as paths
+# GitHub Actions cache keys (`ns = "actions"`)
 
-A cache key is whatever bytes a workflow wrote: it may hold `/`, start with
-`.`, and be up to 512 bytes long. An entry name may be none of these. This
-module turns a key into a short path of valid entry names, and back.
+A GitHub Actions cache key is 1 to 512 arbitrary bytes containing no comma
+(`,`, `0x2C`), matched case-insensitively across ASCII `A`–`Z` (`normalizeKey`).
 
-## The encoding
+In the unified L1 Prolly multimap (`ns = "actions"`), each entry is stored
+directly under a single flat key:
 
-1. Escape. Each of the bytes `/`, `%`, NUL, `.`, and line feed becomes `%`
-   and two lowercase hexadecimal digits (`%2f`, `%25`, `%00`, `%2e`, `%0a`).
-   Every other byte stands for itself. The escaped text holds no `/`, NUL,
-   `.`, or line feed.
-2. Split. The escaped text is cut into pieces of 200 bytes; the last piece
-   holds what is left and is 1 to 200 bytes for a non-empty key. The last
-   piece gets a `.` appended.
+```text
+<64-hex-version>/<escNul(normalizeKey key)>
+```
 
-The pieces are the names of the path, under the version directory: every
-piece but the last is a directory, and the last is the archive file. A key of
-at most 512 bytes gives at most 8 names. Because only the last name ends in
-`.` and no other name holds one, no key's path runs through another key's
-file, so the two can never ask one name to be both a file and a directory.
+Because multimap primary keys are `0x00`-delimited (`entries\0<ns>\0<key>\0<vid>`),
+escaping ONLY NUL (`0x00 -> "%00"`) and `%` (`0x25 -> "%25"`) via `escNul`
+is sufficient:
 
-A gateway computes the path with `keyPath` and recovers a key from a path
-with `decodeKey`. Restore-key matching is done on recovered keys, never on
-names: the escaped form of a prefix is not always a prefix of the escaped
-form.
-
-## Theorems
-
-* `unescape_escape`, `readNames_keyNames`, `decodeKey_keyPath`: a key is
-  recovered from its path.
-* `keyPath_injective`, `keyPath_prefix`: different keys have different
-  paths, and neither path is a prefix of the other.
-* `keyPath_valid`: every name of a non-empty key's path is a valid entry
-  name.
-* `keyPath_length`: a key of at most 512 bytes has a path of at most 8
-  names.
-* `keyPath_clean`: no name of a path holds `/` or a line feed.
+* `escNul_no_zero`: escaped keys never contain `0x00`.
+* `escNul_append`: `escNul` is a monoid homomorphism (`escNul (a ++ b) = escNul a ++ escNul b`).
+* `escNul_injective`: distinct byte sequences have distinct escaped forms.
+* `escNul_prefix_iff`: prefix matching on normalized keys is **exact** on
+  escaped keys (`a <+: b ↔ escNul a <+: escNul b`), enabling native L1 Prolly
+  prefix range scans (`Multimap.prefixScan`) for `restore-keys`!
+* `actionsKey_within_budget`: for every valid `version` (64 B) and `key`
+  (≤ 512 B), `(version ++ "/" ++ escNul (normalizeKey key)).length ≤ 1601 ≤
+  Wal.Budget.standard.maxKeyBytes` (2048 B).
 -/
 
 namespace Terrane.Cache.Actions
 
-/-! ## Escaping -/
+/-! ## NUL-only escaping (`0x00 -> "%00"`, `'%' -> "%25"`) -/
 
-/-- The escaped form of one byte. -/
-def escByte (b : UInt8) : Bytes :=
-  if b = 0x2F then [0x25, 0x32, 0x66]
+/-- Escapes a single byte for `0x00`-delimited multimap keys:
+`0x00 -> "%00"`, `0x25 ('%') -> "%25"`, every other byte unchanged. -/
+def escNulByte (b : UInt8) : Bytes :=
+  if b = 0x00 then [0x25, 0x30, 0x30]
   else if b = 0x25 then [0x25, 0x32, 0x35]
-  else if b = 0x00 then [0x25, 0x30, 0x30]
-  else if b = 0x2E then [0x25, 0x32, 0x65]
-  else if b = 0x0A then [0x25, 0x30, 0x61]
-  else if b = 0x0D then [0x25, 0x30, 0x64]
   else [b]
 
-/-- The escaped form of a key. -/
-def escape (key : Bytes) : Bytes :=
-  key.flatMap escByte
+/-- Escapes `0x00` and `%` across a byte sequence. -/
+def escNul (bs : Bytes) : Bytes :=
+  bs.flatMap escNulByte
 
-/-- The byte two hexadecimal digits after `%` stand for. Only the six
-escapes `escByte` writes are accepted. -/
-def escaped (high low : UInt8) : Option UInt8 :=
-  if high = 0x32 ∧ low = 0x66 then some 0x2F
-  else if high = 0x32 ∧ low = 0x35 then some 0x25
-  else if high = 0x30 ∧ low = 0x30 then some 0x00
-  else if high = 0x32 ∧ low = 0x65 then some 0x2E
-  else if high = 0x30 ∧ low = 0x61 then some 0x0A
-  else if high = 0x30 ∧ low = 0x64 then some 0x0D
-  else none
-
-/-- Where the reader of escaped text stands. -/
-inductive Reading where
-  /-- Between bytes. -/
+/-- Decoder state for `unescNul`. -/
+inductive UnescState where
   | plain
-  /-- After `%`. -/
-  | percent
-  /-- After `%` and the first digit. -/
-  | digit (high : UInt8)
+  | pct
+  | pct0
+  | pct2
 
-/-- Reads escaped text from a state. A byte that should have been escaped,
-an unknown escape, and text that ends inside an escape are refused. -/
-def unescapeFrom : Reading → Bytes → Option Bytes
+/-- Structurally recursive decoder for `escNul`. -/
+def unescNulFrom : UnescState → Bytes → Option Bytes
   | .plain, [] => some []
-  | .percent, [] => none
-  | .digit _, [] => none
   | .plain, b :: rest =>
-    if b = 0x25 then unescapeFrom .percent rest
-    else if b = 0x2F ∨ b = 0x00 ∨ b = 0x2E ∨ b = 0x0A ∨ b = 0x0D then none
-    else (unescapeFrom .plain rest).map (b :: ·)
-  | .percent, high :: rest => unescapeFrom (.digit high) rest
-  | .digit high, low :: rest =>
-    (escaped high low).bind fun b => (unescapeFrom .plain rest).map (b :: ·)
+    if b = 0x00 then none
+    else if b = 0x25 then unescNulFrom .pct rest
+    else (unescNulFrom .plain rest).map (b :: ·)
+  | .pct, 0x30 :: rest => unescNulFrom .pct0 rest
+  | .pct, 0x32 :: rest => unescNulFrom .pct2 rest
+  | .pct, _ => none
+  | .pct0, 0x30 :: rest => (unescNulFrom .plain rest).map (0x00 :: ·)
+  | .pct0, _ => none
+  | .pct2, 0x35 :: rest => (unescNulFrom .plain rest).map (0x25 :: ·)
+  | .pct2, _ => none
 
-/-- The key an escaped text stands for. -/
-def unescape (text : Bytes) : Option Bytes :=
-  unescapeFrom .plain text
+/-- Decodes `escNul`-escaped bytes, failing closed (`none`) on any raw `0x00`,
+truncated escape, or unknown `%XX` sequence. -/
+def unescNul (bs : Bytes) : Option Bytes :=
+  unescNulFrom .plain bs
 
-/-- One escaped byte is read back. -/
-theorem unescapeFrom_escByte (b : UInt8) (rest : Bytes) :
-    unescapeFrom .plain (escByte b ++ rest) = (unescapeFrom .plain rest).map (b :: ·) := by
-  unfold escByte
-  split
-  · next h => subst h; rfl
-  · split
-    · next h => subst h; rfl
-    · split
-      · next h => subst h; rfl
-      · split
-        · next h => subst h; rfl
-        · split
-          · next h => subst h; rfl
-          · split
-            · next h => subst h; rfl
-            · next slash percent nul dot feed cr =>
-              simp [unescapeFrom, slash, percent, nul, dot, feed, cr]
+/-- `escNul` never produces a NUL (`0x00`) byte. -/
+theorem escNul_no_zero (bs : Bytes) : (0 : UInt8) ∉ escNul bs := by
+  intro hMem
+  obtain ⟨b, _, hIn⟩ := List.mem_flatMap.mp hMem
+  unfold escNulByte at hIn
+  split at hIn
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hIn
+    rcases hIn with h | h | h <;> cases h
+  · split at hIn
+    · simp only [List.mem_cons, List.not_mem_nil, or_false] at hIn
+      rcases hIn with h | h | h <;> cases h
+    · rename_i hNe0 _
+      simp only [List.mem_singleton] at hIn
+      exact hNe0 hIn.symm
 
-/-- A key is read back from its escaped form. -/
-theorem unescape_escape (key : Bytes) : unescape (escape key) = some key := by
-  unfold unescape escape
-  induction key with
+/-- `escNul` distributes over list concatenation. -/
+theorem escNul_append (a b : Bytes) : escNul (a ++ b) = escNul a ++ escNul b := by
+  simp [escNul, List.flatMap_append]
+
+private theorem unescNul_escNulByte (b : UInt8) (rest : Bytes) :
+    unescNul (escNulByte b ++ rest) = (unescNul rest).map (b :: ·) := by
+  unfold escNulByte unescNul
+  by_cases h0 : b = 0x00
+  · subst h0; rfl
+  · by_cases h25 : b = 0x25
+    · subst h25; rfl
+    · simp [unescNulFrom, h0, h25]
+
+/-- `unescNul` is a left inverse of `escNul`. -/
+theorem unescNul_escNul (bs : Bytes) : unescNul (escNul bs) = some bs := by
+  induction bs with
   | nil => rfl
-  | cons b rest ih => simp [List.flatMap_cons, unescapeFrom_escByte, ih]
-
-/-- Escaping is injective. -/
-theorem escape_injective {first second : Bytes} (same : escape first = escape second) :
-    first = second := by
-  have read := unescape_escape first
-  rw [same, unescape_escape] at read
-  exact (Option.some.inj read).symm
-
-/-- Escaped text holds none of the bytes a name must avoid, and no `.`,
-line feed, or carriage return. -/
-theorem escape_clean (key : Bytes) :
-    ∀ c ∈ escape key, c ≠ 0x2F ∧ c ≠ 0x00 ∧ c ≠ 0x2E ∧ c ≠ 0x0A ∧ c ≠ 0x0D := by
-  intro c mem
-  obtain ⟨b, _, inByte⟩ := List.mem_flatMap.mp mem
-  unfold escByte at inByte
-  repeat' split at inByte
-  all_goals first
-    | (simp only [List.mem_cons, List.not_mem_nil, or_false] at inByte
-       rcases inByte with rfl | rfl | rfl <;> decide)
-    | (simp only [List.mem_cons, List.not_mem_nil, or_false] at inByte
-       subst inByte
-       exact ⟨by assumption, by assumption, by assumption, by assumption, by assumption⟩)
-
-/-- An escaped byte is one to three bytes. -/
-theorem escByte_length (b : UInt8) : 1 ≤ (escByte b).length ∧ (escByte b).length ≤ 3 := by
-  unfold escByte
-  repeat' split
-  all_goals simp
-
-/-- Escaped text is at most three times as long as the key. -/
-theorem escape_length (key : Bytes) : (escape key).length ≤ 3 * key.length := by
-  unfold escape
-  induction key with
-  | nil => exact Nat.le_refl _
   | cons b rest ih =>
-    have one := (escByte_length b).2
-    simp only [List.flatMap_cons, List.length_append, List.length_cons]
+    unfold escNul at ih ⊢
+    rw [List.flatMap_cons, unescNul_escNulByte, ih]
+    rfl
+
+/-- `escNul` is injective. -/
+theorem escNul_injective {a b : Bytes} (same : escNul a = escNul b) : a = b := by
+  have h := unescNul_escNul a
+  rw [same, unescNul_escNul] at h
+  exact (Option.some.inj h).symm
+
+/-- `escNul` preserves and reflects prefixes (`a <+: b ↔ escNul a <+: escNul b`),
+so L1 Prolly prefix range scans over `escNul`-encoded keys match raw prefixes
+with zero false positives and zero false negatives! -/
+theorem escNul_prefix_iff (a b : Bytes) : a <+: b ↔ escNul a <+: escNul b := by
+  constructor
+  · rintro ⟨tail, rfl⟩
+    exact ⟨escNul tail, (escNul_append a tail).symm⟩
+  · intro hPre
+    induction a generalizing b with
+    | nil => exact List.nil_prefix
+    | cons x xs ih =>
+      cases b with
+      | nil =>
+        obtain ⟨t, ht⟩ := hPre
+        unfold escNul at ht
+        simp only [List.flatMap_cons, List.flatMap_nil] at ht
+        have hLen := congrArg List.length ht
+        have hPos : 0 < (escNulByte x).length := by
+          unfold escNulByte
+          split
+          · decide
+          · split <;> simp
+        simp only [List.length_append, List.length_nil] at hLen
+        omega
+      | cons y ys =>
+        obtain ⟨t, ht⟩ := hPre
+        simp only [escNul, List.flatMap_cons, List.append_assoc] at ht
+        have hHead : x = y := by
+          unfold escNulByte at ht
+          by_cases hx0 : x = 0x00
+          · subst hx0
+            simp only [↓reduceIte, List.cons_append, List.nil_append] at ht
+            by_cases hy0 : y = 0x00
+            · exact hy0.symm
+            · by_cases hy25 : y = 0x25
+              · subst hy25; simp [hy0] at ht
+              · simp only [hy0, hy25, ↓reduceIte, List.cons_append, List.nil_append, List.cons.injEq] at ht
+                exact absurd ht.1.symm hy25
+          · by_cases hx25 : x = 0x25
+            · subst hx25
+              simp only [hx0, ↓reduceIte, List.cons_append, List.nil_append] at ht
+              by_cases hy0 : y = 0x00
+              · subst hy0; simp at ht
+              · by_cases hy25 : y = 0x25
+                · exact hy25.symm
+                · simp only [hy0, hy25, ↓reduceIte, List.cons_append, List.nil_append, List.cons.injEq] at ht
+                  exact absurd ht.1.symm hy25
+            · simp only [hx0, hx25, ↓reduceIte, List.cons_append, List.nil_append] at ht
+              by_cases hy0 : y = 0x00
+              · subst hy0; simp only [↓reduceIte, List.cons_append, List.nil_append, List.cons.injEq] at ht
+                exact absurd ht.1 hx25
+              · by_cases hy25 : y = 0x25
+                · subst hy25; simp only [hy0, ↓reduceIte, List.cons_append, List.nil_append, List.cons.injEq] at ht
+                  exact absurd ht.1 hx25
+                · simp only [hy0, hy25, ↓reduceIte, List.cons_append, List.nil_append, List.cons.injEq] at ht
+                  exact ht.1
+        subst hHead
+        have hTailEq : escNul xs ++ t = escNul ys := by
+          simpa [escNul, List.append_assoc] using List.append_cancel_left ht
+        obtain ⟨rest, hRest⟩ := ih ys ⟨t, hTailEq⟩
+        exact ⟨rest, by simp [hRest]⟩
+
+/-- `escNul` expands each byte by at most 3x. -/
+theorem escNul_length (bs : Bytes) : (escNul bs).length ≤ 3 * bs.length := by
+  induction bs with
+  | nil => exact Nat.le_refl 0
+  | cons b rest ih =>
+    have hOne : (escNulByte b).length ≤ 3 := by
+      unfold escNulByte
+      split
+      · decide
+      · split <;> simp
+    simp only [escNul, List.flatMap_cons, List.length_append, List.length_cons] at ih ⊢
     omega
 
-/-- A non-empty key has non-empty escaped text. -/
-theorem escape_ne_nil {key : Bytes} (nonempty : key ≠ []) : escape key ≠ [] := by
-  cases key with
-  | nil => exact absurd rfl nonempty
-  | cons b rest =>
-    have one := (escByte_length b).1
-    intro empty
-    have length := congrArg List.length empty
-    simp only [escape, List.flatMap_cons, List.length_append, List.length_nil] at length
-    omega
-
-/-! ## Splitting into names -/
-
-/-- The number of escaped bytes in every name but the last. -/
-def pieceSize : Nat := 200
-
-/-- The names of an escaped text: pieces of `pieceSize` bytes, the last one
-with `.` appended. -/
-def keyNames (text : Bytes) : Path :=
-  if text.length ≤ pieceSize then [text ++ [0x2E]]
-  else text.take pieceSize :: keyNames (text.drop pieceSize)
-termination_by text.length
-decreasing_by
-  simp only [List.length_drop, pieceSize] at *
-  omega
-
-/-- The escaped text a list of names stands for: the names joined, with the
-last name's final `.` removed. Refuses an empty list and a last name that
-does not end in `.`. -/
-def readNames : Path → Option Bytes
-  | [] => none
-  | name :: rest =>
-    match rest with
-    | [] => if name.getLast? = some 0x2E then some name.dropLast else none
-    | _ :: _ => (readNames rest).map (name ++ ·)
-
-/-- An escaped text is read back from its names. -/
-theorem readNames_keyNames (text : Bytes) : readNames (keyNames text) = some text := by
-  fun_induction keyNames text with
-  | case1 text small => simp [readNames]
-  | case2 text large ih =>
-    cases names : keyNames (List.drop pieceSize text) with
-    | nil => simp [names, readNames] at ih
-    | cons first others =>
-      rw [names] at ih
-      show (readNames (first :: others)).map (List.take pieceSize text ++ ·) = some text
-      rw [ih]
-      simp
-
-/-- A text's names are never an empty list. -/
-theorem keyNames_ne_nil (text : Bytes) : keyNames text ≠ [] := by
-  intro empty
-  have read := readNames_keyNames text
-  rw [empty] at read
-  cases read
-
-/-- A text of `n` bytes has at most `n / 200 + 1` names. -/
-theorem keyNames_length (text : Bytes) : (keyNames text).length ≤ text.length / pieceSize + 1 := by
-  fun_induction keyNames text with
-  | case1 text small => simp
-  | case2 text large ih =>
-    simp only [List.length_cons, List.length_drop, pieceSize] at *
-    omega
-
-/-- Every name of a non-empty text without `/`, NUL, or `.` is a valid entry
-name. -/
-theorem keyNames_valid {text : Bytes} (nonempty : text ≠ [])
-    (clean : ∀ c ∈ text, c ≠ 0x2F ∧ c ≠ 0x00 ∧ c ≠ 0x2E) :
-    ∀ name ∈ keyNames text, validName name = true := by
-  fun_induction keyNames text with
-  | case1 text small =>
-    intro name mem
-    simp only [List.mem_singleton] at mem
-    subst mem
-    simp only [pieceSize] at small
-    refine validName_of (by simp) (by simp only [List.length_append, List.length_singleton]; omega)
-      (fun c inName => ?_) ?_
-    · rcases List.mem_append.mp inName with inText | last
-      · exact ⟨(clean c inText).1, (clean c inText).2.1⟩
-      · simp only [List.mem_singleton] at last
-        subst last
-        decide
-    · cases text with
-      | nil => exact absurd rfl nonempty
-      | cons first rest =>
-        simp only [List.cons_append, List.head?_cons, ne_eq, Option.some.injEq]
-        exact (clean first List.mem_cons_self).2.2
-  | case2 text large ih =>
-    intro name mem
-    simp only [pieceSize] at large
-    rcases List.mem_cons.mp mem with first | later
-    · subst first
-      refine validName_of (by simp only [List.length_take, pieceSize]; omega)
-        (by simp only [List.length_take, pieceSize]; omega) (fun c inName => ?_) ?_
-      · have inText := List.mem_of_mem_take inName
-        exact ⟨(clean c inText).1, (clean c inText).2.1⟩
-      · cases text with
-        | nil => exact absurd rfl nonempty
-        | cons first rest =>
-          simp only [pieceSize, List.take_succ_cons, List.head?_cons, ne_eq, Option.some.injEq]
-          exact (clean first List.mem_cons_self).2.2
-    · refine ih (fun empty => ?_) (fun c inRest => clean c (List.mem_of_mem_drop inRest)) name later
-      have length := congrArg List.length empty
-      simp only [List.length_drop, List.length_nil, pieceSize] at length
-      omega
-
-/-- The names of two texts without `.`: if one list is a prefix of the other,
-the texts are equal. Only a last name ends in `.`, so a path never continues
-past another path's end. -/
-theorem keyNames_prefix {first second : Bytes} (cleanFirst : 0x2E ∉ first)
-    (cleanSecond : 0x2E ∉ second) (starts : keyNames first <+: keyNames second) :
-    first = second := by
-  fun_induction keyNames first generalizing second with
-  | case1 first small =>
-    rw [keyNames.eq_1 second] at starts
-    split at starts
-    · have heads := (List.cons_prefix_cons.mp starts).1
-      exact List.append_cancel_right heads
-    · have heads := (List.cons_prefix_cons.mp starts).1
-      have inTake : (0x2E : UInt8) ∈ List.take pieceSize second := by
-        rw [← heads]
-        simp
-      exact absurd (List.mem_of_mem_take inTake) cleanSecond
-  | case2 first large ih =>
-    rw [keyNames.eq_1 second] at starts
-    split at starts
-    · have heads := (List.cons_prefix_cons.mp starts).1
-      have inTake : (0x2E : UInt8) ∈ List.take pieceSize first := by
-        rw [heads]
-        simp
-      exact absurd (List.mem_of_mem_take inTake) cleanFirst
-    · obtain ⟨heads, tails⟩ := List.cons_prefix_cons.mp starts
-      have rest := ih (fun mem => cleanFirst (List.mem_of_mem_drop mem))
-        (fun mem => cleanSecond (List.mem_of_mem_drop mem)) tails
-      rw [← List.take_append_drop pieceSize first, ← List.take_append_drop pieceSize second, heads,
-        rest]
-
-/-! ## Keys -/
+/-! ## Normalization and key validity -/
 
 /-- Lowercases an ASCII uppercase byte (`A`-`Z` → `a`-`z`), leaving every
 other byte unchanged. -/
@@ -367,97 +258,99 @@ theorem validKey_normalizeKey (key : Bytes) : validKey (normalizeKey key) = vali
       exact ⟨0x2C, mem, by decide⟩
   simp [validKey, normalizeKey_length, noComma]
 
-/-- The path of a key's archive below its version directory. -/
-def keyPath (key : Bytes) : Path :=
-  keyNames (escape key)
+/-! ## Flat multimap keys (`<version>/<escNul(normalizeKey key)>`) -/
 
-/-- The key a path below a version directory stands for. -/
-def decodeKey (path : Path) : Option Bytes :=
-  (readNames path).bind unescape
+/-- Encodes `(version, key)` as a flat `ns = "actions"` multimap key:
+`version ++ "/" ++ escNul (normalizeKey key)`. -/
+def actionsKey (version key : Bytes) : Bytes :=
+  version ++ [0x2F] ++ escNul (normalizeKey key)
 
-/-- The most names a valid key's path has. -/
-def maxNames : Nat := 8
+/-- Prefix for native `Multimap.prefixScan` matching restore-key `stem` under
+`version`: `version ++ "/" ++ escNul (normalizeKey stem)`. -/
+def actionsRestorePrefix (version stem : Bytes) : Bytes :=
+  version ++ [0x2F] ++ escNul (normalizeKey stem)
 
-/-- A key is recovered from its path. -/
-theorem decodeKey_keyPath (key : Bytes) : decodeKey (keyPath key) = some key := by
-  simp [decodeKey, keyPath, readNames_keyNames, unescape_escape]
+/-- Decodes an `ns = "actions"` multimap key back into `(version, normKey)`,
+failing closed (`none`) on invalid version, missing `/`, or corrupt escape. -/
+def decodeActionsKey (raw : Bytes) : Option (Bytes × Bytes) :=
+  if raw.length ≥ 65 && raw[64]? == some 0x2F then
+    let version := raw.take 64
+    let rest := raw.drop 65
+    if validHash version then
+      (unescNul rest).bind fun key =>
+        if validKey key && decide (normalizeKey key = key) then some (version, key) else none
+    else none
+  else none
 
-/-- If one key's path is a prefix of another's, the keys are equal. -/
-theorem keyPath_prefix {first second : Bytes} (starts : keyPath first <+: keyPath second) :
-    first = second :=
-  escape_injective (keyNames_prefix (fun mem => (escape_clean first _ mem).2.2.1 rfl)
-    (fun mem => (escape_clean second _ mem).2.2.1 rfl) starts)
+/-- Every valid `(version, key)` round-trips through `actionsKey` / `decodeActionsKey`
+to `(version, normalizeKey key)`. -/
+theorem decodeActionsKey_actionsKey {version key : Bytes}
+    (hv : validHash version = true) (hk : validKey key = true) :
+    decodeActionsKey (actionsKey version key) = some (version, normalizeKey key) := by
+  have hVLen : version.length = 64 := by
+    unfold validHash at hv
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hv
+    exact hv.1
+  have hKeyEq : actionsKey version key = version ++ 0x2F :: escNul (normalizeKey key) := by
+    simp [actionsKey, List.append_assoc]
+  have hGe : (version ++ 0x2F :: escNul (normalizeKey key)).length ≥ 65 := by
+    simp only [List.length_append, List.length_cons, hVLen]; omega
+  have hAt64 : (version ++ 0x2F :: escNul (normalizeKey key))[64]? = some 0x2F := by
+    rw [List.getElem?_append_right (by omega)]
+    simp [hVLen]
+  have hTake : (version ++ 0x2F :: escNul (normalizeKey key)).take 64 = version := by
+    rw [← hVLen, List.take_left]
+  have hDrop : (version ++ 0x2F :: escNul (normalizeKey key)).drop 65 = escNul (normalizeKey key) := by
+    have h1 : version ++ 0x2F :: escNul (normalizeKey key) =
+        (version ++ [0x2F]) ++ escNul (normalizeKey key) := by simp [List.append_assoc]
+    rw [h1]
+    have hLen65 : (version ++ [0x2F]).length = 65 := by simp [hVLen]
+    rw [← hLen65, List.drop_left]
+  rw [hKeyEq, decodeActionsKey]
+  simp only [hGe, decide_true, hAt64, beq_self_eq_true, Bool.and_self, ↓reduceIte,
+    hTake, hDrop, hv, unescNul_escNul, Option.bind_some, validKey_normalizeKey, hk,
+    normalizeKey_idempotent]
 
-/-- Different keys have different paths. -/
-theorem keyPath_injective {first second : Bytes} (same : keyPath first = keyPath second) :
-    first = second :=
-  keyPath_prefix (same ▸ List.prefix_refl _)
+/-- Distinct valid `(version, normalizeKey key)` pairs have distinct `actionsKey`s. -/
+theorem actionsKey_injective {v₁ k₁ v₂ k₂ : Bytes}
+    (hv₁ : validHash v₁ = true) (hk₁ : validKey k₁ = true)
+    (hv₂ : validHash v₂ = true) (hk₂ : validKey k₂ = true)
+    (same : actionsKey v₁ k₁ = actionsKey v₂ k₂) :
+    v₁ = v₂ ∧ normalizeKey k₁ = normalizeKey k₂ := by
+  have h := decodeActionsKey_actionsKey hv₁ hk₁
+  rw [same, decodeActionsKey_actionsKey hv₂ hk₂] at h
+  exact Prod.mk.inj (Option.some.inj h.symm)
 
-/-- A key's path is never empty. -/
-theorem keyPath_ne_nil (key : Bytes) : keyPath key ≠ [] :=
-  keyNames_ne_nil _
+/-- Every valid `actionsKey` contains no NUL (`0x00`) byte. -/
+theorem actionsKey_no_zero {version key : Bytes} (hv : validHash version = true) :
+    (0x00 : UInt8) ∉ actionsKey version key := by
+  intro hMem
+  simp only [actionsKey, List.mem_append, List.mem_singleton] at hMem
+  rcases hMem with (hInV | hSlash) | hInK
+  · unfold validHash at hv
+    simp only [Bool.and_eq_true, List.all_eq_true] at hv
+    exact (isHex_clean (hv.2 0x00 hInV)).2.1 rfl
+  · cases hSlash
+  · exact escNul_no_zero (normalizeKey key) hInK
 
-/-- Every name of a valid key's path is a valid entry name. -/
-theorem keyPath_valid {key : Bytes} (valid : validKey key = true) :
-    ∀ name ∈ keyPath key, validName name = true := by
-  simp only [validKey, Bool.and_eq_true, decide_eq_true_eq] at valid
-  have nonempty : key ≠ [] := fun empty => by simp [empty] at valid
-  exact keyNames_valid (escape_ne_nil nonempty) fun c mem =>
-    ⟨(escape_clean key c mem).1, (escape_clean key c mem).2.1, (escape_clean key c mem).2.2.1⟩
-
-/-- A valid key's path has at most `maxNames` names. -/
-theorem keyPath_length {key : Bytes} (valid : validKey key = true) :
-    (keyPath key).length ≤ maxNames := by
-  simp only [validKey, Bool.and_eq_true, decide_eq_true_eq] at valid
-  have escaped := escape_length key
-  have names := keyNames_length (escape key)
-  simp only [keyPath, maxNames, pieceSize] at *
+/-- **Actions Key Budget Guarantee (`actionsKey_within_budget`):**
+For every valid `version` (64 B) and valid `key` (≤ 512 B),
+`(version ++ [0x2F] ++ escNul (normalizeKey key)).length ≤ Wal.Budget.standard.maxKeyBytes`
+(`64 + 1 + 3 * 512 = 1601 ≤ 2048`). -/
+theorem actionsKey_within_budget {version k : Bytes}
+    (hv : validHash version = true) (hk : validKey k = true) :
+    (version ++ [0x2F] ++ escNul (normalizeKey k)).length ≤ Wal.Budget.standard.maxKeyBytes := by
+  have hVLen : version.length = 64 := by
+    unfold validHash at hv
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hv
+    exact hv.1
+  have hKLen : k.length ≤ 512 := by
+    unfold validKey at hk
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hk
+    exact hk.1.2
+  have hEsc := escNul_length (normalizeKey k)
+  rw [normalizeKey_length] at hEsc
+  simp only [List.length_append, List.length_singleton, hVLen, Wal.Budget.standard]
   omega
-
-/-- Every name of a key's path is non-empty and holds no `/`, line feed, NUL,
-or carriage return, so the path can be written cleanly on one line of a side file. -/
-theorem keyPath_clean (key : Bytes) :
-    ∀ name ∈ keyPath key, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name ∧ 0x00 ∉ name ∧ 0x0D ∉ name := by
-  have general : ∀ text : Bytes, (∀ c ∈ text, c ≠ 0x2F ∧ c ≠ 0x0A ∧ c ≠ 0x00 ∧ c ≠ 0x0D) →
-      ∀ name ∈ keyNames text, name ≠ [] ∧ 0x2F ∉ name ∧ 0x0A ∉ name ∧ 0x00 ∉ name ∧ 0x0D ∉ name := by
-    intro text
-    fun_induction keyNames text with
-    | case1 text small =>
-      intro clean name mem
-      simp only [List.mem_singleton] at mem
-      subst mem
-      refine ⟨by simp, ?_, ?_, ?_, ?_⟩
-      · intro inName
-        rcases List.mem_append.mp inName with inText | last
-        · exact (clean _ inText).1 rfl
-        · simp at last
-      · intro inName
-        rcases List.mem_append.mp inName with inText | last
-        · exact (clean _ inText).2.1 rfl
-        · simp at last
-      · intro inName
-        rcases List.mem_append.mp inName with inText | last
-        · exact (clean _ inText).2.2.1 rfl
-        · simp at last
-      · intro inName
-        rcases List.mem_append.mp inName with inText | last
-        · exact (clean _ inText).2.2.2 rfl
-        · simp at last
-    | case2 text large ih =>
-      intro clean name mem
-      rcases List.mem_cons.mp mem with first | later
-      · subst first
-        refine ⟨?_, fun inName => (clean _ (List.mem_of_mem_take inName)).1 rfl,
-          fun inName => (clean _ (List.mem_of_mem_take inName)).2.1 rfl,
-          fun inName => (clean _ (List.mem_of_mem_take inName)).2.2.1 rfl,
-          fun inName => (clean _ (List.mem_of_mem_take inName)).2.2.2 rfl⟩
-        intro empty
-        have len := congrArg List.length empty
-        simp only [List.length_take, List.length_nil, pieceSize] at len large
-        omega
-      · exact ih (fun c inRest => clean c (List.mem_of_mem_drop inRest)) name later
-  exact general (escape key) fun c mem =>
-    ⟨(escape_clean key c mem).1, (escape_clean key c mem).2.2.2.1,
-      (escape_clean key c mem).2.1, (escape_clean key c mem).2.2.2.2⟩
 
 end Terrane.Cache.Actions

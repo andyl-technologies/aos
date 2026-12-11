@@ -8,15 +8,9 @@ import Terrane.Cache.Actions.Key
 import Terrane.Cache.Actions
 import Terrane.Cache.Actions.Order
 import Terrane.Cache.Layout
-import Terrane.Cache.Oci.Invariant
 import Terrane.Cache.Oci
 import Terrane.Cache.Oci.Names
-import Terrane.Cache.Oci.Simulates
 import Terrane.Cache.Reapi
-import Terrane.Cache.Retention.Actions
-import Terrane.Cache.Retention
-import Terrane.Cache.Retention.Oci
-import Terrane.Cache.Retention.Side
 import Terrane.Cache.Store
 import Terrane.Cbor
 import Terrane.Checkout
@@ -218,13 +212,18 @@ reproduce, the user it runs as, and what it must never hold.
   processes saw; no path escapes a view's subdirectory; the FUSE mount and
   the image mount present the same tree (`Overlay.commit_eq_merged`,
   `Surface.resolve_confined`, `Realize.same_view`).
-- **Protocol surfaces.** Nix (`Nix.Catalog`, `Nix.Serve`) and REAPI (`Cache.Reapi`)
-  run directly over the unified WAL + L1 multimap and compaction-driven retention;
-  a Nix client's verification of a served archive passes and existing signatures
-  stay valid; an action result is served only with all its transitive outputs; a
-  present OCI manifest's blobs are present (`Nix.Serve.upload_either_order`,
-  `Narinfo.fingerprint_rewrite`, `Cache.Reapi.getActionResult_transitive_complete`,
-  `Cache.Oci.blobs_present`).
+- **Protocol surfaces.** All four protocol surfaces — Nix (`Nix.Catalog`,
+  `Nix.Serve`), REAPI (`Cache.Reapi`), OCI (`Cache.Oci`), and GitHub Actions
+  (`Cache.Actions`) — run directly over the unified WAL + L1 multimap,
+  `Multimap.prefixScan`, provenance selectors, and compaction-driven retention
+  (`Multimap.Retention`); a Nix client's verification of a served archive
+  passes and existing signatures stay valid; an action result is served only
+  with all its transitive outputs; a present OCI manifest's blobs and index
+  children are present; and PR jobs cannot poison baseline Actions caches
+  (`Nix.Serve.upload_either_order`, `Narinfo.fingerprint_rewrite`,
+  `Cache.Reapi.getActionResult_transitive_complete`, `Cache.Oci.blobs_present`,
+  `Cache.Oci.ociRetention_preserves_closures`,
+  `Cache.Actions.job_cannot_poison_baseline`).
 - **Writer-scoped WAL & Multimap Catalog.** Prefix-routed `ScopedStore`
   confines writers to `<domain>/wal/<writer_id>/` and probes under the
   caller's writable prefix; hash-chained WAL scanning deterministically detects
@@ -368,12 +367,18 @@ def allDomainTags : List Bytes :=
   , Provenance.timestampDomain
   , Nix.Catalog.narContentDomain
   , Nix.Catalog.nixBindingMetaDomain
+  , Nix.Serve.nixTombstoneDomain
   , Cache.Reapi.casBlobContentDomain
   , Cache.Reapi.actionResultContentDomain
+  , Cache.Oci.ociBlobDomain
+  , Cache.Oci.ociManifestDomain
+  , Cache.Oci.ociTagDomain
+  , Cache.Oci.ociReferrerDomain
+  , Cache.Actions.actionsArchiveDomain
   , Domains.CatalogPromote.closureDigestDomain
   ]
 
-/-- **Global Domain-Tag Disjointness:** All 30 `"terrane-*-v1"` domain separation
+/-- **Global Domain-Tag Disjointness:** All 36 `"terrane-*-v1"` domain separation
 tags across the entire library are pairwise distinct (closing the
 `"terrane-manifest-v1"` collision between `Ident.Kind.manifest` and
 `Multimap.manifestDomain` and guaranteeing no two object/signature domains ever

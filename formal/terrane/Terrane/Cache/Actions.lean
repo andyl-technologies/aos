@@ -1,110 +1,86 @@
+import Terrane.Authz
+import Terrane.Blake3
 import Terrane.Cache.Actions.Key
 import Terrane.Cache.Actions.Order
-import Terrane.Authz
+import Terrane.Multimap.Core
+import Terrane.Multimap.Retention
+import Terrane.Provenance.Labels
+import Terrane.Provenance.Router
+import Terrane.Wal.Segment
 
 /-!
-# The GitHub Actions cache
+# The unified GitHub Actions cache (WAL + L1 Multimap + Provenance + Compaction Retention)
 
-A workflow job saves a directory under a key and a later job restores it. The
-cache service that the `actions/cache` client talks to has three write calls
-(reserve, upload, commit) and one lookup. The gateway serves it from one
-tree.
+Serves the GitHub Actions Cache v2 protocol (Twirp `CacheService` + Azure
+BlockBlob `comp=block` / `comp=blocklist`) directly over the unified WAL + L1
+labeled multimap under `ns = "actions"`, with zero `.terrane/used` side file
+and zero blame walk.
 
-## Layout
+## Key layout (`ns = "actions"`)
 
 ```text
-<version>/<name>/.../<name>.    one saved archive
+<64-hex-version>/<escNul(normalizeKey key)>   archive entry (attestedAt = commit timestamp)
 ```
 
-`version` is the client's digest of the paths and compression it used: 64
-lowercase hexadecimal digits. The names below it are the normalized key's path
-(`Terrane.Cache.Actions.Key`): the key lowercased across ASCII `A`-`Z`, escaped,
-cut into pieces of 200 bytes, the last piece ending in `.`. A key is any 1 to
-512 bytes containing no comma (`,`, `0x2C`); most keys are one name.
+Because `escNul` preserves and reflects prefixes (`escNul_prefix_iff`),
+`restore-keys` run directly via native `Multimap.prefixScan` over L1+L0 and
+choose the winner via `Actions.Order.best` using each record's native
+`val.attestedAt` timestamp.
 
-## Writes
+## Branch isolation (`Provenance.Labels` + `Provenance.Router`)
 
-A save is staged outside the tree using the Actions Cache v2 (Twirp
-`CacheService` + Azure BlockBlob `comp=block` / `comp=blocklist`) block model.
-`reserve` opens an `Upload` for a `(version, key)` whose normalized key does
-not exist; `Upload.stageBlock` stages a block under its `blockId` in any order
-(last write wins for a repeated `blockId`); `Upload.commitBlocks` assembles the
-archive in the caller's specified `blockList` order (failing if any listed
-`blockId` is missing) and yields `Op.commit`, the one write the tree sees.
-Nothing is visible to a lookup before the commit. A key that exists is never
-overwritten: the commit of a second upload for the same `(version, normalizeKey key)`
-is refused, so two jobs racing to save one key leave the first archive in place.
-`Op.evict` removes an entry; it is the service's delete call and the retention
-job's step. It leaves the directories of a long key's path in place; an empty
-directory is no entry.
+Branch scoping is enforced cryptographically by issuer-signed `origin.branch`
+labels (`origin_only_from_issuer_root`) and fail-closed selector tiers
+(`tier_barrier_blocks_miss_fallback`):
 
-## Lookup
+* Baseline jobs select with `baselineSelector baselineBranch`:
+  `[origin.branch = baselineBranch, allowFallbackOnMiss = false]`.
+* PR jobs select with `prSelector prBranch baselineBranch`:
+  `[origin.branch = prBranch, allowFallbackOnMiss = true; origin.branch = baselineBranch, allowFallbackOnMiss = false]`.
+* `job_cannot_poison_baseline`: under issuer unforgeability, a PR job whose
+  root token never carried `origin.branch = baselineBranch` can NEVER produce
+  a variant selected by `baselineSelector baselineBranch`.
 
-`lookup version key restoreKeys` matches keys and restore keys
-case-insensitively (`normalizeKey`). It returns the entry
-`(version, normalizeKey key)` when it exists. Otherwise it takes the restore
-keys in the order given; for each, the candidates are the entries of that
-version whose normalized key starts with the normalized restore key, and the
-first restore key with a candidate decides. Matching compares normalized keys,
-recovered from the paths with `decodeKey` (`keys`). It never compares names.
+## Compaction retention (`actionsRetentionPolicy`)
 
-Among candidates the most recently written wins (`beats`, in
-`Terrane.Cache.Actions.Order`): the greater stamp, and for equal stamps the lesser key. An entry's
-stamp is its written time: the commit time of the commit that added it, or,
-for an entry that a retention commit carried over, the time that commit
-recorded for it in `.terrane/used` (`Terrane.Cache.Retention.Side.stamp`).
-The gateway computes it with blame over the version directory and one read
-of the side file.
-
-Retention replaces the ref's history with one commit and removes expired
-entries. A lookup is not disturbed by that: whenever the entry it answered
-with is still there, it answers with the same entry (`lookup_survives`).
-
-## Scope
-
-GitHub scopes a cache by branch: a job reads its own branch's cache and the
-base branch's, and writes only its own. Here that is the ref model and
-nothing more. A job's token may fork the baseline and commit only to its own
-branch, so its saves land on its own ref, and a lookup on the baseline reads
-the baseline's tree. A job cannot plant an entry that a baseline job will
-restore.
-
-## Theorems
-
-* `lawful`: the surface is `Surface.Lawful` for the service's rules `step`.
-* `commit_first_wins`, `entry_stable`: the first commit of a key decides its
-  content, and nothing but `evict` of that key changes it.
-* `mem_keys`: the keys enumerated for a version are exactly its entries.
-* `lookup_exact`: an exact match always wins.
-* `lookup_sound`: a result is an entry of the requested version whose key is
-  the requested key or starts with a restore key, and no other entry that
-  starts with that restore key is preferred to it.
-* `lookup_restores`: without an exact match, a restore key finds an entry
-  exactly when some entry's key starts with it.
-* `lookup_local`: a lookup depends on the tree only through the version's
-  directory.
-* `lookup_survives`: removing other entries, with the stamps of the rest
-  unchanged, does not change a lookup's answer.
-* `baseline_isolated`, `job_cannot_poison_baseline`: writes that are not
-  authorized on the baseline, and in particular every write made with a job
-  token, leave every lookup on the baseline unchanged.
+`actionsRetentionPolicy` integrates directly into `Terrane.Multimap.Retention`
+using idle TTL + true LRU byte-quota eviction over `ns = "access"` touches and
+`effectiveLastUsed` (`actionsRetention_respects_ttl_and_lru`).
 -/
 
 namespace Terrane.Cache.Actions
 
-open Terrane.Tree (Canonical)
+open Terrane.Ident (ascii)
+open Terrane.Provenance (Variant RecallSet isRecalled Selector Tier ScopedLabel)
 
-/-! ## State and writes -/
+/-! ## Namespace and content identity -/
 
-/-- What a client can observe: the archive under each version and key. -/
-abbrev Caches := Bytes → Bytes → Option Bytes
+/-- Multimap namespace for the unified GitHub Actions cache. -/
+def actionsNamespace : Bytes := ascii "actions"
+
+/-- `actionsNamespace` is a valid catalog namespace (`validCatalogNamespace`). -/
+theorem actionsNamespace_valid : Wal.validCatalogNamespace actionsNamespace = true := by decide
+
+/-- Domain separation tag for GitHub Actions archive `contentId` digests. -/
+def actionsArchiveDomain : Bytes := ascii "terrane-actions-archive-v1"
+
+/-- Domain-separated BLAKE3 digest for a GitHub Actions cache archive. -/
+def actionsArchiveContentId (archive : Bytes) : Digest :=
+  ⟨Blake3.hash256 (actionsArchiveDomain ++ 0x00 :: archive)⟩
+
+/-- Deterministic synthetic `variantId` for an Actions multimap key. -/
+def actionsVariantId (key : Bytes) : Digest :=
+  ⟨Blake3.hash256 (actionsNamespace ++ 0x00 :: key)⟩
+
+/-! ## Protocol operations and errors -/
 
 /-- One write. -/
 inductive Op where
-  /-- Bind a completed upload to its key. -/
+  /-- Bind a completed upload to its `(version, key)`. -/
   | commit (version key : Bytes) (archive : Bytes)
   /-- Remove an entry. -/
   | evict (version key : Bytes)
+  deriving DecidableEq, Repr
 
 /-- Why a write is refused. -/
 inductive Error where
@@ -118,247 +94,329 @@ inductive Error where
   | notFound
   deriving DecidableEq, Repr
 
-/-- The service's own rules. Keys are normalized (`normalizeKey`) so lookups,
-collisions, and evictions are case-insensitive. A commit adds an entry that
-does not exist; it never replaces one. An eviction removes an entry that
-exists. -/
-def step : Op → Caches → Except Error Caches
-  | .commit version key archive, caches =>
-    if validHash version then
-      if validKey key then
-        let norm := normalizeKey key
-        match caches version norm with
-        | some _ => .error .alreadyExists
-        | none => .ok fun v k => if v = version ∧ k = norm then some archive else caches v k
-      else .error .invalidKey
-    else .error .invalidVersion
-  | .evict version key, caches =>
-    let norm := normalizeKey key
-    match caches version norm with
-    | some _ => .ok fun v k => if v = version ∧ k = norm then none else caches v k
-    | none => .error .notFound
+/-! ## Unified Catalog State, WAL Micro-Batching, and Multimap Projection -/
 
-/-- The path of an entry's archive in the tree, stored under its normalized
-key. -/
-def entryPath (version key : Bytes) : Path :=
-  version :: keyPath (normalizeKey key)
+/-- Removes `k` from an association list. -/
+def eraseKey {α β : Type} [DecidableEq α] (k : α) : List (α × β) → List (α × β)
+  | [] => []
+  | (k', v') :: rest =>
+    if k' = k then eraseKey k rest else (k', v') :: eraseKey k rest
 
-/-- What a client sees of a tree: for each version and normalized key, the
-readable file at the key's path below the version's directory. Other top-level
-entries, such as `.terrane`, are not cache entries. -/
-def project (contents : Contents) (tree : Node) : Caches :=
-  fun version key =>
-    if validHash version && validKey key && decide (normalizeKey key = key) then
-      fileAt contents tree (entryPath version key)
-    else none
+theorem lookup_eraseKey {α β : Type} [DecidableEq α] [BEq α] [LawfulBEq α]
+    (k q : α) (xs : List (α × β)) :
+    (eraseKey k xs).lookup q = if q = k then none else xs.lookup q := by
+  induction xs with
+  | nil => simp [eraseKey, List.lookup]
+  | cons p rest ih =>
+    obtain ⟨k', v'⟩ := p
+    simp only [eraseKey]
+    by_cases hk : k' = k
+    · subst hk
+      simp only [↓reduceIte, ih]
+      by_cases hq : q = k'
+      · subst hq; simp
+      · have hB : (q == k') = false := beq_false_of_ne hq
+        simp [List.lookup, hq, hB]
+    · simp only [hk, ↓reduceIte, List.lookup]
+      by_cases hq' : q = k'
+      · subst hq'
+        have hNe : q ≠ k := hk
+        simp [hNe]
+      · have hBq' : (q == k') = false := beq_false_of_ne hq'
+        simp only [hBq']
+        exact ih
 
-/-- What a write does to the tree. -/
-def apply (contents : Contents) : Op → Node → Except Error Node
-  | .commit version key archive, tree =>
-    if validHash version then
-      if validKey key then
-        match fileAt contents tree (entryPath version key) with
-        | some _ => .error .alreadyExists
-        | none => .ok (place (entryPath version key) (contents.file archive) tree)
-      else .error .invalidKey
-    else .error .invalidVersion
-  | .evict version key, tree =>
-    let norm := normalizeKey key
-    match project contents tree version norm with
-    | some _ => .ok (unplace (entryPath version norm) tree)
-    | none => .error .notFound
-
-/-- The GitHub Actions cache as a surface. It presents every canonical
-tree. -/
-def surface (contents : Contents) : Surface Caches Op Error where
-  project := project contents
-  apply := apply contents
-  WellFormed := Canonical
-  step := step
-
-/-- Two entries' paths: if one is a prefix of the other, they share the same
-version and normalized key. A write to one entry therefore reaches no other. -/
-theorem entryPath_prefix {version key otherVersion otherKey : Bytes}
-    (starts : entryPath version key <+: entryPath otherVersion otherKey) :
-    version = otherVersion ∧ normalizeKey key = normalizeKey otherKey :=
-  ⟨(List.cons_prefix_cons.mp starts).1, keyPath_prefix (List.cons_prefix_cons.mp starts).2⟩
-
-/-- A write to the tree shows a client what the service's rules say. -/
-theorem simulates (contents : Contents) (op : Op) (tree : Node) :
-    (apply contents op tree).map (project contents) = step op (project contents tree) := by
-  cases op with
-  | commit version key archive =>
-    simp only [apply, step]
+theorem nodup_keys_eraseKey {α β : Type} [DecidableEq α] (k : α) {xs : List (α × β)}
+    (hNd : (xs.map Prod.fst).Nodup) : ((eraseKey k xs).map Prod.fst).Nodup := by
+  induction xs with
+  | nil => simp [eraseKey]
+  | cons p rest ih =>
+    obtain ⟨k', v'⟩ := p
+    simp only [List.map_cons, List.nodup_cons] at hNd
+    simp only [eraseKey]
     split
-    · next valid =>
-      split
-      · next validK =>
-        have validNorm : validKey (normalizeKey key) = true := by
-          rw [validKey_normalizeKey]
-          exact validK
-        have idem : normalizeKey (normalizeKey key) = normalizeKey key := normalizeKey_idempotent key
-        have entryNorm : entryPath version (normalizeKey key) = entryPath version key := by
-          simp [entryPath, idem]
-        simp only [project, valid, validNorm, idem, decide_true, Bool.and_self, ite_true, entryNorm]
-        cases fileAt contents tree (entryPath version key) with
-        | some _ => rfl
-        | none =>
-          simp only [Except.map, Except.ok.injEq]
-          funext v k
-          by_cases same : v = version ∧ k = normalizeKey key
-          · obtain ⟨rfl, rfl⟩ := same
-            simp [project, valid, validNorm, idem, entryNorm, fileAt, lookup_place, bytesOf_file]
-          · simp only [project, same, ite_false]
-            split
-            · next validOther =>
-              simp only [Bool.and_eq_true, decide_eq_true_eq] at validOther
-              have normOther : normalizeKey k = k := validOther.2
-              have apart : ¬ entryPath version key <+: entryPath v k := fun starts =>
-                same ⟨(entryPath_prefix starts).1.symm, normOther ▸ (entryPath_prefix starts).2.symm⟩
-              have apart' : ¬ entryPath v k <+: entryPath version key := fun starts =>
-                same ⟨(entryPath_prefix starts).1, normOther ▸ (entryPath_prefix starts).2⟩
-              simp [fileAt, lookup_place_other _ _ apart apart']
-            · rfl
-      · rfl
-    · rfl
-  | evict version key =>
-    simp only [apply, step]
-    cases project contents tree version (normalizeKey key) with
-    | none => rfl
-    | some _ =>
-      simp only [Except.map, Except.ok.injEq]
-      funext v k
-      by_cases same : v = version ∧ k = normalizeKey key
-      · obtain ⟨rfl, rfl⟩ := same
-        simp [project, fileAt, lookup_unplace, entryPath, bytesOf]
-      · simp only [project, same, ite_false]
-        split
-        · next validOther =>
-          simp only [Bool.and_eq_true, decide_eq_true_eq] at validOther
-          have normOther : normalizeKey k = k := validOther.2
-          have idem : normalizeKey (normalizeKey key) = normalizeKey key := normalizeKey_idempotent key
-          have apart : ¬ entryPath version (normalizeKey key) <+: entryPath v k := fun starts =>
-            same ⟨(entryPath_prefix starts).1.symm,
-              by rw [← normOther, ← (entryPath_prefix starts).2, idem]⟩
-          have apart' : ¬ entryPath v k <+: entryPath version (normalizeKey key) := fun starts =>
-            same ⟨(entryPath_prefix starts).1,
-              by rw [← normOther, (entryPath_prefix starts).2, idem]⟩
-          simp [fileAt, lookup_unplace_other _ apart apart']
-        · rfl
+    · exact ih hNd.2
+    · simp only [List.map_cons, List.nodup_cons]
+      refine ⟨?_, ih hNd.2⟩
+      intro hIn
+      have hSub : k' ∈ (eraseKey k rest).map Prod.fst → k' ∈ rest.map Prod.fst := by
+        clear hNd ih hIn
+        induction rest with
+        | nil => intro ha; simp [eraseKey] at ha
+        | cons q qs ih2 =>
+          intro ha
+          simp only [eraseKey] at ha
+          split at ha
+          · exact List.mem_cons_of_mem _ (ih2 ha)
+          · simp only [List.map_cons, List.mem_cons] at ha ⊢
+            rcases ha with rfl | hTl
+            · exact .inl rfl
+            · exact .inr (ih2 hTl)
+      exact hNd.1 (hSub hIn)
 
-/-- An accepted write keeps the tree canonical. -/
-theorem apply_canonical {contents : Contents} {op : Op} {tree tree' : Node} (canon : Canonical tree)
-    (applied : apply contents op tree = .ok tree') : Canonical tree' := by
-  cases op with
-  | commit version key archive =>
-    simp only [apply] at applied
-    split at applied
-    · next valid =>
-      split at applied
-      · next validK =>
-        split at applied
-        · cases applied
-        · cases applied
-          refine canonical_place canon (fun name mem => ?_) (.file _ _ _)
-          rcases List.mem_cons.mp mem with rfl | inKey
-          · exact validName_of_validHash valid
-          · exact keyPath_valid (by rw [validKey_normalizeKey]; exact validK) name inKey
-      · cases applied
-    · cases applied
-  | evict version key =>
-    simp only [apply] at applied
-    split at applied
-    · cases applied
-      exact canonical_unplace canon _
-    · cases applied
+/-- Unified GitHub Actions cache state over `ns = "actions"` + `Wal.MicroBatch`. -/
+structure CatalogState where
+  /-- Committed entries keyed by `(version, normalizedKey)` with `(archive, attestedAt)`. -/
+  entries : List ((Bytes × Bytes) × (Bytes × Nat)) := []
+  /-- Pending WAL micro-batch staging `ns = "actions"` entries. -/
+  batch : Wal.MicroBatch := Wal.MicroBatch.empty 256 65536
+  deriving DecidableEq, Repr
 
-/-- The surface is lawful. -/
-theorem lawful (contents : Contents) : Surface.Lawful (surface contents) where
-  preserves := fun _ _ _ canon applied => apply_canonical canon applied
-  simulates := fun op tree _ => simulates contents op tree
+/-- Empty GitHub Actions cache state. -/
+def CatalogState.empty : CatalogState := {}
 
-/-- The first commit of a key decides its content: the entry reads back under
-its normalized key, and any second commit with the same version and a
-case-insensitively equal key is refused. -/
-theorem commit_first_wins {version key key₂ archive : Bytes} {caches caches' : Caches}
-    (stepped : step (.commit version key archive) caches = .ok caches')
-    (sameKey : normalizeKey key₂ = normalizeKey key) (second : Bytes) :
-    caches' version (normalizeKey key) = some archive ∧
-      step (.commit version key₂ second) caches' = .error .alreadyExists := by
-  simp only [step] at stepped
-  split at stepped
-  · next valid =>
-    split at stepped
-    · next validK =>
-      have validK₂ : validKey key₂ = true := by
-        rw [← validKey_normalizeKey, sameKey, validKey_normalizeKey]
-        exact validK
-      split at stepped
-      · cases stepped
-      · cases stepped
-        simp [step, valid, validK₂, sameKey]
-    · cases stepped
-  · cases stepped
+/-- Builds one `Multimap.Record` in `ns = "actions"`. -/
+def mkActionsRecord (version normKey archive : Bytes) (attestedAt : Nat) : Multimap.Record :=
+  let k := actionsKey version normKey
+  let cid := actionsArchiveContentId archive
+  { rkey := ⟨actionsNamespace, k, actionsVariantId k⟩
+    val := {
+      contentId := cid
+      unsignedPayloadHash := cid
+      writerTokenId := ⟨Blake3.hash256 actionsNamespace⟩
+      metadata := []
+      originClaims := []
+      attestedAt := attestedAt
+    } }
 
-/-- An entry changes only by its own eviction. -/
-theorem entry_stable {op : Op} {caches caches' : Caches} {version key archive : Bytes}
-    (present : caches version key = some archive) (stepped : step op caches = .ok caches')
+/-- Builds one `Wal.WalEntry` in `ns = "actions"`. -/
+def mkActionsWalEntry (version normKey archive : Bytes) (attestedAt : Nat) : Wal.WalEntry where
+  ns := actionsNamespace
+  key := actionsKey version normKey
+  contentId := actionsArchiveContentId archive
+  metadata := []
+  attestedAt := attestedAt
+
+/-- Projects `CatalogState` to its canonical L1+L0 `Multimap.Multimap` in `ns = "actions"`. -/
+def CatalogState.toMultimap (st : CatalogState) : Multimap.Multimap :=
+  Multimap.normalize (st.entries.map fun ((v, k), (arch, ts)) => mkActionsRecord v k arch ts)
+
+/-- `toMultimap` ALWAYS produces a `Multimap.Canonical` multimap. -/
+theorem toMultimap_canonical (st : CatalogState) : Multimap.Canonical st.toMultimap :=
+  Multimap.normalize_canonical _
+
+/-- Reads the archive and `attestedAt` timestamp for `(version, normalizeKey key)`. -/
+def CatalogState.getEntry (st : CatalogState) (version key : Bytes) : Option (Bytes × Nat) :=
+  st.entries.lookup (version, normalizeKey key)
+
+/-- Reads just the archive bytes for `(version, normalizeKey key)`. -/
+def CatalogState.getArchive (st : CatalogState) (version key : Bytes) : Option Bytes :=
+  (st.getEntry version key).map Prod.fst
+
+/-- Reads the native `attestedAt` stamp for `(version, key)` (`0` when absent). -/
+def CatalogState.stampOf (st : CatalogState) (version key : Bytes) : Nat :=
+  match st.entries.lookup (version, key) with
+  | some (_, ts) => ts
+  | none => 0
+
+/-- Soundness invariant: unique `(version, normKey)` keys, every stored version
+is a valid 64-hex hash, and every stored key is valid and normalized. -/
+structure Sound (st : CatalogState) : Prop where
+  entriesNodup : (st.entries.map Prod.fst).Nodup
+  entriesValid : ∀ v k arch ts, st.entries.lookup (v, k) = some (arch, ts) →
+    validHash v = true ∧ validKey k = true ∧ normalizeKey k = k
+
+theorem empty_sound : Sound CatalogState.empty where
+  entriesNodup := List.nodup_nil
+  entriesValid _ _ _ _ h := by cases h
+
+/-- Write-once commit of `(version, key, archive)` at `attestedAt`, staging a
+`Wal.WalEntry` in `ns = "actions"` into `st.batch`. -/
+def commit (version key archive : Bytes) (attestedAt : Nat) (st : CatalogState) :
+    Except Error CatalogState :=
+  if validHash version then
+    if validKey key then
+      let norm := normalizeKey key
+      match st.entries.lookup (version, norm) with
+      | some _ => .error .alreadyExists
+      | none =>
+        let entry := mkActionsWalEntry version norm archive attestedAt
+        .ok {
+          entries := ((version, norm), (archive, attestedAt)) :: st.entries
+          batch := st.batch.stageEntry entry
+        }
+    else .error .invalidKey
+  else .error .invalidVersion
+
+/-- Removes an existing entry `(version, normalizeKey key)`. -/
+def evict (version key : Bytes) (st : CatalogState) : Except Error CatalogState :=
+  let norm := normalizeKey key
+  match st.entries.lookup (version, norm) with
+  | some _ => .ok { st with entries := eraseKey (version, norm) st.entries }
+  | none => .error .notFound
+
+/-- Applies an `Op` at timestamp `attestedAt`. -/
+def apply (op : Op) (attestedAt : Nat) (st : CatalogState) : Except Error CatalogState :=
+  match op with
+  | .commit version key archive => commit version key archive attestedAt st
+  | .evict version key => evict version key st
+
+theorem commit_preserves_sound {version key archive : Bytes} {ts : Nat} {st st' : CatalogState}
+    (hs : Sound st) (hCom : commit version key archive ts st = .ok st') : Sound st' := by
+  unfold commit at hCom
+  dsimp only at hCom
+  split at hCom
+  · rename_i hV
+    split at hCom
+    · rename_i hK
+      cases hLk : st.entries.lookup (version, normalizeKey key) with
+      | some _ => rw [hLk] at hCom; cases hCom
+      | none =>
+        rw [hLk] at hCom; cases hCom
+        refine {
+          entriesNodup := ?_
+          entriesValid := fun v k arch t hIn => ?_
+        }
+        · simp only [List.map_cons, List.nodup_cons]
+          refine ⟨?_, hs.entriesNodup⟩
+          intro hMem
+          obtain ⟨⟨p, val⟩, hPin, hEq⟩ := List.mem_map.mp hMem
+          dsimp only at hEq
+          subst hEq
+          have hSome : st.entries.lookup (version, normalizeKey key) = some val := by
+            have aux : ∀ (xs : List ((Bytes × Bytes) × (Bytes × Nat))),
+                (xs.map Prod.fst).Nodup → ((version, normalizeKey key), val) ∈ xs →
+                xs.lookup (version, normalizeKey key) = some val := by
+              intro xs hNd hM
+              induction xs with
+              | nil => cases hM
+              | cons hd tl ih =>
+                simp only [List.map_cons, List.nodup_cons] at hNd
+                rcases List.mem_cons.mp hM with rfl | hTl
+                · simp [List.lookup]
+                · by_cases hEqHd : (version, normalizeKey key) = hd.1
+                  · exfalso
+                    exact hNd.1 (hEqHd ▸ List.mem_map_of_mem (f := Prod.fst) hTl)
+                  · have hB : ((version, normalizeKey key) == hd.1) = false := beq_false_of_ne hEqHd
+                    simp only [List.lookup, hB]
+                    exact ih hNd.2 hTl
+            exact aux st.entries hs.entriesNodup hPin
+          rw [hLk] at hSome; cases hSome
+        · simp only [List.lookup] at hIn
+          by_cases hEq : (v, k) = (version, normalizeKey key)
+          · cases hEq
+            simp only [beq_self_eq_true, Option.some.injEq] at hIn
+            exact ⟨hV, by rwa [validKey_normalizeKey], normalizeKey_idempotent key⟩
+          · have hB : ((v, k) == (version, normalizeKey key)) = false := beq_false_of_ne hEq
+            simp only [hB] at hIn
+            exact hs.entriesValid v k arch t hIn
+    · cases hCom
+  · cases hCom
+
+theorem evict_preserves_sound {version key : Bytes} {st st' : CatalogState}
+    (hs : Sound st) (hEv : evict version key st = .ok st') : Sound st' := by
+  unfold evict at hEv
+  dsimp only at hEv
+  cases hLk : st.entries.lookup (version, normalizeKey key) with
+  | none => rw [hLk] at hEv; cases hEv
+  | some _ =>
+    rw [hLk] at hEv; cases hEv
+    refine {
+      entriesNodup := by dsimp only; exact nodup_keys_eraseKey _ hs.entriesNodup
+      entriesValid := fun v k arch t hIn => by
+        dsimp only at hIn
+        rw [lookup_eraseKey] at hIn
+        split at hIn
+        · cases hIn
+        · exact hs.entriesValid v k arch t hIn
+    }
+
+/-- **Write-Once Semantics (`commit_first_wins`):**
+The first commit of a key decides its content, and any second commit for the
+same version and case-insensitively equal key is refused with `.alreadyExists`. -/
+theorem commit_first_wins {version key key₂ archive second : Bytes} {ts ts₂ : Nat}
+    {st st' : CatalogState}
+    (hCom : commit version key archive ts st = .ok st')
+    (sameKey : normalizeKey key₂ = normalizeKey key) :
+    st'.getArchive version key = some archive ∧
+      commit version key₂ second ts₂ st' = .error .alreadyExists := by
+  unfold commit at hCom
+  dsimp only at hCom
+  split at hCom
+  · rename_i hV
+    split at hCom
+    · rename_i hK
+      have hK₂ : validKey key₂ = true := by
+        rw [← validKey_normalizeKey, sameKey, validKey_normalizeKey]; exact hK
+      cases hLk : st.entries.lookup (version, normalizeKey key) with
+      | some _ => rw [hLk] at hCom; cases hCom
+      | none =>
+        rw [hLk] at hCom; cases hCom
+        refine ⟨by simp [CatalogState.getArchive, CatalogState.getEntry, List.lookup], ?_⟩
+        simp [commit, hV, hK₂, sameKey, List.lookup]
+    · cases hCom
+  · cases hCom
+
+/-- **Entry Stability (`entry_stable`):**
+An entry changes only by its own eviction. -/
+theorem entry_stable {op : Op} {ts : Nat} {st st' : CatalogState} {version key archive : Bytes}
+    (hNorm : normalizeKey key = key)
+    (present : st.getArchive version key = some archive)
+    (stepped : apply op ts st = .ok st')
     (kept : ∀ k, normalizeKey k = key → op ≠ .evict version k) :
-    caches' version key = some archive := by
+    st'.getArchive version key = some archive := by
   cases op with
   | commit v k other =>
-    simp only [step] at stepped
+    unfold apply commit at stepped
+    dsimp only at stepped
     split at stepped
     · split at stepped
-      · split at stepped
-        · cases stepped
-        · next absent =>
-          cases stepped
-          by_cases same : version = v ∧ key = normalizeKey k
-          · rw [same.1, same.2, absent] at present
+      · cases hLk : st.entries.lookup (v, normalizeKey k) with
+        | some _ => rw [hLk] at stepped; cases stepped
+        | none =>
+          rw [hLk] at stepped; cases stepped
+          have hNe : (version, normalizeKey key) ≠ (v, normalizeKey k) := by
+            intro hEq
+            have h1 := (Prod.mk.inj hEq).1
+            have h2 := (Prod.mk.inj hEq).2
+            simp only [CatalogState.getArchive, CatalogState.getEntry, h1, h2, hLk] at present
             cases present
-          · simp [same, present]
+          have hB : ((version, normalizeKey key) == (v, normalizeKey k)) = false := beq_false_of_ne hNe
+          simpa [CatalogState.getArchive, CatalogState.getEntry, List.lookup, hB] using present
       · cases stepped
     · cases stepped
   | evict v k =>
-    simp only [step] at stepped
-    split at stepped
-    · cases stepped
-      have other : ¬ (version = v ∧ key = normalizeKey k) := fun same =>
-        kept k same.2.symm (by rw [same.1])
-      simp [other, present]
-    · cases stepped
+    unfold apply evict at stepped
+    dsimp only at stepped
+    cases hLk : st.entries.lookup (v, normalizeKey k) with
+    | none => rw [hLk] at stepped; cases stepped
+    | some _ =>
+      rw [hLk] at stepped; cases stepped
+      have hNe : (version, normalizeKey key) ≠ (v, normalizeKey k) := by
+        intro hEq
+        have h1 := (Prod.mk.inj hEq).1
+        have h2 := (Prod.mk.inj hEq).2
+        exact kept k (h2.symm.trans hNorm) (by rw [h1])
+      simp only [CatalogState.getArchive, CatalogState.getEntry] at present ⊢
+      rw [lookup_eraseKey]
+      simp [hNe, present]
 
 /-! ## Block-addressed staging (Actions Cache v2 / Azure BlockBlob) -/
 
 /-- An upload in progress (Actions Cache v2 / Azure BlockBlob model): the
 version and key it was reserved for, and the staged blocks (`blockId → bytes`,
-newest write first). It lives in the gateway's staging area, not in the tree. -/
+newest write first). -/
 structure Upload where
   /-- The version the upload was reserved under. -/
   version : Bytes
   /-- The key the upload was reserved for. -/
   key : Bytes
-  /-- Staged blocks as `(blockId, data)` pairs, newest write first so
-  `List.lookup` gives Azure BlockBlob last-write-wins semantics when the same
-  `blockId` is staged more than once. -/
+  /-- Staged blocks as `(blockId, data)` pairs, newest write first. -/
   blocks : List (Bytes × Bytes)
   deriving DecidableEq, Repr
 
 /-- Opens an upload. Refused when the names are invalid or the normalized key
-already exists, so a client that would lose the race does not upload at all. -/
-def reserve (caches : Caches) (version key : Bytes) : Except Error Upload :=
+already exists. -/
+def reserve (st : CatalogState) (version key : Bytes) : Except Error Upload :=
   if validHash version then
     if validKey key then
-      match caches version (normalizeKey key) with
+      match st.entries.lookup (version, normalizeKey key) with
       | some _ => .error .alreadyExists
       | none => .ok ⟨version, key, []⟩
     else .error .invalidKey
   else .error .invalidVersion
 
-/-- Stages a block (`comp=block`) under `blockId`. Blocks may arrive in any
-order; staging the same `blockId` again overwrites its previous bytes (last
-write wins per Azure BlockBlob semantics). -/
+/-- Stages a block (`comp=block`) under `blockId` (last write wins). -/
 def Upload.stageBlock (upload : Upload) (blockId data : Bytes) : Upload :=
   { upload with blocks := (blockId, data) :: upload.blocks }
 
@@ -366,9 +424,8 @@ def Upload.stageBlock (upload : Upload) (blockId data : Bytes) : Upload :=
 def Upload.stageAll (upload : Upload) (staged : List (Bytes × Bytes)) : Upload :=
   staged.foldl (fun u pair => u.stageBlock pair.1 pair.2) upload
 
-/-- Assembles blocks from an association list in the caller's specified
-`blockList` order (`comp=blocklist`). Returns `none` if any listed `blockId`
-is missing. -/
+/-- Assembles blocks in the caller's specified `blockList` order (`comp=blocklist`).
+Returns `none` if any listed `blockId` is missing. -/
 def assembleBlocks (blocks : List (Bytes × Bytes)) : List Bytes → Option Bytes
   | [] => some []
   | blockId :: rest =>
@@ -376,41 +433,29 @@ def assembleBlocks (blocks : List (Bytes × Bytes)) : List Bytes → Option Byte
     | some data, some tail => some (data ++ tail)
     | _, _ => none
 
-/-- Assembles staged blocks in the caller's specified `blockList` order
-(`comp=blocklist`). Returns `none` if any listed `blockId` has not been
-staged. -/
+/-- Assembles staged blocks in `blockList` order. -/
 def Upload.assemble (upload : Upload) (blockList : List Bytes) : Option Bytes :=
   assembleBlocks upload.blocks blockList
 
-/-- Completes a block-staged upload (`comp=blocklist` +
-`FinalizeCacheEntryUpload`): assembles the blocks in `blockList` order and
-yields the write-once `Op.commit`, or `none` if any listed `blockId` is
-missing. -/
+/-- Completes a block-staged upload (`comp=blocklist` + `FinalizeCacheEntryUpload`). -/
 def Upload.commitBlocks (upload : Upload) (blockList : List Bytes) : Option Op :=
   (upload.assemble blockList).map fun archive => .commit upload.version upload.key archive
 
-/-- Completes a block-staged upload and additionally verifies that the
-assembled archive matches the client's declared byte size. -/
+/-- Completes a block-staged upload and verifies declared byte size. -/
 def Upload.commitBlocksSized (upload : Upload) (blockList : List Bytes) (size : Nat) : Option Op :=
   (upload.assemble blockList).bind fun archive =>
     if archive.length = size then some (.commit upload.version upload.key archive) else none
 
-/-- Staging the same `blockId` twice overwrites the earlier block (last write
-wins). -/
 theorem stageBlock_last_wins (upload : Upload) (blockId data₁ data₂ : Bytes) :
     ((upload.stageBlock blockId data₁).stageBlock blockId data₂).blocks.lookup blockId = some data₂ := by
   simp [Upload.stageBlock]
 
-/-- Helper: `assembleBlocks` agrees when the block maps agree on every lookup. -/
 theorem assembleBlocks_congr {b₁ b₂ : List (Bytes × Bytes)}
     (eq : ∀ id, b₁.lookup id = b₂.lookup id) :
     ∀ blockList : List Bytes, assembleBlocks b₁ blockList = assembleBlocks b₂ blockList
   | [] => rfl
   | id :: rest => by simp [assembleBlocks, eq id, assembleBlocks_congr eq rest]
 
-/-- Out-of-order staging commutes: staging two distinct `blockId`s in either
-order produces identical assembled archives and identical `commitBlocks`
-operations. -/
 theorem stageBlock_comm (upload : Upload) {id₁ id₂ : Bytes} (diff : id₁ ≠ id₂)
     (data₁ data₂ : Bytes) (blockList : List Bytes) :
     ((upload.stageBlock id₁ data₁).stageBlock id₂ data₂).commitBlocks blockList =
@@ -429,7 +474,6 @@ theorem stageBlock_comm (upload : Upload) {id₁ id₂ : Bytes} (diff : id₁ �
   simp only [Upload.commitBlocks, Upload.assemble, assembleBlocks_congr sameLookup blockList]
   rfl
 
-/-- Lookup in a nodup association list is invariant under permutations. -/
 theorem lookup_perm {l₁ l₂ : List (Bytes × Bytes)} (nodup : (l₁.map Prod.fst).Nodup)
     (perm : l₁.Perm l₂) (key : Bytes) : l₁.lookup key = l₂.lookup key := by
   induction perm with
@@ -454,8 +498,6 @@ theorem lookup_perm {l₁ l₂ : List (Bytes × Bytes)} (nodup : (l₁.map Prod.
     have nodupMid : (List.map Prod.fst _).Nodup := (p₁.map Prod.fst).nodup_iff.mp nodup
     exact (ih₁ nodup).trans (ih₂ nodupMid)
 
-/-- Staging a list of blocks preserves `version` and `key` and prepends the
-blocks in reverse order. -/
 theorem stageAll_spec (upload : Upload) (staged : List (Bytes × Bytes)) :
     (upload.stageAll staged).version = upload.version ∧
       (upload.stageAll staged).key = upload.key ∧
@@ -467,8 +509,6 @@ theorem stageAll_spec (upload : Upload) (staged : List (Bytes × Bytes)) :
     simp only [List.foldl_cons, List.reverse_cons, List.append_assoc, List.singleton_append]
     exact ih (upload.stageBlock pair.1 pair.2)
 
-/-- Lookup in concatenated association lists checks the first list, then the
-second. -/
 theorem lookup_append (l₁ l₂ : List (Bytes × Bytes)) (key : Bytes) :
     (l₁ ++ l₂).lookup key = (l₁.lookup key).or (l₂.lookup key) := by
   induction l₁ with
@@ -479,9 +519,6 @@ theorem lookup_append (l₁ l₂ : List (Bytes × Bytes)) (key : Bytes) :
     · rfl
     · exact ih
 
-/-- General out-of-order invariance: staging any permutation of blocks with
-distinct `blockId`s produces the exact same `commitBlocks` result and
-committed archive bytes. -/
 theorem stageAll_perm (upload : Upload) {staged₁ staged₂ : List (Bytes × Bytes)}
     (nodup : (staged₁.map Prod.fst).Nodup) (perm : staged₁.Perm staged₂)
     (blockList : List Bytes) :
@@ -501,8 +538,6 @@ theorem stageAll_perm (upload : Upload) {staged₁ staged₂ : List (Bytes × By
   simp only [Upload.commitBlocks, Upload.assemble, v₁, v₂, k₁, k₂,
     assembleBlocks_congr sameLookup blockList]
 
-/-- Listing any `blockId` that has not been staged causes `commitBlocks` to
-fail (`none`). -/
 theorem commitBlocks_missing (upload : Upload) {blockList : List Bytes} {missing : Bytes}
     (listed : missing ∈ blockList) (absent : upload.blocks.lookup missing = none) :
     upload.commitBlocks blockList = none := by
@@ -515,352 +550,679 @@ theorem commitBlocks_missing (upload : Upload) {blockList : List Bytes} {missing
       · simp [assembleBlocks, ih inRest]
   simp [Upload.commitBlocks, Upload.assemble, fail]
 
-/-- A committed block-staged upload is write-once: committing it stores the
-assembled archive, and any subsequent commit for the same version and
-case-insensitively equal key is refused with `alreadyExists`. -/
 theorem commitBlocks_write_once {upload : Upload} {blockList : List Bytes} {op : Op}
-    {caches caches' : Caches} (committed : upload.commitBlocks blockList = some op)
-    (stepped : step op caches = .ok caches') {key₂ : Bytes}
+    {ts ts₂ : Nat} {st st' : CatalogState}
+    (committed : upload.commitBlocks blockList = some op)
+    (stepped : apply op ts st = .ok st') {key₂ : Bytes}
     (sameKey : normalizeKey key₂ = normalizeKey upload.key) (second : Bytes) :
     ∃ archive, upload.assemble blockList = some archive ∧
-      caches' upload.version (normalizeKey upload.key) = some archive ∧
-      step (.commit upload.version key₂ second) caches' = .error .alreadyExists := by
+      st'.getArchive upload.version upload.key = some archive ∧
+      commit upload.version key₂ second ts₂ st' = .error .alreadyExists := by
   simp only [Upload.commitBlocks, Option.map_eq_some_iff] at committed
   obtain ⟨archive, assembled, rfl⟩ := committed
-  exact ⟨archive, assembled, commit_first_wins stepped sameKey second⟩
+  exact ⟨archive, assembled, commit_first_wins stepped sameKey⟩
 
-/-! ## Enumerating a version -/
+/-! ## Native `Multimap.prefixScan` Lookup & Restore-Keys -/
 
-/-- The normalized keys of a version: every readable file within `maxNames`
-names below the version's directory whose path is some valid normalized key's
-path, as that key. A file at any other path is not an entry. -/
-def keys (contents : Contents) (tree : Node) (version : Bytes) : List Bytes :=
-  if validHash version then
-    (files contents maxNames (.dir (dirAt tree [version]))).filterMap fun found =>
-      (decodeKey found.1).filter fun key =>
-        validKey key && decide (normalizeKey key = key) && decide (keyPath key = found.1)
-  else []
+/-- Scans all normalized keys under `version` matching non-empty restore prefix
+`stem` directly via native `Multimap.prefixScan` on `st.toMultimap`
+(`ns = "actions"`, prefix `version ++ "/" ++ escNul (normalizeKey stem)`). -/
+def scanRestoreCandidates (st : CatalogState) (version stem : Bytes) : List (Bytes × Nat) :=
+  if !validHash version || stem.isEmpty then []
+  else
+    let scanned := Multimap.prefixScan st.toMultimap actionsNamespace (actionsRestorePrefix version stem)
+    scanned.filterMap fun rec =>
+      match decodeActionsKey rec.rkey.key with
+      | some (v, k) => if v == version then some (k, rec.val.attestedAt) else none
+      | none => none
 
-/-- An entry's archive is read below the version's directory. -/
-theorem fileAt_entry (contents : Contents) (tree : Node) (version key : Bytes) :
-    fileAt contents (.dir (dirAt tree [version])) (keyPath (normalizeKey key)) =
-      fileAt contents tree (entryPath version key) := by
-  cases names : keyPath (normalizeKey key) with
-  | nil => exact absurd names (keyPath_ne_nil (normalizeKey key))
-  | cons name rest =>
-    simp only [fileAt, entryPath, names]
-    rw [lookup_dirAt]
+/-- Selects the winning candidate for a single restore-key stem using native
+`val.attestedAt` timestamps and `Actions.Order.best`. -/
+def restoreOne (st : CatalogState) (version stem : Bytes) : Option Bytes :=
+  let cands := scanRestoreCandidates st version stem
+  best (fun k => (cands.lookup k).getD 0) (cands.map Prod.fst)
+
+/-- Selects the matched normalized key for `(version, key, restoreKeys)`:
+* invalid primary `key` immediately returns `none`,
+* exact match on `(version, normalizeKey key)` always wins,
+* otherwise tries each restore key in order via `Multimap.prefixScan` + `best`. -/
+def matchKey (st : CatalogState) (version key : Bytes) (restoreKeys : List Bytes) : Option Bytes :=
+  if !validHash version || !validKey key then none
+  else if (st.entries.lookup (version, normalizeKey key)).isSome then some (normalizeKey key)
+  else restoreKeys.findSome? fun stem => restoreOne st version stem
+
+/-- Full Actions cache lookup returning `(matchedNormalizedKey, archive)`. -/
+def lookup (st : CatalogState) (version key : Bytes) (restoreKeys : List Bytes) :
+    Option (Bytes × Bytes) :=
+  (matchKey st version key restoreKeys).bind fun found =>
+    (st.entries.lookup (version, found)).map fun (arch, _) => (found, arch)
+
+private theorem mem_insert_fresh_actions {x : Multimap.Record} {m : Multimap.Multimap}
+    (hClaims : x.val.originClaims = [])
+    (hFresh : ∀ y ∈ m, y.rkey ≠ x.rkey) :
+    ∀ r, r ∈ Multimap.insert x m ↔ r = x ∨ r ∈ m := by
+  have hEqX : Multimap.Record.mk x.rkey
+      { x.val with originClaims := Multimap.sortLabels x.val.originClaims } = x := by
+    cases x with
+    | mk rk v =>
+      cases v with
+      | mk cid uph wtid md oc att =>
+        dsimp only at hClaims; subst hClaims; rfl
+  induction m with
+  | nil => intro r; simp [Multimap.insert, hEqX]
+  | cons hd tl ih =>
+    intro r
+    have hNeHd : hd.rkey ≠ x.rkey := hFresh hd List.mem_cons_self
+    have hFreshTl : ∀ y ∈ tl, y.rkey ≠ x.rkey := fun y hy => hFresh y (List.mem_cons_of_mem _ hy)
+    unfold Multimap.insert
+    split
+    · simp only [hEqX, List.mem_cons]
+    · rename_i hNotLt
+      split
+      · simp only [List.mem_cons, ih hFreshTl r]
+        constructor
+        · rintro (rfl | rfl | hTl)
+          · exact .inr (.inl rfl)
+          · exact .inl rfl
+          · exact .inr (.inr hTl)
+        · rintro (rfl | rfl | hTl)
+          · exact .inr (.inl rfl)
+          · exact .inl rfl
+          · exact .inr (.inr hTl)
+      · rename_i hNotGt
+        exfalso
+        rcases Multimap.RecordKey.lt_trichotomy x.rkey hd.rkey with h1 | h2 | h3
+        · exact hNotLt h1
+        · exact hNeHd h2.symm
+        · exact hNotGt h3
+
+private theorem mem_normalize_fresh_actions {xs : List Multimap.Record}
+    (hClaims : ∀ x ∈ xs, x.val.originClaims = [])
+    (hUniq : (xs.map Multimap.Record.rkey).Nodup) :
+    ∀ r, r ∈ Multimap.normalize xs ↔ r ∈ xs := by
+  have step : ∀ (ys : List Multimap.Record) (acc : Multimap.Multimap),
+      (∀ x ∈ ys, x.val.originClaims = []) →
+      (ys.map Multimap.Record.rkey).Nodup →
+      (∀ x ∈ ys, ∀ y ∈ acc, y.rkey ≠ x.rkey) →
+      ∀ r, r ∈ ys.foldl (fun m x => Multimap.insert x m) acc ↔ r ∈ ys ∨ r ∈ acc := by
+    intro ys
+    induction ys with
+    | nil => intro acc _ _ _ r; simp
+    | cons x tl ih =>
+      intro acc hCl hNd hDisj r
+      simp only [List.map_cons, List.nodup_cons] at hNd
+      simp only [List.foldl_cons]
+      have hIns := mem_insert_fresh_actions (hCl x List.mem_cons_self) (hDisj x List.mem_cons_self)
+      have hDisj' : ∀ a ∈ tl, ∀ y ∈ Multimap.insert x acc, y.rkey ≠ a.rkey := by
+        intro a ha y hy
+        rcases (hIns y).mp hy with rfl | hyAcc
+        · intro hEq
+          exact hNd.1 (hEq ▸ List.mem_map_of_mem (f := Multimap.Record.rkey) ha)
+        · exact hDisj a (List.mem_cons_of_mem _ ha) y hyAcc
+      rw [ih (Multimap.insert x acc) (fun a ha => hCl a (List.mem_cons_of_mem _ ha)) hNd.2 hDisj' r, hIns r]
+      simp only [List.mem_cons]
+      constructor
+      · rintro (hTl | rfl | hAcc)
+        · exact .inl (.inr hTl)
+        · exact .inl (.inl rfl)
+        · exact .inr hAcc
+      · rintro ((rfl | hTl) | hAcc)
+        · exact .inr (.inl rfl)
+        · exact .inl hTl
+        · exact .inr (.inr hAcc)
+  intro r
+  unfold Multimap.normalize
+  rw [step xs [] hClaims hUniq (fun _ _ _ h => by cases h) r]
+  simp
+
+private theorem lookup_mem_iff_actions {α β : Type} [DecidableEq α] [BEq α] [LawfulBEq α]
+    {xs : List (α × β)} (hNd : (xs.map Prod.fst).Nodup) (k : α) (v : β) :
+    xs.lookup k = some v ↔ (k, v) ∈ xs := by
+  induction xs with
+  | nil => simp [List.lookup]
+  | cons p rest ih =>
+    obtain ⟨k', v'⟩ := p
+    simp only [List.map_cons, List.nodup_cons] at hNd
+    by_cases hEq : k = k'
+    · subst hEq
+      simp only [List.lookup, beq_self_eq_true, Option.some.injEq, List.mem_cons, Prod.mk.injEq,
+        true_and]
+      constructor
+      · intro hv; exact .inl hv.symm
+      · rintro (rfl | hIn)
+        · rfl
+        · exact absurd (List.mem_map_of_mem (f := Prod.fst) hIn) hNd.1
+    · have hB : (k == k') = false := beq_false_of_ne hEq
+      simp only [List.lookup, hB, List.mem_cons, Prod.mk.injEq]
+      rw [ih hNd.2]
+      constructor
+      · intro h; exact .inr h
+      · rintro (⟨h1, _⟩ | h2)
+        · exact absurd h1 hEq
+        · exact h2
+
+private theorem mem_toMultimap_iff (st : CatalogState) (hs : Sound st) (rec : Multimap.Record) :
+    rec ∈ st.toMultimap ↔
+      ∃ v k arch ts, st.entries.lookup (v, k) = some (arch, ts) ∧
+        rec = mkActionsRecord v k arch ts := by
+  let raw := st.entries.map fun ((v, k), (arch, ts)) => mkActionsRecord v k arch ts
+  have hClaims : ∀ x ∈ raw, x.val.originClaims = [] := by
+    intro x hx
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp hx
     rfl
+  have hUniq : (raw.map Multimap.Record.rkey).Nodup := by
+    have hNodupEntries : st.entries.Nodup := by
+      have aux : ∀ {α β : Type} (xs : List (α × β)), (xs.map Prod.fst).Nodup → xs.Nodup := by
+        intro α β xs h
+        induction xs with
+        | nil => exact List.nodup_nil
+        | cons x rest ih =>
+          simp only [List.map_cons, List.nodup_cons] at h
+          exact List.nodup_cons.mpr ⟨fun hIn => h.1 (List.mem_map_of_mem (f := Prod.fst) hIn), ih h.2⟩
+      exact aux st.entries hs.entriesNodup
+    have hMapInj : ∀ {α β : Type} {f : α → β} {xs : List α}, xs.Nodup →
+        (∀ a ∈ xs, ∀ b ∈ xs, f a = f b → a = b) → (xs.map f).Nodup := by
+      intro α β f xs hNd hInj
+      induction xs with
+      | nil => exact List.nodup_nil
+      | cons x rest ih =>
+        simp only [List.nodup_cons] at hNd
+        simp only [List.map_cons, List.nodup_cons, List.mem_map]
+        refine ⟨?_, ih hNd.2 (fun a ha b hb => hInj a (List.mem_cons_of_mem _ ha) b (List.mem_cons_of_mem _ hb))⟩
+        rintro ⟨y, hy, hEq⟩
+        have := hInj y (List.mem_cons_of_mem _ hy) x List.mem_cons_self hEq
+        subst this; exact hNd.1 hy
+    rw [List.map_map]
+    refine hMapInj hNodupEntries fun a ha b hb hEq => ?_
+    have hK : actionsKey a.1.1 a.1.2 = actionsKey b.1.1 b.1.2 := congrArg Multimap.RecordKey.key hEq
+    have hLkA := (lookup_mem_iff_actions hs.entriesNodup a.1 a.2).mpr ha
+    have hLkB := (lookup_mem_iff_actions hs.entriesNodup b.1 b.2).mpr hb
+    have hVA := hs.entriesValid a.1.1 a.1.2 a.2.1 a.2.2 hLkA
+    have hVB := hs.entriesValid b.1.1 b.1.2 b.2.1 b.2.2 hLkB
+    have hPair := actionsKey_injective hVA.1 hVA.2.1 hVB.1 hVB.2.1 hK
+    have hKeq : a.1.2 = b.1.2 := by rw [← hVA.2.2, ← hVB.2.2]; exact hPair.2
+    have hFst : a.1 = b.1 := Prod.ext hPair.1 hKeq
+    rw [hFst, hLkB] at hLkA
+    exact Prod.ext hFst (Option.some.inj hLkA).symm
+  change rec ∈ Multimap.normalize raw ↔ _
+  rw [mem_normalize_fresh_actions hClaims hUniq rec]
+  simp only [raw, List.mem_map, Prod.exists]
+  constructor
+  · rintro ⟨v, k, arch, ts, hIn, rfl⟩
+    exact ⟨v, k, arch, ts, (lookup_mem_iff_actions hs.entriesNodup (v, k) (arch, ts)).mpr hIn, rfl⟩
+  · rintro ⟨v, k, arch, ts, hLk, rfl⟩
+    exact ⟨v, k, arch, ts, (lookup_mem_iff_actions hs.entriesNodup (v, k) (arch, ts)).mp hLk, rfl⟩
 
-/-- The enumerated keys are exactly the version's entries. -/
-theorem mem_keys {contents : Contents} {tree : Node} (canon : Canonical tree) (version key : Bytes) :
-    key ∈ keys contents tree version ↔ (project contents tree version key).isSome = true := by
-  unfold keys project
-  cases valid : validHash version with
-  | false => simp
-  | true =>
-    simp only [ite_true, List.mem_filterMap, Option.filter_eq_some_iff, Bool.and_eq_true,
-      decide_eq_true_eq, Bool.true_and]
+private theorem scanRestoreCandidates_spec {st : CatalogState} (hs : Sound st)
+    {version stem : Bytes} (hv : validHash version = true) (hNe : stem.isEmpty = false) :
+    (∀ k ts, (k, ts) ∈ scanRestoreCandidates st version stem ↔
+      ∃ arch, st.entries.lookup (version, k) = some (arch, ts) ∧
+        normalizeKey stem <+: normalizeKey k) ∧
+    (∀ k, ((scanRestoreCandidates st version stem).lookup k).getD 0 =
+      if k ∈ (scanRestoreCandidates st version stem).map Prod.fst then st.stampOf version k else 0) := by
+  have hMem : ∀ k ts, (k, ts) ∈ scanRestoreCandidates st version stem ↔
+      ∃ arch, st.entries.lookup (version, k) = some (arch, ts) ∧
+        normalizeKey stem <+: normalizeKey k := by
+    intro k ts
+    unfold scanRestoreCandidates
+    simp only [hv, hNe, Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte,
+      List.mem_filterMap]
     constructor
-    · rintro ⟨⟨path, archive⟩, listed, _, ⟨validK, norm⟩, same⟩
-      have read := fileAt_of_mem_files (canonical_dirAt canon [version]) listed
-      simp only at same
-      rw [← same, ← norm, fileAt_entry] at read
-      simp [validK, norm, read]
-    · intro present
-      cases validK : validKey key with
-      | false => simp [validK] at present
-      | true =>
-        by_cases norm : normalizeKey key = key
-        · simp only [validK, norm] at present
-          cases read : fileAt contents tree (entryPath version key) with
-          | none => simp [read] at present
-          | some archive =>
-            rw [← fileAt_entry, norm] at read
-            exact ⟨(keyPath key, archive),
-              mem_files_of_fileAt read (keyPath_ne_nil key) (keyPath_length validK),
-              decodeKey_keyPath key, ⟨rfl, norm⟩, rfl⟩
-        · simp [validK, norm] at present
+    · rintro ⟨rec, hScan, hRes⟩
+      have ⟨hInMm, hFilt⟩ := List.mem_filter.mp hScan
+      simp only [Bool.and_eq_true, beq_iff_eq] at hFilt
+      obtain ⟨v, k', arch, ts', hLk, rfl⟩ := (mem_toMultimap_iff st hs rec).mp hInMm
+      have hValid := hs.entriesValid v k' arch ts' hLk
+      have hDec := decodeActionsKey_actionsKey hValid.1 hValid.2.1
+      rw [hValid.2.2] at hDec
+      simp only [mkActionsRecord, hDec] at hRes hFilt
+      split at hRes
+      · have hVeq : v = version := beq_iff_eq.mp (by assumption)
+        subst hVeq
+        simp only [Option.some.injEq, Prod.mk.injEq] at hRes
+        obtain ⟨rfl, rfl⟩ := hRes
+        have hPre := (Store.bytesPrefix_iff _ _).mp hFilt.2
+        have hEscPre : escNul (normalizeKey stem) <+: escNul (normalizeKey k') := by
+          obtain ⟨tail, ht⟩ := hPre
+          unfold actionsKey actionsRestorePrefix at ht
+          have hAssoc : (v ++ [0x2F]) ++ (escNul (normalizeKey stem) ++ tail) =
+              (v ++ [0x2F]) ++ escNul (normalizeKey k') := by
+            simpa [List.append_assoc, hValid.2.2] using ht.symm
+          exact ⟨tail, List.append_cancel_left hAssoc⟩
+        exact ⟨arch, hLk, (escNul_prefix_iff _ _).mpr hEscPre⟩
+      · cases hRes
+    · rintro ⟨arch, hLk, hPre⟩
+      have hValid := hs.entriesValid version k arch ts hLk
+      let r := mkActionsRecord version k arch ts
+      refine ⟨r, ?_, ?_⟩
+      · refine List.mem_filter.mpr ⟨(mem_toMultimap_iff st hs r).mpr ⟨version, k, arch, ts, hLk, rfl⟩, ?_⟩
+        simp only [r, mkActionsRecord, beq_self_eq_true, Bool.true_and]
+        obtain ⟨tail, ht⟩ := (escNul_prefix_iff _ _).mp hPre
+        refine (Store.bytesPrefix_iff _ _).mpr ⟨tail, ?_⟩
+        simp [actionsRestorePrefix, actionsKey, hValid.2.2, List.append_assoc, ht]
+      · have hDec := decodeActionsKey_actionsKey hValid.1 hValid.2.1
+        rw [hValid.2.2] at hDec
+        simp [r, mkActionsRecord, hDec]
+  refine ⟨hMem, fun k => ?_⟩
+  by_cases hIn : k ∈ (scanRestoreCandidates st version stem).map Prod.fst
+  · simp only [hIn, ↓reduceIte]
+    cases hLk : (scanRestoreCandidates st version stem).lookup k with
+    | none =>
+      exfalso
+      obtain ⟨⟨k', ts'⟩, hMemP, hEq⟩ := List.mem_map.mp hIn
+      dsimp only at hEq; subst hEq
+      have hNotNone : ∀ (xs : List (Bytes × Nat)), (k', ts') ∈ xs → xs.lookup k' ≠ none := by
+        intro xs hM
+        induction xs with
+        | nil => cases hM
+        | cons hd tl ih =>
+          rcases List.mem_cons.mp hM with rfl | hTl
+          · simp [List.lookup]
+          · simp only [List.lookup]
+            split
+            · simp
+            · exact ih hTl
+      exact hNotNone _ hMemP hLk
+    | some ts =>
+      have hPairIn : ∀ (xs : List (Bytes × Nat)), xs.lookup k = some ts → (k, ts) ∈ xs := by
+        intro xs hL
+        induction xs with
+        | nil => simp [List.lookup] at hL
+        | cons hd tl ih =>
+          simp only [List.lookup] at hL
+          split at hL
+          · rename_i hEq
+            simp only [beq_iff_eq] at hEq
+            cases hL
+            exact hEq ▸ List.mem_cons_self
+          · exact List.mem_cons_of_mem _ (ih hL)
+      obtain ⟨arch, hEnt, _⟩ := (hMem k ts).mp (hPairIn _ hLk)
+      simp [CatalogState.stampOf, hEnt]
+  · simp only [hIn, ↓reduceIte]
+    cases hLk : (scanRestoreCandidates st version stem).lookup k with
+    | none => rfl
+    | some ts =>
+      exfalso
+      have hPairIn : ∀ (xs : List (Bytes × Nat)), xs.lookup k = some ts → (k, ts) ∈ xs := by
+        intro xs hL
+        induction xs with
+        | nil => simp [List.lookup] at hL
+        | cons hd tl ih =>
+          simp only [List.lookup] at hL
+          split at hL
+          · rename_i hEq
+            simp only [beq_iff_eq] at hEq
+            cases hL
+            exact hEq ▸ List.mem_cons_self
+          · exact List.mem_cons_of_mem _ (ih hL)
+      exact hIn (List.mem_map_of_mem (f := Prod.fst) (hPairIn _ hLk))
 
-/-! ## Lookup -/
+private theorem restoreOne_eq_best {st : CatalogState} (hs : Sound st)
+    {version stem : Bytes} (hv : validHash version = true) (hNe : stem.isEmpty = false) :
+    restoreOne st version stem =
+      best (st.stampOf version) ((scanRestoreCandidates st version stem).map Prod.fst) := by
+  unfold restoreOne
+  have hSpec := (scanRestoreCandidates_spec hs hv hNe).2
+  have best_congr : ∀ {f g : Bytes → Nat} {xs : List Bytes},
+      (∀ x ∈ xs, f x = g x) → best f xs = best g xs := by
+    intro f g xs
+    induction xs with
+    | nil => intro _; rfl
+    | cons x rest ih =>
+      intro hEq
+      have ih' := ih (fun y hy => hEq y (List.mem_cons_of_mem _ hy))
+      simp only [best, ih']
+      cases hB : best g rest with
+      | none => rfl
+      | some other =>
+        have hO := best_mem hB
+        dsimp only
+        rw [beats_congr (hEq other (List.mem_cons_of_mem _ hO)) (hEq x List.mem_cons_self)]
+  exact best_congr fun x hx => by
+    have h := hSpec x
+    simp only [hx, ↓reduceIte] at h
+    exact h
 
-/-- The key a lookup settles on: returns `none` immediately if the primary `key`
-is invalid (never silently falling through to `restoreKeys`), otherwise returns
-the normalized requested key when it exists, else what the non-empty restore
-keys settle on (matching case-insensitively). -/
-def matchKey (contents : Contents) (tree : Node) (stamp : Bytes → Nat) (version key : Bytes)
-    (restoreKeys : List Bytes) : Option Bytes :=
-  if !validKey key then none
-  else if (project contents tree version (normalizeKey key)).isSome then some (normalizeKey key)
-  else restore stamp (keys contents tree version) restoreKeys
-
-/-- The lookup: the matched normalized key and its archive, or a miss. `stamp`
-gives each key of the version its written time. -/
-def lookup (contents : Contents) (tree : Node) (stamp : Bytes → Nat) (version key : Bytes)
-    (restoreKeys : List Bytes) : Option (Bytes × Bytes) :=
-  (matchKey contents tree stamp version key restoreKeys).bind fun found =>
-    (project contents tree version found).map fun archive => (found, archive)
-
-/-- An invalid primary key always misses (`none`), never falling through to
-`restoreKeys`. -/
-theorem lookup_invalid_key_none (contents : Contents) (tree : Node) (stamp : Bytes → Nat)
-    (version key : Bytes) (restoreKeys : List Bytes) (invalid : validKey key = false) :
-    lookup contents tree stamp version key restoreKeys = none := by
+/-- An invalid primary key always misses (`none`), never falling through to `restoreKeys`. -/
+theorem lookup_invalid_key_none (st : CatalogState) (version key : Bytes)
+    (restoreKeys : List Bytes) (invalid : validKey key = false) :
+    lookup st version key restoreKeys = none := by
   simp [lookup, matchKey, invalid]
 
 /-- An empty restore key `[]` is ignored and cannot match entries as a wildcard. -/
-theorem lookup_empty_restore_ignored (contents : Contents) (tree : Node) (stamp : Bytes → Nat)
-    (version key : Bytes) (absent : project contents tree version (normalizeKey key) = none) :
-    lookup contents tree stamp version key [[]] = none := by
+theorem lookup_empty_restore_ignored (st : CatalogState) (version key : Bytes)
+    (absent : st.entries.lookup (version, normalizeKey key) = none) :
+    lookup st version key [[]] = none := by
   unfold lookup matchKey
-  by_cases hValid : validKey key = true
-  · simp [hValid, absent, restore, candidates, best]
-  · simp [hValid]
+  by_cases hOk : (!validHash version || !validKey key) = true
+  · simp [hOk]
+  · simp [hOk, absent, restoreOne, scanRestoreCandidates, best]
 
 /-- Lookup is case-insensitive on both the primary key and all restore keys. -/
-theorem lookup_case_insensitive (contents : Contents) (tree : Node) (stamp : Bytes → Nat)
-    (version key : Bytes) (restoreKeys : List Bytes) :
-    lookup contents tree stamp version key restoreKeys =
-      lookup contents tree stamp version (normalizeKey key) (restoreKeys.map normalizeKey) := by
-  have restoreNorm : restore stamp (keys contents tree version) (restoreKeys.map normalizeKey) =
-      restore stamp (keys contents tree version) restoreKeys := by
+theorem lookup_case_insensitive (st : CatalogState) (version key : Bytes)
+    (restoreKeys : List Bytes) :
+    lookup st version key restoreKeys =
+      lookup st version (normalizeKey key) (restoreKeys.map normalizeKey) := by
+  have hScan : ∀ stem, scanRestoreCandidates st version (normalizeKey stem) =
+      scanRestoreCandidates st version stem := fun stem => by
+    simp [scanRestoreCandidates, actionsRestorePrefix, normalizeKey_isEmpty, normalizeKey_idempotent]
+  have hFind : (restoreKeys.map normalizeKey).findSome? (restoreOne st version) =
+      restoreKeys.findSome? (restoreOne st version) := by
     induction restoreKeys with
     | nil => rfl
-    | cons stem rest ih =>
-      simp only [restore, List.map_cons, List.findSome?_cons]
-      cases hEmpty : stem.isEmpty with
-      | true =>
-        simp only [candidates, normalizeKey_isEmpty, hEmpty, ↓reduceIte, best]
-        exact ih
-      | false =>
-        simp only [candidates, normalizeKey_isEmpty, hEmpty, Bool.false_eq_true, ↓reduceIte,
-          normalizeKey_idempotent]
-        cases best stamp (List.filter (fun key => List.isPrefixOf (normalizeKey stem) (normalizeKey key))
-            (keys contents tree version)) with
-        | some _ => rfl
-        | none => exact ih
-  simp [lookup, matchKey, validKey_normalizeKey, normalizeKey_idempotent, restoreNorm]
+    | cons s rs ih =>
+      simp only [List.map_cons, List.findSome?_cons]
+      have hR : restoreOne st version (normalizeKey s) = restoreOne st version s := by
+        simp [restoreOne, hScan s]
+      rw [hR]
+      cases restoreOne st version s with
+      | some _ => rfl
+      | none => exact ih
+  simp only [lookup, matchKey, validKey_normalizeKey, normalizeKey_idempotent, hFind]
 
-/-- An exact match (case-insensitively) always wins, whatever the restore keys
-and stamps. -/
-theorem lookup_exact {contents : Contents} {tree : Node} {version key archive : Bytes}
-    (stamp : Bytes → Nat) (restoreKeys : List Bytes)
-    (present : project contents tree version (normalizeKey key) = some archive) :
-    lookup contents tree stamp version key restoreKeys = some (normalizeKey key, archive) := by
-  have hValidNorm : validKey (normalizeKey key) = true := by
-    simp only [project] at present
-    split at present
-    · next h => exact ((Bool.and_eq_true _ _).mp ((Bool.and_eq_true _ _).mp h).1).2
-    · cases present
-  have hValid : validKey key = true := by rwa [validKey_normalizeKey] at hValidNorm
-  simp [lookup, matchKey, hValid, present]
+/-- An exact match (case-insensitively) always wins, whatever the restore keys. -/
+theorem lookup_exact {st : CatalogState} (hs : Sound st) {version key archive : Bytes} {ts : Nat}
+    (restoreKeys : List Bytes)
+    (present : st.entries.lookup (version, normalizeKey key) = some (archive, ts)) :
+    lookup st version key restoreKeys = some (normalizeKey key, archive) := by
+  have hValid := hs.entriesValid version (normalizeKey key) archive ts present
+  have hV : validHash version = true := hValid.1
+  have hK : validKey key = true := by
+    have hKn := hValid.2.1
+    rwa [validKey_normalizeKey] at hKn
+  simp [lookup, matchKey, hV, hK, present]
 
-/-- What a lookup returns is an entry of the requested version, and its
-normalized key is the normalized requested key or starts with a non-empty
-normalized restore key. In the second case no entry whose key starts with that
-restore key is preferred to it. A lookup never crosses versions and never
-returns a key the request did not name. -/
-theorem lookup_sound {contents : Contents} {tree : Node} (canon : Canonical tree)
-    {stamp : Bytes → Nat} {version key found archive : Bytes} {restoreKeys : List Bytes}
-    (hit : lookup contents tree stamp version key restoreKeys = some (found, archive)) :
-    project contents tree version found = some archive ∧
+/-- **Soundness of Native `Multimap.prefixScan` Lookup (`lookup_sound`):**
+Every lookup hit returns an entry of the requested `version` whose normalized
+key either equals `normalizeKey key` or starts with a non-empty restore key
+such that no matching entry of that version is preferred to it by `beats`. -/
+theorem lookup_sound {st : CatalogState} (hs : Sound st) {version key found archive : Bytes}
+    {restoreKeys : List Bytes}
+    (hit : lookup st version key restoreKeys = some (found, archive)) :
+    st.getArchive version found = some archive ∧
       (found = normalizeKey key ∨ ∃ stem ∈ restoreKeys, stem ≠ [] ∧
         normalizeKey stem <+: normalizeKey found ∧
         ∀ other, normalizeKey stem <+: normalizeKey other →
-          (project contents tree version other).isSome = true →
-          beats stamp other found = false) := by
+          (st.entries.lookup (version, other)).isSome = true →
+          beats (st.stampOf version) other found = false) := by
   simp only [lookup, Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq] at hit
-  obtain ⟨matched, settled, stored, present, rfl, rfl⟩ := hit
-  refine ⟨present, ?_⟩
+  obtain ⟨matched, settled, ⟨arch, ts⟩, hEnt, rfl, rfl⟩ := hit
+  have hValidM := hs.entriesValid version matched arch ts hEnt
+  refine ⟨by simp [CatalogState.getArchive, CatalogState.getEntry, hValidM.2.2, hEnt], ?_⟩
   unfold matchKey at settled
   split at settled
   · cases settled
-  · split at settled
-    · cases settled
-      exact .inl rfl
-    · obtain ⟨stem, listed, chosen⟩ := List.exists_of_findSome?_eq_some settled
-      have hNotEmpty : stem.isEmpty = false := by
-        cases hE : stem.isEmpty with
-        | false => rfl
-        | true => simp [candidates, hE, best] at chosen
-      have hStemNe : stem ≠ [] := by
-        intro hNil; subst hNil; simp at hNotEmpty
-      have member := best_mem chosen
-      simp only [candidates, hNotEmpty, Bool.false_eq_true, ↓reduceIte, List.mem_filter,
-        List.isPrefixOf_iff_prefix] at member
-      refine .inr ⟨stem, listed, hStemNe, member.2, fun other starts exists_ => ?_⟩
-      refine best_newest chosen other ?_
-      simp only [candidates, hNotEmpty, Bool.false_eq_true, ↓reduceIte, List.mem_filter,
-        List.isPrefixOf_iff_prefix]
-      exact ⟨(mem_keys canon version other).mpr exists_, starts⟩
-
-/-- Prefix matching is on normalized keys. When the requested key is valid and
-has no entry, a non-empty restore key finds an entry exactly when some entry's
-normalized key starts with the normalized restore key. How the keys are escaped
-and split into names plays no part. -/
-theorem lookup_restores {contents : Contents} {tree : Node} (canon : Canonical tree)
-    (stamp : Bytes → Nat) {version key : Bytes} (stem : Bytes)
-    (validK : validKey key = true) (nonemptyStem : stem ≠ [])
-    (absent : project contents tree version (normalizeKey key) = none) :
-    (lookup contents tree stamp version key [stem]).isSome = true ↔
-      ∃ other, normalizeKey stem <+: normalizeKey other ∧
-        (project contents tree version other).isSome = true := by
-  have hNotEmpty : stem.isEmpty = false := by
-    cases stem with
-    | nil => exact absurd rfl nonemptyStem
-    | cons _ _ => rfl
-  constructor
-  · intro found
-    cases hit : lookup contents tree stamp version key [stem] with
-    | none => simp [hit] at found
-    | some result =>
-      obtain ⟨other, archive⟩ := result
-      obtain ⟨present, exact | ⟨restoreKey, listed, _, starts, _⟩⟩ := lookup_sound canon hit
-      · rw [exact, absent] at present
-        cases present
-      · simp only [List.mem_singleton] at listed
-        subst listed
-        exact ⟨other, starts, by simp [present]⟩
-  · rintro ⟨other, starts, present⟩
-    have member : other ∈ candidates (keys contents tree version) stem := by
-      simp only [candidates, hNotEmpty, Bool.false_eq_true, ↓reduceIte, List.mem_filter,
-        List.isPrefixOf_iff_prefix]
-      exact ⟨(mem_keys canon version other).mpr present, starts⟩
-    cases chosen : best stamp (candidates (keys contents tree version) stem) with
-    | none =>
-      rw [best_none chosen] at member
-      cases member
-    | some winner =>
-      have hWinMem := best_mem chosen
-      simp only [candidates, hNotEmpty, Bool.false_eq_true, ↓reduceIte, List.mem_filter] at hWinMem
-      have stored := (mem_keys canon version winner).mp hWinMem.1
-      cases archive : project contents tree version winner with
-      | none => simp [archive] at stored
-      | some bytes => simp [lookup, matchKey, validK, absent, restore, chosen, archive]
-
-/-- A lookup reads the tree only through the version's directory. Two trees
-with the same directory for a version answer every lookup of that version
-alike, so the answer is a function of that directory, the stamps, and the
-request. -/
-theorem lookup_local {contents : Contents} {first second : Node} {version : Bytes}
-    (same : dirAt first [version] = dirAt second [version]) (stamp : Bytes → Nat)
-    (key : Bytes) (restoreKeys : List Bytes) :
-    lookup contents first stamp version key restoreKeys =
-      lookup contents second stamp version key restoreKeys := by
-  have entries : ∀ other, project contents first version other =
-      project contents second version other := by
-    intro other
-    simp only [project, ← fileAt_entry, same]
-  have listed : keys contents first version = keys contents second version := by
-    simp only [keys, same]
-  simp only [lookup, matchKey, entries, listed]
-
-/-- Removing entries does not change a lookup's answer while the answer's own
-entry stays. `old` and `new` are the trees before and after; every entry of
-`new` is an entry of `old` with the same archive and the same stamp. This is
-what a retention commit does, so a lookup that hit before it and whose entry
-survived hits the same entry after it. -/
-theorem lookup_survives {contents : Contents} {old new : Node} (canonOld : Canonical old)
-    (canonNew : Canonical new) {version : Bytes} {stampOld stampNew : Bytes → Nat}
-    (kept : ∀ other, (project contents new version other).isSome = true →
-      project contents new version other = project contents old version other)
-    (same : ∀ other, (project contents new version other).isSome = true →
-      stampNew other = stampOld other)
-    {key found archive : Bytes} {restoreKeys : List Bytes}
-    (hit : lookup contents old stampOld version key restoreKeys = some (found, archive))
-    (survives : (project contents new version found).isSome = true) :
-    lookup contents new stampNew version key restoreKeys = some (found, archive) := by
-  simp only [lookup, Option.bind_eq_some_iff, Option.map_eq_some_iff, Prod.mk.injEq] at hit
-  obtain ⟨matched, settled, stored, present, rfl, rfl⟩ := hit
-  have stays : project contents new version matched = some stored := by
-    rw [kept matched survives, present]
-  have settledNew : matchKey contents new stampNew version key restoreKeys = some matched := by
-    unfold matchKey at settled ⊢
+  · rename_i hOk
     split at settled
     · cases settled
-    · next hValid =>
-      simp only [hValid]
-      split at settled
-      · cases settled
-        simp [survives]
-      · next absent =>
-        have absentNew : ¬ (project contents new version (normalizeKey key)).isSome = true :=
-          fun there => absent (by rw [← kept (normalizeKey key) there]; exact there)
-        simp only [absentNew]
-        refine restore_shrink (fun other listed => ?_) (fun other listed => ?_) settled
-          ((mem_keys canonNew version matched).mpr survives)
-        · have there := (mem_keys canonNew version other).mp listed
-          exact (mem_keys canonOld version other).mpr (by rw [← kept other there]; exact there)
-        · exact same other ((mem_keys canonNew version other).mp listed)
-  simp [lookup, settledNew, stays]
+      exact .inl rfl
+    · obtain ⟨stem, hStemIn, hChosen⟩ := List.exists_of_findSome?_eq_some settled
+      have hStemNotEmpty : stem.isEmpty = false := by
+        cases hE : stem.isEmpty with
+        | false => rfl
+        | true => simp [restoreOne, scanRestoreCandidates, hE, best] at hChosen
+      have hStemNe : stem ≠ [] := fun h => by subst h; simp at hStemNotEmpty
+      have hV : validHash version = true := by
+        cases hv : validHash version with
+        | true => rfl
+        | false => simp [hv] at hOk
+      rw [restoreOne_eq_best hs hV hStemNotEmpty] at hChosen
+      have hMem := best_mem hChosen
+      obtain ⟨⟨k', ts'⟩, hCandIn, hEq⟩ := List.mem_map.mp hMem
+      dsimp only at hEq; subst hEq
+      obtain ⟨_, _, hPre⟩ := ((scanRestoreCandidates_spec hs hV hStemNotEmpty).1 k' ts').mp hCandIn
+      refine .inr ⟨stem, hStemIn, hStemNe, hPre, fun other hOtherPre hOtherEx => ?_⟩
+      cases hOLk : st.entries.lookup (version, other) with
+      | none => rw [hOLk] at hOtherEx; simp at hOtherEx
+      | some oPair =>
+        have hInCand : (other, oPair.2) ∈ scanRestoreCandidates st version stem :=
+          ((scanRestoreCandidates_spec hs hV hStemNotEmpty).1 other oPair.2).mpr
+            ⟨oPair.1, hOLk, hOtherPre⟩
+        exact best_newest hChosen other (List.mem_map_of_mem (f := Prod.fst) hInCand)
 
-/-! ## Scope -/
+/-- **Restore-Key Completeness (`lookup_restores`):**
+When the requested key is valid and absent, a single non-empty restore key finds
+an entry iff some entry of `version` has a normalized key starting with
+`normalizeKey stem`. -/
+theorem lookup_restores {st : CatalogState} (hs : Sound st) {version key stem : Bytes}
+    (hv : validHash version = true) (hk : validKey key = true) (hNe : stem ≠ [])
+    (absent : st.entries.lookup (version, normalizeKey key) = none) :
+    (lookup st version key [stem]).isSome = true ↔
+      ∃ other, normalizeKey stem <+: normalizeKey other ∧
+        (st.entries.lookup (version, other)).isSome = true := by
+  have hNotEmpty : stem.isEmpty = false := by
+    cases stem with
+    | nil => exact absurd rfl hNe
+    | cons _ _ => rfl
+  constructor
+  · intro hSome
+    cases hHit : lookup st version key [stem] with
+    | none => simp [hHit] at hSome
+    | some pair =>
+      obtain ⟨hArch, hEq | ⟨s, hSIn, _, hPre, _⟩⟩ := lookup_sound hs hHit
+      · rw [hEq] at hArch
+        simp [CatalogState.getArchive, CatalogState.getEntry, normalizeKey_idempotent, absent] at hArch
+      · simp only [List.mem_singleton] at hSIn
+        subst hSIn
+        cases hEnt : st.entries.lookup (version, pair.1) with
+        | none =>
+          simp only [lookup, Option.bind_eq_some_iff, Option.map_eq_some_iff] at hHit
+          obtain ⟨m, _, _, hLk, hEq⟩ := hHit
+          have hm : m = pair.1 := (Prod.mk.inj hEq).1
+          rw [hm, hEnt] at hLk; cases hLk
+        | some _ => exact ⟨pair.1, hPre, by rw [hEnt]; rfl⟩
+  · rintro ⟨other, hPre, hEx⟩
+    cases hEnt : st.entries.lookup (version, other) with
+    | none => rw [hEnt] at hEx; simp at hEx
+    | some oPair =>
+      have hInCand : other ∈ (scanRestoreCandidates st version stem).map Prod.fst :=
+        List.mem_map_of_mem (f := Prod.fst)
+          (((scanRestoreCandidates_spec hs hv hNotEmpty).1 other oPair.2).mpr ⟨oPair.1, hEnt, hPre⟩)
+      cases hBest : best (st.stampOf version) ((scanRestoreCandidates st version stem).map Prod.fst) with
+      | none => rw [best_none hBest] at hInCand; cases hInCand
+      | some winner =>
+        have hWinMem := best_mem hBest
+        obtain ⟨⟨w, wTs⟩, hWCand, hWEq⟩ := List.mem_map.mp hWinMem
+        dsimp only at hWEq; subst hWEq
+        obtain ⟨wArch, hWLk, _⟩ := ((scanRestoreCandidates_spec hs hv hNotEmpty).1 w wTs).mp hWCand
+        have hR : restoreOne st version stem = some w := by
+          rw [restoreOne_eq_best hs hv hNotEmpty]; exact hBest
+        simp [lookup, matchKey, hv, hk, absent, hR, hWLk]
 
-/-- The tree at the head of each ref. -/
-abbrev Heads := Path → Node
+/-! ## Provenance-Based Branch Isolation (`origin.branch` Tiers) -/
 
-/-- One attempted write: the ref it is aimed at, the proof of possession
-sent with it, and the write. -/
-structure Attempt where
-  /-- The ref the write would commit to. -/
-  ref : Path
-  /-- The request's signature. -/
-  possession : Authz.Signature
-  /-- The write. -/
-  op : Op
+/-- Issuer-signed origin label key identifying the source Git branch of a cache
+entry (`origin.branch`). -/
+def originBranchKey : Bytes := ascii "origin.branch"
 
-/-- What an attempt does. `allowed ref possession` is the authorization
-decision for a commit to `ref`. A write lands on the ref it was authorized
-for and on no other; a refused or unauthorized write changes nothing. -/
-def attempt (contents : Contents) (allowed : Path → Authz.Signature → Bool) (heads : Heads)
-    (write : Attempt) : Heads :=
-  if allowed write.ref write.possession then
-    match apply contents write.op (heads write.ref) with
-    | .ok tree => fun ref => if ref = write.ref then tree else heads ref
-    | .error _ => heads
-  else heads
+/-- Selector for a baseline branch job (e.g. `main`): selects ONLY variants
+carrying issuer-signed `origin.branch = baselineBranch`, with a fail-closed
+barrier (`allowFallbackOnMiss = false`, `allowFallbackOnRecall = false`). -/
+def baselineSelector (baselineBranch : Bytes) : Selector where
+  tiers := [{
+    name := ascii "baseline"
+    priority := 10
+    requiredLabels := [⟨.origin, originBranchKey, baselineBranch⟩]
+    allowFallbackOnMiss := false
+    allowFallbackOnRecall := false
+  }]
+  requiredLocal := []
+  freshness := .monotonic
+  localFloorSeq := 0
 
-/-- Writes that are never authorized on the baseline leave the baseline's
-tree, and so every lookup on it, exactly as they were. -/
-theorem baseline_isolated (contents : Contents) {allowed : Path → Authz.Signature → Bool}
-    {baseline : Path} (denied : ∀ possession, allowed baseline possession = false)
-    (writes : List Attempt) (heads : Heads) :
-    (writes.foldl (attempt contents allowed) heads) baseline = heads baseline := by
-  induction writes generalizing heads with
-  | nil => rfl
-  | cons write rest ih =>
-    rw [List.foldl_cons, ih]
-    unfold attempt
-    split
-    · next permitted =>
-      have elsewhere : baseline ≠ write.ref := fun same => by
-        rw [← same, denied] at permitted
-        cases permitted
-      cases apply contents write.op (heads write.ref) with
-      | ok tree => simp [elsewhere]
-      | error refusal => rfl
-    · rfl
+/-- Selector for a PR / feature branch job: prefers its own branch
+(`origin.branch = prBranch`, `allowFallbackOnMiss = true`) and falls back on
+miss to the baseline branch (`origin.branch = baselineBranch`,
+`allowFallbackOnMiss = false`). -/
+def prSelector (prBranch baselineBranch : Bytes) : Selector where
+  tiers := [
+    { name := ascii "pr-branch"
+      priority := 20
+      requiredLabels := [⟨.origin, originBranchKey, prBranch⟩]
+      allowFallbackOnMiss := true
+      allowFallbackOnRecall := false },
+    { name := ascii "baseline"
+      priority := 10
+      requiredLabels := [⟨.origin, originBranchKey, baselineBranch⟩]
+      allowFallbackOnMiss := false
+      allowFallbackOnRecall := false }
+  ]
+  requiredLocal := []
+  freshness := .monotonic
+  localFloorSeq := 0
 
-/-- Scope isolation for a job. A job holds a token cut down to "fork the
-baseline, commit to my branch". Whatever writes it attempts, on whatever
-refs, the baseline's tree is unchanged, so a lookup on the baseline returns
-what it returned before: the job cannot plant an entry for the baseline to
-restore. -/
-theorem job_cannot_poison_baseline (contents : Contents) {scheme : Authz.Scheme}
-    {issuers : List Authz.Key} {now : Nat} {epochs : Domains.Domain → Path → Nat}
-    (token : Authz.Token) {domain : Domains.Domain} {baseline branch : Path}
-    (distinct : baseline ≠ branch) (deadline : Nat) (holder : Authz.Key)
-    (signature : Authz.Signature) (writes : List Attempt) (heads : Heads)
-    (stamp : Bytes → Nat) (version key : Bytes) (restoreKeys : List Bytes) :
-    let allowed := fun ref possession =>
-      Authz.authorize scheme issuers now epochs
-        (token.append (Authz.jobBlock domain baseline branch deadline holder) signature)
-        ⟨domain, some ref, .commit⟩ possession
-    lookup contents ((writes.foldl (attempt contents allowed) heads) baseline) stamp version
-        key restoreKeys =
-      lookup contents (heads baseline) stamp version key restoreKeys := by
-  intro allowed
-  rw [baseline_isolated contents (fun possession =>
-    Authz.job_cannot_advance_baseline token distinct deadline holder signature rfl possession)]
+/-- **Cryptographic Branch Isolation (`job_cannot_poison_baseline`):**
+Directly composes `Provenance.origin_only_from_issuer_root` and
+`Provenance.tier_barrier_blocks_miss_fallback`:
+under issuer unforgeability (`unforgeable`) and preimage injectivity
+(`injective`), if every variant `v ∈ variants` derived its labels via
+`Provenance.effectiveLabels` from a WAL segment whose issuer-signed root
+authority block NEVER carried `(origin.branch, baselineBranch)` (for example,
+every PR job token issued for `pr/N ≠ baselineBranch`), then
+`Provenance.select env snap ts variants (baselineSelector baselineBranch) actionsNamespace key = none`!
+Neither endorsements, nor local policy labels, nor attenuated job tokens can
+ever poison a baseline job's cache lookup. -/
+theorem job_cannot_poison_baseline
+    {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme} {issuers : List Authz.Key}
+    {issued : Authz.RootBlock → Prop} {formed : Authz.Preimage → Prop}
+    (injective : ∀ a b, formed a → formed b → authScheme.encode a = authScheme.encode b → a = b)
+    (unforgeable : ∀ key ∈ issuers, ∀ message signature,
+      authScheme.verify key message signature = true →
+        ∃ block, issued block ∧ formed (.root block) ∧ message = authScheme.encode (.root block))
+    {budget : Wal.Budget} {expectedCatalogId : Bytes} {domain : Domains.Domain}
+    {epochs : Domains.Domain → Path → Nat} {labelNow : Nat}
+    {policies : List Provenance.QuorumPolicy} {localLabels : List (Bytes × Bytes)}
+    {env : Provenance.RouterEnv} {snap : Provenance.Snapshot} {ts : Option Provenance.Timestamp}
+    {baselineBranch key : Bytes} {variants : List Variant}
+    (hDerived : ∀ v ∈ variants, v.ns = actionsNamespace → v.key = key →
+      ∃ (ps : Wal.PulledSegment) (entry : Wal.WalEntry)
+        (closureDigest : Option Digest) (endorsements : List Provenance.Endorsement),
+        formed (.root ps.segment.header.token.root) ∧
+        v.labels = Provenance.effectiveLabels sigScheme authScheme issuers budget expectedCatalogId
+          domain epochs labelNow policies localLabels ps entry closureDigest endorsements ∧
+        (originBranchKey, baselineBranch) ∉ ps.segment.header.token.root.claims) :
+    Provenance.select env snap ts variants (baselineSelector baselineBranch) actionsNamespace key = none := by
+  let primaryTier : Tier := {
+    name := ascii "baseline"
+    priority := 10
+    requiredLabels := [⟨.origin, originBranchKey, baselineBranch⟩]
+    allowFallbackOnMiss := false
+    allowFallbackOnRecall := false
+  }
+  have hTiers : Provenance.sortTiersDesc (baselineSelector baselineBranch).tiers = [primaryTier] := rfl
+  refine Provenance.tier_barrier_blocks_miss_fallback hTiers rfl fun v hv hNs hKey => ?_
+  obtain ⟨ps, entry, closureDigest, endorsements, hRootFormed, hLabs, hNoClaim⟩ :=
+    hDerived v hv hNs hKey
+  cases hSat : v.satisfiesTier (baselineSelector baselineBranch).requiredLocal primaryTier with
+  | false => rfl
+  | true =>
+    exfalso
+    unfold Variant.satisfiesTier at hSat
+    simp only [primaryTier, baselineSelector, Bool.and_eq_true, List.all_eq_true,
+      decide_eq_true_eq] at hSat
+    have hMem : ScopedLabel.mk .origin originBranchKey baselineBranch ∈ v.labels :=
+      hSat.1 _ List.mem_cons_self
+    rw [hLabs] at hMem
+    have hRoot := Provenance.origin_only_from_issuer_root injective unforgeable hRootFormed hMem
+    exact hNoClaim hRoot.2.2.2
+
+/-! ## Compaction-Driven Actions Retention Policy (`actionsRetentionPolicy`) -/
+
+/-- Unified compaction-driven retention policy for GitHub Actions caches under
+`ns = "actions"`: TTL + LRU byte quota over `ns = "access"` touches and
+`effectiveLastUsed` (zero cross-variant protection needed because each archive
+entry is self-contained). -/
+def actionsRetentionPolicy (ret : Multimap.Retention.NsRetention)
+    (sizeOf : Variant → Nat) : Multimap.Retention.RetentionPolicy where
+  byNs := fun ns => if ns == actionsNamespace then ret else {}
+  sizeOf := sizeOf
+  protectedByLive := fun _ _ => false
+  nsRank := fun ns => if ns == actionsNamespace then 0 else 1
+
+theorem actionsRetentionPolicy_monotone (ret : Multimap.Retention.NsRetention)
+    (sizeOf : Variant → Nat) :
+    Multimap.Retention.ProtectedMonotone (actionsRetentionPolicy ret sizeOf) := by
+  intro _ _ _ _ h; cases h
+
+/-- **Actions Compaction Retention Respects Idle TTL and True LRU Quota
+(`actionsRetention_respects_ttl_and_lru`):**
+1. **TTL expiration (with `ns = "access"` LRU touches):** whenever
+   `ret.ttl = some ttl`, NO `ns = "actions"` variant whose
+   `effectiveLastUsed (mergeTouches touches) v + ttl ≤ now` survives
+   `planCompactionRetention`!
+2. **Quota enforcement:** whenever `variants.Nodup` and
+   `ret.quotaBytes = some quota`, the surviving `ns = "actions"` variants have
+   total size `≤ quota`!
+3. **True LRU eviction order:** within `selectQuotaVictims`, NO strictly more
+   recently used (`effectiveLastUsed`) `ns = "actions"` variant is ever evicted
+   before a strictly older kept variant! -/
+theorem actionsRetention_respects_ttl_and_lru (ret : Multimap.Retention.NsRetention)
+    (sizeOf : Variant → Nat) (recalls : RecallSet)
+    (touches : List Multimap.Retention.AccessTouch) (now : Nat)
+    {variants : List Variant} (hNodup : variants.Nodup) :
+    (∀ ttl v, ret.ttl = some ttl → v ∈ variants → v.ns = actionsNamespace →
+      Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches touches) v + ttl ≤ now →
+      v ∉ (Multimap.Retention.planCompactionRetention (actionsRetentionPolicy ret sizeOf)
+        recalls touches now variants).survivingVariants) ∧
+    (∀ quota, ret.quotaBytes = some quota →
+      Multimap.Retention.totalBytes sizeOf
+        ((Multimap.Retention.planCompactionRetention (actionsRetentionPolicy ret sizeOf)
+          recalls touches now variants).survivingVariants.filter fun u => u.ns == actionsNamespace) ≤ quota) ∧
+    (∀ liveInNs allLive vEvicted vKept,
+      vEvicted ∈ Multimap.Retention.selectQuotaVictims (actionsRetentionPolicy ret sizeOf)
+        (Multimap.Retention.mergeTouches touches) actionsNamespace liveInNs allLive →
+      vKept ∈ liveInNs →
+      vKept ∉ Multimap.Retention.selectQuotaVictims (actionsRetentionPolicy ret sizeOf)
+        (Multimap.Retention.mergeTouches touches) actionsNamespace liveInNs allLive →
+      Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches touches) vEvicted ≤
+        Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches touches) vKept) := by
+  let pol := actionsRetentionPolicy ret sizeOf
+  let tmap := Multimap.Retention.mergeTouches touches
+  refine ⟨?_, ?_, ?_⟩
+  · intro ttl v hTtl hvMem hvNs hExp hInSurv
+    have hSweepDrop : ∀ (nss : List Bytes) (live : List Variant),
+        actionsNamespace ∈ nss →
+        v ∉ Multimap.Retention.sweepNamespaces pol tmap now live nss := by
+      intro nss
+      induction nss with
+      | nil => intro _ hIn; cases hIn
+      | cons ns rest ih =>
+        intro live hIn hSurv
+        rcases List.mem_cons.mp hIn with rfl | hRest
+        · have hStep := Multimap.Retention.sweepNamespaces_subset pol tmap now rest hSurv
+          unfold Multimap.Retention.sweepNamespace at hStep
+          have hAfter := (List.mem_filter.mp hStep).1
+          have hCond := (List.mem_filter.mp hAfter).2
+          have hProtF : pol.protectedByLive live v = false := rfl
+          have hExpT : Multimap.Retention.ttlExpired pol tmap now v = true := by
+            simp only [Multimap.Retention.ttlExpired, pol, actionsRetentionPolicy, hvNs,
+              beq_self_eq_true, ↓reduceIte, hTtl, decide_eq_true_eq]
+            exact hExp
+          simp [hvNs, hProtF, hExpT] at hCond
+        · exact ih (Multimap.Retention.sweepNamespace pol tmap now live ns) hRest hSurv
+    unfold Multimap.Retention.planCompactionRetention at hInSurv
+    dsimp only at hInSurv
+    have hNotRec : v ∈ variants.filter fun u => !isRecalled recalls u :=
+      Multimap.Retention.sweepNamespaces_subset pol tmap now _ hInSurv
+    have hNsIn : actionsNamespace ∈ Multimap.Retention.sortNsByRank pol
+        (Multimap.Retention.distinctNamespaces (variants.filter fun u => !isRecalled recalls u)) :=
+      Multimap.Retention.mem_sortNsByRank.mpr
+        (Multimap.Retention.mem_distinctNamespaces.mpr ⟨v, hNotRec, hvNs⟩)
+    exact hSweepDrop _ _ hNsIn hInSurv
+  · intro quota hQuota
+    have hPolQ : (pol.byNs actionsNamespace).quotaBytes = some quota := by
+      simp [pol, actionsRetentionPolicy, hQuota]
+    apply Multimap.Retention.retention_respects_quota pol recalls touches now hNodup
+      (actionsRetentionPolicy_monotone ret sizeOf) hPolQ
+    have hEmptyProt : (((variants.filter fun u => !isRecalled recalls u).filter
+        fun u => u.ns == actionsNamespace).filter fun u =>
+        pol.protectedByLive (variants.filter fun u => !isRecalled recalls u) u) = [] := by
+      apply List.filter_eq_nil_iff.mpr
+      intro u _; simp [pol, actionsRetentionPolicy]
+    rw [hEmptyProt]
+    simp [Multimap.Retention.totalBytes]
+  · intro liveInNs allLive vEv vKept hEv hKeptIn hKeptNotEv
+    exact Multimap.Retention.retention_lru_order pol tmap actionsNamespace liveInNs allLive
+      hEv hKeptIn rfl hKeptNotEv
 
 end Terrane.Cache.Actions

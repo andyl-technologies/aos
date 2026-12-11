@@ -32,7 +32,15 @@
              "name":
              "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"}]},
           "name": "manifests"},
-         {"node": {"type": "dir", "entries": []}, "name": "media-types"},
+         {"node":
+          {"type": "dir",
+           "entries":
+           [{"node":
+             {"type": "file",
+              "contents": "application/vnd.oci.image.manifest.v1+json"},
+             "name":
+             "sha256:8268cc1abe010285c660d638af6195792d9293e074abc2acf0998e570e8101ce"}]},
+          "name": "media-types"},
          {"node":
           {"type": "dir",
            "entries":
