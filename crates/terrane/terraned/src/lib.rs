@@ -23,7 +23,7 @@ pub mod service;
 pub mod surfaces;
 
 pub use service::{
-    DynStore, TerranedConfig, TerranedError, TerranedService, TerranedState, build_router,
-    load_tls_acceptor,
+    DynStore, TerranedConfig, TerranedError, TerranedService, TerranedState, UnixH2Stream,
+    bind_reapi_unix_listener, build_router, load_tls_acceptor, serve_reapi_unix,
 };
 pub use surfaces::{SurfaceAuthContext, SurfaceExposurePolicy, SurfaceRegistry};

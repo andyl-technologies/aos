@@ -12,8 +12,11 @@
 //!   strict `Range` and `Terrane-Selector` header handling, and protocol
 //!   surface dispatch.
 
+mod h2_unix;
+mod hpack;
 mod http;
 mod persist;
+mod reapi_unix;
 mod refresh;
 mod state;
 
@@ -56,7 +59,9 @@ use self::http::AccessTouchCommand;
 use self::refresh::{KnownStoreKeys, merge_store_delta, scan_store_delta};
 use self::state::PackLruCache;
 
+pub use self::h2_unix::UnixH2Stream;
 pub use self::http::build_router;
+pub use self::reapi_unix::{bind_reapi_unix_listener, serve_reapi_unix};
 pub use self::state::TerranedState;
 
 /// Dynamic [`ObjectStore`] adapter allowing [`TypedStore`] to wrap `FsStore`,

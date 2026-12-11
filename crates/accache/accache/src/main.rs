@@ -1,14 +1,15 @@
-//! Daemonless compiler action caching for explicit Nix build contracts.
+//! Compiler action caching for explicit Nix build contracts.
 //!
 //! `compiler` classifies and discovers actions, `model` owns identities,
-//! `proto` and `backend` own the Bazel-compatible disk wire representation,
-//! and `report` explains each invocation. Unsupported work reaches the real
-//! compiler unchanged. No server, socket, or background worker is started.
+//! `proto`, `reapi_unix`, and `backend` own Bazel-compatible disk and REAPI v2
+//! Unix-socket storage, and `report` explains each invocation. Unsupported work
+//! reaches the real compiler unchanged.
 
 mod backend;
 mod compiler;
 mod model;
 mod proto;
+mod reapi_unix;
 mod report;
 
 use std::os::unix::fs::PermissionsExt;
@@ -36,12 +37,14 @@ Usage:
   accache explain [ACTION-SHA256]
   accache provenance [ACTION-SHA256]
 
-Set ACCACHE_DIR to the Bazel-format disk-cache root, ACCACHE_STATE_DIR to a
-separate metadata directory, and ACCACHE_MANIFEST to the Nix policy JSON.
-Without configuration, compiler invocations run unchanged. ACCACHE_DISABLE=1
-also bypasses caching. ACCACHE_DERIVATION optionally records the .drv identity
-as provenance; it is never an action-key input. ACCACHE_VERBOSE=1 prints the
-per-invocation outcome. Inspection prints JSON (provenance: JSON lines).
+Set ACCACHE_DIR to the Bazel-format disk-cache root, ACCACHE_REAPI_SOCKET to a
+REAPI v2 Unix domain socket (with optional ACCACHE_REAPI_INSTANCE and optional
+ACCACHE_DIR L1 mirror), ACCACHE_STATE_DIR to a separate metadata directory, and
+ACCACHE_MANIFEST to the Nix policy JSON. Without configuration, compiler
+invocations run unchanged. ACCACHE_DISABLE=1 also bypasses caching.
+ACCACHE_DERIVATION optionally records the .drv identity as provenance; it is
+never an action-key input. ACCACHE_VERBOSE=1 prints the per-invocation outcome.
+Inspection prints JSON (provenance: JSON lines).
 
 GCC/Clang and Rust parsing uses the pinned sccache frontend tables. A cacheable
 Rust invocation with nested response files expands them as sccache does;
@@ -67,10 +70,25 @@ fn code(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
 }
 
+fn non_empty_env(name: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 fn backend() -> Result<Backend> {
+    if let Some(socket) = non_empty_env("ACCACHE_REAPI_SOCKET") {
+        let instance = env::var("ACCACHE_REAPI_INSTANCE").unwrap_or_default();
+        return Backend::with_reapi_unix(
+            socket,
+            instance,
+            non_empty_env("ACCACHE_DIR"),
+            non_empty_env("ACCACHE_STATE_DIR"),
+        );
+    }
     Backend::new(
-        PathBuf::from(env::var_os("ACCACHE_DIR").context("ACCACHE_DIR is unset")?),
-        PathBuf::from(env::var_os("ACCACHE_STATE_DIR").context("ACCACHE_STATE_DIR is unset")?),
+        non_empty_env("ACCACHE_DIR").context("ACCACHE_DIR is unset")?,
+        non_empty_env("ACCACHE_STATE_DIR").context("ACCACHE_STATE_DIR is unset")?,
     )
 }
 
@@ -108,7 +126,10 @@ fn run() -> Result<i32> {
     }
     let compiler = first;
     let args = &args[1..];
-    if env::var("ACCACHE_DISABLE").as_deref() == Ok("1") || env::var_os("ACCACHE_DIR").is_none() {
+    if env::var("ACCACHE_DISABLE").as_deref() == Ok("1")
+        || (non_empty_env("ACCACHE_DIR").is_none()
+            && non_empty_env("ACCACHE_REAPI_SOCKET").is_none())
+    {
         return passthrough(compiler, args);
     }
     let backend = match backend() {
@@ -160,7 +181,7 @@ struct Prepared {
     invocation: compiler::Invocation,
     environment: std::collections::BTreeMap<String, String>,
     identity: Identity,
-    action: String,
+    action: proto::Digest,
 }
 
 const LOCAL_ACTION_INVENTORY: &str = "accache-local-v2.json";
@@ -245,15 +266,13 @@ fn prepare(backend: &Backend, compiler: &str, args: &[String]) -> Result<Prepare
         }
         .encode_to_vec(),
     )?;
-    let action = backend
-        .put(
-            &proto::Action {
-                command_digest: Some(command),
-                input_root_digest: Some(root),
-            }
-            .encode_to_vec(),
-        )?
-        .hash;
+    let action = backend.put(
+        &proto::Action {
+            command_digest: Some(command),
+            input_root_digest: Some(root),
+        }
+        .encode_to_vec(),
+    )?;
     Ok(Prepared {
         invocation,
         environment,
@@ -295,7 +314,7 @@ fn execute(backend: &Backend, args: &[String], prepared: Prepared, start: Instan
     // that program even if the policy removed PATH from the effective env.
     let compiler = identity.compiler.as_str();
     let mut event = Event::new("miss", "action is absent".into());
-    event.action = Some(action.clone());
+    event.action = Some(action.hash.clone());
     event.changes = report::changes(backend, &identity)
         .unwrap_or_else(|error| vec![format!("prior provenance unavailable: {error}")]);
     event.identity = Some(identity.clone());
@@ -330,7 +349,7 @@ fn execute(backend: &Backend, args: &[String], prepared: Prepared, start: Instan
     };
     // Keep the descriptor alive until publishing finishes. Independent actions
     // never share a lock, and another process always rechecks after acquiring it.
-    let lock = backend.lock(&action);
+    let lock = backend.lock(&action.hash);
     if lock.is_ok() {
         match backend.restore(
             &action,

@@ -187,10 +187,10 @@ pub struct OutputDirectory {
     #[prost(message, optional, tag = "3")]
     pub tree_digest: Option<ProtoDigest>,
     /// Whether the tree's children are topologically sorted.
-    #[prost(bool, tag = "5")]
+    #[prost(bool, tag = "4")]
     pub is_topologically_sorted: bool,
     /// Digest of a root [`Directory`] protobuf in CAS (REAPI v2.2+).
-    #[prost(message, optional, tag = "7")]
+    #[prost(message, optional, tag = "5")]
     pub root_directory_digest: Option<ProtoDigest>,
 }
 
@@ -428,7 +428,7 @@ pub struct UpdateActionResultRequest {
     #[prost(message, optional, tag = "3")]
     pub action_result: Option<ActionResult>,
     /// Digest function enum value.
-    #[prost(int32, tag = "6")]
+    #[prost(int32, tag = "5")]
     pub digest_function: i32,
 }
 
@@ -478,10 +478,10 @@ pub struct ServerCapabilities {
     #[prost(message, optional, tag = "1")]
     pub cache_capabilities: Option<CacheCapabilities>,
     /// Lowest supported REAPI semantic version.
-    #[prost(message, optional, tag = "5")]
+    #[prost(message, optional, tag = "4")]
     pub low_api_version: Option<SemVer>,
     /// Highest supported REAPI semantic version.
-    #[prost(message, optional, tag = "6")]
+    #[prost(message, optional, tag = "5")]
     pub high_api_version: Option<SemVer>,
 }
 
@@ -544,8 +544,8 @@ pub struct ReadRequest {
 /// `google.bytestream.ReadResponse`.
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct ReadResponse {
-    /// Chunk of response bytes.
-    #[prost(bytes = "vec", tag = "1")]
+    /// Chunk of response bytes (field tag 10 per `bytestream.proto`).
+    #[prost(bytes = "vec", tag = "10")]
     pub data: Vec<u8>,
 }
 
@@ -561,8 +561,8 @@ pub struct WriteRequest {
     /// `true` on the final chunk of the upload.
     #[prost(bool, tag = "3")]
     pub finish_write: bool,
-    /// Chunk bytes.
-    #[prost(bytes = "vec", tag = "4")]
+    /// Chunk bytes (field tag 10 per `bytestream.proto`).
+    #[prost(bytes = "vec", tag = "10")]
     pub data: Vec<u8>,
 }
 

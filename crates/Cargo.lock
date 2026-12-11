@@ -8756,6 +8756,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "ed25519-dalek",
+ "h2",
  "http",
  "http-body-util",
  "hyper-util",
