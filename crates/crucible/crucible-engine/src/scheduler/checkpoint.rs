@@ -666,6 +666,7 @@ impl SingleSchedulerCheckpoint {
         if projected != expected_state {
             return Err(SingleSchedulerCheckpointError::State);
         }
+        staged.set_formal_sink(scheduler.formal_sink.cloned_sink());
         *scheduler = staged;
         Ok(())
     }

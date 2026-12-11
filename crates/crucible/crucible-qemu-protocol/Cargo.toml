@@ -17,3 +17,4 @@ unicode-normalization = { workspace = true }
 
 [dev-dependencies]
 crucible-test-support = { path = "../crucible-test-support" }
+serde_json = { workspace = true }

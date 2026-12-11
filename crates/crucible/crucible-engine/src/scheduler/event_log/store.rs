@@ -224,6 +224,12 @@ impl EventLog {
             })
     }
 
+    /// Replaces or clears the observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// attached to the underlying [`RunJournal`].
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn crate::formal_trace::FormalEventSink>>) {
+        self.run_journal.set_formal_sink(sink);
+    }
+
     /// Returns the current shared-prefix offset.
     #[must_use]
     pub fn offset(&self) -> EventLogOffset {

@@ -7,6 +7,7 @@
 //! that schema only, preserving generation, scheduler-token, and RR-state
 //! evidence without interpreting arbitrary QEMU log text.
 
+use crucible_engine::formal_trace::FormalTraceEvent;
 use thiserror::Error;
 
 const EVENT_NAME: &str = "crucible_sim_rr_control_boundary";
@@ -34,6 +35,95 @@ pub enum QemuRrControlBoundaryTracePhase {
     CallbackEnter,
     /// Lifecycle cancellation settled an incomplete request without a callback.
     Cancel,
+}
+
+impl QemuRrControlBoundaryTracePhase {
+    /// Returns the canonical wire label emitted by QEMU for this phase.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WakeDrain => "wake-drain",
+            Self::Request => "request",
+            Self::Coalesce => "coalesce",
+            Self::Ack => "ack",
+            Self::IdleArm => "idle-arm",
+            Self::IdleWake => "idle-wake",
+            Self::IdleReturn => "idle-return",
+            Self::Complete => "complete",
+            Self::CallbackEnter => "callback-enter",
+            Self::Cancel => "cancel",
+        }
+    }
+}
+
+/// Maps a native RR execution-state discriminant to its canonical `snake_case`
+/// formal-trace state label.
+#[must_use]
+pub fn qemu_rr_exec_state_name(state: u8) -> String {
+    match state {
+        0 => String::from("starting"),
+        1 => String::from("starting_wake_arming"),
+        2 => String::from("idle"),
+        3 => String::from("active"),
+        4 => String::from("idle_wake_arming"),
+        5 => String::from("idle_wake_pending"),
+        6 => String::from("active_wake_pending"),
+        7 => String::from("active_wake_arming"),
+        other => format!("state_{other}"),
+    }
+}
+
+/// Converts parsed `crucible_sim_rr_control_boundary` records for `node_id`
+/// into [`FormalTraceEvent::RrBoundaryTransition`] events.
+///
+/// Consecutive records chain `from_state -> to_state` using the decoded native
+/// RR execution-state discriminants, with the first record's `from_state`
+/// anchored to its observed state. Each record's phase wire label is preserved
+/// in `reason`.
+#[must_use]
+pub fn to_formal_trace_events(
+    node_id: &str,
+    records: &[QemuRrControlBoundaryTraceRecord],
+) -> Vec<FormalTraceEvent> {
+    let mut events = Vec::with_capacity(records.len());
+    let mut previous_state: Option<String> = None;
+
+    for record in records {
+        let to_state = qemu_rr_exec_state_name(record.state);
+        let from_state = previous_state.clone().unwrap_or_else(|| to_state.clone());
+        previous_state = Some(to_state.clone());
+
+        events.push(FormalTraceEvent::RrBoundaryTransition {
+            node_id: node_id.to_owned(),
+            from_state,
+            to_state,
+            reason: record.phase.as_str().to_owned(),
+            virtual_time_ticks: 0,
+        });
+    }
+
+    events
+}
+
+/// Converts parsed `crucible_sim_rr_control_boundary` records for `node_id`
+/// into `crucible.formal-oracle.v1` newline-delimited JSON (`ndjson`) lines
+/// suitable for piping directly into `crucible-model check-trace rr-boundary`.
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] if serializing any [`FormalTraceEvent`] fails.
+pub fn to_formal_trace_ndjson(
+    node_id: &str,
+    records: &[QemuRrControlBoundaryTraceRecord],
+) -> Result<String, serde_json::Error> {
+    let events = to_formal_trace_events(node_id, records);
+    let mut ndjson = String::new();
+    for event in &events {
+        let line = serde_json::to_string(event)?;
+        ndjson.push_str(&line);
+        ndjson.push('\n');
+    }
+    Ok(ndjson)
 }
 
 /// One strictly decoded native RR control-boundary trace row.
@@ -173,18 +263,7 @@ fn parse_row(
 }
 
 fn canonical_row(record: QemuRrControlBoundaryTraceRecord) -> String {
-    let phase = match record.phase {
-        QemuRrControlBoundaryTracePhase::WakeDrain => "wake-drain",
-        QemuRrControlBoundaryTracePhase::Request => "request",
-        QemuRrControlBoundaryTracePhase::Coalesce => "coalesce",
-        QemuRrControlBoundaryTracePhase::Ack => "ack",
-        QemuRrControlBoundaryTracePhase::IdleArm => "idle-arm",
-        QemuRrControlBoundaryTracePhase::IdleWake => "idle-wake",
-        QemuRrControlBoundaryTracePhase::IdleReturn => "idle-return",
-        QemuRrControlBoundaryTracePhase::Complete => "complete",
-        QemuRrControlBoundaryTracePhase::CallbackEnter => "callback-enter",
-        QemuRrControlBoundaryTracePhase::Cancel => "cancel",
-    };
+    let phase = record.phase.as_str();
     format!(
         "{EVENT_NAME} phase={phase} request={} ack={} complete={} token=0x{:x} state={}",
         record.request, record.ack, record.complete, record.schedule_token, record.state
@@ -295,5 +374,80 @@ mod tests {
         ] {
             assert!(parse_qemu_rr_control_boundary_trace(&trace).is_err());
         }
+    }
+
+    #[test]
+    fn converts_real_boundary_trace_lines_into_formal_oracle_ndjson() {
+        let trace = concat!(
+            "crucible_sim_rr_control_boundary phase=request request=1 ack=0 complete=0 token=0x0 state=5\n",
+            "crucible_sim_rr_control_boundary phase=ack request=1 ack=1 complete=0 token=0x1 state=2\n",
+            "crucible_sim_rr_control_boundary phase=request request=2 ack=1 complete=0 token=0x1 state=5\n",
+            "crucible_sim_rr_control_boundary phase=complete request=2 ack=1 complete=1 token=0x1 state=4\n",
+            "crucible_sim_rr_control_boundary phase=cancel request=2 ack=2 complete=2 token=0x2 state=2\n",
+        );
+
+        let records = parse_qemu_rr_control_boundary_trace(trace)
+            .unwrap_or_else(|error| panic!("real trace should parse: {error}"));
+        let ndjson = to_formal_trace_ndjson("node-0", &records)
+            .unwrap_or_else(|error| panic!("formal trace ndjson should serialize: {error}"));
+
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), 5);
+
+        let decoded: Vec<FormalTraceEvent> = lines
+            .iter()
+            .map(|line| {
+                serde_json::from_str(line)
+                    .unwrap_or_else(|error| panic!("ndjson line should decode: {error}"))
+            })
+            .collect();
+
+        assert_eq!(
+            decoded,
+            vec![
+                FormalTraceEvent::RrBoundaryTransition {
+                    node_id: String::from("node-0"),
+                    from_state: String::from("idle_wake_pending"),
+                    to_state: String::from("idle_wake_pending"),
+                    reason: String::from("request"),
+                    virtual_time_ticks: 0,
+                },
+                FormalTraceEvent::RrBoundaryTransition {
+                    node_id: String::from("node-0"),
+                    from_state: String::from("idle_wake_pending"),
+                    to_state: String::from("idle"),
+                    reason: String::from("ack"),
+                    virtual_time_ticks: 0,
+                },
+                FormalTraceEvent::RrBoundaryTransition {
+                    node_id: String::from("node-0"),
+                    from_state: String::from("idle"),
+                    to_state: String::from("idle_wake_pending"),
+                    reason: String::from("request"),
+                    virtual_time_ticks: 0,
+                },
+                FormalTraceEvent::RrBoundaryTransition {
+                    node_id: String::from("node-0"),
+                    from_state: String::from("idle_wake_pending"),
+                    to_state: String::from("idle_wake_arming"),
+                    reason: String::from("complete"),
+                    virtual_time_ticks: 0,
+                },
+                FormalTraceEvent::RrBoundaryTransition {
+                    node_id: String::from("node-0"),
+                    from_state: String::from("idle_wake_arming"),
+                    to_state: String::from("idle"),
+                    reason: String::from("cancel"),
+                    virtual_time_ticks: 0,
+                },
+            ]
+        );
+
+        let first_json: serde_json::Value = serde_json::from_str(lines[0])
+            .unwrap_or_else(|error| panic!("valid json expected: {error}"));
+        assert_eq!(
+            first_json.get("kind").and_then(serde_json::Value::as_str),
+            Some("rr_boundary_transition")
+        );
     }
 }

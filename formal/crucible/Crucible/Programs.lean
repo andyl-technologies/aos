@@ -78,7 +78,8 @@ structure Program where
 /-- Every model command an implementation must reproduce, named after its file
 under `vectors/`. -/
 def modelCommands : List String :=
-  ["node-contract", "order-key", "rng-domain", "time-grid", "trace-profile"]
+  ["control-lifecycle", "node-contract", "order-key", "rng-domain",
+   "rr-boundary", "scheduler", "shmem", "spsc-ring", "time-grid", "trace-profile"]
 
 /-- The command that prints this table for the Nix tree-completeness check. -/
 def tableCommand : String := "programs"
@@ -96,8 +97,8 @@ def qemuCrucible : Program where
   name := "qemu-crucible"
   role := "Patched QEMU TCG emulator executing unmodified guest kernels under " ++
     "instruction-count virtual time with deterministic stop ceilings."
-  modules := ["Crucible.Core.Time", "Crucible.Core.Trace"]
-  vectors := ["time-grid", "trace-profile"]
+  modules := ["Crucible.Core.Time", "Crucible.Core.Trace", "Crucible.Vm.RrBoundary"]
+  vectors := ["rr-boundary", "time-grid", "trace-profile"]
   denied :=
     [.readHostClockInCore, .mutateCanonicalState, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]
@@ -107,8 +108,13 @@ def crucibleQemuPlugin : Program where
   name := "crucible-qemu-plugin"
   role := "In-QEMU TCG plugin enforcing virtual-time ceilings, idle parking, " ++
     "shared-memory ring I/O, and white-box marker capture across the GPL boundary."
-  modules := ["Crucible.Core.Order", "Crucible.Core.Time", "Crucible.Core.Trace"]
-  vectors := ["order-key", "time-grid", "trace-profile"]
+  modules :=
+    ["Crucible.Core.Order", "Crucible.Core.Time", "Crucible.Core.Trace",
+     "Crucible.Protocol.Control", "Crucible.Protocol.Shmem",
+     "Crucible.Protocol.SpscRing", "Crucible.Vm.RrBoundary"]
+  vectors :=
+    ["control-lifecycle", "order-key", "rr-boundary", "shmem", "spsc-ring",
+     "time-grid", "trace-profile"]
   denied :=
     [.readHostClockInCore, .mutateCanonicalState, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]
@@ -131,8 +137,12 @@ def crucibleQemuHost : Program where
     "versioned control socket and shared-memory ABI without linking QEMU."
   modules :=
     ["Crucible.Core.Order", "Crucible.Core.Time", "Crucible.Core.Trace",
-     "Crucible.NodeContract"]
-  vectors := ["node-contract", "order-key", "time-grid", "trace-profile"]
+     "Crucible.NodeContract", "Crucible.Protocol.Control",
+     "Crucible.Protocol.Shmem", "Crucible.Protocol.SpscRing",
+     "Crucible.Vm.RrBoundary"]
+  vectors :=
+    ["control-lifecycle", "node-contract", "order-key", "rr-boundary",
+     "shmem", "spsc-ring", "time-grid", "trace-profile"]
   denied :=
     [.linkGplQemu, .readHostClockInCore, .mutateCanonicalState, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]
@@ -144,8 +154,13 @@ def crucibleEngine : Program where
     "coordinator, fault engine, and whole-world activation barrier."
   modules :=
     ["Crucible.Core.Digest", "Crucible.Core.Order", "Crucible.Core.Rng",
-     "Crucible.Core.Time", "Crucible.Core.Trace", "Crucible.NodeContract"]
-  vectors := ["node-contract", "order-key", "rng-domain", "time-grid", "trace-profile"]
+     "Crucible.Core.Time", "Crucible.Core.Trace",
+     "Crucible.Engine.Scheduler.Admission", "Crucible.Engine.Scheduler.Concurrent",
+     "Crucible.Engine.Scheduler.HeldStop", "Crucible.Engine.Scheduler.Horizon",
+     "Crucible.Engine.Scheduler.RunJournal", "Crucible.NodeContract"]
+  vectors :=
+    ["node-contract", "order-key", "rng-domain", "scheduler", "time-grid",
+     "trace-profile"]
   denied :=
     [.linkGplQemu, .readHostClockInCore, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]
