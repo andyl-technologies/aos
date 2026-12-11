@@ -1181,31 +1181,63 @@ theorem hotcache_forged_shards_rejected (manifest : Manifest) (hc : Hotcache)
   have hBne : (shardTreeRoot hc.shards != manifest.treeRoot) = true := bne_iff_ne.mpr forged
   simp [hotcacheLookup, hBne]
 
+/-- Exact finite list of leaf shard preimages fetched and verified by
+`fetchMatchingShards fetchShard _ matching`: `shardPreimage rs` for every
+matching zone shard whose `fetchShard z.nodeId` returned `some rs`. -/
+def fetchedShardPreimages (fetchShard : Digest → Option (List Record))
+    (matching : List ZoneShardMeta) : List Bytes :=
+  matching.filterMap fun z => (fetchShard z.nodeId).map shardPreimage
+
+/-- Exact finite list of all BLAKE3 preimages hashed on the untrusted Hotcache
+side during `hotcacheLookup manifest hc fetchShard ns key`: every inner/root
+preimage of `shardTreeRoot hc.shards`, plus `shardPreimage` of every matching
+shard fetched from `fetchShard`. -/
+def hotcacheLookupPreimages (hc : Hotcache)
+    (fetchShard : Digest → Option (List Record)) (ns key : Bytes) : List Bytes :=
+  shardTreePreimages hc.shards ++
+    fetchedShardPreimages fetchShard
+      (hc.shards.filter fun z => z.contains (compositeKey ns key))
+
 /-- **Direct Prolly `treeRoot` Authentication of `Hotcache.shards`:**
-Under any injective length-bounded hash `h`, whenever `hc.shards` is CBOR-valid
-and `shardTreeRootWith h hc.shards = multimapRootWith h l1` for an `isValid`
-multimap `l1`, `hc.shards` is STRICTLY IDENTICAL to the canonical Prolly leaf
-shard list `(prollyLeafShardsWith h l1).map Prod.fst` — ZERO omitted shards and
-ZERO forged `(minKey, maxKey)` bounds! -/
+Under any injective hash `h` satisfying the local CBOR length bound on the
+finite hashed preimages `shardTreePreimagesWith h hc.shards ++ multimapPreimagesWith h l1`,
+whenever `hc.shards` is CBOR-valid and `shardTreeRootWith h hc.shards = multimapRootWith h l1`
+for an `isValid` multimap `l1`, `hc.shards` is STRICTLY IDENTICAL to the
+canonical Prolly leaf shard list `(prollyLeafShardsWith h l1).map Prod.fst` —
+ZERO omitted shards and ZERO forged `(minKey, maxKey)` bounds! -/
 theorem hotcache_shards_authenticated_by_treeRoot {h : Bytes → Bytes}
-    (inj : Blake3.HashInjective h) (hBound : ∀ bs, (h bs).length < Cbor.limit)
+    (inj : Blake3.HashInjective h)
     {hc : Hotcache} {l1 : Multimap}
+    (hBound : ∀ bs ∈ shardTreePreimagesWith h hc.shards ++ multimapPreimagesWith h l1,
+      (h bs).length < Cbor.limit)
     (hHcValid : shardsValid hc.shards = true) (hL1Valid : isValid l1 = true)
     (hRoot : shardTreeRootWith h hc.shards = multimapRootWith h l1) :
-    hc.shards = (prollyLeafShardsWith h l1).map Prod.fst :=
-  shardTreeRootWith_injective inj hBound hHcValid
-    (prollyLeafShardsWith_shardsValid hBound hL1Valid) hRoot
+    hc.shards = (prollyLeafShardsWith h l1).map Prod.fst := by
+  have hBLeaf : ∀ bs ∈ leafShardPreimages l1, (h bs).length < Cbor.limit :=
+    fun bs hbs => hBound bs (List.mem_append_right _ (List.mem_append_left _ hbs))
+  have hBTree : ∀ bs ∈ shardTreePreimagesWith h hc.shards ++
+      shardTreePreimagesWith h ((prollyLeafShardsWith h l1).map Prod.fst),
+      (h bs).length < Cbor.limit := by
+    intro bs hbs
+    rcases List.mem_append.mp hbs with h1 | h2
+    · exact hBound bs (List.mem_append_left _ h1)
+    · exact hBound bs (List.mem_append_right _ (List.mem_append_right _ h2))
+  exact shardTreeRootWith_injective inj hBTree hHcValid
+    (prollyLeafShardsWith_shardsValid hBLeaf hL1Valid) hRoot
 
 /-- Concrete BLAKE3 constructive collision dichotomy for `Hotcache.shards`
-authentication against `multimapRoot l1`. -/
+authentication against `multimapRoot l1` (`Blake3.CollidesIn` over the exact
+finite shard-tree preimage lists). -/
 theorem hotcache_shards_authenticated_by_treeRoot_or_collides
     {hc : Hotcache} {l1 : Multimap}
     (hHcValid : hotcacheLayout.Valid hc) (hL1Valid : isValid l1 = true)
     (hRoot : shardTreeRoot hc.shards = multimapRoot l1) :
     hc.shards = (prollyLeafShards l1).map Prod.fst ∨
-      ∃ a b, Blake3.Collides Blake3.hash256 a b :=
+      Blake3.CollidesIn Blake3.hash256
+        (shardTreePreimages hc.shards)
+        (shardTreePreimages ((prollyLeafShards l1).map Prod.fst)) :=
   shardTreeRoot_eq_or_collides (hotcacheLayout_valid_shardsValid hHcValid)
-    (prollyLeafShardsWith_shardsValid (fun _ => by rw [Blake3.hash256_length]; decide) hL1Valid)
+    (prollyLeafShardsWith_shardsValid (fun _ _ => by rw [Blake3.hash256_length]; decide) hL1Valid)
     hRoot
 
 private theorem bytes_lt_append_of_lt_no_zero_tail {x y u v : Bytes}
@@ -1397,14 +1429,115 @@ theorem hotcacheLookup_no_forged_hotcache {manifest : Manifest} {l1 : Multimap} 
       ((hotcacheWellFormed_iff hc').mp hNotBad.1.1.2).1
     exact hotcacheDigest_eq_or_collides hWf' auth.2.2.2.2.2.2.1 hDigEq
 
+private theorem fetchMatchingShards_sound_untrusted
+    (fetchShard : Digest → Option (List Record))
+    (p : Record → Bool) (pred : ZoneShardMeta → Bool)
+    (l1 : Multimap) (hVal : isValid l1 = true)
+    (hSkip : ∀ (z : ZoneShardMeta) (r : Record),
+      p r = true → z.contains (compositeKey r.rkey.ns r.rkey.key) = true → pred z = true)
+    {out : List Record}
+    (hFetch : fetchMatchingShards fetchShard p
+      (((prollyLeafShards l1).map Prod.fst).filter pred) = some out) :
+    out = l1.filter p ∨
+      Blake3.CollidesIn Blake3.hash256
+        (fetchedShardPreimages fetchShard (((prollyLeafShards l1).map Prod.fst).filter pred))
+        (leafShardPreimages l1) := by
+  have hWalk : ∀ (pairs : List (ZoneShardMeta × List Record)) (res : List Record),
+      (∀ pair ∈ pairs,
+        isValid pair.2 = true ∧
+        shardDigest pair.2 = pair.1.nodeId ∧
+        shardPreimage pair.2 ∈ leafShardPreimages l1 ∧
+        ∀ r ∈ pair.2, pair.1.contains (compositeKey r.rkey.ns r.rkey.key) = true) →
+      fetchMatchingShards fetchShard p ((pairs.map Prod.fst).filter pred) = some res →
+      res = (pairs.map Prod.snd).flatten.filter p ∨
+        Blake3.CollidesIn Blake3.hash256
+          (fetchedShardPreimages fetchShard ((pairs.map Prod.fst).filter pred))
+          (leafShardPreimages l1) := by
+    intro pairs
+    induction pairs with
+    | nil =>
+      intro res _ hF
+      simp only [List.map_nil, List.filter_nil, fetchMatchingShards,
+        Option.some.injEq] at hF
+      exact .inl (by simp [← hF])
+    | cons pair rest ih =>
+      intro res hAll hF
+      have ⟨hValP, hDigP, hMemP, hCovP⟩ := hAll pair List.mem_cons_self
+      simp only [List.map_cons, List.filter_cons, List.flatten_cons, List.filter_append] at hF ⊢
+      by_cases hC : pred pair.1 = true
+      · simp only [hC, ite_true, fetchMatchingShards] at hF
+        cases hF1 : fetchShard pair.1.nodeId with
+        | none => rw [hF1] at hF; cases hF
+        | some rs =>
+          cases hF2 : fetchMatchingShards fetchShard p ((rest.map Prod.fst).filter pred) with
+          | none => rw [hF1, hF2] at hF; cases hF
+          | some more =>
+            rw [hF1, hF2] at hF
+            dsimp only at hF
+            split at hF
+            · rename_i hOkRs
+              cases hF
+              simp only [Bool.and_eq_true, beq_iff_eq] at hOkRs
+              have hSameDig : shardDigest rs = shardDigest pair.2 :=
+                hOkRs.2.trans hDigP.symm
+              have hPreListEq :
+                  fetchedShardPreimages fetchShard
+                    (if pred pair.1 = true then pair.1 :: (rest.map Prod.fst).filter pred
+                     else (rest.map Prod.fst).filter pred) =
+                  shardPreimage rs ::
+                    fetchedShardPreimages fetchShard ((rest.map Prod.fst).filter pred) := by
+                simp [hC, fetchedShardPreimages, hF1]
+              rcases shardDigest_eq_or_collides hOkRs.1 hValP hSameDig with hRsEq | hCol
+              · rcases ih more (fun q hq => hAll q (List.mem_cons_of_mem _ hq)) hF2 with
+                  hMoreEq | hCol2
+                · exact .inl (by rw [hRsEq, hMoreEq])
+                · exact .inr (hCol2.mono
+                    (fun _ hx => hPreListEq ▸ List.mem_cons_of_mem _ hx)
+                    (fun _ hy => hy))
+              · exact .inr ⟨shardPreimage rs, hPreListEq ▸ List.mem_cons_self,
+                  shardPreimage pair.2, hMemP, hCol⟩
+            · cases hF
+      · simp only [hC] at hF
+        have hEmpty : pair.2.filter p = [] := by
+          apply List.filter_eq_nil_iff.mpr
+          intro r hr
+          cases hp : p r with
+          | false => exact Bool.false_ne_true
+          | true => exact absurd (hSkip pair.1 r hp (hCovP r hr)) hC
+        rcases ih res (fun q hq => hAll q (List.mem_cons_of_mem _ hq)) hF with
+          hMoreEq | hCol2
+        · exact .inl (by rw [hEmpty, List.nil_append, hMoreEq])
+        · exact .inr (by simpa [hC] using hCol2)
+  have hPairsOk : ∀ pair ∈ prollyLeafShards l1,
+      isValid pair.2 = true ∧
+      shardDigest pair.2 = pair.1.nodeId ∧
+      shardPreimage pair.2 ∈ leafShardPreimages l1 ∧
+      ∀ r ∈ pair.2, pair.1.contains (compositeKey r.rkey.ns r.rkey.key) = true := by
+    intro pair hPair
+    obtain ⟨chunk, _, hMake⟩ := List.mem_filterMap.mp hPair
+    cases chunk with
+    | nil => cases hMake
+    | cons hd tl =>
+      have hBase := makeZoneShardPairWith_covers hMake List.mem_cons_self
+      refine ⟨prollyLeafShardsWith_chunk_isValid hVal hPair, ?_,
+        prollyLeafShardsWith_shardPreimage_mem hPair, fun r hr => ?_⟩
+      · rw [hBase.2.2]; exact hBase.2.1.symm
+      · rw [hBase.2.2] at hr
+        exact (makeZoneShardPairWith_covers hMake hr).1
+  rcases hWalk (prollyLeafShards l1) out hPairsOk hFetch with hEq | hCol
+  · rw [prollyLeafShards, prollyLeafShards_flatten] at hEq
+    exact .inl hEq
+  · exact .inr hCol
+
 /-- **Zero-Trust Hotcache Lookup Soundness (`hotcacheLookup_sound_untrusted`):**
 Even for a **COMPLETELY UNTRUSTED / ADVERSARIAL** `(hc, fetchShard)` — with ZERO
 `buildHotcacheWithShards` assumption and ZERO trust in `hc`'s Bloom filter or
 shard store! — whenever `hotcacheLookup manifest hc fetchShard ns key = some recs`
 with `recs ≠ []` (a non-empty lookup hit) and the home L1 multimap satisfies
-`multimapRoot l1 = manifest.treeRoot`, `isCanonical l1 = true`, and
-`isValid l1 = true`, `recs` MUST equal `fullTreeLookup l1 ns key` (or produce an
-explicit `Blake3.Collides Blake3.hash256` witness)! -/
+`multimapRoot l1 = manifest.treeRoot` and `isValid l1 = true`, `recs` MUST equal
+`fullTreeLookup l1 ns key`, or two concrete preimages in
+`hotcacheLookupPreimages hc fetchShard ns key` and `multimapPreimages l1`
+collide under `Blake3.hash256` (`Blake3.CollidesIn`). -/
 theorem hotcacheLookup_sound_untrusted {manifest : Manifest} {l1 : Multimap}
     (hRoot : multimapRoot l1 = manifest.treeRoot)
     (hVal : isValid l1 = true)
@@ -1412,7 +1545,10 @@ theorem hotcacheLookup_sound_untrusted {manifest : Manifest} {l1 : Multimap}
     {ns key : Bytes} {recs : List Record}
     (hHit : hotcacheLookup manifest hc fetchShard ns key = some recs)
     (hNonEmpty : recs ≠ []) :
-    recs = fullTreeLookup l1 ns key ∨ ∃ a b, Blake3.Collides Blake3.hash256 a b := by
+    recs = fullTreeLookup l1 ns key ∨
+      Blake3.CollidesIn Blake3.hash256
+        (hotcacheLookupPreimages hc fetchShard ns key)
+        (multimapPreimages l1) := by
   unfold hotcacheLookup at hHit
   split at hHit
   · cases hHit
@@ -1438,86 +1574,25 @@ theorem hotcacheLookup_sound_untrusted {manifest : Manifest} {l1 : Multimap}
           dsimp only at hHit
           split at hHit
           · cases hHit
-            rw [hShardsEq] at hFetch
-            have hWalk : ∀ (pairs : List (ZoneShardMeta × List Record)) (out : List Record),
-                (∀ pair ∈ pairs,
-                  isValid pair.2 = true ∧
-                  shardDigest pair.2 = pair.1.nodeId ∧
-                  ∀ r ∈ pair.2, pair.1.contains (compositeKey r.rkey.ns r.rkey.key) = true) →
-                fetchMatchingShards fetchShard p ((pairs.map Prod.fst).filter fun z => z.contains ck) =
-                  some out →
-                out = (pairs.map Prod.snd).flatten.filter p ∨
-                  ∃ a b, Blake3.Collides Blake3.hash256 a b := by
-              intro pairs
-              induction pairs with
-              | nil =>
-                intro out _ hF
-                simp only [List.map_nil, List.filter_nil, fetchMatchingShards,
-                  Option.some.injEq] at hF
-                exact .inl (by simp [← hF])
-              | cons pair rest ih =>
-                intro out hAll hF
-                have ⟨hValP, hDigP, hCovP⟩ := hAll pair List.mem_cons_self
-                simp only [List.map_cons, List.filter_cons, List.flatten_cons, List.filter_append] at hF ⊢
-                by_cases hC : pair.1.contains ck = true
-                · simp only [hC, ite_true, fetchMatchingShards] at hF
-                  cases hF1 : fetchShard pair.1.nodeId with
-                  | none => rw [hF1] at hF; cases hF
-                  | some rs =>
-                    cases hF2 : fetchMatchingShards fetchShard p
-                        ((rest.map Prod.fst).filter fun z => z.contains ck) with
-                    | none => rw [hF1, hF2] at hF; cases hF
-                    | some more =>
-                      rw [hF1, hF2] at hF
-                      dsimp only at hF
-                      split at hF
-                      · rename_i hOkRs
-                        cases hF
-                        simp only [Bool.and_eq_true, beq_iff_eq] at hOkRs
-                        have hSameDig : shardDigest rs = shardDigest pair.2 :=
-                          hOkRs.2.trans hDigP.symm
-                        rcases shardDigest_eq_or_collides hOkRs.1 hValP hSameDig with hRsEq | hCol
-                        · rcases ih more (fun q hq => hAll q (List.mem_cons_of_mem _ hq)) hF2 with
-                            hMoreEq | hCol2
-                          · exact .inl (by rw [hRsEq, hMoreEq])
-                          · exact .inr hCol2
-                        · exact .inr ⟨_, _, hCol⟩
-                      · cases hF
-                · simp only [hC] at hF
-                  have hEmpty : pair.2.filter p = [] := by
-                    apply List.filter_eq_nil_iff.mpr
-                    intro r hr
-                    cases hp : p r with
-                    | false => exact Bool.false_ne_true
-                    | true =>
-                      simp only [p, Bool.and_eq_true, beq_iff_eq] at hp
-                      have hCovR := hCovP r hr
-                      rw [hp.1, hp.2] at hCovR
-                      exact absurd hCovR hC
-                  rcases ih out (fun q hq => hAll q (List.mem_cons_of_mem _ hq)) hF with
-                    hMoreEq | hCol2
-                  · exact .inl (by rw [hEmpty, List.nil_append, hMoreEq])
-                  · exact .inr hCol2
-            have hPairsOk : ∀ pair ∈ prollyLeafShards l1,
-                isValid pair.2 = true ∧
-                shardDigest pair.2 = pair.1.nodeId ∧
-                ∀ r ∈ pair.2, pair.1.contains (compositeKey r.rkey.ns r.rkey.key) = true := by
-              intro pair hPair
-              obtain ⟨chunk, _, hMake⟩ := List.mem_filterMap.mp hPair
-              cases chunk with
-              | nil => cases hMake
-              | cons hd tl =>
-                have hBase := makeZoneShardPairWith_covers hMake List.mem_cons_self
-                refine ⟨prollyLeafShardsWith_chunk_isValid hVal hPair, ?_, fun r hr => ?_⟩
-                · rw [hBase.2.2]; exact hBase.2.1.symm
-                · rw [hBase.2.2] at hr
-                  exact (makeZoneShardPairWith_covers hMake hr).1
-            rcases hWalk (prollyLeafShards l1) recs hPairsOk hFetch with hEq | hCol2
-            · rw [prollyLeafShards, prollyLeafShards_flatten] at hEq
-              exact .inl hEq
-            · exact .inr hCol2
+            have hFetchAuth : fetchMatchingShards fetchShard p
+                (((prollyLeafShards l1).map Prod.fst).filter fun z => z.contains ck) = some recs := by
+              rw [← hShardsEq]; exact hFetch
+            have hSkip : ∀ (z : ZoneShardMeta) (r : Record),
+                p r = true → z.contains (compositeKey r.rkey.ns r.rkey.key) = true →
+                z.contains ck = true := by
+              intro z r hpr hCov
+              simp only [p, Bool.and_eq_true, beq_iff_eq] at hpr
+              simpa [ck, hpr.1, hpr.2] using hCov
+            rcases fetchMatchingShards_sound_untrusted fetchShard p (fun z => z.contains ck)
+                l1 hVal hSkip hFetchAuth with hEq | hCol2
+            · exact .inl hEq
+            · exact .inr (hCol2.mono
+                (fun _ hx => List.mem_append_right _ (hShardsEq.symm ▸ hx))
+                (fun _ hy => List.mem_append_left _ hy))
           · cases hHit
-      · exact .inr hCol
+      · exact .inr (hCol.mono
+          (fun _ hx => List.mem_append_left _ hx)
+          (fun _ hy => List.mem_append_right _ hy))
 
 /-- **Non-Tautological External Content-Addressed Hotcache Equivalence:**
 For ANY canonical, valid multimap `m` with `multimapRoot m = manifest.treeRoot`,
@@ -1663,6 +1738,112 @@ theorem hotcachePrefixScan_forged_shards_rejected (manifest : Manifest) (hc : Ho
   have hBne : (shardTreeRoot hc.shards != manifest.treeRoot) = true := bne_iff_ne.mpr forged
   simp [hotcachePrefixScan, hBne]
 
+private theorem zoneShardMeta_overlapsPrefix_of_contains (ns keyPrefix : Bytes)
+    (z : ZoneShardMeta) (r : Record)
+    (hpr : (r.rkey.ns == ns && Store.bytesPrefix keyPrefix r.rkey.key) = true)
+    (hCov : z.contains (compositeKey r.rkey.ns r.rkey.key) = true) :
+    z.overlapsPrefix ns keyPrefix = true := by
+  simp only [Bool.and_eq_true, beq_iff_eq] at hpr
+  obtain ⟨hNsEq, hPre⟩ := hpr
+  obtain ⟨tail, hKeyEq⟩ := (Store.bytesPrefix_iff _ _).mp hPre
+  have hCkEq : compositeKey r.rkey.ns r.rkey.key = compositeKey ns keyPrefix ++ tail := by
+    simp [compositeKey, hNsEq, hKeyEq, List.append_assoc]
+  simp only [ZoneShardMeta.contains, Bool.and_eq_true, decide_eq_true_eq] at hCov
+  obtain ⟨hMinLe, hMaxGe⟩ := hCov
+  have hMaxNotLt : ¬ (z.maxKey < compositeKey ns keyPrefix) := by
+    intro hLt
+    by_cases hEq : compositeKey r.rkey.ns r.rkey.key = compositeKey ns keyPrefix
+    · rw [hEq] at hMaxGe; exact hMaxGe hLt
+    · have hPrefLtCk : compositeKey ns keyPrefix < compositeKey r.rkey.ns r.rkey.key := by
+        rw [hCkEq] at hEq ⊢
+        cases tail with
+        | nil => simp at hEq
+        | cons b bs =>
+          have auxLt : ∀ (u : Bytes), u < u ++ (b :: bs) := by
+            intro u
+            induction u with
+            | nil => simp
+            | cons x xs ih => exact List.cons_lt_cons_iff.mpr (.inr ⟨rfl, ih⟩)
+          exact auxLt (compositeKey ns keyPrefix)
+      exact hMaxGe (List.lt_trans hLt hPrefLtCk)
+  have hMinCase : z.minKey < compositeKey ns keyPrefix ∨
+      Store.bytesPrefix (compositeKey ns keyPrefix) z.minKey = true := by
+    by_cases hLt : z.minKey < compositeKey ns keyPrefix
+    · exact .inl hLt
+    · refine .inr (bytesPrefix_of_between (a := compositeKey ns keyPrefix)
+        (c := compositeKey r.rkey.ns r.rkey.key) ?_ ?_ hLt hMinLe)
+      · exact (Store.bytesPrefix_iff _ _).mpr ⟨[], by simp⟩
+      · exact (Store.bytesPrefix_iff _ _).mpr ⟨tail, hCkEq⟩
+  simp only [ZoneShardMeta.overlapsPrefix, Bool.and_eq_true, Bool.not_eq_true',
+    Bool.or_eq_true, decide_eq_false_iff_not, decide_eq_true_eq]
+  exact ⟨hMaxNotLt, hMinCase⟩
+
+/-- Exact finite list of all BLAKE3 preimages hashed on the untrusted Hotcache
+side during `hotcachePrefixScan manifest hc fetchShard ns keyPrefix`: every
+inner/root preimage of `shardTreeRoot hc.shards`, plus `shardPreimage` of every
+prefix-overlapping shard fetched from `fetchShard`. -/
+def hotcachePrefixScanPreimages (hc : Hotcache)
+    (fetchShard : Digest → Option (List Record)) (ns keyPrefix : Bytes) : List Bytes :=
+  shardTreePreimages hc.shards ++
+    fetchedShardPreimages fetchShard
+      (hc.shards.filter fun z => z.overlapsPrefix ns keyPrefix)
+
+/-- **Zero-Trust Hotcache Prefix-Scan Soundness (`hotcachePrefixScan_sound_untrusted`):**
+Even for a **COMPLETELY UNTRUSTED / ADVERSARIAL** `(hc, fetchShard)` — and
+even when `recs = []` (because `hotcachePrefixScan` never short-circuits on the
+Bloom filter!) — whenever `hotcachePrefixScan manifest hc fetchShard ns keyPrefix = some recs`
+and the home L1 multimap satisfies `multimapRoot l1 = manifest.treeRoot` and
+`isValid l1 = true`, `recs` MUST equal `prefixScan l1 ns keyPrefix`, or two
+concrete preimages in `hotcachePrefixScanPreimages hc fetchShard ns keyPrefix`
+and `multimapPreimages l1` collide under `Blake3.hash256` (`Blake3.CollidesIn`). -/
+theorem hotcachePrefixScan_sound_untrusted {manifest : Manifest} {l1 : Multimap}
+    (hRoot : multimapRoot l1 = manifest.treeRoot)
+    (hVal : isValid l1 = true)
+    {hc : Hotcache} {fetchShard : Digest → Option (List Record)}
+    {ns keyPrefix : Bytes} {recs : List Record}
+    (hHit : hotcachePrefixScan manifest hc fetchShard ns keyPrefix = some recs) :
+    recs = prefixScan l1 ns keyPrefix ∨
+      Blake3.CollidesIn Blake3.hash256
+        (hotcachePrefixScanPreimages hc fetchShard ns keyPrefix)
+        (multimapPreimages l1) := by
+  unfold hotcachePrefixScan at hHit
+  split at hHit
+  · cases hHit
+  · rename_i hGuardOk
+    simp only [Bool.or_eq_true, bne_iff_ne, Bool.not_eq_true', not_or,
+      Decidable.not_not, Bool.not_eq_false] at hGuardOk
+    have hTreeEq : shardTreeRoot hc.shards = multimapRoot l1 :=
+      hGuardOk.1.1.1.1.2.trans hRoot.symm
+    have hHcLayoutVal : hotcacheLayout.Valid hc :=
+      ((hotcacheWellFormed_iff hc).mp hGuardOk.1.1.2).1
+    rcases hotcache_shards_authenticated_by_treeRoot_or_collides hHcLayoutVal hVal hTreeEq with
+      hShardsEq | hCol
+    · dsimp only at hHit
+      let p : Record → Bool := fun r => r.rkey.ns == ns && Store.bytesPrefix keyPrefix r.rkey.key
+      cases hFetch : fetchMatchingShards fetchShard p
+          (hc.shards.filter fun z => z.overlapsPrefix ns keyPrefix) with
+      | none => rw [hFetch] at hHit; cases hHit
+      | some fetched =>
+        rw [hFetch] at hHit
+        dsimp only at hHit
+        split at hHit
+        · cases hHit
+          have hFetchAuth : fetchMatchingShards fetchShard p
+              (((prollyLeafShards l1).map Prod.fst).filter fun z => z.overlapsPrefix ns keyPrefix) =
+              some recs := by
+            rw [← hShardsEq]; exact hFetch
+          rcases fetchMatchingShards_sound_untrusted fetchShard p
+              (fun z => z.overlapsPrefix ns keyPrefix) l1 hVal
+              (zoneShardMeta_overlapsPrefix_of_contains ns keyPrefix) hFetchAuth with hEq | hCol2
+          · exact .inl hEq
+          · exact .inr (hCol2.mono
+              (fun _ hx => List.mem_append_right _ (hShardsEq.symm ▸ hx))
+              (fun _ hy => List.mem_append_left _ hy))
+        · cases hHit
+    · exact .inr (hCol.mono
+        (fun _ hx => List.mem_append_left _ hx)
+        (fun _ hy => List.mem_append_right _ hy))
+
 /-- **External Hotcache Prefix-Scan Equivalence (`hotcachePrefixScan_exact`):**
 For ANY canonical, valid multimap `m` with `multimapRoot m = manifest.treeRoot`,
 ANY `bloomBits > 0`, ANY wire-valid built Hotcache committed in
@@ -1697,44 +1878,7 @@ theorem hotcachePrefixScan_exact (manifest : Manifest) (m : Multimap)
   simp only [bne_self_eq_false, hNe0, hLenB, Bool.not_true, Bool.or_self,
     Bool.false_eq_true, ite_false]
   let p : Record → Bool := fun r => r.rkey.ns == ns && Store.bytesPrefix keyPrefix r.rkey.key
-  have hCoversOverlaps : ∀ (z : ZoneShardMeta) (r : Record),
-      p r = true → z.contains (compositeKey r.rkey.ns r.rkey.key) = true →
-      z.overlapsPrefix ns keyPrefix = true := by
-    intro z r hpr hCov
-    simp only [p, Bool.and_eq_true, beq_iff_eq] at hpr
-    obtain ⟨hNsEq, hPre⟩ := hpr
-    obtain ⟨tail, hKeyEq⟩ := (Store.bytesPrefix_iff _ _).mp hPre
-    have hCkEq : compositeKey r.rkey.ns r.rkey.key = compositeKey ns keyPrefix ++ tail := by
-      simp [compositeKey, hNsEq, hKeyEq, List.append_assoc]
-    simp only [ZoneShardMeta.contains, Bool.and_eq_true, decide_eq_true_eq] at hCov
-    obtain ⟨hMinLe, hMaxGe⟩ := hCov
-    have hMaxNotLt : ¬ (z.maxKey < compositeKey ns keyPrefix) := by
-      intro hLt
-      by_cases hEq : compositeKey r.rkey.ns r.rkey.key = compositeKey ns keyPrefix
-      · rw [hEq] at hMaxGe; exact hMaxGe hLt
-      · have hPrefLtCk : compositeKey ns keyPrefix < compositeKey r.rkey.ns r.rkey.key := by
-          rw [hCkEq] at hEq ⊢
-          cases tail with
-          | nil => simp at hEq
-          | cons b bs =>
-            have auxLt : ∀ (u : Bytes), u < u ++ (b :: bs) := by
-              intro u
-              induction u with
-              | nil => simp
-              | cons x xs ih => exact List.cons_lt_cons_iff.mpr (.inr ⟨rfl, ih⟩)
-            exact auxLt (compositeKey ns keyPrefix)
-        exact hMaxGe (List.lt_trans hLt hPrefLtCk)
-    have hMinCase : z.minKey < compositeKey ns keyPrefix ∨
-        Store.bytesPrefix (compositeKey ns keyPrefix) z.minKey = true := by
-      by_cases hLt : z.minKey < compositeKey ns keyPrefix
-      · exact .inl hLt
-      · refine .inr (bytesPrefix_of_between (a := compositeKey ns keyPrefix)
-          (c := compositeKey r.rkey.ns r.rkey.key) ?_ ?_ hLt hMinLe)
-        · exact (Store.bytesPrefix_iff _ _).mpr ⟨[], by simp⟩
-        · exact (Store.bytesPrefix_iff _ _).mpr ⟨tail, hCkEq⟩
-    simp only [ZoneShardMeta.overlapsPrefix, Bool.and_eq_true, Bool.not_eq_true',
-      Bool.or_eq_true, decide_eq_false_iff_not, decide_eq_true_eq]
-    exact ⟨hMaxNotLt, hMinCase⟩
+  have hCoversOverlaps := zoneShardMeta_overlapsPrefix_of_contains ns keyPrefix
   have aux : ∀ (pairs : List (ZoneShardMeta × List Record)),
       (∀ pair ∈ pairs,
         fetchShard pair.1.nodeId = some pair.2 ∧

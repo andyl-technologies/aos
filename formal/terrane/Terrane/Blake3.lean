@@ -276,6 +276,44 @@ of the exact preimages in scope rather than a pigeonhole tautology. -/
 def Collides (h : Bytes → Bytes) (x y : Bytes) : Prop :=
   x ≠ y ∧ h x = h y
 
+instance (h : Bytes → Bytes) (x y : Bytes) : Decidable (Collides h x y) :=
+  inferInstanceAs (Decidable (x ≠ y ∧ h x = h y))
+
+/-- Two concrete preimages drawn from the finite lists `S₁` and `S₂` collide
+under `h`. Because `S₁` and `S₂` are finite lists of actual hashed preimages,
+`CollidesIn Blake3.hash256 S₁ S₂` is decidable and provably `False` on
+non-colliding concrete inputs (never a pigeonhole tautology). -/
+def CollidesIn (h : Bytes → Bytes) (S₁ S₂ : List Bytes) : Prop :=
+  ∃ x ∈ S₁, ∃ y ∈ S₂, Collides h x y
+
+instance (h : Bytes → Bytes) (S₁ S₂ : List Bytes) : Decidable (CollidesIn h S₁ S₂) :=
+  inferInstanceAs (Decidable (∃ x ∈ S₁, ∃ y ∈ S₂, Collides h x y))
+
+/-- Monotonicity of `CollidesIn` under list inclusion. -/
+theorem CollidesIn.mono {h : Bytes → Bytes} {S₁ S₁' S₂ S₂' : List Bytes}
+    (h1 : ∀ x ∈ S₁, x ∈ S₁') (h2 : ∀ y ∈ S₂, y ∈ S₂')
+    (hc : CollidesIn h S₁ S₂) : CollidesIn h S₁' S₂' := by
+  obtain ⟨x, hx, y, hy, hxy⟩ := hc
+  exact ⟨x, h1 x hx, y, h2 y hy, hxy⟩
+
+/-- Symmetry of `CollidesIn` (swapping the two finite preimage sets). -/
+theorem CollidesIn.symm {h : Bytes → Bytes} {S₁ S₂ : List Bytes}
+    (hc : CollidesIn h S₁ S₂) : CollidesIn h S₂ S₁ := by
+  obtain ⟨x, hx, y, hy, hNe, hEq⟩ := hc
+  exact ⟨y, hy, x, hx, Ne.symm hNe, hEq.symm⟩
+
+/-- An empty left preimage list cannot contain a collision. -/
+theorem collidesIn_nil_left (h : Bytes → Bytes) (S₂ : List Bytes) :
+    ¬ CollidesIn h [] S₂ := by
+  rintro ⟨_, hx, _⟩
+  cases hx
+
+/-- An empty right preimage list cannot contain a collision. -/
+theorem collidesIn_nil_right (h : Bytes → Bytes) (S₁ : List Bytes) :
+    ¬ CollidesIn h S₁ [] := by
+  rintro ⟨_, _, _, hy, _⟩
+  cases hy
+
 /-- Idealized collision-resistance hypothesis for an abstract byte-string hash
 function `h`: distinct inputs produce distinct digests. Satisfied by
 unbounded-output models (`hashInjective_id`, `selfDelimitingHash_injective`) so
@@ -283,6 +321,12 @@ every structural theorem parameterized over `HashInjective h` is genuinely
 non-vacuous. -/
 def HashInjective (h : Bytes → Bytes) : Prop :=
   Function.Injective h
+
+/-- Any injective hash function produces no collisions on any finite preimage sets. -/
+theorem not_collidesIn_of_hashInjective {h : Bytes → Bytes} (inj : HashInjective h)
+    (S₁ S₂ : List Bytes) : ¬ CollidesIn h S₁ S₂ := by
+  rintro ⟨_, _, _, _, hNe, hEq⟩
+  exact hNe (inj hEq)
 
 /-- The identity function inhabits `HashInjective`. -/
 theorem hashInjective_id : HashInjective id :=
