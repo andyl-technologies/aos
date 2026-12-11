@@ -7,10 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use terrane_authz::{
-    AuthzRequest, Block, Caveat, Envelope, Grant, Link, Message, Pattern, Preimage, Proof,
-    ReplayCache, RootBlock, Token, TokenSignatureScheme, Verb, authorize,
-    encode_authorization_header, encode_token, parse_authorization_header, split_components,
-    well_formed,
+    AuthzRequest, Block, Caveat, Envelope, Grant, Link, MAX_SELECTOR_BYTES,
+    MAX_SELECTOR_HEADER_CHARS, Message, Pattern, Preimage, Proof, ReplayCache, RootBlock,
+    SELECTOR_HEADER, Token, TokenBundle, TokenSignatureScheme, Verb, authorize, decode_token,
+    encode_authorization_header, encode_selector_header_bytes, encode_token,
+    parse_authorization_header, parse_selector_header_bytes, split_components, well_formed,
+};
+use terrane_catalog::{
+    FreshnessMode, ScopedLabel, Selector as CatalogSelector, Tier as CatalogTier, TrustScope,
 };
 use terrane_cbor::encode as cbor_encode;
 use terrane_conformance::history_json::{parse_ref_record, render_ref_record};
@@ -29,8 +33,10 @@ use terrane_format::keys::{NONCE_BYTES, StoreKey};
 use terrane_format::records::Tombstone;
 use terrane_format::ref_record::encode_ref_record;
 use terrane_pack::{IdentityCodec, decode_index, encode_index};
-use terrane_trust::domains::{Answer, DomainStore, Query, Shelf, fold_members, observe};
-use terrane_trust::trust::{Origin, Selector, TrustHistory, view_items};
+use terrane_trust::domains::{
+    Answer, CatalogRoot, DomainStore, Query, Shelf, fold_members, observe,
+};
+use terrane_trust::trust::{Origin, Selector, TrustHistory};
 use terrane_trust::view::view_tree;
 use terrane_wire::body::{PresignRange, encode_has_request, encode_presign_request};
 use terrane_wire::edge;
@@ -178,6 +184,29 @@ fn parse_grant(j: &Value) -> Result<Grant, ConformanceError> {
     })
 }
 
+fn parse_claims(j: &Value) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ConformanceError> {
+    let Some(raw) = j.get("claims").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut claims = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let k = entry
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err_msg("claims.key", "missing `key`"))?
+            .as_bytes()
+            .to_vec();
+        let v = entry
+            .get("value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err_msg("claims.value", "missing `value`"))?
+            .as_bytes()
+            .to_vec();
+        claims.push((k, v));
+    }
+    Ok(claims)
+}
+
 fn parse_caveat(j: &Value) -> Result<Caveat, ConformanceError> {
     if let Some(time) = j.get("before").and_then(Value::as_u64) {
         return Ok(Caveat::Before(time));
@@ -185,21 +214,29 @@ fn parse_caveat(j: &Value) -> Result<Caveat, ConformanceError> {
     if let Some(pat) = j.get("ref").and_then(Value::as_str) {
         return Ok(Caveat::Ref(parse_pattern_str(pat)?));
     }
-    let fence = j
-        .get("epoch")
-        .ok_or_else(|| err_msg("caveat", "expected `before`, `ref`, or `epoch`"))?;
-    let name = fence
-        .get("ref")
-        .and_then(Value::as_str)
-        .ok_or_else(|| err_msg("caveat.epoch.ref", "missing `ref`"))?;
-    let value = fence
-        .get("value")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| err_msg("caveat.epoch.value", "missing `value`"))?;
-    Ok(Caveat::Epoch {
-        name: ref_name_components(name),
-        value,
-    })
+    if let Some(labels) = j.get("provenance").and_then(Value::as_array) {
+        let mut pairs = Vec::with_capacity(labels.len());
+        for entry in labels {
+            let k = entry
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| err_msg("caveat.provenance.key", "missing `key`"))?
+                .as_bytes()
+                .to_vec();
+            let v = entry
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| err_msg("caveat.provenance.value", "missing `value`"))?
+                .as_bytes()
+                .to_vec();
+            pairs.push((k, v));
+        }
+        return Ok(Caveat::Provenance(pairs));
+    }
+    Err(err_msg(
+        "caveat",
+        "expected `before`, `ref`, or `provenance`",
+    ))
 }
 
 fn parse_authz_request(j: &Value) -> Result<AuthzRequest, ConformanceError> {
@@ -249,6 +286,7 @@ impl SymbolicAuthzScheme {
                 body_hash: Vec::new(),
                 timestamp: 0,
                 nonce: Vec::new(),
+                selector_hash: Vec::new(),
             },
         }
     }
@@ -302,11 +340,13 @@ fn parse_symbolic_token(j: &Value) -> Result<Token, ConformanceError> {
         .as_bytes()
         .to_vec();
 
+    let claims = parse_claims(j)?;
     let root = RootBlock {
         subject,
         grants,
         expiry,
         holder,
+        claims,
     };
     let root_bytes = Message::Root(&root)
         .bytes()
@@ -443,12 +483,14 @@ fn parse_hex_token(j: &Value) -> Result<Token, ConformanceError> {
         }
     }
 
+    let claims = parse_claims(j)?;
     Ok(Token {
         root: RootBlock {
             subject,
             grants,
             expiry,
             holder,
+            claims,
         },
         signature,
         links,
@@ -467,11 +509,14 @@ fn render_caveat(c: &Caveat) -> Value {
     match c {
         Caveat::Before(time) => json!({ "before": time }),
         Caveat::Ref(pat) => json!({ "ref": bytes_to_text(&pat.render()) }),
-        Caveat::Epoch { name, value } => json!({
-            "epoch": {
-                "ref": ref_components_to_str(name),
-                "value": value,
-            }
+        Caveat::Provenance(pairs) => json!({
+            "provenance": pairs
+                .iter()
+                .map(|(k, v)| json!({
+                    "key": bytes_to_text(k),
+                    "value": bytes_to_text(v),
+                }))
+                .collect::<Vec<_>>()
         }),
     }
 }
@@ -489,14 +534,41 @@ fn render_token(t: &Token) -> Value {
             })
         })
         .collect();
-    json!({
-        "subject": bytes_to_text(&t.root.subject),
-        "grants": t.root.grants.iter().map(render_grant).collect::<Vec<_>>(),
-        "expiry": t.root.expiry,
-        "holder": hex_encode(&t.root.holder),
-        "signature": hex_encode(&t.signature),
-        "blocks": blocks,
-    })
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "subject".to_owned(),
+        Value::String(bytes_to_text(&t.root.subject)),
+    );
+    obj.insert(
+        "grants".to_owned(),
+        json!(t.root.grants.iter().map(render_grant).collect::<Vec<_>>()),
+    );
+    obj.insert("expiry".to_owned(), json!(t.root.expiry));
+    obj.insert(
+        "holder".to_owned(),
+        Value::String(hex_encode(&t.root.holder)),
+    );
+    obj.insert(
+        "signature".to_owned(),
+        Value::String(hex_encode(&t.signature)),
+    );
+    if !t.root.claims.is_empty() {
+        obj.insert(
+            "claims".to_owned(),
+            json!(
+                t.root
+                    .claims
+                    .iter()
+                    .map(|(k, v)| json!({
+                        "key": bytes_to_text(k),
+                        "value": bytes_to_text(v),
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    obj.insert("blocks".to_owned(), Value::Array(blocks));
+    Value::Object(obj)
 }
 
 // ---------------------------------------------------------------------------
@@ -566,33 +638,6 @@ fn vectors_authorize() {
             .and_then(Value::as_u64)
             .ok_or_else(|| err_msg("authorize.now", "missing `now`"))?;
 
-        let mut epochs_map: BTreeMap<(Domain, Vec<Vec<u8>>), u64> = BTreeMap::new();
-        if let Some(rows) = pair.input.get("epochs").and_then(Value::as_array) {
-            for row in rows {
-                let domain = parse_domain_str(
-                    row.get("domain")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| err_msg("epochs.domain", "missing `domain`"))?,
-                )?;
-                let name = ref_name_components(
-                    row.get("ref")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| err_msg("epochs.ref", "missing `ref`"))?,
-                );
-                let epoch = row
-                    .get("epoch")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| err_msg("epochs.epoch", "missing `epoch`"))?;
-                epochs_map.entry((domain, name)).or_insert(epoch);
-            }
-        }
-        let epochs_fn = |domain: &Domain, path: &[Vec<u8>]| -> u64 {
-            epochs_map
-                .get(&(domain.clone(), path.to_vec()))
-                .copied()
-                .unwrap_or(0)
-        };
-
         let token = parse_symbolic_token(
             pair.input
                 .get("token")
@@ -615,18 +660,10 @@ fn vectors_authorize() {
             None => Vec::new(),
         };
 
-        let allowed = authorize(
-            &scheme,
-            &issuers,
-            now,
-            epochs_fn,
-            &token,
-            &request,
-            &possession,
-        );
+        let allowed = authorize(&scheme, &issuers, now, &token, &request, &possession);
         let verified = token.verified(&scheme, &issuers);
         let possession_ok = scheme.verify(token.holder(), &req_bytes, &possession);
-        let permitted = token.scope().permits(now, epochs_fn, &request);
+        let permitted = token.scope().permits(now, &request);
         let readable: Vec<String> = token.readable_domains().iter().map(domain_to_str).collect();
 
         Ok(json!({
@@ -740,6 +777,222 @@ fn vectors_token() {
             return Ok(json!({ "token": rendered }));
         }
 
+        if let Some(hex_str) = pair.input.get("decodeHex").and_then(Value::as_str) {
+            let raw = unhex_field("token.decodeHex", hex_str)?;
+            let rendered = match decode_token(&raw) {
+                Ok(tok) => render_token(&tok),
+                Err(_) => Value::Null,
+            };
+            return Ok(json!({ "token": rendered }));
+        }
+
+        if let Some(sel_j) = pair.input.get("selectorHeader") {
+            let parse_scope = |s: &str| -> Result<TrustScope, ConformanceError> {
+                match s {
+                    "origin" => Ok(TrustScope::Origin),
+                    "endorsed" => Ok(TrustScope::Endorsed),
+                    "local" => Ok(TrustScope::LocalPolicy),
+                    other => Err(err_msg("selector.scope", format!("unknown `{other}`"))),
+                }
+            };
+            let parse_label = |j: &Value| -> Result<ScopedLabel, ConformanceError> {
+                Ok(ScopedLabel::new(
+                    parse_scope(
+                        j.get("scope")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| err_msg("label.scope", "missing"))?,
+                    )?,
+                    j.get("key")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| err_msg("label.key", "missing"))?
+                        .as_bytes()
+                        .to_vec(),
+                    j.get("value")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| err_msg("label.value", "missing"))?
+                        .as_bytes()
+                        .to_vec(),
+                ))
+            };
+            let mut tiers = Vec::new();
+            for tj in sel_j
+                .get("tiers")
+                .and_then(Value::as_array)
+                .ok_or_else(|| err_msg("selector.tiers", "missing"))?
+            {
+                let mut req_labels = Vec::new();
+                for lj in tj
+                    .get("requiredLabels")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| err_msg("tier.requiredLabels", "missing"))?
+                {
+                    req_labels.push(parse_label(lj)?);
+                }
+                tiers.push(CatalogTier {
+                    name: tj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| err_msg("tier.name", "missing"))?
+                        .as_bytes()
+                        .to_vec(),
+                    required_labels: req_labels,
+                    priority: tj
+                        .get("priority")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| err_msg("tier.priority", "missing"))?,
+                    allow_fallback_on_miss: tj
+                        .get("allowFallbackOnMiss")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    allow_fallback_on_recall: tj
+                        .get("allowFallbackOnRecall")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                });
+            }
+            let mut required_local = Vec::new();
+            for lj in sel_j
+                .get("requiredLocal")
+                .and_then(Value::as_array)
+                .ok_or_else(|| err_msg("selector.requiredLocal", "missing"))?
+            {
+                required_local.push(parse_label(lj)?);
+            }
+            let fresh_j = sel_j
+                .get("freshness")
+                .ok_or_else(|| err_msg("selector.freshness", "missing"))?;
+            let freshness = match fresh_j
+                .get("mode")
+                .and_then(Value::as_str)
+                .ok_or_else(|| err_msg("freshness.mode", "missing"))?
+            {
+                "monotonic" => FreshnessMode::Monotonic,
+                "strict" => FreshnessMode::Strict {
+                    max_age: fresh_j
+                        .get("maxAge")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| err_msg("freshness.maxAge", "missing"))?,
+                },
+                other => return Err(err_msg("freshness.mode", format!("unknown `{other}`"))),
+            };
+            let local_floor_seq = sel_j
+                .get("localFloorSeq")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let sel = CatalogSelector {
+                tiers,
+                required_local,
+                freshness,
+                local_floor_seq,
+            };
+            let cbor_bytes = sel
+                .encode()
+                .map_err(|e| err_msg("selector.encode", e.to_string()))?;
+            let encoded = sel
+                .encode_header()
+                .map_err(|e| err_msg("selector.encode_header", e.to_string()))?;
+            let raw_round_trip = parse_selector_header_bytes(encoded.as_bytes())
+                .ok()
+                .as_deref()
+                == Some(cbor_bytes.as_slice());
+            let sel_round_trip =
+                CatalogSelector::parse_header(&encoded).ok().as_ref() == Some(&sel);
+            let padded = format!("{encoded}=");
+            let padded_rejected = parse_selector_header_bytes(padded.as_bytes()).is_err();
+            let empty_rejected = parse_selector_header_bytes(b"").is_err();
+            let oversized_raw = vec![0x42u8; MAX_SELECTOR_BYTES + 1];
+            let oversized_hdr = encode_selector_header_bytes(&oversized_raw);
+            let oversized_rejected = parse_selector_header_bytes(&oversized_hdr).is_err();
+            let over_char = vec![b'A'; MAX_SELECTOR_HEADER_CHARS + 1];
+            let over_char_rejected = parse_selector_header_bytes(&over_char).is_err();
+            let proof = Proof {
+                timestamp: 1_700_000_000,
+                nonce: vec![0x11u8; 16],
+                signature: Vec::new(),
+            };
+            let env_no_sel = Envelope::of(b"GET", b"/v1/public/catalog/nix/k", b"", &proof);
+            let env_with_sel = Envelope::of_with_selector(
+                b"GET",
+                b"/v1/public/catalog/nix/k",
+                b"",
+                &proof,
+                &cbor_bytes,
+            );
+            let expected_hash = blake3::hash(&cbor_bytes);
+            let hash_matches = env_with_sel.selector_hash == expected_hash.as_bytes();
+            let req = AuthzRequest {
+                domain: Domain::Public,
+                ref_name: Some(vec![b"catalog".to_vec(), b"nix".to_vec()]),
+                verb: Verb::Read,
+            };
+            let m1 = Message::Request {
+                previous: &[0u8; 64],
+                request: &req,
+                envelope: &env_no_sel,
+            }
+            .bytes()
+            .map_err(|e| err_msg("env.no_sel", e.to_string()))?;
+            let m2 = Message::Request {
+                previous: &[0u8; 64],
+                request: &req,
+                envelope: &env_with_sel,
+            }
+            .bytes()
+            .map_err(|e| err_msg("env.with_sel", e.to_string()))?;
+            return Ok(json!({
+                "headerName": SELECTOR_HEADER,
+                "encoded": encoded,
+                "cborBytesLen": cbor_bytes.len(),
+                "rawRoundTrip": raw_round_trip,
+                "selectorRoundTrip": sel_round_trip,
+                "paddedRejected": padded_rejected,
+                "emptyRejected": empty_rejected,
+                "oversizedRejected": oversized_rejected,
+                "overCharLimitRejected": over_char_rejected,
+                "selectorHashIsBlake3OfCbor": hash_matches,
+                "selectorHashBindsEnvelope": m1 != m2,
+            }));
+        }
+
+        if let Some(bundle_j) = pair.input.get("tokenBundle") {
+            let token = parse_hex_token(
+                bundle_j
+                    .get("token")
+                    .ok_or_else(|| err_msg("tokenBundle.token", "missing"))?,
+            )?;
+            let secret = unhex_field(
+                "tokenBundle.holderSecretKey",
+                bundle_j
+                    .get("holderSecretKey")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| err_msg("tokenBundle.holderSecretKey", "missing"))?,
+            )?;
+            let bundle = TokenBundle {
+                token: token.clone(),
+                secret_key: secret,
+            };
+            let encoded = bundle
+                .encode()
+                .map_err(|e| err_msg("tokenBundle.encode", e.to_string()))?;
+            let round_trip = TokenBundle::decode(&encoded).ok().as_ref() == Some(&bundle);
+            let bad_bundle = TokenBundle {
+                token,
+                secret_key: vec![0x22u8; 31],
+            };
+            let bad_rejected = !bad_bundle.is_well_formed()
+                && bad_bundle
+                    .encode()
+                    .ok()
+                    .and_then(|b| TokenBundle::decode(&b).ok())
+                    .is_none();
+            return Ok(json!({
+                "wellFormed": bundle.is_well_formed(),
+                "cborBytesLen": encoded.len(),
+                "roundTrip": round_trip,
+                "badSecretKeyRejected": bad_rejected,
+            }));
+        }
+
         if let Some(source) = pair.input.get("proof") {
             let proof = Proof {
                 timestamp: source
@@ -842,7 +1095,7 @@ fn vectors_token() {
             "remembered": remembered,
         }))
     });
-    assert_eq!(count, 10);
+    assert_eq!(count, 21);
 }
 
 // ---------------------------------------------------------------------------
@@ -911,23 +1164,53 @@ fn vectors_domains() {
                     packs.push((id, members));
                 }
             }
-            let mut refs = Vec::new();
-            if let Some(r_rows) = row.get("refs").and_then(Value::as_array) {
-                for r in r_rows {
-                    let name = ref_name_components(
-                        r.get("name")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| err_msg("refs.name", "missing `name`"))?,
-                    );
-                    let commit = r
-                        .get("commit")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| err_msg("refs.commit", "missing `commit`"))?
-                        .to_owned();
-                    refs.push((name, commit));
+            let parse_root = |r: &Value| -> Result<CatalogRoot<String>, ConformanceError> {
+                let ns = r
+                    .get("ns")
+                    .and_then(Value::as_str)
+                    .unwrap_or("refs")
+                    .as_bytes()
+                    .to_vec();
+                let key = r
+                    .get("key")
+                    .or_else(|| r.get("name"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| err_msg("root.key", "missing `key` or `name`"))?
+                    .as_bytes()
+                    .to_vec();
+                let target = r
+                    .get("target")
+                    .or_else(|| r.get("commit"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| err_msg("root.target", "missing `target` or `commit`"))?
+                    .to_owned();
+                Ok(CatalogRoot { ns, key, target })
+            };
+            let mut manifests = Vec::new();
+            if let Some(m_rows) = row.get("manifests").and_then(Value::as_array) {
+                for r in m_rows {
+                    manifests.push(parse_root(r)?);
                 }
             }
-            before.insert_shelf(domain, Shelf { packs, refs });
+            if let Some(r_rows) = row.get("refs").and_then(Value::as_array) {
+                for r in r_rows {
+                    manifests.push(parse_root(r)?);
+                }
+            }
+            let mut wals = Vec::new();
+            if let Some(w_rows) = row.get("wals").and_then(Value::as_array) {
+                for r in w_rows {
+                    wals.push(parse_root(r)?);
+                }
+            }
+            before.insert_shelf(
+                domain,
+                Shelf {
+                    packs,
+                    manifests,
+                    wals,
+                },
+            );
         }
 
         let readable: Vec<Domain> = pair
@@ -960,12 +1243,19 @@ fn vectors_domains() {
                     .and_then(Value::as_str)
                     .ok_or_else(|| err_msg("fold.target", "missing `target`"))?,
             )?;
-            let name = ref_name_components(
-                fold_j
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| err_msg("fold.name", "missing `name`"))?,
-            );
+            let ns = fold_j
+                .get("ns")
+                .and_then(Value::as_str)
+                .unwrap_or("refs")
+                .as_bytes()
+                .to_vec();
+            let key = fold_j
+                .get("key")
+                .or_else(|| fold_j.get("name"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| err_msg("fold.name", "missing `key` or `name`"))?
+                .as_bytes()
+                .to_vec();
             let commit = fold_j
                 .get("commit")
                 .and_then(Value::as_str)
@@ -977,14 +1267,13 @@ fn vectors_domains() {
                 .ok_or_else(|| err_msg("fold.pack", "missing `pack`"))?
                 .to_owned();
 
-            let Some(after) = before.fold_from(
-                children_fn,
-                &source,
-                target.clone(),
-                name,
-                commit.clone(),
-                pack,
-            ) else {
+            let root = CatalogRoot {
+                ns,
+                key,
+                target: commit.clone(),
+            };
+            let Some(after) = before.fold_from(children_fn, &source, target.clone(), root, pack)
+            else {
                 return Ok(json!({ "error": "fold" }));
             };
             let copied = fold_members(children_fn, &before, &target, &commit);
@@ -1035,25 +1324,59 @@ fn vectors_domains() {
                             .ok_or_else(|| err_msg("query.pack", "missing `pack`"))?
                             .to_owned(),
                     },
-                    "ref" => Query::Ref {
+                    "catalog" => Query::Catalog {
                         domain,
-                        name: ref_name_components(
-                            q.get("name")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| err_msg("query.name", "missing `name`"))?,
-                        ),
+                        ns: q
+                            .get("ns")
+                            .and_then(Value::as_str)
+                            .unwrap_or("refs")
+                            .as_bytes()
+                            .to_vec(),
+                        key: q
+                            .get("key")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| err_msg("query.key", "missing `key`"))?
+                            .as_bytes()
+                            .to_vec(),
                     },
-                    "refs" => Query::Refs {
+                    "ref" => Query::Catalog {
                         domain,
+                        ns: b"refs".to_vec(),
+                        key: q
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| err_msg("query.name", "missing `name`"))?
+                            .as_bytes()
+                            .to_vec(),
+                    },
+                    "catalogPrefix" => Query::CatalogPrefix {
+                        domain,
+                        ns: q
+                            .get("ns")
+                            .and_then(Value::as_str)
+                            .unwrap_or("refs")
+                            .as_bytes()
+                            .to_vec(),
                         prefix: q
                             .get("prefix")
                             .and_then(Value::as_str)
-                            .map(ref_name_components)
-                            .unwrap_or_default(),
+                            .unwrap_or("")
+                            .as_bytes()
+                            .to_vec(),
+                    },
+                    "refs" => Query::CatalogPrefix {
+                        domain,
+                        ns: b"refs".to_vec(),
+                        prefix: q
+                            .get("prefix")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .as_bytes()
+                            .to_vec(),
                     },
                     "publish" => Query::Publish {
                         domain,
-                        commit: q
+                        target: q
                             .get("commit")
                             .and_then(Value::as_str)
                             .ok_or_else(|| err_msg("query.commit", "missing `commit`"))?
@@ -1069,11 +1392,11 @@ fn vectors_domains() {
                     Answer::Url(Some((dom, pack))) => json!({
                         "url": { "domain": domain_to_str(&dom), "pack": pack }
                     }),
-                    Answer::Commit(id) => json!({ "commit": id }),
-                    Answer::Names(refs) => json!({
-                        "refs": refs.into_iter().map(|(name, commit)| json!({
-                            "name": ref_components_to_str(&name),
-                            "commit": commit,
+                    Answer::Targets(ids) => json!({ "targets": ids }),
+                    Answer::Entries(rows) => json!({
+                        "entries": rows.into_iter().map(|(key, target)| json!({
+                            "key": bytes_to_text(&key),
+                            "target": target,
                         })).collect::<Vec<_>>()
                     }),
                     Answer::Accepted(ok) => json!({ "accepted": ok }),
@@ -1117,6 +1440,7 @@ struct TrustSetting {
     refs: BTreeMap<Vec<Vec<u8>>, String>,
     head: String,
     selector: Selector<String>,
+    commit_holds: BTreeMap<String, Vec<String>>,
 }
 
 fn parse_trust_selector(j: &Value) -> Result<Selector<String>, ConformanceError> {
@@ -1164,6 +1488,7 @@ fn parse_trust_selector(j: &Value) -> Result<Selector<String>, ConformanceError>
 
 fn parse_trust_setting(j: &Value) -> Result<TrustSetting, ConformanceError> {
     let mut history = TrustHistory::new();
+    let mut commit_holds = BTreeMap::new();
     let raw_commits = j
         .get("commits")
         .and_then(Value::as_array)
@@ -1190,6 +1515,17 @@ fn parse_trust_setting(j: &Value) -> Result<TrustSetting, ConformanceError> {
                     .ok_or_else(|| err_msg("commits.parents[]", "expected string"))
             })
             .collect::<Result<_, _>>()?;
+        if let Some(holds_arr) = row.get("holds").and_then(Value::as_array) {
+            let held: Vec<String> = holds_arr
+                .iter()
+                .map(|h| {
+                    h.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| err_msg("commits.holds[]", "expected string"))
+                })
+                .collect::<Result<_, _>>()?;
+            commit_holds.insert(id.clone(), held);
+        }
         history.insert(id, signer, parents);
     }
 
@@ -1225,6 +1561,7 @@ fn parse_trust_setting(j: &Value) -> Result<TrustSetting, ConformanceError> {
         refs,
         head,
         selector,
+        commit_holds,
     })
 }
 
@@ -1277,17 +1614,21 @@ fn vectors_trust() {
             |path| setting.refs.get(path).cloned(),
             &setting.head,
         );
-        let origin_lookup: BTreeMap<String, Origin<String>> =
-            entries.iter().cloned().rev().collect();
-        let shown = view_items(
-            |origin| compiled.admits(&setting.history, origin),
-            |name| origin_lookup.get(name).cloned(),
-            entries,
-        );
-        let visible: Vec<String> = shown.into_iter().map(|(name, _)| name).collect();
+        let visible: Vec<String> = entries
+            .into_iter()
+            .filter(|(name, origin)| {
+                compiled.admits_with_holds(&setting.history, origin, |commit| {
+                    setting
+                        .commit_holds
+                        .get(commit)
+                        .is_none_or(|held| held.contains(name))
+                })
+            })
+            .map(|(name, _)| name)
+            .collect();
         Ok(json!({ "visible": visible }))
     });
-    assert_eq!(count, 13);
+    assert_eq!(count, 14);
 }
 
 #[test]
@@ -1350,9 +1691,19 @@ fn vectors_trustview() {
                 if is_any {
                     true
                 } else {
-                    origins
-                        .get(path)
-                        .is_some_and(|origin| compiled.admits(&setting.history, origin))
+                    let path_str = path
+                        .iter()
+                        .map(|seg| bytes_to_text(seg))
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    origins.get(path).is_some_and(|origin| {
+                        compiled.admits_with_holds(&setting.history, origin, |commit| {
+                            setting
+                                .commit_holds
+                                .get(commit)
+                                .is_none_or(|held| held.contains(&path_str))
+                        })
+                    })
                 }
             },
             &tree,
@@ -1360,7 +1711,7 @@ fn vectors_trustview() {
 
         Ok(json!({ "tree": render_node(&filtered) }))
     });
-    assert_eq!(count, 8);
+    assert_eq!(count, 9);
 }
 
 // ---------------------------------------------------------------------------

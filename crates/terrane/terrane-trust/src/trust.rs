@@ -2,9 +2,10 @@
 //!
 //! Every entry carries a full blame [`Origin`] consisting of both its
 //! introducing commit (`introduced`) and every merge commit (`carried_by`) that
-//! carried its value through a second-or-later parent. Checking both prevents
-//! untrusted merge rollback attacks where an untrusted merge resurrects an
-//! older trusted commit's file past a newer commit.
+//! carried its value through a second-or-later parent. Checking both — along
+//! with a per-commit `holds` predicate verifying that the trusted fold commit
+//! itself actually holds the entry — prevents both untrusted merge rollback
+//! attacks and reverted-branch resurrection attacks.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,9 +57,10 @@ pub enum Selector<K = Vec<u8>> {
     Any,
     /// Require the introducing commit and every carrying merge to be signed by one of `keys`.
     IntroducedBy(Vec<K>),
-    /// Require the introducing commit to be folded in by `keys` (or signed
-    /// directly by `keys` on `baseline`'s first-parent line), and every
-    /// carrying merge to be signed or folded in by `keys`.
+    /// Require the introducing commit to be folded in by `keys` at a fold commit
+    /// holding the entry (or signed directly by `keys` on `baseline`'s
+    /// first-parent line), and every carrying merge to be signed or folded in
+    /// by `keys`.
     AcceptedBy {
         /// Trusted signer keys.
         keys: Vec<K>,
@@ -154,7 +156,7 @@ impl<D: Ord, K> TrustHistory<D, K> {
     }
 }
 
-/// Precomputed O(V + E) acceptance sets for evaluating a [`Selector`] at one head.
+/// Precomputed acceptance sets for evaluating a [`Selector`] at one head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompiledSelector<D = Digest, K = Vec<u8>> {
     /// Every entry passes.
@@ -164,12 +166,13 @@ pub enum CompiledSelector<D = Digest, K = Vec<u8>> {
         /// Non-empty trusted keys.
         keys: BTreeSet<K>,
     },
-    /// Precomputed folded and baseline-direct commit sets for `acceptedBy`.
+    /// Precomputed trusted fold witnesses and baseline-direct commit set for `acceptedBy`.
     AcceptedBy {
         /// Non-empty trusted keys.
         keys: BTreeSet<K>,
-        /// Commits folded in via a second-or-later parent of a trusted commit reachable from `head`.
-        folded: BTreeSet<D>,
+        /// Trusted fold commits reachable from `head`, each paired with the set
+        /// of commits reachable from its second-or-later parents.
+        folds: BTreeMap<D, BTreeSet<D>>,
         /// Commits on `baseline`'s first-parent line signed directly by a key in `keys`.
         direct: BTreeSet<D>,
     },
@@ -177,12 +180,22 @@ pub enum CompiledSelector<D = Digest, K = Vec<u8>> {
 
 impl<D: Clone + Ord, K: TrustKey> CompiledSelector<D, K> {
     /// Returns whether `origin` passes this compiled selector against `history`
+    /// with per-commit tree-presence predicate `holds`
     /// (`Terrane.Trust.Selector.admits`).
     ///
-    /// Checks BOTH `origin.introduced` AND every carrying merge in
-    /// `origin.carried_by`, rejecting untrusted merge rollbacks.
+    /// A trusted fold commit `fold` vouches for a commit `c` on one of its
+    /// second-or-later parents only when `holds(fold)` is `true`, blocking
+    /// reverted-fold resurrection attacks.
     #[must_use]
-    pub fn admits(&self, history: &TrustHistory<D, K>, origin: &Origin<D>) -> bool {
+    pub fn admits_with_holds<H>(
+        &self,
+        history: &TrustHistory<D, K>,
+        origin: &Origin<D>,
+        holds: H,
+    ) -> bool
+    where
+        H: Fn(&D) -> bool,
+    {
         match self {
             Self::Any => true,
             Self::IntroducedBy { keys } => {
@@ -195,22 +208,35 @@ impl<D: Clone + Ord, K: TrustKey> CompiledSelector<D, K> {
             }
             Self::AcceptedBy {
                 keys,
-                folded,
+                folds,
                 direct,
             } => {
-                let intro_ok =
-                    folded.contains(&origin.introduced) || direct.contains(&origin.introduced);
+                let is_folded = |commit: &D| -> bool {
+                    folds.iter().any(|(fold, side_ancestors)| {
+                        side_ancestors.contains(commit) && holds(fold)
+                    })
+                };
+                let intro_ok = is_folded(&origin.introduced) || direct.contains(&origin.introduced);
                 if !intro_ok {
                     return false;
                 }
                 origin.carried_by.iter().all(|merge| {
-                    folded.contains(merge)
+                    is_folded(merge)
                         || history
                             .signer(merge)
                             .is_some_and(|signer| !signer.is_empty_key() && keys.contains(signer))
                 })
             }
         }
+    }
+
+    /// Returns whether `origin` passes this compiled selector assuming every
+    /// trusted fold commit holds the entry (`holds = |_| true`).
+    ///
+    /// Prefer [`Self::admits_with_holds`] whenever tree contents are available.
+    #[must_use]
+    pub fn admits(&self, history: &TrustHistory<D, K>, origin: &Origin<D>) -> bool {
+        self.admits_with_holds(history, origin, |_| true)
     }
 }
 
@@ -276,7 +302,7 @@ impl<D: Clone + Ord, K: TrustKey> TrustHistory<D, K> {
         false
     }
 
-    /// Precomputes the O(V + E) acceptance sets for `selector` at `head`.
+    /// Precomputes acceptance structures for `selector` at `head`.
     ///
     /// Empty keys are automatically stripped before compiling.
     #[must_use]
@@ -297,33 +323,36 @@ impl<D: Clone + Ord, K: TrustKey> TrustHistory<D, K> {
             Selector::AcceptedBy { keys, baseline } => {
                 let key_set: BTreeSet<K> = keys.into_iter().collect();
 
-                // 1. Collect all commits reachable from `head` in O(V + E),
-                //    then seed a multi-source backward walk from every side
-                //    parent (`parents[1..]`) of every trusted fold commit.
+                // 1. For every trusted commit reachable from `head` that has at
+                //    least one side parent (`parents[1..]`), record the exact
+                //    set of commits reachable from its side parents so `holds`
+                //    can be checked per fold commit.
                 let head_ancestors = self.reachable_from(head);
-                let mut folded = BTreeSet::new();
-                let mut stack = Vec::new();
+                let mut folds = BTreeMap::new();
                 for commit in &head_ancestors {
                     let is_trusted_fold = self
                         .signer(commit)
                         .is_some_and(|signer| !signer.is_empty_key() && key_set.contains(signer));
-                    if is_trusted_fold {
-                        for side in self.parents(commit).iter().skip(1) {
-                            if !folded.contains(side) {
-                                stack.push(side.clone());
+                    if !is_trusted_fold {
+                        continue;
+                    }
+                    let sides = self.parents(commit);
+                    if sides.len() <= 1 {
+                        continue;
+                    }
+                    let mut side_ancestors = BTreeSet::new();
+                    let mut stack: Vec<D> = sides[1..].to_vec();
+                    while let Some(current) = stack.pop() {
+                        if !side_ancestors.insert(current.clone()) {
+                            continue;
+                        }
+                        for parent in self.parents(&current) {
+                            if !side_ancestors.contains(parent) {
+                                stack.push(parent.clone());
                             }
                         }
                     }
-                }
-                while let Some(current) = stack.pop() {
-                    if !folded.insert(current.clone()) {
-                        continue;
-                    }
-                    for parent in self.parents(&current) {
-                        if !folded.contains(parent) {
-                            stack.push(parent.clone());
-                        }
-                    }
+                    folds.insert(commit.clone(), side_ancestors);
                 }
 
                 // 2. Collect commits directly signed by `key_set` on the
@@ -348,15 +377,33 @@ impl<D: Clone + Ord, K: TrustKey> TrustHistory<D, K> {
 
                 CompiledSelector::AcceptedBy {
                     keys: key_set,
-                    folded,
+                    folds,
                     direct,
                 }
             }
         }
     }
 
-    /// Evaluates `selector` on a single `origin` at `head`
+    /// Evaluates `selector` on a single `origin` at `head` with `holds`
     /// (`Terrane.Trust.Selector.admits`).
+    #[must_use]
+    pub fn admits_with_holds<R, H>(
+        &self,
+        selector: &Selector<K>,
+        resolve: R,
+        head: &D,
+        holds: H,
+        origin: &Origin<D>,
+    ) -> bool
+    where
+        R: Fn(&[Vec<u8>]) -> Option<D>,
+        H: Fn(&D) -> bool,
+    {
+        let compiled = self.compile_selector(selector, resolve, head);
+        compiled.admits_with_holds(self, origin, holds)
+    }
+
+    /// Evaluates `selector` on a single `origin` at `head` assuming `holds = |_| true`.
     #[must_use]
     pub fn admits<R>(
         &self,
@@ -368,8 +415,7 @@ impl<D: Clone + Ord, K: TrustKey> TrustHistory<D, K> {
     where
         R: Fn(&[Vec<u8>]) -> Option<D>,
     {
-        let compiled = self.compile_selector(selector, resolve, head);
-        compiled.admits(self, origin)
+        self.admits_with_holds(selector, resolve, head, |_| true, origin)
     }
 }
 
