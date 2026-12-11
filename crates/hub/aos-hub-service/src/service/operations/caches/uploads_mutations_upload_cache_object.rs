@@ -1074,6 +1074,15 @@ impl RpcService {
                 .await;
         }
         for upload in uploads.iter_mut() {
+            if let Some(observed_generation) = upload.placement.authority_observed_generation {
+                self.db
+                    .verify_surface_write_authority_generation_floor(
+                        aos_hub_db::db::SurfaceTarget::Registry(object.registry_id),
+                        observed_generation,
+                    )
+                    .await
+                    .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+            }
             upload
                 .writer
                 .write(&object.object_key, bytes)
@@ -1132,7 +1141,11 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("registry publication"))?;
-        let db_lease_token = self.lease.is_database_backed().then_some(publication_id);
+        let lease_token = self.publication_lease_token(publication_id).await?;
+        let db_lease_token = self
+            .lease
+            .is_database_backed()
+            .then_some(lease_token.as_str());
         self.db
             .verify_registry_publication_pointer_fence(
                 publication_id,
@@ -1227,8 +1240,9 @@ impl RpcService {
                 None => Some(crate::surface_write::ConditionalWritePrecondition::IfAbsent),
             };
 
-            // PUB-P6: Re-verify the DB publication/lease/authority fence right
-            // before issuing the physical pointer overwrite.
+            // PUB-P6 / PUB-A1: Re-verify the DB publication/lease/authority
+            // fence and persisted generation floor right before issuing the
+            // physical pointer overwrite.
             self.db
                 .verify_registry_publication_pointer_fence(
                     publication_id,
@@ -1238,6 +1252,15 @@ impl RpcService {
                 )
                 .await
                 .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+            if let Some(observed_generation) = upload.placement.authority_observed_generation {
+                self.db
+                    .verify_surface_write_authority_generation_floor(
+                        aos_hub_db::db::SurfaceTarget::Registry(publication.registry_id),
+                        observed_generation,
+                    )
+                    .await
+                    .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+            }
 
             if upload.writer.supports_conditional_write() {
                 if let Some(precondition) = precondition {

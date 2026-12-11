@@ -140,19 +140,20 @@ async fn refuses_unknown_legacy_before_admission(
     .await
     .unwrap();
     let now = current_time().unwrap() as i64;
-    db.begin_registry_publication_manifest_session(
-        publication,
-        registry,
-        &"8".repeat(64),
-        1,
-        "legacy-lease",
-        now,
-    )
-    .await
-    .unwrap();
+    let session = db
+        .begin_registry_publication_manifest_session(
+            publication,
+            registry,
+            &"8".repeat(64),
+            1,
+            "legacy-lease",
+            now,
+        )
+        .await
+        .unwrap();
     db.append_registry_publication_manifest_chunk(
         publication,
-        "legacy-lease",
+        &session.lease_token,
         0,
         &"a".repeat(64),
         &[RegistryPublicationManifestObject {
@@ -167,7 +168,7 @@ async fn refuses_unknown_legacy_before_admission(
     .unwrap();
     db.seal_registry_publication_manifest_session(
         publication,
-        "legacy-lease",
+        &session.lease_token,
         &[placement.id],
         now,
     )

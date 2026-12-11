@@ -1567,14 +1567,23 @@ impl Database {
             validate_key_bytes(parent, "parent publication id", 64)?;
         }
         let now = unix_now();
+        let pub_inc_key = crate::db::publication_restore::publication_incarnation_config_key(
+            &input.publication_id,
+        );
         self.backend
             .checked_batch(&[
-                // PUB-A2 / PUB-J1: Lock the owning `registries` row first so
-                // publication creation serializes against concurrent
-                // `surface_write_authorities` promotion, confirmation, and
-                // removal under READ COMMITTED.
+                // PUB-A2 / PUB-J1 / PUB-D1: Lock the owning `registries` row
+                // first so publication creation serializes against concurrent
+                // `surface_write_authorities` changes and refuses admission
+                // while post-restore quarantine is active.
                 Statement::new(
-                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    "UPDATE registries SET updated_at = updated_at
+                      WHERE id = ?1
+                        AND NOT EXISTS (
+                          SELECT 1 FROM instance_config
+                           WHERE config_key = 'restore_reconciliation_pending'
+                             AND value IN ('1', 'true', 'on')
+                        )",
                     vals![input.registry_id],
                 )
                 .expecting(1),
@@ -1629,6 +1638,21 @@ impl Database {
                     vals![input.registry_id, input.publication_id, now],
                 )
                 .expecting(1),
+                // PUB-D1: Stamp the in-flight publication's creation
+                // incarnation atomically so pre-restore publications can never
+                // advance or commit after a database restore.
+                Statement::new(
+                    "INSERT INTO instance_config (config_key, value)
+                     SELECT ?1,
+                            COALESCE(
+                              (SELECT value FROM instance_config
+                                WHERE config_key = 'deployment_incarnation'),
+                              '0'
+                            )
+                     ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+                    vals![pub_inc_key],
+                )
+                .unchecked(),
             ])
             .await?;
         self.registry_publication(&input.publication_id)
@@ -1657,16 +1681,25 @@ impl Database {
             .registry_publication(publication_id)
             .await?
             .context("failed registry publication not found")?;
+        let pub_inc_key =
+            crate::db::publication_restore::publication_incarnation_config_key(publication_id);
         self.backend
             .checked_batch(&[
                 Statement::new(
-                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    "UPDATE registries SET updated_at = updated_at
+                      WHERE id = ?1
+                        AND NOT EXISTS (
+                          SELECT 1 FROM instance_config
+                           WHERE config_key = 'restore_reconciliation_pending'
+                             AND value IN ('1', 'true', 'on')
+                        )",
                     vals![publication.registry_id],
                 )
                 .expecting(1),
                 Statement::new(
                     "UPDATE registry_publications SET state = 'preparing',
-                       completed_at = NULL, retired_at = NULL
+                       completed_at = NULL, retired_at = NULL,
+                       mutation_version = mutation_version + 1
                      WHERE publication_id = ?1 AND state = 'failed'
                        AND NOT EXISTS (
                          SELECT 1 FROM surface_write_authorities auth
@@ -1695,6 +1728,18 @@ impl Database {
                          resource_version = resource_version + 1
                      WHERE pending_publication_id = ?1",
                     vals![publication_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "INSERT INTO instance_config (config_key, value)
+                     SELECT ?1,
+                            COALESCE(
+                              (SELECT value FROM instance_config
+                                WHERE config_key = 'deployment_incarnation'),
+                              '0'
+                            )
+                     ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+                    vals![pub_inc_key],
                 )
                 .unchecked(),
             ])

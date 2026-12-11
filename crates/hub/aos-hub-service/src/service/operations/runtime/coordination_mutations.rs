@@ -591,21 +591,38 @@ impl RpcService {
         };
         let reconciled = match req.state.as_str() {
             "ready" => {
-                self.db
-                    .confirm_surface_write_authority_fenced_with_audit(
+                let lease_fence = aos_hub_db::db::ControllerLeaseFence {
+                    target_kind: "write_authority",
+                    target_id: &lease_target,
+                    lease_id: &req.controller_lease_id,
+                    generation: req.controller_generation,
+                    owner_service_account_id: claims.owner_id,
+                };
+                // PUB-A1: Persist the monotonic fenced generation floor under
+                // the controller lease fence before confirming promotion.
+                match self
+                    .db
+                    .record_surface_write_authority_fence(
                         authority.id,
-                        expected_version,
                         req.desired_generation,
-                        &aos_hub_db::db::ControllerLeaseFence {
-                            target_kind: "write_authority",
-                            target_id: &lease_target,
-                            lease_id: &req.controller_lease_id,
-                            generation: req.controller_generation,
-                            owner_service_account_id: claims.owner_id,
-                        },
-                        &audit,
+                        Some(&lease_fence),
                     )
                     .await
+                {
+                    Ok(fenced_generation) => {
+                        self.db
+                            .confirm_surface_write_authority_after_fence_with_audit(
+                                authority.id,
+                                expected_version,
+                                req.desired_generation,
+                                fenced_generation,
+                                Some(&lease_fence),
+                                &audit,
+                            )
+                            .await
+                    }
+                    Err(error) => Err(error),
+                }
             }
             "failed" => {
                 self.db

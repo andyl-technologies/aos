@@ -152,14 +152,17 @@ impl RpcService {
             ));
         }
         let now = clock::now_unix_secs();
+        let lease_token = self
+            .publication_lease_token(&publication.publication_id)
+            .await?;
         self.lease
-            .acquire(registry.id, &publication.publication_id, now)
+            .acquire(registry.id, &lease_token, now)
             .await
             .map_err(RpcError::publish_lease)?;
         let db_lease_token = self
             .lease
             .is_database_backed()
-            .then_some(publication.publication_id.as_str());
+            .then_some(lease_token.as_str());
         if publication.state == "preparing" {
             let advanced = self
                 .db

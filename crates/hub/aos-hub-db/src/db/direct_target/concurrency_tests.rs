@@ -359,19 +359,20 @@ async fn publication_with_pointers(db: &Database, pointers: &[(&str, &str)]) -> 
     .await
     .unwrap();
     let count = i64::try_from(objects.len()).unwrap();
-    db.begin_registry_publication_manifest_session(
-        publication,
-        1,
-        &"a".repeat(64),
-        count,
-        "lease",
-        10,
-    )
-    .await
-    .unwrap();
+    let session = db
+        .begin_registry_publication_manifest_session(
+            publication,
+            1,
+            &"a".repeat(64),
+            count,
+            "lease",
+            10,
+        )
+        .await
+        .unwrap();
     db.append_registry_publication_manifest_chunk(
         publication,
-        "lease",
+        &session.lease_token,
         0,
         &"c".repeat(64),
         &objects,
@@ -379,7 +380,7 @@ async fn publication_with_pointers(db: &Database, pointers: &[(&str, &str)]) -> 
     )
     .await
     .unwrap();
-    db.seal_registry_publication_manifest_session(publication, "lease", &[2], 12)
+    db.seal_registry_publication_manifest_session(publication, &session.lease_token, &[2], 12)
         .await
         .unwrap();
     let object = db

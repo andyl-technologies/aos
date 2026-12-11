@@ -55,12 +55,29 @@ pub(super) async fn index_registry_inner(
     fetch: &dyn SurfaceFetch,
     registry: &RegistryRecord,
     indexed_placement_id: Option<i64>,
+    build_owner: Option<(&str, &str)>,
     snapshot_leases: &mut Vec<String>,
 ) -> Result<IndexOutcome> {
     let starting_generation = db
         .index_status(registry.id)
         .await?
         .map(|item| item.generation);
+    let starting_publication_id = db
+        .registry_publication_state(registry.id)
+        .await?
+        .and_then(|state| state.current_publication_id);
+    let make_install_fence =
+        |expected_generation: Option<i64>| aos_hub_db::db::RegistryIndexInstallFence {
+            expected_generation: Some(expected_generation),
+            expected_publication_id: Some(starting_publication_id.clone()),
+            build_owner: build_owner.map(|(build_id, owner_token)| {
+                aos_hub_db::db::RegistryIndexBuildOwnerFence {
+                    build_id: build_id.to_owned(),
+                    owner_token: owner_token.to_owned(),
+                    now: aos_hub_model::clock::now_unix_secs(),
+                }
+            }),
+        };
     let refs_bytes = match fetch.fetch("info/refs").await {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
@@ -74,12 +91,9 @@ pub(super) async fn index_registry_inner(
             // that `empty` no longer masquerades as in-progress work.
             let placement_id = indexed_placement_id
                 .context("empty registry indexing requires an authoritative placement")?;
-            db.mark_index_empty_from_placement_at_generation(
-                registry.id,
-                placement_id,
-                starting_generation,
-            )
-            .await?;
+            let fence = make_install_fence(starting_generation);
+            db.mark_index_empty_from_placement_fenced(registry.id, placement_id, &fence)
+                .await?;
             return Ok(empty_outcome());
         }
         Err(err) if is_transient_backend_error(&err) => {
@@ -139,24 +153,28 @@ pub(super) async fn index_registry_inner(
         let has_images = db.has_system_image_catalog(registry.id).await?
             || db.has_container_release_catalog(registry.id).await?;
         let projection_complete = db.release_browse_projection_complete(registry.id).await?;
-        if incremental_preconditions(
-            status.as_ref().map(|status| status.state.as_str()),
-            status
-                .as_ref()
-                .and_then(|status| status.last_indexed_commit.as_deref()),
-            db.refs_digest(registry.id).await?.as_deref() == Some(refs_digest.as_str()),
-            has_images,
-            projection_complete,
-            &advertised_commit,
-        ) && let Some(outcome) = index_incremental(
-            db,
-            fetch,
-            registry,
-            &refs,
-            default_channel.as_deref(),
-            indexed_placement_id,
-        )
-        .await?
+        let publication_pin_matches =
+            db.registry_index_publication_id(registry.id).await? == starting_publication_id;
+        if publication_pin_matches
+            && incremental_preconditions(
+                status.as_ref().map(|status| status.state.as_str()),
+                status
+                    .as_ref()
+                    .and_then(|status| status.last_indexed_commit.as_deref()),
+                db.refs_digest(registry.id).await?.as_deref() == Some(refs_digest.as_str()),
+                has_images,
+                projection_complete,
+                &advertised_commit,
+            )
+            && let Some(outcome) = index_incremental(
+                db,
+                fetch,
+                registry,
+                &refs,
+                default_channel.as_deref(),
+                indexed_placement_id,
+            )
+            .await?
         {
             return Ok(outcome);
         }
@@ -201,12 +219,9 @@ pub(super) async fn index_registry_inner(
             None => {
                 let placement_id = indexed_placement_id
                     .context("unreleased registry indexing requires an authoritative placement")?;
-                db.mark_index_empty_from_placement_at_generation(
-                    registry.id,
-                    placement_id,
-                    starting_generation,
-                )
-                .await?;
+                let fence = make_install_fence(starting_generation);
+                db.mark_index_empty_from_placement_fenced(registry.id, placement_id, &fence)
+                    .await?;
                 return Ok(empty_outcome());
             }
         },
@@ -692,30 +707,25 @@ pub(super) async fn index_registry_inner(
         incremental: false,
         pending: false,
     };
-    let expected_generation = status.as_ref().map(|item| item.generation);
+    let install_fence = make_install_fence(starting_generation);
     if let Some(placement_id) = indexed_placement_id {
         reconcile_legacy_oci_admin_projections(db, fetch, registry.id, placement_id).await?;
         tracing::info!(phase = "snapshot", "registry index phase started");
-        db.apply_snapshot_with_image_presence_at_generation(
+        db.apply_snapshot_with_image_presence_fenced(
             registry.id,
             &snapshot,
             placement_id,
             &image_presence,
             aos_hub_model::clock::now_unix_secs(),
-            expected_generation,
+            &install_fence,
         )
         .await?;
     } else if !image_presence.is_empty() {
         bail!("signed system images require an exact indexed placement");
     } else {
         tracing::info!(phase = "snapshot", "registry index phase started");
-        db.apply_snapshot_from_placement_at_generation(
-            registry.id,
-            &snapshot,
-            None,
-            expected_generation,
-        )
-        .await?;
+        db.apply_snapshot_from_placement_fenced(registry.id, &snapshot, None, &install_fence)
+            .await?;
     }
     tracing::info!(phase = "snapshot", "registry index phase completed");
 

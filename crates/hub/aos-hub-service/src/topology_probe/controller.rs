@@ -614,14 +614,27 @@ pub(crate) async fn reconcile_colocated_write_authorities(
         if desired.binding_id != observed.binding_id {
             continue;
         }
-        match db
-            .confirm_surface_write_authority(
+        // PUB-A1: Persist the per-surface fenced generation floor before
+        // confirming promotion through `confirm_surface_write_authority_after_fence`.
+        let confirmed = async {
+            let fenced_generation = db
+                .record_surface_write_authority_fence(
+                    authority.id,
+                    authority.desired_generation,
+                    None,
+                )
+                .await?;
+            db.confirm_surface_write_authority_after_fence(
                 authority.id,
                 authority.resource_version,
                 authority.desired_generation,
+                fenced_generation,
+                None,
             )
             .await
-        {
+        }
+        .await;
+        match confirmed {
             Ok(_) => reconciled += 1,
             Err(error) => {
                 let current = db.surface_write_authority_by_id(authority.id).await?;
