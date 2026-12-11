@@ -1,0 +1,122 @@
+{
+  "graph": [
+    {
+      "id": "root",
+      "refs": [
+        "leaf"
+      ]
+    },
+    {
+      "id": "leaf",
+      "refs": []
+    }
+  ],
+  "timing": {
+    "writerTtl": 100,
+    "readerTtl": 100,
+    "listLag": 50,
+    "grace": 300
+  },
+  "state": {
+    "now": 500,
+    "lease": 1,
+    "packs": [
+      {
+        "id": "p-root",
+        "members": [
+          "root"
+        ],
+        "born": 0,
+        "tombstone": null
+      }
+    ]
+  },
+  "steps": [
+    {
+      "op": "writerAppendWal",
+      "domain": "public",
+      "writer": "w1",
+      "seq": 1,
+      "baseL1Epoch": 0,
+      "contentIds": [
+        "root"
+      ],
+      "deltaPacks": []
+    },
+    {
+      "op": "writerStart",
+      "domain": "public",
+      "writer": "w1",
+      "baseL1Epoch": 0
+    },
+    {
+      "op": "writerAppendWal",
+      "domain": "public",
+      "writer": "w1",
+      "seq": 1,
+      "baseL1Epoch": 0,
+      "contentIds": [
+        "root"
+      ],
+      "deltaPacks": []
+    },
+    {
+      "op": "writerAppendWal",
+      "domain": "public",
+      "writer": "w1",
+      "seq": 1,
+      "baseL1Epoch": 0,
+      "tokenExpiry": 400,
+      "contentIds": [
+        "root"
+      ],
+      "deltaPacks": [
+        {
+          "id": "d1",
+          "members": [
+            "leaf"
+          ],
+          "born": 500,
+          "tombstone": null
+        }
+      ]
+    },
+    {
+      "op": "writerAppendWal",
+      "domain": "public",
+      "writer": "w1",
+      "seq": 1,
+      "baseL1Epoch": 0,
+      "tokenExpiry": 900,
+      "contentIds": [
+        "root"
+      ],
+      "deltaPacks": [
+        {
+          "id": "d1",
+          "members": [
+            "leaf"
+          ],
+          "born": 500,
+          "tombstone": null
+        }
+      ]
+    },
+    {
+      "op": "tick",
+      "elapsed": 150
+    },
+    {
+      "op": "writerAppendWal",
+      "domain": "public",
+      "writer": "w1",
+      "seq": 2,
+      "baseL1Epoch": 0,
+      "tokenExpiry": 900,
+      "contentIds": [
+        "root"
+      ],
+      "deltaPacks": []
+    }
+  ]
+}

@@ -17,7 +17,7 @@ PUT      /nar/<hash>.nar           upload an uncompressed archive
 PUT      /nar/<hash>.nar.zst       upload a zstd-compressed archive
 PUT      /nar/<hash>.nar.xz        upload an xz-compressed archive
 PUT      /<hash>.narinfo           upload a narinfo, or add signatures via WAL
-DELETE   /<hash>.narinfo           recall a store path binding
+DELETE   /<hash>.narinfo           tombstone a store path binding (superseding WAL entry)
 ```
 
 ## Unified WAL / L1 semantics
@@ -28,22 +28,25 @@ DELETE   /<hash>.narinfo           recall a store path binding
 * **Uploads (`PUT`)** arrive as `(nar, narinfo)` in either order with bounded
   gateway-local staging (`maxStagedPerKey`, `maxStagedInfos`, `maxStagedNars`,
   and `stagingLimit` expiry via `tick`). When a valid pair completes, the gateway
-  emits a canonical `Wal.WalEntry` (`ns = "nix"`, `key = storePath.hash`,
-  `contentId = narContentId nar`, `metadata = nixBindingMetadataDigest ...`) into
-  its `Wal.MicroBatch`.
+  checks `isEntryRecalled` upfront (failing closed with HTTP 410 `.recalled` on
+  permanently recalled bindings) and emits a canonical `Wal.WalEntry`
+  (`ns = "nix"`, `key = storePath.hash`, `contentId = narContentId nar`,
+  `metadata = nixBindingMetadataDigest ...`) into its `Wal.MicroBatch`.
 * **Signature additions (`PUT /<hash>.narinfo` on an existing path)** matching
   the stored `Narinfo.fingerprint` emit a new `Wal.WalEntry` reusing the existing
   `narContentId` — zero pack upload!
-* **Deletions (`DELETE /<hash>.narinfo`)** emit signed `Provenance.RecallEntry`
-  records targeting `.unsignedPayload` of the path's binding(s) for immediate
-  deny-overrides removal (later swept by compaction + GC), leaving other store
-  paths that share the same NAR archive intact.
+* **Deletions (`DELETE /<hash>.narinfo`)** emit a superseding WAL tombstone
+  (`nixTombstoneDomain`, `deleted := true`) into `st.batch` and remove the
+  binding from `st.catalog` without polluting permanent `st.recalls`
+  (`delete_emits_tombstone`), leaving other store paths that share the same NAR
+  archive intact and permitting subsequent clean re-uploads.
 
 ## Theorems
 
 * `target_path`, `path_of_target`, `verb_route`, `route_target`
 * `putNar_staged`, `refused_unchanged`, `putNarinfo_rejects_invalid_signature`
-* `putNarinfo_addSignature_reuses_contentId`, `delete_emits_recall`
+* `putNarinfo_addSignature_reuses_contentId`, `delete_emits_tombstone`,
+  `commitPut_rejects_recalled`
 * `upload_either_order`
 * `staged_per_key_bounded`, `staged_global_bounded`, `tick_recent`
 -/

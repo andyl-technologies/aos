@@ -706,7 +706,7 @@ def Command.allFlags (command : Command) : List Flag :=
 * `gc` runs one collector cycle.
 * `retain CACHE --age SECONDS` sweeps the cache on `--ref` of entries not
   used for that long and publishes the swept tree as a commit with no
-  parents (`Terrane.Cache.Retention`).
+  parents (`Terrane.Multimap.Retention`).
 * `restore` gives a copied bucket its own identity: a fresh store record,
   no collector lease, no tombstones (`Terrane.Format.Records.restore`). It
   runs only on a store nothing else has open.

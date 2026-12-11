@@ -1,3 +1,1 @@
-{"problems":
- [{"problem": "delayTooShort", "about": []},
-  {"problem": "graceTooShort", "about": []}]}
+{"problems": [{"problem": "graceTooShort", "about": []}]}

@@ -176,15 +176,14 @@ def checkKnownKeys (allowed : List String) (j : Json) : Except String Unit := do
 /-- Allowed keys at each configuration object level. -/
 def configAllowedKeys : List String :=
   ["tiers", "issuers", "cache", "caches", "exposures", "stagingAge", "timing", "gateway",
-    "ipcDir", "catalogTiming", "catalog"]
+    "ipcDir", "catalog"]
 
 def tierAllowedKeys : List String := ["kind", "location", "home"]
 def cacheAllowedKeys : List String := ["directory", "limit", "grace"]
 def domainCacheAllowedKeys : List String := ["domain", "directory", "projectId", "limit", "grace"]
 def exposureAllowedKeys : List String :=
   ["view", "domain", "surface", "endpoint", "reader", "writer", "tokenFile", "retention"]
-def timingAllowedKeys : List String := ["window", "grace", "delay", "skew", "listLag"]
-def catalogTimingAllowedKeys : List String := ["writerTtl", "readerTtl", "listLag", "grace"]
+def timingAllowedKeys : List String := ["writerTtl", "readerTtl", "listLag", "grace", "variantTtl"]
 def catalogAllowedKeys : List String :=
   ["catalogId", "snapshotKeys", "tsKeys", "compactLeaseTerm", "compactLeaseMargin",
     "minFreshness", "quorumRules", "routes"]
@@ -215,9 +214,6 @@ def unknownConfigKey (j : Json) : Except String (Option String) := do
   if let .ok gateway := j.getObjVal? "gateway" then
     if gateway != .null then
       if let some key ← firstUnknownKey gatewayAllowedKeys gateway then return some key
-  if let .ok ct := j.getObjVal? "catalogTiming" then
-    if ct != .null then
-      if let some key ← firstUnknownKey catalogTimingAllowedKeys ct then return some key
   if let .ok cat := j.getObjVal? "catalog" then
     if cat != .null then
       if let some key ← firstUnknownKey catalogAllowedKeys cat then return some key
@@ -385,15 +381,18 @@ def configFromJson (j : Json) : Except String Terrane.Config := do
     | .ok arr => (← arr.getArr?).toList.mapM domainCacheFromJson
   let exposures ← (← j.getObjValAs? (List Json) "exposures").mapM exposureFromJson
   let timing ← match j.getObjVal? "timing" with
-    | .error _ | .ok .null => pure Collect.Timing.standard
+    | .error _ | .ok .null => pure Collect.Catalog.CatalogTiming.standard
     | .ok timing => do
       checkKnownKeys timingAllowedKeys timing
+      let variantTtl ← match timing.getObjVal? "variantTtl" with
+        | .error _ | .ok .null => pure Collect.Catalog.CatalogTiming.standard.variantTtl
+        | .ok v => v.getNat?
       pure {
-        window := ← timing.getObjValAs? Nat "window"
-        grace := ← timing.getObjValAs? Nat "grace"
-        delay := ← timing.getObjValAs? Nat "delay"
-        skew := ← timing.getObjValAs? Nat "skew"
+        writerTtl := ← timing.getObjValAs? Nat "writerTtl"
+        readerTtl := ← timing.getObjValAs? Nat "readerTtl"
         listLag := ← timing.getObjValAs? Nat "listLag"
+        grace := ← timing.getObjValAs? Nat "grace"
+        variantTtl
       }
   let gateway ← match j.getObjVal? "gateway" with
     | .error _ | .ok .null => pure none
@@ -401,21 +400,11 @@ def configFromJson (j : Json) : Except String Terrane.Config := do
   let ipcDir ← match j.getObjVal? "ipcDir" with
     | .error _ | .ok .null => pure none
     | .ok dir => pure (some (← dir.getStr?).toList)
-  let catalogTiming ← match j.getObjVal? "catalogTiming" with
-    | .error _ | .ok .null => pure none
-    | .ok ct => do
-      checkKnownKeys catalogTimingAllowedKeys ct
-      pure (some {
-        writerTtl := ← ct.getObjValAs? Nat "writerTtl"
-        readerTtl := ← ct.getObjValAs? Nat "readerTtl"
-        listLag := ← ct.getObjValAs? Nat "listLag"
-        grace := ← ct.getObjValAs? Nat "grace"
-      })
   let catalog ← match j.getObjVal? "catalog" with
     | .error _ | .ok .null => pure none
     | .ok cat => some <$> catalogFromJson cat
   let base : Terrane.Config :=
-    { tiers, issuers, cache, exposures, timing, caches, gateway, ipcDir, catalogTiming, catalog }
+    { tiers, issuers, cache, exposures, timing, caches, gateway, ipcDir, catalog }
   match j.getObjVal? "stagingAge" with
   | .error _ | .ok .null => return base
   | .ok age => return { base with stagingAge := ← age.getNat? }
@@ -574,12 +563,12 @@ def refusalName : Procedure.Refusal → String
   | .diverged => "diverged"
 
 /-- A collector step as JSON, or nothing for a step the cycle never has. -/
-def stepToJson : Collect.Event String String Unit Unit → Option Json
-  | .mark epoch live => some (Json.mkObj [("do", "mark"), ("epoch", epoch), ("live", toJson live)])
-  | .tombstone epoch pack =>
+def stepToJson : Collect.Catalog.CatalogEvent String String → Option Json
+  | .mark epoch mk => some (Json.mkObj [("do", "mark"), ("epoch", epoch), ("live", toJson mk.live)])
+  | .tombstonePack epoch pack =>
     some (Json.mkObj [("do", "tombstone"), ("epoch", epoch), ("pack", pack)])
-  | .delete epoch pack => some (Json.mkObj [("do", "delete"), ("epoch", epoch), ("pack", pack)])
-  | .restore epoch pack => some (Json.mkObj [("do", "restore"), ("epoch", epoch), ("pack", pack)])
+  | .deletePack epoch pack => some (Json.mkObj [("do", "delete"), ("epoch", epoch), ("pack", pack)])
+  | .restorePack epoch pack => some (Json.mkObj [("do", "restore"), ("epoch", epoch), ("pack", pack)])
   | .tick elapsed => some (Json.mkObj [("do", "wait"), ("seconds", elapsed)])
   | _ => none
 
@@ -588,10 +577,17 @@ def procedure (j : Json) : Except String Json := do
   let command ← j.getObjVal? "command"
   if (← command.getObjValAs? String "op") = "cycle" then
     let doomed ← command.getObjValAs? (List String) "doomed"
-    let steps := Procedure.cycle (ρ := Unit) (ω := Unit) Collect.Timing.standard
-      (← command.getObjValAs? Nat "epoch") (← command.getObjValAs? (List String) "first")
+    let firstMark : Collect.Catalog.CatalogMark String String :=
+      { taken := 0, live := ← command.getObjValAs? (List String) "first",
+        liveDeltaPacks := [], liveEpochs := [] }
+    let secondMark : Collect.Catalog.CatalogMark String String :=
+      { taken := Collect.Catalog.CatalogTiming.standard.grace,
+        live := ← command.getObjValAs? (List String) "second",
+        liveDeltaPacks := [], liveEpochs := [] }
+    let steps := Procedure.cycle Collect.Catalog.CatalogTiming.standard
+      (← command.getObjValAs? Nat "epoch") firstMark
       (← command.getObjValAs? (List String) "candidates")
-      (← command.getObjValAs? (List String) "second") (fun pack => doomed.contains pack)
+      secondMark (fun pack => doomed.contains pack)
     return Json.mkObj [("steps", Json.arr (steps.filterMap stepToJson).toArray)]
   if (← command.getObjValAs? String "op") = "restore" then
     let digits ← command.getObjValAs? String "uuid"

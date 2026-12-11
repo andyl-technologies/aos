@@ -158,7 +158,7 @@ def terrane : Program where
   modules :=
     ["Terrane.Cli", "Terrane.Procedure", "Terrane.Checkout", "Terrane.Chunker", "Terrane.Content",
      "Terrane.Tree", "Terrane.Prolly", "Terrane.Algebra", "Terrane.History", "Terrane.Refs",
-     "Terrane.Store", "Terrane.Publish", "Terrane.Collect.Protocol", "Terrane.Collect.Writer",
+     "Terrane.Store", "Terrane.Collect.Catalog",
      "Terrane.Tiers", "Terrane.Authz", "Terrane.Authz.Pattern", "Terrane.Domains",
      "Terrane.Domains.CatalogPromote",
      "Terrane.Trust", "Terrane.Surface", "Terrane.Overlay", "Terrane.Mount", "Terrane.Composefs",
@@ -188,8 +188,8 @@ def terraned : Program where
   modules :=
     ["Terrane.Config", "Terrane.Wire", "Terrane.Wire.Body", "Terrane.Wire.Errors",
      "Terrane.Wire.Gateway", "Terrane.Wire.Gateway.Model", "Terrane.Store", "Terrane.Refs",
-     "Terrane.History", "Terrane.Publish", "Terrane.Collect", "Terrane.Collect.Protocol",
-     "Terrane.Collect.Check", "Terrane.Collect.Writer", "Terrane.Authz", "Terrane.Authz.Pattern",
+     "Terrane.History", "Terrane.Collect.Catalog",
+     "Terrane.Collect.Check", "Terrane.Authz", "Terrane.Authz.Pattern",
      "Terrane.Authz.Disclosure", "Terrane.Domains", "Terrane.Domains.CatalogPromote", "Terrane.Trust", "Terrane.Trust.View",
      "Terrane.Tiers", "Terrane.Surface", "Terrane.Nar", "Terrane.Sha256", "Terrane.Nix.Base32",
      "Terrane.Nix.StorePath", "Terrane.Nix.Narinfo", "Terrane.Nix.Serve",
@@ -222,7 +222,7 @@ def collector : Program where
     "reaches, and compacts mostly dead packs."
   identity := .system "terrane-gc"
   modules :=
-    ["Terrane.Config", "Terrane.Collect", "Terrane.Collect.Protocol", "Terrane.Collect.Invariant",
+    ["Terrane.Config",
      "Terrane.Collect.Check", "Terrane.Collect.Catalog", "Terrane.Procedure", "Terrane.Store",
      "Terrane.Refs", "Terrane.Format.Manifest", "Terrane.Format.Node", "Terrane.Format.Commit",
      "Terrane.Format.Pack", "Terrane.Format.PackIndex", "Terrane.Format.RefRecord",
@@ -308,7 +308,7 @@ def job : Program where
   identity := .caller
   modules :=
     ["Terrane.Jobs", "Terrane.Procedure", "Terrane.Algebra", "Terrane.Tree", "Terrane.Prolly",
-     "Terrane.History", "Terrane.Refs", "Terrane.Publish", "Terrane.Format.Node",
+     "Terrane.History", "Terrane.Refs", "Terrane.Format.Node",
      "Terrane.Format.TreeId", "Terrane.Format.Commit", "Terrane.Format.RefRecord",
      "Terrane.Format.Pack", "Terrane.Format.PackIndex", "Terrane.Format.Keys"]
   vectors :=

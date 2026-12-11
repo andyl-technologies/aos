@@ -1051,4 +1051,127 @@ theorem fixpoint_prunes_orphan_touches (pol : RetentionPolicy) (recalls : Recall
   simp only [Bool.and_eq_true, beq_iff_eq] at hCond
   exact ⟨v, hv, hCond.1.1, hCond.1.2, hCond.2⟩
 
+private theorem sweepNamespace_sublist (pol : RetentionPolicy)
+    (touchMap : (Bytes × Bytes × Digest) → Nat) (now : Nat)
+    (live : List Variant) (ns : Bytes) :
+    (sweepNamespace pol touchMap now live ns).Sublist live := by
+  unfold sweepNamespace
+  exact (List.filter_sublist).trans List.filter_sublist
+
+private theorem sweepNamespaces_sublist (pol : RetentionPolicy)
+    (touchMap : (Bytes × Bytes × Digest) → Nat) (now : Nat) (nss : List Bytes) :
+    ∀ (live : List Variant), (sweepNamespaces pol touchMap now live nss).Sublist live := by
+  induction nss with
+  | nil => intro live; exact List.Sublist.refl live
+  | cons ns rest ih =>
+    intro live
+    exact (ih _).trans (sweepNamespace_sublist pol touchMap now live ns)
+
+private theorem planCompactionRetention_sublist (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (variants : List Variant) :
+    (planCompactionRetention pol recalls touches now variants).survivingVariants.Sublist variants := by
+  unfold planCompactionRetention
+  exact (sweepNamespaces_sublist pol (mergeTouches touches) now _ _).trans List.filter_sublist
+
+private theorem fixpointSurviving_sublist (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (fuel : Nat) :
+    ∀ (cur : List Variant), (fixpointSurviving pol recalls touches now fuel cur).Sublist cur := by
+  induction fuel with
+  | zero => intro cur; exact List.Sublist.refl cur
+  | succ k ih =>
+    intro cur
+    unfold fixpointSurviving
+    dsimp only
+    split
+    · exact planCompactionRetention_sublist pol recalls touches now cur
+    · exact (ih _).trans (planCompactionRetention_sublist pol recalls touches now cur)
+
+private theorem fixpointSurviving_is_fixed_point (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (fuel : Nat) :
+    ∀ (cur : List Variant), cur.length < fuel →
+      let fp := fixpointSurviving pol recalls touches now fuel cur
+      (planCompactionRetention pol recalls touches now fp).survivingVariants = fp := by
+  induction fuel with
+  | zero => intro cur hLt; omega
+  | succ k ih =>
+    intro cur hLt
+    let next := (planCompactionRetention pol recalls touches now cur).survivingVariants
+    have hSub : next.Sublist cur := planCompactionRetention_sublist pol recalls touches now cur
+    have hLenLe : next.length ≤ cur.length := hSub.length_le
+    unfold fixpointSurviving
+    dsimp only
+    by_cases hEqLen : (next.length == cur.length) = true
+    · simp only [next] at hEqLen
+      simp only [hEqLen, ↓reduceIte]
+      have hEq : next = cur := hSub.eq_of_length (beq_iff_eq.mp hEqLen)
+      change (planCompactionRetention pol recalls touches now next).survivingVariants = next
+      rw [hEq]
+      exact hEq
+    · simp only [next] at hEqLen
+      simp only [hEqLen]
+      have hNeLen : next.length ≠ cur.length := by
+        intro h; exact hEqLen (beq_iff_eq.mpr h)
+      have hNextLt : next.length < k := by omega
+      exact ih next hNextLt
+
+/-- **Fixed-Point Convergence (`fixpoint_is_fixed_point`):**
+Running another pass of `planCompactionRetention` on the surviving variants of
+`planCompactionRetentionFixpoint` removes zero additional variants — the
+returned surviving set is a true fixed point! -/
+theorem fixpoint_is_fixed_point (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (variants : List Variant) :
+    let plan := planCompactionRetentionFixpoint pol recalls touches now variants
+    (planCompactionRetention pol recalls touches now plan.survivingVariants).survivingVariants =
+      plan.survivingVariants :=
+  fixpointSurviving_is_fixed_point pol recalls touches now (variants.length + 1) variants
+    (Nat.lt_succ_self variants.length)
+
+/-- **Fixed-Point Quota Enforcement (`fixpoint_respects_quota`):**
+Because every subsequent pass monotonically shrinks the surviving set from
+pass 1, `planCompactionRetentionFixpoint` preserves the per-namespace quota
+bound of `retention_respects_quota`! -/
+theorem fixpoint_respects_quota (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) {variants : List Variant}
+    (hNd : variants.Nodup) (hMono : ProtectedMonotone pol)
+    {ns : Bytes} {quota : Nat} (hQuota : (pol.byNs ns).quotaBytes = some quota)
+    (hInitProtLe :
+      let notRec := variants.filter fun u => !isRecalled recalls u
+      totalBytes pol.sizeOf
+        ((notRec.filter fun u => u.ns == ns).filter fun u => pol.protectedByLive notRec u) ≤
+        quota) :
+    totalBytes pol.sizeOf
+      ((planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants.filter
+        fun v => v.ns == ns) ≤ quota := by
+  have hPass1 :
+      totalBytes pol.sizeOf
+        ((planCompactionRetention pol recalls touches now variants).survivingVariants.filter
+          fun v => v.ns == ns) ≤ quota :=
+    retention_respects_quota pol recalls touches now hNd hMono hQuota hInitProtLe
+  have hSubPass1 :
+      (planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants.Sublist
+        (planCompactionRetention pol recalls touches now variants).survivingVariants := by
+    unfold planCompactionRetentionFixpoint
+    dsimp only
+    unfold fixpointSurviving
+    dsimp only
+    split
+    · exact List.Sublist.refl _
+    · exact fixpointSurviving_sublist pol recalls touches now variants.length _
+  have hPass1Nd :
+      (planCompactionRetention pol recalls touches now variants).survivingVariants.Nodup :=
+    hNd.sublist (planCompactionRetention_sublist pol recalls touches now variants)
+  have hFpNd :
+      ((planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants.filter
+        fun v => v.ns == ns).Nodup :=
+    (hPass1Nd.sublist hSubPass1).filter _
+  have hSubMem :
+      ∀ v ∈ ((planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants.filter
+          fun v => v.ns == ns),
+        v ∈ ((planCompactionRetention pol recalls touches now variants).survivingVariants.filter
+          fun v => v.ns == ns) := by
+    intro v hv
+    obtain ⟨hvFp, hvNs⟩ := List.mem_filter.mp hv
+    exact List.mem_filter.mpr ⟨hSubPass1.subset hvFp, hvNs⟩
+  exact Nat.le_trans (totalBytes_le_of_subset_nodup pol.sizeOf hFpNd hSubMem) hPass1
+
 end Terrane.Multimap.Retention

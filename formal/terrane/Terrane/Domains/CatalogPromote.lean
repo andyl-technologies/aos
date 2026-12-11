@@ -49,7 +49,6 @@ ALL three recall target classes (`.contentDigest`, `.unsignedPayload`,
 namespace Terrane.Domains.CatalogPromote
 
 open Terrane.Store
-open Terrane.Collect
 open Terrane.Collect.Catalog
 open Terrane.Provenance
 
@@ -278,7 +277,7 @@ theorem promote_preserves_public_closed [DecidableEq ι] {hash : Hash}
           writerStartedAt := w.startedAt
           createdAt := s.storeNow }
       have hWalRoot : CatalogRootedIn tm g (promoteApply hash authScheme tm s req) .public o :=
-        .inr (.inr (.inl ⟨wal, by simp [wal, promoteApply, catalogApply, hFind], hPublic, hReach⟩))
+        .inr (.inl ⟨wal, by simp [wal, promoteApply, catalogApply, hFind], hPublic, hReach⟩)
       exact hPubClosed o hWalRoot
     exact ⟨hPubClosed, hClosPub, fun o hReach => hClosPub o ((hWriter.2.2.2.1 o).mpr hReach)⟩
 

@@ -580,7 +580,7 @@ def parseConfig (j : Json) : Except String Config := do
   let packNonce ← match optional String config "packNonce" with
     | some value => unhex value
     | none => pure fixtureNonce
-  let standard := Collect.Timing.standard
+  let standard := Collect.Catalog.CatalogTiming.standard
   return {
     verify := verify
     issuers := (fieldOr (List String) config "issuers" []).map symbolicKey
@@ -595,8 +595,7 @@ def parseConfig (j : Json) : Except String Config := do
     maxPack := fieldOr Nat config "maxPack" 1048576
     room := fieldOr Nat config "room" 1048576
     timing := { standard with
-      delay := fieldOr Nat config "delay" standard.delay
-      skew := fieldOr Nat config "skew" standard.skew }
+      grace := fieldOr Nat config "grace" (fieldOr Nat config "delay" standard.grace) }
     descends := fun old new => ancestry.contains (new, old)
     stamp := fun commit => (stamps.lookup commit).getD (⟨[]⟩, 0)
     packNonce := packNonce

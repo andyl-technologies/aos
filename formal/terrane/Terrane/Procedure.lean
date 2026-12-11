@@ -1,7 +1,6 @@
-import Terrane.Publish
 import Terrane.Refs
 import Terrane.History
-import Terrane.Collect
+import Terrane.Collect.Catalog
 import Terrane.Format.Keys
 import Terrane.Format.Records
 import Terrane.Cli
@@ -22,13 +21,14 @@ Every procedure has the same four phases (`Steps`):
    without the final compare-and-swap noticing.
 2. **Ask.** One `has` batch for every object the new commit needs. The
    store's first answer to the writer, a ref read or a `has`, opens its
-   session (`Terrane.Collect`): from it the writer has the commit window to
-   finish. Every read of a ref comes before the `has`, and the slow local
-   work of a commit comes before its first read, so the window covers
+   session (`Terrane.Collect.Catalog`): from it the writer has the commit
+   window to finish. Every read of a ref comes before the `has`, and the slow
+   local work of a commit comes before its first read, so the window covers
    nothing but the batch, the uploads, and the swap.
-3. **Upload.** The packs `Publish.plan` makes of the objects the store said
-   it lacks, each followed by its index. A push or pull first fetches those
-   objects from the other store.
+3. **Upload.** The packs `packPlan` makes of the objects the store said
+   it lacks (splitting missing objects into a data pack and a metadata pack),
+   each followed by its index. A push or pull first fetches those objects from
+   the other store.
 4. **Finish.** One compare-and-swap of the ref, expecting the value read in
    phase 1, then the ref log entry. A procedure that finds nothing to do has
    no finish.
@@ -211,15 +211,36 @@ def Effect.asked : Effect α → List α
 def uploaded (effects : List (Effect α)) : List α :=
   effects.flatMap Effect.members
 
-/-- The request an effect sends to the store at `site`, in the terms of
-`Terrane.Publish`. Reads, local work, the log entry, and requests to the
-other store are not part of publication. -/
-def Effect.toPublish (site : Site) : Effect α → Option (Publish.Effect α Name)
-  | .putPack place members => if place = site then some (.putPack members) else none
-  | .putIndex place members => if place = site then some (.putIndex members) else none
-  | .swapRef place ref expect (some new) _ =>
-    if place = site then some (.swapRef ref expect new) else none
-  | _ => none
+/-- Splits missing objects into a data pack (chunks) and a metadata pack
+(manifests, nodes, commits), omitting any pack that would be empty. -/
+def packPlan {β : Type} (isData : β → Bool) (present : β → Bool) (objects : List β) :
+    List (List β) :=
+  let missing := objects.filter fun o => !present o
+  [missing.filter isData, missing.filter fun o => !isData o].filter fun members =>
+    !members.isEmpty
+
+/-- Every object the store lacks appears in one of the packs `packPlan` builds. -/
+theorem packPlan_covers {β : Type} (isData : β → Bool) {present : β → Bool} {objects : List β}
+    {o : β} (ho : o ∈ objects) (missing : present o = false) :
+    ∃ members ∈ packPlan isData present objects, o ∈ members := by
+  let members := (objects.filter fun x => !present x).filter fun x => isData x == isData o
+  have inside : o ∈ members :=
+    List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨ho, by simp [missing]⟩, by simp⟩
+  refine ⟨members, ?_, inside⟩
+  have nonempty : (!members.isEmpty) = true := by
+    cases h : members with
+    | nil => rw [h] at inside; cases inside
+    | cons _ _ => rfl
+  refine List.mem_filter.mpr ⟨?_, nonempty⟩
+  cases data : isData o with
+  | true =>
+    refine List.mem_cons.mpr (.inl ?_)
+    show List.filter _ _ = List.filter _ _
+    exact List.filter_congr fun x _ => by simp [data]
+  | false =>
+    refine List.mem_cons_of_mem _ (List.mem_singleton.mpr ?_)
+    show List.filter _ _ = List.filter _ _
+    exact List.filter_congr fun x _ => by simp [data]
 
 /-! ## The four phases -/
 
@@ -412,38 +433,6 @@ theorem Steps.uploaded_eq (s : Steps α) : uploaded s.effects = s.packs.flatten 
   simp only [uploaded] at packs
   simp [uploaded, Steps.effects, Steps.rest, List.flatMap_append, prep, ask, copy, finish, packs]
 
-/-- The requests a procedure sends to the store it writes, in the terms of
-`Terrane.Publish`: its uploads, then its swap. -/
-theorem Steps.publishes {s : Steps α} {ref : Name} {expect : Option α} {new : α}
-    {descends : Bool} (swaps : s.swap = some (ref, expect, some new, descends)) :
-    s.effects.filterMap (Effect.toPublish s.site) =
-      (s.packs.flatMap fun members => [.putPack members, .putIndex members]) ++
-        [.swapRef ref expect new] := by
-  have prep : (s.before.map Prep.effect).filterMap (Effect.toPublish s.site) = [] :=
-    List.filterMap_eq_nil_iff.mpr fun e mem => by
-      obtain ⟨step, _, rfl⟩ := List.mem_map.mp mem
-      cases step <;> rfl
-  have ask : s.ask.filterMap (Effect.toPublish s.site) = [] := by
-    unfold Steps.ask
-    split <;> simp [Effect.toPublish]
-  have copy : s.copy.filterMap (Effect.toPublish s.site) = [] := by
-    unfold Steps.copy
-    split
-    · split <;> simp [Effect.toPublish]
-    · rfl
-  have packs : ∀ packs : List (List α),
-      (uploads s.site packs).filterMap (Effect.toPublish s.site) =
-        packs.flatMap fun members => [.putPack members, .putIndex members] := by
-    intro packs
-    induction packs with
-    | nil => rfl
-    | cons members packs ih =>
-      simp only [uploads] at ih
-      simp [uploads, Effect.toPublish, ih]
-  have finish : s.finish.filterMap (Effect.toPublish s.site) = [.swapRef ref expect new] := by
-    simp [Steps.finish, swaps, Effect.toPublish]
-  simp [Steps.effects, Steps.rest, List.filterMap_append, prep, ask, copy, packs, finish]
-
 /-! ## Commands -/
 
 /-- What a procedure is computed from: the refs as read, the stores' `has`
@@ -505,7 +494,7 @@ inductive Command (α : Type) where
   | fence (ref : Name)
   /-- `retain CACHE`: replace the cache ref's head by the retention commit
   `new`, a commit with no parents whose tree is the swept tree
-  (`Terrane.Cache.Retention`). `objects` are that commit and every object
+  (`Terrane.Multimap.Retention`). `objects` are that commit and every object
   of its tree. -/
   | retain (ref : Name) (new : α) (objects : List α)
   /-- `push REMOTE REF`. -/
@@ -543,7 +532,7 @@ upload what is missing, swap. -/
 def publish (w : World α) (before : List (Prep α)) (ref : Name) (expect : Option α) (new : α)
     (objects : List α) (descends : Bool) : Steps α :=
   { before, site := .home, asked := objects, origin := none,
-    packs := Publish.plan w.isData w.present objects,
+    packs := packPlan w.isData w.present objects,
     swap := some (ref, expect, some new, descends) }
 
 /-- The steps that copy commit `c` and ref `ref` from `origin` to `site`.
@@ -558,7 +547,7 @@ def transfer (w : World α) (origin site : Site) (present : α → Bool) (ref : 
   else if head.any fun old => !w.ancestor old c then .error .diverged
   else
     .ok { before := [.readRef origin ref, .readRef site ref], site, asked := w.closure c,
-          origin := some origin, packs := Publish.plan w.isData present (w.closure c),
+          origin := some origin, packs := packPlan w.isData present (w.closure c),
           swap := some (ref, head, some c, head.isSome) }
 
 /-- The steps of a command, or why it is not started. -/
@@ -706,11 +695,11 @@ theorem procedure_reads_before_has (h : procedure w command = .ok effects) :
   exact s.reads_before_has
 
 omit [DecidableEq α] in
-/-- An object is in the packs `Publish.plan` makes exactly when it is one of
+/-- An object is in the packs `packPlan` makes exactly when it is one of
 the objects and the store said it lacks it. -/
 theorem mem_plan {isData present : α → Bool} {objects : List α} {o : α} :
-    o ∈ (Publish.plan isData present objects).flatten ↔ o ∈ objects ∧ present o = false := by
-  simp only [Publish.plan, List.mem_flatten, List.mem_filter, List.mem_cons, List.not_mem_nil,
+    o ∈ (packPlan isData present objects).flatten ↔ o ∈ objects ∧ present o = false := by
+  simp only [packPlan, List.mem_flatten, List.mem_filter, List.mem_cons, List.not_mem_nil,
     or_false]
   constructor
   · rintro ⟨members, ⟨rfl | rfl, _⟩, inMembers⟩
@@ -944,7 +933,7 @@ theorem transfer_uploads {origin site : Site} {present : α → Bool} {ref : Nam
     {head : Option α} {c : α} {s : Steps α} (moves : head ≠ some c)
     (h : transfer w origin site present ref head c = .ok s) :
     s.site = site ∧ s.swap = some (ref, head, some c, head.isSome) ∧
-      s.packs = Publish.plan w.isData present (w.closure c) := by
+      s.packs = packPlan w.isData present (w.closure c) := by
   unfold transfer at h
   simp only [moves, ↓reduceIte] at h
   repeat' split at h
@@ -997,29 +986,6 @@ theorem pull_transfers {ref : Name} {c : α} (found : w.remoteRefs ref = some c)
   intro o
   rw [s.uploaded_eq, (transfer_uploads moves planned).2.2]
   exact mem_plan
-
-/-- What a push sends to the destination is `Publish.procedure` for the
-commit's closure. So `Publish.crash_safe` holds for the destination at every
-point of a push, and by `Publish.accepts` the destination moves its ref only
-when everything reachable from the commit is resolvable there. -/
-theorem push_publishes {ref : Name} {c : α} (found : w.refs ref = some c)
-    (moves : w.remoteRefs ref ≠ some c) (h : procedure w (.push ref) = .ok effects) :
-    effects.filterMap (Effect.toPublish .remote) =
-      Publish.procedure w.isData w.remotePresent (w.closure c) ref (w.remoteRefs ref) c := by
-  obtain ⟨s, planned, rfl⟩ := procedure_steps h
-  simp only [plan, found] at planned
-  obtain ⟨site, swaps, packs⟩ := transfer_uploads moves planned
-  rw [← site, Steps.publishes swaps, packs, Publish.procedure]
-
-/-- What a commit sends to the home store is `Publish.procedure`. -/
-theorem commit_publishes {ref : Name} {new : α} {objects : List α} (branch : ref.space ≠ .tags)
-    (h : procedure w (.commit ref new objects) = .ok effects) :
-    effects.filterMap (Effect.toPublish .home) =
-      Publish.procedure w.isData w.present objects ref (w.refs ref) new := by
-  obtain ⟨s, planned, rfl⟩ := procedure_steps h
-  simp only [plan, branch, ↓reduceIte, Except.ok.injEq] at planned
-  subst planned
-  exact Steps.publishes (s := publish w _ ref (w.refs ref) new objects _) rfl
 
 /-! ## Merge and fold -/
 
@@ -1205,200 +1171,14 @@ theorem descends_truthful {τ : Type} {h : History.History τ} (sound : History.
   exact ⟨old, head, rfl, rfl, (History.descends_iff sound).mp (ancestry old head ▸ reaches)⟩
 
 /-- A retention commit replaces the cache's head without claiming descent:
-it has no parents, so the old history is not reachable from it, and the ref
-retains the old head for the collector's delay before its storage can be
-reclaimed (`Cache.Retention.cut_reclaims`). -/
+it has no parents, so the old history is not reachable from it, and the old
+entries are reclaimed by compaction retention (`Terrane.Multimap.Retention`). -/
 theorem retain_plan {ref : Name} {old new : α} {objects : List α} (branch : ref.space ≠ .tags)
     (found : w.refs ref = some old) :
     plan w (.retain ref new objects) =
       .ok (publish w [.readRef .home ref, .fetch .home [old], .prepare objects, .sign new] ref
         (some old) new objects false) := by
   simp [plan, branch, found]
-
-/-! ## Fork in the collector protocol -/
-
-section Fork
-
-variable {ι ω : Type} [DecidableEq ι] [DecidableEq ω]
-
-/-- An effect at the home store as an event of session `writer` of the
-collector protocol: a ref read that found a commit, and a swap to a commit.
-`has` answers and uploads are read by `Collect.publishEvents`. -/
-def Effect.event (writer : ω) (heads : Name → Option α) :
-    Effect α → Option (Collect.Event ι α Name ω)
-  | .readRef .home ref => (heads ref).map (.read writer ref)
-  | .swapRef .home ref expect (some new) descends =>
-    some (.commit writer ref expect new descends)
-  | _ => none
-
-/-- The fork procedure is a run of two allowed steps of the collector
-protocol: the read of the source ref, then the creation of the new ref with
-no claim of descent. So `Collect.Inv.step` covers it, and a fork never
-leaves a ref whose objects the collector may delete, whatever happens to the
-source ref in between. -/
-theorem fork_collect {new source : Name} {c : α} {tm : Collect.Timing} {g : Store.Graph α}
-    {state : Collect.State ι α Name ω} {writer : ω} (branch : new.space ≠ .tags)
-    (found : w.refs source = some c) (free : w.refs new = none)
-    (held : ∃ x ∈ state.refs, x.name = source ∧ x.head = some c)
-    (fresh : state.writers writer = none) (unused : ∀ x ∈ state.refs, x.name ≠ new) :
-    ∃ effects, procedure w (.fork new source) = .ok effects ∧
-      effects.filterMap (Effect.event (ι := ι) writer w.refs) =
-        [.read writer source c, .commit writer new none c false] ∧
-      Collect.Allowed tm g state (.read writer source c) ∧
-      Collect.Allowed tm g (Collect.apply tm state (.read writer source c))
-        (.commit writer new none c false) :=
-  ⟨_, fork_effects branch found free, by simp [Effect.event, found, free], held,
-    Collect.fork_allowed fresh unused⟩
-
-/-- Applies a sequence of `has` confirmations for `writer`, matching the
-`asked` list emitted by a procedure's `Effect.has`. -/
-def applyHasList (tm : Collect.Timing) (writer : ω)
-    (state : Collect.State ι α Name ω) (objects : List α) :
-    Collect.State ι α Name ω :=
-  objects.foldl (fun st o => Collect.apply tm st (.has writer o)) state
-
-private theorem applyHasList_refs (tm : Collect.Timing) (writer : ω)
-    (state : Collect.State ι α Name ω) (objects : List α) :
-    (applyHasList tm writer state objects).refs = state.refs ∧
-      (applyHasList tm writer state objects).now = state.now := by
-  induction objects generalizing state with
-  | nil => exact ⟨rfl, rfl⟩
-  | cons o rest ih =>
-    simpa [applyHasList, Collect.apply, Collect.State.notes] using
-      ih (Collect.apply tm state (.has writer o))
-
-private theorem applyHasList_known (tm : Collect.Timing) (writer : ω)
-    (state : Collect.State ι α Name ω) (objects : List α) (hNonempty : objects ≠ []) :
-    ∃ session, (applyHasList tm writer state objects).writers writer = some session ∧
-      session.first = (match state.writers writer with | some prev => prev.first | none => state.now) ∧
-      (∀ o ∈ objects, o ∈ session.known) := by
-  induction objects generalizing state with
-  | nil => exact absurd rfl hNonempty
-  | cons o rest ih =>
-    have hStep : (Collect.apply tm state (.has writer o)).writers writer =
-        some (Collect.note state.now [o] [] (state.writers writer)) := by
-      simp [Collect.apply, Collect.State.notes]
-    cases rest with
-    | nil =>
-      refine ⟨Collect.note state.now [o] [] (state.writers writer), ?_, ?_, ?_⟩
-      · simpa [applyHasList] using hStep
-      · cases state.writers writer <;> rfl
-      · intro x hx
-        simp only [List.mem_singleton] at hx
-        subst hx
-        simp [Collect.note]
-    | cons o2 rest2 =>
-      obtain ⟨session, hW, hFirst, hTail⟩ := ih (Collect.apply tm state (.has writer o)) (by simp)
-      have hKeep : ∀ (s' : Collect.State ι α Name ω) (xs : List α) (prev : Collect.Writer α),
-          s'.writers writer = some prev →
-          ∃ sess, (applyHasList tm writer s' xs).writers writer = some sess ∧
-            ∀ x ∈ prev.known, x ∈ sess.known := by
-        intro s' xs
-        induction xs generalizing s' with
-        | nil =>
-          intro prev hPrev
-          exact ⟨prev, hPrev, fun _ h => h⟩
-        | cons y ys ihy =>
-          intro prev hPrev
-          have hNext : (Collect.apply tm s' (.has writer y)).writers writer =
-              some (Collect.note s'.now [y] [] (some prev)) := by
-            simp [Collect.apply, Collect.State.notes, hPrev]
-          obtain ⟨sess, hSess, hSub⟩ := ihy (Collect.apply tm s' (.has writer y)) _ hNext
-          refine ⟨sess, hSess, fun x hx => hSub x ?_⟩
-          simp [Collect.note, hx]
-      obtain ⟨sess', hW', hKnown'⟩ :=
-        hKeep (Collect.apply tm state (.has writer o)) (o2 :: rest2) _ hStep
-      have hEq : sess' = session := by
-        rw [hW] at hW'
-        exact (Option.some.inj hW').symm
-      subst hEq
-      refine ⟨sess', hW, ?_, ?_⟩
-      · rw [hFirst, hStep]
-        cases state.writers writer <;> rfl
-      · intro x hx
-        rcases List.mem_cons.mp hx with rfl | hInTail
-        · exact hKnown' x (by simp [Collect.note])
-        · exact hTail x hInTail
-
-/-- A fast-forward merge asks `has` for the entire closure of `theirs`, so
-every object reachable from `theirs` enters `session.known` and the resulting
-`.commit` event is allowed by `Collect.Allowed` (preventing GC from deleting a
-tombstoned data pack inside `theirs`'s closure). -/
-theorem ff_merge_collect_allowed {ref : Name} {ours theirs merged : α} {objects : List α}
-    {tm : Collect.Timing} {g : Store.Graph α} {state : Collect.State ι α Name ω} {writer : ω}
-    (branch : ref.space ≠ .tags) (found : w.refs ref = some ours)
-    (present : w.present theirs = true) (notBack : w.ancestor theirs ours = false)
-    (forward : w.ancestor ours theirs = true)
-    (closurePresent : (w.closure theirs).all w.present = true)
-    (closureCovers : ∀ o, Store.Reachable g [theirs] o → o ∈ w.closure theirs)
-    (reachesOld : Store.Reachable g [theirs] ours)
-    (fresh : state.writers writer = none)
-    (expects : Collect.Expects state.refs ref (some ours)) :
-    ∃ s, plan w (.merge ref theirs merged objects) = .ok s ∧
-      s.asked = w.closure theirs ∧
-      Collect.Allowed tm g (applyHasList tm writer state s.asked)
-        (.commit writer ref (some ours) theirs true) := by
-  have hPlan : plan w (.merge ref theirs merged objects) =
-      .ok { before := [.readRef .home ref, .fetch .home [ours, theirs]], site := .home,
-            asked := w.closure theirs, origin := none, packs := [],
-            swap := some (ref, some ours, some theirs, true) } := by
-    simp [plan, branch, found, present, notBack, forward, closurePresent]
-  refine ⟨_, hPlan, rfl, ?_⟩
-  have hNonempty : w.closure theirs ≠ [] := by
-    intro hEmpty
-    have hIn : theirs ∈ w.closure theirs :=
-      closureCovers theirs (Store.Reachable.root (List.mem_singleton.mpr rfl))
-    simp [hEmpty] at hIn
-  obtain ⟨session, hW, hFirst, hKnown⟩ := applyHasList_known tm writer state (w.closure theirs) hNonempty
-  obtain ⟨hRefs, hNow⟩ := applyHasList_refs tm writer state (w.closure theirs)
-  rw [fresh] at hFirst
-  refine ⟨session, hW, ?_, ?_, ?_, ?_⟩
-  · simp only [hNow, hFirst]; omega
-  · rwa [hRefs]
-  · intro _ old hOld
-    cases hOld
-    exact reachesOld
-  · intro o hReach
-    exact .inl (hKnown o (closureCovers o hReach))
-
-/-- Creating a tag asks `has` for the entire closure of `commit`, so every
-object reachable from `commit` enters `session.known` and the resulting
-`.commit` event is allowed by `Collect.Allowed`. -/
-theorem tag_collect_allowed {name : Name} {commit : α}
-    {tm : Collect.Timing} {g : Store.Graph α} {state : Collect.State ι α Name ω} {writer : ω}
-    (isTag : name.space = .tags) (free : w.refs name = none)
-    (present : w.present commit = true)
-    (closurePresent : (w.closure commit).all w.present = true)
-    (closureCovers : ∀ o, Store.Reachable g [commit] o → o ∈ w.closure commit)
-    (fresh : state.writers writer = none)
-    (unused : ∀ x ∈ state.refs, x.name ≠ name) :
-    ∃ s, plan w (.tag name commit) = .ok s ∧
-      s.asked = w.closure commit ∧
-      Collect.Allowed tm g (applyHasList tm writer state s.asked)
-        (.commit writer name none commit false) := by
-  have hPlan : plan w (.tag name commit) =
-      .ok { before := [.readRef .home name], site := .home,
-            asked := w.closure commit, origin := none, packs := [],
-            swap := some (name, none, some commit, false) } := by
-    simp [plan, isTag, free, present, closurePresent]
-  refine ⟨_, hPlan, rfl, ?_⟩
-  have hNonempty : w.closure commit ≠ [] := by
-    intro hEmpty
-    have hIn : commit ∈ w.closure commit :=
-      closureCovers commit (Store.Reachable.root (List.mem_singleton.mpr rfl))
-    simp [hEmpty] at hIn
-  obtain ⟨session, hW, hFirst, hKnown⟩ := applyHasList_known tm writer state (w.closure commit) hNonempty
-  obtain ⟨hRefs, hNow⟩ := applyHasList_refs tm writer state (w.closure commit)
-  rw [fresh] at hFirst
-  refine ⟨session, hW, ?_, ?_, ?_, ?_⟩
-  · simp only [hNow, hFirst]; omega
-  · rw [hRefs]
-    exact ⟨fun x hx hName => absurd hName (unused x hx), fun h => absurd rfl h⟩
-  · intro h; simp at h
-  · intro o hReach
-    exact .inl (hKnown o (closureCovers o hReach))
-
-end Fork
 
 /-! ## Keys -/
 
@@ -1584,34 +1364,37 @@ theorem write_stale {delay : Nat} {name : Name} {read held : Option Refs.Record}
 
 section Cycle
 
-variable {ι ρ ω : Type}
+variable {ι : Type}
 
-/-- One collector cycle as the steps of `Terrane.Collect`, every one naming
-the lease epoch the collector holds: mark; tombstone each candidate; wait
-`delay`; mark again; then delete each candidate the second mark dooms and
-restore each of the others. `first` and `second` are what the two marks
+/-- One collector cycle as the steps of `Terrane.Collect.Catalog`, every one
+naming the lease epoch the collector holds: mark; tombstone each candidate;
+wait `tm.grace`; mark again; then delete each candidate the second mark dooms
+and restore each of the others. `first` and `second` are the mark snapshots
 found reachable. The collector checks its lease before every step and stops
 the cycle when the epoch has moved; the next holder finds the tombstones in
 the store and settles them. -/
-def cycle (tm : Collect.Timing) (epoch : Nat) (first : List α) (candidates : List ι)
-    (second : List α) (doomed : ι → Bool) : List (Collect.Event ι α ρ ω) :=
-  [.mark epoch first] ++ candidates.map (.tombstone epoch) ++
-    [.tick tm.delay, .mark epoch second] ++
-    candidates.map fun pack => if doomed pack then .delete epoch pack else .restore epoch pack
+def cycle (tm : Collect.Catalog.CatalogTiming) (epoch : Nat)
+    (first : Collect.Catalog.CatalogMark ι α) (candidates : List ι)
+    (second : Collect.Catalog.CatalogMark ι α) (doomed : ι → Bool) :
+    List (Collect.Catalog.CatalogEvent ι α) :=
+  [.mark epoch first] ++ candidates.map (.tombstonePack epoch) ++
+    [.tick tm.grace, .mark epoch second] ++
+    candidates.map fun pack => if doomed pack then .deletePack epoch pack else .restorePack epoch pack
 
 omit [DecidableEq α] in
 /-- The cycle deletes nothing before the wait and the second mark, and
 every pack it deletes afterwards is one it tombstoned before the wait and
 found doomed by the second mark. -/
-theorem cycle_order (tm : Collect.Timing) (epoch : Nat) (first : List α) (candidates : List ι)
-    (second : List α) (doomed : ι → Bool) :
-    ∃ early late, cycle (ρ := ρ) (ω := ω) tm epoch first candidates second doomed =
-        early ++ .tick tm.delay :: .mark epoch second :: late ∧
-      (∀ e pack, .delete e pack ∉ early) ∧
-      ∀ e pack, .delete e pack ∈ late →
-        e = epoch ∧ doomed pack = true ∧ .tombstone epoch pack ∈ early := by
-  refine ⟨[.mark epoch first] ++ candidates.map (.tombstone epoch),
-    candidates.map fun pack => if doomed pack then .delete epoch pack else .restore epoch pack,
+theorem cycle_order (tm : Collect.Catalog.CatalogTiming) (epoch : Nat)
+    (first : Collect.Catalog.CatalogMark ι α) (candidates : List ι)
+    (second : Collect.Catalog.CatalogMark ι α) (doomed : ι → Bool) :
+    ∃ early late, cycle tm epoch first candidates second doomed =
+        early ++ .tick tm.grace :: .mark epoch second :: late ∧
+      (∀ e pack, .deletePack e pack ∉ early) ∧
+      ∀ e pack, .deletePack e pack ∈ late →
+        e = epoch ∧ doomed pack = true ∧ .tombstonePack epoch pack ∈ early := by
+  refine ⟨[.mark epoch first] ++ candidates.map (.tombstonePack epoch),
+    candidates.map fun pack => if doomed pack then .deletePack epoch pack else .restorePack epoch pack,
     by simp [cycle], ?_, ?_⟩
   · intro e pack mem
     simp at mem
@@ -1626,11 +1409,12 @@ theorem cycle_order (tm : Collect.Timing) (epoch : Nat) (first : List α) (candi
 omit [DecidableEq α] in
 /-- The cycle leaves no pack of its own tombstoned: each candidate is
 deleted or restored. -/
-theorem cycle_settles (tm : Collect.Timing) (epoch : Nat) (first : List α) (candidates : List ι)
-    (second : List α) (doomed : ι → Bool) :
+theorem cycle_settles (tm : Collect.Catalog.CatalogTiming) (epoch : Nat)
+    (first : Collect.Catalog.CatalogMark ι α) (candidates : List ι)
+    (second : Collect.Catalog.CatalogMark ι α) (doomed : ι → Bool) :
     ∀ pack ∈ candidates,
-      .delete epoch pack ∈ cycle (ρ := ρ) (ω := ω) tm epoch first candidates second doomed ∨
-      .restore epoch pack ∈ cycle (ρ := ρ) (ω := ω) tm epoch first candidates second doomed := by
+      .deletePack epoch pack ∈ cycle tm epoch first candidates second doomed ∨
+      .restorePack epoch pack ∈ cycle tm epoch first candidates second doomed := by
   intro pack mem
   cases isDoomed : doomed pack with
   | true =>

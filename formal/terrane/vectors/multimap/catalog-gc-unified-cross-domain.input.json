@@ -7,8 +7,14 @@
     "grace": 300
   },
   "packDomains": [
-    {"pid": "pub-pack-1", "domain": "public"},
-    {"pid": "priv-pack-1", "domain": "private:team-a"}
+    {
+      "pid": "pub-pack-1",
+      "domain": "public"
+    },
+    {
+      "pid": "priv-pack-1",
+      "domain": "private:team-a"
+    }
   ],
   "events": [
     {
@@ -16,14 +22,27 @@
       "domain": "public",
       "seq": 1,
       "compactorEpoch": 2,
-      "newPacks": [{"id": "pub-pack-1", "members": ["shared-obj"]}],
-      "objects": ["shared-obj"]
+      "newPacks": [
+        {
+          "id": "pub-pack-1",
+          "members": [
+            "shared-obj"
+          ]
+        }
+      ],
+      "objects": [
+        "shared-obj"
+      ]
     },
     {
-      "kind": "putRef",
+      "kind": "compact",
       "domain": "private:team-a",
-      "name": "heads/main",
-      "objects": ["shared-obj"]
+      "seq": 1,
+      "compactorEpoch": 1,
+      "newPacks": [],
+      "objects": [
+        "shared-obj"
+      ]
     },
     {
       "kind": "compact",
@@ -41,15 +60,59 @@
       "newPacks": [],
       "objects": []
     },
-    {"kind": "tick", "elapsed": 400},
-    {"kind": "mark"},
-    {"kind": "deleteManifest", "domain": "public", "compactorEpoch": 2, "seq": 1},
-    {"kind": "deleteManifest", "domain": "public", "compactorEpoch": 1, "seq": 99},
-    {"kind": "mark"},
-    {"kind": "tombstonePack", "pid": "pub-pack-1"},
-    {"kind": "deleteRef", "domain": "private:team-a", "name": "heads/main"},
-    {"kind": "tick", "elapsed": 400},
-    {"kind": "mark"},
-    {"kind": "tombstonePack", "pid": "pub-pack-1"}
+    {
+      "kind": "tick",
+      "elapsed": 400
+    },
+    {
+      "kind": "mark"
+    },
+    {
+      "kind": "deleteManifest",
+      "domain": "public",
+      "compactorEpoch": 2,
+      "seq": 1
+    },
+    {
+      "kind": "deleteManifest",
+      "domain": "public",
+      "compactorEpoch": 1,
+      "seq": 99
+    },
+    {
+      "kind": "mark"
+    },
+    {
+      "kind": "tombstonePack",
+      "pid": "pub-pack-1"
+    },
+    {
+      "kind": "compact",
+      "domain": "private:team-a",
+      "seq": 2,
+      "compactorEpoch": 1,
+      "newPacks": [],
+      "objects": []
+    },
+    {
+      "kind": "tick",
+      "elapsed": 400
+    },
+    {
+      "kind": "mark"
+    },
+    {
+      "kind": "deleteManifest",
+      "domain": "private:team-a",
+      "compactorEpoch": 1,
+      "seq": 1
+    },
+    {
+      "kind": "mark"
+    },
+    {
+      "kind": "tombstonePack",
+      "pid": "pub-pack-1"
+    }
   ]
 }
