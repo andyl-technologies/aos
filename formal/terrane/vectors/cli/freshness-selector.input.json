@@ -1,0 +1,11 @@
+{
+  "args": [
+    "status",
+    "--selector",
+    "strict-qa",
+    "--freshness",
+    "strict:300",
+    "--store",
+    "https://store.example/"
+  ]
+}

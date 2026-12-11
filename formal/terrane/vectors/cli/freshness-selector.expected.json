@@ -1,0 +1,20 @@
+{
+  "words": [
+    "status"
+  ],
+  "flags": [
+    {
+      "value": "strict-qa",
+      "name": "selector"
+    },
+    {
+      "value": "strict:300",
+      "name": "freshness"
+    },
+    {
+      "value": "https://store.example/",
+      "name": "store"
+    }
+  ],
+  "args": []
+}

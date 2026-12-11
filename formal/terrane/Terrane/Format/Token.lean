@@ -29,14 +29,14 @@ segment  text name (literal) | uint 0 (*)
 verb     uint: 0 read, 1 fork, 2 commit, 3 tag, 4 admin
 caveat   [uint 0, uint time]
        | [uint 1, pattern]
-       | [uint 2, [text, ...], uint epoch]
        | [uint 3, [[text qualifiedKey, text value], ...]]  non-empty, strictly sorted by (k, v)
+         (tag 2 is permanently reserved and rejected on decode)
 ```
 
 A holder key is 32 bytes and a signature is 64 bytes. Every CBOR major type 3
 text string obeys RFC 8949 UTF-8: `subject`, `method`, and `target` satisfy
 `validUtf8`, and private domain names, literal pattern segments, and ref path
-components (in epoch caveats and request preimages) satisfy `validUtf8Name`.
+components (in request preimages) satisfy `validUtf8Name`.
 `decode` accepts bytes exactly when they are the canonical encoding of a
 well-formed token (`wellFormed`), so a token has one byte string.
 
@@ -345,11 +345,10 @@ def provenanceLabelsValid (labels : List (Bytes × Bytes)) : Bool :=
   !labels.isEmpty && provenanceSorted labels &&
     labels.all fun kv => provenanceKeyValid kv.1 && validUtf8 kv.2 && !kv.2.contains 0x00
 
-/-- Whether a caveat's pattern, ref path, or provenance labels are valid. -/
+/-- Whether a caveat's pattern or provenance labels are valid. -/
 def caveatValid : Caveat → Bool
   | .before _ => true
   | .ref pattern => patternValid pattern
-  | .epoch name _ => pathValid name
   | .provenance labels => provenanceLabelsValid labels
 
 /-- Whether an authority block's text fields and claims are valid: its subject
@@ -498,20 +497,27 @@ def provenanceLabelsOf : Value → Option (List (Bytes × Bytes))
     | none => none
   | _ => none
 
-/-- A caveat: a number for its kind, then its fields. -/
+/-- A caveat: a number for its kind, then its fields. Tag `2` (retired
+`Caveat.epoch`) is permanently reserved and never emitted or decoded. -/
 def caveatValue : Caveat → Value
   | .before time => .array [.uint 0, .uint time]
   | .ref pattern => .array [.uint 1, patternValue pattern]
-  | .epoch name value => .array [.uint 2, pathValue name, .uint value]
   | .provenance labels => .array [.uint 3, claimsValue labels]
 
-/-- Reads a caveat. -/
+/-- Reads a caveat. CBOR tag `2` (retired `Caveat.epoch`) is explicitly
+reserved and rejected (`none`). -/
 def caveatOf : Value → Option Caveat
   | .array [.uint 0, .uint time] => some (.before time)
   | .array [.uint 1, pattern] => (patternOf pattern).map .ref
-  | .array [.uint 2, name, .uint value] => (pathOf name).map fun name => .epoch name value
+  | .array (.uint 2 :: _) => none
   | .array [.uint 3, labels] => (provenanceLabelsOf labels).map .provenance
   | _ => none
+
+/-- Retired CBOR caveat tag `2` is permanently reserved and unconditionally
+rejected on decode for every payload shape. -/
+theorem caveatOf_tag2_reserved (rest : List Value) :
+    caveatOf (.array (.uint 2 :: rest)) = none :=
+  rfl
 
 /-- The authority block: subject, grants, expiry, holder key, and an optional
 5th element carrying non-empty canonical claims. When `claims = []`, emits the
@@ -668,7 +674,6 @@ theorem caveat_roundtrip {caveat : Caveat} (valid : caveatValid caveat = true) :
   cases caveat with
   | before _ => rfl
   | ref pattern => simp [caveatValue, caveatOf, pattern_roundtrip valid]
-  | epoch name value => simp [caveatValue, caveatOf, path_roundtrip valid]
   | provenance labels => simp [caveatValue, caveatOf, provenanceLabels_roundtrip valid]
 
 /-- A valid authority block is read back. -/
@@ -750,7 +755,6 @@ def patternWithinLimits (pattern : Pattern) : Bool :=
 def caveatWithinLimits : Caveat → Bool
   | .before _ => true
   | .ref pattern => patternWithinLimits pattern
-  | .epoch _ _ => true
   | .provenance labels => decide (labels.length ≤ maxClaims)
 
 /-- Whether a token and its encoded byte length stay within the wire DoS
@@ -982,14 +986,13 @@ have signed, all of them well-formed; the hypothesis says a signature that
 verifies under an issuer key exists only for those. This is
 `Authz.authorize_issued` for the concrete encoding. -/
 theorem issued_of_authorize {issued : RootBlock → Prop} {issuers : List Key} {now : Nat}
-    {epochs : Domain → Path → Nat}
     (unforgeable : ∀ key, key ∈ issuers → ∀ message signature,
       verify key message signature = true →
         ∃ block, issued block ∧ (Message.root block).wellFormed = true ∧
           message = (Message.root block).bytes)
     {token : Token} (wf : (Message.root token.root).wellFormed = true) {request : Request}
     {possession : Signature}
-    (allowed : authorize (scheme verify envelope) issuers now epochs token request possession =
+    (allowed : authorize (scheme verify envelope) issuers now token request possession =
       true) :
     issued token.root :=
   authorize_issued (formed := fun preimage => preimageWellFormed envelope preimage = true)

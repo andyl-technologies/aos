@@ -1,8 +1,37 @@
-{"answers":
- [{"present": [true, false]},
-  {"present": [false]},
-  {"commit": "c2"},
-  {"refs": [{"name": "heads/work", "commit": "c2"}]},
-  {"accepted": true},
-  {"accepted": false},
-  {"accepted": false}]}
+{
+  "answers": [
+    {
+      "present": [
+        true,
+        false
+      ]
+    },
+    {
+      "present": [
+        false
+      ]
+    },
+    {
+      "targets": [
+        "c2"
+      ]
+    },
+    {
+      "entries": [
+        {
+          "target": "c2",
+          "key": "heads/work"
+        }
+      ]
+    },
+    {
+      "accepted": true
+    },
+    {
+      "accepted": false
+    },
+    {
+      "accepted": false
+    }
+  ]
+}

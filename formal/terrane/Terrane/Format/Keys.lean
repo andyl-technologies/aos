@@ -1,6 +1,6 @@
+import Terrane.Base
 import Terrane.Cbor
 import Terrane.Ident
-import Terrane.Refs
 import Terrane.Store
 import Terrane.Domains
 
@@ -8,26 +8,25 @@ import Terrane.Domains
 # Store keys
 
 A store is a set of keys in one bucket or one directory. This module is the
-complete list of them: `Key` has one constructor per kind of key, `render`
-writes a key's text, and `parse` reads it back. A program never builds a key
-any other way, and a key `parse` refuses is not part of the store.
+complete list of them: `Key` (and `CatalogKey`) has one constructor per kind
+of key, `render` writes a key's text, and `parse` reads it back. A program
+never builds a key any other way, and a key `parse` refuses is not part of
+the store.
 
 ```text
 STORE                                         the store record
 PROBE/<nonce>                                 a per-invocation startup probe key
 <domain>/packs/<aa>/<id>-<nonce>.pack         a pack
 <domain>/packs/<aa>/<id>-<nonce>.idx          its index
-<domain>/refs/<ref name>                      a ref record
-<domain>/logs/<ref name>/<seq>                one ref log entry
 gc/lease                                      the collector's lease
 gc/trash/<domain>/<id>-<nonce>                a pack's tombstone
+gc/trash-wal/<domain>/<writer>/<id>-<nonce>   a crashed-writer WAL delta pack tombstone
 
 <domain>    public | private/<name>           (<name> is validUtf8Name)
 <id>        the pack identifier as 64 lowercase hexadecimal digits
 <aa>        the first two of those digits
 <nonce>     a 16-byte (128-bit) random nonce as 32 lowercase hexadecimal digits
-<ref name>  heads/... | tags/... | jobs/...   (Terrane.Refs.Name)
-<seq>       the record's seq (< 2^64) as exactly 20 decimal digits
+<seq>       a sequence number (< 2^64) as exactly 20 decimal digits
 ```
 
 Components are joined with `/`. The name of a private domain is one valid
@@ -46,13 +45,14 @@ unconditional S3 `DELETE` from a stale or delayed collector targeting an old
 startup probe uses a fresh `PROBE/<nonce>` key so concurrent startups never
 collide or delete each other's probe key.
 
-**One domain, one prefix.** Everything a domain owns, its packs, indexes,
-refs, and logs, lies under `public/` or `private/<name>/`, and nothing else
-does. Tombstones lie under `gc/`, outside every domain's prefix. A sequence
-number is below `2^64` (`Cbor.limit`) and written as 20 digits with leading
-zeros, so one ref's log keys sort as text in numeric order.
-`Terrane.Format.KeyListing` defines the prefixes a program lists by and
-proves what each listing returns.
+**One domain, one prefix.** Everything a domain owns — its packs, indexes,
+L0 WAL inboxes, L1 manifests, catalog artifacts, provenance metadata, and
+compaction lease — lies under `public/` or `private/<name>/`, and nothing
+else does. Tombstones lie under `gc/`, outside every domain's prefix. A
+sequence number is below `2^64` (`Cbor.limit`) and written as 20 digits with
+leading zeros, so numbered manifests, snapshots, and WAL segments sort as
+text in numeric order. `Terrane.Format.KeyListing` defines the prefixes a
+program lists by and proves what each listing returns.
 
 **Key classes.** `Key.keyClass` gives the request discipline of
 `Terrane.Store.KeyClass` for every key but `PROBE/<nonce>`. `PROBE/<nonce>`
@@ -107,12 +107,6 @@ def privatePart : Bytes := Ident.ascii "private"
 /-- `packs`. -/
 def packsPart : Bytes := Ident.ascii "packs"
 
-/-- `refs`. -/
-def refsPart : Bytes := Ident.ascii "refs"
-
-/-- `logs`. -/
-def logsPart : Bytes := Ident.ascii "logs"
-
 /-- `.pack`, the end of a pack's file name. -/
 def packSuffix : Bytes := Ident.ascii ".pack"
 
@@ -166,7 +160,7 @@ theorem domainParts_noSlash {d : Domain} (valid : domainValid d = true) :
     NoSlash (domainParts d) := by
   cases d with
   | «public» => exact .cons (by decide) .nil
-  | «private» name => exact .cons (by decide) (.cons (Refs.validUtf8Name_no_slash valid) .nil)
+  | «private» name => exact .cons (by decide) (.cons (validUtf8Name_no_slash valid) .nil)
 
 /-- Two paths that begin with a domain's path agree only for the same domain
 and the same remainder: no domain's path is the beginning of another's. -/
@@ -330,10 +324,6 @@ inductive Key where
   | pack (domain : Domain) (id : Digest) (nonce : Bytes)
   /-- The index of a pack of a domain. -/
   | index (domain : Domain) (id : Digest) (nonce : Bytes)
-  /-- A ref of a domain. -/
-  | ref (domain : Domain) (name : Refs.Name)
-  /-- The log entry of a ref for the record with this `seq`. -/
-  | log (domain : Domain) (name : Refs.Name) (seq : Nat)
   /-- `gc/lease`: the collector's lease. -/
   | lease
   /-- The tombstone of a pack of a domain. -/
@@ -350,8 +340,7 @@ def validWriterName (w : Bytes) : Bool :=
   validUtf8Name w && w != [0x2A] && w != [0x2A, 0x2A]
 
 /-- Whether a key can be written: a valid domain, a 32-byte identifier, a
-16-byte nonce, a valid ref name, a positive sequence number below `2^64` for
-ref logs, and a valid non-wildcard writer name for WAL tombstones. -/
+16-byte nonce, and a valid non-wildcard writer name for WAL tombstones. -/
 def Key.valid : Key → Bool
   | .store | .lease => true
   | .probe nonce => nonce.length == nonceBytes
@@ -359,8 +348,6 @@ def Key.valid : Key → Bool
     domainValid d && id.bytes.length == 32 && nonce.length == nonceBytes
   | .walTombstone d writer id nonce =>
     domainValid d && validWriterName writer && id.bytes.length == 32 && nonce.length == nonceBytes
-  | .ref d name => domainValid d && name.valid
-  | .log d name seq => domainValid d && name.valid && decide (0 < seq) && decide (seq < seqLimit)
 
 /-- A pack identifier as it appears in a key: 64 lowercase hexadecimal
 digits. -/
@@ -382,18 +369,12 @@ def packStemLength : Nat := 64 + 1 + 2 * nonceBytes
 def fan (id : Digest) : Bytes :=
   (hexId id).take 2
 
-/-- The components of a ref name: its kind, then its path. -/
-def nameParts (name : Refs.Name) : List Bytes :=
-  name.space.text :: name.path
-
 /-- The components of a key. -/
 def Key.parts : Key → List Bytes
   | .store => [storePart]
   | .probe nonce => [probePart, hexNonce nonce]
   | .pack d id nonce => domainParts d ++ [packsPart, fan id, packStem id nonce ++ packSuffix]
   | .index d id nonce => domainParts d ++ [packsPart, fan id, packStem id nonce ++ indexSuffix]
-  | .ref d name => domainParts d ++ refsPart :: nameParts name
-  | .log d name seq => domainParts d ++ logsPart :: (nameParts name ++ [seqText seq])
   | .lease => [gcPart, leasePart]
   | .tombstone d id nonce => gcPart :: trashPart :: (domainParts d ++ [packStem id nonce])
   | .walTombstone d writer id nonce =>
@@ -401,20 +382,20 @@ def Key.parts : Key → List Bytes
 
 /-- The text of a key: its components joined with `/`. -/
 def render (key : Key) : Bytes :=
-  Refs.join key.parts
+  SlashPath.join key.parts
 
 /-- The request discipline of a key. `PROBE/<nonce>` has none: the startup
 probe sends it every kind of request and nothing else uses it. -/
 def Key.keyClass : Key → Option Store.KeyClass
-  | .store | .pack _ _ _ | .index _ _ _ | .log _ _ _ => some .immutable
-  | .ref _ _ | .lease => some .swap
+  | .store | .pack _ _ _ | .index _ _ _ => some .immutable
+  | .lease => some .swap
   | .tombstone _ _ _ | .walTombstone _ _ _ _ => some .tombstone
   | .probe _ => none
 
 /-- The domain whose prefix a key lies under. The store record, probe keys,
 and the collector's keys, tombstones included, lie under none. -/
 def Key.domain? : Key → Option Domain
-  | .pack d _ _ | .index d _ _ | .ref d _ | .log d _ _ => some d
+  | .pack d _ _ | .index d _ _ => some d
   | .store | .probe _ | .lease | .tombstone _ _ _ | .walTombstone _ _ _ _ => none
 
 /-- `PROBE/<nonce>` keys are the only keys outside the key classes. -/
@@ -447,11 +428,6 @@ def domain? : List Bytes → Option (Domain × List Bytes)
       | [] => none
     else none
 
-/-- Reads a ref name from its components. -/
-def name? : List Bytes → Option Refs.Name
-  | [] => none
-  | space :: path => (Refs.Space.parse space).map fun space => ⟨space, path⟩
-
 /-- Reads the components after a domain's path as a key of that domain. -/
 def within (d : Domain) : List Bytes → Option Key
   | [] => none
@@ -465,11 +441,6 @@ def within (d : Domain) : List Bytes → Option Key
           (parsePackStem (file.take packStemLength)).map fun (id, nonce) => .index d id nonce
         else none
       | _ => none
-    else if area = refsPart then (name? rest).map (.ref d)
-    else if area = logsPart then
-      match rest.getLast?, name? rest.dropLast with
-      | some seq, some name => (number seq).map (.log d name)
-      | _, _ => none
     else none
 
 /-- The key a component list could be. This reader is loose: `parse` checks
@@ -509,7 +480,7 @@ empty component, a doubled or trailing slash, an uppercase digit, a sequence
 number that is not 20 digits or is `>= 2^64`, a nonce that is not 32 digits,
 and a fan-out directory that does not match the identifier are all refused. -/
 def parse (text : Bytes) : Option Key :=
-  (candidate (Refs.split text)).filter fun key => key.valid && decide (render key = text)
+  (candidate (SlashPath.split text)).filter fun key => key.valid && decide (render key = text)
 
 /-- A pack identifier is 64 digits in a key. -/
 theorem hexId_length {id : Digest} (whole : id.bytes.length = 32) : (hexId id).length = 64 := by
@@ -557,18 +528,6 @@ theorem packStem_no_slash (id : Digest) (nonce : Bytes) : (0x2F : UInt8) ∉ pac
   · exact hexEncode_no_slash _ inId
   · exact absurd dash (by decide)
   · exact hexEncode_no_slash _ inNonce
-
-/-- A ref name is read back from its components. -/
-theorem name?_nameParts (name : Refs.Name) : name? (nameParts name) = some name := by
-  simp [name?, nameParts, Refs.Space.parse_text]
-
-/-- A valid ref name's components have no slash. -/
-theorem nameParts_noSlash {name : Refs.Name} (valid : name.valid = true) :
-    NoSlash (nameParts name) := by
-  simp only [Refs.Name.valid, Bool.and_eq_true, List.all_eq_true] at valid
-  refine .cons (Refs.Space.no_slash _) ?_
-  intro c mem
-  exact Refs.validUtf8Name_no_slash (valid.2 c mem)
 
 /-- A domain's path is read off the front of a component list. -/
 theorem domain?_parts (d : Domain) (rest : List Bytes) :
@@ -623,16 +582,6 @@ theorem candidate_parts {key : Key} (valid : key.valid = true) :
     rw [Key.parts, candidate_domain]
     simp [within, List.drop_left' length, List.take_left' length,
       parsePackStem_packStem valid.1.2, (by decide : indexSuffix ≠ packSuffix)]
-  | ref d name =>
-    rw [Key.parts, candidate_domain]
-    simp [within, name?_nameParts, (by decide : refsPart ≠ packsPart)]
-  | log d name seq =>
-    simp only [Key.valid, Bool.and_eq_true, decide_eq_true_eq] at valid
-    have read : number (seqText seq) = some seq :=
-      number_digits (Nat.lt_trans valid.2 seqLimit_lt_pow)
-    rw [Key.parts, candidate_domain]
-    simp [within, name?_nameParts, read, (by decide : logsPart ≠ packsPart),
-      (by decide : logsPart ≠ refsPart)]
 
 /-- A key has at least one component. -/
 theorem parts_ne_nil (key : Key) : key.parts ≠ [] := by
@@ -661,7 +610,7 @@ theorem parts_noSlash {key : Key} (valid : key.valid = true) : NoSlash key.parts
       exact hw.1.1
     exact .cons (by decide) (.cons (by decide)
       ((domainParts_noSlash valid.1.1.1).append
-        (.cons (Refs.validUtf8Name_no_slash hWriterUtf8) (.cons (packStem_no_slash id nonce) .nil))))
+        (.cons (validUtf8Name_no_slash hWriterUtf8) (.cons (packStem_no_slash id nonce) .nil))))
   | pack d id nonce =>
     simp only [Key.valid, Bool.and_eq_true] at valid
     exact (domainParts_noSlash valid.1.1).append
@@ -670,18 +619,11 @@ theorem parts_noSlash {key : Key} (valid : key.valid = true) : NoSlash key.parts
     simp only [Key.valid, Bool.and_eq_true] at valid
     exact (domainParts_noSlash valid.1.1).append
       (.cons (by decide) (.cons (short id) (.cons (file id nonce _ (by decide)) .nil)))
-  | ref d name =>
-    simp only [Key.valid, Bool.and_eq_true] at valid
-    exact (domainParts_noSlash valid.1).append (.cons (by decide) (nameParts_noSlash valid.2))
-  | log d name seq =>
-    simp only [Key.valid, Bool.and_eq_true] at valid
-    exact (domainParts_noSlash valid.1.1.1).append (.cons (by decide)
-      ((nameParts_noSlash valid.1.1.2).append (.cons (digits_no_slash _ _) .nil)))
 
 /-- Splitting a valid key's text gives back its components. -/
 theorem split_render {key : Key} (valid : key.valid = true) :
-    Refs.split (render key) = key.parts :=
-  Refs.split_join (parts_ne_nil key) (parts_noSlash valid)
+    SlashPath.split (render key) = key.parts :=
+  SlashPath.split_join (parts_ne_nil key) (parts_noSlash valid)
 
 /-- `parse` accepts exactly the renderings of valid keys: one text per key
 and one key per text. -/
@@ -690,7 +632,7 @@ theorem parse_eq_some_iff (text : Bytes) (key : Key) :
   constructor
   · intro parsed
     unfold parse at parsed
-    cases read : candidate (Refs.split text) with
+    cases read : candidate (SlashPath.split text) with
     | none => simp [read] at parsed
     | some found =>
       simp only [read, Option.filter] at parsed
@@ -772,16 +714,16 @@ def cborSuffix : Bytes := Ident.ascii ".cbor"
 /-- Trailing-slash key prefix for one writer's WAL inbox:
 `<domain>/wal/<writer>/`. -/
 def walPrefix (domain : Domain) (writer : Bytes) : Bytes :=
-  Refs.join (domainParts domain ++ [walPart, writer]) ++ [0x2F]
+  SlashPath.join (domainParts domain ++ [walPart, writer]) ++ [0x2F]
 
 /-- Trailing-slash key prefix for immutable L1 manifests under a domain:
 `<domain>/manifests/`. -/
 def manifestsPrefix (domain : Domain) : Bytes :=
-  Refs.join (domainParts domain ++ [manifestsPart]) ++ [0x2F]
+  SlashPath.join (domainParts domain ++ [manifestsPart]) ++ [0x2F]
 
 /-- The per-domain compaction lease key `<domain>/leases/compact`. -/
 def compactLeaseKey (domain : Domain) : Bytes :=
-  Refs.join (domainParts domain ++ [leasesPart, compactPart])
+  SlashPath.join (domainParts domain ++ [leasesPart, compactPart])
 
 /-! ## Catalog & Provenance Key Grammar (`CatalogKey`) -/
 
@@ -857,7 +799,7 @@ def CatalogKey.parts (k : CatalogKey) : List Bytes :=
 
 /-- Renders a `CatalogKey` to its canonical byte key. -/
 def CatalogKey.render (k : CatalogKey) : Bytes :=
-  Refs.join k.parts
+  SlashPath.join k.parts
 
 private def stripKeySuffix (text suffix : Bytes) : Option Bytes :=
   if suffix.length ≤ text.length && text.drop (text.length - suffix.length) == suffix then
@@ -962,7 +904,7 @@ def CatalogKey.candidate (parts : List Bytes) : Option CatalogKey :=
 
 /-- Strict canonical parser for `CatalogKey`. -/
 def CatalogKey.parse (text : Bytes) : Option CatalogKey :=
-  (CatalogKey.candidate (Refs.split text)).filter fun k => k.valid && (k.render == text)
+  (CatalogKey.candidate (SlashPath.split text)).filter fun k => k.valid && (k.render == text)
 
 theorem CatalogKey.relParts_ne_nil (k : CatalogKey) : k.relParts ≠ [] := by
   cases k <;> simp [CatalogKey.relParts]
@@ -1016,8 +958,8 @@ theorem CatalogKey.parts_noSlash {k : CatalogKey} (valid : k.valid = true) : NoS
     exact (domainParts_noSlash valid).append (.cons (by decide) (.cons (by decide) .nil))
 
 theorem CatalogKey.split_render {k : CatalogKey} (valid : k.valid = true) :
-    Refs.split k.render = k.parts :=
-  Refs.split_join (parts_ne_nil k) (parts_noSlash valid)
+    SlashPath.split k.render = k.parts :=
+  SlashPath.split_join (parts_ne_nil k) (parts_noSlash valid)
 
 private theorem epochSeqManifest_ne_latest (epoch seq : Nat) :
     seqText epoch ++ [0x2D] ++ seqText seq ++ manifestSuffix ≠ latestPart := by
@@ -1093,7 +1035,7 @@ theorem CatalogKey.parse_eq_some_iff (text : Bytes) (k : CatalogKey) :
   constructor
   · intro parsed
     unfold CatalogKey.parse at parsed
-    cases read : CatalogKey.candidate (Refs.split text) with
+    cases read : CatalogKey.candidate (SlashPath.split text) with
     | none => simp [read] at parsed
     | some found =>
       simp only [read, Option.filter] at parsed
@@ -1175,10 +1117,10 @@ theorem CatalogKey.manifest_lex_order (d : Domain) {e₁ e₂ s₁ s₂ : Nat}
     match d with
     | .public =>
       simp [CatalogKey.render, CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts,
-        manifestsPrefix, domainParts, Refs.join, List.append_assoc]
+        manifestsPrefix, domainParts, SlashPath.join, List.append_assoc]
     | .private name =>
       simp [CatalogKey.render, CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts,
-        manifestsPrefix, domainParts, Refs.join, List.append_assoc]
+        manifestsPrefix, domainParts, SlashPath.join, List.append_assoc]
   rw [hRender e₁ s₁, hRender e₂ s₂, list_lt_append_left]
   have hLenE : (seqText e₁).length = (seqText e₂).length := by
     simp only [seqText, digits_length]
@@ -1207,13 +1149,13 @@ theorem CatalogKey.manifest_lex_order (d : Domain) {e₁ e₂ s₁ s₂ : Nat}
 
 /-- Every valid `CatalogKey` is strictly disjoint from every valid main-store
 `Format.Keys.Key` (`manifests`, `catalog`, `provenance`, `leases` never collide
-with `packs`, `refs`, `logs`, `STORE`, `PROBE`, or `gc`). -/
+with `packs`, `STORE`, `PROBE`, or `gc`). -/
 theorem CatalogKey.disjoint_format_key {ck : CatalogKey} {fk : Key}
     (vck : ck.valid = true) (vfk : fk.valid = true) :
     ck.render ≠ Format.Keys.render fk := by
   intro same
   have hParts : ck.parts = fk.parts := by
-    have h := congrArg Refs.split same
+    have h := congrArg SlashPath.split same
     rwa [CatalogKey.split_render vck, Format.Keys.split_render vfk] at h
   have outside : ∀ {first : Bytes} {rest : List Bytes}, first ≠ publicPart → first ≠ privatePart →
       ck.parts ≠ first :: rest := fun hNotPub hNotPriv eq =>
@@ -1228,12 +1170,6 @@ theorem CatalogKey.disjoint_format_key {ck : CatalogKey} {fk : Key}
     obtain ⟨_, hRel⟩ := domainParts_append_inj hParts
     cases ck <;> simp [CatalogKey.relParts] at hRel <;> exact absurd hRel.1 (by decide)
   | index d id nonce =>
-    obtain ⟨_, hRel⟩ := domainParts_append_inj hParts
-    cases ck <;> simp [CatalogKey.relParts] at hRel <;> exact absurd hRel.1 (by decide)
-  | ref d name =>
-    obtain ⟨_, hRel⟩ := domainParts_append_inj hParts
-    cases ck <;> simp [CatalogKey.relParts] at hRel <;> exact absurd hRel.1 (by decide)
-  | log d name seq =>
     obtain ⟨_, hRel⟩ := domainParts_append_inj hParts
     cases ck <;> simp [CatalogKey.relParts] at hRel <;> exact absurd hRel.1 (by decide)
 
@@ -1266,33 +1202,33 @@ theorem scopedProbe_injective {prefix_ n₁ n₂ : Bytes}
 /-- Splitting bytes across a `/` after a slash-free component peels off that
 component. -/
 theorem split_cons_slash {a b : Bytes} (noSlash : (0x2F : UInt8) ∉ a) :
-    Refs.split (a ++ 0x2F :: b) = a :: Refs.split b := by
+    SlashPath.split (a ++ 0x2F :: b) = a :: SlashPath.split b := by
   induction a with
-  | nil => simp [Refs.split]
+  | nil => simp [SlashPath.split]
   | cons c cs ih =>
     have hne : c ≠ 0x2F := fun hc => noSlash (hc ▸ List.mem_cons_self)
     have hrest : (0x2F : UInt8) ∉ cs := fun hm => noSlash (List.mem_cons_of_mem _ hm)
-    simp [Refs.split, hne, ih hrest, Refs.pushFront]
+    simp [SlashPath.split, hne, ih hrest, SlashPath.pushFront]
 
 /-- Splitting a joined non-empty slash-free prefix followed by `/` and any
 suffix yields the prefix components followed by the split suffix. -/
 theorem split_join_slash {ps : List Bytes} (hne : ps ≠ []) (hns : NoSlash ps) (r : Bytes) :
-    Refs.split (Refs.join ps ++ [0x2F] ++ r) = ps ++ Refs.split r := by
+    SlashPath.split (SlashPath.join ps ++ [0x2F] ++ r) = ps ++ SlashPath.split r := by
   induction ps with
   | nil => exact absurd rfl hne
   | cons p rest ih =>
     have hNo : (0x2F : UInt8) ∉ p := hns p List.mem_cons_self
     cases rest with
     | nil =>
-      have hJoin : Refs.join [p] ++ [0x2F] ++ r = p ++ 0x2F :: r := by
-        simp [Refs.join]
+      have hJoin : SlashPath.join [p] ++ [0x2F] ++ r = p ++ 0x2F :: r := by
+        simp [SlashPath.join]
       rw [hJoin, split_cons_slash hNo]
       rfl
     | cons q qs =>
       have hRestNs : NoSlash (q :: qs) := fun c hc => hns c (List.mem_cons_of_mem _ hc)
-      have hJoin : Refs.join (p :: q :: qs) ++ [0x2F] ++ r =
-          p ++ 0x2F :: (Refs.join (q :: qs) ++ [0x2F] ++ r) := by
-        simp [Refs.join, List.append_assoc]
+      have hJoin : SlashPath.join (p :: q :: qs) ++ [0x2F] ++ r =
+          p ++ 0x2F :: (SlashPath.join (q :: qs) ++ [0x2F] ++ r) := by
+        simp [SlashPath.join, List.append_assoc]
       rw [hJoin, split_cons_slash hNo, ih (by simp) hRestNs]
       rfl
 
@@ -1304,14 +1240,14 @@ theorem walPrefix_disjoint {d₁ d₂ : Domain} {w₁ w₂ : Bytes} {rest₁ res
     (same : walPrefix d₁ w₁ ++ rest₁ = walPrefix d₂ w₂ ++ rest₂) :
     d₁ = d₂ ∧ w₁ = w₂ ∧ rest₁ = rest₂ := by
   have noSlash₁ : NoSlash (domainParts d₁ ++ [walPart, w₁]) :=
-    (domainParts_noSlash vd₁).append (.cons (by decide) (.cons (Refs.validUtf8Name_no_slash vw₁) .nil))
+    (domainParts_noSlash vd₁).append (.cons (by decide) (.cons (validUtf8Name_no_slash vw₁) .nil))
   have noSlash₂ : NoSlash (domainParts d₂ ++ [walPart, w₂]) :=
-    (domainParts_noSlash vd₂).append (.cons (by decide) (.cons (Refs.validUtf8Name_no_slash vw₂) .nil))
+    (domainParts_noSlash vd₂).append (.cons (by decide) (.cons (validUtf8Name_no_slash vw₂) .nil))
   have ne₁ : domainParts d₁ ++ [walPart, w₁] ≠ [] := by
     cases d₁ <;> simp [domainParts]
   have ne₂ : domainParts d₂ ++ [walPart, w₂] ≠ [] := by
     cases d₂ <;> simp [domainParts]
-  have hSplit := congrArg Refs.split same
+  have hSplit := congrArg SlashPath.split same
   unfold walPrefix at hSplit
   rw [split_join_slash ne₁ noSlash₁ rest₁, split_join_slash ne₂ noSlash₂ rest₂] at hSplit
   rw [List.append_assoc, List.append_assoc] at hSplit
@@ -1321,13 +1257,13 @@ theorem walPrefix_disjoint {d₁ d₂ : Domain} {w₁ w₂ : Bytes} {rest₁ res
   obtain ⟨_, rfl, _⟩ := hTail
   exact ⟨rfl, rfl, List.append_cancel_left same⟩
 
-private theorem splitSlash_eq_split : ∀ (bs : Bytes), Store.splitSlash bs = Refs.split bs
+private theorem splitSlash_eq_split : ∀ (bs : Bytes), Store.splitSlash bs = SlashPath.split bs
   | [] => rfl
   | b :: rest => by
-    simp only [Store.splitSlash, Refs.split, splitSlash_eq_split rest]
+    simp only [Store.splitSlash, SlashPath.split, splitSlash_eq_split rest]
     split
     · rfl
-    · cases Refs.split rest <;> rfl
+    · cases SlashPath.split rest <;> rfl
 
 private theorem split_append_slash_last : ∀ {bs : Bytes}, bs.getLast? = some 0x2F →
     bs = bs.dropLast ++ [0x2F]
@@ -1345,9 +1281,7 @@ private theorem split_append_slash_last : ∀ {bs : Bytes}, bs.getLast? = some 0
 /-- **Prefix-Scoped Probe Disjointness:**
 For any valid startup probe `(prefix_, nonce)` (`scopedProbeValid prefix_ nonce = true`),
 the rendered probe key `scopedProbe prefix_ nonce` NEVER parses as a non-probe
-`Format.Keys.Key` and NEVER parses as any `CatalogKey`. In particular,
-`public/refs/heads/` is rejected by `probePrefixValid`, so a startup probe can
-never collide with a ref key, pack, log, manifest, snapshot, or lease. -/
+`Format.Keys.Key` and NEVER parses as any `CatalogKey`. -/
 theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
     (hValid : scopedProbeValid prefix_ nonce = true) :
     (∀ k, parse (scopedProbe prefix_ nonce) = some k → ∃ n, k = .probe n) ∧
@@ -1361,7 +1295,7 @@ theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
   · have hNil : prefix_ = [] := List.isEmpty_iff.mp hEmpty
     subst hNil
     have hEqProbe : scopedProbe [] nonce = render (.probe nonce) := by
-      simp [scopedProbe, Store.ScopedStore.prefixProbeKey, render, Key.parts, Refs.join,
+      simp [scopedProbe, Store.ScopedStore.prefixProbeKey, render, Key.parts, SlashPath.join,
         probePart, Ident.ascii]
     rw [hEqProbe]
     constructor
@@ -1373,17 +1307,16 @@ theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
       | none => rfl
       | some ck =>
         obtain ⟨hCkRender, hCkValid⟩ := CatalogKey.render_of_parse hCk
-        have hParts := congrArg Refs.split hCkRender
+        have hParts := congrArg SlashPath.split hCkRender
         rw [CatalogKey.split_render hCkValid, split_render (by simp [Key.valid, hNonceLen])] at hParts
         have hHead := domainParts_head hParts.symm
         rcases hHead with h1 | h2
         · exact absurd h1 (by decide)
         · exact absurd h2 (by decide)
   · have hPrefixDecomp := split_append_slash_last hLast
-    have hSplitDrop : Refs.split prefix_.dropLast = Store.splitSlash prefix_.dropLast :=
-      (splitSlash_eq_split prefix_.dropLast).symm
     have hArea : ∃ d w, domainValid d = true ∧ validUtf8Name w = true ∧
-        Refs.split (scopedProbe prefix_ nonce) = domainParts d ++ [walPart, w, probePart, hexNonce nonce] := by
+        SlashPath.split (scopedProbe prefix_ nonce) =
+          domainParts d ++ [walPart, w, probePart, hexNonce nonce] := by
       cases hParts : Store.splitSlash prefix_.dropLast with
       | nil => simp [hParts] at hMatch
       | cons a rest =>
@@ -1402,17 +1335,17 @@ theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
               have hWU : validUtf8Name c = true := by
                 simp only [Store.ScopedStore.probeWriterNameValid, Bool.and_eq_true] at hc
                 exact hc.1.1
-              have hJoinDrop : Refs.join [publicPart, walPart, c] = prefix_.dropLast := by
+              have hJoinDrop : SlashPath.join [publicPart, walPart, c] = prefix_.dropLast := by
                 rw [← hPub, ← hWal, ← hParts, splitSlash_eq_split]
-                exact Refs.join_split prefix_.dropLast
+                exact SlashPath.join_split prefix_.dropLast
               have hNoSlash : NoSlash [publicPart, walPart, c] :=
-                .cons (by decide) (.cons (by decide) (.cons (Refs.validUtf8Name_no_slash hWU) .nil))
+                .cons (by decide) (.cons (by decide) (.cons (validUtf8Name_no_slash hWU) .nil))
               refine ⟨.public, c, rfl, hWU, ?_⟩
               unfold scopedProbe Store.ScopedStore.prefixProbeKey
               rw [hPrefixDecomp, ← hJoinDrop, List.append_assoc,
                 split_join_slash (by simp) hNoSlash, hTail, split_cons_slash (by decide)]
               unfold hexNonce
-              rw [Refs.split_of_no_slash (hexEncode_no_slash nonce)]
+              rw [SlashPath.split_of_no_slash (hexEncode_no_slash nonce)]
               rfl
             | cons d rest4 =>
               cases rest4 with
@@ -1424,25 +1357,25 @@ theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
                 have hWU : validUtf8Name d = true := by
                   simp only [Store.ScopedStore.probeWriterNameValid, Bool.and_eq_true] at hd
                   exact hd.1.1
-                have hJoinDrop : Refs.join [privatePart, b, walPart, d] = prefix_.dropLast := by
+                have hJoinDrop : SlashPath.join [privatePart, b, walPart, d] = prefix_.dropLast := by
                   rw [← hPriv, ← hWal, ← hParts, splitSlash_eq_split]
-                  exact Refs.join_split prefix_.dropLast
+                  exact SlashPath.join_split prefix_.dropLast
                 have hNoSlash : NoSlash [privatePart, b, walPart, d] :=
-                  .cons (by decide) (.cons (Refs.validUtf8Name_no_slash hDom)
-                    (.cons (by decide) (.cons (Refs.validUtf8Name_no_slash hWU) .nil)))
+                  .cons (by decide) (.cons (validUtf8Name_no_slash hDom)
+                    (.cons (by decide) (.cons (validUtf8Name_no_slash hWU) .nil)))
                 refine ⟨.private b, d, hDom, hWU, ?_⟩
                 unfold scopedProbe Store.ScopedStore.prefixProbeKey
                 rw [hPrefixDecomp, ← hJoinDrop, List.append_assoc,
                   split_join_slash (by simp) hNoSlash, hTail, split_cons_slash (by decide)]
                 unfold hexNonce
-                rw [Refs.split_of_no_slash (hexEncode_no_slash nonce)]
+                rw [SlashPath.split_of_no_slash (hexEncode_no_slash nonce)]
                 rfl
               | cons _ _ => simp [hParts] at hMatch
     obtain ⟨d, w, _, _, hSplitProbe⟩ := hArea
     constructor
     · intro k hk
       obtain ⟨hKRender, hKValid⟩ := render_of_parse hk
-      have hEqParts := congrArg Refs.split hKRender
+      have hEqParts := congrArg SlashPath.split hKRender
       rw [split_render hKValid, hSplitProbe] at hEqParts
       cases k with
       | store =>
@@ -1473,19 +1406,11 @@ theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
         have ⟨_, hTailEq⟩ := domainParts_append_inj hEqParts
         simp only [List.cons.injEq] at hTailEq
         exact absurd hTailEq.1 (by decide)
-      | ref _ _ =>
-        have ⟨_, hTailEq⟩ := domainParts_append_inj hEqParts
-        simp only [List.cons.injEq] at hTailEq
-        exact absurd hTailEq.1 (by decide)
-      | log _ _ _ =>
-        have ⟨_, hTailEq⟩ := domainParts_append_inj hEqParts
-        simp only [List.cons.injEq] at hTailEq
-        exact absurd hTailEq.1 (by decide)
     · cases hCk : CatalogKey.parse (scopedProbe prefix_ nonce) with
       | none => rfl
       | some ck =>
         obtain ⟨hCkRender, hCkValid⟩ := CatalogKey.render_of_parse hCk
-        have hEqParts := congrArg Refs.split hCkRender
+        have hEqParts := congrArg SlashPath.split hCkRender
         rw [CatalogKey.split_render hCkValid, hSplitProbe] at hEqParts
         have ⟨_, hTailEq⟩ := domainParts_append_inj hEqParts
         cases ck <;> simp only [CatalogKey.relParts, List.cons.injEq] at hTailEq <;>

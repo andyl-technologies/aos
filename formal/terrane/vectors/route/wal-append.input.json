@@ -1,0 +1,5 @@
+{
+  "method": "POST",
+  "url": "/v1/public/wal/writer-1",
+  "ifNoneMatch": "*"
+}

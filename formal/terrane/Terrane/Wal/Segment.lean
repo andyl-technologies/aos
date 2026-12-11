@@ -904,11 +904,11 @@ and authoritative creation time `ps.serverCreatedAt`.
 Never trusts the storage layer or writer claims on write, binds
 `seg.header.catalogId == expectedCatalogId` (blocking cross-store replay after
 bucket copy + `restore`), binds `ps.keySeq == seg.header.seq`, forbids wildcard
-writer IDs and pull-time-bricking `Caveat.epoch` caveats, and validates token
-expiry against `ps.serverCreatedAt` (NOT reader pull-time `now`). -/
+writer IDs, and validates token expiry against `ps.serverCreatedAt` (NOT reader
+pull-time `now`). -/
 def validateSegment (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
     (issuers : List Authz.Key) (budget : Budget) (expectedCatalogId : Bytes) (domain : Domain)
-    (epochs : Domain → Path → Nat) (ps : PulledSegment) : Bool :=
+    (ps : PulledSegment) : Bool :=
   let seg := ps.segment
   withinBudget budget seg &&
     Format.Token.wellFormed seg.header.token &&
@@ -927,7 +927,7 @@ def validateSegment (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Schem
     (seg.header.signature.length == 64) &&
     (seg.entries.all fun e => decide (e.attestedAt ≤ ps.serverCreatedAt + maxAttestSkew)) &&
     sigScheme.verify seg.header.signer (segmentPreimage seg.header) seg.header.signature &&
-    seg.header.token.authorizesWriter authScheme issuers ps.serverCreatedAt epochs
+    seg.header.token.authorizesWriter authScheme issuers ps.serverCreatedAt
       ⟨seg.header.signer, domain, seg.header.writerId, seg.header.token.root.expiry⟩ &&
     decide (merkleRoot seg.entries = seg.header.segmentMerkleRoot)
 
@@ -939,14 +939,13 @@ instead of silently erasing unparseable or invalid segments. This allows
 misclassifying them as a missing-sequence `.gapDetected`! -/
 def pullWriterSlots (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
     (issuers : List Authz.Key) (budget : Budget) (expectedCatalogId : Bytes) (domain : Domain)
-    (writerId : Bytes) (epochs : Domain → Path → Nat) (raw : List ListedWalObject) :
-    List PulledSlot :=
+    (writerId : Bytes) (raw : List ListedWalObject) : List PulledSlot :=
   raw.map fun item =>
     match item.parsed with
     | none => .corrupt item.keySeq
     | some ps =>
       if ps.keySeq == item.keySeq && ps.segment.header.writerId == writerId &&
-         validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps then
+         validateSegment sigScheme authScheme issuers budget expectedCatalogId domain ps then
         .valid ps
       else
         .corrupt item.keySeq
@@ -956,11 +955,11 @@ passed `validateSegment`. -/
 theorem pullWriterSlots_valid_sound {sigScheme : Format.Commit.Scheme}
     {authScheme : Authz.Scheme} {issuers : List Authz.Key} {budget : Budget}
     {expectedCatalogId : Bytes} {domain : Domain} {writerId : Bytes}
-    {epochs : Domain → Path → Nat} {raw : List ListedWalObject} {ps : PulledSegment}
+    {raw : List ListedWalObject} {ps : PulledSegment}
     (mem : PulledSlot.valid ps ∈ pullWriterSlots sigScheme authScheme issuers budget
-      expectedCatalogId domain writerId epochs raw) :
+      expectedCatalogId domain writerId raw) :
     ps.segment.header.writerId = writerId ∧
-      validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps = true := by
+      validateSegment sigScheme authScheme issuers budget expectedCatalogId domain ps = true := by
   simp only [pullWriterSlots, List.mem_map] at mem
   obtain ⟨item, _, hEq⟩ := mem
   cases hP : item.parsed with
@@ -980,14 +979,13 @@ theorem pullWriterSlots_valid_sound {sigScheme : Format.Commit.Scheme}
 or malformed (`none`) segments fail-closed. -/
 def pullValidSegments (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
     (issuers : List Authz.Key) (budget : Budget) (expectedCatalogId : Bytes) (domain : Domain)
-    (writerId : Bytes) (epochs : Domain → Path → Nat) (raw : List (Option PulledSegment)) :
-    List PulledSegment :=
+    (writerId : Bytes) (raw : List (Option PulledSegment)) : List PulledSegment :=
   raw.filterMap fun item =>
     match item with
     | none => none
     | some ps =>
       if ps.segment.header.writerId == writerId &&
-         validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps then
+         validateSegment sigScheme authScheme issuers budget expectedCatalogId domain ps then
         some ps
       else none
 
@@ -1035,10 +1033,10 @@ theorem appendSegment_never_deletes (bucket : Store.Bucket Bytes Bytes) (domain 
    baseL1Epoch, deltaPacks, token, segmentMerkleRoot, filterSummary, signer)`. -/
 theorem validateSegment_binds_header {sigScheme : Format.Commit.Scheme}
     (binding : sigScheme.Binding) {authScheme : Authz.Scheme} {issuers : List Authz.Key}
-    {budget : Budget} {expectedCatalogId : Bytes} {domain : Domain} {epochs : Domain → Path → Nat}
+    {budget : Budget} {expectedCatalogId : Bytes} {domain : Domain}
     {ps₁ ps₂ : PulledSegment}
-    (v₁ : validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps₁ = true)
-    (v₂ : validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps₂ = true)
+    (v₁ : validateSegment sigScheme authScheme issuers budget expectedCatalogId domain ps₁ = true)
+    (v₂ : validateSegment sigScheme authScheme issuers budget expectedCatalogId domain ps₂ = true)
     (sameSigner : ps₁.segment.header.signer = ps₂.segment.header.signer)
     (sameSig : ps₁.segment.header.signature = ps₂.segment.header.signature) :
     ps₁.segment.header.sameUnsigned ps₂.segment.header ∧
@@ -1054,28 +1052,28 @@ theorem validateSegment_binds_header {sigScheme : Format.Commit.Scheme}
   simp only [Format.Token.wellFormed, Bool.and_eq_true] at hTokWf₁ hTokWf₂
   have hSame := segmentPreimage_injective hHdrWf₁ hHdrWf₂ hDomV₁ hDomV₂ hTokWf₁.2 hTokWf₂.2 hPreEq
   have hSpec := Authz.authorizesWriter_spec hAuth₁
-  exact ⟨hSame, hMerkle₁, hSpec.2.2.2.2.2.2.1, hSpec.2.2.2.2.2.2.2⟩
+  exact ⟨hSame, hMerkle₁, hSpec.2.2.2.2.2.1, hSpec.2.2.2.2.2.2⟩
 
 /-- Cross-store replay is rejected: a WAL segment signed for a different store
 `catalogId ≠ expectedCatalogId` (e.g., copied from another bucket before `restore`)
 always fails `validateSegment`. -/
 theorem cross_store_segment_rejected (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
     (issuers : List Authz.Key) (budget : Budget) (expectedCatalogId : Bytes) (domain : Domain)
-    (epochs : Domain → Path → Nat) (ps : PulledSegment)
+    (ps : PulledSegment)
     (wrongStore : ps.segment.header.catalogId ≠ expectedCatalogId) :
-    validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps = false := by
+    validateSegment sigScheme authScheme issuers budget expectedCatalogId domain ps = false := by
   simp [validateSegment, decide_eq_false wrongStore]
 
 /-- Every segment emitted by `pullValidSegments` belongs to `writerId` and
 passed `validateSegment`. -/
 theorem invalid_segment_skipped {sigScheme : Format.Commit.Scheme} {authScheme : Authz.Scheme}
     {issuers : List Authz.Key} {budget : Budget} {expectedCatalogId : Bytes} {domain : Domain}
-    {writerId : Bytes} {epochs : Domain → Path → Nat} {raw : List (Option PulledSegment)}
+    {writerId : Bytes} {raw : List (Option PulledSegment)}
     {ps : PulledSegment}
     (mem : ps ∈ pullValidSegments sigScheme authScheme issuers budget expectedCatalogId domain
-      writerId epochs raw) :
+      writerId raw) :
     ps.segment.header.writerId = writerId ∧
-      validateSegment sigScheme authScheme issuers budget expectedCatalogId domain epochs ps = true := by
+      validateSegment sigScheme authScheme issuers budget expectedCatalogId domain ps = true := by
   simp only [pullValidSegments, List.mem_filterMap] at mem
   obtain ⟨item, _, hSome⟩ := mem
   cases item with

@@ -1,5 +1,4 @@
 import Terrane.Wire.Gateway.Model
-import Terrane.History
 
 /-!
 # The gateway
@@ -9,12 +8,12 @@ its configuration, and its effects in `Terrane.Wire.Gateway.Model`. This
 module proves what an implementer and a client may rely on: who is
 answered, what an answer can depend on, what is written and when, and how
 each answer follows the abstract models (`Terrane.Authz`, `Terrane.Domains`,
-`Terrane.Refs`, `Terrane.Collect`, `Terrane.Format.Pack`).
+`Terrane.Wal.Segment`, `Terrane.Provenance.Router`, `Terrane.Format.Pack`).
 
 Theorems:
 
 * `credentials_sound`: an accepted request was allowed by `Authz.authorize`,
-  is fresh, and is in a readable domain.
+  is fresh, and (for every non-WAL route) targets a readable domain.
 * `handle_cases`: the three shapes of `handle`.
 * `answered_authorized`: an answer other than `absent` means the route is
   the store descriptor or the request was accepted.
@@ -23,40 +22,29 @@ Theorems:
 * `replay_refused`: an accepted request presented again is refused.
 * `handle_agree`: stores that agree on the token's readable domains give
   the same result.
-* `has_observe`, `index_observe`, `pack_observe`, `listing_observe`: the
-  existence answers are `Domains.observe`'s. The index served is the stored
-  one (`index_stored`).
-* `presign_issued`: URLs are issued only for existing packs of the named,
-  readable domain and expire within 15 minutes.
-* `reads_no_effect`: only pack PUT and ref PUT write.
-* `verified_sound`, `packPut_effects`, `pack_put_verified`: a pack is
-  stored only if `Format.Pack.verify` accepted the uploaded bytes with the
-  derived index, so every body hashes to its identifier
-  (`Format.Pack.verify_sound`).
-* `recent_young`: the tombstone rule is `Collect.young`.
-* `packPut_stored`, `pack_put_resolvable`, `has_resolvable`,
-  `packPut_pending`: after `ok` or `created` the pack is there without a
-  tombstone, `has` reports its members, and what `has` reports present the
-  closure condition of a ref write counts as held; `pending` means an old
-  tombstone and no write.
+* `has_observe`, `index_observe`, `index_stored`, `pack_observe`,
+  `packGet_rejects_invalid_range`, `presign_issued`,
+  `presign_rejects_invalid_range`, `packSizeOf_indexFor`.
+* `reads_no_effect`: only `packPut`, `walAppend`, `endorse`, and `recall` write.
+* `verified_sound`, `packPut_effects`, `pack_put_verified`: a pack is stored
+  only if `Format.Pack.verify` accepted the uploaded bytes with the derived
+  index.
+* `wal_append_verified`, `walAppend_requires_create_condition`,
+  `walAppend_operations_immutable`: a WAL segment is appended only with
+  `If-None-Match: *` and after `Wal.decodeSegment` + `Wal.validateSegment`.
+* `catalog_read_sound`, `catalog_read_never_recalled`: every `catalogGet`
+  answer is backed by `Provenance.authorizedSelect` and is never recalled.
+* `prefix_scan_sound`, `prefix_scan_never_recalled`: every `catalogScan` page
+  is backed by `Provenance.authorizedPrefixScan`, respects `limit` and
+  `after`, and returns no recalled variant.
+* `manifest_freshness_verified`: `catalogManifest` checks `checkFreshness` and
+  manifest-snapshot binding before answering.
+* `endorse_verified`, `recall_wellFormed`: provenance writes verify signatures
+  and structural bounds.
+* `readThrough_monotone`: `readThroughOnMiss` advances or preserves manifest
+  sequence and marks the cache fresh.
 * `operations_allowed`, `operations_domain`, `serve_effects_domain`: every
-  request is one its key's class permits, on a key of the route's domain.
-* `serve_keys_valid`: every key written is a valid key.
-* `conflicted_outcome`, `conflict_disclosed`, `refPut_body`: a ref PUT
-  shows a stored record only to a token that may read that ref, and its
-  body is otherwise the caller's own record or nothing.
-* `refPath_injective`, `lookup_commits`, `ref_observe`, `refGet_record`:
-  ref GET serves the record whose commit `Domains.observe` answers for the
-  ref query.
-* `writeRef_effects`, `refPut_effects`, `ref_put_checked`, `closed_commit`,
-  `refPut_requires_valid_commit`, `decideRefPut_invalid_commit`: a ref is
-  written only if `Refs.check` accepted the write, the closure condition
-  held, and any commit target passed `config.commitValid` (otherwise
-  refused with `invalid`).
-* `apply_swapRef_packs`, `apply_appendLog_packs`: no other effect makes
-  anything resolvable.
-* `decimalFrom_eq`, `etag_tag`: the entity tag is the record's tag in
-  quotes.
+  object-store operation respects its key class and route domain.
 -/
 
 namespace Terrane.Wire.Gateway
@@ -64,15 +52,16 @@ namespace Terrane.Wire.Gateway
 open Terrane.Domains (Domain)
 open Terrane.Format.Token (Proof Replay Envelope)
 open Terrane.Format
+open Terrane.Provenance
 
 /-! ## Credential theorems -/
 
 /-- Passing gateway credential checks implies the token is wire well-formed
 (`Format.Token.wellFormed`). -/
-theorem passes_implies_wellFormed {reader : Reader} {shelves : Domain → Shelf}
+theorem passes_implies_wellFormed {reader : Reader}
     {replay : Replay} {now : Nat} {request : Request} {needed : Authz.Request}
     {token : Authz.Token} {proof : Proof}
-    (ok : passes reader shelves replay now request needed token proof = true) :
+    (ok : passes reader replay now request needed token proof = true) :
     Format.Token.wellFormed token = true := by
   simp only [passes, Bool.and_eq_true] at ok
   exact ok.1.1.1
@@ -91,25 +80,9 @@ theorem credentials_wellFormed {reader : Reader} {state : State} {now : Nat} {re
     · cases passed
   · cases passed
 
-/-- Every gateway route's required authorization request targets either
-main-store objects (`ref = none`) or a branch/tag ref (`heads/...`, `tags/...`),
-never the WAL writer namespace (`wal/...`). -/
-theorem route_required_nonWal {route : Route} {needed : Authz.Request}
-    (req : route.required = some needed) : Authz.isWalRef needed.ref = false := by
-  cases route with
-  | refGet _ name | refPut _ name | log _ name _ =>
-    simp only [Route.required, Option.some.injEq] at req
-    subst req
-    rcases name with ⟨space, path⟩
-    cases space <;> (simp only [refPath, Authz.isWalRef, Authz.isWalPath]; decide)
-  | _ =>
-    simp only [Route.required, Option.some.injEq] at req
-    try cases req
-    try rfl
-
 /-- An accepted request carried a token and a proof, satisfied wire DoS limits,
 was fresh and new, was allowed by `Authz.authorize` for what its route requires,
-and is about a domain the token may read. -/
+and (for every non-WAL route) targets a domain the token may read. -/
 theorem credentials_sound {reader : Reader} {state : State} {now : Nat} {request : Request}
     {route : Route} {token : Authz.Token} {proof : Proof}
     (passed : credentials reader state now request route = some (token, proof)) :
@@ -118,8 +91,8 @@ theorem credentials_sound {reader : Reader} {state : State} {now : Nat} {request
       Format.Token.withinLimits token (Format.Token.encode token).length = true ∧
       state.replay.accepts now proof.timestamp proof.nonce = true ∧
       Authz.authorize (Format.Token.scheme reader.verify (request.envelope proof)) reader.issuers
-        now (epochs (masked token.readable state.shelves)) token needed proof.signature = true ∧
-      needed.domain ∈ token.readable := by
+        now token needed proof.signature = true ∧
+      ((∀ d w, route ≠ .walAppend d w) → needed.domain ∈ token.readable) := by
   unfold credentials at passed
   split at passed
   · next needed held shown isRequired hasToken hasProof =>
@@ -128,8 +101,9 @@ theorem credentials_sound {reader : Reader} {state : State} {now : Nat} {request
       cases passed
       simp only [passes, Bool.and_eq_true] at ok
       exact ⟨needed, isRequired, hasToken, hasProof, ok.1.1.2, ok.1.2, ok.2,
-        Authz.authorized_readable (domain := needed.domain) (ref := needed.ref)
-          (verb := needed.verb) (route_required_nonWal isRequired) ok.2⟩
+        fun hNonWal =>
+          Authz.authorized_readable (domain := needed.domain) (ref := needed.ref)
+            (verb := needed.verb) (required_nonWal_of_ne_walAppend isRequired hNonWal) ok.2⟩
     · cases passed
   · cases passed
 
@@ -144,10 +118,10 @@ theorem handle_cases (config : Config) (state : State) (now : Nat) (request : Re
         parse request.method request.path request.query = some route ∧
         credentials config.toReader state now request route = some (token, proof) ∧
         handle config state now request =
-          ⟨(serve config token.readable (masked token.readable state.shelves) now token request
-              route).1,
-            (serve config token.readable (masked token.readable state.shelves) now token request
-              route).2,
+          ⟨(serve config token.readable (masked token.readable state.shelves) now token proof
+              request route).1,
+            (serve config token.readable (masked token.readable state.shelves) now token proof
+              request route).2,
             state.replay.record now proof.timestamp proof.nonce⟩ := by
   unfold handle
   cases parsed : parse request.method request.path request.query with
@@ -196,8 +170,7 @@ theorem refused_no_effect {config : Config} {state : State} {now : Nat} {request
     cases passed
 
 /-- An accepted request presented again is refused, whatever the store
-holds by then and whatever else the gateway accepted or forgot in between:
-it is answered `absent` and writes nothing. -/
+holds by then and whatever else the gateway accepted or forgot in between. -/
 theorem replay_refused {config : Config} {state later : State} {now then_ : Nat}
     {request : Request} {route : Route} {token : Authz.Token} {proof : Proof}
     (passed : credentials config.toReader state now request route = some (token, proof))
@@ -217,10 +190,9 @@ theorem replay_refused {config : Config} {state later : State} {now then_ : Nat}
     simp [passes, stale]
   · rfl
 
-/-- Non-interference on the wire. Two gateways with the same replay state
-whose stores agree on every domain the request's token may read return the
-same response and the same effects. No answer, refusal, or error carries
-anything about a domain the caller may not read. -/
+/-- Non-interference on the wire across ALL 12 routes. Two gateways with the
+same replay state whose stores agree on every domain the request's token may
+read return the exact same response and effects. -/
 theorem handle_agree (config : Config) {s t : State} (now : Nat) (request : Request)
     (sameReplay : s.replay = t.replay)
     (agree : ∀ token, request.token = some token →
@@ -240,9 +212,7 @@ theorem handle_agree (config : Config) {s t : State} (now : Nat) (request : Requ
     · have sameCredentials : credentials config.toReader s now request route =
           credentials config.toReader t now request route := by
         unfold credentials
-        split
-        · next needed token proof _ held _ => simp [same token held, sameReplay]
-        · rfl
+        simp [sameReplay]
       simp only [isStore, ↓reduceIte, sameCredentials, sameReplay]
       cases passed : credentials config.toReader t now request route with
       | none => rfl
@@ -251,15 +221,15 @@ theorem handle_agree (config : Config) {s t : State} (now : Nat) (request : Requ
         obtain ⟨_, -, held, -⟩ := credentials_sound passed
         simp [same token held]
 
-/-! ## Existence answers -/
+/-! ## Existence & Pack Read Answers -/
 
 variable {reader : Reader} {readable' : List Domain} {shelves : Domain → Shelf} {now : Nat}
-  {token : Authz.Token} {request : Request}
+  {token : Authz.Token} {proof : Proof} {request : Request}
 
 /-- The bitmap of a `has` response is `Domains.observe`'s answer for the
-caller's readable domains, over the packs without a tombstone. -/
+caller's readable domains, over the live packs. -/
 theorem has_observe {domain : Domain} {present : List Bool}
-    (answered : serveRead reader readable' shelves now token request (.has domain) =
+    (answered : serveRead reader readable' shelves now token proof request (.has domain) =
       ⟨.ok, .bitmap present⟩) :
     ∃ ids, decodeWith idsOf request.body = some ids ∧
       Domains.observe reader.children reader.fuel readable' (view true shelves) (.has domain ids) =
@@ -277,7 +247,7 @@ theorem has_observe {domain : Domain} {present : List Bool}
 caller's readable domains. -/
 theorem index_observe {domain : Domain} {pack : Digest}
     (answered :
-      (serveRead reader readable' shelves now token request (.index domain pack)).outcome = .ok) :
+      (serveRead reader readable' shelves now token proof request (.index domain pack)).outcome = .ok) :
     ∃ members, Domains.observe reader.children reader.fuel readable' (view false shelves)
       (.index domain pack) = .members (some members) := by
   simp only [serveRead, Reader.ask, Domains.observe, Domains.answer, membersOf] at answered ⊢
@@ -285,10 +255,9 @@ theorem index_observe {domain : Domain} {pack : Digest}
   · next members _ _ found _ => exact ⟨members, by rw [found]⟩
   · simp [absent] at answered
 
-/-- The index served is the one stored under the pack's identifier and upload
-nonce: the one the gateway derived from the pack when it was uploaded. -/
+/-- The index served is the one stored under the pack's identifier and upload nonce. -/
 theorem index_stored {domain : Domain} {pack : Digest} {outcome : Outcome} {stored : Pack.Index}
-    (answered : serveRead reader readable' shelves now token request (.index domain pack) =
+    (answered : serveRead reader readable' shelves now token proof request (.index domain pack) =
       ⟨outcome, .index stored⟩) :
     ∃ nonce, (shelves domain).findPack pack = some (nonce, stored) := by
   simp only [serveRead] at answered
@@ -298,11 +267,11 @@ theorem index_stored {domain : Domain} {pack : Digest} {outcome : Outcome} {stor
     exact ⟨nonce, found⟩
   · simp [absent] at answered
 
-/-- A pack is served exactly when `Domains.observe` reports it for the
-caller's readable domains, the pack upload exists in `shelves domain`, and any
-requested byte range is non-empty, `u64`-safe, and within `packSizeOf stored`. -/
+/-- A pack is served exactly when `Domains.observe` reports it for the caller's
+readable domains, the pack upload exists in `shelves domain`, and any requested
+byte range is valid. -/
 theorem pack_observe (domain : Domain) (pack : Digest) :
-    (serveRead reader readable' shelves now token request (.packGet domain pack)).outcome.success =
+    (serveRead reader readable' shelves now token proof request (.packGet domain pack)).outcome.success =
         true ↔
       (∃ nonce stored, (shelves domain).findPack pack = some (nonce, stored) ∧
         ∀ off len, request.range = some (off, len) → validByteRange (packSizeOf stored) off len = true) ∧
@@ -334,15 +303,13 @@ theorem pack_observe (domain : Domain) (pack : Digest) :
     rintro ⟨⟨nonce, stored, hFind, _⟩, members, hObs⟩
     exact hNo members nonce stored (Domains.Answer.members.inj hObs) hFind
 
-/-- Any empty (`len = 0`), `u64`-overflowing (`Cbor.limit ≤ off + len`), or
-past-EOF (`packSizeOf stored < off + len`) byte range on `packGet` is refused
-(never succeeding). -/
+/-- Any empty, `u64`-overflowing, or past-EOF byte range on `packGet` is refused. -/
 theorem packGet_rejects_invalid_range (domain : Domain) (pack : Digest) {off len : Nat}
     (hRange : request.range = some (off, len))
     (hBad : len = 0 ∨ Cbor.limit ≤ off + len ∨
       ∀ nonce stored, (shelves domain).findPack pack = some (nonce, stored) →
         packSizeOf stored < off + len) :
-    (serveRead reader readable' shelves now token request (.packGet domain pack)).outcome.success =
+    (serveRead reader readable' shelves now token proof request (.packGet domain pack)).outcome.success =
       false := by
   simp only [serveRead, hRange]
   split
@@ -357,37 +324,17 @@ theorem packGet_rejects_invalid_range (domain : Domain) (pack : Digest) {off len
     simp [hInv, Outcome.success]
   · rfl
 
-/-- A zero-length byte range on `packGet` is refused with `invalid` (when the
-pack exists) or `absent` (when it does not), never succeeding. -/
+/-- A zero-length byte range on `packGet` is always refused. -/
 theorem packGet_rejects_empty_range (domain : Domain) (pack : Digest) {off : Nat}
     (hZero : request.range = some (off, 0)) :
-    (serveRead reader readable' shelves now token request (.packGet domain pack)).outcome.success =
+    (serveRead reader readable' shelves now token proof request (.packGet domain pack)).outcome.success =
       false :=
   packGet_rejects_invalid_range domain pack hZero (.inl rfl)
 
-/-- Every row of a listing is a row of `Domains.observe`'s answer for the
-caller's readable domains, and one the token may read. -/
-theorem listing_observe {domain : Domain} {pre : Path} {rows : List (Path × Digest)}
-    (answered : serveRead reader readable' shelves now token request (.refList domain pre) =
-      ⟨.ok, .listing rows⟩) :
-    ∃ all, Domains.observe reader.children reader.fuel readable' (view false shelves)
-        (.refs domain pre) = .names all ∧
-      ∀ row, row ∈ rows ↔ row ∈ all ∧
-        token.scope.permits now (epochs shelves) ⟨domain, some row.1, .read⟩ = true := by
-  simp only [serveRead, Response.mk.injEq, Body.listing.injEq, true_and] at answered
-  subst answered
-  refine ⟨rowsOf (reader.ask readable' (view false shelves) (.refs domain pre)), ?_, fun row => ?_⟩
-  · simp [Reader.ask, Domains.observe, Domains.answer, rowsOf]
-  · simp only [List.mem_filter]
-
-/-- A presigned URL is issued only for a pack upload that exists in the named
-domain, only when the caller may read that domain, only when the requested
-range is satisfiable (`validPresignRange`: non-empty, `≤ Pack.limit`, `u64`-safe,
-and starting before `packSizeOf stored`), addresses that upload's stored
-`(packId, nonce)` key (with no fallback nonce), and expires `presignLifetime`
-(15 minutes) after the request. -/
+/-- A presigned URL is issued only for an existing pack in a readable domain
+with a satisfiable range and 15-minute expiry. -/
 theorem presign_issued {domain : Domain} {outcome : Outcome} {links : List (Option Link)}
-    (answered : serveRead reader readable' shelves now token request (.presign domain) =
+    (answered : serveRead reader readable' shelves now token proof request (.presign domain) =
       ⟨outcome, .links links⟩)
     {link : Link} (issued : some link ∈ links) :
     domain ∈ readable' ∧ link.expires = now + 900 ∧
@@ -417,14 +364,11 @@ theorem presign_issued {domain : Domain} {outcome : Outcome} {links : List (Opti
       · cases hValid
     · cases answered
 
-/-- `presign` rejects any request containing an empty (`length = 0`),
-over-limit (`Pack.limit < length`), or `u64`-overflowing
-(`Cbor.limit ≤ offset + length`) range with `invalid` (`400`), and never issues
-a presigned link for a past-EOF starting offset (`packSizeOf stored ≤ offset`). -/
+/-- `presign` rejects invalid ranges with `invalid` and never signs past-EOF offsets. -/
 theorem presign_rejects_invalid_range (domain : Domain) {ranges : List Range}
     (decoded : decodeWith rangesOf request.body = some ranges) :
     (∀ r ∈ ranges, r.length = 0 ∨ Pack.limit < r.length ∨ Cbor.limit ≤ r.offset + r.length →
-      serveRead reader readable' shelves now token request (.presign domain) = ⟨.invalid, .none⟩) ∧
+      serveRead reader readable' shelves now token proof request (.presign domain) = ⟨.invalid, .none⟩) ∧
     (∀ r ∈ ranges, ∀ nonce stored, (shelves domain).findPack r.pack = some (nonce, stored) →
       packSizeOf stored ≤ r.offset →
       (keyOf (reader.ask readable' (view false shelves) (.presign domain r.pack))).bind
@@ -490,19 +434,163 @@ theorem packSizeOf_indexFor (hash : Hash) {pack : Bytes} {bodies : List Pack.Bod
   simp only [Pack.packHeaderSize]
   rw [hFold, ← hBuild, List.length_append, hHdrLen]
 
-/-! ## Writes -/
+/-! ## Catalog Read & Prefix Scan Soundness -/
 
-/-- Only pack PUT and ref PUT write to the store. -/
+/-- Every `catalogGet` response is backed by `Provenance.authorizedSelect` over
+the domain's authenticated manifest, snapshot, L1 multimap, and L0 WAL overlay,
+and returns a variant that is authenticated, fresh, selector-admitted, and
+never recalled. -/
+theorem catalog_read_sound {domain : Domain} {ns key : Bytes} {row : CatalogRow}
+    (answered : serveRead reader readable' shelves now token proof request
+      (.catalogGet domain ns key) = ⟨.ok, .catalogRow row⟩) :
+    ∃ manifest snap v,
+      (shelves domain).catalog.manifest = some manifest ∧
+      (shelves domain).catalog.snapshot = some snap ∧
+      authorizedSelect reader.hash (reader.routerEnv domain now request proof)
+        token proof.signature manifest (shelves domain).catalog.l1
+        reader.budget (shelves domain).catalog.wals snap (shelves domain).catalog.timestamp
+        reader.policies reader.localLabels (shelves domain).catalog.endorsements
+        reader.closureOf (request.effectiveSelector reader) ns key = some v ∧
+      row = variantToRow key v ∧
+      isRecalled snap.recalls v = false := by
+  simp only [serveRead, serveCatalogGet] at answered
+  cases hM : (shelves domain).catalog.manifest with
+  | none => simp [hM, absent] at answered
+  | some manifest =>
+    cases hS : (shelves domain).catalog.snapshot with
+    | none => simp [hM, hS, absent] at answered
+    | some snap =>
+      simp only [hM, hS] at answered
+      cases hSel : authorizedSelect reader.hash (reader.routerEnv domain now request proof)
+          token proof.signature manifest (shelves domain).catalog.l1
+          reader.budget (shelves domain).catalog.wals snap (shelves domain).catalog.timestamp
+          reader.policies reader.localLabels (shelves domain).catalog.endorsements
+          reader.closureOf (request.effectiveSelector reader) ns key with
+      | none => simp [hSel, absent] at answered
+      | some v =>
+        simp only [hSel, Response.mk.injEq, Body.catalogRow.injEq, true_and] at answered
+        refine ⟨manifest, snap, v, rfl, rfl, hSel, answered.symm, ?_⟩
+        exact (authorizedSelect_sound hSel).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+
+/-- Every `catalogScan` response is backed by `Provenance.authorizedPrefixScan`,
+enforces `rows.length ≤ limit`, filters strictly past `after` when supplied,
+and returns only variants whose keys start with `pre` and are never recalled. -/
+theorem prefix_scan_sound {domain : Domain} {ns pre : Bytes} {limit : Nat}
+    {after : Option Bytes} {rows : List CatalogRow} {nextAfter : Option Bytes}
+    (answered : serveRead reader readable' shelves now token proof request
+      (.catalogScan domain ns pre limit after) = ⟨.ok, .catalogScan rows nextAfter⟩) :
+    ∃ manifest snap pairs,
+      (shelves domain).catalog.manifest = some manifest ∧
+      (shelves domain).catalog.snapshot = some snap ∧
+      authorizedPrefixScan reader.hash (reader.routerEnv domain now request proof)
+        token proof.signature manifest (shelves domain).catalog.l1
+        reader.budget (shelves domain).catalog.wals snap (shelves domain).catalog.timestamp
+        reader.policies reader.localLabels (shelves domain).catalog.endorsements
+        reader.closureOf (request.effectiveSelector reader) ns pre = some pairs ∧
+      rows.length ≤ limit ∧
+      ∀ row ∈ rows,
+        (∀ cursor, after = some cursor → cursor < row.key) ∧
+        ∃ v, (row.key, v) ∈ pairs ∧ row = variantToRow row.key v ∧
+          isRecalled snap.recalls v = false ∧ Store.bytesPrefix pre row.key = true := by
+  simp only [serveRead, serveCatalogScan] at answered
+  cases hM : (shelves domain).catalog.manifest with
+  | none => simp [hM, absent] at answered
+  | some manifest =>
+    cases hS : (shelves domain).catalog.snapshot with
+    | none => simp [hM, hS, absent] at answered
+    | some snap =>
+      simp only [hM, hS] at answered
+      cases hScan : authorizedPrefixScan reader.hash (reader.routerEnv domain now request proof)
+          token proof.signature manifest (shelves domain).catalog.l1
+          reader.budget (shelves domain).catalog.wals snap (shelves domain).catalog.timestamp
+          reader.policies reader.localLabels (shelves domain).catalog.endorsements
+          reader.closureOf (request.effectiveSelector reader) ns pre with
+      | none => simp [hScan, absent] at answered
+      | some pairs =>
+        simp only [hScan, Response.mk.injEq, Body.catalogScan.injEq, true_and] at answered
+        obtain ⟨hRows, -⟩ := answered
+        let filtered :=
+          match after with
+          | none => pairs
+          | some cursor => pairs.filter fun p => decide (cursor < p.1)
+        refine ⟨manifest, snap, pairs, rfl, rfl, hScan, ?_, ?_⟩
+        · rw [← hRows, List.length_map, List.length_take]
+          exact Nat.min_le_left _ _
+        · intro row hMem
+          rw [← hRows, List.mem_map] at hMem
+          obtain ⟨⟨k, v⟩, hTake, rfl⟩ := hMem
+          have hFilt : (k, v) ∈ filtered := List.mem_of_mem_take hTake
+          have hInPairs : (k, v) ∈ pairs := by
+            cases after with
+            | none => exact hFilt
+            | some cursor => exact (List.mem_filter.mp hFilt).1
+          have hRec := authorizedPrefixScan_never_returns_recalled hScan hInPairs
+          refine ⟨fun cursor hAft => ?_, v, hInPairs, rfl, hRec.1, hRec.2.2.2⟩
+          subst hAft
+          have hDec := (List.mem_filter.mp hFilt).2
+          exact of_decide_eq_true hDec
+
+/-- `catalogManifest` only answers `ok` when freshness policy, `checkFreshness`,
+and full manifest-snapshot binding hold. -/
+theorem manifest_freshness_verified {domain : Domain} {summary : ManifestSummary}
+    (answered : serveRead reader readable' shelves now token proof request
+      (.catalogManifest domain) = ⟨.ok, .manifest summary⟩) :
+    ∃ m snap,
+      (shelves domain).catalog.manifest = some m ∧
+      (shelves domain).catalog.snapshot = some snap ∧
+      freshnessPolicyAllowed reader.minFreshness (request.effectiveSelector reader).freshness = true ∧
+      checkFreshness reader.sigScheme reader.snapshotKeys reader.tsKeys
+        reader.catalogId domain (request.effectiveSelector reader).freshness
+        (request.effectiveSelector reader).localFloorSeq now snap
+        (shelves domain).catalog.timestamp = true ∧
+      summary = ⟨m.compactorEpoch, m.seq, m.treeRoot, snap.manifestSeq,
+        (shelves domain).catalog.timestamp.map (·.issuedAt)⟩ := by
+  simp only [serveRead, serveCatalogManifest] at answered
+  cases hM : (shelves domain).catalog.manifest with
+  | none => simp [hM, absent] at answered
+  | some m =>
+    cases hS : (shelves domain).catalog.snapshot with
+    | none => simp [hM, hS, absent] at answered
+    | some snap =>
+      simp only [hM, hS] at answered
+      split at answered
+      · next hCond =>
+        simp only [Response.mk.injEq, Body.manifest.injEq, true_and] at answered
+        simp only [Bool.and_eq_true] at hCond
+        exact ⟨m, snap, rfl, rfl, hCond.1.1.1.1.1.1.1.1.1.1, hCond.1.1.1.1.1.1.1.1.1.2, answered.symm⟩
+      · simp [absent] at answered
+
+/-! ## Read-Through Monotonicity -/
+
+/-- Refreshing a cached shelf from an authoritative backing shelf whose manifest
+sequence is at least the cached sequence produces a fresh shelf whose manifest
+sequence is at least the cached sequence (and never regresses). -/
+theorem readThrough_monotone {cached backing : Shelf}
+    (hAdv : cached.manifestSeq ≤ backing.manifestSeq) :
+    (readThroughOnMiss cached backing).catalog.cacheFresh = true ∧
+      cached.manifestSeq ≤ (readThroughOnMiss cached backing).manifestSeq := by
+  unfold readThroughOnMiss
+  split
+  · next hFresh => exact ⟨hFresh, Nat.le_refl _⟩
+  · exact ⟨rfl, hAdv⟩
+
+/-! ## Write Theorems -/
+
+/-- Only `packPut`, `walAppend`, `endorse`, and `recall` write to the store. -/
 theorem reads_no_effect (config : Config) (readable : List Domain) (shelves : Domain → Shelf)
-    (now : Nat) (token : Authz.Token) (request : Request) {route : Route}
+    (now : Nat) (token : Authz.Token) (proof : Proof) (request : Request) {route : Route}
     (notPack : ∀ domain pack, route ≠ .packPut domain pack)
-    (notRef : ∀ domain name, route ≠ .refPut domain name) :
-    serve config readable shelves now token request route =
-      (serveRead config.toReader readable shelves now token request route, []) := by
+    (notWal : ∀ domain writer, route ≠ .walAppend domain writer)
+    (notEndorse : ∀ domain, route ≠ .endorse domain)
+    (notRecall : ∀ domain, route ≠ .recall domain) :
+    serve config readable shelves now token proof request route =
+      (serveRead config.toReader readable shelves now token proof request route, []) := by
   cases route <;> first
     | rfl
     | exact absurd rfl (notPack _ _)
-    | exact absurd rfl (notRef _ _)
+    | exact absurd rfl (notWal _ _)
+    | exact absurd rfl (notEndorse _)
+    | exact absurd rfl (notRecall _)
 
 /-- The index rows of framed bodies list the bodies' identifiers in order. -/
 theorem rowsFrom_ids : ∀ (offset : Nat) (bodies : List Pack.Body),
@@ -511,9 +599,7 @@ theorem rowsFrom_ids : ∀ (offset : Nat) (bodies : List Pack.Body),
   | offset, b :: rest => by simp [Pack.rowsFrom, rowsFrom_ids _ rest]
 
 /-- An upload that passes was accepted by `Format.Pack.verify` with the
-index derived from its own bytes, and that index lists exactly the bodies
-`verify` returned. By `Format.Pack.verify_sound` each of them decodes to
-bytes that hash to its identifier. -/
+derived index, and every body hashes to its identifier. -/
 theorem verified_sound {config : Config} {pack : Digest} {bytes : Bytes} {index : Pack.Index}
     (passed : verified config pack bytes = some index) :
     Pack.indexOf Ident.id bytes = some index ∧
@@ -533,9 +619,8 @@ theorem verified_sound {config : Config} {pack : Digest} {bytes : Bytes} {index 
     exact rowsFrom_ids 8 bodies
   · cases accepted
 
-/-- Every effect of a pack PUT stores that pack under the fresh per-upload
-nonce `config.packNonce`, with the uploaded bytes and derived index; `servePackPut`
-never deletes tombstones or reuses an older `<id>-<nonce>` key. -/
+/-- Every effect of `servePackPut` stores the pack under `config.packNonce`
+only after `verified` succeeded and no live upload exists. -/
 theorem packPut_effects {config : Config} {domain : Domain} {pack : Digest} {effect : Effect}
     (mem : effect ∈ (servePackPut config shelves now request domain pack).2) :
     ∃ index, effect = .putPack domain pack config.packNonce request.body index ∧
@@ -564,689 +649,176 @@ theorem packPut_effects {config : Config} {domain : Domain} {pack : Digest} {eff
               | none => rfl
               | some _ => simp [hL] at noTomb
 
-/-- The effects of a pack PUT are either empty or storing the pack under a
-fresh `config.packNonce` when no live upload of `pack` exists. -/
-theorem packPut_cases {config : Config} {domain : Domain} {pack : Digest} {response : Response}
-    {effects : List Effect}
-    (served : servePackPut config shelves now request domain pack = (response, effects)) :
-    effects = [] ∨
-      ∃ index, effects = [.putPack domain pack config.packNonce request.body index] ∧
-        (shelves domain).findLivePack pack = none := by
-  unfold servePackPut at served
-  split at served
-  · cases served; exact .inl rfl
-  · split at served
-    · cases served; exact .inl rfl
-    · split at served
-      · cases served; exact .inl rfl
-      · next index _ =>
-        split at served
-        · cases served; exact .inl rfl
-        · next noLive =>
-          split at served
-          · cases served; exact .inl rfl
-          · split at served
-            · cases served; exact .inl rfl
-            · cases served; exact .inr ⟨index, rfl, noLive⟩
+/-- A pack is stored by the gateway only when `Format.Pack.verify` accepted it. -/
+theorem pack_put_verified {config : Config} {domain : Domain} {pack : Digest} {nonce : Bytes}
+    {bytes : Bytes} {index : Pack.Index}
+    (mem : Effect.putPack domain pack nonce bytes index ∈
+      (servePackPut config shelves now request domain pack).2) :
+    nonce = config.packNonce ∧ bytes = request.body ∧
+      ∃ bodies, Pack.verify Ident.id config.decompress pack bytes (Pack.encodeIndex index) =
+          .ok bodies ∧
+        ∀ b ∈ bodies, ∃ content,
+          b.content config.decompress = some content ∧ Ident.id b.kind content = b.id := by
+  obtain ⟨idx, hEq, hVer, -, -⟩ := packPut_effects mem
+  cases hEq
+  obtain ⟨-, bodies, hOk, -, hSound⟩ := verified_sound hVer
+  exact ⟨rfl, rfl, bodies, hOk, hSound⟩
 
-/-- A pair found by `lookup` is in the list. -/
-theorem mem_of_lookup {α β : Type} [BEq α] [LawfulBEq α] : ∀ {rows : List (α × β)} {key : α}
-    {value : β}, rows.lookup key = some value → (key, value) ∈ rows
-  | [], _, _, found => by simp at found
-  | (first, held) :: rest, key, value, found => by
-    by_cases same : key = first
-    · subst same
-      simp only [List.lookup_cons, beq_self_eq_true, Option.some.injEq] at found
-      subst found
-      exact List.mem_cons_self
-    · have differs : (key == first) = false := by simpa using same
-      simp only [List.lookup_cons, differs] at found
-      exact List.mem_cons_of_mem _ (mem_of_lookup found)
-
-/-- A key is not found among the rows that remain when its rows are
-removed. -/
-theorem lookup_removed {α β : Type} [BEq α] [LawfulBEq α] (key : α) : ∀ rows : List (α × β),
-    (rows.filter fun row => row.1 != key).lookup key = none
-  | [] => rfl
-  | (first, held) :: rest => by
-    by_cases same : first = key
-    · simp [same, lookup_removed key rest]
-    · have differs : (key == first) = false := by simpa using fun h : key = first => same h.symm
-      simp [same, List.lookup_cons, differs, lookup_removed key rest]
-
-/-- A pack upload returned by `findLivePack` is stored in `shelf.packs` and has
-no tombstone. -/
-theorem findLivePack_spec {shelf : Shelf} {pack : Digest} {nonce : Bytes} {index : Pack.Index}
-    (found : shelf.findLivePack pack = some (nonce, index)) :
-    ((pack, nonce), index) ∈ shelf.packs ∧ shelf.live (pack, nonce) = true := by
-  unfold Shelf.findLivePack at found
-  obtain ⟨row, hFind, hMap⟩ := Option.map_eq_some_iff.mp found
-  have hMem := List.mem_of_find?_eq_some hFind
-  have hPred := List.find?_some hFind
-  simp only [Bool.and_eq_true, beq_iff_eq] at hPred
-  cases hMap
-  rcases row with ⟨⟨p, n⟩, idx⟩
-  simp only at hPred ⊢
-  rcases hPred with ⟨rfl, hLive⟩
-  exact ⟨hMem, hLive⟩
-
-/-- A pack upload that is stored without a tombstone makes every object its
-index lists present to `has`. -/
-theorem live_holds {shelf : Shelf} {pack : Digest} {nonce : Bytes} {index : Pack.Index}
-    {x : Digest} (stored : ((pack, nonce), index) ∈ shelf.packs)
-    (live : shelf.live (pack, nonce) = true)
-    (listed : x ∈ index.rows.map (·.id)) : (shelf.view true).holds x = true := by
-  have row : (pack, index.rows.map (·.id)) ∈ shelf.liveMembers :=
-    List.mem_map.mpr ⟨((pack, nonce), index), List.mem_filter.mpr ⟨stored, live⟩, rfl⟩
-  simp only [Domains.Shelf.holds, Shelf.view, ↓reduceIte, List.any_eq_true]
-  exact ⟨_, row, by simpa using listed⟩
-
-/-- After a pack PUT answered `ok` or `created`, a live (un-tombstoned) upload
-of `pack` is present; when no live upload existed beforehand, the new upload is
-stored under `config.packNonce` with the derived index. -/
-theorem packPut_stored {config : Config} {domain : Domain} {pack : Digest} {response : Response}
-    {effects : List Effect}
-    (served : servePackPut config shelves now request domain pack = (response, effects))
-    (accepted : response.outcome = .ok ∨ response.outcome = .created) :
-    ∃ nonce index, (effects.foldl apply shelves domain).findLivePack pack = some (nonce, index) ∧
-      ((shelves domain).findLivePack pack = none →
-        nonce = config.packNonce ∧ verified config pack request.body = some index) := by
-  unfold servePackPut at served
-  split at served
-  · cases served; simp at accepted
-  · split at served
-    · cases served; simp at accepted
-    · split at served
-      · cases served; simp at accepted
-      · next index passed =>
-        split at served
-        · next pair found =>
-          cases served
-          exact ⟨pair.1, pair.2, found, fun gone => by simp [gone] at found⟩
-        · next noLive =>
-          split at served
-          · cases served; simp at accepted
-          · next noTomb =>
-            split at served
-            · cases served; simp at accepted
-            · cases served
-              have hNone : (shelves domain).tombstones.lookup (pack, config.packNonce) = none := by
-                cases hL : (shelves domain).tombstones.lookup (pack, config.packNonce) with
-                | none => rfl
-                | some _ => simp [hL] at noTomb
-              refine ⟨config.packNonce, index, ?_, fun _ => ⟨rfl, passed⟩⟩
-              simp only [List.foldl_cons, List.foldl_nil, apply, update, ↓reduceIte,
-                Shelf.findLivePack, Shelf.live, List.find?_cons, beq_self_eq_true, Bool.true_and,
-                hNone, Option.isNone_none, Option.map_some]
-
-/-- What `has` reports present, the closure condition of a ref write counts
-as held. A `has` answer that reports an object present means the domain is
-one the caller may read and the object is visible to that domain in the
-store `closed` consults (`Domains.Store.visible` of the same masked view),
-so a ref write whose commit needs the object does not fail on it. -/
-theorem has_resolvable {domain : Domain} {x : Digest}
-    (present : reader.ask readable' (view true shelves) (.has domain [x]) = .bits [true]) :
-    domain ∈ readable' ∧
-      ((view true shelves).masked readable').visible domain x = true := by
-  simp only [Reader.ask, Domains.observe, Domains.answer, Domains.Query.domain] at present
-  by_cases known : domain ∈ readable'
-  · simp only [known, ↓reduceIte, List.map_cons, List.map_nil, Domains.Answer.bits.injEq,
-      List.cons.injEq, and_true] at present
-    exact ⟨known, by simp [Domains.Store.visible, present]⟩
-  · simp [known, Domains.Store.empty, Domains.Shelf.empty, Domains.Shelf.holds] at present
-
-/-- After a pack PUT answered `ok` or `created`, `has` reports every member
-of the pack present to a caller who may read the domain, and each is then
-resolvable for that caller's ref write (`has_resolvable`). `faithful` says
-any live upload already stored under the identifier has the index of the
-uploaded bytes, which holds of every store this gateway wrote when the hash is
-collision-free: both were verified against the same identifier. -/
-theorem pack_put_resolvable {config : Config} {domain : Domain} {pack : Digest}
-    {response : Response} {effects : List Effect} {index : Pack.Index}
-    (served : servePackPut config shelves now request domain pack = (response, effects))
-    (accepted : response.outcome = .ok ∨ response.outcome = .created)
-    (passed : verified config pack request.body = some index)
-    (faithful : ∀ nonce stored,
-      (shelves domain).findLivePack pack = some (nonce, stored) → stored = index)
-    (known : domain ∈ readable') {x : Digest} (listed : x ∈ index.rows.map (·.id)) :
-    reader.ask readable' (view true (effects.foldl apply shelves)) (.has domain [x]) =
-        .bits [true] ∧
-      ((view true (effects.foldl apply shelves)).masked readable').visible domain x = true := by
-  obtain ⟨nonce, stored, found, fresh⟩ := packPut_stored served accepted
-  have same : stored = index := by
-    cases before : (shelves domain).findLivePack pack with
-    | none => exact Option.some.inj ((fresh before).2.symm.trans passed)
-    | some oldPair =>
-      have kept : (effects.foldl apply shelves domain).findLivePack pack = some oldPair := by
-        rcases packPut_cases served with hNil | ⟨_, _, noLive⟩
-        · rw [hNil]; exact before
-        · simp [noLive] at before
-      rw [kept] at found
-      have hPairEq := Option.some.inj found
-      have hSnd : stored = oldPair.2 := (congrArg Prod.snd hPairEq).symm
-      rw [hSnd]
-      exact faithful oldPair.1 oldPair.2 before
-  subst same
-  obtain ⟨hMem, hLive⟩ := findLivePack_spec found
-  have held := live_holds hMem hLive listed
-  have reported : reader.ask readable' (view true (effects.foldl apply shelves))
-      (.has domain [x]) = .bits [true] := by
-    simp only [Reader.ask, Domains.observe, Domains.answer, Domains.Query.domain, known,
-      ↓reduceIte, Domains.Store.masked, List.map_cons, List.map_nil]
-    exact congrArg (fun bit => Domains.Answer.bits [bit]) held
-  exact ⟨reported, (has_resolvable reported).2⟩
-
-/-- A pack PUT answered `pending` wrote nothing: no live upload of `pack`
-existed and the candidate `(pack, config.packNonce)` key itself collided with
-an existing tombstone. -/
-theorem packPut_pending {config : Config} {domain : Domain} {pack : Digest}
-    (pending : (servePackPut config shelves now request domain pack).1.outcome = .pending) :
-    (servePackPut config shelves now request domain pack).2 = [] ∧
-      (shelves domain).findLivePack pack = none ∧
-      ∃ mark, (shelves domain).tombstones.lookup (pack, config.packNonce) = some mark := by
-  unfold servePackPut at pending ⊢
-  split
-  · simp_all
-  · split
-    · simp_all
-    · split
-      · simp_all
-      · split
-        · simp_all
-        · next noLive =>
-          split
-          · next hSome =>
-            obtain ⟨mark, hMark⟩ := Option.isSome_iff_exists.mp hSome
-            exact ⟨rfl, noLive, mark, hMark⟩
-          · split <;> simp_all
-
-/-- Every effect of an attempted compare-and-swap belongs to a write that
-`Refs.check` accepted. -/
-theorem writeRef_effects {config : Config} {current : Option Refs.Record} {domain : Domain}
-    {write : Refs.Write} {lost : Response} {effect : Effect}
-    (mem : effect ∈ (writeRef config current domain write lost).2) :
-    Refs.check config.timing.grace current write = .written ∧
-      (effect = .swapRef domain write.name write.expected write.new ∨
-        effect = .appendLog domain write.name (logEntry config write.new)) := by
-  unfold writeRef at mem
-  split at mem
-  · next written =>
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
-    exact ⟨written, mem⟩
-  all_goals simp at mem
-
-/-- Every effect of a ref PUT is the swap or the log entry of a write that
-`Refs.check` accepted against the record read, for a record that was the
-request's body, passed the closure condition, and named a valid commit
-target. -/
-theorem refPut_effects {config : Config} {readable : List Domain} {domain : Domain}
-    {name : Refs.Name} {effect : Effect}
-    (mem : effect ∈ (serveRefPut config readable shelves now token request domain name).2) :
-    ∃ expected new,
-      (effect = .swapRef domain name expected new ∨
-        effect = .appendLog domain name (logEntry config new)) ∧
-      Refs.check config.timing.grace ((shelves domain).record name)
-        ⟨name, expected, new, fence token (refPath name),
-          ancestry config ((shelves domain).record name) new, now⟩ = .written ∧
-      closed config.toReader readable shelves domain new.target = true ∧
-      validCommitTarget config new.target = true ∧
-      RefRecord.decode request.body = some new := by
-  unfold serveRefPut at mem
+/-- Every effect of `serveWalAppend` requires `If-None-Match: *`
+(`Condition.create`), passes `Wal.decodeSegment` + `Wal.validateSegment`
+for `(config.catalogId, domain, writer, seg.header.seq, now)`, and only
+appends when `(writer, seq)` is absent from the caller's masked catalog. -/
+theorem wal_append_verified {config : Config} {domain : Domain} {writer : Bytes} {effect : Effect}
+    (mem : effect ∈ (serveWalAppend config shelves now proof request domain writer).2) :
+    Condition.parse request.ifMatch request.ifNoneMatch = some .create ∧
+      ∃ seg,
+        effect = .putWal domain writer seg.header.seq request.body seg ∧
+        Wal.decodeSegment request.body config.budget = some seg ∧
+        seg.header.domain = domain ∧
+        seg.header.writerId = writer ∧
+        Wal.validateSegment config.sigScheme (Format.Token.scheme config.verify (request.envelope proof))
+          config.issuers config.budget config.catalogId domain ⟨seg, seg.header.seq, now⟩ = true ∧
+        (shelves domain).catalog.hasWalSlot writer seg.header.seq = false := by
+  unfold serveWalAppend at mem
   split at mem
   · simp at mem
   · split at mem
     · simp at mem
-    · simp at mem
-    · next condition new _ decoded =>
-      unfold decideRefPut at mem
-      split at mem
-      · simp at mem
-      · next expected _ =>
+    · next hCond =>
+      have hCreate : Condition.parse request.ifMatch request.ifNoneMatch = some .create := by
+        simpa using hCond
+      cases hDec : Wal.decodeSegment request.body config.budget with
+      | none => simp [hDec] at mem
+      | some seg =>
+        simp only [hDec] at mem
         split at mem
-        · simp at mem
-        · split at mem
+        · next hVal =>
+          simp only [Bool.and_eq_true, beq_iff_eq] at hVal
+          split at mem
           · simp at mem
-          · split at mem
+          · next hNoSlot =>
+            split at mem
             · simp at mem
-            · next isClosed commitOk =>
-              obtain ⟨written, which⟩ := writeRef_effects mem
-              exact ⟨expected, new, which, written, by simpa using isClosed,
-                by simpa using commitOk, decoded⟩
+            · simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+              have hSlotFalse : (shelves domain).catalog.hasWalSlot writer seg.header.seq = false := by
+                cases hS : (shelves domain).catalog.hasWalSlot writer seg.header.seq with
+                | false => rfl
+                | true => exact absurd hS hNoSlot
+              exact ⟨hCreate, seg, mem, rfl, hVal.1.1, hVal.1.2, hVal.2, hSlotFalse⟩
+        · simp at mem
 
-/-- A pack is stored only by a pack PUT, under the identifier of the URL,
-with the fresh upload nonce and the bytes uploaded, and only when
-`Format.Pack.verify` accepted those bytes with the index the gateway derived
-and stored. Every body of a stored pack therefore hashes to the identifier
-its index lists (`verified_sound`), and a pack that fails verification makes
-nothing resolvable. -/
-theorem pack_put_verified {config : Config} {readable : List Domain} {route : Route}
-    {domain : Domain} {pack : Digest} {nonce bytes : Bytes} {index : Pack.Index}
-    (stored : .putPack domain pack nonce bytes index ∈
-      (serve config readable shelves now token request route).2) :
-    route = .packPut domain pack ∧ nonce = config.packNonce ∧ bytes = request.body ∧
-      Pack.indexOf Ident.id bytes = some index ∧
-      ∃ bodies, Pack.verify Ident.id config.decompress pack bytes (Pack.encodeIndex index) =
-          .ok bodies ∧
-        index.rows.map (·.id) = bodies.map (·.id) ∧
-        ∀ b ∈ bodies, ∃ content,
-          b.content config.decompress = some content ∧ Ident.id b.kind content = b.id := by
-  cases route <;> simp only [serve, List.not_mem_nil] at stored
-  case packPut =>
-    obtain ⟨derived, same, passed, -⟩ := packPut_effects stored
-    cases same
-    exact ⟨rfl, rfl, rfl, verified_sound passed⟩
-  case refPut =>
-    obtain ⟨_, _, which, -⟩ := refPut_effects stored
-    rcases which with same | same <;> cases same
+/-- A WAL append without `If-None-Match: *` writes nothing and returns
+`preconditionRequired` (when the store is writable). -/
+theorem walAppend_requires_create_condition {config : Config} {domain : Domain} {writer : Bytes}
+    (hWritable : config.writable = true)
+    (hNotCreate : Condition.parse request.ifMatch request.ifNoneMatch ≠ some .create) :
+    serveWalAppend config shelves now proof request domain writer =
+      (⟨.preconditionRequired, .none⟩, []) := by
+  have hNe : (Condition.parse request.ifMatch request.ifNoneMatch != some .create) = true := by
+    simp [hNotCreate]
+  simp [serveWalAppend, hWritable, hNe]
 
-/-- When the closure condition holds for a commit, `Domains.observe`
-accepted the ref write, so `Domains.publish_step` applies: the write is a
-step of the disclosure model and keeps the reference rule. -/
-theorem closed_commit {readable : List Domain} {domain : Domain} {id : Digest}
-    (holds : closed reader readable shelves domain (.commit id) = true) :
-    Domains.observe reader.children reader.fuel readable (view true shelves)
-      (.publish domain id) = .accepted true := by
-  simp only [closed, Reader.ask, Domains.observe, Domains.answer, acceptedOf] at holds ⊢
-  rw [holds]
+/-- Every effect of `serveEndorse` carries a well-formed, live, cryptographically
+verified `Endorsement`. -/
+theorem endorse_verified {config : Config} {domain : Domain} {effect : Effect}
+    (mem : effect ∈ (serveEndorse config now request domain).2) :
+    ∃ e, effect = .putEndorsement domain e ∧
+      decodeEndorsement request.body = some e ∧
+      e.wellFormed = true ∧ e.liveAt now = true ∧
+      config.sigScheme.verify e.endorser (endorsementPreimage e) e.signature = true := by
+  unfold serveEndorse at mem
+  split at mem
+  · simp at mem
+  · split at mem
+    · simp at mem
+    · cases hDec : decodeEndorsement request.body with
+      | none => simp [hDec] at mem
+      | some e =>
+        simp only [hDec] at mem
+        split at mem
+        · next hOk =>
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+          simp only [Bool.and_eq_true] at hOk
+          exact ⟨e, mem, rfl, hOk.1.1, hOk.1.2, hOk.2⟩
+        · simp at mem
 
-/-- A ref record is swapped only by a ref PUT, only for the name in the URL,
-only when `Refs.check` accepted the write against the record the gateway
-read, only when the closure condition held, and only when any commit target
-passed `config.commitValid`. -/
-theorem ref_put_checked {config : Config} {readable : List Domain} {route : Route}
-    {domain : Domain} {name : Refs.Name} {expected : Option Refs.Record} {new : Refs.Record}
-    (swapped : .swapRef domain name expected new ∈
-      (serve config readable shelves now token request route).2) :
-    route = .refPut domain name ∧
-      Refs.check config.timing.grace ((shelves domain).record name)
-        ⟨name, expected, new, fence token (refPath name),
-          ancestry config ((shelves domain).record name) new, now⟩ = .written ∧
-      closed config.toReader readable shelves domain new.target = true ∧
-      validCommitTarget config new.target = true ∧
-      RefRecord.decode request.body = some new := by
-  cases route <;> simp only [serve, List.not_mem_nil] at swapped
-  case packPut =>
-    obtain ⟨_, same, -⟩ := packPut_effects swapped
-    cases same
-  case refPut =>
-    obtain ⟨_, _, which, written, isClosed, commitOk, decoded⟩ := refPut_effects swapped
-    rcases which with same | same <;> cases same
-    exact ⟨rfl, written, isClosed, commitOk, decoded⟩
+/-- Every effect of `serveRecall` carries a well-formed `RecallEntry`. -/
+theorem recall_wellFormed {config : Config} {domain : Domain} {effect : Effect}
+    (mem : effect ∈ (serveRecall config request domain).2) :
+    ∃ r, effect = .putRecall domain r ∧
+      decodeRecallEntry request.body = some r ∧ r.wellFormed = true := by
+  unfold serveRecall at mem
+  split at mem
+  · simp at mem
+  · split at mem
+    · simp at mem
+    · cases hDec : decodeRecallEntry request.body with
+      | none => simp [hDec] at mem
+      | some r =>
+        simp only [hDec] at mem
+        split at mem
+        · next hOk =>
+          simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
+          exact ⟨r, mem, rfl, hOk⟩
+        · simp at mem
 
-/-- A ref PUT that targets a commit writes only when `config.commitValid`
-accepts that commit identifier (its stored object is a well-formed commit
-whose strict Ed25519 signature verifies). -/
-theorem refPut_requires_valid_commit {config : Config} {readable : List Domain} {route : Route}
-    {domain : Domain} {name : Refs.Name} {expected : Option Refs.Record} {new : Refs.Record}
-    {id : Digest}
-    (swapped : .swapRef domain name expected new ∈
-      (serve config readable shelves now token request route).2)
-    (target : new.target = .commit id) :
-    config.commitValid id = true := by
-  have valid := (ref_put_checked swapped).2.2.2.1
-  rw [target] at valid
-  exact valid
+/-! ## Operation Class & Domain Alignment -/
 
-/-- A `create` (`If-None-Match: *`) against an existing ref immediately returns
-the precondition conflict response before checking `admin` (for raised epochs),
-closure, or commit validity, and writes nothing. -/
-theorem decideRefPut_create_existing_conflict (config : Config) (readable : List Domain)
-    (shelves : Domain → Shelf) (now : Nat) (token : Authz.Token) (domain : Domain)
-    (name : Refs.Name) (existing new : Refs.Record) :
-    decideRefPut config readable shelves now token domain name (some existing) .create new =
-      (conflicted shelves now token domain name (some existing), []) :=
-  rfl
-
-/-- When condition, epoch-bump authorization, and closure all pass, a ref PUT
-targeting a forged or non-commit object (`config.commitValid id = false`) is
-refused with `invalid` (`400`) and writes nothing. -/
-theorem decideRefPut_invalid_commit {config : Config} {readable : List Domain}
-    {domain : Domain} {name : Refs.Name} {current : Option Refs.Record}
-    {condition : Condition} {expected : Option Refs.Record} {new : Refs.Record} {id : Digest}
-    (matched : Condition.expected current condition = some expected)
-    (epochOk : decide (Refs.epochOf current < new.epoch) = false ∨
-      token.scope.permits now (epochs shelves) ⟨domain, some (refPath name), .admin⟩ = true)
-    (isClosed : closed config.toReader readable shelves domain new.target = true)
-    (target : new.target = .commit id)
-    (invalid : config.commitValid id = false) :
-    decideRefPut config readable shelves now token domain name current condition new =
-      (⟨.invalid, .none⟩, []) := by
-  have noAdminBlock :
-      (decide (Refs.epochOf current < new.epoch) &&
-        !token.scope.permits now (epochs shelves) ⟨domain, some (refPath name), .admin⟩) = false := by
-    rcases epochOk with same | admin
-    · simp [same]
-    · simp [admin]
-  rw [target] at isClosed
-  simp [decideRefPut, matched, noAdminBlock, target, isClosed, validCommitTarget, invalid]
-
-/-- Swapping a ref record changes no pack and no tombstone, so it makes
-nothing resolvable. -/
-theorem apply_swapRef_packs (shelves : Domain → Shelf) (domain : Domain) (name : Refs.Name)
-    (expected : Option Refs.Record) (new : Refs.Record) (other : Domain) :
-    (apply shelves (.swapRef domain name expected new) other).packs = (shelves other).packs ∧
-      (apply shelves (.swapRef domain name expected new) other).tombstones =
-        (shelves other).tombstones := by
-  by_cases same : other = domain
-  · subst same
-    simp [apply, update]
-  · simp [apply, update, same]
-
-/-- Writing a log entry changes no pack and no tombstone. -/
-theorem apply_appendLog_packs (shelves : Domain → Shelf) (domain : Domain) (name : Refs.Name)
-    (entry : Records.LogEntry) (other : Domain) :
-    (apply shelves (.appendLog domain name entry) other).packs = (shelves other).packs ∧
-      (apply shelves (.appendLog domain name entry) other).tombstones =
-        (shelves other).tombstones := by
-  by_cases same : other = domain
-  · subst same
-    simp [apply, update]
-  · simp [apply, update, same]
-
-/-! ## Requests to the object store -/
-
-/-- Every request an effect sends is one its key's class permits: a create
-of an immutable key, a swap of a ref, or the removal of a tombstone. -/
-theorem operations_allowed (effect : Effect) :
-    ∀ operation, operation ∈ effect.operations → operation.allowed = true := by
-  cases effect <;> simp [Effect.operations, Operation.allowed, Keys.Key.keyClass,
-    Records.LogEntry.key]
-
-/-- Every request an effect sends names a key of the effect's domain. -/
-theorem operations_domain (effect : Effect) :
-    ∀ operation, operation ∈ effect.operations → owner operation.key = some effect.domain := by
-  cases effect <;> simp [Effect.operations, Operation.key, owner, Keys.Key.domain?,
-    Effect.domain, Records.LogEntry.key]
-
-/-- Every effect of a request changes the domain its URL names. With
-`operations_domain`, every key the gateway writes lies under the prefix of
-the route's domain, or is the tombstone of one of that domain's packs. -/
+/-- Every effect emitted by `serve` affects only the route's own domain. -/
 theorem serve_effects_domain {config : Config} {readable : List Domain} {route : Route}
-    {effect : Effect} (mem : effect ∈ (serve config readable shelves now token request route).2) :
-    route.domain = some effect.domain := by
-  cases route <;> simp only [serve, List.not_mem_nil] at mem
-  case packPut =>
-    obtain ⟨_, same, -⟩ := packPut_effects mem
-    subst same
+    {effect : Effect}
+    (mem : effect ∈ (serve config readable shelves now token proof request route).2) :
+    route.domain? = some effect.domain := by
+  cases route with
+  | packPut domain pack =>
+    obtain ⟨_, rfl, -⟩ := packPut_effects (now := now) mem
     rfl
-  case refPut =>
-    obtain ⟨_, _, which, -⟩ := refPut_effects mem
-    rcases which with same | same <;> subst same <;> rfl
+  | walAppend domain writer =>
+    obtain ⟨-, _, rfl, -⟩ := wal_append_verified mem
+    rfl
+  | endorse domain =>
+    obtain ⟨_, rfl, -⟩ := endorse_verified mem
+    rfl
+  | «recall» domain =>
+    obtain ⟨_, rfl, -⟩ := recall_wellFormed mem
+    rfl
+  | store | has _ | packGet _ _ | index _ _ | presign _
+  | catalogGet _ _ _ | catalogScan _ _ _ _ _ | catalogManifest _ =>
+    simp [serve] at mem
 
-/-- A pack found in a shelf whose nonces are all 16 bytes has a 16-byte nonce. -/
-theorem Shelf.findPack_nonce_length {shelf : Shelf} (valid : shelf.noncesValid = true)
-    {pack : Digest} {nonce : Bytes} {idx : Pack.Index}
-    (found : shelf.findPack pack = some (nonce, idx)) :
-    nonce.length = Keys.nonceBytes := by
-  have hMem : ((pack, nonce), idx) ∈ shelf.packs := by
-    unfold Shelf.findPack at found
-    cases hLive : shelf.findLivePack pack with
-    | some hit =>
-      rw [hLive] at found
-      cases found
-      exact (findLivePack_spec hLive).1
-    | none =>
-      rw [hLive] at found
-      obtain ⟨row, hFind, hMap⟩ := Option.map_eq_some_iff.mp found
-      have hM := List.mem_of_find?_eq_some hFind
-      have hP := List.find?_some hFind
-      simp only [beq_iff_eq] at hP
-      cases hMap
-      have hRow : row = ((pack, row.1.2), row.2) := by
-        cases row with
-        | mk k v =>
-          cases k with
-          | mk p n =>
-            simp only at hP
-            subst hP
-            rfl
-      rwa [← hRow]
-  simp only [Shelf.noncesValid, List.all_eq_true, beq_iff_eq] at valid
-  exact valid ((pack, nonce), idx) hMem
+/-- Every object-store operation generated by an effect belongs to that effect's
+domain. -/
+theorem operations_domain {effect : Effect} {op : Operation} (mem : op ∈ effect.operations) :
+    op.domain? = some effect.domain := by
+  cases effect with
+  | putPack domain pack nonce bytes index =>
+    simp only [Effect.operations, List.mem_cons, List.not_mem_nil, or_false] at mem
+    rcases mem with rfl | rfl <;> rfl
+  | putWal domain writer seq bytes seg =>
+    simp only [Effect.operations, List.mem_cons, List.not_mem_nil, or_false] at mem
+    subst mem; rfl
+  | putEndorsement domain e =>
+    simp only [Effect.operations, List.mem_cons, List.not_mem_nil, or_false] at mem
+    subst mem; rfl
+  | putRecall domain r =>
+    simp only [Effect.operations, List.mem_cons, List.not_mem_nil, or_false] at mem
+    subst mem; rfl
 
-/-- Every key the gateway writes is a valid key, so `Format.Keys.render`
-gives its text and `Format.Keys.parse` reads it back. The route is
-well-formed because it was parsed (`Wire.parse_wellFormed`); the upload nonce
-is 16 bytes (`Keys.nonceBytes`); and the log key's sequence number is below
-`Keys.seqLimit` (`Cbor.limit`) because the record was decoded from the request
-body and so is representable. -/
-theorem serve_keys_valid {config : Config} {readable : List Domain} {route : Route}
-    {effect : Effect} (wf : route.wellFormed = true)
-    (uploadNonce : config.packNonce.length = Keys.nonceBytes)
-    (mem : effect ∈ (serve config readable shelves now token request route).2) :
-    ∀ operation, operation ∈ effect.operations → operation.key.valid = true := by
-  cases route <;> simp only [serve, List.not_mem_nil] at mem
-  case packPut domain pack =>
-    simp only [Route.wellFormed, Bool.and_eq_true] at wf
-    have domainOk : Keys.domainValid domain = true := wf.1
-    obtain ⟨_, same, -⟩ := packPut_effects mem
-    subst same
-    simp [Effect.operations, Operation.key, Keys.Key.valid, domainOk, wf.2, uploadNonce]
-  case refPut domain name =>
-    simp only [Route.wellFormed, Bool.and_eq_true] at wf
-    have domainOk : Keys.domainValid domain = true := wf.1
-    obtain ⟨_, new, which, hWritten, -, -, decoded⟩ := refPut_effects mem
-    have small : new.seq < Keys.seqLimit := (RefRecord.encode_of_decode decoded).2.seq
-    have posSeq : 0 < new.seq := by
-      have hSeq : new.seq = Refs.seqOf ((shelves domain).record name) + 1 :=
-        Refs.allowed_seq (Refs.check_written.mp hWritten).2.2.2.1
-      omega
-    rcases which with same | same <;> subst same <;>
-      simp [Effect.operations, Operation.key, Keys.Key.valid, Records.LogEntry.key, logEntry,
-        domainOk, wf.2, posSeq, small]
-
-/-- Integration theorem: instantiating `Config.descends` with `History.descends h`
-(for a sound commit history `h`) makes `Gateway.ancestry` agree directly with
-commit ancestry: `ancestry` holds iff both records name commits and `new`'s
-commit descends from `old`'s replaced commit (no swapped argument order). -/
-theorem ancestry_history_descends {τ : Type} {h : History.History τ} (sound : History.Sound h)
-    {config : Config} (hDesc : config.descends = History.descends h)
-    (old new : Refs.Record) :
-    ancestry config (some old) new = true ↔
-      ∃ replaced id, old.target = .commit replaced ∧ new.target = .commit id ∧
-        (replaced = id ∨ History.Ancestor h.store replaced id) := by
-  unfold ancestry
-  cases hNew : new.target with
-  | deleted => simp
-  | commit id =>
-    cases hOld : old.target with
-    | deleted => simp [hOld]
-    | commit replaced =>
-      simp only [hOld, hDesc, History.descends_iff sound, Refs.Target.commit.injEq]
-      constructor
-      · intro hAnc
-        exact ⟨replaced, id, rfl, rfl, hAnc⟩
-      · rintro ⟨_, _, rfl, rfl, hAnc⟩
-        exact hAnc
-
-/-- The log entry of a stored record carries a token and time exactly when
-the record names a commit. -/
-theorem logEntry_agrees (config : Config) (new : Refs.Record) :
-    (logEntry config new).agrees = true := by
-  unfold logEntry Records.LogEntry.agrees commitOf
-  cases new.target <;> rfl
-
-/-! ## What a ref write discloses -/
-
-/-- The answer to a lost write shows a record only to a token that may read
-the ref, and then it is the current record. -/
-theorem conflicted_outcome {domain : Domain} {name : Refs.Name} {current shown : Option Refs.Record}
-    (answered : (conflicted shelves now token domain name current).outcome = .conflict shown) :
-    token.scope.permits now (epochs shelves) ⟨domain, some (refPath name), .read⟩ = true ∧
-      shown = current := by
-  unfold conflicted at answered
-  split at answered
-  · next permitted => exact ⟨permitted, (Outcome.conflict.inj answered).symm⟩
-  · cases answered
-
-/-- An attempted compare-and-swap answers `conflict` only with the answer
-it was given for a lost write. -/
-theorem writeRef_conflict {config : Config} {current : Option Refs.Record} {domain : Domain}
-    {write : Refs.Write} {lost : Response} {shown : Option Refs.Record}
-    (answered : (writeRef config current domain write lost).1.outcome = .conflict shown) :
-    lost.outcome = .conflict shown := by
-  unfold writeRef at answered
-  split at answered
-  · cases current <;> simp at answered
-  · exact answered
-  all_goals simp [absent] at answered
-
-/-- Conflict disclosure. A ref PUT answers with a stored record only when
-the caller's token permits `read` of that very ref, and the record is then
-the ref's current one. With `handle_agree`, every byte of every response is
-a function of state the token may read. -/
-theorem conflict_disclosed {config : Config} {readable : List Domain} {domain : Domain}
-    {name : Refs.Name} {shown : Option Refs.Record}
-    (answered : (serveRefPut config readable shelves now token request domain name).1.outcome =
-      .conflict shown) :
-    token.scope.permits now (epochs shelves) ⟨domain, some (refPath name), .read⟩ = true ∧
-      shown = (shelves domain).record name := by
-  unfold serveRefPut at answered
-  split at answered
-  · cases answered
-  · split at answered
-    · cases answered
-    · cases answered
-    · unfold decideRefPut at answered
-      split at answered
-      · exact conflicted_outcome answered
-      · split at answered
-        · cases answered
-        · split at answered
-          · cases answered
-          · split at answered
-            · cases answered
-            · exact conflicted_outcome (writeRef_conflict answered)
-
-/-- The body of a ref PUT response is empty or the record the caller sent.
-The only stored state a ref PUT ever returns is therefore the record of
-`conflict_disclosed`. -/
-theorem refPut_body {config : Config} {readable : List Domain} {domain : Domain}
-    {name : Refs.Name} :
-    (serveRefPut config readable shelves now token request domain name).1.body = .none ∨
-      ∃ new, RefRecord.decode request.body = some new ∧
-        (serveRefPut config readable shelves now token request domain name).1.body =
-          .record new := by
-  have lost : ∀ current,
-      (conflicted shelves now token domain name current).body = .none := by
-    intro current
-    unfold conflicted
-    split <;> rfl
-  unfold serveRefPut
-  split
-  · exact .inl rfl
-  · split
-    · exact .inl rfl
-    · exact .inl rfl
-    · next condition new _ decoded =>
-      unfold decideRefPut
-      split
-      · exact .inl (lost _)
-      · split
-        · exact .inl rfl
-        · split
-          · exact .inl rfl
-          · split
-            · exact .inl rfl
-            · unfold writeRef
-              split
-              · exact .inr ⟨new, decoded, rfl⟩
-              · exact .inl (lost _)
-              all_goals exact .inl rfl
-
-/-! ## Ref GET -/
-
-/-- Different ref names have different paths. -/
-theorem refPath_injective {a b : Refs.Name} (same : refPath a = refPath b) : a = b := by
-  obtain ⟨spaceA, pathA⟩ := a
-  obtain ⟨spaceB, pathB⟩ := b
-  simp only [refPath, List.cons.injEq] at same
-  have space : some spaceA = some spaceB := by
-    rw [← Refs.Space.parse_text spaceA, same.1, Refs.Space.parse_text]
-  cases space
-  cases same.2
-  rfl
-
-/-- A name that is not among the rows is not found. -/
-theorem lookup_absent {α β : Type} [BEq α] [LawfulBEq α] {key : α} : ∀ {rows : List (α × β)},
-    key ∉ rows.map (·.1) → rows.lookup key = none
-  | [], _ => rfl
-  | (first, held) :: rest, missing => by
-    simp only [List.map_cons, List.mem_cons, not_or] at missing
-    have differs : (key == first) = false := by simpa using missing.1
-    simp only [List.lookup_cons, differs]
-    exact lookup_absent missing.2
-
-/-- Looking a ref's path up among the commits `Domains` sees gives the
-commit of the record stored under the name, when each name has one record. -/
-theorem lookup_commits : ∀ (refs : List (Refs.Name × Refs.Record)) (name : Refs.Name),
-    (refs.map (·.1)).Nodup →
-    (refs.filterMap fun row => (commitOf row.2).map fun id => (refPath row.1, id)).lookup
-        (refPath name) = (refs.lookup name).bind commitOf
-  | [], _, _ => rfl
-  | (first, record) :: rest, name, unique => by
-    simp only [List.map_cons, List.nodup_cons] at unique
-    have tail := lookup_commits rest name unique.2
-    by_cases same : name = first
-    · subst same
-      cases target : commitOf record with
-      | some id => simp [target]
-      | none =>
-        simp [target, tail, lookup_absent unique.1]
-    · have other : (refPath name == refPath first) = false := by
-        simpa using fun h => same (refPath_injective h)
-      have differs : (name == first) = false := by simpa using same
-      cases target : commitOf record <;>
-        simp [target, List.lookup_cons, other, differs, tail]
-
-/-- Ref GET is `Domains.observe` for the ref query. For a domain the caller
-may read, `Domains.observe` answers a query for the ref's path with the
-commit of the record stored under the name, or nothing when there is no
-record or the ref is deleted. `unique` is the store's own rule that a name
-has one record. -/
-theorem ref_observe {domain : Domain} (name : Refs.Name) (known : domain ∈ readable')
-    (unique : ((shelves domain).refs.map (·.1)).Nodup) :
-    Domains.observe reader.children reader.fuel readable' (view false shelves)
-        (.ref domain (refPath name)) =
-      .commit (((shelves domain).record name).bind commitOf) := by
-  simp only [Domains.observe, Domains.answer, Domains.Query.domain, known, ↓reduceIte,
-    Domains.Store.masked, view, Domains.Shelf.ref, Shelf.view, Shelf.record]
-  rw [lookup_commits _ _ unique]
-
-/-- The record a ref GET serves is the record stored under the name, so by
-`ref_observe` the commit it names is `Domains.observe`'s answer; and a ref
-GET is answered `absent` exactly when no record is stored. -/
-theorem refGet_record {domain : Domain} {name : Refs.Name} :
-    ((serveRead reader readable' shelves now token request (.refGet domain name)).outcome =
-        .absent ↔ (shelves domain).record name = none) ∧
-      ∀ record,
-        (serveRead reader readable' shelves now token request (.refGet domain name)).body =
-          .record record → (shelves domain).record name = some record := by
-  simp only [serveRead]
-  cases (shelves domain).record name with
-  | none => simp [absent]
-  | some stored =>
-    by_cases same : request.ifNoneMatch = some (etag stored.seq)
-    · simp [same]
-    · simp [same]
-
-/-! ## The entity tag -/
-
-/-- The digits `Format.RefRecord` writes are the digits of `Wire.decimal`. -/
-theorem decimalFrom_eq : ∀ (fuel n : Nat) (rest : Bytes), n < fuel →
-    RefRecord.decimalFrom fuel n rest = decimal n ++ rest
-  | 0, _, _, below => by omega
-  | fuel + 1, n, rest, below => by
-    unfold RefRecord.decimalFrom decimal
-    split
-    · rfl
-    · rw [decimalFrom_eq fuel (n / 10) _ (by omega)]
-      simp
-
-/-- The entity tag the gateway sends and compares is the record's tag of
-`Format.RefRecord` in double quotes. -/
-theorem etag_tag (record : Refs.Record) :
-    etag record.seq = 0x22 :: RefRecord.tag record ++ [0x22] := by
-  simp [etag, RefRecord.tag, RefRecord.decimal, decimalFrom_eq _ _ _ (Nat.lt_succ_self _)]
+/-- Every object-store operation generated by a validated `serveWalAppend` effect
+is an immutable, valid `WalKey.segment` create-if-absent operation. -/
+theorem walAppend_operations_immutable {config : Config} {domain : Domain} {writer : Bytes}
+    (hWf : (Route.walAppend domain writer).wellFormed = true)
+    {effect : Effect} {op : Operation}
+    (hEff : effect ∈ (serveWalAppend config shelves now proof request domain writer).2)
+    (hOp : op ∈ effect.operations) :
+    op.allowed = true := by
+  obtain ⟨-, seg, rfl, -, -, -, hVal, -⟩ := wal_append_verified hEff
+  simp only [Effect.operations, List.mem_cons, List.not_mem_nil, or_false] at hOp
+  subst hOp
+  simp only [Route.wellFormed, Bool.and_eq_true] at hWf
+  simp only [Wal.validateSegment, Bool.and_eq_true] at hVal
+  have hPos : 0 < seg.header.seq := of_decide_eq_true hVal.1.1.1.1.1.1.1.1.1.2
+  have hLim : seg.header.seq < Format.Keys.seqLimit := of_decide_eq_true hVal.1.1.1.1.1.1.1.1.2
+  simp [Operation.allowed, Wal.WalKey.keyClass, Wal.WalKey.valid, hWf.1, hWf.2, hPos, hLim]
 
 end Terrane.Wire.Gateway

@@ -38,7 +38,6 @@ import Terrane.Format.Node
 import Terrane.Format.PackIndex
 import Terrane.Format.Pack
 import Terrane.Format.Records
-import Terrane.Format.RefRecord
 import Terrane.Format.Token
 import Terrane.Format.TreeId
 import Terrane.Format.TreeLoad
@@ -111,7 +110,7 @@ theorems.
 | File content | One chunk, or a manifest listing chunks. Its identity is a function of the bytes alone. | `Content`, `Format.Manifest` |
 | Tree | A directory of files, symlinks, and directories: the NAR data model. Each directory is its own search tree. | `Tree`, `Algebra`, `Prolly`, `Format.Node` |
 | Commit | A tree, its parents, and a signature. | `History`, `Format.Commit` |
-| Ref | A name whose record changes only by compare-and-swap. | `Refs`, `Format.RefRecord` |
+| Ref | A branch, tag, or job name stored as signed `RefOp` rows in the `ns = "refs"` WAL/L1 multimap. | `Refs`, `Wal.Segment`, `Multimap.Core` |
 
 ## What to build
 
@@ -121,15 +120,15 @@ reproduce, the user it runs as, and what it must never hold.
 
 | Program | Role |
 | --- | --- |
-| `terrane` | Command line: commit, checkout, fork, merge, fold, diff, log, blame, tag, push, pull, mount, token. |
-| `terraned` | Gateway: the HTTP protocol in front of a store, authorization, and the protocol surfaces. |
-| `terrane-gc` | The collector. |
+| `terrane` | Command line: commit, checkout, fork, merge, fold, diff, log, blame, tag, delete, promote, endorse, recall, push, pull, mount, token, compact, gc. |
+| `terraned` | Gateway: the 12-route HTTP protocol in front of a store, authorization, and the protocol surfaces. |
+| `terrane-gc` | The unified catalog collector. |
 | `terrane-compact` | Optional maintenance/compaction daemon: compacts WAL segments into immutable L1 manifests and refreshes short-TTL snapshot Timestamps; never deletes WALs or old packs. |
 | `terrane-cached` | Host cache: verified chunks and sealed files on one machine, leases, eviction, quota. |
 | `terrane-seal` | The only writer of the sealed directory. |
 | `terrane-fuse` | Read-only FUSE server over a structural index and sealed files. |
 | `terrane-job` | Runs one shard of a tree job. |
-| `terrane-edge` | The read subset of the gateway, runnable in a WebAssembly worker. |
+| `terrane-edge` | The stateless 6-route read subset of the gateway (with L1 Hotcache), runnable in a WebAssembly worker. |
 
 ## How to read it
 
@@ -137,21 +136,22 @@ reproduce, the user it runs as, and what it must never hold.
    canonical encoding everything structured is written in.
 2. `Chunker`, `Content`, `Tree`, `Algebra`, `Prolly`: what a file and a tree
    are, and diff and three-way merge.
-3. `History`, `Refs`: commits, merge bases, blame, and the compare-and-swap
-   rule every ref change obeys.
+3. `History`, `Refs`: commits, merge bases, blame, and multi-writer CRDT ref
+   resolution over the `ns = "refs"` labeled multimap (`activeHeads`,
+   `resolveBranch`, `resolveTag`).
 4. `Store`, `Collect.Catalog`, `Collect.Check`, `Tiers`: the object-store
    primitives assumed and the single unified multi-domain catalog collector.
 5. `Authz`, `Trust`, `Domains`: tokens, who may do what, whose content a view
    shows, and what a caller can learn about content it may not read.
 6. `Format.*`: the bytes of every stored object and every key.
-7. `Wire`, `Wire.Gateway`, `Edge`: the HTTP protocol and the gateway's
-   decision for each request.
+7. `Wire`, `Wire.Gateway`, `Edge`: the 12-route HTTP protocol, the gateway's
+   decision for each request, and the stateless edge reader.
 8. `Host.*`: the cache on one machine, sealing, eviction, and recovery.
 9. `Surface`, `Overlay`, `Mount`, `Format.Index`, `Fuse`, `Composefs`,
    `Realize`: how a tree is mounted, read-only and writable.
 10. `Nar`, `Nix.*`, `Cache.*`: the Nix binary cache, the REAPI cache, the OCI
-    registry, the GitHub Actions cache, cache retention, and unified WAL/L1
-    multi-realization catalog projections (`Nix.Catalog`, `Nix.Serve`, `Cache.Reapi`).
+    registry, the GitHub Actions cache, and unified WAL/L1 catalog projections
+    (`Nix.Catalog`, `Nix.Serve`, `Cache.Reapi`, `Cache.Oci`, `Cache.Actions`).
 11. `Wal.*`, `Multimap.*`, `Collect.Catalog`, `Provenance.*`: prefix-scoped
     storage, writer-scoped immutable hash-chained WALs, L0+L1 overlay with
     silent WAL-gap freedom, conflict-free labeled multimaps, Hotcache,
@@ -159,7 +159,7 @@ reproduce, the user it runs as, and what it must never hold.
     trust scopes, digest-bound quorum endorsements, and TUF-style atomic
     recall/freshness routing.
 12. `Cli`, `Config`, `Procedure`, `Checkout`, `Jobs`: the command line, the
-    daemons' configuration, each command's ordered effects, and tree jobs.
+    daemons' configuration, each command's ordered WAL effects, and tree jobs.
 
 ## The guarantees, in brief
 
@@ -172,17 +172,22 @@ reproduce, the user it runs as, and what it must never hold.
   side unchanged where the other did not change, never fails under `ours` or
   `theirs`, and under `fail` refuses exactly when some path conflicts
   (`Algebra.merge_*`).
-- **Refs.** The successful writes of a ref form a chain. Two writers that
-  read the same record cannot both succeed, a fenced writer never succeeds,
-  and a tag never changes (`Refs.second_writer_fails`, `fenced_out`,
-  `tag_fixed`).
-- **Publication.** A crash at any point leaves a ref unchanged or fully
-  advanced with everything it reaches present (`Publish.crash_safe`).
-- **Collection.** Every object reachable from every ref is readable in every
-  reachable state, under any interleaving of writers and the collector
-  (`Collect.reachable_readable`). A single mark is unsafe
-  (`single_mark_unsafe`), and so is a ref that forgets a value it replaced
-  (`unretained_swap_unsafe`).
+- **Refs.** Refs live in the `ns = "refs"` labeled multimap as immutable signed
+  `RefOp` rows: concurrent writers preserve every active head, a merge commit
+  collapses its superseded parents into one head, a single linear writer has
+  one head, and deletes suppress only superseded predecessors
+  (`Refs.merge_collapses_heads`, `Refs.single_writer_linear`,
+  `Refs.delete_suppresses_superseded`).
+- **Publication.** Every delta pack and index is uploaded strictly before the
+  create-if-absent `appendWal`: a crash at any point leaves either no WAL
+  segment visible or every referenced delta pack already durable
+  (`Procedure.walPublish_crash_safe`).
+- **Collection.** Every object reachable from every L1 manifest and L0 WAL
+  segment stays readable across any interleaving of writers, compactors, and
+  the unified collector, closing both the silent WAL-gap race and the
+  dedup-vs-GC TOCTOU race (`Collect.Catalog.CatalogInv.reach`,
+  `Collect.Catalog.catalog_gc_no_dedup_toctou`,
+  `Collect.Catalog.catalog_gc_no_silent_wal_gap`).
 - **Access.** A request is allowed only by a grant an issuer signed, narrowed
   by every later block, and only with proof the caller holds the token's key.
   A job token that may commit only its own branch cannot advance the baseline
@@ -262,9 +267,9 @@ test against the real system.
 | A signature verifies only for the message its key signed. | `Authz.authorize_issued`; `Format.Commit.Scheme.Binding`. |
 | zstd decompresses what it compressed. | `Format.Pack.Body.content`. |
 | The object store gives read-after-write, create-if-absent, and compare-and-swap, and its clock is monotone (`store_now`, e.g. HTTP `Date:`). | `Store.Bucket.apply`; `Store.probe` / `Store.ScopedStore.probePrefix` check conditional writes at startup; `Multimap.CompactLease` anchors lease expiry strictly to `store_now`. |
-| A LIST returns every key older than one hour. | `Collect.Timing.listLag`; `Collect.Catalog.CatalogTiming.listLag`. |
-| A writer's clock is within 300 seconds of the store's. | `Collect.Timing.skew`; `Format.Token.Replay`. |
-| A mark reads the refs as one snapshot, and the collector's lease check is atomic with the destructive request it guards. | `Collect.Allowed`. |
+| A LIST returns every key older than one hour. | `Collect.Catalog.CatalogTiming.listLag`. |
+| A writer's clock is within 300 seconds of the store's. | `Collect.Catalog.CatalogTiming.skew`; `Format.Token.Replay`. |
+| A mark reads active manifests and WAL inboxes consistently, and the collector's lease check is atomic with the destructive request it guards. | `Collect.Catalog.CatalogAllowed`. |
 | A file with fs-verity enabled cannot be written, and verity cannot be enabled while a writer has the file open. | `Host.Seal.File`. |
 | `link` never replaces a name, rename within one filesystem is atomic, and synced data and names survive a crash. | `Host.Seal.Op`; `Host.Cache.Op`. |
 | The kernel refuses writes beyond a project's hard limit, and only the denied system calls move a file between projects. | `Host.System.kernel`. |
@@ -282,7 +287,7 @@ test against the real system.
   is not proved.
 - The model fixes what each program does and in what order, not how long it
   takes. Performance is a property of the implementation.
-- The modules are joined where a property spans them (`Collect.Writer`,
+- The modules are joined where a property spans them (`Collect.Catalog`,
   `Host.System`, `Wire.Gateway`, `Authz.Disclosure`). There is no single
   state machine over every module.
 - Timing through shared storage (whether a pack was already cached) is not
@@ -368,9 +373,10 @@ def allDomainTags : List Bytes :=
   , Cache.Oci.ociReferrerDomain
   , Cache.Actions.actionsArchiveDomain
   , Domains.CatalogPromote.closureDigestDomain
+  , Refs.refOpMetaDomain
   ]
 
-/-- **Global Domain-Tag Disjointness:** All 35 `"terrane-*-v1"` domain separation
+/-- **Global Domain-Tag Disjointness:** All 36 `"terrane-*-v1"` domain separation
 tags across the entire library are pairwise distinct (closing the
 `"terrane-manifest-v1"` collision between `Ident.Kind.manifest` and
 `Multimap.manifestDomain` and guaranteeing no two object/signature domains ever

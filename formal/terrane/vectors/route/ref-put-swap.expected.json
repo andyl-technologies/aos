@@ -1,4 +1,0 @@
-{"route": {"route": "refPut", "name": "heads/main", "domain": "public"},
- "required": {"verb": "commit", "ref": "heads/main", "domain": "public"},
- "rendered": {"url": "/v1/public/refs/heads/main", "method": "PUT"},
- "condition": {"swap": 41}}

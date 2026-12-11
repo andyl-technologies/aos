@@ -1,0 +1,22 @@
+{
+  "words": [
+    "promote"
+  ],
+  "flags": [
+    {
+      "value": "staging",
+      "name": "domain"
+    },
+    {
+      "value": "public",
+      "name": "into"
+    },
+    {
+      "value": "heads/main",
+      "name": "target"
+    }
+  ],
+  "args": [
+    "heads/release"
+  ]
+}

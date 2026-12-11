@@ -1,4 +1,0 @@
-{
-  "method": "GET",
-  "url": "/v1/public/refs?prefix=heads/pr"
-}

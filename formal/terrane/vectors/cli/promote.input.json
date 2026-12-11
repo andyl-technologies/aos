@@ -1,0 +1,12 @@
+{
+  "args": [
+    "promote",
+    "heads/release",
+    "--domain",
+    "staging",
+    "--into",
+    "public",
+    "--target",
+    "heads/main"
+  ]
+}

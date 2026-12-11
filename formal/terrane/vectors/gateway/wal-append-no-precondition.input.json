@@ -1,0 +1,41 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ]
+  },
+  "store": [],
+  "now": 100,
+  "request": {
+    "method": "POST",
+    "url": "/v1/public/wal/writer-1",
+    "token": {
+      "subject": "svc",
+      "expiry": 1000,
+      "holder": "client-key",
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "wal/writer-1",
+          "verbs": [
+            "commit"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      },
+      "blocks": []
+    },
+    "proof": {
+      "timestamp": 100,
+      "nonce": "n1",
+      "signature": {
+        "key": "client-key"
+      }
+    },
+    "body": {
+      "hex": "a0"
+    }
+  }
+}

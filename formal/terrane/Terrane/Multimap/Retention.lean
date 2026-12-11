@@ -984,6 +984,20 @@ private theorem fixpointSurviving_subset (pol : RetentionPolicy) (recalls : Reca
     · exact planCompactionRetention_subset pol recalls touches now cur hv
     · exact planCompactionRetention_subset pol recalls touches now cur (ih hv)
 
+/-- Every survivor of `planCompactionRetentionFixpoint` is also a survivor of the
+first single-pass `planCompactionRetention`. -/
+theorem fixpoint_subset_single_pass (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (variants : List Variant) {v : Variant}
+    (hv : v ∈ (planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants) :
+    v ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants := by
+  unfold planCompactionRetentionFixpoint at hv
+  dsimp only at hv
+  unfold fixpointSurviving at hv
+  dsimp only at hv
+  split at hv
+  · exact hv
+  · exact fixpointSurviving_subset pol recalls touches now variants.length hv
+
 /-- **Fixed-Point Recalls Override Everything:** No recalled variant EVER
 survives `planCompactionRetentionFixpoint`. -/
 theorem fixpoint_drops_all_recalled (pol : RetentionPolicy) (recalls : RecallSet)

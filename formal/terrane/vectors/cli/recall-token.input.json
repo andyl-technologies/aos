@@ -1,0 +1,13 @@
+{
+  "args": [
+    "recall",
+    "token",
+    "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "--expires",
+    "2000",
+    "--reason",
+    "compromised",
+    "--store",
+    "https://store.example/"
+  ]
+}

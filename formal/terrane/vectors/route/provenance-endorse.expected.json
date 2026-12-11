@@ -1,0 +1,15 @@
+{
+  "route": {
+    "route": "endorse",
+    "domain": "public"
+  },
+  "required": {
+    "verb": "commit",
+    "ref": "provenance/endorse",
+    "domain": "public"
+  },
+  "rendered": {
+    "url": "/v1/public/provenance/endorse",
+    "method": "POST"
+  }
+}

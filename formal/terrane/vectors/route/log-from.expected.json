@@ -1,5 +1,0 @@
-{"route":
- {"route": "log", "name": "heads/main", "from": 17, "domain": "private:secret"},
- "required": {"verb": "read", "ref": "heads/main", "domain": "private:secret"},
- "rendered":
- {"url": "/v1/private/secret/logs/heads/main?from=17", "method": "GET"}}

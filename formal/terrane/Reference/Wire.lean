@@ -14,14 +14,6 @@ against a small store), and `edge` (the same request against the edge
 reader). Each namespace documents its input and output. This file only
 translates JSON; every answer comes from `Terrane.Format.Token`,
 `Terrane.Wire`, `Terrane.Wire.Gateway`, or `Terrane.Edge`.
-
-Text in an input stands for bytes by its UTF-8 encoding. `HEX` is lowercase
-hexadecimal. `ID` is an identifier's text, `blake3:<64 hex>`. A domain is
-`"public"` or `"private:NAME"` in JSON (in a URL it is `public` or
-`private/NAME`, as in a store key); a ref name and a pattern are
-`/`-separated text. `GRANT`, `CAVEAT`, and `VERB` are those of the `authorize` command.
-`RECORD` is the ref record of the `refs` command:
-`{"target": ID | null, "seq": NAT, "epoch": NAT, "retired": [{"commit": ID, "time": NAT}]}`.
 -/
 
 open Lean Terrane
@@ -30,7 +22,7 @@ namespace Reference.Wire
 
 open Reference.Security (bytes text fieldOr parseDomain domainField refName refText)
 open Reference.Encoding (hex unhex)
-open Reference.History (parseDigest digestJson parseRecord recordJson)
+open Reference.History (parseDigest digestJson)
 
 /-! ## Shared translation -/
 
@@ -67,6 +59,13 @@ def sign (key message : Bytes) : Bytes :=
 /-- The symbolic signature algorithm: a signature verifies under a key
 exactly when it names that key and those bytes. -/
 def verify (key message signature : Bytes) : Bool := signature == sign key message
+
+/-- Symbolic `Format.Commit.Scheme` for WAL, snapshot, timestamp, and
+endorsement verification in wire/gateway/edge vectors. -/
+def symbolicSigScheme : Format.Commit.Scheme where
+  publicKey secret := Blake3.hash256 secret
+  sign secret msg := sign (Blake3.hash256 secret) msg
+  verify pk msg sig := sig == sign pk msg
 
 /-- `{"key": K}` signs the bytes the model says are signed at that position;
 `{"key": K, "over": TEXT}` signs other bytes. -/
@@ -120,8 +119,6 @@ def grantJson (grant : Authz.Grant) : Json :=
 def caveatJson : Authz.Caveat → Json
   | .before time => Json.mkObj [("before", toJson time)]
   | .ref pattern => Json.mkObj [("ref", Json.str (patternText pattern))]
-  | .epoch name value =>
-    Json.mkObj [("epoch", Json.mkObj [("ref", Json.str (refText name)), ("value", toJson value)])]
   | .provenance labels =>
     Json.mkObj [("provenance", Json.arr (labels.map fun kv =>
       Json.mkObj [("key", Json.str (text kv.1)), ("value", Json.str (text kv.2))]).toArray)]
@@ -144,41 +141,7 @@ def tokenJson (token : Authz.Token) : Json :=
       ("holder", Json.str (hex link.block.holder)),
       ("signature", Json.str (hex link.signature))]).toArray)])
 
-/-! ## `token`: bytes, headers, signed bytes, freshness
-
-```text
-input:  {"encode": TOKEN, "request": SIGNED}       "request" is optional
-output: {"wellFormed": BOOL, "bytes": HEX, "authorization": TEXT, "id": ID,
-         "readBack": BOOL,
-         "signed": {"root": HEX, "blocks": [HEX, ...], "request": HEX}}
-TOKEN:  {"subject": TEXT, "grants": [GRANT, ...], "expiry": NAT, "holder": HEX,
-         "signature": HEX,
-         "blocks": [{"grants": [GRANT, ...], "caveats": [CAVEAT, ...],
-                     "holder": HEX, "signature": HEX}, ...]}
-SIGNED: {"domain": DOMAIN, "ref": NAME, "verb": VERB, "method": TEXT,
-         "target": TEXT, "body": TEXT, "timestamp": NAT, "nonce": HEX}
-
-input:  {"decode": TEXT}                           an Authorization value
-output: {"token": TOKEN | null}
-
-input:  {"proof": {"timestamp": NAT, "nonce": HEX, "signature": HEX}}
-output: {"wellFormed": BOOL, "header": TEXT}
-
-input:  {"proofHeader": TEXT}                      a Terrane-Proof value
-output: {"proof": {"timestamp": NAT, "nonce": HEX, "signature": HEX} | null}
-
-input:  {"freshness": {"seen": [{"nonce": HEX, "timestamp": NAT}, ...],
-                       "events": [{"now": NAT, "timestamp": NAT, "nonce": HEX}, ...]}}
-output: {"accepted": [BOOL, ...], "remembered": [{"nonce": HEX, "timestamp": NAT}, ...]}
-```
-
-`signed` gives the exact bytes each signature is made over: the authority
-block's, each attenuation block's in order, and with `"request"` the
-possession signature's. `readBack` says whether decoding `authorization`
-gives the token back. In `freshness` the events are presented in order; each
-accepted one is recorded before the next is judged, and `remembered` is the
-replay state at the end.
--/
+/-! ## `token`: bytes, headers, signed bytes, freshness -/
 
 namespace Token
 
@@ -259,29 +222,7 @@ def run (j : Json) : Except String Json := do
 
 end Token
 
-/-! ## `route`: a request line to its route
-
-```text
-input:  {"method": TEXT, "url": TEXT, "ifMatch": TEXT, "ifNoneMatch": TEXT}
-output: {"route": ROUTE | null,
-         "required": {"domain": DOMAIN, "ref": NAME | null, "verb": VERB} | null,
-         "rendered": {"method": TEXT, "url": TEXT} | null,
-         "condition": "create" | {"swap": NAT} | null}
-ROUTE:  {"route": "store"}
-      | {"route": "has" | "presign", "domain": DOMAIN}
-      | {"route": "packGet" | "packPut" | "index", "domain": DOMAIN, "pack": ID}
-      | {"route": "refGet" | "refPut", "domain": DOMAIN, "name": NAME}
-      | {"route": "refList", "domain": DOMAIN, "prefix": NAME}
-      | {"route": "log", "domain": DOMAIN, "name": NAME, "from": NAT}
-```
-
-`url` is the request target; it is cut at its first `?` into path and
-query. `route` is `null` when the method or the target names no route.
-`required` is `null` for a route that needs no token. `rendered` is the
-canonical request line of the route. `condition` is present when either
-header is given: what the two headers of a ref PUT state, or `null` when
-they are not exactly one valid condition.
--/
+/-! ## `route`: a request line to its unified 12-route form -/
 
 namespace Route
 
@@ -290,8 +231,6 @@ open Terrane.Wire
 /-- The target cut at its first `?`. -/
 def cut (url : Bytes) : Bytes × Bytes :=
   (url.takeWhile (· != 0x3F), (url.dropWhile (· != 0x3F)).drop 1)
-
-def nameText (name : Refs.Name) : String := text name.render
 
 def routeJson : Wire.Route → Json
   | .store => Json.mkObj [("route", "store")]
@@ -303,15 +242,21 @@ def routeJson : Wire.Route → Json
     Json.mkObj [("route", "packPut"), ("domain", domainJson domain), ("pack", digestJson pack)]
   | .index domain pack =>
     Json.mkObj [("route", "index"), ("domain", domainJson domain), ("pack", digestJson pack)]
-  | .refGet domain name =>
-    Json.mkObj [("route", "refGet"), ("domain", domainJson domain), ("name", nameText name)]
-  | .refPut domain name =>
-    Json.mkObj [("route", "refPut"), ("domain", domainJson domain), ("name", nameText name)]
-  | .refList domain pre =>
-    Json.mkObj [("route", "refList"), ("domain", domainJson domain), ("prefix", refText pre)]
-  | .log domain name start =>
-    Json.mkObj [("route", "log"), ("domain", domainJson domain), ("name", nameText name),
-      ("from", toJson start)]
+  | .walAppend domain writer =>
+    Json.mkObj [("route", "walAppend"), ("domain", domainJson domain), ("writer", text writer)]
+  | .catalogGet domain ns key =>
+    Json.mkObj [("route", "catalogGet"), ("domain", domainJson domain),
+      ("ns", text ns), ("key", text key)]
+  | .catalogScan domain ns pre limit after =>
+    Json.mkObj [("route", "catalogScan"), ("domain", domainJson domain),
+      ("ns", text ns), ("prefix", text pre), ("limit", toJson limit),
+      ("after", orNull (Json.str ∘ text) after)]
+  | .catalogManifest domain =>
+    Json.mkObj [("route", "catalogManifest"), ("domain", domainJson domain)]
+  | .endorse domain =>
+    Json.mkObj [("route", "endorse"), ("domain", domainJson domain)]
+  | .recall domain =>
+    Json.mkObj [("route", "recall"), ("domain", domainJson domain)]
 
 def requiredJson (needed : Authz.Request) : Json :=
   Json.mkObj [("domain", domainJson needed.domain), ("ref", orNull (Json.str ∘ refText) needed.ref),
@@ -342,28 +287,7 @@ def run (j : Json) : Except String Json := do
 
 end Route
 
-/-! ## `status`: an outcome on the wire
-
-```text
-input:  {"outcome": NAME, "refWrite": BOOL, "current": RECORD | null,
-         "seconds": NAT, "location": TEXT, "home": TEXT}
-NAME:   "ok" | "created" | "pending" | "partialContent" | "notModified" | "redirect"
-      | "absent" | "conflict" | "preconditionRequired" | "invalid" | "tooLarge"
-      | "unavailable" | "readOnly" | "quota" | "notServed" | "refused"
-output: {"status": NAT, "code": NAT, "errno": NAT, "error": TEXT | null,
-         "body": HEX | null, "retryAfter": NAT | null, "location": TEXT | null,
-         "advice": ADVICE}
-ADVICE: "done" | "recheck" | "stop" | "reread" | {"retry": NAT} | {"follow": TEXT}
-      | {"elsewhere": TEXT}
-```
-
-`current` belongs to `conflict`, `seconds` to `unavailable`, `location` to
-`redirect`, and `home` to `notServed`. `refused` is the gateway's finding
-for a request it does not allow; it is put on the wire as `absent`.
-`refWrite` (default false) says the request was a ref PUT, which changes the
-advice. `error` is the name of the errno, `null` for a success. `body` is the
-canonical CBOR of the failure body.
--/
+/-! ## `status`: an outcome on the wire -/
 
 namespace Status
 
@@ -378,7 +302,7 @@ def parseOutcome (j : Json) : Except String Outcome := do
   | "notModified" => pure .notModified
   | "redirect" => return .redirect (bytes (← j.getObjValAs? String "location"))
   | "absent" => pure .absent
-  | "conflict" => return .conflict (← Reference.History.parseRecordOpt j "current")
+  | "conflict" => pure .conflict
   | "preconditionRequired" => pure .preconditionRequired
   | "invalid" => pure .invalid
   | "tooLarge" => pure .tooLarge
@@ -397,7 +321,7 @@ def outcomeName : Outcome → String
   | .notModified => "notModified"
   | .redirect _ => "redirect"
   | .absent => "absent"
-  | .conflict _ => "conflict"
+  | .conflict => "conflict"
   | .preconditionRequired => "preconditionRequired"
   | .invalid => "invalid"
   | .tooLarge => "tooLarge"
@@ -417,119 +341,59 @@ def adviceJson : Advice → Json
 
 def run (j : Json) : Except String Json := do
   let outcome ← parseOutcome j
+  let isWrite := fieldOr Bool j "walWrite" (fieldOr Bool j "refWrite" false)
   return Json.mkObj [
     ("status", toJson outcome.status),
     ("code", toJson outcome.code),
     ("errno", toJson outcome.errno),
     ("error", orNull (fun errno : Errno => Json.str errno.name) outcome.error),
-    ("body", orNull (fun value => Json.str (hex (Cbor.encode value)))
-      (outcome.body Format.RefRecord.encode)),
+    ("body", orNull (fun value => Json.str (hex (Cbor.encode value))) outcome.body),
     ("retryAfter", orNull toJson outcome.retryAfter),
     ("location", orNull (Json.str ∘ text) outcome.location),
-    ("advice", adviceJson (advice (fieldOr Bool j "refWrite" false) outcome))]
+    ("advice", adviceJson (advice isWrite outcome))]
 
 end Status
 
-/-! ## `gateway` and `edge`: one request against a small store
-
-```text
-input:  {"config": {"issuers": [KEY, ...], "info": TEXT, "writable": BOOL,
-                    "maxPack": NAT, "room": NAT, "delay": NAT, "skew": NAT,
-                    "packNonce": HEX},
-         "objects": [{"id": ID, "children": [ID, ...]}, ...],
-         "descends": [{"new": ID, "old": ID}, ...],
-         "stamps": [{"commit": ID, "token": ID, "time": NAT}, ...],
-         "invalidCommits": [ID, ...],
-         "store": [{"domain": DOMAIN,
-                    "packs": [{"id": ID, "index": HEX, "nonce": HEX}, ...],
-                    "tombstones": [{"pack": ID, "epoch": NAT, "written": NAT,
-                                    "modified": NAT}, ...],
-                    "refs": [{"name": NAME, "record": RECORD}, ...],
-                    "logs": [{"name": NAME, "record": RECORD}, ...]}, ...],
-         "seen": [{"nonce": TEXT, "timestamp": NAT}, ...],
-         "now": NAT,
-         "home": TEXT,
-         "request": {"method": TEXT, "url": TEXT, "token": TOKEN,
-                     "proof": {"timestamp": NAT, "nonce": TEXT, "signature": SIG},
-                     "ifMatch": TEXT, "ifNoneMatch": TEXT, "range": [NAT, NAT],
-                     "body": BODY}}
-TOKEN:  the token of the `authorize` command (symbolic keys and signatures)
-SIG:    {"key": KEY} | {"key": KEY, "over": TEXT}
-BODY:   {"ids": [ID, ...]} | {"ranges": [{"pack": ID, "offset": NAT, "length": NAT}, ...]}
-      | {"record": RECORD} | {"hex": HEX} | {"text": TEXT}
-
-output: {"status": NAT, "outcome": NAME, "detail": DETAIL, "body": ANSWER,
-         "bytes": HEX | null,
-         "effects": [EFFECT, ...],                              gateway only
-         "remembered": [{"nonce": TEXT, "timestamp": NAT}, ...]}   gateway only
-DETAIL: null | {"current": RECORD | null} | {"seconds": NAT} | {"location": TEXT}
-      | {"home": TEXT}
-ANSWER: null | {"info": TEXT} | {"present": [BOOL, ...]}
-      | {"pack": ID, "domain": DOMAIN, "range": [NAT, NAT] | null}
-      | {"index": HEX}
-      | {"record": RECORD, "etag": TEXT}
-      | {"refs": [{"name": NAME, "commit": ID}, ...]}
-      | {"log": [RECORD, ...]}
-      | {"links": [{"url": TEXT, "expires": NAT} | null, ...]}
-EFFECT: {"putPack": ID, "domain": DOMAIN, "requests": [REQUEST, ...]}
-      | {"restore": ID, "domain": DOMAIN, "requests": [REQUEST, ...]}
-      | {"swapRef": NAME, "domain": DOMAIN, "expected": RECORD | null, "new": RECORD,
-         "requests": [REQUEST, ...]}
-      | {"appendLog": NAME, "domain": DOMAIN, "record": RECORD,
-         "commit": {"token": ID, "time": NAT} | null, "requests": [REQUEST, ...]}
-REQUEST: {"create": KEY, "value": HEX}
-       | {"swap": KEY, "expected": HEX | null, "value": HEX}
-       | {"delete": KEY}
-```
-
-Every field of `config` has a default: no issuers, empty `info`, writable,
-`maxPack` and `room` 1048576, and the collector's standard `delay` and
-`skew`. `objects` gives the identifiers each object names. `descends` lists
-the pairs for which the new commit has the old one as an ancestor. `stamps`
-gives the token identifier and time recorded in a commit, for the ref log;
-a commit not listed has an empty token identifier and time 0. A pack of the
-store is given by its identifier and the bytes of its index. A tombstone is
-given by its value and its key's modification time. `seen` is the gateway's
-replay state and `home` the home gateway's address for the edge.
-
-A pack upload is verified with `Terrane.Ident.id` and the identity function
-for zstd, as in the `pack` command. `requests` are the object-store requests
-of an effect, in order; `KEY` is the key's text (`Format.Keys.render`).
-
-Signatures are symbolic, as in the `authorize` command: `{"key": K}` is a
-signature by `K` over exactly the bytes `Format.Token.Message.bytes` gives
-for that position, so the possession signature covers the method, the URL,
-the body, the timestamp, and the nonce of this very request. A presigned URL
-is `https://bucket.invalid/<key>?expires=<time>`.
-
-`bytes` is the response body as sent, or `null` when it is a stored pack.
-The `edge` command takes the same input and gives the edge reader's
-response; it has no effects and keeps no replay state, and ignores `seen`.
--/
+/-! ## `gateway` and `edge`: unified 12-route gateway and 6-route edge reader -/
 
 namespace Gateway
 
 open Terrane.Wire
 open Terrane.Wire.Gateway
+open Terrane.Provenance
 
 def digests (j : Json) (key : String) : Except String (List Digest) := do
   (fieldOr (List String) j key []).mapM parseDigest
 
-def parseName (source : String) : Except String Refs.Name :=
-  match Refs.Name.parse (bytes source) with
-  | some name => pure name
-  | none => throw s!"not a ref name: {source}"
-
-def parseRows (j : Json) (key : String) : Except String (List (Refs.Name × Refs.Record)) :=
-  (fieldOr (List Json) j key []).mapM fun row => do
-    pure (← parseName (← row.getObjValAs? String "name"), ← parseRecord (← row.getObjVal? "record"))
-
-/-- Default 16-byte nonce for legacy test JSON fixtures that omit `"nonce"` /
-`"packNonce"`. Production `Gateway.Shelf` stores an explicit `(packId, nonce)`
-key for every pack and tombstone with no fallback. -/
+/-- Default 16-byte nonce for JSON fixtures that omit `"nonce"` / `"packNonce"`. -/
 private def fixtureNonce : Bytes := List.replicate Format.Keys.nonceBytes 0
 
-def parseShelf (j : Json) : Except String Shelf := do
+/-- Default 16-byte catalog ID for wire fixtures that omit `"catalogId"`. -/
+private def defaultCatalogId : Bytes := List.replicate Wal.catalogIdBytes 0x42
+
+/-- Default selector accepting any non-recalled variant under `.monotonic`. -/
+private def defaultSelector : Selector :=
+  ⟨[{ name := bytes "default", requiredLabels := [], priority := 0 }], [], .monotonic, 0⟩
+
+def parseVariant (j : Json) : Except String Variant := do
+  let ns := bytes (fieldOr String j "ns" "nix")
+  let key := bytes (← j.getObjValAs? String "key")
+  let contentId ← parseDigest (← j.getObjValAs? String "contentId")
+  let variantId ← match optional String j "variantId" with
+    | some v => parseDigest v
+    | none => pure contentId
+  let metadata := bytes (fieldOr String j "metadata" "")
+  let attestedAt := fieldOr Nat j "attestedAt" 0
+  return {
+    ns, key, variantId, contentId
+    unsignedPayloadHash := variantId
+    metadata, attestedAt
+    writerTokenId := ⟨List.replicate 32 0⟩
+    rawSignature := []
+    labels := []
+  }
+
+def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
   let packs ← (fieldOr (List Json) j "packs" []).mapM fun row => do
     match Format.Pack.decodeIndex (← unhex (← row.getObjValAs? String "index")) with
     | some index =>
@@ -550,15 +414,72 @@ def parseShelf (j : Json) : Except String Shelf := do
         | some p => pure p.1.2
         | none => pure fixtureNonce
     pure ((id, nonce), value, ← row.getObjValAs? Nat "modified")
-  return {
-    packs
-    tombstones
-    refs := ← parseRows j "refs"
-    logs := ← parseRows j "logs"
-  }
+  let catalog ← match j.getObjVal? "catalog" with
+    | .error _ | .ok .null => pure DomainCatalog.empty
+    | .ok cj => do
+      let catId ← match optional String cj "catalogId" with
+        | some h => unhex h
+        | none => pure defaultCatalogId
+      let hotcache ← (fieldOr (List Json) cj "hotcache" []).mapM fun row => do
+        let v ← parseVariant row
+        pure ((v.ns, v.key), v)
+      let manifestSeq? := optional Nat cj "manifestSeq"
+      let epoch := fieldOr Nat cj "compactorEpoch" 1
+      let snapKey := symbolicKey (fieldOr String cj "snapshotKey" "snap-authority")
+      let tsKey := symbolicKey (fieldOr String cj "tsKey" "ts-authority")
+      let recalls : RecallSet := ⟨[]⟩
+      let l1 : Multimap.Multimap := []
+      let (manifest?, snap?, ts?) :=
+        match manifestSeq? with
+        | none => (none, none, none)
+        | some seq =>
+          let prevSeq := if seq ≤ 1 then 0 else seq - 1
+          let prevHash : Digest :=
+            if seq ≤ 1 then Wal.genesisHash
+            else ⟨Blake3.hash256 (bytes "prev-manifest-" ++ decimal prevSeq)⟩
+          let m : Multimap.Manifest := {
+            catalogId := catId
+            domain := domain
+            seq := seq
+            prevSeq := prevSeq
+            prevManifestHash := prevHash
+            treeRoot := Multimap.multimapRoot l1
+            packDirRoot := Wal.genesisHash
+            watermarks := []
+            recallRoot := recalls.root
+            compactorEpoch := epoch
+            createdAt := 0
+          }
+          let baseSnap := Snapshot.ofManifest m recalls snapKey []
+          let snap := { baseSnap with signature := sign snapKey (Snapshot.preimage baseSnap) }
+          let ts? := (optional Nat cj "timestampAt").map fun t =>
+            let baseTs : Timestamp := {
+              catalogId := catId
+              domain := domain
+              snapshotSeq := snap.manifestSeq
+              snapshotHash := snap.digest
+              issuedAt := t
+              expiresAt := t + 300
+              signer := tsKey
+              signature := []
+            }
+            { baseTs with signature := sign tsKey (Timestamp.preimage baseTs) }
+          (some m, some snap, ts?)
+      pure {
+        DomainCatalog.empty with
+        manifest := manifest?
+        snapshot := snap?
+        timestamp := ts?
+        l1 := l1
+        hotcache := hotcache
+        recalls := recalls
+      }
+  return { packs, tombstones, catalog }
 
 def parseShelves (rows : List Json) : Except String (Domains.Domain → Shelf) := do
-  let shelves ← rows.mapM fun row => do pure (← domainField row "domain", ← parseShelf row)
+  let shelves ← rows.mapM fun row => do
+    let d ← domainField row "domain"
+    pure (d, ← parseShelf d row)
   return fun domain => (shelves.lookup domain).getD Shelf.empty
 
 /-- The symbolic URL signer. -/
@@ -570,36 +491,37 @@ def parseConfig (j : Json) : Except String Config := do
   let config := (j.getObjVal? "config").toOption.getD (Json.mkObj [])
   let objects ← (fieldOr (List Json) j "objects" []).mapM fun row => do
     pure (← parseDigest (← row.getObjValAs? String "id"), ← digests row "children")
-  let ancestry ← (fieldOr (List Json) j "descends" []).mapM fun row => do
-    pure (← parseDigest (← row.getObjValAs? String "new"),
-      ← parseDigest (← row.getObjValAs? String "old"))
-  let stamps ← (fieldOr (List Json) j "stamps" []).mapM fun row => do
-    pure (← parseDigest (← row.getObjValAs? String "commit"),
-      (← parseDigest (← row.getObjValAs? String "token"), ← row.getObjValAs? Nat "time"))
-  let invalidCommits ← digests j "invalidCommits"
   let packNonce ← match optional String config "packNonce" with
     | some value => unhex value
     | none => pure fixtureNonce
-  let standard := Collect.Catalog.CatalogTiming.standard
+  let catalogId ← match optional String config "catalogId" with
+    | some value => unhex value
+    | none => pure defaultCatalogId
+  let snapKeys := (fieldOr (List String) config "snapshotKeys" ["snap-authority"]).map symbolicKey
+  let tsKeys := (fieldOr (List String) config "tsKeys" ["ts-authority"]).map symbolicKey
   return {
+    catalogId := catalogId
+    hash := Ident.id
     verify := verify
+    sigScheme := symbolicSigScheme
     issuers := (fieldOr (List String) config "issuers" []).map symbolicKey
+    snapshotKeys := snapKeys
+    tsKeys := tsKeys
     children := fun id => (objects.lookup id).getD []
-    -- A chain of references in an acyclic graph passes through each listed
-    -- object at most once and ends at one more.
     fuel := objects.length + 1
     sign := signUrl
     info := bytes (fieldOr String config "info" "")
+    budget := Wal.Budget.standard
+    policies := []
+    localLabels := fun _ => []
+    closureOf := fun _ => none
+    defaultSelector := defaultSelector
+    minFreshness := optional Nat config "minFreshness"
     decompress := some
     writable := fieldOr Bool config "writable" true
     maxPack := fieldOr Nat config "maxPack" 1048576
     room := fieldOr Nat config "room" 1048576
-    timing := { standard with
-      grace := fieldOr Nat config "grace" (fieldOr Nat config "delay" standard.grace) }
-    descends := fun old new => ancestry.contains (new, old)
-    stamp := fun commit => (stamps.lookup commit).getD (⟨[]⟩, 0)
     packNonce := packNonce
-    commitValid := fun commit => !invalidCommits.contains commit
   }
 
 def parseBody (j : Json) : Except String Bytes := do
@@ -610,8 +532,6 @@ def parseBody (j : Json) : Except String Bytes := do
       pure (Range.mk (← parseDigest (← row.getObjValAs? String "pack"))
         (← row.getObjValAs? Nat "offset") (← row.getObjValAs? Nat "length"))
     return Cbor.encode (rangesValue ranges)
-  if let .ok record := j.getObjVal? "record" then
-    return Format.RefRecord.encode (← parseRecord record)
   if let .ok source := j.getObjValAs? String "hex" then
     return ← unhex source
   return bytes (← j.getObjValAs? String "text")
@@ -647,9 +567,6 @@ def parseRequest (j : Json) : Except String Request := do
         nonce := bytes (← source.getObjValAs? String "nonce")
         signature := []
       }
-      -- The bytes the model says the possession signature covers for this
-      -- request: the token's last signature, what the route requires, and
-      -- the request's own envelope.
       let needed := ((parse method path query).bind (·.required)).getD ⟨.public, none, .read⟩
       let previous := (token.map (·.lastSignature)).getD []
       let message := Format.Token.Message.request previous needed (unsigned.envelope stamped)
@@ -660,6 +577,14 @@ def parseRequest (j : Json) : Except String Request := do
 def rangeJson (range : Option (Nat × Nat)) : Json :=
   orNull (fun pair => toJson [pair.1, pair.2]) range
 
+def catalogRowJson (row : CatalogRow) : Json :=
+  Json.mkObj [
+    ("key", text row.key),
+    ("contentId", digestJson row.contentId),
+    ("variantId", digestJson row.variantId),
+    ("metadata", text row.metadata)
+  ]
+
 def bodyJson : Body → Json
   | .none => Json.null
   | .info content => Json.mkObj [("info", text content)]
@@ -667,18 +592,25 @@ def bodyJson : Body → Json
   | .pack domain id range =>
     Json.mkObj [("pack", digestJson id), ("domain", domainJson domain), ("range", rangeJson range)]
   | .index stored => Json.mkObj [("index", hex (Format.Pack.encodeIndex stored))]
-  | .record record =>
-    Json.mkObj [("record", recordJson record), ("etag", text (etag record.seq))]
-  | .listing rows =>
-    Json.mkObj [("refs", Json.arr (rows.map fun (name, commit) =>
-      Json.mkObj [("name", refText name), ("commit", digestJson commit)]).toArray)]
-  | .log records => Json.mkObj [("log", Json.arr (records.map recordJson).toArray)]
   | .links links =>
     Json.mkObj [("links", Json.arr (links.map (orNull fun link =>
       Json.mkObj [("url", text link.url), ("expires", toJson link.expires)])).toArray)]
+  | .catalogRow row => Json.mkObj [("row", catalogRowJson row)]
+  | .catalogScan rows nextAfter =>
+    Json.mkObj [
+      ("rows", Json.arr (rows.map catalogRowJson).toArray),
+      ("nextAfter", orNull (Json.str ∘ text) nextAfter)
+    ]
+  | .manifest summary =>
+    Json.mkObj [
+      ("epoch", toJson summary.epoch),
+      ("seq", toJson summary.seq),
+      ("hotcacheDigest", digestJson summary.hotcacheDigest),
+      ("snapshotSeq", toJson summary.snapshotSeq),
+      ("timestampNow", orNull toJson summary.timestampNow)
+    ]
 
 def detailJson : Outcome → Json
-  | .conflict current => Json.mkObj [("current", orNull recordJson current)]
   | .unavailable seconds => Json.mkObj [("seconds", toJson seconds)]
   | .redirect location => Json.mkObj [("location", text location)]
   | .notServed home => Json.mkObj [("home", text home)]
@@ -689,22 +621,18 @@ def keyJson (key : Format.Keys.Key) : Json :=
 
 def operationJson : Operation → Json
   | .create key value => Json.mkObj [("create", keyJson key), ("value", hex value)]
-  | .swap key expected value =>
-    Json.mkObj [("swap", keyJson key), ("expected", orNull (Json.str ∘ hex) expected),
-      ("value", hex value)]
-  | .delete key => Json.mkObj [("delete", keyJson key)]
+  | .createWal key value => Json.mkObj [("createWal", text key.render), ("value", hex value)]
+  | .appendEndorsement domain value =>
+    Json.mkObj [("appendEndorsement", domainJson domain), ("value", hex value)]
+  | .appendRecall domain value =>
+    Json.mkObj [("appendRecall", domainJson domain), ("value", hex value)]
 
 def effectFields : Effect → List (String × Json)
   | .putPack domain pack _ _ _ => [("putPack", digestJson pack), ("domain", domainJson domain)]
-  | .restore domain pack _ => [("restore", digestJson pack), ("domain", domainJson domain)]
-  | .swapRef domain name expected new =>
-    [("swapRef", Route.nameText name), ("domain", domainJson domain),
-      ("expected", orNull recordJson expected), ("new", recordJson new)]
-  | .appendLog domain name entry =>
-    [("appendLog", Route.nameText name), ("domain", domainJson domain),
-      ("record", recordJson entry.record),
-      ("commit", orNull (fun (stamp : Digest × Nat) =>
-        Json.mkObj [("token", digestJson stamp.1), ("time", toJson stamp.2)]) entry.commit)]
+  | .putWal domain writer seq _ _ =>
+    [("putWal", text writer), ("domain", domainJson domain), ("seq", toJson seq)]
+  | .putEndorsement domain _ => [("putEndorsement", domainJson domain)]
+  | .putRecall domain _ => [("putRecall", domainJson domain)]
 
 def effectJson (effect : Effect) : Json :=
   Json.mkObj (effectFields effect ++

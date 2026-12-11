@@ -1,0 +1,14 @@
+{
+  "status": 200,
+  "outcome": "ok",
+  "detail": null,
+  "bytes": "84476162632d706b67582011111111111111111111111111111111111111111111111111111111111111115820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1486e61722d6d657461",
+  "body": {
+    "row": {
+      "variantId": "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "metadata": "nar-meta",
+      "key": "abc-pkg",
+      "contentId": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+    }
+  }
+}

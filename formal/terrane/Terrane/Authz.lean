@@ -4,9 +4,9 @@ import Terrane.Authz.Pattern
 /-!
 # Authorization
 
-The gateway decides every request from a token the caller presents and four
-facts of its own: the configured issuer keys, the clock, the epoch of each
-ref, and the request. It keeps no session and looks nothing else up.
+The gateway decides every request from a token the caller presents and three
+facts of its own: the configured issuer keys, the clock, and the request. It
+keeps no session and looks nothing else up.
 
 A token is a chain of signed blocks. The first, the authority block, is
 signed by an issuer key and states a subject, grants, an expiry, and the
@@ -25,8 +25,8 @@ and subject.
 
 A grant is a domain, a ref-name pattern, and verbs. The verbs are `read`,
 `fork`, `commit`, `tag`, and `admin`. `commit`, `fork`, and `tag` each imply
-`read`: a ref write succeeds or fails according to what the domain holds, so
-whoever may write a ref already learns what a reader learns. `admin` implies
+`read`: a write succeeds or fails according to what the domain holds, so
+whoever may write already learns what a reader learns. `admin` implies
 every verb. A fork is two requests: `fork` on the source ref and `commit` on the
 new ref. A request with no ref asks for the domain's objects: reading packs
 and indexes with `read`, uploading packs with `commit`. Objects are not
@@ -35,10 +35,9 @@ that domain by identifier; content is separated by domain, never by ref.
 
 Patterns are defined in `Terrane.Authz.Pattern`: literal components, `*` for
 exactly one component, and a final `**` for any number more. A caveat is
-`before time`, `ref pattern`, or `epoch name n`. The epoch caveat holds only
-while the named ref, in the request's domain, has epoch `n`; an
-administrator who raises a ref's epoch cuts off every token fenced on the
-old value at once.
+`before time`, `ref pattern`, or `provenance requiredLabels`. Revocation of
+compromised tokens is performed exclusively via `RecallTarget.tokenId` in
+`Terrane.Provenance.Recall` rather than mutable per-ref epochs.
 
 The decision is `authorize`. It allows a request exactly when the chain
 verifies, the possession signature verifies, the clock is before the expiry,
@@ -87,8 +86,8 @@ Theorems:
   anywhere authorizes nothing.
 * `possession_required`: without the last holder's signature a request is
   refused, whatever the token.
-* `refused_by_block`, `expired_refused`, `epoch_bump_refuses`: one failing
-  block, a passed expiry, or a raised epoch refuses the request.
+* `refused_by_block`, `expired_refused`: one failing block or a passed expiry
+  refuses the request.
 * `authorize_issued`: under unforgeability, an allowed request rests on an
   authority block an issuer really signed.
 * `job_cannot_advance_baseline`, `job_reads_baseline`,
@@ -121,7 +120,7 @@ inductive Verb where
   | commit
   /-- Create the ref once, as a tag. -/
   | tag
-  /-- Everything, including raising the ref's epoch. -/
+  /-- Everything, including administrative provenance recalls and promotions. -/
   | admin
   deriving DecidableEq, Repr
 
@@ -213,8 +212,6 @@ inductive Caveat where
   | before (time : Nat)
   /-- The request's ref, when it has one, is covered by the pattern. -/
   | ref (pattern : Pattern)
-  /-- The ref `name`, in the request's domain, has exactly the epoch `value`. -/
-  | epoch (name : Path) (value : Nat)
   /-- Read-selector provenance restriction: narrows permitted provenance read
   selectors by requiring every `(key, value)` label listed here. -/
   | provenance (requiredLabels : List (Bytes × Bytes))
@@ -260,13 +257,12 @@ def Grant.covers (grant : Grant) (request : Request) : Bool :=
   decide (grant.domain = request.domain) && permits grant.verbs request.verb &&
     refCovered grant.pattern request.ref
 
-/-- Whether a caveat holds for a request, given the clock and the epoch of
-every ref. Provenance caveats narrow read selectors in `Terrane.Provenance`
-and do not depend on the storage request verb. -/
-def Caveat.holds (now : Nat) (epochs : Domain → Path → Nat) (request : Request) : Caveat → Bool
+/-- Whether a caveat holds for a request, given the clock. Provenance caveats
+narrow read selectors in `Terrane.Provenance` and do not depend on the storage
+request verb. -/
+def Caveat.holds (now : Nat) (request : Request) : Caveat → Bool
   | .before time => decide (now < time)
   | .ref pattern => refCovered pattern request.ref
-  | .epoch name value => decide (epochs request.domain name = value)
   | .provenance _ => true
 
 /-- A grant whose verbs are only `fork` and `read` covers no `commit`
@@ -374,11 +370,10 @@ structure Scope where
 def Scope.meet (a b : Scope) : Scope :=
   ⟨a.layers ++ b.layers, a.caveats ++ b.caveats⟩
 
-/-- Whether a scope allows a request at a given time and ref epochs. -/
-def Scope.permits (now : Nat) (epochs : Domain → Path → Nat) (scope : Scope)
-    (request : Request) : Bool :=
+/-- Whether a scope allows a request at a given time. -/
+def Scope.permits (now : Nat) (scope : Scope) (request : Request) : Bool :=
   (scope.layers.all fun grants => grants.any fun grant => grant.covers request) &&
-    scope.caveats.all fun caveat => caveat.holds now epochs request
+    scope.caveats.all fun caveat => caveat.holds now request
 
 /-- The scope of the authority block. Its expiry is a `before` caveat. -/
 def RootBlock.scope (block : RootBlock) : Scope :=
@@ -392,12 +387,12 @@ def Block.scope (block : Block) : Scope :=
 def Token.scope (token : Token) : Scope :=
   token.links.foldl (fun scope link => scope.meet link.block.scope) token.root.scope
 
-variable {now : Nat} {epochs : Domain → Path → Nat}
+variable {now : Nat}
 
 /-- A meet allows exactly the requests both sides allow. -/
 theorem Scope.permits_meet (a b : Scope) (request : Request) :
-    (a.meet b).permits now epochs request =
-      (a.permits now epochs request && b.permits now epochs request) := by
+    (a.meet b).permits now request =
+      (a.permits now request && b.permits now request) := by
   simp only [Scope.permits, Scope.meet, List.all_append]
   generalize (a.layers.all _) = p
   generalize (b.layers.all _) = q
@@ -410,8 +405,8 @@ requested verb implies. In particular what may be committed or forked may be
 read. -/
 theorem Scope.permits_weaker {scope : Scope} {domain : Domain} {ref : Option Path}
     {wanted weaker : Verb} (implied : wanted.implies weaker = true)
-    (allowed : scope.permits now epochs ⟨domain, ref, wanted⟩ = true) :
-    scope.permits now epochs ⟨domain, ref, weaker⟩ = true := by
+    (allowed : scope.permits now ⟨domain, ref, wanted⟩ = true) :
+    scope.permits now ⟨domain, ref, weaker⟩ = true := by
   simp only [Scope.permits, Bool.and_eq_true, List.all_eq_true, List.any_eq_true, Grant.covers,
     decide_eq_true_eq] at allowed ⊢
   refine ⟨fun grants layer => ?_, fun caveat listed => ?_⟩
@@ -422,22 +417,22 @@ theorem Scope.permits_weaker {scope : Scope} {domain : Domain} {ref : Option Pat
 
 /-- What the authority block allows: a covering grant, before the expiry. -/
 theorem RootBlock.scope_permits (block : RootBlock) (request : Request) :
-    block.scope.permits now epochs request =
+    block.scope.permits now request =
       ((block.grants.any fun grant => grant.covers request) && decide (now < block.expiry)) := by
   simp [RootBlock.scope, Scope.permits, Caveat.holds]
 
 /-- What an attenuation block allows: a covering grant and every caveat. -/
 theorem Block.scope_permits (block : Block) (request : Request) :
-    block.scope.permits now epochs request =
+    block.scope.permits now request =
       ((block.grants.any fun grant => grant.covers request) &&
-        block.caveats.all fun caveat => caveat.holds now epochs request) := by
+        block.caveats.all fun caveat => caveat.holds now request) := by
   simp [Block.scope, Scope.permits]
 
 /-- A token's scope allows a request exactly when every block's scope does. -/
 theorem Token.scope_permits (token : Token) (request : Request) :
-    token.scope.permits now epochs request =
-      (token.root.scope.permits now epochs request &&
-        token.links.all fun link => link.block.scope.permits now epochs request) := by
+    token.scope.permits now request =
+      (token.root.scope.permits now request &&
+        token.links.all fun link => link.block.scope.permits now request) := by
   unfold Token.scope
   generalize token.root.scope = init
   induction token.links generalizing init with
@@ -586,16 +581,15 @@ theorem chainOk_append (holder : Key) (previous : Signature) (links : List Link)
 /-- Whether the gateway allows a request. `possession` is the signature the
 caller made over the request. The answer is a function of these arguments
 alone. -/
-def authorize (scheme : Scheme) (issuers : List Key) (now : Nat) (epochs : Domain → Path → Nat)
+def authorize (scheme : Scheme) (issuers : List Key) (now : Nat)
     (token : Token) (request : Request) (possession : Signature) : Bool :=
   token.verified scheme issuers &&
     scheme.verify token.holder (scheme.encode (.request token.lastSignature request)) possession &&
-    token.scope.permits now epochs request
+    token.scope.permits now request
 
 /-- Everything that must be true of an allowed request. -/
 structure Justified (scheme : Scheme) (issuers : List Key) (now : Nat)
-    (epochs : Domain → Path → Nat) (token : Token) (request : Request)
-    (possession : Signature) : Prop where
+    (token : Token) (request : Request) (possession : Signature) : Prop where
   /-- A configured issuer key signed the authority block. -/
   issued : ∃ key, key ∈ issuers ∧
     scheme.verify key (scheme.encode (.root token.root)) token.signature = true
@@ -616,13 +610,13 @@ structure Justified (scheme : Scheme) (issuers : List Key) (now : Nat)
   its caveats hold. -/
   narrowed : ∀ link, link ∈ token.links →
     (∃ grant, grant ∈ link.block.grants ∧ grant.covers request = true) ∧
-      ∀ caveat, caveat ∈ link.block.caveats → caveat.holds now epochs request = true
+      ∀ caveat, caveat ∈ link.block.caveats → caveat.holds now request = true
 
 /-- The decision, spelled out: a request is allowed exactly when it is
 `Justified`. -/
 theorem authorize_iff (token : Token) (request : Request) (possession : Signature) :
-    authorize scheme issuers now epochs token request possession = true ↔
-      Justified scheme issuers now epochs token request possession := by
+    authorize scheme issuers now token request possession = true ↔
+      Justified scheme issuers now token request possession := by
   simp only [authorize, Token.verified, Token.scope_permits, RootBlock.scope_permits,
     Block.scope_permits, Bool.and_eq_true, chainOk_iff, List.any_eq_true, List.all_eq_true,
     decide_eq_true_eq]
@@ -637,11 +631,11 @@ scope, the new block's signature by the present holder, the possession
 signature by the new holder, and the new block's scope. -/
 theorem authorize_append (token : Token) (block : Block) (signature : Signature)
     (request : Request) (possession : Signature) :
-    authorize scheme issuers now epochs (token.append block signature) request possession =
+    authorize scheme issuers now (token.append block signature) request possession =
       (token.verified scheme issuers &&
         scheme.verify token.holder (scheme.encode (.block token.lastSignature block)) signature &&
         scheme.verify block.holder (scheme.encode (.request signature request)) possession &&
-        (token.scope.permits now epochs request && block.scope.permits now epochs request)) := by
+        (token.scope.permits now request && block.scope.permits now request)) := by
   simp only [authorize, Token.scope_append, Scope.permits_meet]
   simp [Token.verified, Token.holder, Token.lastSignature, Token.append, chainOk_append,
     chainEnd_append, Bool.and_assoc]
@@ -651,12 +645,12 @@ token itself verifies and allows; its holder, signing the same request, is
 allowed too. No block widens a token. -/
 theorem attenuation_monotone {token : Token} {block : Block} {signature : Signature}
     {request : Request} {possession : Signature}
-    (allowed : authorize scheme issuers now epochs (token.append block signature) request
+    (allowed : authorize scheme issuers now (token.append block signature) request
       possession = true) :
-    token.verified scheme issuers = true ∧ token.scope.permits now epochs request = true ∧
+    token.verified scheme issuers = true ∧ token.scope.permits now request = true ∧
       ∀ own, scheme.verify token.holder (scheme.encode (.request token.lastSignature request))
           own = true →
-        authorize scheme issuers now epochs token request own = true := by
+        authorize scheme issuers now token request own = true := by
   simp only [authorize_append, Bool.and_eq_true] at allowed
   obtain ⟨⟨⟨verified, -⟩, -⟩, permitted, -⟩ := allowed
   exact ⟨verified, permitted, fun own signed => by simp [authorize, verified, permitted, signed]⟩
@@ -664,7 +658,7 @@ theorem attenuation_monotone {token : Token} {block : Block} {signature : Signat
 /-- A token whose chain does not verify authorizes nothing. -/
 theorem unverified_refused {token : Token} (broken : token.verified scheme issuers = false)
     (request : Request) (possession : Signature) :
-    authorize scheme issuers now epochs token request possession = false := by
+    authorize scheme issuers now token request possession = false := by
   simp [authorize, broken]
 
 /-- One bad signature anywhere in the chain refuses every request. -/
@@ -674,7 +668,7 @@ theorem broken_link_refused {token : Token} {pre post : List Link} {link : Link}
       (scheme.encode (.block (chainEnd token.root.holder token.signature pre).2 link.block))
       link.signature = false)
     (request : Request) (possession : Signature) :
-    authorize scheme issuers now epochs token request possession = false := by
+    authorize scheme issuers now token request possession = false := by
   apply Bool.eq_false_iff.mpr
   intro allowed
   have signed := ((authorize_iff token request possession).mp allowed).chained pre link post split
@@ -685,7 +679,7 @@ whatever the token says. -/
 theorem possession_required {token : Token} {request : Request} {possession : Signature}
     (unsigned : scheme.verify token.holder
       (scheme.encode (.request token.lastSignature request)) possession = false) :
-    authorize scheme issuers now epochs token request possession = false := by
+    authorize scheme issuers now token request possession = false := by
   simp [authorize, unsigned]
 
 /-- A request that no grant of some block covers is refused, whatever the
@@ -694,7 +688,7 @@ theorem refused_by_block {token : Token} {link : Link} (member : link ∈ token.
     {request : Request}
     (uncovered : ∀ grant, grant ∈ link.block.grants → grant.covers request = false)
     (possession : Signature) :
-    authorize scheme issuers now epochs token request possession = false := by
+    authorize scheme issuers now token request possession = false := by
   apply Bool.eq_false_iff.mpr
   intro allowed
   obtain ⟨⟨grant, isGrant, covered⟩, -⟩ :=
@@ -704,24 +698,11 @@ theorem refused_by_block {token : Token} {link : Link} (member : link ∈ token.
 /-- A token past its expiry authorizes nothing. -/
 theorem expired_refused {token : Token} (late : token.root.expiry ≤ now) (request : Request)
     (possession : Signature) :
-    authorize scheme issuers now epochs token request possession = false := by
+    authorize scheme issuers now token request possession = false := by
   apply Bool.eq_false_iff.mpr
   intro allowed
   have := ((authorize_iff token request possession).mp allowed).live
   omega
-
-/-- Raising a ref's epoch cuts off its fenced tokens. A token with an
-`epoch name n` caveat is refused every request in a domain where the ref's
-epoch is no longer `n`. Epochs never go down, so the refusal is permanent. -/
-theorem epoch_bump_refuses {token : Token} {link : Link} (member : link ∈ token.links)
-    {name : Path} {value : Nat} (fenced : Caveat.epoch name value ∈ link.block.caveats)
-    {request : Request} (bumped : epochs request.domain name ≠ value) (possession : Signature) :
-    authorize scheme issuers now epochs token request possession = false := by
-  apply Bool.eq_false_iff.mpr
-  intro allowed
-  have held :=
-    (((authorize_iff token request possession).mp allowed).narrowed link member).2 _ fenced
-  simp [Caveat.holds, bumped] at held
 
 /-- Under unforgeability an allowed request rests on an authority block an
 issuer really signed. `issued` is the set of authority blocks the issuers
@@ -737,7 +718,7 @@ theorem authorize_issued {issued : RootBlock → Prop} {formed : Preimage → Pr
         ∃ block, issued block ∧ formed (.root block) ∧ message = scheme.encode (.root block))
     {token : Token} (wellFormed : formed (.root token.root)) {request : Request}
     {possession : Signature}
-    (allowed : authorize scheme issuers now epochs token request possession = true) :
+    (allowed : authorize scheme issuers now token request possession = true) :
     issued token.root := by
   obtain ⟨key, isIssuer, signed⟩ := ((authorize_iff token request possession).mp allowed).issued
   obtain ⟨block, wasIssued, blockFormed, same⟩ := unforgeable key isIssuer _ _ signed
@@ -783,7 +764,7 @@ in a readable domain. -/
 theorem authorized_readable {token : Token} {domain : Domain} {ref : Option Path} {verb : Verb}
     {possession : Signature}
     (nonWal : isWalRef ref = false)
-    (allowed : authorize scheme issuers now epochs token ⟨domain, ref, verb⟩ possession = true) :
+    (allowed : authorize scheme issuers now token ⟨domain, ref, verb⟩ possession = true) :
     domain ∈ token.readable := by
   simp only [authorize, Bool.and_eq_true] at allowed
   have weaker := Scope.permits_weaker verb.implies_read allowed.2
@@ -797,7 +778,7 @@ theorem authorized_readable {token : Token} {domain : Domain} {ref : Option Path
 /-- In a domain the token cannot read, every non-WAL request is refused. -/
 theorem unreadable_refused {token : Token} {domain : Domain} (hidden : domain ∉ token.readable)
     (ref : Option Path) (nonWal : isWalRef ref = false) (verb : Verb) (possession : Signature) :
-    authorize scheme issuers now epochs token ⟨domain, ref, verb⟩ possession = false := by
+    authorize scheme issuers now token ⟨domain, ref, verb⟩ possession = false := by
   apply Bool.eq_false_iff.mpr
   exact fun allowed => hidden (authorized_readable nonWal allowed)
 
@@ -815,7 +796,7 @@ def jobBlock (domain : Domain) (baseline branch : Path) (deadline : Nat) (holder
 /-- What the job block's scope allows on a ref. -/
 theorem jobBlock_permits (domain : Domain) (baseline branch : Path) (deadline : Nat) (holder : Key)
     (name : Path) (verb : Verb) :
-    (jobBlock domain baseline branch deadline holder).scope.permits now epochs
+    (jobBlock domain baseline branch deadline holder).scope.permits now
         ⟨domain, some name, verb⟩ =
       ((Verb.fork.implies verb && decide (name = baseline) ||
         Verb.commit.implies verb && decide (name = branch)) && decide (now < deadline)) := by
@@ -828,7 +809,7 @@ token the job block was appended to. -/
 theorem job_cannot_advance_baseline (token : Token) {domain : Domain} {baseline branch : Path}
     (distinct : baseline ≠ branch) (deadline : Nat) (holder : Key) (signature : Signature)
     {verb : Verb} (beyond : Verb.fork.implies verb = false) (possession : Signature) :
-    authorize scheme issuers now epochs
+    authorize scheme issuers now
       (token.append (jobBlock domain baseline branch deadline holder) signature)
       ⟨domain, some baseline, verb⟩ possession = false := by
   simp [authorize_append, jobBlock_permits, beyond, distinct]
@@ -839,14 +820,14 @@ the request is signed by the job's key, and the deadline has not passed. -/
 theorem job_reads_baseline {token : Token} {domain : Domain} {baseline : Path} (branch : Path)
     {deadline : Nat} {holder : Key} {signature possession : Signature}
     (verified : token.verified scheme issuers = true)
-    (permitted : token.scope.permits now epochs ⟨domain, some baseline, .read⟩ = true)
+    (permitted : token.scope.permits now ⟨domain, some baseline, .read⟩ = true)
     (cut : scheme.verify token.holder (scheme.encode
       (.block token.lastSignature (jobBlock domain baseline branch deadline holder)))
       signature = true)
     (signed : scheme.verify holder
       (scheme.encode (.request signature ⟨domain, some baseline, .read⟩)) possession = true)
     (early : now < deadline) :
-    authorize scheme issuers now epochs
+    authorize scheme issuers now
       (token.append (jobBlock domain baseline branch deadline holder) signature)
       ⟨domain, some baseline, .read⟩ possession = true := by
   rw [authorize_append, jobBlock_permits, verified, permitted, cut]
@@ -856,14 +837,14 @@ theorem job_reads_baseline {token : Token} {domain : Domain} {baseline : Path} (
 theorem job_commits_branch {token : Token} {domain : Domain} (baseline : Path) {branch : Path}
     {deadline : Nat} {holder : Key} {signature possession : Signature}
     (verified : token.verified scheme issuers = true)
-    (permitted : token.scope.permits now epochs ⟨domain, some branch, .commit⟩ = true)
+    (permitted : token.scope.permits now ⟨domain, some branch, .commit⟩ = true)
     (cut : scheme.verify token.holder (scheme.encode
       (.block token.lastSignature (jobBlock domain baseline branch deadline holder)))
       signature = true)
     (signed : scheme.verify holder
       (scheme.encode (.request signature ⟨domain, some branch, .commit⟩)) possession = true)
     (early : now < deadline) :
-    authorize scheme issuers now epochs
+    authorize scheme issuers now
       (token.append (jobBlock domain baseline branch deadline holder) signature)
       ⟨domain, some branch, .commit⟩ possession = true := by
   rw [authorize_append, jobBlock_permits, verified, permitted, cut]
@@ -873,7 +854,7 @@ theorem job_commits_branch {token : Token} {domain : Domain} (baseline : Path) {
 theorem job_expired (token : Token) (domain : Domain) (baseline branch : Path) {deadline : Nat}
     (holder : Key) (signature : Signature) (late : deadline ≤ now) (request : Request)
     (possession : Signature) :
-    authorize scheme issuers now epochs
+    authorize scheme issuers now
       (token.append (jobBlock domain baseline branch deadline holder) signature)
       request possession = false := by
   have late' : ¬ now < deadline := by omega
@@ -886,10 +867,10 @@ variable {Value : Type}
 /-- The gateway's answer to a read of a ref: the ref's value when the read
 is allowed and the ref exists, and otherwise `none`. There is one negative
 answer, not two. -/
-def readRef (scheme : Scheme) (issuers : List Key) (now : Nat) (epochs : Domain → Path → Nat)
+def readRef (scheme : Scheme) (issuers : List Key) (now : Nat)
     (refs : Domain → Path → Option Value) (token : Token) (domain : Domain) (name : Path)
     (possession : Signature) : Option Value :=
-  if authorize scheme issuers now epochs token ⟨domain, some name, .read⟩ possession then
+  if authorize scheme issuers now token ⟨domain, some name, .read⟩ possession then
     refs domain name
   else none
 
@@ -897,11 +878,11 @@ def readRef (scheme : Scheme) (issuers : List Key) (now : Nat) (epochs : Domain 
 which the name does not exist. -/
 theorem refused_as_absent {token : Token} {domain : Domain} {name : Path}
     {possession : Signature}
-    (refused : authorize scheme issuers now epochs token ⟨domain, some name, .read⟩ possession =
+    (refused : authorize scheme issuers now token ⟨domain, some name, .read⟩ possession =
       false)
     (refs : Domain → Path → Option Value) :
-    readRef scheme issuers now epochs refs token domain name possession =
-      readRef scheme issuers now epochs (fun _ _ => none) token domain name possession := by
+    readRef scheme issuers now refs token domain name possession =
+      readRef scheme issuers now (fun _ _ => none) token domain name possession := by
   simp [readRef, refused]
 
 /-- Reads reveal nothing about refs the token may not read: two stores that
@@ -909,11 +890,11 @@ agree on every ref the token may read give the same answer to every read. -/
 theorem readRef_agree {token : Token} {possession : Signature}
     {refs refs' : Domain → Path → Option Value}
     (agree : ∀ domain name,
-      authorize scheme issuers now epochs token ⟨domain, some name, .read⟩ possession = true →
+      authorize scheme issuers now token ⟨domain, some name, .read⟩ possession = true →
         refs domain name = refs' domain name)
     (domain : Domain) (name : Path) :
-    readRef scheme issuers now epochs refs token domain name possession =
-      readRef scheme issuers now epochs refs' token domain name possession := by
+    readRef scheme issuers now refs token domain name possession =
+      readRef scheme issuers now refs' token domain name possession := by
   unfold readRef
   split
   · next allowed => exact agree domain name allowed
@@ -981,29 +962,29 @@ def writerIdClaimKey : Bytes :=
 request (`ref = none`), and a WAL-scoped `.ref` caveat never holds for `ref = none`. -/
 theorem wal_grant_never_covers_main_store {pattern : Pattern}
     (wal : pattern.isWalScoped = true) (domain : Domain) (verbs : List Verb)
-    (verb : Verb) (now : Nat) (epochs : Domain → Path → Nat) :
+    (verb : Verb) (now : Nat) :
     (Grant.mk domain pattern verbs).covers ⟨domain, none, verb⟩ = false ∧
-      Caveat.holds now epochs ⟨domain, none, verb⟩ (.ref pattern) = false := by
+      Caveat.holds now ⟨domain, none, verb⟩ (.ref pattern) = false := by
   simp [Grant.covers, Caveat.holds, refCovered, wal]
 
 /-- A token whose root grants are all WAL-scoped (`wal/...`) never passes
 `authorize` for any main-store object request (`ref = none`, such as
 `PUT /v1/<domain>/packs/<id>` or `GET /v1/<domain>/packs/<id>`). -/
 theorem wal_token_cannot_authorize_main_store {scheme : Scheme} {issuers : List Key}
-    {now : Nat} {epochs : Domain → Path → Nat} {token : Token}
+    {now : Nat} {token : Token}
     (allWal : ∀ g ∈ token.root.grants, g.pattern.isWalScoped = true)
     (domain : Domain) (verb : Verb) (possession : Signature) :
-    authorize scheme issuers now epochs token ⟨domain, none, verb⟩ possession = false := by
+    authorize scheme issuers now token ⟨domain, none, verb⟩ possession = false := by
   have hAny : token.root.grants.any (fun g => g.covers ⟨domain, none, verb⟩) = false := by
     rw [List.any_eq_false]
     intro g hg
     simp [Grant.covers, refCovered, allWal g hg]
-  have hRoot : token.root.scope.permits now epochs ⟨domain, none, verb⟩ = false := by
+  have hRoot : token.root.scope.permits now ⟨domain, none, verb⟩ = false := by
     simp [RootBlock.scope, Scope.permits, hAny]
-  have hTok : token.scope.permits now epochs ⟨domain, none, verb⟩ = false := by
+  have hTok : token.scope.permits now ⟨domain, none, verb⟩ = false := by
     have hAux : ∀ (links : List Link) (acc : Scope),
-        acc.permits now epochs ⟨domain, none, verb⟩ = false →
-        (links.foldl (fun s l => s.meet l.block.scope) acc).permits now epochs
+        acc.permits now ⟨domain, none, verb⟩ = false →
+        (links.foldl (fun s l => s.meet l.block.scope) acc).permits now
           ⟨domain, none, verb⟩ = false := by
       intro links
       induction links with
@@ -1038,34 +1019,22 @@ structure WriterBinding where
 def validWriterId (writerId : Bytes) : Bool :=
   validUtf8Name writerId && writerId != [0x2A] && writerId != [0x2A, 0x2A]
 
-/-- Whether `token` carries no `Caveat.epoch` attenuation caveats (required for
-offline WAL writer tokens so pull-time epoch bumps never brick historical
-uncompacted WAL segments; retroactive revocation uses `RecallTarget.tokenId`). -/
-def Token.noEpochCaveats (token : Token) : Bool :=
-  token.links.all fun link =>
-    link.block.caveats.all fun c =>
-      match c with
-      | .epoch _ _ => false
-      | _ => true
-
 /-- Whether `token` authorizes a writer to append to `(binding.domain,
 binding.writerId)` at server-observed object creation time `serverCreatedAt`:
 1. `binding.writerId` is a valid non-wildcard UTF-8 protocol name;
-2. `token` carries no `Caveat.epoch` caveats;
-3. the token chain verifies from configured `issuers`;
-4. the final holder key equals `binding.holder`;
-5. `serverCreatedAt < token.root.expiry` and `token.root.expiry = binding.expiry`
+2. the token chain verifies from configured `issuers`;
+3. the final holder key equals `binding.holder`;
+4. `serverCreatedAt < token.root.expiry` and `token.root.expiry = binding.expiry`
    (validated against `serverCreatedAt` rather than reader pull-time `now`, so
    short-lived writer tokens do not brick uncompacted WALs when compaction is paused);
-6. the issuer-signed root block carries `(writerIdClaimKey, binding.writerId)`;
-7. every block grants `commit` on `some (walRefPath binding.writerId)` in
+5. the issuer-signed root block carries `(writerIdClaimKey, binding.writerId)`;
+6. every block grants `commit` on `some (walRefPath binding.writerId)` in
    `binding.domain`, enforcing `Grant.pattern` and `Caveat.ref`! -/
 def Token.authorizesWriter (scheme : Scheme) (issuers : List Key) (serverCreatedAt : Nat)
-    (epochs : Domain → Path → Nat) (token : Token) (binding : WriterBinding) : Bool :=
+    (token : Token) (binding : WriterBinding) : Bool :=
   validWriterId binding.writerId &&
-    token.noEpochCaveats &&
     token.verified scheme issuers &&
-    token.scope.permits serverCreatedAt epochs
+    token.scope.permits serverCreatedAt
       ⟨binding.domain, some (walRefPath binding.writerId), .commit⟩ &&
     decide (token.holder = binding.holder) &&
     decide (token.root.expiry = binding.expiry) &&
@@ -1074,11 +1043,9 @@ def Token.authorizesWriter (scheme : Scheme) (issuers : List Key) (serverCreated
 /-- Full Proof-of-Possession writer binding check including an explicit PoP
 signature over `⟨binding.domain, some (walRefPath binding.writerId), .commit⟩`. -/
 def Token.bindsWriter (scheme : Scheme) (issuers : List Key) (serverCreatedAt : Nat)
-    (epochs : Domain → Path → Nat) (token : Token) (binding : WriterBinding)
-    (possession : Signature) : Bool :=
+    (token : Token) (binding : WriterBinding) (possession : Signature) : Bool :=
   validWriterId binding.writerId &&
-    token.noEpochCaveats &&
-    authorize scheme issuers serverCreatedAt epochs token
+    authorize scheme issuers serverCreatedAt token
       ⟨binding.domain, some (walRefPath binding.writerId), .commit⟩ possession &&
     decide (token.holder = binding.holder) &&
     decide (token.root.expiry = binding.expiry) &&
@@ -1087,64 +1054,61 @@ def Token.bindsWriter (scheme : Scheme) (issuers : List Key) (serverCreatedAt : 
 /-- Unpacks `Token.authorizesWriter` into its individual cryptographic and
 scope guarantees. -/
 theorem authorizesWriter_spec {scheme : Scheme} {issuers : List Key} {serverCreatedAt : Nat}
-    {epochs : Domain → Path → Nat} {token : Token} {binding : WriterBinding}
-    (auth : token.authorizesWriter scheme issuers serverCreatedAt epochs binding = true) :
+    {token : Token} {binding : WriterBinding}
+    (auth : token.authorizesWriter scheme issuers serverCreatedAt binding = true) :
     validWriterId binding.writerId = true ∧
-      token.noEpochCaveats = true ∧
       token.verified scheme issuers = true ∧
-      token.scope.permits serverCreatedAt epochs
+      token.scope.permits serverCreatedAt
         ⟨binding.domain, some (walRefPath binding.writerId), .commit⟩ = true ∧
       token.holder = binding.holder ∧
       token.root.expiry = binding.expiry ∧
       serverCreatedAt < binding.expiry ∧
       (writerIdClaimKey, binding.writerId) ∈ token.root.claims := by
   simp only [Token.authorizesWriter, Bool.and_eq_true, decide_eq_true_eq] at auth
-  obtain ⟨⟨⟨⟨⟨⟨hWid, hNoEp⟩, hVer⟩, hPerm⟩, hHolder⟩, hExp⟩, hClaim⟩ := auth
+  obtain ⟨⟨⟨⟨⟨hWid, hVer⟩, hPerm⟩, hHolder⟩, hExp⟩, hClaim⟩ := auth
   have hLive : serverCreatedAt < token.root.expiry := by
     rw [Token.scope_permits, RootBlock.scope_permits] at hPerm
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hPerm
     exact hPerm.1.2
-  exact ⟨hWid, hNoEp, hVer, hPerm, hHolder, hExp, hExp ▸ hLive, hClaim⟩
+  exact ⟨hWid, hVer, hPerm, hHolder, hExp, hExp ▸ hLive, hClaim⟩
 
 /-- A valid writer binding implies `authorize` on `some (walRefPath writerId)`,
-valid non-wildcard writerId, no `Caveat.epoch`, exact holder match,
-`serverCreatedAt < expiry`, and the issuer-signed root `writer_id` claim. -/
+valid non-wildcard writerId, exact holder match, `serverCreatedAt < expiry`,
+and the issuer-signed root `writer_id` claim. -/
 theorem bindsWriter_spec {scheme : Scheme} {issuers : List Key} {serverCreatedAt : Nat}
-    {epochs : Domain → Path → Nat} {token : Token} {binding : WriterBinding}
-    {possession : Signature}
-    (bound : token.bindsWriter scheme issuers serverCreatedAt epochs binding possession = true) :
+    {token : Token} {binding : WriterBinding} {possession : Signature}
+    (bound : token.bindsWriter scheme issuers serverCreatedAt binding possession = true) :
     validWriterId binding.writerId = true ∧
-      token.noEpochCaveats = true ∧
-      authorize scheme issuers serverCreatedAt epochs token
+      authorize scheme issuers serverCreatedAt token
         ⟨binding.domain, some (walRefPath binding.writerId), .commit⟩ possession = true ∧
       token.holder = binding.holder ∧
       token.root.expiry = binding.expiry ∧
       serverCreatedAt < binding.expiry ∧
       (writerIdClaimKey, binding.writerId) ∈ token.root.claims := by
   simp only [Token.bindsWriter, Bool.and_eq_true, decide_eq_true_eq] at bound
-  obtain ⟨⟨⟨⟨⟨hWid, hNoEp⟩, auth⟩, hHolder⟩, hExp⟩, hClaim⟩ := bound
+  obtain ⟨⟨⟨⟨hWid, auth⟩, hHolder⟩, hExp⟩, hClaim⟩ := bound
   have hLive :=
     ((authorize_iff token ⟨binding.domain, some (walRefPath binding.writerId), .commit⟩
       possession).mp auth).live
-  exact ⟨hWid, hNoEp, auth, hHolder, hExp, hExp ▸ hLive, hClaim⟩
+  exact ⟨hWid, auth, hHolder, hExp, hExp ▸ hLive, hClaim⟩
 
 /-- Catalog read authorization combining standard token authorization (`authorize`)
 with mandatory `Caveat.provenance` enforcement over `selectorLabels`. -/
 def authorizeCatalog (scheme : Scheme) (issuers : List Key) (now : Nat)
-    (epochs : Domain → Path → Nat) (token : Token) (request : Request)
+    (token : Token) (request : Request)
     (selectorLabels : List (Bytes × Bytes)) (possession : Signature) : Bool :=
-  authorize scheme issuers now epochs token request possession &&
+  authorize scheme issuers now token request possession &&
     token.permitsSelector selectorLabels
 
 /-- Attenuation is monotone for `authorizeCatalog`: appending a block never
 widens either the storage/ref permissions or the permitted provenance selectors. -/
 theorem authorizeCatalog_monotone {scheme : Scheme} {issuers : List Key} {now : Nat}
-    {epochs : Domain → Path → Nat} {token : Token} {block : Block} {signature : Signature}
+    {token : Token} {block : Block} {signature : Signature}
     {request : Request} {selectorLabels : List (Bytes × Bytes)} {possession : Signature}
-    (allowed : authorizeCatalog scheme issuers now epochs (token.append block signature)
+    (allowed : authorizeCatalog scheme issuers now (token.append block signature)
       request selectorLabels possession = true) :
     token.verified scheme issuers = true ∧
-      token.scope.permits now epochs request = true ∧
+      token.scope.permits now request = true ∧
       token.permitsSelector selectorLabels = true := by
   simp only [authorizeCatalog, Bool.and_eq_true] at allowed
   have hMono := attenuation_monotone allowed.1

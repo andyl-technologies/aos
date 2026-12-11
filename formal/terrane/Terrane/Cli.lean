@@ -51,8 +51,9 @@ accepted that the table does not declare.
 
 `--store URL` names the store, `--domain NAME` the disclosure domain
 (default `public`), `--ref REF` the branch a command works on (default
-`heads/main`), `--token FILE` the token and its holder key, and `--json`
-asks for output as JSON.
+`heads/main`), `--token FILE` the token and its holder key, `--selector SPEC`
+the provenance selector profile, `--freshness MODE` the snapshot freshness mode
+(`monotonic` or `strict:<seconds>`), and `--json` asks for output as JSON.
 
 ## Token bundle
 
@@ -480,14 +481,20 @@ theorem grant?_patternValid {raw : Text} {pat : Authz.Pattern} {verbs : List Aut
         obtain ⟨rfl, rfl⟩ := h
         exact pattern?_valid hp
 
-/-- Reads an epoch caveat: `REF=N`. -/
-def epoch? (raw : Text) : Option (Refs.Name × Nat) :=
-  match splitFirst '=' raw with
-  | some (name, value) =>
-    match ref? name, number? value with
-    | some name, some value => some (name, value)
-    | _, _ => none
-  | none => none
+/-- Reads a snapshot freshness mode for `--freshness`: `monotonic` or
+`strict:<seconds>` (where `<seconds>` is a valid decimal number). -/
+def freshness? (raw : Text) : Option Provenance.FreshnessMode :=
+  if raw = t!"monotonic" then some .monotonic
+  else
+    match after t!"strict:" raw with
+    | some secs => (number? secs).map .strict
+    | none => none
+
+/-- Reads a provenance selector specification for `--selector`: non-empty,
+NUL-free valid UTF-8. -/
+def selector? (raw : Text) : Option Bytes :=
+  let bs := bytes raw
+  if !raw.isEmpty && !raw.contains '\x00' && validUtf8 bs then some bs else none
 
 /-- Reads a root claim for `token issue --claim KEY=VALUE`: `KEY` must be a
 valid UTF-8 protocol name (`validUtf8Name`) and `VALUE` must be valid NUL-free
@@ -582,14 +589,14 @@ inductive Kind where
   | grant
   /-- A ref-name or WAL pattern. -/
   | pattern
-  /-- `REF=N`. -/
-  | epoch
-  /-- `KEY=VALUE` root claim for `token issue --claim`. -/
+  /-- A snapshot freshness mode: `monotonic` or `strict:<seconds>`. -/
+  | freshness
+  /-- A provenance selector profile or specification. -/
+  | selector
+  /-- `KEY=VALUE` root claim for `token issue --claim` or `endorse --label`. -/
   | claim
   /-- `(origin|endorsed).<name>=VALUE` provenance caveat for `token attenuate --provenance`. -/
   | provenance
-  /-- A cache surface: `reapi`, `oci`, or `actions`. -/
-  | cache
   /-- Anything. -/
   | text
   deriving DecidableEq, Repr
@@ -608,10 +615,10 @@ def accepts : Kind → Text → Bool
   | .number, raw => (number? raw).isSome
   | .grant, raw => (grant? raw).isSome
   | .pattern, raw => (pattern? raw).isSome
-  | .epoch, raw => (epoch? raw).isSome
+  | .freshness, raw => (freshness? raw).isSome
+  | .selector, raw => (selector? raw).isSome
   | .claim, raw => (claim? raw).isSome
   | .provenance, raw => (provenance? raw).isSome
-  | .cache, raw => raw = t!"reapi" || raw = t!"oci" || raw = t!"actions"
   | .text, _ => true
 
 /-- Every text accepted by `Kind.pattern` parses to a wire-valid pattern
@@ -677,7 +684,7 @@ def switch (long : Text) : Flag := ⟨long, none, false⟩
 /-- The flags every command accepts. -/
 def globalFlags : List Flag :=
   [one t!"store" .storeUrl, one t!"domain" .domain, one t!"ref" .ref, one t!"token" .path,
-   switch t!"json"]
+   one t!"selector" .selector, one t!"freshness" .freshness, switch t!"json"]
 
 /-- Every flag a command accepts: its own, then the global ones. -/
 def Command.allFlags (command : Command) : List Flag :=
@@ -695,25 +702,29 @@ def Command.allFlags (command : Command) : List Flag :=
 * `log [REV]` lists history from a ref or commit (default `--ref`).
 * `blame VIEW PATH` names the commit that introduced an entry.
 * `tag NAME [REV]` creates `tags/NAME` at a commit (default `--ref`).
-* `delete REF` deletes a branch or job ref.
-* `fence` bumps the epoch of `--ref` by one (requiring the `admin` verb) to
-  fence out writers holding tokens pinned to older epochs.
+* `delete REF` appends a delete operation for a branch or job ref.
+* `promote REV --into DOMAIN` promotes content from `--domain` into a wider
+  disclosure domain via copy + WAL append.
+* `endorse TARGET --label KEY=VALUE` signs and publishes a provenance
+  endorsement for a content digest or ref target.
+* `recall content DIGEST` permanently recalls a content digest across all
+  selectors; `recall token TOKEN_ID` permanently revokes a token (replacing
+  the retired per-ref epoch fence).
 * `push REMOTE [REF...]` and `pull REMOTE [REF...]` copy refs and their
   objects to or from another store (default `--ref`).
 * `mount VIEW DIR` mounts a view; `unmount DIR` removes the mount.
 * `token issue`, `token attenuate TOKEN`, `token show TOKEN` make, narrow,
   and print tokens.
-* `gc` runs one collector cycle.
-* `retain CACHE --age SECONDS` sweeps the cache on `--ref` of entries not
-  used for that long and publishes the swept tree as a commit with no
-  parents (`Terrane.Multimap.Retention`).
+* `compact` compacts L0 WAL segments into a new L1 catalog manifest, applying
+  compaction-driven retention (`Terrane.Multimap.Retention`).
+* `gc` runs one unified collector cycle (`Terrane.Collect.Catalog`).
 * `restore` gives a copied bucket its own identity: a fresh store record,
   no collector lease, no tombstones (`Terrane.Format.Records.restore`). It
   runs only on a store nothing else has open.
 * `job run NAME TARGET COMMAND...` runs one shard of the tree job
   `jobs/NAME` over ref or pinned commit `TARGET`; `job status NAME` prints its
   cursors. The command to run is written after `--`.
-* `status` prints the store, the domain, and the ref's record. -/
+* `status` prints the store, the domain, and the active catalog manifest. -/
 def commands : List Command :=
   [⟨[t!"init"], [], []⟩,
    ⟨[t!"commit"], [arg t!"dir" .path], [one t!"message" .text]⟩,
@@ -727,7 +738,12 @@ def commands : List Command :=
    ⟨[t!"blame"], [arg t!"view" .view, arg t!"path" .treePath], []⟩,
    ⟨[t!"tag"], [arg t!"name" .refPath, ⟨t!"rev", .rev, .optional⟩], []⟩,
    ⟨[t!"delete"], [arg t!"name" .ref], []⟩,
-   ⟨[t!"fence"], [], []⟩,
+   ⟨[t!"promote"], [arg t!"rev" .rev], [one t!"into" .domain, one t!"target" .ref]⟩,
+   ⟨[t!"endorse"], [arg t!"target" .rev],
+      [one t!"label" .claim, one t!"key" .path, one t!"expires" .number]⟩,
+   ⟨[t!"recall", t!"content"], [arg t!"digest" .rev], [one t!"reason" .text]⟩,
+   ⟨[t!"recall", t!"token"], [arg t!"tokenId" .rev],
+      [one t!"expires" .number, one t!"reason" .text]⟩,
    ⟨[t!"push"], [arg t!"remote" .storeUrl, ⟨t!"refs", .ref, .many⟩], []⟩,
    ⟨[t!"pull"], [arg t!"remote" .storeUrl, ⟨t!"refs", .ref, .many⟩], []⟩,
    ⟨[t!"mount"], [arg t!"view" .view, arg t!"dir" .path],
@@ -738,11 +754,10 @@ def commands : List Command :=
        one t!"expires" .number, one t!"holder" .path, one t!"key" .path, one t!"output" .path]⟩,
    ⟨[t!"token", t!"attenuate"], [arg t!"file" .path],
       [many t!"grant" .grant, one t!"before" .number, one t!"within" .pattern,
-       one t!"epoch" .epoch, many t!"provenance" .provenance, one t!"holder" .path,
-       one t!"output" .path]⟩,
+       many t!"provenance" .provenance, one t!"holder" .path, one t!"output" .path]⟩,
    ⟨[t!"token", t!"show"], [arg t!"file" .path], []⟩,
+   ⟨[t!"compact"], [], [one t!"age" .number, switch t!"dry-run"]⟩,
    ⟨[t!"gc"], [], [switch t!"dry-run"]⟩,
-   ⟨[t!"retain"], [arg t!"cache" .cache], [one t!"age" .number, switch t!"dry-run"]⟩,
    ⟨[t!"restore"], [], []⟩,
    ⟨[t!"job", t!"run"], [arg t!"name" .refPath, arg t!"target" .rev, ⟨t!"command", .text, .many⟩],
       [one t!"shards" .number, one t!"shard" .number]⟩,

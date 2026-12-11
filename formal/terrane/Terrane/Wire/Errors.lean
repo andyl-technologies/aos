@@ -1,4 +1,4 @@
-import Terrane.Refs
+import Terrane.Base
 import Terrane.Cbor
 
 /-!
@@ -21,7 +21,7 @@ partialContent        206     the bytes of the range    0
 notModified           304     none                      0
 redirect              307     none; Location header     0
 absent                404     [5]                       2    ENOENT
-conflict              412     [6, [] | [bytes record]]  116  ESTALE
+conflict              412     [6]                       116  ESTALE
 preconditionRequired  428     [7]                       22   EINVAL
 invalid               400     [8]                       22   EINVAL
 tooLarge              413     [9]                       27   EFBIG
@@ -31,29 +31,25 @@ quota                 507     [12]                      122  EDQUOT
 notServed             421     [13, text home address]   95   EOPNOTSUPP
 ```
 
-`pending` answers a pack PUT whose pack exists under a tombstone too old
-to remove: the upload is accepted and the pack is not resolvable, so the
-client asks `has` again before it relies on any member. The first item of a
-failure body is the outcome's `code`. `unavailable` also
-sends `Retry-After` with the same number of seconds. `conflict` carries the
-ref's current record, or the empty array when the name has none.
+`pending` answers a pack PUT whose `(pack, nonce)` collides with an existing
+tombstone: the upload is not resolvable, so the client asks `has` again before
+relying on any member. `conflict` (HTTP 412) answers a duplicate WAL sequence
+number or create-if-absent (`If-None-Match: *`) collision. The first item of
+every failure body is the outcome's `code`. `unavailable` also sends
+`Retry-After` with the same number of seconds.
 
 There is no outcome for a request the caller is not allowed to make. The
 gateway's internal finding `refused` is answered as `absent`: the same
 status, the same body, the same errno (`refused_as_absent`). A caller
-cannot tell a name it may not see from a name that does not exist.
+cannot tell a resource it may not see from one that does not exist.
 
 What to do next is `advice`. Only `unavailable` permits retrying the same
-logical request (method, URL, and body), and never when the request was a ref
-write: a ref write that was not answered `ok` or `created` may or may not have
-been applied, so the client reads the ref again and concludes with
-`Refs.conclude`. When retrying after `503 unavailable`, the client MUST re-sign
-the request with a fresh `(timestamp, nonce)` in `Terrane-Proof` and MUST NOT
-replay the exact same proof header.
-
-An implementer must: send exactly these statuses and bodies; never add a
-"forbidden" or "unauthorized" answer; in a client, follow `advice` and
-nothing more eager.
+logical request (method, URL, and body), and never when the request was a
+WAL append: an unanswered WAL append may or may not have landed at `seq`, so
+the client inspects its WAL inbox (`reread`) before reusing or advancing `seq`.
+When retrying after `503 unavailable`, the client MUST re-sign the request with
+a fresh `(timestamp, nonce)` in `Terrane-Proof` and MUST NOT replay the exact
+same proof header.
 
 Theorems:
 
@@ -66,11 +62,10 @@ Theorems:
 * `refused_as_absent`: a refused request and an absent object are answered
   alike.
 * `retry_iff`: exactly when an outcome may be retried unchanged.
-* `reread_iff`: exactly when the client must read the ref again.
+* `reread_iff`: exactly when the client must re-read its WAL inbox / catalog.
 * `transient_marked`: every outcome that can change on its own is marked
   for retry or re-read, and no other is.
-* `ref_write_never_blind`: no outcome of a ref write is marked for retry
-  unchanged.
+* `write_never_blind`: no outcome of a WAL append is marked for blind retry.
 -/
 
 namespace Terrane.Wire
@@ -87,7 +82,7 @@ inductive Outcome where
   | pending
   /-- The requested byte range of a pack follows. -/
   | partialContent
-  /-- The ref record still has the `seq` the caller named in
+  /-- The resource still has the entity tag the caller named in
   `If-None-Match`. -/
   | notModified
   /-- The bytes are at this URL. -/
@@ -95,10 +90,10 @@ inductive Outcome where
   /-- The thing asked about does not exist, as far as this caller may
   know. -/
   | absent
-  /-- The ref does not hold the record the write expected; `current` is what
-  it holds. -/
-  | conflict (current : Option Refs.Record)
-  /-- A ref write stated no condition, or two. -/
+  /-- Duplicate WAL sequence number or create-if-absent (`If-None-Match: *`)
+  collision. -/
+  | conflict
+  /-- A conditional write omitted a required precondition header. -/
   | preconditionRequired
   /-- The request is malformed, or its content failed a check. -/
   | invalid
@@ -124,7 +119,7 @@ def Outcome.status : Outcome → Nat
   | .notModified => 304
   | .redirect _ => 307
   | .absent => 404
-  | .conflict _ => 412
+  | .conflict => 412
   | .preconditionRequired => 428
   | .invalid => 400
   | .tooLarge => 413
@@ -141,7 +136,7 @@ def Outcome.code : Outcome → Nat
   | .notModified => 3
   | .redirect _ => 4
   | .absent => 5
-  | .conflict _ => 6
+  | .conflict => 6
   | .preconditionRequired => 7
   | .invalid => 8
   | .tooLarge => 9
@@ -158,19 +153,18 @@ def Outcome.success : Outcome → Bool
   | _ => false
 
 /-- The body of a failure, or `none` for a success, whose body belongs to
-the route. `encodeRecord` writes a ref record. -/
-def Outcome.body (encodeRecord : Refs.Record → Bytes) : Outcome → Option Value
+the route. -/
+def Outcome.body : Outcome → Option Value
   | .ok | .created | .pending | .partialContent | .notModified | .redirect _ => none
-  | .conflict none => some (.array [.uint 6, .array []])
-  | .conflict (some record) => some (.array [.uint 6, .array [.bytes (encodeRecord record)]])
-  | .unavailable seconds => some (.array [.uint 10, .uint seconds])
-  | .notServed home => some (.array [.uint 13, .text home])
   | .absent => some (.array [.uint 5])
+  | .conflict => some (.array [.uint 6])
   | .preconditionRequired => some (.array [.uint 7])
   | .invalid => some (.array [.uint 8])
   | .tooLarge => some (.array [.uint 9])
+  | .unavailable seconds => some (.array [.uint 10, .uint seconds])
   | .readOnly => some (.array [.uint 11])
   | .quota => some (.array [.uint 12])
+  | .notServed home => some (.array [.uint 13, .text home])
 
 /-- The seconds an outcome's `Retry-After` header states, if it sends
 one. -/
@@ -265,7 +259,7 @@ theorem Errno.code_pos (errno : Errno) : 0 < errno.code := by
 def Outcome.error : Outcome → Option Errno
   | .ok | .created | .pending | .partialContent | .notModified | .redirect _ => none
   | .absent => some .absent
-  | .conflict _ => some .stale
+  | .conflict => some .stale
   | .preconditionRequired | .invalid => some .invalid
   | .tooLarge => some .tooLarge
   | .unavailable _ => some .again
@@ -290,11 +284,9 @@ theorem status_range (outcome : Outcome) : 200 ≤ outcome.status ∧ outcome.st
   cases outcome <;> simp [Outcome.status]
 
 /-- Exactly the successes carry no failure body. -/
-theorem body_none_iff (encodeRecord : Refs.Record → Bytes) (outcome : Outcome) :
-    outcome.body encodeRecord = none ↔ outcome.success = true := by
-  cases outcome with
-  | conflict current => cases current <;> simp [Outcome.body, Outcome.success]
-  | _ => simp [Outcome.body, Outcome.success]
+theorem body_none_iff (outcome : Outcome) :
+    outcome.body = none ↔ outcome.success = true := by
+  cases outcome <;> simp [Outcome.body, Outcome.success]
 
 /-- Exactly the successes give errno 0. -/
 theorem errno_zero_iff (outcome : Outcome) : outcome.errno = 0 ↔ outcome.success = true := by
@@ -319,10 +311,9 @@ def Finding.outcome : Finding → Outcome
 /-- An unauthorized request and an absent object are answered alike: the
 same status, the same body, and the same errno under a mount. Nothing on the
 wire tells them apart. -/
-theorem refused_as_absent (encodeRecord : Refs.Record → Bytes) :
+theorem refused_as_absent :
     Finding.refused.outcome.status = (Finding.found .absent).outcome.status ∧
-      Finding.refused.outcome.body encodeRecord =
-        (Finding.found .absent).outcome.body encodeRecord ∧
+      Finding.refused.outcome.body = (Finding.found .absent).outcome.body ∧
       Finding.refused.outcome.errno = (Finding.found .absent).outcome.errno :=
   ⟨rfl, rfl, rfl⟩
 
@@ -339,61 +330,57 @@ inductive Advice where
   /-- Stop: the same request would get the same answer. -/
   | stop
   /-- Send the same logical request (method, URL, and body) again after this
-  many seconds. Because every accepted proof nonce is single-use and
-  timestamps expire after `skew`, retrying after `503 unavailable` MUST
-  re-sign the request with a fresh `(timestamp, nonce)` in `Terrane-Proof`
-  (never replaying the exact same proof header). -/
+  many seconds, re-signed with a fresh `(timestamp, nonce)` in `Terrane-Proof`. -/
   | retry (after : Nat)
-  /-- Read the ref again, then decide with `Refs.conclude` whether the write
-  was applied, lost, or must be rebuilt on the new record. -/
+  /-- Inspect the writer's WAL inbox / catalog state before advancing `seq`
+  and re-submitting. -/
   | reread
   /-- Send the request to this gateway instead. -/
   | elsewhere (home : Bytes)
   deriving DecidableEq, Repr
 
 /-- Whether an outcome can change without the client changing the request:
-the store may come back, and a ref may move again. -/
+the store may come back, or a conflicting WAL sequence must be inspected. -/
 def Outcome.transient : Outcome → Bool
-  | .unavailable _ | .conflict _ => true
+  | .unavailable _ | .conflict => true
   | _ => false
 
-/-- What a client does after an outcome. `refWrite` says the request was a
-ref PUT. -/
-def advice (refWrite : Bool) : Outcome → Advice
+/-- What a client does after an outcome. `walWrite` says the request was a
+WAL append (`POST /v1/<domain>/wal/<writer>`). -/
+def advice (walWrite : Bool) : Outcome → Advice
   | .ok | .created | .partialContent | .notModified => .done
   | .pending => .recheck
   | .redirect location => .follow location
-  | .conflict _ => .reread
-  | .unavailable seconds => if refWrite then .reread else .retry seconds
+  | .conflict => .reread
+  | .unavailable seconds => if walWrite then .reread else .retry seconds
   | .notServed home => .elsewhere home
   | .absent | .preconditionRequired | .invalid | .tooLarge | .readOnly | .quota => .stop
 
 /-- A logical request may be retried (re-signed with a fresh `(timestamp,
-nonce)` in `Terrane-Proof`) exactly when it was not a ref write and the
+nonce)` in `Terrane-Proof`) exactly when it was not a WAL write and the
 answer was `unavailable`. -/
-theorem retry_iff (refWrite : Bool) (outcome : Outcome) (seconds : Nat) :
-    advice refWrite outcome = .retry seconds ↔
-      outcome = .unavailable seconds ∧ refWrite = false := by
-  cases outcome <;> cases refWrite <;> simp [advice]
+theorem retry_iff (walWrite : Bool) (outcome : Outcome) (seconds : Nat) :
+    advice walWrite outcome = .retry seconds ↔
+      outcome = .unavailable seconds ∧ walWrite = false := by
+  cases outcome <;> cases walWrite <;> simp [advice]
 
-/-- The client must read the ref again exactly after a conflict, and after
-`unavailable` when the request was a ref write. -/
-theorem reread_iff (refWrite : Bool) (outcome : Outcome) :
-    advice refWrite outcome = .reread ↔
-      (∃ current, outcome = .conflict current) ∨
-        (refWrite = true ∧ ∃ seconds, outcome = .unavailable seconds) := by
-  cases outcome <;> cases refWrite <;> simp [advice]
+/-- The client must re-read its WAL inbox / catalog state exactly after a
+conflict, or after `unavailable` when the request was a WAL append. -/
+theorem reread_iff (walWrite : Bool) (outcome : Outcome) :
+    advice walWrite outcome = .reread ↔
+      outcome = .conflict ∨ (walWrite = true ∧ ∃ seconds, outcome = .unavailable seconds) := by
+  cases outcome <;> cases walWrite <;> simp [advice]
 
 /-- Every outcome that can change on its own is marked for retry or
-re-read, and no other outcome is. -/
-theorem transient_marked (refWrite : Bool) (outcome : Outcome) :
+re-read, and no other is. -/
+theorem transient_marked (walWrite : Bool) (outcome : Outcome) :
     outcome.transient = true ↔
-      advice refWrite outcome = .reread ∨ ∃ seconds, advice refWrite outcome = .retry seconds := by
-  cases outcome <;> cases refWrite <;> simp [advice, Outcome.transient]
+      advice walWrite outcome = .reread ∨ ∃ seconds, advice walWrite outcome = .retry seconds := by
+  cases outcome <;> cases walWrite <;> simp [advice, Outcome.transient]
 
-/-- No outcome of a ref write is marked safe to send again unchanged. After
-anything but success the client reads the ref again or stops. -/
-theorem ref_write_never_blind (outcome : Outcome) (seconds : Nat) :
+/-- No outcome of a WAL append is marked safe to send again blindly. After
+anything but success the client re-reads its WAL inbox or stops. -/
+theorem write_never_blind (outcome : Outcome) (seconds : Nat) :
     advice true outcome ≠ .retry seconds := by
   cases outcome <;> simp [advice]
 

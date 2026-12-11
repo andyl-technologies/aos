@@ -1,0 +1,4 @@
+{
+  "method": "GET",
+  "url": "/v1/public/catalog/nix?prefix=abc&n=50&after=abd"
+}

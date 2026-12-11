@@ -1,0 +1,10 @@
+{
+  "args": [
+    "compact",
+    "--age",
+    "86400",
+    "--dry-run",
+    "--store",
+    "https://store.example/"
+  ]
+}

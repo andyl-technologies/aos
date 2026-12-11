@@ -446,7 +446,7 @@ private def runWal (j : Json) : Except String Json := do
       let keySeq := if keySeqMismatch then 2 else 1
       let ps : Wal.PulledSegment := ⟨⟨{ hdr with signature := sig }, [entry]⟩, keySeq, serverCreatedAt⟩
       let accepted := Wal.validateSegment symbolicSigScheme symbolicAuthScheme [issuerPk]
-        Wal.Budget.standard defaultCatalogId .public (fun _ _ => 0) ps
+        Wal.Budget.standard defaultCatalogId .public ps
       results := results ++ [Json.mkObj [
         ("label", Json.str label),
         ("accepted", Json.bool accepted),
@@ -497,15 +497,15 @@ private def runWal (j : Json) : Except String Json := do
     let seg2 := mkSignedWalSegment domain writer 2 (Wal.segmentHash seg1) wTok "w-secret" [entry2]
     let corruptThenValid : List Wal.ListedWalObject := [⟨1, none⟩, ⟨2, some ⟨seg2, 2, now + 1⟩⟩]
     let slotsCorrupt := Wal.pullWriterSlots symbolicSigScheme symbolicAuthScheme [issuerPk]
-      Wal.Budget.standard defaultCatalogId domain writer (fun _ _ => 0) corruptThenValid
+      Wal.Budget.standard defaultCatalogId domain writer corruptThenValid
     let corruptScan := Wal.scanWriterSlots writer Wal.Watermark.empty slotsCorrupt
     let wm1 : Wal.Watermark := ⟨1, Wal.segmentHash seg1⟩
     let wmEquivObjs : List Wal.ListedWalObject := [⟨1, some ⟨seg1Alt, 1, now⟩⟩]
     let slotsEquiv := Wal.pullWriterSlots symbolicSigScheme symbolicAuthScheme [issuerPk]
-      Wal.Budget.standard defaultCatalogId domain writer (fun _ _ => 0) wmEquivObjs
+      Wal.Budget.standard defaultCatalogId domain writer wmEquivObjs
     let wmEquivScan := Wal.scanWriterSlots writer wm1 slotsEquiv
     let slotsWmCorrupt := Wal.pullWriterSlots symbolicSigScheme symbolicAuthScheme [issuerPk]
-      Wal.Budget.standard defaultCatalogId domain writer (fun _ _ => 0) [⟨1, none⟩]
+      Wal.Budget.standard defaultCatalogId domain writer [⟨1, none⟩]
     let wmCorruptScan := Wal.scanWriterSlots writer wm1 slotsWmCorrupt
     let tinyBudget : Wal.Budget := { Wal.Budget.standard with maxSegmentBytes := 8 }
     let oversizedRejected := (Wal.decodeSegment (Wal.encodeSegment seg1) tinyBudget).isNone
@@ -1141,7 +1141,7 @@ private def runMultimap (j : Json) : Except String Json := do
       (Format.Token.Message.root promoterTok.root).wellFormed &&
       decide (now < promoterTok.root.expiry) &&
       Wal.validateSegment symbolicSigScheme symbolicAuthScheme [issuerPk]
-        Wal.Budget.standard defaultCatalogId dstDom (fun _ _ => 0)
+        Wal.Budget.standard defaultCatalogId dstDom
         { segment := dstSeg, keySeq := dstSeg.header.seq, serverCreatedAt := now } &&
       dstSeg.entries == [srcEntry] &&
       dstSeg.header.deltaPacks == copiedPacks.map (fun pn => (mkDigest pn.1.id, pn.2))
@@ -1635,7 +1635,7 @@ private def runMultimap (j : Json) : Except String Json := do
     let env : Provenance.RouterEnv := {
       catalogId := defaultCatalogId, domain := domain, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
-      tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
+      tsKeys := [tsKey], now := now
     }
     let (tok, poss) := mkReaderToken "issuer-secret" "reader-secret" (utf8 "reader-1") (now + 5000)
       domain ns none Authz.Pattern.everything
@@ -1707,7 +1707,7 @@ private def runMultimap (j : Json) : Except String Json := do
       1 Wal.genesisHash 0 wTok (utf8 "batch-w1-secret")
     let psBatched : Wal.PulledSegment := ⟨batchedSeg, 1, now⟩
     let batchedValid := Wal.validateSegment symbolicSigScheme symbolicAuthScheme [issuerPk]
-      Wal.Budget.standard defaultCatalogId domain (fun _ _ => 0) psBatched
+      Wal.Budget.standard defaultCatalogId domain psBatched
     let batchedOverlay := Multimap.overlayAttributed symbolicHash symbolicAuthScheme []
       (Wal.attributeSegment psBatched)
     let singleSegs := Multimap.singleEntrySegments symbolicSigScheme defaultCatalogId domain writer
@@ -1858,7 +1858,6 @@ private def runProvenance (j : Json) : Except String Json := do
       issuers := [symbolicSigScheme.publicKey (utf8 "issuer")]
       snapshotKeys := [snapKey]
       tsKeys := [tsKey]
-      epochs := fun _ _ => 0
       now := now
       minFreshness := minFreshness?
     }
@@ -1920,7 +1919,6 @@ private def runProvenance (j : Json) : Except String Json := do
       issuers := [issuerPk]
       snapshotKeys := [snapKey]
       tsKeys := [tsKey]
-      epochs := fun _ _ => 0
       now := now
       minFreshness := minFreshness?
     }
@@ -2015,7 +2013,7 @@ private def runProvenance (j : Json) : Except String Json := do
     let picked := Provenance.authorizedSelect symbolicHash env tok poss manifest l1
       Wal.Budget.standard pulledByWriter snap tsOpt policies (fun _ => localPairs) endorsements
       (fun _ => none) sel qNs qKey
-    let authzOk := Authz.authorize env.authScheme env.issuers env.now env.epochs tok
+    let authzOk := Authz.authorize env.authScheme env.issuers env.now tok
       ⟨env.domain, some (Provenance.catalogRefPath qNs), .read⟩ poss
     return Json.mkObj [
       ("queryNsValid", Json.bool (Wal.validCatalogNamespace qNs)),
@@ -2034,7 +2032,7 @@ private def runProvenance (j : Json) : Except String Json := do
     let env : Provenance.RouterEnv := {
       catalogId := defaultCatalogId, domain := domain, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
-      tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
+      tsKeys := [tsKey], now := now
     }
     let qNs := utf8 (← optFieldAs? (α := String) j "queryNs" "nix")
     let qKey := utf8 (← j.getObjValAs? String "queryKey")
@@ -2149,7 +2147,7 @@ private def runProvenance (j : Json) : Except String Json := do
     let env : Provenance.RouterEnv := {
       catalogId := defaultCatalogId, domain := domain, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
-      tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
+      tsKeys := [tsKey], now := now
     }
     let qNs := ascii "nix"
     let qKey := utf8 "pkg-a"
@@ -2240,7 +2238,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let env : Provenance.RouterEnv := {
       catalogId := defaultCatalogId, domain := .public, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [], snapshotKeys := [snapKey], tsKeys := [tsKey],
-      epochs := fun _ _ => 0, now := 1000
+      now := 1000
     }
     let cfg : Nix.Catalog.Config := {
       storeDir := Nix.StorePath.defaultStoreDir, priority := 40, allowDangling := false
@@ -2329,7 +2327,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let env : Provenance.RouterEnv := {
       catalogId := defaultCatalogId, domain := .public, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
-      tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
+      tsKeys := [tsKey], now := now
     }
     let cfg : Nix.Catalog.Config := {
       storeDir := Nix.StorePath.defaultStoreDir, priority := 40, allowDangling := false
@@ -2392,7 +2390,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let env : Provenance.RouterEnv := {
       catalogId := defaultCatalogId, domain := .public, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
-      tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
+      tsKeys := [tsKey], now := now
     }
     let cfg : Nix.Catalog.Config := {
       storeDir := Nix.StorePath.defaultStoreDir, priority := 40, allowDangling := false
@@ -2495,7 +2493,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let env : Provenance.RouterEnv := {
       catalogId := defaultCatalogId, domain := .public, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
-      tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
+      tsKeys := [tsKey], now := now
     }
     let (tok, poss) := mkReaderToken "issuer-secret" "reader-secret" (utf8 "reapi-reader") (now + 5000)
       .public Cache.Reapi.reapiAcNamespace none
@@ -2574,7 +2572,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let env : Provenance.RouterEnv := {
       catalogId := defaultCatalogId, domain := .public, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [], snapshotKeys := [snapKey], tsKeys := [tsKey],
-      epochs := fun _ _ => 0, now := 1000
+      now := 1000
     }
     let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM parseTier
     let sel : Provenance.Selector := ⟨tiers, [], .monotonic, 0⟩
@@ -2652,7 +2650,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let env : Provenance.RouterEnv := {
       catalogId := defaultCatalogId, domain := .public, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
-      tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
+      tsKeys := [tsKey], now := now
     }
     let (tok, poss) := mkReaderToken "issuer-secret" "reader-secret" (utf8 "reapi-reader") (now + 5000)
       .public Cache.Reapi.reapiAcNamespace none
@@ -2705,7 +2703,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let env : Provenance.RouterEnv := {
       catalogId := defaultCatalogId, domain := .public, sigScheme := symbolicSigScheme,
       authScheme := symbolicAuthScheme, issuers := [issuerPk], snapshotKeys := [snapKey],
-      tsKeys := [tsKey], epochs := fun _ _ => 0, now := now
+      tsKeys := [tsKey], now := now
     }
     let cfg : Nix.Catalog.Config := { storeDir := ascii "/nix/store", priority := 40, allowDangling := false }
     let t1 : Provenance.Tier := ⟨ascii "official", [⟨.origin, ascii "builder", ascii "official"⟩], 100, true, false⟩

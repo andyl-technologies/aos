@@ -1,0 +1,23 @@
+{
+  "words": [
+    "recall",
+    "token"
+  ],
+  "flags": [
+    {
+      "value": "2000",
+      "name": "expires"
+    },
+    {
+      "value": "compromised",
+      "name": "reason"
+    },
+    {
+      "value": "https://store.example/",
+      "name": "store"
+    }
+  ],
+  "args": [
+    "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+  ]
+}

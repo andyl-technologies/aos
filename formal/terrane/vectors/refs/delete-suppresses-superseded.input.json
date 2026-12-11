@@ -1,0 +1,27 @@
+{
+  "name": "heads/feature",
+  "ops": [
+    {
+      "kind": "advance",
+      "target": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+      "supersedes": [],
+      "attestedAt": 100,
+      "variantId": "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+    },
+    {
+      "kind": "advance",
+      "target": "blake3:2222222222222222222222222222222222222222222222222222222222222222",
+      "supersedes": [],
+      "attestedAt": 150,
+      "variantId": "blake3:a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+    },
+    {
+      "kind": "delete",
+      "supersedes": [
+        "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+      ],
+      "attestedAt": 200,
+      "variantId": "blake3:a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"
+    }
+  ]
+}

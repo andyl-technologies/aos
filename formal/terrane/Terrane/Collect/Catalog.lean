@@ -4649,8 +4649,7 @@ theorem dr_restore_fences_leases_and_preserves_catalog
     (hOldWf : old.wellFormed = true) (hFreshLen : freshUuid.length = 16)
     (hRenamed : freshUuid ≠ old.uuid)
     (sigScheme : Format.Commit.Scheme) (authScheme : Authz.Scheme)
-    (issuers : List Authz.Key) (budget : Wal.Budget) (domain : Domains.Domain)
-    (epochs : Domains.Domain → Path → Nat) (now : Nat) :
+    (issuers : List Authz.Key) (budget : Wal.Budget) (domain : Domains.Domain) (now : Nat) :
     let fresh := old.forRestore freshUuid
     -- (1) Well-formedness & identity separation
     fresh.wellFormed = true ∧ fresh.uuid = freshUuid ∧ fresh.catalogId = old.catalogId ∧
@@ -4673,8 +4672,8 @@ theorem dr_restore_fences_leases_and_preserves_catalog
       Multimap.takeoverLease fresh.uuid (some oldCompact) newHolder now term margin observedMaxEpoch =
         some ⟨fresh.uuid, newHolder, max oldCompact.epoch observedMaxEpoch + 1, now + term, margin⟩) ∧
     -- (4) Copied signed catalog objects validate identically under `fresh.catalogId`
-    (∀ ps, Wal.validateSegment sigScheme authScheme issuers budget fresh.catalogId domain epochs ps =
-      Wal.validateSegment sigScheme authScheme issuers budget old.catalogId domain epochs ps) ∧
+    (∀ ps, Wal.validateSegment sigScheme authScheme issuers budget fresh.catalogId domain ps =
+      Wal.validateSegment sigScheme authScheme issuers budget old.catalogId domain ps) ∧
     (∀ isTrusted hint listed,
       Multimap.resolveLatestManifest fresh.catalogId domain isTrusted hint listed =
       Multimap.resolveLatestManifest old.catalogId domain isTrusted hint listed) ∧
@@ -4695,7 +4694,7 @@ theorem dr_restore_fences_leases_and_preserves_catalog
         some nextM) ∧
     -- (6) Foreign catalog replay still rejected
     (∀ ps, ps.segment.header.catalogId ≠ old.catalogId →
-      Wal.validateSegment sigScheme authScheme issuers budget fresh.catalogId domain epochs ps = false) ∧
+      Wal.validateSegment sigScheme authScheme issuers budget fresh.catalogId domain ps = false) ∧
     (∀ isTrusted m, m.catalogId ≠ old.catalogId →
       Multimap.resolveLatestManifest fresh.catalogId domain isTrusted none [m] = none) ∧
     (∀ snapKeys tsKeys mode floor snap ts, snap.catalogId ≠ old.catalogId →
