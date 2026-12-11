@@ -11,7 +11,7 @@ For design internals and formal guarantees, see
 
 ## Enable on an AOS host
 
-Enable the service module in your host configuration:
+Enable the native `aos-sandbox` package module in your host configuration:
 
 ```nix
 {
@@ -20,7 +20,25 @@ Enable the service module in your host configuration:
     capacity = 16;
     pool = 32 * 1024 * 1024 * 1024;
     images = [ pkgs.aos-sandbox-base-image ];
+    # Optional read-only host APM registry mounted at /run/host/registry inside sandboxes:
+    # hostRegistry = "/var/lib/aos/registry";
   };
+}
+```
+
+You can also build tailored sandbox images directly with `pkgs.mkSandboxImage`
+(which shares AOS's unified OCI container deployment pipeline and
+`aos-sandbox-guest` module):
+
+```nix
+let
+  rustSandbox = pkgs.mkSandboxImage {
+    name = "aos-sandbox-rust";
+    packages = [ pkgs.ripgrep pkgs.git ];
+    modules = [ ./rust-guest-policy.nix ];
+  };
+in {
+  aos.sandbox.images = [ pkgs.aos-sandbox-base-image rustSandbox ];
 }
 ```
 
@@ -30,6 +48,10 @@ administrators to `aos-sandbox-admins`.
 ## Quick start
 
 ```sh
+# Inspect per-command arguments and flags
+aos sandbox create --help
+aos sandbox config --help
+
 # Validate limits before creating
 aos sandbox limits
 
@@ -39,6 +61,9 @@ aos sandbox create dev --memory 1G --disk 2G --dry-run
 # Create and enter an interactive login shell (auto-starting if stopped, resolving guest usernames)
 aos sandbox create dev --memory 1G --disk 2G --dns on
 aos sandbox shell --start --user sandbox dev
+
+# List sandboxes in a column-aligned table (or JSON via --json / aos --json sandbox ...)
+aos sandbox list
 
 # Run a single command with a timeout, guest user/group, or shell string
 aos sandbox exec --user sandbox --env MODE=debug dev -- id
@@ -74,39 +99,45 @@ aos sandbox create build --profile rust-dev --memory 4G
 aos sandbox create ci --spec ./sandbox-spec.json --dry-run --json
 ```
 
-## Native AOS Nix configuration (first-boot layering, live APM, and declarative host sandboxes)
+## Native AOS Nix configuration (first-boot layering, live config sync, credentials, and declarative sandboxes)
 
 Sandboxes run the same native AOS abilities and `apm` runtime (`AOS_RUNTIME=container`)
 as containerized and bare-metal AOS hosts. You can configure a sandbox using standard
 AOS Nix modules in three composable ways:
 
-1. **First-boot cloud-init-style `--config` layering**: pass one or more `.nix` modules
-   at creation or reconfiguration time; the host stages them read-only at `/run/host/config`,
-   and guest `aos-sandbox-config.service` adopts and activates them via `apm config apply`
-   before `multi-user.target` (so `aos sandbox start` returns only once converged):
+1. **First-boot and live hot-swappable `--config` layering**: pass one or more `.nix`
+   modules at creation time, or hot-swap `/run/host/config/modules` on a running sandbox
+   without restarting via `aos sandbox config sync`:
 
    ```sh
    aos sandbox create app --memory 512M --disk 512M --config ./app-policy.nix
    aos sandbox start app
 
-   # Later update the host-layered modules (interactive runtime modules stay intact)
-   aos sandbox stop app
-   aos sandbox configure app --config ./app-policy-v2.nix
-   aos sandbox start app
+   # Atomically hot-swap host-layered modules on a running sandbox and apply live
+   aos sandbox config sync app --config ./app-policy-v2.nix --apply
+
+   # Or clear all host-layered modules (interactive runtime modules stay intact)
+   aos sandbox config sync app --clear --apply
    ```
 
-2. **Hot runtime updates via `apm config`**: inside any running sandbox, add, apply,
-   diff, or roll back Nix modules live without restarting:
+2. **Hot runtime updates via `aos sandbox config` (host porcelain over guest `apm config`)**:
+   manage Nix configuration generations inside a running sandbox directly from the host:
 
    ```sh
-   aos sandbox exec app -- apm config add /work/override.nix --name 50-override.nix
-   aos sandbox exec app -- apm config apply
-   aos sandbox exec app -- apm config rollback --generation 1
+   aos sandbox config status app
+   aos sandbox config add app ./override.nix --name 50-override.nix
+   aos sandbox config diff app
+   aos sandbox config apply app
+   aos sandbox config rollback app --generation 1
    ```
 
 3. **Declarative host-side sandboxes (`aos.sandbox.sandboxes.<name>`)**: declare
    persistent sandboxes directly in the host Nix configuration, reconciled on activation
-   by `aos-sandbox-reconcile.service`:
+   through the native `aos.abilities.sandbox.operations.ensure` ability (no shell unit).
+   Setting `packages` or `modules` automatically builds a tailored base image via
+   `pkgs.mkSandboxImage` and registers it in `aos.sandbox.images`; `secretFiles` delivers
+   read-only host secrets into `/run/host/credentials` for guest `credential.deliver`
+   abilities:
 
    ```nix
    {
@@ -116,7 +147,10 @@ AOS Nix modules in three composable ways:
          autoStart = true;
          memory = 512 * 1024 * 1024;
          disk = 512 * 1024 * 1024;
-         roots = [ pkgs.ripgrep ];
+         packages = [ pkgs.ripgrep ];
+         secretFiles = {
+           api-token = "/run/secrets/worker-api-token";
+         };
          configFiles = [ ./worker-base.nix ];
          configuration = ''
            { ... }: {
@@ -135,16 +169,22 @@ AOS Nix modules in three composable ways:
    }
    ```
 
-## Snapshots, branching, and hibernation
+## Snapshots, branching, hibernation, and Terrane snapshot archival
 
 ```sh
 # Take a reflink snapshot and branch a new sandbox directly from it
 aos sandbox snapshot create dev baseline
 aos sandbox fork dev experiment --from-snapshot baseline
 
-# Restore an earlier snapshot on a stopped sandbox
+# Restore an earlier local snapshot on a stopped sandbox
 aos sandbox stop dev
 aos sandbox restore dev baseline
+
+# Publish a snapshot to Terrane (preserving whiteouts, opaque xattrs, and guest modes)
+aos sandbox snapshot publish dev baseline --to heads/dev-baseline --json
+
+# Restore a stopped sandbox from a verified Terrane snapshot commit
+aos sandbox restore dev --from-terrane heads/dev-baseline --json
 
 # Freeze, snapshot, and stop in one step
 aos sandbox hibernate dev --snapshot checkpoint
@@ -169,8 +209,11 @@ git fetch ./review.bundle HEAD:refs/heads/from-sandbox
 ## Packages, attachments, exports, and logs
 
 ```sh
-# Install a Nix package into the sandbox closure and /usr/local/bin PATH facade
-aos sandbox store install dev nixpkgs#ripgrep
+# Install a Nix store path into the sandbox closure and /run/host/profile PATH facade
+aos sandbox store install dev /nix/store/<hash>-ripgrep
+
+# Or install APM packages directly inside the sandbox (uses /run/host/registry when configured)
+aos sandbox store install dev ripgrep fd
 
 # Attach a host directory read-only and non-executable
 aos sandbox attach dev data ./fixtures --noexec
@@ -218,7 +261,10 @@ aos sandbox attach --noexec --subpath bin --domain private/team-a consumer tools
 aos sandbox refresh consumer art
 
 # Seed a new sandbox from Terrane (boots guest systemd PID 1 + local in-sandbox nix-daemon)
-aos sandbox create worker --seed terrane:heads/artifacts
+aos sandbox create worker --seed-terrane heads/artifacts
+
+# Boot a sandbox directly from an issuer-verified Terrane base image (lazy terrane-fuse mount)
+aos sandbox create pinned --image terrane:public:heads/sandbox-base
 
 # Manage guest services and run sandboxed Nix builds inside the sandbox as `sandbox` (UID 1000)
 aos sandbox exec worker -- systemctl is-system-running
@@ -231,8 +277,11 @@ aos sandbox rm worker
 
 ## Shell completions
 
+`aos completions <bash|zsh|fish>` automatically embeds every `aos sandbox`
+subcommand and flag. For the standalone `aos-sandbox` binary:
+
 ```sh
-aos sandbox completions bash > ~/.local/share/bash-completion/completions/aos-sandbox
+aos completions bash --command aos-sandbox > ~/.local/share/bash-completion/completions/aos-sandbox
 aos sandbox completions fish > ~/.config/fish/completions/aos-sandbox.fish
 aos sandbox completions zsh  > ~/.zsh/completions/_aos-sandbox
 ```

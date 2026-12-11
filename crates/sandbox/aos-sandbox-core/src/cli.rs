@@ -267,6 +267,58 @@ pub enum ValueKind {
     Free,
 }
 
+impl ValueKind {
+    /// Short placeholder token rendered in generated usage and help text.
+    #[must_use]
+    pub const fn placeholder(self) -> &'static str {
+        match self {
+            Self::Sandbox => "SANDBOX",
+            Self::Name => "NAME",
+            Self::Path => "PATH",
+            Self::StorePath => "STORE_PATH",
+            Self::BaseImage => "IMAGE",
+            Self::Number => "NUMBER",
+            Self::Size => "SIZE",
+            Self::Rule => "RULE",
+            Self::Publish => "PUBLISH",
+            Self::Grant => "GRANT",
+            Self::Secret => "SECRET",
+            Self::Assign => "KEY=VALUE",
+            Self::ExportRef => "SANDBOX/EXPORT",
+            Self::Phase => "PHASE",
+            Self::Switch => "on|off",
+            Self::Signal => "SIGNAL",
+            Self::User => "USER",
+            Self::Free => "VALUE",
+        }
+    }
+
+    /// Concise human description of the accepted syntax for this value kind.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Sandbox => "sandbox name or numeric ID",
+            Self::Name => "identifier (letters, digits, `-`, `_`, `.`)",
+            Self::Path => "host filesystem path",
+            Self::StorePath => "`/nix/store/<name>` path",
+            Self::BaseImage => "`/nix/store/<name>` or `terrane:[<domain>:]<ref>`",
+            Self::Number => "non-negative decimal integer",
+            Self::Size => "byte size with optional K/M/G/T suffix",
+            Self::Rule => "egress rule (`internet`, `CIDR[:ports]`, or `sandbox:<name>[:ports]`)",
+            Self::Publish => "port publish rule (`[host:]port->guest_port[/tcp|/udp]`)",
+            Self::Grant => "access grant (`user:<id>=<role>` or `group:<id>=<role>`)",
+            Self::Secret => "supplied secret (`NAME=env:VAR` or `NAME=file:PATH`)",
+            Self::Assign => "`NAME=VALUE` assignment",
+            Self::ExportRef => "`SANDBOX/EXPORT` reference",
+            Self::Phase => "`stopped`, `running`, `frozen`, or `removed`",
+            Self::Switch => "`on` or `off`",
+            Self::Signal => "signal number (`1..64`) or name (`TERM`, `KILL`, ...)",
+            Self::User => "guest username or numeric ID",
+            Self::Free => "free-form string",
+        }
+    }
+}
+
 /// Parses a POSIX signal number (`1..=64`) or name (`HUP`, `INT`, `QUIT`, `KILL`,
 /// `USR1`, `USR2`, `TERM`, case-insensitive, with optional `SIG` prefix).
 #[must_use]
@@ -488,7 +540,10 @@ pub const COMMANDS: &[CommandDef] = &[
         &["fork"],
         &[BOX_ARG, ("name", ValueKind::Name)],
         false,
-        &[flag_one("from-snapshot", ValueKind::Name)],
+        &[
+            flag_one("from-snapshot", ValueKind::Name),
+            flag_switch("json"),
+        ],
         "fork",
     ),
     cmd_def(
@@ -505,7 +560,7 @@ pub const COMMANDS: &[CommandDef] = &[
         &["hibernate"],
         &[BOX_ARG],
         false,
-        &[flag_one("snapshot", ValueKind::Name)],
+        &[flag_one("snapshot", ValueKind::Name), flag_switch("json")],
         "stop",
     ),
     cmd_def(&["remove"], &[BOX_ARG], false, &[], "remove"),
@@ -513,7 +568,7 @@ pub const COMMANDS: &[CommandDef] = &[
         &["repair"],
         &[BOX_ARG],
         false,
-        &[flag_switch("dry-run")],
+        &[flag_switch("dry-run"), flag_switch("json")],
         "repair",
     ),
     cmd_def(
@@ -572,6 +627,7 @@ pub const COMMANDS: &[CommandDef] = &[
         &[
             flag_one("for", ValueKind::Phase),
             flag_one("timeout", ValueKind::Number),
+            flag_switch("json"),
         ],
         "wait",
     ),
@@ -755,7 +811,7 @@ pub const COMMANDS: &[CommandDef] = &[
         &["export", "path"],
         &[BOX_ARG, ("name", ValueKind::Name)],
         false,
-        &[],
+        &[flag_switch("json")],
         "export-view",
     ),
     cmd_def(
@@ -1200,6 +1256,26 @@ pub fn pick(visible: &[(u64, String)], typed: &str) -> Result<u64, CliError> {
     }
 }
 
+fn format_command_synopsis(cmd: &CommandDef) -> String {
+    let name = cmd.words.join(" ");
+    let mut args: Vec<String> = cmd
+        .args
+        .iter()
+        .map(|(field, _)| format!("<{field}>"))
+        .collect();
+    args.extend(
+        cmd.optional_args
+            .iter()
+            .map(|(field, _)| format!("[<{field}>]")),
+    );
+    let rest = if cmd.rest { " [-- <cmd>...]" } else { "" };
+    if args.is_empty() {
+        format!("{name}{rest}")
+    } else {
+        format!("{name} {}{rest}", args.join(" "))
+    }
+}
+
 /// Renders a concise usage summary derived directly from [`COMMANDS`].
 #[must_use]
 pub fn render_help(program: &str) -> String {
@@ -1209,25 +1285,140 @@ pub fn render_help(program: &str) -> String {
     let _ = writeln!(out);
     let _ = writeln!(out, "Commands:");
     for cmd in COMMANDS {
-        let name = cmd.words.join(" ");
-        let mut args: Vec<String> = cmd
-            .args
-            .iter()
-            .map(|(field, _)| format!("<{field}>"))
-            .collect();
-        args.extend(
-            cmd.optional_args
-                .iter()
-                .map(|(field, _)| format!("[<{field}>]")),
-        );
-        let rest = if cmd.rest { " [-- <cmd>...]" } else { "" };
-        if args.is_empty() {
-            let _ = writeln!(out, "  {name}{rest}");
-        } else {
-            let _ = writeln!(out, "  {name} {}{rest}", args.join(" "));
-        }
+        let _ = writeln!(out, "  {}", format_command_synopsis(cmd));
     }
     let _ = writeln!(out, "  completions <bash|fish|zsh>");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Run `{program} <command> --help` for per-command arguments and flags."
+    );
+    out
+}
+
+/// Renders detailed per-command or command-group help derived from [`COMMANDS`].
+///
+/// Accepts 1 or 2 command words (exact names or unambiguous prefixes, mirroring
+/// [`parse`]). Returns `None` when `words` does not identify a known command or
+/// command group.
+#[must_use]
+pub fn render_command_help(program: &str, words: &[&str]) -> Option<String> {
+    use std::fmt::Write;
+
+    let first_raw = *words.first()?;
+    if first_raw == "completions" {
+        if words.len() > 1 {
+            return None;
+        }
+        let mut out = String::new();
+        let _ = writeln!(out, "Usage: {program} completions <bash|fish|zsh>");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Prints a shell completion script for `{program}` to standard output."
+        );
+        return Some(out);
+    }
+
+    let top_words: Vec<&str> = COMMANDS
+        .iter()
+        .filter_map(|cmd| cmd.words.first().copied())
+        .collect();
+    let first = resolve(&top_words, first_raw).ok()?;
+    let group: Vec<&CommandDef> = COMMANDS
+        .iter()
+        .filter(|cmd| cmd.words.first().copied() == Some(first))
+        .collect();
+
+    if let Some(&cmd) = group.iter().find(|cmd| cmd.words.len() == 1) {
+        return Some(render_single_command_help(program, cmd));
+    }
+
+    if let Some(&second_raw) = words.get(1) {
+        let sub_words: Vec<&str> = group
+            .iter()
+            .filter_map(|cmd| cmd.words.get(1).copied())
+            .collect();
+        let second = resolve(&sub_words, second_raw).ok()?;
+        let cmd = group.into_iter().find(|cmd| cmd.words == [first, second])?;
+        return Some(render_single_command_help(program, cmd));
+    }
+
+    // Two-word group requested without a subcommand (e.g. `aos sandbox config --help`).
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Usage: {program} {first} <subcommand> [args...] [flags...]"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Subcommands:");
+    for cmd in group {
+        let _ = writeln!(out, "  {}", format_command_synopsis(cmd));
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Run `{program} {first} <subcommand> --help` for flags and argument formats."
+    );
+    Some(out)
+}
+
+fn render_single_command_help(program: &str, cmd: &CommandDef) -> String {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    let flags_suffix = if cmd.flags.is_empty() {
+        ""
+    } else {
+        " [flags...]"
+    };
+    let _ = writeln!(
+        out,
+        "Usage: {program} {}{flags_suffix}",
+        format_command_synopsis(cmd)
+    );
+
+    if !cmd.args.is_empty() || !cmd.optional_args.is_empty() || cmd.rest {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Arguments:");
+        for (field, kind) in cmd.args {
+            let _ = writeln!(out, "  <{field}>  {}", kind.description());
+        }
+        for (field, kind) in cmd.optional_args {
+            let _ = writeln!(out, "  [<{field}>]  {} (optional)", kind.description());
+        }
+        if cmd.rest {
+            let _ = writeln!(out, "  [-- <cmd>...]  trailing verbatim command arguments");
+        }
+    }
+
+    if !cmd.flags.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Flags:");
+        let specs: Vec<(String, String)> = cmd
+            .flags
+            .iter()
+            .map(|flag| {
+                let left = match flag.value {
+                    Some(kind) => format!("--{} <{}>", flag.long, kind.placeholder()),
+                    None => format!("--{}", flag.long),
+                };
+                let mut right = match flag.value {
+                    Some(kind) => kind.description().to_string(),
+                    None => "boolean switch".to_string(),
+                };
+                if flag.many {
+                    right.push_str(" (repeatable)");
+                }
+                (left, right)
+            })
+            .collect();
+        let width = specs.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
+        for (left, right) in specs {
+            let _ = writeln!(out, "  {left:<width$}  {right}");
+        }
+    }
+
     out
 }
 
@@ -1380,5 +1571,62 @@ pub fn generate_completions(bin_name: &str, shell: &str) -> Option<String> {
             Some(out)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse, render_command_help, render_help};
+
+    #[test]
+    fn render_command_help_covers_single_group_two_word_and_completions() {
+        let create = render_command_help("aos sandbox", &["create"]).expect("create help");
+        assert!(create.contains("Usage: aos sandbox create <name> [flags...]"));
+        assert!(create.contains("--image <IMAGE>"));
+        assert!(create.contains("(repeatable)"));
+        assert!(create.contains("--json"));
+
+        let config_group =
+            render_command_help("aos sandbox", &["config"]).expect("config group help");
+        assert!(config_group.contains("Subcommands:"));
+        assert!(config_group.contains("config sync <sandbox>"));
+        assert!(config_group.contains("config rollback <sandbox>"));
+
+        let config_sync =
+            render_command_help("aos sandbox", &["config", "sync"]).expect("config sync help");
+        assert!(config_sync.contains("Usage: aos sandbox config sync <sandbox> [flags...]"));
+        assert!(config_sync.contains("--config <PATH>"));
+        assert!(config_sync.contains("--apply"));
+
+        let restore = render_command_help("aos sandbox", &["restore"]).expect("restore help");
+        assert!(restore.contains("[<name>]"));
+        assert!(restore.contains("--from-terrane <VALUE>"));
+
+        let completions =
+            render_command_help("aos sandbox", &["completions"]).expect("completions help");
+        assert!(completions.contains("completions <bash|fish|zsh>"));
+
+        assert!(render_command_help("aos sandbox", &["nonexistent"]).is_none());
+        assert!(render_help("aos sandbox").contains("--help"));
+    }
+
+    #[test]
+    fn structured_commands_accept_json_flag() {
+        for tokens in [
+            vec!["fork", "dev", "copy", "--json"],
+            vec!["hibernate", "dev", "--json"],
+            vec!["repair", "dev", "--dry-run", "--json"],
+            vec!["wait", "dev", "--for", "running", "--json"],
+            vec!["export", "path", "dev", "out", "--json"],
+        ] {
+            let owned: Vec<String> = tokens.into_iter().map(str::to_string).collect();
+            let parsed = parse(&owned).expect("command accepts --json");
+            assert!(
+                parsed
+                    .flags
+                    .iter()
+                    .any(|(name, val)| name == "json" && val.is_none())
+            );
+        }
     }
 }

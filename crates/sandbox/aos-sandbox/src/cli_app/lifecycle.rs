@@ -180,10 +180,12 @@ pub(super) fn cmd_fork(client: &CliClient<'_>, inv: &Invocation) -> Result<i32, 
     }
     let reply = client.rpc_simple(&Value::Object(req))?;
     let code = client.check_reply(&reply)?;
-    if code == 0
-        && let Some(new_id) = reply.get("sandbox").and_then(Value::as_u64)
-    {
-        println!("{new_id}");
+    if code == 0 {
+        if client.json {
+            print_json(&reply);
+        } else if let Some(new_id) = reply.get("sandbox").and_then(Value::as_u64) {
+            println!("{new_id}");
+        }
     }
     Ok(code)
 }
@@ -243,8 +245,12 @@ pub(super) fn cmd_repair(client: &CliClient<'_>, inv: &Invocation) -> Result<i32
         "dry_run": dry_run,
     }))?;
     let code = client.check_reply(&reply)?;
-    if code == 0 && dry_run {
-        print_repair_dry_run_human(id, &reply);
+    if code == 0 {
+        if client.json {
+            print_json(&reply);
+        } else if dry_run {
+            print_repair_dry_run_human(id, &reply);
+        }
     }
     Ok(code)
 }
@@ -319,7 +325,11 @@ pub(super) fn cmd_wait(client: &CliClient<'_>, inv: &Invocation) -> Result<i32, 
         req.insert("timeout".to_string(), json!(t));
     }
     let reply = client.rpc_simple(&Value::Object(req))?;
-    client.check_reply(&reply)
+    let code = client.check_reply(&reply)?;
+    if code == 0 && client.json {
+        print_json(&reply);
+    }
+    Ok(code)
 }
 
 /// Freezes (if running), snapshots, and stops a sandbox (`hibernate`).
@@ -373,7 +383,15 @@ pub(super) fn cmd_hibernate(
             return Ok(stop_code);
         }
     }
-    println!("hibernated sandbox {id} to snapshot `{snap_name}`");
+    if client.json {
+        print_json(&json!({
+            "sandbox": id,
+            "snapshot": snap_name,
+            "phase": "stopped",
+        }));
+    } else {
+        println!("hibernated sandbox {id} to snapshot `{snap_name}`");
+    }
     Ok(0)
 }
 
@@ -643,10 +661,12 @@ pub(super) fn cmd_export_path(
         "name": inv.args[1],
     }))?;
     let code = client.check_reply(&reply)?;
-    if code == 0
-        && let Some(p) = reply.get("path").and_then(Value::as_str)
-    {
-        println!("{p}");
+    if code == 0 {
+        if client.json {
+            print_json(&reply);
+        } else if let Some(p) = reply.get("path").and_then(Value::as_str) {
+            println!("{p}");
+        }
     }
     Ok(code)
 }

@@ -9,14 +9,32 @@ filesystem tree store. `aos.sandbox.terrane.enable` defaults to
 ## Architecture and trust boundary
 
 All Terrane reads, cryptographic verifications, and signed publications occur
-on the host side inside `aos-sandboxd` and `aos-sbx-bind`:
+on the host side inside `aos-sandboxd`, `aos-sbx-rootfs`, and `aos-sbx-bind`:
 
 - **Dedicated static `aos-sbx-init` crate.** Confined PID 1 lives in its own
   minimal crate (`crates/sandbox/aos-sbx-init`) with zero runtime store
   references (`allowedReferences = []`). The host daemon and helpers
-  (`crates/sandbox/aos-sandbox`) link the full Terrane stack (`terrane-store`,
-  `terrane-pack` with hardened RFC 8878 Zstd, `terrane-checkout`,
-  `terrane-index`, `terrane-host-ipc`, `terrane-trust`, `terrane-authz`).
+  (`crates/sandbox/aos-sandbox`) link the Terrane store/pack/checkout/index/IPC
+  crates (`terrane-store`, `terrane-pack` with hardened RFC 8878 Zstd,
+  `terrane-checkout`, `terrane-index`, `terrane-host-ipc`).
+- **Terrane base images (`--image terrane:[<domain>:]<ref>`).** `aos-sbx-rootfs`
+  supports verified Terrane base images alongside `/nix/store/` rootfs trees.
+  Issuer verification fails closed (`allow_local_daemon_signer = false`,
+  requiring non-empty `policy.terrane.issuers`). For `public` base images when
+  `/dev/fuse` and `terrane-cached` are available, `aos-sbx-rootfs` mounts
+  `terrane-fuse --uid <uid_first> --gid <uid_first>` directly on `lower_mapped`
+  so FUSE NAR inodes report the sandbox slot's mapped UID/GID without requiring
+  `MOUNT_ATTR_IDMAP`; private domains and FUSE-less hosts fall back to
+  XFS materialization under `<STATE_ROOT>/.bases/terrane-<digest>` + ID-mapped
+  bind mount.
+- **Portable Terrane snapshots (`snapshot publish` & `restore --from-terrane`).**
+  `snapshot_terrane.rs` archives local XFS snapshots into a schema-versioned
+  Terrane tree (`aos.sandbox.terrane-snapshot/v1`) containing `manifest.json`,
+  NAR-sanitized `work/` and `upper/`, and `upper-meta.json` recording overlayfs
+  whiteouts (`S_IFCHR(0, 0)`), `trusted.overlay.opaque` xattrs, and guest
+  `uid`/`gid`/`mode`. On restore, every relative path is validated under Linux
+  `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` before replaying whiteouts,
+  opaque xattrs, and ownership/modes.
 - **Real `terrane-store` + `.idx` index filtering.** `terrane_bridge.rs` reads
   and writes directly through `terrane_store::FsStore`, uses sibling `.idx`
   indexes to demand-load only the packs needed for the resolved commit closure,
