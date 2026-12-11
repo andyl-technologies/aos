@@ -9,16 +9,16 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::fetch::MAX_SURFACE_LIST_OBJECTS;
+use crate::fetch::MAX_SURFACE_LIST_PATH_BYTES;
 use crate::fetch::SurfaceListedEvidence;
 use crate::fetch::SurfaceListingBudget;
 use crate::fetch::SurfaceObjectEvidence;
 use crate::fetch::SurfaceProvider;
-use crate::fetch::MAX_SURFACE_LIST_OBJECTS;
-use crate::fetch::MAX_SURFACE_LIST_PATH_BYTES;
 use crate::fetch::WORKER_MAX_SURFACE_LIST_OBJECTS;
 use crate::fetch::WORKER_MAX_SURFACE_LIST_PATH_BYTES;
 use crate::surface_write::SurfaceWriteProvider;
@@ -317,6 +317,9 @@ pub async fn rescan_cache(
         );
     }
 
+    let _ = db
+        .settle_expired_object_deletion_receipts(Some(cache.id), now, 128)
+        .await?;
     let initial_state = db
         .cache_gc_topology_state(cache.id)
         .await?
@@ -351,14 +354,14 @@ pub async fn rescan_cache(
         && let Err(cleanup_error) = db
             .fail_cache_inventory_topology(cache.id, generation, &owner_token)
             .await
-        {
-            tracing::warn!(
-                cache_id = cache.id,
-                generation,
-                error = %format!("{cleanup_error:#}"),
-                "cache inventory cleanup failed; the ownership lease will permit takeover"
-            );
-        }
+    {
+        tracing::warn!(
+            cache_id = cache.id,
+            generation,
+            error = %format!("{cleanup_error:#}"),
+            "cache inventory cleanup failed; the ownership lease will permit takeover"
+        );
+    }
     result
 }
 
@@ -423,6 +426,9 @@ pub async fn rescan_cache_bounded(
             cont.clone()
         }
         None => {
+            let _ = db
+                .settle_expired_object_deletion_receipts(Some(cache.id), now, 128)
+                .await?;
             let initial_state = db
                 .cache_gc_topology_state(cache.id)
                 .await?
@@ -466,14 +472,14 @@ pub async fn rescan_cache_bounded(
         && let Err(cleanup_error) = db
             .fail_cache_inventory_topology(cache.id, generation, &owner_token)
             .await
-        {
-            tracing::warn!(
-                cache_id = cache.id,
-                generation,
-                error = %format!("{cleanup_error:#}"),
-                "bounded cache inventory cleanup failed; the ownership lease will permit takeover"
-            );
-        }
+    {
+        tracing::warn!(
+            cache_id = cache.id,
+            generation,
+            error = %format!("{cleanup_error:#}"),
+            "bounded cache inventory cleanup failed; the ownership lease will permit takeover"
+        );
+    }
     result
 }
 
@@ -527,20 +533,21 @@ pub async fn recover_expired_cache_writes(
                     && matches!(
                         current.state.as_str(),
                         "observing" | "active" | "completing"
-                    ) {
-                        let detail = crate::jobs::redacted_operation_failure(&format!("{error:#}"));
-                        if let Err(defer_error) = db
-                            .defer_cache_write_recovery(
-                                &ticket.ticket_id,
-                                current.resource_version,
-                                now,
-                                &detail,
-                            )
-                            .await
-                        {
-                            tracing::warn!(ticket = %ticket.ticket_id, error = %format!("{defer_error:#}"), "deferring cache write recovery failed");
-                        }
+                    )
+                {
+                    let detail = crate::jobs::redacted_operation_failure(&format!("{error:#}"));
+                    if let Err(defer_error) = db
+                        .defer_cache_write_recovery(
+                            &ticket.ticket_id,
+                            current.resource_version,
+                            now,
+                            &detail,
+                        )
+                        .await
+                    {
+                        tracing::warn!(ticket = %ticket.ticket_id, error = %format!("{defer_error:#}"), "deferring cache write recovery failed");
                     }
+                }
                 tracing::warn!(ticket = %ticket.ticket_id, error = %crate::jobs::redacted_operation_failure(&format!("{error:#}")), "cache write recovery deferred");
             }
         }
@@ -568,6 +575,11 @@ async fn recover_one_cache_write(
             .abort_cache_write_ticket(&ticket.ticket_id, ticket.resource_version, "failed", now)
             .await;
     }
+    let multipart = if ticket.upload_kind == "multipart" {
+        db.cache_multipart_upload(&ticket.ticket_id).await?
+    } else {
+        None
+    };
     let placement = db
         .surface_placement(ticket.placement_id)
         .await?
@@ -594,11 +606,43 @@ async fn recover_one_cache_write(
                 now,
             )
             .await?;
+        if multipart.is_some() {
+            let _ = db
+                .settle_cache_multipart_completed(&ticket.ticket_id, now)
+                .await?;
+        }
         return db
             .recover_expired_cache_write_ticket(&ticket.ticket_id, observed.resource_version, now)
             .await;
     }
+    if ticket.upload_kind == "multipart" && ticket.backend_upload_id.is_none() {
+        if let Some(ref upload) = multipart {
+            if upload.create_dispatched_at.is_some() && upload.create_closed_at.is_none() {
+                let settle_at = upload
+                    .create_expires_at
+                    .unwrap_or(upload.created_at)
+                    .saturating_add(aos_hub_db::db::CACHE_GC_CLOCK_SKEW_SECS);
+                if now < settle_at {
+                    let _ = db.begin_cache_multipart_abort(&ticket.ticket_id).await;
+                    bail!(
+                        "multipart create request is still within its expiry+skew settlement window"
+                    );
+                }
+            }
+            return db
+                .confirm_cache_multipart_abort(
+                    &ticket.ticket_id,
+                    ticket.resource_version,
+                    "failed",
+                    now,
+                )
+                .await;
+        }
+    }
     let abort_outcome = if let Some(upload_id) = ticket.backend_upload_id.as_deref() {
+        if multipart.is_some() {
+            let _ = db.begin_cache_multipart_abort(&ticket.ticket_id).await;
+        }
         Some(
             writers
                 .placement_writer(&placement)
@@ -630,28 +674,59 @@ async fn recover_one_cache_write(
     );
     match abort_outcome {
         Some(MultipartAbortOutcome::Aborted | MultipartAbortOutcome::Absent) => {
-            db.abort_cache_write_ticket(&ticket.ticket_id, ticket.resource_version, "failed", now)
+            if multipart.is_some() {
+                db.confirm_cache_multipart_abort(
+                    &ticket.ticket_id,
+                    ticket.resource_version,
+                    "failed",
+                    now,
+                )
                 .await
+            } else {
+                db.abort_cache_write_ticket(
+                    &ticket.ticket_id,
+                    ticket.resource_version,
+                    "failed",
+                    now,
+                )
+                .await
+            }
         }
         Some(MultipartAbortOutcome::PossiblyCompleted) | None => {
             if classification == ExpiredWriteClassification::Replacement
-                && let Some(observed) = observed.as_ref() {
-                    let observed = db
-                        .observe_expired_cache_write_ticket_size(
-                            &ticket.ticket_id,
-                            ticket.resource_version,
-                            observed.size,
-                            now,
-                        )
+                && let Some(observed) = observed.as_ref()
+            {
+                let observed = db
+                    .observe_expired_cache_write_ticket_size(
+                        &ticket.ticket_id,
+                        ticket.resource_version,
+                        observed.size,
+                        now,
+                    )
+                    .await?;
+                if multipart.is_some() {
+                    let _ = db
+                        .settle_cache_multipart_completed(&ticket.ticket_id, now)
                         .await?;
-                    return db
-                        .recover_expired_cache_write_ticket(
-                            &ticket.ticket_id,
-                            observed.resource_version,
-                            now,
-                        )
-                        .await;
                 }
+                return db
+                    .recover_expired_cache_write_ticket(
+                        &ticket.ticket_id,
+                        observed.resource_version,
+                        now,
+                    )
+                    .await;
+            }
+            if multipart.is_some() {
+                // Unconfirmed multipart abort on an expired ticket: give up
+                // with a durable leak entry once all signed requests have
+                // expired past skew, keeping the bytes charged until observed
+                // gone (`CACHE-38`).
+                let _ = db
+                    .give_up_cache_multipart_upload(&ticket.ticket_id, ticket.resource_version, now)
+                    .await?;
+                return Ok(());
+            }
             // Never release an attempted write from absence or an unchanged
             // prior object. Preserve the declaration and GC fence until a
             // complete placement inventory covers the ticket.
@@ -920,20 +995,21 @@ async fn build_inventory(
                     })
                 };
                 if let Some(staged) = staged_surface_object
-                    && staged_surface_ids.insert(staged.object_key.clone()) {
-                        retained_budget.record(staged.object_key.len())?;
-                        stage_observed_surface_object(
-                            db,
-                            cache.id,
-                            generation,
-                            now,
-                            placement.id,
-                            owner_token,
-                            &staged,
-                            observed,
-                        )
-                        .await?;
-                    }
+                    && staged_surface_ids.insert(staged.object_key.clone())
+                {
+                    retained_budget.record(staged.object_key.len())?;
+                    stage_observed_surface_object(
+                        db,
+                        cache.id,
+                        generation,
+                        now,
+                        placement.id,
+                        owner_token,
+                        &staged,
+                        observed,
+                    )
+                    .await?;
+                }
 
                 if !path.ends_with(".narinfo") {
                     continue;
@@ -2236,7 +2312,10 @@ mod tests {
             Some(digest)
         );
         assert!(sha256_hash_matches(
-            &format!("sha256:{}", aos_core::nix_base32::encode_nix_base32(&digest)),
+            &format!(
+                "sha256:{}",
+                aos_core::nix_base32::encode_nix_base32(&digest)
+            ),
             &digest
         ));
         assert!(sha256_hash_matches(

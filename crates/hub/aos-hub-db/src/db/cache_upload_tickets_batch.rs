@@ -138,7 +138,7 @@ impl Database {
                                  = ticket.binding_resource_version
                                AND credential.validation_state = 'valid'
                                AND cache_state.inventory_generation
-                                 = ticket.starting_inventory_generation) AS topology_current
+                                 >= ticket.starting_inventory_generation) AS topology_current
                        FROM cache_write_tickets ticket
                       WHERE ticket.cache_id = ?1 AND ticket.active_cache_slot = 1
                         AND ticket.object_key IN ({placeholders})

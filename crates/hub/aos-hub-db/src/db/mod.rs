@@ -564,6 +564,9 @@ pub fn portable_relational_id(incarnation: uuid::Uuid) -> i64 {
 /// Version 30 appends passkey `owner_incarnation` and soft-delete counter
 /// retention columns on `webauthn_credentials`, plus terminal `expired_at` on
 /// `topology_plans`.
+/// Version 31 appends durable cache GC deletion leases, receipt settlement
+/// deadlines, per-location quota charges, leak ledger rows, and cache multipart
+/// upload lifecycle rows.
 pub const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
     include_str!("002-r2-gc-incarnation.sql"),
@@ -595,6 +598,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("migration-0020-direct-inline-objects.sql"),
     include_str!("migration-0020-package-assessment.sql"),
     include_str!("migration-0021-iam-passkey-incarnation.sql"),
+    include_str!("migration-0022-cache-gc-leases-leaks-multipart.sql"),
 ];
 
 /// Immutable lineage prefix shared across all canonical serving schema versions.
@@ -613,7 +617,7 @@ pub const MIN_SERVING_SCHEMA_VERSION: usize = 1;
 ///
 /// Historical development ledgers are incompatible even when their integer
 /// version happens to match a production migration.
-pub const SCHEMA_IDENTITY: &str = "aos-hub/canonical-serving/30";
+pub const SCHEMA_IDENTITY: &str = "aos-hub/canonical-serving/31";
 
 /// Returns every migration's individual SQL statements, in order.
 ///
@@ -2188,7 +2192,8 @@ pub fn snapshot_schema_identity(generation: usize) -> Result<&'static str> {
         27 => Ok("aos-hub/canonical-serving/27"),
         28 => Ok("aos-hub/canonical-serving/28"),
         29 => Ok("aos-hub/canonical-serving/29"),
-        30 => Ok(SCHEMA_IDENTITY),
+        30 => Ok("aos-hub/canonical-serving/30"),
+        31 => Ok(SCHEMA_IDENTITY),
         _ => anyhow::bail!("unsupported snapshot schema generation"),
     }
 }

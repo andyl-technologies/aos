@@ -7,8 +7,8 @@ use std::io::Read;
 use aos_hub_db::backend::sqlite_snapshot::CompiledSqliteSnapshotCatalogue;
 use aos_hub_db::backend::sqlite_snapshot::CompiledSqliteSnapshotDisposition as Disposition;
 use aos_hub_db::backend::sqlite_snapshot::CompiledSqliteSnapshotObjectKind as ObjectKind;
-use aos_hub_db::snapshot::archive::records::verify_database_capture_with_schema;
 use aos_hub_db::snapshot::archive::records::VerifiedDatabaseCaptureRecords;
+use aos_hub_db::snapshot::archive::records::verify_database_capture_with_schema;
 use aos_hub_db::value::Row;
 use aos_hub_db::value::Value;
 use rusqlite::types::{ToSqlOutput, ValueRef};
@@ -27,7 +27,7 @@ mod lifetimes;
 
 pub(super) fn verify<M: Read, P: Read>(
     inputs: ScratchVerificationInputs<M, P>,
-    catalogues: [CompiledSqliteSnapshotCatalogue; 13],
+    catalogues: [CompiledSqliteSnapshotCatalogue; 15],
     limits: ScratchVerificationLimits,
     budget: WorkBudget,
     projection: Option<Box<dyn super::ScratchProjection>>,
@@ -236,9 +236,10 @@ impl MemoryReplay {
         for kind in [ObjectKind::Table, ObjectKind::Index, ObjectKind::View] {
             for definition in self.catalogue.definitions() {
                 if definition.kind() == kind
-                    && let Some(sql) = definition.sql() {
-                        self.execute(sql, Failure::Schema)?;
-                    }
+                    && let Some(sql) = definition.sql()
+                {
+                    self.execute(sql, Failure::Schema)?;
+                }
             }
         }
         Ok(())
@@ -633,13 +634,13 @@ mod tests {
     #[tokio::test]
     async fn exact_compiled_corpus_has_no_seeds_triggers_or_retained_to_omitted_fks() {
         let catalogue = CompiledSqliteSnapshotCatalogue::load().await.unwrap();
-        assert_eq!(catalogue.schema().tables.len(), 303);
+        assert_eq!(catalogue.schema().tables.len(), 306);
         let limits = ScratchVerificationLimits::default();
         let budget = WorkBudget::new(limits, Default::default(), Default::default()).unwrap();
         // Construction traverses EVERY retained FK, fails unknown dispositions
         // and rejects unsupported kinds before any archive row is consumed.
         let mut scratch = MemoryReplay::new(catalogue, limits, budget).unwrap();
-        assert_eq!(scratch.tables.len(), 292);
+        assert_eq!(scratch.tables.len(), 295);
         assert_eq!(scratch.retained_rows, 0);
         for table in &scratch.catalogue.schema().tables {
             let count = scratch

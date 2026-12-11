@@ -1057,18 +1057,69 @@ impl Database {
         Ok(u64::try_from(rows.len())?)
     }
 
+    /// Prunes up to `limit` settled `cache_multipart_uploads` rows belonging to
+    /// terminal, covered/aborted/failed `cache_write_tickets` older than
+    /// `cutoff` whose create and complete requests have expired past skew.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_terminal_cache_multipart_uploads(
+        &self,
+        cutoff: i64,
+        limit: i64,
+    ) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "DELETE FROM cache_multipart_uploads
+                 WHERE ticket_id IN (
+                   SELECT ticket_id FROM (
+                     SELECT u.ticket_id
+                     FROM cache_multipart_uploads u
+                     JOIN cache_write_tickets t ON t.ticket_id = u.ticket_id
+                     WHERE u.state IN ('completed', 'aborted', 'leaked')
+                       AND u.settled_at IS NOT NULL
+                       AND u.settled_at <= ?1
+                       AND (u.create_dispatched_at IS NULL
+                         OR u.create_closed_at IS NOT NULL
+                         OR (u.create_expires_at IS NOT NULL
+                           AND u.create_expires_at + ?3 <= ?1))
+                       AND (u.complete_dispatched_at IS NULL
+                         OR u.complete_closed_at IS NOT NULL
+                         OR (u.complete_expires_at IS NOT NULL
+                           AND u.complete_expires_at + ?3 <= ?1))
+                       AND (
+                         (t.state = 'completed' AND t.covered_inventory_generation IS NOT NULL)
+                         OR t.state IN ('aborted', 'failed')
+                       )
+                       AND COALESCE(t.finished_at, t.expires_at) <= ?1
+                     ORDER BY u.settled_at, u.ticket_id
+                     LIMIT ?2
+                   ) AS terminal_cache_multipart_uploads
+                 )",
+                &vals![cutoff, limit, super::CACHE_GC_CLOCK_SKEW_SECS],
+            )
+            .await
+    }
+
     /// Prunes up to `limit` terminal, unreferenced `cache_write_tickets` older
-    /// than `cutoff` whose part rows have already been drained.
+    /// than `cutoff` whose part and multipart-upload rows have already been
+    /// drained (`CACHE-4`, `CACHE-38`).
     ///
     /// Completed tickets are pruned only once covered by a published inventory
     /// generation (`covered_inventory_generation IS NOT NULL`); `aborted` and
-    /// `failed` tickets are pruned once past `cutoff`.
+    /// `failed` tickets are pruned once past `cutoff`. A ticket row is never
+    /// pruned while a `cache_multipart_uploads` row still references it.
     ///
     /// # Errors
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_terminal_cache_write_tickets(&self, cutoff: i64, limit: i64) -> Result<u64> {
         ensure_batch_limit(limit)?;
+        let _ = self
+            .prune_terminal_cache_multipart_uploads(cutoff, limit)
+            .await?;
         self.backend
             .execute(
                 "DELETE FROM cache_write_tickets
@@ -1088,6 +1139,10 @@ impl Database {
                          SELECT 1 FROM cache_write_ticket_parts p
                          WHERE p.ticket_id = t.ticket_id
                        )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_multipart_uploads u
+                         WHERE u.ticket_id = t.ticket_id
+                       )
                      ORDER BY COALESCE(t.finished_at, t.expires_at), t.ticket_id
                      LIMIT ?2
                    ) AS terminal_cache_write_tickets
@@ -1097,8 +1152,9 @@ impl Database {
             .await
     }
 
-    /// Prunes up to `limit` finalized `object_deletion_attempt_receipts`
-    /// belonging to terminal `object_deletion_jobs` older than `cutoff`.
+    /// Prunes up to `limit` finalized and settled
+    /// `object_deletion_attempt_receipts` belonging to terminal
+    /// `object_deletion_jobs` older than `cutoff`.
     ///
     /// # Errors
     ///
@@ -1121,6 +1177,9 @@ impl Database {
                      WHERE r.state = 'finalized'
                        AND r.finalized_at IS NOT NULL
                        AND r.finalized_at <= ?1
+                       AND (r.settled_at IS NOT NULL
+                         OR r.settlement_expires_at IS NULL
+                         OR r.settlement_expires_at <= ?1)
                        AND j.state IN ('succeeded', 'abandoned', 'cancelled')
                      ORDER BY r.finalized_at, r.request_id
                      LIMIT ?2

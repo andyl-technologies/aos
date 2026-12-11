@@ -2,12 +2,12 @@
 
 use aos_hub_db::backend::SqlxBackend;
 use aos_hub_db::db::Database;
-use aos_hub_db::mirror_work::digest;
 use aos_hub_db::mirror_work::MirrorOriginal;
 use aos_hub_db::mirror_work::MirrorPart;
 use aos_hub_db::mirror_work::MirrorProgress;
 use aos_hub_db::mirror_work::MirrorVerification;
 use aos_hub_db::mirror_work::MirrorVerifiedObject;
+use aos_hub_db::mirror_work::digest;
 use aos_hub_db::snapshot::ClassifiedCell;
 use aos_hub_db::snapshot::SnapshotClassifier;
 use aos_hub_db::snapshot::SnapshotRowDisposition;
@@ -228,8 +228,8 @@ async fn current_generation_replays_mirror_child_before_registry_with_exact_priv
     .unwrap();
     assert_eq!(recovered, vec![mirror_row(&original)]);
     let report = scratch(&fixture).await.unwrap();
-    assert_eq!(report.records().counts().tables, 303);
-    assert_eq!(report.checked_tables(), 292);
+    assert_eq!(report.records().counts().tables, 306);
+    assert_eq!(report.checked_tables(), 295);
     assert_eq!(report.synthetic_lineage_rows(), 2);
     let (metadata, _) = plaintext(&fixture);
     let names = lines(&metadata)

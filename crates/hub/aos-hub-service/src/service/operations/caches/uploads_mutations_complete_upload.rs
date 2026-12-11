@@ -19,39 +19,40 @@ impl RpcService {
         parts: &[aos_hub_model::storage::PartTag],
     ) -> SurfaceWriteOutcome {
         if let Ok(Some(ticket)) = self.db.cache_write_ticket(upload_id).await
-            && ticket.state == "completed" {
-                let cache = match self.db.binary_cache_by_stable_id(slug).await {
-                    Ok(Some(cache)) => Some(cache),
-                    Ok(None) => match self.db.binary_cache_by_slug(slug).await {
-                        Ok(cache) => cache,
-                        Err(error) => return internal_write(error),
-                    },
+            && ticket.state == "completed"
+        {
+            let cache = match self.db.binary_cache_by_stable_id(slug).await {
+                Ok(Some(cache)) => Some(cache),
+                Ok(None) => match self.db.binary_cache_by_slug(slug).await {
+                    Ok(cache) => cache,
                     Err(error) => return internal_write(error),
-                };
-                let Some(cache) =
-                    cache.filter(|cache| cache.id == ticket.cache_id && cache.deleted_at.is_none())
-                else {
-                    return SurfaceWriteOutcome::NotFound;
-                };
-                if let Err(deny) = self.require_cache_admin(auth, &cache).await {
-                    return auth_denial_to_write_outcome(deny);
-                }
-                let durable_parts = match self.db.cache_write_ticket_parts(upload_id).await {
-                    Ok(parts) => parts,
-                    Err(error) => return internal_write(error),
-                };
-                return if ticket.upload_kind == "multipart"
-                    && ticket.object_key == path
-                    && ticket.observed_final_size == Some(ticket.declared_size)
-                    && multipart_completion_matches(&durable_parts, parts, ticket.declared_size)
-                {
-                    SurfaceWriteOutcome::Created
-                } else {
-                    SurfaceWriteOutcome::NotWritable(
-                        "completed multipart retry does not match its durable request",
-                    )
-                };
+                },
+                Err(error) => return internal_write(error),
+            };
+            let Some(cache) =
+                cache.filter(|cache| cache.id == ticket.cache_id && cache.deleted_at.is_none())
+            else {
+                return SurfaceWriteOutcome::NotFound;
+            };
+            if let Err(deny) = self.require_cache_admin(auth, &cache).await {
+                return auth_denial_to_write_outcome(deny);
             }
+            let durable_parts = match self.db.cache_write_ticket_parts(upload_id).await {
+                Ok(parts) => parts,
+                Err(error) => return internal_write(error),
+            };
+            return if ticket.upload_kind == "multipart"
+                && ticket.object_key == path
+                && ticket.observed_final_size == Some(ticket.declared_size)
+                && multipart_completion_matches(&durable_parts, parts, ticket.declared_size)
+            {
+                SurfaceWriteOutcome::Created
+            } else {
+                SurfaceWriteOutcome::NotWritable(
+                    "completed multipart retry does not match its durable request",
+                )
+            };
+        }
         match self
             .resolve_cache_upload_ticket(auth, slug, path, upload_id, true)
             .await
@@ -258,7 +259,15 @@ impl RpcService {
             .await
         {
             Ok(Some((_cache, ticket, writer))) => {
+                let now = clock::now_unix_secs();
+                let multipart = match self.db.cache_multipart_upload(&ticket.ticket_id).await {
+                    Ok(upload) => upload,
+                    Err(error) => return internal_write(error),
+                };
                 if let Some(backend_upload_id) = ticket.backend_upload_id.clone() {
+                    if multipart.is_some() {
+                        let _ = self.db.begin_cache_multipart_abort(&ticket.ticket_id).await;
+                    }
                     match writer.abort_multipart(path, &backend_upload_id).await {
                         Ok(
                             aos_hub_model::storage::MultipartAbortOutcome::Aborted
@@ -309,7 +318,6 @@ impl RpcService {
                                                 },
                                             );
                                         if matches_admitted {
-                                            let now = clock::now_unix_secs();
                                             let completing = if ticket.state == "completing" {
                                                 ticket
                                             } else {
@@ -344,6 +352,17 @@ impl RpcService {
                                                         Err(error) => return internal_write(error),
                                                     }
                                                 };
+                                            if multipart.is_some()
+                                                && let Err(error) = self
+                                                    .db
+                                                    .settle_cache_multipart_completed(
+                                                        &reconciled.ticket_id,
+                                                        now,
+                                                    )
+                                                    .await
+                                            {
+                                                return internal_write(error);
+                                            }
                                             return match self
                                                 .db
                                                 .complete_cache_write_ticket(
@@ -379,6 +398,37 @@ impl RpcService {
                         }
                         Err(error) => return internal_write(error),
                     }
+                } else if let Some(ref upload) = multipart {
+                    // An uninitialized upload with an in-flight create request
+                    // enters `aborting` and waits until signed-create expiry
+                    // plus skew before confirming `aborted` (`CACHE-39`).
+                    if upload.create_dispatched_at.is_some() && upload.create_closed_at.is_none() {
+                        let settle_at = upload
+                            .create_expires_at
+                            .unwrap_or(upload.created_at)
+                            .saturating_add(aos_hub_db::db::CACHE_GC_CLOCK_SKEW_SECS);
+                        if now < settle_at {
+                            let _ = self.db.begin_cache_multipart_abort(&ticket.ticket_id).await;
+                            return SurfaceWriteOutcome::NotWritable(
+                                "multipart create request is still in flight; retry abort after signed-create expiry",
+                            );
+                        }
+                    }
+                }
+                if multipart.is_some() {
+                    return match self
+                        .db
+                        .confirm_cache_multipart_abort(
+                            &ticket.ticket_id,
+                            ticket.resource_version,
+                            "aborted",
+                            now,
+                        )
+                        .await
+                    {
+                        Ok(()) => SurfaceWriteOutcome::Created,
+                        Err(error) => internal_write(error),
+                    };
                 }
                 return match self
                     .db
@@ -386,7 +436,7 @@ impl RpcService {
                         &ticket.ticket_id,
                         ticket.resource_version,
                         "aborted",
-                        clock::now_unix_secs(),
+                        now,
                     )
                     .await
                 {
