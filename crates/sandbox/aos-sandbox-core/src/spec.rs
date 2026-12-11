@@ -30,6 +30,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::addr::{Cidr, format_dotted, parse_dotted};
+use crate::nesting::NestingSpec;
 use crate::text::{beneath, valid_name, valid_path};
 
 /// Maximum number of Nix store roots in one spec.
@@ -296,6 +297,8 @@ pub struct Spec {
     pub env: Vec<(String, String)>,
     /// PID 1 initialization mode (`Systemd` default or `Ephemeral` direct-PID-1).
     pub init_mode: InitMode,
+    /// Hierarchical nesting policy (`max_depth`, `max_children`, `parent`, `disk_pool`).
+    pub nesting: NestingSpec,
 }
 
 /// Validation problem returned by [`Spec::problems`].
@@ -825,6 +828,10 @@ impl Spec {
                     ));
                 }
             },
+            nesting: match obj.get("nesting") {
+                None | Some(Value::Null) => NestingSpec::default(),
+                Some(val) => NestingSpec::from_json(val)?,
+            },
         })
     }
 
@@ -877,6 +884,9 @@ impl Spec {
         );
         if self.init_mode != InitMode::Systemd {
             obj.insert("initMode".to_string(), Value::from(self.init_mode.as_str()));
+        }
+        if !self.nesting.is_default() {
+            obj.insert("nesting".to_string(), self.nesting.to_json());
         }
         Value::Object(obj)
     }

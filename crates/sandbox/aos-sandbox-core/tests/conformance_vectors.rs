@@ -135,8 +135,8 @@ fn replays_all_formal_conformance_vectors() {
         failures.join("\n\n")
     );
     assert_eq!(
-        total_vectors, 261,
-        "expected all 261 formal conformance vectors to be replayed"
+        total_vectors, 270,
+        "expected all 270 formal conformance vectors to be replayed"
     );
 }
 
@@ -158,6 +158,7 @@ fn dispatch_vector(command: &str, input: &Value) -> Value {
         "ids" => run_ids_vector(input),
         "layers" => run_layers_vector(input),
         "layout" => run_layout_vector(input),
+        "nesting" => run_nesting_vector(input),
         "netsteps" => run_netsteps_vector(input),
         "network" => run_network_vector(input),
         "ports" => run_ports_vector(input),
@@ -1192,6 +1193,7 @@ fn dummy_request(verb: &str, id: u64, fresh: u64, name: String, seed: bool) -> R
         workdir: "/work".to_string(),
         env: Vec::new(),
         init_mode: aos_sandbox_core::spec::InitMode::Systemd,
+        nesting: aos_sandbox_core::nesting::NestingSpec::default(),
     };
     let command = ExecCommand {
         argv: Vec::new(),
@@ -1287,6 +1289,38 @@ fn dummy_request(verb: &str, id: u64, fresh: u64, name: String, seed: bool) -> R
     }
 }
 
+fn run_nesting_vector(input: &Value) -> Value {
+    use aos_sandbox_core::nesting::{
+        NestingSpec, child_attenuated, child_host_authority_free, domain_allowed,
+        network_attenuated,
+    };
+
+    let mut parent_spec = Spec::from_json(&input["parentSpec"]).expect("parentSpec");
+    parent_spec.nesting = NestingSpec::from_json(&input["parentNesting"]).expect("parentNesting");
+    let parent_domain = input["parentDomain"].as_str().expect("parentDomain");
+    let active_children = u32::try_from(input["activeChildren"].as_u64().expect("activeChildren"))
+        .expect("activeChildren u32");
+    let used_disk = input["usedDisk"].as_u64().expect("usedDisk");
+
+    let mut child_spec = Spec::from_json(&input["childSpec"]).expect("childSpec");
+    child_spec.nesting = NestingSpec::from_json(&input["childNesting"]).expect("childNesting");
+    let child_domain = input["childDomain"].as_str().expect("childDomain");
+
+    json!({
+        "childAttenuated": child_attenuated(
+            &parent_spec,
+            parent_domain,
+            active_children,
+            used_disk,
+            &child_spec,
+            child_domain,
+        ),
+        "childHostAuthorityFree": child_host_authority_free(&child_spec),
+        "domainAllowed": domain_allowed(parent_domain, child_domain),
+        "networkAttenuated": network_attenuated(&parent_spec.network, &child_spec.network),
+    })
+}
+
 fn run_programs_vector() -> Value {
     // The `programs` table is Lean's mechanical module/command inventory
     // verified against the source tree and `vectors/` by `tests/formal`.
@@ -1298,7 +1332,7 @@ fn run_programs_vector() -> Value {
     let programs = table["programs"].as_array().expect("programs array");
     assert_eq!(programs.len(), 10, "expected all 10 runtime binaries");
     let commands = table["commands"].as_array().expect("commands array");
-    assert_eq!(commands.len(), 32, "expected all 32 vector commands");
+    assert_eq!(commands.len(), 33, "expected all 33 vector commands");
     table
 }
 

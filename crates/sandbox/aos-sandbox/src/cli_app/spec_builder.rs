@@ -294,6 +294,7 @@ fn default_spec(name: String, base: String) -> Spec {
         workdir: "/work".to_string(),
         env: Vec::new(),
         init_mode: aos_sandbox_core::spec::InitMode::Systemd,
+        nesting: aos_sandbox_core::nesting::NestingSpec::default(),
     }
 }
 
