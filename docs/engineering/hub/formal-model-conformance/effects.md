@@ -7,7 +7,7 @@ the code and the model, not reproduced on a running system.
 
 ## Settlement of unknown outcomes
 
-### EFF-1 Automatic unknown settlement is wired, but lacks a qualified arrival bound and attempt stamp
+### EFF-1 Automatic unknown settlement is wired with attempt stamps, awaiting a qualified arrival bound
 
 - **Requires.** A pending intent settles automatically. The guard runs a
   recovery loop that settles whenever settlement is allowed: once the
@@ -22,17 +22,17 @@ the code and the model, not reproduced on a running system.
   `settle_unknown_by_readback_at`
   (`crates/hub/aos-hub-worker/src/hybrid_object_state/external.rs:592-626`),
   and DO alarm-driven recovery (`crates/hub/aos-hub-worker/src/hybrid_object.rs:460`)
-  are now wired into `HybridObjectGuard` and `external.rs` with bounded
-  `dispatch_lag` waits and `NotPerformed` receipts for undispatched intents.
-  The remaining gaps are that settlement still lacks a provider-qualified
-  arrival bound ([EFF-2](#eff-2-settlement-needs-an-established-bound-on-late-arrival))
-  and attempt-stamp coverage outside guarded R2 writes
-  ([EFF-3](#eff-3-guarded-r2-writes-stamp-attempt-numbers-while-external-s3-and-native-writes-do-not)).
+  are wired into `HybridObjectGuard` and `external.rs` with bounded
+  `dispatch_lag` waits, `NotPerformed` receipts for undispatched intents, and
+  monotonic attempt-stamp metadata across R2, external S3, and standalone
+  native writes (`EFF-3`, now under [Conforms](#conforms)). The remaining gap
+  is a provider-qualified arrival bound
+  ([EFF-2](#eff-2-settlement-needs-an-established-bound-on-late-arrival)).
 - **Status.** confirmed.
-- **Consequence.** Crashed or lost-reply guard intents no longer fence a key
-  indefinitely, and undispatched intents settle immediately as
-  `NotPerformed`, but proving soundness against arbitrarily late provider
-  arrivals and identical-byte re-uploads still depends on EFF-2 and EFF-3.
+- **Consequence.** Crashed or lost-reply guard intents settle automatically
+  with attempt-stamp disambiguation, and undispatched intents settle
+  immediately as `NotPerformed`, while proving soundness against arbitrarily
+  late provider arrivals awaits EFF-2.
 - **Support.** `settle_sound`, `settle_reads_truth`, `fence_ends`,
   `pending_settles`, `settle_enabled_by`; counterexamples
   `early_settle_deletes_successor`, `fence_expiry_overwrites`,
@@ -64,31 +64,6 @@ the code and the model, not reproduced on a running system.
   `key-guard/counterexample-unbounded-latency-overwrites`.
 - **Kind.** design change. The constants in `Hub.Effect.Timing.standard` are
   proposals.
-
-### EFF-3 Guarded R2 writes stamp attempt numbers, while external S3 and native writes do not
-
-- **Requires.** Every PUT under a guard stores the guard's attempt number as
-  object metadata, so settlement can tell whose upload it observes. The
-  number comes from a counter the guard never prunes; an operation identifier
-  will not do, because it can come back after a database restore or a retired
-  receipt. Multipart completion needs the same stamp on the completed object.
-- **Code today.** `HybridObjectGuard` now allocates monotonic, never-pruned
-  guard attempt numbers (`crates/hub/aos-hub-worker/src/hybrid_object.rs:545`),
-  stamps `x-aos-guard-attempt` metadata onto guarded R2 writes
-  (`r2_adapter.rs`, `surface/r2.rs`), and verifies it during read-back
-  settlement (`settle_unknown_mutation_with_attempt` /
-  `settle_unknown_pending_mutation` in `hybrid_object_state.rs:487-588`),
-  while `ExternalJournal` / `ExternalReceipt` (`external.rs:378`, `:485`)
-  expose attempt hooks. The remaining gap is that external S3 writes,
-  multipart completions, and standalone native writes do not yet stamp
-  `x-aos-guard-attempt` metadata.
-- **Status.** confirmed.
-- **Consequence.** Guarded R2 read-back settlement can now disambiguate
-  identical-byte re-uploads by attempt stamp; external S3, multipart, and
-  standalone native writes still lack attempt-stamp metadata.
-- **Support.** `settle_reads_truth`, `identical_upload_differs`; vector
-  `key-guard/lost-reply-settles-as-stored`.
-- **Kind.** design change.
 
 ### EFF-4 Dispatch marks are wired in HybridObjectGuard and external.rs, with deterministic operation IDs
 
@@ -145,15 +120,14 @@ the code and the model, not reproduced on a running system.
   `S3Write::delete_if_matches`
   (`crates/hub/aos-hub-worker/src/surface/s3.rs:674`,
   `crates/hub/aos-hub-native/src/coreports.rs`) propagate
-  `expected_provider_version`. The remaining gap is that guard deletions
-  compare ETag/size/provider-version unless `expected_incarnation` is
-  threaded end-to-end
-  ([EFF-6](#eff-6-guard-incarnation-counters-are-wired-while-end-to-end-caller-threading-and-authority-keyed-do-naming-remain-open)),
+  `expected_provider_version`. The remaining gap is that SQL deletion jobs
+  still pass `expected_incarnation: None`
+  ([EFF-6](#eff-6-guard-incarnation-is-exposed-on-head-and-threaded-through-delete-protocols-while-sql-deletion-job-persistence-and-authority-keyed-do-naming-remain-open)),
   and non-R2/S3 backends still lack universal provider version preconditions
   ([CACHE-5](cache.md#pipeline)).
 - **Status.** confirmed.
 - **Consequence.** Concurrent `R2Write` bypasses and ETag-only S3 conditional
-  deletes are closed, while end-to-end incarnation propagation remains open
+  deletes are closed, while SQL-side incarnation persistence remains open
   under EFF-6.
 - **Support.** `etag_size_accepts_replacement`, `split_delete_unserialized`,
   `split_delete_serialized`, `read_then_delete_removes_replacement`; vectors
@@ -162,27 +136,35 @@ the code and the model, not reproduced on a running system.
   `store/conditional-delete-spares-identical-replacement`.
 - **Kind.** correctness.
 
-### EFF-6 Guard incarnation counters are wired, while end-to-end caller threading and authority-keyed DO naming remain open
+### EFF-6 Guard incarnation is exposed on HEAD and threaded through delete protocols, while SQL deletion job persistence and authority-keyed DO naming remain open
 
 - **Requires.** Each guard counts the provider's visible changes; review,
   deletion, and restore fencing name that incarnation. A deletion naming an
   incarnation the counter has passed is refused when it begins.
-- **Code today.** `HybridObjectGuard` now persists a monotonic
+- **Code today.** `HybridObjectGuard` persists a monotonic
   `guard-incarnation` counter (`INCARNATION_KEY`, `current_incarnation`,
   `advance_incarnation` at `crates/hub/aos-hub-worker/src/hybrid_object.rs:36`,
-  `:561-575`, `:747-795`), records `incarnation` on mutation and delete
-  receipts (`hybrid_object_state.rs:144`, `:254`; `external.rs:386`), and
-  enforces `expected_incarnation` via `check_delete_incarnation`
-  (`hybrid_object_state.rs:259`, `hybrid_object.rs:847-855`) on
-  `delete_if_matches`. The remaining gaps are that callers and SQL deletion
-  jobs do not yet persist and thread `expected_incarnation` end-to-end across
-  restore boundaries, and guard DO names still derive from
+  `:565-576`, `:747-795`), exposes `guard_incarnation` on `/head`
+  (`hybrid_object.rs:89`, `:298`, `:1078`; `r2_adapter.rs:59`), records
+  `incarnation` on mutation and delete receipts (`hybrid_object_state.rs:142`,
+  `:252`; `external.rs:384`), and enforces `expected_incarnation` via
+  `check_delete_incarnation` (`hybrid_object_state.rs:258`,
+  `hybrid_object.rs:852`); `expected_incarnation` is now threaded through
+  `SurfaceDeleteExpected` (`crates/hub/aos-hub-service/src/surface_write.rs:59`),
+  `StorageWorkOperation::DeleteIfMatches`
+  (`crates/hub/aos-hub-db/src/storage_work.rs:369`), native
+  `storage_work/external_delete.rs:145` and `storage_work/frozen.rs:179`, and
+  Worker `surface/r2.rs:1697` and `surface/storage_work.rs:816`. The remaining
+  gaps are that SQL GC deletion jobs (`gc_controller.rs:311`, `:454`;
+  `oci_gc_controller.rs:200`, `:464`, `:584`) do not yet persist and pass
+  reviewed `expected_incarnation` values, and guard DO names still derive from
   `HUB_DEPLOYMENT_ID` rather than an immutable physical authority ID
   (`hybrid_object.rs`, `direct_guard/transport.rs`).
 - **Status.** confirmed.
-- **Consequence.** The guard itself now counts visible mutations and refuses
-  stale `expected_incarnation` deletes when supplied, while full caller
-  threading and authority-keyed DO naming remain open.
+- **Consequence.** Guarded delete protocols now propagate and enforce
+  `expected_incarnation` end-to-end whenever supplied, while persisting
+  reviewed guard incarnations in SQL deletion jobs and authority-keyed DO
+  naming remain open.
 - **Support.** `changes_counted`, `settled_matches_provider`,
   `delete_removes_reviewed`, `stale_delete_refused`; vector
   `key-guard/delete-names-reviewed-incarnation`.
@@ -274,6 +256,27 @@ the code and the model, not reproduced on a running system.
 - **Kind.** design change.
 
 ## Conforms
+
+### EFF-3 Monotonic guard attempt metadata stamped and verified across R2, external S3, and standalone native writes
+
+- **Requires.** Every PUT under a guard stores the guard's monotonic attempt
+  number as object metadata so read-back settlement can disambiguate
+  identical-byte re-uploads across retries and restores.
+- **Code today.** `HybridObjectGuard` allocates monotonic, never-pruned
+  attempt numbers (`crates/hub/aos-hub-worker/src/hybrid_object.rs:550`) and
+  stamps `x-aos-guard-attempt` on guarded R2 writes (`r2_adapter.rs:21`,
+  `surface/r2.rs`), while `S3_GUARD_ATTEMPT_HEADER =
+  "x-amz-meta-aos-guard-attempt"` (`crates/hub/aos-hub-service/src/sigv4.rs:178`,
+  `:207`, `sigv4/direct.rs:202-270`, `s3surface.rs:372`,
+  `s3surface/direct_requests.rs:46`, `:63`, `:249`) extends monotonic attempt
+  stamping and read-back verification across external S3 guarded writes
+  (`hybrid_object_state/external.rs:535-605`, `external_object/protocol.rs:146`,
+  `external_object/executor.rs`, `external_object/stage/executor.rs`) and
+  standalone native final-key writes (`native_provider.rs:28`, `:90`, `:211`,
+  `native/completion.rs:959`).
+- **Status.** confirmed.
+- **Support.** `settle_reads_truth`, `identical_upload_differs`; vector
+  `key-guard/lost-reply-settles-as-stored`.
 
 ### EFF-13 Caller-to-guard delivery deadline enforced on HybridObjectGuard entry
 

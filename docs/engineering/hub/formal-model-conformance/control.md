@@ -34,27 +34,38 @@ which part.
   `plan-apply/recreated-incarnation-refused`.
 - **Kind.** correctness.
 
-### CTL-2 Apply is still split across transactions for most plan kinds
+### CTL-2 Apply is atomic across primary plan families, while secondary topology and assessment families remain split
 
 - **Requires.** Commit is one transaction: the plan's status
   compare-and-swap, the mutation, the result, the audit record, and the
   outbox event.
-- **Code today.** Same-batch apply exists for identity provider set and
-  remove (`db/queries/identity/principals_mutations.rs:178`, `:239`),
-  invitations (`db/queries/identity/membership_mutations.rs:692`, `:815`),
-  organization domain claim, verify, and release, and the storage-authority
-  decision (`db/storage_authority.rs:138`). `DoubleApply` is closed (the
-  completing statement now requires the reserving key), but most other plan
-  kinds still run `begin_control_plan_apply`, the mutation, and
-  `complete_control_plan` across three separate transactions
-  (`svc/service/operations/administration/configuration_helpers.rs:153-216`),
-  with crash-recovery gaps on route (`routes_helpers.rs:813-935`), gateway
-  (`gateways_helpers.rs:510-542`), endpoint (`endpoints_helpers.rs:628-651`),
-  and assessment apply handlers (`svc/service/assessment/*.rs`).
+- **Code today.** Single-batch atomic commit via `AtomicPlanCommit` and
+  `atomic_commit_topology_plan_statement` (`db/records/topology.rs:790`,
+  `db/queries/topology/operations_mutations.rs:291-365`,
+  `svc/service/operations/administration/configuration_helpers.rs:116-138`)
+  now covers organizations (`organizations_mutations.rs:86`, `:203`, `:290`),
+  registries and mirrors (`registries/configuration_mutations.rs:156`, `:263`,
+  `:639`, `:719`), binary caches (`caches/configuration_mutations.rs:437`,
+  `:538`, `:610`), delivery and organization domains (`domains_helpers.rs:343`,
+  `domains_mutations.rs:70`, `:159`, `:271`, `:399`), memberships and
+  invitations (`membership_mutations.rs:96`, `:291`, `:426`), identity
+  providers (`principals_mutations.rs:55`, `:139`), publication retention
+  (`releases/publications_mutations.rs:151`), delivery workflows
+  (`delivery_workflow.rs:647`, `:1145`), and storage-authority decisions
+  (`db/storage_authority.rs:138`). `DoubleApply` is closed across all plan
+  kinds, while secondary topology and auxiliary families still run
+  `begin_control_plan_apply`, the mutation, and `complete_control_plan` across
+  separate transactions (`routes_helpers.rs:814`, `gateways_helpers.rs:486`,
+  `endpoints_helpers.rs:600`, `networks_helpers.rs:526`,
+  `placements_mutations.rs:179`, `bindings_mutations.rs:28`,
+  `projects_mutations.rs:119`, `tokens_mutations.rs`, `webhooks/delivery_mutations.rs:24`,
+  `registry_delete.rs:204`, `registry_metadata.rs:131`, and
+  `svc/service/assessment/*.rs`).
 - **Status.** confirmed.
-- **Consequence.** Concurrent same-key double-apply is closed, but a crash
-  between the mutation and `complete_control_plan` can still leave a plan
-  reserved with the mutation already committed.
+- **Consequence.** Primary control-plane families now commit atomically in
+  one checked SQL batch, while a crash between the mutation and
+  `complete_control_plan` on the remaining secondary families can still leave
+  a plan reserved with the mutation already committed.
 - **Support.** `store_changes_only_as_planned`, `applied_at_most_once`,
   `applied_has_effect`, `open_plan_has_no_effect`,
   `commit_retry_reads_result`; counterexample
@@ -63,72 +74,59 @@ which part.
   `plan-apply/concurrent-same-key-one-commit`.
 - **Kind.** correctness and lifetime.
 
-### CTL-3 Plan-request idempotency is looked up after mutable state is read
+### CTL-3 Plan-request replay runs first on primary families, while secondary plan endpoints still check after mutable reads
 
 - **Requires.** A plan request with a known key returns the stored plan when
   the request matches and is refused as a reused key when it does not,
   before any permission or version check reads mutable state.
-- **Code today.** The lookup
-  (`db/queries/topology/operations_mutations.rs:60-80`) happens after reading
-  mutable state for most kinds. It comes first for storage authority,
-  delivery destination, identity provider remove, identity provider set
-  (`svc/service/operations/identity/principals_plans.rs:37`), and the
-  organization-domain kinds
-  (`svc/service/operations/topology/domains_plans.rs:179`, `:269`). In the
-  identity provider and domain kinds it still runs after
-  `require_permission`, so in no kind does it run before the permission
-  check.
+- **Code today.** `try_replayed_control_plan_input`
+  (`svc/service/operations/administration/configuration_helpers.rs:98-111`)
+  and `replayed_identity_provider_plan` (`principals_plans.rs:20-24`) now
+  check exact-request plan retry replay before permission checks and mutable
+  state reads across organizations (`organizations_plans.rs`), registries and
+  mirrors (`registries/configuration_plans.rs`), binary caches
+  (`caches/configuration_plans.rs`), memberships and invitations
+  (`membership_plans.rs`), identity providers (`principals_plans.rs`),
+  delivery and organization domains (`domains_plans.rs`, `domains_helpers.rs`),
+  delivery workflows (`delivery_workflow.rs`), and storage authority
+  (`storage_authority.rs`). Remaining secondary plan endpoints (`routes`,
+  `gateways`, `endpoints`, `networks`, `placements`, `bindings`, `projects`,
+  `tokens`, `webhooks`, `oci_namespaces`, `signing`, cache GC/retention,
+  `registry_delete`, `registry_metadata`, `administration`, and
+  `svc/service/assessment/*.rs`) still call `create_control_plan` after
+  permission checks and mutable state reads.
 - **Status.** confirmed.
-- **Consequence.** An exact retry of a plan request can be refused, or
-  answered with a different plan, once the resource has moved or the
-  permission has changed since the first request.
+- **Consequence.** Exact plan retries on primary families now return the
+  original plan even after resource movement or permission changes, while
+  retries on the remaining secondary plan endpoints can still fail or diverge.
 - **Support.** `plan_retry_returns_original`, `plan_retry_no_effect`; vector
   `plan-apply/plan-retry-returns-original-after-apply`.
 - **Kind.** correctness.
 
-### CTL-4 Plan expiry is enforced in SQL, without a terminal expired-state reaper
-
-- **Requires.** Reserve and commit refuse at or after expiry on the
-  committing transaction's clock; a reaper records expiry; only terminal
-  plans past retention are pruned.
-- **Code today.** The plan lifetime is 15 minutes (`svc/service.rs:141`).
-  `begin_topology_plan_apply`
-  (`db/queries/topology/operations_mutations.rs:287-311`) and
-  `complete_topology_plan_apply` (`:232-264`) now enforce `expires_at > now`
-  and `expires_at > applied_at` directly in SQL, and
-  `Database::prune_expired_topology_plans` (`db/retention_prune.rs:602`)
-  preserves reserved plans (`AND p.apply_idempotency_key IS NULL`). The
-  remaining gap is that no reaper transitions expired plans to an explicit
-  terminal `expired` state before age-based deletion.
-- **Status.** confirmed.
-- **Consequence.** An expired plan can no longer be reserved or completed in
-  the database; expired unreserved plans are deleted directly by retention
-  pruning rather than transitioned through a terminal expired state.
-- **Support.** `expired_never_applies`, `open_plan_can_expire`,
-  `plan_can_be_removed`; vectors `plan-apply/expired-plan-refused`,
-  `plan-apply/reserved-then-abandoned-expires`.
-- **Kind.** design change.
-
-### CTL-5 Permission and expiry checks still sit outside the committing SQL transaction
+### CTL-5 Actor incarnation and expiry are checked in SQL for primary families, while SQL-side RBAC predicates and secondary families remain open
 
 - **Requires.** The committing actor is the planning actor at the same
   incarnation and still holds the permission, and both are evaluated in the
   commit step that performs the mutation.
-- **Code today.** Authorization and membership-ceiling checks now run before
-  `begin_control_plan_apply` on route, gateway, token, membership,
-  invitation, and all six assessment apply handlers
-  (`svc/service/operations/identity/membership_mutations.rs:28-48`,
-  `tokens_mutations.rs`, `gateways_helpers.rs`, `routes_helpers.rs`,
-  `svc/service/assessment/*.rs`), so a caller who lost permission no longer
-  strands the plan reserved. The remaining gap is that permission, actor
-  incarnation, and plan expiry are still checked in the service layer rather
-  than inside the committing mutation transaction for most operations
-  (storage authority remains the one apply checking the actor and live
-  incarnation in SQL, `db/storage_authority.rs:140-146`).
+- **Code today.** `atomic_commit_topology_plan_statement`
+  (`db/queries/topology/operations_mutations.rs:291-365`) now enforces plan
+  expiry (`expires_at > applied_at`, `expired_at IS NULL`), confirmation hash,
+  actor identity, and live `actor_incarnation` (`users.principal_incarnation`
+  / `service_accounts.principal_incarnation`) inside the committing SQL
+  transaction across all consolidated primary families listed under
+  [CTL-2](#ctl-2-apply-is-atomic-across-primary-plan-families-while-secondary-topology-and-assessment-families-remain-split),
+  and authorization checks run before `begin_control_plan_apply` on split
+  families (`membership_mutations.rs`, `tokens_mutations.rs`,
+  `gateways_helpers.rs`, `routes_helpers.rs`, `svc/service/assessment/*.rs`).
+  The remaining gaps are that RBAC permission evaluation still runs in the
+  service layer before the committing SQL batch even for consolidated
+  families, and the secondary split-apply families listed under `CTL-2` still
+  check actor incarnation outside the mutation transaction.
 - **Status.** confirmed.
-- **Consequence.** A caller who lost permission before calling apply can no
-  longer reserve the plan, but a permission revoked between the service-layer
-  check and the mutation transaction can still commit.
+- **Consequence.** Plan expiry and actor recreation are now fenced inside the
+  committing SQL transaction for primary families, but a permission revoked
+  between the service-layer RBAC check and the committing SQL batch can still
+  commit.
 - **Support.** `store_changes_only_as_planned`, `other_key_refused`; vectors
   `plan-apply/permission-lost-before-commit`,
   `plan-apply/actor-recreated-refused`.
@@ -141,8 +139,8 @@ which part.
   batch or none, and a plan request that names a resource or allocates an
   identity twice is refused.
 - **Code today.** A plan carries the input versions of its kind in
-  `input_versions_json`. Kinds that write several rows exist, and their
-  apply is split as in [CTL-2](#ctl-2-apply-is-still-split-across-transactions-for-most-plan-kinds).
+  `input_versions_json`. Kinds that write several rows exist, and secondary
+  families remain split as in [CTL-2](#ctl-2-apply-is-atomic-across-primary-plan-families-while-secondary-topology-and-assessment-families-remain-split).
 - **Status.** reported. The kinds were not opened one by one.
 - **Consequence.** A reviewed change can take effect on some of its
   resources and not others, and two plans that share a resource can both
@@ -171,7 +169,7 @@ which part.
   operation id or claim (`db/topology.rs:4675-4760`), and non-`move_endpoint`
   pin actions are not fenced by the pin job version.
 - **Status.** confirmed.
-  [CO-13](coordination.md#co-13-claimed-rows-without-an-owner-or-renewal)
+  [CO-13](coordination.md#co-13-claimed-topology-operation-rows-lack-an-owner-or-renewal)
   confirms the claim statement and the 120 seconds independently.
 - **Consequence.** Two runs at the same generation, after a reclaim or after
   a cancel and retry, are indistinguishable to child writes that do not carry
@@ -453,6 +451,19 @@ which part.
 These parts of the code already do what the specification requires. All are
 confirmed.
 
+- **SQL plan expiry and terminal expired-state reaping (formerly `CTL-4`).**
+  Migration 0021 (`db/migration-0021-iam-passkey-incarnation.sql:9`, schema
+  generation 30) adds `expired_at` to `topology_plans`;
+  `reap_expired_topology_plans` (`db/retention_prune.rs:606`, called from
+  `prune_retention_batch` at `:311`) stamps `expired_at = now` on open expired
+  plans; `prune_expired_topology_plans` (`db/retention_prune.rs:635-672`)
+  deletes only terminal expired unreserved rows (`expired_at IS NOT NULL`,
+  `apply_idempotency_key IS NULL`); and `begin_topology_plan_apply`,
+  `complete_topology_plan_apply`, `atomic_commit_topology_plan_statement`
+  (`db/queries/topology/operations_mutations.rs:247`, `:311`, `:406`), and
+  `storage_authority.rs:141` all enforce `expired_at IS NULL` and
+  `expires_at > now` in SQL (`expired_never_applies`, `open_plan_can_expire`,
+  `plan_can_be_removed`).
 - **Stale pin-resolution job reclaim (formerly `CTL-7`).**
   `reclaim_stale_topology_pin_resolution_jobs`
   (`db/delivery_identity.rs:3382`, driven by `svc/topology_probe.rs:2163-2169`)

@@ -19,9 +19,10 @@ the code and the model, not reproduced on a running system.
   `commit_ready_registry_publication_fenced`, and atomic takeover failing
   stale `writing_pointers` rows across RPC, hybrid mirror, and seed paths)
   all fence their transitions in SQL. The remaining gap is that Worker queue
-  job effects still execute outside `complete_worker_job` without carrying
-  the claim token
-  ([RUN-8](runtime.md#run-8-queue-claim-is-atomic-but-rows-are-still-created-on-delivery-and-effects-run-unfenced)).
+  job effects verify and renew their claim before dispatch via
+  `WorkerJobEffectFence::assert_live`, but still execute outside
+  `complete_worker_job`
+  ([RUN-8](runtime.md#run-8-worker-queue-jobs-verify-and-renew-claims-before-effects-while-record-first-creation-and-in-transaction-effects-remain-open)).
 - **Status.** confirmed.
 - **Consequence.** A stalled Worker queue consumer whose claim expires can
   still duplicate effects after takeover.
@@ -69,60 +70,63 @@ the code and the model, not reproduced on a running system.
 
 ## Jobs
 
-### CO-13 Claimed rows without an owner or renewal
+### CO-13 Claimed topology operation rows lack an owner or renewal
 
 - **Requires.** Every claimed job records an owner and an expiry, is
   reclaimable, and fences the previous owner by its claim counter.
-- **Code today.** Pin-resolution stale reclaim is now implemented
-  ([control.md](control.md#conforming), formerly `CTL-7`), and
-  `reclaim_stale_cache_gc_deletion_jobs` reclaims timed-out `running`
-  deletion jobs while hiding fresh running jobs from peer replicas
-  (`crates/hub/aos-hub-db/src/db/gc_topology/deletion_jobs.rs`). However,
-  `object_deletion_jobs` (`crates/hub/aos-hub-db/src/db/schema.sql:3390-3425`)
-  still lacks explicit owner, claim-token, and `lease_expires_at` columns,
-  and topology operations (`domains_mutations.rs:265-269`, 120 seconds at
-  `topology_probe.rs:1701`) still record no owner and have no renewal.
+- **Code today.** Pin-resolution stale reclaim (`CTL-7`, now conforming in
+  [control.md](control.md#conforming)) and owner-fenced durable leases on
+  `object_deletion_jobs` (`CACHE-7`, now conforming in
+  [cache.md](cache.md#conforming): `lease_owner`, `lease_expires_at`,
+  `claim_epoch`, `max_claims`, and `heartbeat_cache_gc_deletion_job`) are now
+  implemented. The remaining gap is that topology operations
+  (`domains_mutations.rs:265-269`, 120 seconds at `topology_probe.rs:1701`)
+  still record no owner, claim token, or renewal.
 - **Status.** confirmed.
-- **Consequence.** Stale pin and cache deletion jobs are now reclaimable,
-  but without an owner token and claim counter a reclaimed worker is not
-  uniformly fenced on external effects.
+- **Consequence.** Pin and cache deletion jobs are now reclaimable and
+  owner-fenced, while reclaimed topology operation workers still lack an
+  owner token and claim counter.
 - **Support.** `Ownerless.ownerless_dilemma`; `claimed_can_exit`,
   `reclaim_fences_old_owner`; `job/crash-reclaim-same-request`,
   `job/stale-owner-completion-refused`,
   `job-timed/crashed-owner-reclaimed-after-lease`.
 - **Kind.** lifetime.
 
-### CO-14 Request identity is per delivery, not per attempt, and deletion reclaim burns attempt count
+### CO-14 Webhook request identity is per delivery rather than per attempt
 
 - **Requires.** Request identity is the pair of job and attempt. A reclaim
   re-issues the same request; only a recorded failure starts a new one. An
   owner records a failure only for an attempt it knows had no effect or is
   safe to repeat, and otherwise lets the claim expire.
-- **Code today.** Webhook `attempts` increments when a failure is recorded
+- **Code today.** Cache deletion job crash reclaim now preserves
+  `attempt_count` and `request_id` under `max_claims`
+  (`reclaim_stale_cache_gc_deletion_jobs`,
+  `crates/hub/aos-hub-db/src/db/gc_topology/deletion_jobs.rs:1847`; see
+  [cache.md](cache.md#conforming), formerly `CACHE-7`). The remaining gap is
+  that webhook `attempts` increments when a failure is recorded
   (`crates/hub/aos-hub-native/src/webhook.rs:185-196`, confirmed), while the
   delivery identifier sent to the receiver is stable per delivery rather than
-  per `(job, attempt)`. Similarly, `reclaim_stale_cache_gc_deletion_jobs`
-  (`crates/hub/aos-hub-db/src/db/gc_topology/deletion_jobs.rs`) increments
-  `attempt_count` on crash reclaim and mints a fresh `request_id` on next
-  claim instead of re-issuing the same request under a separate `maxClaims`
-  bound.
+  per `(job, attempt)`.
 - **Status.** confirmed for cache deletion reclaim and webhook attempts;
   reported for the webhook delivery identifier.
-- **Consequence.** A receiver or guard cannot distinguish a crash-reclaim
-  repeat of one attempt from a new attempt, and crash reclaims burn the
-  deletion job's retry budget.
+- **Consequence.** Cache deletion crash reclaims no longer burn retry budget
+  or mint a new `request_id`, while a webhook receiver still sees one
+  delivery identifier across distinct retry attempts.
 - **Support.** `claim_keeps_request`, `heartbeat_keeps_request`,
   `fail_new_request`; `job/crash-reclaim-same-request`,
   `job/fail-backoff-retry`.
 - **Kind.** design change.
 
-### CO-15 No bound on claims
+### CO-15 No uniform bound on claims outside cache deletion jobs
 
 - **Requires.** A second bound, `maxClaims`, and a `lapse` step end a job
   whose workers crash before recording a failure.
-- **Code today.** Not in the code. The value 18, three claims per attempt,
-  is a proposal.
-- **Status.** reported.
+- **Code today.** `object_deletion_jobs` now enforces `max_claims` (default
+  30) with lapse on exhaustion (`migration-0022-cache-gc-leases-leaks-multipart.sql:7`,
+  `reclaim_stale_cache_gc_deletion_jobs` at `deletion_jobs.rs:1847`), while
+  other job tables (webhooks, topology operations) still have no `maxClaims`
+  bound. The value 18, three claims per attempt, is a proposal.
+- **Status.** confirmed for cache deletion jobs; reported elsewhere.
 - **Consequence.** A job that stops every worker that touches it never
   records a failure and is reclaimed forever.
 - **Support.** `attempts_bounded`, `claimed_can_exit`, `lapse_settles`;
