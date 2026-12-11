@@ -242,14 +242,17 @@ def routeJson : Wire.Route → Json
     Json.mkObj [("route", "packPut"), ("domain", domainJson domain), ("pack", digestJson pack)]
   | .index domain pack =>
     Json.mkObj [("route", "index"), ("domain", domainJson domain), ("pack", digestJson pack)]
+  | .walHead domain writer =>
+    Json.mkObj [("route", "walHead"), ("domain", domainJson domain), ("writer", text writer)]
   | .walAppend domain writer =>
     Json.mkObj [("route", "walAppend"), ("domain", domainJson domain), ("writer", text writer)]
   | .walPackPut domain writer pack =>
     Json.mkObj [("route", "walPackPut"), ("domain", domainJson domain),
       ("writer", text writer), ("pack", digestJson pack)]
-  | .catalogGet domain ns key =>
-    Json.mkObj [("route", "catalogGet"), ("domain", domainJson domain),
-      ("ns", text ns), ("key", text key)]
+  | .catalogGet domain ns key allVariants =>
+    Json.mkObj ([("route", Json.str "catalogGet"), ("domain", domainJson domain),
+      ("ns", text ns), ("key", text key)] ++
+      if allVariants then [("allVariants", Json.bool true)] else [])
   | .catalogScan domain ns pre limit after =>
     Json.mkObj [("route", "catalogScan"), ("domain", domainJson domain),
       ("ns", text ns), ("prefix", text pre), ("limit", toJson limit),
@@ -499,7 +502,10 @@ def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
       let watermarks ← (fieldOr (List Json) cj "watermarks" []).mapM fun row => do
         let w := bytes (← row.getObjValAs? String "writer")
         let s ← row.getObjValAs? Nat "seq"
-        pure (w, ({ seq := s, walHash := Wal.genesisHash } : Wal.Watermark))
+        let wh ← match optional String row "walHash" with
+          | some h => parseDigest h
+          | none => pure Wal.genesisHash
+        pure (w, ({ seq := s, walHash := wh } : Wal.Watermark))
       let walSlots ← (fieldOr (List Json) cj "walSlots" []).mapM fun row => do
         let w := bytes (← row.getObjValAs? String "writer")
         let s ← row.getObjValAs? Nat "seq"
@@ -745,6 +751,26 @@ def catalogRowJson (row : CatalogRow) : Json :=
     ("metadata", text row.metadata)
   ]
 
+def scopedLabelJson (l : Provenance.ScopedLabel) : Json :=
+  Json.mkObj [
+    ("scope", match l.scope with
+      | .origin => "origin"
+      | .endorsed => "endorsed"
+      | .localPolicy => "local"),
+    ("key", text l.key),
+    ("value", text l.value)
+  ]
+
+def catalogVariantRowJson (row : CatalogVariantRow) : Json :=
+  Json.mkObj [
+    ("variantId", digestJson row.variantId),
+    ("contentId", digestJson row.contentId),
+    ("kind", match row.kind with | .live => "live" | .tombstone => "tombstone"),
+    ("attestedAt", toJson row.attestedAt),
+    ("metadata", text row.metadata),
+    ("labels", Json.arr (row.labels.map scopedLabelJson).toArray)
+  ]
+
 def bodyJson : Body → Json
   | .none => Json.null
   | .info content => Json.mkObj [("info", text content)]
@@ -756,6 +782,8 @@ def bodyJson : Body → Json
     Json.mkObj [("links", Json.arr (links.map (orNull fun link =>
       Json.mkObj [("url", text link.url), ("expires", toJson link.expires)])).toArray)]
   | .catalogRow row => Json.mkObj [("row", catalogRowJson row)]
+  | .catalogVariants rows =>
+    Json.mkObj [("variants", Json.arr (rows.map catalogVariantRowJson).toArray)]
   | .catalogScan rows nextAfter =>
     Json.mkObj [
       ("rows", Json.arr (rows.map catalogRowJson).toArray),
@@ -769,6 +797,10 @@ def bodyJson : Body → Json
       ("snapshotSeq", toJson summary.snapshotSeq),
       ("timestampNow", orNull toJson summary.timestampNow)
     ]
+  | .walPackPutResponse nonce =>
+    Json.mkObj [("nonce", hex nonce)]
+  | .walHead nextSeq prevHash =>
+    Json.mkObj [("nextSeq", toJson nextSeq), ("expectedPrevWalHash", digestJson prevHash)]
 
 def detailJson : Outcome → Json
   | .unavailable seconds => Json.mkObj [("seconds", toJson seconds)]

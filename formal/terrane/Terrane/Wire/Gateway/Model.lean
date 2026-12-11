@@ -317,17 +317,23 @@ index lists. -/
 def Shelf.liveMembers (shelf : Shelf) : List (Digest × List Digest) :=
   (shelf.packs.filter fun row => shelf.live row.1).map fun row => (row.1.1, row.2.rows.map (·.id))
 
+/-- Every stored L0 WAL delta pack of the domain (live OR tombstoned during
+two-phase GC grace) with the objects its index lists, so active readers
+continue reading tombstoned WAL delta packs until phase-2 deletion. -/
+def Shelf.walMembers (shelf : Shelf) : List (Digest × List Digest) :=
+  shelf.walPacks.map fun row => (row.1.2.1, row.2.rows.map (·.id))
+
 /-- Every live (un-tombstoned) L0 WAL delta pack of the domain with the objects
-its index lists, making uncompacted L0 delta packs immediately readable through
-`Gateway` and `Edge` before `terrane-compact` runs. -/
+its index lists, so `has` / writer dedup skips tombstoned WAL delta packs while
+uncompacted live delta packs remain immediately resolvable before compaction. -/
 def Shelf.liveWalMembers (shelf : Shelf) : List (Digest × List Digest) :=
   (shelf.walPacks.filter fun row =>
     !shelf.walPackTombstoned row.1.1 row.1.2.1 row.1.2.2).map fun row =>
     (row.1.2.1, row.2.rows.map (·.id))
 
 /-- Result of locating a readable pack upload in a domain shelf: either a
-main-store pack under `<domain>/packs/` or a live L0 WAL delta pack under
-`<domain>/wal/<writer>/packs/`. -/
+main-store pack under `<domain>/packs/` or an L0 WAL delta pack under
+`<domain>/wal/<writer>/packs/` (live or tombstoned during grace). -/
 inductive FoundPack where
   | main (nonce : Bytes) (index : Pack.Index)
   | wal (writer : Bytes) (nonce : Bytes) (index : Pack.Index)
@@ -338,15 +344,20 @@ def FoundPack.index : FoundPack → Pack.Index
   | .main _ idx => idx
   | .wal _ _ idx => idx
 
-/-- Finds a readable pack upload for `pack`, checking main-store packs first
-and falling back to live (non-tombstoned) L0 WAL delta packs. -/
+/-- Finds a readable pack upload for `pack`, checking main-store packs first,
+then preferring a live (un-tombstoned) L0 WAL delta pack, and falling back to
+a tombstoned L0 WAL delta pack during two-phase GC grace (mirroring
+`Shelf.findPack`). -/
 def Shelf.findReadablePack (shelf : Shelf) (pack : Digest) : Option FoundPack :=
   match shelf.findPack pack with
   | some (nonce, idx) => some (.main nonce idx)
   | none =>
-    (shelf.walPacks.find? fun row =>
-      row.1.2.1 == pack && !shelf.walPackTombstoned row.1.1 row.1.2.1 row.1.2.2).map
-      fun row => .wal row.1.1 row.1.2.2 row.2
+    match shelf.walPacks.find? fun row =>
+        row.1.2.1 == pack && !shelf.walPackTombstoned row.1.1 row.1.2.1 row.1.2.2 with
+    | some row => some (.wal row.1.1 row.1.2.2 row.2)
+    | none =>
+      (shelf.walPacks.find? fun row => row.1.2.1 == pack).map
+        fun row => .wal row.1.1 row.1.2.2 row.2
 
 /-- Extracts live `Domains.CatalogRoot` entries from the domain's L1 multimap
 (filtering out first-class `EntryKind.tombstone` records). -/
@@ -364,12 +375,13 @@ def walCatalogRoots (wals : List (Bytes × List Wal.ListedWalObject)) : List Dom
       | some ps => ps.segment.entries.filterMap fun e =>
           if e.kind == .live then some ⟨e.ns, e.key, e.contentId⟩ else none
 
-/-- A domain as `Domains` sees it. With `live` set, tombstoned main `(packId,
-nonce)` uploads are left out (`has`); without it, every stored main upload
-counts (readers). Live (non-tombstoned) L0 WAL delta packs are always visible
-so newly appended WAL payloads are immediately readable before compaction. -/
+/-- A domain as `Domains` sees it. With `live` set (`has` / writer dedup),
+tombstoned main and WAL delta `(packId, nonce)` uploads are excluded; with
+`live = false` (readers), EVERY stored main and WAL delta upload remains
+readable throughout the two-phase GC grace window! -/
 def Shelf.view (shelf : Shelf) (live : Bool) : Domains.Shelf where
-  packs := (if live then shelf.liveMembers else shelf.members) ++ shelf.liveWalMembers
+  packs := if live then shelf.liveMembers ++ shelf.liveWalMembers
+           else shelf.members ++ shelf.walMembers
   manifests := l1CatalogRoots shelf.catalog.l1
   wals := walCatalogRoots shelf.catalog.wals
 
@@ -383,17 +395,17 @@ def masked (readable : List Domain) (shelves : Domain → Shelf) : Domain → Sh
   fun domain => if domain ∈ readable then shelves domain else Shelf.empty
 
 /-- Route-aware store mask:
-* For writer-scoped WAL routes (`.walAppend d w` and `.walPackPut d w _`),
-  exposes full `shelves domain` for domains in `readable` (enabling `domain ∪
-  public` closure validation on `serveWalAppend` without leaking any domain the
-  token cannot already read), and for `d ∉ readable` exposes ONLY `(d, w)`'s own
-  WAL inbox, compacted watermark, and writer-scoped delta packs via
-  `Shelf.walWriterProjection w`.
+* For writer-scoped WAL routes (`.walHead d w`, `.walAppend d w`, and
+  `.walPackPut d w _`), exposes full `shelves domain` for domains in `readable`
+  (enabling `domain ∪ public` closure validation on `serveWalAppend` without
+  leaking any domain the token cannot already read), and for `d ∉ readable`
+  exposes ONLY `(d, w)`'s own WAL inbox, compacted watermark, and writer-scoped
+  delta packs via `Shelf.walWriterProjection w`.
 * For every other route, equals `masked readable shelves`. -/
 def maskedForRoute (readable : List Domain) (route : Route) (shelves : Domain → Shelf) :
     Domain → Shelf :=
   match route with
-  | .walAppend d w | .walPackPut d w _ =>
+  | .walHead d w | .walAppend d w | .walPackPut d w _ =>
     fun domain =>
       if domain ∈ readable then shelves domain
       else if domain = d then (shelves domain).walWriterProjection w
@@ -560,10 +572,16 @@ inductive Body where
   | links (links : List (Option Link))
   /-- One selected catalog variant (`GET /v1/<domain>/catalog/<ns>/<key>`). -/
   | catalogRow (row : CatalogRow)
+  /-- All tier-admitted non-recalled variants (`GET /v1/<domain>/catalog/<ns>/<key>?all=1`). -/
+  | catalogVariants (rows : List CatalogVariantRow)
   /-- One page of a catalog prefix scan (`GET /v1/<domain>/catalog/<ns>?...`). -/
   | catalogScan (rows : List CatalogRow) (nextAfter : Option Bytes)
-  /-- Summary of the active catalog manifest (`GET /v1/<domain>/catalog/manifest`). -/
+  /-- Summary of the active catalog manifest (`GET /v1/<domain>/catalog/_manifest`). -/
   | manifest (summary : ManifestSummary)
+  /-- Server-assigned 16-byte nonce for `PUT /v1/<domain>/wal/<writer>/packs/<id>`. -/
+  | walPackPutResponse (nonce : Bytes)
+  /-- Expected `(nextSeq, expectedPrevWalHash)` for `GET /v1/<domain>/wal/<writer>`. -/
+  | walHead (nextSeq : Nat) (expectedPrevWalHash : Digest)
   deriving DecidableEq, Repr
 
 /-- A response. -/
@@ -584,8 +602,11 @@ def Body.bytes : Body → Option Bytes
   | .index stored => some (Pack.encodeIndex stored)
   | .links answers => some (Cbor.encode (linksValue answers))
   | .catalogRow row => some (Cbor.encode (catalogRowValue row))
+  | .catalogVariants rows => some (encodeCatalogVariants rows)
   | .catalogScan rows nextAfter => some (Cbor.encode (catalogScanValue rows nextAfter))
   | .manifest summary => some (Cbor.encode (manifestSummaryValue summary))
+  | .walPackPutResponse nonce => some (encodeWalPackPutResponse nonce)
+  | .walHead nextSeq prevHash => some (encodeWalHead (nextSeq, prevHash))
 
 /-- The bytes of a response body: the failure body of the outcome when it
 has one, else the body's own bytes. -/
@@ -818,6 +839,11 @@ def validPresignRange (packSize off len : Nat) : Bool :=
 def variantToRow (key : Bytes) (v : Variant) : CatalogRow :=
   ⟨key, v.contentId, v.variantId, v.metadata⟩
 
+/-- Converts a `Provenance.Variant` into a full `CatalogVariantRow` for
+multi-variant `GET /v1/<domain>/catalog/<ns>/<key>?all=1`. -/
+def variantToVariantRow (v : Variant) : CatalogVariantRow :=
+  ⟨v.variantId, v.contentId, v.kind, v.attestedAt, v.metadata, v.labels⟩
+
 /-- Evaluates `Provenance.authorizedSelect` against one domain shelf with
 explicit `reloadedAfterGap` and parsed selector `sel`. -/
 def selectOnShelf (reader : Reader) (shelf : Shelf) (now : Nat)
@@ -828,6 +854,20 @@ def selectOnShelf (reader : Reader) (shelf : Shelf) (now : Nat)
   | some manifest, some snap =>
     let env := reader.routerEnv domain now request proof
     authorizedSelect reader.hash env token proof.signature manifest cat.l1
+      reader.budget cat.wals snap cat.timestamp reader.policies reader.localLabels
+      cat.endorsements reader.closureOf sel ns key reloadedAfterGap
+  | _, _ => none
+
+/-- Evaluates `Provenance.authorizedSelectAll` against one domain shelf with
+explicit `reloadedAfterGap` and parsed selector `sel`. -/
+def selectAllOnShelf (reader : Reader) (shelf : Shelf) (now : Nat)
+    (token : Authz.Token) (proof : Proof) (request : Request) (sel : Selector)
+    (domain : Domain) (ns key : Bytes) (reloadedAfterGap : Bool) : Option (List Variant) :=
+  let cat := shelf.catalog
+  match cat.manifest, cat.snapshot with
+  | some manifest, some snap =>
+    let env := reader.routerEnv domain now request proof
+    authorizedSelectAll reader.hash env token proof.signature manifest cat.l1
       reader.budget cat.wals snap cat.timestamp reader.policies reader.localLabels
       cat.endorsements reader.closureOf sel ns key reloadedAfterGap
   | _, _ => none
@@ -845,16 +885,18 @@ def shelfHasWalGap (reader : Reader) (shelf : Shelf) (now : Nat)
       reader.budget env.catalogId env.domain manifest shelf.catalog.wals false).isNone &&
       writersDistinct shelf.catalog.wals
 
-/-- Handles a `GET /v1/<domain>/catalog/<ns>/<key>` lookup via
-`Provenance.authorizedSelect`, rejecting malformed `selectorBytes` with `400
-invalid`, wiring `readThroughOnMiss` when the cached shelf is stale
-(`!cacheFresh`), and retrying once against `backing` with
-`reloadedAfterGap := true` ONLY when the cached shelf (`cacheFresh = true`)
-actually detected a WAL `.gapDetected`. -/
+/-- Handles a `GET /v1/<domain>/catalog/<ns>/<key>[?all=1]` lookup via
+`Provenance.authorizedSelect` (default single winner) or
+`Provenance.authorizedSelectAll` (`allVariants = true`, returning all
+tier-admitted non-recalled variants for multi-head branches, earliest-wins tags,
+and job cursors), rejecting malformed `selectorBytes` with `400 invalid`,
+wiring `readThroughOnMiss` when the cached shelf is stale (`!cacheFresh`), and
+retrying once against `backing` with `reloadedAfterGap := true` ONLY when the
+cached shelf (`cacheFresh = true`) actually detected a WAL `.gapDetected`. -/
 def serveCatalogGet (reader : Reader) (shelves : Domain → Shelf)
     (backing : Option (Domain → Shelf)) (now : Nat)
     (token : Authz.Token) (proof : Proof) (request : Request)
-    (domain : Domain) (ns key : Bytes) : Response :=
+    (domain : Domain) (ns key : Bytes) (allVariants : Bool := false) : Response :=
   match request.parsedSelector reader with
   | none => ⟨.invalid, .none⟩
   | some sel =>
@@ -862,19 +904,34 @@ def serveCatalogGet (reader : Reader) (shelves : Domain → Shelf)
     let shelf₁ := match backing with
       | none => cached
       | some b => readThroughOnMiss cached (b domain)
-    match selectOnShelf reader shelf₁ now token proof request sel domain ns key false with
-    | some v => ⟨.ok, .catalogRow (variantToRow key v)⟩
-    | none =>
-      if cached.catalog.cacheFresh &&
-          shelfHasWalGap reader cached now proof request domain then
-        match backing with
-        | none => absent
-        | some b =>
-          let refreshed := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
-          match selectOnShelf reader refreshed now token proof request sel domain ns key true with
-          | some v => ⟨.ok, .catalogRow (variantToRow key v)⟩
+    if allVariants then
+      match selectAllOnShelf reader shelf₁ now token proof request sel domain ns key false with
+      | some vs => ⟨.ok, .catalogVariants (vs.map variantToVariantRow)⟩
+      | none =>
+        if cached.catalog.cacheFresh &&
+            shelfHasWalGap reader cached now proof request domain then
+          match backing with
           | none => absent
-      else absent
+          | some b =>
+            let refreshed := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+            match selectAllOnShelf reader refreshed now token proof request sel domain ns key true with
+            | some vs => ⟨.ok, .catalogVariants (vs.map variantToVariantRow)⟩
+            | none => absent
+        else absent
+    else
+      match selectOnShelf reader shelf₁ now token proof request sel domain ns key false with
+      | some v => ⟨.ok, .catalogRow (variantToRow key v)⟩
+      | none =>
+        if cached.catalog.cacheFresh &&
+            shelfHasWalGap reader cached now proof request domain then
+          match backing with
+          | none => absent
+          | some b =>
+            let refreshed := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+            match selectOnShelf reader refreshed now token proof request sel domain ns key true with
+            | some v => ⟨.ok, .catalogRow (variantToRow key v)⟩
+            | none => absent
+        else absent
 
 /-- Evaluates `Provenance.authorizedPrefixScan` against one domain shelf with
 explicit `reloadedAfterGap` and parsed selector `sel`. -/
@@ -989,6 +1046,20 @@ def Reader.signFoundPack (reader : Reader) (domain : Domain) (pack : Digest)
   | .main nonce _ => reader.sign (.pack domain pack nonce) expires
   | .wal writer nonce _ => reader.signWal (.deltaPack domain writer pack nonce) expires
 
+/-- Handles `GET /v1/<domain>/wal/<writer>`: verifies `(writer_id, writer)` in
+`token.root.claims` and returns `(nextSeq, expectedPrevWalHash)` from
+`DomainCatalog.walNextExpected writer` (via `walWriterProjection`, leaking ZERO
+global manifest state or other writers' WALs!), or `409 conflict` when the
+writer's WAL chain is gapped or corrupt. -/
+def serveWalHead (shelves : Domain → Shelf) (token : Authz.Token)
+    (domain : Domain) (writer : Bytes) : Response :=
+  if !decide ((Authz.writerIdClaimKey, writer) ∈ token.root.claims) then
+    ⟨.invalid, .none⟩
+  else
+    match (shelves domain).catalog.walNextExpected writer with
+    | some (nextSeq, prevHash) => ⟨.ok, .walHead nextSeq prevHash⟩
+    | none => ⟨.conflict, .none⟩
+
 /-- Handles a route that only reads. `shelves` is the store as the token
 may see it (with optional masked `backing` for read-through catalog refreshes). -/
 def serveRead (reader : Reader) (readable : List Domain) (shelves : Domain → Shelf)
@@ -1031,8 +1102,10 @@ def serveRead (reader : Reader) (readable : List Domain) (shelves : Domain → S
                     now + presignLifetime⟩
                 else none)⟩
       else ⟨.invalid, .none⟩
-  | .catalogGet domain ns key =>
-    serveCatalogGet reader shelves backing now token proof request domain ns key
+  | .walHead domain writer =>
+    serveWalHead shelves token domain writer
+  | .catalogGet domain ns key allVariants =>
+    serveCatalogGet reader shelves backing now token proof request domain ns key allVariants
   | .catalogScan domain ns pre limit after =>
     serveCatalogScan reader shelves backing now token proof request domain ns pre limit after
   | .catalogManifest domain =>
@@ -1146,13 +1219,13 @@ def serveWalPackPut (config : Config) (shelves : Domain → Shelf) (_now : Nat)
     | none => (⟨.invalid, .none⟩, [])
     | some index =>
       match (shelves domain).findLiveWalPack writer pack with
-      | some _ => (⟨.ok, .none⟩, [])
+      | some existing => (⟨.ok, .walPackPutResponse existing.1⟩, [])
       | none =>
         if (shelves domain).walPackTombstoned writer pack config.packNonce then
           (⟨.pending, .none⟩, [])
         else if config.room < request.body.length then (⟨.quota, .none⟩, [])
         else
-          (⟨.created, .none⟩,
+          (⟨.created, .walPackPutResponse config.packNonce⟩,
             [.putWalPack domain writer pack config.packNonce request.body index])
 
 /-- Handles `POST /v1/<domain>/provenance/endorse`, enforcing `catalogId`,

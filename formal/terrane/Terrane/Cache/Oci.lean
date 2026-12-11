@@ -1,6 +1,7 @@
 import Terrane.Authz
 import Terrane.Blake3
 import Terrane.Cache.Oci.Names
+import Terrane.Format.Node
 import Terrane.Multimap.Core
 import Terrane.Multimap.Retention
 import Terrane.Wal.Segment
@@ -355,6 +356,19 @@ theorem ociKey_within_budget {k : OciKey} (hk : k.Valid = true) :
 
 /-! ## Canonical metadata layouts (`b/`, `m/`, `t/`, `r/`) -/
 
+/-- Persisted metadata stored alongside a blob under `b/<hash>`, carrying both
+its byte size and its `TRNPACK` `ContentRef` (inline chunk or chunked manifest). -/
+structure BlobMeta where
+  /-- Exact uncompressed blob byte size. -/
+  size : Nat
+  /-- `TRNPACK` `ContentRef` storing the blob bytes. -/
+  contentRef : ContentRef
+  deriving DecidableEq, Repr
+
+/-- Default inline-chunk `BlobMeta` for `bytes` (`Ident.id .chunk bytes`). -/
+def inlineBlobMeta (bytes : Bytes) : BlobMeta :=
+  ⟨bytes.length, .inline (Ident.id .chunk bytes)⟩
+
 /-- Persisted metadata stored alongside a manifest or image index under
 `m/<repo>:<digest>`. -/
 structure ManifestMeta where
@@ -366,19 +380,32 @@ structure ManifestMeta where
   manifestRefs : List Bytes
   /-- Optional OCI v1.1 `subject` manifest digest. -/
   subject : Option Bytes
+  /-- `TRNPACK` `ContentRef` storing the manifest JSON bytes. -/
+  contentRef : ContentRef := .inline Wal.genesisHash
   deriving DecidableEq, Repr
 
-/-- Canonical CBOR layout for blob size metadata (`uint size`, bounded `< Cbor.limit`). -/
-def blobMetaLayout : Format.Layout Nat where
-  toValue sz := .uint sz
+/-- Canonical CBOR layout for `BlobMeta`: `[uint size, contentValue contentRef]`. -/
+def blobMetaLayout : Format.Layout BlobMeta where
+  toValue m := .array [.uint m.size, Format.Node.contentValue m.contentRef]
   fromValue
-    | .uint sz => if sz < Cbor.limit then some sz else none
+    | .array [.uint sz, refV] =>
+      if sz < Cbor.limit then
+        (Format.Node.readContent refV).map fun ref => ⟨sz, ref⟩
+      else none
     | _ => none
 
 theorem blobMetaLayout_exact : blobMetaLayout.Exact := by
-  intro v sz h
-  cases v <;> simp [blobMetaLayout] at h ⊢
-  · exact h.2.symm
+  intro v m h
+  unfold blobMetaLayout at h
+  dsimp only at h
+  split at h
+  · rename_i sz refV
+    split at h
+    · simp only [Option.map_eq_some_iff] at h
+      obtain ⟨ref, hRef, rfl⟩ := h
+      simp [blobMetaLayout, Format.Node.contentValue_of_readContent refV ref hRef]
+    · cases h
+  · cases h
 
 /-- Reads a list of CBOR byte strings, failing closed on any non-bytes element. -/
 def readCborBytesList : List Cbor.Value → Option (List Bytes)
@@ -399,7 +426,7 @@ private theorem readCborBytesList_exact :
     simp [readCborBytesList] at h
 
 /-- Canonical CBOR layout for `ManifestMeta`:
-`[mediaType, blobRefs, manifestRefs, subjectOpt]`. -/
+`[mediaType, blobRefs, manifestRefs, subjectOpt, contentValue contentRef]`. -/
 def manifestMetaLayout : Format.Layout ManifestMeta where
   toValue m := .array [
     .bytes m.mediaType,
@@ -407,10 +434,11 @@ def manifestMetaLayout : Format.Layout ManifestMeta where
     .array (m.manifestRefs.map Cbor.Value.bytes),
     match m.subject with
     | none => .array []
-    | some s => .array [.bytes s]
+    | some s => .array [.bytes s],
+    Format.Node.contentValue m.contentRef
   ]
   fromValue
-    | .array [.bytes mt, .array bvs, .array mvs, .array svs] =>
+    | .array [.bytes mt, .array bvs, .array mvs, .array svs, refV] =>
       let readSubj : List Cbor.Value → Option (Option Bytes)
         | [] => some none
         | [.bytes s] => if (parseDigest s).isSome then some (some s) else none
@@ -418,32 +446,34 @@ def manifestMetaLayout : Format.Layout ManifestMeta where
       (readCborBytesList bvs).bind fun brs =>
         (readCborBytesList mvs).bind fun mrs =>
           (readSubj svs).bind fun subj =>
-            if brs.all validHash && mrs.all (fun d => (parseDigest d).isSome) then
-              some ⟨mt, brs, mrs, subj⟩
-            else none
+            (Format.Node.readContent refV).bind fun ref =>
+              if brs.all validHash && mrs.all (fun d => (parseDigest d).isSome) then
+                some ⟨mt, brs, mrs, subj, ref⟩
+              else none
     | _ => none
 
 theorem manifestMetaLayout_exact : manifestMetaLayout.Exact := by
   intro v m h
   simp only [manifestMetaLayout] at h ⊢
   split at h
-  · rename_i mt bvs mvs svs
+  · rename_i mt bvs mvs svs refV
     simp only [Option.bind_eq_some_iff] at h
-    obtain ⟨brs, hBrs, mrs, hMrs, subj, hSubj, hIf⟩ := h
+    obtain ⟨brs, hBrs, mrs, hMrs, subj, hSubj, ref, hRef, hIf⟩ := h
     split at hIf
     · cases hIf
       have hB := readCborBytesList_exact hBrs
       have hM := readCborBytesList_exact hMrs
+      have hC := Format.Node.contentValue_of_readContent refV ref hRef
       cases svs with
       | nil =>
         cases hSubj
-        simp [hB, hM]
+        simp [hB, hM, hC]
       | cons s0 srest =>
         cases srest with
         | nil =>
           cases s0 <;> simp at hSubj
           obtain ⟨_, rfl⟩ := hSubj
-          simp [hB, hM]
+          simp [hB, hM, hC]
         | cons _ _ => simp at hSubj
     · cases hIf
   · cases h
@@ -847,7 +877,7 @@ and `originClaims` without overwriting timestamps with `st.now`. -/
 def CatalogState.toMultimap (st : CatalogState) : Multimap.Multimap :=
   let blobRecs := st.blobs.map fun (h, bs) =>
     let k := blobKey h
-    mkOciRecord st.domain k (ociBlobContentId bs) (blobMetaLayout.encode bs.length) (st.attrOf k)
+    mkOciRecord st.domain k (ociBlobContentId bs) (blobMetaLayout.encode (inlineBlobMeta bs)) (st.attrOf k)
   let manRecs := st.manifests.map fun ((repo, d), (bs, mmeta)) =>
     let k := manifestKey repo d
     mkOciRecord st.domain k (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) (st.attrOf k)
@@ -937,7 +967,7 @@ def getBlob (st : CatalogState) (hash : Bytes) : Option Bytes :=
   (st.blobs.lookup hash).bind fun bytes =>
     let k := blobKey hash
     let record := mkOciRecord st.domain k (ociBlobContentId bytes)
-      (blobMetaLayout.encode bytes.length) (st.attrOf k)
+      (blobMetaLayout.encode (inlineBlobMeta bytes)) (st.attrOf k)
     if isOciRecordRecalled st record then none else some bytes
 
 /-- Resolves a non-recalled live tag target in `repo`, enforcing `st.recalls` fail-closed. -/
@@ -1135,7 +1165,7 @@ private theorem mem_toMultimap_iff (st : CatalogState) (rec : Multimap.Record)
     rec ∈ st.toMultimap ↔
       (∃ h bs, st.blobs.lookup h = some bs ∧
         rec = mkOciRecord st.domain (blobKey h) (ociBlobContentId bs)
-          (blobMetaLayout.encode bs.length) (st.attrOf (blobKey h))) ∨
+          (blobMetaLayout.encode (inlineBlobMeta bs)) (st.attrOf (blobKey h))) ∨
       (∃ repo d bs mmeta, st.manifests.lookup (repo, d) = some (bs, mmeta) ∧
         rec = mkOciRecord st.domain (manifestKey repo d) (ociManifestContentId bs)
           (manifestMetaLayout.encode mmeta) (st.attrOf (manifestKey repo d))) ∨
@@ -1148,7 +1178,7 @@ private theorem mem_toMultimap_iff (st : CatalogState) (rec : Multimap.Record)
           (encodeReferrerMeta rm) (st.attrOf (referrerKey repo subj ref))) := by
   let blobRecs := st.blobs.map fun (h, bs) =>
     let k := blobKey h
-    mkOciRecord st.domain k (ociBlobContentId bs) (blobMetaLayout.encode bs.length) (st.attrOf k)
+    mkOciRecord st.domain k (ociBlobContentId bs) (blobMetaLayout.encode (inlineBlobMeta bs)) (st.attrOf k)
   let manRecs := st.manifests.map fun ((repo, d), (bs, mmeta)) =>
     let k := manifestKey repo d
     mkOciRecord st.domain k (ociManifestContentId bs) (manifestMetaLayout.encode mmeta) (st.attrOf k)
@@ -1164,7 +1194,7 @@ private theorem mem_toMultimap_iff (st : CatalogState) (rec : Multimap.Record)
   have raw_mem_iff : ∀ r, r ∈ raw ↔
       (∃ h bs, st.blobs.lookup h = some bs ∧
         r = mkOciRecord st.domain (blobKey h) (ociBlobContentId bs)
-          (blobMetaLayout.encode bs.length) (st.attrOf (blobKey h))) ∨
+          (blobMetaLayout.encode (inlineBlobMeta bs)) (st.attrOf (blobKey h))) ∨
       (∃ repo d bs mmeta, st.manifests.lookup (repo, d) = some (bs, mmeta) ∧
         r = mkOciRecord st.domain (manifestKey repo d) (ociManifestContentId bs)
           (manifestMetaLayout.encode mmeta) (st.attrOf (manifestKey repo d))) ∨
@@ -1512,7 +1542,7 @@ matches `st.recalls` is NEVER served by `getBlob`, `resolveTag`, `getManifest`,
 theorem oci_recalled_entry_never_served {st : CatalogState} (hs : Sound st) :
     (∀ hash bytes, st.blobs.lookup hash = some bytes →
       isOciRecordRecalled st (mkOciRecord st.domain (blobKey hash) (ociBlobContentId bytes)
-        (blobMetaLayout.encode bytes.length) (st.attrOf (blobKey hash))) = true →
+        (blobMetaLayout.encode (inlineBlobMeta bytes)) (st.attrOf (blobKey hash))) = true →
       getBlob st hash = none) ∧
     (∀ repo name digest, st.tags.lookup (repo, name) = some digest →
       isOciRecordRecalled st (mkOciRecord st.domain (tagKey repo name)
@@ -1647,7 +1677,7 @@ def putBlob (hash bytes : Bytes) (st : CatalogState)
   if hash = sha256Hex bytes ∧ bytes.length < Cbor.limit then
     let k := blobKey hash
     let entry := mkOciWalEntry k (ociBlobContentId bytes)
-      (blobMetaLayout.encode bytes.length) st.now
+      (blobMetaLayout.encode (inlineBlobMeta bytes)) st.now
     let attr : OciAttribution := ⟨st.now, writerTokenId, Multimap.sortLabels originClaims⟩
     .ok { st with
       blobs := upsertAssoc hash bytes st.blobs
@@ -1684,7 +1714,7 @@ def putManifest (repo : Bytes) (reference : Reference) (bytes mediaType : Bytes)
         | .digest _ => (st.tags, st.attributions, st.batch)
       .ok { st with tags := tags', attributions := attrs', batch := batch', now := st.now + 1 }
     | none =>
-      let mmeta : ManifestMeta := ⟨mediaType, refs, manifestRefs, subject⟩
+      let mmeta : ManifestMeta := ⟨mediaType, refs, manifestRefs, subject, .inline (Ident.id .chunk bytes)⟩
       let mk := manifestKey repo d
       let mEntry := mkOciWalEntry mk (ociManifestContentId bytes)
         (manifestMetaLayout.encode mmeta) st.now
@@ -2163,7 +2193,8 @@ theorem putManifest_preserves_sound {repo : Bytes} {reference : Reference}
                                 have hDigValid : (parseDigest (digestOf bytes)).isSome = true := by
                                   rw [parseDigest_digestOf]; rfl
                                 refine ⟨hRepo, hSValid, hDigValid, hLen, bytes,
-                                  ⟨mediaType, refs, manifestRefs, some subj⟩, ?_, rfl, rfl, rfl⟩
+                                  ⟨mediaType, refs, manifestRefs, some subj, .inline (Ident.id .chunk bytes)⟩,
+                                  ?_, rfl, rfl, rfl⟩
                                 dsimp only
                                 rw [lookup_upsertAssoc]
                                 simp
@@ -2520,7 +2551,7 @@ inductive OciVariantKind where
 corrupt or unparseable. -/
 def parseOciVariant (v : Variant) : Option OciVariantKind :=
   match OciKey.decode v.key with
-  | some (.blob hash) => (blobMetaLayout.decode v.metadata).map (.blob hash)
+  | some (.blob hash) => (blobMetaLayout.decode v.metadata).map (fun bm => .blob hash bm.size)
   | some (.manifest repo digest) => (manifestMetaLayout.decode v.metadata).map (.manifest repo digest)
   | some (.tag repo name) => (decodeTagMeta v.metadata).map (.tag repo name)
   | some (.referrer repo subj ref) => (decodeReferrerMeta v.metadata).map (.referrer repo subj ref)

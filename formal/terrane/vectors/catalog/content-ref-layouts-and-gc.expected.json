@@ -1,0 +1,17 @@
+{
+  "reapiBlobMetaRoundTrip": true,
+  "reapiBlobGcPinsManifest": true,
+  "reapiActionMetaRoundTrip": true,
+  "reapiActionGcPinsInline": true,
+  "ociManifestMetaRoundTrip": true,
+  "ociManifestGcPinsChunked": true,
+  "ociBlobMetaRoundTrip": true,
+  "ociBlobGcPinsInline": true,
+  "nixWalMetaRoundTrip": true,
+  "nixPayloadRoundTrip": true,
+  "nixMetaDigestMatches": true,
+  "nixGcPinsPayloadAndNar": true,
+  "nixGcObjectsCount": 2,
+  "actionsMetaRoundTrip": true,
+  "actionsGcPinsInline": true
+}

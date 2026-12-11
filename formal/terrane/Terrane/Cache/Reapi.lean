@@ -1,6 +1,7 @@
 import Terrane.Authz
 import Terrane.Blake3
 import Terrane.Cache.Layout
+import Terrane.Format.Node
 import Terrane.Multimap.Retention
 import Terrane.Provenance.Router
 
@@ -279,6 +280,44 @@ def actionResultContentId (resultBytes : Bytes) : Digest :=
 /-- Encodes a REAPI `BlobDigest` into a multimap key `<alg>/<hash>/<20-digit-size>`. -/
 def actionKey (action : BlobDigest) : Bytes :=
   action.alg.dir ++ [0x2F] ++ action.hash ++ [0x2F] ++ Format.Keys.seqText action.size
+
+/-- Canonical CBOR `Format.Layout` for `ns = "reapi-cas"` blob `metadata`:
+`[contentValue contentRef]`, pointing directly to the `TRNPACK` chunk or
+chunked manifest storing the blob bytes. -/
+def reapiBlobMetaLayout : Format.Layout ContentRef where
+  toValue ref := .array [Format.Node.contentValue ref]
+  fromValue
+    | .array [refV] => Format.Node.readContent refV
+    | _ => none
+
+/-- `reapiBlobMetaLayout` is exact. -/
+theorem reapiBlobMetaLayout_exact : reapiBlobMetaLayout.Exact := by
+  intro v ref h
+  unfold reapiBlobMetaLayout at h
+  dsimp only at h
+  split at h
+  · rename_i refV
+    simp [reapiBlobMetaLayout, Format.Node.contentValue_of_readContent refV ref h]
+  · cases h
+
+/-- Canonical CBOR `Format.Layout` for `ns = "reapi-ac"` `ActionResult`
+`metadata`: `[contentValue contentRef]`, pointing directly to the `TRNPACK`
+chunk or chunked manifest storing the `ActionResult` protobuf bytes. -/
+def reapiActionMetaLayout : Format.Layout ContentRef where
+  toValue ref := .array [Format.Node.contentValue ref]
+  fromValue
+    | .array [refV] => Format.Node.readContent refV
+    | _ => none
+
+/-- `reapiActionMetaLayout` is exact. -/
+theorem reapiActionMetaLayout_exact : reapiActionMetaLayout.Exact := by
+  intro v ref h
+  unfold reapiActionMetaLayout at h
+  dsimp only at h
+  split at h
+  · rename_i refV
+    simp [reapiActionMetaLayout, Format.Node.contentValue_of_readContent refV ref h]
+  · cases h
 
 private theorem slash_not_in_dir (alg : DigestAlg) : (0x2F : UInt8) ∉ alg.dir := by
   cases alg <;> decide

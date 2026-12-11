@@ -1145,4 +1145,63 @@ theorem authorizeCatalog_monotone {scheme : Scheme} {issuers : List Key} {now : 
 theorem root_claims_immutable (token : Token) (block : Block) (signature : Signature) :
     (token.append block signature).root.claims = token.root.claims := rfl
 
+/-- Canonical ASCII byte constant `"refs"`. -/
+def refsSpace : Bytes := [0x72, 0x65, 0x66, 0x73]
+
+/-- Canonical ASCII byte constant `"catalog"`. -/
+def catalogSpace : Bytes := [0x63, 0x61, 0x74, 0x61, 0x6C, 0x6F, 0x67]
+
+/-- Canonical ASCII byte constant `"heads"`. -/
+def headsSpace : Bytes := [0x68, 0x65, 0x61, 0x64, 0x73]
+
+/-- Canonical ASCII byte constant `"tags"`. -/
+def tagsSpace : Bytes := [0x74, 0x61, 0x67, 0x73]
+
+/-- Canonical ASCII byte constant `"jobs"`. -/
+def jobsSpace : Bytes := [0x6A, 0x6F, 0x62, 0x73]
+
+/-- Canonical authorization path for reading `(ns, key)` from the catalog
+(aligned with `Wal.authorizesEntry`):
+- For `ns = "refs"`: splits `key` via `SlashPath.split`, requires a non-empty
+  `validUtf8Name` tail under `heads`, `tags`, or `jobs`, and returns
+  `some (first :: rest)` (failing closed `none` if malformed!).
+- For any other non-empty namespace `ns`: returns `some ["catalog", ns]`
+  (failing closed `none` if `ns` is empty). -/
+def catalogReadPath (ns key : Bytes) : Option Path :=
+  if ns == refsSpace then
+    match SlashPath.split key with
+    | first :: rest =>
+      if !rest.isEmpty && rest.all validUtf8Name &&
+         (first == headsSpace || first == tagsSpace || first == jobsSpace) then
+        some (first :: rest)
+      else
+        none
+    | [] => none
+  else if ns.isEmpty then
+    none
+  else
+    some [catalogSpace, ns]
+
+/-- `catalogReadPath` NEVER returns a WAL-scoped path (`wal/...`), so catalog
+read authorization is always strictly disjoint from WAL-inbox authorization. -/
+theorem catalogReadPath_not_wal {ns key : Bytes} {p : Path}
+    (h : catalogReadPath ns key = some p) :
+    isWalRef (some p) = false := by
+  unfold catalogReadPath at h
+  split at h
+  · split at h
+    · rename_i first rest
+      split at h
+      · rename_i hCond
+        cases h
+        simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hCond
+        rcases hCond.2 with (rfl | rfl) | rfl <;>
+          simp [isWalRef, isWalPath, walRefSpace, headsSpace, tagsSpace, jobsSpace]
+      · cases h
+    · cases h
+  · split at h
+    · cases h
+    · cases h
+      simp [isWalRef, isWalPath, walRefSpace, catalogSpace]
+
 end Terrane.Authz

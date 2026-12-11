@@ -49,10 +49,12 @@ Theorems:
 * `served_no_effect`: the home gateway writes nothing on any route the edge serves.
 * `matches_home`: on `store`, `index`, and `presign`, the edge answers
   identically to the home gateway with an empty replay state.
-* `hotcache_matches_home`: whenever the edge returns `200 OK` on `catalogGet`
-  (either via authenticated `cat.l1` or via a faithfully built `Multimap.Hotcache`
-  committed in `manifest.hotcacheHash`), its answer is provably IDENTICAL to
-  `Gateway.handle`!
+* `hotcache_matches_home`, `hotcache_matches_home_of_noCollision`: zero-trust
+  equivalence — whenever the edge returns `200 OK` on `catalogGet` (even with
+  an untrusted `(hc, shards)`), assuming ONLY home L1 integrity, its answer is
+  provably IDENTICAL to `Gateway.handle`, or two concrete preimages in
+  `edgeHotcachePreimages` and `Multimap.multimapPreimages l1` collide under
+  `Blake3.hash256` (`Blake3.CollidesIn`).
 * `pack_redirect`: `packGet` returns a 307 redirect iff the home gateway would
   have served the pack, `400 invalid` on an invalid `Range` header (matching
   `Gateway`), and `absent` otherwise.
@@ -71,13 +73,14 @@ open Terrane.Provenance
 open Terrane.Wire
 open Terrane.Wire.Gateway
 
-/-- Whether the edge handles a route (6 read routes). `has`, `catalogScan`, and
+/-- Whether the edge handles a route (6 read routes, single-variant `catalogGet`
+only). `has`, `walHead`, `catalogGet ... true` (`?all=1`), `catalogScan`, and
 all six write routes (`packPut`, `walAppend`, `walPackPut`, `endorse`, `recall`,
 `globalRecall`) are routed to the home gateway (`421 notServed(home)`). -/
 def served : Route → Bool
   | .store | .packGet _ _ | .index _ _ | .presign _
-  | .catalogManifest _ | .catalogGet _ _ _ => true
-  | .has _ | .catalogScan _ _ _ _ _
+  | .catalogManifest _ | .catalogGet _ _ _ false => true
+  | .has _ | .walHead _ _ | .catalogGet _ _ _ true | .catalogScan _ _ _ _ _
   | .packPut _ _ | .walAppend _ _ | .walPackPut _ _ _ | .endorse _ | .recall _
   | .globalRecall => false
 
@@ -134,8 +137,9 @@ def answer (reader : Reader) (home : Bytes) (readable : List Domain) (shelves : 
       | none => absent
     else if gw.outcome == .invalid then ⟨.invalid, .none⟩
     else absent
-  | .catalogGet domain ns key =>
+  | .catalogGet domain ns key false =>
     serveHotcacheGet reader home shelves now token proof request domain ns key
+  | .catalogGet _ _ _ true => elsewhere home
   | .catalogManifest domain =>
     match request.parsedSelector reader with
     | none => ⟨.invalid, .none⟩
@@ -228,11 +232,14 @@ theorem matches_home (config : Config) {route : Route}
       obtain ⟨token, proof⟩ := pair
       simp only [Option.map_none, maskedForRoute_of_served token.readable isServed shelves,
         served_no_effect config token.readable token proof isServed]
-      cases route <;> first
-        | rfl
-        | exact absurd rfl (notPack _ _)
-        | exact absurd rfl (notCatGet _ _ _)
-        | exact absurd rfl (notCatManifest _)
+      cases route with
+      | packGet _ _ => exact absurd rfl (notPack _ _)
+      | catalogGet _ _ _ allVariants =>
+        cases allVariants
+        · exact absurd rfl (notCatGet _ _ _)
+        · cases isServed
+      | catalogManifest _ => exact absurd rfl (notCatManifest _)
+      | _ => first | rfl | cases isServed
 
 /-- A `packGet` is answered with a 307 redirect to a presigned URL (for either a
 main-store pack or a live L0 WAL delta pack) iff the home gateway would have
@@ -313,9 +320,8 @@ theorem hotcache_matches_home (config : Config) {domain : Domain} {ns key : Byte
     obtain ⟨needed, req, -, -, -, -, -, -, hRead⟩ := credentials_sound passed
     have known : domain ∈ token.readable := by
       have hDom := hRead rfl
-      simp only [Route.required, Option.some.injEq] at req
-      subst req
-      exact hDom
+      dsimp only [Route.required] at req
+      split at req <;> (cases req; exact hDom)
     simp only [Option.map_none, maskedForRoute,
       served_no_effect config token.readable token proof (route := .catalogGet domain ns key) rfl,
       serveRead, serveCatalogGet, selectOnShelf, masked, known, ↓reduceIte]

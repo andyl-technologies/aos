@@ -1,0 +1,57 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ]
+  },
+  "store": [
+    {
+      "domain": "public",
+      "catalog": {
+        "manifestSeq": 3,
+        "watermarks": [
+          {
+            "writer": "writer-1",
+            "seq": 5,
+            "walHash": "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      }
+    }
+  ],
+  "now": 1000,
+  "request": {
+    "method": "GET",
+    "url": "/v1/public/wal/writer-1",
+    "token": {
+      "subject": "wal-writer",
+      "expiry": 100000,
+      "holder": "writer-key",
+      "claims": [
+        {
+          "key": "writer_id",
+          "value": "writer-1"
+        }
+      ],
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "wal/writer-1",
+          "verbs": [
+            "commit"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      }
+    },
+    "proof": {
+      "timestamp": 1000,
+      "nonce": "wh-1",
+      "signature": {
+        "key": "writer-key"
+      }
+    }
+  }
+}

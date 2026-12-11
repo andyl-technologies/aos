@@ -1,0 +1,14 @@
+{
+  "op": "scopedStore",
+  "probePrefix": "public/",
+  "denySwap": true,
+  "requests": [],
+  "routes": [
+    {
+      "bucket": "bucket-main",
+      "cred": "cred-compact",
+      "mode": "createSwap",
+      "prefix": "public/"
+    }
+  ]
+}

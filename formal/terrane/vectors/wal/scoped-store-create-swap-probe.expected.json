@@ -1,0 +1,29 @@
+{
+  "results": [
+    {
+      "key": "public/manifests/lease",
+      "cred": "cred-compact",
+      "bucket": "bucket-main",
+      "answer": "created"
+    },
+    {
+      "key": "public/manifests/lease",
+      "cred": "cred-compact",
+      "bucket": "bucket-main",
+      "answer": "swapped"
+    },
+    {
+      "key": "public/manifests/lease",
+      "cred": "cred-compact",
+      "bucket": "bucket-main",
+      "answer": "found:epoch-2"
+    },
+    {
+      "key": "public/manifests/lease",
+      "cred": "cred-compact",
+      "bucket": "bucket-main",
+      "answer": "denied"
+    }
+  ],
+  "probeOk": true
+}

@@ -1,4 +1,5 @@
 import Terrane.Cache.Layout
+import Terrane.Format.Node
 import Terrane.Mount
 import Terrane.Nar
 import Terrane.Sha256
@@ -652,10 +653,144 @@ structure NixBinding where
   variant : Variant
   deriving DecidableEq, Repr
 
+/-- Persistent Nix realization payload stored as a `TRNPACK` chunk/manifest via
+`Format.Manifest.store`, holding the full `(storePath, narinfo, refs, narContentRef)`
+so cold-started readers (`terraned` / `terrane-edge`) fetch both `.narinfo`/`refs`
+AND the NAR bytes directly from `TRNPACK` packs. -/
+structure NixBindingPayload where
+  /-- Validated Nix store path (`<32-char-hash>-<name>`). -/
+  storePath : StorePath
+  /-- Raw `.narinfo` bytes for this realization. -/
+  narinfo : Bytes
+  /-- Content-pinned transitive references `(refStorePath, refNarHash)`. -/
+  refs : List (StorePath × Digest)
+  /-- `TRNPACK` `ContentRef` (inline chunk or chunked manifest) of the NAR bytes. -/
+  narContentRef : ContentRef
+  deriving DecidableEq, Repr
+
+private def nixRefValue (r : StorePath × Digest) : Cbor.Value :=
+  .array [.bytes r.1.hash, .bytes r.1.name, Format.digestValue r.2]
+
+private def readNixRef : Cbor.Value → Option (StorePath × Digest)
+  | .array [.bytes h, .bytes n, dV] =>
+    (Format.readDigest dV).map fun d => (⟨h, n⟩, d)
+  | _ => none
+
+private theorem readNixRef_exact : ∀ v r, readNixRef v = some r → nixRefValue r = v := by
+  intro v r h
+  unfold readNixRef at h
+  split at h
+  · simp only [Option.map_eq_some_iff] at h
+    obtain ⟨d, hD, rfl⟩ := h
+    simp [nixRefValue, Format.digestValue_of_readDigest hD]
+  · cases h
+
+private def readNixRefs : List Cbor.Value → Option (List (StorePath × Digest))
+  | [] => some []
+  | v :: rest =>
+    (readNixRef v).bind fun r =>
+      (readNixRefs rest).map (r :: ·)
+
+private theorem readNixRefs_exact :
+    ∀ {vs : List Cbor.Value} {rs : List (StorePath × Digest)},
+      readNixRefs vs = some rs → rs.map nixRefValue = vs
+  | [], [], _ => rfl
+  | [], _ :: _, h => by cases h
+  | v :: vs, rs, h => by
+    simp only [readNixRefs, Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
+    obtain ⟨r, hR, tail, hTail, rfl⟩ := h
+    simp [readNixRef_exact v r hR, readNixRefs_exact hTail]
+
+/-- Canonical CBOR `Format.Layout` for `NixBindingPayload`:
+`[storePath.hash, storePath.name, narinfo, refs, contentValue narContentRef]`. -/
+def nixBindingPayloadLayout : Format.Layout NixBindingPayload where
+  toValue p := .array [
+    .bytes p.storePath.hash,
+    .bytes p.storePath.name,
+    .bytes p.narinfo,
+    .array (p.refs.map nixRefValue),
+    Format.Node.contentValue p.narContentRef
+  ]
+  fromValue
+    | .array [.bytes h, .bytes n, .bytes ni, .array refVs, narV] =>
+      (readNixRefs refVs).bind fun refs =>
+        (Format.Node.readContent narV).map fun narRef =>
+          ⟨⟨h, n⟩, ni, refs, narRef⟩
+    | _ => none
+
+/-- `nixBindingPayloadLayout` is exact. -/
+theorem nixBindingPayloadLayout_exact : nixBindingPayloadLayout.Exact := by
+  intro v p h
+  unfold nixBindingPayloadLayout at h
+  dsimp only at h
+  split at h
+  · rename_i sh sn ni refVs narV
+    simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
+    obtain ⟨refs, hRefs, narRef, hNar, rfl⟩ := h
+    simp [nixBindingPayloadLayout, readNixRefs_exact hRefs,
+      Format.Node.contentValue_of_readContent narV narRef hNar]
+  · cases h
+
+/-- Compact WAL/multimap `metadata` record for a `ns = "nix"` realization,
+carrying BOTH `TRNPACK` `ContentRef`s (`payloadContentRef` for the serialized
+`NixBindingPayload` containing `.narinfo` + `refs`, and `narContentRef` for
+the NAR archive) AND the 32-byte `nixBindingMetadataDigest` binding! -/
+structure NixBindingWalMeta where
+  /-- `TRNPACK` `ContentRef` of the `nixBindingPayloadLayout`-encoded payload. -/
+  payloadContentRef : ContentRef
+  /-- `TRNPACK` `ContentRef` of the NAR archive bytes. -/
+  narContentRef : ContentRef
+  /-- 32-byte `nixBindingMetadataDigest storePath narinfo refs`. -/
+  metadataDigest : Bytes
+  deriving DecidableEq, Repr
+
+/-- Canonical CBOR `Format.Layout` for `NixBindingWalMeta`:
+`[contentValue payloadContentRef, contentValue narContentRef, bytes metadataDigest(32B)]`. -/
+def nixBindingWalMetaLayout : Format.Layout NixBindingWalMeta where
+  toValue wm := .array [
+    Format.Node.contentValue wm.payloadContentRef,
+    Format.Node.contentValue wm.narContentRef,
+    .bytes wm.metadataDigest
+  ]
+  fromValue
+    | .array [pV, nV, .bytes md] =>
+      if md.length == 32 then
+        (Format.Node.readContent pV).bind fun pRef =>
+          (Format.Node.readContent nV).map fun nRef =>
+            ⟨pRef, nRef, md⟩
+      else none
+    | _ => none
+
+/-- `nixBindingWalMetaLayout` is exact. -/
+theorem nixBindingWalMetaLayout_exact : nixBindingWalMetaLayout.Exact := by
+  intro v wm h
+  unfold nixBindingWalMetaLayout at h
+  dsimp only at h
+  split at h
+  · rename_i pV nV md
+    split at h
+    · simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
+      obtain ⟨pRef, hP, nRef, hN, rfl⟩ := h
+      simp [nixBindingWalMetaLayout,
+        Format.Node.contentValue_of_readContent pV pRef hP,
+        Format.Node.contentValue_of_readContent nV nRef hN]
+    · cases h
+  · cases h
+
+/-- Extracts the 32-byte `nixBindingMetadataDigest` from `Variant.metadata`:
+reads `wm.metadataDigest` when encoded with `nixBindingWalMetaLayout`, and
+falls back to raw `metaBytes` for legacy digest-only test fixtures. -/
+def metadataDigestOf (metaBytes : Bytes) : Bytes :=
+  match nixBindingWalMetaLayout.decode metaBytes with
+  | some wm => wm.metadataDigest
+  | none => metaBytes
+
 /-- Well-formedness check run BEFORE tier selection: checks store-path validity,
-variant/namespace/key/contentId/metadata-digest consistency, CBOR well-formedness
-of `nixBindingMetadataValue`, valid `refs` store paths with 32-byte `narHash`es,
-and `.narinfo` agreement (covering every full `StorePath` in `facts.references`). -/
+variant/namespace/key/contentId/metadata-digest consistency (supporting both
+`nixBindingWalMetaLayout` and raw `nixBindingMetadataDigest`), CBOR
+well-formedness of `nixBindingMetadataValue`, valid `refs` store paths with
+32-byte `narHash`es, and `.narinfo` agreement (covering every full `StorePath`
+in `facts.references`). -/
 def BindingValid (cfg : Config) (b : NixBinding) : Bool :=
   b.storePath.valid &&
     (b.variant.ns == nixNamespace) &&
@@ -663,7 +798,7 @@ def BindingValid (cfg : Config) (b : NixBinding) : Bool :=
     (b.variant.key == b.storePath.hash) &&
     (b.variant.contentId == b.narHash) &&
     (nixBindingMetadataValue b.storePath b.narinfo b.refs).wellFormed &&
-    (b.variant.metadata == nixBindingMetadataDigest b.storePath b.narinfo b.refs) &&
+    (metadataDigestOf b.variant.metadata == nixBindingMetadataDigest b.storePath b.narinfo b.refs) &&
     (b.refs.all fun r => r.1.valid && (r.2.bytes.length == 32)) &&
     match Narinfo.read cfg.storeDir b.narinfo with
     | .error _ => false

@@ -595,7 +595,8 @@ def parseTreeToCatalogState (tree : Node) : Option (CatalogState × List Bytes) 
               if (parseDigest s).isNone || s == d then none
               referrers := upsertAssoc (repo, s, d) ⟨bs.length, mt⟩ referrers
             | none => pure ()
-            manifests := upsertAssoc (repo, d) (bs, ⟨mt, blobRefs, manRefs, subj⟩) manifests
+            manifests := upsertAssoc (repo, d)
+              (bs, ⟨mt, blobRefs, manRefs, subj, .inline (Ident.id .chunk bs)⟩) manifests
           | _ => none
         -- Reject orphan refs / manifest-refs / media-types / subjects
         for (d, _) in refEntries do
@@ -1196,7 +1197,7 @@ def run (j : Json) : Except String Json := do
             rawSignature := []
             labels := []
             attestedAt := carried
-            metadata := Oci.blobMetaLayout.encode bs.length
+            metadata := Oci.blobMetaLayout.encode (Oci.inlineBlobMeta bs)
           }
           let touch : Option Multimap.Retention.AccessTouch :=
             if used == 0 then none else some ⟨v.ns, v.key, v.variantId, used⟩

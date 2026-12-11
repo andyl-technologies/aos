@@ -503,4 +503,171 @@ theorem decodeSelector_eq_some_iff {bs : Bytes} {sel : Provenance.Selector} :
   · simp [hLen, selectorLayout.decode_eq_some_iff selectorLayout_exact]
   · simp [hLen]
 
+/-! ## WAL Pack Upload Response, WAL Head, and Multi-Variant Catalog Layouts -/
+
+/-- Canonical CBOR `Format.Layout` for `PUT /v1/<domain>/wal/<writer>/packs/<id>`
+response bodies carrying the server-assigned 16-byte delta-pack nonce `[nonce16B]`. -/
+def walPackPutResponseLayout : Format.Layout Bytes where
+  toValue nonce := .array [.bytes nonce]
+  fromValue
+    | .array [.bytes nonce] =>
+      if nonce.length = 16 then some nonce else none
+    | _ => none
+
+/-- `walPackPutResponseLayout` is exact. -/
+theorem walPackPutResponseLayout_exact : walPackPutResponseLayout.Exact := by
+  intro v nonce hFrom
+  unfold walPackPutResponseLayout at hFrom
+  dsimp only at hFrom
+  split at hFrom
+  · split at hFrom
+    · cases hFrom; rfl
+    · cases hFrom
+  · cases hFrom
+
+/-- Encodes a `PUT /v1/<domain>/wal/<writer>/packs/<id>` nonce response body. -/
+def encodeWalPackPutResponse (nonce : Bytes) : Bytes :=
+  walPackPutResponseLayout.encode nonce
+
+/-- Decodes a `PUT /v1/<domain>/wal/<writer>/packs/<id>` nonce response body. -/
+def decodeWalPackPutResponse (bs : Bytes) : Option Bytes :=
+  walPackPutResponseLayout.decode bs
+
+/-- Exact roundtrip characterization of `decodeWalPackPutResponse`. -/
+theorem decodeWalPackPutResponse_eq_some_iff {bs nonce : Bytes} :
+    decodeWalPackPutResponse bs = some nonce ↔
+      walPackPutResponseLayout.Valid nonce ∧ encodeWalPackPutResponse nonce = bs :=
+  walPackPutResponseLayout.decode_eq_some_iff walPackPutResponseLayout_exact bs nonce
+
+/-- Canonical CBOR `Format.Layout` for `GET /v1/<domain>/wal/<writer>`
+response bodies carrying `[nextSeq, expectedPrevWalHash]`. -/
+def walHeadLayout : Format.Layout (Nat × Digest) where
+  toValue p := .array [.uint p.1, Format.digestValue p.2]
+  fromValue
+    | .array [.uint nextSeq, hV] =>
+      if 0 < nextSeq && nextSeq < Format.Keys.seqLimit then
+        (Format.readDigest hV).map fun d => (nextSeq, d)
+      else none
+    | _ => none
+
+/-- `walHeadLayout` is exact. -/
+theorem walHeadLayout_exact : walHeadLayout.Exact := by
+  intro v p hFrom
+  unfold walHeadLayout at hFrom
+  dsimp only at hFrom
+  split at hFrom
+  · split at hFrom
+    · simp only [Option.map_eq_some_iff] at hFrom
+      obtain ⟨d, hD, rfl⟩ := hFrom
+      simp [walHeadLayout, Format.digestValue_of_readDigest hD]
+    · cases hFrom
+  · cases hFrom
+
+/-- Encodes a `GET /v1/<domain>/wal/<writer>` WAL head response body. -/
+def encodeWalHead (head : Nat × Digest) : Bytes :=
+  walHeadLayout.encode head
+
+/-- Decodes a `GET /v1/<domain>/wal/<writer>` WAL head response body. -/
+def decodeWalHead (bs : Bytes) : Option (Nat × Digest) :=
+  walHeadLayout.decode bs
+
+/-- Exact roundtrip characterization of `decodeWalHead`. -/
+theorem decodeWalHead_eq_some_iff {bs : Bytes} {head : Nat × Digest} :
+    decodeWalHead bs = some head ↔
+      walHeadLayout.Valid head ∧ encodeWalHead head = bs :=
+  walHeadLayout.decode_eq_some_iff walHeadLayout_exact bs head
+
+/-- One variant row returned by multi-variant `GET /v1/<domain>/catalog/<ns>/<key>?all=1`. -/
+structure CatalogVariantRow where
+  /-- Deterministic 32-byte variant identifier. -/
+  variantId : Digest
+  /-- Content-addressed payload digest (or `Wal.genesisHash` for tombstones). -/
+  contentId : Digest
+  /-- Whether this variant is `.live` or `.tombstone`. -/
+  kind : EntryKind
+  /-- Bounded effective attestation timestamp. -/
+  attestedAt : Nat
+  /-- Surface-specific metadata bytes. -/
+  metadata : Bytes
+  /-- Effective scoped provenance labels attached to this variant. -/
+  labels : List Provenance.ScopedLabel
+  deriving DecidableEq, Repr
+
+private def entryKindOf : Nat → Option EntryKind
+  | 0 => some .live
+  | 1 => some .tombstone
+  | _ => none
+
+private theorem entryKindOf_exact {n : Nat} {k : EntryKind} (h : entryKindOf n = some k) :
+    k.toNat = n := by
+  match n with
+  | 0 => cases h; rfl
+  | 1 => cases h; rfl
+  | _ + 2 => cases h
+
+private def catalogVariantRowValue (r : CatalogVariantRow) : Cbor.Value :=
+  .array [
+    Format.digestValue r.variantId,
+    Format.digestValue r.contentId,
+    .uint r.kind.toNat,
+    .uint r.attestedAt,
+    .bytes r.metadata,
+    .array (r.labels.map scopedLabelValue)
+  ]
+
+private def catalogVariantRowOf : Cbor.Value → Option CatalogVariantRow
+  | .array [vidV, cidV, .uint kindNat, .uint att, .bytes meta_, .array labVs] =>
+    (Format.readDigest vidV).bind fun vid =>
+      (Format.readDigest cidV).bind fun cid =>
+        (entryKindOf kindNat).bind fun kind =>
+          (each scopedLabelOf labVs).map fun labs =>
+            ⟨vid, cid, kind, att, meta_, labs⟩
+  | _ => none
+
+private theorem catalogVariantRowOf_exact :
+    ∀ v r, catalogVariantRowOf v = some r → catalogVariantRowValue r = v := by
+  intro v r h
+  unfold catalogVariantRowOf at h
+  split at h
+  · rename_i vidV cidV kindNat att meta_ labVs
+    simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
+    obtain ⟨vid, hVid, cid, hCid, kind, hKind, labs, hLabs, rfl⟩ := h
+    simp [catalogVariantRowValue, Format.digestValue_of_readDigest hVid,
+      Format.digestValue_of_readDigest hCid, entryKindOf_exact hKind,
+      each_exact scopedLabelOf_exact labVs labs hLabs]
+  · cases h
+
+/-- Canonical CBOR `Format.Layout` for multi-variant
+`GET /v1/<domain>/catalog/<ns>/<key>?all=1` response bodies carrying all
+tier-admitted non-recalled variants for `(ns, key)`. -/
+def catalogVariantsLayout : Format.Layout (List CatalogVariantRow) where
+  toValue rows := .array (rows.map catalogVariantRowValue)
+  fromValue
+    | .array vs => each catalogVariantRowOf vs
+    | _ => none
+
+/-- `catalogVariantsLayout` is exact. -/
+theorem catalogVariantsLayout_exact : catalogVariantsLayout.Exact := by
+  intro v rows hFrom
+  unfold catalogVariantsLayout at hFrom
+  dsimp only at hFrom
+  split at hFrom
+  · rename_i vs
+    simp [catalogVariantsLayout, each_exact catalogVariantRowOf_exact vs rows hFrom]
+  · cases hFrom
+
+/-- Encodes a multi-variant `catalogGet?all=1` response body. -/
+def encodeCatalogVariants (rows : List CatalogVariantRow) : Bytes :=
+  catalogVariantsLayout.encode rows
+
+/-- Decodes a multi-variant `catalogGet?all=1` response body. -/
+def decodeCatalogVariants (bs : Bytes) : Option (List CatalogVariantRow) :=
+  catalogVariantsLayout.decode bs
+
+/-- Exact roundtrip characterization of `decodeCatalogVariants`. -/
+theorem decodeCatalogVariants_eq_some_iff {bs : Bytes} {rows : List CatalogVariantRow} :
+    decodeCatalogVariants bs = some rows ↔
+      catalogVariantsLayout.Valid rows ∧ encodeCatalogVariants rows = bs :=
+  catalogVariantsLayout.decode_eq_some_iff catalogVariantsLayout_exact bs rows
+
 end Terrane.Wire
