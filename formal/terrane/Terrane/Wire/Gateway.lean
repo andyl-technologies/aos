@@ -264,15 +264,16 @@ theorem walWriterProjection_preserves_slot_occupied (shelf : Shelf) (writer : By
 
 /-- **Zero Global Manifest Metadata Leak (`walWriterProjection_no_global_manifest_leak`):**
 Two domain catalogs that agree ONLY on `writer`'s own compacted watermark
-`(seq, walHash)` and `writer`'s own L0 WAL inbox have identical
+`(seq, walHash)`, `writer`'s own L0 WAL inbox, and `cacheFresh` have identical
 `walWriterProjection writer`, regardless of global manifest `seq`, `treeRoot`,
 `packDirRoot`, `recallRoot`, `hotcacheHash`, `compactorEpoch`, `createdAt`,
 other writers, L1 records, snapshots, endorsements, or recalls. -/
 theorem walWriterProjection_no_global_manifest_leak (writer : Bytes) (c₁ c₂ : DomainCatalog)
     (hWm : c₁.writerWatermarkEntry writer = c₂.writerWatermarkEntry writer)
-    (hWals : (c₁.wals.filter fun p => p.1 == writer) = (c₂.wals.filter fun p => p.1 == writer)) :
+    (hWals : (c₁.wals.filter fun p => p.1 == writer) = (c₂.wals.filter fun p => p.1 == writer))
+    (hFresh : c₁.cacheFresh = c₂.cacheFresh) :
     c₁.walWriterProjection writer = c₂.walWriterProjection writer := by
-  simp [DomainCatalog.walWriterProjection, hWm, hWals]
+  simp [DomainCatalog.walWriterProjection, hWm, hWals, hFresh]
 
 private theorem lookup_filter_eq {α β : Type} [BEq α] [LawfulBEq α] (k : α) :
     ∀ (xs : List (α × β)), (xs.filter fun p => p.1 == k).lookup k = xs.lookup k
@@ -346,6 +347,43 @@ theorem walHead_matches_nextExpected (reader : Reader) (readable' : List Domain)
       simp [serveRead, serveWalHead, hClaim, hNext]
     · intro hNone
       simp [serveRead, serveWalHead, hClaim, hNone]
+
+/-- **WAL-Write-Only Read-Through (`walHead_readThrough_for_wal_write_only_token`):**
+When a WAL-write-only token (`domain ∉ token.readable`) queries
+`GET /v1/<domain>/wal/<writer>` against a stale cached shelf
+(`cacheFresh = false`) backed by `b`, `DomainCatalog.walWriterProjection`
+preserves `cacheFresh = false` so `serveWalHead` reads through to `b` and
+returns `b`'s `(nextSeq, expectedPrevWalHash)`. -/
+theorem walHead_readThrough_for_wal_write_only_token (config : Config) {state : State}
+    {now : Nat} {request : Request} {domain : Domain} {writer : Bytes}
+    {token : Authz.Token} {proof : Proof} {b : Domain → Shelf}
+    {nextSeq : Nat} {prevHash : Digest}
+    (hParse : parse request.method request.path request.query = some (.walHead domain writer))
+    (hCred : credentials config.toReader state now request (.walHead domain writer) =
+      some (token, proof))
+    (hNotReadable : domain ∉ token.readable)
+    (hClaim : (Authz.writerIdClaimKey, writer) ∈ token.root.claims)
+    (hStale : (state.shelves domain).catalog.cacheFresh = false)
+    (hBack : state.backing = some b)
+    (hNext : (b domain).catalog.walNextExpected writer = some (nextSeq, prevHash)) :
+    (handle config state now request).response = ⟨.ok, .walHead nextSeq prevHash⟩ := by
+  have hNeStore : (Route.walHead domain writer = .store) = false := by simp
+  have hProjNext : ((b domain).walWriterProjection writer).catalog.walNextExpected writer =
+      some (nextSeq, prevHash) := by
+    rw [Shelf.walWriterProjection, walWriterProjection_preserves_walNextExpected, hNext]
+  have hFreshNext :
+      ({ ((b domain).walWriterProjection writer).catalog with cacheFresh := true }).walNextExpected
+        writer =
+      ((b domain).walWriterProjection writer).catalog.walNextExpected writer := rfl
+  simp only [handle, hParse, hNeStore, ↓reduceIte, hCred, serve, serveRead, serveWalHead,
+    hClaim, decide_true, Bool.not_true, Bool.false_eq_true, hBack, Option.map_some,
+    maskedForRoute, hNotReadable, readThroughOnMiss, Shelf.walWriterProjection,
+    DomainCatalog.walWriterProjection, hStale]
+  change (match ({ ((b domain).walWriterProjection writer).catalog with
+        cacheFresh := true }).walNextExpected writer with
+      | some (nextSeq, prevHash) => Response.mk .ok (.walHead nextSeq prevHash)
+      | none => Response.mk .conflict .none) = ⟨.ok, .walHead nextSeq prevHash⟩
+  rw [hFreshNext, hProjNext]
 
 /-- Non-interference on the wire across ALL 15 routes. Two gateways with the
 same replay state whose stores (and optional backing stores) agree on:
@@ -1140,14 +1178,16 @@ theorem catalogGet_no_premature_quarantine {b : Domain → Shelf} {sel : Selecto
 
 private theorem paginateScan_sound {pairs : List (Bytes × Variant)} {limit : Nat}
     {after : Option Bytes} {rows : List CatalogRow} {nextAfter : Option Bytes}
-    {snap : Snapshot} {pre : Bytes}
+    {snap : Snapshot} {extra : RecallSet} {pre : Bytes}
     (hPag : paginateScan pairs limit after = ⟨.ok, .catalogScan rows nextAfter⟩)
-    (hPairRec : ∀ p ∈ pairs, isRecalled snap.recalls p.2 = false ∧ Store.bytesPrefix pre p.1 = true) :
+    (hPairRec : ∀ p ∈ pairs, isRecalled snap.recalls p.2 = false ∧
+      isRecalled extra p.2 = false ∧ Store.bytesPrefix pre p.1 = true) :
     rows.length ≤ limit ∧
       ∀ row ∈ rows,
         (∀ cursor, after = some cursor → cursor < row.key) ∧
         ∃ v, (row.key, v) ∈ pairs ∧ row = variantToRow row.key v ∧
-          isRecalled snap.recalls v = false ∧ Store.bytesPrefix pre row.key = true := by
+          isRecalled snap.recalls v = false ∧ isRecalled extra v = false ∧
+          Store.bytesPrefix pre row.key = true := by
   unfold paginateScan at hPag
   simp only [Response.mk.injEq, Body.catalogScan.injEq, true_and] at hPag
   obtain ⟨hRows, -⟩ := hPag
@@ -1164,7 +1204,7 @@ private theorem paginateScan_sound {pairs : List (Bytes × Variant)} {limit : Na
       | none => exact hFilt
       | some cursor => exact (List.mem_filter.mp hFilt).1
     have hRec := hPairRec (k, v) hInPairs
-    refine ⟨fun cursor hAft => ?_, v, hInPairs, rfl, hRec.1, hRec.2⟩
+    refine ⟨fun cursor hAft => ?_, v, hInPairs, rfl, hRec.1, hRec.2.1, hRec.2.2⟩
     subst hAft
     exact of_decide_eq_true (List.mem_filter.mp hFilt).2
 
@@ -1179,7 +1219,9 @@ private theorem scanOnShelf_sound {shelf : Shelf} {sel : Selector} {domain : Dom
         reader.budget shelf.catalog.wals snap shelf.catalog.timestamp
         reader.policies reader.localLabels shelf.catalog.endorsements
         reader.closureOf sel ns pre reloaded (uncompactedRecalls reader shelf.catalog) = some pairs ∧
-      ∀ p ∈ pairs, isRecalled snap.recalls p.2 = false ∧ Store.bytesPrefix pre p.1 = true := by
+      ∀ p ∈ pairs, isRecalled snap.recalls p.2 = false ∧
+        isRecalled (uncompactedRecalls reader shelf.catalog) p.2 = false ∧
+        Store.bytesPrefix pre p.1 = true := by
   unfold scanOnShelf at hScan
   cases hM : shelf.catalog.manifest with
   | none => simp [hM] at hScan
@@ -1190,11 +1232,14 @@ private theorem scanOnShelf_sound {shelf : Shelf} {sel : Selector} {domain : Dom
       simp only [hM, hS] at hScan
       refine ⟨manifest, snap, rfl, rfl, hScan, fun p hp => ?_⟩
       have hRec := authorizedPrefixScan_never_returns_recalled hScan hp
-      exact ⟨(isRecalled_effectiveRecalls_false hRec.1).1, hRec.2.2.2⟩
+      have ⟨hSnapRec, hExtraRec⟩ := isRecalled_effectiveRecalls_false hRec.1
+      exact ⟨hSnapRec, hExtraRec, hRec.2.2.2⟩
 
 /-- Every `catalogScan` response is backed by `Provenance.authorizedPrefixScan`,
 enforces `rows.length ≤ limit`, filters strictly past `after` when supplied,
-and returns only variants whose keys start with `pre` and are never recalled. -/
+and returns only variants whose keys start with `pre` and are never recalled
+(neither in `snap.recalls` nor in uncompacted `reader.globalRecalls` /
+`shelf.catalog.recalls`). -/
 theorem prefix_scan_sound {domain : Domain} {ns pre : Bytes} {limit : Nat}
     {after : Option Bytes} {rows : List CatalogRow} {nextAfter : Option Bytes}
     (answered : serveRead reader readable' shelves backing now token proof request
@@ -1213,7 +1258,9 @@ theorem prefix_scan_sound {domain : Domain} {ns pre : Bytes} {limit : Nat}
       ∀ row ∈ rows,
         (∀ cursor, after = some cursor → cursor < row.key) ∧
         ∃ v, (row.key, v) ∈ pairs ∧ row = variantToRow row.key v ∧
-          isRecalled snap.recalls v = false ∧ Store.bytesPrefix pre row.key = true := by
+          isRecalled snap.recalls v = false ∧
+          isRecalled (uncompactedRecalls reader shelf.catalog) v = false ∧
+          Store.bytesPrefix pre row.key = true := by
   simp only [serveRead, serveCatalogScan] at answered
   cases hPSel : request.parsedSelector reader with
   | none => simp [hPSel] at answered

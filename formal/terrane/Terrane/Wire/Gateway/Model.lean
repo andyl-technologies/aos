@@ -206,11 +206,13 @@ def DomainCatalog.writerWatermarkManifest (writer : Bytes) (wm : Wal.Watermark) 
   compactorEpoch := 0
   createdAt := 0
 
-/-- Projects `catalog` down to ONLY `writer`'s own WAL inbox (`wals`) and own
+/-- Projects `catalog` down to ONLY `writer`'s own WAL inbox (`wals`), own
 compacted watermark `(seq, walHash)` (`catalog.writerWatermarkEntry writer`),
-hiding every other writer, ALL global manifest metadata (`seq`, `treeRoot`,
-`packDirRoot`, `recallRoot`, `hotcacheHash`, `compactorEpoch`, `createdAt`,
-etc.), all L1 records, snapshots, endorsements, and recalls. -/
+and cache-freshness bit (`cacheFresh`, so `readThroughOnMiss` still refreshes
+stale cached shelves on `serveWalHead`), hiding every other writer, ALL global
+manifest metadata (`seq`, `treeRoot`, `packDirRoot`, `recallRoot`,
+`hotcacheHash`, `compactorEpoch`, `createdAt`, etc.), all L1 records,
+snapshots, endorsements, and recalls. -/
 def DomainCatalog.walWriterProjection (writer : Bytes) (catalog : DomainCatalog) : DomainCatalog where
   manifest :=
     let wm := catalog.writerWatermarkEntry writer
@@ -222,7 +224,7 @@ def DomainCatalog.walWriterProjection (writer : Bytes) (catalog : DomainCatalog)
   wals := catalog.wals.filter fun p => p.1 == writer
   endorsements := []
   recalls := ⟨[]⟩
-  cacheFresh := true
+  cacheFresh := catalog.cacheFresh
 
 /-- Adds a newly accepted WAL segment to a writer's L0 WAL inbox list. -/
 def DomainCatalog.insertWal (catalog : DomainCatalog) (writer : Bytes) (seq : Nat)

@@ -1094,15 +1094,15 @@ matched the primary tier, and ALL matching primary-tier variants were recalled,
 tiers have matching non-recalled variants! -/
 theorem tier_barrier_blocks_recall_fallback {env : RouterEnv} {snap : Snapshot}
     {ts : Option Timestamp} {variants : List Variant} {sel : Selector} {ns key : Bytes}
-    {primary : Tier} {rest : List Tier}
+    {primary : Tier} {rest : List Tier} {extraRecalls : RecallSet}
     (hTiers : sortTiersDesc sel.tiers = primary :: rest)
     (barrier : primary.allowFallbackOnRecall = false)
     (hadMatch : ∃ v ∈ variants, v.ns = ns ∧ v.key = key ∧
       v.satisfiesTier sel.requiredLocal primary = true)
     (allRecalled : ∀ v ∈ variants, v.ns = ns → v.key = key →
       v.satisfiesTier sel.requiredLocal primary = true →
-      isRecalled snap.recalls v = true) :
-    select env snap ts variants sel ns key = none := by
+      isRecalled (effectiveRecalls snap extraRecalls) v = true) :
+    select env snap ts variants sel ns key extraRecalls = none := by
   unfold select
   split
   · rfl
@@ -1126,14 +1126,14 @@ theorem tier_barrier_blocks_recall_fallback {env : RouterEnv} {snap : Snapshot}
       have hAdmEmpty :
           (((variants.filter fun v => v.ns == ns && v.key == key).filter
             (Variant.satisfiesTier sel.requiredLocal primary)).filter
-            fun v => !isRecalled snap.recalls v) = [] := by
+            fun v => !isRecalled (effectiveRecalls snap extraRecalls) v) = [] := by
         apply List.filter_eq_nil_iff.mpr
         intro v hv
         simp only [List.mem_filter, Bool.and_eq_true, beq_iff_eq] at hv
         have hRec := allRecalled v hv.1.1 hv.1.2.1 hv.1.2.2 hv.2
         simp [hRec]
       refine selectTiered_respects_recall_barrier ?_ barrier
-      simp only [effectiveRecalls, List.append_nil, hAdmEmpty, hNonEmpty, pickBestVariant,
+      simp only [hAdmEmpty, hNonEmpty, pickBestVariant,
         classifyEmptyTier, Bool.not_false, Bool.false_eq_true, ↓reduceIte]
 
 private theorem isEmpty_eq_of_sameSet {α : Type} {xs ys : List α}
@@ -1458,7 +1458,7 @@ Every variant returned by `authorizedSelect` is guaranteed to satisfy:
 4. `freshnessPolicyAllowed env.minFreshness sel.freshness` AND `checkFreshness`,
 5. full `Manifest` ↔ `Snapshot` ↔ `l1` ↔ `env.catalogId` binding,
 6. `(pulledByWriter.map Prod.fst).Nodup` (no split-entry writer equivocation),
-7. `isRecalled snap.recalls v = false`, and
+7. `isRecalled (effectiveRecalls snap extraRecalls) v = false`, and
 8. satisfaction of a permitted tier in `sortTiersDesc sel.tiers`! -/
 theorem authorizedSelect_sound {hash : Hash} {env : RouterEnv}
     {token : Authz.Token} {possession : Authz.Signature}
@@ -1701,7 +1701,7 @@ Whenever `authorizedSelectAll` returns `some vs`, token validation,
 `catalogKeyAuthorized`, `selectorAdmittedByToken`, `freshnessPolicyAllowed`,
 `checkFreshness`, manifest/snapshot/`l1` binding, and writer distinctness all
 hold, AND every `v ∈ vs` has `v.ns = ns`, `v.key = key`,
-`isRecalled snap.recalls v = false`, and satisfies a tier in `sortTiersDesc sel.tiers`! -/
+`isRecalled (effectiveRecalls snap extraRecalls) v = false`, and satisfies a tier in `sortTiersDesc sel.tiers`! -/
 theorem authorizedSelectAll_sound {hash : Hash} {env : RouterEnv}
     {token : Authz.Token} {possession : Authz.Signature}
     {manifest : Multimap.Manifest} {l1 : Multimap.Multimap} {budget : Wal.Budget}
@@ -2602,7 +2602,7 @@ theorem ref_scoped_token_cannot_read_other_ref {hash : Hash} {env : RouterEnv}
     · simp [hKeyF]
 
 /-- **Authorized Prefix-Scan Never Returns Recalled Variants:**
-For every `(k, v)` returned by `authorizedPrefixScan`, `isRecalled snap.recalls v = false`,
+For every `(k, v)` returned by `authorizedPrefixScan`, `isRecalled (effectiveRecalls snap extraRecalls) v = false`,
 `v.ns = ns`, `v.key = k`, and `Store.bytesPrefix keyPrefix k = true`. -/
 theorem authorizedPrefixScan_never_returns_recalled {hash : Hash} {env : RouterEnv}
     {token : Authz.Token} {possession : Authz.Signature}
