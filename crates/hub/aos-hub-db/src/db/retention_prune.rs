@@ -1235,7 +1235,8 @@ impl Database {
         let _ = self
             .prune_terminal_cache_multipart_uploads(cutoff, limit)
             .await?;
-        self.backend
+        let deleted = self
+            .backend
             .execute(
                 "DELETE FROM cache_write_tickets
                  WHERE ticket_id IN (
@@ -1264,7 +1265,22 @@ impl Database {
                  )",
                 &vals![cutoff, limit],
             )
-            .await
+            .await?;
+        if deleted > 0 {
+            let _ = self
+                .backend
+                .execute(
+                    "DELETE FROM instance_config
+                     WHERE config_key LIKE 'cache_ticket_completed_attempt:%'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_write_tickets t
+                         WHERE instance_config.config_key = 'cache_ticket_completed_attempt:' || t.ticket_id
+                       )",
+                    &[],
+                )
+                .await?;
+        }
+        Ok(deleted)
     }
 
     /// Prunes up to `limit` finalized and settled

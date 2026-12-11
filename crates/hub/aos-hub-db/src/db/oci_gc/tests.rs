@@ -6284,7 +6284,7 @@ async fn enabling_oci_namespace_bumps_mutation_epoch_and_invalidates_retiring_pl
 }
 
 #[tokio::test]
-async fn reconcile_oci_unreferenced_since_skips_update_when_mutation_epoch_advances() {
+async fn inline_oci_gc_plan_stamps_unreferenced_since_atomically_under_epoch_guard() {
     let database = Database::open_in_memory().await.unwrap();
     seed_registry(&database).await;
     let digest = Sha256Digest::digest(b"epoch-guarded-unreferenced");
@@ -6313,8 +6313,33 @@ async fn reconcile_oci_unreferenced_since_skips_update_when_mutation_epoch_advan
         .await
         .unwrap();
 
-    // Advance mutation_epoch to 5; a stale snapshot captured at epoch 4 must NOT
-    // stamp unreferenced_since on the blob (OCI-3).
+    // Collecting newly-unreferenced digests is pure read-only (OCI-3): it MUST
+    // NOT mutate `oci_blobs.unreferenced_since` before atomic plan persistence.
+    let mut blockers = Vec::new();
+    let newly_unreferenced = database
+        .collect_newly_unreferenced_oci_digests(
+            1,
+            &std::collections::BTreeSet::new(),
+            &mut blockers,
+        )
+        .await
+        .unwrap();
+    assert_eq!(newly_unreferenced, vec![digest.to_string()]);
+    let before_persist: Option<i64> = database
+        .backend
+        .query_opt(
+            "SELECT unreferenced_since FROM oci_blobs WHERE registry_id = 1 AND digest = ?1",
+            &vals![digest.to_string()],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(before_persist, None);
+
+    // Advance mutation_epoch to 5; persisting a plan captured at stale epoch 4
+    // must fail closed and leave `unreferenced_since` untouched (OCI-3).
     database
         .backend
         .execute(
@@ -6323,17 +6348,32 @@ async fn reconcile_oci_unreferenced_since_skips_update_when_mutation_epoch_advan
         )
         .await
         .unwrap();
-    let mut blockers = Vec::new();
-    database
-        .reconcile_oci_unreferenced_since(
-            1,
-            4,
-            100,
-            &std::collections::BTreeSet::new(),
-            &mut blockers,
-        )
-        .await
-        .unwrap();
+    let policy = database.effective_oci_gc_policy_for_test(1).await.unwrap();
+    let stale_input = PlanOciGc {
+        registry_id: 1,
+        actor_id: "gc-op".into(),
+        idempotency_key: "stale-epoch-plan".into(),
+        expected_resource_version: policy.resource_version,
+        retire_registry: false,
+        now: 100,
+    };
+    assert!(
+        database
+            .persist_oci_gc_plan(
+                &stale_input,
+                4,
+                &policy,
+                &std::collections::BTreeSet::new(),
+                &[],
+                &[],
+                &[],
+                &[],
+                &newly_unreferenced,
+                0,
+            )
+            .await
+            .is_err()
+    );
     let stamped_stale: Option<i64> = database
         .backend
         .query_opt(
@@ -6347,14 +6387,28 @@ async fn reconcile_oci_unreferenced_since_skips_update_when_mutation_epoch_advan
         .unwrap();
     assert_eq!(stamped_stale, None);
 
-    // A matching snapshot at epoch 5 stamps unreferenced_since normally.
+    // Persisting at the matching epoch 5 stamps `unreferenced_since` atomically
+    // inside the single planning batch.
+    let current_input = PlanOciGc {
+        registry_id: 1,
+        actor_id: "gc-op".into(),
+        idempotency_key: "current-epoch-plan".into(),
+        expected_resource_version: policy.resource_version,
+        retire_registry: false,
+        now: 100,
+    };
     database
-        .reconcile_oci_unreferenced_since(
-            1,
+        .persist_oci_gc_plan(
+            &current_input,
             5,
-            100,
+            &policy,
             &std::collections::BTreeSet::new(),
-            &mut blockers,
+            &[],
+            &[],
+            &[],
+            &[],
+            &newly_unreferenced,
+            0,
         )
         .await
         .unwrap();

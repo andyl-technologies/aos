@@ -3658,6 +3658,10 @@ async fn replication_write_ticket_fails_closed_enforces_observed_quota_and_skips
             0,
             200,
             10,
+            None,
+            None,
+            &[],
+            None,
         )
         .await
         .is_err()
@@ -3725,6 +3729,10 @@ async fn replication_write_ticket_fails_closed_enforces_observed_quota_and_skips
             0,
             200,
             10,
+            None,
+            None,
+            &[],
+            None,
         )
         .await
         .unwrap();
@@ -3782,6 +3790,10 @@ async fn replication_write_ticket_fails_closed_enforces_observed_quota_and_skips
             0,
             200,
             13,
+            None,
+            None,
+            &[],
+            None,
         )
         .await
         .unwrap();
@@ -4258,6 +4270,10 @@ async fn narinfo_write_ticket_requires_present_non_deleting_nar_and_references()
             0,
             500,
             22,
+            None,
+            None,
+            &[],
+            None,
         )
         .await
         .is_err()
@@ -4275,6 +4291,10 @@ async fn narinfo_write_ticket_requires_present_non_deleting_nar_and_references()
             0,
             500,
             22,
+            None,
+            None,
+            &[],
+            None,
         )
         .await
         .unwrap();
@@ -6402,4 +6422,795 @@ async fn multipart_upload_row_fences_ticket_recovery_and_enforces_create_expiry_
     assert_eq!(leaks.len(), 1);
     assert_eq!(leaks[0].object_key, "nar/mp-leak.nar");
     assert_eq!(leaks[0].reason, "multipart_abort_unconfirmed");
+}
+
+#[tokio::test]
+async fn replication_write_ticket_enforces_destination_nar_and_reference_presence_and_deletion_guards()
+ {
+    let db = gc_fixture().await;
+    install_writable_gc_placement(&db, "000032").await;
+    let cache = db.binary_cache_by_id(1).await.unwrap().unwrap();
+
+    let dep_hash = "000000000000000000000000000000d1";
+    let dep_key = format!("{dep_hash}.narinfo");
+    let nar_key = "nar/repl-pkg.nar.zst";
+    let pkg_hash = "000000000000000000000000000000p1";
+    let pkg_key = format!("{pkg_hash}.narinfo");
+
+    // Missing both NAR and referenced `.narinfo` on destination -> refused (`CACHE-32`).
+    assert!(
+        db.begin_cache_replication_write_ticket(
+            "repl:missing-both",
+            1,
+            1,
+            1,
+            &pkg_key,
+            64,
+            None,
+            0,
+            0,
+            500,
+            20,
+            None,
+            Some(nar_key),
+            std::slice::from_ref(&dep_key),
+            None,
+        )
+        .await
+        .is_err()
+    );
+
+    // Copy NAR onto destination (completed uncovered ticket establishes presence).
+    let nar_ticket = db
+        .begin_cache_replication_write_ticket(
+            "repl:copy-nar",
+            1,
+            1,
+            1,
+            nar_key,
+            128,
+            None,
+            0,
+            0,
+            500,
+            21,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    db.complete_cache_replication_write_ticket(
+        &nar_ticket.ticket_id,
+        nar_ticket.resource_version,
+        128,
+        22,
+    )
+    .await
+    .unwrap();
+
+    // NAR is present, but referenced `.narinfo` is still absent -> refused (`CACHE-32`).
+    assert!(
+        db.begin_cache_replication_write_ticket(
+            "repl:missing-ref",
+            1,
+            1,
+            1,
+            &pkg_key,
+            64,
+            None,
+            0,
+            0,
+            500,
+            23,
+            None,
+            Some(nar_key),
+            std::slice::from_ref(&dep_key),
+            None,
+        )
+        .await
+        .is_err()
+    );
+
+    // Copy referenced `.narinfo` onto destination.
+    let dep_ticket = db
+        .begin_cache_replication_write_ticket(
+            "repl:copy-dep",
+            1,
+            1,
+            1,
+            &dep_key,
+            64,
+            None,
+            0,
+            0,
+            500,
+            24,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    db.complete_cache_replication_write_ticket(
+        &dep_ticket.ticket_id,
+        dep_ticket.resource_version,
+        64,
+        25,
+    )
+    .await
+    .unwrap();
+
+    // Active deletion job on the referenced NAR blocks `.narinfo` admission.
+    db.backend
+        .execute(
+            "INSERT INTO topology_operations
+               (operation_id, operation_kind, authorization_scope_key,
+                control_permission, primary_target_kind, primary_target_stable_id,
+                state, created_at, started_at)
+             VALUES ('op-repl-del', 'cache_gc', 'instance', 'cache.gc.execute',
+                     'binary_cache', ?1, 'running', 10, 10)",
+            &vals![cache.stable_id.as_str()],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO surface_objects
+               (id, cache_id, object_key, object_kind, partition_key,
+                content_hash, size, lifecycle_state, created_at, updated_at)
+             VALUES (7701, 1, ?1, 'immutable', zeroblob(32), ?2, 128, 'active', 10, 10)",
+            &vals![nar_key, "a".repeat(64)],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO object_deletion_jobs
+               (job_id, cache_id, originating_operation_id, operation_target_kind,
+                operation_target_stable_id, surface_object_id, placement_id, phase,
+                expected_inventory_generation, binding_id, binding_resource_version,
+                delete_credential_purpose, delete_credential_generation, state,
+                active_slot, attempt_count, max_attempts, created_at)
+             VALUES ('job-repl-del', 1, 'op-repl-del', 'binary_cache', ?1,
+                     7701, 1, 'nar', 1, 1, 1, 'delete', 1, 'pending', 1, 0, 5, 25)",
+            &vals![cache.stable_id.as_str()],
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.begin_cache_replication_write_ticket(
+            "repl:nar-deleting",
+            1,
+            1,
+            1,
+            &pkg_key,
+            64,
+            None,
+            0,
+            0,
+            500,
+            26,
+            None,
+            Some(nar_key),
+            std::slice::from_ref(&dep_key),
+            None,
+        )
+        .await
+        .is_err()
+    );
+
+    // Clear the active deletion job -> admission now succeeds!
+    db.backend
+        .execute(
+            "UPDATE object_deletion_jobs SET state = 'cancelled', active_slot = NULL WHERE job_id = 'job-repl-del'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let admitted = db
+        .begin_cache_replication_write_ticket(
+            "repl:copy-pkg",
+            1,
+            1,
+            1,
+            &pkg_key,
+            64,
+            None,
+            0,
+            0,
+            500,
+            27,
+            Some(&"b".repeat(64)),
+            Some(nar_key),
+            std::slice::from_ref(&dep_key),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(admitted.object_key, pkg_key);
+    assert_eq!(
+        admitted.intended_object_hash.as_deref(),
+        Some("b".repeat(64).as_str())
+    );
+}
+
+#[tokio::test]
+async fn replication_copy_record_lives_exactly_with_active_ticket() {
+    let db = gc_fixture().await;
+    install_writable_gc_placement(&db, "000031").await;
+
+    let ctx = CacheReplicationCopyContext {
+        operation_id: "op-copy-1".into(),
+        source_placement_id: 99,
+        source_expected_etag: Some("\"src-etag\"".into()),
+    };
+    let t1 = db
+        .begin_cache_replication_write_ticket(
+            "repl:copy-complete",
+            1,
+            1,
+            1,
+            "nar/c1.nar.zst",
+            64,
+            None,
+            0,
+            0,
+            500,
+            20,
+            Some(&"c".repeat(64)),
+            None,
+            &[],
+            Some(&ctx),
+        )
+        .await
+        .unwrap();
+    let rec = db
+        .cache_replication_copy_record(&t1.ticket_id)
+        .await
+        .unwrap()
+        .expect("active replication ticket must have a coupled copy record");
+    assert_eq!(rec.source_placement_id, 99);
+    assert_eq!(rec.operation_id, "op-copy-1");
+    assert_eq!(
+        rec.intended_object_hash.as_deref(),
+        Some("c".repeat(64).as_str())
+    );
+
+    db.complete_cache_replication_write_ticket(&t1.ticket_id, t1.resource_version, 64, 21)
+        .await
+        .unwrap();
+    assert!(
+        db.cache_replication_copy_record(&t1.ticket_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "completing replication ticket must atomically remove copy record"
+    );
+
+    // Aborting must also atomically remove the copy record.
+    let t2 = db
+        .begin_cache_replication_write_ticket(
+            "repl:copy-abort",
+            1,
+            1,
+            1,
+            "nar/c2.nar.zst",
+            64,
+            None,
+            0,
+            0,
+            500,
+            22,
+            None,
+            None,
+            &[],
+            Some(&ctx),
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.cache_replication_copy_record(&t2.ticket_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    db.abort_cache_write_ticket(&t2.ticket_id, t2.resource_version, "failed", 23)
+        .await
+        .unwrap();
+    assert!(
+        db.cache_replication_copy_record(&t2.ticket_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn inventory_ticket_coverage_uses_attempt_counter_even_under_clock_skew() {
+    let db = gc_fixture().await;
+    install_writable_gc_placement(&db, "000003").await;
+
+    // Ticket T1 completes BEFORE gen 2 begins, but carries a skewed future wall clock (9999).
+    let t1 = db
+        .begin_cache_replication_write_ticket(
+            "repl:skew-before",
+            1,
+            1,
+            1,
+            "nar/skew1.nar.zst",
+            10,
+            None,
+            0,
+            0,
+            20_000,
+            9_000,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    db.complete_cache_replication_write_ticket(&t1.ticket_id, t1.resource_version, 10, 9_999)
+        .await
+        .unwrap();
+
+    let epoch = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+    // Gen 2 begins AFTER T1 completed, with a wall clock (100) earlier than T1.finished_at!
+    db.begin_cache_inventory_topology(1, 2, epoch, "inv-skew", 100, 10_000)
+        .await
+        .unwrap();
+    db.stage_cache_inventory_manifest(1, 2, 1, "inv-skew", "empty", 0, 101)
+        .await
+        .unwrap();
+
+    // Ticket T2 completes AFTER gen 2 began, but carries a skewed past wall clock (50 < 100)!
+    let t2 = db
+        .begin_cache_replication_write_ticket(
+            "repl:skew-after",
+            1,
+            1,
+            1,
+            "nar/skew2.nar.zst",
+            10,
+            None,
+            0,
+            0,
+            500,
+            40,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    db.complete_cache_replication_write_ticket(&t2.ticket_id, t2.resource_version, 10, 50)
+        .await
+        .unwrap();
+
+    let epoch_before_pub = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+    db.publish_cache_inventory_topology(
+        1,
+        2,
+        "inv-skew",
+        "agg-skew",
+        epoch_before_pub,
+        "pub-skew",
+        102,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        db.cache_write_ticket(&t1.ticket_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .covered_inventory_generation,
+        Some(2),
+        "T1 completed before gen 2 began and must be covered despite future wall-clock skew"
+    );
+    assert_eq!(
+        db.cache_write_ticket(&t2.ticket_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .covered_inventory_generation,
+        None,
+        "T2 completed after gen 2 began and must NOT be covered despite past wall-clock skew"
+    );
+}
+
+#[tokio::test]
+async fn mark_generation_freezes_staged_roots_at_begin_and_allows_unclean_completion_without_stamping()
+ {
+    let db = gc_fixture().await;
+    install_inventory_placement(&db).await;
+
+    // Seed an active cache object.
+    db.backend
+        .execute(
+            "INSERT INTO surface_objects
+               (id, cache_id, object_key, object_kind, partition_key,
+                content_hash, size, lifecycle_state, created_at, updated_at)
+             VALUES
+               (8101, 1, '000000000000000000000000000000a1.narinfo', 'immutable', zeroblob(32), ?1, 32, 'active', 10, 10),
+               (8102, 1, 'nar/a1.nar.zst', 'immutable', zeroblob(32), ?2, 64, 'active', 10, 10)",
+            &vals!["a".repeat(64), "b".repeat(64)],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO cache_nar_objects
+               (cache_id, nar_surface_object_id, nar_hash, nar_size,
+                file_hash, file_size, compression, resource_version)
+             VALUES (1, 8102, 'sha256:nar', 64, 'sha256:file', 64, 'zstd', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO cache_objects
+               (id, cache_id, store_hash, store_name, narinfo_surface_object_id,
+                nar_surface_object_id, nar_hash, nar_size, file_hash, file_size,
+                compression, reference_count, lifecycle_state, published_at, resource_version)
+             VALUES (8101, 1, '000000000000000000000000000000a1', 'pkg',
+                     8101, 8102, 'sha256:nar', 64, 'sha256:file', 64,
+                     'zstd', 0, 'active', 10, 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let epoch = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+    db.begin_cache_gc_generation(&BeginCacheGcGeneration {
+        generation_id: "gen-unclean".into(),
+        cache_id: 1,
+        cutoff_at: 200,
+        expected_epoch: epoch,
+        created_at: 200,
+    })
+    .await
+    .unwrap();
+    db.stage_cache_gc_coverage_error(
+        1,
+        "gen-unclean",
+        &CacheGcCoverageError {
+            error_id: "cov-err-1".into(),
+            kind: "missing_root".into(),
+            store_hash: Some("000000000000000000000000000000ff".into()),
+            referenced_store_hash: None,
+            detail: "tombstoned or missing retained root".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // CACHE-6: mark with coverage errors completes uncleanly under epoch guard,
+    // stamps NOTHING on `cache_objects`, and does NOT advance `cache_gc_heads`.
+    db.complete_cache_gc_generation(1, "gen-unclean", 205)
+        .await
+        .unwrap();
+    let gen_row = db
+        .backend
+        .query_opt(
+            "SELECT state, coverage_error_count FROM cache_gc_generations WHERE generation_id = 'gen-unclean'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(gen_row.get::<String>(0).unwrap(), "complete");
+    assert_eq!(gen_row.get::<i64>(1).unwrap(), 1);
+    let unref: Option<i64> = db
+        .backend
+        .query_opt(
+            "SELECT unreferenced_since FROM cache_objects WHERE id = 8101",
+            &[],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(
+        unref, None,
+        "unclean mark must NOT stamp unreferenced_since"
+    );
+    assert_eq!(
+        db.cache_gc_topology_state(1)
+            .await
+            .unwrap()
+            .unwrap()
+            .current_mark_generation_id,
+        None,
+        "unclean mark must NOT advance current_mark_generation_id"
+    );
+}
+
+#[tokio::test]
+async fn inventory_publication_ignores_unobserved_unticketed_staged_surface_objects() {
+    let db = gc_fixture().await;
+    install_inventory_placement(&db).await;
+
+    let epoch = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+    db.begin_cache_inventory_topology(1, 2, epoch, "inv-c15", 100, 1000)
+        .await
+        .unwrap();
+    // Stage a surface object directly WITHOUT a `present` observation or covered ticket.
+    db.stage_cache_surface_object_identity(
+        1,
+        2,
+        1,
+        "inv-c15",
+        "nar/phantom.nar.zst",
+        &"e".repeat(64),
+        42,
+    )
+    .await
+    .unwrap();
+    db.stage_cache_inventory_manifest(1, 2, 1, "inv-c15", "digest-c15", 0, 105)
+        .await
+        .unwrap();
+    db.publish_cache_inventory_topology(1, 2, "inv-c15", "agg-c15", epoch, "pub-c15", 110)
+        .await
+        .unwrap();
+
+    // CACHE-15: unobserved, unticketed scanner-staged object must NOT enter `surface_objects`.
+    let inserted = db
+        .backend
+        .query_opt(
+            "SELECT id FROM surface_objects WHERE cache_id = 1 AND object_key = 'nar/phantom.nar.zst'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(inserted.is_none());
+}
+
+#[tokio::test]
+async fn orphan_archives_recorded_across_publications_kept_until_adopted_or_swept_after_grace() {
+    let db = gc_fixture().await;
+    install_writable_gc_placement(&db, "000025").await;
+
+    // Publication 1 (gen 2 at t = 1_000): observes two orphan archives.
+    let epoch = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+    db.begin_cache_inventory_topology(1, 2, epoch, "inv-o1", 990, 2_000)
+        .await
+        .unwrap();
+    db.stage_cache_inventory_listed_objects(
+        1,
+        2,
+        1,
+        "inv-o1",
+        &[
+            CacheInventoryListedObject {
+                object_key: "nar/orphan-a.nar.zst".into(),
+                observed_sha256: "1".repeat(64),
+                observed_size: 111,
+                etag: Some("\"etag-oa\"".into()),
+                provider_version: None,
+            },
+            CacheInventoryListedObject {
+                object_key: "nar/orphan-b.nar.zst".into(),
+                observed_sha256: "2".repeat(64),
+                observed_size: 222,
+                etag: Some("\"etag-ob\"".into()),
+                provider_version: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    db.stage_cache_inventory_manifest(1, 2, 1, "inv-o1", "dig-o1", 2, 995)
+        .await
+        .unwrap();
+    db.publish_cache_inventory_topology(1, 2, "inv-o1", "agg-o1", epoch, "pub-o1", 1_000)
+        .await
+        .unwrap();
+
+    let orphans = db.cache_orphan_archives(1).await.unwrap();
+    assert_eq!(orphans.len(), 2);
+    assert_eq!(orphans[0].object_key, "nar/orphan-a.nar.zst");
+    assert_eq!(orphans[0].first_seen_at, 1_000);
+    assert_eq!(orphans[1].object_key, "nar/orphan-b.nar.zst");
+    assert_eq!(orphans[1].first_seen_at, 1_000);
+
+    // Publication 2 (gen 3 at t = 5_000): orphan-a is adopted by a narinfo,
+    // while orphan-b remains orphaned and MUST keep `first_seen_at = 1_000`.
+    let epoch = db.cache_gc_topology_state(1).await.unwrap().unwrap().epoch;
+    db.begin_cache_inventory_topology(1, 3, epoch, "inv-o2", 4_990, 6_000)
+        .await
+        .unwrap();
+    db.stage_cache_inventory_listed_objects(
+        1,
+        3,
+        1,
+        "inv-o2",
+        &[
+            CacheInventoryListedObject {
+                object_key: "nar/orphan-a.nar.zst".into(),
+                observed_sha256: "1".repeat(64),
+                observed_size: 111,
+                etag: Some("\"etag-oa\"".into()),
+                provider_version: None,
+            },
+            CacheInventoryListedObject {
+                object_key: "nar/orphan-b.nar.zst".into(),
+                observed_sha256: "2".repeat(64),
+                observed_size: 222,
+                etag: Some("\"etag-ob\"".into()),
+                provider_version: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    db.stage_cache_surface_object_identity(
+        1,
+        3,
+        1,
+        "inv-o2",
+        "000000000000000000000000000000oa.narinfo",
+        &"3".repeat(64),
+        50,
+    )
+    .await
+    .unwrap();
+    db.stage_cache_surface_object_identity(
+        1,
+        3,
+        1,
+        "inv-o2",
+        "nar/orphan-a.nar.zst",
+        &"1".repeat(64),
+        111,
+    )
+    .await
+    .unwrap();
+    db.stage_cache_object_presence(
+        "inv-o2",
+        &CacheObjectPresenceObservation {
+            cache_id: 1,
+            inventory_generation: 3,
+            object_key: "000000000000000000000000000000oa.narinfo".into(),
+            placement_id: 1,
+            state: "present".into(),
+            observed_hash: Some("3".repeat(64)),
+            observed_size: Some(50),
+            etag: Some("\"etag-ni\"".into()),
+            provider_version: None,
+            observed_at: 4_995,
+        },
+    )
+    .await
+    .unwrap();
+    db.stage_cache_object_presence(
+        "inv-o2",
+        &CacheObjectPresenceObservation {
+            cache_id: 1,
+            inventory_generation: 3,
+            object_key: "nar/orphan-a.nar.zst".into(),
+            placement_id: 1,
+            state: "present".into(),
+            observed_hash: Some("1".repeat(64)),
+            observed_size: Some(111),
+            etag: Some("\"etag-oa\"".into()),
+            provider_version: None,
+            observed_at: 4_995,
+        },
+    )
+    .await
+    .unwrap();
+    db.stage_cache_inventory_narinfo_candidate(
+        "inv-o2",
+        &CacheInventoryNarinfoCandidate {
+            cache_id: 1,
+            generation: 3,
+            store_hash: "000000000000000000000000000000oa".into(),
+            placement_id: 1,
+            identity_digest: "4".repeat(64),
+            narinfo_object_key: "000000000000000000000000000000oa.narinfo".into(),
+            nar_object_key: "nar/orphan-a.nar.zst".into(),
+            store_name: "adopted".into(),
+            nar_hash: "sha256:nar".into(),
+            nar_size: 111,
+            file_hash: "sha256:file".into(),
+            file_size: 111,
+            compression: "zstd".into(),
+            deriver: None,
+            signature: None,
+            content_address: None,
+            published_at: 5_000,
+            references: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    db.stage_cache_inventory_manifest(1, 3, 1, "inv-o2", "dig-o2", 3, 4_996)
+        .await
+        .unwrap();
+    db.publish_cache_inventory_topology(1, 3, "inv-o2", "agg-o2", epoch, "pub-o2", 5_000)
+        .await
+        .unwrap();
+
+    let orphans = db.cache_orphan_archives(1).await.unwrap();
+    assert_eq!(orphans.len(), 1);
+    assert_eq!(orphans[0].object_key, "nar/orphan-b.nar.zst");
+    assert_eq!(
+        orphans[0].first_seen_at, 1_000,
+        "first_seen_at must be preserved across publications"
+    );
+    assert_eq!(orphans[0].last_seen_at, 5_000);
+
+    // Not eligible before 7-day orphan grace elapses.
+    let before_grace = 1_000 + CACHE_ORPHAN_ARCHIVE_GRACE_SECS - 1;
+    assert!(
+        db.list_eligible_cache_orphan_archives(1, before_grace, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Past orphan grace, an active write ticket still protects orphan-b.
+    let after_grace = 1_000 + CACHE_ORPHAN_ARCHIVE_GRACE_SECS;
+    let guard_ticket = db
+        .begin_cache_replication_write_ticket(
+            "repl:guard-orphan",
+            1,
+            1,
+            1,
+            "nar/orphan-b.nar.zst",
+            222,
+            None,
+            0,
+            0,
+            after_grace + 500,
+            after_grace,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.list_eligible_cache_orphan_archives(1, after_grace, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    db.abort_cache_write_ticket(
+        &guard_ticket.ticket_id,
+        guard_ticket.resource_version,
+        "failed",
+        after_grace + 1,
+    )
+    .await
+    .unwrap();
+
+    // Once unheld and past grace, sweep creates a standard `phase = 'nar'` deletion job.
+    let jobs = db
+        .enqueue_cache_orphan_archive_deletion_jobs(1, "op-orphan-sweep", after_grace + 2, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    let phase: String = db
+        .backend
+        .query_opt(
+            "SELECT phase FROM object_deletion_jobs WHERE job_id = ?1",
+            &vals![jobs[0].as_str()],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(phase, "nar");
 }
