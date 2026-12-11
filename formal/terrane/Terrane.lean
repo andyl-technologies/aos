@@ -17,6 +17,9 @@ import Terrane.Checkout
 import Terrane.Chunker
 import Terrane.Cli
 import Terrane.Collect.Catalog
+import Terrane.Collect.Catalog.AntiResurrection
+import Terrane.Collect.Catalog.Safety
+import Terrane.Collect.Catalog.State
 import Terrane.Collect.Check
 import Terrane.Composefs
 import Terrane.Config

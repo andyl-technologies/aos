@@ -159,7 +159,9 @@ def terrane : Program where
     ["Terrane.Cli", "Terrane.Config", "Terrane.Procedure", "Terrane.Checkout", "Terrane.Chunker",
      "Terrane.Content",
      "Terrane.Tree", "Terrane.Prolly", "Terrane.Algebra", "Terrane.History", "Terrane.Refs",
-     "Terrane.Store", "Terrane.Collect.Catalog", "Terrane.Collect.Check",
+     "Terrane.Store", "Terrane.Collect.Catalog", "Terrane.Collect.Catalog.State",
+     "Terrane.Collect.Catalog.Safety", "Terrane.Collect.Catalog.AntiResurrection",
+     "Terrane.Collect.Check",
      "Terrane.Tiers", "Terrane.Authz", "Terrane.Authz.Pattern", "Terrane.Domains",
      "Terrane.Domains.CatalogPromote",
      "Terrane.Trust", "Terrane.Trust.View", "Terrane.Surface", "Terrane.Overlay", "Terrane.Mount",
@@ -190,7 +192,8 @@ def terraned : Program where
   modules :=
     ["Terrane.Config", "Terrane.Wire", "Terrane.Wire.Body", "Terrane.Wire.Errors",
      "Terrane.Wire.Gateway", "Terrane.Wire.Gateway.Model", "Terrane.Store", "Terrane.Refs",
-     "Terrane.History", "Terrane.Collect.Catalog",
+     "Terrane.History", "Terrane.Collect.Catalog", "Terrane.Collect.Catalog.State",
+     "Terrane.Collect.Catalog.Safety", "Terrane.Collect.Catalog.AntiResurrection",
      "Terrane.Collect.Check", "Terrane.Authz", "Terrane.Authz.Pattern",
      "Terrane.Authz.Disclosure", "Terrane.Domains", "Terrane.Domains.CatalogPromote", "Terrane.Trust", "Terrane.Trust.View",
      "Terrane.Tiers", "Terrane.Surface", "Terrane.Nar", "Terrane.Sha256", "Terrane.Nix.Base32",
@@ -225,7 +228,9 @@ def collector : Program where
   identity := .system "terrane-gc"
   modules :=
     ["Terrane.Config",
-     "Terrane.Collect.Check", "Terrane.Collect.Catalog", "Terrane.Procedure", "Terrane.Store",
+     "Terrane.Collect.Check", "Terrane.Collect.Catalog", "Terrane.Collect.Catalog.State",
+     "Terrane.Collect.Catalog.Safety", "Terrane.Collect.Catalog.AntiResurrection",
+     "Terrane.Procedure", "Terrane.Store",
      "Terrane.Refs", "Terrane.Format.Manifest", "Terrane.Format.Node", "Terrane.Format.Commit",
      "Terrane.Format.Pack", "Terrane.Format.PackIndex",
      "Terrane.Format.Keys", "Terrane.Format.KeyListing", "Terrane.Format.Records",

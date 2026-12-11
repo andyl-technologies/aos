@@ -739,35 +739,23 @@ private theorem pickBestNixBinding_mem {bs : List NixBinding} {win : NixBinding}
   3. Otherwise (tier miss or only corrupt/unparseable non-recalled records,
      aligned with `Cache.Reapi`), falls back via `tier.allowFallbackOnMiss`. -/
 def selectBindingFromTiers (requiredLocal : List ScopedLabel) (recalls : RecallSet)
-    (allKeyVariants : List Variant) (validAll valid : List NixBinding) :
-    List Tier → Option NixBinding
-  | [] => none
-  | tier :: rest =>
+    (allKeyVariants : List Variant) (validAll valid : List NixBinding)
+    (tiers : List Tier) : Option NixBinding :=
+  Provenance.selectTiered (fun tier =>
     let tierRaw := allKeyVariants.filter (Variant.satisfiesTier requiredLocal tier)
-    let tierTombs := tierRaw.filter fun v => v.kind == .tombstone && !isRecalled recalls v
+    let tierTombs := Provenance.activeTierTombstones requiredLocal recalls tier allKeyVariants
     let tierValid := valid.filter fun b => Variant.satisfiesTier requiredLocal tier b.variant
     let tierAdmitted := tierValid.filter fun b => !isRecalled recalls b.variant
     match pickBestNixBinding tierAdmitted with
     | some win =>
-      if tierTombs.any fun t => Provenance.variantBetter t win.variant then
-        none
-      else
-        some win
+      if tierTombs.any fun t => Provenance.variantBetter t win.variant then .blocked
+      else .selected win
     | none =>
-      if !tierTombs.isEmpty then
-        none
-      else
-        let anyRecalled := tierRaw.any (isRecalled recalls)
-        let hasLiveValidUnpinned :=
-          validAll.any fun b =>
-            Variant.satisfiesTier requiredLocal tier b.variant && !isRecalled recalls b.variant
-        let allowFb :=
-          if hasLiveValidUnpinned then false
-          else if anyRecalled then tier.allowFallbackOnRecall
-          else tier.allowFallbackOnMiss
-        if allowFb then
-          selectBindingFromTiers requiredLocal recalls allKeyVariants validAll valid rest
-        else none
+      let anyRecalled := tierRaw.any (isRecalled recalls)
+      let hasLiveValidUnpinned :=
+        validAll.any fun b =>
+          Variant.satisfiesTier requiredLocal tier b.variant && !isRecalled recalls b.variant
+      Provenance.classifyEmptyTier (!tierTombs.isEmpty || hasLiveValidUnpinned) anyRecalled) tiers
 
 private theorem selectBindingFromTiers_spec {req : List ScopedLabel} {recalls : RecallSet}
     {allKeyVariants : List Variant} {validAll valid : List NixBinding} {tiers : List Tier}
@@ -775,40 +763,26 @@ private theorem selectBindingFromTiers_spec {req : List ScopedLabel} {recalls : 
     (h : selectBindingFromTiers req recalls allKeyVariants validAll valid tiers = some b) :
     b ∈ valid ∧ isRecalled recalls b.variant = false ∧
       ∃ tier ∈ tiers, Variant.satisfiesTier req tier b.variant = true := by
-  induction tiers with
-  | nil => cases h
-  | cons tier rest ih =>
-    unfold selectBindingFromTiers at h
-    dsimp only at h
-    cases hPick : pickBestNixBinding
-        ((valid.filter fun b => Variant.satisfiesTier req tier b.variant).filter
-          fun b => !isRecalled recalls b.variant) with
-    | some win =>
-      rw [hPick] at h
-      dsimp only at h
-      split at h
-      · cases h
-      · cases h
-        have hMem := pickBestNixBinding_mem hPick
-        obtain ⟨hInTier, hNotRec⟩ := List.mem_filter.mp hMem
-        obtain ⟨hInValid, hSat⟩ := List.mem_filter.mp hInTier
-        simp only [Bool.not_eq_true'] at hNotRec
-        exact ⟨hInValid, hNotRec, tier, List.mem_cons_self, hSat⟩
-    | none =>
-      rw [hPick] at h
-      dsimp only at h
-      split at h
-      · cases h
-      · by_cases hAllow : (if (validAll.any fun b =>
-              Variant.satisfiesTier req tier b.variant && !isRecalled recalls b.variant) then
-              false
-            else if (allKeyVariants.filter (Variant.satisfiesTier req tier)).any (isRecalled recalls) then
-              tier.allowFallbackOnRecall
-            else tier.allowFallbackOnMiss) = true
-        · simp only [hAllow, ↓reduceIte] at h
-          obtain ⟨hInV, hNotRec, t, htMem, htSat⟩ := ih h
-          exact ⟨hInV, hNotRec, t, List.mem_cons_of_mem _ htMem, htSat⟩
-        · simp only [hAllow] at h; cases h
+  unfold selectBindingFromTiers at h
+  obtain ⟨tier, htIn, hEval⟩ := Provenance.selectTiered_some h
+  dsimp only at hEval
+  cases hPick : pickBestNixBinding
+      ((valid.filter fun b => Variant.satisfiesTier req tier b.variant).filter
+        fun b => !isRecalled recalls b.variant) with
+  | some win =>
+    rw [hPick] at hEval
+    dsimp only at hEval
+    split at hEval
+    · cases hEval
+    · cases hEval
+      have hMem := pickBestNixBinding_mem hPick
+      obtain ⟨hInTier, hNotRec⟩ := List.mem_filter.mp hMem
+      obtain ⟨hInValid, hSat⟩ := List.mem_filter.mp hInTier
+      simp only [Bool.not_eq_true'] at hNotRec
+      exact ⟨hInValid, hNotRec, tier, htIn, hSat⟩
+  | none =>
+    rw [hPick] at hEval
+    exact absurd hEval (Provenance.classifyEmptyTier_ne_selected _ _ _)
 
 /-- **First-Class Tombstones Suppress Older Nix Bindings & Block Lower-Tier Fallback
 (`nix_tombstone_suppresses_live_and_blocks_fallback`):**
@@ -829,7 +803,8 @@ theorem nix_tombstone_suppresses_live_and_blocks_fallback
       isRecalled recalls b.variant = false → Provenance.variantBetter t b.variant = true) :
     selectBindingFromTiers req recalls allKeyVariants validAll valid (tier :: rest) = none := by
   unfold selectBindingFromTiers
-  dsimp only
+  apply Provenance.selectTiered_blocked
+  simp only [Provenance.activeTierTombstones, Provenance.classifyEmptyTier]
   have htInTombs : t ∈ (allKeyVariants.filter (Variant.satisfiesTier req tier)).filter
       (fun v => v.kind == .tombstone && !isRecalled recalls v) :=
     List.mem_filter.mpr ⟨List.mem_filter.mpr ⟨htIn, htSat⟩, by simp [htKind, htNotRec]⟩
@@ -853,7 +828,7 @@ theorem nix_tombstone_suppresses_live_and_blocks_fallback
           (fun v => v.kind == .tombstone && !isRecalled recalls v)) with
       | nil => rw [hL] at htInTombs; cases htInTombs
       | cons _ _ => rfl
-    simp only [hNonEmp, ↓reduceIte]
+    simp only [hNonEmp, Bool.true_or, ↓reduceIte]
 
 /-- Selects a valid Nix binding for `storeHash` (matching `pinned?` when
 provided) while enforcing `freshnessPolicyAllowed`, `checkFreshness`, recall
@@ -959,7 +934,7 @@ theorem scrubbed_recalled_variant_blocks_fallback {cfg : Config} {env : RouterEn
   dsimp only
   rw [hTiers]
   unfold selectBindingFromTiers
-  dsimp only
+  simp only [Provenance.selectTiered, Provenance.classifyEmptyTier]
   have hAdmNil : ((((bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).filter
       fun b => match pinned? with | none => true | some (expPath, expNar) => (b.storePath == expPath) && (b.narHash == expNar)).filter
       fun b => Variant.satisfiesTier sel.requiredLocal primary b.variant).filter
@@ -977,12 +952,12 @@ theorem scrubbed_recalled_variant_blocks_fallback {cfg : Config} {env : RouterEn
     obtain ⟨v, hvMem, hvNs, hvKey, hvSat, hvRec⟩ := hScrubbed
     exact List.any_eq_true.mpr ⟨v, List.mem_filter.mpr
       ⟨List.mem_filter.mpr ⟨hvMem, by simp [hvNs, hvKey]⟩, hvSat⟩, hvRec⟩
-  rw [hAdmNil, hAnyRec, hBarrier]
-  simp only [pickBestNixBinding, ↓reduceIte]
-  split
-  · rfl
-  · cases ((bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).any
-      fun b => Variant.satisfiesTier sel.requiredLocal primary b.variant && !isRecalled snap.recalls b.variant) <;> rfl
+  simp only [hAdmNil, pickBestNixBinding, hAnyRec, ↓reduceIte]
+  cases hBlk : (!(Provenance.activeTierTombstones sel.requiredLocal snap.recalls primary
+        (allVariants.filter fun v => v.ns == nixNamespace && v.key == storeHash)).isEmpty ||
+      (bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).any
+        fun b => Variant.satisfiesTier sel.requiredLocal primary b.variant && !isRecalled snap.recalls b.variant) <;>
+    simp [hBarrier]
 
 /-- **Pinned Edge Cannot Bypass Recall Barrier:**
 Even when resolving a pinned transitive edge `pinned? = some (expPath, expNar)`
@@ -1009,7 +984,7 @@ theorem pinned_edge_cannot_bypass_recall_barrier {cfg : Config} {env : RouterEnv
   dsimp only
   rw [hTiers]
   unfold selectBindingFromTiers
-  dsimp only
+  simp only [Provenance.selectTiered, Provenance.classifyEmptyTier]
   have hAdmNil : ((((bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).filter
       fun b => (b.storePath == expPath) && (b.narHash == expNar)).filter
       fun b => Variant.satisfiesTier sel.requiredLocal primary b.variant).filter
@@ -1028,12 +1003,12 @@ theorem pinned_edge_cannot_bypass_recall_barrier {cfg : Config} {env : RouterEnv
     obtain ⟨b, hbMem, hbNs, hbKey, hbSat, hbRec⟩ := hRecalled
     exact List.any_eq_true.mpr ⟨b.variant, List.mem_filter.mpr
       ⟨List.mem_filter.mpr ⟨List.mem_map.mpr ⟨b, hbMem, rfl⟩, by simp [hbNs, hbKey]⟩, hbSat⟩, hbRec⟩
-  rw [hAdmNil, hAnyRec, hBarrier]
-  simp only [pickBestNixBinding, ↓reduceIte]
-  split
-  · rfl
-  · cases ((bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).any
-      fun b => Variant.satisfiesTier sel.requiredLocal primary b.variant && !isRecalled snap.recalls b.variant) <;> rfl
+  simp only [hAdmNil, pickBestNixBinding, hAnyRec, ↓reduceIte]
+  cases hBlk : (!(Provenance.activeTierTombstones sel.requiredLocal snap.recalls primary
+        ((bindings.map NixBinding.variant).filter fun v => v.ns == nixNamespace && v.key == storeHash)).isEmpty ||
+      (bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).any
+        fun b => Variant.satisfiesTier sel.requiredLocal primary b.variant && !isRecalled snap.recalls b.variant) <;>
+    simp [hBarrier]
 
 /-- **Recall Monotonicity (Live Tier-1 Pin Barrier Cannot Be Weakened by Unrelated Recalls, P0-3):**
 Even when `primary.allowFallbackOnRecall = true` AND `primary.allowFallbackOnMiss = true`,
@@ -1063,7 +1038,8 @@ theorem recall_monotone_blocks_tier2_downgrade {cfg : Config} {env : RouterEnv}
   dsimp only
   rw [hTiers]
   unfold selectBindingFromTiers
-  dsimp only
+  apply Provenance.selectTiered_blocked
+  simp only [Provenance.classifyEmptyTier]
   have hAdmNil : ((((bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).filter
       fun b => (b.storePath == expPath) && (b.narHash == expNar)).filter
       fun b => Variant.satisfiesTier sel.requiredLocal primary b.variant).filter
@@ -1081,9 +1057,7 @@ theorem recall_monotone_blocks_tier2_downgrade {cfg : Config} {env : RouterEnv}
         !isRecalled snap.recalls b.variant) = true :=
     List.any_eq_true.mpr ⟨bLive, List.mem_filter.mpr ⟨hLiveMem, by simp [hLiveValid, hLiveHash]⟩,
       by simp [hLiveSat, hLiveNotRec]⟩
-  rw [hAdmNil, hHasLive]
-  simp only [pickBestNixBinding, ↓reduceIte, Bool.false_eq_true]
-  split <;> rfl
+  simp only [hAdmNil, pickBestNixBinding, hHasLive, Bool.or_true, ↓reduceIte]
 
 /-- Worklist item during fixpoint closure canonicalization:
 `(storeHash, pinned (StorePath × Digest)?)`. Roots carry `none`; transitive
@@ -2215,8 +2189,8 @@ theorem canonicalize_pinned_coexistence {cfg : Config} {env : RouterEnv}
       | cons t rest ih =>
         intro hSub hIn
         unfold selectBindingFromTiers
-        dsimp only
-        rw [hTierTombsEmpty t]
+        simp only [Provenance.selectTiered, Provenance.activeTierTombstones,
+          Provenance.classifyEmptyTier, hTierTombsEmpty t]
         cases hBest : pickBestNixBinding
             ((valid.filter fun b => Variant.satisfiesTier sel.requiredLocal t b.variant).filter
               fun b => !isRecalled snap.recalls b.variant) with
@@ -2250,7 +2224,7 @@ theorem canonicalize_pinned_coexistence {cfg : Config} {env : RouterEnv}
                 have hKey : b.variant.key = h := hbFilt.1.1.1.1.1.1.2.trans hbFilt.2
                 simp [hNoMatch b hbMem hNs hKey]
               simp only [hRawEmpty, List.any_nil, List.isEmpty_nil,
-                Bool.not_true, Bool.false_eq_true, hNoLive, ↓reduceIte, hMiss]
+                Bool.not_true, Bool.false_or, Bool.false_eq_true, hNoLive, ↓reduceIte, hMiss]
               exact ih (fun x hx => hSub x (List.mem_cons_of_mem _ hx)) hInRest
     exact hNotNone (sortTiersDesc sel.tiers) (fun t ht => mem_sortTiersDesc.mp ht)
       (mem_sortTiersDesc.mpr hTier) hSel

@@ -1,0 +1,125 @@
+{
+  "graph": [],
+  "timing": {
+    "writerTtl": 100,
+    "readerTtl": 100,
+    "listLag": 50,
+    "grace": 300
+  },
+  "state": {
+    "now": 500,
+    "lease": 1,
+    "packs": [
+      {
+        "id": "p1",
+        "members": [
+          "a"
+        ],
+        "born": 0,
+        "tombstone": null
+      }
+    ],
+    "manifests": [
+      {
+        "domain": "public",
+        "compactorEpoch": 1,
+        "seq": 1,
+        "objects": [
+          "a"
+        ],
+        "metaArtifacts": [
+          "meta/m1"
+        ],
+        "createdAt": 0
+      }
+    ],
+    "metaObjects": [
+      {
+        "key": "meta/m1",
+        "born": 0,
+        "tombstone": null
+      },
+      {
+        "key": "meta/shared",
+        "born": 0,
+        "tombstone": null
+      }
+    ]
+  },
+  "steps": [
+    {
+      "op": "mark",
+      "epoch": 1
+    },
+    {
+      "op": "tombstoneMeta",
+      "epoch": 1,
+      "key": "meta/shared"
+    },
+    {
+      "op": "compact",
+      "newPacks": [],
+      "manifest": {
+        "domain": "public",
+        "compactorEpoch": 1,
+        "seq": 2,
+        "objects": [
+          "a"
+        ],
+        "metaArtifacts": [
+          "meta/shared"
+        ],
+        "createdAt": 500,
+        "prevManifest": {
+          "domain": "public",
+          "compactorEpoch": 1,
+          "seq": 1,
+          "objects": [
+            "a"
+          ],
+          "createdAt": 0
+        }
+      }
+    },
+    {
+      "op": "restoreMeta",
+      "epoch": 0,
+      "key": "meta/shared"
+    },
+    {
+      "op": "restoreMeta",
+      "epoch": 1,
+      "key": "meta/shared"
+    },
+    {
+      "op": "restoreMeta",
+      "epoch": 1,
+      "key": "meta/shared"
+    },
+    {
+      "op": "compact",
+      "newPacks": [],
+      "manifest": {
+        "domain": "public",
+        "compactorEpoch": 1,
+        "seq": 2,
+        "objects": [
+          "a"
+        ],
+        "metaArtifacts": [
+          "meta/shared"
+        ],
+        "createdAt": 500,
+        "prevManifest": {
+          "domain": "public",
+          "compactorEpoch": 1,
+          "seq": 1,
+          "objects": [
+            "a"
+          ],
+          "createdAt": 0
+        }
+      }
+    }
+  ]
+}

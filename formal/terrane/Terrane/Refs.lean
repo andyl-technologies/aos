@@ -582,38 +582,28 @@ theorem single_writer_linear (ancestorsOf : Digest → List Digest) (recalls : R
 
 private def resolveBranchFromTiers (requiredLocal : List Provenance.ScopedLabel)
     (recalls : RecallSet) (ancestorsOf : Digest → List Digest)
-    (allKeyVariants : List Variant) (named : List RefBinding) : List Provenance.Tier → Option Variant
-  | [] => none
-  | tier :: rest =>
+    (allKeyVariants : List Variant) (named : List RefBinding) (tiers : List Provenance.Tier) :
+    Option Variant :=
+  Provenance.selectTiered (fun tier =>
     let tierBindings := named.filter fun b => b.variant.satisfiesTier requiredLocal tier
     let tierRaw := allKeyVariants.filter fun v => v.satisfiesTier requiredLocal tier
-    let tierTombs := tierRaw.filter fun v => v.kind == .tombstone && !isRecalled recalls v
+    let tierTombs := Provenance.activeTierTombstones requiredLocal recalls tier allKeyVariants
     let heads := (activeHeads ancestorsOf recalls tierBindings).filter fun h =>
       !(tierTombs.any fun tomb => Provenance.variantBetter tomb h.variant)
     match Provenance.pickBestVariant (heads.map (·.variant)) with
-    | some winner => some winner
+    | some winner => .selected winner
     | none =>
       let hadDelete := tierBindings.any fun b =>
         match b.op with
         | .delete _ => !isRecalled recalls b.variant && b.variant.kind == .live
         | .advance _ _ => false
-      if hadDelete || !tierTombs.isEmpty then
-        none
-      else
-        let hadRecalled :=
-          tierBindings.any (fun b =>
-            match b.op with
-            | .advance _ _ => isRecalled recalls b.variant
-            | .delete _ => false) ||
-          tierRaw.any (isRecalled recalls)
-        if hadRecalled then
-          if tier.allowFallbackOnRecall then
-            resolveBranchFromTiers requiredLocal recalls ancestorsOf allKeyVariants named rest
-          else none
-        else
-          if tier.allowFallbackOnMiss then
-            resolveBranchFromTiers requiredLocal recalls ancestorsOf allKeyVariants named rest
-          else none
+      let hadRecalled :=
+        tierBindings.any (fun b =>
+          match b.op with
+          | .advance _ _ => isRecalled recalls b.variant
+          | .delete _ => false) ||
+        tierRaw.any (isRecalled recalls)
+      Provenance.classifyEmptyTier (hadDelete || !tierTombs.isEmpty) hadRecalled) tiers
 
 /-- Authoritative tier-scoped primary-head branch resolution over `ns = "refs"`
 (supporting mutable `.heads` and `.jobs` branches while `.tags` remain
@@ -681,46 +671,41 @@ theorem untrusted_writer_cannot_suppress_trusted_branch_withVariants
                 b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render) tiers by
           exact this (Provenance.sortTiersDesc sel.tiers) hUntrustedVars hUntrusted
         intro tiers hUV hU
-        induction tiers with
-        | nil => rfl
-        | cons tier rest ih =>
-          have hDropB :
-              ((untrusted.filter fun b =>
-                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
-                fun b => b.variant.satisfiesTier sel.requiredLocal tier) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro b hb
-            have hIn : b ∈ untrusted := (List.mem_filter.mp hb).1
-            simp [hU b hIn tier List.mem_cons_self]
-          have hDropV :
-              ((untrustedVars.filter fun v => v.ns == refsNamespace && v.key == name.render).filter
-                fun v => v.satisfiesTier sel.requiredLocal tier) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro v hv
-            have hIn : v ∈ untrustedVars := (List.mem_filter.mp hv).1
-            simp [hUV v hIn tier List.mem_cons_self]
-          have hTierEq :
-              (((trusted ++ untrusted).filter fun b =>
-                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
-                fun b => b.variant.satisfiesTier sel.requiredLocal tier) =
-              ((trusted.filter fun b =>
-                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
-                fun b => b.variant.satisfiesTier sel.requiredLocal tier) := by
-            rw [List.filter_append, List.filter_append, hDropB, List.append_nil]
-          have hRawEq :
-              (((trustedVars ++ untrustedVars).filter fun v =>
-                v.ns == refsNamespace && v.key == name.render).filter
-                fun v => v.satisfiesTier sel.requiredLocal tier) =
-              ((trustedVars.filter fun v =>
-                v.ns == refsNamespace && v.key == name.render).filter
-                fun v => v.satisfiesTier sel.requiredLocal tier) := by
-            rw [List.filter_append, List.filter_append, hDropV, List.append_nil]
-          have hIh := ih
-            (fun v hv t ht => hUV v hv t (List.mem_cons_of_mem _ ht))
-            (fun b hb t ht => hU b hb t (List.mem_cons_of_mem _ ht))
-          unfold resolveBranchFromTiers
-          dsimp only
-          rw [hTierEq, hRawEq, hIh]
+        unfold resolveBranchFromTiers
+        apply Provenance.selectTiered_order_independent
+        intro tier hTier
+        have hDropB :
+            ((untrusted.filter fun b =>
+              b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+              fun b => b.variant.satisfiesTier sel.requiredLocal tier) = [] := by
+          apply List.filter_eq_nil_iff.mpr
+          intro b hb
+          have hIn : b ∈ untrusted := (List.mem_filter.mp hb).1
+          simp [hU b hIn tier hTier]
+        have hDropV :
+            ((untrustedVars.filter fun v => v.ns == refsNamespace && v.key == name.render).filter
+              fun v => v.satisfiesTier sel.requiredLocal tier) = [] := by
+          apply List.filter_eq_nil_iff.mpr
+          intro v hv
+          have hIn : v ∈ untrustedVars := (List.mem_filter.mp hv).1
+          simp [hUV v hIn tier hTier]
+        have hTierEq :
+            (((trusted ++ untrusted).filter fun b =>
+              b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+              fun b => b.variant.satisfiesTier sel.requiredLocal tier) =
+            ((trusted.filter fun b =>
+              b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+              fun b => b.variant.satisfiesTier sel.requiredLocal tier) := by
+          rw [List.filter_append, List.filter_append, hDropB, List.append_nil]
+        have hRawEq :
+            (((trustedVars ++ untrustedVars).filter fun v =>
+              v.ns == refsNamespace && v.key == name.render).filter
+              fun v => v.satisfiesTier sel.requiredLocal tier) =
+            ((trustedVars.filter fun v =>
+              v.ns == refsNamespace && v.key == name.render).filter
+              fun v => v.satisfiesTier sel.requiredLocal tier) := by
+          rw [List.filter_append, List.filter_append, hDropV, List.append_nil]
+        simp only [Provenance.activeTierTombstones, hTierEq, hRawEq]
 
 /-- **Untrusted Writer Cannot Suppress Trusted Branch (`untrusted_writer_cannot_suppress_trusted_branch`):**
 Appending arbitrary bindings `untrusted` (including `.delete` or forged `.advance`
@@ -755,45 +740,42 @@ theorem untrusted_writer_cannot_suppress_trusted_branch
                 b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render) tiers by
           exact this (Provenance.sortTiersDesc sel.tiers) hUntrusted
         intro tiers hU
-        induction tiers with
-        | nil => rfl
-        | cons tier rest ih =>
-          have hDrop :
-              (untrusted.filter fun b =>
-                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
-                (fun b => b.variant.satisfiesTier sel.requiredLocal tier) = [] := by
-            rw [List.filter_eq_nil_iff]
-            intro b hb
-            have hbIn := (List.mem_filter.mp hb).1
-            simp [hU b hbIn tier List.mem_cons_self]
-          have hDropRaw :
-              ((untrusted.map (·.variant)).filter fun v =>
-                v.ns == refsNamespace && v.key == name.render).filter
-                (fun v => v.satisfiesTier sel.requiredLocal tier) = [] := by
-            rw [List.filter_eq_nil_iff]
-            intro v hv
-            obtain ⟨b, hbIn, rfl⟩ := List.mem_map.mp (List.mem_filter.mp hv).1
-            simp [hU b hbIn tier List.mem_cons_self]
-          have hTierEq :
-              (((trusted ++ untrusted).filter fun b =>
-                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
-                fun b => b.variant.satisfiesTier sel.requiredLocal tier) =
-              ((trusted.filter fun b =>
-                b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
-                fun b => b.variant.satisfiesTier sel.requiredLocal tier) := by
-            rw [List.filter_append, List.filter_append, hDrop, List.append_nil]
-          have hRawEq :
-              ((((trusted ++ untrusted).map (·.variant)).filter fun v =>
-                v.ns == refsNamespace && v.key == name.render).filter
-                fun v => v.satisfiesTier sel.requiredLocal tier) =
-              (((trusted.map (·.variant)).filter fun v =>
-                v.ns == refsNamespace && v.key == name.render).filter
-                fun v => v.satisfiesTier sel.requiredLocal tier) := by
-            rw [List.map_append, List.filter_append, List.filter_append, hDropRaw, List.append_nil]
-          unfold resolveBranchFromTiers
-          rw [hTierEq, hRawEq]
-          have hRec := ih (fun b hb t ht => hU b hb t (List.mem_cons_of_mem _ ht))
-          simp only [hRec]
+        unfold resolveBranchFromTiers
+        apply Provenance.selectTiered_order_independent
+        intro tier hTier
+        have hDrop :
+            (untrusted.filter fun b =>
+              b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+              (fun b => b.variant.satisfiesTier sel.requiredLocal tier) = [] := by
+          rw [List.filter_eq_nil_iff]
+          intro b hb
+          have hbIn := (List.mem_filter.mp hb).1
+          simp [hU b hbIn tier hTier]
+        have hDropRaw :
+            ((untrusted.map (·.variant)).filter fun v =>
+              v.ns == refsNamespace && v.key == name.render).filter
+              (fun v => v.satisfiesTier sel.requiredLocal tier) = [] := by
+          rw [List.filter_eq_nil_iff]
+          intro v hv
+          obtain ⟨b, hbIn, rfl⟩ := List.mem_map.mp (List.mem_filter.mp hv).1
+          simp [hU b hbIn tier hTier]
+        have hTierEq :
+            (((trusted ++ untrusted).filter fun b =>
+              b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+              fun b => b.variant.satisfiesTier sel.requiredLocal tier) =
+            ((trusted.filter fun b =>
+              b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+              fun b => b.variant.satisfiesTier sel.requiredLocal tier) := by
+          rw [List.filter_append, List.filter_append, hDrop, List.append_nil]
+        have hRawEq :
+            ((((trusted ++ untrusted).map (·.variant)).filter fun v =>
+              v.ns == refsNamespace && v.key == name.render).filter
+              fun v => v.satisfiesTier sel.requiredLocal tier) =
+            (((trusted.map (·.variant)).filter fun v =>
+              v.ns == refsNamespace && v.key == name.render).filter
+              fun v => v.satisfiesTier sel.requiredLocal tier) := by
+          rw [List.map_append, List.filter_append, List.filter_append, hDropRaw, List.append_nil]
+        simp only [Provenance.activeTierTombstones, hTierEq, hRawEq]
 
 /-- **Branch Recall Barrier (`resolveBranch_respects_recall_barrier`):**
 If the highest-priority tier `tier` has `allowFallbackOnRecall = false`, no
@@ -824,12 +806,17 @@ theorem resolveBranch_respects_recall_barrier
       · rfl
       · rw [hSort]
         unfold resolveBranchFromTiers
-        dsimp only
-        rw [hNoHeads, List.filter_nil, List.map_nil]
-        simp only [Provenance.pickBestVariant]
-        split
-        · rfl
-        · rw [hHadRec]
+        simp only [Provenance.selectTiered, Provenance.classifyEmptyTier,
+          hNoHeads, List.filter_nil, List.map_nil, Provenance.pickBestVariant, hHadRec, Bool.true_or, ↓reduceIte]
+        cases hBlk : (((bindings.filter fun b =>
+            b.name == name && b.variant.ns == refsNamespace && b.variant.key == name.render).filter
+            fun b => b.variant.satisfiesTier sel.requiredLocal tier).any
+            (fun b => match b.op with
+              | .delete _ => !isRecalled snap.recalls b.variant && b.variant.kind == .live
+              | .advance _ _ => false) ||
+          !(Provenance.activeTierTombstones sel.requiredLocal snap.recalls tier
+              ((bindings.map RefBinding.variant).filter fun v =>
+                v.ns == refsNamespace && v.key == name.render)).isEmpty) <;>
           simp [hNoFallback]
 
 /-- **Branch Deletion Blocks Lower-Tier Fallback (`resolveBranch_delete_blocks_lower_tier_fallback`):**
@@ -862,9 +849,9 @@ theorem resolveBranch_delete_blocks_lower_tier_fallback
       · rfl
       · rw [hSort]
         unfold resolveBranchFromTiers
-        dsimp only
-        rw [hNoHeads, hHadDel]
-        rfl
+        apply Provenance.selectTiered_blocked
+        simp only [Provenance.activeTierTombstones, Provenance.classifyEmptyTier,
+          hNoHeads, List.filter_nil, List.map_nil, Provenance.pickBestVariant, hHadDel, Bool.true_or, ↓reduceIte]
 
 /-- **First-Class `EntryKind.tombstone` Suppresses Older Branch Heads & Blocks
 Lower-Tier Fallback (`resolveBranchWithVariants_tombstone_blocks_fallback`):**
@@ -900,7 +887,8 @@ theorem resolveBranchWithVariants_tombstone_blocks_fallback
       · rfl
       · rw [hSort]
         unfold resolveBranchFromTiers
-        dsimp only
+        apply Provenance.selectTiered_blocked
+        simp only [Provenance.activeTierTombstones, Provenance.classifyEmptyTier]
         have hTombIn : tomb ∈ (((allVariants.filter fun v =>
             v.ns == refsNamespace && v.key == name.render).filter
             fun v => v.satisfiesTier sel.requiredLocal tier).filter
@@ -937,8 +925,8 @@ theorem resolveBranchWithVariants_tombstone_blocks_fallback
               fun v => v.kind == .tombstone && !isRecalled snap.recalls v) with
           | nil => rw [hF] at hTombIn; cases hTombIn
           | cons _ _ => rfl
-        rw [hHeadsNil, hNonEmp]
-        simp [Provenance.pickBestVariant]
+        simp only [hHeadsNil, List.map_nil, Provenance.pickBestVariant, hNonEmp, Bool.not_false,
+          Bool.or_true, ↓reduceIte]
 
 /-- Corollary of `resolveBranchWithVariants_tombstone_blocks_fallback` for `resolveBranch`. -/
 theorem resolveBranch_tombstone_blocks_fallback
@@ -1168,28 +1156,19 @@ theorem backdated_tag_cannot_hijack (e₁ e₂ : Wal.WalEntry) {t₁ t₂ : Nat}
   exact ⟨hEar, tagEarlier_asymm hEar⟩
 
 private def resolveTagFromTiers (requiredLocal : List Provenance.ScopedLabel) (recalls : RecallSet)
-    (allKeyVariants : List Variant) (candidates : List Variant) : List Provenance.Tier → Option Variant
-  | [] => none
-  | tier :: rest =>
+    (allKeyVariants : List Variant) (candidates : List Variant) (tiers : List Provenance.Tier) :
+    Option Variant :=
+  Provenance.selectTiered (fun tier =>
     let matching := candidates.filter fun v => v.satisfiesTier requiredLocal tier
     let tierRaw := allKeyVariants.filter fun v => v.satisfiesTier requiredLocal tier
-    let tierTombs := tierRaw.filter fun v => v.kind == .tombstone && !isRecalled recalls v
+    let tierTombs := Provenance.activeTierTombstones requiredLocal recalls tier allKeyVariants
     let nonRecalled := (matching.filter fun v => !isRecalled recalls v).filter fun v =>
       !(tierTombs.any fun tomb => Provenance.variantBetter tomb v)
     match pickEarliestVariant nonRecalled with
-    | some winner => some winner
+    | some winner => .selected winner
     | none =>
-      if !tierTombs.isEmpty then none
-      else
-        let hadRecalled := matching.any (isRecalled recalls) || tierRaw.any (isRecalled recalls)
-        if hadRecalled then
-          if tier.allowFallbackOnRecall then
-            resolveTagFromTiers requiredLocal recalls allKeyVariants candidates rest
-          else none
-        else
-          if tier.allowFallbackOnMiss then
-            resolveTagFromTiers requiredLocal recalls allKeyVariants candidates rest
-          else none
+      let hadRecalled := matching.any (isRecalled recalls) || tierRaw.any (isRecalled recalls)
+      Provenance.classifyEmptyTier (!tierTombs.isEmpty) hadRecalled) tiers
 
 /-- Authoritative first-wins tag resolution (`name.space = .tags`) over
 `ns = "refs"` with unfiltered `allVariants` so raw `EntryKind.tombstone` WAL
@@ -1266,51 +1245,46 @@ theorem untrusted_writer_cannot_suppress_trusted_tag_withVariants
               (trusted.filterMap extract) tiers by
           exact this (Provenance.sortTiersDesc sel.tiers) hUntrustedVars hUntrusted
         intro tiers hUV hU
-        induction tiers with
-        | nil => rfl
-        | cons tier rest ih =>
-          have hDropC :
-              ((untrusted.filterMap extract).filter
-                fun v => v.satisfiesTier sel.requiredLocal tier) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro v hv
-            obtain ⟨b, hb, hEx⟩ := List.mem_filterMap.mp hv
-            dsimp only [extract] at hEx
-            split at hEx
-            · cases hOp : b.op with
-              | delete _ => rw [hOp] at hEx; cases hEx
-              | advance _ _ =>
-                rw [hOp] at hEx
-                cases hEx
-                simp [hU b hb tier List.mem_cons_self]
-            · cases hEx
-          have hDropV :
-              ((untrustedVars.filter fun v => v.ns == refsNamespace && v.key == name.render).filter
-                fun v => v.satisfiesTier sel.requiredLocal tier) = [] := by
-            apply List.filter_eq_nil_iff.mpr
-            intro v hv
-            have hIn : v ∈ untrustedVars := (List.mem_filter.mp hv).1
-            simp [hUV v hIn tier List.mem_cons_self]
-          have hCandEq :
-              (((trusted ++ untrusted).filterMap extract).filter
-                fun v => v.satisfiesTier sel.requiredLocal tier) =
-              ((trusted.filterMap extract).filter
-                fun v => v.satisfiesTier sel.requiredLocal tier) := by
-            rw [List.filterMap_append, List.filter_append, hDropC, List.append_nil]
-          have hRawEq :
-              (((trustedVars ++ untrustedVars).filter fun v =>
-                v.ns == refsNamespace && v.key == name.render).filter
-                fun v => v.satisfiesTier sel.requiredLocal tier) =
-              ((trustedVars.filter fun v =>
-                v.ns == refsNamespace && v.key == name.render).filter
-                fun v => v.satisfiesTier sel.requiredLocal tier) := by
-            rw [List.filter_append, List.filter_append, hDropV, List.append_nil]
-          have hIh := ih
-            (fun v hv t ht => hUV v hv t (List.mem_cons_of_mem _ ht))
-            (fun b hb t ht => hU b hb t (List.mem_cons_of_mem _ ht))
-          unfold resolveTagFromTiers
-          dsimp only
-          rw [hCandEq, hRawEq, hIh]
+        unfold resolveTagFromTiers
+        apply Provenance.selectTiered_order_independent
+        intro tier hTier
+        have hDropC :
+            ((untrusted.filterMap extract).filter
+              fun v => v.satisfiesTier sel.requiredLocal tier) = [] := by
+          apply List.filter_eq_nil_iff.mpr
+          intro v hv
+          obtain ⟨b, hb, hEx⟩ := List.mem_filterMap.mp hv
+          dsimp only [extract] at hEx
+          split at hEx
+          · cases hOp : b.op with
+            | delete _ => rw [hOp] at hEx; cases hEx
+            | advance _ _ =>
+              rw [hOp] at hEx
+              cases hEx
+              simp [hU b hb tier hTier]
+          · cases hEx
+        have hDropV :
+            ((untrustedVars.filter fun v => v.ns == refsNamespace && v.key == name.render).filter
+              fun v => v.satisfiesTier sel.requiredLocal tier) = [] := by
+          apply List.filter_eq_nil_iff.mpr
+          intro v hv
+          have hIn : v ∈ untrustedVars := (List.mem_filter.mp hv).1
+          simp [hUV v hIn tier hTier]
+        have hCandEq :
+            (((trusted ++ untrusted).filterMap extract).filter
+              fun v => v.satisfiesTier sel.requiredLocal tier) =
+            ((trusted.filterMap extract).filter
+              fun v => v.satisfiesTier sel.requiredLocal tier) := by
+          rw [List.filterMap_append, List.filter_append, hDropC, List.append_nil]
+        have hRawEq :
+            (((trustedVars ++ untrustedVars).filter fun v =>
+              v.ns == refsNamespace && v.key == name.render).filter
+              fun v => v.satisfiesTier sel.requiredLocal tier) =
+            ((trustedVars.filter fun v =>
+              v.ns == refsNamespace && v.key == name.render).filter
+              fun v => v.satisfiesTier sel.requiredLocal tier) := by
+          rw [List.filter_append, List.filter_append, hDropV, List.append_nil]
+        simp only [Provenance.activeTierTombstones, hCandEq, hRawEq]
 
 /-- **First-Class `EntryKind.tombstone` Suppresses Older Tags & Blocks
 Lower-Tier Fallback (`resolveTagWithVariants_tombstone_blocks_fallback`):**
@@ -1347,7 +1321,8 @@ theorem resolveTagWithVariants_tombstone_blocks_fallback
       · rfl
       · rw [hSort]
         unfold resolveTagFromTiers
-        dsimp only
+        apply Provenance.selectTiered_blocked
+        simp only [Provenance.activeTierTombstones, Provenance.classifyEmptyTier]
         let keyVars := allVariants.filter fun v => v.ns == refsNamespace && v.key == name.render
         let tierTombs := (keyVars.filter fun v => v.satisfiesTier sel.requiredLocal tier).filter
           fun v => v.kind == .tombstone && !isRecalled snap.recalls v
@@ -1388,8 +1363,8 @@ theorem resolveTagWithVariants_tombstone_blocks_fallback
               decide
           · cases hbMap
         change (match pickEarliestVariant _ with
-          | some winner => some winner
-          | none => if !tierTombs.isEmpty then none else _) = none
+          | some winner => Provenance.TierOutcome.selected winner
+          | none => if !tierTombs.isEmpty then .blocked else _) = .blocked
         rw [hCandNil, hNonEmp]
         rfl
 

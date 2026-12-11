@@ -155,22 +155,37 @@ private def walkWalChain (objs : List Wal.ListedWalObject) :
     | _ => none
 
 /-- Expected `(nextSeq, expectedPrevWalHash)` for the next contiguous append
-by `writer` in `catalog`. Walks contiguously from `wm.seq + 1` up to `top.keySeq`
-and returns `none` if ANY gap, unparseable slot, or broken `prevWalHash` link
-exists anywhere below `top.keySeq` (blocking appends on top of a broken chain). -/
+by `writer` in `catalog`. When `0 < wm.seq`, first verifies that any listed
+object at `keySeq == wm.seq` is unique, parses cleanly, and matches `wm.walHash`
+(parity with `Wal.scanWriterSlots`'s watermark equivocation and corruption
+checks). Then walks contiguously from `wm.seq + 1` up to `top.keySeq`, returning
+`none` on any gap, duplicate slot, unparseable slot, or broken `prevWalHash` link. -/
 def DomainCatalog.walNextExpected (catalog : DomainCatalog) (writer : Bytes) :
     Option (Nat × Digest) :=
   let wm := catalog.writerWatermarkEntry writer
   let startHash := if 0 < wm.seq then wm.walHash else Wal.genesisHash
   let objs := (catalog.wals.lookup writer).getD []
-  match maxListedWalObj objs with
-  | some top =>
-    if wm.seq < top.keySeq then
-      walkWalChain objs (top.keySeq - wm.seq) (wm.seq + 1) startHash
-    else
+  let wmOk : Bool :=
+    if 0 < wm.seq then
+      match objs.filter fun o => o.keySeq == wm.seq with
+      | [] => true
+      | [obj] =>
+        match obj.parsed with
+        | some ps =>
+          ps.segment.header.seq == wm.seq && Wal.segmentHash ps.segment == wm.walHash
+        | none => false
+      | _ => false
+    else true
+  if !wmOk then none
+  else
+    match maxListedWalObj objs with
+    | some top =>
+      if wm.seq < top.keySeq then
+        walkWalChain objs (top.keySeq - wm.seq) (wm.seq + 1) startHash
+      else
+        some (wm.seq + 1, startHash)
+    | none =>
       some (wm.seq + 1, startHash)
-  | none =>
-    some (wm.seq + 1, startHash)
 
 /-- Canonical constant placeholder `Manifest` carrying ONLY `writer`'s own
 compacted watermark `wm` (zero global manifest metadata: constant `catalogId`,

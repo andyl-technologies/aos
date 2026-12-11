@@ -192,27 +192,169 @@ theorem sortTiersDesc_sorted (ts : List Tier) :
   | nil => exact List.Pairwise.nil
   | cons hd tl ih => exact insertTierDesc_sorted ih
 
-/-- Evaluates permitted tiers in descending priority order, applying separate
-fail-closed barriers for pure misses (`allowFallbackOnMiss`) versus recall
-evictions (`allowFallbackOnRecall`), and treating winning `.tombstone` variants
-as explicit deletions (`none`) that never leak as `200 OK` and never silently
-fall back to lower-trust tiers. -/
-def selectFromTiers (requiredLocal : List ScopedLabel) (recalls : RecallSet)
-    (keyVariants : List Variant) (orderedTiers : List Tier) : Option Variant :=
-  match orderedTiers with
+/-- Outcome of evaluating one provenance tier during tiered resolution. -/
+inductive TierOutcome (α : Type) where
+  /-- A live, non-recalled, non-suppressed winner was selected in this tier. -/
+  | selected (val : α)
+  /-- The tier blocked lower-tier fallback unconditionally (e.g. an active
+  non-recalled tombstone, explicit delete, or live-unpinned sibling). -/
+  | blocked
+  /-- No live winner survived, and at least one tier-matching variant was recalled;
+  lower-tier fallback is governed by `tier.allowFallbackOnRecall`. -/
+  | recalled
+  /-- No tier-matching variant survived (and none was recalled); lower-tier
+  fallback is governed by `tier.allowFallbackOnMiss`. -/
+  | missed
+  deriving DecidableEq, Repr
+
+/-- Classifies an empty tier (no surviving live winner) according to the
+canonical precedence: `blocked` overrides `recalled`, which overrides `missed`. -/
+def classifyEmptyTier {α : Type} (blocked recalled : Bool) : TierOutcome α :=
+  if blocked then .blocked
+  else if recalled then .recalled
+  else .missed
+
+/-- `classifyEmptyTier` never produces `.selected`. -/
+theorem classifyEmptyTier_ne_selected {α : Type} (blocked recalled : Bool) (a : α) :
+    classifyEmptyTier blocked recalled ≠ .selected a := by
+  unfold classifyEmptyTier
+  split
+  · intro h; cases h
+  · split <;> intro h <;> cases h
+
+/-- Active (non-recalled) `EntryKind.tombstone` variants matching `tier` under
+`requiredLocal`, used uniformly across all tiered provenance callers. -/
+def activeTierTombstones (requiredLocal : List ScopedLabel) (recalls : RecallSet)
+    (tier : Tier) (allKeyVariants : List Variant) : List Variant :=
+  (allKeyVariants.filter (Variant.satisfiesTier requiredLocal tier)).filter fun v =>
+    v.kind == .tombstone && !isRecalled recalls v
+
+/-- Generic tiered provenance selection combinator shared by `Provenance.Router`,
+`Refs`, `Nix.Catalog`, `Cache.Reapi`, and `Jobs`. Evaluates tiers strictly in
+list order, halting on `.selected` or `.blocked`, and gating fallback on
+`tier.allowFallbackOnRecall` / `tier.allowFallbackOnMiss` respectively. -/
+def selectTiered {α : Type} (evalTier : Tier → TierOutcome α) : List Tier → Option α
   | [] => none
   | tier :: rest =>
+    match evalTier tier with
+    | .selected a => some a
+    | .blocked    => none
+    | .recalled   => if tier.allowFallbackOnRecall then selectTiered evalTier rest else none
+    | .missed     => if tier.allowFallbackOnMiss   then selectTiered evalTier rest else none
+
+/-- Any value returned by `selectTiered` was `.selected` by some tier in `tiers`. -/
+theorem selectTiered_some {α : Type} {evalTier : Tier → TierOutcome α}
+    {tiers : List Tier} {a : α}
+    (h : selectTiered evalTier tiers = some a) :
+    ∃ tier ∈ tiers, evalTier tier = .selected a := by
+  induction tiers with
+  | nil => cases h
+  | cons tier rest ih =>
+    unfold selectTiered at h
+    cases hEval : evalTier tier with
+    | selected val =>
+      simp only [hEval, Option.some.injEq] at h
+      subst h
+      exact ⟨tier, List.mem_cons_self, hEval⟩
+    | blocked =>
+      simp only [hEval] at h
+      cases h
+    | recalled =>
+      simp only [hEval] at h
+      split at h
+      · obtain ⟨t, ht, hSel⟩ := ih h
+        exact ⟨t, List.mem_cons_of_mem _ ht, hSel⟩
+      · cases h
+    | missed =>
+      simp only [hEval] at h
+      split at h
+      · obtain ⟨t, ht, hSel⟩ := ih h
+        exact ⟨t, List.mem_cons_of_mem _ ht, hSel⟩
+      · cases h
+
+/-- If the highest-priority tier selects `a`, `selectTiered` returns `some a`. -/
+theorem selectTiered_selected {α : Type} {evalTier : Tier → TierOutcome α}
+    {tier : Tier} {rest : List Tier} {a : α}
+    (h : evalTier tier = .selected a) :
+    selectTiered evalTier (tier :: rest) = some a := by
+  simp [selectTiered, h]
+
+/-- If the highest-priority tier returns `.blocked`, `selectTiered` returns `none`
+and never falls back to `rest`. -/
+theorem selectTiered_blocked {α : Type} {evalTier : Tier → TierOutcome α}
+    {tier : Tier} {rest : List Tier}
+    (h : evalTier tier = .blocked) :
+    selectTiered evalTier (tier :: rest) = none := by
+  simp [selectTiered, h]
+
+/-- An empty tier classified with `blocked = true` (e.g. active tier tombstone)
+always blocks lower-tier fallback regardless of `allowFallbackOnMiss` or
+`allowFallbackOnRecall`. -/
+theorem selectTiered_tombstone_blocks_fallback {α : Type} {evalTier : Tier → TierOutcome α}
+    {tier : Tier} {rest : List Tier} {blocked recalled : Bool}
+    (hEmpty : evalTier tier = classifyEmptyTier blocked recalled)
+    (hBlocked : blocked = true) :
+    selectTiered evalTier (tier :: rest) = none := by
+  simp [selectTiered, hEmpty, classifyEmptyTier, hBlocked]
+
+/-- When a tier returns `.recalled` with `allowFallbackOnRecall = false`,
+`selectTiered` fails closed (`none`) without consulting `rest`. -/
+theorem selectTiered_respects_recall_barrier {α : Type} {evalTier : Tier → TierOutcome α}
+    {tier : Tier} {rest : List Tier}
+    (hRec : evalTier tier = .recalled)
+    (hNoFb : tier.allowFallbackOnRecall = false) :
+    selectTiered evalTier (tier :: rest) = none := by
+  simp [selectTiered, hRec, hNoFb]
+
+/-- When a tier returns `.missed` with `allowFallbackOnMiss = false`,
+`selectTiered` fails closed (`none`) without consulting `rest`. -/
+theorem selectTiered_respects_miss_barrier {α : Type} {evalTier : Tier → TierOutcome α}
+    {tier : Tier} {rest : List Tier}
+    (hMiss : evalTier tier = .missed)
+    (hNoFb : tier.allowFallbackOnMiss = false) :
+    selectTiered evalTier (tier :: rest) = none := by
+  simp [selectTiered, hMiss, hNoFb]
+
+/-- Extensionality / order-independence: if two tier evaluators agree on every
+tier in `tiers`, `selectTiered` returns the exact same result. -/
+theorem selectTiered_order_independent {α : Type} {eval₁ eval₂ : Tier → TierOutcome α}
+    {tiers : List Tier}
+    (hEq : ∀ t ∈ tiers, eval₁ t = eval₂ t) :
+    selectTiered eval₁ tiers = selectTiered eval₂ tiers := by
+  induction tiers with
+  | nil => rfl
+  | cons tier rest ih =>
+    simp only [selectTiered, hEq tier List.mem_cons_self]
+    cases eval₂ tier with
+    | selected _ | blocked => rfl
+    | recalled =>
+      dsimp only
+      split
+      · exact ih fun t ht => hEq t (List.mem_cons_of_mem _ ht)
+      · rfl
+    | missed =>
+      dsimp only
+      split
+      · exact ih fun t ht => hEq t (List.mem_cons_of_mem _ ht)
+      · rfl
+
+/-- Evaluates permitted tiers in descending priority order via `selectTiered`,
+applying separate fail-closed barriers for pure misses (`allowFallbackOnMiss`)
+versus recall evictions (`allowFallbackOnRecall`), and treating winning
+`.tombstone` variants as explicit deletions (`.blocked`) that never leak as
+`200 OK` and never silently fall back to lower-trust tiers. -/
+def selectFromTiers (requiredLocal : List ScopedLabel) (recalls : RecallSet)
+    (keyVariants : List Variant) (orderedTiers : List Tier) : Option Variant :=
+  selectTiered (fun tier =>
     let tierAll := keyVariants.filter (Variant.satisfiesTier requiredLocal tier)
     let tierAdmitted := tierAll.filter fun v => !isRecalled recalls v
     match pickBestVariant tierAdmitted with
     | some win =>
       match win.kind with
-      | .live => some win
-      | .tombstone => none
+      | .live => .selected win
+      | .tombstone => .blocked
     | none =>
-      let allowFb := if tierAll.isEmpty then tier.allowFallbackOnMiss else tier.allowFallbackOnRecall
-      if allowFb then selectFromTiers requiredLocal recalls keyVariants rest
-      else none
+      classifyEmptyTier false (!tierAll.isEmpty)) orderedTiers
 
 /-- Core deterministic authenticated label router over derived `Variant`s. -/
 def select (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
@@ -706,36 +848,24 @@ private theorem selectFromTiers_mem {req : List ScopedLabel} {recalls : RecallSe
     (picked : selectFromTiers req recalls keyVariants tiers = some v) :
     v ∈ keyVariants ∧ isRecalled recalls v = false ∧ v.kind = .live ∧
       ∃ t ∈ tiers, v.satisfiesTier req t = true := by
-  induction tiers with
-  | nil => cases picked
-  | cons tier rest ih =>
-    unfold selectFromTiers at picked
-    dsimp only at picked
-    cases hPick : pickBestVariant
-        ((keyVariants.filter (Variant.satisfiesTier req tier)).filter fun w => !isRecalled recalls w) with
-    | some w =>
-      rw [hPick] at picked
-      dsimp only at picked
-      cases hKind : w.kind with
-      | tombstone => rw [hKind] at picked; cases picked
-      | live =>
-        rw [hKind] at picked
-        cases picked
-        have hF1 := List.mem_filter.mp (pickBestVariant_mem hPick)
-        have hF2 := List.mem_filter.mp hF1.1
-        have hNotRec : isRecalled recalls v = false := by
-          simpa using hF1.2
-        exact ⟨hF2.1, hNotRec, hKind, tier, List.mem_cons_self, hF2.2⟩
-    | none =>
-      rw [hPick] at picked
-      dsimp only at picked
-      by_cases hFb : (if (keyVariants.filter (Variant.satisfiesTier req tier)).isEmpty then
-          tier.allowFallbackOnMiss else tier.allowFallbackOnRecall) = true
-      · simp only [hFb, ite_true] at picked
-        obtain ⟨hMem, hRec, hKind, t, htMem, htSat⟩ := ih picked
-        exact ⟨hMem, hRec, hKind, t, List.mem_cons_of_mem _ htMem, htSat⟩
-      · simp only [hFb] at picked
-        cases picked
+  obtain ⟨tier, htMem, hSel⟩ := selectTiered_some picked
+  dsimp only at hSel
+  cases hPick : pickBestVariant
+      ((keyVariants.filter (Variant.satisfiesTier req tier)).filter fun w => !isRecalled recalls w) with
+  | none =>
+    simp only [hPick] at hSel
+    exact absurd hSel (classifyEmptyTier_ne_selected _ _ _)
+  | some w =>
+    simp only [hPick] at hSel
+    cases hKind : w.kind with
+    | tombstone => simp only [hKind] at hSel; cases hSel
+    | live =>
+      simp only [hKind, TierOutcome.selected.injEq] at hSel
+      subst hSel
+      have hF1 := List.mem_filter.mp (pickBestVariant_mem hPick)
+      have hF2 := List.mem_filter.mp hF1.1
+      have hNotRec : isRecalled recalls w = false := by simpa using hF1.2
+      exact ⟨hF2.1, hNotRec, hKind, tier, htMem, hF2.2⟩
 
 /-- **Freshness Downgrade Prevention:** When `env.minFreshness = some maxAllowed`,
 requesting `.monotonic` OR `.strict age` with `maxAllowed < age` ALWAYS returns
@@ -814,9 +944,8 @@ theorem tier_barrier_blocks_miss_fallback {env : RouterEnv} {snap : Snapshot} {t
         simp only [List.mem_filter, Bool.and_eq_true, beq_iff_eq] at hv
         have hF := primaryMiss v hv.1 hv.2.1 hv.2.2
         simp [hF]
-      dsimp only
-      rw [hEmpty]
-      simp [pickBestVariant, barrier]
+      refine selectTiered_respects_miss_barrier ?_ barrier
+      simp [hEmpty, pickBestVariant, classifyEmptyTier]
 
 /-- **Fail-Closed Recall Barrier (`allowFallbackOnRecall = false`):**
 When the primary tier has `allowFallbackOnRecall = false`, at least one variant
@@ -863,8 +992,9 @@ theorem tier_barrier_blocks_recall_fallback {env : RouterEnv} {snap : Snapshot}
         simp only [List.mem_filter, Bool.and_eq_true, beq_iff_eq] at hv
         have hRec := allRecalled v hv.1.1 hv.1.2.1 hv.1.2.2 hv.2
         simp [hRec]
-      rw [hAdmEmpty, hNonEmpty]
-      simp [pickBestVariant, barrier]
+      refine selectTiered_respects_recall_barrier ?_ barrier
+      simp only [hAdmEmpty, hNonEmpty, pickBestVariant, classifyEmptyTier, Bool.not_false,
+        Bool.false_eq_true, ↓reduceIte]
 
 private theorem isEmpty_eq_of_sameSet {α : Type} {xs ys : List α}
     (same : ∀ x, x ∈ xs ↔ x ∈ ys) : xs.isEmpty = ys.isEmpty := by
@@ -883,28 +1013,21 @@ private theorem selectFromTiers_order_independent {req : List ScopedLabel} {reca
     (sameSet : ∀ v, v ∈ xs ↔ v ∈ ys)
     (uniqueIds : ∀ a ∈ xs, ∀ b ∈ xs, a.variantId = b.variantId → a = b) :
     selectFromTiers req recalls xs tiers = selectFromTiers req recalls ys tiers := by
-  induction tiers with
-  | nil => rfl
-  | cons tier rest ih =>
-    unfold selectFromTiers
-    dsimp only
-    have hSameTier : ∀ v, v ∈ xs.filter (Variant.satisfiesTier req tier) ↔
-        v ∈ ys.filter (Variant.satisfiesTier req tier) := by
-      intro v; simp only [List.mem_filter, sameSet]
-    have hSameAdm : ∀ v,
-        v ∈ (xs.filter (Variant.satisfiesTier req tier)).filter (fun w => !isRecalled recalls w) ↔
-        v ∈ (ys.filter (Variant.satisfiesTier req tier)).filter (fun w => !isRecalled recalls w) := by
-      intro v; simp only [List.mem_filter, hSameTier]
-    have hPick :
-        pickBestVariant ((xs.filter (Variant.satisfiesTier req tier)).filter fun w => !isRecalled recalls w) =
-        pickBestVariant ((ys.filter (Variant.satisfiesTier req tier)).filter fun w => !isRecalled recalls w) := by
-      refine pickBestVariant_order_independent hSameAdm fun a ha b hb hId => ?_
-      exact uniqueIds a (List.mem_filter.mp (List.mem_filter.mp ha).1).1
-        b (List.mem_filter.mp (List.mem_filter.mp hb).1).1 hId
-    rw [hPick, isEmpty_eq_of_sameSet hSameTier]
-    cases pickBestVariant ((ys.filter (Variant.satisfiesTier req tier)).filter fun w => !isRecalled recalls w) with
-    | some _ => rfl
-    | none => rw [ih]
+  refine selectTiered_order_independent fun tier _ => ?_
+  have hSameTier : ∀ v, v ∈ xs.filter (Variant.satisfiesTier req tier) ↔
+      v ∈ ys.filter (Variant.satisfiesTier req tier) := by
+    intro v; simp only [List.mem_filter, sameSet]
+  have hSameAdm : ∀ v,
+      v ∈ (xs.filter (Variant.satisfiesTier req tier)).filter (fun w => !isRecalled recalls w) ↔
+      v ∈ (ys.filter (Variant.satisfiesTier req tier)).filter (fun w => !isRecalled recalls w) := by
+    intro v; simp only [List.mem_filter, hSameTier]
+  have hPick :
+      pickBestVariant ((xs.filter (Variant.satisfiesTier req tier)).filter fun w => !isRecalled recalls w) =
+      pickBestVariant ((ys.filter (Variant.satisfiesTier req tier)).filter fun w => !isRecalled recalls w) := by
+    refine pickBestVariant_order_independent hSameAdm fun a ha b hb hId => ?_
+    exact uniqueIds a (List.mem_filter.mp (List.mem_filter.mp ha).1).1
+      b (List.mem_filter.mp (List.mem_filter.mp hb).1).1 hId
+  simp only [hPick, isEmpty_eq_of_sameSet hSameTier]
 
 /-- **Deterministic Selection:** Permuting or reordering the underlying
 variant list yields the EXACT same selected variant (provided distinct variants
@@ -1903,11 +2026,8 @@ theorem tombstone_blocks_lower_tier_fallback {req : List ScopedLabel} {recalls :
       some tomb)
     (hTomb : tomb.kind = .tombstone) :
     selectFromTiers req recalls keyVariants (tier :: rest) = none := by
-  unfold selectFromTiers
-  dsimp only
-  rw [hPick]
-  dsimp only
-  rw [hTomb]
+  refine selectTiered_blocked ?_
+  simp only [hPick, hTomb]
 
 /-- **Authorized Select Never Returns Tombstones (`authorizedSelect_never_returns_tombstone`):**
 Every variant returned by `authorizedSelect` carries `kind = .live`. -/
