@@ -15,20 +15,6 @@ there. Item numbers are stable; KER-6 is not in use.
 
 ## Request path
 
-### KER-4 There is no operation that narrows visibility and disables the offending routes
-
-- **Requires.** `setVisibility` is refused while an enabled route would be
-  too broad. `lockDown` is always admitted: it narrows the visibility and,
-  in the same transaction, disables every route the new visibility does not
-  admit.
-- **Code today.** Neither the code nor the design pages have this operation.
-- **Status.** reported.
-- **Consequence.** With refusal alone, an operator who must make a surface
-  private immediately waits on route edits while the surface stays public.
-- **Support.** `lockDown_allowed`, `canReach_visibility`; vector
-  `route-match/access-lock-down-disables-broad-routes`.
-- **Kind.** design change.
-
 ### KER-10 Redirect issuance is hardened, while private-network routes still blanket-refuse instead of issuing confined grants
 
 - **Requires.** Before signing, redirect issuance requires HTTPS, an allowed
@@ -86,35 +72,28 @@ there. Item numbers are stable; KER-6 is not in use.
   `oci-path/image-path-is-registry-machine-data`.
 - **Kind.** correctness.
 
-## Retention
-
-### KER-16 Retention selector validation is not enforced at the DB write boundary
-
-- **Requires.** The requirement inside a stored selector document is the
-  output of the requirement parser: at least one conjunction, each with a
-  comparator, well-formed versions.
-- **Code today.** `canonicalize_retention_spec` canonicalizes requirements in
-  the service layer (`retention_helpers.rs:490-515`), while
-  `set_cache_retention_subscription_topology`
-  (`crates/hub/aos-hub-db/src/db/gc_topology/retention.rs:30-46`) does not
-  re-validate or canonicalize selector JSON or SemVer requirements at the DB
-  boundary, and `materialize_retention_refresh` (`retention_helpers.rs:179-379`)
-  loads index status, releases, snapshots, channels, and partitions across
-  five separate queries.
-- **Status.** confirmed.
-- **Consequence.** A caller writing directly through the DB method without
-  service canonicalization could store an unformed requirement whose digest
-  collides with a different selection.
-- **Support.** `renderSpec_injective`, `canonicalText_injective`,
-  `same_digest_same_selection`, `canonicalize_formed`, `parseRaw_wf`;
-  counterexample `unformed_requirements_collide`; vector
-  `retention-document/empty-requirement-refused`.
-- **Kind.** correctness.
-
 ## Conforms
 
 These decisions agree with the code. Each names how the agreement was
 established.
+
+- **Atomic visibility lockdown disabling broad routes** (formerly `KER-4`,
+  confirmed). `lock_down_registry_visibility` and
+  `lock_down_cache_visibility` (`crates/hub/aos-hub-db/src/db/topology.rs:1012`,
+  `crates/hub/aos-hub-service/src/service/operations/registries/configuration_mutations.rs:16`,
+  `crates/hub/aos-hub-service/src/service/operations/caches/configuration_mutations.rs:16`)
+  narrow surface visibility and disable broad routes atomically in one
+  transaction (`lockDown_allowed`, `canReach_visibility`).
+- **DB-boundary canonical retention selector and SemVer validation**
+  (formerly `KER-16`, confirmed). `set_cache_retention_subscription_topology`
+  (`crates/hub/aos-hub-db/src/db/gc_topology/retention.rs:36-47`) validates
+  canonical selector JSON and SemVer requirements directly at the DB write
+  boundary via
+  `aos_hub_model::retention::validate_canonical_retention_selector_json`
+  (`crates/hub/aos-hub-model/src/retention.rs:625`), and all 10 vectors of
+  `retention-document.json` replay against `RetentionSelectorDocument` in
+  `crates/hub/aos-hub-model/tests/formal_conformance_vectors.rs`
+  (`renderSpec_injective`, `canonicalText_injective`, `canonicalize_formed`).
 
 - **Requirement canonical text** (read). Comparators are deduplicated and
   sorted within a conjunction, and conjunctions are sorted and not

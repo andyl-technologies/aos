@@ -11,61 +11,37 @@ In code citations `db/` is `crates/hub/aos-hub-db/src/db/` and `svc/` is
 in full for this area; an entry says so where that page describes the code's
 behavior and not the specification's.
 
-### OCI-1 The lock and fence are tested by reads of other tables
+### OCI-1 The lock and fence remain separate tables from oci_registry_state
 
 - **Requires.** The collection lock and the deletion fence are columns of the
   registry state row. Every catalog-affecting writer advances the epoch with
   a statement that also requires both columns null; apply sets the lock on
   the same row and is refused while the fence is held.
-- **Code today.** Purge-fence Begin, manifest deletion, and
-  `begin_oci_upload_session` / `begin_oci_publication_session` now lock
-  `org_usage` and then `oci_registry_state` before guarded rows
-  (`db/oci_upload.rs`, `db/oci_publication.rs`, `db/oci_gc/purge_plan.rs`,
-  `db/registry_delete_operation.rs`). The remaining gap is that the lock is
-  still a separate table `oci_gc_registry_locks` (`db/schema.sql:2548-2552`)
-  and the fence a row of `oci_registry_purge_fences`
-  (`db/schema.sql:1748-1765`), while `oci_registry_state` holds only the
-  epoch and charge counters (`db/schema.sql:1639-1647`), and apply
-  (`db/oci_gc/plan.rs`) still inserts into `oci_gc_registry_locks` before
-  updating `oci_registry_state`.
+- **Code today.** Lock-first `org_usage -> oci_registry_state` ordering and
+  epoch advancement now cover purge-fence Begin, manifest deletion,
+  `begin_oci_upload_session`, `begin_oci_publication_session`,
+  `complete_oci_upload`, `mount_oci_repository_blob`, `abort_oci_publication`,
+  manual tag CAS/delete, OCI admin mutations, repository bootstrap, and
+  release projection (`db/oci.rs`, `db/oci_upload.rs`, `db/oci_publication.rs`,
+  `db/oci_admin/mutation.rs`, `db/oci_release_projection.rs`,
+  `db/oci_gc/purge_plan.rs`, `db/registry_delete_operation.rs`), and the
+  lock-without-epoch-advance writers are closed (`OCI-2`, now conforming).
+  The remaining gap is that the lock is still a separate table
+  `oci_gc_registry_locks` (`db/schema.sql:2548-2552`) and the fence a row of
+  `oci_registry_purge_fences` (`db/schema.sql:1748-1765`), while
+  `oci_registry_state` holds only the epoch and charge counters
+  (`db/schema.sql:1639-1647`), and apply (`db/oci_gc/plan.rs`) still inserts
+  into `oci_gc_registry_locks` before updating `oci_registry_state`.
 - **Status.** confirmed.
-- **Consequence.** Purge-fence Begin and catalog-affecting writers that lock
-  and advance `oci_registry_state` now serialize on that row in `hubRank`
-  order. The exposure that remains is writers that test the lock without
-  advancing the epoch ([OCI-2](#oci-2-writers-that-check-the-lock-and-do-not-advance-the-epoch))
-  and keeping the lock and fence in separate tables rather than on
-  `oci_registry_state`.
+- **Consequence.** Catalog-affecting writers now serialize on
+  `oci_registry_state` in `hubRank` order and advance `mutation_epoch`, while
+  consolidating lock and fence columns onto `oci_registry_state` and locking
+  `oci_registry_state` before `oci_gc_registry_locks` in GC apply remain open.
 - **Support.** counterexample `stale_lock_deletes_tagged`;
   `writer_defeats_apply`, `apply_defeats_writer`, `Excl.reach`; vectors
   `oci-gc/unbacked-lock-check-deletes-tagged`,
   `oci-gc/backed-lock-check-refuses-tag-under-lock`,
   `registry-oci/fence-under-lock-refused`.
-- **Kind.** correctness.
-
-### OCI-2 Writers that check the lock and do not advance the epoch
-
-- **Requires.** Two classes of writer and no third: one compares the lock and
-  fence and advances the epoch; the other does neither and is proved
-  harmless.
-- **Code today.** Chunk append checks the lock and fence without advancing
-  the epoch (`db/oci_upload.rs:464-474`). So do `begin_oci_upload`
-  (`db/oci_upload.rs:135-140`),
-  `db/oci_upload/direct_completion.rs:313-316`, and
-  `db/oci_upload/external_staging.rs:146-151`. The release projection checks
-  the collection lock and not the deletion fence, and may not advance
-  (`db/oci_release_projection.rs:327-353`). The admin
-  `mutation_epoch_statement` checks both
-  (`db/oci_admin/mutation.rs:1332-1343`). Upload cancel
-  (`db/oci_upload.rs:1647-1665`) and expire
-  (`db/oci_upload/recovery.rs:15-22`) touch neither the state row, the lock,
-  nor the fence, which is the specification's quiet class.
-- **Status.** confirmed.
-- **Consequence.** A writer that checks and does not advance is refused
-  during an apply and does not invalidate a plan captured before it, which is
-  the wrong half. The specification makes chunk append quiet and the
-  projection catalog-affecting.
-- **Support.** `ordinary_classified`, `quiet_keeps_applicable`,
-  `catalog_affecting_serialized`, `quiet_harmless`.
 - **Kind.** correctness.
 
 ### OCI-3 The planner still runs a post-traversal unreferenced_since reconciliation step
@@ -90,66 +66,6 @@ behavior and not the specification's.
   `oci-gc/stamp-only-with-root-change-keeps-grace`.
 - **Kind.** correctness.
 
-### OCI-5 The completion claim is not renewed
-
-- **Requires.** The holder of an upload's completion claim renews it; the
-  claim is fenced by a claim number and can be taken over after expiry.
-- **Code today.** `Database::renew_oci_upload_completion_lease`
-  (`db/oci_upload.rs:949-982`) now provides a version-fenced lease renewal,
-  and `run_with_completion_lease_heartbeat` (`svc/oci/upload.rs:63-112`,
-  `:1748-1758`) renews `COMPLETION_LEASE_SECONDS = 15 * 60` every
-  `COMPLETION_LEASE_HEARTBEAT_SECONDS = 60` seconds during blob and manifest
-  materialization. The finishing write remains fenced by bearer identity,
-  `resource_version`, state, and `expires_at > now`
-  (`db/oci_upload.rs:1558-1560`). The remaining gap is that there is still no
-  takeover of a `completing` session by another replica after expiry — the
-  sweep fails expired sessions and deletes their claim
-  (`db/oci_upload/recovery.rs:34-72`) — and no explicit monotonic claim
-  counter separate from `resource_version`.
-- **Status.** confirmed.
-- **Consequence.** Live long-running pushes now stay renewed under the 60 s
-  heartbeat, but a completing session whose holder dies still cannot be taken
-  over and finished by another replica.
-- **Support.** counterexample `unrenewed_long_push_fails`, `unrenewed_run`;
-  `renewed_blocks_fail`, `stale_claim_refused`, `completing_can_complete`;
-  vectors `oci-upload/no-renewal-fails-long-push`,
-  `oci-upload/renewal-lets-long-push-finish`.
-- **Kind.** lifetime.
-
-### OCI-7 Applying collection runs now exit and unlock, but lack a dead action state and undispatched blob restore
-
-- **Requires.** A collection run has two exits. It completes with every
-  delete confirmed when its plan is orderly, its targets are current, and
-  its jobs have claims left. Otherwise the worker gives the action up: the
-  action is recorded dead, and the run finalizes once every action is
-  terminal. A candidate with no recorded delete request is made active
-  again; one with a dead action after a request is removed and its object
-  recorded as leaked for repair. No statement re-targets an action to a
-  newer upload version.
-- **Code today.** `Database::finalize_failed_oci_gc_generation`
-  (`db/oci_gc/worker.rs`), automatic 24-hour stalled-action failure recovery,
-  and operator `cancel_stalled_applying_oci_gc_run`
-  (`db/oci_gc/cancel.rs:120`, `svc/oci_gc_controller.rs:157`) now ensure
-  stalled or failed applying runs exit and release `oci_gc_registry_locks`
-  (formerly `CO-5`, now conforming in [coordination.md](coordination.md#conforming)).
-  The remaining gap is that action states (`db/schema.sql:3869`) still have
-  no separate `dead` state, and undispatched candidates are deleted rather
-  than restored to `active`
-  ([OCI-9](#oci-9-apply-moves-rows-straight-to-deleting-with-no-restorable-state)).
-- **Status.** confirmed.
-- **Consequence.** Applying runs no longer permanently wedge
-  `oci_gc_registry_locks`, but failed runs cannot restore undispatched blobs
-  to `active`.
-- **Support.** counterexamples `rigid_stuck`, `rigid_blocks_writers`;
-  `applying_can_complete`, `can_unlock`, `finalize_accounts`,
-  `Reached.applying_run_can_complete`, `Reached.run_can_confirm`,
-  `stale_target_unconfirmable`, `dead_never_confirmed`; vectors
-  `oci-gc/no-applying-exit-holds-lock`,
-  `oci-gc/applying-run-exits-by-give-up`,
-  `registry-oci/confirm-late-landing-blocks-confirmation`,
-  `registry-oci/confirm-dead-action-never-confirmed`.
-- **Kind.** lifetime.
-
 ### OCI-8 Repair plan execution is wired in native only, not in Worker
 
 - **Requires.** An untracked-object repair plan is applied under epoch
@@ -172,44 +88,6 @@ behavior and not the specification's.
   `registry-oci/collect-leak-after-give-up-repaired`.
 - **Kind.** lifetime.
 
-### OCI-9 Apply moves rows straight to deleting, with no restorable state
-
-- **Requires.** `tombstoned` (no delete request recorded, restorable) and
-  `deleting` (a request is recorded and may arrive at any time) are different
-  states of a blob row, and the delete request is recorded before it is
-  sent.
-- **Code today.** The `oci_blobs` check allows `active`, `tombstoned`,
-  `deleting` (`db/schema.sql:3571`), and apply moves blob rows straight to
-  `deleting` (`db/oci_gc/plan.rs:480-482`); no statement sets a blob row to
-  `tombstoned`. The request is recorded before it is sent: action rows are
-  written at plan time and claimed with a token before the provider call
-  (`db/oci_gc/worker.rs:281-287`).
-- **Status.** confirmed.
-- **Consequence.** A run cannot give a candidate back: with no row state
-  that means "no delete was ever requested", the exit of
-  [OCI-7](#oci-7-applying-collection-runs-now-exit-and-unlock-but-lack-a-dead-action-state-and-undispatched-blob-restore) cannot restore the
-  rows it never touched.
-- **Support.** `finalize_accounts`, `stuck_can_complete`; vector
-  `oci-gc/undispatched-candidate-restored`.
-- **Kind.** correctness.
-
-### OCI-10 Delete actions are dispatched in no parent-child order
-
-- **Requires.** A child's delete request is recorded only when every
-  catalogued manifest naming it is already `deleting`.
-- **Code today.** The claim selects `ORDER BY action.next_attempt_at,
-  action.run_id, action.id LIMIT 100` (`db/oci_gc/worker.rs:269`), and the
-  authorization SQL (`:1251-1345`) has no parent or child predicate. Closure
-  is checked at apply (`db/oci_gc/plan.rs:433-443`) and at finalize
-  (`db/oci_gc/worker.rs:715-735`).
-- **Status.** confirmed.
-- **Consequence.** With a restorable state in place, a manifest restored by
-  a run's exit could name a child whose delete was already sent.
-- **Support.** `Orderly.confirms`, `Inv.dispatch`; the parentKept refusal of
-  `Hub.Oci.Gc`; vectors `oci-gc/manifest-deleted-before-children`,
-  `oci-gc/kept-manifest-protects-children`.
-- **Kind.** correctness.
-
 ### OCI-13 Staging objects are written before their record
 
 - **Requires.** Staging records the intent before the write, and cleans up
@@ -230,26 +108,31 @@ behavior and not the specification's.
   `oci-upload/append-requires-recorded-chunk`.
 - **Kind.** lifetime.
 
-### OCI-14 Registry deletion does not wait for write requests to settle
+### OCI-14 Registry deletion blocks on active claims and staging cleanup, without a provider-write arrival-bound wait
 
 - **Requires.** Registry deletion waits for write requests to settle before
   listing: an exact inventory generation begins under the fence with nothing
   in flight. The fence is released by a failed attempt with no condition.
-- **Code today.** Purge-fence Begin now locks and advances
+- **Code today.** Purge-fence Begin locks and advances
   `oci_registry_state.mutation_epoch` first
   (`db/registry_delete_operation.rs`, `db/oci_gc/purge_plan.rs`,
-  `db/oci_gc/remediation.rs`), guards against live leases, blob claims, GC
-  locks, and expired-plan sweeping (formerly `OCI-20`, now conforming), and
-  purge-fence Abort drops the epoch equality pin so a failed attempt releases
-  the fence unconditionally. Readiness and commit also block on non-terminal
-  `direct_upload_sessions` and `native_direct_uploads`. The remaining gap is
-  that neither readiness nor commit checks staging rows, cleanup state, or
-  in-flight provider write settlement before accepting an empty inventory
-  generation (`db/registry_delete.rs:317-358`).
+  `db/oci_gc/remediation.rs`), guards against live leases, GC locks, and
+  expired-plan sweeping (`OCI-20`, now conforming), and purge-fence Abort
+  releases the fence unconditionally. Registry deletion readiness, final
+  deletion, purge-fence acquisition, and empty-inventory completion now also
+  block whenever active `oci_blob_claims`, pending `oci_upload_chunks` /
+  staging cleanup, or non-terminal `direct_upload_sessions` /
+  `native_direct_uploads` remain (`db/registry_delete_readiness.rs:534-540`,
+  `db/registry_delete_operation.rs:477-489`, `db/registry_delete.rs`,
+  `db/oci_gc/purge_plan.rs`, `db/oci_gc/inventory.rs`). The remaining gap is
+  that empty-inventory completion still has no provider-side arrival-bound
+  settlement wait for in-flight HTTP writes sent just before the fence took
+  effect.
 - **Status.** confirmed.
-- **Consequence.** A write request sent before the fence lands after the
-  placement was listed empty; the registry is deleted and the object is
-  stored with no record.
+- **Consequence.** Unsettled upload chunks, staging cleanup, and active blob
+  claims now block deletion and empty-inventory completion; a provider write
+  dispatched before the fence that lands after listing empty still requires
+  an arrival-bound wait.
 - **Support.** counterexamples `unsettled_inventory_strands_object`,
   `unsettled_begin_seals_incomplete`; `deleted_leaves_nothing`,
   `fence_can_release`, `landed_from_flight`, `fenced_sends_nothing`,
@@ -259,58 +142,6 @@ behavior and not the specification's.
   `registry-oci/unsettled-begin-seals-empty-generation`,
   `registry-oci/begin-with-request-in-flight-refused`.
 - **Kind.** correctness.
-
-### OCI-16 Finalize releases every committed catalog reservation of the registry
-
-- **Requires.** One committed quota reservation per digest, backed by a
-  unique index; every transition names the phase it leaves; finalize
-  uncharges exactly the rows it removes.
-- **Code today.** Reservation states are `pending`, `reserved`,
-  `committed`, `released`, with a unique index on `(owner_kind, owner_id)`
-  and none per digest (`db/schema.sql:1649-1665`). Double charging is
-  prevented by the claim primary key, the blob primary key, and
-  `charged_bytes` recomputed as a sum over blob rows
-  (`db/oci_upload.rs:1618-1621`, `db/oci.rs:892-895`). Release at collection
-  is in the finalize batch with the row removal
-  (`db/oci_gc/worker.rs:633-637`, `:793-796`, `:829-834`). Finalize deletes
-  every committed catalog reservation of the registry, not only those of
-  the removed digests (`:813-815`), and leaves committed upload-owned
-  reservations.
-- **Status.** confirmed.
-- **Consequence.** After a collection the reservations do not explain
-  the charge: blobs that were kept have no committed reservation, and the
-  ledger is correct only because the counter is recomputed from blob rows.
-- **Support.** `conservation`, `charged_once`, `release_once`,
-  `blob_charged_once`, `finalize_returns`, `quota_joined`,
-  `collectable_returned_exact`; vectors
-  `oci-quota/collection-uncharges-then-repush`,
-  `registry-oci/collection-returns-quota`,
-  `registry-oci/collect-returns-exactly-row-size`.
-- **Kind.** correctness.
-
-### OCI-19 Cancelling a plan leaves its action rows pending
-
-- **Requires.** The job row of a delete action exists, as a claimable job,
-  only for a run that holds the lock: it is created in the apply's
-  transaction or later while the run applies. Inserting the rows at apply,
-  or having cancel and expire retire them in the same transaction, both
-  satisfy the requirement.
-- **Code today.** The action rows, which are the job rows, are inserted at
-  plan time in `persist_oci_gc_plan` (`db/oci_gc/plan.rs:851`). The claim
-  query takes only actions whose run is `applying` and holds the lock
-  (`db/oci_gc/worker.rs:196-198`, `gc_action_authorization_sql` at
-  `:1251`), so a planned run's rows are not claimable. Cancelling a plan
-  updates only `oci_gc_runs` (`db/oci_gc/cancel.rs:82`); the file never
-  names `oci_gc_placement_actions`.
-- **Status.** confirmed for the insert and for cancel. The expiry path was
-  not opened.
-- **Consequence.** The action rows of an aborted run stay `pending` for
-  ever: no claim takes them and nothing removes them.
-- **Support.** `orphan_never_ends`, `Reached.job_run_holds_lock`,
-  `Reached.job_can_always_end`, `orphan_run`, `orphan_strict`; vectors
-  `registry-oci/job-enqueue-before-apply-strands-job`,
-  `registry-oci/job-enqueue-before-apply-refused`.
-- **Kind.** lifetime.
 
 Constants: the plan review window of 900 s (`db/oci_gc/mod.rs:69`), the
 placement action lease of 3600 s (`svc/oci_gc_controller.rs:33`), 8 attempts
@@ -334,6 +165,55 @@ row of `oci_registry_purge_fences`.
 
 ## Conforming
 
+- **Catalog-affecting OCI writers advance `mutation_epoch` under GC-lock and
+  purge-fence guards (formerly `OCI-2`, confirmed).** Chunk append
+  (`db/oci_upload.rs:472`), `begin_oci_upload` (`:145`),
+  `direct_completion.rs`, `external_staging.rs`, and
+  `oci_release_projection.rs:324-345` all advance
+  `oci_registry_state.mutation_epoch` with both GC-lock and collecting
+  purge-fence guards (`ordinary_classified`, `catalog_affecting_serialized`).
+- **Completion-lease heartbeat and CAS-fenced takeover of expired completing
+  uploads (formerly `OCI-5`, confirmed).**
+  `renew_oci_upload_completion_lease` (`db/oci_upload.rs:949-982`) and
+  `run_with_completion_lease_heartbeat` (`svc/oci/upload.rs:63-112`) keep
+  live uploads renewed, and `takeover_expired_completing_oci_upload`
+  (`db/oci_upload/recovery.rs:64`, wired into `svc/oci/upload.rs:1661`)
+  performs CAS-fenced takeover via `resource_version` so another replica can
+  settle an expired completing upload while fencing the prior holder
+  (`renewed_blocks_fail`, `stale_claim_refused`, `completing_can_complete`).
+- **Failed applying GC runs exit, unlock, and restore undispatched candidates
+  to `active` (formerly `OCI-7` and `OCI-9`, confirmed).**
+  `finalize_failed_oci_gc_generation` (`db/oci_gc/worker.rs:966`,
+  `:1051-1295`) and `gc_candidate_restorable_sql` (`:2111-2145`) partition
+  failed/cancelled applying candidates so undispatched candidates (zero
+  attempts, never requeued, with no dispatched child actions) are restored to
+  `'active'` in `oci_blobs` and `surface_objects` with intact quota
+  accounting, while dispatched candidates remain removed with leak accounting
+  (`applying_can_complete`, `finalize_accounts`,
+  `oci-gc/undispatched-candidate-restored`; dispatch state is tracked on
+  `oci_gc_placement_actions` while `'failed'` serves as the terminal dead
+  action state).
+- **Parent-manifest-before-child-blob GC dispatch ordering (formerly `OCI-10`,
+  confirmed).** `gc_action_parent_confirmed_sql`
+  (`db/oci_gc/worker.rs:2088-2106`) is enforced in
+  `claim_oci_gc_placement_action` (`:280`, `:292-322`),
+  `record_oci_gc_placement_action_success` (`:429`), and
+  `active_oci_gc_placement_action_claim` (`:1858`), blocking child
+  blob/config/manifest actions until every parent manifest action in the same
+  run and placement is `confirmed_absent` (`Orderly.confirms`, `Inv.dispatch`).
+- **Scoped committed quota reservation release on GC finalize (formerly
+  `OCI-16`, confirmed).** `finalize_oci_gc_generation`
+  (`db/oci_gc/worker.rs:862`) and `finalize_failed_oci_gc_generation`
+  (`:1397`) release committed catalog reservations strictly for finalized
+  deleted candidates of the current generation, preserving live and restored
+  blobs' reservations (`finalize_returns`, `quota_joined`,
+  `collectable_returned_exact`).
+- **Pending placement actions removed atomically on plan cancel, expiry, or
+  abandonment (formerly `OCI-19`, confirmed).** `cancel_oci_gc_plan`
+  (`db/oci_gc/cancel.rs:65`, `:88-107`), `abort_expired_oci_gc_plans`
+  (`db/oci_gc/worker.rs:1718`), and purge-fence / registry-delete abandonment
+  delete pending `oci_gc_placement_actions` in the same checked batch as the
+  unapplied plan transition (`Reached.job_can_always_end`).
 - **Registry-wide root checks on `unreferenced_since` stamping (formerly
   `OCI-4`, confirmed).** `delete_oci_repository_manifest`
   (`db/oci_publication.rs:1610`) and all companion stampers share a unified

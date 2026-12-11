@@ -21,7 +21,7 @@ performs the provider requests and keeps one row per session in
 `native_direct_uploads`. Entries say which runtime a claim is about where it
 matters.
 
-### UP-2 Promoting is not a formal state with rollback
+### UP-2 Promoting uses a baseline latch with rollback, without a formal promoting state column
 
 - **Requires.** Issuing the promotion permission moves the row to `promoting`
   in the same transaction; from `promoting` only commit and rollback are
@@ -32,24 +32,26 @@ matters.
 - **Code today.** A schema-preserving promotion latch is enforced via
   `direct_upload_baselines`: `retain_direct_abort` (`db/abort.rs:80-89`) and
   the reaper (`db/reaper.rs:78-83`, `:163-167`, `:226-230`) refuse sessions
-  with retained baselines, `commit_direct_upload` (`db/commit.rs:238-251`)
-  requires retained baselines and no `direct_upload_abort_intents`, and
-  standalone native persists `baseline_checked` atomically inside
-  `permit_promotion` (`hub-native/native/completion.rs:449`) after cache
-  activation. The remaining gap is that `direct_upload_sessions` still has no
-  explicit `promoting` state or permission deadline column
-  (`crates/hub/aos-hub-db/src/db/004-direct-upload-sessions.sql:51`), and
-  there is no rollback transition from a latched promotion that never began
-  back to an abortable state using a guard `notPerformed` receipt.
+  with retained baselines; `commit_direct_upload` (`db/commit.rs:238-251`)
+  requires retained baselines and no `direct_upload_abort_intents`;
+  `rollback_unpromoted_direct_upload_session` (`db/baseline.rs:289`) now
+  clears latched baselines and restores abortability for unstarted
+  promotions; and standalone native persists `baseline_checked` atomically
+  inside `permit_promotion` (`hub-native/native/completion.rs:449`) after
+  cache activation. The remaining gap is that `direct_upload_sessions` still
+  uses the baseline-latch schema rather than an explicit `'promoting'` state
+  and permission-deadline column
+  (`crates/hub/aos-hub-db/src/db/004-direct-upload-sessions.sql:51`).
 - **Status.** confirmed.
 - **Consequence.** Concurrent abort and reap are fenced once promotion
-  baselines are retained, preventing stranded promoted bytes, but a latched
-  session whose promotion never ran still lacks a rollback path.
+  baselines are retained, and unstarted latched promotions can now roll back
+  to abortable state; migrating the latch into an explicit `'promoting'`
+  column remains a schema design change.
 - **Support.** counterexamples `Today.abort_after_permit_strands_bytes`,
   `Current.reap_after_permit`; `permit_fences_abort`, `promoting_exits`,
   `abort_side_never_promoted`; vectors `upload-session/promoting-latch`,
   `upload-complete/promoting-fences-abort-then-rollback`.
-- **Kind.** correctness.
+- **Kind.** design change.
 
 ### UP-5 Reaper cleanup is wired, but reaper claims still lack durable job leases and real receipt digests
 
@@ -84,25 +86,6 @@ matters.
   `upload-session/current-reap-after-permit`,
   `upload-session/current-reap-releases-unknown`.
 - **Kind.** correctness and lifetime.
-
-### UP-6 An unknown abort outcome is reported and preserved, but still has no automated settlement loop
-
-- **Requires.** A row in `abort_unknown` leaves that phase only by the
-  settlement step, which needs evidence of what the abort's effects did.
-- **Code today.** The Worker broker now reports `DirectAbortOutcome::Unknown`
-  to SQL on indeterminate abort provider failures (`worker/broker.rs:434`),
-  and the reaper refuses to list, claim, or finalize `abort_unknown` rows
-  (`db/reaper.rs:78`, `:140-142`, `:162`, `:225`). The remaining gap is that
-  no automated evidence-driven settlement loop exists to confirm the abort's
-  effects and transition `abort_unknown` rows to terminal `aborted`.
-- **Status.** confirmed.
-- **Consequence.** Indeterminate aborts are now faithfully recorded as
-  `abort_unknown` and protected from premature reaping, but rows remain in
-  `abort_unknown` until manual or future automated settlement.
-- **Support.** `unknown_needs_settlement`, `aborting_can_abort`; vectors
-  `upload-session/abort-unknown-needs-settlement`,
-  `upload-complete/unknown-abort-waits-for-settlement`.
-- **Kind.** lifetime.
 
 ### UP-8 Staging cleanup runs before MarkSettled, but unremovable staging leaks are not recorded
 
@@ -222,25 +205,6 @@ matters.
   `unpermitted_promotion_refused`.
 - **Kind.** correctness.
 
-### UP-15 The reaper's cursor does not survive a restart
-
-- **Requires.** The reaper persists its cursor: the horizon of the current
-  pass and the last position inspected in it. Losing either restarts a pass
-  and delays sessions; it cannot cause a wrong claim, because every claim is
-  a compare-and-swap on the row.
-- **Code today.** The cursor is a process-local struct
-  (`service/direct_upload_reaper.rs:113-123`) and the sweep wraps only on an
-  empty page (`service/direct_upload_reaper.rs:267-390`).
-- **Status.** confirmed.
-- **Consequence.** A reaper that restarts more often than it finishes a pass
-  begins again from the first candidate each time. Rows it may not finish in
-  one visit stay at the front, and a session at or beyond the sweep budget is
-  never inspected.
-- **Support.** counterexample `fromStart_misses`; `visited_within`; vectors
-  `upload-reaper/restart-without-cursor-starves`,
-  `upload-reaper/round-robin-reaches-everyone`.
-- **Kind.** lifetime.
-
 ### UP-17 Nothing reconciles a session with its guard after a database restore
 
 - **Requires.** After a restore of the database the guard's book is the
@@ -346,30 +310,6 @@ matters.
   `upload-staging/leak-recorded-then-swept`.
 - **Kind.** correctness and lifetime.
 
-### UP-20 The native reaper scans in key order with no pass horizon
-
-- **Requires.** The reaper scans in expiry order, `(expires_at, id)`, in
-  passes. A pass is the list of sessions due when it began; a session that
-  becomes due later joins the next pass. Then a due session at place `i` of
-  the expiry order is inspected within `ceil(pass / budget) + i / budget + 1`
-  sweeps whatever arrives or leaves.
-- **Code today.** `direct_upload_sessions` is scanned in expiry order with a
-  keyset cursor (`db/reaper.rs:76-80`); that part conforms.
-  `native_direct_uploads` is scanned in primary-key order with expiry filtered
-  afterwards
-  (`crates/hub/aos-hub-db/src/db/native_direct_upload.rs:341-345`). The cursor
-  is in memory for both (`service/direct_upload_reaper.rs:113-120`, `:167`)
-  and neither has a per-pass horizon.
-- **Status.** confirmed.
-- **Consequence.** With rows becoming due ahead of the cursor in key order at
-  the sweep rate, a session behind the cursor is never inspected, so its slot,
-  quota, and staging upload are never released.
-- **Support.** counterexample `roundRobin_starves`;
-  `every_due_session_inspected`, `due_within`, `arrival_sorts_last`; vectors
-  `upload-cursor/round-robin-starves`, `upload-cursor/arrivals-do-not-delay`,
-  `upload-cursor/arrival-waits-for-next-pass`.
-- **Kind.** lifetime.
-
 ### UP-21 The guard keeps no closure record
 
 - **Requires.** The guard closes a session's book before it marks the
@@ -389,25 +329,30 @@ matters.
   `upload-whole/early-finish-forgets`, `upload-whole/early-finish-refused`.
 - **Kind.** correctness.
 
-### UP-27 Standalone native unknown settlement lacks attempt stamps and a background loop
+### UP-27 Standalone native background unknown settlement is wired, without attempt stamps or a per-key guard
 
 - **Requires.** A request to the final key whose answer was lost is settled
   by observing the provider after the dispatch wait, never by assuming either
   outcome. From every reachable state the settlement is possible.
 - **Code today.** `settle_unknown_with_lag`
-  (`hub-native/native/completion.rs:508-774`) now records
+  (`hub-native/native/completion.rs:508-774`) records
   `pending_dispatched_at`, waits out a bounded `dispatch_lag_secs`, and
   settles unknown `CreateStage`, `CreateFinal`, `CopyFinal`, and undispatched
-  (`notPerformed`) effects when driven by `StatusBatch`. The remaining gaps
-  are that writes still carry no monotonic attempt stamp metadata
-  ([EFF-3](effects.md#eff-3-a-guarded-write-carries-the-guards-attempt-number)),
-  there is no background recovery loop driving settlement if a client never
-  polls `StatusBatch`, and standalone native still writes final keys without
-  a per-key guard ledger ([UP-13](#up-13-the-standalone-native-runtime-writes-the-final-key-without-a-guard)).
+  (`notPerformed`) effects. `list_blocked_unknown_native_direct_uploads`
+  (`crates/hub/aos-hub-db/src/db/native_direct_upload.rs:432`) and background
+  `blocked_unknown` recovery are now wired into `DirectUploadReaper`
+  (`service/direct_upload_reaper.rs`) and `NativeDirectUploadReapHook`
+  (`hub-native/reap_hook.rs`), so abandoned `blocked_unknown` native sessions
+  settle automatically without client `StatusBatch` polling. The remaining
+  gaps are that standalone native writes still lack monotonic attempt-stamp
+  metadata
+  ([EFF-3](effects.md#eff-3-guarded-r2-writes-stamp-attempt-numbers-while-external-s3-and-native-writes-do-not))
+  and a per-key guard ledger
+  ([UP-13](#up-13-the-standalone-native-runtime-writes-the-final-key-without-a-guard)).
 - **Status.** confirmed.
-- **Consequence.** Client-polled unknown native writes can now settle after
-  the dispatch lag, but an abandoned session with an unknown write is not
-  automatically settled by a background loop and lacks attempt-stamp proof.
+- **Consequence.** Abandoned native `blocked_unknown` sessions now settle
+  automatically in the background, while identical-byte attempt-stamp proof
+  and per-key guard serialization remain open under `EFF-3` and `UP-13`.
 - **Support.** `runtime_unknown_settles`, `settle_pending`; vector
   `upload-whole/unknown-write-settled`.
 - **Kind.** lifetime.
@@ -442,7 +387,19 @@ pre-permit fences (formerly `UP-3`: `hub-native/authority.rs`,
 guard release before terminal SQL `AbortReport` routed through
 `historical_metadata` with post-expiry abort and closed-stage cleanup
 (formerly `UP-7`: `worker/broker.rs`, `guard/runtime.rs`,
-`worker/effects.rs:593`); and standalone native mid-promotion reap blocking
+`worker/effects.rs:593`); standalone native mid-promotion reap blocking
 with atomic `baseline_checked` persistence inside `permit_promotion` after
 cache activation (formerly `UP-26`: `hub-native/native/completion.rs:449`,
-`crates/hub/aos-hub-db/src/db/native_direct_upload.rs`).
+`crates/hub/aos-hub-db/src/db/native_direct_upload.rs`); bounded automated
+settlement of `abort_unknown` direct upload sessions (formerly `UP-6`:
+`settle_abort_unknown_direct_upload_session` at `db/abort.rs:234`,
+`list_abort_unknown_direct_upload_sessions` at `db/reaper.rs:121`, wired
+into `DirectUploadReaper` at `service/direct_upload_reaper.rs` and
+`NativeDirectUploadReapHook` at `hub-native/reap_hook.rs`); durable
+`DirectUploadReapCursor` persistence with pass horizons across restarts
+(formerly `UP-15`: `load_durable_reap_cursor` / `save_durable_reap_cursor`
+in `instance_config` at `service/direct_upload_reaper.rs:314-350`); and
+expiry-order `(expires_at ASC, session_id ASC)` horizon-bounded scanning of
+`native_direct_uploads` (formerly `UP-20`:
+`list_expired_native_direct_uploads` at
+`crates/hub/aos-hub-db/src/db/native_direct_upload.rs:388-415`).
