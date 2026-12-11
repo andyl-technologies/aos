@@ -1,0 +1,343 @@
+{
+  "op": "packDir",
+  "entries": [
+    {
+      "object": "obj-000",
+      "domain": "private:team-a",
+      "pack": "pack-0",
+      "offset": 0,
+      "length": 128
+    },
+    {
+      "object": "obj-001",
+      "domain": "public",
+      "pack": "pack-0",
+      "offset": 256,
+      "length": 160
+    },
+    {
+      "object": "obj-002",
+      "domain": "public",
+      "pack": "pack-0",
+      "offset": 512,
+      "length": 192
+    },
+    {
+      "object": "obj-003",
+      "domain": "private:team-a",
+      "pack": "pack-0",
+      "offset": 768,
+      "length": 224
+    },
+    {
+      "object": "obj-004",
+      "domain": "public",
+      "pack": "pack-0",
+      "offset": 1024,
+      "length": 128
+    },
+    {
+      "object": "obj-005",
+      "domain": "public",
+      "pack": "pack-0",
+      "offset": 1280,
+      "length": 160
+    },
+    {
+      "object": "obj-006",
+      "domain": "private:team-a",
+      "pack": "pack-0",
+      "offset": 1536,
+      "length": 192
+    },
+    {
+      "object": "obj-007",
+      "domain": "public",
+      "pack": "pack-0",
+      "offset": 1792,
+      "length": 224
+    },
+    {
+      "object": "obj-008",
+      "domain": "public",
+      "pack": "pack-0",
+      "offset": 2048,
+      "length": 128
+    },
+    {
+      "object": "obj-009",
+      "domain": "private:team-a",
+      "pack": "pack-0",
+      "offset": 2304,
+      "length": 160
+    },
+    {
+      "object": "obj-010",
+      "domain": "public",
+      "pack": "pack-1",
+      "offset": 0,
+      "length": 192
+    },
+    {
+      "object": "obj-011",
+      "domain": "public",
+      "pack": "pack-1",
+      "offset": 256,
+      "length": 224
+    },
+    {
+      "object": "obj-012",
+      "domain": "private:team-a",
+      "pack": "pack-1",
+      "offset": 512,
+      "length": 128
+    },
+    {
+      "object": "obj-013",
+      "domain": "public",
+      "pack": "pack-1",
+      "offset": 768,
+      "length": 160
+    },
+    {
+      "object": "obj-014",
+      "domain": "public",
+      "pack": "pack-1",
+      "offset": 1024,
+      "length": 192
+    },
+    {
+      "object": "obj-015",
+      "domain": "private:team-a",
+      "pack": "pack-1",
+      "offset": 1280,
+      "length": 224
+    },
+    {
+      "object": "obj-016",
+      "domain": "public",
+      "pack": "pack-1",
+      "offset": 1536,
+      "length": 128
+    },
+    {
+      "object": "obj-017",
+      "domain": "public",
+      "pack": "pack-1",
+      "offset": 1792,
+      "length": 160
+    },
+    {
+      "object": "obj-018",
+      "domain": "private:team-a",
+      "pack": "pack-1",
+      "offset": 2048,
+      "length": 192
+    },
+    {
+      "object": "obj-019",
+      "domain": "public",
+      "pack": "pack-1",
+      "offset": 2304,
+      "length": 224
+    },
+    {
+      "object": "obj-020",
+      "domain": "public",
+      "pack": "pack-2",
+      "offset": 0,
+      "length": 128
+    },
+    {
+      "object": "obj-021",
+      "domain": "private:team-a",
+      "pack": "pack-2",
+      "offset": 256,
+      "length": 160
+    },
+    {
+      "object": "obj-022",
+      "domain": "public",
+      "pack": "pack-2",
+      "offset": 512,
+      "length": 192
+    },
+    {
+      "object": "obj-023",
+      "domain": "public",
+      "pack": "pack-2",
+      "offset": 768,
+      "length": 224
+    },
+    {
+      "object": "obj-024",
+      "domain": "private:team-a",
+      "pack": "pack-2",
+      "offset": 1024,
+      "length": 128
+    },
+    {
+      "object": "obj-025",
+      "domain": "public",
+      "pack": "pack-2",
+      "offset": 1280,
+      "length": 160
+    },
+    {
+      "object": "obj-026",
+      "domain": "public",
+      "pack": "pack-2",
+      "offset": 1536,
+      "length": 192
+    },
+    {
+      "object": "obj-027",
+      "domain": "private:team-a",
+      "pack": "pack-2",
+      "offset": 1792,
+      "length": 224
+    },
+    {
+      "object": "obj-028",
+      "domain": "public",
+      "pack": "pack-2",
+      "offset": 2048,
+      "length": 128
+    },
+    {
+      "object": "obj-029",
+      "domain": "public",
+      "pack": "pack-2",
+      "offset": 2304,
+      "length": 160
+    },
+    {
+      "object": "obj-030",
+      "domain": "private:team-a",
+      "pack": "pack-3",
+      "offset": 0,
+      "length": 192
+    },
+    {
+      "object": "obj-031",
+      "domain": "public",
+      "pack": "pack-3",
+      "offset": 256,
+      "length": 224
+    },
+    {
+      "object": "obj-032",
+      "domain": "public",
+      "pack": "pack-3",
+      "offset": 512,
+      "length": 128
+    },
+    {
+      "object": "obj-033",
+      "domain": "private:team-a",
+      "pack": "pack-3",
+      "offset": 768,
+      "length": 160
+    },
+    {
+      "object": "obj-034",
+      "domain": "public",
+      "pack": "pack-3",
+      "offset": 1024,
+      "length": 192
+    },
+    {
+      "object": "obj-035",
+      "domain": "public",
+      "pack": "pack-3",
+      "offset": 1280,
+      "length": 224
+    },
+    {
+      "object": "obj-036",
+      "domain": "private:team-a",
+      "pack": "pack-3",
+      "offset": 1536,
+      "length": 128
+    },
+    {
+      "object": "obj-037",
+      "domain": "public",
+      "pack": "pack-3",
+      "offset": 1792,
+      "length": 160
+    },
+    {
+      "object": "obj-038",
+      "domain": "public",
+      "pack": "pack-3",
+      "offset": 2048,
+      "length": 192
+    },
+    {
+      "object": "obj-039",
+      "domain": "private:team-a",
+      "pack": "pack-3",
+      "offset": 2304,
+      "length": 224
+    },
+    {
+      "object": "obj-040",
+      "domain": "public",
+      "pack": "pack-4",
+      "offset": 0,
+      "length": 128
+    },
+    {
+      "object": "obj-041",
+      "domain": "public",
+      "pack": "pack-4",
+      "offset": 256,
+      "length": 160
+    },
+    {
+      "object": "obj-042",
+      "domain": "private:team-a",
+      "pack": "pack-4",
+      "offset": 512,
+      "length": 192
+    },
+    {
+      "object": "obj-043",
+      "domain": "public",
+      "pack": "pack-4",
+      "offset": 768,
+      "length": 224
+    },
+    {
+      "object": "obj-044",
+      "domain": "public",
+      "pack": "pack-4",
+      "offset": 1024,
+      "length": 128
+    },
+    {
+      "object": "obj-045",
+      "domain": "private:team-a",
+      "pack": "pack-4",
+      "offset": 1280,
+      "length": 160
+    },
+    {
+      "object": "obj-046",
+      "domain": "public",
+      "pack": "pack-4",
+      "offset": 1536,
+      "length": 192
+    },
+    {
+      "object": "obj-047",
+      "domain": "public",
+      "pack": "pack-4",
+      "offset": 1792,
+      "length": 224
+    }
+  ],
+  "queryHit": "obj-037",
+  "queryMiss": "obj-miss-inter-shard"
+}

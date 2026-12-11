@@ -1,0 +1,11 @@
+{"shardsRoundTrip": true,
+ "shardCount": 2,
+ "missAbsent": true,
+ "manifestMatches": true,
+ "indexRoundTrip": true,
+ "hitMatchesDirect": true,
+ "hitFound": true,
+ "forgedShardChangesRoot": true,
+ "forgedManifestRejected": true,
+ "entryCount": 48,
+ "canonical": true}

@@ -1,23 +1,7 @@
-{
-  "args": [
-    "blake3:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
-  ],
-  "flags": [
-    {
-      "name": "key",
-      "value": "/etc/terrane/snapshot.key"
-    },
-    {
-      "name": "reason",
-      "value": "unsigned-leak"
-    },
-    {
-      "name": "store",
-      "value": "https://store.example/"
-    }
-  ],
-  "words": [
-    "recall",
-    "payload"
-  ]
-}
+{"words": ["recall", "payload"],
+ "flags":
+ [{"value": "/etc/terrane/admin.token", "name": "token"},
+  {"value": "unsigned-leak", "name": "reason"},
+  {"value": "https://store.example/", "name": "store"}],
+ "args":
+ ["blake3:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"]}

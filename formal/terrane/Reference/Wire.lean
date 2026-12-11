@@ -257,6 +257,9 @@ def run (j : Json) : Except String Json := do
     let oversized := selectorHeader (List.replicate (maxSelectorBytes + 1) 0x00)
     let oversizedRejected := (parseSelectorHeader oversized).isNone
     let paddedRejected := (parseSelectorHeader (encoded ++ [0x3D])).isNone
+    let emptyRejected := (parseSelectorHeader []).isNone
+    let overCharLimitRejected :=
+      (parseSelectorHeader (List.replicate (maxSelectorHeaderChars + 1) 0x41)).isNone
     let proof : Proof := ⟨1000, List.replicate 16 0x01, []⟩
     let envWithSel := Envelope.of (bytes "GET") (bytes "/v1/public/catalog/nix/abc") [] proof rawCbor
     let envNoSel := Envelope.of (bytes "GET") (bytes "/v1/public/catalog/nix/abc") [] proof []
@@ -268,8 +271,25 @@ def run (j : Json) : Except String Json := do
       ("selectorRoundTrip", Json.bool (parsedBack == some sel)),
       ("oversizedRejected", Json.bool oversizedRejected),
       ("paddedRejected", Json.bool paddedRejected),
+      ("emptyRejected", Json.bool emptyRejected),
+      ("overCharLimitRejected", Json.bool overCharLimitRejected),
       ("selectorHashBindsEnvelope", Json.bool (envWithSel.selectorHash != envNoSel.selectorHash)),
       ("selectorHashIsBlake3OfCbor", Json.bool (envWithSel.selectorHash == Blake3.hash256 rawCbor))
+    ]
+  if let .ok bundleObj := j.getObjVal? "tokenBundle" then
+    let tok ← parseToken hexDialect (← bundleObj.getObjVal? "token")
+    let sk ← unhex (← bundleObj.getObjValAs? String "holderSecretKey")
+    let bundle : TokenBundle := ⟨tok, sk⟩
+    let encoded := encodeTokenBundle bundle
+    let decoded := decodeTokenBundle encoded
+    let badBundle : TokenBundle := ⟨tok, List.replicate 16 0x55⟩
+    let badEncoded := tokenBundleLayout.encode badBundle
+    let badRejected := (decodeTokenBundle badEncoded).isNone
+    return Json.mkObj [
+      ("wellFormed", Json.bool bundle.wellFormed),
+      ("cborBytesLen", toJson encoded.length),
+      ("roundTrip", Json.bool (decoded == some bundle)),
+      ("badSecretKeyRejected", Json.bool badRejected)
     ]
   freshnessRun (← j.getObjVal? "freshness")
 

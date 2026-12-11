@@ -1,5 +1,6 @@
 import Terrane.Host.Seal
 import Terrane.Host.Cache
+import Terrane.Format.Layout
 
 /-!
 # Startup recovery
@@ -850,5 +851,77 @@ theorem pinned_resident_or_missing {measure : Bytes → κ} {s : State κ} {k : 
     exact .inl ⟨e, mem, found.1, found.2⟩
 
 end Cache
+
+/-! ## On-Disk Crash-Recovery State Table CBOR Layouts (`state/leases`, `state/expected-verity`) -/
+
+private def leaseRowToValue (row : Nat × Nat × List Digest) : Cbor.Value :=
+  .array [.uint row.1, .uint row.2.1, .array (row.2.2.map Format.digestValue)]
+
+private def leaseRowFromValue : Cbor.Value → Option (Nat × Nat × List Digest)
+  | .array [.uint leaseId, .uint expiry, .array ids] =>
+    (Format.traverse Format.readDigest ids).map fun digests => (leaseId, expiry, digests)
+  | _ => none
+
+private theorem leaseRowFromValue_exact (v : Cbor.Value) (row : Nat × Nat × List Digest)
+    (h : leaseRowFromValue v = some row) : leaseRowToValue row = v := by
+  unfold leaseRowFromValue at h
+  split at h
+  · simp only [Option.map_eq_some_iff] at h
+    obtain ⟨digests, hTrav, rfl⟩ := h
+    simp [leaseRowToValue, Format.traverse_inv (fun _ _ hr => Format.digestValue_of_readDigest hr) hTrav]
+  · cases h
+
+/-- Canonical CBOR `Format.Layout` for on-disk `state/leases`:
+`[ [leaseId, expiry, [pinnedId32B, ...]], ... ]`. -/
+def leaseTableLayout : Format.Layout (List (Nat × Nat × List Digest)) where
+  toValue rows := .array (rows.map leaseRowToValue)
+  fromValue
+    | .array vs => Format.traverse leaseRowFromValue vs
+    | _ => none
+
+/-- `leaseTableLayout` is exact: every accepted CBOR value re-encodes identically. -/
+theorem leaseTableLayout_exact : leaseTableLayout.Exact := by
+  intro v rows h
+  unfold leaseTableLayout at h ⊢
+  dsimp only at h ⊢
+  split at h
+  · simp [Format.traverse_inv leaseRowFromValue_exact h]
+  · cases h
+
+private def verityRowToValue (row : Digest × Digest) : Cbor.Value :=
+  .array [Format.digestValue row.1, Format.digestValue row.2]
+
+private def verityRowFromValue : Cbor.Value → Option (Digest × Digest)
+  | .array [fileV, verityV] =>
+    (Format.readDigest fileV).bind fun fid =>
+      (Format.readDigest verityV).map fun vd => (fid, vd)
+  | _ => none
+
+private theorem verityRowFromValue_exact (v : Cbor.Value) (row : Digest × Digest)
+    (h : verityRowFromValue v = some row) : verityRowToValue row = v := by
+  unfold verityRowFromValue at h
+  split at h
+  · simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
+    obtain ⟨fid, hF, vd, hV, rfl⟩ := h
+    simp [verityRowToValue, Format.digestValue_of_readDigest hF,
+      Format.digestValue_of_readDigest hV]
+  · cases h
+
+/-- Canonical CBOR `Format.Layout` for on-disk `state/expected-verity`:
+`[ [sealedFileBlake3Id32B, sha256FsVerityDigest32B], ... ]`. -/
+def verityTableLayout : Format.Layout (List (Digest × Digest)) where
+  toValue rows := .array (rows.map verityRowToValue)
+  fromValue
+    | .array vs => Format.traverse verityRowFromValue vs
+    | _ => none
+
+/-- `verityTableLayout` is exact: every accepted CBOR value re-encodes identically. -/
+theorem verityTableLayout_exact : verityTableLayout.Exact := by
+  intro v rows h
+  unfold verityTableLayout at h ⊢
+  dsimp only at h ⊢
+  split at h
+  · simp [Format.traverse_inv verityRowFromValue_exact h]
+  · cases h
 
 end Terrane.Host.Recover

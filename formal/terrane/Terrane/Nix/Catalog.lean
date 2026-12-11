@@ -640,7 +640,7 @@ theorem nixBindingMetadataDigest_eq_or_collides
 structure NixBinding where
   /-- Validated Nix store path (`<32-char-hash>-<name>`). -/
   storePath : StorePath
-  /-- Content digest of the NAR archive (`objects/<narHash>/`). -/
+  /-- Content digest of the NAR archive (`TRNPACK` `ContentRef`). -/
   narHash : Digest
   /-- Uncompressed NAR size in bytes. -/
   narSize : Nat

@@ -503,11 +503,315 @@ theorem freshness?_strict_pos {raw : Text} {n : Nat}
       · cases h
     · cases h
 
-/-- Reads a provenance selector specification for `--selector`: non-empty,
-NUL-free valid UTF-8. -/
-def selector? (raw : Text) : Option Bytes :=
-  let bs := bytes raw
-  if !raw.isEmpty && !raw.contains '\x00' && validUtf8 bs then some bs else none
+/-- Splits a byte list at the first occurrence of byte `sep`. -/
+private def splitBytesFirst (sep : UInt8) : Bytes → Option (Bytes × Bytes)
+  | [] => none
+  | b :: bs =>
+    if b = sep then some ([], bs)
+    else (splitBytesFirst sep bs).map fun (before, after) => (b :: before, after)
+
+/-- Splits a byte list at every occurrence of byte `sep`. -/
+private def splitBytesOn (sep : UInt8) : Bytes → List Bytes
+  | [] => [[]]
+  | b :: bs =>
+    if b = sep then [] :: splitBytesOn sep bs
+    else
+      match splitBytesOn sep bs with
+      | first :: rest => (b :: first) :: rest
+      | [] => [[b]]
+
+/-- Returns the bytes after a fixed byte prefix `lead`, if present. -/
+private def afterBytes (lead raw : Bytes) : Option Bytes :=
+  if lead.isPrefixOf raw then some (raw.drop lead.length) else none
+
+/-- Parses a decimal natural number (1..18 ASCII digits) from raw bytes. -/
+private def bytesNumber? (raw : Bytes) : Option Nat :=
+  if raw.isEmpty || 18 < raw.length then none
+  else raw.foldlM (fun acc b =>
+    if 0x30 ≤ b.toNat && b.toNat ≤ 0x39 then some (acc * 10 + (b.toNat - 48)) else none) 0
+
+/-- Parses `<scope>.<key>=<value>` where `scope ∈ {"origin", "endorsed", "local"}`,
+`validUtf8Name key`, and `value` is non-empty NUL-free valid UTF-8. -/
+private def parseScopedLabelBytes (raw : Bytes) : Option Provenance.ScopedLabel :=
+  match splitBytesFirst 0x2E raw with
+  | none => none
+  | some (scopeBs, rest) =>
+    let scope? : Option Provenance.TrustScope :=
+      if scopeBs == Ident.ascii "origin" then some .origin
+      else if scopeBs == Ident.ascii "endorsed" then some .endorsed
+      else if scopeBs == Ident.ascii "local" then some .localPolicy
+      else none
+    match scope?, splitBytesFirst 0x3D rest with
+    | some sc, some (kb, vb) =>
+      if validUtf8Name kb && !vb.isEmpty && validUtf8 vb && !vb.contains 0x00 then
+        some ⟨sc, kb, vb⟩
+      else none
+    | _, _ => none
+
+private theorem parseScopedLabelBytes_valid {raw : Bytes} {l : Provenance.ScopedLabel}
+    (h : parseScopedLabelBytes raw = some l) :
+    validUtf8Name l.key = true ∧ !l.value.isEmpty = true ∧
+      validUtf8 l.value = true ∧ (0x00 : UInt8) ∉ l.value := by
+  unfold parseScopedLabelBytes at h
+  cases hs : splitBytesFirst 0x2E raw with
+  | none => simp [hs] at h
+  | some pair =>
+    simp only [hs] at h
+    split at h
+    · rename_i sc kb vb _ _
+      split at h
+      · rename_i hOk
+        simp only [Option.some.injEq] at h
+        subst h
+        simp only [Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem,
+          decide_eq_false_iff_not] at hOk
+        exact ⟨hOk.1.1.1, by simp [hOk.1.1.2], hOk.1.2, hOk.2⟩
+      · cases h
+    · cases h
+
+/-- Parses optional `:miss` / `:recall` flags before the `<reqs>` section of a
+`tier:<prio>[:miss][:recall]:<reqs>` clause. -/
+private def parseTierFlags (afterPrio : Bytes) : Bool × Bool × Bytes :=
+  match afterBytes (Ident.ascii "miss:") afterPrio with
+  | some r1 =>
+    match afterBytes (Ident.ascii "recall:") r1 with
+    | some r2 => (true, true, r2)
+    | none => (true, false, r1)
+  | none =>
+    match afterBytes (Ident.ascii "recall:") afterPrio with
+    | some r1 =>
+      match afterBytes (Ident.ascii "miss:") r1 with
+      | some r2 => (true, true, r2)
+      | none => (false, true, r1)
+    | none => (false, false, afterPrio)
+
+/-- Parses a single `tier:<prio>[:miss][:recall]:<reqs>` clause body (after `"tier:"`),
+where `<reqs>` is either `*` (unconstrained tier) or a comma-separated list of
+`<scope>.<key>=<value>` label requirements. -/
+private def parseTierClause (body : Bytes) : Option Provenance.Tier :=
+  match splitBytesFirst 0x3A body with
+  | none => none
+  | some (prioBs, afterPrio) =>
+    match bytesNumber? prioBs with
+    | none => none
+    | some prio =>
+      let flags := parseTierFlags afterPrio
+      let reqs := flags.2.2
+      let labels? : Option (List Provenance.ScopedLabel) :=
+        if reqs == Ident.ascii "*" then some []
+        else (splitBytesOn 0x2C reqs).mapM parseScopedLabelBytes
+      labels?.map fun reqsList =>
+        { name := Ident.ascii "tier-" ++ prioBs
+          requiredLabels := reqsList
+          priority := prio
+          allowFallbackOnMiss := flags.1
+          allowFallbackOnRecall := flags.2.1 }
+
+private theorem mapM_parseScopedLabelBytes_valid :
+    ∀ {xs : List Bytes} {ls : List Provenance.ScopedLabel},
+      xs.mapM parseScopedLabelBytes = some ls →
+      ∀ l ∈ ls, validUtf8Name l.key = true ∧ !l.value.isEmpty = true ∧
+        validUtf8 l.value = true ∧ (0x00 : UInt8) ∉ l.value
+  | [], ls, h => by
+    simp only [List.mapM_nil, pure, Option.some.injEq] at h
+    subst h; intro _ hl; cases hl
+  | x :: rest, ls, h => by
+    simp only [List.mapM_cons, bind, Option.bind_eq_some_iff, pure] at h
+    obtain ⟨hd, hHd, tl, hTl, hEq⟩ := h
+    cases hEq
+    intro l hl
+    rcases List.mem_cons.mp hl with rfl | hInTl
+    · exact parseScopedLabelBytes_valid hHd
+    · exact mapM_parseScopedLabelBytes_valid hTl l hInTl
+
+private theorem parseTierClause_valid {body : Bytes} {t : Provenance.Tier}
+    (h : parseTierClause body = some t) :
+    ∀ l ∈ t.requiredLabels,
+      validUtf8Name l.key = true ∧ !l.value.isEmpty = true ∧
+        validUtf8 l.value = true ∧ (0x00 : UInt8) ∉ l.value := by
+  unfold parseTierClause at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · simp only [Option.map_eq_some_iff] at h
+      obtain ⟨reqsList, hReqs, rfl⟩ := h
+      split at hReqs
+      · cases hReqs; intro _ hl; cases hl
+      · exact mapM_parseScopedLabelBytes_valid hReqs
+
+/-- Parses a freshness mode from raw bytes: `monotonic` or `strict:<seconds>`
+with `0 < seconds`. -/
+private def parseFreshnessBytes (raw : Bytes) : Option Provenance.FreshnessMode :=
+  if raw == Ident.ascii "monotonic" then some .monotonic
+  else
+    match afterBytes (Ident.ascii "strict:") raw with
+    | some secs =>
+      match bytesNumber? secs with
+      | some n => if 0 < n then some (.strict n) else none
+      | none => none
+    | none => none
+
+private theorem parseFreshnessBytes_strict_pos {raw : Bytes} {n : Nat}
+    (h : parseFreshnessBytes raw = some (.strict n)) : 0 < n := by
+  unfold parseFreshnessBytes at h
+  split at h
+  · cases h
+  · split at h
+    · split at h
+      · split at h
+        · simp only [Option.some.injEq, Provenance.FreshnessMode.strict.injEq] at h
+          subst h; assumption
+        · cases h
+      · cases h
+    · cases h
+
+/-- Parses a structured `--selector SPEC` string into a canonical
+`Provenance.Selector`.
+
+Grammar (semicolon-separated clauses, no empty clauses):
+* `tier:<prio>[:miss][:recall]:<reqs>` where `<prio>` is a decimal `Nat`,
+  optional `:miss` enables `allowFallbackOnMiss`, optional `:recall` enables
+  `allowFallbackOnRecall`, and `<reqs>` is either `*` (unconstrained tier) or
+  comma-separated `<scope>.<key>=<value>` (`scope ∈ {origin, endorsed, local}`).
+* `local:<key>=<value>` adds a required local-policy label.
+* `fresh:<monotonic|strict:N>` sets `freshness` (at most once; `0 < N`).
+
+Requires at least one `tier:` clause. -/
+def parseSelectorSpec (bs : Bytes) : Option Provenance.Selector :=
+  if bs.isEmpty || bs.contains 0x00 || !validUtf8 bs then none
+  else
+    let clauses := splitBytesOn 0x3B bs
+    let rec step (cs : List Bytes)
+        (tiers : List Provenance.Tier)
+        (locals : List Provenance.ScopedLabel)
+        (fresh : Option Provenance.FreshnessMode) : Option Provenance.Selector :=
+      match cs with
+      | [] =>
+        if tiers.isEmpty then none
+        else some ⟨tiers, locals, fresh.getD .monotonic, 0⟩
+      | c :: rest =>
+        if c.isEmpty then none
+        else if let some body := afterBytes (Ident.ascii "tier:") c then
+          match parseTierClause body with
+          | some t => step rest (tiers ++ [t]) locals fresh
+          | none => none
+        else if let some body := afterBytes (Ident.ascii "local:") c then
+          match splitBytesFirst 0x3D body with
+          | some (kb, vb) =>
+            if validUtf8Name kb && !vb.isEmpty && validUtf8 vb && !vb.contains 0x00 then
+              step rest tiers (locals ++ [⟨.localPolicy, kb, vb⟩]) fresh
+            else none
+          | none => none
+        else if let some body := afterBytes (Ident.ascii "fresh:") c then
+          match fresh, parseFreshnessBytes body with
+          | none, some fm => step rest tiers locals (some fm)
+          | _, _ => none
+        else none
+    step clauses [] [] none
+
+private theorem parseSelectorSpec_step_valid :
+    ∀ (cs : List Bytes) (tiers : List Provenance.Tier)
+      (locals : List Provenance.ScopedLabel) (fresh : Option Provenance.FreshnessMode)
+      {sel : Provenance.Selector},
+      (∀ t ∈ tiers, ∀ l ∈ t.requiredLabels,
+        validUtf8Name l.key = true ∧ !l.value.isEmpty = true ∧
+          validUtf8 l.value = true ∧ (0x00 : UInt8) ∉ l.value) →
+      (∀ l ∈ locals, l.scope = .localPolicy ∧ validUtf8Name l.key = true ∧
+        !l.value.isEmpty = true ∧ validUtf8 l.value = true ∧ (0x00 : UInt8) ∉ l.value) →
+      (∀ n, fresh = some (.strict n) → 0 < n) →
+      parseSelectorSpec.step cs tiers locals fresh = some sel →
+      sel.tiers ≠ [] ∧
+        (∀ t ∈ sel.tiers, ∀ l ∈ t.requiredLabels,
+          validUtf8Name l.key = true ∧ !l.value.isEmpty = true ∧
+            validUtf8 l.value = true ∧ (0x00 : UInt8) ∉ l.value) ∧
+        (∀ l ∈ sel.requiredLocal, l.scope = .localPolicy ∧ validUtf8Name l.key = true ∧
+          !l.value.isEmpty = true ∧ validUtf8 l.value = true ∧ (0x00 : UInt8) ∉ l.value) ∧
+        (∀ n, sel.freshness = .strict n → 0 < n)
+  | [], tiers, locals, fresh, sel, hT, hL, hF, hStep => by
+    unfold parseSelectorSpec.step at hStep
+    split at hStep
+    · cases hStep
+    · rename_i hNe
+      simp only [Option.some.injEq] at hStep
+      subst hStep
+      refine ⟨?_, hT, hL, ?_⟩
+      · cases tiers with
+        | nil => simp at hNe
+        | cons _ _ => exact List.cons_ne_nil _ _
+      · intro n hn
+        cases fresh with
+        | none => cases hn
+        | some fm =>
+          simp only [Option.getD_some] at hn
+          subst hn
+          exact hF n rfl
+  | c :: rest, tiers, locals, fresh, sel, hT, hL, hF, hStep => by
+    unfold parseSelectorSpec.step at hStep
+    split at hStep
+    · cases hStep
+    · split at hStep
+      · rename_i body _
+        split at hStep
+        · rename_i t ht
+          refine parseSelectorSpec_step_valid rest (tiers ++ [t]) locals fresh ?_ hL hF hStep
+          intro t' ht'
+          rcases List.mem_append.mp ht' with hIn | hNew
+          · exact hT t' hIn
+          · rw [List.mem_singleton] at hNew; subst hNew
+            exact parseTierClause_valid ht
+        · cases hStep
+      · split at hStep
+        · rename_i body _
+          split at hStep
+          · rename_i kb vb _
+            split at hStep
+            · rename_i hOk
+              simp only [Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem,
+                decide_eq_false_iff_not] at hOk
+              refine parseSelectorSpec_step_valid rest tiers (locals ++ [⟨.localPolicy, kb, vb⟩])
+                fresh hT ?_ hF hStep
+              intro l hl
+              rcases List.mem_append.mp hl with hIn | hNew
+              · exact hL l hIn
+              · rw [List.mem_singleton] at hNew; subst hNew
+                exact ⟨rfl, hOk.1.1.1, by simp [hOk.1.1.2], hOk.1.2, hOk.2⟩
+            · cases hStep
+          · cases hStep
+        · split at hStep
+          · rename_i body _
+            split at hStep
+            · rename_i fm hFm
+              refine parseSelectorSpec_step_valid rest tiers locals (some fm) hT hL ?_ hStep
+              intro n hn
+              simp only [Option.some.injEq] at hn
+              subst hn
+              exact parseFreshnessBytes_strict_pos hFm
+            · cases hStep
+          · cases hStep
+
+/-- Every selector parsed by `parseSelectorSpec` has a non-empty tier list,
+valid UTF-8 protocol-name label keys with non-empty NUL-free valid UTF-8 values,
+local-scoped `requiredLocal` entries, and strictly positive strict freshness
+windows (`0 < maxAge`). -/
+theorem parseSelectorSpec_valid {bs : Bytes} {sel : Provenance.Selector}
+    (h : parseSelectorSpec bs = some sel) :
+    sel.tiers ≠ [] ∧
+      (∀ t ∈ sel.tiers, ∀ l ∈ t.requiredLabels,
+        validUtf8Name l.key = true ∧ !l.value.isEmpty = true ∧
+          validUtf8 l.value = true ∧ (0x00 : UInt8) ∉ l.value) ∧
+      (∀ l ∈ sel.requiredLocal, l.scope = .localPolicy ∧ validUtf8Name l.key = true ∧
+        !l.value.isEmpty = true ∧ validUtf8 l.value = true ∧ (0x00 : UInt8) ∉ l.value) ∧
+      (∀ n, sel.freshness = .strict n → 0 < n) := by
+  unfold parseSelectorSpec at h
+  split at h
+  · cases h
+  · exact parseSelectorSpec_step_valid _ [] [] none
+      (fun _ hm => by cases hm) (fun _ hm => by cases hm) (fun _ hm => by cases hm) h
+
+/-- Reads a structured provenance selector specification for `--selector SPEC`. -/
+def selector? (raw : Text) : Option Provenance.Selector :=
+  parseSelectorSpec (bytes raw)
 
 /-- Reads a root claim for `token issue --claim KEY=VALUE`: `KEY` must be a
 valid UTF-8 protocol name (`validUtf8Name`) and `VALUE` must be valid NUL-free
@@ -763,15 +1067,15 @@ def commands : List Command :=
    ⟨[t!"promote"], [arg t!"rev" .rev], [one t!"into" .domain, one t!"target" .ref]⟩,
    ⟨[t!"endorse"], [⟨t!"target", .rev, .optional⟩],
       [one t!"ns" .text, one t!"catalog-key" .text, one t!"target" .digest,
-       one t!"closure" .digest, one t!"label" .claim, one t!"key" .path,
-       one t!"expires" .number]⟩,
+       one t!"closure" .digest, req t!"label" .claim, req t!"key" .path,
+       req t!"expires" .number]⟩,
    ⟨[t!"recall", t!"content"], [arg t!"digest" .digest],
-      [req t!"key" .path, one t!"reason" .text]⟩,
+      [one t!"reason" .text, switch t!"global"]⟩,
    ⟨[t!"recall", t!"payload"], [arg t!"digest" .digest],
-      [req t!"key" .path, one t!"reason" .text]⟩,
+      [one t!"reason" .text, switch t!"global"]⟩,
    ⟨[t!"recall", t!"token"], [arg t!"tokenId" .digest],
-      [req t!"key" .path, one t!"root-token" .path, one t!"expires" .number,
-       one t!"reason" .text]⟩,
+      [req t!"root-token" .path, one t!"expires" .number,
+       one t!"reason" .text, switch t!"global"]⟩,
    ⟨[t!"push"], [arg t!"remote" .storeUrl, ⟨t!"refs", .ref, .many⟩], []⟩,
    ⟨[t!"pull"], [arg t!"remote" .storeUrl, ⟨t!"refs", .ref, .many⟩], []⟩,
    ⟨[t!"mount"], [arg t!"view" .view, arg t!"dir" .path],

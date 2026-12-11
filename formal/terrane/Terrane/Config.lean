@@ -130,6 +130,9 @@ structure Cache where
   limit : Nat
   /-- Seconds an entry is kept after its last lease is released. -/
   grace : Nat
+  /-- Optional path to a token bundle file used by `terrane-cached` when
+  fetching from an authenticated upstream gateway tier. -/
+  tokenFile : Option Text := none
   deriving DecidableEq, Repr
 
 /-- Per-domain host cache configuration, matching `Host.System.QuotaSetup`. -/
@@ -147,6 +150,9 @@ structure DomainCache where
   grace : Nat
   /-- Maximum inodes (`dqb_ihardlimit`) this domain's project quota permits (`0 < maxInodes`). -/
   maxInodes : Nat := 1048576
+  /-- Optional path to a token bundle file used by `terrane-cached` when
+  fetching this domain from an authenticated upstream gateway tier. -/
+  tokenFile : Option Text := none
   deriving DecidableEq, Repr
 
 /-- Listening configuration for the `terraned` HTTP gateway. -/
@@ -159,6 +165,44 @@ structure GatewayListen where
   tlsKey : Option Text := none
   /-- Maximum accepted pack upload size in bytes (must be positive). -/
   maxPack : Nat := 134217728
+  /-- Optional default structured provenance selector (`Cli.parseSelectorSpec`)
+  used when catalog requests omit `Terrane-Selector`. -/
+  defaultSelector : Option Text := none
+  /-- Maximum entries returned per `catalogScan` page (`0 < maxScanLimit`). -/
+  maxScanLimit : Nat := 1000
+  /-- Optional absolute path to the token bundle `terraned` uses to emit
+  `ns = "access"` LRU touch records. -/
+  accessTouchTokenFile : Option Text := none
+  deriving DecidableEq, Repr
+
+/-- Optional `[compactor]` daemon configuration for `terrane-compact`. -/
+structure CompactorConfig where
+  /-- Human-readable holder name written into per-domain compaction leases. -/
+  holder : Text
+  /-- Absolute path to the Snapshot authority Ed25519 signing key file. -/
+  snapshotKeyFile : Text
+  /-- Absolute path to the Timestamp authority Ed25519 signing key file. -/
+  tsKeyFile : Text
+  /-- Poll interval in seconds (`0 < pollSeconds`). -/
+  pollSeconds : Nat := 60
+  /-- Timestamp TTL in seconds (`0 < timestampTtl`). -/
+  timestampTtl : Nat := 300
+  /-- Hotcache Bloom filter size in bits (`0 < bloomBits`). -/
+  bloomBits : Nat := 65536
+  /-- Distinct non-empty writer IDs trusted to emit `ns = "access"` LRU touches. -/
+  trustedTouchWriters : List Bytes := []
+  deriving DecidableEq, Repr
+
+/-- Optional `[gc]` daemon configuration for `terrane-gc`. -/
+structure GcConfig where
+  /-- Human-readable holder name written into `gc/lease`. -/
+  holder : Text
+  /-- Collector lease term in seconds (`0 < leaseMargin < leaseTerm`). -/
+  leaseTerm : Nat := 300
+  /-- Collector lease safety margin in seconds (`0 < leaseMargin < leaseTerm`). -/
+  leaseMargin : Nat := 30
+  /-- Collector sweep interval in seconds (`0 < sweepSeconds`). -/
+  sweepSeconds : Nat := 600
   deriving DecidableEq, Repr
 
 /-- The interface an exposure presents. -/
@@ -278,6 +322,10 @@ structure _root_.Terrane.Config where
   ipcDir : Option Text := none
   /-- Optional catalog authority, lease, quorum, and route configuration. -/
   catalog : Option CatalogConfig := none
+  /-- Optional `[compactor]` daemon configuration for `terrane-compact`. -/
+  compactor : Option CompactorConfig := none
+  /-- Optional `[gc]` daemon configuration for `terrane-gc`. -/
+  gc : Option GcConfig := none
 
 /-! ## Problems -/
 
@@ -406,6 +454,36 @@ inductive Problem where
   | zeroQuota (endpoint : Text)
   /-- `[catalog].routes` contains duplicate route prefixes. -/
   | duplicateRoutePrefix
+  /-- A cache or per-domain cache `tokenFile` is not a clean non-root absolute path. -/
+  | badCacheTokenFile (path : Text)
+  /-- `[gateway].defaultSelector` does not parse as a structured selector spec. -/
+  | badGatewaySelector
+  /-- `[gateway].maxScanLimit` is zero. -/
+  | zeroMaxScanLimit
+  /-- `[gateway].accessTouchTokenFile` is not a clean non-root absolute path. -/
+  | badAccessTouchTokenFile (path : Text)
+  /-- `[compactor].holder` is empty. -/
+  | emptyCompactorHolder
+  /-- `[compactor].snapshotKeyFile` is not a clean non-root absolute path. -/
+  | badSnapshotKeyFile (path : Text)
+  /-- `[compactor].tsKeyFile` is not a clean non-root absolute path. -/
+  | badTsKeyFile (path : Text)
+  /-- `[compactor].pollSeconds` is zero. -/
+  | zeroPollSeconds
+  /-- `[compactor].timestampTtl` is zero. -/
+  | zeroTimestampTtl
+  /-- `[compactor].bloomBits` is zero. -/
+  | zeroBloomBits
+  /-- `[compactor].trustedTouchWriters` contains an empty writer ID. -/
+  | emptyTrustedTouchWriter
+  /-- `[compactor].trustedTouchWriters` contains duplicate writer IDs. -/
+  | duplicateTrustedTouchWriter
+  /-- `[gc].holder` is empty. -/
+  | emptyGcHolder
+  /-- `[gc]` lease fails `0 < leaseMargin < leaseTerm`. -/
+  | badGcLease
+  /-- `[gc].sweepSeconds` is zero. -/
+  | zeroSweepSeconds
   deriving DecidableEq, Repr
 
 /-- The name of a problem and the text it is about, for the message. -/
@@ -469,6 +547,21 @@ def Problem.code : Problem → Text × List Text
   | .quotaNotCache endpoint => (t!"quotaNotCache", [endpoint])
   | .zeroQuota endpoint => (t!"zeroQuota", [endpoint])
   | .duplicateRoutePrefix => (t!"duplicateRoutePrefix", [])
+  | .badCacheTokenFile path => (t!"badCacheTokenFile", [path])
+  | .badGatewaySelector => (t!"badGatewaySelector", [])
+  | .zeroMaxScanLimit => (t!"zeroMaxScanLimit", [])
+  | .badAccessTouchTokenFile path => (t!"badAccessTouchTokenFile", [path])
+  | .emptyCompactorHolder => (t!"emptyCompactorHolder", [])
+  | .badSnapshotKeyFile path => (t!"badSnapshotKeyFile", [path])
+  | .badTsKeyFile path => (t!"badTsKeyFile", [path])
+  | .zeroPollSeconds => (t!"zeroPollSeconds", [])
+  | .zeroTimestampTtl => (t!"zeroTimestampTtl", [])
+  | .zeroBloomBits => (t!"zeroBloomBits", [])
+  | .emptyTrustedTouchWriter => (t!"emptyTrustedTouchWriter", [])
+  | .duplicateTrustedTouchWriter => (t!"duplicateTrustedTouchWriter", [])
+  | .emptyGcHolder => (t!"emptyGcHolder", [])
+  | .badGcLease => (t!"badGcLease", [])
+  | .zeroSweepSeconds => (t!"zeroSweepSeconds", [])
 
 /-- One problem for each item that fails a check, in order. -/
 def each {β : Type} (items : List β) (bad : β → Bool) (name : β → Problem) : List Problem :=
@@ -596,7 +689,10 @@ def cacheProblems : Option Cache → List Problem
   | none => []
   | some cache =>
     (if nonRootAbsolute cache.directory then [] else [.badCacheDirectory cache.directory]) ++
-    (if cache.limit = 0 then [.zeroCacheLimit] else [])
+    (if cache.limit = 0 then [.zeroCacheLimit] else []) ++
+    (match cache.tokenFile with
+      | some path => if nonRootAbsolute path then [] else [.badCacheTokenFile path]
+      | none => [])
 
 /-- What is wrong with per-domain host caches. -/
 def domainCachesProblems (caches : List DomainCache) : List Problem :=
@@ -609,7 +705,11 @@ def domainCachesProblems (caches : List DomainCache) : List Problem :=
   (if (caches.map (·.domain)).Nodup then [] else [.duplicateCacheDomain]) ++
   (repeated (caches.map (·.directory))).map .duplicateCacheDirectory ++
   each caches (fun c => caches.any (fun c' => dirNested c.directory c'.directory))
-    (fun c => .nestedCacheDirectory c.directory)
+    (fun c => .nestedCacheDirectory c.directory) ++
+  caches.filterMap (fun c =>
+    match c.tokenFile with
+    | some path => if nonRootAbsolute path then none else some (.badCacheTokenFile path)
+    | none => none)
 
 /-- Whether legacy single-domain `cache` conflicts with per-domain `caches`
 or attempts to back mounted exposures across multiple disclosure domains. -/
@@ -672,7 +772,35 @@ def gatewayProblems : Option GatewayListen → List Problem
     (match gw.tlsKey with
       | some path => if nonRootAbsolute path then [] else [.badTlsPath path]
       | none => []) ++
-    (if gw.maxPack = 0 then [.zeroMaxPack] else [])
+    (if gw.maxPack = 0 then [.zeroMaxPack] else []) ++
+    (match gw.defaultSelector with
+      | some s => if (selector? s).isSome then [] else [.badGatewaySelector]
+      | none => []) ++
+    (if gw.maxScanLimit = 0 then [.zeroMaxScanLimit] else []) ++
+    (match gw.accessTouchTokenFile with
+      | some path => if nonRootAbsolute path then [] else [.badAccessTouchTokenFile path]
+      | none => [])
+
+/-- What is wrong with the optional `[compactor]` daemon configuration. -/
+def compactorProblems : Option CompactorConfig → List Problem
+  | none => []
+  | some c =>
+    (if c.holder.isEmpty then [.emptyCompactorHolder] else []) ++
+    (if nonRootAbsolute c.snapshotKeyFile then [] else [.badSnapshotKeyFile c.snapshotKeyFile]) ++
+    (if nonRootAbsolute c.tsKeyFile then [] else [.badTsKeyFile c.tsKeyFile]) ++
+    (if c.pollSeconds = 0 then [.zeroPollSeconds] else []) ++
+    (if c.timestampTtl = 0 then [.zeroTimestampTtl] else []) ++
+    (if c.bloomBits = 0 then [.zeroBloomBits] else []) ++
+    (if c.trustedTouchWriters.any (·.isEmpty) then [.emptyTrustedTouchWriter] else []) ++
+    (if c.trustedTouchWriters.Nodup then [] else [.duplicateTrustedTouchWriter])
+
+/-- What is wrong with the optional `[gc]` daemon configuration. -/
+def gcProblems : Option GcConfig → List Problem
+  | none => []
+  | some g =>
+    (if g.holder.isEmpty then [.emptyGcHolder] else []) ++
+    (if 0 < g.leaseMargin ∧ g.leaseMargin < g.leaseTerm then [] else [.badGcLease]) ++
+    (if g.sweepSeconds = 0 then [.zeroSweepSeconds] else [])
 
 /-- What is wrong with the optional IPC socket directory. -/
 def ipcDirProblems : Option Text → List Problem
@@ -750,7 +878,9 @@ def problems (config : Config) : List Problem :=
     gatewayProblems config.gateway ++
     ipcDirProblems config.ipcDir ++
     catalogProblems config.catalog ++
-    exposureCatalogProblems config.catalog config.exposures
+    exposureCatalogProblems config.catalog config.exposures ++
+    compactorProblems config.compactor ++
+    gcProblems config.gc
 
 /-- A configuration a daemon will run with: one with no problem. -/
 def Valid (config : Config) : Prop := problems config = []
@@ -767,49 +897,61 @@ variable {config : Config}
 /-- A valid configuration has no tier problem. -/
 theorem Valid.tiers (valid : Valid config) : tierProblems config.tiers = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.1.1.1.1.1.1.1
+  exact valid.1.1.1.1.1.1.1.1.1.1.1.1.1.1
 
 /-- A valid configuration has no issuer problem. -/
 theorem Valid.issuers (valid : Valid config) : issuerProblems config.issuers = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.1.1.1.1.1.1.2
+  exact valid.1.1.1.1.1.1.1.1.1.1.1.1.1.2
 
 /-- A valid configuration has no exposure problem. -/
 theorem Valid.exposures (valid : Valid config) :
     exposureProblems config.cache config.caches config.exposures = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.1.1.1.1.2
+  exact valid.1.1.1.1.1.1.1.1.1.1.1.2
 
 /-- A valid configuration has no per-domain cache problem. -/
 theorem Valid.domainCaches (valid : Valid config) : domainCachesProblems config.caches = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.1.2
+  exact valid.1.1.1.1.1.1.1.2
 
 /-- A valid configuration has no legacy/mixed cache isolation problem. -/
 theorem Valid.legacyCache (valid : Valid config) :
     legacyCacheProblems config.cache config.caches config.exposures = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.1.2
+  exact valid.1.1.1.1.1.1.2
 
 /-- A valid configuration has no gateway listener problem. -/
 theorem Valid.gateway (valid : Valid config) : gatewayProblems config.gateway = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.1.2
+  exact valid.1.1.1.1.1.2
 
 /-- A valid configuration has no IPC directory problem. -/
 theorem Valid.ipcDir (valid : Valid config) : ipcDirProblems config.ipcDir = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.1.2
+  exact valid.1.1.1.1.2
 
 /-- A valid configuration has no `[catalog]` problem. -/
 theorem Valid.catalog (valid : Valid config) :
     catalogProblems config.catalog = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  exact valid.1.2
+  exact valid.1.1.1.2
 
 /-- A valid configuration has no exposure catalog routing or quota problem. -/
 theorem Valid.exposureCatalog (valid : Valid config) :
     exposureCatalogProblems config.catalog config.exposures = [] := by
+  simp only [Valid, problems, List.append_eq_nil_iff] at valid
+  exact valid.1.1.2
+
+/-- A valid configuration has no `[compactor]` problem. -/
+theorem Valid.compactor (valid : Valid config) :
+    compactorProblems config.compactor = [] := by
+  simp only [Valid, problems, List.append_eq_nil_iff] at valid
+  exact valid.1.2
+
+/-- A valid configuration has no `[gc]` problem. -/
+theorem Valid.gc (valid : Valid config) :
+    gcProblems config.gc = [] := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
   exact valid.2
 
@@ -1018,7 +1160,7 @@ theorem valid_domain_caches (valid : Valid config) :
     (∀ c1 ∈ config.caches, ∀ c2 ∈ config.caches, dirNested c1.directory c2.directory = false) := by
   have clean := valid.domainCaches
   simp only [domainCachesProblems, List.append_eq_nil_iff, List.map_eq_nil_iff] at clean
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨doms, dirs⟩, projNz⟩, limNz⟩, inodesNz⟩, projNodup⟩, domNodup⟩, dirNodup⟩, noNested⟩ := clean
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨doms, dirs⟩, projNz⟩, limNz⟩, inodesNz⟩, projNodup⟩, domNodup⟩, dirNodup⟩, noNested⟩, _⟩ := clean
   refine ⟨fun c mem => ?_, ?_, ?_, repeated_nil dirNodup, fun c1 m1 c2 m2 => ?_⟩
   · have hDom := each_nil doms c mem
     have hDir := each_nil dirs c mem
@@ -1043,19 +1185,24 @@ theorem valid_domain_caches (valid : Valid config) :
       cases hNone
 
 /-- When configured, the gateway listener has a non-empty bind address,
-paired TLS paths that are clean non-root absolute paths, and a positive maximum
-pack size. -/
+paired TLS paths that are clean non-root absolute paths, a positive maximum
+pack size, a valid default selector (when set), a positive `maxScanLimit`, and
+a clean non-root absolute `accessTouchTokenFile` (when set). -/
 theorem valid_gateway (valid : Valid config) :
     ∀ gw, config.gateway = some gw →
       gw.address ≠ [] ∧ gw.tlsCert.isSome = gw.tlsKey.isSome ∧
         (∀ p, gw.tlsCert = some p → nonRootAbsolute p = true) ∧
-        (∀ p, gw.tlsKey = some p → nonRootAbsolute p = true) ∧ 0 < gw.maxPack := by
+        (∀ p, gw.tlsKey = some p → nonRootAbsolute p = true) ∧
+        0 < gw.maxPack ∧
+        (∀ s, gw.defaultSelector = some s → (selector? s).isSome = true) ∧
+        0 < gw.maxScanLimit ∧
+        (∀ p, gw.accessTouchTokenFile = some p → nonRootAbsolute p = true) := by
   have clean := valid.gateway
   intro gw eq
   rw [eq] at clean
   simp only [gatewayProblems, List.append_eq_nil_iff] at clean
-  obtain ⟨⟨⟨⟨addrOk, paired⟩, certOk⟩, keyOk⟩, packOk⟩ := clean
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  obtain ⟨⟨⟨⟨⟨⟨⟨addrOk, paired⟩, certOk⟩, keyOk⟩, packOk⟩, selOk⟩, scanOk⟩, touchOk⟩ := clean
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro empty
     simp [empty] at addrOk
   · by_cases h : gw.tlsCert.isSome = gw.tlsKey.isSome
@@ -1072,6 +1219,70 @@ theorem valid_gateway (valid : Valid config) :
     · exact h
     · simp [h] at keyOk
   · exact Nat.pos_of_ne_zero fun zero => by simp [zero] at packOk
+  · intro s hs
+    rw [hs] at selOk
+    by_cases h : (selector? s).isSome = true
+    · exact h
+    · simp [h] at selOk
+  · exact Nat.pos_of_ne_zero fun zero => by simp [zero] at scanOk
+  · intro p hp
+    rw [hp] at touchOk
+    by_cases h : nonRootAbsolute p = true
+    · exact h
+    · simp [h] at touchOk
+
+/-- When configured, `[compactor]` carries a non-empty holder, clean non-root
+absolute Snapshot/Timestamp key files, positive `pollSeconds`, `timestampTtl`,
+and `bloomBits`, and distinct non-empty `trustedTouchWriters`. -/
+theorem valid_compactor (valid : Valid config) :
+    ∀ c, config.compactor = some c →
+      c.holder ≠ [] ∧ nonRootAbsolute c.snapshotKeyFile = true ∧
+        nonRootAbsolute c.tsKeyFile = true ∧ 0 < c.pollSeconds ∧
+        0 < c.timestampTtl ∧ 0 < c.bloomBits ∧
+        (∀ w ∈ c.trustedTouchWriters, w ≠ []) ∧ c.trustedTouchWriters.Nodup := by
+  have clean := valid.compactor
+  intro c eq
+  rw [eq] at clean
+  simp only [compactorProblems, List.append_eq_nil_iff] at clean
+  obtain ⟨⟨⟨⟨⟨⟨⟨hHold, hSn⟩, hTs⟩, hPoll⟩, hTtl⟩, hBloom⟩, hTwNe⟩, hTwNd⟩ := clean
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro empty; simp [empty] at hHold
+  · by_cases h : nonRootAbsolute c.snapshotKeyFile = true
+    · exact h
+    · simp [h] at hSn
+  · by_cases h : nonRootAbsolute c.tsKeyFile = true
+    · exact h
+    · simp [h] at hTs
+  · exact Nat.pos_of_ne_zero fun z => by simp [z] at hPoll
+  · exact Nat.pos_of_ne_zero fun z => by simp [z] at hTtl
+  · exact Nat.pos_of_ne_zero fun z => by simp [z] at hBloom
+  · intro w hw hEmpty
+    have hAny : c.trustedTouchWriters.any (·.isEmpty) = true :=
+      List.any_eq_true.mpr ⟨w, hw, by simp [hEmpty]⟩
+    simp [hAny] at hTwNe
+  · split at hTwNd
+    · assumption
+    · cases hTwNd
+
+/-- When configured, `[gc]` carries a non-empty holder, `0 < leaseMargin <
+leaseTerm`, and positive `sweepSeconds`. -/
+theorem valid_gc (valid : Valid config) :
+    ∀ g, config.gc = some g →
+      g.holder ≠ [] ∧ 0 < g.leaseMargin ∧ g.leaseMargin < g.leaseTerm ∧ 0 < g.sweepSeconds := by
+  have clean := valid.gc
+  intro g eq
+  rw [eq] at clean
+  simp only [gcProblems, List.append_eq_nil_iff] at clean
+  obtain ⟨⟨hHold, hLease⟩, hSweep⟩ := clean
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro empty; simp [empty] at hHold
+  · by_cases h : 0 < g.leaseMargin ∧ g.leaseMargin < g.leaseTerm
+    · exact h.1
+    · simp [h] at hLease
+  · by_cases h : 0 < g.leaseMargin ∧ g.leaseMargin < g.leaseTerm
+    · exact h.2
+    · simp [h] at hLease
+  · exact Nat.pos_of_ne_zero fun z => by simp [z] at hSweep
 
 /-- When configured, the IPC socket directory is a clean non-root absolute path. -/
 theorem valid_ipcDir (valid : Valid config) :
@@ -1205,7 +1416,7 @@ theorem valid_retention (valid : Valid config) :
     ∀ exposure ∈ config.exposures, ∀ age, exposure.retention = some age →
       exposure.surface.expires = true ∧ 0 < age := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  have clean := valid.1.1.1.1.1.1.1.2
+  have clean := valid.1.1.1.1.1.1.1.1.1.2
   simp only [retentionProblems, List.append_eq_nil_iff] at clean
   intro exposure mem age set
   have isCache := each_nil clean.1 exposure mem
@@ -1220,7 +1431,7 @@ theorem valid_timing (valid : Valid config) :
     0 < config.timing.writerTtl ∧ 0 < config.timing.readerTtl ∧
       0 < config.timing.variantTtl ∧ config.timing.Valid := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
-  have clean := valid.1.1.1.1.1.1.1.1.2
+  have clean := valid.1.1.1.1.1.1.1.1.1.1.2
   simp only [timingProblems, List.append_eq_nil_iff] at clean
   obtain ⟨⟨⟨hW, hR⟩, hV⟩, hG⟩ := clean
   have hWPos : 0 < config.timing.writerTtl := Nat.pos_of_ne_zero fun z => by simp [z] at hW
@@ -1258,7 +1469,7 @@ def standard : Config where
     [⟨.directory, t!"file:///var/lib/terrane/store", false⟩,
      ⟨.bucket, t!"s3://terrane-home/store", true⟩]
   issuers := [List.replicate 32 1]
-  cache := some ⟨t!"/var/cache/terrane", 68719476736, 600⟩
+  cache := some ⟨t!"/var/cache/terrane", 68719476736, 600, none⟩
   exposures :=
     [{ view := t!"heads/main", surface := .mount, endpoint := t!"/srv/main",
        reader := .following, writer := none, tokenFile := t!"/etc/terrane/mount.token" },
