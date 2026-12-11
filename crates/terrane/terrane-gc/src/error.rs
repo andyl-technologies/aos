@@ -1,5 +1,6 @@
-//! Error types for the Terrane garbage collector engine.
+//! Error types for the Terrane unified catalog garbage collector engine.
 
+use terrane_catalog::CatalogError;
 use terrane_format::FormatError;
 use terrane_pack::PackRefusal;
 use terrane_store::StoreError;
@@ -16,20 +17,24 @@ pub enum GcError {
     #[error(transparent)]
     Format(#[from] FormatError),
 
+    /// Catalog decoding or validation failure.
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
+
     /// Pack framing or verification refusal.
     #[error("pack refusal: {0}")]
     Pack(#[from] PackRefusal),
 
-    /// The store was opened read-only and cannot be collected.
-    #[error("store is opened read-only; garbage collection requires ReadWrite mode")]
+    /// The store was opened without full `ReadWrite` capability.
+    #[error("store is not opened ReadWrite; garbage collection requires ReadWrite mode")]
     ReadOnlyStore,
 
-    /// Configured [`crate::protocol::Timing`] violates `Timing.Valid`
-    /// (`window + skew + list_lag < delay` and `window + skew <= grace`).
+    /// Configured [`crate::protocol::CatalogTiming`] violates `CatalogTiming::is_valid`
+    /// (`max(writer_ttl, reader_ttl) + 2 * list_lag < grace`).
     #[error("collector timing constants are invalid")]
     InvalidTiming,
 
-    /// Collector configuration parameters (lease term / safety margin) are invalid.
+    /// Collector configuration parameters (holder, lease term, or safety margin) are invalid.
     #[error("invalid collector configuration: {reason}")]
     InvalidConfig {
         /// Diagnostic reason.
@@ -49,7 +54,7 @@ pub enum GcError {
         expiry: u64,
     },
 
-    /// A concurrent collector raced and won the `gc/lease` CAS.
+    /// A concurrent collector raced and won the `gc/lease` compare-and-swap.
     #[error("gc/lease compare-and-swap lost to a concurrent collector")]
     LeaseLost,
 
@@ -58,17 +63,18 @@ pub enum GcError {
     #[error("lease fencing deadline reached; aborting destructive step")]
     LeaseFencingExpired,
 
-    /// Phase 1 (Ref Snapshot) of Mark exceeded `Timing::mark_budget` and was
-    /// aborted to preserve tombstone listing and retired-anchor visibility.
+    /// Phase 1 (Root Snapshot) of Mark exceeded `CatalogTiming::mark_budget`
+    /// and was aborted to preserve listing and grace invariants.
     #[error("mark Phase 1 exceeded mark_budget ({elapsed_secs}s >= {budget_secs}s)")]
     MarkBudgetExceeded {
         /// Observed Phase 1 duration in seconds.
         elapsed_secs: u64,
-        /// Strict upper bound (`Timing::mark_budget`).
+        /// Strict upper bound (`CatalogTiming::mark_budget`).
         budget_secs: u64,
     },
 
-    /// A reachable object referenced by a ref could not be loaded or verified.
+    /// A reachable object referenced by a live manifest or WAL could not be
+    /// loaded or verified.
     #[error("missing or corrupted reachable object `{id}` during Phase 2 mark walk")]
     MissingReachableObject {
         /// Digest text of the missing object.

@@ -1,326 +1,127 @@
-//! Exact step checker, O(V + E) graph closure, and protocol replayer
+//! Executable unified Catalog GC guard checker and trace replayer
 //! (`Terrane.Collect.Check`).
 //!
-//! Cheap preconditions (`StaleLease`, `WindowExpired`, `RefMoved`, `NoSession`)
-//! are checked before walking the object graph, while preserving exact
-//! `Terrane.Collect.Check.check` refusal semantics on every finite graph.
+//! Wraps [`terrane_catalog::gc_model::check`], [`compute_mark`], and [`replay`]
+//! with [`ObjectGraph`] and [`Input::MarkAll`] resolution.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeMap;
 
-pub use terrane_publish::ObjectGraph;
+use terrane_authz::TokenSignatureScheme;
+pub use terrane_catalog::gc_model::{check, compute_mark, replay};
+use terrane_catalog::provenance::Variant;
+use terrane_format::domain::Domain;
 
-use crate::protocol::{
-    CollectState, Event, Input, Refusal, Timing, apply, expects_ref, is_spare, readable,
-    resolvable, waited,
-};
+use crate::protocol::{CatalogEvent, CatalogState, CatalogTiming, Input, Refusal, catalog_apply};
 
-/// Computes the exact set of objects reachable from `roots` in `graph` in
-/// O(V + E) time using a `BTreeSet` visited set and BFS queue.
-#[must_use]
-pub fn closure_bfs<A: Ord + Clone>(graph: &ObjectGraph<A>, roots: &[A]) -> BTreeSet<A> {
-    let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    for root in roots {
-        if visited.insert(root.clone()) {
-            queue.push_back(root.clone());
-        }
-    }
-    while let Some(node) = queue.pop_front() {
-        for next in graph.refs_of(&node) {
-            if visited.insert(next.clone()) {
-                queue.push_back(next.clone());
-            }
-        }
-    }
-    visited
+/// Directed object reference graph used by executable GC trace checking.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObjectGraph<A: Ord> {
+    edges: BTreeMap<A, Vec<A>>,
 }
 
-/// Returns the root commits a mark must walk: current and active retired
-/// values of every ref old enough to appear in `LIST` (`created + list_lag <= now`)
-/// (`Terrane.Collect.listedRoots`).
-#[must_use]
-pub fn listed_roots<I, A: Eq + Clone, R: Clone, W: Ord>(
-    tm: &Timing,
-    state: &CollectState<I, A, R, W>,
-) -> Vec<A> {
-    let mut roots = Vec::new();
-    for r in &state.refs {
-        if r.created.saturating_add(tm.list_lag) <= state.now {
-            roots.extend(r.values(tm, state.now));
+impl<A: Ord> ObjectGraph<A> {
+    /// Creates an empty object graph.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            edges: BTreeMap::new(),
         }
     }
-    roots
-}
 
-/// Decides whether `event` is allowed in `state` (`Terrane.Collect.check`).
-///
-/// Returns `None` if accepted or `Some(Refusal)` with the first applicable
-/// refusal reason. Cheap preconditions (`StaleLease`, `WindowExpired`,
-/// `RefMoved`, `NoSession`) are evaluated before graph traversals.
-#[must_use]
-pub fn check<I: Eq, A: Ord + Clone, R: Eq + Clone, W: Ord>(
-    tm: &Timing,
-    graph: &ObjectGraph<A>,
-    state: &CollectState<I, A, R, W>,
-    event: &Event<I, A, R, W>,
-) -> Option<Refusal> {
-    match event {
-        Event::Has { object, .. } => {
-            if resolvable(&state.packs, object) {
-                None
-            } else {
-                Some(Refusal::NotResolvable)
-            }
-        }
-        Event::Read {
-            ref_name, commit, ..
-        } => {
-            let matches = state
-                .refs
-                .iter()
-                .any(|x| x.name == *ref_name && x.head.as_ref() == Some(commit));
-            if matches {
-                None
-            } else {
-                Some(Refusal::RefMoved)
-            }
-        }
-        Event::Upload { .. }
-        | Event::Abandon { .. }
-        | Event::Unref { .. }
-        | Event::Takeover
-        | Event::Tick { .. } => None,
-        Event::Commit {
-            writer,
-            ref_name,
-            expect,
-            commit,
-            descends,
-        } => {
-            let Some(session) = state.writers.get(writer) else {
-                return Some(Refusal::NoSession);
-            };
-            // Cheap checks first before O(V + E) graph closures.
-            let deadline = session
-                .first
-                .saturating_add(tm.window)
-                .saturating_add(tm.skew);
-            if state.now > deadline {
-                return Some(Refusal::WindowExpired);
-            }
-            if !expects_ref(&state.refs, ref_name, expect.as_ref()) {
-                return Some(Refusal::RefMoved);
-            }
+    /// Inserts the outgoing edges of `node`.
+    pub fn insert(&mut self, node: A, refs: Vec<A>) {
+        self.edges.insert(node, refs);
+    }
 
-            let fresh = closure_bfs(graph, std::slice::from_ref(commit));
-            if *descends
-                && let Some(old) = expect
-                && !fresh.contains(old)
-            {
-                return Some(Refusal::NotDescendant);
-            }
-
-            let known: BTreeSet<A> = session.known.iter().cloned().collect();
-            let kept = match expect {
-                Some(old) => closure_bfs(graph, std::slice::from_ref(old)),
-                None => BTreeSet::new(),
-            };
-            let seen_closure = closure_bfs(graph, &session.seen);
-
-            let covered = fresh
-                .iter()
-                .all(|o| known.contains(o) || kept.contains(o) || seen_closure.contains(o));
-            if covered {
-                None
-            } else {
-                Some(Refusal::ClosureMissing)
-            }
-        }
-        Event::Mark { epoch, live } => {
-            // Check StaleLease before walking the object graph.
-            if *epoch != state.lease {
-                return Some(Refusal::StaleLease);
-            }
-            let roots = listed_roots(tm, state);
-            let reached = closure_bfs(graph, &roots);
-            let live_set: BTreeSet<&A> = live.iter().collect();
-            if reached.iter().all(|o| live_set.contains(o)) {
-                None
-            } else {
-                Some(Refusal::IncompleteMark)
-            }
-        }
-        Event::Tombstone { epoch, pack } => {
-            if *epoch != state.lease {
-                return Some(Refusal::StaleLease);
-            }
-            let Some(mark) = &state.mark else {
-                return Some(Refusal::NoMark);
-            };
-            if !state.packs.iter().any(|p| p.id == *pack) {
-                return Some(Refusal::NoSuchPack);
-            }
-            if !state
-                .packs
-                .iter()
-                .filter(|p| p.id == *pack)
-                .all(|p| p.tombstone.is_none())
-            {
-                return Some(Refusal::AlreadyTombstoned);
-            }
-            if !state
-                .packs
-                .iter()
-                .filter(|p| p.id == *pack)
-                .all(|p| p.born.saturating_add(tm.grace) < state.now)
-            {
-                return Some(Refusal::TooYoung);
-            }
-            let all_spare = state
-                .packs
-                .iter()
-                .filter(|p| p.id == *pack)
-                .all(|p| is_spare(&state.packs, pack, &mark.live, p));
-            if all_spare {
-                None
-            } else {
-                Some(Refusal::MemberNeeded)
-            }
-        }
-        Event::Restore { epoch, .. } => {
-            if *epoch == state.lease {
-                None
-            } else {
-                Some(Refusal::StaleLease)
-            }
-        }
-        Event::Delete { epoch, pack } => {
-            if *epoch != state.lease {
-                return Some(Refusal::StaleLease);
-            }
-            let Some(mark) = &state.mark else {
-                return Some(Refusal::NoMark);
-            };
-            if !state.packs.iter().any(|p| p.id == *pack) {
-                return Some(Refusal::NoSuchPack);
-            }
-            if !state
-                .packs
-                .iter()
-                .filter(|p| p.id == *pack)
-                .all(|p| p.tombstone.is_some())
-            {
-                return Some(Refusal::NotTombstoned);
-            }
-            if !state
-                .packs
-                .iter()
-                .filter(|p| p.id == *pack)
-                .all(|p| waited(tm, mark, p))
-            {
-                return Some(Refusal::WaitNotOver);
-            }
-            let live_set: BTreeSet<&A> = mark.live.iter().collect();
-            let doomed = state.packs.iter().filter(|p| p.id == *pack).all(|p| {
-                p.members
-                    .iter()
-                    .all(|o| !live_set.contains(o) || resolvable(&state.packs, o))
-            });
-            if doomed {
-                None
-            } else {
-                Some(Refusal::MemberNeeded)
-            }
-        }
-        Event::Compact {
-            epoch,
-            pack,
-            members,
-        } => {
-            if *epoch != state.lease {
-                return Some(Refusal::StaleLease);
-            }
-            if state.packs.iter().any(|p| p.id == *pack) {
-                return Some(Refusal::PackExists);
-            }
-            if !members.iter().all(|o| readable(&state.packs, o)) {
-                return Some(Refusal::SourceMissing);
-            }
-            None
-        }
+    /// Returns the outgoing edges of `node`.
+    #[must_use]
+    pub fn refs_of(&self, node: &A) -> Vec<A>
+    where
+        A: Clone,
+    {
+        self.edges.get(node).cloned().unwrap_or_default()
     }
 }
 
-/// Completes a replay [`Input`] into a concrete [`Event`] in `state`
-/// (`Terrane.Collect.Input.event?`).
+/// Resolves an [`Input`] into a concrete [`CatalogEvent`], synthesizing the
+/// minimal complete mark for [`Input::MarkAll`].
 ///
 /// # Errors
 ///
-/// Returns [`Refusal::NoSuchRef`] if `Input::ReadRef` targets an absent or
-/// deleted ref.
-pub fn resolve_input<I: Clone, A: Ord + Clone, R: Eq + Clone, W: Ord + Clone>(
-    tm: &Timing,
-    graph: &ObjectGraph<A>,
-    state: &CollectState<I, A, R, W>,
-    input: &Input<I, A, R, W>,
-) -> Result<Event<I, A, R, W>, Refusal> {
+/// Returns [`Refusal::OutOfFuel`] if [`compute_mark`] exhausts `fuel`.
+pub fn resolve_input<I, A, G>(
+    tm: CatalogTiming,
+    graph: &G,
+    fuel: usize,
+    state: &CatalogState<I, A>,
+    input: &Input<I, A>,
+) -> Result<CatalogEvent<I, A>, Refusal>
+where
+    I: Clone,
+    A: Clone + Ord,
+    G: Fn(&A) -> Vec<A>,
+{
     match input {
-        Input::Event(e) => Ok(e.clone()),
+        Input::Event(ev) => Ok((**ev).clone()),
         Input::MarkAll { epoch } => {
-            let mut all_roots = Vec::new();
-            for r in &state.refs {
-                all_roots.extend(r.values(tm, state.now));
-            }
-            let live: Vec<A> = closure_bfs(graph, &all_roots).into_iter().collect();
-            Ok(Event::Mark {
+            let mark =
+                compute_mark(tm, graph, fuel, state, state.store_now).ok_or(Refusal::OutOfFuel)?;
+            Ok(CatalogEvent::Mark {
                 epoch: *epoch,
-                live,
+                mark,
             })
-        }
-        Input::ReadRef { writer, ref_name } => {
-            let found = state
-                .refs
-                .iter()
-                .filter(|x| x.name == *ref_name)
-                .find_map(|x| x.head.clone());
-            match found {
-                Some(commit) => Ok(Event::Read {
-                    writer: writer.clone(),
-                    ref_name: ref_name.clone(),
-                    commit,
-                }),
-                None => Err(Refusal::NoSuchRef),
-            }
         }
     }
 }
 
-/// Replays `inputs` in order from `initial` (`Terrane.Collect.replay`).
-///
-/// Refused inputs report their [`Refusal`] and leave state unchanged while
-/// subsequent inputs continue running.
+/// Replays a sequence of [`Input`] steps through [`resolve_input`], [`check`],
+/// and [`catalog_apply`], returning `(final_state, per_step_refusal)`.
 #[must_use]
-pub fn replay<I: Eq + Clone, A: Ord + Clone, R: Eq + Clone, W: Ord + Clone>(
-    tm: &Timing,
-    graph: &ObjectGraph<A>,
-    initial: &CollectState<I, A, R, W>,
-    inputs: &[Input<I, A, R, W>],
-) -> (Vec<Option<Refusal>>, CollectState<I, A, R, W>) {
-    let mut state = initial.clone();
-    let mut verdicts = Vec::with_capacity(inputs.len());
+#[allow(clippy::too_many_arguments)]
+pub fn replay_inputs<I, A, Auth, PD, G, VO>(
+    auth_scheme: &Auth,
+    tm: CatalogTiming,
+    pack_domain: &PD,
+    graph: &G,
+    variant_objects: &VO,
+    fuel: usize,
+    initial: CatalogState<I, A>,
+    inputs: &[Input<I, A>],
+) -> (CatalogState<I, A>, Vec<Option<Refusal>>)
+where
+    I: Clone + Ord,
+    A: Clone + Ord,
+    Auth: TokenSignatureScheme,
+    PD: Fn(&I) -> Domain,
+    G: Fn(&A) -> Vec<A>,
+    VO: Fn(&Variant) -> Vec<A>,
+{
+    let mut state = initial;
+    let mut outcomes = Vec::with_capacity(inputs.len());
 
     for input in inputs {
-        match resolve_input(tm, graph, &state, input) {
-            Err(why) => verdicts.push(Some(why)),
-            Ok(event) => match check(tm, graph, &state, &event) {
-                None => {
-                    state = apply(tm, &state, &event);
-                    verdicts.push(None);
-                }
-                Some(why) => verdicts.push(Some(why)),
-            },
+        let ev = match resolve_input(tm, graph, fuel, &state, input) {
+            Ok(ev) => ev,
+            Err(refusal) => {
+                outcomes.push(Some(refusal));
+                continue;
+            }
+        };
+        let refusal = check(
+            auth_scheme,
+            tm,
+            pack_domain,
+            graph,
+            variant_objects,
+            fuel,
+            &state,
+            &ev,
+        );
+        if refusal.is_none() {
+            state = catalog_apply(tm, &state, &ev);
         }
+        outcomes.push(refusal);
     }
 
-    (verdicts, state)
+    (state, outcomes)
 }

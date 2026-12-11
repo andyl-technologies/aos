@@ -771,6 +771,64 @@ pub enum Refusal {
     OutOfFuel,
 }
 
+impl Refusal {
+    /// Returns the canonical camelCase specification name of this refusal
+    /// (`Reference.Storage.Collect.refusalName`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BadBaseL1 => "badBaseL1",
+            Self::StaleBaseL1 => "staleBaseL1",
+            Self::NotResolvable => "notResolvable",
+            Self::NoWriterSession => "noWriterSession",
+            Self::WriterExpired => "writerExpired",
+            Self::BadWalBaseL1 => "badWalBaseL1",
+            Self::ClosureMissing => "closureMissing",
+            Self::DuplicateWalSeq => "duplicateWalSeq",
+            Self::VariantNotCovered => "variantNotCovered",
+            Self::BadTokenRoot => "badTokenRoot",
+            Self::TokenExpired => "tokenExpired",
+            Self::BadVariantToken => "badVariantToken",
+            Self::BadPack => "badPack",
+            Self::NoSuchManifest => "noSuchManifest",
+            Self::BadCompactSeq => "badCompactSeq",
+            Self::DuplicateManifestKey => "duplicateManifestKey",
+            Self::StaleCompactorEpoch => "staleCompactorEpoch",
+            Self::BadTimestamp => "badTimestamp",
+            Self::BadRecallRoot => "badRecallRoot",
+            Self::BadManifestChain => "badManifestChain",
+            Self::MissingWalCoverage => "missingWalCoverage",
+            Self::BadZombieManifest => "badZombieManifest",
+            Self::StaleLease => "staleLease",
+            Self::NoMarkStarted => "noMarkStarted",
+            Self::MarkBudgetExceeded => "markBudgetExceeded",
+            Self::IncompleteMark => "incompleteMark",
+            Self::NoMark => "noMark",
+            Self::NoSuchPack => "noSuchPack",
+            Self::AlreadyTombstoned => "alreadyTombstoned",
+            Self::StaleMark => "staleMark",
+            Self::DeltaPackLive => "deltaPackLive",
+            Self::MemberNeeded => "memberNeeded",
+            Self::WalNotCovered => "walNotCovered",
+            Self::WalNotQuarantinable => "walNotQuarantinable",
+            Self::WalNotQuarantined => "walNotQuarantined",
+            Self::NotTombstoned => "notTombstoned",
+            Self::WaitNotOver => "waitNotOver",
+            Self::ManifestPinned => "manifestPinned",
+            Self::ManifestNotDeleteable => "manifestNotDeleteable",
+            Self::MetaPinned => "metaPinned",
+            Self::NoSuchMeta => "noSuchMeta",
+            Self::MetaAlreadyTombstoned => "metaAlreadyTombstoned",
+            Self::MetaTooYoung => "metaTooYoung",
+            Self::MetaNotTombstoned => "metaNotTombstoned",
+            Self::MetaTombstoned => "metaTombstoned",
+            Self::BadRecall => "badRecall",
+            Self::ProbeTooYoung => "probeTooYoung",
+            Self::OutOfFuel => "outOfFuel",
+        }
+    }
+}
+
 fn listed_manifests<I, A>(
     tm: CatalogTiming,
     state: &CatalogState<I, A>,

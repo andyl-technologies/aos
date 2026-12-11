@@ -26,7 +26,6 @@ terrane-jobs.workspace = true
 terrane-mount.workspace = true
 terrane-pack = { path = "../terrane-pack" }
 terrane-procedure.workspace = true
-terrane-publish.workspace = true
 terrane-store.workspace = true
 terrane-surfaces.workspace = true
 terrane-wire.workspace = true

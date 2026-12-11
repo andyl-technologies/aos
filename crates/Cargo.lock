@@ -8341,13 +8341,32 @@ dependencies = [
  "terrane-mount",
  "terrane-pack",
  "terrane-procedure",
- "terrane-publish",
  "terrane-store",
  "terrane-surfaces",
  "terrane-wire",
  "thiserror 2.0.18",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "terrane-compact"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "clap",
+ "ed25519-dalek",
+ "tempfile",
+ "terrane-authz",
+ "terrane-catalog",
+ "terrane-core",
+ "terrane-format",
+ "terrane-pack",
+ "terrane-store",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -8389,7 +8408,6 @@ dependencies = [
  "terrane-nar",
  "terrane-pack",
  "terrane-procedure",
- "terrane-publish",
  "terrane-store",
  "terrane-surfaces",
  "terrane-tiers",
@@ -8464,12 +8482,16 @@ name = "terrane-gc"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "blake3",
  "bytes",
  "clap",
+ "ed25519-dalek",
+ "tempfile",
+ "terrane-authz",
+ "terrane-catalog",
  "terrane-core",
  "terrane-format",
  "terrane-pack",
- "terrane-publish",
  "terrane-store",
  "thiserror 2.0.18",
  "tokio",
@@ -8562,27 +8584,11 @@ dependencies = [
 name = "terrane-procedure"
 version = "0.1.0"
 dependencies = [
+ "terrane-catalog",
  "terrane-config",
  "terrane-core",
  "terrane-format",
- "terrane-gc",
- "terrane-publish",
  "thiserror 2.0.18",
-]
-
-[[package]]
-name = "terrane-publish"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "terrane-core",
- "terrane-format",
- "terrane-pack",
- "terrane-store",
- "terrane-wire",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
 ]
 
 [[package]]

@@ -30,7 +30,6 @@ terrane-mount.workspace = true
 terrane-nar.workspace = true
 terrane-pack.workspace = true
 terrane-procedure.workspace = true
-terrane-publish.workspace = true
 terrane-store.workspace = true
 terrane-surfaces.workspace = true
 terrane-tiers.workspace = true
