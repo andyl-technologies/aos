@@ -4,7 +4,7 @@
 //! object identifiers or physical constraint/index names. Expression whitespace
 //! outside SQL quotes is normalized; literal and operator tokens remain exact.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -58,7 +58,7 @@ pub(super) async fn read(transaction: &mut Transaction<'static, Postgres>) -> Re
 }
 
 pub(super) fn expected_sha256() -> &'static str {
-    include_str!("current29.sha256").trim()
+    include_str!("current30.sha256").trim()
 }
 
 pub(super) fn digest(facts: &[Fact]) -> Result<String> {

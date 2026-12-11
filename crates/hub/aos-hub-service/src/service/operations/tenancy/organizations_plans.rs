@@ -16,13 +16,31 @@ impl RpcService {
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         require_absent_resource_version(&req.expected_resource_version)?;
         let claims = self.require_claims(auth)?;
+        req.display_name = req.display_name.trim().to_string();
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<OrganizationCreatePlanInput>(
+                &claims,
+                "create_organization",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.request.slug != req.slug
+                || stored.request.display_name != req.display_name
+                || stored.request.expected_resource_version != req.expected_resource_version
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         if claims_principal(&claims).is_none_or(|principal| principal.kind != PrincipalKind::User) {
             return Err(RpcError::PermissionDenied(
                 "organizations must be created by a human user so a founder owner is assigned"
                     .to_string(),
             ));
         }
-        req.display_name = req.display_name.trim().to_string();
         if req.display_name.is_empty() {
             return Err(RpcError::invalid("displayName is required"));
         }
@@ -81,6 +99,25 @@ impl RpcService {
         mut req: pb::PlanUpdateOrganizationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        req.display_name = req.display_name.trim().to_string();
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<OrganizationUpdatePlanInput>(
+                &claims,
+                "update_organization",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.request.slug != req.slug
+                || stored.request.display_name != req.display_name
+                || stored.request.expected_resource_version != req.expected_resource_version
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let org = self.org_or_not_found(&req.slug).await?;
         self.require_permission(
             &claims,
@@ -88,7 +125,6 @@ impl RpcService {
             &Scope::parse(&org.stable_id),
         )
         .await?;
-        req.display_name = req.display_name.trim().to_string();
         if req.display_name.is_empty() || req.expected_resource_version.is_empty() {
             return Err(RpcError::invalid(
                 "displayName and expectedResourceVersion are required",
@@ -135,6 +171,23 @@ impl RpcService {
         mut req: pb::PlanDeleteOrganizationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<OrganizationDeletePlanInput>(
+                &claims,
+                "delete_organization",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.request.slug != req.slug
+                || stored.request.expected_resource_version != req.expected_resource_version
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let org = self.org_or_not_found(&req.slug).await?;
         self.require_permission(&claims, Permission::IamAdmin, &Scope::parse(&org.stable_id))
             .await?;

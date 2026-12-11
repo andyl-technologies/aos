@@ -90,6 +90,53 @@ impl RpcService {
         Ok(Some((plan, input)))
     }
 
+    /// Looks up a previously created plan for `(claims, plan_kind, idempotency_key)`
+    /// before reading mutable domain state or checking permissions (`CTL-3`).
+    ///
+    /// Returns `Ok(None)` immediately when `idempotency_key` is empty so
+    /// downstream validation/authorization error paths remain unchanged.
+    pub(in crate::service) async fn try_replayed_control_plan_input<
+        T: serde::de::DeserializeOwned,
+    >(
+        &self,
+        claims: &Claims,
+        plan_kind: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<(aos_hub_db::db::TopologyPlanRecord, T)>, RpcError> {
+        if idempotency_key.is_empty() {
+            return Ok(None);
+        }
+        self.replayed_control_plan_input(claims, plan_kind, idempotency_key)
+            .await
+    }
+
+    /// Builds an [`aos_hub_db::db::AtomicPlanCommit`] from the reviewed plan,
+    /// authenticated caller claims, apply idempotency key, confirmation hash,
+    /// and serialized response JSON (`CTL-2`, `CTL-5`).
+    pub(in crate::service) fn atomic_plan_commit<'a>(
+        plan: &'a aos_hub_db::db::TopologyPlanRecord,
+        claims: &'a Claims,
+        apply_idempotency_key: &'a str,
+        confirmation_hash: Option<&'a str>,
+        result_json: &'a str,
+        applied_at: i64,
+    ) -> Result<aos_hub_db::db::AtomicPlanCommit<'a>, RpcError> {
+        if apply_idempotency_key.is_empty() {
+            return Err(RpcError::invalid("idempotency_key is required"));
+        }
+        Ok(aos_hub_db::db::AtomicPlanCommit {
+            plan_id: &plan.plan_id,
+            plan_kind: &plan.plan_kind,
+            apply_idempotency_key,
+            result_json,
+            applied_at,
+            actor_kind: &claims.owner_kind,
+            actor_id: Some(claims.owner_id),
+            actor_incarnation: claims.owner_incarnation.as_deref(),
+            confirmation_hash: plan.confirmation_hash.as_deref().or(confirmation_hash),
+        })
+    }
+
     pub(in crate::service) fn control_plan_response(
         plan: aos_hub_db::db::TopologyPlanRecord,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
@@ -134,7 +181,8 @@ impl RpcService {
         if plan.plan_kind != plan_kind
             || !Self::plan_actor_matches(&plan, &claims)
             || plan.applied_at.is_some()
-            || (plan.expires_at < clock::now_unix_secs() && plan.apply_idempotency_key.is_none())
+            || plan.expired_at.is_some()
+            || (plan.expires_at <= clock::now_unix_secs() && plan.apply_idempotency_key.is_none())
         {
             return Err(RpcError::FailedPrecondition(
                 "plan is expired, consumed, or belongs to another actor/operation".to_string(),
@@ -173,9 +221,10 @@ impl RpcService {
         if plan.plan_kind != plan_kind
             || !Self::plan_actor_matches(&plan, &claims)
             || plan.applied_at.is_some()
+            || plan.expired_at.is_some()
         {
             return Err(RpcError::FailedPrecondition(
-                "plan is consumed or belongs to another actor/operation".to_string(),
+                "plan is expired, consumed, or belongs to another actor/operation".to_string(),
             ));
         }
         if plan.expires_at <= clock::now_unix_secs()

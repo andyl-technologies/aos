@@ -83,21 +83,16 @@ impl RpcService {
         claims: &Claims,
         request: &pb::PlanSetIdentityProviderRequest,
     ) -> Result<Option<pb::TopologyPlanResponse>, RpcError> {
-        let Some(plan) = self
-            .db
-            .topology_plan_for_request(
-                &claims.owner_kind,
-                Some(claims.owner_id),
+        let Some((plan, input)) = self
+            .replayed_control_plan_input::<IdentityProviderSetPlanInput>(
+                claims,
                 "set_identity_provider",
                 &request.idempotency_key,
             )
-            .await
-            .map_err(RpcError::internal)?
+            .await?
         else {
             return Ok(None);
         };
-        let input: IdentityProviderSetPlanInput =
-            serde_json::from_str(&plan.input_versions_json).map_err(RpcError::internal)?;
         let role_map = if request.role_map_json.trim().is_empty() {
             "{}"
         } else {

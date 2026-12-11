@@ -308,6 +308,7 @@ impl Database {
             .await?;
 
         // 2. Operational logs, plans, outbox, and completed job executions.
+        let _reaped_plans = self.reap_expired_topology_plans(now, limit).await?;
         let topology_plans = self.prune_expired_topology_plans(op_cutoff, limit).await?;
         let (paired_webhook_deliveries, topology_event_outbox) = self
             .prune_materialized_topology_outbox_with_deliveries(op_cutoff, limit)
@@ -589,12 +590,49 @@ impl Database {
         Ok((families, tokens))
     }
 
-    /// Prunes up to `limit` expired unapplied, unreserved rows from
+    /// Transitions up to `limit` expired unapplied `topology_plans` rows to
+    /// their explicit terminal expired state by stamping `expired_at = now`
+    /// (`CTL-4`).
+    ///
+    /// Both unreserved expired plans and reserved-then-abandoned expired plans
+    /// are transitioned to terminal expired so neither can ever be reserved or
+    /// committed later. Retention deletion in
+    /// [`Self::prune_expired_topology_plans`] remains separate and continues to
+    /// preserve reserved rows for split-apply forensics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn reap_expired_topology_plans(&self, now: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "UPDATE topology_plans
+                    SET expired_at = ?1
+                  WHERE plan_id IN (
+                    SELECT plan_id FROM (
+                      SELECT p.plan_id FROM topology_plans p
+                       WHERE p.applied_at IS NULL
+                         AND p.expired_at IS NULL
+                         AND p.expires_at <= ?1
+                       ORDER BY p.expires_at, p.plan_id
+                       LIMIT ?2
+                    ) AS reapable_topology_plans
+                  )",
+                &vals![now, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` terminal expired unapplied, unreserved rows from
     /// `topology_plans` that are not referenced by any storage-authority
     /// revision or attestation.
     ///
-    /// Reserved plans (`apply_idempotency_key IS NOT NULL`) are preserved so
-    /// split apply recovery never loses the record of a committed mutation.
+    /// First transitions any unreserved expired rows past `cutoff` to their
+    /// terminal `expired_at` state if not already reaped, then deletes only
+    /// terminal expired unreserved rows (`expired_at IS NOT NULL`). Reserved
+    /// plans (`apply_idempotency_key IS NOT NULL`) are preserved so split apply
+    /// recovery never loses the record of a committed mutation.
     ///
     /// # Errors
     ///
@@ -603,11 +641,30 @@ impl Database {
         ensure_batch_limit(limit)?;
         self.backend
             .execute(
+                "UPDATE topology_plans
+                    SET expired_at = expires_at
+                  WHERE plan_id IN (
+                    SELECT plan_id FROM (
+                      SELECT p.plan_id FROM topology_plans p
+                       WHERE p.applied_at IS NULL
+                         AND p.expired_at IS NULL
+                         AND p.apply_idempotency_key IS NULL
+                         AND p.expires_at <= ?1
+                       ORDER BY p.expires_at, p.plan_id
+                       LIMIT ?2
+                    ) AS unreeaped_expired_topology_plans
+                  )",
+                &vals![cutoff, limit],
+            )
+            .await?;
+        self.backend
+            .execute(
                 "DELETE FROM topology_plans
                  WHERE plan_id IN (
                    SELECT plan_id FROM (
                      SELECT p.plan_id FROM topology_plans p
                      WHERE p.applied_at IS NULL
+                       AND p.expired_at IS NOT NULL
                        AND p.apply_idempotency_key IS NULL
                        AND p.expires_at <= ?1
                        AND NOT EXISTS (
@@ -2821,5 +2878,87 @@ mod tests {
             .map(|row| row.get(0).unwrap())
             .collect();
         assert_eq!(surviving_deliveries, vec!["d-mixed-done", "d-mixed-open"]);
+    }
+
+    #[tokio::test]
+    async fn ctl4_reap_expired_topology_plans_marks_terminal_expired_and_blocks_apply() {
+        let db = setup_db().await;
+        let now = crate::db::unix_now();
+        let expired_at = now - 60;
+        let live_at = now + 3600;
+        for (plan_id, expires_at, apply_key) in [
+            ("plan-expired-open", expired_at, None),
+            ("plan-expired-reserved", expired_at, Some("apply-key-1")),
+            ("plan-live", live_at, None),
+        ] {
+            db.backend
+                .execute(
+                    "INSERT INTO topology_plans
+                       (plan_id, plan_kind, actor_kind, actor_id, actor_label, scope,
+                        input_versions_json, effects_json, warnings_json,
+                        apply_idempotency_key, created_at, expires_at)
+                     VALUES (?1, 'update_org', 'user', 1, 'op', 'instance',
+                             '{}', '[]', '[]', ?2, ?3, ?4)",
+                    &vals![plan_id, apply_key, now - 120, expires_at],
+                )
+                .await
+                .unwrap();
+        }
+
+        let reaped = db.reap_expired_topology_plans(now, 100).await.unwrap();
+        assert_eq!(reaped, 2);
+        assert_eq!(
+            db.topology_plan("plan-expired-open")
+                .await
+                .unwrap()
+                .unwrap()
+                .expired_at,
+            Some(now)
+        );
+        assert_eq!(
+            db.topology_plan("plan-expired-reserved")
+                .await
+                .unwrap()
+                .unwrap()
+                .expired_at,
+            Some(now)
+        );
+        assert_eq!(
+            db.topology_plan("plan-live")
+                .await
+                .unwrap()
+                .unwrap()
+                .expired_at,
+            None
+        );
+
+        // Both reserve and complete refuse terminal expired plans.
+        assert!(
+            db.begin_topology_plan_apply("plan-expired-open", "late-key")
+                .await
+                .is_err()
+        );
+        assert!(
+            db.complete_topology_plan_apply("plan-expired-reserved", "apply-key-1", "{}", now)
+                .await
+                .is_err()
+        );
+
+        // Retention pruning deletes only terminal unreserved expired plans.
+        let pruned = db.prune_expired_topology_plans(now + 1, 100).await.unwrap();
+        assert_eq!(pruned, 1);
+        assert!(
+            db.topology_plan("plan-expired-open")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.topology_plan("plan-expired-reserved")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(db.topology_plan("plan-live").await.unwrap().is_some());
     }
 }

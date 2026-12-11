@@ -11,15 +11,15 @@
 
 use std::io::Write;
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
 use super::super::{StreamDecoder, StreamEncoder};
-use crate::snapshot::capture::PrivateScalarWire;
 use crate::snapshot::PrivateDependencyReason;
 use crate::snapshot::SnapshotPrivateDependency;
 use crate::snapshot::SnapshotScalar;
+use crate::snapshot::capture::PrivateScalarWire;
 
 pub(super) const PROFILE: &str = "database_capture/v1";
 pub(super) const POSTGRES_PROFILE: &str = "database_capture/v2";
@@ -57,6 +57,7 @@ impl PostgresSource {
             27 => include_str!("../../../backend/postgres_snapshot/current27.sha256"),
             28 => include_str!("../../../backend/postgres_snapshot/current28.sha256"),
             29 => include_str!("../../../backend/postgres_snapshot/current29.sha256"),
+            30 => include_str!("../../../backend/postgres_snapshot/current30.sha256"),
             _ => return None,
         };
         Some(Self::new(digest.trim().into()))
@@ -98,6 +99,7 @@ pub(super) enum MigrationDigests {
     Generation27([String; 27]),
     Generation28([String; 28]),
     Generation29([String; 29]),
+    Generation30([String; 30]),
 }
 
 impl MigrationDigests {
@@ -140,6 +142,9 @@ impl MigrationDigests {
                 anyhow::anyhow!("snapshot migration shape differs")
             })?)),
             29 => Ok(Self::Generation29(values.try_into().map_err(|_| {
+                anyhow::anyhow!("snapshot migration shape differs")
+            })?)),
+            30 => Ok(Self::Generation30(values.try_into().map_err(|_| {
                 anyhow::anyhow!("snapshot migration shape differs")
             })?)),
             _ => anyhow::bail!("snapshot migration generation is unsupported"),

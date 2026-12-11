@@ -10,20 +10,15 @@ impl Database {
         action: &str,
         domain: &str,
         scope: &str,
-        plan_id: &str,
-        apply_idempotency_key: &str,
-        result_json: &str,
-        actor_kind: &str,
-        actor_id: Option<i64>,
+        commit: &AtomicPlanCommit<'_>,
         actor_label: &str,
         audit_event_id: &str,
     ) -> Result<()> {
-        validate_key_bytes(apply_idempotency_key, "apply idempotency key", 128)?;
         validate_key_bytes(audit_event_id, "audit event id", 64)?;
-        validate_json_value(result_json, "apply result")?;
-        let now = unix_now();
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
         self.backend
             .checked_batch(&[
+                plan_commit,
                 mutation,
                 Statement::new(
                     "INSERT INTO audit_log
@@ -32,21 +27,15 @@ impl Database {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     vals![
                         audit_event_id,
-                        plan_id,
-                        actor_kind,
-                        actor_id,
+                        commit.plan_id,
+                        commit.actor_kind,
+                        commit.actor_id,
                         sanitize_log_text(actor_label),
                         sanitize_log_text(action),
                         sanitize_log_text(scope),
                         sanitize_log_text(domain),
-                        now
+                        commit.applied_at
                     ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE topology_plans SET applied_at = ?4, apply_result_json = ?3
-                   WHERE plan_id = ?1 AND apply_idempotency_key = ?2 AND applied_at IS NULL",
-                    vals![plan_id, apply_idempotency_key, result_json, now],
                 )
                 .expecting(1),
             ])

@@ -1,0 +1,4 @@
+# Generation-thirty passkey owner_incarnation, soft-deleted counter retention, and terminal plan expiry.
+webauthn_credentials	retain	owner_incarnation	text	yes	0	retain
+webauthn_credentials	retain	deleted_at	integer	yes	0	retain
+topology_plans	retain	expired_at	integer	yes	0	retain
