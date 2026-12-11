@@ -114,21 +114,14 @@ Capture the current protected public projection with the existing guard key:
 ```sh
 ./result/bin/aos-hub worker inspect-hybrid-direct-upload "${hybrid_config[@]}" \
   --direct-upload-guard-key-file "$GUARD_KEY_FILE" > deployment-identity.json
-
-./result/bin/aos-hub-direct-sdk-conformance \
-  --endpoint "$PUBLIC_ORIGIN" --account-id "$ACCOUNT_ID" --bucket "$BUCKET" \
-  --control-key-file "$CONFORMANCE_KEY_FILE" \
-  --output-dir "$SDK_EVIDENCE_DIRECTORY"
 ```
 
-Set `ACCOUNT_ID` from the selected profile and use a fresh owner-private
-`SDK_EVIDENCE_DIRECTORY`. Browser qualification also supplies
-`--browser-origin "$BROWSER_ORIGIN"`. The protected hosted probe records actual
-ordinary R2 Create, Complete, Head, streamed whole-object and range reads,
+Pair that projection with provider conformance observations covering ordinary
+R2/S3 multipart Create, Complete, Head, streamed whole-object and range reads,
 streamed range UploadPart copy, Abort, negative late parts, separate object
-versions and direct S3 checksum rejection. It retains unknown effects and never
-grants production acceptance. Its output includes `sdk-document.json` and an
-evidence manifest identifying the additional unmeasured requirements.
+versions, and direct S3 checksum rejection (including `aos-hub-provider-conformance`
+where applicable). Retain unknown effects and never treat probe output alone as
+production acceptance.
 
 The separate qualification opt-in permits only protected isolated fixture work
 with the installed candidate bounds and the conformance control key, using

@@ -23,9 +23,5 @@ rust_library(
 
 rust_test(
     name = "aos_hub_ui_test",
-    compile_data = [
-        "//crates/hub/aos-hub-api:contracts",
-    ],
     crate = ":aos_hub_ui",
-    deps = ["@aos_crates//:serde_json"],
 )
