@@ -1690,7 +1690,9 @@ ONLY the home gateway's own L1 integrity (`Multimap.multimapRoot l1 = manifest.t
 `Multimap.isCanonical l1 = true`, `Multimap.isValid l1 = true`), even a
 **completely untrusted / adversarial** `(hc, fetchShard)` CANNOT make
 `hotcacheAuthorizedSelect` return a `some v` hit that disagrees with
-`authorizedSelect` over `l1` (unless it produces a concrete BLAKE3 collision)! -/
+`authorizedSelect` over `l1` (unless two concrete preimages in
+`Multimap.hotcacheLookupPreimages hc fetchShard ns key` and
+`Multimap.multimapPreimages l1` collide under `Blake3.hash256`)! -/
 theorem hotcacheAuthorizedSelect_hit_matches_authorizedSelect_untrusted
     (hash : Hash) (env : RouterEnv)
     (token : Authz.Token) (possession : Authz.Signature)
@@ -1709,7 +1711,9 @@ theorem hotcacheAuthorizedSelect_hit_matches_authorizedSelect_untrusted
       [] snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap = some v) :
     authorizedSelect hash env token possession manifest l1 budget
       [] snap ts policies localLabels endorsements closureOf sel ns key reloadedAfterGap = some v ∨
-      ∃ a b, Blake3.Collides Blake3.hash256 a b := by
+      Blake3.CollidesIn Blake3.hash256
+        (Multimap.hotcacheLookupPreimages hc fetchShard ns key)
+        (Multimap.multimapPreimages l1) := by
   have hRootBne : (Multimap.multimapRoot l1 != manifest.treeRoot) = false := by simp [hRoot]
   have hCanL1 : Multimap.Canonical l1 := Multimap.isCanonical_iff.mp hCan
   unfold hotcacheAuthorizedSelect at hHit

@@ -265,6 +265,16 @@ theorem pack_redirect (config : Config) {domain : Domain} {pack : Digest}
       served_no_effect config token.readable token proof (route := .packGet domain pack) rfl,
       answer, masked, known, ↓reduceIte]
 
+/-- Exact finite list of BLAKE3 preimages hashed by the edge's Hotcache path
+on `(domain, ns, key)` (empty when `catalog.hotcache = none`, since the edge
+then runs `authorizedSelect` directly over `l1` with zero Hotcache hashing). -/
+def edgeHotcachePreimages (shelves : Domain → Shelf) (domain : Domain)
+    (ns key : Bytes) : List Bytes :=
+  match (shelves domain).catalog.hotcache with
+  | none => []
+  | some (hc, shards) =>
+    Multimap.hotcacheLookupPreimages hc (Multimap.shardStoreOf shards) ns key
+
 /-- **Zero-Trust Edge Hotcache Equivalence with Home Gateway (`hotcache_matches_home`):**
 Because `Multimap.hotcacheLookup` directly authenticates `hc.shards` against
 `manifest.treeRoot` via the canonical Prolly Merkle tree (`Multimap.shardTreeRoot`),
@@ -273,8 +283,10 @@ Assuming ONLY the home gateway's own L1 integrity (`multimapRoot l1 = manifest.t
 `isCanonical l1`, `isValid l1`), whenever `Edge.handle` answers `200 OK` on
 `catalogGet domain ns key` — even with a **completely untrusted / adversarial**
 `(hc, shards)` — its response is PROVABLY IDENTICAL to
-`(Gateway.handle config ⟨shelves, Replay.empty, none⟩ now request).response`
-(or produces a concrete `Blake3.Collides Blake3.hash256` witness)! -/
+`(Gateway.handle config ⟨shelves, Replay.empty, none⟩ now request).response`,
+or two concrete preimages in `edgeHotcachePreimages shelves domain ns key` and
+`Multimap.multimapPreimages (shelves domain).catalog.l1` collide under
+`Blake3.hash256` (`Blake3.CollidesIn`). -/
 theorem hotcache_matches_home (config : Config) {domain : Domain} {ns key : Bytes}
     {row : CatalogRow}
     (parsed : parse request.method request.path request.query = some (.catalogGet domain ns key))
@@ -286,7 +298,9 @@ theorem hotcache_matches_home (config : Config) {domain : Domain} {ns key : Byte
     (hit : handle config.toReader home shelves now request = ⟨.ok, .catalogRow row⟩) :
     (Gateway.handle config ⟨shelves, Replay.empty, none⟩ now request).response =
       ⟨.ok, .catalogRow row⟩ ∨
-      ∃ a b, Blake3.Collides Blake3.hash256 a b := by
+      Blake3.CollidesIn Blake3.hash256
+        (edgeHotcachePreimages shelves domain ns key)
+        (Multimap.multimapPreimages (shelves domain).catalog.l1) := by
   unfold handle at hit
   unfold Gateway.handle
   simp only [parsed, served, Bool.not_true, Bool.false_eq_true, ↓reduceIte, reduceCtorEq] at hit ⊢
@@ -353,25 +367,29 @@ theorem hotcache_matches_home (config : Config) {domain : Domain} {ns key : Byte
                     hRoot hCan hVal hSelHc with hGwSel | hCol
                 · rw [hGwSel]
                   exact .inl hit
-                · exact .inr hCol
+                · exact .inr (by simp only [edgeHotcachePreimages, hHc]; exact hCol)
 
-/-- Direct corollary of `hotcache_matches_home` under `Blake3.HashInjective Blake3.hash256`:
-zero trust in `(hc, shards)`, exact agreement with `Gateway.handle`. -/
-theorem hotcache_matches_home_of_hashInjective (config : Config) {domain : Domain} {ns key : Bytes}
+/-- Direct corollary of `hotcache_matches_home` when no concrete BLAKE3
+collision occurs between the edge's finite Hotcache preimages and the home L1
+multimap's finite preimages: zero trust in `(hc, shards)`, exact agreement
+with `Gateway.handle` (and decidable, non-vacuous `hNoColl`). -/
+theorem hotcache_matches_home_of_noCollision (config : Config) {domain : Domain} {ns key : Bytes}
     {row : CatalogRow}
-    (hinj : Blake3.HashInjective Blake3.hash256)
     (parsed : parse request.method request.path request.query = some (.catalogGet domain ns key))
     (hHomeL1 : ∀ manifest,
       (shelves domain).catalog.manifest = some manifest →
       Multimap.multimapRoot (shelves domain).catalog.l1 = manifest.treeRoot ∧
       Multimap.isCanonical (shelves domain).catalog.l1 = true ∧
       Multimap.isValid (shelves domain).catalog.l1 = true)
+    (hNoColl : ¬ Blake3.CollidesIn Blake3.hash256
+      (edgeHotcachePreimages shelves domain ns key)
+      (Multimap.multimapPreimages (shelves domain).catalog.l1))
     (hit : handle config.toReader home shelves now request = ⟨.ok, .catalogRow row⟩) :
     (Gateway.handle config ⟨shelves, Replay.empty, none⟩ now request).response =
       ⟨.ok, .catalogRow row⟩ := by
-  rcases hotcache_matches_home config parsed hHomeL1 hit with hEq | ⟨a, b, hNe, hHashEq⟩
+  rcases hotcache_matches_home config parsed hHomeL1 hit with hEq | hColl
   · exact hEq
-  · exact absurd (hinj hHashEq) hNe
+  · exact absurd hColl hNoColl
 
 /-- Whenever the edge's authenticated L1 Hotcache serves `200 OK` on `catalogGet`,
 `cat.wals = []`, `selectorAdmittedByToken`, `freshnessPolicyAllowed`,
