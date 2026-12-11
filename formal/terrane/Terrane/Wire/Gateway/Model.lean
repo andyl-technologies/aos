@@ -135,15 +135,16 @@ def maxListedWalObj : List Wal.ListedWalObject → Option Wal.ListedWalObject
     | some best => if best.keySeq < o.keySeq then some o else some best
 
 /-- Walks contiguous L0 WAL segments from `curSeq` for `steps` slots, verifying
-each slot exists, parses cleanly, matches `curSeq`, and links its `prevWalHash`
-to the previous slot's `Wal.segmentHash` (returning `none` on any gap, corrupt
-slot, or broken hash chain). -/
+each slot exists uniquely (failing closed on equivocating duplicate-`keySeq`
+slots identically to `Wal.scanWriterSlots`), parses cleanly, matches `curSeq`,
+and links its `prevWalHash` to the previous slot's `Wal.segmentHash` (returning
+`none` on any gap, duplicate slot, corrupt slot, or broken hash chain). -/
 private def walkWalChain (objs : List Wal.ListedWalObject) :
     Nat → Nat → Digest → Option (Nat × Digest)
   | 0, nextSeq, prevHash => some (nextSeq, prevHash)
   | steps + 1, curSeq, expectedPrev =>
-    match objs.find? fun o => o.keySeq == curSeq with
-    | some obj =>
+    match objs.filter fun o => o.keySeq == curSeq with
+    | [obj] =>
       match obj.parsed with
       | some ps =>
         if ps.segment.header.seq == curSeq &&
@@ -151,7 +152,7 @@ private def walkWalChain (objs : List Wal.ListedWalObject) :
           walkWalChain objs steps (curSeq + 1) (Wal.segmentHash ps.segment)
         else none
       | none => none
-    | none => none
+    | _ => none
 
 /-- Expected `(nextSeq, expectedPrevWalHash)` for the next contiguous append
 by `writer` in `catalog`. Walks contiguously from `wm.seq + 1` up to `top.keySeq`

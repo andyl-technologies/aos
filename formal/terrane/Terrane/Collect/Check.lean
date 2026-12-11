@@ -118,10 +118,18 @@ inductive Refusal where
   | manifestPinned
   /-- `deleteManifest`: manifest does not satisfy the superseded-accepted or aged-zombie rule. -/
   | manifestNotDeleteable
-  /-- `deleteMeta`: catalog metadata artifact is still pinned in `mk.liveMeta`. -/
+  /-- `tombstoneMeta` / `deleteMeta`: catalog metadata artifact is still pinned in `mk.liveMeta`. -/
   | metaPinned
-  /-- `deleteMeta`: catalog metadata artifact has not aged `tm.grace` before `mk.taken`. -/
+  /-- `tombstoneMeta` / `deleteMeta`: no stored catalog metadata artifact matches `key`. -/
+  | noSuchMeta
+  /-- `tombstoneMeta`: catalog metadata artifact already has a tombstone. -/
+  | metaAlreadyTombstoned
+  /-- `tombstoneMeta`: catalog metadata artifact has not aged `tm.grace` before `mk.taken`. -/
   | metaTooYoung
+  /-- `deleteMeta`: catalog metadata artifact has no tombstone or its tombstone has not aged `tm.grace`. -/
+  | metaNotTombstoned
+  /-- `compact` / `zombieCompact`: manifest attempted to reuse a tombstoned metadata artifact. -/
+  | metaTombstoned
   /-- `addRecall`: recall entry is malformed or missing its authentic `.tokenId` root witness. -/
   | badRecall
   /-- `deleteProbe`: probe has not aged `tm.grace`. -/
@@ -164,6 +172,11 @@ def listedManifests (tm : CatalogTiming) (s : CatalogState ι α) : List (Stored
   (acceptedManifests s).filter fun m =>
     decide (m.createdAt + tm.listLag < s.storeNow) && decide (ManifestLive tm s m)
 
+/-- All listed manifests (accepted and older-epoch) whose metadata artifacts
+must be pinned in `mk.liveMeta`. -/
+def listedAllManifests (tm : CatalogTiming) (s : CatalogState ι α) : List (StoredManifest ι α) :=
+  s.manifests.filter fun m => decide (m.createdAt + tm.listLag < s.storeNow)
+
 /-- Listed WAL segments that a complete mark must cover. -/
 def listedWals (tm : CatalogTiming) (s : CatalogState ι α) : List (StoredWal ι α) :=
   s.wals.filter fun w => decide (w.createdAt + tm.listLag < s.storeNow)
@@ -180,6 +193,7 @@ def computeMark (tm : CatalogTiming) (g : Graph α) (fuel : Nat) (s : CatalogSta
   | none => none
   | some live =>
     let lm := listedManifests tm s
+    let lam := listedAllManifests tm s
     let lw := listedWals tm s
     some {
       taken := taken
@@ -187,7 +201,7 @@ def computeMark (tm : CatalogTiming) (g : Graph α) (fuel : Nat) (s : CatalogSta
       liveDeltaPacks := lw.flatMap (·.deltaPacks)
       liveEpochs := lm.map fun m => (m.manifest.domain, m.manifest.compactorEpoch, m.manifest.seq)
       liveWalBaseSeqs := lw.map fun w => (w.domain, w.baseL1Epoch)
-      liveMeta := lm.flatMap (·.metaArtifacts)
+      liveMeta := lam.flatMap (·.metaArtifacts)
     }
 
 /-- Decides `CatalogCompleteAt` given `closure? g fuel (listedRoots tm s) = some reached`. -/
@@ -196,11 +210,12 @@ def checkCompleteAt (tm : CatalogTiming) (s : CatalogState ι α) (taken : Nat)
   decide (mk.taken = taken) &&
     reached.all (fun o => decide (o ∈ mk.live)) &&
     (listedManifests tm s).all (fun m =>
-      decide ((m.manifest.domain, m.manifest.compactorEpoch, m.manifest.seq) ∈ mk.liveEpochs) &&
-      m.metaArtifacts.all (fun k => decide (k ∈ mk.liveMeta))) &&
+      decide ((m.manifest.domain, m.manifest.compactorEpoch, m.manifest.seq) ∈ mk.liveEpochs)) &&
     (listedWals tm s).all (fun w =>
       w.deltaPacks.all (fun dn => decide (dn ∈ mk.liveDeltaPacks)) &&
-      decide ((w.domain, w.baseL1Epoch) ∈ mk.liveWalBaseSeqs))
+      decide ((w.domain, w.baseL1Epoch) ∈ mk.liveWalBaseSeqs)) &&
+    (listedAllManifests tm s).all (fun m =>
+      m.metaArtifacts.all (fun k => decide (k ∈ mk.liveMeta)))
 
 /-- Exact equivalence between `checkCompleteAt` and `CatalogCompleteAt` when
 `closure? g fuel (listedRoots tm s) = some reached`. -/
@@ -212,6 +227,10 @@ theorem checkCompleteAt_iff {tm : CatalogTiming} {g : Graph α} {fuel : Nat}
       m ∈ acceptedManifests s ∧ m.createdAt + tm.listLag < s.storeNow ∧ ManifestLive tm s m := by
     intro m
     simp [listedManifests]
+  have hMemLam : ∀ m, m ∈ listedAllManifests tm s ↔
+      m ∈ s.manifests ∧ m.createdAt + tm.listLag < s.storeNow := by
+    intro m
+    simp [listedAllManifests]
   have hMemLw : ∀ w, w ∈ listedWals tm s ↔ w ∈ s.wals ∧ w.createdAt + tm.listLag < s.storeNow := by
     intro w
     simp [listedWals]
@@ -222,19 +241,20 @@ theorem checkCompleteAt_iff {tm : CatalogTiming} {g : Graph α} {fuel : Nat}
   simp only [checkCompleteAt, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
     CatalogCompleteAt]
   constructor
-  · rintro ⟨⟨⟨hTaken, hLive⟩, hEpMeta⟩, hWal⟩
-    refine ⟨hTaken, fun m hm hList hMLive => ⟨fun o hReach => ?_, ?_, ?_⟩, fun w hw hList => ?_⟩
+  · rintro ⟨⟨⟨⟨hTaken, hLive⟩, hEp⟩, hWal⟩, hMeta⟩
+    refine ⟨hTaken, fun m hm hList hMLive => ⟨fun o hReach => ?_, ?_⟩,
+      fun w hw hList => ?_, fun m hm hList => ?_⟩
     · have hmL : m ∈ listedManifests tm s := (hMemLm m).mpr ⟨hm, hList, hMLive⟩
       exact hLive o ((closure?_spec walked o).mpr
         (hReach.mono fun x hx => (hMemRoot x).mpr (.inl ⟨m, hmL, hx⟩)))
-    · exact (hEpMeta m ((hMemLm m).mpr ⟨hm, hList, hMLive⟩)).1
-    · exact (hEpMeta m ((hMemLm m).mpr ⟨hm, hList, hMLive⟩)).2
+    · exact hEp m ((hMemLm m).mpr ⟨hm, hList, hMLive⟩)
     · have hwL : w ∈ listedWals tm s := (hMemLw w).mpr ⟨hw, hList⟩
       refine ⟨fun o hReach => ?_, (hWal w hwL).1, (hWal w hwL).2⟩
       exact hLive o ((closure?_spec walked o).mpr
         (hReach.mono fun x hx => (hMemRoot x).mpr (.inr ⟨w, hwL, hx⟩)))
-  · rintro ⟨hTaken, hMan, hWal⟩
-    refine ⟨⟨⟨hTaken, fun o ho => ?_⟩, fun m hm => ?_⟩, fun w hw => ?_⟩
+    · exact hMeta m ((hMemLam m).mpr ⟨hm, hList⟩)
+  · rintro ⟨hTaken, hMan, hWal, hMeta⟩
+    refine ⟨⟨⟨⟨hTaken, fun o ho => ?_⟩, fun m hm => ?_⟩, fun w hw => ?_⟩, fun m hm => ?_⟩
     · obtain ⟨x, hxRoot, hxO⟩ := ((closure?_spec walked o).mp ho).exists_root
       rcases (hMemRoot x).mp hxRoot with ⟨m, hmL, hxm⟩ | ⟨w, hwL, hxw⟩
       · obtain ⟨hm, hList, hMLive⟩ := (hMemLm m).mp hmL
@@ -244,9 +264,11 @@ theorem checkCompleteAt_iff {tm : CatalogTiming} {g : Graph α} {fuel : Nat}
         exact (hWal w hw hList).1 o (hxO.mono fun y hy => by
           rw [List.mem_singleton.mp hy]; exact hxw)
     · obtain ⟨hm, hList, hMLive⟩ := (hMemLm m).mp hm
-      exact ⟨(hMan m hm hList hMLive).2.1, (hMan m hm hList hMLive).2.2⟩
+      exact (hMan m hm hList hMLive).2
     · obtain ⟨hw, hList⟩ := (hMemLw w).mp hw
       exact ⟨(hWal w hw hList).2.1, (hWal w hw hList).2.2⟩
+    · obtain ⟨hm, hList⟩ := (hMemLam m).mp hm
+      exact hMeta m hm hList
 
 /-- Any mark returned by `computeMark` satisfies `CatalogCompleteAt`. -/
 theorem computeMark_complete {tm : CatalogTiming} {g : Graph α} {fuel : Nat}
@@ -261,8 +283,8 @@ theorem computeMark_complete {tm : CatalogTiming} {g : Graph α} {fuel : Nat}
     cases hComp
     apply (checkCompleteAt_iff hWalk).mp
     simp only [checkCompleteAt, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true]
-    refine ⟨⟨⟨trivial, fun _ ho => ho⟩, fun m hm =>
-      ⟨List.mem_map_of_mem hm, fun k hk => List.mem_flatMap.mpr ⟨m, hm, hk⟩⟩⟩, fun w hw => ?_⟩
+    refine ⟨⟨⟨⟨trivial, fun _ ho => ho⟩, fun m hm => List.mem_map_of_mem hm⟩, fun w hw => ?_⟩,
+      fun m hm k hk => List.mem_flatMap.mpr ⟨m, hm, hk⟩⟩
     exact ⟨fun dn hdn => List.mem_flatMap.mpr ⟨w, hw, hdn⟩, List.mem_map_of_mem hw⟩
 
 private theorem reachable_sub_iff {g : Graph α} {fuel : Nat} {roots sub : List α}
@@ -371,7 +393,9 @@ def check (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTiming)
             Domains.mayReference d (packDomain p.id) = true ∧
             ∀ old ∈ s.packs, old.id ≠ p.id), .badPack),
          (reached.all fun o => decide (ResolvableIn packDomain d (s.packs ++ newPacks) o),
-            .closureMissing)]
+            .closureMissing),
+         (decide (∀ k ∈ newM.metaArtifacts, ∀ mo ∈ s.metaObjects, mo.id = k → mo.tombstone = none),
+            .metaTombstoned)]
   | .zombieCompact newPacks zombieM =>
     let d := zombieM.manifest.domain
     firstFailure
@@ -383,7 +407,9 @@ def check (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTiming)
           m.manifest.compactorEpoch = zombieM.manifest.compactorEpoch →
           m.manifest.seq ≠ zombieM.manifest.seq), .duplicateManifestKey),
        (decide (∀ p ∈ newPacks, p.tombstone = none ∧ p.born = s.storeNow ∧
-          ∀ old ∈ s.packs, old.id ≠ p.id), .badPack)]
+          ∀ old ∈ s.packs, old.id ≠ p.id), .badPack),
+       (decide (∀ k ∈ zombieM.metaArtifacts, ∀ mo ∈ s.metaObjects, mo.id = k → mo.tombstone = none),
+          .metaTombstoned)]
   | .mark epoch mk =>
     match closure? g fuel (listedRoots tm s) with
     | none => some .outOfFuel
@@ -438,6 +464,7 @@ def check (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTiming)
             w.quarantinedAt = none ∧
             w.createdAt + tm.writerTtl + 2 * tm.listLag < mk.taken ∧
             ∃ m ∈ acceptedManifestsIn s w.domain,
+              (∀ m' ∈ acceptedManifestsIn s w.domain, m'.manifest.seq ≤ m.manifest.seq) ∧
               w.createdAt + tm.listLag < m.createdAt ∧
               let wm := m.manifest.watermarkOf w.writer
               wm.seq < w.segment.header.seq ∧
@@ -445,7 +472,9 @@ def check (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTiming)
                     ¬ ∃ p ∈ s.wals, p.domain = w.domain ∧ p.writer = w.writer ∧
                       p.segment.header.seq = wm.seq + 1) ∨
                  (w.segment.header.seq = wm.seq + 1 ∧
-                    w.segment.header.prevWalHash ≠ wm.walHash))), .walNotQuarantinable)]
+                    w.segment.header.prevWalHash ≠ wm.walHash) ∨
+                 (w.segment.header.seq = wm.seq + 1 ∧
+                    w.corrupt = true))), .walNotQuarantinable)]
   | .deleteQuarantinedWal epoch domain writer seq =>
     match s.mark with
     | none => firstFailure [(decide (epoch = s.lease), .staleLease), (false, .noMark)]
@@ -488,6 +517,16 @@ def check (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTiming)
             ∃ m' ∈ acceptedManifestsIn s domain,
               m'.createdAt + tm.listLag < mk.taken ∧
               m'.createdAt + tm.grace ≤ mk.taken)), .manifestNotDeleteable)]
+  | .tombstoneMeta epoch key =>
+    match s.mark with
+    | none => firstFailure [(decide (epoch = s.lease), .staleLease), (false, .noMark)]
+    | some mk =>
+      firstFailure
+        [(decide (epoch = s.lease), .staleLease),
+         (decide (key ∉ mk.liveMeta), .metaPinned),
+         (decide (∃ mo ∈ s.metaObjects, mo.id = key), .noSuchMeta),
+         (decide (∀ mo ∈ s.metaObjects, mo.id = key → mo.tombstone = none), .metaAlreadyTombstoned),
+         (decide (∀ mo ∈ s.metaObjects, mo.id = key → mo.born + tm.grace ≤ mk.taken), .metaTooYoung)]
   | .deleteMeta epoch key =>
     match s.mark with
     | none => firstFailure [(decide (epoch = s.lease), .staleLease), (false, .noMark)]
@@ -495,7 +534,9 @@ def check (hash : Hash) (authScheme : Authz.Scheme) (tm : CatalogTiming)
       firstFailure
         [(decide (epoch = s.lease), .staleLease),
          (decide (key ∉ mk.liveMeta), .metaPinned),
-         (decide (∀ mo ∈ s.metaObjects, mo.1 = key → mo.2 + tm.grace ≤ mk.taken), .metaTooYoung)]
+         (decide (∃ mo ∈ s.metaObjects, mo.id = key), .noSuchMeta),
+         (decide (∀ mo ∈ s.metaObjects, mo.id = key →
+            ∃ ts, mo.tombstone = some ts ∧ ts + tm.grace ≤ mk.taken), .metaNotTombstoned)]
   | .addRecall _ entry root? =>
     let tokOk : Bool :=
       match entry.target with
@@ -560,10 +601,10 @@ theorem check_sound {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTimin
     | some reached =>
       rw [hWalk] at accepted
       simp only [firstFailure_cons, decide_eq_true_eq, List.all_eq_true] at accepted
-      obtain ⟨hSeq, hKey, hEp, hCr, hRec, hVar, hPrev, hWalCov, hPacks, hClos, _⟩ := accepted
+      obtain ⟨hSeq, hKey, hEp, hCr, hRec, hVar, hPrev, hWalCov, hPacks, hClos, hMeta, _⟩ := accepted
       simp only [CatalogAllowed, CatalogAllowedWith]
       refine ⟨hSeq, hKey, hEp, hCr, hRec, fun v hv => (reachable_sub_iff hWalk).mp (hVar v hv),
-        ?_, hWalCov, hPacks, fun o hR => hClos o ((closure?_spec hWalk o).mpr hR)⟩
+        ?_, hWalCov, hPacks, fun o hR => hClos o ((closure?_spec hWalk o).mpr hR), hMeta⟩
       cases hFind : (acceptedManifestsIn s newM.manifest.domain).find?
           (fun m => m.manifest.seq == s.latestSeq newM.manifest.domain) with
       | none =>
@@ -576,8 +617,8 @@ theorem check_sound {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTimin
         exact ⟨hPrev.1.1, hPrev.1.2, hPrev.2⟩
   | zombieCompact newPacks zombieM =>
     simp only [check, firstFailure_cons, decide_eq_true_eq] at accepted
-    obtain ⟨⟨h1, h2, h3, h4⟩, hCr, hDup, hPacks, _⟩ := accepted
-    exact ⟨h1, h2, h3, h4, hCr, hDup, hPacks⟩
+    obtain ⟨⟨h1, h2, h3, h4⟩, hCr, hDup, hPacks, hMeta, _⟩ := accepted
+    exact ⟨h1, h2, h3, h4, hCr, hDup, hPacks, hMeta⟩
   | mark epoch mk =>
     simp only [check] at accepted
     cases hWalk : closure? g fuel (listedRoots tm s) with
@@ -670,6 +711,18 @@ theorem check_sound {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTimin
       simp only [firstFailure_cons, decide_eq_true_eq] at accepted
       obtain ⟨hEp, ⟨hNotEp, hNotWal⟩, hRule, _⟩ := accepted
       exact ⟨hEp, mk, hMk, hNotEp, hNotWal, hRule⟩
+  | tombstoneMeta epoch key =>
+    simp only [check] at accepted
+    cases hMk : s.mark with
+    | none =>
+      rw [hMk] at accepted
+      simp only [firstFailure_cons] at accepted
+      cases accepted.2.1
+    | some mk =>
+      rw [hMk] at accepted
+      simp only [firstFailure_cons, decide_eq_true_eq] at accepted
+      obtain ⟨hEp, hNotLive, hEx, hNoTomb, hAged, _⟩ := accepted
+      exact ⟨hEp, mk, hMk, hNotLive, hEx, fun mo hmo hid => ⟨hNoTomb mo hmo hid, hAged mo hmo hid⟩⟩
   | deleteMeta epoch key =>
     simp only [check] at accepted
     cases hMk : s.mark with
@@ -680,8 +733,8 @@ theorem check_sound {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTimin
     | some mk =>
       rw [hMk] at accepted
       simp only [firstFailure_cons, decide_eq_true_eq] at accepted
-      obtain ⟨hEp, hNotLive, hAged, _⟩ := accepted
-      exact ⟨hEp, mk, hMk, hNotLive, hAged⟩
+      obtain ⟨hEp, hNotLive, hEx, hAged, _⟩ := accepted
+      exact ⟨hEp, mk, hMk, hNotLive, hEx, hAged⟩
   | addRecall domain? entry root? =>
     simp only [check, firstFailure_cons, decide_eq_true_eq] at accepted
     obtain ⟨hWf, hAt, hTok, _⟩ := accepted
@@ -745,7 +798,7 @@ theorem check_complete {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTi
       simp only [check, firstFailure_cons, decide_eq_true_eq]
       exact ⟨allowed.1, allowed.2, empty⟩)
   | compact newPacks newM =>
-    obtain ⟨hSeq, hKey, hEp, hCr, hRec, hVar, hPrev, hWalCov, hPacks, hClos⟩ := allowed
+    obtain ⟨hSeq, hKey, hEp, hCr, hRec, hVar, hPrev, hWalCov, hPacks, hClos, hMeta⟩ := allowed
     simp only [check]
     cases hWalk : closure? g fuel newM.objects with
     | none => exact .inr rfl
@@ -753,7 +806,7 @@ theorem check_complete {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTi
       refine .inl ?_
       simp only [firstFailure_cons, decide_eq_true_eq, List.all_eq_true]
       refine ⟨hSeq, hKey, hEp, hCr, hRec, fun v hv => (reachable_sub_iff hWalk).mpr (hVar v hv),
-        ?_, hWalCov, hPacks, fun o ho => hClos o ((closure?_spec hWalk o).mp ho), empty⟩
+        ?_, hWalCov, hPacks, fun o ho => hClos o ((closure?_spec hWalk o).mp ho), hMeta, empty⟩
       cases hFind : (acceptedManifestsIn s newM.manifest.domain).find?
           (fun m => m.manifest.seq == s.latestSeq newM.manifest.domain) with
       | none =>
@@ -765,10 +818,10 @@ theorem check_complete {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTi
         simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true]
         exact ⟨⟨hPrev.1, hPrev.2.1⟩, hPrev.2.2⟩
   | zombieCompact newPacks zombieM =>
-    obtain ⟨h1, h2, h3, h4, hCr, hDup, hPacks⟩ := allowed
+    obtain ⟨h1, h2, h3, h4, hCr, hDup, hPacks, hMeta⟩ := allowed
     exact .inl (by
       simp only [check, firstFailure_cons, decide_eq_true_eq]
-      exact ⟨⟨h1, h2, h3, h4⟩, hCr, hDup, hPacks, empty⟩)
+      exact ⟨⟨h1, h2, h3, h4⟩, hCr, hDup, hPacks, hMeta, empty⟩)
   | mark epoch mk =>
     simp only [check]
     cases hWalk : closure? g fuel (listedRoots tm s) with
@@ -832,11 +885,18 @@ theorem check_complete {hash : Hash} {authScheme : Authz.Scheme} {tm : CatalogTi
     refine .inl ?_
     simp only [check, hMk, firstFailure_cons, decide_eq_true_eq]
     exact ⟨hEp, ⟨hNotEp, hNotWal⟩, hRule, empty⟩
-  | deleteMeta epoch key =>
-    obtain ⟨hEp, mk, hMk, hNotLive, hAged⟩ := allowed
+  | tombstoneMeta epoch key =>
+    obtain ⟨hEp, mk, hMk, hNotLive, hEx, hCond⟩ := allowed
     refine .inl ?_
     simp only [check, hMk, firstFailure_cons, decide_eq_true_eq]
-    exact ⟨hEp, hNotLive, hAged, empty⟩
+    exact ⟨hEp, hNotLive, hEx,
+      fun mo hmo hid => (hCond mo hmo hid).1,
+      fun mo hmo hid => (hCond mo hmo hid).2, empty⟩
+  | deleteMeta epoch key =>
+    obtain ⟨hEp, mk, hMk, hNotLive, hEx, hAged⟩ := allowed
+    refine .inl ?_
+    simp only [check, hMk, firstFailure_cons, decide_eq_true_eq]
+    exact ⟨hEp, hNotLive, hEx, hAged, empty⟩
   | addRecall domain? entry root? =>
     obtain ⟨hWf, hAt, hTok⟩ := allowed
     refine .inl ?_

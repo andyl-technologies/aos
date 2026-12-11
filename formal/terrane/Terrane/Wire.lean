@@ -1158,7 +1158,7 @@ def Route.required : Route → Option Authz.Request
     some ⟨d, some [ascii "catalog", ns], .read⟩
   | .endorse d => some ⟨d, some [ascii "provenance", endorseText], .commit⟩
   | .recall d => some ⟨d, some [ascii "provenance", recallText], .admin⟩
-  | .globalRecall => some ⟨.public, some [ascii "provenance", recallText], .admin⟩
+  | .globalRecall => some ⟨.public, some [ascii "provenance", ascii "global-recall"], .admin⟩
 
 /-- `GET /v1/store` is the only route without a token. -/
 theorem required_none_iff (r : Route) : r.required = none ↔ r = .store := by
