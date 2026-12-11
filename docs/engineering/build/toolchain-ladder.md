@@ -134,6 +134,28 @@ builders therefore validate their own outputs before publishing:
 A cached downstream package is not evidence for a changed producer. Validate a
 ladder change by building the changed derivation itself, not only a consumer.
 
+## Source fetching
+
+Every source archive and patch from stage 2 onward is fetched at build time as
+a flat fixed-output derivation (`builder = "builtin:fetchurl"`,
+`outputHashMode = "flat"`) through `stdenv/fetch-src.nix`, and unpacked inside
+each derivation using only tools already bootstrapped by prior stages:
+
+- Stage 1 (`stdenv/bootstrap/stage1-posix-tools.nix`) is the sole intentional
+  eval-time `builtins.fetchTarball` exception: it builds `untar`, `ungz`,
+  `unbz2`, and `unxz` from the ~300 KiB `stage0-posix` release archive using
+  only the stage 0 `hex0` seed tools.
+- Stages 2 through 5 unpack archives with `stage1-posix-tools` decompressors
+  (`ungz`, `unbz2`, `unxz`) and `untar` or stage-built GNU `tar`.
+- Toolchain tiers unpack archives with the preceding tier's `tar`, `gzip`,
+  `bzip2`, and `xz` (`gcc3_4` and `gcc4_1` bootstrap a Phase 0 `bzip2` from a
+  `.tar.gz` archive; `gcc4_8` bootstraps a Phase 0 `xz` from a `.tar.gz`
+  archive; every tier from `gcc3_4` onward exports `bzip2` and from `gcc4_8`
+  onward exports `xz`).
+
+Keeping archive downloads in build-time FODs allows pure Nix evaluation on a
+cold host to consult binary caches without downloading upstream source tarballs.
+
 ## Builder environment rules
 
 The ladder must not depend on the builder's host tools or kernel options:

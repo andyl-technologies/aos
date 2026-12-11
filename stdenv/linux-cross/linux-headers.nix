@@ -29,7 +29,7 @@ buildStdenv.mkDerivation {
       name = "unpack";
       script = ''
         mkdir source
-        (cd $src && tar cf - .) | (cd source && tar xf -)
+        tar xJf "$src" --strip-components=1 -C source
         chmod -R u+w source
         cd source
       '';
