@@ -153,15 +153,26 @@ pub(crate) async fn start_sandbox_locked(
         }
         caches_json.push(Value::Object(m));
     }
-    let rootfs_job = json!({
-        "slot": sbx.meta.slot,
-        "uidBase": policy.uid_base,
-        "base": sbx.spec.base,
-        "init": policy.init,
-        "user": sbx.spec.user,
-        "group": sbx.spec.group,
-        "caches": caches_json,
-    });
+    let mut rootfs_job_map = Map::new();
+    rootfs_job_map.insert("slot".to_string(), json!(sbx.meta.slot));
+    rootfs_job_map.insert("uidBase".to_string(), json!(policy.uid_base));
+    rootfs_job_map.insert("base".to_string(), json!(sbx.spec.base));
+    rootfs_job_map.insert("init".to_string(), json!(policy.init));
+    rootfs_job_map.insert("user".to_string(), json!(sbx.spec.user));
+    rootfs_job_map.insert("group".to_string(), json!(sbx.spec.group));
+    rootfs_job_map.insert("caches".to_string(), json!(caches_json));
+    if sbx.spec.base.starts_with("terrane:") {
+        rootfs_job_map.insert(
+            "terrane".to_string(),
+            json!({
+                "store": policy.terrane.store,
+                "ipcDir": policy.terrane.ipc_dir,
+                "domains": policy.terrane.domains,
+                "issuers": policy.terrane.issuers,
+            }),
+        );
+    }
+    let rootfs_job = Value::Object(rootfs_job_map);
     let raw_seed_fds: Vec<i32> = seed_fds.iter().map(AsRawFd::as_raw_fd).collect();
     run_helper_with_extra_fds(
         config,
@@ -345,6 +356,7 @@ pub(crate) async fn start_sandbox_locked(
             &config.nspawn_bin,
             exec_sock_fd,
             has_host_config,
+            policy.host_registry.as_deref(),
         )
         .await;
     // Always unstage secrets immediately once the unit starts or fails.

@@ -366,6 +366,14 @@ pub fn procedure(ctx: ProcedureContext, request: &Request) -> Vec<Effect> {
                 Effect::Reply,
             ]);
         }
+        Request::SnapshotPublish { id, .. } => {
+            out.extend([
+                Effect::Lock(*id),
+                Effect::Check(Check::Authorize),
+                Effect::Audit,
+                Effect::Reply,
+            ]);
+        }
         Request::Restore { id, name } => {
             out.extend([
                 Effect::Lock(*id),

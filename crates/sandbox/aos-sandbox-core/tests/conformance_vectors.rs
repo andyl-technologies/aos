@@ -919,6 +919,7 @@ fn run_layout_vector(input: &Value) -> Value {
         "store": Runtime::Store.path(id),
         "mnt": Runtime::Mnt.path(id),
         "config": Runtime::Config.path(id),
+        "hostProfile": Runtime::HostProfile.path(id),
         "execSocket": Runtime::ExecSocket.path(id),
         "secret": Runtime::Secret(name).path(id),
         "socket": Runtime::Socket(name).path(id),
@@ -1245,6 +1246,7 @@ fn dummy_request(verb: &str, id: u64, fresh: u64, name: String, seed: bool) -> R
         },
         "dial" => Request::Dial { id, port: 0 },
         "snapshot" => Request::Snapshot { id, name },
+        "snapshot-publish" => Request::SnapshotPublish { id, name },
         "restore" => Request::Restore { id, name },
         "snapshot-delete" => Request::SnapshotDelete { id, name },
         "roots" => Request::Roots {

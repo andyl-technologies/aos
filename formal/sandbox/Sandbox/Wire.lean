@@ -197,6 +197,7 @@ inductive Request where
   | job (id : Nat) (job : Nat) (action : JobAction)
   | dial (id : Nat) (port : Nat)
   | snapshot (id : Nat) (name : Text)
+  | snapshotPublish (id : Nat) (name : Text)
   | restore (id : Nat) (name : Text)
   | snapshotDelete (id : Nat) (name : Text)
   | roots (id : Nat) (add remove : List Text)
@@ -237,6 +238,7 @@ def Request.verb : Request → Text
   | .job .. => t!"job"
   | .dial .. => t!"dial"
   | .snapshot .. => t!"snapshot"
+  | .snapshotPublish .. => t!"snapshot-publish"
   | .restore .. => t!"restore"
   | .snapshotDelete .. => t!"snapshot-delete"
   | .roots .. => t!"roots"
@@ -257,7 +259,8 @@ def Request.verb : Request → Text
 def verbs : List Text :=
   [t!"list", t!"limits", t!"create", t!"fork", t!"start", t!"stop", t!"freeze", t!"thaw",
    t!"remove", t!"status", t!"access", t!"logs", t!"stats", t!"wait", t!"events", t!"snapshots",
-   t!"exports", t!"sessions", t!"exec", t!"job", t!"dial", t!"snapshot", t!"restore", t!"snapshot-delete",
+   t!"exports", t!"sessions", t!"exec", t!"job", t!"dial", t!"snapshot", t!"snapshot-publish",
+   t!"restore", t!"snapshot-delete",
    t!"roots", t!"attach", t!"detach", t!"export", t!"export-delete", t!"export-view",
    t!"configure", t!"allow", t!"deny", t!"share", t!"cache-clear", t!"repair", t!"config-sync"]
 
@@ -289,6 +292,7 @@ def Request.kind : Request → Kind
   | .job id _ _ => .operate id .job
   | .dial id _ => .operate id .dial
   | .snapshot id _ => .operate id .snapshot
+  | .snapshotPublish id _ => .operate id .export
   | .restore id _ => .operate id .restore
   | .snapshotDelete id _ | .exportDelete id _ => .operate id .prune
   | .roots id _ _ | .configSync id => .operate id .update
@@ -321,7 +325,7 @@ theorem verbs_surjective (v : Text) (mem : v ∈ verbs) : ∃ r : Request, r.ver
   rcases mem with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
     rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact ⟨.list, rfl⟩
   · exact ⟨.limits, rfl⟩
   · exact ⟨.create emptySpec [] false, rfl⟩
@@ -344,6 +348,7 @@ theorem verbs_surjective (v : Text) (mem : v ∈ verbs) : ∃ r : Request, r.ver
   · exact ⟨.job 0 0 .list, rfl⟩
   · exact ⟨.dial 0 0, rfl⟩
   · exact ⟨.snapshot 0 [], rfl⟩
+  · exact ⟨.snapshotPublish 0 [], rfl⟩
   · exact ⟨.restore 0 [], rfl⟩
   · exact ⟨.snapshotDelete 0 [], rfl⟩
   · exact ⟨.roots 0 [] [], rfl⟩

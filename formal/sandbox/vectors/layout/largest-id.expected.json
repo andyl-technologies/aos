@@ -19,6 +19,7 @@
  "mnt": "/run/aos-sandbox/999999999999/mnt",
  "lock": "/var/lib/aos-sandbox/sandboxes/999999999999/lock",
  "interface": "sbx999999999999",
+ "hostProfile": "/run/aos-sandbox/999999999999/host-profile",
  "hostChain": "h_999999999999",
  "gcroots": "/var/lib/aos-sandbox/sandboxes/999999999999/gcroots",
  "export": "/var/lib/aos-sandbox/sandboxes/999999999999/exports/x",

@@ -22,7 +22,7 @@ use crate::spec::{
 pub const MAX_FRAME: usize = 2_097_152;
 
 /// Every valid request verb (`do` field).
-pub const VERBS: [&str; 37] = [
+pub const VERBS: [&str; 38] = [
     "list",
     "limits",
     "create",
@@ -45,6 +45,7 @@ pub const VERBS: [&str; 37] = [
     "job",
     "dial",
     "snapshot",
+    "snapshot-publish",
     "restore",
     "snapshot-delete",
     "roots",
@@ -233,7 +234,14 @@ pub enum Request {
         /// Snapshot name.
         name: String,
     },
-    /// Restore from a named snapshot.
+    /// Publish a named snapshot to a Terrane ref.
+    SnapshotPublish {
+        /// Sandbox ID.
+        id: u64,
+        /// Snapshot name.
+        name: String,
+    },
+    /// Restore from a named snapshot or Terrane snapshot ref.
     Restore {
         /// Sandbox ID.
         id: u64,
@@ -371,6 +379,7 @@ impl Request {
             Self::Job { .. } => "job",
             Self::Dial { .. } => "dial",
             Self::Snapshot { .. } => "snapshot",
+            Self::SnapshotPublish { .. } => "snapshot-publish",
             Self::Restore { .. } => "restore",
             Self::SnapshotDelete { .. } => "snapshot-delete",
             Self::Roots { .. } => "roots",
@@ -415,6 +424,7 @@ impl Request {
             Self::Job { id, .. } => RequestKind::Operate(id, Op::Job),
             Self::Dial { id, .. } => RequestKind::Operate(id, Op::Dial),
             Self::Snapshot { id, .. } => RequestKind::Operate(id, Op::Snapshot),
+            Self::SnapshotPublish { id, .. } => RequestKind::Operate(id, Op::Export),
             Self::Restore { id, .. } => RequestKind::Operate(id, Op::Restore),
             Self::SnapshotDelete { id, .. } | Self::ExportDelete { id, .. } => {
                 RequestKind::Operate(id, Op::Prune)
@@ -503,10 +513,22 @@ impl Request {
                 id: get_u64(obj, "sandbox")?,
                 name: get_str(obj, "name")?.to_string(),
             }),
-            "restore" => Ok(Self::Restore {
+            "snapshot-publish" => Ok(Self::SnapshotPublish {
                 id: get_u64(obj, "sandbox")?,
                 name: get_str(obj, "name")?.to_string(),
             }),
+            "restore" => {
+                let id = get_u64(obj, "sandbox")?;
+                let name = if let Some(n) = get_opt_str(obj, "name")? {
+                    n.to_string()
+                } else if let Some(ft) = obj.get("from_terrane") {
+                    let ft_obj = as_object(ft, "from_terrane")?;
+                    get_str(ft_obj, "ref")?.to_string()
+                } else {
+                    return Err(field_err("name", "missing restore name or from_terrane"));
+                };
+                Ok(Self::Restore { id, name })
+            }
             "snapshot-delete" => Ok(Self::SnapshotDelete {
                 id: get_u64(obj, "sandbox")?,
                 name: get_str(obj, "name")?.to_string(),

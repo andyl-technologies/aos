@@ -35,6 +35,7 @@
     maxCpu = cfg.maxCpu;
     maxTasks = cfg.maxTasks;
     images = cfg.images;
+    hostRegistry = cfg.hostRegistry;
     attachRoots = cfg.attachRoots;
     secretRoots = cfg.secretRoots;
     socketRoots = cfg.socketRoots;

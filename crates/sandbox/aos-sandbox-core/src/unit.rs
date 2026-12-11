@@ -94,6 +94,10 @@ pub fn argv(host: &UnitHost, spec: &Spec) -> Vec<String> {
             "--bind-ro={}:/run/host/config",
             Runtime::Config.path(host.id)
         ),
+        format!(
+            "--bind-ro={}:/run/host/profile",
+            Runtime::HostProfile.path(host.id)
+        ),
     ];
 
     if !spec.sockets.is_empty() {

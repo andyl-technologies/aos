@@ -295,6 +295,9 @@ async fn dispatch_request(
         Request::Logs(id) => observe::handle_logs(ctx, id, stream).await?,
         Request::Events(id) => observe::handle_events(ctx, id, stream).await?,
         Request::Snapshot { id, name } => storage::handle_snapshot(ctx, id, name, stream).await?,
+        Request::SnapshotPublish { id, name } => {
+            storage::handle_snapshot_publish(ctx, id, name, stream).await?;
+        }
         Request::Restore { id, name } => storage::handle_restore(ctx, id, name, stream).await?,
         Request::SnapshotDelete { id, name } => {
             storage::handle_snapshot_delete(ctx, id, name, stream).await?;

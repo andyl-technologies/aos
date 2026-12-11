@@ -38,6 +38,7 @@ use aos_sandbox_core::layout::daemon_socket;
 
 use rpc::{CliClient, has_flag};
 
+pub use lifecycle::build_apm_install_argv;
 pub use transfer::{prepare_sanitized_git_seed, sanitize_git_config};
 
 /// Process-level options forwarded by a wrapper CLI (such as `aos --json sandbox ...`)
@@ -151,7 +152,8 @@ fn execute_invocation(client: &CliClient<'_>, inv: &Invocation) -> Result<i32, (
         ["snapshot", "create"] => lifecycle::cmd_named_op(client, inv, "snapshot"),
         ["snapshot", "list"] => lifecycle::cmd_list_names(client, inv, "snapshots"),
         ["snapshot", "delete"] => lifecycle::cmd_named_op(client, inv, "snapshot-delete"),
-        ["restore"] => lifecycle::cmd_named_op(client, inv, "restore"),
+        ["snapshot", "publish"] => lifecycle::cmd_snapshot_publish(client, inv),
+        ["restore"] => lifecycle::cmd_restore(client, inv),
 
         ["store", "add"] => lifecycle::cmd_store_root_edit(client, inv, true),
         ["store", "install"] => lifecycle::cmd_store_install(client, inv),

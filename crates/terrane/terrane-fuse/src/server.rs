@@ -472,6 +472,10 @@ pub struct ServerConfig {
     pub passthrough: bool,
     /// Number of worker threads reading `/dev/fuse`.
     pub workers: usize,
+    /// Owner UID reported on every FUSE inode attribute (default `0`).
+    pub uid: u32,
+    /// Owner GID reported on every FUSE inode attribute (default `0`).
+    pub gid: u32,
 }
 
 /// RAII guard tracking ownership and at-most-once release of a host-cache lease.
@@ -1033,6 +1037,8 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                     }
                     _ => ReplyRollback::None,
                 };
+                let mut reply = reply;
+                apply_owner_override(&mut reply, self.config.uid, self.config.gid);
                 (encode_reply(unique, &reply, is_dir_open), rollback)
             }
         }
@@ -1366,6 +1372,27 @@ impl<C: CacheClient + 'static> FuseServer<C> {
     }
 }
 
+fn apply_owner_override(reply: &mut Reply, uid: u32, gid: u32) {
+    if uid == 0 && gid == 0 {
+        return;
+    }
+    match reply {
+        Reply::Entry { attr, .. } | Reply::Attr { attr, .. } => {
+            attr.uid = uid;
+            attr.gid = gid;
+        }
+        Reply::EntriesPlus { entries, .. } => {
+            for (_, opt_attr) in entries {
+                if let Some(attr) = opt_attr {
+                    attr.uid = uid;
+                    attr.gid = gid;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1472,6 +1499,8 @@ mod tests {
                 owns_lease: true,
                 passthrough: false,
                 workers: 1,
+                uid: 0,
+                gid: 0,
             },
             Arc::clone(&cache),
             lease,
@@ -1579,6 +1608,8 @@ mod tests {
                 owns_lease: false,
                 passthrough: false,
                 workers: 1,
+                uid: 0,
+                gid: 0,
             },
             Arc::clone(&cache),
             borrowed,
@@ -1630,6 +1661,8 @@ mod tests {
                 owns_lease: false,
                 passthrough: false,
                 workers: 4,
+                uid: 1_048_576,
+                gid: 1_048_576,
             },
             cache,
         )?);

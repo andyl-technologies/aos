@@ -284,6 +284,7 @@ def request (verb : String) (id fresh : Nat) (name : Text) (seed : Bool) :
   | "job" => pure (.job id 0 .list)
   | "dial" => pure (.dial id 0)
   | "snapshot" => pure (.snapshot id name)
+  | "snapshot-publish" => pure (.snapshotPublish id name)
   | "restore" => pure (.restore id name)
   | "snapshot-delete" => pure (.snapshotDelete id name)
   | "roots" => pure (.roots id [] [])
@@ -427,6 +428,7 @@ def run (j : Json) : Except String Json := do
     ("store", textJson (Runtime.path id .store)),
     ("mnt", textJson (Runtime.path id .mnt)),
     ("config", textJson (Runtime.path id .config)),
+    ("hostProfile", textJson (Runtime.path id .hostProfile)),
     ("execSocket", textJson (Runtime.path id .execSocket)),
     ("secret", textJson (Runtime.path id (.secret name))),
     ("socket", textJson (Runtime.path id (.socket name))),

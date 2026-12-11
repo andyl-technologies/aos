@@ -12,11 +12,12 @@ use aos_sandbox_core::helpers::HelperCall;
 use aos_sandbox_core::layout::{Item, sandbox_dir};
 use aos_sandbox_core::lifecycle::Op;
 use aos_sandbox_core::report::AuditRecord;
-use aos_sandbox_core::spec::{AttachSource, Attachment};
+use aos_sandbox_core::spec::{AttachSource, Attachment, valid_terrane_domain, valid_terrane_ref};
 use aos_sandbox_core::wire::WireResult;
 use serde_json::{Value, json};
 
 use crate::ipc::write_json_frame;
+use crate::snapshot_terrane::{publish_snapshot_to_terrane, restore_snapshot_from_terrane};
 use crate::state::{LoadedSandbox, list_named_entries, list_sandboxes, write_spec};
 
 use super::context::{LockMode, RequestCtx, owner_refusals, references_valid};
@@ -116,13 +117,119 @@ pub(crate) async fn handle_snapshot(
     .await
 }
 
-/// Handles a `restore` request rolling sandbox `id` back to snapshot `name`.
+/// Handles a `snapshot-publish` request publishing local snapshot `name` to Terrane.
+pub(crate) async fn handle_snapshot_publish(
+    ctx: &RequestCtx<'_>,
+    id: u64,
+    name: String,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let Some(auth) = ctx
+        .lock_and_authorize(
+            id,
+            "snapshot-publish",
+            Op::Export,
+            LockMode::Exclusive,
+            true,
+            stream,
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+
+    let dest_ref = ctx.raw_req.get("to").and_then(Value::as_str).unwrap_or("");
+    let domain = ctx
+        .raw_req
+        .get("domain")
+        .and_then(Value::as_str)
+        .unwrap_or("public");
+    if !valid_terrane_ref(dest_ref) || !valid_terrane_domain(domain) {
+        let _ = write_json_frame(
+            stream,
+            &json!({
+                "version": 1,
+                "result": "invalid",
+                "problems": [{"problem": "attachmentTerrane", "subject": dest_ref}],
+            }),
+        );
+        return Ok(());
+    }
+
+    let allowed = ctx.policy.terrane.enabled
+        && !ctx.policy.terrane.store.is_empty()
+        && (ctx.policy.terrane.domains.is_empty()
+            || ctx.policy.terrane.domains.iter().any(|d| d == domain));
+    if !allowed {
+        let _ = write_json_frame(
+            stream,
+            &json!({
+                "version": 1,
+                "result": "refused",
+                "refusals": [{"refusal": "attachment", "subject": domain}],
+            }),
+        );
+        return Ok(());
+    }
+
+    if !ctx.audit_ok_or_unavailable(
+        stream,
+        "snapshot-publish",
+        Some(id),
+        None,
+        Some(format!("{name}->terrane:{domain}:{dest_ref}")),
+    ) {
+        return Ok(());
+    }
+
+    let author = format!("sandbox:{}:uid:{}", id, ctx.peer.uid);
+    match publish_snapshot_to_terrane(
+        id,
+        &name,
+        &auth.sbx.spec.base,
+        dest_ref,
+        domain,
+        &ctx.policy.terrane,
+        &author,
+    ) {
+        Ok(pub_commit) => {
+            let _ = write_json_frame(
+                stream,
+                &json!({
+                    "version": 1,
+                    "result": "ok",
+                    "commit": pub_commit.commit,
+                    "tree": pub_commit.tree,
+                    "ref": pub_commit.ref_name,
+                    "domain": pub_commit.domain,
+                    "seq": pub_commit.seq,
+                    "files": pub_commit.files,
+                    "bytes": pub_commit.bytes,
+                }),
+            );
+        }
+        Err(msg) => {
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": "snapshot-publish", "message": msg}),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Handles a `restore` request rolling sandbox `id` back to local snapshot
+/// `name` or a Terrane snapshot reference (`from_terrane`).
 pub(crate) async fn handle_restore(
     ctx: &RequestCtx<'_>,
     id: u64,
     name: String,
     stream: &mut UnixStream,
 ) -> Result<(), String> {
+    if let Some(terrane_req) = ctx.raw_req.get("from_terrane") {
+        return handle_restore_from_terrane(ctx, id, terrane_req, stream).await;
+    }
+
     let Some(mut auth) = ctx
         .lock_and_authorize(
             id,
@@ -167,6 +274,150 @@ pub(crate) async fn handle_restore(
                 }
             }
             let _ = write_json_frame(stream, &json!({"version": 1, "result": "ok"}));
+        }
+        Err(msg) => {
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": "restore", "message": msg}),
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn handle_restore_from_terrane(
+    ctx: &RequestCtx<'_>,
+    id: u64,
+    terrane_req: &Value,
+    stream: &mut UnixStream,
+) -> Result<(), String> {
+    let Some(mut auth) = ctx
+        .lock_and_authorize(
+            id,
+            "restore",
+            Op::Restore,
+            LockMode::Exclusive,
+            true,
+            stream,
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+
+    let src_ref = terrane_req.get("ref").and_then(Value::as_str).unwrap_or("");
+    let domain = terrane_req
+        .get("domain")
+        .and_then(Value::as_str)
+        .unwrap_or("public");
+    if !valid_terrane_ref(src_ref) || !valid_terrane_domain(domain) {
+        let _ = write_json_frame(
+            stream,
+            &json!({
+                "version": 1,
+                "result": "invalid",
+                "problems": [{"problem": "attachmentTerrane", "subject": src_ref}],
+            }),
+        );
+        return Ok(());
+    }
+
+    let allowed = ctx.policy.terrane.enabled
+        && !ctx.policy.terrane.store.is_empty()
+        && (ctx.policy.terrane.domains.is_empty()
+            || ctx.policy.terrane.domains.iter().any(|d| d == domain));
+    if !allowed {
+        let _ = write_json_frame(
+            stream,
+            &json!({
+                "version": 1,
+                "result": "refused",
+                "refusals": [{"refusal": "attachment", "subject": domain}],
+            }),
+        );
+        return Ok(());
+    }
+
+    if !ctx.audit_ok_or_unavailable(
+        stream,
+        "restore",
+        Some(id),
+        None,
+        Some(format!("terrane:{domain}:{src_ref}")),
+    ) {
+        return Ok(());
+    }
+
+    let sbx_dir = PathBuf::from(sandbox_dir(id));
+    let tmp_target = sbx_dir.join(format!(".terrane-restore.{}.tmp", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_target);
+
+    let manifest = match restore_snapshot_from_terrane(
+        id,
+        src_ref,
+        domain,
+        &ctx.policy.terrane,
+        &tmp_target,
+    ) {
+        Ok(m) => m,
+        Err(msg) => {
+            let _ = fs::remove_dir_all(&tmp_target);
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": "restore", "message": msg}),
+            );
+            return Ok(());
+        }
+    };
+
+    let swap_res: Result<(), String> = (|| {
+        let upper_path = PathBuf::from(Item::Upper.path(id));
+        let work_path = PathBuf::from(Item::Work.path(id));
+        let upper_old = sbx_dir.join(".upper.old");
+        let work_old = sbx_dir.join(".work.old");
+        let _ = fs::remove_dir_all(&upper_old);
+        let _ = fs::remove_dir_all(&work_old);
+
+        if upper_path.exists() {
+            fs::rename(&upper_path, &upper_old).map_err(|e| format!("rotate upper: {e}"))?;
+        }
+        fs::rename(tmp_target.join("upper"), &upper_path)
+            .map_err(|e| format!("swap restored upper: {e}"))?;
+        let _ = fs::remove_dir_all(&upper_old);
+
+        if work_path.exists() {
+            fs::rename(&work_path, &work_old).map_err(|e| format!("rotate work: {e}"))?;
+        }
+        fs::rename(tmp_target.join("work"), &work_path)
+            .map_err(|e| format!("swap restored work: {e}"))?;
+        let _ = fs::remove_dir_all(&work_old);
+
+        let ow = PathBuf::from(Item::OverlayWork.path(id));
+        let _ = fs::remove_dir_all(&ow);
+        fs::create_dir_all(&ow).map_err(|e| format!("recreate overlay-work: {e}"))?;
+        run_helper(
+            ctx.config,
+            &HelperCall::RootfsCacheClear(id),
+            &json!({}),
+            None,
+        )?;
+
+        auth.sbx.spec.roots = manifest.roots.clone();
+        write_spec(id, &auth.sbx.spec).map_err(|e| format!("write restored spec: {e}"))?;
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_target);
+    match swap_res {
+        Ok(()) => {
+            let _ = write_json_frame(
+                stream,
+                &json!({
+                    "version": 1,
+                    "result": "ok",
+                    "manifest": manifest,
+                }),
+            );
         }
         Err(msg) => {
             let _ = write_json_frame(

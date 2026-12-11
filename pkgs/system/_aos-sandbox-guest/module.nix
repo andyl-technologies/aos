@@ -196,7 +196,7 @@ in {
 
         sandbox-systemd-conf = cfgFile "/etc/systemd/system.conf" "0644" ''
           [Manager]
-          DefaultEnvironment="AOS_RUNTIME=container" "PATH=/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          DefaultEnvironment="AOS_RUNTIME=container" "PATH=/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/run/host/profile/bin:/run/host/profile/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
           DefaultTimeoutStartSec=30s
           DefaultTimeoutStopSec=15s
         '';
@@ -346,7 +346,7 @@ in {
           export AOS_RUNTIME="container"
           export SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
           export NIX_SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"
-          export PATH="/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          export PATH="/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/run/host/profile/bin:/run/host/profile/sbin:/run/current-system/sw/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
           if [ -z "''${XDG_RUNTIME_DIR:-}" ]; then
             _uid="$(id -u 2>/dev/null || true)"
             if [ -n "$_uid" ] && [ -d "/run/user/$_uid" ]; then

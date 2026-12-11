@@ -21,6 +21,10 @@
         "/var/lib/profiles/per-user/root/current/bin"
         "/var/lib/profiles/per-user/root/current/sbin"
       ]
+      ++ lib.optionals containerTarget [
+        "/run/host/profile/bin"
+        "/run/host/profile/sbin"
+      ]
       ++ [
         "/var/lib/profiles/system/current/bin"
         "/var/lib/profiles/system/current/sbin"

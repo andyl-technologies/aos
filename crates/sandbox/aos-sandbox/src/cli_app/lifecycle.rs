@@ -11,10 +11,11 @@ use aos_sandbox_core::spec::{AttachSource, Attachment};
 use aos_sandbox_core::wire::{grant_to_json, parse_grant_json};
 use serde_json::{Map, Value, json};
 
+use super::config::exec_guest_helper;
 use super::format::{
-    print_access_human, print_cache_status, print_dry_run_plan, print_json, print_limits_human,
-    print_list_human, print_net_human, print_repair_dry_run_human, print_sessions_human,
-    print_stats_human, print_status_human, print_string_array_human,
+    print_access_human, print_cache_status, print_dry_run_plan, print_export_terrane_human,
+    print_json, print_limits_human, print_list_human, print_net_human, print_repair_dry_run_human,
+    print_sessions_human, print_stats_human, print_status_human, print_string_array_human,
 };
 use super::rpc::{CliClient, flag_value, flag_values, has_flag};
 use super::spec_builder::{
@@ -398,52 +399,171 @@ pub(super) fn cmd_store_root_edit(
     client.check_reply(&reply)
 }
 
-/// Builds a Nix installable (if needed) and registers its outputs as sandbox store roots.
+/// Builds the in-guest `apm install` argument vector for `store install`,
+/// selecting the read-only `/run/host/registry` mirror when `has_host_registry`
+/// is `true`.
+#[must_use]
+pub fn build_apm_install_argv(packages: &[String], has_host_registry: bool) -> Vec<String> {
+    let mut argv = vec![
+        "apm".to_string(),
+        "install".to_string(),
+        "--yes".to_string(),
+    ];
+    if has_host_registry {
+        argv.push("--registry".to_string());
+        argv.push("file:///run/host/registry".to_string());
+    }
+    argv.extend(packages.iter().cloned());
+    argv
+}
+
+/// Installs one or more `/nix/store/...` paths (via zero-copy `roots` sync)
+/// and/or `apm` package names (via in-sandbox `apm install`, using the offline
+/// host registry at `/run/host/registry` when configured).
 pub(super) fn cmd_store_install(
     client: &CliClient<'_>,
     inv: &Invocation,
 ) -> Result<i32, (i32, String)> {
     let id = client.resolve_sandbox_id(&inv.args[0])?;
-    let pkg = &inv.args[1];
 
-    let store_paths: Vec<String> = if aos_sandbox_core::spec::valid_store_path(pkg) {
-        vec![pkg.clone()]
-    } else {
-        let output = std::process::Command::new("nix")
-            .args(["build", "--no-link", "--print-out-paths", pkg])
-            .output()
-            .map_err(|e| (1, format!("run nix build for `{pkg}`: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err((1, format!("nix build `{pkg}` failed: {}", stderr.trim())));
+    let mut targets: Vec<&str> = Vec::with_capacity(1 + inv.rest.len());
+    targets.push(inv.args[1].as_str());
+    for extra in &inv.rest {
+        targets.push(extra.as_str());
+    }
+
+    let mut store_paths: Vec<String> = Vec::new();
+    let mut packages: Vec<String> = Vec::new();
+    for raw in targets {
+        if raw.starts_with("/nix/store/") {
+            if !aos_sandbox_core::spec::valid_store_path(raw) {
+                return Err((2, format!("invalid store path `{raw}`")));
+            }
+            if !store_paths.iter().any(|p| p == raw) {
+                store_paths.push(raw.to_string());
+            }
+        } else {
+            if raw.is_empty()
+                || raw.starts_with('-')
+                || raw.bytes().any(|b| b == 0 || b.is_ascii_whitespace())
+            {
+                return Err((2, format!("invalid package name `{raw}`")));
+            }
+            if !packages.iter().any(|p| p == raw) {
+                packages.push(raw.to_string());
+            }
         }
-        let paths: Vec<String> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| aos_sandbox_core::spec::valid_store_path(l))
-            .map(str::to_string)
-            .collect();
-        if paths.is_empty() {
-            return Err((
-                1,
-                format!("nix build `{pkg}` produced no valid store paths"),
-            ));
+    }
+
+    if !store_paths.is_empty() {
+        let reply = client.rpc_simple(&json!({
+            "version": 1,
+            "do": "roots",
+            "sandbox": id,
+            "add": store_paths,
+            "remove": [],
+        }))?;
+        let code = client.check_reply(&reply)?;
+        if code != 0 {
+            return Ok(code);
         }
-        paths
-    };
+        if !client.json {
+            for p in &store_paths {
+                println!("{p}");
+            }
+        }
+    }
+
+    if !packages.is_empty() {
+        let limits_reply = client.rpc_simple(&json!({"version": 1, "do": "limits"}))?;
+        let limits_code = client.check_reply(&limits_reply)?;
+        if limits_code != 0 {
+            return Ok(limits_code);
+        }
+        let has_host_registry = limits_reply
+            .get("hostRegistry")
+            .and_then(Value::as_str)
+            .is_some_and(|dir| !dir.is_empty());
+        let argv = build_apm_install_argv(&packages, has_host_registry);
+        return exec_guest_helper(client, id, &argv, None);
+    }
+
+    Ok(0)
+}
+
+/// Publishes a named local snapshot into Terrane (`snapshot publish`).
+pub(super) fn cmd_snapshot_publish(
+    client: &CliClient<'_>,
+    inv: &Invocation,
+) -> Result<i32, (i32, String)> {
+    let id = client.resolve_sandbox_id(&inv.args[0])?;
+    let snap_name = &inv.args[1];
+    let dest_ref = flag_value(inv, "to")
+        .ok_or_else(|| (2, "snapshot publish requires --to <ref>".to_string()))?;
+    let domain = flag_value(inv, "domain").unwrap_or("public");
 
     let reply = client.rpc_simple(&json!({
         "version": 1,
-        "do": "roots",
+        "do": "snapshot-publish",
         "sandbox": id,
-        "add": store_paths,
-        "remove": [],
+        "name": snap_name,
+        "to": dest_ref,
+        "domain": domain,
     }))?;
     let code = client.check_reply(&reply)?;
-    if code == 0 {
-        for p in &store_paths {
-            println!("{p}");
-        }
+    if code != 0 {
+        return Ok(code);
+    }
+    if client.json {
+        print_json(&reply);
+    } else {
+        print_export_terrane_human(&reply, dest_ref);
+    }
+    Ok(0)
+}
+
+/// Restores a sandbox from either a local snapshot name or `--from-terrane <ref>` (`restore`).
+pub(super) fn cmd_restore(client: &CliClient<'_>, inv: &Invocation) -> Result<i32, (i32, String)> {
+    let id = client.resolve_sandbox_id(&inv.args[0])?;
+    let local_name = inv.args.get(1).map(String::as_str);
+    let from_terrane = flag_value(inv, "from-terrane");
+
+    if local_name.is_some() && from_terrane.is_some() {
+        return Err((
+            2,
+            "cannot specify both a local snapshot name and --from-terrane".to_string(),
+        ));
+    }
+
+    let req = if let Some(src_ref) = from_terrane {
+        let domain = flag_value(inv, "domain").unwrap_or("public");
+        json!({
+            "version": 1,
+            "do": "restore",
+            "sandbox": id,
+            "from_terrane": {
+                "ref": src_ref,
+                "domain": domain,
+            },
+        })
+    } else if let Some(name) = local_name {
+        json!({
+            "version": 1,
+            "do": "restore",
+            "sandbox": id,
+            "name": name,
+        })
+    } else {
+        return Err((
+            2,
+            "restore requires either a snapshot <name> or --from-terrane <ref>".to_string(),
+        ));
+    };
+
+    let reply = client.rpc_simple(&req)?;
+    let code = client.check_reply(&reply)?;
+    if code == 0 && client.json {
+        print_json(&reply);
     }
     Ok(code)
 }

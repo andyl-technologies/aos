@@ -448,6 +448,53 @@ pub fn valid_subpath(subpath: &str) -> bool {
     subpath.is_empty() || valid_terrane_ref(subpath)
 }
 
+fn valid_base_ref_fragment(reference: &str) -> bool {
+    if !valid_terrane_ref(reference) {
+        return false;
+    }
+    match reference.split_once(':') {
+        None => true,
+        Some((scheme, rest)) => scheme == "blake3" && !rest.is_empty() && !rest.contains(':'),
+    }
+}
+
+/// Parses a Terrane base-image specifier (`terrane:<ref>` or `terrane:<domain>:<ref>`)
+/// into `(domain, ref)` (`Sandbox.Spec.parseTerraneBaseImage`).
+///
+/// Without an explicit domain, defaults to `"public"`. Validates that both
+/// domain and ref are non-empty and free of whitespace, NUL, or `..` traversal.
+#[must_use]
+pub fn parse_terrane_base_image(raw: &str) -> Option<(String, String)> {
+    let rest = raw.strip_prefix("terrane:")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let (domain, reference) = match rest.split_once(':') {
+        None => ("public", rest),
+        Some(("blake3", _)) => ("public", rest),
+        Some((dom, ref_part)) => (dom, ref_part),
+    };
+    if valid_terrane_domain(domain) && valid_base_ref_fragment(reference) {
+        Some((domain.to_string(), reference.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Returns whether `raw` is a valid `terrane:[<domain>:]<ref>` base-image specifier
+/// (`Sandbox.Spec.validTerraneBaseImage`).
+#[must_use]
+pub fn valid_terrane_base_image(raw: &str) -> bool {
+    parse_terrane_base_image(raw).is_some()
+}
+
+/// Validates a sandbox base image: either a top-level `/nix/store/<name>` path
+/// or a `terrane:[<domain>:]<ref>` reference (`Sandbox.Spec.validBaseImage`).
+#[must_use]
+pub fn valid_base_image(input: &str) -> bool {
+    valid_store_path(input) || valid_terrane_base_image(input)
+}
+
 /// Validates a top-level `/nix/store/<name>` store path.
 #[must_use]
 pub fn valid_store_path(input: &str) -> bool {
@@ -508,7 +555,7 @@ impl Spec {
         if !valid_name(&self.name) {
             out.push(Problem::Name);
         }
-        if !valid_store_path(&self.base) {
+        if !valid_base_image(&self.base) {
             out.push(Problem::Base);
         }
         for root in &self.roots {
@@ -1208,4 +1255,61 @@ pub fn valid_config_module_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_validates_terrane_base_images() {
+        assert_eq!(
+            parse_terrane_base_image("terrane:heads/aos-base"),
+            Some(("public".to_string(), "heads/aos-base".to_string()))
+        );
+        assert_eq!(
+            parse_terrane_base_image("terrane:public:tags/v1.0"),
+            Some(("public".to_string(), "tags/v1.0".to_string()))
+        );
+        assert_eq!(
+            parse_terrane_base_image("terrane:private/team:heads/dev"),
+            Some(("private/team".to_string(), "heads/dev".to_string()))
+        );
+        let digest = format!("blake3:{}", "a".repeat(64));
+        assert_eq!(
+            parse_terrane_base_image(&format!("terrane:{digest}")),
+            Some(("public".to_string(), digest.clone()))
+        );
+        assert_eq!(
+            parse_terrane_base_image(&format!("terrane:private/team:{digest}")),
+            Some(("private/team".to_string(), digest))
+        );
+
+        assert!(valid_base_image(
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-base"
+        ));
+        assert!(valid_base_image("terrane:heads/aos-base"));
+
+        for bad in [
+            "",
+            "terrane:",
+            "terrane: ",
+            "terrane:heads/../escape",
+            "terrane:heads/with space",
+            "terrane:heads/with\0nul",
+            "terrane:bad-domain:heads/main",
+            "terrane:public:",
+            "terrane::heads/main",
+            "docker:alpine",
+        ] {
+            assert!(
+                !valid_terrane_base_image(bad),
+                "expected `{bad}` to be rejected"
+            );
+            assert!(
+                !valid_base_image(bad),
+                "expected valid_base_image(`{bad}`) to be false"
+            );
+        }
+    }
 }

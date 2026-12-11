@@ -61,6 +61,11 @@ pub(super) fn print_limits_human(reply: &Value) {
     println!("max_cpu:\t{}%", reply["maxCpu"]);
     println!("max_tasks:\t{}", reply["maxTasks"]);
     println!("internet:\t{}", reply["internet"]);
+    if let Some(host_reg) = reply.get("hostRegistry").and_then(Value::as_str)
+        && !host_reg.is_empty()
+    {
+        println!("host_registry:\t{host_reg}");
+    }
     if let Some(images) = reply.get("images").and_then(Value::as_array) {
         let list: Vec<&str> = images.iter().filter_map(Value::as_str).collect();
         println!("images:\t\t{}", list.join(", "));

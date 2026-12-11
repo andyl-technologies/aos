@@ -243,7 +243,13 @@ in {
     images = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [];
-      description = "Approved read-only base image store paths permitted by host policy.";
+      description = "Approved read-only base image store paths or Terrane references permitted by host policy.";
+    };
+
+    hostRegistry = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional host directory containing an offline APM registry bind-mounted read-only at `/run/host/registry` inside sandboxes.";
     };
 
     attachRoots = lib.mkOption {

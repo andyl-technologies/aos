@@ -179,6 +179,7 @@ def parsePolicy (j : Json) : Except String HostPolicy.HostPolicy := do
     terraneIssuers := match j.getObjVal? "terrane" with
       | .ok t => textItems t "issuers"
       | .error _ => []
+    hostRegistry := textOpt j "hostRegistry"
   }
 
 end Reference
