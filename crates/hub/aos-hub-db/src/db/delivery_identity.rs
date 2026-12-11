@@ -1221,7 +1221,122 @@ pub fn validate_endpoint_host_for_boundary(
     }
 }
 
+/// Enforces the formal `Posture.cleartextSafe` rule for cleartext HTTP endpoints.
+///
+/// Cleartext HTTP requires a durable operator acknowledgement and is admitted
+/// only when serving exclusively anonymous public machine data (no auth, web,
+/// or OCI) or inside a non-public network boundary with protected transport.
+///
+/// # Errors
+///
+/// Returns an error when cleartext HTTP lacks acknowledgement or violates
+/// `Posture.cleartextSafe`.
+pub fn validate_endpoint_cleartext_posture(
+    scheme: &str,
+    cleartext_acknowledged: bool,
+    boundary_kind: &str,
+    protected_transport: bool,
+    anonymous_machine_only: bool,
+) -> Result<()> {
+    use aos_hub_model::endpoint::{EndpointPosture, EndpointRealm};
+
+    if scheme != "http" {
+        return Ok(());
+    }
+    if !cleartext_acknowledged {
+        bail!("cleartext endpoint requires a durable acknowledgement");
+    }
+    let posture = EndpointPosture {
+        realm: if boundary_kind == "public" {
+            EndpointRealm::PublicInternet
+        } else {
+            EndpointRealm::Boundary(1)
+        },
+        cleartext_acknowledged,
+        protected_transport,
+        anonymous_machine_only,
+    };
+    if !posture.cleartext_safe() {
+        bail!(
+            "cleartext HTTP endpoint cannot serve authenticated, web, or OCI routes on a public \
+             or unprotected network boundary"
+        );
+    }
+    Ok(())
+}
+
 impl Database {
+    /// Returns whether any route attached to `endpoint_id` serves authenticated,
+    /// web, or OCI traffic (so cleartext HTTP requires protected transport).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn endpoint_has_non_anonymous_machine_routes(
+        &self,
+        endpoint_id: &str,
+    ) -> Result<bool> {
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT 1 FROM routes r
+                 WHERE r.endpoint_id = ?1
+                   AND (r.access_policy_kind <> 'public'
+                     OR r.serves_web = 1
+                     OR EXISTS (SELECT 1 FROM route_oci_capabilities c
+                       WHERE c.route_id = r.id))
+                 UNION ALL
+                 SELECT 1 FROM instance_oci_routes ir
+                 WHERE ir.endpoint_id = ?1
+                 LIMIT 1",
+                &vals![endpoint_id],
+            )
+            .await?;
+        Ok(row.is_some())
+    }
+
+    /// Validates that `endpoint_id` at `endpoint_generation` satisfies
+    /// `Posture.cleartextSafe` for a route with `anonymous_machine_only`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the endpoint, generation, or boundary is missing,
+    /// when cleartext HTTP violates `Posture.cleartextSafe`, or on database
+    /// failure.
+    pub async fn ensure_endpoint_cleartext_safe_for_route(
+        &self,
+        endpoint_id: &str,
+        endpoint_generation: i64,
+        anonymous_machine_only: bool,
+    ) -> Result<()> {
+        let endpoint = self
+            .endpoint(endpoint_id)
+            .await?
+            .context("route endpoint does not exist")?;
+        if endpoint.scheme != "http" {
+            return Ok(());
+        }
+        let revision = self
+            .endpoint_revision(endpoint_id, endpoint_generation)
+            .await?
+            .context("route endpoint generation does not exist")?;
+        let boundary = self
+            .network_policy(&endpoint.network_policy_id)
+            .await?
+            .context("endpoint boundary does not exist")?;
+        let boundary_rev = self
+            .network_policy_revision(&endpoint.network_policy_id, revision.spec.boundary_revision)
+            .await?
+            .context("endpoint boundary revision does not exist")?;
+        validate_endpoint_cleartext_posture(
+            &endpoint.scheme,
+            endpoint.cleartext_acknowledged_at.is_some(),
+            &boundary.kind,
+            boundary_rev.spec.protected_transport_required,
+            anonymous_machine_only,
+        )
+    }
+
     /// Resolves the one HTTPS/443 terminator identity pinned for a domain.
     ///
     /// # Errors
@@ -4637,6 +4752,27 @@ impl Database {
         {
             bail!("endpoint is stale or its TLS shape is invalid");
         }
+        if endpoint.scheme == "http"
+            && self
+                .endpoint_has_non_anonymous_machine_routes(endpoint_id)
+                .await?
+        {
+            let boundary = self
+                .network_policy(&endpoint.network_policy_id)
+                .await?
+                .context("endpoint boundary does not exist")?;
+            let boundary_rev = self
+                .network_policy_revision(&endpoint.network_policy_id, spec.boundary_revision)
+                .await?
+                .context("endpoint boundary revision does not exist")?;
+            validate_endpoint_cleartext_posture(
+                &endpoint.scheme,
+                endpoint.cleartext_acknowledged_at.is_some(),
+                &boundary.kind,
+                boundary_rev.spec.protected_transport_required,
+                false,
+            )?;
+        }
         let previous = endpoint
             .desired_generation
             .context("endpoint has no selected generation")?;
@@ -6358,6 +6494,19 @@ mod tests {
             )
             .await
             .is_err()
+        );
+
+        // KER-9: Posture.cleartextSafe allows cleartext HTTP only for anonymous
+        // public machine-only routes or private boundaries with protected transport.
+        assert!(validate_endpoint_cleartext_posture("http", true, "public", false, true).is_ok());
+        assert!(validate_endpoint_cleartext_posture("http", true, "public", false, false).is_err());
+        assert!(
+            validate_endpoint_cleartext_posture("http", true, "private", false, false).is_err()
+        );
+        assert!(validate_endpoint_cleartext_posture("http", true, "private", true, false).is_ok());
+        assert!(validate_endpoint_cleartext_posture("http", false, "private", true, true).is_err());
+        assert!(
+            validate_endpoint_cleartext_posture("https", false, "public", false, false).is_ok()
         );
     }
 }

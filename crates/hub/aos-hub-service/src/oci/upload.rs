@@ -1715,6 +1715,7 @@ impl RpcService {
                         placement.id,
                         digest,
                         claimed.uploaded_size,
+                        &claimed.id,
                     )
                     .await;
                 match pending {

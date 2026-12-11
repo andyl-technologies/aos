@@ -340,6 +340,8 @@ fn success_record(
 /// Aggregate result of one bounded OCI untracked-repair controller pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OciUntrackedRepairControllerStats {
+    /// Expired or stale repair plans automatically moved to `aborted`.
+    pub aborted: u64,
     /// Pending delete repairs claimed from durable storage.
     pub claimed: u64,
     /// Untracked provider objects durably confirmed absent.
@@ -378,7 +380,13 @@ impl OciUntrackedRepairController {
             now >= 0 && (1..=MAX_ACTIONS_PER_PASS).contains(&limit),
             "invalid OCI untracked-repair execution bound"
         );
-        let mut stats = OciUntrackedRepairControllerStats::default();
+        let mut stats = OciUntrackedRepairControllerStats {
+            aborted: self
+                .db
+                .expire_stalled_oci_untracked_repair_plans(controller_now(now), limit)
+                .await?,
+            ..OciUntrackedRepairControllerStats::default()
+        };
         for _ in 0..limit {
             let claim_now = controller_now(now);
             let claim_token = uuid::Uuid::new_v4().simple().to_string();

@@ -975,7 +975,12 @@ impl Database {
                AND (?4 = 'public' OR NOT EXISTS (
                  SELECT 1 FROM routes r
                  WHERE r.cache_id = ?1 AND r.enabled = 1
-                   AND r.access_policy_kind = 'public'))",
+                   AND r.access_policy_kind = 'public'))
+               AND (?4 <> 'private' OR NOT EXISTS (
+                 SELECT 1 FROM routes r
+                 WHERE r.cache_id = ?1 AND r.enabled = 1
+                   AND r.access_policy_kind IN ('external_provider', 'private_network')
+                   AND r.access_policy_json NOT LIKE '%\"restricted\":true%'))",
                 &vals![
                     id,
                     expected_version,
@@ -1024,6 +1029,14 @@ impl Database {
                         "SELECT 1 FROM routes
                          WHERE registry_id = ?1 AND enabled = 1
                            AND access_policy_kind = 'public'
+                         UNION ALL
+                         SELECT 1 FROM instance_oci_routes ir
+                         WHERE ir.enabled = 1
+                           AND ir.access_policy_kind = 'public'
+                           AND (ir.default_registry_id = ?1
+                             OR EXISTS (
+                               SELECT 1 FROM registry_oci_namespaces ns
+                               WHERE ns.registry_id = ?1 AND ns.enabled = 1))
                          LIMIT 1",
                         &vals![registry_id],
                     )
@@ -3041,6 +3054,12 @@ impl Database {
             .endpoint(&spec.endpoint_id)
             .await?
             .context("route endpoint does not exist")?;
+        self.ensure_endpoint_cleartext_safe_for_route(
+            &spec.endpoint_id,
+            spec.endpoint_generation,
+            spec.access_policy_kind == "public" && !spec.serves_web && !spec.serves_oci,
+        )
+        .await?;
         let topology_event_id = format!("topology-event:{}", Uuid::new_v4().simple());
         let topology_event_payload = serde_json::to_string(&serde_json::json!({
             "type": "topology.route.created",
@@ -3166,6 +3185,16 @@ impl Database {
                      OR EXISTS (
                        SELECT 1 FROM binary_caches surface
                        WHERE surface.id = ?14 AND surface.visibility = 'public'
+                         AND surface.deleted_at IS NULL))
+                   AND (?31 = 0
+                     OR ?16 NOT IN ('external_provider', 'private_network')
+                     OR ?22 LIKE '%\"restricted\":true%'
+                     OR EXISTS (
+                       SELECT 1 FROM registries surface
+                       WHERE surface.id = ?13 AND surface.visibility <> 'private')
+                     OR EXISTS (
+                       SELECT 1 FROM binary_caches surface
+                       WHERE surface.id = ?14 AND surface.visibility <> 'private'
                          AND surface.deleted_at IS NULL))",
                 vals![
                     id,
@@ -3449,18 +3478,37 @@ impl Database {
                 occurred_at: now,
             })
             .expecting(1),
-            // Enabling an OCI route invalidates in-review retiring OCI GC
-            // plans that froze a disabled exposure state.
-            Statement::new(
-                "UPDATE oci_registry_state
-                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
-                 WHERE ?3 = 1
-                   AND registry_id = (SELECT r.registry_id FROM routes r
-                     WHERE r.id = ?1 AND r.enabled = 1 AND r.registry_id IS NOT NULL)",
-                vals![id, now, i64::from(spec.serves_oci && spec.enabled)],
-            )
-            .unchecked(),
         ]);
+        if spec.serves_oci
+            && spec.enabled
+            && let Some(registry_id) = registry_id
+        {
+            // Enabling an OCI route invalidates in-review retiring OCI GC
+            // plans that froze a disabled exposure state, while failing closed
+            // if an active GC lock or collecting purge fence is held.
+            statements.extend([
+                Statement::new(
+                    "INSERT INTO oci_registry_state
+                       (registry_id, mutation_epoch, charged_bytes, charged_objects, updated_at)
+                     SELECT ?1, 0, 0, 0, ?2 FROM registries WHERE id = ?1
+                     ON CONFLICT(registry_id) DO NOTHING",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                     WHERE registry_id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                         WHERE registry_lock.registry_id = oci_registry_state.registry_id)
+                       AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                         WHERE purge_fence.registry_id = oci_registry_state.registry_id
+                           AND purge_fence.state = 'collecting')",
+                    vals![registry_id, now],
+                )
+                .expecting(1),
+            ]);
+        }
         self.backend.checked_batch(&statements).await?;
         self.route(id).await?.context("created route disappeared")
     }
@@ -3708,6 +3756,12 @@ impl Database {
             .endpoint(&spec.endpoint_id)
             .await?
             .context("route endpoint does not exist")?;
+        self.ensure_endpoint_cleartext_safe_for_route(
+            &spec.endpoint_id,
+            spec.endpoint_generation,
+            spec.access_policy_kind == "public" && !spec.serves_web && !spec.serves_oci,
+        )
+        .await?;
         let topology_event_id = format!("topology-event:{}", Uuid::new_v4().simple());
         let topology_event_payload = serde_json::to_string(&serde_json::json!({
             "type": "topology.route.revised",
@@ -3863,6 +3917,18 @@ impl Database {
                        SELECT 1 FROM binary_caches surface
                        WHERE surface.id = routes.cache_id
                          AND surface.visibility = 'public'
+                         AND surface.deleted_at IS NULL))
+                   AND (?29 = 0
+                     OR ?14 NOT IN ('external_provider', 'private_network')
+                     OR ?20 LIKE '%\"restricted\":true%'
+                     OR EXISTS (
+                       SELECT 1 FROM registries surface
+                       WHERE surface.id = routes.registry_id
+                         AND surface.visibility <> 'private')
+                     OR EXISTS (
+                       SELECT 1 FROM binary_caches surface
+                       WHERE surface.id = routes.cache_id
+                         AND surface.visibility <> 'private'
                          AND surface.deleted_at IS NULL))
                    AND EXISTS (
                    SELECT 1 FROM route_configurations WHERE route_id = ?1
@@ -4107,18 +4173,37 @@ impl Database {
                 occurred_at: now,
             })
             .expecting(1),
-            // Enabling an OCI route invalidates in-review retiring OCI GC
-            // plans that froze a disabled exposure state.
-            Statement::new(
-                "UPDATE oci_registry_state
-                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
-                 WHERE ?3 = 1
-                   AND registry_id = (SELECT r.registry_id FROM routes r
-                     WHERE r.id = ?1 AND r.enabled = 1 AND r.registry_id IS NOT NULL)",
-                vals![id, now, i64::from(spec.serves_oci && spec.enabled)],
-            )
-            .unchecked(),
         ]);
+        if spec.serves_oci
+            && spec.enabled
+            && let Some(registry_id) = registry_id
+        {
+            // Enabling an OCI route invalidates in-review retiring OCI GC
+            // plans that froze a disabled exposure state, while failing closed
+            // if an active GC lock or collecting purge fence is held.
+            statements.extend([
+                Statement::new(
+                    "INSERT INTO oci_registry_state
+                       (registry_id, mutation_epoch, charged_bytes, charged_objects, updated_at)
+                     SELECT ?1, 0, 0, 0, ?2 FROM registries WHERE id = ?1
+                     ON CONFLICT(registry_id) DO NOTHING",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE oci_registry_state
+                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                     WHERE registry_id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                         WHERE registry_lock.registry_id = oci_registry_state.registry_id)
+                       AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                         WHERE purge_fence.registry_id = oci_registry_state.registry_id
+                           AND purge_fence.state = 'collecting')",
+                    vals![registry_id, now],
+                )
+                .expecting(1),
+            ]);
+        }
         self.backend.checked_batch(&statements).await?;
         self.route(id).await?.context("updated route disappeared")
     }

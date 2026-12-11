@@ -960,6 +960,7 @@ impl WorkerEgressClient {
             "DELETE" => Method::Delete,
             _ => bail!("unsupported Worker egress method {method}"),
         };
+        let has_body = body.as_ref().is_some_and(|bytes| !bytes.is_empty());
         let redirectable = matches!(&request_method, Method::Get | Method::Head);
         let headers = Headers::new();
         for (name, value) in [
@@ -1000,6 +1001,10 @@ impl WorkerEgressClient {
             anyhow::ensure!(
                 redirectable,
                 "Worker egress refuses redirects for mutating requests"
+            );
+            anyhow::ensure!(
+                !has_body,
+                "Worker egress refuses redirects for a request with a body"
             );
             anyhow::ensure!(redirects < 5, "Worker egress redirect limit exceeded");
             let location = response

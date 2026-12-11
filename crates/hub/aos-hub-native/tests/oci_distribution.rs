@@ -433,7 +433,7 @@ async fn configure_oci_route(
                 logical_id: "native-oci-local".to_string(),
             },
             &aos_hub_native::db::NetworkPolicyRevisionSpec {
-                protected_transport_required: false,
+                protected_transport_required: true,
                 trusted_ingress_kind: "none".to_string(),
                 trusted_ingress_configuration: "{}".to_string(),
                 source_allowlist_cidrs: Some(r#"["127.0.0.1/32","::1/128"]"#.to_string()),
@@ -448,7 +448,7 @@ async fn configure_oci_route(
             LOCAL_BOUNDARY_ID,
             1,
             "verified",
-            false,
+            true,
             "none",
             None,
             1,

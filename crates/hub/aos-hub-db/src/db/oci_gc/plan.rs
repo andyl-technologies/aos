@@ -91,14 +91,29 @@ impl Database {
         let mut roots = self
             .collect_oci_gc_hard_roots(input.registry_id, &policy, input.now, input.retire_registry)
             .await?;
-        self.reconcile_oci_unreferenced_since(
-            input.registry_id,
-            captured_epoch,
-            input.now,
-            &roots,
-            &mut blockers,
-        )
-        .await?;
+        let blockers_before_traversal = blockers.len();
+        let (graph, hard_live) = self
+            .traverse_oci_gc_hard_roots(
+                input.registry_id,
+                policy.retain_referrers,
+                &mut roots,
+                &mut blockers,
+            )
+            .await?;
+        let graph_clean = blockers.len() == blockers_before_traversal
+            && !blockers
+                .iter()
+                .any(|blocker| blocker.kind == "pending_projection_reconciliation");
+        if graph_clean {
+            self.reconcile_oci_unreferenced_since(
+                input.registry_id,
+                captured_epoch,
+                input.now,
+                &hard_live,
+                &mut blockers,
+            )
+            .await?;
+        }
         let grace_roots = self
             .collect_oci_gc_grace_roots(
                 input.registry_id,
@@ -107,15 +122,12 @@ impl Database {
                 input.retire_registry,
             )
             .await?;
-        let live = self
-            .traverse_oci_gc_live_graph(
-                input.registry_id,
-                policy.retain_referrers,
-                &mut roots,
-                &grace_roots,
-                &mut blockers,
-            )
-            .await?;
+        let live = graph.expand_live_with_grace(
+            policy.retain_referrers,
+            &mut roots,
+            hard_live,
+            &grace_roots,
+        )?;
         let candidates = self
             .collect_oci_gc_candidates(
                 input.registry_id,
@@ -315,14 +327,20 @@ impl Database {
             )
             .await?;
         let mut current_blockers = Vec::new();
-        self.traverse_oci_gc_live_graph(
-            plan.registry_id,
+        let (current_graph, current_hard_live) = self
+            .traverse_oci_gc_hard_roots(
+                plan.registry_id,
+                current_policy.retain_referrers,
+                &mut current_roots,
+                &mut current_blockers,
+            )
+            .await?;
+        current_graph.expand_live_with_grace(
             current_policy.retain_referrers,
             &mut current_roots,
+            current_hard_live,
             &current_grace_roots,
-            &mut current_blockers,
-        )
-        .await?;
+        )?;
         if !current_blockers.is_empty() {
             bail!("OCI GC root graph became incomplete after review");
         }
@@ -1582,21 +1600,18 @@ impl Database {
     }
 
     /// Stamps the first authoritative unreferenced observation in bounded
-    /// batches. NULL remains fail-closed: current hard roots and rows not yet
-    /// visited by reconciliation are protected from candidacy.
+    /// batches. NULL remains fail-closed: digests reachable from current hard
+    /// roots and rows not yet visited by reconciliation are protected from
+    /// candidacy, and existing timestamps are never overwritten.
     pub(super) async fn reconcile_oci_unreferenced_since(
         &self,
         registry_id: i64,
         captured_epoch: i64,
         now: i64,
-        roots: &BTreeSet<FrozenRoot>,
+        hard_live: &BTreeSet<String>,
         blockers: &mut Vec<PlanBlocker>,
     ) -> Result<()> {
         const RECONCILE_BATCH: usize = 100;
-        let hard = roots
-            .iter()
-            .map(|root| root.digest.as_str())
-            .collect::<BTreeSet<_>>();
         let mut cursor: Option<String> = None;
         let mut unreferenced = Vec::with_capacity(RECONCILE_BATCH + 1);
         while unreferenced.len() <= RECONCILE_BATCH {
@@ -1621,7 +1636,7 @@ impl Database {
             for row in &rows {
                 let digest: String = row.get(0)?;
                 cursor = Some(digest.clone());
-                if !hard.contains(digest.as_str()) {
+                if !hard_live.contains(digest.as_str()) {
                     unreferenced.push(digest);
                     if unreferenced.len() > RECONCILE_BATCH {
                         break;
@@ -1635,7 +1650,9 @@ impl Database {
         for digest in unreferenced.iter().take(RECONCILE_BATCH) {
             self.backend
                 .execute(
-                    "UPDATE oci_blobs SET unreferenced_since = ?3, updated_at = ?3
+                    "UPDATE oci_blobs
+                     SET unreferenced_since = COALESCE(unreferenced_since, ?3),
+                         updated_at = ?3
                      WHERE registry_id = ?1 AND digest = ?2
                        AND lifecycle_state = 'active' AND unreferenced_since IS NULL
                        AND EXISTS (SELECT 1 FROM oci_registry_state
@@ -1702,14 +1719,13 @@ impl Database {
         Ok(grace)
     }
 
-    async fn traverse_oci_gc_live_graph(
+    async fn traverse_oci_gc_hard_roots(
         &self,
         registry_id: i64,
         retain_referrers: bool,
         roots: &mut BTreeSet<FrozenRoot>,
-        grace_roots: &BTreeSet<String>,
         blockers: &mut Vec<PlanBlocker>,
-    ) -> Result<BTreeSet<String>> {
+    ) -> Result<(OciGcGraph, BTreeSet<String>)> {
         for root in roots.iter() {
             let exists = self
                 .backend
@@ -1869,43 +1885,14 @@ impl Database {
             }
         }
 
-        let mut live = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        for root in roots.iter() {
-            queue.push_back((root.digest.clone(), 0_usize));
-        }
-        for digest in grace_roots {
-            queue.push_back((digest.clone(), 0_usize));
-        }
-        while let Some((digest, depth)) = queue.pop_front() {
-            if !live.insert(digest.clone()) {
-                continue;
-            }
-            if live.len() > OCI_GC_MAX_OBJECTS.saturating_add(OCI_GC_MAX_EDGES) {
-                bail!("OCI live graph exceeds the bounded root-plus-edge frontier");
-            }
-            if depth > OCI_GC_MAX_DEPTH {
-                bail!("OCI live graph exceeds the {OCI_GC_MAX_DEPTH}-level bound");
-            }
-            if let Some(targets) = forward.get(&digest) {
-                for target in targets {
-                    queue.push_back((target.clone(), depth + 1));
-                }
-            }
-            if retain_referrers
-                && let Some(referrers) = reverse_referrers.get(&digest) {
-                    for referrer in referrers {
-                        roots.insert(FrozenRoot {
-                            kind: "referrer".into(),
-                            digest: referrer.clone(),
-                            source_id: digest.clone(),
-                            repository_id: None,
-                        });
-                        queue.push_back((referrer.clone(), depth + 1));
-                    }
-                }
-        }
-        Ok(live)
+        let graph = OciGcGraph {
+            forward,
+            reverse_referrers,
+        };
+        let mut hard_live = BTreeSet::new();
+        let initial_seeds: Vec<String> = roots.iter().map(|root| root.digest.clone()).collect();
+        graph.expand_frontier(retain_referrers, roots, &mut hard_live, initial_seeds)?;
+        Ok((graph, hard_live))
     }
 
     async fn freeze_oci_gc_actions(
@@ -1999,6 +1986,74 @@ impl Database {
             }
         }
         Ok(actions)
+    }
+}
+
+/// Loaded OCI descriptor graph for bounded hard-root and grace-root traversal.
+struct OciGcGraph {
+    forward: BTreeMap<String, Vec<String>>,
+    reverse_referrers: BTreeMap<String, Vec<String>>,
+}
+
+impl OciGcGraph {
+    fn expand_frontier<I>(
+        &self,
+        retain_referrers: bool,
+        roots: &mut BTreeSet<FrozenRoot>,
+        visited: &mut BTreeSet<String>,
+        seeds: I,
+    ) -> Result<()>
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let mut queue = VecDeque::new();
+        for digest in seeds {
+            queue.push_back((digest, 0_usize));
+        }
+        while let Some((digest, depth)) = queue.pop_front() {
+            if !visited.insert(digest.clone()) {
+                continue;
+            }
+            if visited.len() > OCI_GC_MAX_OBJECTS.saturating_add(OCI_GC_MAX_EDGES) {
+                bail!("OCI live graph exceeds the bounded root-plus-edge frontier");
+            }
+            if depth > OCI_GC_MAX_DEPTH {
+                bail!("OCI live graph exceeds the {OCI_GC_MAX_DEPTH}-level bound");
+            }
+            if let Some(targets) = self.forward.get(&digest) {
+                for target in targets {
+                    queue.push_back((target.clone(), depth + 1));
+                }
+            }
+            if retain_referrers && let Some(referrers) = self.reverse_referrers.get(&digest) {
+                for referrer in referrers {
+                    roots.insert(FrozenRoot {
+                        kind: "referrer".into(),
+                        digest: referrer.clone(),
+                        source_id: digest.clone(),
+                        repository_id: None,
+                    });
+                    queue.push_back((referrer.clone(), depth + 1));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn expand_live_with_grace(
+        &self,
+        retain_referrers: bool,
+        roots: &mut BTreeSet<FrozenRoot>,
+        mut live: BTreeSet<String>,
+        grace_roots: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        self.expand_frontier(
+            retain_referrers,
+            roots,
+            &mut live,
+            grace_roots.iter().cloned(),
+        )?;
+        Ok(live)
     }
 }
 

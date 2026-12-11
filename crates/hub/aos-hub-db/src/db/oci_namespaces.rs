@@ -27,7 +27,59 @@ use super::topology::{sha256_hex, validate_stable_id};
 use super::{
     Database, InboundEndpointHost, NewTopologyEvent, SurfaceTarget, sanitize_log_text, unix_now,
 };
-use crate::backend::Statement;
+use crate::backend::{CheckedStatement, Statement};
+
+/// SQL predicate detecting whether assigning `registry_expr` as an instance OCI
+/// route's `default_registry_id` would allow an already-enabled OCI namespace
+/// to capture an existing non-deleted repository in that default registry.
+fn oci_default_registry_capture_collision_sql(registry_expr: &str) -> String {
+    format!(
+        "EXISTS (
+           SELECT 1
+           FROM registry_oci_namespaces ns
+           JOIN registries other ON other.id = ns.registry_id
+           JOIN oci_repositories repo ON repo.registry_id = {registry_expr}
+           WHERE ns.enabled = 1
+             AND other.id <> {registry_expr}
+             AND repo.lifecycle_state <> 'deleted'
+             AND (
+               repo.name = other.slug
+               OR (
+                 substr(repo.name, 1, length(other.slug)) = other.slug
+                 AND substr(repo.name, length(other.slug) + 1, 1) = '/'
+               )
+             )
+         )"
+    )
+}
+
+/// Returns the pair of statements that ensure `oci_registry_state` exists and
+/// bump `mutation_epoch` only when neither an active GC lock nor a collecting
+/// purge fence is held for `registry_id`.
+fn guarded_oci_registry_state_bump(registry_id: i64, now: i64) -> [CheckedStatement; 2] {
+    [
+        Statement::new(
+            "INSERT INTO oci_registry_state
+               (registry_id, mutation_epoch, charged_bytes, charged_objects, updated_at)
+             SELECT ?1, 0, 0, 0, ?2 FROM registries WHERE id = ?1
+             ON CONFLICT(registry_id) DO NOTHING",
+            vals![registry_id, now],
+        )
+        .unchecked(),
+        Statement::new(
+            "UPDATE oci_registry_state
+             SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+             WHERE registry_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                 WHERE registry_lock.registry_id = oci_registry_state.registry_id)
+               AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                 WHERE purge_fence.registry_id = oci_registry_state.registry_id
+                   AND purge_fence.state = 'collecting')",
+            vals![registry_id, now],
+        )
+        .expecting(1),
+    ]
+}
 
 /// SQL predicate detecting whether enabling registry `?1`'s OCI namespace would
 /// silently capture an existing non-deleted repository in either:
@@ -373,6 +425,12 @@ impl Database {
         validate_stable_id(id, "instance OCI route id")?;
         validate_instance_route_spec(spec)?;
         validate_reservation(reservation)?;
+        self.ensure_endpoint_cleartext_safe_for_route(
+            &spec.endpoint_id,
+            spec.endpoint_generation,
+            false,
+        )
+        .await?;
         let now = unix_now();
         let reservation_id = format!("reservation:{}", uuid::Uuid::new_v4().simple());
 
@@ -413,6 +471,7 @@ impl Database {
             reservation_id
         ];
         let collision = reservation_collision_terms(reservation.candidates, &mut route_params);
+        let default_capture = oci_default_registry_capture_collision_sql("?9");
         let route_statement = Statement::new(
             format!(
                 "INSERT INTO instance_oci_routes
@@ -422,29 +481,32 @@ impl Database {
                   created_at, updated_at)
                  SELECT ?1, reservation.id, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11
                  FROM route_url_reservations reservation
-                 WHERE (?12 = 1 AND ({collision}))
-                    OR (?12 = 0 AND reservation.id = ?13)
+                 WHERE ((?12 = 1 AND ({collision}))
+                    OR (?12 = 0 AND reservation.id = ?13))
+                   AND (CAST(?9 AS BIGINT) IS NULL OR NOT {default_capture})
                  ORDER BY reservation.created_at, reservation.id
                  LIMIT 1"
             ),
             route_params,
         );
-        let mut statements = vec![
-            reservation_statement.unchecked(),
-            route_statement.expecting(1),
-        ];
+        let mut statements = Vec::new();
+        if let Some(registry_id) = spec.default_registry_id {
+            // Serialize default-registry assignment against concurrent
+            // namespace enabling and repository creation.
+            statements.push(
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    vals![registry_id],
+                )
+                .expecting(1),
+            );
+        }
+        statements.push(reservation_statement.unchecked());
+        statements.push(route_statement.expecting(1));
         if spec.enabled
             && let Some(registry_id) = spec.default_registry_id
         {
-            statements.push(
-                Statement::new(
-                    "UPDATE oci_registry_state
-                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
-                     WHERE registry_id = ?1",
-                    vals![registry_id, now],
-                )
-                .unchecked(),
-            );
+            statements.extend(guarded_oci_registry_state_bump(registry_id, now));
         }
         self.backend
             .checked_batch(&statements)
@@ -510,6 +572,12 @@ impl Database {
         expected_version: i64,
     ) -> Result<bool> {
         validate_instance_route_spec(spec)?;
+        self.ensure_endpoint_cleartext_safe_for_route(
+            &spec.endpoint_id,
+            spec.endpoint_generation,
+            false,
+        )
+        .await?;
         let Some(current) = self.instance_oci_route(id).await? else {
             return Ok(false);
         };
@@ -517,39 +585,47 @@ impl Database {
             bail!("an instance OCI route endpoint identity is immutable");
         }
         let now = unix_now();
-        let mut statements = vec![Statement::new(
-            "UPDATE instance_oci_routes
-             SET endpoint_generation = ?3, endpoint_ingress_kind = ?4,
-                 access_policy_kind = ?5, access_policy_json = ?6,
-                 access_policy_digest = ?7, default_registry_id = ?8, enabled = ?9,
-                 resource_version = resource_version + 1, updated_at = ?10
-             WHERE id = ?1 AND resource_version = ?2",
-            vals![
-                id,
-                expected_version,
-                spec.endpoint_generation,
-                spec.endpoint_ingress_kind,
-                spec.access_policy_kind,
-                spec.access_policy_json,
-                spec.access_policy_digest,
-                spec.default_registry_id,
-                spec.enabled,
-                now
-            ],
-        )
-        .expecting(1)];
+        let default_capture = oci_default_registry_capture_collision_sql("?8");
+        let mut statements = Vec::new();
+        if let Some(registry_id) = spec.default_registry_id {
+            statements.push(
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                    vals![registry_id],
+                )
+                .expecting(1),
+            );
+        }
+        statements.push(
+            Statement::new(
+                format!(
+                    "UPDATE instance_oci_routes
+                     SET endpoint_generation = ?3, endpoint_ingress_kind = ?4,
+                         access_policy_kind = ?5, access_policy_json = ?6,
+                         access_policy_digest = ?7, default_registry_id = ?8, enabled = ?9,
+                         resource_version = resource_version + 1, updated_at = ?10
+                     WHERE id = ?1 AND resource_version = ?2
+                       AND (CAST(?8 AS BIGINT) IS NULL OR NOT {default_capture})"
+                ),
+                vals![
+                    id,
+                    expected_version,
+                    spec.endpoint_generation,
+                    spec.endpoint_ingress_kind,
+                    spec.access_policy_kind,
+                    spec.access_policy_json,
+                    spec.access_policy_digest,
+                    spec.default_registry_id,
+                    spec.enabled,
+                    now
+                ],
+            )
+            .expecting(1),
+        );
         if spec.enabled
             && let Some(registry_id) = spec.default_registry_id
         {
-            statements.push(
-                Statement::new(
-                    "UPDATE oci_registry_state
-                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
-                     WHERE registry_id = ?1",
-                    vals![registry_id, now],
-                )
-                .unchecked(),
-            );
+            statements.extend(guarded_oci_registry_state_bump(registry_id, now));
         }
         match self.backend.checked_batch(&statements).await {
             Ok(()) => Ok(true),
@@ -806,6 +882,18 @@ impl Database {
         expected_version: i64,
     ) -> Result<bool> {
         let now = unix_now();
+        // Lock the target registry and any instance-route default registries in
+        // one statement so enabling a namespace serializes against concurrent
+        // default-registry assignment and repository creation.
+        let lock_all = Statement::new(
+            "UPDATE registries SET updated_at = updated_at
+             WHERE id = ?1
+                OR (?2 = 1 AND id IN (
+                  SELECT default_registry_id FROM instance_oci_routes
+                  WHERE default_registry_id IS NOT NULL))",
+            vals![registry_id, enabled],
+        )
+        .unchecked();
         let lock = Statement::new(
             "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
             vals![registry_id],
@@ -834,19 +922,12 @@ impl Database {
                 vals![registry_id, enabled, now, expected_version],
             )
         };
-        let mut statements = vec![lock, write.expecting(1)];
+        let mut statements = vec![lock_all, lock, write.expecting(1)];
         if enabled {
             // Invalidates in-review retiring OCI GC plans that froze a disabled
-            // exposure state before this namespace was enabled.
-            statements.push(
-                Statement::new(
-                    "UPDATE oci_registry_state
-                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
-                     WHERE registry_id = ?1",
-                    vals![registry_id, now],
-                )
-                .unchecked(),
-            );
+            // exposure state before this namespace was enabled, while failing
+            // closed if an active GC lock or collecting purge fence is held.
+            statements.extend(guarded_oci_registry_state_bump(registry_id, now));
         }
         match self.backend.checked_batch(&statements).await {
             Ok(()) => Ok(true),
@@ -925,6 +1006,12 @@ impl Database {
         ) {
             bail!("an instance OCI route access policy must be public or hub_auth");
         }
+        self.ensure_endpoint_cleartext_safe_for_route(
+            &route.endpoint_id,
+            route.endpoint_generation,
+            false,
+        )
+        .await?;
         let owner_scope_key: String = self
             .backend
             .query_opt(
@@ -945,10 +1032,21 @@ impl Database {
             "instance_oci_route_id": instance_route_id,
         }))?;
         let route_scoped = |sql: &str| Statement::new(sql, vals![route_id]).unchecked();
+        let default_capture = oci_default_registry_capture_collision_sql("r.registry_id");
+        let [state_ensure, state_bump] = guarded_oci_registry_state_bump(registry_id, now);
         self.backend
             .checked_batch(&[
-                // Serialize against registry deletion and retirement, which
-                // take the same registry write lock.
+                // Serialize against registry deletion, retirement, and
+                // concurrent namespace/default-registry changes.
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at
+                     WHERE id = ?1
+                        OR id IN (
+                          SELECT default_registry_id FROM instance_oci_routes
+                          WHERE default_registry_id IS NOT NULL)",
+                    vals![registry_id],
+                )
+                .unchecked(),
                 Statement::new(
                     "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
                     vals![registry_id],
@@ -991,16 +1089,20 @@ impl Database {
                 // The instance route inherits the exact reservation, endpoint
                 // generation, access policy, and enabled posture of the route.
                 Statement::new(
-                    "INSERT INTO instance_oci_routes
-                     (id, url_reservation_id, resource_version, endpoint_id,
-                      endpoint_generation, endpoint_ingress_kind, canonical_rendered_url,
-                      access_policy_kind, access_policy_json, access_policy_digest,
-                      default_registry_id, enabled, created_at, updated_at)
-                     SELECT ?1, r.url_reservation_id, 1, r.endpoint_id, r.endpoint_generation,
-                            r.endpoint_ingress_kind, ?4, r.access_policy_kind,
-                            r.access_policy_json, r.access_policy_digest, r.registry_id,
-                            r.enabled, ?5, ?5
-                     FROM routes r WHERE r.id = ?2 AND r.resource_version = ?3",
+                    format!(
+                        "INSERT INTO instance_oci_routes
+                         (id, url_reservation_id, resource_version, endpoint_id,
+                          endpoint_generation, endpoint_ingress_kind, canonical_rendered_url,
+                          access_policy_kind, access_policy_json, access_policy_digest,
+                          default_registry_id, enabled, created_at, updated_at)
+                         SELECT ?1, r.url_reservation_id, 1, r.endpoint_id, r.endpoint_generation,
+                                r.endpoint_ingress_kind, ?4, r.access_policy_kind,
+                                r.access_policy_json, r.access_policy_digest, r.registry_id,
+                                r.enabled, ?5, ?5
+                         FROM routes r
+                         WHERE r.id = ?2 AND r.resource_version = ?3
+                           AND NOT {default_capture}"
+                    ),
                     vals![
                         instance_route_id,
                         route_id,
@@ -1011,28 +1113,36 @@ impl Database {
                 )
                 .expecting(1),
                 Statement::new(
-                    "INSERT INTO registry_oci_namespaces
-                     (registry_id, enabled, resource_version, created_at, updated_at)
-                     SELECT ?1, 1, 1, ?2, ?2
-                     WHERE NOT EXISTS (
-                       SELECT 1 FROM registry_oci_namespaces WHERE registry_id = ?1)",
+                    format!(
+                        "INSERT INTO registry_oci_namespaces
+                         (registry_id, enabled, resource_version, created_at, updated_at)
+                         SELECT ?1, 1, 1, ?2, ?2
+                         WHERE NOT EXISTS (
+                           SELECT 1 FROM registry_oci_namespaces WHERE registry_id = ?1)
+                           AND NOT {OCI_NAMESPACE_CAPTURE_COLLISION_SQL}"
+                    ),
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    format!(
+                        "UPDATE registry_oci_namespaces
+                         SET enabled = 1, resource_version = resource_version + 1, updated_at = ?2
+                         WHERE registry_id = ?1 AND enabled = 0
+                           AND NOT {OCI_NAMESPACE_CAPTURE_COLLISION_SQL}"
+                    ),
                     vals![registry_id, now],
                 )
                 .unchecked(),
                 Statement::new(
                     "UPDATE registry_oci_namespaces
-                     SET enabled = 1, resource_version = resource_version + 1, updated_at = ?2
-                     WHERE registry_id = ?1 AND enabled = 0",
-                    vals![registry_id, now],
+                     SET updated_at = updated_at
+                     WHERE registry_id = ?1 AND enabled = 1",
+                    vals![registry_id],
                 )
-                .unchecked(),
-                Statement::new(
-                    "UPDATE oci_registry_state
-                     SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
-                     WHERE registry_id = ?1",
-                    vals![registry_id, now],
-                )
-                .unchecked(),
+                .expecting(1),
+                state_ensure,
+                state_bump,
                 Statement::new(
                     "DELETE FROM routes WHERE id = ?1 AND resource_version = ?2",
                     vals![route_id, expected_route_version],
@@ -1531,6 +1641,97 @@ mod tests {
             db.set_registry_oci_namespace(nested_registry, true, 0)
                 .await
                 .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn instance_oci_route_guards_capture_collisions_and_visibility_narrowing() {
+        let (db, default_registry_id, _, _, _) = route_fixture().await;
+        let org = db.org_by_slug("route-probes").await.unwrap().unwrap();
+        let captured_ns_registry = db
+            .create_managed_registry(org.id, "", "captured", "public", &[], false)
+            .await
+            .unwrap();
+
+        // Enable `route-probes/captured` namespace first, then add a colliding
+        // repository `route-probes/captured/img` to `default_registry_id`.
+        assert!(
+            db.set_registry_oci_namespace(captured_ns_registry, true, 0)
+                .await
+                .unwrap()
+        );
+        db.backend
+            .execute(
+                "INSERT INTO oci_repositories
+                 (registry_id, name, visibility, lifecycle_state, resource_version, created_at, updated_at)
+                 VALUES (?1, 'route-probes/captured/img', 'inherit', 'active', 1, 1, 1)",
+                &vals![default_registry_id],
+            )
+            .await
+            .unwrap();
+
+        let candidates = vec![(1_i64, vec![19_u8; 32])];
+
+        // Creating an instance OCI route with `default_registry_id` would let
+        // `route-probes/captured` hijack `route-probes/captured/img` -> refused (KER-15).
+        assert!(
+            db.create_instance_oci_route(
+                "instance-oci:capture-blocked",
+                &instance_spec(Some(default_registry_id), true),
+                "https://route-probes.example.test",
+                &reservation(&candidates, false),
+            )
+            .await
+            .is_err(),
+            "create_instance_oci_route must refuse default-registry capture collision"
+        );
+
+        // Creating with no default registry succeeds; updating default_registry_id
+        // to the colliding registry is ALSO refused (KER-15).
+        let route = db
+            .create_instance_oci_route(
+                "instance-oci:clean-root",
+                &instance_spec(None, true),
+                "https://route-probes.example.test",
+                &reservation(&candidates, false),
+            )
+            .await
+            .unwrap();
+        assert!(
+            db.update_instance_oci_route(
+                &route.id,
+                &instance_spec(Some(default_registry_id), true),
+                route.resource_version,
+            )
+            .await
+            .is_err(),
+            "update_instance_oci_route must refuse default-registry capture collision"
+        );
+
+        // Because `route` is an enabled public instance OCI route and
+        // `captured_ns_registry` has an enabled OCI namespace, narrowing
+        // `captured_ns_registry`'s visibility away from `public` is refused (NEW-KER-6).
+        let captured_record = db
+            .registry_by_id(captured_ns_registry)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !db.apply_registry_configuration_change(
+                captured_ns_registry,
+                captured_record.resource_version,
+                "private",
+                "deny",
+                None,
+                &[],
+                "change:narrow-blocked",
+                "user",
+                None,
+                "op",
+            )
+            .await
+            .unwrap(),
+            "narrowing registry visibility must be refused while exposed on a public instance OCI route"
         );
     }
 }

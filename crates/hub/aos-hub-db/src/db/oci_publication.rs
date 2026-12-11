@@ -463,6 +463,20 @@ impl Database {
             &input.source_kind,
         );
         let mut statements = vec![
+            // Lock and bump oci_registry_state first (`state < guarded`) so
+            // concurrent OCI GC apply and purge-fence acquisition serialize on
+            // the same row before any NOT EXISTS check or session insert.
+            Statement::new(
+                "UPDATE oci_registry_state
+                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                 WHERE registry_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = ?1 AND purge_fence.state = 'collecting')",
+                vals![input.registry_id, input.now],
+            )
+            .expecting(1),
             Statement::new(
                 "UPDATE registries SET updated_at = updated_at
                  WHERE id = ?1
@@ -634,19 +648,6 @@ impl Database {
                     topology_digest.to_string(),
                     required_placement_count
                 ],
-            )
-            .expecting(1),
-        );
-        statements.push(
-            Statement::new(
-                "UPDATE oci_registry_state
-                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
-                 WHERE registry_id = ?1
-                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
-                     WHERE registry_lock.registry_id = ?1)
-                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
-                     WHERE purge_fence.registry_id = ?1 AND purge_fence.state = 'collecting')",
-                vals![input.registry_id, input.now],
             )
             .expecting(1),
         );
@@ -1379,26 +1380,20 @@ impl Database {
             .expecting(1)
         };
         statements.push(tag_mutation);
+        let unreferenced_guard = crate::db::oci::oci_blob_unreferenced_predicate("?4");
         statements.push(
             Statement::new(
-                "UPDATE oci_blobs
-                 SET unreferenced_since = COALESCE(unreferenced_since, ?4),
-                     updated_at = ?4
-                 WHERE registry_id = (SELECT registry_id FROM oci_repositories
-                   WHERE id = ?1)
-                   AND digest = (SELECT prior_digest FROM oci_tag_history
-                     WHERE id = ?2)
-                   AND digest <> ?3 AND lifecycle_state = 'active'
-                   AND NOT EXISTS (SELECT 1 FROM oci_tags tag
-                     WHERE tag.registry_id = oci_blobs.registry_id
-                       AND tag.digest = oci_blobs.digest)
-                   AND NOT EXISTS (SELECT 1 FROM oci_release_roots root
-                     WHERE root.registry_id = oci_blobs.registry_id
-                       AND root.index_digest = oci_blobs.digest)
-                   AND NOT EXISTS (SELECT 1 FROM oci_release_evidence evidence
-                     WHERE evidence.registry_id = oci_blobs.registry_id
-                       AND evidence.referrer_digest = oci_blobs.digest
-                       AND evidence.verification = 'verified')",
+                format!(
+                    "UPDATE oci_blobs
+                     SET unreferenced_since = COALESCE(unreferenced_since, ?4),
+                         updated_at = ?4
+                     WHERE registry_id = (SELECT registry_id FROM oci_repositories
+                       WHERE id = ?1)
+                       AND digest = (SELECT prior_digest FROM oci_tag_history
+                         WHERE id = ?2)
+                       AND digest <> ?3 AND lifecycle_state = 'active'
+                       {unreferenced_guard}"
+                ),
                 vals![
                     input.repository_id,
                     history_id,
@@ -1515,6 +1510,7 @@ impl Database {
         if expected_resource_version < 1 || now <= 0 {
             bail!("OCI tag deletion metadata is invalid");
         }
+        let unreferenced_guard = crate::db::oci::oci_blob_unreferenced_predicate("?4");
         let statements = vec![
             Statement::new(
                 "INSERT INTO oci_tag_history
@@ -1545,25 +1541,18 @@ impl Database {
             )
             .expecting(1),
             Statement::new(
-                "UPDATE oci_blobs
-                 SET unreferenced_since = COALESCE(unreferenced_since, ?4),
-                     updated_at = ?4
-                 WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
-                   AND digest = (SELECT prior_digest FROM oci_tag_history
-                     WHERE repository_id = ?1 AND name = ?2 AND actor_id = ?3
-                       AND changed_at = ?4 AND next_digest IS NULL
-                     ORDER BY id DESC LIMIT 1)
-                   AND lifecycle_state = 'active'
-                   AND NOT EXISTS (SELECT 1 FROM oci_tags tag
-                     WHERE tag.registry_id = oci_blobs.registry_id
-                       AND tag.digest = oci_blobs.digest)
-                   AND NOT EXISTS (SELECT 1 FROM oci_release_roots root
-                     WHERE root.registry_id = oci_blobs.registry_id
-                       AND root.index_digest = oci_blobs.digest)
-                   AND NOT EXISTS (SELECT 1 FROM oci_release_evidence evidence
-                     WHERE evidence.registry_id = oci_blobs.registry_id
-                       AND evidence.referrer_digest = oci_blobs.digest
-                       AND evidence.verification = 'verified')",
+                format!(
+                    "UPDATE oci_blobs
+                     SET unreferenced_since = COALESCE(unreferenced_since, ?4),
+                         updated_at = ?4
+                     WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
+                       AND digest = (SELECT prior_digest FROM oci_tag_history
+                         WHERE repository_id = ?1 AND name = ?2 AND actor_id = ?3
+                           AND changed_at = ?4 AND next_digest IS NULL
+                         ORDER BY id DESC LIMIT 1)
+                       AND lifecycle_state = 'active'
+                       {unreferenced_guard}"
+                ),
                 vals![repository_id, tag.as_str(), actor_id, now],
             )
             .unchecked(),
@@ -1655,46 +1644,18 @@ impl Database {
             )
             .expecting(1),
             // Stamp unreferenced_since on the shared registry-wide oci_blobs row
-            // only when no tag, signed release root, verified evidence, or active
-            // parent manifest anywhere in the registry still references it.
+            // only when no live root, lease, upload, publication, staged release,
+            // or active parent manifest anywhere in the registry still references it.
             Statement::new(
-                "UPDATE oci_blobs SET unreferenced_since = ?3, updated_at = ?3
-                 WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
-                   AND digest = ?2 AND lifecycle_state = 'active'
-                   AND NOT EXISTS (SELECT 1 FROM oci_tags tag
-                     WHERE tag.registry_id = oci_blobs.registry_id
-                       AND tag.digest = oci_blobs.digest)
-                   AND NOT EXISTS (SELECT 1 FROM oci_release_roots root
-                     WHERE root.registry_id = oci_blobs.registry_id
-                       AND root.index_digest = oci_blobs.digest)
-                   AND NOT EXISTS (SELECT 1 FROM oci_release_evidence evidence
-                     WHERE evidence.registry_id = oci_blobs.registry_id
-                       AND evidence.referrer_digest = oci_blobs.digest
-                       AND evidence.verification = 'verified')
-                   AND NOT EXISTS (SELECT 1 FROM oci_descriptor_edges edge
-                     JOIN oci_blobs parent
-                       ON parent.registry_id = edge.registry_id
-                      AND parent.digest = edge.manifest_digest
-                     WHERE edge.registry_id = oci_blobs.registry_id
-                       AND edge.target_digest = oci_blobs.digest
-                       AND parent.lifecycle_state = 'active')
-                   AND NOT EXISTS (SELECT 1 FROM oci_leases lease
-                     WHERE lease.registry_id = oci_blobs.registry_id
-                       AND lease.digest = oci_blobs.digest
-                       AND lease.expires_at > ?3)
-                   AND NOT EXISTS (SELECT 1 FROM oci_upload_sessions upload
-                     WHERE upload.registry_id = oci_blobs.registry_id
-                       AND upload.state IN ('active', 'completing')
-                       AND (upload.expected_digest = oci_blobs.digest
-                         OR upload.final_digest = oci_blobs.digest))
-                   AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions publication
-                     LEFT JOIN oci_publication_objects pub_obj
-                       ON pub_obj.publication_id = publication.id
-                      AND pub_obj.digest = oci_blobs.digest
-                     WHERE publication.registry_id = oci_blobs.registry_id
-                       AND publication.state IN ('preparing', 'committing')
-                       AND (publication.root_digest = oci_blobs.digest
-                         OR pub_obj.digest IS NOT NULL))",
+                format!(
+                    "UPDATE oci_blobs
+                     SET unreferenced_since = COALESCE(unreferenced_since, ?3),
+                         updated_at = ?3
+                     WHERE registry_id = (SELECT registry_id FROM oci_repositories WHERE id = ?1)
+                       AND digest = ?2 AND lifecycle_state = 'active'
+                       {}",
+                    crate::db::oci::oci_blob_unreferenced_predicate("?3")
+                ),
                 vals![repository_id, digest_text, now],
             )
             .unchecked(),
@@ -2101,37 +2062,18 @@ impl Database {
             )
             .expecting(1),
         );
+        let unreferenced_guard = crate::db::oci::oci_blob_unreferenced_predicate("?2");
         statements.push(
             Statement::new(
-                "UPDATE oci_blobs
-                 SET unreferenced_since = COALESCE(unreferenced_since, ?2),
-                     updated_at = ?2
-                 WHERE registry_id = ?1 AND lifecycle_state = 'active'
-                   AND digest IN (SELECT object.digest FROM oci_publication_objects object
-                     WHERE object.publication_id = ?3)
-                   AND NOT EXISTS (SELECT 1 FROM oci_tags tag
-                     WHERE tag.registry_id = oci_blobs.registry_id
-                       AND tag.digest = oci_blobs.digest)
-                   AND NOT EXISTS (SELECT 1 FROM oci_release_roots root
-                     WHERE root.registry_id = oci_blobs.registry_id
-                       AND root.index_digest = oci_blobs.digest)
-                   AND NOT EXISTS (SELECT 1 FROM oci_release_evidence evidence
-                     WHERE evidence.registry_id = oci_blobs.registry_id
-                       AND evidence.referrer_digest = oci_blobs.digest
-                       AND evidence.verification = 'verified')
-                   AND NOT EXISTS (SELECT 1 FROM oci_upload_sessions upload
-                     WHERE upload.registry_id = oci_blobs.registry_id
-                       AND upload.state IN('active', 'completing')
-                       AND (upload.expected_digest = oci_blobs.digest
-                         OR upload.final_digest = oci_blobs.digest))
-                   AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions publication
-                     LEFT JOIN oci_publication_objects object
-                       ON object.publication_id = publication.id
-                      AND object.digest = oci_blobs.digest
-                     WHERE publication.registry_id = oci_blobs.registry_id
-                       AND publication.state IN('preparing', 'committing')
-                       AND (publication.root_digest = oci_blobs.digest
-                         OR object.digest IS NOT NULL))",
+                format!(
+                    "UPDATE oci_blobs
+                     SET unreferenced_since = COALESCE(unreferenced_since, ?2),
+                         updated_at = ?2
+                     WHERE registry_id = ?1 AND lifecycle_state = 'active'
+                       AND digest IN (SELECT object.digest FROM oci_publication_objects object
+                         WHERE object.publication_id = ?3)
+                       {unreferenced_guard}"
+                ),
                 vals![publication.registry_id, now, publication_id],
             )
             .unchecked(),
