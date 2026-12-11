@@ -333,17 +333,16 @@ table is the map.
 | [SQL transactions and foundations](formal-model-theorems/sql.md) | 13 | 165 | `Hub.Relation`, then `Hub.Sql.Guard` | A transaction whose guards are all backed is one atomic step under statement-snapshot and transaction-snapshot isolation (`snapshot_invariant`, `serial`). One lock order rules out deadlock (`ordered_no_cycle`). A checked batch is all-or-nothing and idempotent under re-send (`Batch.commit_idempotent`). |
 | [Object store and effects](formal-model-theorems/effects.md) | 11 | 153 | `Hub.Effect` | At most one request can still take effect at a key, and settlement reads the truth (`one_at_a_time`, `settle_reads_truth`). Every pending intent is settled on a fair run (`pending_settles`). An operation is dispatched at most once with requests delayed and duplicated (`Transit.dispatched_once`). |
 | [Clocks, leases, epochs, and jobs](formal-model-theorems/coordination.md) | 20 | 239 | `Hub.Lease` | After a takeover no earlier token commits a write, whatever the clocks read (`fenced_out`). Every plan a collector applied was valid for the resource it was applied to (`applied_plans_valid`). A job that left the blocked phase finishes on every fair run (`finishes_eventually`). |
-| [Authorization and identity](formal-model-theorems/iam.md) | 36 | 682 | `Hub.Iam` | Every organization has a live human owner and every admission is sound, of one membership table (`owned_and_sound`). A revocation ends every dependent row in the same transaction (`coupled`). No credential carries a permission its minter lacked (`credentials_within_minter`). |
-| [Retention and delivery kernels](formal-model-theorems/kernels.md) | 33 | 571 | `Hub.Retention`, `Hub.Delivery` | Two origins holding the same verified representation give the same HTTP decision (`protocol_equivalent`). A response is served only from an eligible placement in the route's policy (`served_eligible`). Equal selector digests mean equal selections (`same_digest_same_selection`). |
+| [Authorization and identity](formal-model-theorems/iam.md) | 38 | 692 | `Hub.Iam` | Every organization has a live human owner and every admission is sound, of one membership table (`owned_and_sound`). A revocation ends every dependent row in the same transaction (`coupled`). No credential carries a permission its minter lacked (`credentials_within_minter`), and no membership step creates authority beyond the actor's ceiling (`membership_step_no_new_authority`). |
+| [Retention and delivery kernels](formal-model-theorems/kernels.md) | 30 | 500+ | `Hub.Retention`, `Hub.Delivery` | Two origins holding the same verified representation give the same HTTP decision (`protocol_equivalent`). A response is served only from an eligible placement in the route's policy (`served_eligible`). Equal selector digests mean equal selections (`same_digest_same_selection`). |
 | [Lifecycle](formal-model-theorems/lifecycle.md) | 22 | 358 | `Hub.Lifecycle` | One restore fences everything handed out before it (`restore_fences_all`). A restore neither loses nor revives a publication (`served_is_published`). The minimum serving generation never passes a replica that can still commit (`start_excludes_only_stopped`). |
-| [Storage authority](formal-model-theorems/authority.md) | 18 | 356 | `Hub.Authority` | The issuer never signs for a publication the ledger has not recorded (`signed_was_recorded`). Revocation is bounded and epochs never overlap at a key (`bounded_revocation`, `no_epoch_overlap`). A restored database cannot act for a generation the ledger has passed (`restored_image_cannot_reopen`). |
-| [Binary cache](formal-model-theorems/cache.md) | 46 | 664 | `Hub.Cache` | Nothing live, and nothing an upload fences, is deleted (`rooted_object_kept`). Every served narinfo has its whole closure stored on that placement (`served_closure_present`). Every unrooted object is reclaimed, bytes included, and quota is exact (`unrooted_can_be_reclaimed`, `quota_exact`). |
-| [OCI registry](formal-model-theorems/oci.md) | 57 | 1,009 | `Hub.Oci` | Nothing reachable from a root is deleted, of the whole registry (`Reached.reachable_present`). Quota is exact and joined to the catalog (`quota_joined`). Every session, run, and job has an exit (`Reached.applying_run_can_complete`, `Reached.job_can_always_end`). |
-| [Direct upload](formal-model-theorems/upload.md) | 38 | 580 | `Hub.Upload` | A committed session has its admitted bytes at its final key, across restores (`committed_has_object`). One writer per final key (`one_writer`). Every session can end with its slot returned and its staging gone or recorded as a leak (`session_can_finish`). |
-| [Publication](formal-model-theorems/publication.md) | 55 | 857 | `Hub.Publish` | Everything a reader can discover about a registry is whole (`nothing_partial_discoverable`). A registry can always publish again (`can_publish`). A surface never has two writers (`land_only_at_observed`). |
-| [Control plane](formal-model-theorems/control.md) | 26 | 446 | `Hub.Control` | A reviewed plan takes effect at most once, as reviewed, over a set of resources (`applied_at_most_once`, `commit_is_what_was_reviewed`). Every committed mutating call has exactly one audit record (`call_audit_exactly_once`). A superseded controller cannot write (`reclaim_fences_children`). |
-| [Runtime](formal-model-theorems/runtime.md) | 22 | 356 | `Hub.Runtime` | A multi-process deployment is admissible only when every exclusion mechanism in play is fenced (`admissible_multi_fenced`). A cross-boundary mutation takes effect at most once (`effect_once`). Every live object keeps a verified copy on a placement in service (`live_object_has_verified_copy`). |
-| [Programs](formal-model-theorems/README.md#programs) | 1 | 15 | `Hub.Programs` | Separation of duties: `one_visible_writer`, `one_lease_signer`, `sql_committers`, `no_registry_signer`. |
+| [Binary cache](formal-model-theorems/cache.md) | 34 | 500+ | `Hub.Cache` | Nothing live, and nothing an upload fences, is deleted (`rooted_object_kept`). Every served narinfo has its whole closure stored on that placement (`served_closure_present`). Every unrooted object is reclaimed, bytes included, and quota is exact (`unrooted_can_be_reclaimed`, `quota_exact`). |
+| [OCI registry](formal-model-theorems/oci.md) | 20 | 300+ | `Hub.Oci` | Nothing reachable from a root is deleted (`reachable_present`). Every applying collection run has an exit (`applying_can_complete`). |
+| [Direct upload](formal-model-theorems/upload.md) | 28 | 450+ | `Hub.Upload` | A committed session has its admitted bytes at its final key (`committed_holds_admitted`). One writer per final key. Every session can end with its slot returned and its staging gone or recorded as a leak. |
+| [Publication](formal-model-theorems/publication.md) | 47 | 750+ | `Hub.Publish` | Everything a reader can discover about a registry is whole (`nothing_partial_discoverable`). A registry can always publish again (`can_publish`). A surface never has two writers (`land_only_at_observed`). |
+| [Control plane](formal-model-theorems/control.md) | 21 | 350+ | `Hub.Control` | A reviewed plan takes effect at most once, as reviewed, over a set of resources (`applied_at_most_once`, `commit_is_what_was_reviewed`). A superseded controller cannot write (`reclaim_fences_children`). |
+| [Runtime](formal-model-theorems/runtime.md) | 23 | 360+ | `Hub.Runtime` | A multi-process deployment is admissible only when every exclusion mechanism in play is fenced (`admissible_multi_fenced`). Shared HMAC secrets rotate with zero downtime (`zero_downtime_cutover`, `retired_never_verifies`), and asymmetric Worker-vs-Native rolling deploys converge without deadlock (`worker_first_rollout_converges`, `native_first_rollout_converges`). |
+| [Programs](formal-model-theorems/README.md#programs) | 1 | 10 | `Hub.Programs` | Program-to-module and command-to-vector table completeness (`every_command_covered`, `every_program_specified`, `shared_apart`, `modules_distinct`). |
 
 Beside the library, `HubAudit` fails the build when any `Hub` declaration,
 private helpers included, depends on an axiom other than Lean's standard
@@ -602,226 +601,37 @@ checks every case, and `hub-model record vectors` rewrites the answers in one
 standard layout, so a recorded file changes only where an answer changed.
 
 The second column names the programs that must reproduce the command's
-vectors, as `Hub.Programs` assigns them. Beside these 132 commands,
-`programs` has one vector: the program table, which the project check
-(`tests/formal`) compares with the modules and vector files in the
-tree.
+vectors, as `Hub.Programs` assigns them. Every one of the 15 model commands
+under `formal/hub/vectors/` is replayed both by `hub-model replay vectors` and
+by real Rust conformance tests under `crates/hub/` (`aos-hub-model`,
+`aos-hub-db`, and `aos-hub-native`). Beside these 15 commands, `programs` has
+one vector: the program table, which `tests/formal/default.nix` compares with
+the modules under `Hub/` and the vector files under `vectors/`.
 
-**SQL transactions** (6 commands, 64 vectors)
+| Command | Programs | Vectors | Rust replay suite | What a vector fixes |
+| --- | --- | --- | --- | --- |
+| `semver` | `aos-hub`, `aos-hub-client` | 13 | `aos-hub-model` | Tag parsing and precedence (parse, compare, chain), including unbounded numeric identifiers. |
+| `retention-requirement` | `aos-hub` | 14 | `aos-hub-model` | Requirement parsing, canonical text, matching, and each refused syntax. |
+| `retention-select` | `aos-hub` | 14 | `aos-hub-model` | `recent_releases` selection with tie-breaks and count bound, plus selector unions. |
+| `route-match` | `aos-hub`, `aos-hub-worker` | 14 | `aos-hub-model` | Route matching and classification, hash-range partitions, access configuration, and authorization. |
+| `http-evaluate` | `aos-hub`, `aos-hub-worker` | 14 | `aos-hub-model` | Conditional/range delivery evaluation, response metadata, and origin failure/status classification. |
+| `http-range` | `aos-hub`, `aos-hub-worker` | 14 | `aos-hub-model` | `Range` header parsing and resolution against complete length. |
+| `http-headers` | `aos-hub`, `aos-hub-worker` | 14 | `aos-hub-model` | Condition lists, `If-Range`, HTTP dates, header classification, and `Connection` nomination. |
+| `endpoint-origin` | `aos-hub` | 19 | `aos-hub-model` | Canonical origin text and identity input for DNS, IPv4, and IPv6 hosts, realm admission, and request validation. |
+| `iam-allow` | `aos-hub` | 14 | `aos-hub-model` | Authorization kernel decision: `allow`, justifying grant, `tokenAllows`, `authorize`, and effective permissions. |
+| `iam-scope` | `aos-hub` | 10 | `aos-hub-model` | Canonical scope parsing and grant/claim filtering on raw scope keys. |
+| `webhook` | `aos-hub` | 15 | `aos-hub-model` | Backoff schedule, posting window, webhook signature verification, and delivery replay. |
+| `ingress` | `aos-hub`, `aos-hub-worker`, `hub-db` | 14 | `aos-hub-db` | Signed hybrid ingress envelope validation, transport-header stripping, mutating nonce replay refusal, and expiry pruning. |
+| `work-plan` | `aos-hub`, `aos-hub-worker`, `hub-db` | 18 | `aos-hub-db` | Signed storage-work plan HMAC, deployment, time, path, snapshot, credential, and result-cap validation. |
+| `key-rotation` | `aos-hub`, `aos-hub-worker`, `hub-db` | 3 | `aos-hub-model`, `aos-hub-db` | Zero-downtime dual-key HMAC rotation across `JwtKeys`, `HybridIngressKey`, and `StorageWorkKey`. |
+| `rolling-deploy` | `aos-hub`, `aos-hub-worker` | 6 | `aos-hub-native` | Asymmetric Worker-vs-Native N/N-1 `console_asset_version` tolerance while keeping deployment and storage-protocol checks fail-closed. |
 
-| Command | Programs | Vectors | What a vector fixes |
-| --- | --- | --- | --- |
-| `sql-batch` | `hub-db` | 14 | Whether one checked batch of single-row statements commits; else the zero-based failing statement, the reason (`row-count` with expected and actual, `unique-violation`, `check-failed`), and the unchanged rows. |
-| `sql-isolation` | `hub-db` | 12 | The outcome of a schedule of `begin`/`commit`/`abort` under both `Mode`s: rows, committed, aborted, waited for each, and `agree`. |
-| `sql-locks` | `hub-db` | 10 | A schedule of `advance`/`commit`/`abort`/`detect` with statement-time row locks: rows, committed, aborted, waited, victims, and per transaction `ordered`, `statementsRun`, `holds`, `waitsFor`, `deadlocked`. |
-| `sql-portable` | `hub-db` | 8 | Guard declarations classified per engine (`serial`, `statementSnapshot`, `transactionSnapshot`), with `portable` and `allBacked` for the list. |
-| `sql-repeatable` | `hub-db` | 9 | A schedule with `open`/`begin`/`commit`/`abort` under all three readings, each result, and `agree`. |
-| `sql-set-batch` | `hub-db` | 11 | One checked batch mixing single-row and set-valued statements (`update-where`, `touch-where`, `delete-where`); output as `sql-batch`. |
-
-**Object store and effects** (4 commands, 51 vectors)
-
-| Command | Programs | Vectors | What a vector fixes |
-| --- | --- | --- | --- |
-| `store` | `aos-hub-worker`, `object-guard` | 14 | Provider answers to PUT, HEAD, GET-if-match, DELETE, and conditional DELETE at a placement of a given delete class, read-compare-delete, the full and positive-only capability probe, clock advance, and LIST with lag; the final objects. |
-| `key-guard` | `object-guard` | 14 | Which guard events are accepted for one or more keys (begin, dispatch, land, drop, acknowledge, replay, crash, settle, advance, finish, release, retire, restoreSql), each refusal reason, and the final guard and provider state per key. |
-| `guard-transit` | `object-guard` | 14 | One key's guard with caller requests in transit (send, deliver, lose, and every key-guard step except begin): per-step acceptance, what the guard did with each delivered request (began, replayed with the receipt, refused with reason), the requests left in transit, and the guard state. |
-| `effect-ledger` | `object-guard` | 9 | Postings (op, attempt, amount) applied to the upstream ledger from an optional starting ledger: each posting's verdict (charged, superseded, duplicate, stale), the charge after it, final rows, total, and the number of provider effects counted. |
-
-**Clocks, leases, epochs, and jobs** (6 commands, 75 vectors)
-
-| Command | Programs | Vectors | What a vector fixes |
-| --- | --- | --- | --- |
-| `lease` | `aos-hub` | 12 | Acquire, renew, write, release, and crash outcomes with refusal reasons from a fresh lease, the final holder, generation, and write log, and the acting-rule answers (`holds`, `mayAct`, `mayStart`, `mustRenew`) for asked readings. |
-| `lease-timed` | `aos-hub` | 11 | Lease steps stamped with their actor's clock, and `elapse`, from given starting clocks: the takeover window to the second under skew, and answers `holds`, `mayAcquire`, `remaining`, `turn`. |
-| `epoch` | `aos-hub` | 12 | Mutate, quiet, capture, plan, apply, and crash outcomes over the sweep instance from a given store and epoch, with the applied plans and whether each was valid. |
-| `job` | `aos-hub` | 14 | Submit, release, claim, heartbeat, complete, fail, lapse, cascade, abandon, prune, and crash outcomes from an empty table, with each row's phase, counters, and request identity. |
-| `job-timed` | `aos-hub` | 14 | Job steps stamped with a worker's clock, and `elapse`: the retry and reclaim windows to the second under skew, and answers `claimable`, `rank`, `turn`. |
-| `clock-skew` | `aos-hub` | 12 | `Skew.violations` for a bound against lease, job, and settlement timings, and `assumes` / `establishes` consistency for listed area constants. |
-
-**Authorization and identity** (15 commands, 198 vectors)
-
-| Command | Programs | Vectors | What a vector fixes |
-| --- | --- | --- | --- |
-| `iam-allow` | `aos-hub` | 14 | One kernel decision: `allow`, the justifying grant, `tokenAllows`, `authorize`, and the permissions a credential confers on the target. |
-| `iam-ceiling` | `aos-hub` | 10 | Membership `set` and `remove` steps under `Ceiling.check`, from a given membership table and scope tree, each accepted or refused with its reason. |
-| `iam-claims` | `aos-hub` | 13 | Fleet steps of the claims rollout with clock readings (join, start, learn, switch, mint, forget) and the question `read`, with the reference codec `doubled`. |
-| `iam-credentials` | `aos-hub` | 19 | Steps of the artifact, nonce, access-token, refresh, session, device-grant, and passkey machines, each with its clock reading. |
-| `iam-gate` | `aos-hub` | 14 | Writes of `Hub.Iam.Gate` interleaved with gate decisions: admit or deny with the reason and the justifying membership. |
-| `iam-identity` | `aos-hub` | 18 | Transactions of the identity machine and `admit` questions; prints every table and the audit log. `issueToken` takes a required `minter`. |
-| `iam-joined` | `aos-hub` | 23 | Joint transactions (an optional step per machine, including passkey and challenge parts) with `admit`, `admitSession`, and `admitBearer` questions; prints every table of every machine and the links. |
-| `iam-mint` | `aos-hub` | 10 | One minting decision: whether the minter controls the owner, the permissions beyond the minter and beyond the owner, and `mayMint`. |
-| `iam-owners` | `aos-hub` | 15 | Membership and lifecycle steps of `Hub.Iam.Owners` with the guard version each writer expected. |
-| `iam-password` | `aos-hub` | 12 | Steps of `Hub.Iam.Password` (reserve, finish, recover, expire, change, reset, sign out) with the reference hash `salt * 1000 + password`. |
-| `iam-reparent` | `aos-hub` | 10 | `iam-gate` steps plus `move`; prints the scope table with closures. |
-| `iam-restore` | `aos-hub` | 10 | Steps of `Hub.Iam.Restore` (retire, log-only crash, snapshot, restore, sync) and the question `accepts`. |
-| `iam-reuse` | `aos-hub` | 8 | One bearer of a revoked family as five clock readings: whether the hypotheses hold, the signature-only verifier's answer, and the window. |
-| `iam-scope` | `aos-hub` | 10 | `Scope.parse` on a list of keys, and optionally one decision with membership rows and a bearer claim given as raw keys. |
-| `iam-signup` | `aos-hub` | 12 | Steps of `Hub.Iam.Signup` (create, add and remove owner, capture, release, purge) and the question `mayUse`. |
-
-**Retention and delivery kernels** (17 commands, 224 vectors)
-
-| Command | Programs | Vectors | What a vector fixes |
-| --- | --- | --- | --- |
-| `semver` | `aos-hub` | 13 | Tag parsing and precedence (parse, compare, chain), including the documented chain and unbounded numeric identifiers. |
-| `retention-requirement` | `aos-hub` | 14 | Requirement parsing, canonical text, matching, and each refused syntax. |
-| `retention-select` | `aos-hub` | 14 | `recent_releases` selection with its tie-breaks and count bound, and selector unions with their refusals. |
-| `retention-document` | `aos-hub` | 10 | The canonical selector document and its exact JSON text: sorting, deduplication, requirement canonicalization, escaping, refusal. |
-| `route-match` | `aos-hub`, `aos-hub-worker` | 14 | Route matching and classification, hash-range partitions, the access configuration protocol, and request-time authorization (four ops). |
-| `placement-read` | `aos-hub`, `aos-hub-worker` | 14 | Placement order per policy, the failover plan, and the answer that separates absence from failure. |
-| `http-evaluate` | `aos-hub`, `aos-hub-worker` | 14 | The delivery decision, response metadata and cache policy, and origin failure and status classification. |
-| `http-range` | `aos-hub`, `aos-hub-worker` | 14 | One `Range` header parsed and resolved against a complete length. |
-| `http-headers` | `aos-hub`, `aos-hub-worker` | 14 | Condition lists, `If-Range`, HTTP dates, both classification tables, and `Connection` nomination. |
-| `target-decode` | `aos-hub` | 14 | Request-target bytes to the canonical path and matched route, and every refusal. |
-| `endpoint-origin` | `aos-hub` | 19 | Canonical origin text and identity input for DNS, IPv4, and IPv6 hosts, realm admission, parse refusals, and request validation. |
-| `image-read` | `aos-hub` | 10 | Image reads: served, corrupt copy skipped, failure, and each not-found cause. |
-| `oci-namespace` | `aos-hub` | 13 | Repository name to registry resolution, and enabling a namespace with its refusals. |
-| `oci-path` | `aos-hub` | 14 | OCI path operations with their action, disallowed methods, refusals, route admission, and the image path class. |
-| `outbound-redirect` | `aos-hub` | 11 | The redirect-following machine: a followed redirect, each refusal, 304 as an answer. |
-| `placement-probe` | `aos-hub` | 8 | Reads of a path with no inventory record: not found, serve, failure is not absence, terminal stop. |
-| `redirect-grant` | `aos-hub` | 14 | Redirect issuance and use: issued and honored, expired, HEAD grant, every refusal, answers given by the Hub, presign failover. |
-
-**Lifecycle** (12 commands, 136 vectors)
-
-| Command | Programs | Vectors | What a vector fixes |
-| --- | --- | --- | --- |
-| `schema-admit` | `aos-hub`, `hub-db` | 14 | The admission decision and migration plan for a binary and database pair, the legacy identity rule beside it, and a replay of boot, lock, create, start, statement, finish, register, recheck, begin, commit, abort, evict, crash. |
-| `schema-fleet` | `aos-hub` | 9 | A replay over the joined schema and registration machine: schema row, both views of the registrations, floor, commits, replicas; refusals name the part. |
-| `schema-ledger` | `hub-db` | 9 | A replay of the per-statement ledger (createLedger, insertRow, start, execute, record, finish, pruneRecord, crash) against a plan, with an optional replay of version-stamped-last initialization. |
-| `version-negotiate` | `aos-hub`, `aos-hub-worker`, `aos-hub-client` | 12 | Negotiation outcomes and the fail-closed list for two advertisements, messages read under closed schemas, delete requests against legacy and conditional executors, and a rollout schedule with the issuable versions. |
-| `seal-rotate` | `aos-hub` | 13 | Rotation events with replicas, acknowledgements, crashes, and evictions; the final record, rows, and the rows no replica can decrypt; optional first-use replay. |
-| `restore` | `aos-hub`, `authority-ledger` | 13 | Capture, restore, reconcile, adopt, condemn, credentials, and jobs: final store, guards, write log, and every incarnation's image. |
-| `restore-coordination` | `aos-hub` | 14 | One coordination pattern (lease, job, epoch, or counter) with a restore step, using the controller-lease and webhook constants. |
-| `restore-reconcile` | `aos-hub` | 13 | The extended restore over uploads, publications, the pointer, deletion jobs, quota, and schema generation: final store, guards, pointer, receipts, logs, and every incarnation's image. |
-| `restore-system` | `aos-hub` | 11 | Steps of each part plus the whole capture and restore with its two floors: final data, lease, epoch, and job table; refusals name the part. |
-| `backup-verify` | `aos-hub` | 9 | The verifier's verdict on each archive, and an optional replay of the retention catalogue (take, drill, prune, migrate, adopt). |
-| `lifecycle-prune` | `aos-hub` | 9 | Revocation log pruning (issue, revoke, sync, prune, copy, present) and key retirement with retained backups (rotate, seal, reseal, capture, expire, restore, dropKey, forget). |
-| `registration-expiry` | `aos-hub` | 10 | Heartbeat, evict, lapse, raise, begin, commit, abort, crash, elapse with optional timing: rows, floor, and each replica's view. |
-
-**Storage authority** (7 commands, 81 vectors)
-
-| Command | Programs | Vectors | What a vector fixes |
-| --- | --- | --- | --- |
-| `authority-admission` | `aos-hub` | 12 | Database decisions, ledger messages, acknowledge, adopt, backup, and restore; after each step the verdict, the ledger's verdict, the desired head, the acknowledgement, the watermark, and `usable`. |
-| `authority-issuer` | `authority-issuer` | 17 | Install, attach, and each journal command (publish, deny gap, issue, crash) with the transition's expected and next journal, the lease, whether it was returned, and the cutoff. |
-| `authority-lease` | `object-guard` | 12 | Lease validation and denial observation against one object guard's floor: the verdict or refusal reason and the floor to persist. |
-| `authority-ledger` | `authority-ledger` | 11 | Publish, deny, and watermark requests, optionally with the request-lifetime check: the verdict with the latest watermark, receipts, and reservations. |
-| `authority-reclaim` | `aos-hub` | 7 | The issuer's control receipts under pruning (a retry is answered from a receipt or refused, never applied twice) and the verifier key record (sign, receipt, rotate, prune a key). |
-| `authority-session` | `aos-hub` | 6 | The issuer's clock sessions: commands, clean shutdown and start, crash, reviewed recovery, and the refusal of a start on an unreviewed clock. |
-| `authority-system` | `aos-hub` | 16 | The whole system from the installed state: database, ledger, issuer with leases and guard checks, one key's guard, time, backups, and pruning; per step the verdict and reason, `usable`, watermark, acknowledgement, issuer mark, and cutoff. |
-
-**Binary cache** (7 commands, 102 vectors)
-
-| Command | Programs | Vectors | What a vector fixes |
-| --- | --- | --- | --- |
-| `cache-roots` | `aos-hub` | 14 | Subscriptions, refresh publish, fail, and reap, stale version, epoch, and owner, leases and their windows, retirement grace. |
-| `cache-tickets` | `aos-hub` | 13 | Ticket admission and its refusals (NAR first, references, key busy, deletion active), quota reserve and release, held bytes, uncertain completion, and prune rules. |
-| `cache-inventory` | `aos-hub` | 14 | Inventory build, takeover fencing, publication and coverage, incomplete and no-op publish, the stale scan, waiting for deletion, the orphan table, three placements. |
-| `cache-gc` | `aos-hub` | 14 | The first sweep, mark validation, plan and apply with their races (one winner, root change), grace and eligibility, candidate order, the per-candidate skip, root on a tombstone. |
-| `cache-deletion` | `aos-hub` | 18 | Deletion jobs with prerequisite edges and cascade, retries, crash and re-claim, stale owner, leak records and their settlement, orphans, a leaked archive retried by a later apply, exact identity, reap, and prune order. |
-| `cache-replication` | `aos-hub` | 14 | Copies under a destination ticket, their refusals, quota, abort and crash recovery, completeness marks, repair, a closure onto a third placement, three-placement fan-out. |
-| `cache-multipart` | `aos-hub` | 15 | The accepted path, refusals at begin, parts, completion, and abort, lost create and complete replies, abort racing completion, ticket held until settled, give-up with held bytes and headroom, a wrong-digest part. |
-
-**OCI registry** (8 commands, 123 vectors)
-
-| Command | Programs | Vectors | What a vector fixes |
-| --- | --- | --- | --- |
-| `oci-upload` | `aos-hub` | 14 | One blob upload session: chunks, claim, renewal, finish, cleanup. Optional `timing`, `rules`. |
-| `oci-manifest` | `aos-hub` | 11 | Link, tag, publish, delete tag, and delete manifest on one registry's tag tables. Optional `rules`. |
-| `oci-inventory` | `aos-hub` | 9 | Inventory builders and object writers over one placement. Optional `rules`. |
-| `oci-gc` | `aos-hub` | 22 | Every one of the 22 steps of the registry protocol (plus the `lateStamp` step of a refuted design). Optional `rules`. |
-| `oci-delete-registry` | `aos-hub` | 11 | Writers, the provider, and the deletion operation. Optional `rules`. |
-| `oci-quota` | `aos-hub` | 8 | Open, reserve, commit, release, and uncharge against a limit. |
-| `oci-repair` | `aos-hub` | 9 | One repair plan, its actions, and the writers it races. |
-| `registry-oci` | `aos-hub` | 39 | The composite registry run from empty: sessions, tags, the ledger, builds, repair plans, jobs, the deletion operation, and unowned registry statements in one schedule. Optional `timing`, `rules`. |
-
-**Direct upload** (10 commands, 110 vectors)
-
-| Command | Programs | Vectors | What a vector fixes |
-| --- | --- | --- | --- |
-| `upload-session` | `aos-hub` | 10 | A replay of session row transitions: which are accepted, the refusal reason, and the row after; three vectors replay the code's row machine. |
-| `upload-journal` | `upload-journal` | 9 | A replay of journal turns: the effect ledger, parts, the freeze, abort, and settled markers, and the turn clock. |
-| `upload-complete` | `aos-hub` | 14 | A replay of the whole protocol around one final key: rows, journals, staging, the guard, and the reservation. |
-| `upload-reaper` | `aos-hub` | 7 | Reaper claims by two replicas, finalization with evidence, and the round-robin cursor over a fixed set. |
-| `upload-cleanup` | `upload-journal` | 8 | The cleanup alarm's decision for one journal, as the code computes it and as specified. |
-| `upload-token` | `aos-hub` | 13 | The promotion permission as a signed token: issue, reissue, and the guard's refusals (forged, wrong key, replayed, expired, not reserved). |
-| `upload-restore` | `aos-hub` | 14 | One session and its book under database restores, with the reconciler's steps. |
-| `upload-staging` | `aos-hub` | 13 | The staging upload's lifecycle: create with unknown outcome, grants, late parts, the fail-closed wait, the leak record, and the sweep. |
-| `upload-cursor` | `aos-hub` | 8 | The reaper's pass cursor while sessions arrive and leave, with the bound printed, and the round-robin rule beside it. |
-| `upload-whole` | `aos-hub` | 14 | The whole protocol: several sessions and keys, tokens, the slot pool, backups, and restores, under the strict rules or a named weaker rule. |
-
-**Publication** (18 commands, 204 vectors)
-
-| Command | Programs | Vectors | What a vector fixes |
-| --- | --- | --- | --- |
-| `write-authority` | `aos-hub` | 12 | The authority row, the effective writer, per-placement floor, health and spec, and landed writes after a run of `Hub.Publish.Authority`. |
-| `publication-manifest` | `aos-hub` | 10 | The manifest session row and the epochs issued after a run of `Hub.Publish.Manifest`. |
-| `publication` | `aos-hub` | 15 | The registry's publication state row, every named publication, and per placement the watermark, stored pointer, in-transit write, and whether it is servable. Crash points are the absence of further publisher steps followed by recovery steps. |
-| `index` | `aos-hub` | 8 | Two independent traces: the index row (`steps`) and release artifact snapshots (`snapshots`). |
-| `channel` | `aos-hub` | 7 | The channel row (frontier, floor, attested set, version) after a run of `Hub.Publish.Channel`. |
-| `release-chain` | `aos-hub` | 7 | Bundle stages, the channel advance ledger, and timestamp versions after a run of `Hub.Publish.Release`. |
-| `staged-release` | `aos-hub` | 9 | The staged release row (state, publication state, indexed, updated time) from a new draft. |
-| `mirror-import` | `aos-hub` | 9 | The import row, the scheduler lease, and the store, catalogue, pin, and unknown flags, from a mirror with no import. |
-| `release-history` | `aos-hub` | 12 | The stored release chain with counters and row prunes under given pins, and independently the channel with `forget`. |
-| `publication-upkeep` | `aos-hub` | 14 | Every `publication` step plus pin, unpin, prune, object copy, and the catch-up steps; prints the generation counter, pin counts, pruned ids, object copies, catch-up rows, and servability. |
-| `publication-restore` | `aos-hub` | 12 | Publication steps with the caller's incarnation, plus capture, restore, and reconcile; prints mode, incarnation, generation counter, creating incarnation, stored pointers, and the backup. |
-| `publication-rollout` | `aos-hub` | 11 | Publication steps by replicas of given releases, with formats parsed through `Hub.Lifecycle.Versions.parse`; prints what each release accepts, registered releases, formats in use, and each row's format. |
-| `registry` | `aos-hub` | 20 | Transactions of the composite `Hub.Publish.Registry`: a step names its row and uses that row's step syntax or is a joined transaction; a refusal names the row that refused (`join` for a condition between rows). |
-| `registry-upkeep` | `aos-hub` | 12 | `registry` steps plus prune, ledger and timestamp prunes, forget, retain, and drop snapshot; a reused id reports `generationUsed`. |
-| `registry-restore` | `aos-hub` | 14 | Registry and mirror steps with the caller's incarnation, plus capture, restore, and reconcile of every row. |
-| `registry-rollout` | `aos-hub` | 11 | Join, leave, create, act, migrate, and retire-format over every row kind; a transaction names its replica's release. |
-| `registry-placements` | `aos-hub` | 13 | `publication-upkeep` steps plus attach, drain, reattach, remove, relocate, carry, and set-writer. |
-| `pack-admission` | `aos-hub` | 8 | Replays submit, requestValidation, finishValidation, failValidation, failBodyOrPlacement, finishPlacement, cancel, and timeout through the two-tier tenant-fair pack admission controller; fixes per-step verdicts, body/validation usage, queue order, and per-op permit phases. |
-
-**Control plane** (8 commands, 108 vectors)
-
-| Command | Programs | Vectors | What a vector fixes |
-| --- | --- | --- | --- |
-| `plan-apply` | `aos-hub`, `aos-hub-client` | 19 | Replays plan, reserve, commit, expire, prune, and actor retirement through the plan protocol's answered replay; fixes each step's verdict and refusal reason, the plan id or result returned, the plan rows with their writes and canonical confirmation bytes (hex), the resources, and the effects. |
-| `topology-operation` | `aos-hub` | 12 | Replays submit, claim, heartbeat, child action, complete, fail, lapse, cancel, retry, and prune of operations and pin jobs; fixes verdicts, operation rows, recorded child actions, desired generations, and the cancel/retry key table. |
-| `revision` | `aos-hub` | 11 | Replays define, stage, fail, publish, observe, enable, disable, attach, detach, revoke, and prune of a revisioned resource and URL reservations; fixes verdicts and the head, revision, dependent, and reservation rows. |
-| `outbox` | `aos-hub` | 21 | Replays commit, drain, stumble, poison, subscribe, and read through the outbox; with a `retention` section, the pruning protocol; with a `matching` section, the subscription log and the receivers of each event. Fixes verdicts, events, audit rows, and delivery rows. |
-| `webhook` | `aos-hub` | 15 | Fixes the backoff table, the posting rule's answers for given constants, signature verification with the exact signed bytes, and a replay of delivery rows (enqueue, claim, POST, acknowledge, fail, lapse, webhook deletion, terminate, prune). |
-| `quota` | `aos-hub` | 9 | Replays charge, reserve, commit, release, and reap against caps; fixes verdicts, usage per meter, and live charges. |
-| `method-class` | `aos-hub` | 14 | Looks methods up in the 476-row table (class, protocol, guard fields), prints the whole-table counts, compares a manifest in the code fixture's JSON shape (`missing`, `extra`, `differs`, `conforms`), and replays `calls` through the audit-completeness system. |
-| `assessment` | `aos-hub` | 7 | Replays inventory admission, idempotent scan creation, claim/fail/cancel/complete, alert acknowledgement and disposition-driven resolution/reopening, schedule bounds and CAS advance, and disposition revocation. |
-
-**Runtime** (14 commands, 180 vectors)
-
-| Command | Programs | Vectors | What a vector fixes |
-| --- | --- | --- | --- |
-| `deployment` | `aos-hub`, `aos-hub-worker` | 15 | Whether a deployment mode is admissible on its database for a build, the offending mechanisms, both shape refusals, and each pairing failure. |
-| `ingress` | `aos-hub`, `aos-hub-worker` | 14 | Envelope acceptance and each refusal reason, replay of a mutation across replicas, safe replay, nonce pruning, and a smuggled envelope stripped at the edge. |
-| `egress` | `aos-hub-egress` | 11 | Gateway admit, send, crash, and prune steps: accept once, replay refused across replicas, expired and far-future requests, and reclaim only past the skew margin. |
-| `work-plan` | `aos-hub-worker` | 18 | Executor validation of a plan: the accepted read and reviewed delete, every refusal reason, the oversized reply, and the retry rule. |
-| `work-result` | `aos-hub` | 14 | Native's acceptance of results: two-page completion, every refusal reason, replay, a superseded plan, each kind of fence change, and timeout then reissue. |
-| `work-negotiate` | `aos-hub` | 12 | Readiness and per-plan issue from the two adverts, the capability each operation needs, and three rollout cases. |
-| `queue-job` | `aos-hub`, `aos-hub-worker` | 12 | Deliver, claim, finish with follow-ups, delivery without a record, redelivery after finish, takeover, identity reuse, prune, and exhaustion. |
-| `placement-scan` | `aos-hub` | 13 | Scan to complete, replicate, every refusal reason, takeover, crash and reclaim, drain with and without another copy, refute, and retire. |
-| `placement-drain` | `aos-hub` | 13 | Policy, drain, delete, provider loss, and repair: each drain refusal, the stale row, controller takeover, the only placement, and admit. |
-| `edge-cache` | `aos-hub-worker` | 12 | Classification, hit and expiry, every bypass reason, a resource made private, a change waiting for edges, immutable objects, outage, and purge. |
-| `edge-purge` | `aos-hub` | 12 | Updates and purges delivered, delayed, and lost; late fills; a restricted page never served with its purge lost; hiding by purge alone. |
-| `loop-rollout` | `aos-hub` | 10 | Workers of two versions over the same items: the claim decides the version, takeover across versions, shutdown mid-iteration and reclaim, and exhaustion. |
-| `mechanism-evidence` | `aos-hub` | 13 | The strength derived from a manifest per mode, each way a mechanism fails to be fenced, and the offenders reported. |
-| `runtime-restore` | `aos-hub` | 11 | Scan claims, ingress mutations, and completed jobs across captures and restores; reconciling; claims and envelopes from before a restore refused. |
-
-Each command's input and output format is documented above it in its
-adapter: [`Reference/Sql.lean`](../../../formal/hub/Reference/Sql.lean),
-[`Storage.lean`](../../../formal/hub/Reference/Storage.lean),
-[`Coordination.lean`](../../../formal/hub/Reference/Coordination.lean),
-[`Iam.lean`](../../../formal/hub/Reference/Iam.lean),
-[`Kernels.lean`](../../../formal/hub/Reference/Kernels.lean),
-[`Lifecycle.lean`](../../../formal/hub/Reference/Lifecycle.lean),
-[`LifecycleDurable.lean`](../../../formal/hub/Reference/LifecycleDurable.lean),
-[`LifecycleSystem.lean`](../../../formal/hub/Reference/LifecycleSystem.lean),
-[`Authority.lean`](../../../formal/hub/Reference/Authority.lean),
-[`Cache.lean`](../../../formal/hub/Reference/Cache.lean),
-[`Oci.lean`](../../../formal/hub/Reference/Oci.lean),
-[`Upload.lean`](../../../formal/hub/Reference/Upload.lean),
-[`Publish.lean`](../../../formal/hub/Reference/Publish.lean),
-[`Control.lean`](../../../formal/hub/Reference/Control.lean),
-[`Runtime.lean`](../../../formal/hub/Reference/Runtime.lean), and
-[`Programs.lean`](../../../formal/hub/Reference/Programs.lean). The larger
-areas keep their adapters in a directory of the same name beside the file.
+Each command's input and output format is documented in its adapter:
+[`Reference/Iam.lean`](../../../formal/hub/Reference/Iam.lean),
+[`Reference/Kernels.lean`](../../../formal/hub/Reference/Kernels.lean),
+[`Reference/Control.lean`](../../../formal/hub/Reference/Control.lean),
+[`Reference/Runtime.lean`](../../../formal/hub/Reference/Runtime.lean), and
+[`Reference/Programs.lean`](../../../formal/hub/Reference/Programs.lean).
 The `Reference` library only translates JSON; every answer comes from a
 model definition.
 

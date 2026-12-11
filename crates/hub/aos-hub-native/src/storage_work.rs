@@ -602,15 +602,11 @@ impl RemoteStorageWorkClient {
     /// fails deployment/protocol capability validation.
     pub async fn probe_console_readiness(&self) -> Result<ConsoleReadiness> {
         let capabilities = self.capabilities().await?;
-        let expected = aos_hub_service::web::assets::asset_version();
-        if capabilities.console_asset_version.as_deref() == Some(expected) {
-            Ok(ConsoleReadiness::Ready)
-        } else {
-            Ok(ConsoleReadiness::AssetVersionSkew {
-                expected,
-                actual: capabilities.console_asset_version,
-            })
-        }
+        evaluate_console_readiness(
+            &self.deployment_id,
+            aos_hub_service::web::assets::asset_version(),
+            &capabilities,
+        )
     }
 
     /// Confirms storage readiness and the console bundle used by Native pages.
@@ -1497,6 +1493,26 @@ fn validate_console_asset_version(capabilities: &StorageCapabilities) -> Result<
 /// # Errors
 /// Returns an error for changed deployment, protocol, limits, required operations
 /// or the console asset version compiled into Native.
+/// Evaluates Worker capabilities and console asset compatibility for rolling
+/// deploys: deployment identity and storage-work protocol checks fail closed
+/// with `Err`, while a temporary `console_asset_version` mismatch returns
+/// `Ok(ConsoleReadiness::AssetVersionSkew { .. })`.
+pub(crate) fn evaluate_console_readiness(
+    deployment_id: &str,
+    expected_console_asset: &'static str,
+    capabilities: &StorageCapabilities,
+) -> Result<ConsoleReadiness> {
+    validate_capabilities(deployment_id, capabilities)?;
+    if capabilities.console_asset_version.as_deref() == Some(expected_console_asset) {
+        Ok(ConsoleReadiness::Ready)
+    } else {
+        Ok(ConsoleReadiness::AssetVersionSkew {
+            expected: expected_console_asset,
+            actual: capabilities.console_asset_version.clone(),
+        })
+    }
+}
+
 #[cfg(feature = "test-support")]
 pub fn validate_capabilities_for_test(
     deployment_id: &str,
@@ -5137,5 +5153,101 @@ mod tests {
         let _bg2 = client.in_flight.try_acquire().unwrap();
         assert!(client.in_flight.try_acquire().is_err());
         assert!(client.interactive_in_flight.try_acquire().is_ok());
+    }
+
+    #[test]
+    fn replays_rolling_deploy_formal_conformance_vectors() {
+        let runfiles_dir = std::path::PathBuf::from("formal/hub/vectors");
+        let root = if runfiles_dir.is_dir() {
+            runfiles_dir
+        } else {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../formal/hub/vectors")
+        };
+        let path = root.join("rolling-deploy.json");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+        let vectors: Vec<serde_json::Value> = serde_json::from_str(&text)
+            .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
+        assert_eq!(vectors.len(), 6, "expected 6 rolling-deploy vectors");
+
+        let required_ops: Vec<String> = [
+            "head",
+            "list_page",
+            "inspect_sha256",
+            "inspect_git_object",
+            "inspect_git_objects",
+            "filter_git_tree_entries_v1",
+            "inspect_metadata",
+            "inspect_metadata_objects",
+            "inspect_documentation",
+            "inspect_documentation_content",
+            "inspect_oci_range",
+            "hash_oci_range",
+            "copy_object",
+            "compose_oci_blob",
+            "stage_oci_manifest",
+            "delete_oci_staging",
+            "delete_if_matches",
+            "put_metadata",
+            "verify_prepared_git_index_v1",
+            "put_prepared_control_v1",
+            "put_probe",
+            "delete_probe",
+            "create_multipart",
+            "complete_multipart",
+            "abort_multipart",
+            "credential_probe",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        for case in &vectors {
+            let name = case["name"].as_str().unwrap();
+            let input = &case["input"];
+            let expected = &case["expected"];
+
+            let native_asset: &'static str = match input["nativeAsset"].as_u64().unwrap() {
+                10 => "v10",
+                11 => "v11",
+                other => panic!("unexpected nativeAsset {other}"),
+            };
+            let worker_asset = input["workerAsset"].as_u64().map(|n| format!("v{n}"));
+            let deployment_matches = input["deploymentMatches"].as_bool().unwrap();
+            let protocol_matches = input["storageProtocolMatches"].as_bool().unwrap();
+
+            let caps = StorageCapabilities {
+                version: if protocol_matches { 1 } else { 99 },
+                deployment_id: if deployment_matches {
+                    "deploy-1".to_string()
+                } else {
+                    "deploy-other".to_string()
+                },
+                binding_kind: "deployment_r2".to_string(),
+                console_asset_version: worker_asset,
+                r2_gc_incarnation_v1: true,
+                operations: required_ops.clone(),
+                max_result_bytes: MAX_RESULT_BYTES,
+                max_verify_source_bytes: MAX_VERIFY_SOURCE_BYTES,
+            };
+
+            let (actual_outcome, storage_work_allowed) =
+                match evaluate_console_readiness("deploy-1", native_asset, &caps) {
+                    Ok(ConsoleReadiness::Ready) => ("ready", true),
+                    Ok(ConsoleReadiness::AssetVersionSkew { .. }) => ("assetVersionSkew", true),
+                    Err(_) => ("storageMismatch", false),
+                };
+
+            assert_eq!(
+                actual_outcome,
+                expected["outcome"].as_str().unwrap(),
+                "rolling-deploy/{name}: outcome mismatch"
+            );
+            assert_eq!(
+                storage_work_allowed,
+                expected["storageWorkAllowed"].as_bool().unwrap(),
+                "rolling-deploy/{name}: storageWorkAllowed mismatch"
+            );
+        }
     }
 }

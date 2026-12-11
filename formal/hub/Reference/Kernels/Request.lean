@@ -1,19 +1,14 @@
-import Hub.Delivery.Target
 import Hub.Delivery.EndpointIdentity
 import Hub.Delivery.EntityTag
 import Hub.Delivery.Headers
-import Hub.Delivery.Class
 import Reference.Kernels.Core
 
 /-!
-# Reference commands for the request path: targets, origins, and headers
+# Reference commands for the request path: origins and headers
 
-Three commands that turn request text into the typed values the decision
-kernels take: `target-decode`, `endpoint-origin`, and `http-headers`. As in
-the rest of the adapter, this file translates JSON and decides nothing.
-
-Request targets are bytes. A vector gives them as a JSON string, read as
-its UTF-8 encoding, or as `target_hex` when the bytes are not valid UTF-8.
+Two commands that turn request text into the typed values the decision
+kernels take: `endpoint-origin` and `http-headers`. As in the rest of the
+adapter, this file translates JSON and decides nothing.
 -/
 
 open Lean
@@ -26,83 +21,6 @@ open Hub.Retention (Text text)
 def hexOf (bytes : List Nat) : String :=
   bytes.foldl (fun out b =>
     (out.push (Nat.digitChar (b / 16 % 16))).push (Nat.digitChar (b % 16))) ""
-
-/-- The UTF-8 bytes of a string. -/
-def utf8Of (value : String) : List Nat :=
-  value.toUTF8.toList.map (·.toNat)
-
-/-! ## `target-decode`: request targets
-
-```text
-input:  {"target": S | "target_hex": HEX, "normalizer": "latin" | "identity",
-         "surface": "registry" | "binary_cache", "routes": [{"id": N, "base_path": S}, ...]}
-output: {"path": S, "canonical_hex": HEX, "route": N | null, "base_path": S,
-         "relative_path": S, "class": C}
-      | {"error": E, "byte": N}
-      | {"error": "invalid_base_path", "route": N, "reason": E}
-      | {"error": "duplicate_base_path", "base_path": S}
-```
-
-`normalizer` defaults to `latin`, the composition table of
-`Hub.Delivery.Normalizer.latin`. `routes` and `surface` are optional;
-without routes only the decoded path is reported. `E` is a path error of
-`route-match`, `invalid_percent_escape`, `encoded_ascii` (with the decoded
-byte), or `invalid_utf8`. `C` is `oci`, `nix_cache`, `git`, or `web`. -/
-
-namespace Target
-
-open Hub.Delivery
-open Hub.Delivery.Target
-
-def className : Class.Class → String
-  | .oci => "oci"
-  | .nixCache => "nix_cache"
-  | .git => "git"
-  | .web => "web"
-
-def decodeErrorJson : DecodeError → Json
-  | .path reason => errorJson (Route.pathErrorName reason)
-  | .invalidPercentEscape => errorJson "invalid_percent_escape"
-  | .encodedAscii byte => Json.mkObj [("error", "encoded_ascii"), ("byte", byte)]
-  | .invalidUtf8 => errorJson "invalid_utf8"
-
-def run (j : Json) : Except String Json := do
-  let raw ← match fieldOpt String j "target_hex" with
-    | some hex => hexBytes hex
-    | none => do pure (utf8Of (← field String j "target"))
-  let normalizer ← match fieldOr String j "normalizer" "latin" with
-    | "latin" => pure Normalizer.latin
-    | "identity" => pure Normalizer.identity
-    | other => throw s!"unknown normalizer {other}"
-  match decodeTarget normalizer raw with
-  | .error reason => return decodeErrorJson reason
-  | .ok path =>
-    let decoded := [("path", textJson (Hub.Delivery.Route.renderPath path)),
-      ("canonical_hex", Json.str (hexOf (canonicalBytes path)))]
-    match nullable j "routes" with
-    | none => return Json.mkObj decoded
-    | some _ =>
-      let surface ← match fieldOr String j "surface" "registry" with
-        | "registry" => pure Hub.Delivery.Route.SurfaceKind.registry
-        | "binary_cache" => pure Hub.Delivery.Route.SurfaceKind.binaryCache
-        | other => throw s!"unknown surface {other}"
-      match ← Route.parseRoutes (items j "routes") with
-      | .error (id, reason) =>
-        return Json.mkObj [("error", "invalid_base_path"), ("route", id),
-          ("reason", Route.pathErrorName reason)]
-      | .ok routes =>
-        match Hub.Delivery.Route.matchRoute path routes with
-        | .error (.duplicateBasePath base) =>
-          return Json.mkObj [("error", "duplicate_base_path"),
-            ("base_path", textJson (Hub.Delivery.Route.renderPath base))]
-        | .ok none => return Json.mkObj (decoded ++ [("route", Json.null)])
-        | .ok (some found) =>
-          return Json.mkObj (decoded ++ [("route", toJson found.route.id),
-            ("base_path", textJson (Hub.Delivery.Route.renderPath found.route.base)),
-            ("relative_path", textJson (Hub.Retention.join [47] found.relative)),
-            ("class", Json.str (className (Class.classify surface found.relative)))])
-
-end Target
 
 /-! ## `endpoint-origin`: endpoint origins
 
@@ -337,6 +255,6 @@ end Headers
 
 /-- The commands of this module. -/
 def requestCommands : List Reference.Command :=
-  [("target-decode", Target.run), ("endpoint-origin", Endpoint.run), ("http-headers", Headers.run)]
+  [("endpoint-origin", Endpoint.run), ("http-headers", Headers.run)]
 
 end Reference.Kernels

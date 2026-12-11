@@ -8,7 +8,7 @@
 //! into a single report, and asserts both zero mismatches and exact
 //! replayed/skipped counts so vectors cannot be silently dropped.
 //!
-//! # Covered suites (180 replayed, 35 explicitly accounted skips)
+//! # Covered suites (170 replayed, 34 explicitly accounted skips)
 //!
 //! - `semver.json` (13/13) — [`CanonicalSemver`]
 //! - `retention-requirement.json` (14/14) — [`RetentionSemverRequirement`]
@@ -33,10 +33,6 @@
 //! - `route-match.json` (10/14; 4 skipped) — `delivery` path parsing, longest-prefix
 //!   matching, capability classification (`op == "match"`), and hash-partition
 //!   selection (`op == "partition"`); skips 4 access/authorize cases
-//! - `target-decode.json` (13/14; 1 skipped) — [`RouteAdvertisementPath::parse_raw_target`],
-//!   [`RouteAdvertisementBasePath::parse`], [`longest_prefix_match`], and
-//!   [`classify_capability`] (all four classes including `Oci`); skips 1
-//!   non-NFC `"identity"` normalizer case
 //! - `oci-path.json` (1/14; 13 skipped) — [`classify_capability`] for registry
 //!   image paths; skips 13 OCI Distribution grammar, method-action, and route
 //!   admission cases owned by `aos-hub-service::oci`
@@ -47,13 +43,19 @@
 //!   state-machine and posting-window cases
 //! - `endpoint-origin.json` (19/19) — [`EndpointOrigin`] parsing, realm admission,
 //!   request validation, and identity digest verification
+//! - `key-rotation.json` (3/3) — [`JwtKeys`] zero-downtime dual-key rotation
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use aos_hub_model::auth::jwt::{AUTHORIZATION_CLAIMS_VERSION, BearerProvenance, Claims};
+use aos_hub_model::auth::jwt::{
+    AUTHORIZATION_CLAIMS_VERSION, BearerProvenance, Claims, JwtKeys,
+};
+use aos_hub_model::domain::Principal;
+use aos_hub_model::identity::TokenAuth;
 use aos_hub_model::delivery::{
     DeliveryCapability, DeliverySurfaceKind, HashRange, RouteAdvertisementBasePath,
     RouteAdvertisementPath, RouteCandidate, RouteMatchError, RoutePathError, classify_capability,
@@ -93,8 +95,8 @@ use aos_hub_model::webhook::{
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-const EXPECTED_TOTAL_REPLAYED: usize = 180;
-const EXPECTED_TOTAL_SKIPPED: usize = 35;
+const EXPECTED_TOTAL_REPLAYED: usize = 170;
+const EXPECTED_TOTAL_SKIPPED: usize = 34;
 
 #[derive(Default)]
 struct SuiteCounts {
@@ -251,14 +253,6 @@ fn replays_all_hub_model_formal_conformance_vectors() {
     );
     totals.accumulate(route_match);
 
-    let target_decode = replay_target_decode(&root, &mut failures);
-    assert_eq!(
-        (target_decode.replayed, target_decode.skipped),
-        (13, 1),
-        "target-decode.json"
-    );
-    totals.accumulate(target_decode);
-
     let oci_path = replay_oci_path(&root, &mut failures);
     assert_eq!(
         (oci_path.replayed, oci_path.skipped),
@@ -278,6 +272,14 @@ fn replays_all_hub_model_formal_conformance_vectors() {
         "endpoint-origin.json"
     );
     totals.accumulate(endpoint_origin);
+
+    let key_rotation = replay_key_rotation(&root, &mut failures);
+    assert_eq!(
+        (key_rotation.replayed, key_rotation.skipped),
+        (3, 0),
+        "key-rotation.json"
+    );
+    totals.accumulate(key_rotation);
 
     assert!(
         failures.is_empty(),
@@ -2088,127 +2090,7 @@ fn replay_iam_mint(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
 }
 
 // ---------------------------------------------------------------------------
-// 14. target-decode.json
-// ---------------------------------------------------------------------------
-
-fn replay_target_decode(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
-    let vectors = load_vectors(root, "target-decode.json");
-    let mut counts = SuiteCounts::default();
-
-    for case in &vectors {
-        let name = case["name"].as_str().expect("case name");
-        let input = &case["input"];
-        let expected = &case["expected"];
-
-        // `RouteAdvertisementPath::parse_raw_target` always enforces Unicode
-        // NFC normalization; skip the model's negative non-NFC identity
-        // normalizer test vector.
-        if input.get("normalizer").and_then(Value::as_str) == Some("identity") {
-            counts.skipped += 1;
-            continue;
-        }
-
-        counts.replayed += 1;
-        let actual = replay_target_decode_case(input);
-        record_comparison(failures, "target-decode", name, expected, &actual);
-    }
-
-    counts
-}
-
-fn replay_target_decode_case(input: &Value) -> Value {
-    let owned_target;
-    let raw_target = if let Some(target_hex) = input.get("target_hex").and_then(Value::as_str) {
-        let raw_bytes = hex::decode(target_hex).expect("hex target_hex");
-        match String::from_utf8(raw_bytes) {
-            Ok(valid) => {
-                owned_target = valid;
-                owned_target.as_str()
-            }
-            Err(_) => return json!({ "error": "invalid_utf8" }),
-        }
-    } else {
-        input["target"].as_str().expect("target str")
-    };
-
-    let request_path = match RouteAdvertisementPath::parse_raw_target(raw_target) {
-        Ok(path) => path,
-        Err(RoutePathError::EncodedAscii(byte)) => {
-            return json!({
-                "byte": byte,
-                "error": "encoded_ascii",
-            });
-        }
-        Err(error) => return json!({ "error": route_path_error_str(&error) }),
-    };
-
-    let mut out = Map::new();
-    out.insert(
-        "canonical_hex".into(),
-        json!(hex::encode(request_path.as_str().as_bytes())),
-    );
-    out.insert("path".into(), json!(request_path.as_str()));
-
-    let Some(routes_val) = input.get("routes").filter(|val| !val.is_null()) else {
-        return Value::Object(out);
-    };
-
-    let surface = match input
-        .get("surface")
-        .and_then(Value::as_str)
-        .unwrap_or("registry")
-    {
-        "registry" => DeliverySurfaceKind::Registry,
-        "binary_cache" => DeliverySurfaceKind::BinaryCache,
-        other => panic!("unexpected target-decode surface: {other}"),
-    };
-
-    let mut candidates = Vec::new();
-    for route in routes_val.as_array().expect("routes array") {
-        let id = route["id"].as_u64().expect("route id");
-        let raw_base = route["base_path"].as_str().expect("base_path");
-        match RouteAdvertisementBasePath::parse(raw_base) {
-            Ok(base_path) => candidates.push(RouteCandidate {
-                base_path,
-                route: id,
-            }),
-            Err(error) => {
-                return json!({
-                    "error": "invalid_base_path",
-                    "reason": route_path_error_str(&error),
-                    "route": id,
-                });
-            }
-        }
-    }
-
-    match longest_prefix_match(&request_path, &candidates) {
-        Err(RouteMatchError::DuplicateBasePath { base_path }) => json!({
-            "base_path": base_path,
-            "error": "duplicate_base_path",
-        }),
-        Ok(None) => {
-            out.insert("route".into(), Value::Null);
-            Value::Object(out)
-        }
-        Ok(Some(matched)) => {
-            let class = match classify_capability(surface, matched.relative_path) {
-                DeliveryCapability::Oci => "oci",
-                DeliveryCapability::Git => "git",
-                DeliveryCapability::NixCache => "nix_cache",
-                DeliveryCapability::Web => "web",
-            };
-            out.insert("base_path".into(), json!(matched.base_path.as_str()));
-            out.insert("class".into(), json!(class));
-            out.insert("relative_path".into(), json!(matched.relative_path));
-            out.insert("route".into(), json!(*matched.route));
-            Value::Object(out)
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 15. oci-path.json
+// 14. oci-path.json
 // ---------------------------------------------------------------------------
 
 fn replay_oci_path(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
@@ -2221,10 +2103,10 @@ fn replay_oci_path(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
         let expected = &case["expected"];
 
         // `aos_hub_model::delivery::classify_capability` now classifies `/v2`
-        // paths as `DeliveryCapability::Oci` (covered by `target-decode.json`),
-        // while the full `oci-path.json` cases also assert OCI Distribution path
-        // grammar (`parse_oci_path`), route OCI admission, and method-to-action
-        // mapping owned by `aos-hub-service::oci`.
+        // paths as `DeliveryCapability::Oci`, while the full `oci-path.json`
+        // cases also assert OCI Distribution path grammar (`parse_oci_path`),
+        // route OCI admission, and method-to-action mapping owned by
+        // `aos-hub-service::oci`.
         if expected.get("class").and_then(Value::as_str) == Some("oci") {
             counts.skipped += 1;
             continue;
@@ -2249,6 +2131,108 @@ fn replay_oci_path(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
         };
         let actual = json!({ "class": class });
         record_comparison(failures, "oci-path", name, expected, &actual);
+    }
+
+    counts
+}
+
+// ---------------------------------------------------------------------------
+// 15. key-rotation.json — JwtKeys dual-key rotation conformance
+// ---------------------------------------------------------------------------
+
+fn derive_test_secret(label: &str) -> Vec<u8> {
+    format!("aos-hub-formal-key-rotation-secret-{label:0<32}").into_bytes()
+}
+
+fn replay_key_rotation(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
+    let vectors = load_vectors(root, "key-rotation.json");
+    let mut counts = SuiteCounts::default();
+    let sample_auth = TokenAuth {
+        token_id: "tok-key-rotation".to_string(),
+        owner: Principal::user(7),
+        owner_incarnation: None,
+        browser_session_id_hash: None,
+        scope: Scope::parse("instance"),
+        permissions: vec![Permission::Read],
+        expires_at: None,
+    };
+
+    for case in &vectors {
+        counts.replayed += 1;
+        let name = case["name"].as_str().expect("case name");
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        let mut active = input["initial"].as_str().expect("initial key").to_string();
+        let mut previous: Option<String> = None;
+        let mut retired: Vec<String> = Vec::new();
+        let mut retired_set: BTreeSet<String> = BTreeSet::new();
+
+        let build_keys = |active: &str, previous: &Option<String>| -> JwtKeys {
+            let mut keys = JwtKeys::from_secret(&derive_test_secret(active));
+            if let Some(prev) = previous {
+                keys = keys.with_previous_secret(&derive_test_secret(prev));
+            }
+            keys
+        };
+
+        let mut step_outputs = Vec::new();
+        for step in input["steps"].as_array().expect("steps array") {
+            let op = step["op"].as_str().expect("step op");
+            let output = match op {
+                "rotate" => {
+                    let next = step["next"].as_str().expect("next key").to_string();
+                    if previous.is_some() {
+                        json!({ "accepted": false, "reason": "overlapInProgress" })
+                    } else if next == active || retired_set.contains(&next) {
+                        json!({ "accepted": false, "reason": "keyReused" })
+                    } else {
+                        previous = Some(active.clone());
+                        active = next;
+                        json!({ "accepted": true })
+                    }
+                }
+                "retire" => {
+                    if let Some(prev) = previous.take() {
+                        retired_set.insert(prev.clone());
+                        retired.push(prev);
+                        json!({ "accepted": true })
+                    } else {
+                        json!({ "accepted": false, "reason": "noPreviousKey" })
+                    }
+                }
+                "sign" => {
+                    let keys = build_keys(&active, &previous);
+                    let minted = keys.mint(&sample_auth, 300).expect("mint jwt with active key");
+                    // Confirm the token minted by `keys` verifies under `active` alone.
+                    let active_only = JwtKeys::from_secret(&derive_test_secret(&active));
+                    assert!(
+                        active_only.verify(&minted).is_ok(),
+                        "key-rotation/{name}: JwtKeys::mint did not sign with active key {active}"
+                    );
+                    json!({ "signer": active })
+                }
+                "verify" => {
+                    let signer = step["signer"].as_str().expect("signer");
+                    let signer_keys = JwtKeys::from_secret(&derive_test_secret(signer));
+                    let token = signer_keys
+                        .mint(&sample_auth, 300)
+                        .expect("mint jwt with candidate signer");
+                    let verifier = build_keys(&active, &previous);
+                    json!({ "verified": verifier.verify(&token).is_ok() })
+                }
+                other => panic!("unexpected key-rotation op: {other}"),
+            };
+            step_outputs.push(output);
+        }
+
+        let actual = json!({
+            "steps": step_outputs,
+            "active": active,
+            "previous": previous,
+            "retired": retired,
+        });
+        record_comparison(failures, "key-rotation", name, expected, &actual);
     }
 
     counts

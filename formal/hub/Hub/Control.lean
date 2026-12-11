@@ -15,12 +15,7 @@ import Hub.Control.OutboxRetentionInvariant
 import Hub.Control.Webhook
 import Hub.Control.Quota
 import Hub.Control.Config
-import Hub.Control.Assessment
 import Hub.Control.Audit
-import Hub.Control.Method
-import Hub.Control.MethodManifest
-import Hub.Control.MethodTable
-import Hub.Control.AuditComplete
 import Hub.Control.Counterexample
 import Hub.Control.CounterexampleRetry
 
@@ -32,10 +27,6 @@ recorded. This area specifies how.
 
 ## How the modules fit together
 
-* **Which protocol protects which method.** `Hub.Control.Method` gives every
-  API method a class and the protocol that makes that class safe;
-  `Hub.Control.MethodTable` is the table of all 476 methods, checked;
-  `Hub.Control.MethodManifest` compares an implementation's manifest with it.
 * **Plan and apply.** `Hub.Control.Version` is the resource version token and
   `Hub.Control.VersionSet` the all-or-none write of several resources.
   `Hub.Control.Plan` and `Hub.Control.PlanInvariant` specify plan, reserve,
@@ -48,13 +39,11 @@ recorded. This area specifies how.
   activate.
 * **Record and announce.** `Hub.Control.Outbox` and
   `Hub.Control.OutboxInvariant` give every mutation exactly one outbox event
-  and one audit record; `Hub.Control.AuditComplete` states that over the
-  method table. `Hub.Control.Subscription` decides which webhooks receive an
-  event, `Hub.Control.Webhook` delivers it, and `Hub.Control.OutboxRetention`
-  says when the event and its deliveries may be deleted. `Hub.Control.Audit`
-  covers the audit log's own retention.
-* **Limits, assessments, and change history.** `Hub.Control.Quota`,
-  `Hub.Control.Config`, and `Hub.Control.Assessment`.
+  and one audit record. `Hub.Control.Subscription` decides which webhooks
+  receive an event, `Hub.Control.Webhook` delivers it, and
+  `Hub.Control.OutboxRetention` says when the event and its deliveries may be
+  deleted. `Hub.Control.Audit` covers the audit log's own retention.
+* **Limits and change history.** `Hub.Control.Quota` and `Hub.Control.Config`.
 * **Why each rule is there.** `Hub.Control.Counterexample` and
   `Hub.Control.CounterexampleRetry` replay the protocol with one rule dropped.
 

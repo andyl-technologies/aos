@@ -286,6 +286,7 @@ rust_test(
     name = "aos_hub_native_test",
     srcs = LIB_SRCS,
     compile_data = COMPILE_DATA,
+    data = ["//formal/hub/vectors:vectors"],
     crate_root = "src/lib.rs",
     edition = "2024",
     env = {"PATH": TEST_TOOLS_PATH},
