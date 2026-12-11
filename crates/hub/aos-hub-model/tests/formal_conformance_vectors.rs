@@ -8,7 +8,7 @@
 //! into a single report, and asserts both zero mismatches and exact
 //! replayed/skipped counts so vectors cannot be silently dropped.
 //!
-//! # Covered suites (132 replayed, 23 explicitly accounted skips)
+//! # Covered suites (144 replayed, 23 explicitly accounted skips)
 //!
 //! - `semver.json` (13/13) — [`CanonicalSemver`]
 //! - `retention-requirement.json` (14/14) — [`RetentionSemverRequirement`]
@@ -18,8 +18,10 @@
 //! - `http-evaluate.json` (14/14) — [`DeliveryObjectContext::evaluate`],
 //!   [`evaluate_absent_request`], [`classify_origin_failure`],
 //!   [`classify_origin_status`]
-//! - `iam-allow.json` (14/14) — `domain::iam` authorization decisions
+//! - `iam-allow.json` (16/16) — `domain::iam` authorization decisions
 //! - `iam-scope.json` (10/10) — `domain::iam` canonical scope parsing and checks
+//! - `iam-ceiling.json` (10/10) — `domain::iam` membership-management ceiling
+//!   ([`grants_cover_rank`] and [`grants_cover_role`])
 //! - `retention-select.json` (9/14; 5 skipped) — [`select_recent_releases`];
 //!   skips the 5 service-layer multi-term selector cases (`"selector"` present)
 //! - `route-match.json` (10/14; 4 skipped) — `delivery` path parsing, longest-prefix
@@ -35,42 +37,42 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use aos_hub_model::auth::jwt::{BearerProvenance, Claims, AUTHORIZATION_CLAIMS_VERSION};
+use aos_hub_model::auth::jwt::{AUTHORIZATION_CLAIMS_VERSION, BearerProvenance, Claims};
 use aos_hub_model::delivery::{
-    classify_capability, hash_range_bucket, is_complete_hash_partition, longest_prefix_match,
-    select_hash_range, DeliveryCapability, DeliverySurfaceKind, HashRange,
-    RouteAdvertisementBasePath, RouteAdvertisementPath, RouteCandidate, RouteMatchError,
-    RoutePathError,
+    DeliveryCapability, DeliverySurfaceKind, HashRange, RouteAdvertisementBasePath,
+    RouteAdvertisementPath, RouteCandidate, RouteMatchError, RoutePathError, classify_capability,
+    hash_range_bucket, is_complete_hash_partition, longest_prefix_match, select_hash_range,
 };
 use aos_hub_model::delivery_http::{
-    classify_client_request_header, classify_origin_failure, classify_origin_response_header,
-    classify_origin_status, evaluate_absent_request, ByteRangeError, CanonicalOriginObjectPath,
-    ClientRequestHeaderDisposition, ClientRequestHeaderStripReason, ClientRequestMetadataField,
-    ConnectionOptions, ContentMutability, DeliveryMethod, DeliveryObjectContext, EntityTag,
-    EntityTagCondition, EntityTagConditionError, ExactPublicationEligibility, HttpDateError,
-    HttpTimestamp, IfRangeCondition, LastModifiedValidator, OriginBodyExpectation, OriginFailure,
+    ByteRangeError, CanonicalOriginObjectPath, ClientRequestHeaderDisposition,
+    ClientRequestHeaderStripReason, ClientRequestMetadataField, ConnectionOptions,
+    ContentMutability, DeliveryMethod, DeliveryObjectContext, EntityTag, EntityTagCondition,
+    EntityTagConditionError, ExactPublicationEligibility, HttpDateError, HttpTimestamp,
+    IfRangeCondition, LastModifiedValidator, OriginBodyExpectation, OriginFailure,
     OriginFailureDisposition, OriginHeaderDisposition, OriginHeaderStripReason,
     OriginMetadataField, OriginStatusDisposition, PlacementAuthBoundary, RangeResolution,
     RequestDecision, RequestPreconditions, ResponsePolicy, ResponsePrivacy, SingleByteRange,
-    VerifiedRepresentation,
+    VerifiedRepresentation, classify_client_request_header, classify_origin_failure,
+    classify_origin_response_header, classify_origin_status, evaluate_absent_request,
 };
 use aos_hub_model::domain::iam::{
-    allow, role_grants, token_allows, AuthorizationContext, Permission, Role, Scope,
+    AuthorizationContext, Permission, Role, Scope, allow, grants_cover_rank, grants_cover_role,
+    role_grants, token_allows,
 };
 use aos_hub_model::endpoint::{
     DeliveryHost, DeliveryScheme, EndpointAdmitError, EndpointOrigin, EndpointOriginError,
     EndpointPosture, EndpointRealm, TlsEndpointIdentity,
 };
 use aos_hub_model::retention::{
-    select_recent_releases, CanonicalGitObjectId, CanonicalSemver, ComparatorOperator,
-    GitObjectIdAlgorithm, RecentReleaseError, RetentionRequirementError,
-    RetentionSemverRequirement, VerifiedRelease,
+    CanonicalGitObjectId, CanonicalSemver, ComparatorOperator, GitObjectIdAlgorithm,
+    RecentReleaseError, RetentionRequirementError, RetentionSemverRequirement, VerifiedRelease,
+    select_recent_releases,
 };
 use aos_hub_model::webhook::backoff_secs;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-const EXPECTED_TOTAL_REPLAYED: usize = 132;
+const EXPECTED_TOTAL_REPLAYED: usize = 144;
 const EXPECTED_TOTAL_SKIPPED: usize = 23;
 
 #[derive(Default)]
@@ -175,7 +177,7 @@ fn replays_all_hub_model_formal_conformance_vectors() {
     let iam_allow = replay_iam_allow(&root, &mut failures);
     assert_eq!(
         (iam_allow.replayed, iam_allow.skipped),
-        (14, 0),
+        (16, 0),
         "iam-allow.json"
     );
     totals.accumulate(iam_allow);
@@ -187,6 +189,14 @@ fn replays_all_hub_model_formal_conformance_vectors() {
         "iam-scope.json"
     );
     totals.accumulate(iam_scope);
+
+    let iam_ceiling = replay_iam_ceiling(&root, &mut failures);
+    assert_eq!(
+        (iam_ceiling.replayed, iam_ceiling.skipped),
+        (10, 0),
+        "iam-ceiling.json"
+    );
+    totals.accumulate(iam_ceiling);
 
     let retention_select = replay_retention_select(&root, &mut failures);
     assert_eq!(
@@ -1156,6 +1166,158 @@ fn build_test_claims(scope: &str, perms: &[String]) -> Claims {
         iat: 0,
         exp: 3600,
     }
+}
+
+// ---------------------------------------------------------------------------
+// 7b. iam-ceiling.json
+// ---------------------------------------------------------------------------
+
+fn replay_iam_ceiling(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
+    let vectors = load_vectors(root, "iam-ceiling.json");
+    let mut counts = SuiteCounts::default();
+
+    for case in &vectors {
+        counts.replayed += 1;
+        let name = case["name"].as_str().expect("case name");
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        let scope_closures: Vec<(Scope, Vec<Scope>)> = input["scopes"]
+            .as_array()
+            .expect("scopes")
+            .iter()
+            .map(|entry| {
+                let scope = Scope::try_parse(entry["scope"].as_str().expect("scope"))
+                    .expect("canonical scope");
+                let ancestors: Vec<Scope> = entry["ancestors"]
+                    .as_array()
+                    .expect("ancestors")
+                    .iter()
+                    .map(|item| {
+                        Scope::try_parse(item.as_str().expect("ancestor str"))
+                            .expect("canonical ancestor")
+                    })
+                    .collect();
+                (scope, ancestors)
+            })
+            .collect();
+
+        let mut memberships: Vec<(u64, Scope, Role)> = input["memberships"]
+            .as_array()
+            .expect("memberships")
+            .iter()
+            .map(|entry| {
+                let principal = entry["principal"].as_u64().expect("principal");
+                let scope = Scope::try_parse(entry["scope"].as_str().expect("scope"))
+                    .expect("canonical scope");
+                let role = Role::parse(entry["role"].as_str().expect("role")).expect("valid role");
+                (principal, scope, role)
+            })
+            .collect();
+
+        let mut step_results = Vec::new();
+        for step in input["steps"].as_array().expect("steps") {
+            let op = step["op"].as_str().expect("step op");
+            let actor = step["actor"].as_u64().expect("actor");
+            let principal = step["principal"].as_u64().expect("principal");
+            let scope =
+                Scope::try_parse(step["scope"].as_str().expect("scope")).expect("canonical scope");
+
+            let ctx = ceiling_context_for(&scope_closures, &scope);
+            let actor_grants: Vec<(Scope, Role)> = memberships
+                .iter()
+                .filter(|(member, _, _)| *member == actor)
+                .map(|(_, held_scope, held_role)| (held_scope.clone(), *held_role))
+                .collect();
+            let current = memberships
+                .iter()
+                .find(|(member, held_scope, _)| *member == principal && held_scope == &scope)
+                .map(|(_, _, held_role)| *held_role);
+
+            let refusal = match op {
+                "set" => {
+                    let desired =
+                        Role::parse(step["role"].as_str().expect("role")).expect("valid role");
+                    if !allow(&actor_grants, Permission::MembersManage, &ctx) {
+                        Some("notManager")
+                    } else if current
+                        .is_some_and(|held| !grants_cover_rank(&actor_grants, held, &ctx))
+                    {
+                        Some("aboveActor")
+                    } else if !grants_cover_rank(&actor_grants, desired, &ctx) {
+                        Some("grantAboveActor")
+                    } else if !grants_cover_role(&actor_grants, desired, &ctx) {
+                        Some("exceedsAuthority")
+                    } else {
+                        memberships.retain(|(member, held_scope, _)| {
+                            !(*member == principal && held_scope == &scope)
+                        });
+                        memberships.push((principal, scope, desired));
+                        None
+                    }
+                }
+                "remove" => {
+                    if current.is_none() {
+                        Some("noSuchMembership")
+                    } else if !allow(&actor_grants, Permission::MembersManage, &ctx) {
+                        Some("notManager")
+                    } else if current
+                        .is_some_and(|held| !grants_cover_rank(&actor_grants, held, &ctx))
+                    {
+                        Some("aboveActor")
+                    } else {
+                        memberships.retain(|(member, held_scope, _)| {
+                            !(*member == principal && held_scope == &scope)
+                        });
+                        None
+                    }
+                }
+                other => panic!("unexpected iam-ceiling op: {other}"),
+            };
+
+            match refusal {
+                None => step_results.push(json!({ "accepted": true })),
+                Some(reason) => step_results.push(json!({
+                    "accepted": false,
+                    "reason": reason,
+                })),
+            }
+        }
+
+        let final_memberships: Vec<Value> = memberships
+            .iter()
+            .map(|(principal, scope, role)| {
+                json!({
+                    "principal": principal,
+                    "role": role.as_str(),
+                    "scope": scope.as_str(),
+                })
+            })
+            .collect();
+
+        let actual = json!({
+            "memberships": final_memberships,
+            "steps": step_results,
+        });
+
+        record_comparison(failures, "iam-ceiling", name, expected, &actual);
+    }
+
+    counts
+}
+
+fn ceiling_context_for(closures: &[(Scope, Vec<Scope>)], scope: &Scope) -> AuthorizationContext {
+    if let Some((_, ancestors)) = closures.iter().find(|(entry, _)| entry == scope) {
+        return AuthorizationContext::try_new(scope.clone(), ancestors.clone())
+            .expect("valid ceiling scope closure");
+    }
+
+    if scope.is_root() {
+        return AuthorizationContext::instance();
+    }
+
+    AuthorizationContext::try_new(scope.clone(), vec![scope.clone(), Scope::root()])
+        .expect("valid fallback scope closure")
 }
 
 // ---------------------------------------------------------------------------

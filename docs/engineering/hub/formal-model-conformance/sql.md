@@ -26,22 +26,26 @@ the code and the model, not reproduced on a running system.
   `sql-locks/claim-first-write-skew`.
 - **Kind.** correctness.
 
-### SQL-3 Other absence reads on another table
+### SQL-3 Remaining absence reads on other tables
 
 - **Requires.** Every guard of every transaction is declared with what backs
   it, and none is an unprotected snapshot read (`allBacked`).
-- **Code today.** Further anti-join guards are reported without a backing
-  unique key: route URL reservation across key versions, placement prefix
-  overlap, one enabled OCI route per registry, `network_policy_defaults`,
-  release-tag "expected absent", and the OCI collection's registry lock
-  against a push. See also
-  [OCI-1](oci.md#oci-1-the-lock-and-fence-are-tested-by-reads-of-other-tables),
-  [PUB-A2](publication.md#pub-a2-no-write-in-flight-is-an-unbacked-absence-read),
-  and CTL-11 in [control.md](control.md).
-- **Status.** reported. None was opened for this area; the pages that own
-  them carry their own status.
-- **Consequence.** Each is the write-skew shape if two transactions can pass
-  their checks concurrently.
+- **Code today.** Lock-first serialization now backs `delete_surface_placement`
+  (locking the owning surface before `SOLE_LIVE_COPY_DRAIN_GUARD`,
+  `crates/hub/aos-hub-db/src/db/queries/topology/placements_mutations_apply_snapshot_from_placement.rs:1547`),
+  `create_surface_placement` (locking existing `oci_registry_state` before
+  checking `oci_gc_registry_locks`), and `begin_oci_upload_session` /
+  `begin_oci_publication_session` (locking `org_usage` then
+  `oci_registry_state`). Unbacked anti-join guards remain on cross-keyring
+  URL reservations ([CTL-11](control.md#ctl-11-url-uniqueness-across-distinct-endpoints-and-keyrings-remains-an-anti-join)),
+  write-authority promotion ticket checks
+  ([PUB-A2](publication.md#pub-a2-no-write-in-flight-is-an-unbacked-absence-read)),
+  and OCI lock/fence subqueries
+  ([OCI-1](oci.md#oci-1-the-lock-and-fence-are-tested-by-reads-of-other-tables)),
+  and no `allBacked` guard inventory covers every remaining batch.
+- **Status.** confirmed for the cited paths; reported for unsurveyed batches.
+- **Consequence.** Each remaining unbacked anti-join has the write-skew shape
+  if two transactions can pass their checks concurrently.
 - **Support.** `guarded_serial`, `allBacked_iff`.
 - **Kind.** correctness.
 
@@ -87,15 +91,18 @@ the code and the model, not reproduced on a running system.
   organization's usage row, then the cache's or registry's state row, then
   the rows that state row guards (claims, tickets, jobs, objects) in key
   order. A batch that needs the state row names it in its first statement.
-- **Code today.** The collection apply batch's former lock-order violation is
-  fixed: `cache_gc_plan_apply_prefix_statements`
-  (`crates/hub/aos-hub-db/src/db/gc_topology/plans.rs:2953-2970`) now locks and
-  advances `cache_gc_state` first before inserting into
-  `cache_gc_apply_claims`. The lock orders of the remaining batches have not
-  been surveyed, and usage-row-before-state-row ordering has not been checked
-  against the code.
-- **Status.** reported for remaining batches (confirmed fixed for the
-  collection apply batch).
+- **Code today.** `hubRank` lock ordering is now enforced on
+  `cache_gc_plan_apply_prefix_statements`
+  (`crates/hub/aos-hub-db/src/db/gc_topology/plans.rs`),
+  `succeed_cache_gc_deletion_job` (`org_usage` before guarded deletion rows,
+  `crates/hub/aos-hub-db/src/db/gc_topology/deletion_jobs.rs:155`), and
+  `begin_oci_upload_session` / `begin_oci_publication_session` (`org_usage`
+  before `oci_registry_state` before guarded rows,
+  `crates/hub/aos-hub-db/src/db/oci_upload.rs`, `oci_publication.rs`). The
+  lock orders of the remaining batches across `crates/hub/aos-hub-db/src/db/`
+  have not been surveyed.
+- **Status.** confirmed for the four fixed batches; reported for remaining
+  batches.
 - **Consequence.** Any unsurveyed batch outside the order sits outside the
   no-deadlock theorem; two batches that take the usage row and the state row
   in opposite orders deadlock, and only the engine's detector and the retry
@@ -106,39 +113,6 @@ the code and the model, not reproduced on a running system.
   `sql-locks/ordered-transactions-wait-then-commit`,
   `sql-locks/claim-first-write-skew`.
 - **Kind.** design change.
-
-### SQL-7 On MySQL a lock-first guard must be read by a locking read
-
-- **Requires.** On an engine with a transaction snapshot (MySQL/InnoDB
-  REPEATABLE READ), a guard backed by a locked row, or by a guard row shared
-  by lock, reads the guarded facts with a locking read, and its transaction
-  issues no plain read and opens no consistent snapshot before the lock. A
-  guard backed by compare-and-swap, a unique key, a stable fact, or a guard
-  row shared by advancing its version needs nothing more. Each guard records
-  the two deciding facts in a `Portable` declaration, and a module claims all
-  three engines by `portable`.
-- **Code today.** Not examined for MySQL: which isolation level the MySQL
-  path sets and how its guarded reads are written were not read. By the
-  engine's documentation, InnoDB reads made on behalf of `INSERT ... SELECT`
-  and of subqueries in `UPDATE` and `DELETE` are locking reads at REPEATABLE
-  READ, which would make the Hub's anti-join guards locking reads there; that
-  is an engine fact to verify against the deployed version.
-- **Status.** reported. No MySQL code was opened.
-- **Consequence.** With a plain read, a transaction that opened its snapshot
-  and then waited for the guard-row lock reads a snapshot older than the
-  lock. The lock-first repair adopted for PostgreSQL (`SQL-1`, now
-  conforming) then admits the same end state as the write skew on MySQL: a
-  ticket and a deletion job active together. The compare-and-advance repair
-  is unaffected.
-- **Support.** `lockFirst_stale_view`, `locking_eq_snapshot`,
-  `Hub.Sql.Repeatable.serial`, `Hub.Sql.Repeatable.lockFirst_exclusive`,
-  `Hub.Sql.Repeatable.epochCas_exclusive`, `portable_iff`; vectors
-  `sql-repeatable/lock-first-plain-read-stale-snapshot`,
-  `sql-repeatable/lock-first-locking-read-is-safe`,
-  `sql-repeatable/epoch-cas-plain-read-is-safe`,
-  `sql-portable/lock-first-plain-read-not-portable`,
-  `sql-portable/locked-row-needs-locking-read`.
-- **Kind.** correctness.
 
 ### SQL-8 Set-valued statements are not known to assert an exact count
 
@@ -163,17 +137,19 @@ the code and the model, not reproduced on a running system.
 
 ## Conforming
 
-- **Collection apply lock-first exclusion on PostgreSQL (formerly `SQL-1`).**
-  `cache_gc_plan_apply_prefix_statements`
-  (`crates/hub/aos-hub-db/src/db/gc_topology/plans.rs:2953-2970`, confirmed)
-  now locks and advances `cache_gc_state` in the first statement of the apply
-  batch, before inserting into `cache_gc_apply_claims` with `NOT EXISTS` over
-  `cache_write_tickets`. Under PostgreSQL `READ COMMITTED`, apply and
-  `begin_cache_write_ticket` serialize on the `cache_gc_state` row lock
+- **Collection apply lock-first exclusion on PostgreSQL and MySQL (formerly
+  `SQL-1` and `SQL-7`).** `cache_gc_plan_apply_prefix_statements`
+  (`crates/hub/aos-hub-db/src/db/gc_topology/plans.rs`, confirmed) locks and
+  advances `cache_gc_state` in the first statement of the apply batch, before
+  inserting into `cache_gc_apply_claims` with `NOT EXISTS` over
+  `cache_write_tickets`, serializing apply against `begin_cache_write_ticket`
   (`Hub.Sql.WriteSkew.lockFirst_exclusive`,
-  `Hub.Sql.Locks.Order.lockFirst_exclusive`). MySQL locking-read verification
-  remains open under
-  [SQL-7](#sql-7-on-mysql-a-lock-first-guard-must-be-read-by-a-locking-read).
+  `Hub.Sql.Locks.Order.lockFirst_exclusive`). Every pooled MySQL connection
+  executes `SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED` in
+  `after_connect` and retries server-confirmed `ER_LOCK_DEADLOCK` (`1213`)
+  after rollback (`crates/hub/aos-hub-db/src/backend/sqlx.rs:84`, `:88`,
+  `:1449-1501`, confirmed), matching PostgreSQL `READ COMMITTED`
+  statement-snapshot semantics.
 - **PostgreSQL deadlock retry.** Checked batches retry only on deadlock
   (`40P01`), at most twice, after an acknowledged rollback
   (`crates/hub/aos-hub-db/src/backend/sqlx.rs:866-906`, confirmed). The retry

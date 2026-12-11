@@ -51,23 +51,28 @@ no entry.
   `iam-gate/recycled-principal-id-never-inherits`.
 - **Kind.** correctness.
 
-### IAM-3 Losing one grant voids the whole bearer on one path
+### IAM-3 Token live authority filtering still evaluates against token scope on some paths
 
 - **Requires.** A credential confers a permission exactly when its claims,
   its stored permissions, and its owner's current grants at the request
   target all do. Losing one grant narrows it.
-- **Code today.** The RPC gate requires the JWT's sorted permission set to
-  equal the parent token's currently filtered set
-  (`crates/hub/aos-hub-model/src/auth/jwt.rs:125-144`, confirmed). The
-  filtering site (`tokens_helpers.rs:82-85`), which is reported to filter by
-  the owner's grants at the token's scope and not at the request target, and
-  the direct-effect path (`direct_identity.rs:203-205`), which is reported
-  to keep unrelated permissions, were not opened.
-- **Status.** confirmed for the equality check; reported for the rest.
-- **Consequence.** A token minted with read and publish fails entirely once
-  its owner loses publish, and the two paths disagree. A token bound to an
-  organization whose owner now holds publish on one registry only loses
-  publish everywhere, where the specification keeps it on that registry.
+- **Code today.** `Claims::matches_token_auth`
+  (`crates/hub/aos-hub-model/src/auth/jwt.rs:125-144`) now checks that the
+  JWT's permission set is a non-empty subset of the parent token's live
+  authority rather than requiring set equality, so minted JWTs survive
+  partial grant loss. `live_token_auth_by_id`
+  (`crates/hub/aos-hub-db/src/db/queries/identity/tokens_helpers.rs:133-195`)
+  also preserves permissions justified on descendant scopes of the token's
+  scope so refresh families survive org-level grant removal when child-scope
+  grants remain. The remaining gap is that live token filtering still
+  evaluates against the token's scope tree rather than per request target at
+  authorization time, and callers that receive an empty effective set still
+  treat the token as unusable instead of narrowing purely at each target.
+- **Status.** confirmed.
+- **Consequence.** Losing an unrelated grant no longer voids a minted JWT or
+  kills a refresh family when descendant grants remain, but per-target
+  evaluation is still split between token-scope filtering and target-scope
+  `allow`.
 - **Support.** `authorize_within_grants`, `authorize_mono`,
   `authorize_survives_unrelated_loss`, `authorize_lost_with_grant`;
   counterexample `exactMatch_drops_unrelated`; vectors
@@ -77,105 +82,74 @@ no entry.
 
 ## Memberships, owners, and scopes
 
-### IAM-5 Organization creation and the first owner are two steps
+### IAM-5 Service-account and seed organization creation can still leave an organization ownerless
 
 - **Requires.** Creating an organization inserts the organization and its
   founder's owner membership in one step.
-- **Code today.** `create_org_from_plan` commits the organization, then
-  `grant_membership` runs as a separate call
-  (`crates/hub/aos-hub-service/src/service/operations/tenancy/organizations_helpers.rs:84-107`).
-- **Status.** confirmed. Retry recovery is reported to re-grant.
-- **Consequence.** A crash between the two leaves an organization with no
-  owner.
+- **Code today.** Human organization creation in `create_org_from_plan` now
+  inserts the organization and its founder's owner membership atomically in
+  one `checked_batch` (`crates/hub/aos-hub-service/src/service/operations/tenancy/organizations_helpers.rs:71-85`,
+  `crates/hub/aos-hub-db/src/db/queries/tenancy/organizations_mutations.rs:641-735`).
+  The remaining gap is that service-account callers pass
+  `owner_user_id = None`, and `Database::create_org` (used by seed paths)
+  still creates organizations without a founder human owner.
+- **Status.** confirmed.
+- **Consequence.** Human-initiated organization creation is no longer split
+  across two transactions, but service-account and seed creation paths can
+  still produce an ownerless organization.
 - **Support.** `every_org_owned`; counterexample `split_creation_ownerless`;
   vectors `iam-owners/create-org-founder-is-owner`,
   `iam-identity/org-creation-installs-owner`.
 - **Kind.** correctness.
 
-### IAM-6 The sole owner of a soft-deleted organization can be deleted
+### IAM-6 Restoring a soft-deleted organization does not re-check human ownership
 
 - **Requires.** Deleting a user requires an owner to remain in every
-  organization that still exists, soft-deleted ones included.
-- **Code today.** `delete_user`'s sole-owner check ranges only over
-  organizations with `deleted_at IS NULL`
-  (`crates/hub/aos-hub-db/src/db/queries/identity/principals_mutations.rs:441`,
-  `:462`, `:514`); `restore_org` has no owner check and no version bump
-  (`crates/hub/aos-hub-db/src/db/queries/tenancy/organizations_mutations.rs:108-118`).
+  organization that still exists, soft-deleted ones included, and restoring
+  an organization verifies a live human owner remains.
+- **Code today.** `delete_user`
+  (`crates/hub/aos-hub-db/src/db/queries/identity/principals_mutations.rs:428-561`)
+  now protects sole human owners of soft-deleted organizations as well as
+  active ones. The remaining gap is that `restore_org`
+  (`crates/hub/aos-hub-db/src/db/queries/tenancy/organizations_mutations.rs:142-159`)
+  still has no SQL check requiring a live human owner and no guard version
+  bump, so an organization created ownerless ([IAM-5](#iam-5-service-account-and-seed-organization-creation-can-still-leave-an-organization-ownerless))
+  can be restored active.
 - **Status.** confirmed.
-- **Consequence.** Delete the sole owner of a soft-deleted organization, then
-  restore it: an active organization with no owner.
+- **Consequence.** Deleting the sole owner of a soft-deleted organization is
+  now refused, but restoring an already-ownerless soft-deleted organization
+  is not blocked by `restore_org`.
 - **Support.** `every_org_owned`, `restore_owner_check_passes`,
   `org_can_retire`; counterexample `delete_then_restore_ownerless`; vector
   `iam-owners/delete-sole-owner-of-soft-deleted-org-refused`.
 - **Kind.** correctness.
 
-### IAM-7 A role mapping can fail a sole owner's sign-in
-
-- **Requires.** An identity-provider role mapping never removes the last
-  owner and never fails the login: when applying it would leave no human
-  owner, the membership is left unchanged. The skipped mapping is still a
-  login step and has its audit record
-  ([IAM-25](#iam-25-one-audit-record-per-identity-transaction-is-not-established)).
-- **Code today.** `grant_mapped_roles` propagates any `grant_membership` error
-  (`crates/hub/aos-hub-service/src/auth/oidc.rs:762-806`); a non-owner role
-  goes through `set_membership_role_owner_safe`
-  (`crates/hub/aos-hub-db/src/db/queries/topology/grants_mutations.rs:45-49`).
-- **Status.** confirmed.
-- **Consequence.** A sole owner mapped to a lower role cannot sign in.
-- **Support.** `login_always_allowed`, `login_keeps_membership_when_unsafe`;
-  counterexamples `forced_mapping_ownerless`, `strict_mapping_refuses_login`;
-  vector `iam-owners/login-mapping-keeps-last-owner`.
-- **Kind.** correctness.
-
-### IAM-8 Not every membership or lifecycle write advances the guard version
+### IAM-8 Guard versions are per-scope and still omitted on some lifecycle writes
 
 - **Requires.** Every write to an organization's memberships or lifecycle
   phase compares and replaces one guard version drawn from an instance-wide
   counter, and checks that a human owner remains afterwards. Membership
   writes at any scope beneath the organization advance it too, because the
   minting rule reads them
-  ([IAM-34](#iam-34-minting-is-not-fenced-against-a-membership-change)).
-- **Code today.** Owner-sensitive writers are reported to bump
-  `authorization_scopes.owner_guard_version` with the owner-count predicate
-  in the same `UPDATE` (`membership_mutations.rs:40-95`); the owner-grant
-  upsert is reported not to (`membership_helpers.rs:45-84`). `restore_org`
-  and plain `soft_delete_org` do not touch it (confirmed, see
-  [IAM-6](#iam-6-the-sole-owner-of-a-soft-deleted-organization-can-be-deleted)).
-- **Status.** reported; confirmed for `restore_org` and `soft_delete_org`.
-- **Consequence.** A writer that checked the owner count against a row a
-  concurrent grant or lifecycle change has replaced is not refused. A guard
-  read from a purged organization can match a later organization with the
-  same numeric identifier unless guards never repeat.
+  ([IAM-34](#iam-34-minting-and-device-delivery-fencing-remain-incomplete)).
+- **Code today.** `delete_user`
+  (`crates/hub/aos-hub-db/src/db/queries/identity/principals_mutations.rs:428-561`)
+  and `delete_service_account`
+  (`crates/hub/aos-hub-db/src/db/queries/tenancy/projects_mutations.rs:373-438`)
+  now bump `authorization_scopes.owner_guard_version` across all affected
+  membership scopes (not only owned scopes). The remaining gap is that
+  `owner_guard_version` is still a per-scope `+1` counter rather than an
+  instance-wide monotonic counter, and `restore_org`, plain `soft_delete_org`,
+  and `hard_purge_org` (`organizations_mutations.rs:142-159`, `:344-352`) do
+  not bump `owner_guard_version` on affected scopes.
+- **Status.** confirmed.
+- **Consequence.** Membership deletions for users and service accounts now
+  advance scope guard versions, but lifecycle writes and purged-and-reused
+  organization IDs are not fenced by one instance-wide guard counter.
 - **Support.** `guard_fences`, `rows_run`, `org_write_is_fenced`,
   `owners_agree`; counterexample `unfenced_double_revoke`; vectors
   `iam-owners/concurrent-revokes-second-fenced`,
   `iam-owners/reused-org-id-stale-guard-refused`.
-- **Kind.** correctness.
-
-### IAM-19 The membership ceiling is rank only
-
-- **Requires.** An actor may give a principal a role at a scope only if it
-  holds `members.manage` there, neither the role being replaced nor the role
-  being given outranks it, and every permission the role being given confers
-  is one the actor already holds at that scope. A revocation is capped by
-  the rank of the role removed.
-- **Code today.** `ensure_membership_change_allowed` compares `Role::rank` of
-  the actor, the current role, and the desired role, and nothing else
-  (`crates/hub/aos-hub-service/src/service/operations/topology/grants_helpers.rs:26-52`;
-  ranks at `crates/hub/aos-hub-service/src/config/mod.rs:625-700`).
-  Revocation in `change_membership` was read and is not capped by the same
-  check; no line was recorded for it.
-- **Status.** confirmed.
-- **Consequence.** The role table is not ordered by rank: an admin outranks a
-  maintainer and lacks `publish`, `channel.advance`, and `keys.manage`. Under
-  the rank rule an admin grants itself maintainer on a project and obtains
-  them, which defeats the separation of release authority from
-  administrative authority.
-- **Support.** `step_no_new_authority`, `actor_never_gains`,
-  `authority_never_appears`, `rank_does_not_order_grants`,
-  `admin_cannot_publish`; counterexample `rank_ceiling_escalates`; vectors
-  `iam-ceiling/admin-grants-maintainer-refused`,
-  `iam-ceiling/maintainer-demoted-by-admin`.
 - **Kind.** correctness.
 
 ### IAM-20 There is no scope move
@@ -227,37 +201,6 @@ no entry.
   `iam-identity/sign-in-link-creates-session`.
 - **Kind.** lifetime.
 
-### IAM-13 Token revocation does not cascade to refresh families and rotation checks token liveness outside its batch
-
-- **Requires.** Revoking a refresh family and revoking its backing credential
-  are coupled in both directions within one transaction, and rotating a
-  refresh token verifies that the backing credential and family are still
-  live inside the same atomic batch that consumes the old refresh credential
-  and inserts its successor.
-- **Code today.** `revoke_refresh_family`
-  (`crates/hub/aos-hub-db/src/db/queries/runtime/coordination_helpers.rs:59-85`)
-  revokes both `refresh_token_families` and its backing `tokens` row in one
-  `checked_batch`. However, `revoke_token`
-  (`crates/hub/aos-hub-db/src/db/queries/identity/tokens_mutations.rs:220-228`)
-  updates only `tokens` and does not cascade to `refresh_token_families`, and
-  `rotate_refresh_token` (`tokens_mutations.rs:386-448`) checks
-  `live_token_auth_by_id` (`:417`) before its `checked_batch` (`:425-448`),
-  which guards only `refresh_tokens` and `refresh_token_families` without
-  re-checking the backing `tokens` row. See also
-  [IAM-33](#iam-33-dependent-rows-are-not-known-to-end-in-the-revoking-transaction).
-- **Status.** confirmed.
-- **Consequence.** A concurrent `revoke_token` that commits between
-  `live_token_auth_by_id` and the rotation batch leaves
-  `refresh_token_families.revoked_at` unset, allowing `rotate_refresh_token`
-  to succeed and mint a fresh refresh credential after the backing token was
-  revoked.
-- **Support.** `revokeFamily_revokes_both`, `family_revocation_final`,
-  `familyDead_denies`, `coupled`, `refused_family_never_rotates`;
-  counterexample `uncoupled_rotates_refused_family`; vectors
-  `iam-joined/revoked-credential-ends-linked-rows`,
-  `iam-joined/uncoupled-product-rotates-refused-family`.
-- **Kind.** correctness.
-
 ### IAM-17 Revoked tokens and refresh families have no reaper
 
 - **Requires.** A row is prunable once it can no longer authorize on any
@@ -265,12 +208,11 @@ no entry.
   family are never pruned alone. A linked row is ended through the identity
   transaction first and pruned by its protocol afterwards; revoked
   credential and family rows are pruned as well.
-- **Code today.** `retention_prune.rs` now prunes expired `sessions`,
-  `device_codes`, `magic_links`, and `webauthn_challenges` subtracting
-  `RETENTION_CLOCK_SKEW_GRACE_SECS = 300`
-  (`crates/hub/aos-hub-db/src/db/retention_prune.rs:37`, `:365`, `:391`,
-  `:417`, `:443`). Revoked `tokens` and `refresh_token_families` rows are
-  still never pruned; see also
+- **Code today.** `retention_prune.rs` prunes expired `sessions` (including
+  idle- and absolute-expired sessions), `device_codes`, `magic_links`, and
+  `webauthn_challenges` subtracting `RETENTION_CLOCK_SKEW_GRACE_SECS = 300`
+  (`crates/hub/aos-hub-db/src/db/retention_prune.rs:37`, `:378-473`). Revoked
+  `tokens` and `refresh_token_families` rows are still never pruned; see also
   [LIFE-18](lifecycle.md#life-18-revocation-records-are-never-pruned).
 - **Status.** confirmed.
 - **Consequence.** Revoked `tokens` and `refresh_token_families` rows
@@ -283,7 +225,7 @@ no entry.
   `iam-joined/rows-end-then-prune`.
 - **Kind.** lifetime.
 
-### IAM-33 Dependent rows are not known to end in the revoking transaction
+### IAM-33 Principal and credential cascades are hardened but protocol-to-identity coupling is still partial
 
 - **Requires.** A transaction that makes an identity row unusable (a
   credential revoked, a principal deleted, an organization purged) also
@@ -294,15 +236,27 @@ no entry.
   collection, consumption, retirement) also ends the identity row.
   Organization soft delete and membership removal end no rows: the gate
   denies at each use, and the rows end at purge or at principal deletion.
-- **Code today.** Not examined. Whether each cascade shares a transaction
-  with the write that triggers it is unconfirmed. Where the identity row and
-  the protocol row are one row in the database, agreement holds for that row
-  by construction.
-- **Status.** reported.
-- **Consequence.** A row accepted by one side only: a refresh family that
-  still rotates and mints a bearer after its credential was revoked, a
-  browser session that outlives its user, a device grant collected after its
-  approver was deleted.
+- **Code today.** `delete_service_account`
+  (`crates/hub/aos-hub-db/src/db/queries/tenancy/projects_mutations.rs:373-438`)
+  now cascades in-batch to `tokens`, `refresh_token_families`, and
+  `device_codes`; `delete_user`
+  (`crates/hub/aos-hub-db/src/db/queries/identity/principals_mutations.rs:428-561`)
+  now invalidates pending `magic_links`, `webauthn_challenges`, and
+  `invitations` alongside sessions, tokens, and refresh families; and
+  `revoke_token`
+  (`crates/hub/aos-hub-db/src/db/queries/identity/tokens_mutations.rs:466-496`)
+  atomically revokes `refresh_token_families` and denies uncollected
+  `device_codes`. The remaining gap is that not every protocol-side exit
+  (such as org hard purge across every artifact class and expiry pruning of
+  revoked credentials, [IAM-17](#iam-17-revoked-tokens-and-refresh-families-have-no-reaper))
+  has been uniformly verified to couple identity and protocol rows in one
+  batch.
+- **Status.** confirmed for user deletion, service-account deletion, and
+  token revocation; reported for remaining protocol-side exits.
+- **Consequence.** Principal deletion and token revocation now cascade across
+  tokens, refresh families, device codes, sessions, and pending artifacts,
+  closing the major uncoupled-credential paths; full bidirectional coupling
+  across all purge/prune paths remains to be verified.
 - **Support.** `coupled`, `refused_family_never_rotates`, `session_backed`,
   `collectable_grant_open`, `standing_token_usable`,
   `deletion_ends_every_row`, `deleted_principal_ends_everything`;
@@ -314,7 +268,7 @@ no entry.
   `iam-joined/uncoupled-product-rotates-refused-family`.
 - **Kind.** correctness.
 
-### IAM-34 Minting is not fenced against a membership change
+### IAM-34 Minting and device delivery fencing remain incomplete
 
 - **Requires.** The minting rule (the minter controls the owner's
   credentials, and both hold every stored permission at the credential's
@@ -325,19 +279,19 @@ no entry.
   it. Rotating an access token is a mint and passes the rule again. A device
   delivery is a mint by the approver, clamped by memberships read in the
   delivering transaction.
-- **Code today.** `authorize_access_token_issue` makes the three checks
-  (`crates/hub/aos-hub-service/src/service/operations/identity/tokens_helpers.rs:7-60`)
-  when the plan is made (`tokens_plans.rs:42`) and again when it is applied
-  (`tokens_mutations.rs:114`). The apply path then calls `db.create_token`
-  (`crates/hub/aos-hub-db/src/db/queries/identity/tokens_mutations.rs:99-170`),
-  whose `INSERT ... SELECT` re-checks that the scope exists, that its
-  organization is not deleted, and that the owner's `principal_incarnation`
-  is current. It does not re-check either principal's memberships. Rotation
-  and device delivery were not examined.
-- **Status.** confirmed for issue; reported for rotation and device delivery.
-- **Consequence.** A membership revoked between the re-check and the insert
-  is not seen: a minter that has just lost a permission, or all authority,
-  still obtains a credential storing it for a service account that holds it.
+- **Code today.** `create_token_fenced_with_minter`
+  (`crates/hub/aos-hub-db/src/db/queries/identity/tokens_mutations.rs:249-388`)
+  now fences both owner and separate minter liveness/incarnation and
+  `owner_guard_version` in SQL at token insertion time, and `delete_user` /
+  `delete_service_account` bump `owner_guard_version` on all affected
+  membership scopes. The remaining gap is that `poll_device` still reads
+  `live_token_auth_by_id` outside its `checked_batch` without
+  `owner_guard_version` fencing, and `owner_guard_version` is still per-scope
+  rather than one instance-wide counter ([IAM-8](#iam-8-guard-versions-are-per-scope-and-still-omitted-on-some-lifecycle-writes)).
+- **Status.** confirmed.
+- **Consequence.** Token issue now fences both minter and owner against
+  concurrent deletion or guarded membership change, but device delivery can
+  still race a concurrent membership revocation of the approver.
 - **Support.** `credentials_within_minter`, `issue_within_minter`,
   `delivery_within_approval`, `minted_within_minter`,
   `admin_cannot_mint_publish`; counterexamples
@@ -348,7 +302,7 @@ no entry.
   `iam-identity/mint-refused-beyond-minter`.
 - **Kind.** correctness.
 
-### IAM-36 A passkey ceremony is not known to be one transaction
+### IAM-36 A passkey ceremony is not one transaction
 
 - **Requires.** A registration and an assertion each consume a pending,
   unexpired WebAuthn challenge, write the counter, and (for an assertion)
@@ -356,16 +310,21 @@ no entry.
   is recorded with its user's incarnation, which is compared at every
   assertion. A removed passkey keeps its counter row, so the same credential
   identifier cannot be registered again from zero.
-- **Code today.** Not examined beyond the compare-and-swap counter update
-  (`IAM-11`, now conforming). Whether
-  the counter write, the challenge consumption, and the session insert share
-  a transaction is unconfirmed. WebAuthn challenges are reported to be taken
-  by `DELETE ... RETURNING` followed by an expiry check.
-- **Status.** reported.
+- **Code today.** `finish_assertion` and `finish_registration`
+  (`crates/hub/aos-hub-service/src/auth/webauthn.rs:730-776`, `:856-911`)
+  split challenge consumption, sign-count update, and session creation across
+  separate transactions; `webauthn_credentials`
+  (`crates/hub/aos-hub-db/src/db/schema.sql:443-453`) has no
+  `owner_incarnation` column or `deleted_at` check; and
+  `delete_webauthn_credential`
+  (`crates/hub/aos-hub-db/src/db/queries/topology/credentials_mutations.rs:52-61`)
+  hard-deletes the row instead of retaining its counter.
+- **Status.** confirmed.
 - **Consequence.** An authenticator that keeps no counter always reports
   zero, so only the spent challenge stops a replay of its assertion; a
   challenge consumed outside the accepting transaction can be replayed in
-  the gap, or spent with no sign-in.
+  the gap or spent with no sign-in, and a deleted passkey can be re-registered
+  from counter zero.
 - **Support.** `replayed_assertion_refused`, `ceremony_consumes_challenge`,
   `reused_challenge_refused`, `expired_challenge_refused`,
   `assertion_signs_in_owner`, `removed_passkey_refused`,
@@ -403,26 +362,27 @@ no entry.
   `iam-password/magic-link-recovers-locked-account`.
 - **Kind.** design change.
 
-### IAM-24 The organization cap is a count before the insert
+### IAM-24 Non-creation owner grants skip the organization cap and org-owner SSO recovery is missing
 
 - **Requires.** Each user has a counter row for the organizations the user
   owns. Every transaction that makes a user an owner increments it with the
   cap in the statement's predicate, and every transaction that ends an
   ownership decrements it. Under enforced single sign-on, an owner of the
   capturing organization keeps the magic link.
-- **Code today.** `MAX_ORGS_PER_OWNER = 50`
-  (`crates/hub/aos-hub-service/src/ratelimit.rs:25`) is checked by counting
-  before the insert in the organization-creation path
-  (`crates/hub/aos-hub-service/src/service/operations/tenancy/organizations_helpers.rs:1-60`).
-  The sign-up policy is in `instance_config`
-  (`crates/hub/aos-hub-db/src/db/mod.rs:248-266`) and `enforce_sso` is at
-  `crates/hub/aos-hub-service/src/auth/oidc.rs:134`. Whether an owner of the
-  capturing organization is exempt from enforcement is unconfirmed.
-- **Status.** confirmed for the cap; reported for the enforcement exemption.
-- **Consequence.** A count reads rows the transaction does not write, so two
-  concurrent creations that both count one below the cap both commit. If
-  enforcement has no exemption, a broken identity provider locks an
-  organization out of repairing it.
+- **Code today.** Organization creation now locks the user row and enforces
+  `MAX_ORGS_PER_OWNER = 50` atomically inside its inserting `checked_batch`
+  (`crates/hub/aos-hub-db/src/db/queries/tenancy/organizations_mutations.rs:641-680`,
+  formerly `CTL-18`). The remaining gaps are that non-creation owner grants
+  (`set_membership_role_owner_safe`, `replace_membership_if_current`,
+  `accept_invitation`, and `transfer_org_ownership`) do not enforce
+  `MAX_ORGS_PER_OWNER`, and the SSO exemption
+  (`crates/hub/aos-hub-service/src/web/console/handlers/login_password.rs:284-311`,
+  `authentication_policy_reads.rs:80-96`) exempts only instance owners on
+  password login, not capturing-organization owners on magic links.
+- **Status.** confirmed.
+- **Consequence.** Concurrent org creations can no longer exceed the cap, but
+  ownership transfers or membership grants can, and an organization owner
+  locked out by a broken SSO provider has no magic-link recovery exemption.
 - **Support.** `counter_exact`, `owned_within_cap`,
   `owner_can_always_recover`, `unrelated_owner_not_exempt`,
   `enforcement_has_exit`; counterexample `count_then_insert_exceeds_cap`;
@@ -541,6 +501,53 @@ for.
 - **The minting rule itself** (IAM-30). `authorize_access_token_issue` makes
   the same three checks as `Hub.Iam.Minting.mayMint` (confirmed), and no
   operation returns an existing credential's secret to a manager, so
-  `tokens.manage` is not a way around the role table. The difference is the
-  fence, in
-  [IAM-34](#iam-34-minting-is-not-fenced-against-a-membership-change).
+  `tokens.manage` is not a way around the role table. The remaining fence gap
+  is in
+  [IAM-34](#iam-34-minting-and-device-delivery-fencing-remain-incomplete).
+- **OIDC role mapping preserves sole owners and selects the highest mapped
+  role** (formerly `IAM-7`, confirmed). `grant_mapped_roles`
+  (`crates/hub/aos-hub-service/src/auth/oidc.rs:737-820`) selects only the
+  single highest-ranked mapped role per scope across multiple group claims
+  and catches `is_last_owner_error` so a sole owner is never locked out of
+  OIDC sign-in (`login_always_allowed`, `login_keeps_membership_when_unsafe`,
+  `iam-owners/login-mapping-keeps-last-owner`).
+- **Token revocation cascades to refresh families and rotation re-verifies
+  in batch** (formerly `IAM-13`, confirmed). `revoke_token`
+  (`crates/hub/aos-hub-db/src/db/queries/identity/tokens_mutations.rs:466-496`)
+  atomically revokes `tokens`, `refresh_token_families`, and uncollected
+  `device_codes`; `rotate_refresh_token` (`tokens_mutations.rs:665-780`)
+  checks `revoked_at` before `consumed_at` and re-verifies the backing token,
+  scope, organization, and owner incarnation inside its committing
+  `checked_batch` (`revokeFamily_revokes_both`, `family_revocation_final`,
+  `refused_family_never_rotates`). `deny_device` (`tokens_mutations.rs:1036`)
+  also allows withdrawing uncollected approved device grants.
+- **Membership ceiling enforces rank on current/revoked roles and permission
+  containment on desired grants** (formerly `IAM-19`, confirmed).
+  `grants_cover_rank` and `grants_cover_role`
+  (`crates/hub/aos-hub-model/src/domain/iam.rs:633-662`),
+  `require_membership_grant_ceiling`
+  (`crates/hub/aos-hub-service/src/service/operations/topology/grants_helpers.rs:22-67`),
+  `plan_cancel_invitation`
+  (`crates/hub/aos-hub-service/src/service/operations/identity/membership_plans.rs:191-244`),
+  and `crates/hub/aos-hub-service/src/config/mod.rs` enforce all four rules
+  of `Hub.Iam.Ceiling.mayManage` (including allowing an `Admin` to demote or
+  revoke a `Maintainer` while refusing to grant `Maintainer`). All 10 vectors
+  of `iam-ceiling.json` replay against `aos_hub_model::domain::iam` in
+  `crates/hub/aos-hub-model/tests/formal_conformance_vectors.rs`.
+- **41-permission role table synchronized between Rust and Lean** (confirmed).
+  `Hub.Iam.Kernel` (`formal/hub/Hub/Iam/Kernel.lean`, `roleGrants_sizes`:
+  Owner 41, Admin 35, Maintainer 17, Developer 13, Viewer 10) matches
+  `role_grants` in `crates/hub/aos-hub-model/src/domain/iam.rs:321-451`,
+  including all five package-assessment permissions (`assessment.read`,
+  `assessment.scan`, `assessment.schedule.manage`,
+  `assessment.alert.acknowledge`, `assessment.disposition.review`), with
+  `assessment.disposition.review` separated from `Admin` alongside release
+  authority (`admin_cannot_review_dispositions`, `disposition_reviewers`).
+- **Session liveness, idle/absolute timeouts, and skew-aware pruning**
+  (confirmed). `elevate_session_with_authentication`
+  (`crates/hub/aos-hub-db/src/db/queries/identity/sessions_mutations.rs:215`)
+  guards against expiry, idle/absolute lifetimes, and owner
+  deletion/incarnation while advancing `last_seen_at`; `session_email` and
+  `prune_expired_sessions` enforce idle and absolute timeouts; and
+  `validate_session_at` waits out the clock skew grace before hard-deleting
+  expired rows with strict `<` liveness boundaries (`Hub.Iam.Sessions`).
