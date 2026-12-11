@@ -224,7 +224,7 @@ impl FailureClusteringResult {
             let target_fingerprint = original.finding_fingerprint;
             let policy = self.policy;
             let target_key_for_oracle = target_signature_key.clone();
-            let minimization = original.minimize(config, |candidate| {
+            let minimization = original.minimize(config.clone(), |candidate| {
                 let Some(candidate_signature) = signature(candidate)? else {
                     return Ok(None);
                 };

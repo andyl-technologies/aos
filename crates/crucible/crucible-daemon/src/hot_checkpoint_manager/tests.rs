@@ -397,6 +397,81 @@ fn limits_match_the_static_pool_ceiling() {
 }
 
 #[test]
+fn anchor_priority_zero_preserves_existing_tie_breaking_and_higher_priority_wins_retention() {
+    // 1. With default `anchor_priority == 0`, an equal-score candidate still
+    // cannot displace an existing source (zero behavior change).
+    let mut zero_prio_mgr = manager(1, resources(10, 10, 1, 1, 10, 1), 1);
+    let base_sig = signals(5, false);
+    assert_eq!(base_sig.anchor_priority(), 0);
+    retain(
+        &mut zero_prio_mgr,
+        HotCheckpointCandidate::new(key(1), unit_resources(), base_sig, exact_fallback(1)),
+        slot(1, 0),
+    );
+    let tied_zero =
+        HotCheckpointCandidate::new(key(2), unit_resources(), base_sig, exact_fallback(2));
+    assert!(matches!(
+        zero_prio_mgr.plan_admission(tied_zero),
+        Err(HotCheckpointAdmissionRejection::InsufficientDemotableCapacity { .. })
+    ));
+
+    // 2. When a bounded pool of size 2 holds one high-priority guided anchor
+    // (`beam_handoff` / `near_bdp_cliff`) and one equal-score idle anchor
+    // (`anchor_priority == 0`), eviction selects the idle anchor first and
+    // retains the guided anchor.
+    let mut bounded = manager(2, resources(20, 20, 2, 2, 20, 2), 2);
+    let high_anchor = HotCheckpointCandidate::new(
+        key(1),
+        unit_resources(),
+        signals(5, false).with_anchor_priority(950_000),
+        exact_fallback(1),
+    );
+    let idle_anchor = HotCheckpointCandidate::new(
+        key(2),
+        unit_resources(),
+        signals(5, false).with_anchor_priority(0),
+        exact_fallback(2),
+    );
+    retain(&mut bounded, high_anchor, slot(1, 0));
+    retain(&mut bounded, idle_anchor, slot(2, 0));
+
+    // A new equal-score guided candidate with moderate priority (500_000)
+    // displaces ONLY the idle anchor (priority 0), never the 950_000 anchor.
+    let incoming_guided = HotCheckpointCandidate::new(
+        key(3),
+        unit_resources(),
+        signals(5, false).with_anchor_priority(500_000),
+        exact_fallback(3),
+    );
+    let plan = bounded
+        .plan_admission(incoming_guided)
+        .expect("higher anchor priority should displace idle anchor");
+    assert_eq!(plan.demotions().len(), 1);
+    assert_eq!(plan.demotions()[0].slot(), slot(2, 0));
+    let commit = bounded
+        .commit_admission(plan, slot(3, 0))
+        .expect("commit guided anchor admission");
+    assert_eq!(commit.demoted.len(), 1);
+    assert_eq!(commit.demoted[0].status.slot(), slot(2, 0));
+    assert!(bounded.status(slot(1, 0)).is_some());
+    assert!(bounded.status(slot(3, 0)).is_some());
+    assert!(bounded.status(slot(2, 0)).is_none());
+
+    // A lower-priority candidate (100_000) cannot displace either retained
+    // guided anchor (500_000 and 950_000) at the same operational score.
+    let lower_incoming = HotCheckpointCandidate::new(
+        key(4),
+        unit_resources(),
+        signals(5, false).with_anchor_priority(100_000),
+        exact_fallback(4),
+    );
+    assert!(matches!(
+        bounded.plan_admission(lower_incoming),
+        Err(HotCheckpointAdmissionRejection::InsufficientDemotableCapacity { .. })
+    ));
+}
+
+#[test]
 fn exhausted_generation_rejects_plans_before_external_work() {
     let mut manager = manager(1, unit_resources(), 1);
     manager.generation = u64::MAX;

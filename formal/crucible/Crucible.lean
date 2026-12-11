@@ -18,6 +18,7 @@ import Crucible.Protocol.SpscRing
 import Crucible.Vm.RrBoundary
 import Crucible.Workload
 import Crucible.Workload.Env
+import Crucible.Workload.Guidance
 import Crucible.Workload.Main
 import Crucible.Workload.NetQueue
 import Crucible.Workload.SpatialPacing
@@ -75,11 +76,15 @@ policy, and nine-program privilege and license boundaries.
   sealing invariance across checkpoint, pause, fork, wall-clock, and worker count.
 * `Crucible.Programs` — nine-program architectural table and boundary theorems.
 * `Crucible.Workload` — barrel module re-exporting the zero-dependency Lean 4
-  User SDK (`Env`, `Spec`, `NetQueue`, `Storage`, `Main`, `SpatialPacing`).
+  User SDK (`Env`, `Guidance`, `Spec`, `NetQueue`, `Storage`, `Main`,
+  `SpatialPacing`).
 * `Crucible.Workload.Env` — canonical `WorldObs` types and
   `crucible.formal-oracle.v1` JSON wire codecs (`net_frame_observed`,
   `link_state_changed`, `disk_op_observed`, `node_lifecycle_observed`,
   `applied_fault_observed`, `guest_marker_observed`).
+* `Crucible.Workload.Guidance` — Lean-guided exploration types, soft vs hard
+  abstract-state deduplication policy, JSON wire encoders, and soundness/contrast
+  theorems.
 * `Crucible.Workload.Spec` — `WorkloadSpec` interface, `Violation` metadata,
   and generic invariant/replay preservation proofs.
 * `Crucible.Workload.NetQueue` — proven `TokenBucket`, `PriorityQueue`,

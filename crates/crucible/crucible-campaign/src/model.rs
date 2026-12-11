@@ -18,12 +18,15 @@ use super::codec::{self, Canonical, Decoder, Encoder};
 use super::policy::{MAX_IDENTIFIER_BYTES, validate_identifier};
 use super::{
     CampaignCodecError, CampaignFactId, CampaignLineageId, CampaignPolicyId, CampaignSnapshotId,
-    CampaignViewId, ConfigurationArtifactId, ConfigurationId, PlannerEngineId, PlannerInvocationId,
-    PlannerStateId, PlanningScanPage, PolicyArtifactId, ScenarioArtifactId, ScenarioDefId,
+    CampaignViewId, ConfigurationArtifactId, ConfigurationId, FormalOracleLineageMismatch,
+    FormalOracleLineagePin, PlannerEngineId, PlannerInvocationId, PlannerStateId, PlanningScanPage,
+    PolicyArtifactId, ScenarioArtifactId, ScenarioDefId,
 };
 use crucible_store::content_store::ContentId;
+use serde::{Deserialize, Serialize};
 
 const LINEAGE_SCHEMA_VERSION: u32 = 1;
+const LINEAGE_SCHEMA_VERSION_WITH_FORMAL_ORACLE: u32 = 2;
 const CAMPAIGN_SNAPSHOT_SCHEMA_VERSION: u32 = 3;
 const PLANNING_VIEW_SCHEMA_VERSION: u32 = 1;
 const PLANNER_ENGINE_SCHEMA_VERSION: u32 = 1;
@@ -73,7 +76,7 @@ impl Canonical for AdmissionOrdinal {
 }
 
 /// Immutable compatibility boundary for one campaign lineage.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CampaignLineage {
     schema_version: u32,
     scenario: ScenarioDefId,
@@ -85,6 +88,10 @@ pub struct CampaignLineage {
     protocol_versions: BTreeMap<String, u32>,
     scenario_schema: u32,
     exact_closure_schema: u32,
+    /// Optional pinned formal oracle digest, required channels, and semantic
+    /// deduplication mode for Lean-guided campaigns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formal_oracle: Option<FormalOracleLineagePin>,
 }
 
 impl CampaignLineage {
@@ -140,7 +147,84 @@ impl CampaignLineage {
             protocol_versions,
             scenario_schema,
             exact_closure_schema,
+            formal_oracle: None,
         })
+    }
+
+    /// Returns a copy of this lineage pinned to `formal_oracle`, updating the
+    /// lineage schema version and canonical digest to commit to the oracle pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError`] if `formal_oracle` fails validation (for
+    /// example an empty oracle digest or non-payload channel byte cap).
+    pub fn with_formal_oracle(
+        mut self,
+        formal_oracle: FormalOracleLineagePin,
+    ) -> Result<Self, CampaignCodecError> {
+        let validated = formal_oracle.validated()?;
+        self.schema_version = LINEAGE_SCHEMA_VERSION_WITH_FORMAL_ORACLE;
+        self.formal_oracle = Some(validated);
+        Ok(self)
+    }
+
+    /// Returns the optional pinned formal oracle configuration for this lineage.
+    #[must_use]
+    pub const fn formal_oracle(&self) -> Option<&FormalOracleLineagePin> {
+        self.formal_oracle.as_ref()
+    }
+
+    /// Verifies fail-closed that `active` matches this lineage's formal oracle pin.
+    ///
+    /// Unguided lineages (`formal_oracle == None`) reject any attached formal
+    /// oracle pin, and guided lineages reject missing pins as well as any digest,
+    /// required-channel, or deduplication-mode mismatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormalOracleLineageMismatch`] describing the exact mismatch.
+    pub fn verify_formal_oracle_pin(
+        &self,
+        active: Option<&FormalOracleLineagePin>,
+    ) -> Result<(), FormalOracleLineageMismatch> {
+        match (self.formal_oracle.as_ref(), active) {
+            (None, None) => Ok(()),
+            (None, Some(actual)) => Err(FormalOracleLineageMismatch::UnexpectedOraclePin {
+                actual_digest: actual.oracle_digest.clone(),
+            }),
+            (Some(expected), None) => Err(FormalOracleLineageMismatch::MissingOraclePin {
+                expected_digest: expected.oracle_digest.clone(),
+            }),
+            (Some(expected), Some(actual)) => {
+                if expected.oracle_digest != actual.oracle_digest {
+                    return Err(FormalOracleLineageMismatch::OracleDigestMismatch {
+                        expected: expected.oracle_digest.clone(),
+                        actual: actual.oracle_digest.clone(),
+                    });
+                }
+                if expected.dedup_mode != actual.dedup_mode {
+                    return Err(FormalOracleLineageMismatch::DedupModeMismatch {
+                        expected: expected.dedup_mode,
+                        actual: actual.dedup_mode,
+                    });
+                }
+                let expected_channels = expected.validated().map_or_else(
+                    |_| expected.required_channels.clone(),
+                    |p| p.required_channels,
+                );
+                let actual_channels = actual.validated().map_or_else(
+                    |_| actual.required_channels.clone(),
+                    |p| p.required_channels,
+                );
+                if expected_channels != actual_channels {
+                    return Err(FormalOracleLineageMismatch::RequiredChannelsMismatch {
+                        expected: expected_channels,
+                        actual: actual_channels,
+                    });
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Returns the immutable scenario identity.
@@ -232,7 +316,12 @@ impl CampaignLineage {
 
 impl Canonical for CampaignLineage {
     fn encode(&self, encoder: &mut Encoder) {
-        self.schema_version.encode(encoder);
+        let effective_version = if self.formal_oracle.is_some() {
+            LINEAGE_SCHEMA_VERSION_WITH_FORMAL_ORACLE
+        } else {
+            LINEAGE_SCHEMA_VERSION
+        };
+        effective_version.encode(encoder);
         self.scenario.encode(encoder);
         self.scenario_content.encode(encoder);
         self.genesis.encode(encoder);
@@ -242,15 +331,20 @@ impl Canonical for CampaignLineage {
         self.protocol_versions.encode(encoder);
         self.scenario_schema.encode(encoder);
         self.exact_closure_schema.encode(encoder);
+        if let Some(pin) = &self.formal_oracle {
+            pin.encode(encoder);
+        }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, CampaignCodecError> {
-        require_schema(
-            u32::decode(decoder)?,
-            LINEAGE_SCHEMA_VERSION,
-            "campaign-lineage",
-        )?;
-        Self::new(
+        let version = u32::decode(decoder)?;
+        if version != LINEAGE_SCHEMA_VERSION && version != LINEAGE_SCHEMA_VERSION_WITH_FORMAL_ORACLE
+        {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "unsupported campaign object schema version",
+            });
+        }
+        let lineage = Self::new(
             ScenarioDefId::decode(decoder)?,
             ScenarioArtifactId::decode(decoder)?,
             ConfigurationId::decode(decoder)?,
@@ -267,7 +361,13 @@ impl Canonical for CampaignLineage {
             )?,
             u32::decode(decoder)?,
             u32::decode(decoder)?,
-        )
+        )?;
+        if version == LINEAGE_SCHEMA_VERSION_WITH_FORMAL_ORACLE {
+            let pin = FormalOracleLineagePin::decode(decoder)?;
+            lineage.with_formal_oracle(pin)
+        } else {
+            Ok(lineage)
+        }
     }
 }
 

@@ -78,7 +78,7 @@ structure Program where
 /-- Every model command an implementation must reproduce, named after its file
 under `vectors/`. -/
 def modelCommands : List String :=
-  ["control-lifecycle", "node-contract", "order-key", "rng-domain",
+  ["control-lifecycle", "guidance", "node-contract", "order-key", "rng-domain",
    "rr-boundary", "scheduler", "shmem", "spsc-ring", "time-grid", "trace-profile",
    "workload"]
 
@@ -159,9 +159,9 @@ def crucibleEngine : Program where
      "Crucible.Engine.Scheduler.Admission", "Crucible.Engine.Scheduler.Concurrent",
      "Crucible.Engine.Scheduler.HeldStop", "Crucible.Engine.Scheduler.Horizon",
      "Crucible.Engine.Scheduler.RunJournal", "Crucible.NodeContract",
-     "Crucible.Workload.Env"]
+     "Crucible.Workload.Env", "Crucible.Workload.Guidance"]
   vectors :=
-    ["node-contract", "order-key", "rng-domain", "scheduler", "time-grid",
+    ["guidance", "node-contract", "order-key", "rng-domain", "scheduler", "time-grid",
      "trace-profile", "workload"]
   denied :=
     [.linkGplQemu, .readHostClockInCore, .holdRunAuthority,
@@ -195,10 +195,10 @@ def crucibleCli : Program where
     "rendering read-only observations, traces, and campaign status."
   modules :=
     ["Crucible.Core.Trace", "Crucible.Workload", "Crucible.Workload.Env",
-     "Crucible.Workload.Main", "Crucible.Workload.NetQueue",
-     "Crucible.Workload.SpatialPacing", "Crucible.Workload.Spec",
-     "Crucible.Workload.Storage"]
-  vectors := ["trace-profile", "workload"]
+     "Crucible.Workload.Guidance", "Crucible.Workload.Main",
+     "Crucible.Workload.NetQueue", "Crucible.Workload.SpatialPacing",
+     "Crucible.Workload.Spec", "Crucible.Workload.Storage"]
+  vectors := ["guidance", "trace-profile", "workload"]
   denied :=
     [.linkGplQemu, .mutateCanonicalState, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]

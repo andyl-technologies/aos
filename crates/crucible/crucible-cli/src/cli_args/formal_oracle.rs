@@ -90,6 +90,24 @@ impl OracleEncodingArg {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum AbstractDedupArg {
+    /// Penalize revisited abstract state keys without pruning concrete branches.
+    #[default]
+    Soft,
+    /// Prune branches whose abstract state key has already been visited.
+    Hard,
+}
+
+impl AbstractDedupArg {
+    pub(crate) const fn abstract_dedup_mode(self) -> crucible_engine::AbstractDedupMode {
+        match self {
+            Self::Soft => crucible_engine::AbstractDedupMode::Soft,
+            Self::Hard => crucible_engine::AbstractDedupMode::Hard,
+        }
+    }
+}
+
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FormalOracleArgs {
     /// Built-in Lean formal model name to attach (repeatable).
@@ -128,6 +146,14 @@ pub(crate) struct FormalOracleArgs {
         default_value_t = OracleEncodingArg::Ndjson
     )]
     pub(crate) oracle_encoding: OracleEncodingArg,
+    /// Semantic abstract-state deduplication mode for guided exploration. Default: soft.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "soft|hard",
+        default_value_t = AbstractDedupArg::Soft
+    )]
+    pub(crate) abstract_dedup: AbstractDedupArg,
 }
 
 impl FormalOracleArgs {
@@ -180,6 +206,7 @@ impl FormalOracleArgs {
         let _trace_config = self.resolve_trace_config(&[])?;
         let _mode = self.oracle_mode.oracle_mode();
         let _encoding = self.oracle_encoding.oracle_encoding();
+        let _dedup = self.abstract_dedup.abstract_dedup_mode();
         Ok(())
     }
 
@@ -268,6 +295,8 @@ mod tests {
             "break",
             "--oracle-encoding",
             "binary-v1",
+            "--abstract-dedup",
+            "hard",
         ]);
         let Commands::Run(run_args) = run_cli.command else {
             panic!("expected run subcommand");
@@ -293,6 +322,10 @@ mod tests {
         assert_eq!(
             run_args.formal_oracle.oracle_encoding.oracle_encoding(),
             crucible_engine::OracleEncoding::BinaryV1
+        );
+        assert_eq!(
+            run_args.formal_oracle.abstract_dedup.abstract_dedup_mode(),
+            crucible_engine::AbstractDedupMode::Hard
         );
 
         let debug_cli = Cli::parse_from([
@@ -320,6 +353,13 @@ mod tests {
             debug_args.formal_oracle.oracle_encoding.oracle_encoding(),
             crucible_engine::OracleEncoding::Ndjson
         );
+        assert_eq!(
+            debug_args
+                .formal_oracle
+                .abstract_dedup
+                .abstract_dedup_mode(),
+            crucible_engine::AbstractDedupMode::Soft
+        );
 
         let replay_cli = Cli::parse_from([
             "crucible",
@@ -329,6 +369,8 @@ mod tests {
             "/bin/spatial-pacing-oracle",
             "--trace-profile",
             "full-debug",
+            "--abstract-dedup",
+            "soft",
         ]);
         let Commands::Replay(replay_args) = replay_cli.command else {
             panic!("expected replay subcommand");
@@ -340,6 +382,24 @@ mod tests {
         assert_eq!(
             replay_args.formal_oracle.oracle_mode.oracle_mode(),
             crucible_session::FormalOracleMode::Observe
+        );
+        assert_eq!(
+            replay_args
+                .formal_oracle
+                .abstract_dedup
+                .abstract_dedup_mode(),
+            crucible_engine::AbstractDedupMode::Soft
+        );
+
+        assert!(
+            Cli::try_parse_from([
+                "crucible",
+                "run",
+                "builtin:happy-path.scn",
+                "--abstract-dedup",
+                "invalid",
+            ])
+            .is_err()
         );
         Ok(())
     }

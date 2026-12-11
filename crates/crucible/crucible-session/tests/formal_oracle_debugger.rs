@@ -782,3 +782,106 @@ async fn crashed_malformed_and_timed_out_oracle_fails_closed_never_false_violati
 
     Ok(())
 }
+
+#[test]
+fn formal_oracle_client_parses_live_guidance_and_adversarial_seeds() -> TestResult {
+    let spatial_bin = require_spatial_pacing_oracle();
+
+    for encoding in [OracleEncoding::Ndjson, OracleEncoding::BinaryV1] {
+        let mut client = FormalOracleClient::spawn_command(
+            &spatial_bin,
+            ["serve"],
+            FormalOracleMode::Observe,
+            encoding,
+        )?;
+        assert!(
+            client.capabilities().supports_guidance,
+            "spatial-pacing-oracle must advertise supports_guidance=true"
+        );
+
+        let seeds = client.query_adversarial_seeds()?;
+        assert!(
+            !seeds.is_empty(),
+            "spatial-pacing-oracle must export deterministic adversarial seeds"
+        );
+        for seed in &seeds {
+            assert!(!seed.seed_id.is_empty());
+            assert!(!seed.target_invariant.is_empty());
+            assert!(!seed.events.is_empty());
+        }
+
+        let _ = client.reset(None)?;
+
+        // Single step returns populated `OracleGuidance`.
+        let step_verdict = client.step(
+            1,
+            &FormalTraceEvent::LinkStateChanged {
+                virtual_time_ticks: 1_000,
+                link_id: String::from("sat-ground-0"),
+                up: true,
+                bandwidth_bps: 1_000_000,
+                rtt_us: 4_000,
+                loss_ppm: 50_000,
+                beam_id: String::from("beam-handoff-1"),
+            },
+        )?;
+        let OracleStepVerdict::Accepted {
+            guidance: Some(step_guidance),
+            ..
+        } = step_verdict
+        else {
+            return Err("expected Accepted with Some(OracleGuidance) from step".into());
+        };
+        assert!(!step_guidance.abstract_state_key.is_empty());
+        assert!(!step_guidance.transition_kind.is_empty());
+        assert!(!step_guidance.margins.is_empty());
+
+        // Batch step returns populated `OracleGuidance` as well.
+        let batch_verdict = client.step_batch(
+            2,
+            &[FormalTraceEvent::NetFrameObserved {
+                virtual_time_ticks: 2_000,
+                src_node: String::from("sat-tx"),
+                dst_node: String::from("ground-rx"),
+                link_id: String::from("sat-ground-0"),
+                priority: 0,
+                seq: 1,
+                bytes: 256,
+                action: String::from("emit"),
+                payload_prefix_hex: String::new(),
+            }],
+        )?;
+        let batch_guidance = batch_verdict
+            .guidance()
+            .ok_or("expected Some(OracleGuidance) from step_batch")?;
+        assert!(!batch_guidance.abstract_state_key.is_empty());
+        assert!(!batch_guidance.margins.is_empty());
+        assert!(batch_guidance.fork_interest.priority > 0);
+        assert!(!batch_guidance.causally_relevant_seqs.is_empty());
+
+        client.shutdown()?;
+    }
+
+    // Verify backward compatibility: a model that omits `guidance` parses as `None`.
+    let model_bin = require_crucible_model();
+    let mut barrier_client = FormalOracleClient::spawn_command(
+        &model_bin,
+        ["serve", "node-contract"],
+        FormalOracleMode::Observe,
+        OracleEncoding::Ndjson,
+    )?;
+    let reg_verdict = barrier_client.step(
+        1,
+        &FormalTraceEvent::BarrierNodeRegistered {
+            world_id: String::from("world/compat"),
+            barrier_epoch: 1,
+            node_id: String::from("node-a"),
+            is_exact: true,
+        },
+    )?;
+    assert!(reg_verdict.is_accepted());
+    assert_eq!(reg_verdict.guidance(), None);
+    barrier_client.shutdown()?;
+
+    Ok(())
+}

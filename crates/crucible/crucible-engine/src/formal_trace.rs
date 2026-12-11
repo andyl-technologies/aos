@@ -20,11 +20,14 @@
 //! ```
 
 use std::fmt;
-use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub use crucible_campaign::{
+    AbstractDedupMode, AdversarialSeed, ChannelRequirement, ForkInterest, FormalOracleLineagePin,
+    OracleGuidance, ParseTraceNameError, TraceChannel, TraceChannelMask,
+};
 use serde::{Deserialize, Serialize};
 
 /// Stable schema identifier for JSON-encoded formal oracle traces.
@@ -38,341 +41,6 @@ pub const DEFAULT_DISK_PAYLOAD_PREFIX_BYTES: u32 = 512;
 
 /// Default payload prefix capture length for [`TraceProfile::FullDebug`].
 pub const FULL_DEBUG_PAYLOAD_PREFIX_BYTES: u32 = 4096;
-
-/// Independent observation channel in the formal trace bus.
-///
-/// Each channel maps to a stable bit index (`0..=13`) in [`TraceChannelMask`]
-/// so hot paths can test enablement with a single bitmask check before
-/// constructing any [`FormalTraceEvent`].
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u8)]
-pub enum TraceChannel {
-    /// Whole-world multi-node activation barrier transitions (bit 0).
-    Barrier = 0,
-    /// World and node lifecycle orchestration transitions (bit 1).
-    Lifecycle = 1,
-    /// Hot-fork and checkpoint capture/restore transitions (bit 2).
-    HotForkCkpt = 2,
-    /// Deterministic RAM paging and fault transitions (bit 3).
-    RamPaging = 3,
-    /// Storage garbage collection and blob retention transitions (bit 4).
-    StorageGc = 4,
-    /// Campaign selection and exploration branch transitions (bit 5).
-    Campaign = 5,
-    /// Shared-memory record/replay ring transitions (bit 6).
-    ShmemRr = 6,
-    /// Deterministic scheduler horizon and quantum transitions (bit 7).
-    Scheduler = 7,
-    /// Network frame emission, delivery, and drop transitions (bit 8).
-    NetFrames = 8,
-    /// Block and storage disk I/O transitions (bit 9).
-    DiskIo = 9,
-    /// Fault injection and signal delivery transitions (bit 10).
-    FaultSignal = 10,
-    /// Event-graph trigger condition and action transitions (bit 11).
-    Triggers = 11,
-    /// Guest-emitted semantic and assertion markers (bit 12).
-    GuestMarkers = 12,
-    /// Temporal search-graph frontier and expansion transitions (bit 13).
-    SearchGraph = 13,
-}
-
-impl TraceChannel {
-    /// Whole-world activation barrier channel (bit 0).
-    pub const BARRIER: Self = Self::Barrier;
-    /// World and node lifecycle channel (bit 1).
-    pub const LIFECYCLE: Self = Self::Lifecycle;
-    /// Hot-fork and checkpoint channel (bit 2).
-    pub const HOT_FORK_CKPT: Self = Self::HotForkCkpt;
-    /// RAM paging channel (bit 3).
-    pub const RAM_PAGING: Self = Self::RamPaging;
-    /// Storage GC channel (bit 4).
-    pub const STORAGE_GC: Self = Self::StorageGc;
-    /// Campaign channel (bit 5).
-    pub const CAMPAIGN: Self = Self::Campaign;
-    /// Shared-memory record/replay channel (bit 6).
-    pub const SHMEM_RR: Self = Self::ShmemRr;
-    /// Scheduler channel (bit 7).
-    pub const SCHEDULER: Self = Self::Scheduler;
-    /// Network frames channel (bit 8).
-    pub const NET_FRAMES: Self = Self::NetFrames;
-    /// Disk I/O channel (bit 9).
-    pub const DISK_IO: Self = Self::DiskIo;
-    /// Fault signal channel (bit 10).
-    pub const FAULT_SIGNAL: Self = Self::FaultSignal;
-    /// Triggers channel (bit 11).
-    pub const TRIGGERS: Self = Self::Triggers;
-    /// Guest markers channel (bit 12).
-    pub const GUEST_MARKERS: Self = Self::GuestMarkers;
-    /// Search graph channel (bit 13).
-    pub const SEARCH_GRAPH: Self = Self::SearchGraph;
-
-    /// Total number of defined trace channels.
-    pub const COUNT: usize = 14;
-
-    /// Every defined [`TraceChannel`] in ascending bit-index order.
-    pub const ALL: [Self; Self::COUNT] = [
-        Self::Barrier,
-        Self::Lifecycle,
-        Self::HotForkCkpt,
-        Self::RamPaging,
-        Self::StorageGc,
-        Self::Campaign,
-        Self::ShmemRr,
-        Self::Scheduler,
-        Self::NetFrames,
-        Self::DiskIo,
-        Self::FaultSignal,
-        Self::Triggers,
-        Self::GuestMarkers,
-        Self::SearchGraph,
-    ];
-
-    /// Parses a channel name in canonical `snake_case` or `kebab-case`.
-    #[must_use]
-    pub fn parse_name(name: &str) -> Option<Self> {
-        match name {
-            "barrier" => Some(Self::Barrier),
-            "lifecycle" => Some(Self::Lifecycle),
-            "hot_fork_ckpt" | "hot-fork-ckpt" => Some(Self::HotForkCkpt),
-            "ram_paging" | "ram-paging" => Some(Self::RamPaging),
-            "storage_gc" | "storage-gc" => Some(Self::StorageGc),
-            "campaign" => Some(Self::Campaign),
-            "shmem_rr" | "shmem-rr" => Some(Self::ShmemRr),
-            "scheduler" => Some(Self::Scheduler),
-            "net_frames" | "net-frames" => Some(Self::NetFrames),
-            "disk_io" | "disk-io" => Some(Self::DiskIo),
-            "fault_signal" | "fault-signal" => Some(Self::FaultSignal),
-            "triggers" => Some(Self::Triggers),
-            "guest_markers" | "guest-markers" => Some(Self::GuestMarkers),
-            "search_graph" | "search-graph" => Some(Self::SearchGraph),
-            _ => None,
-        }
-    }
-
-    /// Returns the canonical `snake_case` wire name for this channel.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Barrier => "barrier",
-            Self::Lifecycle => "lifecycle",
-            Self::HotForkCkpt => "hot_fork_ckpt",
-            Self::RamPaging => "ram_paging",
-            Self::StorageGc => "storage_gc",
-            Self::Campaign => "campaign",
-            Self::ShmemRr => "shmem_rr",
-            Self::Scheduler => "scheduler",
-            Self::NetFrames => "net_frames",
-            Self::DiskIo => "disk_io",
-            Self::FaultSignal => "fault_signal",
-            Self::Triggers => "triggers",
-            Self::GuestMarkers => "guest_markers",
-            Self::SearchGraph => "search_graph",
-        }
-    }
-
-    /// Returns the stable bit index (`0..=13`) for this channel.
-    #[must_use]
-    pub const fn bit_index(self) -> u8 {
-        self as u8
-    }
-
-    /// Returns the single-bit mask representation (`1_u64 << bit_index`).
-    #[must_use]
-    pub const fn bit(self) -> u64 {
-        1_u64 << (self as u8)
-    }
-
-    /// Converts this channel into a singleton [`TraceChannelMask`].
-    #[must_use]
-    pub const fn mask(self) -> TraceChannelMask {
-        TraceChannelMask::from_channel(self)
-    }
-
-    /// Reports whether this channel carries variable-length payload prefixes.
-    #[must_use]
-    pub const fn is_payload_bearing(self) -> bool {
-        matches!(self, Self::NetFrames | Self::DiskIo)
-    }
-}
-
-impl fmt::Display for TraceChannel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Error returned when parsing an unknown [`TraceChannel`] or [`TraceProfile`] name.
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[error("unknown formal trace {kind} `{input}`")]
-pub struct ParseTraceNameError {
-    /// Kind of name that failed to parse (`"channel"` or `"profile"`).
-    pub kind: &'static str,
-    /// Unrecognized input string.
-    pub input: String,
-}
-
-impl FromStr for TraceChannel {
-    type Err = ParseTraceNameError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse_name(s).ok_or_else(|| ParseTraceNameError {
-            kind: "channel",
-            input: s.to_owned(),
-        })
-    }
-}
-
-/// Bitmask of enabled [`TraceChannel`] values backed by a `u64`.
-#[derive(
-    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
-)]
-#[serde(transparent)]
-pub struct TraceChannelMask(u64);
-
-impl TraceChannelMask {
-    /// Empty mask with all channels disabled.
-    pub const EMPTY: Self = Self(0);
-
-    /// Mask with every defined [`TraceChannel`] enabled (bits `0..=13`).
-    pub const ALL: Self = Self((1_u64 << TraceChannel::COUNT) - 1);
-
-    /// Constructs a mask from raw bits, clearing any bits beyond defined channels.
-    #[must_use]
-    pub const fn from_bits_truncate(bits: u64) -> Self {
-        Self(bits & Self::ALL.0)
-    }
-
-    /// Constructs a mask from raw bits only when no undefined bits are set.
-    #[must_use]
-    pub const fn from_bits(bits: u64) -> Option<Self> {
-        if (bits & !Self::ALL.0) == 0 {
-            Some(Self(bits))
-        } else {
-            None
-        }
-    }
-
-    /// Constructs a mask enabling exactly one channel.
-    #[must_use]
-    pub const fn from_channel(channel: TraceChannel) -> Self {
-        Self(channel.bit())
-    }
-
-    /// Returns the raw `u64` bit representation.
-    #[must_use]
-    pub const fn bits(self) -> u64 {
-        self.0
-    }
-
-    /// Reports whether no channels are enabled.
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    /// Reports whether `channel` is enabled in this mask.
-    #[must_use]
-    pub const fn contains(self, channel: TraceChannel) -> bool {
-        (self.0 & channel.bit()) != 0
-    }
-
-    /// Reports whether every channel enabled in `other` is also enabled in `self`.
-    #[must_use]
-    pub const fn contains_all(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    /// Returns a copy of `self` with `channel` enabled.
-    #[must_use]
-    pub const fn with(self, channel: TraceChannel) -> Self {
-        Self(self.0 | channel.bit())
-    }
-
-    /// Returns a copy of `self` with `channel` disabled.
-    #[must_use]
-    pub const fn without(self, channel: TraceChannel) -> Self {
-        Self(self.0 & !channel.bit())
-    }
-
-    /// Returns the bitwise union of `self` and `other`.
-    #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// Returns the bitwise intersection of `self` and `other`.
-    #[must_use]
-    pub const fn intersection(self, other: Self) -> Self {
-        Self(self.0 & other.0)
-    }
-
-    /// Returns channels present in `self` and absent in `other`.
-    #[must_use]
-    pub const fn difference(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-
-    /// Enables `channel` in place.
-    pub fn insert(&mut self, channel: TraceChannel) {
-        self.0 |= channel.bit();
-    }
-
-    /// Disables `channel` in place.
-    pub fn remove(&mut self, channel: TraceChannel) {
-        self.0 &= !channel.bit();
-    }
-
-    /// Iterates over enabled channels in deterministic ascending bit order.
-    pub fn channels(self) -> impl Iterator<Item = TraceChannel> {
-        TraceChannel::ALL
-            .into_iter()
-            .filter(move |channel| self.contains(*channel))
-    }
-}
-
-impl BitOr for TraceChannelMask {
-    type Output = Self;
-
-    fn bitor(self, rhs: Self) -> Self::Output {
-        self.union(rhs)
-    }
-}
-
-impl BitOr<TraceChannel> for TraceChannelMask {
-    type Output = Self;
-
-    fn bitor(self, rhs: TraceChannel) -> Self::Output {
-        self.with(rhs)
-    }
-}
-
-impl BitOrAssign for TraceChannelMask {
-    fn bitor_assign(&mut self, rhs: Self) {
-        self.0 |= rhs.0;
-    }
-}
-
-impl BitOrAssign<TraceChannel> for TraceChannelMask {
-    fn bitor_assign(&mut self, rhs: TraceChannel) {
-        self.insert(rhs);
-    }
-}
-
-impl BitAnd for TraceChannelMask {
-    type Output = Self;
-
-    fn bitand(self, rhs: Self) -> Self::Output {
-        self.intersection(rhs)
-    }
-}
-
-impl BitAndAssign for TraceChannelMask {
-    fn bitand_assign(&mut self, rhs: Self) {
-        self.0 &= rhs.0;
-    }
-}
 
 /// Named preset selecting a standard [`TraceChannelMask`] and payload budget.
 #[derive(
@@ -556,37 +224,6 @@ impl FromStr for OracleEncoding {
             kind: "encoding",
             input: s.to_owned(),
         })
-    }
-}
-
-/// One channel requirement declared by an oracle during capability handshake.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ChannelRequirement {
-    /// Formal trace channel required or optionally consumed by the oracle.
-    pub channel: TraceChannel,
-    /// Minimum leading payload bytes required on payload-bearing channels
-    /// (`net_frames`, `disk_io`); `0` when no payload prefix is needed.
-    #[serde(default)]
-    pub min_payload_bytes: u32,
-}
-
-impl ChannelRequirement {
-    /// Builds a channel requirement with zero payload prefix bytes.
-    #[must_use]
-    pub const fn channel_only(channel: TraceChannel) -> Self {
-        Self {
-            channel,
-            min_payload_bytes: 0,
-        }
-    }
-
-    /// Builds a channel requirement with an explicit minimum payload prefix.
-    #[must_use]
-    pub const fn with_min_payload_bytes(channel: TraceChannel, min_payload_bytes: u32) -> Self {
-        Self {
-            channel,
-            min_payload_bytes,
-        }
     }
 }
 
@@ -1982,6 +1619,67 @@ mod tests {
             OracleEncoding::BinaryV1
         );
         assert!("bogus".parse::<OracleEncoding>().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn guidance_wire_types_roundtrip_and_parse_dedup_modes() -> TestResult {
+        assert_eq!(AbstractDedupMode::default(), AbstractDedupMode::Soft);
+        assert_eq!(
+            "soft".parse::<AbstractDedupMode>()?,
+            AbstractDedupMode::Soft
+        );
+        assert_eq!(
+            "hard".parse::<AbstractDedupMode>()?,
+            AbstractDedupMode::Hard
+        );
+        assert_eq!(AbstractDedupMode::Soft.as_str(), "soft");
+        assert_eq!(AbstractDedupMode::Hard.to_string(), "hard");
+        assert!("bogus".parse::<AbstractDedupMode>().is_err());
+
+        let guidance = OracleGuidance {
+            abstract_state_key: String::from(
+                "beam=beam-b|link=up|inflight=critical|hq=1|lq=1|fault=clean",
+            ),
+            transition_kind: String::from("emit_high"),
+            margins: std::collections::BTreeMap::from([
+                (String::from("bdp_headroom"), 12),
+                (String::from("queue_headroom"), 4),
+            ]),
+            fork_interest: ForkInterest {
+                priority: 950,
+                tags: vec![String::from("near_bdp_cliff"), String::from("beam_handoff")],
+                recommended_anchor: true,
+            },
+            causally_relevant_seqs: vec![0, 2, 5],
+        };
+        let encoded = serde_json::to_string(&guidance)?;
+        let decoded: OracleGuidance = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, guidance);
+
+        let seed = AdversarialSeed {
+            seed_id: String::from("bdp-fade-burst"),
+            target_invariant: String::from("bdp_inflight_ceiling"),
+            tags: vec![String::from("near_bdp_cliff")],
+            events: vec![serde_json::json!({
+                "kind": "link_state_changed",
+                "bandwidth_bps": 500_000
+            })],
+        };
+        let decoded_seed: AdversarialSeed = serde_json::from_str(&serde_json::to_string(&seed)?)?;
+        assert_eq!(decoded_seed, seed);
+
+        let pin = FormalOracleLineagePin::new(
+            "crucible-workload:v1:spatial-pacing",
+            vec![ChannelRequirement::with_min_payload_bytes(
+                TraceChannel::NET_FRAMES,
+                128,
+            )],
+            AbstractDedupMode::Soft,
+        )?;
+        let decoded_pin: FormalOracleLineagePin =
+            serde_json::from_str(&serde_json::to_string(&pin)?)?;
+        assert_eq!(decoded_pin, pin);
         Ok(())
     }
 }
