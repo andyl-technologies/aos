@@ -449,10 +449,23 @@ impl RpcService {
             .registry_mirror(registry.id)
             .await
             .map_err(RpcError::internal)?;
-        let requirement = if mirror
+        // PUB-P3: Enforce watermark-to-head comparison for pull-through mirror
+        // registries once an authoritative publication head exists; fall back
+        // to `Untracked` only before any publication has been committed.
+        let pull_through_untracked = if mirror
             .as_ref()
             .is_some_and(|mirror| mirror.mode == "pull_through")
         {
+            self.db
+                .registry_publication_state(registry.id)
+                .await
+                .map_err(RpcError::internal)?
+                .and_then(|state| state.current_publication_id)
+                .is_none()
+        } else {
+            false
+        };
+        let requirement = if pull_through_untracked {
             PlacementReadRequirement::Untracked
         } else {
             placement_read::requirement_for_path(SurfaceTarget::Registry(registry.id), path)
@@ -1110,26 +1123,28 @@ impl RpcService {
                     &publication.refs_digest,
                 ),
             );
+            let db_lease_token = self
+                .lease
+                .is_database_backed()
+                .then_some(req.publication_id.as_str());
             if publication.state == "preparing" {
                 // A publication whose exact objects already exist needs no upload
                 // request. Open its pointer phase here so reuse-only generations
                 // follow the same watermark protocol as generations that wrote a
                 // pointer body.
+                let now = clock::now_unix_secs();
                 self.lease
-                    .acquire(
-                        registry.id,
-                        &publication.publication_id,
-                        clock::now_unix_secs(),
-                    )
+                    .acquire(registry.id, &publication.publication_id, now)
                     .await
                     .map_err(RpcError::publish_lease)?;
                 if !self
                     .db
-                    .advance_registry_publication(
+                    .advance_registry_publication_fenced(
                         &req.publication_id,
                         "preparing",
                         "writing_pointers",
-                        clock::now_unix_secs(),
+                        now,
+                        db_lease_token,
                     )
                     .await
                     .map_err(RpcError::internal)?
@@ -1233,11 +1248,12 @@ impl RpcService {
                 .map_err(RpcError::internal)?
                 .ok_or(RpcError::Internal)?;
             self.db
-                .commit_ready_registry_publication(
+                .commit_ready_registry_publication_fenced(
                     registry.id,
                     &req.publication_id,
                     state.resource_version,
                     clock::now_unix_secs(),
+                    db_lease_token,
                 )
                 .await
                 .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;

@@ -1259,3 +1259,161 @@ async fn create_surface_placement_serializes_overlapping_prefixes_on_binding() {
         SurfacePlacementCreateFailureKind::InvalidArgument
     );
 }
+
+#[tokio::test]
+async fn failed_write_authority_recovers_via_cancel_with_ineligible_observed_or_retry() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("authority-failed-recovery", &[], false)
+        .await
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding("local_fs", Some("/tmp/auth-failed-recovery"), None)
+        .await
+        .unwrap();
+    let mut spec = topology_placement(
+        SurfaceTarget::Registry(registry_id),
+        "primary",
+        "auth-failed-recovery",
+        1,
+    );
+    spec.binding_id = binding.id;
+    let placement = db.create_surface_placement(&spec).await.unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    let gen1 = create_valid_write_credential(&db, binding.id, "secret://auth-rec/write/v1").await;
+    let rev1 = db
+        .create_binding_write_revision(&NewBindingWriteRevision {
+            binding_id: binding.id,
+            write_credential_generation: gen1,
+            writes_supported: true,
+            conditional_writes_supported: true,
+            revision_fingerprint: "auth-rec-rev-1".into(),
+            capability_fingerprint: "auth-rec-cap".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding.id, rev1.revision, "valid", None, None)
+        .await
+        .unwrap();
+    let state = db.binding_write_state(binding.id).await.unwrap().unwrap();
+    let state = db
+        .set_current_binding_write_revision(binding.id, rev1.revision, state.resource_version)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(placement.id, rev1.revision)
+        .await
+        .unwrap();
+    let authority = db
+        .create_surface_write_authority(
+            SurfaceTarget::Registry(registry_id),
+            "auth-rec-incarnation",
+            placement.id,
+            placement.resource_version,
+            placement.write_spec_version,
+            rev1.revision,
+        )
+        .await
+        .unwrap();
+
+    let gen2 = create_valid_write_credential(&db, binding.id, "secret://auth-rec/write/v2").await;
+    let rev2 = db
+        .create_binding_write_revision(&NewBindingWriteRevision {
+            binding_id: binding.id,
+            write_credential_generation: gen2,
+            writes_supported: true,
+            conditional_writes_supported: true,
+            revision_fingerprint: "auth-rec-rev-2".into(),
+            capability_fingerprint: "auth-rec-cap".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding.id, rev2.revision, "valid", None, None)
+        .await
+        .unwrap();
+    db.set_current_binding_write_revision(binding.id, rev2.revision, state.resource_version)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(placement.id, rev2.revision)
+        .await
+        .unwrap();
+
+    let pending = db
+        .request_surface_write_promotion(
+            authority.id,
+            &authority.incarnation_id,
+            authority.resource_version,
+            placement.id,
+            placement.id,
+            placement.write_spec_version,
+            rev2.revision,
+        )
+        .await
+        .unwrap();
+    let failed = db
+        .fail_surface_write_authority(
+            pending.id,
+            pending.resource_version,
+            pending.desired_generation,
+            "simulated controller fence failure",
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.reconciliation_state, "failed");
+
+    // Mark the previously observed binding revision invalid so the observed
+    // writer is no longer eligible.
+    db.observe_binding_write_revision(
+        binding.id,
+        rev1.revision,
+        "invalid",
+        Some("revoked"),
+        Some(1),
+    )
+    .await
+    .unwrap();
+
+    // PUB-A3: `cancel_surface_write_promotion` must still exit `failed` into
+    // `pending` at the next generation even when the observed writer became
+    // ineligible (confirmation still enforces eligibility).
+    let cancelled = db
+        .cancel_surface_write_promotion(failed.id, failed.resource_version)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.reconciliation_state, "pending");
+    assert_eq!(cancelled.desired_generation, failed.desired_generation + 1);
+    assert!(
+        db.confirm_surface_write_authority(
+            cancelled.id,
+            cancelled.resource_version,
+            cancelled.desired_generation,
+        )
+        .await
+        .is_err(),
+        "confirming an ineligible cancelled writer must still fail closed"
+    );
+
+    // Failing again and retrying with `retry_surface_write_authority` also
+    // advances generation and re-enters `pending`.
+    let failed_again = db
+        .fail_surface_write_authority(
+            cancelled.id,
+            cancelled.resource_version,
+            cancelled.desired_generation,
+            "still ineligible",
+        )
+        .await
+        .unwrap();
+    let retried = db
+        .retry_surface_write_authority(failed_again.id, failed_again.resource_version)
+        .await
+        .unwrap();
+    assert_eq!(retried.reconciliation_state, "pending");
+    assert_eq!(
+        retried.desired_generation,
+        failed_again.desired_generation + 1
+    );
+}
