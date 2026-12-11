@@ -12,9 +12,9 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_hub_db::db::{Database, MirrorSource, RegistryRecord, SurfaceTarget};
 use aos_hub_service::fetch::OriginFetch;
-pub(crate) use aos_hub_service::maintenance::{
-    MirrorSyncBatchReport, due_full_mirror_registry_ids, purge_expired_orgs,
-};
+pub(crate) use aos_hub_service::maintenance::{MirrorSyncBatchReport, purge_expired_orgs};
+#[cfg(test)]
+use aos_hub_service::maintenance::due_full_mirror_registry_ids;
 use aos_hub_service::retention_prune::{RetentionPruneController, RetentionSweepOutcome};
 use aos_hub_service::surface_write::SurfaceWriteProvider;
 use aos_registry_format::object::{ObjectKind, Oid, decode_loose, parse_tree};

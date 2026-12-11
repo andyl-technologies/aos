@@ -193,6 +193,7 @@ enum Capacity<'a> {
 /// # Errors
 /// Returns the same configuration, authorization, unknown-effect and provider
 /// errors as [`execute_stage`].
+#[cfg(not(feature = "do-e2e"))]
 pub(crate) async fn execute_stage_observed(
     env: &Env,
     work: &ExternalStageRequest,

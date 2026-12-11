@@ -50,10 +50,6 @@ pub(crate) fn bucket(env: &Env) -> Result<JsValue> {
         .clone())
 }
 
-pub(crate) async fn create(env: &Env, key: &str, empty: bool) -> Result<CreateReceipt> {
-    create_checked(env, key, empty, || Ok(())).await
-}
-
 /// Rechecks the original cutoff after waiting for provider capacity.
 pub(crate) async fn create_checked<F: Fn() -> Result<()>>(
     env: &Env,
@@ -159,15 +155,6 @@ pub(crate) async fn create_class_checked_observed<F: Fn() -> Result<()>>(
     })
 }
 
-pub(crate) async fn complete(
-    env: &Env,
-    key: &str,
-    upload_id: &str,
-    parts: &[DirectManifestPart],
-) -> Result<ObjectReceipt> {
-    complete_checked(env, key, upload_id, parts, || Ok(())).await
-}
-
 /// Rechecks original publication authority immediately before the SDK mutation.
 pub(crate) async fn complete_checked<F: Fn() -> Result<()>>(
     env: &Env,
@@ -221,10 +208,6 @@ pub(crate) async fn complete_checked_observed<F: Fn() -> Result<()>>(
         )
         .await?,
     )
-}
-
-pub(crate) async fn abort(env: &Env, key: &str, upload_id: &str) -> Result<()> {
-    abort_checked(env, key, upload_id, || Ok(())).await
 }
 
 /// Rechecks the immutable Abort cutoff at the actual provider dispatch.

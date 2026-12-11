@@ -11,6 +11,7 @@
 
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::{Digest as _, Sha256};
 
 pub(crate) mod request;
@@ -89,6 +90,7 @@ impl Policy {
     }
 
     /// Commits actual initial scheduling facts without attesting their qualification.
+    #[cfg(test)]
     pub(crate) fn commitment(&self) -> Result<String> {
         Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
             "aos.shared-provider-capacity-policy.v1",

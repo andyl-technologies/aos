@@ -22,7 +22,7 @@ use worker::{Response, ResponseBody};
 const CHUNK_BYTES: u32 = 64 * 1024;
 
 mod forward;
-pub(crate) use forward::{forward_part, PartStreamVerification};
+pub(crate) use forward::forward_part;
 
 /// Independently computed full digest and exact stream length.
 pub(crate) struct VerifiedStreamDigest {
@@ -138,23 +138,6 @@ async fn read_bounded_native_with_limit(
             "native metadata returned empty unfinished chunk"
         );
     }
-}
-
-/// Verifies exact streamed bytes using native bounded-memory hashing.
-///
-/// The caller must retain immutable closed-stage proof and admission around the
-/// actual provider GET. Failed observation may retry that same immutable source;
-/// this helper never changes provider/session/guard state.
-///
-/// # Errors
-/// Returns a value-free error for unavailable native/BYOB interfaces, failed
-/// input, incorrect size/full SHA/part identity, or malformed manifest geometry.
-pub(crate) async fn verify_response(
-    response: Response,
-    intent: &DirectUploadIntent,
-    parts: &[DirectManifestPart],
-) -> Result<VerifiedStreamDigest> {
-    verify_response_observed(response, intent, parts, &|_| {}).await
 }
 
 /// Observes each actual native read before integrity checks accept its bytes.

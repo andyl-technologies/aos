@@ -29,9 +29,9 @@ use super::{
     closed,
     protocol::{Receipt, Turn},
 };
-use crate::direct_upload::verification_observation::{
-    bytes_digest, emit, Projection, MAX_RECORD_BYTES,
-};
+#[cfg(test)]
+use crate::direct_upload::verification_observation::bytes_digest;
+use crate::direct_upload::verification_observation::{emit, Projection, MAX_RECORD_BYTES};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -238,6 +238,7 @@ impl Drop for Attempt {
 }
 
 /// Checks only canonical captured shapes; it grants no current authorization.
+#[cfg(test)]
 pub(super) fn decode_record(bytes: &[u8]) -> Result<Record> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_RECORD_BYTES,
@@ -272,11 +273,13 @@ pub(super) fn decode_record(bytes: &[u8]) -> Result<Record> {
     Ok(record)
 }
 
+#[cfg(test)]
 pub(super) fn projection_digest(projection: &Projection) -> Result<String> {
     Ok(bytes_digest(&serde_json::to_vec(projection)?))
 }
 
 /// One captured attempt, including explicit absence of preparation or terminal.
+#[cfg(test)]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ObservedAttempt {
@@ -287,6 +290,7 @@ pub(super) struct ObservedAttempt {
 }
 
 /// Decodes every bounded row without treating captured shapes as permission.
+#[cfg(test)]
 pub(super) fn decode_window(rows: &[Vec<u8>]) -> Result<Vec<ObservedAttempt>> {
     ensure!(
         !rows.is_empty() && rows.len() <= 32,
