@@ -99,6 +99,13 @@ impl CacheGcDeletionController {
                 limit,
             )
             .await?;
+        let orphan_limit = usize::try_from(limit.max(0)).unwrap_or(0);
+        if orphan_limit > 0 {
+            let _ = self
+                .db
+                .enqueue_due_cache_orphan_archive_sweeps(now, orphan_limit)
+                .await?;
+        }
         let jobs = self
             .db
             .list_runnable_object_deletion_jobs(now, limit)

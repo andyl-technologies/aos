@@ -557,14 +557,21 @@ async fn run_job(
                 )
                 .with_guard_env(env.clone()),
             );
-            aos_hub_service::oci_gc_controller::OciGcDeletionController::new(db, surfaces, writes)
-                .run_due(
-                    &format!("worker:{}", envelope.operation_id),
-                    now_for_worker(),
-                    25,
-                )
-                .await
-                .map_err(|error| worker::Error::RustError(format!("job OCI GC: {error:#}")))?;
+            let report = crate::maintenance::run_oci_gc_and_repair(
+                db,
+                surfaces,
+                writes,
+                &envelope.operation_id,
+                now_for_worker(),
+                25,
+            )
+            .await;
+            if !report.errors.is_empty() {
+                return Err(worker::Error::RustError(format!(
+                    "job OCI GC: {}",
+                    report.errors.join("; ")
+                )));
+            }
         }
         Job::InventoryOciProviders => {
             let bucket = env.bucket(crate::handlers::bindings::R2).map_err(|error| {
