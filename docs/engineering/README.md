@@ -137,6 +137,9 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 - [Terrane integration](sandbox/terrane-integration.md) covers native Terrane
   tree attachments, NAR-sanitized sandbox publication, atomic live refresh, and
   workspace seeding.
+- [Build broker and nesting](sandbox/build-broker.md) covers hierarchical
+  nested sandboxes, ephemeral direct-PID-1 build workers, per-domain Terrane
+  caches, REAPI v2 Unix sidecars, and the zero-`nix-daemon` build broker.
 
 ## Terrane
 

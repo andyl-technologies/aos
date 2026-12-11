@@ -246,11 +246,14 @@ The workspace has 122 member packages. Packages inherit the workspace
 | `aos-release-engine` | [release/aos-release-engine](../../crates/release/aos-release-engine/Cargo.toml) | Canonical release workflow orchestration and explicit step operations |
 | `aos-release-format` | [release/aos-release-format](../../crates/release/aos-release-format/Cargo.toml) | Pure release contracts and offline verification for canonical publication |
 | `aos-release-signer` | [release/aos-release-signer](../../crates/release/aos-release-signer/Cargo.toml) | File-backed signing process for the release signer-exchange protocol |
+| `aos-build-broker` | [sandbox/aos-build-broker](../../crates/sandbox/aos-build-broker/Cargo.toml) | Unified Nix worker protocol and REAPI v2 execution build broker over ephemeral direct-PID-1 sandboxes |
 | `aos-sandbox` | [sandbox/aos-sandbox](../../crates/sandbox/aos-sandbox/Cargo.toml) | Local isolated sandbox runtime, helper processes, and CLI execution |
 | `aos-sandbox-core` | [sandbox/aos-sandbox-core](../../crates/sandbox/aos-sandbox-core/Cargo.toml) | Pure sandbox domain model, policy, and formal-conformance logic |
+| `aos-sbx-init` | [sandbox/aos-sbx-init](../../crates/sandbox/aos-sbx-init/Cargo.toml) | Statically linked seccomp trampoline, exec agent, and ephemeral direct-PID-1 runner for local sandboxes |
 | `terrane-authz` | [terrane/terrane-authz](../../crates/terrane/terrane-authz/Cargo.toml) | Ref-name patterns, attenuated capability tokens, proof-of-possession codecs, and replay protection for Terrane |
 | `terrane-cache-core` | [terrane/terrane-cache-core](../../crates/terrane/terrane-cache-core/Cargo.toml) | Shared cache tree layout, side-file retention tracking, rebase-safe history cuts, and CAS write coalescing for Terrane |
 | `terrane-cached` | [terrane/terrane-cached](../../crates/terrane/terrane-cached/Cargo.toml) | Host content cache daemon managing verified chunks, durable leases, S3-FIFO eviction, and sealed-file handover |
+| `terrane-catalog` | [terrane/terrane-catalog](../../crates/terrane/terrane-catalog/Cargo.toml) | Writer-scoped WAL, L1 labeled multimap, provenance routing, Nix/REAPI catalog surfaces, and cross-domain promotion for Terrane |
 | `terrane-cbor` | [terrane/terrane-cbor](../../crates/terrane/terrane-cbor/Cargo.toml) | Strict deterministic 5-type CBOR codec for Terrane objects |
 | `terrane-checkout` | [terrane/terrane-checkout](../../crates/terrane/terrane-checkout/Cargo.toml) | Safe descriptor-relative directory checkout and `lstat` tree ingestion for Terrane |
 | `terrane-cli` | [terrane/terrane-cli](../../crates/terrane/terrane-cli/Cargo.toml) | Terrane client command-line parser, mode-`0600` token bundle codec, and `terrane` executable |
