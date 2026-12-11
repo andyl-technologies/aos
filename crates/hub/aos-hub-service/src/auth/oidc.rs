@@ -63,7 +63,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use rand::Rng;
 use serde::Deserialize;
@@ -390,6 +390,19 @@ struct IdTokenClaims {
     extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// Typed marker error returned when an OIDC login resolves to a different
+/// account than the browser's active session.
+#[derive(Debug, Clone, Copy)]
+pub struct CrossAccountLoginError;
+
+impl std::fmt::Display for CrossAccountLoginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OIDC login belongs to a different account than the active session")
+    }
+}
+
+impl std::error::Error for CrossAccountLoginError {}
+
 /// Complete an OIDC login: consume the flow, exchange the code, verify the
 /// id_token, and link/provision the user.
 ///
@@ -424,6 +437,39 @@ pub async fn complete_login(
     external_url: &str,
     params: &CallbackParams,
     browser_binding: &str,
+) -> Result<OidcLogin> {
+    complete_login_for_session(
+        db,
+        sealer,
+        http,
+        external_url,
+        params,
+        browser_binding,
+        None,
+    )
+    .await
+}
+
+/// Complete an OIDC login while pinning to an existing browser session user if
+/// `active_user_id` is `Some`.
+///
+/// When `active_user_id` is set and the verified OIDC subject would resolve to
+/// a different user (or would JIT-provision a brand-new user), this rejects
+/// with [`CrossAccountLoginError`] *before* provisioning or granting roles.
+///
+/// # Errors
+///
+/// Returns an error under the same conditions as [`complete_login`], plus
+/// [`CrossAccountLoginError`] when `active_user_id` does not match the verified
+/// OIDC identity.
+pub async fn complete_login_for_session(
+    db: &Database,
+    sealer: &dyn SecretSealer,
+    http: &dyn HttpClient,
+    external_url: &str,
+    params: &CallbackParams,
+    browser_binding: &str,
+    active_user_id: Option<i64>,
 ) -> Result<OidcLogin> {
     validate_callback_params(params)?;
     let browser_binding_hash = browser_binding_digest(browser_binding)?;
@@ -495,6 +541,19 @@ pub async fn complete_login(
     // 5. Reconcile the user within the current verifier namespace.
     let email = claims.email.clone();
     let email_verified = claims.email_verified.unwrap_or(false);
+    if let Some(active_uid) = active_user_id {
+        let resolved_existing = match db.identity_user(&verifier_id, &claims.sub).await? {
+            Some(uid) => Some(uid),
+            None if email_verified => match email.as_deref() {
+                Some(addr) => db.user_by_email(&addr.trim().to_lowercase()).await?,
+                None => None,
+            },
+            None => None,
+        };
+        if resolved_existing != Some(active_uid) {
+            return Err(anyhow!(CrossAccountLoginError));
+        }
+    }
     let link = db
         .link_or_create_identity(
             &verifier_id,
@@ -545,7 +604,7 @@ async fn verify_id_token(
     id_token: &str,
     expected_nonce: &str,
 ) -> Result<IdTokenClaims> {
-    use jwt_rustcrypto::{decode, decode_only, Algorithm, ValidationOptions, VerifyingKey};
+    use jwt_rustcrypto::{Algorithm, ValidationOptions, VerifyingKey, decode, decode_only};
 
     validate_jwt_components(id_token)?;
 
@@ -865,9 +924,10 @@ mod tests {
     fn verifier_is_in_range_and_unique() {
         let a = new_code_verifier();
         assert!(a.len() >= 43 && a.len() <= 128, "len {}", a.len());
-        assert!(a
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        );
         assert_ne!(a, new_code_verifier());
     }
 

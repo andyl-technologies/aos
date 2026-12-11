@@ -89,12 +89,13 @@ pub const FONT_MONO: &[u8] = include_bytes!("static_assets/GeistMono-Variable.wo
 /// The SIL Open Font License text for the embedded fonts.
 pub const FONT_LICENSE: &str = include_str!("static_assets/OFL.txt");
 
-/// Serve the stylesheet (`text/css`, 1-hour cache).
+/// Serve the stylesheet (`text/css; charset=utf-8`, 1-hour cache).
 pub async fn stylesheet() -> Response {
     let response = (
         [
-            (header::CONTENT_TYPE, "text/css"),
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
             (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         STYLESHEET,
     )
@@ -102,12 +103,13 @@ pub async fn stylesheet() -> Response {
     observed_asset(response, STYLESHEET.as_bytes(), "embedded_static_asset")
 }
 
-/// Serve the JS bundle (`text/javascript`, 1-hour cache).
+/// Serve the JS bundle (`text/javascript; charset=utf-8`, 1-hour cache).
 pub async fn app_js() -> Response {
     let response = (
         [
-            (header::CONTENT_TYPE, "text/javascript"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
             (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         APP_JS,
     )
@@ -119,8 +121,9 @@ pub async fn app_js() -> Response {
 pub async fn theme_js() -> Response {
     let response = (
         [
-            (header::CONTENT_TYPE, "text/javascript"),
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
             (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         THEME_JS,
     )
@@ -199,7 +202,11 @@ pub async fn font_mono() -> Response {
 /// Serve the font license text.
 pub async fn font_license() -> Response {
     let response = (
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
         FONT_LICENSE,
     )
         .into_response();

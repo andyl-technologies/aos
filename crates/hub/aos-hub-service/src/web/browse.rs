@@ -67,7 +67,7 @@
 
 use aos_hub_model::clock::Instant;
 
-use axum::http::{header, HeaderMap};
+use axum::http::{HeaderMap, header};
 
 use aos_hub_api as pb;
 
@@ -82,10 +82,10 @@ use crate::web::host_delivery::HostRoutes;
 use crate::web::session;
 use aos_hub_db::db::IndexStatus;
 use aos_hub_db::db::RegistryRecord;
-use aos_hub_model::domain::iam;
 use aos_hub_model::domain::Permission;
 use aos_hub_model::domain::Principal;
 use aos_hub_model::domain::Scope;
+use aos_hub_model::domain::iam;
 
 /// The outcome of a browse handler: an HTML page, a JSON document, a redirect,
 /// a rate-limit refusal, or a miss.
@@ -104,6 +104,10 @@ pub enum Rendered {
     Html(String),
     /// Session- or bearer-visible HTML, never stored in a shared HTTP cache.
     PrivateHtml(String),
+    /// A producer-supplied HTML document served under a `sandbox` CSP.
+    ProducerHtml(String),
+    /// A plain-text document (`text/plain; charset=utf-8`), such as `nix-cache-info`.
+    Text(String),
     /// A serialized JSON document.
     Json(String),
     /// Session-visible browser data, never stored in a shared HTTP cache.
@@ -221,8 +225,49 @@ pub(super) async fn browse_rate_limited(svc: &RpcService, headers: &HeaderMap) -
     }
 }
 
+/// Returns whether `auth` satisfies any SSO enforcement policy covering the
+/// session's user. Fails closed on database errors.
+async fn session_satisfies_auth_policy(
+    svc: &RpcService,
+    auth: &aos_hub_db::db::SessionAuth,
+) -> bool {
+    let Ok(Some(email)) = svc.db.user_email(auth.user_id).await else {
+        return false;
+    };
+    let Ok(providers) = svc
+        .db
+        .enforced_sso_providers(&email, Some(auth.user_id))
+        .await
+    else {
+        return false;
+    };
+    if providers.is_empty() {
+        return true;
+    }
+    let Ok(instance_owner) = svc.db.user_is_instance_owner(auth.user_id).await else {
+        return false;
+    };
+    if instance_owner
+        && matches!(
+            auth.authentication,
+            aos_hub_db::db::SessionAuthentication::Password
+        )
+    {
+        return true;
+    }
+    let first = &providers[0];
+    let one_issuer = providers
+        .iter()
+        .all(|provider| provider.issuer == first.issuer);
+    matches!(
+        &auth.authentication,
+        aos_hub_db::db::SessionAuthentication::Oidc(issuer)
+            if one_issuer && issuer == &first.issuer
+    )
+}
+
 /// Whether the request's session user holds `permission` at `scope` under
-/// current memberships.
+/// current memberships and SSO authentication policy.
 async fn session_allows(
     svc: &RpcService,
     headers: &HeaderMap,
@@ -235,6 +280,9 @@ async fn session_allows(
     let Ok(Some(auth)) = svc.db.validate_session(&secret).await else {
         return false;
     };
+    if !session_satisfies_auth_policy(svc, &auth).await {
+        return false;
+    }
     let Ok(grants) = svc.db.effective_scopes(Principal::user(auth.user_id)).await else {
         return false;
     };
@@ -310,16 +358,17 @@ async fn bearer_allows_read(svc: &RpcService, headers: &HeaderMap, scope: &Scope
 /// visible to a session member of the owning org; `private` (and any unknown
 /// visibility, fail-closed) is visible only when a session or bearer token
 /// grants `Read` at the registry scope.
-async fn can_read_registry(
+pub(crate) async fn can_read_registry(
     svc: &RpcService,
     registry: &RegistryRecord,
     headers: &HeaderMap,
 ) -> bool {
     if let Some(org_id) = registry.org_id
-        && !matches!(svc.db.org_is_active(org_id).await, Ok(true)) {
-            observe_registry_read_policy(registry, false);
-            return false;
-        }
+        && !matches!(svc.db.org_is_active(org_id).await, Ok(true))
+    {
+        observe_registry_read_policy(registry, false);
+        return false;
+    }
     let allowed = match registry.visibility.as_str() {
         "public" => true,
         "internal" => match registry.org_id {
@@ -368,11 +417,13 @@ pub(super) async fn load_visible(
         return None;
     }
     let status = svc.db.index_status(registry.id).await.ok().flatten();
-    if auth_header(headers).is_none() && session::session_secret_from_headers(headers).is_none()
+    if auth_header(headers).is_none()
+        && session::session_secret_from_headers(headers).is_none()
         && let Some(kv) = &svc.kv
-            && matches!(crate::directory::read(kv.as_ref()).await, Ok(None)) {
-                let _ = crate::directory::rebuild(&svc.db, kv.as_ref()).await;
-            }
+        && matches!(crate::directory::read(kv.as_ref()).await, Ok(None))
+    {
+        let _ = crate::directory::rebuild(&svc.db, kv.as_ref()).await;
+    }
     Some((registry, status))
 }
 
@@ -386,6 +437,9 @@ async fn manage_link(svc: &RpcService, registry: &RegistryRecord, headers: &Head
     let Ok(Some(auth)) = svc.db.validate_session(&secret).await else {
         return false;
     };
+    if !session_satisfies_auth_policy(svc, &auth).await {
+        return false;
+    }
     let Ok(grants) = svc.db.effective_scopes(Principal::user(auth.user_id)).await else {
         return false;
     };
@@ -639,31 +693,32 @@ pub async fn home(
     // path, which also resolves private/internal registries the caller may see;
     // a cold projection falls through too.
     if session.email.is_none()
-        && let Some(kv) = &svc.kv {
-            let entries = match crate::directory::read(kv.as_ref()).await {
-                Ok(Some(entries)) => Some(entries),
-                // Bootstrap and data replacement can leave the eventually
-                // consistent projection absent. Repair it on the first
-                // anonymous request instead of making every request take the
-                // relational fallback until the next maintenance tick.
-                Ok(None) => crate::directory::rebuild(&svc.db, kv.as_ref()).await.ok(),
-                Err(_) => None,
-            };
-            if let Some(entries) = entries {
-                let rows: Vec<(RegistryRecord, Option<IndexStatus>)> = entries
-                    .iter()
-                    .map(crate::directory::DirectoryEntry::to_row)
-                    .collect();
-                return Rendered::Html(pages::instance_home(
-                    &rows,
-                    query.query(),
-                    query.page_number(),
-                    started,
-                    &session,
-                    host_routes,
-                ));
-            }
+        && let Some(kv) = &svc.kv
+    {
+        let entries = match crate::directory::read(kv.as_ref()).await {
+            Ok(Some(entries)) => Some(entries),
+            // Bootstrap and data replacement can leave the eventually
+            // consistent projection absent. Repair it on the first
+            // anonymous request instead of making every request take the
+            // relational fallback until the next maintenance tick.
+            Ok(None) => crate::directory::rebuild(&svc.db, kv.as_ref()).await.ok(),
+            Err(_) => None,
+        };
+        if let Some(entries) = entries {
+            let rows: Vec<(RegistryRecord, Option<IndexStatus>)> = entries
+                .iter()
+                .map(crate::directory::DirectoryEntry::to_row)
+                .collect();
+            return Rendered::Html(pages::instance_home(
+                &rows,
+                query.query(),
+                query.page_number(),
+                started,
+                &session,
+                host_routes,
+            ));
         }
+    }
     let mut rows: Vec<(RegistryRecord, Option<IndexStatus>)> = Vec::new();
     if let Ok(registries) = svc.db.list_registries().await {
         use futures_util::stream::StreamExt as _;
@@ -731,7 +786,9 @@ pub async fn registry_home(
         }
         let auth = auth_header(headers);
         return match svc.surface_fetch(auth.as_deref(), slug, "index.html").await {
-            Ok(Some(object)) => Rendered::Json(String::from_utf8_lossy(&object.bytes).into_owned()),
+            Ok(Some(object)) => {
+                Rendered::ProducerHtml(String::from_utf8_lossy(&object.bytes).into_owned())
+            }
             _ => Rendered::NotAcceptable,
         };
     }
@@ -1341,8 +1398,8 @@ async fn package_index_html(
     started: Instant,
     session: &SessionIndicator,
 ) -> Rendered {
-    use crate::filter::version_key;
     use crate::filter::Filter;
+    use crate::filter::version_key;
     use aos_hub_db::db::PackageRow;
 
     let context = match super::release_browse::ReleaseContext::load(
@@ -1731,9 +1788,10 @@ pub async fn releases(
         Err(response) => return response,
     };
     if query.release.is_some()
-        && let Some(release) = context.selected() {
-            return Rendered::Redirect(super::release_browse::release_href(slug, release));
-        }
+        && let Some(release) = context.selected()
+    {
+        return Rendered::TemporaryRedirect(super::release_browse::release_href(slug, release));
+    }
     let (contents, channels, session) = futures_util::future::join3(
         super::release_pages::content_counts(&svc.db, registry.id),
         svc.db.list_channels(registry.id),
@@ -1772,12 +1830,15 @@ pub async fn release(svc: &RpcService, headers: &HeaderMap, slug: &str, version:
         Ok(context) => context,
         Err(response) => return response,
     };
+    let Some(resolved) = context.selected() else {
+        return Rendered::NotFound;
+    };
     let (contents, notes, channels, session, record) = futures_util::future::join5(
         super::release_pages::content_counts(&svc.db, registry.id),
-        svc.db.release_browse_notes(registry.id, version),
+        svc.db.release_browse_notes(registry.id, resolved),
         svc.db.list_channels(registry.id),
         session_indicator(svc, headers),
-        svc.db.release_record(registry.id, version),
+        svc.db.release_record(registry.id, resolved),
     )
     .await;
     let (Ok(contents), Ok(notes), Ok(channels), Ok(record)) = (contents, notes, channels, record)
@@ -1792,7 +1853,7 @@ pub async fn release(svc: &RpcService, headers: &HeaderMap, slug: &str, version:
         &registry,
         status.as_ref(),
         &context,
-        &contents.get(version).cloned().unwrap_or_default(),
+        &contents.get(resolved).cloned().unwrap_or_default(),
         notes.as_deref(),
         &channels,
         record.as_ref(),
@@ -1881,10 +1942,10 @@ pub async fn health(svc: &RpcService, headers: &HeaderMap, slug: &str) -> Render
 //
 // -- Managed cache browse -----------------------------------------------------
 
-/// Whether `cache` is readable by this caller — visibility-gated exactly like a
-/// registry ([`can_read_registry`]), but scoped on the cache's *owning org*
-/// (caches are not org-pathed) or root for an instance-level cache.
-async fn can_read_cache(
+/// Whether `cache` is readable by this caller — visibility-gated like a
+/// registry ([`can_read_registry`]), checking direct cache-scoped grants
+/// (`cache.scope_key`, which inherits org/instance ancestry) and org fallback.
+pub(crate) async fn can_read_cache(
     svc: &RpcService,
     cache: &aos_hub_db::db::BinaryCache,
     headers: &HeaderMap,
@@ -1893,25 +1954,35 @@ async fn can_read_cache(
         return false;
     }
     if let Some(org_id) = cache.org_id
-        && !matches!(svc.db.org_is_active(org_id).await, Ok(true)) {
-            return false;
-        }
+        && !matches!(svc.db.org_is_active(org_id).await, Ok(true))
+    {
+        return false;
+    }
+    let cache_scope = Scope::parse(&cache.scope_key);
     match cache.visibility.as_str() {
         "public" => true,
         "internal" => match cache.org_id {
             None => true,
-            Some(org_id) => session_is_org_member(svc, headers, org_id).await,
+            Some(org_id) => {
+                session_is_org_member(svc, headers, org_id).await
+                    || bearer_allows_read(svc, headers, &cache_scope).await
+            }
         },
         _ => {
-            let scope = match cache.org_id {
+            if session_allows_read(svc, headers, &cache_scope).await
+                || bearer_allows_read(svc, headers, &cache_scope).await
+            {
+                return true;
+            }
+            let owner_scope = match cache.org_id {
                 Some(org_id) => match svc.db.org_by_id(org_id).await.ok().flatten() {
                     Some(org) => Scope::parse(&org.stable_id),
                     None => return false,
                 },
                 None => Scope::root(),
             };
-            session_allows_read(svc, headers, &scope).await
-                || bearer_allows_read(svc, headers, &scope).await
+            session_allows_read(svc, headers, &owner_scope).await
+                || bearer_allows_read(svc, headers, &owner_scope).await
         }
     }
 }
@@ -1941,7 +2012,7 @@ pub async fn cache_home(svc: &RpcService, headers: &HeaderMap, slug: &str) -> Re
             .surface_fetch(auth.as_deref(), slug, "nix-cache-info")
             .await
         {
-            Ok(Some(o)) => Rendered::Json(String::from_utf8_lossy(&o.bytes).into_owned()),
+            Ok(Some(o)) => Rendered::Text(String::from_utf8_lossy(&o.bytes).into_owned()),
             _ => Rendered::NotAcceptable,
         };
     }
@@ -1966,9 +2037,12 @@ pub async fn cache_home(svc: &RpcService, headers: &HeaderMap, slug: &str) -> Re
         .db
         .list_manual_retention_roots_topology(cache.id)
         .await
-        .map(|v| v.len())
+        .map(|v| v.into_iter().filter(|r| r.deleted_at.is_none()).count())
         .unwrap_or(0);
-    let external = svc.external_url.clone();
+    let cache_url = svc
+        .cache_consumer_url(&cache)
+        .await
+        .unwrap_or_else(|_| format!("{}/{}", svc.external_url.trim_end_matches('/'), cache.slug));
     let pubkey = svc
         .db
         .active_signing_key_for_usage(&cache.stable_id, "narinfo")
@@ -1985,7 +2059,7 @@ pub async fn cache_home(svc: &RpcService, headers: &HeaderMap, slug: &str) -> Re
         policy.as_ref(),
         subscription_count,
         root_count,
-        &external,
+        &cache_url,
         pubkey.as_deref(),
         started,
         &session,
@@ -2058,18 +2132,7 @@ pub async fn cache_closure(
     let Some(cache) = load_visible_cache(svc, headers, slug).await else {
         return Rendered::NotFound;
     };
-    // Reuse the shared closure walk (it re-checks read auth harmlessly).
-    let auth = auth_header(headers);
-    let Ok(resp) = svc
-        .cache_closure(
-            auth.as_deref(),
-            pb::CacheClosureRequest {
-                cache_id: slug.to_string(),
-                store_hash: hash.to_string(),
-            },
-        )
-        .await
-    else {
+    let Ok(resp) = svc.cache_closure_for_cache(cache.id, hash).await else {
         return Rendered::NotFound;
     };
     let session = session_indicator(svc, headers).await;
@@ -2095,9 +2158,10 @@ pub async fn api_cache_objects(svc: &RpcService, slug: &str, query: &BrowseQuery
     // A suspended (soft-deleted) org hides even its public caches, matching the
     // HTML pages' `can_read_cache` gate.
     if let Some(org_id) = cache.org_id
-        && !matches!(svc.db.org_is_active(org_id).await, Ok(true)) {
-            return Rendered::NotFound;
-        }
+        && !matches!(svc.db.org_is_active(org_id).await, Ok(true))
+    {
+        return Rendered::NotFound;
+    }
     let objects = match query.q.as_deref().filter(|q| !q.is_empty()) {
         Some(q) => {
             svc.db

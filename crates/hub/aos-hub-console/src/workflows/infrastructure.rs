@@ -14,6 +14,7 @@ use crate::transport::ApiClient;
 use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::gateways::{binding_option_label, endpoint_option_label, gateway_option_label};
+use super::network_policies::PinImpactsList;
 use super::networking::NetworkingWorkflow;
 use super::organization_scope::organization_authorization_scope;
 
@@ -108,11 +109,13 @@ fn Bindings(
     creation_only: bool,
 ) -> impl IntoView {
     let can_create = client.allows("binding.manage");
+    let refresh_tick = RwSignal::new(0_u64);
     let list_client = client.clone();
     let list_scope = owner_scope_key.clone();
     let inventory = LocalResource::new(move || {
         let client = list_client.clone();
         let owner_scope_key = list_scope.clone();
+        let _tick = refresh_tick.get();
         async move {
             client
                 .collect_pages::<_, aos_hub_api::ListBindingsResponse, _, _, _>(
@@ -146,10 +149,19 @@ fn Bindings(
                             <HelpTooltip term="Bindings" summary="Bindings name provider storage and its capability or credential lifecycle. Placements decide which surfaces use each binding."/>
                         </div>
                     </div>
-                    {can_create.then(|| organization_slug.as_ref().map_or_else(
-                        || "/-/instance/bindings/new".to_string(),
-                        |slug| format!("/-/org/{slug}/bindings/new"),
-                    )).map(|href| view! { <a class="button" href=href>"Create binding"</a> })}
+                    <div class="form-actions">
+                        <button
+                            class="secondary-button"
+                            type="button"
+                            on:click=move |_| refresh_tick.update(|tick| *tick = tick.wrapping_add(1))
+                        >
+                            "Refresh"
+                        </button>
+                        {can_create.then(|| organization_slug.as_ref().map_or_else(
+                            || "/-/instance/bindings/new".to_string(),
+                            |slug| format!("/-/org/{slug}/bindings/new"),
+                        )).map(|href| view! { <a class="button" href=href>"Create binding"</a> })}
+                    </div>
                 </div>
                 <Suspense fallback=move || view! { <p class="loading-row">"Loading bindings…"</p> }>
                     {move || {
@@ -213,6 +225,7 @@ fn BindingCreate(client: ApiClient, owner_scope_key: String, return_path: String
         error,
     );
 
+    let provider_options = crate::topology_models::binding_provider_options(&owner_scope_key);
     let plan_client = client.clone();
     let plan_scope = owner_scope_key;
     let on_plan = move |event: SubmitEvent| {
@@ -237,17 +250,13 @@ fn BindingCreate(client: ApiClient, owner_scope_key: String, return_path: String
         };
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("storage-binding-create");
-        let request = aos_hub_api::PlanBindingMutationRequest {
-            stable_id: stable_id.get_untracked().trim().to_string(),
-            owner_scope_key: plan_scope.clone(),
-            spec: Some(aos_hub_api::BindingSpec {
-                name: name.get_untracked().trim().to_string(),
-                provider: Some(provider),
-            }),
-            expected_resource_version: String::new(),
-            idempotency_key: idempotency_key.clone(),
-            update_mask: vec!["spec".to_string()],
-        };
+        let request = crate::topology_models::plan_create_binding_request(
+            &stable_id.get_untracked(),
+            &plan_scope,
+            &name.get_untracked(),
+            provider,
+            idempotency_key.clone(),
+        );
         let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
@@ -301,7 +310,9 @@ fn BindingCreate(client: ApiClient, owner_scope_key: String, return_path: String
                 <label><span>"Stable ID"</span><input required placeholder="binding:primary" prop:value=move || stable_id.get() on:input=move |event| stable_id.set(event_target_value(&event))/></label>
                 <label><span>"Name"</span><input required prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event))/></label>
                 <label><span>"Provider"</span><select prop:value=move || kind.get() on:change=move |event| kind.set(event_target_value(&event))>
-                    <option value="s3">"S3-compatible"</option><option value="r2">"Cloudflare R2 API"</option><option value="deployment-r2">"Worker R2 binding"</option><option value="local-fs">"Local filesystem"</option>
+                    {provider_options.iter().map(|(value, label)| view! {
+                        <option value=*value>{*label}</option>
+                    }).collect_view()}
                 </select></label>
                 {move || match kind.get().as_str() {
                     "local-fs" => view! { <label class="full-field"><span>"Root path"</span><input required placeholder="/var/lib/aos-hub/storage" prop:value=move || root.get() on:input=move |event| root.set(event_target_value(&event))/></label> }.into_any(),
@@ -332,6 +343,8 @@ fn BindingCard(
     consumer_scope_key: String,
 ) -> impl IntoView {
     let health = binding.health.clone().unwrap_or_default();
+    let (health_state, health_positive) =
+        crate::topology_models::binding_health_badge(binding.health.as_ref());
     let capabilities = binding.capabilities.clone().unwrap_or_default();
     let provider = binding
         .spec
@@ -344,16 +357,18 @@ fn BindingCard(
         .as_ref()
         .and_then(storage_provider_details)
         .unwrap_or_default();
+    let supports_credentials = crate::topology_models::binding_supports_credentials(&binding);
     let owned = binding.owner_scope_key == consumer_scope_key;
     let can_manage = owned && client.allows("binding.manage");
     let can_grant = owned && client.allows("binding.grant");
     let controls_requested = RwSignal::new(false);
+    let last_credential = RwSignal::new(None::<aos_hub_api::BindingCredential>);
 
     view! {
         <details class="binding-card" on:toggle=move |_| controls_requested.set(true)>
             <summary>
                 <div><span class="resource-kind">{if owned { provider } else { "granted" }}</span><h3>{binding.spec.as_ref().map(|spec| spec.name.clone()).unwrap_or_default()}</h3><code>{binding.stable_id.clone()}</code></div>
-                <div class="binding-summary-state"><StatusBadge state=health.state.clone() positive=health.state == "healthy"/><span>{if capabilities.writes_supported { "read/write" } else { "read only" }}</span></div>
+                <div class="binding-summary-state"><StatusBadge state=health_state positive=health_positive/><span>{if capabilities.writes_supported { "read/write" } else { "read only" }}</span></div>
             </summary>
             <div class="binding-details">
                 <div class="resource-identity">
@@ -371,8 +386,10 @@ fn BindingCard(
                     <div class="subworkflow-grid">
                         <div class="subworkflow-stack">
                             <StorageWriteRevisions client=client.clone() binding=binding.clone() organization_slug=organization_slug.clone()/>
-                            {can_manage.then(|| view! { <StorageCredentialEditor client=client.clone() binding=binding.clone()/> })}
-                            {can_manage.then(|| view! { <StorageCredentialValidation client=client.clone() binding=binding.clone()/> })}
+                            {(can_manage && supports_credentials).then(|| view! {
+                                <StorageCredentialEditor client=client.clone() binding=binding.clone() last_credential=last_credential/>
+                                <StorageCredentialValidation client=client.clone() binding=binding.clone() last_credential=last_credential/>
+                            })}
                         </div>
                         <StorageGrantEditor client=client.clone() binding=binding.clone() can_grant=can_grant/>
                     </div>
@@ -388,45 +405,7 @@ fn BindingCard(
 fn storage_provider_details(
     spec: &aos_hub_api::BindingSpec,
 ) -> Option<Vec<(&'static str, String)>> {
-    use aos_hub_api::binding_spec::Provider;
-
-    let details = match spec.provider.as_ref()? {
-        Provider::LocalFilesystem(provider) => {
-            vec![("Root path", provider.root_path.clone())]
-        }
-        Provider::S3(provider) => object_storage_details(
-            provider.bucket.clone(),
-            provider.prefix.clone(),
-            provider.access_mode.clone(),
-        ),
-        Provider::R2(provider) => object_storage_details(
-            provider.bucket.clone(),
-            provider.prefix.clone(),
-            provider.access_mode.clone(),
-        ),
-        // The Worker runtime stores the physical R2 bucket name in this field.
-        // Calling it a deployment bucket prevents operators from mistaking it
-        // for the Worker's JavaScript binding identifier.
-        Provider::DeploymentR2(provider) => {
-            vec![("Runtime attachment", provider.bucket_binding.clone())]
-        }
-    };
-    Some(details)
-}
-
-fn object_storage_details(
-    bucket: String,
-    prefix: String,
-    access_mode: String,
-) -> Vec<(&'static str, String)> {
-    let mut details = vec![("Bucket", bucket)];
-    if !prefix.is_empty() {
-        details.push(("Object prefix", prefix));
-    }
-    if !access_mode.is_empty() {
-        details.push(("Access", access_mode));
-    }
-    details
+    crate::topology_models::storage_provider_details(spec)
 }
 
 #[component]
@@ -435,8 +414,15 @@ fn StorageWriteRevisions(
     binding: aos_hub_api::Binding,
     organization_slug: Option<String>,
 ) -> impl IntoView {
-    let Some(binding) = binding_ref(&binding, organization_slug.as_deref()) else {
-        return view! { <InlineError detail="The binding has no canonical owner reference.".to_string()/> }.into_any();
+    let Some(binding) = crate::topology_models::binding_ref(&binding, organization_slug.as_deref())
+    else {
+        return view! {
+            <section class="subworkflow">
+                <h4>"Write revisions"</h4>
+                <p class="muted">"Write revisions are only queryable for the instance-default binding or organization-owned bindings."</p>
+            </section>
+        }
+        .into_any();
     };
     let revisions = LocalResource::new(move || {
         let client = client.clone();
@@ -474,7 +460,11 @@ fn StorageWriteRevisions(
 }
 
 #[component]
-fn StorageCredentialEditor(client: ApiClient, binding: aos_hub_api::Binding) -> impl IntoView {
+fn StorageCredentialEditor(
+    client: ApiClient,
+    binding: aos_hub_api::Binding,
+    last_credential: RwSignal<Option<aos_hub_api::BindingCredential>>,
+) -> impl IntoView {
     let purpose = RwSignal::new("write".to_string());
     let secret_ref = RwSignal::new(String::new());
     let fingerprint = RwSignal::new(String::new());
@@ -562,7 +552,16 @@ fn StorageCredentialEditor(client: ApiClient, binding: aos_hub_api::Binding) -> 
                 )
                 .await
             {
-                Ok(_) => crate::app::refresh(),
+                Ok(response) => {
+                    pending.set(None);
+                    error.set(None);
+                    if let Some(credential) = response.credential {
+                        generation.set(credential.generation.to_string());
+                        last_credential.set(Some(credential));
+                    } else {
+                        crate::app::refresh();
+                    }
+                }
                 Err(failure) => error.set(Some(failure.to_string())),
             }
             busy.set(false);
@@ -572,12 +571,31 @@ fn StorageCredentialEditor(client: ApiClient, binding: aos_hub_api::Binding) -> 
     view! {
         <section class="subworkflow"><h4>"Credential generation"</h4><p>"Reference a deployment secret version; secret material never enters the Hub API."</p>
             <form class="stacked-form" on:submit=on_plan>
-                <label><span>"Purpose"</span><input required prop:value=move || purpose.get() on:input=move |event| purpose.set(event_target_value(&event))/></label>
+                <label>
+                    <span>"Purpose"</span>
+                    <select prop:value=move || purpose.get() on:change=move |event| purpose.set(event_target_value(&event))>
+                        {crate::topology_models::CREDENTIAL_PURPOSE_OPTIONS.iter().map(|(value, label)| view! {
+                            <option value=*value>{*label}</option>
+                        }).collect_view()}
+                    </select>
+                </label>
                 <label><span>"Secret version reference"</span><input required autocomplete="off" prop:value=move || secret_ref.get() on:input=move |event| secret_ref.set(event_target_value(&event))/></label>
                 <label><span>"Resolved-value SHA-256"</span><input required minlength="64" maxlength="64" autocomplete="off" prop:value=move || fingerprint.get() on:input=move |event| fingerprint.set(event_target_value(&event))/></label>
                 <label><span>"Current generation (0 to set first)"</span><input type="number" min="0" prop:value=move || generation.get() on:input=move |event| generation.set(event_target_value(&event))/></label>
                 <button class="secondary-button" type="submit" disabled=move || busy.get()>"Change credentials"</button>
             </form>
+            {move || last_credential.get().map(|credential| view! {
+                <div class="revision-card" role="status">
+                    <strong>"Saved credential generation"</strong>
+                    <div class="resource-identity">
+                        <div><span>"Purpose"</span><code>{credential.purpose}</code></div>
+                        <div><span>"Generation"</span><strong>{credential.generation}</strong></div>
+                        <div><span>"Resource version"</span><code>{credential.resource_version}</code></div>
+                        <div><span>"Validation state"</span><code>{crate::topology_models::display_state(&credential.validation_state)}</code></div>
+                    </div>
+                    <p class="muted">"Use these values in Validate credential below (prefilled automatically)."</p>
+                </div>
+            })}
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
             {move || pending.get().map(|(reviewed, _)| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
         </section>
@@ -585,10 +603,21 @@ fn StorageCredentialEditor(client: ApiClient, binding: aos_hub_api::Binding) -> 
 }
 
 #[component]
-fn StorageCredentialValidation(client: ApiClient, binding: aos_hub_api::Binding) -> impl IntoView {
+fn StorageCredentialValidation(
+    client: ApiClient,
+    binding: aos_hub_api::Binding,
+    last_credential: RwSignal<Option<aos_hub_api::BindingCredential>>,
+) -> impl IntoView {
     let purpose = RwSignal::new("write".to_string());
     let generation = RwSignal::new(String::new());
     let credential_version = RwSignal::new(String::new());
+    Effect::new(move |_| {
+        if let Some(credential) = last_credential.get() {
+            purpose.set(credential.purpose);
+            generation.set(credential.generation.to_string());
+            credential_version.set(credential.resource_version);
+        }
+    });
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
@@ -668,7 +697,14 @@ fn StorageCredentialValidation(client: ApiClient, binding: aos_hub_api::Binding)
     view! {
         <section class="subworkflow"><h4>"Validate credential"</h4><p>"Validation runs through the storage controller and records capability evidence."</p>
             <form class="stacked-form" on:submit=on_plan>
-                <label><span>"Purpose"</span><input required prop:value=move || purpose.get() on:input=move |event| purpose.set(event_target_value(&event))/></label>
+                <label>
+                    <span>"Purpose"</span>
+                    <select prop:value=move || purpose.get() on:change=move |event| purpose.set(event_target_value(&event))>
+                        {crate::topology_models::CREDENTIAL_PURPOSE_OPTIONS.iter().map(|(value, label)| view! {
+                            <option value=*value>{*label}</option>
+                        }).collect_view()}
+                    </select>
+                </label>
                 <label><span>"Credential generation"</span><input required type="number" min="1" prop:value=move || generation.get() on:input=move |event| generation.set(event_target_value(&event))/></label>
                 <label><span>"Credential resource version"</span><input required prop:value=move || credential_version.get() on:input=move |event| credential_version.set(event_target_value(&event))/></label>
                 <button class="secondary-button" type="submit" disabled=move || busy.get()>"Validate"</button>
@@ -698,21 +734,18 @@ fn StorageGrantEditor(
     );
     let plan_client = client.clone();
     let binding_id = binding.stable_id.clone();
-    let version = binding.resource_version.clone();
 
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("storage-binding-grant");
-        let request = aos_hub_api::PlanConsumerScopeGrantRequest {
-            resource_kind: "binding".to_string(),
-            resource_stable_id: binding_id.clone(),
-            resource_generation: 0,
-            consumer_scope_key: consumer_scope.get_untracked().trim().to_string(),
-            expected_resource_version: version.clone(),
-            idempotency_key: idempotency_key.clone(),
-            pin_resolutions: Vec::new(),
-        };
+        let request = crate::topology_models::plan_new_consumer_grant_request(
+            "binding",
+            &binding_id,
+            0,
+            &consumer_scope.get_untracked(),
+            idempotency_key.clone(),
+        );
         let planned_epoch = draft_epoch.get_untracked();
         busy.set(true);
         error.set(None);
@@ -756,7 +789,33 @@ fn StorageGrantEditor(
             busy.set(false);
         });
     });
-    view! { <section class="subworkflow"><h4>"Consumer scopes"</h4><p>"Grant explicit use without changing ownership."</p><div class="compact-list">{binding.grants.into_iter().filter(|grant| grant.state == "active").map(|grant| view! { <StorageGrantRow client=grant_client.clone() grant=grant can_grant=can_grant/> }).collect_view()}</div>{can_grant.then(|| view! { <form class="stacked-form" on:submit=on_plan><label><span>"Consumer scope key"</span><input required placeholder="org:acme or registry:acme/main" prop:value=move || consumer_scope.get() on:input=move |event| consumer_scope.set(event_target_value(&event))/></label><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review grant"</button></form> })}{can_grant.then(|| view! { {move || error.get().map(|detail| view! { <InlineError detail=detail/> })} {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })} })}</section> }
+    view! {
+        <section class="subworkflow">
+            <h4>"Consumer scopes"</h4>
+            <p>"Grant explicit use without changing ownership."</p>
+            <div class="compact-list">
+                {binding.grants.into_iter().filter(|grant| grant.state == "active").map(|grant| view! {
+                    <StorageGrantRow client=grant_client.clone() grant=grant can_grant=can_grant/>
+                }).collect_view()}
+            </div>
+            {can_grant.then(|| view! {
+                <form class="stacked-form" on:submit=on_plan>
+                    <label><span>"Consumer scope key"</span><input required placeholder="org:acme or registry:acme/main" prop:value=move || consumer_scope.get() on:input=move |event| consumer_scope.set(event_target_value(&event))/></label>
+                    <button class="secondary-button" type="submit" disabled=move || busy.get()>"Review grant"</button>
+                </form>
+            })}
+            {can_grant.then(|| view! {
+                {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+                {move || pending.get().map(|reviewed| {
+                    let pin_impacts = reviewed.plan.pin_impacts.clone();
+                    view! {
+                        {(!pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=pin_impacts/> })}
+                        <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
+                    }
+                })}
+            })}
+        </section>
+    }
 }
 
 #[component]
@@ -773,15 +832,10 @@ fn StorageGrantRow(
     let on_plan = move |_| {
         let client = plan_client.clone();
         let idempotency_key = idempotency_key("storage-binding-revoke");
-        let request = aos_hub_api::PlanConsumerScopeGrantRequest {
-            resource_kind: request_grant.resource_kind.clone(),
-            resource_stable_id: request_grant.resource_stable_id.clone(),
-            resource_generation: request_grant.resource_generation,
-            consumer_scope_key: request_grant.consumer_scope_key.clone(),
-            expected_resource_version: request_grant.resource_version.clone(),
-            idempotency_key: idempotency_key.clone(),
-            pin_resolutions: Vec::new(),
-        };
+        let request = crate::topology_models::plan_revoke_consumer_grant_request(
+            &request_grant,
+            idempotency_key.clone(),
+        );
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -820,7 +874,29 @@ fn StorageGrantRow(
             busy.set(false);
         });
     });
-    view! { <div class="compact-list-row"><div><code>{grant.consumer_scope_key}</code><span>{format!("{} · {} live pins", grant.grant_kind, grant.live_pin_count)}</span></div>{can_grant.then(|| view! { <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review revoke"</button> })}</div>{can_grant.then(|| view! { {move || error.get().map(|detail| view! { <InlineError detail=detail/> })} {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })} })} }
+    let live_pin_impacts = grant.live_pin_impacts;
+    view! {
+        <div class="compact-list-row">
+            <div>
+                <code>{grant.consumer_scope_key}</code>
+                <span>{format!("{} · {} live pins", grant.grant_kind, grant.live_pin_count)}</span>
+                {(!live_pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=live_pin_impacts/> })}
+            </div>
+            {can_grant.then(|| view! {
+                <button class="table-action" type="button" disabled=move || busy.get() on:click=on_plan>"Review revoke"</button>
+            })}
+        </div>
+        {can_grant.then(|| view! {
+            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+            {move || pending.get().map(|reviewed| {
+                let pin_impacts = reviewed.plan.pin_impacts.clone();
+                view! {
+                    {(!pin_impacts.is_empty()).then(|| view! { <PinImpactsList impacts=pin_impacts/> })}
+                    <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
+                }
+            })}
+        })}
+    }
 }
 
 #[component]
@@ -934,50 +1010,82 @@ async fn load_topology_defaults(
             "instance".to_string(),
         ),
     };
+    let can_read_bindings = client.allows("binding.read");
+    let can_read_domains = client.allows("domain.read");
+    let can_read_endpoints = client.allows("endpoint.read");
+    let can_read_gateways = client.allows("gateway.read");
     let binding_scope = owner_scope_key.clone();
-    let bindings = client.collect_pages::<_, aos_hub_api::ListBindingsResponse, _, _, _>(
-        aos_hub_api::BINDING_SERVICE_LIST_BINDINGS_PATH,
-        move |page_token| aos_hub_api::ListBindingsRequest {
-            owner_scope_key: binding_scope.clone(),
-            page_size: 100,
-            page_token,
-            include_granted: true,
-        },
-        |response| (response.bindings, response.next_page_token),
-    );
+    let bindings = async {
+        if !can_read_bindings {
+            return Ok(Vec::new());
+        }
+        client
+            .collect_pages::<_, aos_hub_api::ListBindingsResponse, _, _, _>(
+                aos_hub_api::BINDING_SERVICE_LIST_BINDINGS_PATH,
+                move |page_token| aos_hub_api::ListBindingsRequest {
+                    owner_scope_key: binding_scope.clone(),
+                    page_size: 100,
+                    page_token,
+                    include_granted: true,
+                },
+                |response| (response.bindings, response.next_page_token),
+            )
+            .await
+    };
     let domain_scope = owner_scope_key.clone();
-    let domains = client.collect_pages::<_, aos_hub_api::ListDomainsResponse, _, _, _>(
-        aos_hub_api::DOMAIN_SERVICE_LIST_DOMAINS_PATH,
-        move |page_token| aos_hub_api::ListDomainsRequest {
-            owner_scope_key: domain_scope.clone(),
-            page_size: 100,
-            page_token,
-        },
-        |response| (response.domains, response.next_page_token),
-    );
+    let domains = async {
+        if !can_read_domains {
+            return Ok(Vec::new());
+        }
+        client
+            .collect_pages::<_, aos_hub_api::ListDomainsResponse, _, _, _>(
+                aos_hub_api::DOMAIN_SERVICE_LIST_DOMAINS_PATH,
+                move |page_token| aos_hub_api::ListDomainsRequest {
+                    owner_scope_key: domain_scope.clone(),
+                    page_size: 100,
+                    page_token,
+                },
+                |response| (response.domains, response.next_page_token),
+            )
+            .await
+    };
     let endpoint_scope = owner_scope_key.clone();
-    let endpoints = client.collect_pages::<_, aos_hub_api::ListEndpointsResponse, _, _, _>(
-        aos_hub_api::DELIVERY_SERVICE_LIST_ENDPOINTS_PATH,
-        move |page_token| aos_hub_api::ListTopologyResourcesRequest {
-            owner_scope_key: endpoint_scope.clone(),
-            page_size: 100,
-            page_token,
-            include_granted: true,
-        },
-        |response| (response.endpoints, response.next_page_token),
-    );
+    let endpoints = async {
+        if !can_read_endpoints {
+            return Ok(Vec::new());
+        }
+        client
+            .collect_pages::<_, aos_hub_api::ListEndpointsResponse, _, _, _>(
+                aos_hub_api::DELIVERY_SERVICE_LIST_ENDPOINTS_PATH,
+                move |page_token| aos_hub_api::ListTopologyResourcesRequest {
+                    owner_scope_key: endpoint_scope.clone(),
+                    page_size: 100,
+                    page_token,
+                    include_granted: true,
+                },
+                |response| (response.endpoints, response.next_page_token),
+            )
+            .await
+    };
     let gateway_scope = owner_scope_key;
-    let gateways = client.collect_pages::<_, aos_hub_api::ListGatewaysResponse, _, _, _>(
-        aos_hub_api::DELIVERY_SERVICE_LIST_GATEWAYS_PATH,
-        move |page_token| aos_hub_api::ListGatewaysRequest {
-            binding: None,
-            page_size: 100,
-            page_token,
-            owner_scope_key: gateway_scope.clone(),
-            include_granted: true,
-        },
-        |response| (response.gateways, response.next_page_token),
-    );
+    let gateways = async {
+        if !can_read_gateways {
+            return Ok(Vec::new());
+        }
+        client
+            .collect_pages::<_, aos_hub_api::ListGatewaysResponse, _, _, _>(
+                aos_hub_api::DELIVERY_SERVICE_LIST_GATEWAYS_PATH,
+                move |page_token| aos_hub_api::ListGatewaysRequest {
+                    binding: None,
+                    page_size: 100,
+                    page_token,
+                    owner_scope_key: gateway_scope.clone(),
+                    include_granted: true,
+                },
+                |response| (response.gateways, response.next_page_token),
+            )
+            .await
+    };
     let (bindings, domains, endpoints, gateways) =
         futures::join!(bindings, domains, endpoints, gateways);
     let bindings = bindings.map_err(|failure| failure.to_string())?;
@@ -1246,45 +1354,6 @@ fn provider_label(provider: &aos_hub_api::binding_spec::Provider) -> &'static st
         aos_hub_api::binding_spec::Provider::DeploymentR2(_) => "Worker R2 binding",
     }
 }
-fn binding_ref(
-    binding: &aos_hub_api::Binding,
-    organization_slug: Option<&str>,
-) -> Option<aos_hub_api::BindingRef> {
-    let target = if binding.owner_scope_key == "instance" {
-        aos_hub_api::binding_ref::Target::InstanceDefault(true)
-    } else {
-        let org_slug = organization_slug?.to_string();
-        let name = binding.spec.as_ref()?.name.clone();
-        aos_hub_api::binding_ref::Target::Organization(aos_hub_api::OrganizationBindingRef {
-            org_slug,
-            name,
-        })
-    };
-    Some(aos_hub_api::BindingRef {
-        target: Some(target),
-    })
-}
 fn yes_no(value: bool) -> &'static str {
     if value { "Yes" } else { "No" }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deployment_binding_displays_runtime_attachment() {
-        let spec = aos_hub_api::BindingSpec {
-            name: "default".to_string(),
-            provider: Some(aos_hub_api::binding_spec::Provider::DeploymentR2(
-                aos_hub_api::DeploymentR2StorageProvider {
-                    bucket_binding: "REGISTRY_BUCKET".to_string(),
-                },
-            )),
-        };
-        assert_eq!(
-            storage_provider_details(&spec),
-            Some(vec![("Runtime attachment", "REGISTRY_BUCKET".to_string())])
-        );
-    }
 }

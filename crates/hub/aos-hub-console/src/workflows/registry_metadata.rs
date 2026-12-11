@@ -8,9 +8,10 @@ use leptos::prelude::*;
 
 use crate::components::{CopyButton, InlineError, ReviewedPlanCard};
 use crate::mutation::{
-    idempotency_key, spawn_workflow_task as spawn_local, watch_draft, PendingPlan,
+    PendingPlan, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
 };
-use crate::transport::ApiClient;
+use crate::registry_models::is_missing_indexed_publication_error;
+use crate::transport::{ApiClient, TransportError};
 
 /// Loads published metadata or explains the first-publication prerequisite.
 #[component]
@@ -63,10 +64,21 @@ pub(super) fn RegistryMetadata(
                                 }.into_any(),
                                 None => view! { <InlineError detail="The Hub omitted the registry metadata.".to_string()/> }.into_any(),
                             },
-                            Err(failure) => view! {
-                                <InlineError detail=failure.to_string()/>
-                                <p class="field-note">"A registry needs an indexed publication before its committed metadata can be edited."</p>
-                            }.into_any(),
+                            Err(failure) => {
+                                let detail = failure.to_string();
+                                let status = match failure {
+                                    TransportError::Http { status, .. } => Some(*status),
+                                    _ => None,
+                                };
+                                let show_indexed_hint =
+                                    is_missing_indexed_publication_error(status, &detail);
+                                view! {
+                                    <InlineError detail=detail/>
+                                    {show_indexed_hint.then(|| view! {
+                                        <p class="field-note">"A registry needs an indexed publication before its committed metadata can be edited."</p>
+                                    })}
+                                }.into_any()
+                            }
                         }
                     })
                 }}
@@ -222,6 +234,17 @@ fn MetadataEditor(
                     <CopyButton value=response.merge_command label="Copy command" aria_label="Copy merge command"/>
                 </div>
                 <p>"The registry details will update after the merged publication is indexed."</p>
+                <div class="form-actions">
+                    <button
+                        class="secondary-button"
+                        type="button"
+                        on:click=move |_| {
+                            saved.set(None);
+                            pending.set(None);
+                            error.set(None);
+                        }
+                    >"Edit another draft"</button>
+                </div>
             </div>
         })}
     }

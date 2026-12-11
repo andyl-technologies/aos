@@ -42,7 +42,7 @@ pub(crate) use passkeys::{
 };
 pub use session::CLIENT_IP_HEADER;
 pub(crate) use session::{
-    management_app, reauth, reauth_form, resolved_client_ip, session_token, RequestStart,
+    RequestStart, management_app, reauth, reauth_form, resolved_client_ip, session_token,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -50,7 +50,7 @@ use login_password::LoginQuery;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use passkeys::PasskeyBeginForm;
 #[cfg(all(test, not(target_arch = "wasm32")))]
-use session::{require_session, ReauthQuery};
+use session::{ReauthQuery, require_session};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use crate::web::console::ports::ConsoleDeps;
@@ -67,7 +67,7 @@ use aos_hub_model::domain::{Principal, Role};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use axum::extract::{Form, Query};
 #[cfg(all(test, not(target_arch = "wasm32")))]
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod authentication_tests;
@@ -75,18 +75,18 @@ mod authentication_tests;
 #[cfg(test)]
 mod tests {
     use aos_hub_db::db::{EnforcedSsoProvider, SessionAuth as DbSession, SessionAuthentication};
-    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 
     use crate::web::csrf::mint_csrf_token;
 
     use super::invitations::{clear_invitation_handoff_cookie, invitation_handoff_cookie};
     use super::login_password::{
-        safe_return_path, sso_start_path, AuthenticationPolicyDecision, CurrentAuthenticationPolicy,
+        AuthenticationPolicyDecision, CurrentAuthenticationPolicy, safe_return_path, sso_start_path,
     };
     use super::oidc::{allows_oidc_session_transition, oidc_browser_binding_cookie};
     use super::session::{
-        check_csrf, cookie_value, html_attribute, request_has_exact_origin, resolved_client_ip,
-        same_origin_return_to, Session, CLIENT_IP_HEADER,
+        CLIENT_IP_HEADER, Session, check_csrf, cookie_value, html_attribute,
+        request_has_exact_origin, resolved_client_ip, same_origin_return_to,
     };
 
     fn test_session(secret: &str) -> Session {
@@ -146,12 +146,12 @@ mod tests {
             header::REFERER,
             HeaderValue::from_static("https://hub.example.test/-/account/passkeys?ok=1"),
         );
-        assert_eq!(
-            same_origin_return_to(&headers),
-            "/-/account/passkeys?ok=1"
-        );
+        assert_eq!(same_origin_return_to(&headers), "/-/account/passkeys?ok=1");
 
-        headers.insert(header::REFERER, HeaderValue::from_static("//evil.example/x"));
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_static("//evil.example/x"),
+        );
         assert_eq!(same_origin_return_to(&headers), "/");
 
         headers.insert(
@@ -394,5 +394,31 @@ mod tests {
         assert!(allows_oidc_session_transition(None, 7));
         assert!(allows_oidc_session_transition(Some(7), 7));
         assert!(!allows_oidc_session_transition(Some(8), 7));
+    }
+
+    #[test]
+    fn cookie_value_scans_multiple_http2_cookie_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "first=alpha".parse().unwrap());
+        headers.append(header::COOKIE, "second=beta".parse().unwrap());
+        assert_eq!(cookie_value(&headers, "first").as_deref(), Some("alpha"));
+        assert_eq!(cookie_value(&headers, "second").as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn safe_return_path_rejects_backslashes_control_chars_and_overlong_paths() {
+        assert_eq!(safe_return_path(Some("/-/account")), Some("/-/account"));
+        assert_eq!(safe_return_path(Some("/\\evil.example")), None);
+        assert_eq!(safe_return_path(Some("/foo\r\nbar")), None);
+        let overlong = format!("/{}", "a".repeat(2050));
+        assert_eq!(safe_return_path(Some(&overlong)), None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("hub.example"));
+        headers.insert(
+            header::REFERER,
+            HeaderValue::from_static("https://hub.example/\\evil.example"),
+        );
+        assert_eq!(same_origin_return_to(&headers), "/");
     }
 }

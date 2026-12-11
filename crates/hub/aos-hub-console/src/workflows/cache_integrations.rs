@@ -6,7 +6,11 @@
 
 use leptos::prelude::*;
 
-use crate::components::{HelpTooltip, InlineError, StatusBadge};
+use crate::cache_models::{
+    cache_cli_push_command, cache_settings_href, nix_substituter_hint, primary_cache_delivery_url,
+    registry_settings_href, summarize_population_target, summarize_retention_subscription,
+};
+use crate::components::{CopyableCommand, HelpTooltip, InlineError, StatusBadge};
 use crate::transport::ApiClient;
 use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
@@ -174,9 +178,11 @@ pub(super) fn CacheIntegrationWorkflow(route: ConsoleRoute, client: ApiClient) -
 #[component]
 fn CacheIntegrations(client: ApiClient, cache_id: String) -> impl IntoView {
     let task = RwSignal::new("overview".to_string());
+    let reload_tick = RwSignal::new(0_u64);
     let read_client = client.clone();
     let read_cache_id = cache_id.clone();
     let integrations = LocalResource::new(move || {
+        let _ = reload_tick.get();
         let client = read_client.clone();
         let cache_id = read_cache_id.clone();
         async move {
@@ -193,9 +199,34 @@ fn CacheIntegrations(client: ApiClient, cache_id: String) -> impl IntoView {
                 .await
         }
     });
+    let topology_client = client.clone();
+    let topology_cache_id = cache_id.clone();
+    let delivery_url = LocalResource::new(move || {
+        let client = topology_client.clone();
+        let cache_id = topology_cache_id.clone();
+        async move {
+            client
+                .call::<_, aos_hub_api::GetSurfaceTopologyResponse>(
+                    aos_hub_api::TOPOLOGY_SERVICE_GET_SURFACE_TOPOLOGY_PATH,
+                    &aos_hub_api::GetSurfaceTopologyRequest {
+                        surface: Some(aos_hub_api::SurfaceRef {
+                            target: Some(aos_hub_api::surface_ref::Target::CacheSlug(cache_id)),
+                        }),
+                    },
+                )
+                .await
+                .map(|topology| {
+                    primary_cache_delivery_url(&topology.routes, &topology.route_advertisements)
+                })
+        }
+    });
+    let on_applied = Callback::new(move |()| {
+        reload_tick.update(|tick| *tick = tick.wrapping_add(1));
+    });
     let task_client = client.clone();
     let task_cache_id = cache_id.clone();
     let retention_href = cache_settings_href(&cache_id, "retention");
+    let delivery_href = cache_settings_href(&cache_id, "delivery");
 
     view! {
         <div class="workflow-stack">
@@ -215,10 +246,56 @@ fn CacheIntegrations(client: ApiClient, cache_id: String) -> impl IntoView {
             let cache_id = task_cache_id.clone();
             match task.get().as_str() {
                 "populate" => view! { <CachePopulation client=client cache_id=cache_id/> }.into_any(),
-                "preview" => view! { <CacheIntegrationPreview client=client cache_id=cache_id/> }.into_any(),
+                "preview" => view! { <CacheIntegrationPreview client=client cache_id=cache_id on_applied=on_applied/> }.into_any(),
                 _ => ().into_any(),
             }
         }}
+        <section class="panel resource-panel">
+            <div class="section-heading">
+                <div>
+                    <p class="section-kicker">"CLI and Nix clients"</p>
+                    <h2>"Use this cache directly"</h2>
+                </div>
+            </div>
+            <Suspense fallback=move || view! { <p class="loading-row">"Loading delivery URL…"</p> }>
+                {move || {
+                    let delivery_href = delivery_href.clone();
+                    Suspend::new(async move {
+                        match delivery_url.await.as_ref() {
+                            Ok(Some(url)) => view! {
+                                <div class="compact-list">
+                                    <CopyableCommand
+                                        client="aos CLI"
+                                        command=cache_cli_push_command(url)
+                                        action="cache push command"
+                                    />
+                                    <CopyableCommand
+                                        client="nix.conf"
+                                        command=nix_substituter_hint(url)
+                                        action="Nix substituter setting"
+                                    />
+                                </div>
+                            }
+                            .into_any(),
+                            Ok(None) => view! {
+                                <p class="muted">
+                                    "Enable a canonical delivery route on "
+                                    <a href=delivery_href>"Delivery"</a>
+                                    " to obtain a URL for "<code>"aos cache push --to <url>"</code>" and "<code>"nix.conf"</code>" "<code>"extra-substituters"</code>"."
+                                </p>
+                            }
+                            .into_any(),
+                            Err(_) => view! {
+                                <p class="muted">
+                                    "Configure a delivery route to push with "<code>"aos cache push --to <url>"</code>" or read via "<code>"extra-substituters"</code>"."
+                                </p>
+                            }
+                            .into_any(),
+                        }
+                    })
+                }}
+            </Suspense>
+        </section>
         <section class="panel resource-panel">
             <div class="section-heading">
                 <div>
@@ -260,16 +337,19 @@ fn CacheIntegrations(client: ApiClient, cache_id: String) -> impl IntoView {
 #[component]
 fn IntegrationCard(integration: aos_hub_api::CacheIntegration) -> impl IntoView {
     let published = !integration.publications.is_empty();
-    let retained = integration.retention.is_some();
-    let populated = integration.population.is_some();
-    let registry_href = format!("/{}/-/settings/caches", integration.registry_id);
+    let retention_summary = summarize_retention_subscription(integration.retention.as_ref());
+    let population_summary = summarize_population_target(integration.population.as_ref());
+    let registry_href = registry_settings_href(&integration.registry_id, "caches");
+    let registry_label = integration.registry_id;
 
     view! {
         <article class="revision-card">
             <div class="compact-list-row">
                 <div>
-                    <a href=registry_href><strong>{integration.registry_id}</strong></a>
-                    <span>{integration.cache_id}</span>
+                    {match registry_href {
+                        Some(href) => view! { <a href=href><strong>{registry_label}</strong></a> }.into_any(),
+                        None => view! { <strong>{registry_label}</strong> }.into_any(),
+                    }}
                 </div>
                 <StatusBadge
                     state=if published { "published" } else { "not published" }.to_string()
@@ -283,20 +363,13 @@ fn IntegrationCard(integration: aos_hub_api::CacheIntegration) -> impl IntoView 
                 </div>
                 <div>
                     <span>"Retention roots"</span>
-                    <strong>{if retained { "configured" } else { "none" }}</strong>
+                    <strong>{retention_summary}</strong>
                 </div>
                 <div>
                     <span>"Population"</span>
-                    <strong>{if populated { "configured" } else { "none" }}</strong>
+                    <strong>{population_summary}</strong>
                 </div>
             </div>
         </article>
-    }
-}
-
-fn cache_settings_href(cache_id: &str, page: &str) -> String {
-    match cache_id.split_once('/') {
-        Some((organization, cache)) => format!("/-/org/{organization}/caches/{cache}/{page}"),
-        None => format!("/-/caches/{cache_id}/{page}"),
     }
 }

@@ -4,20 +4,24 @@
 //! They record and validate availability intent; publication does not currently
 //! consume the required bit as a release-visibility gate.
 
-use crate::formatting::display_or;
-use crate::formatting::nonempty;
-use crate::mutation::spawn_workflow_task as spawn_local;
+use crate::cache_models::{
+    POPULATION_VALIDATION_GATES, describe_coverage, population_target_is_positive,
+    validate_population_spec,
+};
+use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::formatting::{display_or, nonempty};
+use crate::mutation::{
+    PendingPlan, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
+};
+use crate::transport::ApiClient;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
-
-use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
-use crate::transport::ApiClient;
 
 /// Renders population targets, observed coverage, and the reviewed set editor.
 #[component]
 pub(super) fn CachePopulation(client: ApiClient, cache_id: String) -> impl IntoView {
     let can_manage = client.allows("registry.configure");
+    let can_validate = client.allows("read") || can_manage;
     let read_client = client.clone();
     let read_cache = cache_id.clone();
     let targets = LocalResource::new(move || {
@@ -48,6 +52,9 @@ pub(super) fn CachePopulation(client: ApiClient, cache_id: String) -> impl IntoV
                     <h2>"Population and coverage"<HelpTooltip term="Population and coverage" summary="Required targets record availability policy and expose coverage failures. Publication visibility is not currently gated by this setting."/></h2>
                 </div>
             </div>
+            {(!can_manage).then(|| view! {
+                <p class="muted">"Read only: registry configuration permission (registry.configure) is required to create, edit, run, repair, or delete population targets. Readers can still run coverage validation."</p>
+            })}
             <Suspense fallback=move || view! { <p class="loading-row">"Loading population targets…"</p> }>
                 {move || {
                     let client = view_client.clone();
@@ -61,7 +68,13 @@ pub(super) fn CachePopulation(client: ApiClient, cache_id: String) -> impl IntoV
                             Ok(targets) => view! {
                                 <div class="binding-list">
                                     {targets.iter().cloned().map(|target| view! {
-                                        <PopulationTargetCard client=client.clone() cache_id=cache_id.clone() target=target can_manage=can_manage/>
+                                        <PopulationTargetCard
+                                            client=client.clone()
+                                            cache_id=cache_id.clone()
+                                            target=target
+                                            can_manage=can_manage
+                                            can_validate=can_validate
+                                        />
                                     }).collect_view()}
                                 </div>
                             }
@@ -82,6 +95,7 @@ fn PopulationTargetCard(
     cache_id: String,
     target: aos_hub_api::PopulationTarget,
     can_manage: bool,
+    can_validate: bool,
 ) -> impl IntoView {
     let edit_target = target.clone();
     let registry_id = target.registry_id.clone();
@@ -106,12 +120,13 @@ fn PopulationTargetCard(
     });
     let desired = target.desired.clone().unwrap_or_default();
     let version = target.resource_version.clone();
+    let positive = population_target_is_positive(&target.state);
 
     view! {
         <article class="revision-card">
             <div class="compact-list-row">
                 <div><strong>{target.registry_id}</strong><code>{target.target_id}</code></div>
-                <StatusBadge state=target.state.clone() positive=target.state == "ready"/>
+                <StatusBadge state=target.state positive=positive/>
             </div>
             <div class="resource-identity">
                 <div><span>"Guarantee"</span><strong>{if desired.required { "required" } else { "best effort" }}</strong></div>
@@ -122,32 +137,45 @@ fn PopulationTargetCard(
             <Suspense fallback=move || view! { <p class="loading-row">"Loading coverage…"</p> }>
                 {move || Suspend::new(async move {
                     match coverage.await.as_ref() {
-                        Ok(response) => view! {
-                            <div class="compact-list-row">
-                                <span>{format!("{} / {} required objects present", response.present_objects, response.required_objects)}</span>
-                                <StatusBadge state=response.state.clone() positive=response.missing_store_hashes.is_empty()/>
-                            </div>
-                            {(!response.missing_store_hashes.is_empty()).then(|| view! {
-                                <details><summary>"Missing store hashes"</summary><div class="compact-list">
-                                    {response.missing_store_hashes.iter().map(|hash| view! { <HashValue value=hash.clone()/> }).collect_view()}
-                                </div></details>
-                            })}
+                        Ok(response) => {
+                            let (summary, badge_state, badge_positive) = describe_coverage(response);
+                            view! {
+                                <div class="compact-list-row">
+                                    <span>{summary}</span>
+                                    <StatusBadge state=badge_state positive=badge_positive/>
+                                </div>
+                                {(!response.missing_store_hashes.is_empty()).then(|| view! {
+                                    <details><summary>"Missing store hashes"</summary><div class="compact-list">
+                                        {response.missing_store_hashes.iter().map(|hash| view! { <HashValue value=hash.clone()/> }).collect_view()}
+                                    </div></details>
+                                })}
+                            }
+                            .into_any()
                         }
-                        .into_any(),
                         Err(failure) => view! { <InlineError detail=failure.to_string()/> }.into_any(),
                     }
                 })}
             </Suspense>
-            {can_manage.then(|| view! { <div class="form-actions">
-                <PopulationAction client=client.clone() cache_id=cache_id.clone() registry_id=registry_id.clone() version=version.clone() action=PopulationActionKind::Run/>
-                <PopulationAction client=client.clone() cache_id=cache_id.clone() registry_id=registry_id.clone() version=version.clone() action=PopulationActionKind::Validate/>
-                <PopulationAction client=client.clone() cache_id=cache_id.clone() registry_id=registry_id.clone() version=version.clone() action=PopulationActionKind::Repair/>
-                <PopulationAction client=client.clone() cache_id=cache_id.clone() registry_id=registry_id.clone() version=version.clone() action=PopulationActionKind::Delete/>
-            </div>
-            <details>
-                <summary>"Edit this population target"</summary>
-                <PopulationEditor client=client cache_id=cache_id initial=edit_target/>
-            </details> })}
+            {(can_manage || can_validate).then(|| view! {
+                <div class="form-actions">
+                    {can_manage.then(|| view! {
+                        <PopulationAction client=client.clone() cache_id=cache_id.clone() registry_id=registry_id.clone() version=version.clone() action=PopulationActionKind::Run/>
+                    })}
+                    {can_validate.then(|| view! {
+                        <PopulationAction client=client.clone() cache_id=cache_id.clone() registry_id=registry_id.clone() version=version.clone() action=PopulationActionKind::Validate/>
+                    })}
+                    {can_manage.then(|| view! {
+                        <PopulationAction client=client.clone() cache_id=cache_id.clone() registry_id=registry_id.clone() version=version.clone() action=PopulationActionKind::Repair/>
+                        <PopulationAction client=client.clone() cache_id=cache_id.clone() registry_id=registry_id.clone() version=version.clone() action=PopulationActionKind::Delete/>
+                    })}
+                </div>
+            })}
+            {can_manage.then(|| view! {
+                <details>
+                    <summary>"Edit this population target"</summary>
+                    <PopulationEditor client=client cache_id=cache_id initial=edit_target/>
+                </details>
+            })}
         </article>
     }
 }
@@ -341,22 +369,24 @@ fn PopulationEditor(
             placement_policy_revision_id: String::new(),
             validation_gate: "integrity".to_string(),
         });
-    let registry_id = RwSignal::new(
-        initial
-            .as_ref()
-            .map(|target| target.registry_id.clone())
-            .unwrap_or_default(),
-    );
+    let initial_registry = initial
+        .as_ref()
+        .map(|target| target.registry_id.clone())
+        .unwrap_or_default();
+    let initial_version = initial
+        .as_ref()
+        .map(|target| target.resource_version.clone())
+        .unwrap_or_default();
+    let registry_id = RwSignal::new(initial_registry.clone());
     let trigger = RwSignal::new(desired.trigger);
     let required = RwSignal::new(desired.required);
     let placement_policy = RwSignal::new(desired.placement_policy_revision_id);
-    let validation_gate = RwSignal::new(desired.validation_gate);
-    let expected_version = RwSignal::new(
-        initial
-            .as_ref()
-            .map(|target| target.resource_version.clone())
-            .unwrap_or_default(),
-    );
+    let validation_gate = RwSignal::new(if desired.validation_gate.is_empty() {
+        "integrity".to_string()
+    } else {
+        desired.validation_gate
+    });
+    let expected_version = RwSignal::new(initial_version.clone());
     let pending = RwSignal::new(None::<PendingPlan>);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
@@ -380,7 +410,13 @@ fn PopulationEditor(
         pending.set(None);
         let registry = registry_id.get_untracked().trim().to_string();
         if registry.is_empty() {
-            error.set(Some("Registry stable ID is required".to_string()));
+            error.set(Some("Registry slug or stable ID is required".to_string()));
+            return;
+        }
+        let trigger_val = trigger.get_untracked();
+        let gate_val = validation_gate.get_untracked();
+        if let Err(detail) = validate_population_spec(&trigger_val, &gate_val) {
+            error.set(Some(detail));
             return;
         }
         let key = idempotency_key("population-set");
@@ -388,10 +424,10 @@ fn PopulationEditor(
             cache_id: cache_id.clone(),
             registry_id: registry,
             desired: Some(aos_hub_api::PopulationTargetSpec {
-                trigger: trigger.get_untracked(),
+                trigger: trigger_val,
                 required: required.get_untracked(),
                 placement_policy_revision_id: placement_policy.get_untracked().trim().to_string(),
-                validation_gate: validation_gate.get_untracked().trim().to_string(),
+                validation_gate: gate_val,
             }),
             expected_resource_version: expected_version.get_untracked().trim().to_string(),
             idempotency_key: key.clone(),
@@ -444,8 +480,24 @@ fn PopulationEditor(
         <section class="subworkflow">
             <h4>{if editing { "Edit population target" } else { "Create population target" }}</h4>
             <form class="editor-form" on:submit=on_plan>
-                <label><span>"Registry stable ID"</span><input required prop:value=move || registry_id.get() on:input=move |event| registry_id.set(event_target_value(&event))/></label>
-                <label><span>"Expected version (empty when creating)"</span><input prop:value=move || expected_version.get() on:input=move |event| expected_version.set(event_target_value(&event))/></label>
+                {if editing {
+                    view! {
+                        <div class="compact-list-row"><span>"Registry"</span><code>{initial_registry}</code></div>
+                        <div class="compact-list-row"><span>"Target version"</span><code>{initial_version}</code></div>
+                    }.into_any()
+                } else {
+                    view! {
+                        <label>
+                            <span>"Registry slug or stable ID"</span>
+                            <input
+                                required
+                                placeholder="org/registry"
+                                prop:value=move || registry_id.get()
+                                on:input=move |event| registry_id.set(event_target_value(&event))
+                            />
+                        </label>
+                    }.into_any()
+                }}
                 <label>
                     <span>"Trigger"</span>
                     <select
@@ -466,7 +518,17 @@ fn PopulationEditor(
                     <span>"Required coverage target"</span>
                 </label>
                 <label><span>"Placement policy revision (optional)"</span><input prop:value=move || placement_policy.get() on:input=move |event| placement_policy.set(event_target_value(&event))/></label>
-                <label><span>"Validation gate"</span><input required prop:value=move || validation_gate.get() on:input=move |event| validation_gate.set(event_target_value(&event))/></label>
+                <label>
+                    <span>"Validation gate"</span>
+                    <select
+                        prop:value=move || validation_gate.get()
+                        on:change=move |event| validation_gate.set(event_target_value(&event))
+                    >
+                        {POPULATION_VALIDATION_GATES.iter().map(|(value, label)| view! {
+                            <option value=*value>{*label}</option>
+                        }).collect_view()}
+                    </select>
+                </label>
                 <div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review population target"</button></div>
             </form>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}

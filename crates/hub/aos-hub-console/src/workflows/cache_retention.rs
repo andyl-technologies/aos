@@ -4,11 +4,14 @@
 //! remain independent from consumer publication and proactive population.
 
 use crate::formatting::display_or;
-use crate::formatting::nonempty;
 use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
+use crate::cache_models::{
+    RetentionDraft, format_removal_grace, operation_failure_message, parse_retention_spec,
+    retention_refresh_is_positive, summarize_retention_spec,
+};
 use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
 use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
@@ -61,7 +64,11 @@ impl RetentionFields {
             registry_id: RwSignal::new(subscription.registry_id.clone()),
             current_catalog: RwSignal::new(selector.current_catalog),
             all_channels: RwSignal::new(channels.all),
-            channels: RwSignal::new(channels.names.join(", ")),
+            channels: RwSignal::new(if channels.all {
+                String::new()
+            } else {
+                channels.names.join(", ")
+            }),
             recent_count: RwSignal::new(
                 (recent.count > 0)
                     .then(|| recent.count.to_string())
@@ -78,38 +85,22 @@ impl RetentionFields {
     }
 
     fn desired(self) -> Result<aos_hub_api::RetentionSubscriptionSpec, String> {
-        let channel_names = comma_values(&self.channels.get_untracked());
-        let release_tags = comma_values(&self.release_tags.get_untracked());
-        let recent = optional_positive_u32(&self.recent_count.get_untracked(), "Recent count")?;
-        let semver = nonempty(&self.semver.get_untracked());
-        let selector = aos_hub_api::RetentionSelector {
+        let channels_val = self.channels.get_untracked();
+        let recent_val = self.recent_count.get_untracked();
+        let tags_val = self.release_tags.get_untracked();
+        let semver_val = self.semver.get_untracked();
+        let grace_val = self.removal_grace.get_untracked();
+        parse_retention_spec(&RetentionDraft {
             current_catalog: self.current_catalog.get_untracked(),
-            channel_targets: (self.all_channels.get_untracked() || !channel_names.is_empty()).then(
-                || aos_hub_api::ChannelTargetSelector {
-                    all: self.all_channels.get_untracked(),
-                    names: channel_names,
-                },
-            ),
-            recent_releases: recent.map(|count| aos_hub_api::RecentReleaseSelector {
-                count,
-                include_prereleases: self.recent_prereleases.get_untracked(),
-            }),
-            release_tags,
-            semver: semver.map(|requirement| aos_hub_api::SemverRetentionSelector {
-                requirement,
-                include_prereleases: self.semver_prereleases.get_untracked(),
-            }),
+            all_channels: self.all_channels.get_untracked(),
+            channels: &channels_val,
+            recent_count: &recent_val,
+            recent_prereleases: self.recent_prereleases.get_untracked(),
+            release_tags: &tags_val,
+            semver: &semver_val,
+            semver_prereleases: self.semver_prereleases.get_untracked(),
             all_releases: self.all_releases.get_untracked(),
-        };
-        if selector_is_empty(&selector) {
-            return Err("Select at least one signed release source".to_string());
-        }
-        Ok(aos_hub_api::RetentionSubscriptionSpec {
-            selector: Some(selector),
-            removal_grace_seconds: positive_i64(
-                &self.removal_grace.get_untracked(),
-                "Removal grace",
-            )?,
+            removal_grace: &grace_val,
         })
     }
 }
@@ -141,6 +132,8 @@ pub(super) fn CacheRetentionWorkflow(client: ApiClient, cache_id: String) -> imp
     let view_cache = cache_id.clone();
     let manage_client = client.clone();
     let manage_cache = cache_id.clone();
+    let manual_client = client.clone();
+    let manual_cache = cache_id.clone();
 
     view! {
         <div class="workflow-stack">
@@ -151,34 +144,37 @@ pub(super) fn CacheRetentionWorkflow(client: ApiClient, cache_id: String) -> imp
                         <h2>"Retention subscriptions"<HelpTooltip term="Retention subscriptions" summary="Retain signed catalogs, channels, releases, tags, or semantic-version ranges without changing client cache publication. Subscription roots are inherited from registry metadata; manual roots below supplement them for local recovery or incident control."/></h2>
                     </div>
                 </div>
+                {(!can_manage).then(|| view! {
+                    <p class="muted">"Read only: cache retention management permission (cache.retention.manage) is required to edit or refresh subscriptions."</p>
+                })}
                 <Suspense fallback=move || view! { <p class="loading-row">"Loading subscriptions…"</p> }>
                     {move || {
                         let client = view_client.clone();
                         let cache_id = view_cache.clone();
                         Suspend::new(async move {
-                        match subscriptions.await.as_ref() {
-                            Ok(subscriptions) if subscriptions.is_empty() => view! {
-                                <div class="empty-state"><h3>"No registry retention subscriptions"</h3><p>"Create a subscription to inherit roots from a registry's signed catalogs, channels, or releases."</p></div>
+                            match subscriptions.await.as_ref() {
+                                Ok(subscriptions) if subscriptions.is_empty() => view! {
+                                    <div class="empty-state"><h3>"No registry retention subscriptions"</h3><p>"Create a subscription to inherit roots from a registry's signed catalogs, channels, or releases."</p></div>
+                                }
+                                .into_any(),
+                                Ok(subscriptions) => view! {
+                                    <div class="binding-list">
+                                        {subscriptions.iter().cloned().map(|subscription| view! {
+                                            <SubscriptionSummary
+                                                client=client.clone()
+                                                cache_id=cache_id.clone()
+                                                subscription=subscription
+                                                can_manage=can_manage
+                                            />
+                                        }).collect_view()}
+                                    </div>
+                                }
+                                .into_any(),
+                                Err(failure) => view! {
+                                    <InlineError detail=failure.to_string()/>
+                                }
+                                .into_any(),
                             }
-                            .into_any(),
-                            Ok(subscriptions) => view! {
-                                <div class="binding-list">
-                                    {subscriptions.iter().cloned().map(|subscription| view! {
-                                        <SubscriptionSummary
-                                            client=client.clone()
-                                            cache_id=cache_id.clone()
-                                            subscription=subscription
-                                            can_manage=can_manage
-                                        />
-                                    }).collect_view()}
-                                </div>
-                            }
-                            .into_any(),
-                            Err(failure) => view! {
-                                <InlineError detail=failure.to_string()/>
-                            }
-                            .into_any(),
-                        }
                         })
                     }}
                 </Suspense>
@@ -188,12 +184,12 @@ pub(super) fn CacheRetentionWorkflow(client: ApiClient, cache_id: String) -> imp
                     <RetentionEditor client=manage_client.clone() cache_id=manage_cache.clone()/>
                 </details>
                 <details class="panel advanced-controls"><summary>"Refresh all subscriptions"</summary>
-                    <RefreshAllRetention client=manage_client.clone() cache_id=manage_cache.clone()/>
-                </details>
-                <details class="panel advanced-controls"><summary>"Manual roots and leases"</summary>
-                    <ManualRetentionRoots client=manage_client cache_id=manage_cache/>
+                    <RefreshAllRetention client=manage_client cache_id=manage_cache/>
                 </details>
             })}
+            <details class="panel advanced-controls"><summary>"Manual roots and leases"</summary>
+                <ManualRetentionRoots client=manual_client cache_id=manual_cache/>
+            </details>
             <details class="panel advanced-controls"><summary>"Inspect why an object is retained"</summary>
                 <RetentionReasons client=client cache_id=cache_id/>
             </details>
@@ -211,6 +207,14 @@ fn SubscriptionSummary(
     let edit_subscription = subscription.clone();
     let registry_id = subscription.registry_id.clone();
     let version = subscription.resource_version.clone();
+    let positive = retention_refresh_is_positive(&subscription.refresh_state);
+    let selector_rules = summarize_retention_spec(subscription.desired.as_ref());
+    let removal_grace = subscription
+        .desired
+        .as_ref()
+        .map(|spec| format_removal_grace(spec.removal_grace_seconds))
+        .unwrap_or_else(|| "not configured".to_string());
+
     view! {
         <article class="revision-card">
             <div class="compact-list-row">
@@ -220,10 +224,15 @@ fn SubscriptionSummary(
                 </div>
                 <StatusBadge
                     state=display_or(&subscription.refresh_state, "not refreshed")
-                    positive=subscription.refresh_state == "ready"
+                    positive=positive
                 />
             </div>
             <div class="resource-identity">
+                <div>
+                    <span>"Retention rules"</span>
+                    <strong>{if selector_rules.is_empty() { "None".to_string() } else { selector_rules.join(" · ") }}</strong>
+                </div>
+                <div><span>"Removal grace"</span><strong>{removal_grace}</strong></div>
                 <div><span>"Policy version"</span><strong>{subscription.policy_version}</strong></div>
                 <div><span>"Resource version"</span><code>{subscription.resource_version}</code></div>
                 <div><span>"Refresh operation"</span><code>{display_or(&subscription.current_refresh_id, "none")}</code></div>
@@ -346,27 +355,43 @@ fn SubscriptionAction(
             return;
         };
         let client = client.clone();
+        error.set(None);
         busy.set(true);
         spawn_local(async move {
-            let result = match action {
-                SubscriptionActionKind::Refresh => client
-                    .call::<_, aos_hub_api::OperationResponse>(
-                        aos_hub_api::CACHE_INTEGRATION_SERVICE_REFRESH_RETENTION_SUBSCRIPTION_PATH,
-                        &reviewed.topology_apply(),
-                    )
-                    .await
-                    .map(|_| ()),
-                SubscriptionActionKind::Delete => client
-                    .call::<_, aos_hub_api::DeleteTopologyResourceResponse>(
-                        aos_hub_api::CACHE_INTEGRATION_SERVICE_DELETE_RETENTION_SUBSCRIPTION_PATH,
-                        &reviewed.cache_plan_apply(),
-                    )
-                    .await
-                    .map(|_| ()),
-            };
-            match result {
-                Ok(()) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
+            match action {
+                SubscriptionActionKind::Refresh => {
+                    match client
+                        .call::<_, aos_hub_api::OperationResponse>(
+                            aos_hub_api::CACHE_INTEGRATION_SERVICE_REFRESH_RETENTION_SUBSCRIPTION_PATH,
+                            &reviewed.topology_apply(),
+                        )
+                        .await
+                    {
+                        Ok(response) => {
+                            if let Some(detail) =
+                                operation_failure_message(&response, "Retention refresh")
+                            {
+                                pending.set(None);
+                                error.set(Some(detail));
+                            } else {
+                                crate::app::refresh();
+                            }
+                        }
+                        Err(failure) => error.set(Some(failure.to_string())),
+                    }
+                }
+                SubscriptionActionKind::Delete => {
+                    match client
+                        .call::<_, aos_hub_api::DeleteTopologyResourceResponse>(
+                            aos_hub_api::CACHE_INTEGRATION_SERVICE_DELETE_RETENTION_SUBSCRIPTION_PATH,
+                            &reviewed.cache_plan_apply(),
+                        )
+                        .await
+                    {
+                        Ok(_) => crate::app::refresh(),
+                        Err(failure) => error.set(Some(failure.to_string())),
+                    }
+                }
             }
             busy.set(false);
         });
@@ -557,15 +582,39 @@ fn RetentionEditor(
                     <input
                         type="checkbox"
                         prop:checked=move || fields.all_channels.get()
-                        on:change=move |event| fields.all_channels.set(event_target_checked(&event))
+                        on:change=move |event| {
+                            let checked = event_target_checked(&event);
+                            fields.all_channels.set(checked);
+                            if checked {
+                                fields.channels.set(String::new());
+                            }
+                        }
                     />
                     <span>"All channels"</span>
                 </label>
-                <label><span>"Channel names (comma-separated)"</span><input prop:value=move || fields.channels.get() on:input=move |event| fields.channels.set(event_target_value(&event))/></label>
-                <label><span>"Recent releases"</span><input type="number" min="1" prop:value=move || fields.recent_count.get() on:input=move |event| fields.recent_count.set(event_target_value(&event))/></label>
+                <label>
+                    <span>"Channel names (comma-separated)"</span>
+                    <input
+                        disabled=move || fields.all_channels.get()
+                        prop:value=move || fields.channels.get()
+                        on:input=move |event| fields.channels.set(event_target_value(&event))
+                    />
+                    <small>"Mutually exclusive with All channels."</small>
+                </label>
+                <label>
+                    <span>"Recent releases (1–100)"</span>
+                    <input
+                        type="number"
+                        min="1"
+                        max="100"
+                        prop:value=move || fields.recent_count.get()
+                        on:input=move |event| fields.recent_count.set(event_target_value(&event))
+                    />
+                </label>
                 <label class="checkbox-row">
                     <input
                         type="checkbox"
+                        disabled=move || fields.recent_count.get().trim().is_empty()
                         prop:checked=move || fields.recent_prereleases.get()
                         on:change=move |event| fields.recent_prereleases.set(event_target_checked(&event))
                     />
@@ -576,6 +625,7 @@ fn RetentionEditor(
                 <label class="checkbox-row">
                     <input
                         type="checkbox"
+                        disabled=move || fields.semver.get().trim().is_empty()
                         prop:checked=move || fields.semver_prereleases.get()
                         on:change=move |event| fields.semver_prereleases.set(event_target_checked(&event))
                     />
@@ -589,7 +639,16 @@ fn RetentionEditor(
                     />
                     <span>"Retain all releases"</span>
                 </label>
-                <label><span>"Removal grace (seconds)"</span><input type="number" min="1" required prop:value=move || fields.removal_grace.get() on:input=move |event| fields.removal_grace.set(event_target_value(&event))/></label>
+                <label>
+                    <span>"Removal grace (seconds)"</span>
+                    <input
+                        type="number"
+                        min="0"
+                        required
+                        prop:value=move || fields.removal_grace.get()
+                        on:input=move |event| fields.removal_grace.set(event_target_value(&event))
+                    />
+                </label>
                 <div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review subscription"</button></div>
             </form>
             {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
@@ -597,60 +656,5 @@ fn RetentionEditor(
                 <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
             })}
         </section>
-    }
-}
-
-fn selector_is_empty(selector: &aos_hub_api::RetentionSelector) -> bool {
-    !selector.current_catalog
-        && selector.channel_targets.is_none()
-        && selector.recent_releases.is_none()
-        && selector.release_tags.is_empty()
-        && selector.semver.is_none()
-        && !selector.all_releases
-}
-
-fn comma_values(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-fn optional_positive_u32(value: &str, label: &str) -> Result<Option<u32>, String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(None);
-    }
-    value
-        .parse::<u32>()
-        .ok()
-        .filter(|value| *value > 0)
-        .map(Some)
-        .ok_or_else(|| format!("{label} must be a positive integer"))
-}
-
-fn positive_i64(value: &str, label: &str) -> Result<i64, String> {
-    value
-        .trim()
-        .parse::<i64>()
-        .ok()
-        .filter(|value| *value > 0)
-        .ok_or_else(|| format!("{label} must be a positive integer"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selectors_trim_lists_and_require_positive_numbers() {
-        assert_eq!(
-            comma_values("stable, beta, ,nightly"),
-            ["stable", "beta", "nightly"]
-        );
-        assert_eq!(optional_positive_u32("5", "Count"), Ok(Some(5)));
-        assert!(optional_positive_u32("0", "Count").is_err());
     }
 }

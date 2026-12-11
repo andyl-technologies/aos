@@ -4,6 +4,7 @@ use leptos::prelude::*;
 
 use crate::components::{HashValue, InlineError, StatusBadge};
 use crate::formatting::format_utc_timestamp;
+use crate::registry_models::container_publication_is_positive;
 use crate::transport::ApiClient;
 
 use super::display_or;
@@ -43,7 +44,7 @@ pub(super) fn ContainerPublications(
 
 #[component]
 fn PublicationCard(publication: aos_hub_api::ContainerPublication) -> impl IntoView {
-    let positive = publication.state == "committed";
+    let positive = container_publication_is_positive(&publication.state);
     view! {
         <details class="binding-card"><summary><div><span class="resource-kind">{display_or(&publication.source_kind, "container")}</span><h3>{display_or(&publication.target_tag, "digest publication")}</h3><code>{publication.publication_id.clone()}</code></div><StatusBadge state=publication.state.clone() positive=positive/></summary><div class="binding-details"><div class="resource-identity"><div><span>"Root digest"</span><HashValue value=publication.root_digest/></div><div><span>"Catalog"</span><HashValue value=publication.catalog_digest/></div><div><span>"Verified release root"</span><HashValue value=publication.verified_release_root/></div><div><span>"Topology"</span><HashValue value=publication.topology_digest/></div><div><span>"Placements"</span><strong>{publication.required_placement_count}</strong></div><div><span>"Version"</span><code>{publication.resource_version}</code></div><div><span>"Created"</span><strong>{format_utc_timestamp(publication.created_at, "unknown")}</strong></div><div><span>"Committed"</span><strong>{format_utc_timestamp(publication.committed_at, "not committed")}</strong></div></div></div></details>
     }

@@ -12,9 +12,12 @@ use wasm_bindgen::{JsCast, JsValue};
 
 use aos_hub_ui::settings_navigation_starts_open;
 
+use crate::console_models::{
+    navigation_groups, related_settings, scope_identity, scope_kind, scope_title,
+};
 use crate::transport::ApiClient;
 use crate::workflows::ResourceWorkflow;
-use aos_hub_ui::{AUTHENTICATED_PRIMARY_NAVIGATION, ConsoleRoute, ConsoleScope, PageSpec};
+use aos_hub_ui::{AUTHENTICATED_PRIMARY_NAVIGATION, ConsoleRoute};
 
 /// Mounts the closed management application for the current canonical path.
 #[component]
@@ -58,9 +61,15 @@ pub fn App() -> impl IntoView {
         }
     });
     on_cleanup(move || popstate.remove());
-    let navigation_open = RwSignal::new(settings_navigation_starts_open(viewport_width()));
+    let initial_is_desktop = settings_navigation_starts_open(viewport_width());
+    let navigation_open = RwSignal::new(initial_is_desktop);
+    let last_is_desktop = RwSignal::new(initial_is_desktop);
     let navigation_resize = window_event_listener(ev::resize, move |_| {
-        navigation_open.set(settings_navigation_starts_open(viewport_width()));
+        let is_desktop = settings_navigation_starts_open(viewport_width());
+        if is_desktop != last_is_desktop.get_untracked() {
+            last_is_desktop.set(is_desktop);
+            navigation_open.set(is_desktop);
+        }
     });
     on_cleanup(move || navigation_resize.remove());
     let csrf = shell_meta("aos-session-csrf").unwrap_or_default();
@@ -72,10 +81,11 @@ pub fn App() -> impl IntoView {
     let session = LocalResource::new(move || {
         // Browser-session tokens carry permissions for one exact management
         // scope. Sibling settings pages share one permission set, so changing
-        // only the page must not invalidate the session and replace the shell
-        // with its loading fallback. Crossing a resource root still exchanges
-        // a token for the new authorization scope.
+        // only the page does not invalidate the session. Crossing a resource
+        // root or explicitly refreshing the workflow re-exchanges a token so
+        // updated grants take effect immediately.
         let _ = session_scope.get();
+        let _ = workflow_revision.get();
         let route = route
             .get_untracked()
             .map(|route| route.href(route.page))
@@ -105,6 +115,10 @@ pub fn App() -> impl IntoView {
                     <p class="eyebrow">"AOS Hub"</p>
                     <h1>"Unknown management route"</h1>
                     <p>"This path is not part of the closed control-plane route registry."</p>
+                    <div class="form-actions">
+                        <a class="button" href="/">"Return to registries"</a>
+                        <a class="secondary-button" href="/-/orgs">"Organizations"</a>
+                    </div>
                 </main>
         })}
     }
@@ -250,7 +264,7 @@ fn ManagementShell(
                 </details>
                 <main id="main-content" class="settings-body">
                     <ScopeHeader route=route.clone()/>
-                    <ContextRail route=context_route.clone()/>
+                    <ContextRail route=context_route.clone() session=session/>
                     <For
                         each=move || vec![workflow_revision.get()]
                         key=|revision| *revision
@@ -310,16 +324,37 @@ fn ScopeHeader(route: ConsoleRoute) -> impl IntoView {
 }
 
 #[component]
-fn ContextRail(route: ConsoleRoute) -> impl IntoView {
+fn ContextRail(
+    route: ConsoleRoute,
+    session: LocalResource<Result<ApiClient, crate::transport::TransportError>>,
+) -> impl IntoView {
     let visible = matches!(route.page.group, "Infrastructure" | "Topology")
         || matches!(route.page.key, "integrations" | "retention" | "gc");
-    visible.then(|| {
-        let edges = related_settings(&route);
+    visible.then(move || {
         view! {
-            <details class="topology-context">
-                <summary>"Related settings"</summary>
-                <ContextEdges label="Configuration areas" edges=edges/>
-            </details>
+            <Transition fallback=|| ()>
+                {move || {
+                    let route = route.clone();
+                    Suspend::new(async move {
+                        let resolved = session.await;
+                        let Ok(client) = resolved.as_ref() else {
+                            return ().into_any();
+                        };
+                        let permissions = client.session().route_permissions;
+                        let edges = related_settings(&route, &permissions);
+                        if edges.is_empty() {
+                            return ().into_any();
+                        }
+                        view! {
+                            <details class="topology-context">
+                                <summary>"Related settings"</summary>
+                                <ContextEdges label="Configuration areas" edges=edges/>
+                            </details>
+                        }
+                        .into_any()
+                    })
+                }}
+            </Transition>
         }
     })
 }
@@ -340,39 +375,9 @@ fn ContextEdges(label: &'static str, edges: Vec<(&'static str, String)>) -> impl
     }
 }
 
-fn related_settings(route: &ConsoleRoute) -> Vec<(&'static str, String)> {
-    let sibling = |suffix: &str| format!("{}/{suffix}", route.base_path);
-    match &route.scope {
-        ConsoleScope::Registry { .. } => vec![
-            ("Placements", sibling("placements")),
-            ("Delivery", sibling("delivery")),
-            ("Binary caches", sibling("caches")),
-        ],
-        ConsoleScope::Cache { .. } => vec![
-            ("Placements", sibling("placements")),
-            ("Delivery", sibling("delivery")),
-            ("Registry integrations", sibling("integrations")),
-        ],
-        ConsoleScope::Organization { .. } => vec![
-            ("Bindings", sibling("bindings")),
-            ("Endpoints", sibling("endpoints")),
-            ("Gateways", sibling("gateways")),
-            ("Registries", sibling("registries")),
-            ("Binary caches", sibling("caches")),
-        ],
-        ConsoleScope::Instance => vec![
-            ("Bindings", sibling("bindings")),
-            ("Endpoints", sibling("endpoints")),
-            ("Gateways", sibling("gateways")),
-            ("Organizations", "/-/orgs".to_string()),
-        ],
-        ConsoleScope::Caches | ConsoleScope::Organizations => Vec::new(),
-    }
-}
-
 #[component]
 fn Navigation(route: ConsoleRoute, client: ApiClient) -> impl IntoView {
-    let groups = navigation_groups(&route, &client);
+    let groups = navigation_groups(&route, &client.session().route_permissions);
     view! {
         <nav class="settings-nav" aria-label="Settings navigation">
             {groups.into_iter().map(|group| {
@@ -397,47 +402,42 @@ fn Navigation(route: ConsoleRoute, client: ApiClient) -> impl IntoView {
 
 #[component]
 fn FailureShell(route: ConsoleRoute, detail: String) -> impl IntoView {
+    let login_href = crate::transport::login_redirect_href();
     view! {
         <section class="workflow-message">
             <p class="eyebrow">{scope_title(&route.scope)}</p>
             <h1>"Management session unavailable"</h1>
             <p>{detail}</p>
-            <a class="button" href="/login">"Sign in again"</a>
+            <a class="button" href=login_href>"Sign in again"</a>
         </section>
     }
 }
 
 #[component]
 fn PermissionDenied(route: ConsoleRoute) -> impl IntoView {
+    let on_overview = route.href(route.page) == route.base_path;
     view! {
         <section class="workflow-message">
             <p class="eyebrow">{scope_title(&route.scope)}</p>
             <h1>"Permission required"</h1>
             <p>"Your current live grants do not permit this management page."</p>
-            <a class="button" href=route.base_path>"Return to overview"</a>
+            <div class="form-actions">
+                {if on_overview {
+                    view! {
+                        <a class="button" href="/">"Return to registries"</a>
+                        <a class="secondary-button" href="/-/orgs">"Organizations"</a>
+                    }
+                    .into_any()
+                } else {
+                    view! {
+                        <a class="button" href=route.base_path>"Return to overview"</a>
+                        <a class="secondary-button" href="/">"Return to registries"</a>
+                    }
+                    .into_any()
+                }}
+            </div>
         </section>
     }
-}
-
-#[derive(Debug)]
-struct NavigationGroup {
-    label: &'static str,
-    pages: Vec<&'static PageSpec>,
-}
-
-fn navigation_groups(route: &ConsoleRoute, client: &ApiClient) -> Vec<NavigationGroup> {
-    let mut groups = Vec::<NavigationGroup>::new();
-    let permissions = client.session().route_permissions;
-    for page in route.visible_navigation(&permissions) {
-        match groups.last_mut() {
-            Some(group) if group.label == page.group => group.pages.push(page),
-            _ => groups.push(NavigationGroup {
-                label: page.group,
-                pages: vec![page],
-            }),
-        }
-    }
-    groups
 }
 
 /// Navigates to one canonical management route without replacing the document.
@@ -454,6 +454,10 @@ pub(crate) fn navigate(path: &str) {
     let Some(window) = leptos::web_sys::window() else {
         return;
     };
+    if window.location().pathname().ok().as_deref() == Some(path) {
+        refresh();
+        return;
+    }
     let pushed = window
         .history()
         .and_then(|history| history.push_state_with_url(&JsValue::NULL, "", Some(path)))
@@ -528,120 +532,6 @@ pub(crate) fn shell_feature(name: &str) -> bool {
     shell_meta(name).is_some_and(|value| value == "true")
 }
 
-fn scope_title(scope: &ConsoleScope) -> String {
-    match scope {
-        ConsoleScope::Instance => "Settings".to_string(),
-        ConsoleScope::Caches => "Caches".to_string(),
-        ConsoleScope::Organizations => "Organizations".to_string(),
-        ConsoleScope::Organization { slug } => slug.clone(),
-        ConsoleScope::Registry { path } => path.clone(),
-        ConsoleScope::Cache { path } => path.clone(),
-    }
-}
-
-fn scope_kind(scope: &ConsoleScope) -> &'static str {
-    match scope {
-        ConsoleScope::Instance => "Instance",
-        ConsoleScope::Caches => "Cache inventory",
-        ConsoleScope::Organizations => "Organization inventory",
-        ConsoleScope::Organization { .. } => "Organization",
-        ConsoleScope::Registry { .. } => "Registry",
-        ConsoleScope::Cache { .. } => "Binary cache",
-    }
-}
-
-fn scope_identity(scope: &ConsoleScope) -> String {
-    match scope {
-        ConsoleScope::Instance => "AOS Hub deployment".to_string(),
-        ConsoleScope::Caches => "All visible caches".to_string(),
-        ConsoleScope::Organizations => "All visible organizations".to_string(),
-        ConsoleScope::Organization { slug }
-        | ConsoleScope::Registry { path: slug }
-        | ConsoleScope::Cache { path: slug } => slug.clone(),
-    }
-}
-
 fn viewport_width() -> Option<f64> {
     leptos::web_sys::window()?.inner_width().ok()?.as_f64()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn navigation_preserves_first_page_and_group_boundaries() {
-        let route = ConsoleRoute::resolve("/-/org/acme/members").expect("route must resolve");
-        let session = aos_hub_api::BrowserSessionTokenResponse {
-            route_permissions: vec!["read".to_string(), "tokens.self".to_string()],
-            ..Default::default()
-        };
-        let client = ApiClient::for_test(session);
-        let groups = navigation_groups(&route, &client);
-        assert_eq!(groups[0].pages[0].key, "overview");
-        assert_eq!(groups[1].label, "Resources");
-        assert_eq!(groups[2].label, "Infrastructure");
-        assert_eq!(groups[3].label, "Access & trust");
-        let keys = groups
-            .iter()
-            .flat_map(|group| group.pages.iter().map(|page| page.key))
-            .collect::<Vec<_>>();
-        assert!(keys.contains(&"tokens"));
-        assert!(!keys.contains(&"sso"));
-        assert!(!keys.contains(&"audit"));
-        assert!(!keys.contains(&"danger"));
-    }
-
-    #[test]
-    fn related_settings_use_canonical_links_without_claiming_resource_relationships() {
-        let registry = ConsoleRoute::resolve("/acme/main/-/settings/placements")
-            .expect("registry topology route");
-        let registry_links = related_settings(&registry);
-        assert_eq!(registry_links[0].1, "/acme/main/-/settings/placements");
-        assert_eq!(registry_links[2].1, "/acme/main/-/settings/caches");
-
-        let cache = ConsoleRoute::resolve("/-/org/acme/caches/build/delivery")
-            .expect("cache topology route");
-        let cache_links = related_settings(&cache);
-        assert_eq!(cache_links[2].1, "/-/org/acme/caches/build/integrations");
-    }
-
-    #[test]
-    fn scope_header_names_resource_kind_and_exact_identity() {
-        let route = ConsoleRoute::resolve("/acme/main/-/settings/delivery")
-            .expect("registry delivery route");
-        assert_eq!(scope_kind(&route.scope), "Registry");
-        assert_eq!(scope_identity(&route.scope), "acme/main");
-    }
-
-    #[test]
-    fn stylesheet_extends_the_shared_paper_design_without_replacing_it() {
-        let css = include_str!("../assets/app.css");
-        assert!(css.contains("var(--paper)"));
-        assert!(css.contains("var(--rule)"));
-        assert!(css.contains("var(--form-label-col)"));
-        assert!(css.contains("@media (max-width: 48rem)"));
-        for forbidden in [
-            ":root",
-            "color-scheme:",
-            "--canvas:",
-            "font-family: system-ui",
-            "box-shadow:",
-            "backdrop-filter:",
-        ] {
-            assert!(
-                !css.contains(forbidden),
-                "supplemental console CSS redefines the shared design with {forbidden}"
-            );
-        }
-    }
-
-    #[test]
-    fn masthead_exposes_instance_settings() {
-        let settings = AUTHENTICATED_PRIMARY_NAVIGATION
-            .iter()
-            .find(|item| item.href == "/-/instance")
-            .expect("settings navigation item");
-        assert_eq!(settings.label, "settings");
-    }
 }

@@ -13,6 +13,10 @@ use leptos::prelude::*;
 
 use crate::components::{CopyButton, EmptyState, HashValue, InlineError, PlanReview, StatusBadge};
 use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
+use crate::registry_models::{
+    REGISTRY_SIGNING_PURPOSES, resolve_signing_usage_target, signing_usage_editor_visible,
+    validate_signing_key_name,
+};
 use crate::transport::{ApiClient, TransportError};
 
 /// Identifies the resource whose signing settings are being edited.
@@ -30,7 +34,7 @@ pub(super) enum SigningKeyTarget {
 struct SigningContext {
     authorization_scope: String,
     owner_scope: String,
-    consumer: Option<SigningConsumer>,
+    consumers: Vec<SigningConsumer>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,7 +93,7 @@ async fn load_context(
             Ok(SigningContext {
                 authorization_scope: organization.authorization_scope_key.clone(),
                 owner_scope: organization.authorization_scope_key,
-                consumer: None,
+                consumers: Vec::new(),
             })
         }
         SigningKeyTarget::Registry(slug) => {
@@ -105,14 +109,18 @@ async fn load_context(
                 .ok_or_else(|| "the Hub omitted the registry".to_string())?;
             require_scope(&registry.authorization_scope_key)?;
             require_scope(&registry.owner_scope_key)?;
+            let consumers = REGISTRY_SIGNING_PURPOSES
+                .iter()
+                .map(|(purpose, label)| SigningConsumer {
+                    stable_id: registry.stable_id.clone(),
+                    purpose: (*purpose).to_string(),
+                    label: (*label).to_string(),
+                })
+                .collect();
             Ok(SigningContext {
                 authorization_scope: registry.authorization_scope_key,
                 owner_scope: registry.owner_scope_key,
-                consumer: Some(SigningConsumer {
-                    stable_id: registry.stable_id,
-                    purpose: "registry_publication".to_string(),
-                    label: "Registry publication".to_string(),
-                }),
+                consumers,
             })
         }
         SigningKeyTarget::Cache(cache_id) => {
@@ -131,11 +139,11 @@ async fn load_context(
             Ok(SigningContext {
                 authorization_scope: cache.authorization_scope_key,
                 owner_scope: cache.owner_scope_key,
-                consumer: Some(SigningConsumer {
+                consumers: vec![SigningConsumer {
                     stable_id: cache.stable_id,
                     purpose: "narinfo".to_string(),
                     label: "NAR metadata".to_string(),
-                }),
+                }],
             })
         }
     }
@@ -192,13 +200,13 @@ fn SigningSettings(client: ApiClient, context: SigningContext) -> impl IntoView 
                                             <KeyLifecycle client=client.clone() keys=keys.clone()/>
                                         </details>
                                     })}
-                                    {context.consumer.clone().map(|consumer| view! {
+                                    {context.consumers.clone().into_iter().map(|consumer| view! {
                                         <SigningUsage
-                                            client=client
+                                            client=client.clone()
                                             consumer=consumer
                                             keys=keys.clone()
                                         />
-                                    })}
+                                    }).collect_view()}
                                 }
                                 .into_any(),
                                 Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
@@ -375,6 +383,13 @@ fn EnrollKey(client: ApiClient, context: SigningContext) -> impl IntoView {
 
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
+        let validated_name = match validate_signing_key_name(&name.get_untracked()) {
+            Ok(valid) => valid,
+            Err(detail) => {
+                error.set(Some(detail));
+                return;
+            }
+        };
         let raw_key = public_key.get_untracked();
         let (canonical_key, computed_fp) =
             match crate::formatting::compute_ed25519_fingerprint(&raw_key) {
@@ -395,7 +410,7 @@ fn EnrollKey(client: ApiClient, context: SigningContext) -> impl IntoView {
         let key = idempotency_key("signing-key-enroll");
         let request = aos_hub_api::PlanSigningKeyMutationRequest {
             scope_key: scope.get_untracked(),
-            name: name.get_untracked().trim().to_string(),
+            name: validated_name,
             public_key: canonical_key,
             public_key_fingerprint: submitted_fp,
             custody: "external".to_string(),
@@ -436,9 +451,12 @@ fn EnrollKey(client: ApiClient, context: SigningContext) -> impl IntoView {
                     <span>"Stable name"</span>
                     <input
                         required
+                        maxlength="64"
+                        pattern="[A-Za-z0-9._-]{1,64}"
                         prop:value=move || name.get()
                         on:input=move |event| name.set(event_target_value(&event))
                     />
+                    <small>"1 to 64 characters using letters, digits, '.', '_', or '-'."</small>
                 </label>
                 <label>
                     <span>"Ed25519 public key (base64)"</span>
@@ -740,6 +758,9 @@ fn SigningUsageEditor(
                 .is_some_and(|generation| generation.state == "active")
         })
         .collect::<Vec<_>>();
+    let has_active_keys = !active.is_empty();
+    let has_current = current.is_some();
+    let editor_visible = signing_usage_editor_visible(can_manage, has_active_keys, has_current);
     let initial = current
         .as_ref()
         .map(|usage| usage.signing_key_stable_id.clone())
@@ -747,12 +768,15 @@ fn SigningUsageEditor(
         .or_else(|| active.first().map(|key| key.stable_id.clone()))
         .unwrap_or_default();
     let selected = RwSignal::new(initial);
-    let state = RwSignal::new(
+    let initial_state = if !has_active_keys && has_current {
+        "detached".to_string()
+    } else {
         current
             .as_ref()
             .map(|usage| usage.state.clone())
-            .unwrap_or_else(|| "active".to_string()),
-    );
+            .unwrap_or_else(|| "active".to_string())
+    };
+    let state = RwSignal::new(initial_state);
     let expected_version = current
         .as_ref()
         .map(|usage| usage.resource_version.clone())
@@ -770,26 +794,30 @@ fn SigningUsageEditor(
     );
     let plan_client = client.clone();
     let plan_keys = active.clone();
+    let plan_current = current.clone();
 
     let on_plan = move |event: SubmitEvent| {
         event.prevent_default();
-        let Some(key_head) = selected_key(&plan_keys, &selected.get_untracked()) else {
-            error.set(Some("Select an active signing-key generation".to_string()));
-            return;
-        };
-        let Some(generation) = key_head.latest_generation.as_ref() else {
-            error.set(Some(
-                "The selected key omitted its active generation".to_string(),
-            ));
-            return;
+        let desired_state = state.get_untracked();
+        let (signing_key_stable_id, signing_key_generation) = match resolve_signing_usage_target(
+            &desired_state,
+            &selected.get_untracked(),
+            &plan_keys,
+            plan_current.as_ref(),
+        ) {
+            Ok(target) => target,
+            Err(detail) => {
+                error.set(Some(detail));
+                return;
+            }
         };
         let key = idempotency_key("signing-key-usage");
         let request = aos_hub_api::PlanSigningKeyUsageRequest {
             consumer_stable_id: consumer.stable_id.clone(),
             purpose: consumer.purpose.clone(),
-            signing_key_stable_id: key_head.stable_id.clone(),
-            signing_key_generation: generation.generation,
-            state: state.get_untracked(),
+            signing_key_stable_id,
+            signing_key_generation,
+            state: desired_state,
             expected_resource_version: expected_version.clone(),
             idempotency_key: key.clone(),
         };
@@ -816,42 +844,52 @@ fn SigningUsageEditor(
                 <div><span>"Version"</span><code>{usage.resource_version}</code></div>
             </div>
         })}
-        {(active.is_empty()).then(|| view! {
+        {(!has_active_keys).then(|| view! {
             <p class="muted">
-                "Enroll an active compatible signing key before attaching this usage."
+                {if has_current {
+                    "All signing keys in scope are retired. You can still detach the currently pinned usage below, or enroll a new active key."
+                } else {
+                    "Enroll an active compatible signing key before attaching this usage."
+                }}
             </p>
         })}
-        {(can_manage && !active.is_empty()).then(|| view! {
+        {editor_visible.then(|| view! {
             <form class="editor-form" on:submit=on_plan>
-                <label>
-                    <span>"Signing-key generation"</span>
-                    <select
-                        prop:value=move || selected.get()
-                        on:change=move |event| selected.set(event_target_value(&event))
-                    >
-                        {active.into_iter().map(|key| {
-                            let generation = key.latest_generation.unwrap_or_default();
-                            view! {
-                                <option value=key.stable_id>
-                                    {format!(
-                                        "{} · generation {} · {}",
-                                        key.name,
-                                        generation.generation,
-                                        key.scope_key,
-                                    )}
-                                </option>
-                            }
-                        }).collect_view()}
-                    </select>
-                </label>
+                {has_active_keys.then(|| view! {
+                    <label>
+                        <span>"Signing-key generation"</span>
+                        <select
+                            disabled=move || state.get() == "detached"
+                            prop:value=move || selected.get()
+                            on:change=move |event| selected.set(event_target_value(&event))
+                        >
+                            {active.into_iter().map(|key| {
+                                let generation = key.latest_generation.unwrap_or_default();
+                                view! {
+                                    <option value=key.stable_id>
+                                        {format!(
+                                            "{} · generation {} · {}",
+                                            key.name,
+                                            generation.generation,
+                                            key.scope_key,
+                                        )}
+                                    </option>
+                                }
+                            }).collect_view()}
+                        </select>
+                        {move || (state.get() == "detached").then(|| view! {
+                            <small>"Detaching always applies to the currently pinned key and generation."</small>
+                        })}
+                    </label>
+                })}
                 <label>
                     <span>"Association state"</span>
                     <select
                         prop:value=move || state.get()
                         on:change=move |event| state.set(event_target_value(&event))
                     >
-                        <option value="active">"Active"</option>
-                        <option value="detached" disabled=current.is_none()>"Detached"</option>
+                        <option value="active" disabled=!has_active_keys>"Active"</option>
+                        <option value="detached" disabled=!has_current>"Detached"</option>
                     </select>
                 </label>
                 <button class="secondary-button" type="submit" disabled=move || busy.get()>

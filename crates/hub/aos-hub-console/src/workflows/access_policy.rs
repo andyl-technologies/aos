@@ -4,6 +4,7 @@
 //! provider, and private-network policy vocabulary. Hub-auth is intentionally
 //! omitted here because direct gateways cannot enforce it.
 
+use crate::formatting::HubAuthDraft;
 use leptos::prelude::*;
 
 /// Holds reactive fields for one direct-delivery access policy.
@@ -17,6 +18,7 @@ pub(super) struct AccessPolicySignals {
     client_classes: RwSignal<String>,
     hub_principals: RwSignal<String>,
     hub_client_classes: RwSignal<String>,
+    hub_allow_anonymous_metadata: RwSignal<bool>,
     boundary_id: RwSignal<String>,
     boundary_revision: RwSignal<String>,
 }
@@ -33,6 +35,7 @@ impl AccessPolicySignals {
             client_classes: RwSignal::new(String::new()),
             hub_principals: RwSignal::new(String::new()),
             hub_client_classes: RwSignal::new(String::new()),
+            hub_allow_anonymous_metadata: RwSignal::new(false),
             boundary_id: RwSignal::new(String::new()),
             boundary_revision: RwSignal::new(String::new()),
         }
@@ -69,11 +72,13 @@ impl AccessPolicySignals {
                     .set(value.boundary_revision.to_string());
             }
             Some(Policy::HubAuth(value)) => {
+                let draft = HubAuthDraft::from_policy(&value);
                 signals.kind.set("hub-auth".to_string());
-                signals.hub_principals.set(value.principals.join("\n"));
+                signals.hub_principals.set(draft.principals);
+                signals.hub_client_classes.set(draft.client_classes);
                 signals
-                    .hub_client_classes
-                    .set(value.client_classes.join("\n"));
+                    .hub_allow_anonymous_metadata
+                    .set(draft.allow_anonymous_metadata);
             }
             Some(Policy::Public(_)) | None => {}
         }
@@ -91,6 +96,7 @@ impl AccessPolicySignals {
             self.client_classes.get(),
             self.hub_principals.get(),
             self.hub_client_classes.get(),
+            self.hub_allow_anonymous_metadata.get().to_string(),
             self.boundary_id.get(),
             self.boundary_revision.get(),
         ]
@@ -124,11 +130,14 @@ impl AccessPolicySignals {
 
         let policy = match self.kind.get_untracked().as_str() {
             "public" => Policy::Public(true),
-            "hub-auth" if allow_hub_auth => Policy::HubAuth(aos_hub_api::HubAuthPolicy {
-                principals: lines(&self.hub_principals.get_untracked()),
-                client_classes: lines(&self.hub_client_classes.get_untracked()),
-                allow_anonymous_metadata: false,
-            }),
+            "hub-auth" if allow_hub_auth => Policy::HubAuth(
+                HubAuthDraft {
+                    principals: self.hub_principals.get_untracked(),
+                    client_classes: self.hub_client_classes.get_untracked(),
+                    allow_anonymous_metadata: self.hub_allow_anonymous_metadata.get_untracked(),
+                }
+                .into_policy(),
+            ),
             "external-provider" => {
                 let provider_kind = required(self.provider_kind.get_untracked(), "Provider kind")?;
                 let resource_id = required(
@@ -220,6 +229,14 @@ pub(super) fn AccessPolicyFields(
             "hub-auth" if allow_hub_auth => view! {
                 <label class="full-field"><span>"Allowed principals (one per line; empty uses role grants)"</span><textarea prop:value=move || signals.hub_principals.get() on:input=move |event| signals.hub_principals.set(event_target_value(&event))></textarea></label>
                 <label class="full-field"><span>"Allowed client classes (one per line)"</span><textarea prop:value=move || signals.hub_client_classes.get() on:input=move |event| signals.hub_client_classes.set(event_target_value(&event))></textarea></label>
+                <label class="checkbox-field full-field">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || signals.hub_allow_anonymous_metadata.get()
+                        on:change=move |event| signals.hub_allow_anonymous_metadata.set(event_target_checked(&event))
+                    />
+                    <span>"Allow anonymous metadata reads"</span>
+                </label>
             }.into_any(),
             "external-provider" => view! {
                 <label><span>"Provider kind"</span><input required prop:value=move || signals.provider_kind.get() on:input=move |event| signals.provider_kind.set(event_target_value(&event))/></label>

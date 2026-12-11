@@ -10,7 +10,11 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aos_hub_db::hybrid_ingress::oci_chunk_range_matches;
+use aos_hub_db::hybrid_ingress::HYBRID_DELIVERY_HEADER;
+use aos_hub_db::hybrid_ingress::HYBRID_INGRESS_HEADER;
+use aos_hub_db::hybrid_ingress::HYBRID_NATIVE_DURATION_HEADER;
+use aos_hub_db::hybrid_ingress::HYBRID_OCI_MANIFEST_UPLOAD_QUERY;
+use aos_hub_db::hybrid_ingress::HYBRID_UPLOAD_PHASE_HEADER;
 use aos_hub_db::hybrid_ingress::HybridCachePartAdmission;
 use aos_hub_db::hybrid_ingress::HybridCachePartAdmissionRequest;
 use aos_hub_db::hybrid_ingress::HybridCachePartCompletionRequest;
@@ -33,18 +37,10 @@ use aos_hub_db::hybrid_ingress::HybridPublicationPartPreflight;
 use aos_hub_db::hybrid_ingress::HybridPublicationPartTag;
 use aos_hub_db::hybrid_ingress::HybridPublicationUploadAdmission;
 use aos_hub_db::hybrid_ingress::HybridPublicationUploadCompletionRequest;
-use aos_hub_db::hybrid_ingress::HYBRID_DELIVERY_HEADER;
-use aos_hub_db::hybrid_ingress::HYBRID_INGRESS_HEADER;
-use aos_hub_db::hybrid_ingress::HYBRID_NATIVE_DURATION_HEADER;
-use aos_hub_db::hybrid_ingress::HYBRID_OCI_MANIFEST_UPLOAD_QUERY;
-use aos_hub_db::hybrid_ingress::HYBRID_UPLOAD_PHASE_HEADER;
 use aos_hub_db::hybrid_ingress::MAX_HYBRID_OCI_CHUNK_BYTES;
 use aos_hub_db::hybrid_ingress::MAX_HYBRID_OCI_MANIFEST_BYTES;
 use aos_hub_db::hybrid_ingress::MAX_HYBRID_PUBLICATION_PLACEMENTS;
-use aos_hub_db::storage_work::StorageBindingControl;
-use aos_hub_db::storage_work::StorageCapabilities;
-use aos_hub_db::storage_work::StorageCredentialProbeRequest;
-use aos_hub_db::storage_work::StorageWorkKey;
+use aos_hub_db::hybrid_ingress::oci_chunk_range_matches;
 use aos_hub_db::storage_work::MAX_BINDING_CONTROL_BYTES;
 use aos_hub_db::storage_work::MAX_CREDENTIAL_PROBE_BYTES;
 use aos_hub_db::storage_work::MAX_FROZEN_CLEANUP_BYTES;
@@ -59,9 +55,13 @@ use aos_hub_db::storage_work::STORAGE_CREDENTIAL_PROBE_PATH;
 use aos_hub_db::storage_work::STORAGE_FROZEN_CLEANUP_PATH;
 use aos_hub_db::storage_work::STORAGE_WORK_PATH;
 use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
+use aos_hub_db::storage_work::StorageBindingControl;
+use aos_hub_db::storage_work::StorageCapabilities;
+use aos_hub_db::storage_work::StorageCredentialProbeRequest;
+use aos_hub_db::storage_work::StorageWorkKey;
 use base64::Engine as _;
-use futures_util::lock::{Mutex, OwnedMutexGuard};
 use futures_util::StreamExt as _;
+use futures_util::lock::{Mutex, OwnedMutexGuard};
 use sha2::{Digest as _, Sha256};
 use wasm_bindgen::JsValue;
 use worker::{
@@ -299,6 +299,9 @@ async fn serve_static_asset(request: &Request, path: &str) -> Result<Option<Resp
         "/_assets/style.css" => assets::stylesheet().await,
         "/_assets/app.js" => assets::app_js().await,
         "/_assets/theme.js" => assets::theme_js().await,
+        "/_assets/runtime-documentation.js" => {
+            aos_hub_service::web::runtime_documentation::script().await
+        }
         "/_assets/geist-sans-variable.woff2" => assets::font_sans().await,
         "/_assets/geist-mono-variable.woff2" => assets::font_mono().await,
         "/_assets/OFL.txt" => assets::font_license().await,
@@ -312,6 +315,7 @@ async fn serve_static_asset(request: &Request, path: &str) -> Result<Option<Resp
             assets::console_asset(Path(asset.to_owned())).await
         }
     };
+    let response = crate::bridge_dispatch::stamp_security_headers(response);
     let response = if request.method() == worker::Method::Head {
         let (parts, _) = response.into_parts();
         http::Response::from_parts(parts, Body::empty())

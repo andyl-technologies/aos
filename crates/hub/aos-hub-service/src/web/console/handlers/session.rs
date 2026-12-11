@@ -2,10 +2,10 @@
 //! the authenticated management application shell.
 
 use aos_hub_model::clock::Instant;
-use axum::extract::{Form, Query};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Json;
+use axum::extract::{Form, Query};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 
 use crate::web::console::ports::ConsoleDeps;
 use crate::web::console_render as console;
@@ -13,7 +13,7 @@ use crate::web::csrf::{connect_or_csrf_ok, mint_csrf_token, verify_csrf_token};
 use crate::web::session::resolve_session_from_headers;
 use aos_hub_db::db::{Database, SessionAuth as DbSession, SessionAuthentication};
 use aos_hub_model::auth::session::ABSOLUTE_LIFETIME_SECS;
-use aos_hub_model::domain::{iam, Permission, Principal, Role, Scope};
+use aos_hub_model::domain::{Permission, Principal, Role, Scope, iam};
 
 use super::login_password::{
     authentication_policy_response, current_authentication_policy, safe_return_path,
@@ -33,6 +33,25 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for RequestStart {
     ) -> Result<Self, Self::Rejection> {
         Ok(RequestStart(Instant::now()))
     }
+}
+
+/// Default strict Content-Security-Policy for auth and account HTML pages.
+pub(super) const DEFAULT_HTML_CSP: &str = "default-src 'self'; frame-ancestors 'none'";
+
+/// Wraps an auth or account HTML body with clickjacking, MIME-sniffing, and
+/// non-cacheable headers shared across native and Worker shells.
+pub(super) fn auth_html_response(status: StatusCode, html: String) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_SECURITY_POLICY, DEFAULT_HTML_CSP),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        Html(html),
+    )
+        .into_response()
 }
 
 /// A `500 Internal Server Error` response that logs the underlying cause.
@@ -168,14 +187,19 @@ pub(crate) async fn session_token(deps: ConsoleDeps, headers: HeaderMap) -> Resp
         .unwrap_or_else(|resp| *resp)
 }
 
-async fn session_token_inner(deps: ConsoleDeps, headers: HeaderMap) -> Result<Response, Box<Response>> {
-    let session = require_session(&deps, &headers).await.map_err(|mut response| {
-        if response.status().is_redirection() {
-            *response.status_mut() = StatusCode::UNAUTHORIZED;
-            response.headers_mut().remove(header::LOCATION);
-        }
-        response
-    })?;
+async fn session_token_inner(
+    deps: ConsoleDeps,
+    headers: HeaderMap,
+) -> Result<Response, Box<Response>> {
+    let session = require_session(&deps, &headers)
+        .await
+        .map_err(|mut response| {
+            if response.status().is_redirection() {
+                *response.status_mut() = StatusCode::UNAUTHORIZED;
+                response.headers_mut().remove(header::LOCATION);
+            }
+            response
+        })?;
     if !request_has_exact_origin(&headers, &deps.external_url) {
         return Ok(observed_session_refusal(
             "invalid request origin",
@@ -206,14 +230,19 @@ async fn session_token_inner(deps: ConsoleDeps, headers: HeaderMap) -> Result<Re
     .await
     .map_err(|err| Box::new(internal(err)))?;
     let auth = session.access_auth();
+    let ttl = session
+        .auth
+        .expires_at
+        .saturating_sub(aos_hub_model::clock::now_unix_secs())
+        .clamp(1, BROWSER_ACCESS_TOKEN_TTL_SECS);
     let access_token = deps
         .jwt_keys
-        .mint_browser_session(&auth, BROWSER_ACCESS_TOKEN_TTL_SECS)
+        .mint_browser_session(&auth, ttl)
         .map_err(|err| Box::new(internal(err)))?;
     let body = aos_hub_api::BrowserSessionTokenResponse {
         access_token,
         token_type: "Bearer".to_string(),
-        expires_in: BROWSER_ACCESS_TOKEN_TTL_SECS,
+        expires_in: ttl,
         principal: Some(aos_hub_api::BrowserSessionPrincipal {
             kind: "user".to_string(),
             id: session.auth.user_id,
@@ -362,7 +391,10 @@ pub(crate) async fn management_app(
          <script src=\"/_assets/app.js?v={asset_version}\" defer></script>\n\
          <script type=\"module\" src=\"/_assets/{bootstrap}\"></script>\n\
          </head>\n<body>\n\
-         <noscript>The AOS Hub management console requires JavaScript.</noscript>\n\
+         <noscript>The AOS Hub management console requires JavaScript. \
+          <a href=\"/\">Browse registries</a> · \
+          <a href=\"/-/account\">Account</a> · \
+          <a href=\"/logout\">Log out</a></noscript>\n\
          </body>\n</html>\n"
     );
     let evidence = aos_hub_db::application_body_observation::produced_evidence(
@@ -379,6 +411,8 @@ pub(crate) async fn management_app(
                 header::CONTENT_SECURITY_POLICY,
                 "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; frame-ancestors 'none'",
             ),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::REFERRER_POLICY, "no-referrer"),
         ],
         html,
@@ -471,10 +505,22 @@ async fn reauth_html_response(
     );
     match nonce {
         Some(nonce) => {
-            let csp = format!("default-src 'self'; script-src 'self' 'nonce-{nonce}'");
-            (status, [(header::CONTENT_SECURITY_POLICY, csp)], Html(page)).into_response()
+            let csp = format!(
+                "default-src 'self'; script-src 'self' 'nonce-{nonce}'; frame-ancestors 'none'"
+            );
+            (
+                status,
+                [
+                    (header::CONTENT_SECURITY_POLICY, csp),
+                    (header::X_FRAME_OPTIONS, "DENY".to_string()),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                    (header::CACHE_CONTROL, "private, no-store".to_string()),
+                ],
+                Html(page),
+            )
+                .into_response()
         }
-        None => (status, Html(page)).into_response(),
+        None => auth_html_response(status, page),
     }
 }
 
@@ -507,7 +553,10 @@ pub(super) async fn require_sudo(
 }
 
 /// Require that the session is **sudo** for JSON/fetch endpoints.
-pub(super) fn require_sudo_json(session: &Session, headers: &HeaderMap) -> Result<(), Box<Response>> {
+pub(super) fn require_sudo_json(
+    session: &Session,
+    headers: &HeaderMap,
+) -> Result<(), Box<Response>> {
     if session.auth.is_sudo(aos_hub_model::clock::now_unix_secs()) {
         return Ok(());
     }
@@ -546,7 +595,7 @@ pub(super) fn same_origin_return_to(headers: &HeaderMap) -> String {
                 })
             }
         })
-        .filter(|p| p.starts_with('/') && !p.starts_with("//"))
+        .and_then(|p| safe_return_path(Some(&p)).map(str::to_string))
         .filter(|p| p != "/-/reauth" && !p.starts_with("/login"))
         .unwrap_or_else(|| "/".to_string())
 }
@@ -609,18 +658,10 @@ async fn reauth_inner(
 ) -> Result<Response, Box<Response>> {
     let session = require_session(&deps, &headers).await?;
     check_csrf(&session, &form.csrf)?;
-    let return_to = {
-        let p = form.return_to.trim();
-        if p.starts_with('/')
-            && !p.starts_with("//")
-            && p != "/-/reauth"
-            && !p.starts_with("/login")
-        {
-            p.to_string()
-        } else {
-            "/".to_string()
-        }
-    };
+    let return_to = safe_return_path(Some(&form.return_to))
+        .filter(|p| *p != "/-/reauth" && !p.starts_with("/login"))
+        .unwrap_or("/")
+        .to_string();
     let policy = current_authentication_policy(&deps, &session.email, Some(session.auth.user_id))
         .await
         .map_err(|err| Box::new(internal(err)))?;
@@ -640,6 +681,21 @@ async fn reauth_inner(
             started,
         )
         .await);
+    }
+    // Rate-limit password re-authentication on both the session account and
+    // source IP before Argon2 verification.
+    let now = aos_hub_model::clock::now_unix_secs();
+    let ip = resolved_client_ip(&headers);
+    let email = session.email.trim().to_lowercase();
+    for (class, key) in [
+        (crate::ratelimit::RateClass::PasswordEmail, email.as_str()),
+        (crate::ratelimit::RateClass::PasswordIp, ip.as_str()),
+    ] {
+        if let crate::ratelimit::RateDecision::Limited { retry_after } =
+            deps.ratelimit.check(class, key, now).await
+        {
+            return Ok(too_many_requests(retry_after));
+        }
     }
     // Verify the password against the session's own user (never a different
     // account, even if the email somehow resolves elsewhere).
@@ -711,16 +767,19 @@ pub(crate) fn resolved_client_ip(headers: &HeaderMap) -> String {
         .to_string()
 }
 
-/// Extracts one named cookie value from the request `Cookie` header.
+/// Extracts one named cookie value across all `Cookie` request headers.
 pub(super) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let prefix = format!("{name}=");
     headers
-        .get(header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .map(str::trim)
-        .find_map(|part| part.strip_prefix(&prefix).map(str::to_string))
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|cookies| {
+            cookies
+                .split(';')
+                .map(str::trim)
+                .find_map(|part| part.strip_prefix(&prefix).map(str::to_string))
+        })
 }
 
 /// Returns a rate-limit response with a bounded positive retry interval.

@@ -16,6 +16,7 @@ use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
+use super::instance_oci_routes::InstanceOciRoutesSection;
 use super::organization_identity::OrganizationIdentityWorkflow;
 
 /// Renders instance-setting workflows and delegates unrelated pages onward.
@@ -54,7 +55,7 @@ fn InstanceSettingsPage(client: ApiClient, page: &'static str) -> impl IntoView 
                             let values = response.settings.clone().unwrap_or_default();
                             let version = response.resource_version.clone();
                             match page {
-                                "overview" => view! { <InstanceOverview settings=values version=version/> }.into_any(),
+                                "overview" => view! { <InstanceOverview client=client settings=values version=version/> }.into_any(),
                                 "identity" => view! { <IdentitySettings client=client settings=values version=version/> }.into_any(),
                                 "resource-defaults" => view! { <ResourceDefaults client=client settings=values version=version/> }.into_any(),
                                 "branding" => view! { <BrandingSettings client=client settings=values version=version/> }.into_any(),
@@ -69,8 +70,63 @@ fn InstanceSettingsPage(client: ApiClient, page: &'static str) -> impl IntoView 
     }
 }
 
+const MAINTENANCE_JOBS: &[(&str, &str, &str)] = &[
+    (
+        "dispatch_maintenance",
+        "Dispatch maintenance cycle",
+        "Runs the scheduled maintenance dispatcher across pending instance work.",
+    ),
+    (
+        "run_topology_probes",
+        "Run topology health probes",
+        "Probes storage bindings, endpoints, and delivery health across the deployment.",
+    ),
+    (
+        "recover_cache_writes",
+        "Recover cache writes",
+        "Reconciles interrupted binary-cache uploads and incomplete write tickets.",
+    ),
+    (
+        "recover_oci_uploads",
+        "Recover OCI uploads",
+        "Reconciles stale or interrupted OCI container upload sessions.",
+    ),
+    (
+        "run_cache_gc",
+        "Run binary cache GC",
+        "Executes scheduled binary-cache garbage collection sweeps.",
+    ),
+    (
+        "rebuild_directory",
+        "Rebuild public directory",
+        "Rebuilds the deployment-wide public registry directory projection.",
+    ),
+    (
+        "inventory_oci_providers",
+        "Inventory OCI providers",
+        "Inventories external OCI storage provider state for container GC.",
+    ),
+    (
+        "probe_oci_conditional_deletes",
+        "Probe OCI conditional deletes",
+        "Verifies conditional-delete support on external OCI storage providers.",
+    ),
+    (
+        "run_oci_gc",
+        "Run OCI container GC",
+        "Executes garbage collection for unreferenced OCI container objects.",
+    ),
+];
+
 #[component]
-fn InstanceOverview(settings: aos_hub_api::InstanceSettings, version: String) -> impl IntoView {
+fn InstanceOverview(
+    client: ApiClient,
+    settings: aos_hub_api::InstanceSettings,
+    version: String,
+) -> impl IntoView {
+    let can_manage_oci_routes = client.allows("iam.admin");
+    let can_trigger_maintenance = client.allows("iam.admin") || client.allows("storage.manage");
+    let oci_client = client.clone();
     view! {
         <div class="workflow-stack">
             <section class="panel resource-panel">
@@ -101,7 +157,136 @@ fn InstanceOverview(settings: aos_hub_api::InstanceSettings, version: String) ->
                     <a class="resource-card" href="/-/instance/topology-defaults"><div><span class="resource-kind">"Defaults"</span><h3>"Topology defaults"</h3><p>"Starting choices for future storage and delivery plans."</p></div></a>
                 </div>
             </section>
+            {can_manage_oci_routes.then(|| view! {
+                <InstanceOciRoutesSection client=oci_client/>
+            })}
+            {can_trigger_maintenance.then(|| view! {
+                <InstanceMaintenance client=client/>
+            })}
         </div>
+    }
+}
+
+#[component]
+fn InstanceMaintenance(client: ApiClient) -> impl IntoView {
+    let selected_job = RwSignal::new(MAINTENANCE_JOBS[0].0.to_string());
+    let confirming = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let last_triggered = RwSignal::new(None::<String>);
+
+    let on_confirm = move |_| {
+        let client = client.clone();
+        let job = selected_job.get_untracked();
+        busy.set(true);
+        error.set(None);
+        last_triggered.set(None);
+        spawn_local(async move {
+            let request = aos_hub_api::TriggerInstanceMaintenanceRequest { job };
+            match client
+                .call::<_, aos_hub_api::InstanceMaintenanceTriggerResponse>(
+                    aos_hub_api::INSTANCE_SERVICE_TRIGGER_INSTANCE_MAINTENANCE_PATH,
+                    &request,
+                )
+                .await
+            {
+                Ok(response) => {
+                    confirming.set(false);
+                    last_triggered.set(Some(response.job));
+                }
+                Err(failure) => error.set(Some(failure.to_string())),
+            }
+            busy.set(false);
+        });
+    };
+
+    view! {
+        <section class="panel editor-panel">
+            <div class="section-heading">
+                <div>
+                    <p class="section-kicker">"Operator maintenance"</p>
+                    <h2>"Trigger maintenance job"<HelpTooltip term="Maintenance jobs" summary="Enqueues one scheduled deployment maintenance job immediately on the Hub controller."/></h2>
+                </div>
+            </div>
+            <div class="editor-form">
+                <label>
+                    <span>"Maintenance job"</span>
+                    <select
+                        prop:value=move || selected_job.get()
+                        on:change=move |event| {
+                            selected_job.set(event_target_value(&event));
+                            confirming.set(false);
+                            error.set(None);
+                        }
+                    >
+                        {MAINTENANCE_JOBS.iter().map(|(id, label, _)| view! {
+                            <option value=*id>{format!("{label} ({id})")}</option>
+                        }).collect_view()}
+                    </select>
+                    <small>{move || {
+                        let current = selected_job.get();
+                        MAINTENANCE_JOBS
+                            .iter()
+                            .find(|(id, _, _)| *id == current)
+                            .map(|(_, _, summary)| *summary)
+                            .unwrap_or_default()
+                    }}</small>
+                </label>
+                <div class="form-actions">
+                    <button
+                        class="secondary-button"
+                        type="button"
+                        disabled=move || busy.get()
+                        on:click=move |_| {
+                            error.set(None);
+                            confirming.set(true);
+                        }
+                    >
+                        "Review maintenance trigger"
+                    </button>
+                </div>
+            </div>
+            {move || confirming.get().then(|| {
+                let job_id = selected_job.get();
+                let on_confirm = on_confirm.clone();
+                view! {
+                    <section class="panel review-card">
+                        <div class="review-heading">
+                            <div>
+                                <p class="section-kicker">"Confirm maintenance trigger"</p>
+                                <h3>{format!("Schedule {job_id} now?")}</h3>
+                            </div>
+                        </div>
+                        <p>"This enqueues the selected maintenance job immediately on this deployment."</p>
+                        <div class="review-actions">
+                            <button
+                                class="secondary-button"
+                                type="button"
+                                disabled=move || busy.get()
+                                on:click=move |_| confirming.set(false)
+                            >
+                                "Cancel"
+                            </button>
+                            <button
+                                class="button"
+                                type="button"
+                                disabled=move || busy.get()
+                                on:click=on_confirm
+                            >
+                                {move || if busy.get() { "Scheduling…" } else { "Schedule job" }}
+                            </button>
+                        </div>
+                    </section>
+                }
+            })}
+            {move || last_triggered.get().map(|job| view! {
+                <div class="notice" role="status">
+                    <strong>"Maintenance job scheduled"</strong>
+                    <p>"Enqueued "<code>{job}</code>". Track resulting controller work in "<a href="/-/instance/operations">"Operations"</a>"."</p>
+                </div>
+            })}
+            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
+        </section>
     }
 }
 

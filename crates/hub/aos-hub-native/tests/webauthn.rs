@@ -13,19 +13,19 @@
 
 use std::sync::Arc;
 
-use aos_hub_native::auth::extract::{mint_csrf_token, AuthState};
+use aos_hub_native::auth::extract::{AuthState, mint_csrf_token};
 use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::auth::session::COOKIE_NAME;
 use aos_hub_native::auth::webauthn::{
-    self, AssertionResponse, RegistrationResponse, KIND_ASSERTION, TYPE_CREATE, TYPE_GET,
+    self, AssertionResponse, KIND_ASSERTION, RegistrationResponse, TYPE_CREATE, TYPE_GET,
 };
 use aos_hub_native::db::value::Value;
 use aos_hub_native::db::{Database, IdpConfigRecord, SessionAuthentication};
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+use axum::http::{Request, StatusCode, header};
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
@@ -689,9 +689,11 @@ async fn wrong_origin_rejected() {
         authenticator_data: ad,
         signature,
     };
-    assert!(webauthn::finish_assertion(&db, RP_ID, ORIGIN, &response)
-        .await
-        .is_err());
+    assert!(
+        webauthn::finish_assertion(&db, RP_ID, ORIGIN, &response)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -711,9 +713,11 @@ async fn forged_challenge_rejected() {
         authenticator_data: ad,
         signature,
     };
-    assert!(webauthn::finish_assertion(&db, RP_ID, ORIGIN, &response)
-        .await
-        .is_err());
+    assert!(
+        webauthn::finish_assertion(&db, RP_ID, ORIGIN, &response)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -736,9 +740,11 @@ async fn bad_signature_rejected() {
         authenticator_data: ad,
         signature,
     };
-    assert!(webauthn::finish_assertion(&db, RP_ID, ORIGIN, &response)
-        .await
-        .is_err());
+    assert!(
+        webauthn::finish_assertion(&db, RP_ID, ORIGIN, &response)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -762,18 +768,20 @@ async fn non_none_attestation_rejected() {
         client_data_json: client_data_json(TYPE_CREATE, &challenge, ORIGIN),
         attestation_object: attestation_object(&auth.authenticator_data(0, true), "packed"),
     };
-    assert!(webauthn::finish_registration(
-        &db,
-        user,
-        RP_ID,
-        ORIGIN,
-        REGISTRATION_SESSION_SECRET,
-        REGISTRATION_REAUTHENTICATION_GENERATION,
-        &response,
-        None,
-    )
-    .await
-    .is_err());
+    assert!(
+        webauthn::finish_registration(
+            &db,
+            user,
+            RP_ID,
+            ORIGIN,
+            REGISTRATION_SESSION_SECRET,
+            REGISTRATION_REAUTHENTICATION_GENERATION,
+            &response,
+            None,
+        )
+        .await
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -792,14 +800,157 @@ async fn challenge_single_use_consumed() {
     db.create_webauthn_challenge("xyz", None, KIND_ASSERTION, 300, None)
         .await
         .unwrap();
-    assert!(db
-        .take_webauthn_challenge("xyz", KIND_ASSERTION)
-        .await
+    assert!(
+        db.take_webauthn_challenge("xyz", KIND_ASSERTION)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.take_webauthn_challenge("xyz", KIND_ASSERTION)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn passkey_login_finish_rejects_cross_account_assertion_when_signed_in() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let alice = db.create_user("alice@acme.com", None).await.unwrap();
+    let bob = db.create_user("bob@acme.com", None).await.unwrap();
+    let bob_auth = SoftAuthenticator::ed25519(b"bob-key");
+    register_direct(&db, bob, &bob_auth).await.unwrap();
+
+    let alice_session = db.create_session(alice, 3_600, 1).await.unwrap();
+    let alice_cookie = format!("{COOKIE_NAME}={alice_session}");
+    let app = router(app_state(Arc::clone(&db)).await).await;
+
+    // Begin an anonymous assertion challenge (so bob's assertion is valid cryptographically),
+    // then submit bob's assertion while presenting alice's active session cookie.
+    let begin = send_json(&app, "POST", "/auth/passkey/begin", None, None, None).await;
+    assert_eq!(begin.status, StatusCode::OK, "{}", begin.body);
+    let challenge = serde_json::from_str::<serde_json::Value>(&begin.body).unwrap()["challenge"]
+        .as_str()
         .unwrap()
-        .is_some());
-    assert!(db
-        .take_webauthn_challenge("xyz", KIND_ASSERTION)
+        .to_string();
+    let ad = bob_auth.authenticator_data(1, false);
+    let cdj = client_data_json(TYPE_GET, &challenge, ORIGIN);
+    let signature = bob_auth.sign(&webauthn::signed_message(&ad, &cdj));
+    let login_body = serde_json::json!({
+        "credential_id": B64URL.encode(bob_auth.cred_id()),
+        "client_data_json": B64URL.encode(&cdj),
+        "authenticator_data": B64URL.encode(&ad),
+        "signature": B64URL.encode(&signature),
+    });
+
+    let finish = send_json(
+        &app,
+        "POST",
+        "/auth/passkey/finish",
+        Some(&alice_cookie),
+        Some(login_body.to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(finish.status, StatusCode::FORBIDDEN, "{}", finish.body);
+    assert!(finish.set_cookie.is_none());
+    let payload: serde_json::Value = serde_json::from_str(&finish.body).unwrap();
+    assert!(
+        payload["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("different account"),
+        "{payload}"
+    );
+}
+
+#[tokio::test]
+async fn passkey_register_begin_rejects_sso_enforced_user_with_json_error() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let user = db.create_user("enforced@acme.com", None).await.unwrap();
+    let org_id = db.create_org("acme", "Acme").await.unwrap();
+    db.upsert_idp_config(&IdpConfigRecord {
+        org_id,
+        issuer: "https://idp.example".into(),
+        authorization_endpoint: "https://idp.example/authorize".into(),
+        token_endpoint: "https://idp.example/token".into(),
+        jwks_uri: "https://idp.example/jwks".into(),
+        client_id: "hub-client".into(),
+        client_secret_enc: None,
+        scopes: "openid email profile".into(),
+        groups_claim: None,
+        role_map_json: "{}".into(),
+        default_role: "viewer".into(),
+        allow_jit: true,
+        enforce_sso: true,
+        resource_version: 1,
+        incarnation_id: None,
+        mutation_plan_id: None,
+    })
+    .await
+    .unwrap();
+    db.add_org_domain(org_id, "acme.com").await.unwrap();
+    db.verify_org_domain("acme.com").await.unwrap();
+
+    // User signed in via OIDC (valid session), tries to enroll a local passkey.
+    let secret = db
+        .create_session_with_authentication(
+            user,
+            3_600,
+            1,
+            &SessionAuthentication::Oidc("https://idp.example".into()),
+        )
         .await
-        .unwrap()
-        .is_none());
+        .unwrap();
+    let cookie = format!("{COOKIE_NAME}={secret}");
+    let csrf = mint_csrf_token(&secret);
+    let app = router(app_state(Arc::clone(&db)).await).await;
+
+    let begin = send_json(
+        &app,
+        "POST",
+        "/-/account/passkeys/begin",
+        Some(&cookie),
+        None,
+        Some(format!("csrf={csrf}")),
+    )
+    .await;
+    assert_eq!(begin.status, StatusCode::FORBIDDEN, "{}", begin.body);
+    let payload: serde_json::Value = serde_json::from_str(&begin.body).unwrap();
+    assert!(payload["error"].as_str().is_some(), "{payload}");
+}
+
+#[tokio::test]
+async fn passkey_login_finish_is_rate_limited() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let app = router(app_state(Arc::clone(&db)).await).await;
+
+    let bogus = serde_json::json!({
+        "credential_id": "AAAA",
+        "client_data_json": "AAAA",
+        "authenticator_data": "AAAA",
+        "signature": "AAAA",
+    })
+    .to_string();
+    let mut saw_429 = false;
+    for _ in 0..25 {
+        let resp = send_json(
+            &app,
+            "POST",
+            "/auth/passkey/finish",
+            None,
+            Some(bogus.clone()),
+            None,
+        )
+        .await;
+        if resp.status == StatusCode::TOO_MANY_REQUESTS {
+            saw_429 = true;
+            break;
+        }
+    }
+    assert!(
+        saw_429,
+        "expected POST /auth/passkey/finish to enforce rate limiting"
+    );
 }

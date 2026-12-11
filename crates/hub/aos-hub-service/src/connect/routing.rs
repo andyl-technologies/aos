@@ -455,9 +455,11 @@ pub(super) fn public_browse_delivery_path(path: &str) -> Option<&str> {
     let root = rest.split('/').next().unwrap_or_default();
     matches!(
         root,
-        "" | "api"
+        "" | "abilities"
+            | "api"
             | "channels"
             | "closure"
+            | "containers"
             | "docs"
             | "health"
             | "images"

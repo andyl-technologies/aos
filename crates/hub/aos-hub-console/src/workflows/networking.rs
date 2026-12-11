@@ -84,11 +84,13 @@ fn Domains(
             |slug| format!("/-/org/{slug}/domains/new"),
         )
     });
+    let refresh_tick = RwSignal::new(0_u64);
     let list_client = client.clone();
     let list_scope = owner_scope_key.clone();
     let inventory = LocalResource::new(move || {
         let client = list_client.clone();
         let owner_scope_key = list_scope.clone();
+        let _tick = refresh_tick.get();
         async move {
             client
                 .collect_pages::<_, aos_hub_api::ListDomainsResponse, _, _, _>(
@@ -112,7 +114,25 @@ fn Domains(
     view! {
         <div class="workflow-stack">
             {(!creation_only).then(|| view! { <section class="panel resource-panel">
-                <div class="section-heading"><div><p class="section-kicker">"Naming and certificates"</p><div class="section-title"><h2>"Domains"</h2><HelpTooltip term="Domains" summary="Domains capture DNS and certificate intent. Endpoints choose a domain and a network policy independently."/></div></div>{create_href.map(|href| view! { <a class="button" href=href>"Add domain"</a> })}</div>
+                <div class="section-heading">
+                    <div>
+                        <p class="section-kicker">"Naming and certificates"</p>
+                        <div class="section-title">
+                            <h2>"Domains"</h2>
+                            <HelpTooltip term="Domains" summary="Domains capture DNS and certificate intent. Endpoints choose a domain and a network policy independently."/>
+                        </div>
+                    </div>
+                    <div class="form-actions">
+                        <button
+                            class="secondary-button"
+                            type="button"
+                            on:click=move |_| refresh_tick.update(|tick| *tick = tick.wrapping_add(1))
+                        >
+                            "Refresh"
+                        </button>
+                        {create_href.map(|href| view! { <a class="button" href=href>"Add domain"</a> })}
+                    </div>
+                </div>
                 <Suspense fallback=move || view! { <p class="loading-row">"Loading domains…"</p> }>
                     {move || { let client = inventory_client.clone(); Suspend::new(async move {
                         match inventory.await.as_ref() {
@@ -203,10 +223,11 @@ fn DomainCreate(client: ApiClient, owner_scope_key: String, return_path: String)
 #[component]
 fn DomainCard(client: ApiClient, domain: aos_hub_api::Domain) -> impl IntoView {
     let observed = domain.observed.clone().unwrap_or_default();
-    let positive = observed.dns_state == "verified" && observed.certificate_state == "ready";
+    let (badge_state, positive) =
+        crate::topology_models::domain_observed_badge(domain.observed.as_ref());
     let can_manage = client.allows("domain.manage");
     let controls_requested = RwSignal::new(false);
-    view! { <details class="binding-card" on:toggle=move |_| controls_requested.set(true)><summary><div><span class="resource-kind">"Domain"</span><h3>{domain.hostname.clone()}</h3><code>{domain.stable_id.clone()}</code></div><div class="binding-summary-state"><StatusBadge state=format!("DNS {} · TLS {}", state_or_unknown(&observed.dns_state), state_or_unknown(&observed.certificate_state)) positive=positive/></div></summary><div class="binding-details"><div class="resource-identity"><div><span>"Owner"</span><code>{domain.owner_scope_key.clone()}</code></div><div><span>"Version"</span><code>{domain.resource_version.clone()}</code></div><div><span>"Observed"</span><strong>{format_timestamp(observed.observed_at)}</strong></div></div>{(!observed.error.is_empty()).then(|| view! { <InlineError detail=observed.error/> })}{move || controls_requested.get().then(|| if can_manage { view! { <div class="subworkflow-grid"><DomainDnsEditor client=client.clone() domain=domain.clone()/><DomainCertificateEditor client=client.clone() domain=domain.clone()/></div><div class="subworkflow-grid"><DomainVerify client=client.clone() domain=domain.clone()/><DomainDelete client=client.clone() domain=domain.clone()/></div> }.into_any() } else { view! { <p class="muted">"You have read-only access to this domain."</p> }.into_any() })}</div></details> }
+    view! { <details class="binding-card" on:toggle=move |_| controls_requested.set(true)><summary><div><span class="resource-kind">"Domain"</span><h3>{domain.hostname.clone()}</h3><code>{domain.stable_id.clone()}</code></div><div class="binding-summary-state"><StatusBadge state=badge_state positive=positive/></div></summary><div class="binding-details"><div class="resource-identity"><div><span>"Owner"</span><code>{domain.owner_scope_key.clone()}</code></div><div><span>"Version"</span><code>{domain.resource_version.clone()}</code></div><div><span>"Observed"</span><strong>{format_timestamp(observed.observed_at)}</strong></div></div>{(!observed.error.is_empty()).then(|| view! { <InlineError detail=observed.error/> })}{move || controls_requested.get().then(|| if can_manage { view! { <div class="subworkflow-grid"><DomainDnsEditor client=client.clone() domain=domain.clone()/><DomainCertificateEditor client=client.clone() domain=domain.clone()/></div><div class="subworkflow-grid"><DomainVerify client=client.clone() domain=domain.clone()/><DomainDelete client=client.clone() domain=domain.clone()/></div> }.into_any() } else { view! { <p class="muted">"You have read-only access to this domain."</p> }.into_any() })}</div></details> }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -514,7 +535,7 @@ fn DomainVerify(client: ApiClient, domain: aos_hub_api::Domain) -> impl IntoView
         busy.set(true);
         spawn_local(async move {
             match client
-                .call::<_, aos_hub_api::DomainResponse>(
+                .call::<_, aos_hub_api::OperationResponse>(
                     aos_hub_api::DOMAIN_SERVICE_VERIFY_DOMAIN_PATH,
                     &reviewed.topology_apply(),
                 )
@@ -586,9 +607,6 @@ fn DomainDelete(client: ApiClient, domain: aos_hub_api::Domain) -> impl IntoView
     view! { <section class="subworkflow danger-subworkflow"><h4>"Delete domain"</h4><p>"Deletion fails while defaults, endpoints, routes, or live pins reference this identity."</p><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Delete"</button>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
 }
 
-fn state_or_unknown(state: &str) -> &str {
-    if state.is_empty() { "unknown" } else { state }
-}
 fn format_timestamp(value: i64) -> String {
     crate::formatting::format_utc_timestamp(value, "Not observed")
 }

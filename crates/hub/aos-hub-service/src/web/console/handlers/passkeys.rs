@@ -3,22 +3,24 @@
 use aos_hub_db::db::SessionAuthentication;
 use aos_hub_model::auth::session::set_cookie_header;
 use aos_hub_model::clock::Instant;
-use axum::extract::Form;
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::Json;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+use axum::extract::Form;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 
 use crate::web::console::ports::ConsoleDeps;
 use crate::web::console_render as console;
+use crate::web::session::resolve_session_from_headers;
 
 use super::login_password::{
-    current_authentication_policy, sso_start_path, AuthenticationPolicyDecision,
+    AuthenticationPolicyDecision, current_authentication_policy, sso_start_path,
 };
 use super::session::{
-    check_csrf, effective_session_lifetime, internal, require_session, require_sudo,
-    require_sudo_json, resolved_client_ip, too_many_requests, RequestStart,
+    RequestStart, check_csrf, effective_session_lifetime, internal, require_session,
+    require_session_with_return, require_sudo, require_sudo_json, resolved_client_ip,
+    too_many_requests,
 };
 
 /// `GET /-/account/passkeys` — list the user's passkeys and offer to add one.
@@ -37,7 +39,7 @@ async fn passkeys_inner(
     headers: HeaderMap,
     started: Instant,
 ) -> Result<Response, Box<Response>> {
-    let session = require_session(&deps, &headers).await?;
+    let session = require_session_with_return(&deps, &headers, Some("/-/account/passkeys")).await?;
     let creds = deps
         .db
         .list_user_credentials(session.auth.user_id)
@@ -83,10 +85,31 @@ async fn passkeys_remove_inner(
     Ok(Redirect::to("/-/account/passkeys").into_response())
 }
 
-/// Build an `Html` response carrying the per-request passkey CSP.
+/// Build an `Html` response carrying the per-request passkey CSP and security headers.
 pub(super) fn passkey_html_response(html: String, nonce: &str) -> Response {
-    let csp = format!("default-src 'self'; script-src 'self' 'nonce-{nonce}'");
-    ([(header::CONTENT_SECURITY_POLICY, csp)], Html(html)).into_response()
+    passkey_html_response_with_status(StatusCode::OK, html, nonce)
+}
+
+/// Build an `Html` response carrying `status`, the per-request passkey CSP,
+/// clickjacking protection, and non-cacheable headers.
+pub(super) fn passkey_html_response_with_status(
+    status: StatusCode,
+    html: String,
+    nonce: &str,
+) -> Response {
+    let csp =
+        format!("default-src 'self'; script-src 'self' 'nonce-{nonce}'; frame-ancestors 'none'");
+    (
+        status,
+        [
+            (header::CONTENT_SECURITY_POLICY, csp),
+            (header::X_FRAME_OPTIONS, "DENY".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (header::CACHE_CONTROL, "private, no-store".to_string()),
+        ],
+        Html(html),
+    )
+        .into_response()
 }
 
 /// A passkey registration `begin` body: a CSRF token.
@@ -116,6 +139,21 @@ async fn passkeys_begin_inner(
     let session = require_session(&deps, &headers).await?;
     check_csrf(&session, &form.csrf)?;
     require_sudo_json(&session, &headers)?;
+    let policy = current_authentication_policy(&deps, &session.email, Some(session.auth.user_id))
+        .await
+        .map_err(|err| Box::new(internal(err)))?;
+    if !matches!(
+        policy.decide(&SessionAuthentication::Passkey),
+        AuthenticationPolicyDecision::Allowed
+    ) {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Your organization requires single sign-on; passkeys cannot be enrolled."
+            })),
+        )
+            .into_response());
+    }
     let rp = crate::auth::webauthn::relying_party(&deps.external_url)
         .map_err(|err| Box::new(internal(err)))?;
     let brand = crate::web::console_render::effective_brand();
@@ -173,7 +211,9 @@ async fn passkeys_finish_inner(
     ) {
         return Ok((
             StatusCode::FORBIDDEN,
-            "Your organization requires single sign-on; passkeys cannot be enrolled.",
+            Json(serde_json::json!({
+                "error": "Your organization requires single sign-on; passkeys cannot be enrolled."
+            })),
         )
             .into_response());
     }
@@ -183,7 +223,11 @@ async fn passkeys_finish_inner(
         B64URL.decode(&body.client_data_json),
         B64URL.decode(&body.attestation_object),
     ) else {
-        return Ok((StatusCode::BAD_REQUEST, "malformed base64url fields").into_response());
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "malformed base64url fields" })),
+        )
+            .into_response());
     };
     let response = crate::auth::webauthn::RegistrationResponse {
         client_data_json,
@@ -207,7 +251,11 @@ async fn passkeys_finish_inner(
         }
         Err(err) => {
             tracing::warn!(error = %format!("{err:#}"), "passkey registration rejected");
-            Ok((StatusCode::BAD_REQUEST, "passkey registration failed").into_response())
+            Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "passkey registration failed" })),
+            )
+                .into_response())
         }
     }
 }
@@ -224,24 +272,39 @@ pub(crate) struct PasskeyLoginBody {
 /// `POST /auth/passkey/finish` — verify the assertion, sign the user in.
 pub(crate) async fn passkey_login_finish(
     deps: ConsoleDeps,
+    headers: HeaderMap,
     Json(body): Json<PasskeyLoginBody>,
 ) -> Response {
-    passkey_login_finish_inner(deps, body)
+    passkey_login_finish_inner(deps, headers, body)
         .await
         .unwrap_or_else(internal)
 }
 
 async fn passkey_login_finish_inner(
     deps: ConsoleDeps,
+    headers: HeaderMap,
     body: PasskeyLoginBody,
 ) -> anyhow::Result<Response> {
+    let now = aos_hub_model::clock::now_unix_secs();
+    let ip = resolved_client_ip(&headers);
+    if let crate::ratelimit::RateDecision::Limited { retry_after } = deps
+        .ratelimit
+        .check(crate::ratelimit::RateClass::PasswordIp, &ip, now)
+        .await
+    {
+        return Ok(too_many_requests(retry_after));
+    }
     let rp = crate::auth::webauthn::relying_party(&deps.external_url)?;
     let (Ok(client_data_json), Ok(authenticator_data), Ok(signature)) = (
         B64URL.decode(&body.client_data_json),
         B64URL.decode(&body.authenticator_data),
         B64URL.decode(&body.signature),
     ) else {
-        return Ok((StatusCode::BAD_REQUEST, "malformed base64url fields").into_response());
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "malformed base64url fields" })),
+        )
+            .into_response());
     };
     let response = crate::auth::webauthn::AssertionResponse {
         credential_id: body.credential_id,
@@ -257,11 +320,32 @@ async fn passkey_login_finish_inner(
         Ok(id) => id,
         Err(err) => {
             tracing::warn!(error = %format!("{err:#}"), "passkey assertion rejected");
-            return Ok((StatusCode::UNAUTHORIZED, "passkey sign-in failed").into_response());
+            return Ok((
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "passkey sign-in failed" })),
+            )
+                .into_response());
         }
     };
+    // Pin re-authentication to the active session's user rather than silently
+    // switching accounts if another passkey is presented while signed in.
+    if let Some(active_session) = resolve_session_from_headers(&deps.db, &headers).await?
+        && active_session.auth.user_id != user_id
+    {
+        return Ok((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Sign out before signing in as a different account."
+            })),
+        )
+            .into_response());
+    }
     let Some(email) = deps.db.user_email(user_id).await? else {
-        return Ok((StatusCode::UNAUTHORIZED, "passkey sign-in failed").into_response());
+        return Ok((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "passkey sign-in failed" })),
+        )
+            .into_response());
     };
     let policy = current_authentication_policy(&deps, &email, Some(user_id)).await?;
     match policy.decide(&SessionAuthentication::Passkey) {
@@ -317,6 +401,22 @@ async fn passkey_login_begin_inner(
         return Ok(too_many_requests(retry_after));
     }
     let rp = crate::auth::webauthn::relying_party(&deps.external_url)?;
-    let challenge = crate::auth::webauthn::begin_assertion(&deps.db, &rp.id).await?;
+    let allow_credentials =
+        if let Some(active) = resolve_session_from_headers(&deps.db, &headers).await? {
+            deps.db
+                .list_user_credentials(active.auth.user_id)
+                .await?
+                .into_iter()
+                .map(|cred| cred.credential_id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let challenge = crate::auth::webauthn::begin_assertion_with_credentials(
+        &deps.db,
+        &rp.id,
+        allow_credentials,
+    )
+    .await?;
     Ok(Json(challenge).into_response())
 }
