@@ -24,6 +24,7 @@ pub mod ipc;
 pub mod logs_helper;
 pub mod net_helper;
 pub mod rootfs;
+pub mod snapshot_terrane;
 pub mod state;
 pub mod store_helper;
 pub mod sys;

@@ -23,6 +23,7 @@
   remove-references-to,
   service-management,
   systemd,
+  terrane,
   util-linux,
   xfsprogs,
 }: let
@@ -141,6 +142,7 @@ in
       nftables
       nix
       systemd
+      terrane
       util-linux
       xfsprogs
     ];

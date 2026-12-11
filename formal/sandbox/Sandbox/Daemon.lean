@@ -215,6 +215,8 @@ def procedure (ctx : Context) : Wire.Request → List Effect
   | .dial id _ => [.lock id, .check .authorize, .audit, .call (.execDial id), .reply]
   | .snapshot id name =>
     [.lock id, .check .authorize, .audit, .call (.rootfsSnapshot id name), .reply]
+  | .snapshotPublish id _ =>
+    [.lock id, .check .authorize, .audit, .reply]
   | .restore id name =>
     [.lock id, .check .authorize, .audit, .call (.rootfsRestore id name), .write (.spec id),
      .reply]

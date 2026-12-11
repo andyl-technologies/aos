@@ -173,7 +173,7 @@ pub fn environment(
     let fixed = [
         (
             "PATH",
-            "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin",
+            "/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/run/host/profile/bin:/run/host/profile/sbin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin",
         ),
         ("HOME", account.home.as_str()),
         ("USER", account.name.as_str()),

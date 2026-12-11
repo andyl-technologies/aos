@@ -105,6 +105,8 @@ structure HostPolicy where
   terraneIpcDir : Text := t!"/run/terrane"
   /-- Trusted 64-hex Ed25519 issuer public keys for Terrane commit verification. -/
   terraneIssuers : List Text := []
+  /-- Optional host directory containing an offline APM package registry. -/
+  hostRegistry : Option Text := none
   deriving Repr
 
 /-- The gateway address: the host's end of every sandbox interface, and the
@@ -179,10 +181,21 @@ def mayPublish (pol : HostPolicy) (admin : Bool) (publish : Publish) : Bool :=
   admin || (loopback.contains publish.hostAddress && decide (1024 ≤ publish.hostPort) &&
     decide (pol.publishLow ≤ publish.hostPort ∧ publish.hostPort ≤ pol.publishHigh))
 
+/-- Whether `base` is permitted by `pol`: it must appear in `pol.images`, and
+if it names a `terrane:` base image, Terrane must be enabled and its disclosure
+domain must be allowed. -/
+def allowsBaseImage (pol : HostPolicy) (base : Text) : Bool :=
+  pol.images.contains base &&
+    match parseTerraneBaseImage base with
+    | some (domain, _) =>
+      pol.terraneEnabled &&
+        (pol.terraneDomains.isEmpty || pol.terraneDomains.contains domain)
+    | none => !(t!"terrane:".isPrefixOf base) || pol.terraneEnabled
+
 /-- The checks of a spec against the policy, for an owner with the given
 home directory and administrator status. -/
 def checks (pol : HostPolicy) (home : Text) (admin : Bool) (spec : Spec) : List (List Refusal) :=
-  [need (pol.images.contains spec.base) .image,
+  [need (allowsBaseImage pol spec.base) .image,
    need (decide (spec.limits.disk ≤ pol.maxDisk)) .disk,
    need (decide (spec.limits.memory ≤ pol.maxMemory)) .memory,
    need (decide (spec.limits.cpu ≤ pol.maxCpu)) .cpu,
@@ -244,8 +257,12 @@ theorem permits_limits (permits : Permits pol home admin spec) :
     spec.base ∈ pol.images ∧ spec.limits.disk ≤ pol.maxDisk ∧
       spec.limits.memory ≤ pol.maxMemory ∧ spec.limits.cpu ≤ pol.maxCpu ∧
       spec.limits.tasks ≤ pol.maxTasks := by
-  have image : need (pol.images.contains spec.base) .image = [] :=
+  have image : need (allowsBaseImage pol spec.base) .image = [] :=
     permits.check (by simp [checks])
+  have imageMem : spec.base ∈ pol.images := by
+    have h := need_nil.mp image
+    simp only [allowsBaseImage, Bool.and_eq_true, List.contains_eq_mem, decide_eq_true_eq] at h
+    exact h.1
   have disk : need (decide (spec.limits.disk ≤ pol.maxDisk)) .disk = [] :=
     permits.check (by simp [checks])
   have memory : need (decide (spec.limits.memory ≤ pol.maxMemory)) .memory = [] :=
@@ -254,7 +271,7 @@ theorem permits_limits (permits : Permits pol home admin spec) :
     permits.check (by simp [checks])
   have tasks : need (decide (spec.limits.tasks ≤ pol.maxTasks)) .tasks = [] :=
     permits.check (by simp [checks])
-  exact ⟨by simpa using need_nil.mp image, of_decide_eq_true (need_nil.mp disk),
+  exact ⟨imageMem, of_decide_eq_true (need_nil.mp disk),
     of_decide_eq_true (need_nil.mp memory), of_decide_eq_true (need_nil.mp cpu),
     of_decide_eq_true (need_nil.mp tasks)⟩
 

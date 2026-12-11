@@ -9,7 +9,7 @@ use crate::alloc::{UID_SPAN, address as alloc_address, gateway as alloc_gateway}
 use crate::authz::AuthzPolicy;
 use crate::spec::{
     AttachSource, Publish, SchemaError, SecretSource, Spec, Target, as_object, field_err, get_str,
-    get_str_list, get_u32, get_u64, valid_store_path,
+    get_str_list, get_u32, get_u64, parse_terrane_base_image, valid_store_path,
 };
 use crate::text::beneath;
 
@@ -110,6 +110,9 @@ pub struct HostPolicy {
     pub init: String,
     /// Optional Terrane content-addressed tree store integration policy.
     pub terrane: TerranePolicy,
+    /// Optional host directory containing an offline APM package registry
+    /// bind-mounted read-only at `/run/host/registry`.
+    pub host_registry: Option<String>,
 }
 
 /// Policy refusal reason produced by [`HostPolicy::refusals`].
@@ -235,12 +238,29 @@ impl HostPolicy {
                 && publish.host_port <= self.publish_high)
     }
 
+    /// Returns whether `base` is permitted by this host policy (`Sandbox.HostPolicy.allowsBaseImage`).
+    #[must_use]
+    pub fn allows_base_image(&self, base: &str) -> bool {
+        if !self.images.iter().any(|img| img == base) {
+            return false;
+        }
+        if let Some((domain, _)) = parse_terrane_base_image(base) {
+            self.terrane.enabled
+                && (self.terrane.domains.is_empty()
+                    || self.terrane.domains.iter().any(|d| d == &domain))
+        } else if base.starts_with("terrane:") {
+            self.terrane.enabled
+        } else {
+            true
+        }
+    }
+
     /// Evaluates every policy check against `spec` for an owner with `home` and `admin`.
     #[must_use]
     pub fn refusals(&self, home: &str, admin: bool, spec: &Spec) -> Vec<Refusal> {
         let mut out = Vec::new();
 
-        if !self.images.contains(&spec.base) {
+        if !self.allows_base_image(&spec.base) {
             out.push(Refusal::Image);
         }
         if spec.limits.disk > self.max_disk {
@@ -384,6 +404,13 @@ impl HostPolicy {
             _ => TerranePolicy::default(),
         };
 
+        let host_registry = match obj.get("hostRegistry") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.is_empty() => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err(field_err("hostRegistry", "expected string or null")),
+        };
+
         Ok(Self {
             users: get_u32(obj, "users")?,
             admins: get_u32(obj, "admins")?,
@@ -407,6 +434,7 @@ impl HostPolicy {
             publish_high: get_u32(obj, "publishHigh")?,
             init: get_str(obj, "init")?.to_string(),
             terrane,
+            host_registry,
         })
     }
 
@@ -445,6 +473,7 @@ impl HostPolicy {
             "publishLow": self.publish_low,
             "publishHigh": self.publish_high,
             "init": self.init,
+            "hostRegistry": self.host_registry,
             "terrane": {
                 "enabled": self.terrane.enabled,
                 "store": self.terrane.store,

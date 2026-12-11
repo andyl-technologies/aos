@@ -207,7 +207,7 @@ fn read_host_config_file(raw_path: &str) -> Result<Vec<u8>, (i32, String)> {
     Ok(content.into_bytes())
 }
 
-fn exec_guest_helper(
+pub(super) fn exec_guest_helper(
     client: &CliClient<'_>,
     id: u64,
     argv: &[String],

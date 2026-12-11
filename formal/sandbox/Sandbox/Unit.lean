@@ -173,7 +173,8 @@ def placement (host : Host) (spec : Spec) : List Opt :=
    ⟨.bind, some (Runtime.path host.id .store ++ t!":/nix/store")⟩,
    ⟨.bindRo, some host.init⟩,
    ⟨.bindRo, some (Runtime.path host.id .mnt ++ t!":/mnt")⟩,
-   ⟨.bindRo, some (Runtime.path host.id .config ++ t!":/run/host/config")⟩] ++
+   ⟨.bindRo, some (Runtime.path host.id .config ++ t!":/run/host/config")⟩,
+   ⟨.bindRo, some (Runtime.path host.id .hostProfile ++ t!":/run/host/profile")⟩] ++
   (if spec.sockets.isEmpty then []
    else [⟨.bindRo, some (Runtime.path host.id .sockets ++ t!":/run/host/sockets")⟩]) ++
   spec.secrets.map fun secret =>
@@ -268,7 +269,7 @@ theorem argv_no_host_nix_daemon (host : Host) (spec : Spec)
     rcases hmem with ((h1 | h2) | h3)
     · simp at h1
     · rcases h2 with ((h | h) | h)
-      · rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h
+      · rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h
         all_goals try (simp [Runtime.path, runDir, runRoot, Runtime.relative] at h)
         exact hinit h.symm
       · split at h <;> simp [Runtime.path, runDir, runRoot, Runtime.relative] at h
@@ -283,7 +284,7 @@ theorem argv_no_host_nix_daemon (host : Host) (spec : Spec)
     rcases hmem with ((h1 | h2) | h3)
     · rcases h1 with h | h | h | h | h | h | h | h | h <;> subst h <;> simp at hkey
     · rcases h2 with ((h | h) | h)
-      · rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h
+      · rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h
         all_goals subst h
         all_goals try simp at hkey
         rfl
