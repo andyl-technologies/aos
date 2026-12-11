@@ -21,7 +21,8 @@ impl Database {
             .backend
             .query_opt(
                 "SELECT t.owner_kind, t.owner_id, t.scope_key, t.permissions,
-                        t.expires_at, t.revoked_at, t.rotated_at, t.owner_incarnation
+                        t.expires_at, t.revoked_at, t.rotated_at, t.owner_incarnation,
+                        t.created_at
                  FROM tokens t
                  JOIN authorization_scopes a ON a.scope_key = t.scope_key
                  LEFT JOIN orgs o ON o.id = a.org_id
@@ -50,8 +51,23 @@ impl Database {
         let expires_at: Option<i64> = row.get(4)?;
         let revoked_at: Option<i64> = row.get(5)?;
         let rotated_at: Option<i64> = row.get(6)?;
+        let created_at: i64 = row.get(8)?;
         if let Some(exp) = expires_at
             && now >= exp
+        {
+            return Ok(None);
+        }
+        // LIFE-14 / LIFE-18: fail closed on pre-restore credentials while
+        // external revocation-log sync is pending, and refuse any token whose
+        // expiry falls at or before the monotonic revocation pruning horizon.
+        let restore_rev = self.restore_revocation_state().await?;
+        if restore_rev.sync_pending && restore_rev.floor_at.is_none_or(|floor| created_at <= floor)
+        {
+            return Ok(None);
+        }
+        if let Some(horizon) = restore_rev.horizon_at
+            && let Some(exp) = expires_at
+            && exp <= horizon
         {
             return Ok(None);
         }

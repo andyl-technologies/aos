@@ -111,9 +111,9 @@ impl RpcService {
                 .org_is_active(org_id)
                 .await
                 .map_err(RpcError::internal)?
-            {
-                return Err(RpcError::not_found("registry"));
-            }
+        {
+            return Err(RpcError::not_found("registry"));
+        }
         let claims = self.require_claims(auth)?;
         let scope = self.registry_scope(registry).await?;
         self.require_permission(&claims, Permission::Read, &scope)
@@ -140,9 +140,9 @@ impl RpcService {
                 .org_is_active(org_id)
                 .await
                 .map_err(RpcError::internal)?
-            {
-                return Err(RpcError::not_found("registry"));
-            }
+        {
+            return Err(RpcError::not_found("registry"));
+        }
         let claims = self.require_claims(auth)?;
         let scope = self.registry_scope(registry).await?;
         self.require_permission(&claims, Permission::Publish, &scope)
@@ -165,6 +165,18 @@ impl RpcService {
         perm: Permission,
         scope: &Scope,
     ) -> Result<(), RpcError> {
+        if !perm.is_read_only()
+            && self
+                .db
+                .is_restore_reconciliation_pending()
+                .await
+                .map_err(RpcError::internal)?
+        {
+            return Err(RpcError::FailedPrecondition(
+                "mutating operations are refused while post-restore reconciliation is pending"
+                    .into(),
+            ));
+        }
         if !self.claims_have_live_provenance(claims).await? {
             return Err(RpcError::Unauthenticated(
                 "bearer credential is no longer active".into(),

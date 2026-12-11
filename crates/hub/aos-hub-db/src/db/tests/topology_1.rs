@@ -1137,6 +1137,20 @@ async fn registry_placement_delete_detaches_only_terminal_placement_history() {
     assert!(blockers.object_presence);
     assert!(blockers.publication);
     assert!(!blockers.active_publication);
+    // RUN-9 / RUN-17: direct deletion of an active placement is refused until
+    // it transitions through `draining` (or `offline`).
+    assert!(
+        !db.delete_registry_surface_placement(placement.id, placement.resource_version)
+            .await
+            .unwrap()
+    );
+    db.backend
+        .execute(
+            "UPDATE surface_placements SET desired_state = 'draining' WHERE id = ?1",
+            &vals![placement.id],
+        )
+        .await
+        .unwrap();
     assert!(
         db.delete_registry_surface_placement(placement.id, placement.resource_version)
             .await
@@ -1226,7 +1240,7 @@ async fn delete_surface_placement_rejects_sole_live_copy_and_allows_redundant_or
     );
     assert!(db.surface_placement(p1.id).await.unwrap().is_some());
 
-    // Empty p2 can be deleted cleanly (let's create p3 to test redundancy first).
+    // Empty p3 is refused while `active`, and succeeds once marked `draining` (`RUN-9`/`RUN-17`).
     let mut p3_spec = topology_placement(
         SurfaceTarget::BinaryCache(cache_id),
         "empty-spare",
@@ -1235,6 +1249,19 @@ async fn delete_surface_placement_rejects_sole_live_copy_and_allows_redundant_or
     );
     p3_spec.binding_id = binding_id;
     let p3 = db.create_surface_placement(&p3_spec).await.unwrap();
+    assert!(
+        !db.delete_surface_placement(p3.id, p3.resource_version)
+            .await
+            .unwrap(),
+        "direct deletion of an active placement must be refused"
+    );
+    db.backend
+        .execute(
+            "UPDATE surface_placements SET desired_state = 'draining' WHERE id = ?1",
+            &vals![p3.id],
+        )
+        .await
+        .unwrap();
     assert!(
         db.delete_surface_placement(p3.id, p3.resource_version)
             .await
@@ -1336,11 +1363,26 @@ async fn delete_surface_placement_rejects_sole_live_copy_and_allows_redundant_or
         "stale copy verification on sibling placement must not authorize deleting sole fresh copy"
     );
 
-    // Refresh r2's verification timestamp within the freshness window -> r1 can now be deleted!
+    // Refresh r2's verification timestamp within the freshness window ->
+    // direct delete while r1 is still `active` is still refused (`RUN-17`),
+    // and succeeds once r1 transitions to `draining`!
     db.backend
         .execute(
             "UPDATE object_placements SET observed_at = ?1 WHERE surface_object_id = ?2 AND placement_id = ?3",
             &vals![now, reg_obj.id, r2.id],
+        )
+        .await
+        .unwrap();
+    assert!(
+        !db.delete_registry_surface_placement(r1.id, r1.resource_version)
+            .await
+            .unwrap(),
+        "direct deletion of active placement r1 must be refused even with fresh sibling copy"
+    );
+    db.backend
+        .execute(
+            "UPDATE surface_placements SET desired_state = 'draining' WHERE id = ?1",
+            &vals![r1.id],
         )
         .await
         .unwrap();

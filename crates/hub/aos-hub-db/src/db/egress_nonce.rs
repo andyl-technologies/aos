@@ -119,9 +119,20 @@ impl Database {
         if assertion.expires_at < accepted_at {
             bail!("hybrid ingress assertion is already expired");
         }
+        // RUN-14 / LIFE-13: refuse mutating hybrid ingress envelopes while
+        // post-restore reconciliation is pending, and reject any envelope whose
+        // deployment incarnation does not match the current durable incarnation.
+        self.require_not_restore_quarantined().await?;
+        let current_incarnation = self.deployment_incarnation().await?;
+        if assertion.effective_incarnation() != current_incarnation {
+            return Ok(false);
+        }
+
+        let incarnation_bytes = current_incarnation.to_be_bytes();
         let mut nonce_hasher = Sha256::new();
         for part in [
             assertion.deployment_id.as_bytes(),
+            incarnation_bytes.as_slice(),
             assertion.request_id.as_bytes(),
         ] {
             nonce_hasher.update((part.len() as u64).to_be_bytes());
@@ -135,6 +146,7 @@ impl Database {
         let mut digest_hasher = Sha256::new();
         for part in [
             assertion.deployment_id.as_bytes(),
+            incarnation_bytes.as_slice(),
             assertion.method.as_bytes(),
             assertion.path_and_query.as_bytes(),
             assertion.body_sha256.as_bytes(),
@@ -300,6 +312,7 @@ mod tests {
         let assertion = crate::hybrid_ingress::HybridIngressAssertion {
             version: 1,
             deployment_id: "deploy-1".into(),
+            deployment_incarnation: None,
             issued_at: 1_700_000_000,
             expires_at: 1_700_000_030,
             request_id: "req-mutating-1".into(),

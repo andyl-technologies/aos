@@ -18,6 +18,7 @@ fn request() -> MirrorLiveQueryCandidateRequest {
             request: crate::hybrid_ingress::HybridIngressAssertion {
                 version: 1,
                 deployment_id: "deployment-1".into(),
+                deployment_incarnation: None,
                 issued_at: 100,
                 expires_at: 130,
                 request_id: "query-original-1".into(),
@@ -65,14 +66,10 @@ fn query_purpose_and_reply_bind_actual_output_and_fresh_original() {
     );
     let stream_signature =
         super::super::sign_mirror_live_candidate(&key, &request.candidate).unwrap();
-    assert!(verify_mirror_live_query_candidate(
-        &key,
-        &stream_signature,
-        &body,
-        "deployment-1",
-        101
-    )
-    .is_err());
+    assert!(
+        verify_mirror_live_query_candidate(&key, &stream_signature, &body, "deployment-1", 101)
+            .is_err()
+    );
 
     let reply = reply(&request);
     let body = serde_json::to_vec(&reply).unwrap();
