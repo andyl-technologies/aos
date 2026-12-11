@@ -107,6 +107,11 @@ pub(crate) struct NativeUploadState {
     pub baseline: Option<NativeBaseline>,
     /// Permanent content mismatch, preventing repeated expensive verification.
     pub integrity_failed: bool,
+    /// Whether the underlying storage provider is qualified to refuse late
+    /// `UploadPart` requests after `CompleteMultipartUpload` or
+    /// `AbortMultipartUpload` (`UP-19`). Defaults to `false` (fail-closed wait).
+    #[serde(default)]
+    pub provider_refuses_late_parts: bool,
 }
 
 impl NativeUploadState {

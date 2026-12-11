@@ -106,6 +106,9 @@ pub struct DirectUploadReapReport {
     pub direct_sessions_raced: u64,
     /// Expired `direct_upload_sessions` rows that failed to settle.
     pub direct_sessions_failed: u64,
+    /// Expired `direct_upload_sessions` rows fenced before claiming because a
+    /// hybrid `create-stage` outcome remains unknown (`UP-18`).
+    pub direct_sessions_fenced: u64,
     /// Non-terminal `native_direct_uploads` rows inspected in this sweep.
     pub native_uploads_scanned: u64,
     /// Expired `native_direct_uploads` rows transitioned to `aborted`.
@@ -122,6 +125,8 @@ pub struct DirectUploadReapReport {
     /// `blocked_unknown` `native_direct_uploads` rows settled via background
     /// read-back recovery.
     pub native_unknown_settled: u64,
+    /// Recorded direct-upload staging leaks positively removed and marked swept (`UP-19`).
+    pub staging_leaks_swept: u64,
     /// Whether either table hit its page budget and may have more overdue rows.
     pub has_more: bool,
 }
@@ -169,6 +174,26 @@ pub struct DirectUploadReapCursor {
 /// `aborting`) so subsequent sweeps retry cleanup.
 #[async_trait]
 pub trait DirectUploadReapHook: Send + Sync {
+    /// Checks whether an expired `direct_upload_sessions` row may be claimed
+    /// for abort, fencing hybrid sessions whose Worker DO journal still holds
+    /// an unknown `create-stage` outcome (`UP-18`).
+    ///
+    /// Returning `Ok(false)` skips the row without mutating SQL state so the
+    /// session cannot be prematurely reaped before its stage-creation arrival
+    /// window resolves or positive absence is confirmed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fence inspection fails; the reaper fails closed
+    /// and skips claiming the row.
+    async fn pre_claim_direct_session_allowed(
+        &self,
+        _session: &ExpiredDirectUploadSession,
+        _now: i64,
+    ) -> Result<bool> {
+        Ok(true)
+    }
+
     /// Attempts provider or broker cleanup for one claimed overdue
     /// `direct_upload_sessions` row.
     ///
@@ -240,6 +265,23 @@ pub trait DirectUploadReapHook: Send + Sync {
     async fn on_blocked_unknown_native_upload(
         &self,
         _upload: &NativeDirectUploadRecord,
+        _now: i64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Removes one recorded direct-upload staging leak whose owning session has
+    /// ended and whose `safe_sweep_at` horizon has elapsed (`UP-19`).
+    ///
+    /// Returns `Ok(true)` once provider removal or absence is positively
+    /// confirmed, or `Ok(false)` to leave the leak unswept for a later sweep.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if provider cleanup fails.
+    async fn sweep_staging_leak(
+        &self,
+        _leak: &aos_hub_db::db::DirectUploadStagingLeak,
         _now: i64,
     ) -> Result<bool> {
         Ok(false)
@@ -508,6 +550,30 @@ pub async fn reap_expired_direct_uploads_with_cursor_and_owner(
             after_expires_at = candidate.expires_at;
             after_session_id.clone_from(&candidate.session_id);
 
+            // UP-18: inspect hybrid DO create-stage fence BEFORE mutating SQL
+            // into `abort_pending`, so an unknown `create-stage` cannot be
+            // prematurely claimed or reaped.
+            if let Some(hook) = hook {
+                match hook.pre_claim_direct_session_allowed(candidate, now).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        report.direct_sessions_fenced =
+                            report.direct_sessions_fenced.saturating_add(1);
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            deployment_id = %candidate.deployment_id,
+                            session_id = %candidate.session_id,
+                            error = %format!("{error:#}"),
+                            "direct upload pre-claim fence check failed; failing closed without claiming"
+                        );
+                        report.hook_failures = report.hook_failures.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+
             let claimed = match db
                 .claim_expired_direct_upload_session_for_abort_leased(
                     candidate,
@@ -748,13 +814,57 @@ pub async fn reap_expired_direct_uploads_with_cursor_and_owner(
     }
 
     // 3. Bounded evidence-driven settlement pass for `abort_unknown` direct
-    //    sessions and `blocked_unknown` native uploads (requires a live hook).
+    //    sessions, `blocked_unknown` native uploads, and due staging leaks (`UP-19`).
     if let Some(hook) = hook {
         settle_abort_unknown_direct_sessions(db, now, config, hook, cursor, &mut report).await?;
         settle_blocked_unknown_native_uploads(db, now, config, hook, cursor, &mut report).await?;
+        sweep_due_direct_upload_staging_leaks(db, now, config, hook, &mut report).await?;
     }
 
     Ok(report)
+}
+
+/// Sweeps one bounded page of recorded direct-upload staging leaks whose
+/// owning session is terminal and whose `safe_sweep_at` wait has elapsed (`UP-19`).
+async fn sweep_due_direct_upload_staging_leaks(
+    db: &Database,
+    now: i64,
+    config: DirectUploadReapConfig,
+    hook: &dyn DirectUploadReapHook,
+    report: &mut DirectUploadReapReport,
+) -> Result<()> {
+    let leaks = db
+        .list_due_direct_upload_staging_leaks(now, config.page_size)
+        .await?;
+    for leak in &leaks {
+        match hook.sweep_staging_leak(leak, now).await {
+            Ok(true) => {
+                if db
+                    .mark_direct_upload_staging_leak_swept(
+                        &leak.deployment_id,
+                        &leak.session_id,
+                        leak.placement_id,
+                        now,
+                    )
+                    .await?
+                {
+                    report.staging_leaks_swept = report.staging_leaks_swept.saturating_add(1);
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    deployment_id = %leak.deployment_id,
+                    session_id = %leak.session_id,
+                    placement_id = leak.placement_id,
+                    error = %format!("{error:#}"),
+                    "direct upload staging leak sweep failed; retaining leak record for retry"
+                );
+                report.hook_failures = report.hook_failures.saturating_add(1);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Runs one bounded page of evidence-driven settlement for `abort_unknown`
@@ -2308,5 +2418,242 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ticket_after.state, "aborted");
+    }
+
+    #[tokio::test]
+    async fn up18_and_up19_reaper_fences_unknown_create_stage_and_sweeps_terminal_leaks() {
+        struct FenceAndSweepHook {
+            allow_claim: AtomicBool,
+            swept: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl DirectUploadReapHook for FenceAndSweepHook {
+            async fn pre_claim_direct_session_allowed(
+                &self,
+                _session: &ExpiredDirectUploadSession,
+                _now: i64,
+            ) -> Result<bool> {
+                Ok(self.allow_claim.load(Ordering::SeqCst))
+            }
+
+            async fn on_expired_direct_session(
+                &self,
+                _session: &ExpiredDirectUploadSession,
+                _now: i64,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            async fn on_expired_native_upload(
+                &self,
+                _upload: &NativeDirectUploadRecord,
+                _now: i64,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            async fn sweep_staging_leak(
+                &self,
+                leak: &aos_hub_db::db::DirectUploadStagingLeak,
+                _now: i64,
+            ) -> Result<bool> {
+                self.swept
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:{}", leak.session_id, leak.leaked_bytes));
+                Ok(true)
+            }
+        }
+
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        db.install_write_failure_test_tickets().await.unwrap();
+        let user = db
+            .create_user("fence-sweep@example.test", None)
+            .await
+            .unwrap();
+        let actor_slot = DirectActorSlot {
+            kind: DirectActorKind::User,
+            numeric_id: WireInteger::new(u64::try_from(user).unwrap()),
+            incarnation: db
+                .principal_incarnation(aos_hub_model::domain::Principal::user(user))
+                .await
+                .unwrap()
+                .unwrap(),
+        };
+        let ticket = db
+            .begin_cache_write_ticket(
+                "fenced-create-ticket",
+                1,
+                1,
+                1,
+                1,
+                1,
+                "nar/fenced.nar",
+                1_024,
+                "single",
+                Some(1),
+                0,
+                0,
+                100,
+                10,
+                None,
+                None,
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        let credential = |purpose: &str| DirectCredentialRevision {
+            purpose: purpose.into(),
+            credential_id: "cred-1".into(),
+            generation: WireInteger::new(1),
+            secret_version_ref: "env:TEST".into(),
+            credential_fingerprint: "a".repeat(64),
+        };
+        let session = "fenced-create-session".to_owned();
+        let mut admission = DirectUploadAdmission {
+            session_id: session.clone(),
+            principal_id: actor_slot.principal_id("deployment").unwrap(),
+            actor_slot,
+            intent: DirectUploadIntent {
+                version: 1,
+                client_operation_id: "7".repeat(64),
+                target: DirectUploadTarget::CacheObject {
+                    cache_id: "cache:00000000000000000000000000000001".into(),
+                    path: "nar/fenced.nar".into(),
+                },
+                expected_sha256: "b".repeat(64),
+                byte_size: WireInteger::new(1024),
+                part_size: WireInteger::new(5 * 1024 * 1024),
+                dependency_phase: DirectDependencyPhase::Content,
+                transfer_mode: DirectTransferMode::DirectRequired,
+            },
+            logical_fingerprint: String::new(),
+            expires_at: WireInteger::new(100),
+            placements: vec![DirectPlacement {
+                placement_id: WireInteger::new(1),
+                placement_resource_version: WireInteger::new(1),
+                write_spec_version: WireInteger::new(1),
+                binding_id: WireInteger::new(1),
+                binding_resource_version: WireInteger::new(1),
+                binding_write_revision: WireInteger::new(1),
+                final_key: "cache/nar/fenced.nar".into(),
+                staging_prefix: ".aos-direct-upload".into(),
+                private_stage_policy: DirectPrivateStagePolicyRef {
+                    policy_id: "private".into(),
+                    policy_digest: "d".repeat(64),
+                    namespace: "bucket".into(),
+                },
+                protected_profile_digest: "e".repeat(64),
+                checksum_algorithm: DirectChecksumAlgorithm::Md5,
+                physical: DirectPhysicalContext::DeploymentR2 {
+                    deployment_id: "deployment".into(),
+                    bucket_namespace: "bucket".into(),
+                },
+                write_credential: credential("write"),
+                read_credential: credential("read"),
+                presign_credential: credential("presign"),
+            }],
+        };
+        admission.logical_fingerprint = admission.fingerprint("deployment").unwrap();
+        db.admit_direct_upload(
+            "deployment",
+            &admission,
+            "cache:00000000000000000000000000000001",
+            &DirectSqlOwner::Cache {
+                cache_id: 1,
+                ticket_id: ticket.ticket_id.clone(),
+            },
+            10,
+        )
+        .await
+        .unwrap();
+
+        // Record a staging leak for a LIVE native session and for an ENDED (absent/terminal) session.
+        let live_native = NativeDirectUploadRecord {
+            session_id: "live-native-leak".into(),
+            deployment_id: "deployment".into(),
+            principal_id: "principal-1".into(),
+            client_operation_id: "op-live-leak".into(),
+            oci_upload_id: None,
+            state: "uploading".into(),
+            source_sha256: "f".repeat(64),
+            declared_size: 4096,
+            verified_sha256: None,
+            verified_size: None,
+            materialization_placement_id: Some(1),
+            materialization_binding_id: Some(1),
+            state_json: serde_json::json!({
+                "original": { "expires_at": 10_000, "owner": "Publication" },
+                "state": "uploading"
+            })
+            .to_string(),
+            resource_version: 1,
+        };
+        db.create_native_direct_upload(&live_native).await.unwrap();
+        db.record_direct_upload_staging_leak(&aos_hub_db::db::DirectUploadStagingLeak {
+            deployment_id: "deployment".into(),
+            session_id: "live-native-leak".into(),
+            runtime_kind: "native".into(),
+            binding_id: 1,
+            placement_id: 1,
+            staging_path: ".aos-direct-upload/native/live/1".into(),
+            staging_upload: Some("up-live".into()),
+            staging_etag: None,
+            leaked_bytes: 4096,
+            recorded_at: 100,
+            safe_sweep_at: 200,
+            reason: "abort_before_unqualified_staging_wait".into(),
+            swept_at: None,
+        })
+        .await
+        .unwrap();
+        db.record_direct_upload_staging_leak(&aos_hub_db::db::DirectUploadStagingLeak {
+            deployment_id: "deployment".into(),
+            session_id: "ended-native-leak".into(),
+            runtime_kind: "native".into(),
+            binding_id: 1,
+            placement_id: 1,
+            staging_path: ".aos-direct-upload/native/ended/1".into(),
+            staging_upload: Some("up-ended".into()),
+            staging_etag: None,
+            leaked_bytes: 8192,
+            recorded_at: 100,
+            safe_sweep_at: 600,
+            reason: "abort_before_unqualified_staging_wait".into(),
+            swept_at: None,
+        })
+        .await
+        .unwrap();
+
+        let hook = Arc::new(FenceAndSweepHook {
+            allow_claim: AtomicBool::new(false),
+            swept: Mutex::new(Vec::new()),
+        });
+        let reaper = DirectUploadReaper::new(Arc::clone(&db)).with_hook(hook.clone());
+
+        // At t=500: unknown create-stage fences claiming (row stays `admitted` / Creating!),
+        // live leak is spared, and ended leak is not yet past safe_sweep_at (600).
+        let report1 = reaper.reap(500).await.unwrap();
+        assert_eq!(report1.direct_sessions_fenced, 1);
+        assert_eq!(report1.direct_sessions_reaped, 0);
+        assert_eq!(report1.staging_leaks_swept, 0);
+        let row = db
+            .direct_upload_session("deployment", &session)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, DirectSessionState::Creating);
+        assert!(row.abort_intent.is_none());
+
+        // At t=700 after create-stage resolves: session reaps AND ended leak is swept
+        // while live leak remains spared!
+        hook.allow_claim.store(true, Ordering::SeqCst);
+        let report2 = reaper.reap(700).await.unwrap();
+        assert_eq!(report2.direct_sessions_fenced, 0);
+        assert_eq!(report2.direct_sessions_reaped, 1);
+        assert_eq!(report2.staging_leaks_swept, 1);
+        assert_eq!(*hook.swept.lock().unwrap(), vec!["ended-native-leak:8192"]);
     }
 }

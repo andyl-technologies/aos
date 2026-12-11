@@ -657,3 +657,92 @@ async fn reclaimed_deletion_job_re_dispatches_same_request_id_with_higher_claim_
     assert_eq!(job.attempt_count, 1);
     assert_eq!(job.claim_epoch, 2);
 }
+
+#[tokio::test]
+async fn eff6_gc_controller_threads_observed_and_job_bound_guard_incarnation() {
+    let db = inventory_fixture(Some("upload-one")).await;
+    let plan = db
+        .build_cache_gc_plan_topology(
+            1,
+            "actor-scope",
+            "user:1",
+            "inc-plan",
+            "inc-digest",
+            100,
+            200,
+        )
+        .await
+        .unwrap();
+    db.apply_cache_gc_plan_topology(&ApplyCacheGcPlan {
+        plan_id: plan.plan_id.clone(),
+        claim_id: "inc-apply".into(),
+        operation_id: "inc-op".into(),
+        actor_scope_digest: "actor-scope".into(),
+        confirmation_hash: plan.confirmation_hash.clone(),
+        now: 101,
+    })
+    .await
+    .unwrap();
+
+    let jobs = db
+        .list_cache_gc_deletion_jobs_topology(1, Some("inc-op"))
+        .await
+        .unwrap();
+    let narinfo = jobs.iter().find(|job| job.phase == "narinfo").unwrap();
+    let action_row = db
+        .fixture_backend()
+        .query_opt(
+            "SELECT object.object_key, job.expected_etag
+             FROM object_deletion_jobs job
+             JOIN surface_objects object
+               ON object.id = job.surface_object_id
+              AND object.cache_id = job.cache_id
+             WHERE job.cache_id = 1 AND job.job_id = ?1",
+            &[aos_hub_db::value::Value::Text(narinfo.job_id.clone())],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let object_key: String = action_row.get(0).unwrap();
+    let expected_etag: Option<String> = action_row.get(1).unwrap();
+
+    // Record observed guard incarnation from `/head` matching the reviewed object identity.
+    db.record_observed_guard_incarnation(
+        narinfo.placement_id,
+        &object_key,
+        narinfo.expected_provider_version.as_deref(),
+        expected_etag.as_deref(),
+        7,
+    )
+    .await
+    .unwrap();
+
+    let recorded = Arc::new(Mutex::new(None));
+    let db = Arc::new(db);
+    let controller = crate::gc_controller::CacheGcDeletionController::new(
+        Arc::clone(&db),
+        Arc::new(RecordingStorage(Arc::clone(&recorded))),
+    );
+    let stats = controller.run_due(105, 10).await.unwrap();
+    assert_eq!(stats.failed, 1);
+    assert_eq!(
+        recorded
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .expected_incarnation,
+        Some(7)
+    );
+
+    // Job-bound incarnation overrides observed fallback when present.
+    db.record_deletion_job_guard_incarnation(&narinfo.job_id, 11)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.lookup_deletion_job_guard_incarnation(&narinfo.job_id)
+            .await
+            .unwrap(),
+        Some(11)
+    );
+}

@@ -17,6 +17,67 @@ pub const DEFAULT_REAP_LEASE_SECONDS: i64 = 120;
 
 const DEFAULT_REAP_OWNER: &str = "default-reaper";
 
+/// Key prefix in `instance_config` for durable direct-upload staging leak records (`UP-19`).
+pub const DIRECT_UPLOAD_STAGING_LEAK_KEY_PREFIX: &str = "direct_upload_staging_leak:";
+
+/// Durable sized record of a direct-upload staging upload or object whose
+/// immediate removal was deferred (unqualified wait horizon) or failed (`UP-8` / `UP-19`).
+///
+/// Persisted in `instance_config` under [`DIRECT_UPLOAD_STAGING_LEAK_KEY_PREFIX`]
+/// so staging objects are never silently orphaned across restarts and can only
+/// be swept once the owning session is terminal and `safe_sweep_at` has passed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectUploadStagingLeak {
+    /// Owning Hub deployment identifier.
+    pub deployment_id: String,
+    /// Direct upload session identifier.
+    pub session_id: String,
+    /// Runtime owning the session (`"native"` or `"hybrid"`).
+    pub runtime_kind: String,
+    /// Storage binding identifier hosting the leaked staging resource.
+    pub binding_id: i64,
+    /// Surface placement identifier hosting the leaked staging resource.
+    pub placement_id: i64,
+    /// Staging key or placement-relative path of the leaked upload/object.
+    pub staging_path: String,
+    /// Optional open multipart upload identifier to abort on sweep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_upload: Option<String>,
+    /// Optional strong ETag of a materialized staging object to delete on sweep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_etag: Option<String>,
+    /// Exact declared byte size of the leaked staging object (`UP-8` / `UP-19`).
+    pub leaked_bytes: u64,
+    /// Unix timestamp (seconds) when the leak was recorded.
+    pub recorded_at: i64,
+    /// Earliest Unix timestamp (seconds) when background sweeping may remove it.
+    pub safe_sweep_at: i64,
+    /// Static reason code explaining why immediate removal did not complete.
+    pub reason: String,
+    /// Unix timestamp (seconds) when positive provider removal completed, if swept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swept_at: Option<i64>,
+}
+
+fn direct_upload_staging_leak_key(
+    deployment_id: &str,
+    session_id: &str,
+    placement_id: i64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"aos.direct-upload.staging-leak.v1\0");
+    hasher.update(deployment_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(session_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(placement_id.to_be_bytes());
+    format!(
+        "{DIRECT_UPLOAD_STAGING_LEAK_KEY_PREFIX}{}",
+        hex::encode(hasher.finalize())
+    )
+}
+
 /// Summary of one overdue non-terminal `direct_upload_sessions` row eligible
 /// for background reaping.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -717,5 +778,173 @@ impl Database {
                 }
             }
         }
+    }
+
+    /// Persists a durable sized direct-upload staging leak record in
+    /// `instance_config` so unremovable or wait-deferred staging uploads are
+    /// tracked for background sweeping (`UP-8` / `UP-19`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if leak metadata is invalid or persistence fails.
+    pub async fn record_direct_upload_staging_leak(
+        &self,
+        leak: &DirectUploadStagingLeak,
+    ) -> Result<()> {
+        ensure!(
+            !leak.deployment_id.is_empty()
+                && !leak.session_id.is_empty()
+                && matches!(leak.runtime_kind.as_str(), "native" | "hybrid")
+                && leak.binding_id > 0
+                && leak.placement_id > 0
+                && !leak.staging_path.is_empty()
+                && !leak.reason.is_empty()
+                && leak.recorded_at > 0
+                && leak.safe_sweep_at >= 0,
+            "direct upload staging leak record is invalid"
+        );
+        let key = direct_upload_staging_leak_key(
+            &leak.deployment_id,
+            &leak.session_id,
+            leak.placement_id,
+        );
+        let encoded = serde_json::to_string(leak)?;
+        self.instance_config_set(&key, &encoded).await
+    }
+
+    /// Lists up to `limit` unswept [`DirectUploadStagingLeak`] records whose
+    /// `safe_sweep_at <= now` AND whose owning upload session is terminal
+    /// (`committed`, `aborted`, or absent), sparing all live sessions (`UP-19`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid bounds or database failure.
+    pub async fn list_due_direct_upload_staging_leaks(
+        &self,
+        now: i64,
+        limit: u32,
+    ) -> Result<Vec<DirectUploadStagingLeak>> {
+        ensure!(
+            now > 0 && (1..=MAX_DIRECT_UPLOAD_REAP_PAGE).contains(&limit),
+            "direct upload staging leak sweep bounds are invalid"
+        );
+        let rows = self
+            .backend
+            .query(
+                "SELECT value FROM instance_config
+                  WHERE config_key LIKE 'direct_upload_staging_leak:%'
+                  ORDER BY config_key ASC",
+                &[],
+            )
+            .await?;
+        let mut due = Vec::new();
+        for row in rows {
+            if due.len() >= limit as usize {
+                break;
+            }
+            let raw: String = row.get(0)?;
+            let Ok(leak) = serde_json::from_str::<DirectUploadStagingLeak>(&raw) else {
+                continue;
+            };
+            if leak.swept_at.is_some() || leak.safe_sweep_at > now {
+                continue;
+            }
+            if !self
+                .is_direct_upload_session_terminal(
+                    &leak.runtime_kind,
+                    &leak.deployment_id,
+                    &leak.session_id,
+                )
+                .await?
+            {
+                continue;
+            }
+            due.push(leak);
+        }
+        Ok(due)
+    }
+
+    /// Marks a recorded [`DirectUploadStagingLeak`] as positively swept at
+    /// `swept_at` after verifying its owning session is terminal and
+    /// `swept_at >= leak.safe_sweep_at` (`UP-19`).
+    ///
+    /// Returns `Ok(true)` if the record transitioned from unswept to swept, or
+    /// `Ok(false)` if it was already swept or absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session is still live, `swept_at` precedes
+    /// `safe_sweep_at`, or persistence fails.
+    pub async fn mark_direct_upload_staging_leak_swept(
+        &self,
+        deployment_id: &str,
+        session_id: &str,
+        placement_id: i64,
+        swept_at: i64,
+    ) -> Result<bool> {
+        ensure!(
+            swept_at > 0,
+            "direct upload staging leak sweep timestamp must be positive"
+        );
+        let key = direct_upload_staging_leak_key(deployment_id, session_id, placement_id);
+        let Some(raw) = self.instance_config_get(&key).await? else {
+            return Ok(false);
+        };
+        let mut leak: DirectUploadStagingLeak = serde_json::from_str(&raw)?;
+        if leak.swept_at.is_some() {
+            return Ok(false);
+        }
+        ensure!(
+            swept_at >= leak.safe_sweep_at,
+            "direct upload staging leak sweep window has not elapsed"
+        );
+        ensure!(
+            self.is_direct_upload_session_terminal(
+                &leak.runtime_kind,
+                &leak.deployment_id,
+                &leak.session_id,
+            )
+            .await?,
+            "direct upload staging leak sweep refuses live session"
+        );
+        leak.swept_at = Some(swept_at);
+        let encoded = serde_json::to_string(&leak)?;
+        self.instance_config_set(&key, &encoded).await?;
+        Ok(true)
+    }
+
+    async fn is_direct_upload_session_terminal(
+        &self,
+        runtime_kind: &str,
+        deployment_id: &str,
+        session_id: &str,
+    ) -> Result<bool> {
+        let state: Option<String> = match runtime_kind {
+            "native" => self
+                .backend
+                .query_opt(
+                    "SELECT state FROM native_direct_uploads
+                      WHERE deployment_id = ?1 AND session_id = ?2",
+                    &vals![deployment_id, session_id],
+                )
+                .await?
+                .map(|row| row.get(0))
+                .transpose()?,
+            "hybrid" => self
+                .backend
+                .query_opt(
+                    "SELECT state FROM direct_upload_sessions
+                      WHERE deployment_id = ?1 AND session_id = ?2",
+                    &vals![deployment_id, session_id],
+                )
+                .await?
+                .map(|row| row.get(0))
+                .transpose()?,
+            other => anyhow::bail!("unknown direct upload leak runtime kind '{other}'"),
+        };
+        Ok(matches!(
+            state.as_deref(),
+            None | Some("committed" | "aborted")
+        ))
     }
 }

@@ -1684,6 +1684,7 @@ fn validate_result(plan: &StorageWorkPlan, result: &StorageWorkResult) -> Result
             StorageWorkOutcome::Head {
                 object,
                 guarded_source,
+                ..
             },
         ) => {
             protected_inspection::validate_source_shape(path, object, guarded_source.as_ref())?;
@@ -1799,6 +1800,10 @@ fn validate_result(plan: &StorageWorkPlan, result: &StorageWorkResult) -> Result
         | (
             StorageWorkOperation::ReapDirectUpload { .. },
             StorageWorkOutcome::DirectUploadReaped { .. },
+        )
+        | (
+            StorageWorkOperation::CheckDirectUploadReapFence { .. },
+            StorageWorkOutcome::DirectUploadReapFence { .. },
         ) => {
             anyhow::ensure!(
                 result.source_bytes == 0,
@@ -2439,6 +2444,7 @@ impl HybridSurfaceFetch {
                         StorageWorkOutcome::Head {
                             object,
                             guarded_source,
+                            ..
                         } => Ok(Some((object, guarded_source))),
                         _ => {
                             anyhow::bail!("positive pull-through import has no exact delivery HEAD")
@@ -2450,6 +2456,7 @@ impl HybridSurfaceFetch {
             StorageWorkOutcome::Head {
                 object,
                 guarded_source,
+                ..
             } => Ok(Some((object, guarded_source))),
             _ => bail!("storage Worker returned an unexpected head result"),
         }
@@ -3911,6 +3918,33 @@ impl RemoteStorageWorkClient {
         };
         Ok(external_open_uploads)
     }
+
+    /// Inspects the hybrid `HybridDirectUpload` DO journal for an unknown
+    /// `create-stage` outcome before SQL reaping claims the session (`UP-18`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Worker refuses the plan or fails to inspect the
+    /// session's journal.
+    pub async fn check_direct_upload_reap_fence(
+        &self,
+        placement: &SurfacePlacementRecord,
+        binding: &BindingRecord,
+        admission: aos_hub_db::direct_upload::DirectUploadAdmission,
+        now: i64,
+    ) -> Result<aos_hub_db::storage_work::DirectUploadReapFenceStatus> {
+        let plan = self.plan_for_placement(
+            placement,
+            binding,
+            StorageWorkOperation::CheckDirectUploadReapFence { admission },
+            now,
+        )?;
+        let result = self.execute(&plan).await?;
+        let StorageWorkOutcome::DirectUploadReapFence { status } = result.outcome else {
+            bail!("storage Worker did not return direct upload reap fence status");
+        };
+        Ok(status)
+    }
 }
 
 async fn delete_hybrid_probe(
@@ -4567,6 +4601,7 @@ mod tests {
             source_bytes: 0,
             outcome: StorageWorkOutcome::Head {
                 guarded_source: None,
+                guard_incarnation: None,
                 object: StorageObjectIdentity {
                     provider_version: None,
                     key: "registry/HEAD".into(),

@@ -7,7 +7,7 @@
 //! Cross-request OCI hash continuations require a real provider version; their
 //! wire state has no permanent closure pin for the protected versionless form.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::db::OciSha256State;
 use aos_hub_db::storage_authority::external_object::copy::CopySourceObject;
 use aos_hub_db::storage_authority::lease::LeaseEffect;
@@ -22,8 +22,8 @@ use aos_hub_service::s3surface::S3Surface;
 use worker::{Env, Fetch, Headers, Method, Request, RequestInit, RequestRedirect};
 
 use super::super::{
-    config::{configured, Config as ObjectConfig},
-    protocol::{digest, GUARD_HEADER, MAX_MESSAGE, SCOPE_HEADER},
+    config::{Config as ObjectConfig, configured},
+    protocol::{GUARD_HEADER, MAX_MESSAGE, SCOPE_HEADER, digest},
     storage,
 };
 use super::{config, read_control, stream, window::DispatchWindow};
@@ -215,6 +215,7 @@ pub(crate) async fn execute(
                 result.map_or(Outcome::NotFound, |object| Outcome::Head {
                     object,
                     guarded_source: None,
+                    guard_incarnation: None,
                 }),
                 0,
             )

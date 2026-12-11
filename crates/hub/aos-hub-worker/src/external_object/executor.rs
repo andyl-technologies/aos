@@ -368,6 +368,7 @@ pub(crate) async fn execute_probe_plan(
         } => (
             StorageWorkOutcome::Head {
                 guarded_source: None,
+                guard_incarnation: None,
                 object: aos_hub_db::storage_work::StorageObjectIdentity {
                     key: plan.object_key(path)?,
                     size: object.bytes.parse()?,

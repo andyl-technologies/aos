@@ -153,6 +153,7 @@ async fn frozen_hybrid_cleanup_keeps_old_address_after_placement_and_capability_
                         match objects.get(&object_key) {
                             Some(size) => StorageWorkOutcome::Head {
                                 guarded_source: None,
+                                guard_incarnation: None,
                                 object: StorageObjectIdentity {
                                     provider_version: Some("current-upload-v2".into()),
                                     key: object_key,

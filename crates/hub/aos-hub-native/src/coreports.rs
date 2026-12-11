@@ -1345,7 +1345,9 @@ impl core_sw::SurfaceWrite for LocalFsWrite {
         // returned target is rebased onto the canonical parent.
         let contained = self.contained_target(&target).await?;
         let _guard = crate::local_fs_delete::lock_object(&contained).await;
-        write_atomic(&contained, bytes).await
+        write_atomic(&contained, bytes).await?;
+        crate::local_fs_delete::bump_incarnation(&contained);
+        Ok(())
     }
 
     fn supports_conditional_write(&self) -> bool {
@@ -1393,6 +1395,7 @@ impl core_sw::SurfaceWrite for LocalFsWrite {
             }
         }
         write_atomic(&contained, bytes).await?;
+        crate::local_fs_delete::bump_incarnation(&contained);
         Ok(core_sw::ConditionalWriteOutcome::Written)
     }
 
@@ -1418,6 +1421,7 @@ impl core_sw::SurfaceWrite for LocalFsWrite {
         match tokio::fs::remove_file(&canonical).await {
             Ok(()) => {
                 sync_parent_directory(&canonical).await?;
+                crate::local_fs_delete::bump_incarnation(&canonical);
                 Ok(())
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),

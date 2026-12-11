@@ -310,12 +310,32 @@ impl CacheGcDeletionController {
             Ok(deleter) => deleter,
             Err(error) => return backend_failure("unsupported_backend", &format!("{error:#}")),
         };
+        // EFF-6: thread reviewed or observed guard incarnation into guarded
+        // DeleteIfMatches so stale deletions are refused by the physical guard.
+        let expected_incarnation = match self
+            .db
+            .lookup_deletion_job_guard_incarnation(&receipt.job_id)
+            .await
+        {
+            Ok(Some(incarnation)) => Some(incarnation),
+            Ok(None) => self
+                .db
+                .lookup_observed_guard_incarnation(
+                    receipt.placement_id,
+                    &receipt.object_key,
+                    receipt.expected_provider_version.as_deref(),
+                    receipt.expected_etag.as_deref(),
+                )
+                .await
+                .unwrap_or(None),
+            Err(_) => None,
+        };
         let expected = SurfaceDeletePrecondition {
             expected_provider_version: receipt.expected_provider_version.clone(),
             etag: receipt.expected_etag.clone(),
             content_hash: receipt.expected_hash.clone(),
             size: receipt.expected_size,
-            expected_incarnation: None,
+            expected_incarnation,
         };
         match deleter
             .delete_if_matches_claimed(&receipt.object_key, &expected, &receipt.request_id)

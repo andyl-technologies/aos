@@ -32,15 +32,18 @@ use worker::{
 const BINDING: &str = "HYBRID_OBJECT_GUARD";
 const KEY_HEADER: &str = "x-aos-hybrid-object-key";
 const DELIVERY_DEADLINE_HEADER: &str = "x-aos-guard-delivery-deadline";
+const SESSION_ID_HEADER: &str = "x-aos-guard-session-id";
 const NEXT_ATTEMPT_KEY: &str = "guard-next-attempt";
 const INCARNATION_KEY: &str = "guard-incarnation";
 
 use crate::hybrid_object_state::{
     DEFAULT_DELIVERY_DEADLINE_SECS, DEFAULT_DISPATCH_LAG_SECS, DeleteReceipt, Mutation,
     MutationKind, MutationOutcome, MutationReceipt, PendingIntent, ReadbackObservation,
-    ReadbackSettlement, StoredPending, check_delete_incarnation, check_delivery_deadline,
+    ReadbackSettlement, SessionClosureOutcome, SessionClosureRecord, StoredPending,
+    check_delete_incarnation, check_delivery_deadline, check_session_not_closed,
     matches_delete_observation, observe_when_ready, recover_delete, recover_mutation,
-    settle_unknown_pending_delete, settle_unknown_pending_mutation,
+    session_closure_storage_key, settle_unknown_pending_delete, settle_unknown_pending_mutation,
+    validate_session_closure_write,
 };
 pub(crate) use crate::hybrid_object_state::{DeleteClaim, DeleteOutcome};
 
@@ -73,6 +76,21 @@ struct ReceiptCheckRequest {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloseSessionRequest {
+    session_id: String,
+    outcome: SessionClosureOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadClosureRequest {
+    session_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum GuardReply {
     Acknowledged,
@@ -90,6 +108,9 @@ enum GuardReply {
     },
     Receipt {
         outcome: Option<MutationOutcome>,
+    },
+    Closure {
+        closure: Option<SessionClosureRecord>,
     },
 }
 
@@ -249,6 +270,20 @@ impl DurableObject for HybridObjectGuard {
         let bucket = self
             .env
             .bucket(aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT)?;
+        // UP-21: deterministically reject delayed or replayed mutations/reads
+        // carrying a session header whose book has already been closed.
+        if let Some(session_id) = request.headers().get(SESSION_ID_HEADER)?
+            && !matches!(path.as_str(), "/close-session" | "/read-closure")
+        {
+            let closure = self
+                .state
+                .storage()
+                .get::<SessionClosureRecord>(&session_closure_storage_key(&session_id))
+                .await?;
+            if check_session_not_closed(closure.as_ref()).is_err() {
+                return Response::error("guard session already closed", 409);
+            }
+        }
         // Automatically repair any stale pending fence whose receipt already
         // exists, and settle undispatched or post-lag unknown intents before
         // admitting any operation on this key.
@@ -478,6 +513,44 @@ impl DurableObject for HybridObjectGuard {
                     }
                 }
                 GuardReply::Acknowledged
+            }
+            "/close-session" if request.method() == Method::Post => {
+                let close: CloseSessionRequest = request.json().await?;
+                let ckey = session_closure_storage_key(&close.session_id);
+                let existing = self
+                    .state
+                    .storage()
+                    .get::<SessionClosureRecord>(&ckey)
+                    .await?;
+                let incarnation = Some(self.current_incarnation().await?);
+                let candidate = SessionClosureRecord {
+                    session_id: close.session_id,
+                    outcome: close.outcome,
+                    closed_at: aos_hub_model::clock::now_unix_secs(),
+                    incarnation,
+                    reason: close.reason,
+                };
+                validate_session_closure_write(existing.as_ref(), &candidate)
+                    .map_err(storage_error)?;
+                let persisted = match existing {
+                    Some(prior) => prior,
+                    None => {
+                        self.state.storage().put(&ckey, &candidate).await?;
+                        candidate
+                    }
+                };
+                GuardReply::Closure {
+                    closure: Some(persisted),
+                }
+            }
+            "/read-closure" if request.method() == Method::Post => {
+                let query: ReadClosureRequest = request.json().await?;
+                let closure = self
+                    .state
+                    .storage()
+                    .get::<SessionClosureRecord>(&session_closure_storage_key(&query.session_id))
+                    .await?;
+                GuardReply::Closure { closure }
             }
             _ => return Response::error("not found", 404),
         };

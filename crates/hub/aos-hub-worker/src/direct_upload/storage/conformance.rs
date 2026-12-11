@@ -83,6 +83,38 @@ async fn exercise(request: &mut Request, env: &Env) -> Result<()> {
                 ),
                 "direct journal admission was not retained"
             );
+            let create_id = crate::direct_upload::verification::step_id(
+                admission,
+                admission.placements[0].placement_id,
+                &admission.intent.client_operation_id,
+                "create-stage",
+            )?;
+            let create_effect = Effect::new(
+                create_id.clone(),
+                &(admission, admission.placements[0].placement_id),
+                false,
+            )?;
+            let create_nonce = "ce".repeat(32);
+            call(
+                env,
+                admission,
+                Operation::Begin {
+                    effect: create_effect,
+                    nonce: create_nonce.clone(),
+                    side: EffectSide::Lifecycle,
+                },
+            )
+            .await?;
+            call(
+                env,
+                admission,
+                Operation::Finish {
+                    operation_id: create_id,
+                    nonce: create_nonce,
+                    terminal: serde_json::json!({"kind": "managed", "receipt": {"upload_id": "fixture-upload", "empty": null}}),
+                },
+            )
+            .await?;
             ensure!(
                 matches!(
                     call(

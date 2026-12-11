@@ -11,6 +11,7 @@ mod native_provider;
 mod native_state;
 mod native_targets;
 pub mod reap_hook;
+pub mod reconcile;
 
 use aos_hub_service::direct_upload::{DirectInlineKeys, DirectUploadService};
 use std::sync::Arc;
