@@ -138,10 +138,10 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 ## Crucible
 
 - [Crucible engineering](crucible/README.md) indexes the deterministic multi-VM
-  simulation harness: foundations, QEMU integration, bounded host RAM paging,
-  the CNP/1 node contract, boundary protocols, event/assertion semantics,
-  session control plane, exploration and time-travel debugging, and determinism
-  gates.
+  simulation harness: foundations, Lean 4 formal model and oracle protocol,
+  QEMU integration, bounded host RAM paging, the CNP/1 node contract, boundary
+  protocols, event/assertion semantics, session control plane, exploration and
+  time-travel debugging, and determinism gates.
 - [Campaigns](crucible/campaigns/README.md) indexes persistent, adaptive
   exploration of one scenario lineage, choice protocol, hot fork, Run Arena and
   journals, storage, observability, and performance baselines.
