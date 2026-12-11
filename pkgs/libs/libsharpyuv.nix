@@ -1,14 +1,13 @@
 ##! libsharpyuv — Sharp RGB-to-YUV conversion for image codecs.
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   buildPackages,
-  stdenv,
 }: let
   sourceVersion = "1.6.0";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libsharpyuv";
     smokeTest = lib.qualification.commandProbe {
@@ -125,84 +124,53 @@ in
       hash = "0r25ikisj6chsgn4fwxszx629kv476l2lk1dk08zsa86pw4p1az4";
     };
 
-    buildDeps = [buildPackages.gnumake buildPackages.pkg-config];
+    extraBuildDeps = [buildPackages.pkg-config];
     runtimeDeps = [];
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd libwebp-${sourceVersion}
-          '';
-        }
-        {
-          name = "configure";
-          script = ''
-            $CONFIG_SHELL ./configure $configureFlags --prefix="$out" --enable-libsharpyuv
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            # SharpYUV has its own public library and install target in WebP's source tree.
-            make -C sharpyuv -j"$NIX_BUILD_CORES" SHELL="$CONFIG_SHELL"
-          '';
-        }
-      ]
-      ++ (
-        if stdenv.isCross
-        then []
-        else [
-          {
-            name = "check";
-            script = ''
-              cat > conversion-test.c <<'C'
-              #include <stdint.h>
-              #include <string.h>
-              #include "sharpyuv/sharpyuv.h"
-              #include "sharpyuv/sharpyuv_csp.h"
+    dontDisableStatic = true;
+    configureFlags = ["--enable-libsharpyuv"];
 
-              int main(void) {
-                  const SharpYuvConversionMatrix *matrix =
-                      SharpYuvGetConversionMatrix(kSharpYuvMatrixRec601Full);
-                  uint8_t rgb[16 * 16 * 3], y[16 * 16], u[8 * 8], v[8 * 8];
+    # SharpYUV has its own public library and install target in WebP's source tree.
+    makeFlags = ["-C" "sharpyuv" ''SHELL="$CONFIG_SHELL"''];
 
-                  for (int value = 0; value <= 255; value += 255) {
-                      memset(rgb, value, sizeof(rgb));
-                      if (!SharpYuvConvert(rgb, rgb + 1, rgb + 2, 3, 16 * 3, 8,
-                                           y, 16, u, 8, v, 8, 8, 16, 16, matrix)) {
-                          return 1;
-                      }
+    checkPhase = ''
+      cat > conversion-test.c <<'C'
+      #include <stdint.h>
+      #include <string.h>
+      #include "sharpyuv/sharpyuv.h"
+      #include "sharpyuv/sharpyuv_csp.h"
 
-                      for (unsigned i = 0; i < sizeof(y); ++i) {
-                          if (y[i] != value) return 2;
-                      }
-                      for (unsigned i = 0; i < sizeof(u); ++i) {
-                          if (u[i] != 128 || v[i] != 128) return 3;
-                      }
-                  }
-                  return 0;
+      int main(void) {
+          const SharpYuvConversionMatrix *matrix =
+              SharpYuvGetConversionMatrix(kSharpYuvMatrixRec601Full);
+          uint8_t rgb[16 * 16 * 3], y[16 * 16], u[8 * 8], v[8 * 8];
+
+          for (int value = 0; value <= 255; value += 255) {
+              memset(rgb, value, sizeof(rgb));
+              if (!SharpYuvConvert(rgb, rgb + 1, rgb + 2, 3, 16 * 3, 8,
+                                   y, 16, u, 8, v, 8, 8, 16, 16, matrix)) {
+                  return 1;
               }
-              C
-              $CC conversion-test.c -I. -Lsharpyuv/.libs \
-                -Wl,-rpath,"$PWD/sharpyuv/.libs" -lsharpyuv -o conversion-test
-              ./conversion-test
-            '';
+
+              for (unsigned i = 0; i < sizeof(y); ++i) {
+                  if (y[i] != value) return 2;
+              }
+              for (unsigned i = 0; i < sizeof(u); ++i) {
+                  if (u[i] != 128 || v[i] != 128) return 3;
+              }
           }
-        ]
-      )
-      ++ [
-        {
-          name = "install";
-          script = ''
-            make -C sharpyuv install SHELL="$CONFIG_SHELL"
-            mkdir -p "$out/share/licenses/libsharpyuv"
-            cp COPYING PATENTS "$out/share/licenses/libsharpyuv/"
-          '';
-        }
-      ];
+          return 0;
+      }
+      C
+      $CC conversion-test.c -I. -Lsharpyuv/.libs \
+        -Wl,-rpath,"$PWD/sharpyuv/.libs" -lsharpyuv -o conversion-test
+      ./conversion-test
+    '';
+
+    postInstall = ''
+      mkdir -p "$out/share/licenses/libsharpyuv"
+      cp COPYING PATENTS "$out/share/licenses/libsharpyuv/"
+    '';
 
     meta = {
       description = "Sharp RGB-to-YUV conversion library with SIMD acceleration";
