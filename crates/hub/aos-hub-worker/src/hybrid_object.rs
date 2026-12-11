@@ -31,10 +31,14 @@ use worker::{
 
 const BINDING: &str = "HYBRID_OBJECT_GUARD";
 const KEY_HEADER: &str = "x-aos-hybrid-object-key";
+const DELIVERY_DEADLINE_HEADER: &str = "x-aos-guard-delivery-deadline";
+const NEXT_ATTEMPT_KEY: &str = "guard-next-attempt";
+const INCARNATION_KEY: &str = "guard-incarnation";
 
 use crate::hybrid_object_state::{
-    DEFAULT_DISPATCH_LAG_SECS, DeleteReceipt, Mutation, MutationKind, MutationOutcome,
-    MutationReceipt, PendingIntent, ReadbackObservation, ReadbackSettlement, StoredPending,
+    DEFAULT_DELIVERY_DEADLINE_SECS, DEFAULT_DISPATCH_LAG_SECS, DeleteReceipt, Mutation,
+    MutationKind, MutationOutcome, MutationReceipt, PendingIntent, ReadbackObservation,
+    ReadbackSettlement, StoredPending, check_delete_incarnation, check_delivery_deadline,
     matches_delete_observation, observe_when_ready, recover_delete, recover_mutation,
     settle_unknown_pending_delete, settle_unknown_pending_mutation,
 };
@@ -109,6 +113,17 @@ impl DurableObject for HybridObjectGuard {
         };
         if !valid_key(&key) || !self.matches_key(&key)? {
             return Response::error("object key does not match its guard", 400);
+        }
+        // EFF-13: enforce caller-to-guard delivery deadline on entry against
+        // the guard's own clock before touching guard storage or provider I/O.
+        if let Some(raw_deadline) = request.headers().get(DELIVERY_DEADLINE_HEADER)? {
+            let Ok(deadline) = raw_deadline.parse::<i64>() else {
+                return Response::error("invalid guard delivery deadline", 400);
+            };
+            let now = aos_hub_model::clock::now_unix_secs();
+            if check_delivery_deadline(Some(deadline), now).is_err() {
+                return Response::error("guard request delivery deadline expired", 408);
+            }
         }
 
         let path = request.url()?.path().to_owned();
@@ -302,10 +317,17 @@ impl DurableObject for HybridObjectGuard {
                         return Response::error("invalid empty put receipt", 500);
                     }
                     None => {
+                        let attempt = self.pending_mutation_attempt().await?;
                         self.mark_mutation_dispatched(&mutation).await?;
-                        crate::surface::hybrid_r2_put(bucket, &key, &[])
-                            .await
-                            .map_err(storage_error)?;
+                        if let Some(attempt) = attempt {
+                            crate::surface::hybrid_r2_put_with_attempt(bucket, &key, &[], attempt)
+                                .await
+                                .map_err(storage_error)?;
+                        } else {
+                            crate::surface::hybrid_r2_put(bucket, &key, &[])
+                                .await
+                                .map_err(storage_error)?;
+                        }
                         self.finish_mutation(mutation, MutationOutcome::Acknowledged)
                             .await?;
                     }
@@ -512,6 +534,50 @@ impl HybridObjectGuard {
             .map(StoredPending::into_pending_intent))
     }
 
+    async fn pending_mutation_attempt(&self) -> worker::Result<Option<u64>> {
+        Ok(self
+            .pending_mutation()
+            .await?
+            .and_then(|pending| pending.attempt))
+    }
+
+    /// Allocates and durably persists the next strictly monotonic attempt
+    /// number (`1, 2, ...`); this counter is never pruned (`EFF-3`).
+    async fn allocate_next_attempt(&self) -> worker::Result<u64> {
+        let current = self
+            .state
+            .storage()
+            .get::<u64>(NEXT_ATTEMPT_KEY)
+            .await?
+            .unwrap_or(0);
+        let next = current
+            .checked_add(1)
+            .ok_or_else(|| worker::Error::RustError("guard attempt counter exhausted".into()))?;
+        self.state.storage().put(NEXT_ATTEMPT_KEY, next).await?;
+        Ok(next)
+    }
+
+    /// Reads the guard's current monotonic incarnation counter (`EFF-6`).
+    async fn current_incarnation(&self) -> worker::Result<u64> {
+        Ok(self
+            .state
+            .storage()
+            .get::<u64>(INCARNATION_KEY)
+            .await?
+            .unwrap_or(0))
+    }
+
+    /// Advances and durably persists the guard's monotonic incarnation counter
+    /// after a committed visible PUT/COMPLETE/DELETE (`EFF-6`).
+    async fn advance_incarnation(&self) -> worker::Result<u64> {
+        let current = self.current_incarnation().await?;
+        let next = current.checked_add(1).ok_or_else(|| {
+            worker::Error::RustError("guard incarnation counter exhausted".into())
+        })?;
+        self.state.storage().put(INCARNATION_KEY, next).await?;
+        Ok(next)
+    }
+
     async fn schedule_recovery_alarm(&self) -> worker::Result<()> {
         let delay = u64::try_from(DEFAULT_DISPATCH_LAG_SECS.saturating_add(1)).unwrap_or(16);
         self.state
@@ -633,8 +699,10 @@ impl HybridObjectGuard {
                 self.state.storage().delete("pending-mutation").await?;
             }
         } else {
+            let attempt = self.allocate_next_attempt().await?;
             let intent = PendingIntent::reserved(mutation.clone())
-                .with_expected_content(expected_sha256, expected_size);
+                .with_expected_content(expected_sha256, expected_size)
+                .with_attempt(attempt);
             // Persist before dispatch: process eviction must not unlock a late effect.
             self.state
                 .storage()
@@ -671,20 +739,29 @@ impl HybridObjectGuard {
         mutation: Mutation,
         outcome: MutationOutcome,
     ) -> worker::Result<()> {
-        let receipt = MutationReceipt { mutation, outcome };
+        let pending = self.pending_mutation().await?;
+        let attempt = pending
+            .as_ref()
+            .filter(|item| item.intent == mutation)
+            .and_then(|item| item.attempt);
+        let incarnation = if !matches!(outcome, MutationOutcome::NotPerformed) {
+            Some(self.advance_incarnation().await?)
+        } else {
+            Some(self.current_incarnation().await?)
+        };
+        let receipt = MutationReceipt {
+            mutation,
+            outcome,
+            attempt,
+            incarnation,
+        };
         self.state
             .storage()
             .put(&receipt_key(&receipt.mutation), &receipt)
             .await?;
         // A crash between these writes is repaired automatically on the next
         // entry by `repair_pending_state`. Never clear another operation's fence.
-        if self
-            .pending_mutation()
-            .await?
-            .as_ref()
-            .map(|item| &item.intent)
-            == Some(&receipt.mutation)
-        {
+        if pending.as_ref().map(|item| &item.intent) == Some(&receipt.mutation) {
             self.state.storage().delete("pending-mutation").await?;
         }
         Ok(())
@@ -695,6 +772,16 @@ impl HybridObjectGuard {
         claim: DeleteClaim,
         outcome: DeleteOutcome,
     ) -> worker::Result<()> {
+        let pending = self.pending_delete().await?;
+        let attempt = pending
+            .as_ref()
+            .filter(|item| item.intent == claim)
+            .and_then(|item| item.attempt);
+        let incarnation = if matches!(outcome, DeleteOutcome::Deleted { .. }) {
+            Some(self.advance_incarnation().await?)
+        } else {
+            Some(self.current_incarnation().await?)
+        };
         let rkey = format!("delete-receipt:{}", claim.claim_id);
         self.state
             .storage()
@@ -703,16 +790,12 @@ impl HybridObjectGuard {
                 DeleteReceipt {
                     claim: claim.clone(),
                     outcome,
+                    attempt,
+                    incarnation,
                 },
             )
             .await?;
-        if self
-            .pending_delete()
-            .await?
-            .as_ref()
-            .map(|item| &item.intent)
-            == Some(&claim)
-        {
+        if pending.as_ref().map(|item| &item.intent) == Some(&claim) {
             self.state.storage().delete("pending-delete").await?;
         }
         Ok(())
@@ -761,6 +844,19 @@ impl HybridObjectGuard {
             return Ok(outcome);
         }
 
+        // EFF-6: when the caller supplies `expected_incarnation`, refuse stale
+        // deletions immediately if the guard's incarnation counter has moved past it.
+        let current_incarnation = self.current_incarnation().await?;
+        if !check_delete_incarnation(&claim, current_incarnation) {
+            let outcome = DeleteOutcome::PreconditionFailed;
+            self.finish_delete(claim, outcome.clone()).await?;
+            #[cfg(feature = "do-e2e")]
+            if let Some(trace) = &trace {
+                trace.finish();
+            }
+            return Ok(outcome);
+        }
+
         // GC observation shares the mutation boundary. A provider HEAD (even
         // absence) cannot authorize GC while an older write/delete may finish.
         let mutation = self.pending_mutation().await?;
@@ -798,7 +894,8 @@ impl HybridObjectGuard {
                 DeleteOutcome::PreconditionFailed
             }
             Some(_) => {
-                let mut intent = PendingIntent::reserved(claim.clone());
+                let attempt = self.allocate_next_attempt().await?;
+                let mut intent = PendingIntent::reserved(claim.clone()).with_attempt(attempt);
                 self.state.storage().put("pending-key", &key).await?;
                 self.state.storage().put("pending-delete", &intent).await?;
                 self.schedule_recovery_alarm().await?;
@@ -869,6 +966,7 @@ async fn readback_observation(
         etag: head.etag,
         version: head.version,
         verified_sha256,
+        guard_attempt: head.guard_attempt,
     }))
 }
 
@@ -944,6 +1042,9 @@ async fn call(
     let stub = namespace.id_from_name(&guard_name(env, key)?)?.get_stub()?;
     let headers = Headers::new();
     headers.set(KEY_HEADER, key)?;
+    let delivery_deadline =
+        aos_hub_model::clock::now_unix_secs().saturating_add(DEFAULT_DELIVERY_DEADLINE_SECS);
+    headers.set(DELIVERY_DEADLINE_HEADER, &delivery_deadline.to_string())?;
     let mut init = RequestInit::new();
     init.with_method(method)
         .with_headers(headers)
@@ -979,6 +1080,7 @@ pub(crate) async fn head(env: &Env, key: &str) -> Result<Option<crate::r2_adapte
                     version: object
                         .provider_version
                         .context("guard HEAD returned no upload version")?,
+                    guard_attempt: None,
                 })
             })
             .transpose(),

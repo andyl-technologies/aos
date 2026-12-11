@@ -128,6 +128,29 @@ impl TaskSupervisor {
         self.token.clone()
     }
 
+    /// Spawns a periodic schema-lineage drift monitor (`LIFE-4`).
+    ///
+    /// Every `interval`, calls [`aos_hub_db::db::Database::require_schema_identity`].
+    /// If the database schema lineage drifts outside this binary's
+    /// `ServingVersionWindow`, logs a fatal error and cancels the supervisor's
+    /// [`CancellationToken`] so the process fails closed and stops serving.
+    pub fn spawn_schema_drift_check(&self, db: Arc<aos_hub_db::db::Database>, interval: Duration) {
+        let token = self.token.clone();
+        self.spawn_periodic("schema-lineage-drift-check", interval, true, move || {
+            let db = Arc::clone(&db);
+            let token = token.clone();
+            async move {
+                if let Err(error) = db.require_schema_identity().await {
+                    tracing::error!(
+                        error = %format!("{error:#}"),
+                        "fatal: database schema identity drifted outside binary ServingVersionWindow; failing closed"
+                    );
+                    token.cancel();
+                }
+            }
+        });
+    }
+
     /// Spawns a periodic background task whose iteration body is invoked on
     /// every `interval` tick using [`tokio::time::MissedTickBehavior::Delay`].
     ///
@@ -242,10 +265,11 @@ impl TaskSupervisor {
                 }
 
                 if let Ok(mut guard) = statuses.lock()
-                    && let Some(entry) = guard.get_mut(&task_name) {
-                        entry.restarts = entry.restarts.saturating_add(1);
-                        entry.last_heartbeat_unix = now_unix_secs();
-                    }
+                    && let Some(entry) = guard.get_mut(&task_name)
+                {
+                    entry.restarts = entry.restarts.saturating_add(1);
+                    entry.last_heartbeat_unix = now_unix_secs();
+                }
 
                 tokio::select! {
                     () = token.cancelled() => break,
@@ -255,9 +279,10 @@ impl TaskSupervisor {
             }
 
             if let Ok(mut guard) = statuses.lock()
-                && let Some(entry) = guard.get_mut(&task_name) {
-                    entry.running = false;
-                }
+                && let Some(entry) = guard.get_mut(&task_name)
+            {
+                entry.running = false;
+            }
         });
 
         if let Ok(mut guard) = self.handles.lock() {
@@ -318,9 +343,10 @@ impl TaskSupervisor {
 
 fn record_heartbeat(statuses: &Arc<Mutex<BTreeMap<String, TaskStatus>>>, name: &str) {
     if let Ok(mut guard) = statuses.lock()
-        && let Some(entry) = guard.get_mut(name) {
-            entry.last_heartbeat_unix = now_unix_secs();
-        }
+        && let Some(entry) = guard.get_mut(name)
+    {
+        entry.last_heartbeat_unix = now_unix_secs();
+    }
 }
 
 fn now_unix_secs() -> i64 {
@@ -429,6 +455,41 @@ mod tests {
         }
         assert!(runs.load(Ordering::SeqCst) >= 2);
         assert!(supervisor.health(now_unix_secs()).healthy);
+        supervisor.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn schema_drift_check_cancels_supervisor_when_identity_drifts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hub.sqlite");
+        let db = Arc::new(aos_hub_db::db::Database::open(&db_path).await.unwrap());
+        let supervisor = TaskSupervisor::new();
+        let token = supervisor.token();
+
+        supervisor.spawn_schema_drift_check(Arc::clone(&db), Duration::from_millis(25));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !token.is_cancelled(),
+            "matching schema identity must stay healthy"
+        );
+
+        // Drift hub_schema_identity outside this binary's ServingVersionWindow.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE hub_schema_identity SET identity = 'aos-hub/canonical-serving/999999'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !token.is_cancelled() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            token.is_cancelled(),
+            "schema drift outside ServingVersionWindow must fail closed"
+        );
         supervisor.shutdown(Duration::from_secs(2)).await;
     }
 }

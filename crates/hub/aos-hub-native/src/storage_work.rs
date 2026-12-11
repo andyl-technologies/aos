@@ -846,10 +846,8 @@ impl RemoteStorageWorkClient {
         } else {
             Vec::new()
         };
-        let resolved_operation_id = operation_id.or_else(|| match &operation {
-            StorageWorkOperation::DeleteIfMatches { claim_id, .. } => Some(claim_id.clone()),
-            _ => None,
-        });
+        let resolved_operation_id =
+            operation_id.or_else(|| operation.deterministic_operation_id(placement.id, binding.id));
         let plan = StorageWorkPlan {
             version: 1,
             plan_id: uuid::Uuid::new_v4().simple().to_string(),
@@ -2969,6 +2967,7 @@ impl SurfaceFetch for HybridSurfaceFetch {
                 Err(error) => return Err(error),
             }
         };
+        let requested_cursor = cursor;
         let StorageWorkOutcome::ListPage { objects, cursor } = result.outcome else {
             bail!("storage Worker returned an unexpected listing result");
         };
@@ -2989,12 +2988,9 @@ impl SurfaceFetch for HybridSurfaceFetch {
                 },
             ));
         }
-        let paths = entries.iter().map(|(path, _)| path.clone()).collect();
+        let paths: Vec<String> = entries.iter().map(|(path, _)| path.clone()).collect();
+        fetch::validate_list_page_ordering(prefix, requested_cursor, &paths, cursor.as_deref())?;
         let evidence: std::collections::BTreeMap<_, _> = entries.into_iter().collect();
-        anyhow::ensure!(
-            cursor.is_none() || !evidence.is_empty(),
-            "storage Worker returned an empty non-terminal page"
-        );
         Ok(SurfaceListPage {
             paths,
             evidence,

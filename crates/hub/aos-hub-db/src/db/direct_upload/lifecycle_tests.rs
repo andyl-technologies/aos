@@ -1041,3 +1041,145 @@ async fn post_permit_commit_and_abort_succeed_after_binding_and_placement_bump_a
         .unwrap();
     assert_eq!(aborted.state, DirectSessionState::Aborted);
 }
+
+#[tokio::test]
+async fn rollback_unpromoted_direct_upload_clears_baselines_and_restores_abortability() {
+    let db = Database::open_in_memory().await.unwrap();
+    let admitted = original(&db).await;
+    let intent = complete(&admitted);
+    let retained = db
+        .retain_direct_complete("deployment", &admitted.admission.session_id, &intent, 11)
+        .await
+        .unwrap();
+    let stage_proof = stage(&retained, &intent);
+    db.retain_direct_verified_stage(
+        "deployment",
+        &retained,
+        &stage_proof,
+        DirectDependencyPhase::Content,
+        12,
+    )
+    .await
+    .unwrap();
+    let staged = db
+        .direct_upload_session("deployment", &admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let placement = &staged.admission.placements[0];
+    let complete_intent = staged.complete_intent.as_ref().unwrap();
+    let reservation = DirectDestinationBaselineBinding {
+        deployment_id: "deployment".into(),
+        session: complete_intent.session.clone(),
+        admission_expires_at: staged.admission.expires_at,
+        complete_operation_id: complete_intent.operation_id.clone(),
+        complete_intent_digest: complete_intent.fingerprint().unwrap(),
+        placement: placement.public_ref("deployment").unwrap(),
+        protected_profile_digest: placement.protected_profile_digest.clone(),
+        final_key_digest: direct_destination_key_digest(&placement.final_key).unwrap(),
+        scope: DirectDestinationReservationScope::Managed {
+            bucket_namespace: "bucket".into(),
+        },
+        reservation_operation_id: direct_destination_promotion_operation_id(
+            &complete_intent.session,
+            WireInteger::new(1),
+            &complete_intent.operation_id,
+        )
+        .unwrap(),
+        reservation_nonce: "6".repeat(64),
+        reservation_revision: WireInteger::new(1),
+    };
+    let baseline = DirectDestinationBaselineEvidence {
+        binding: reservation,
+        observation_operation_id: "a".repeat(64),
+        issued_at: WireInteger::new(12),
+        expires_at: WireInteger::new(30),
+        state: DirectDestinationBaselineState::Missing {},
+    };
+    let activate = Database::activate_cache_write_ticket_statements(
+        "cache-single-pre",
+        1,
+        None,
+        0,
+        0,
+        None,
+        Some(&admitted.admission.intent.expected_sha256),
+        13,
+    )
+    .unwrap();
+    db.retain_direct_baselines("deployment", &staged, &[baseline], Vec::new(), activate, 13)
+        .await
+        .unwrap();
+    let latched = db
+        .direct_upload_session("deployment", &admitted.admission.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!latched.baselines.is_empty());
+
+    // While latched, direct abort MUST be refused.
+    let abort_req = DirectAbortRequest {
+        session: complete_intent.session.clone(),
+        operation_id: "4".repeat(64),
+        expected_resource_version: latched.resource_version,
+    };
+    assert!(
+        db.retain_direct_abort("deployment", &abort_req, 35)
+            .await
+            .is_err()
+    );
+
+    // Invalid evidence digest and stale resource_version MUST be refused.
+    assert!(
+        db.rollback_unpromoted_direct_upload_session(
+            "deployment",
+            &latched,
+            latched.resource_version,
+            "not-a-digest",
+            36,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        db.rollback_unpromoted_direct_upload_session(
+            "deployment",
+            &latched,
+            WireInteger::new(latched.resource_version.get() - 1),
+            &"5".repeat(64),
+            36,
+        )
+        .await
+        .is_err()
+    );
+
+    // Valid rollback clears baselines and increments resource_version.
+    let rolled_back = db
+        .rollback_unpromoted_direct_upload_session(
+            "deployment",
+            &latched,
+            latched.resource_version,
+            &"5".repeat(64),
+            36,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rolled_back.state, DirectSessionState::StagedVerified);
+    assert!(rolled_back.baselines.is_empty());
+    assert_eq!(
+        rolled_back.resource_version.get(),
+        latched.resource_version.get() + 1
+    );
+
+    // After rollback, retaining an abort at the new resource_version succeeds.
+    let abort_after = DirectAbortRequest {
+        session: complete_intent.session.clone(),
+        operation_id: "6".repeat(64),
+        expected_resource_version: rolled_back.resource_version,
+    };
+    let aborting = db
+        .retain_direct_abort("deployment", &abort_after, 40)
+        .await
+        .unwrap();
+    assert_eq!(aborting.state, DirectSessionState::Aborting);
+}

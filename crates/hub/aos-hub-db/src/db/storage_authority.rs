@@ -300,6 +300,226 @@ impl Database {
         ]).await
     }
 
+    /// Adopts a remote ledger watermark that is ahead of or forked from a
+    /// restored SQL database in one reviewed operator transaction (`AUTH-2`).
+    ///
+    /// Supersedes any local SQL revisions at or above the adopted generation
+    /// (and any forked revision at `remote.generation` whose digest disagrees
+    /// with `remote.digest`), clears stale acknowledgements on
+    /// `storage_authority_admission_heads`, and writes a fail-closed `blocked`
+    /// revision at `remote.generation + 1` chaining directly from
+    /// `(remote.generation, remote.digest)` so ordinary ledger/issuer
+    /// synchronization and acknowledgement can converge immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the physical authority does not exist, `remote`
+    /// disagrees with the authority's `guard_namespace_id`, `remote.generation`
+    /// or `remote.digest` is invalid, `approval_plan_id` does not reference a
+    /// reviewed `topology_plans` row, SQL already matches and acknowledged
+    /// `remote`, or the database transaction fails.
+    pub async fn adopt_storage_authority_from_ledger(
+        &self,
+        remote: &StorageAuthorityRemoteWatermark,
+        approval_plan_id: &str,
+        now: i64,
+    ) -> Result<StorageAuthorityAdmissionRecord> {
+        ensure!(
+            remote.generation > 0
+                && remote.generation < crate::storage_authority::control::MAX_AUTHORITY_GENERATION
+                && remote.digest.len() == 64
+                && remote
+                    .digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+                && !approval_plan_id.is_empty()
+                && approval_plan_id.len() <= 64
+                && now > 0,
+            "invalid storage authority ledger adoption parameters"
+        );
+        let authority = self
+            .physical_storage_authority(&remote.authority_id)
+            .await?
+            .context("physical authority does not exist")?;
+        ensure!(
+            authority.guard_namespace_id == remote.guard_namespace_id,
+            "remote ledger watermark namespace differs from physical authority"
+        );
+        let plan_exists = self
+            .backend
+            .query_opt(
+                "SELECT 1 FROM topology_plans WHERE plan_id = ?1",
+                &vals![approval_plan_id],
+            )
+            .await?
+            .is_some();
+        ensure!(
+            plan_exists,
+            "ledger adoption requires a reviewed topology_plans record"
+        );
+
+        let existing_head = self
+            .backend
+            .query_opt(
+                "SELECT desired_generation, acknowledged_generation, acknowledged_digest
+                 FROM storage_authority_admission_heads
+                 WHERE authority_id = ?1",
+                &vals![remote.authority_id.as_str()],
+            )
+            .await?;
+        if let Some(desired) = self
+            .desired_storage_authority_admission(&remote.authority_id)
+            .await?
+            && desired.generation == remote.generation
+            && desired.digest == remote.digest
+            && existing_head
+                .as_ref()
+                .and_then(|row| row.get::<Option<i64>>(1).ok().flatten())
+                == Some(remote.generation)
+        {
+            anyhow::bail!(
+                "SQL authority head already matches and acknowledged the ledger watermark"
+            );
+        }
+
+        let adopted_generation = remote
+            .generation
+            .checked_add(1)
+            .context("storage authority generation overflowed")?;
+        let spec = SetStorageAuthorityAdmission {
+            authority_id: remote.authority_id.clone(),
+            guard_namespace_id: remote.guard_namespace_id.clone(),
+            expected_generation: remote.generation,
+            expected_digest: Some(remote.digest.clone()),
+            state: StorageAuthorityAdmissionState::Blocked,
+            attestation_id: None,
+            association_ids: Vec::new(),
+        };
+        let digest = canonical_digest(&spec)?;
+        let spec_json = serde_json::to_string(&spec)?;
+        let request_id = format!(
+            "adopt-{}-{}",
+            adopted_generation,
+            &canonical_digest(&(
+                remote.authority_id.as_str(),
+                adopted_generation,
+                approval_plan_id,
+                &digest
+            ))?[..32]
+        );
+
+        let mut statements = Vec::new();
+        if existing_head.is_some() {
+            // Detach desired_generation and clear stale acknowledgement before
+            // pruning superseded or forked revisions.
+            statements.push(
+                Statement::new(
+                    "UPDATE storage_authority_admission_heads
+                     SET desired_generation = NULL,
+                         acknowledged_generation = NULL,
+                         acknowledged_digest = NULL,
+                         resource_version = resource_version + 1
+                     WHERE authority_id = ?1",
+                    vals![remote.authority_id.as_str()],
+                )
+                .expecting(1),
+            );
+        }
+        statements.push(
+            Statement::new(
+                "DELETE FROM storage_authority_control_requests
+                 WHERE authority_id = ?1
+                   AND (generation >= ?2
+                        OR (generation = ?3 AND specification_digest <> ?4))",
+                vals![
+                    remote.authority_id.as_str(),
+                    adopted_generation,
+                    remote.generation,
+                    remote.digest
+                ],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                "DELETE FROM storage_authority_admission_revisions
+                 WHERE authority_id = ?1
+                   AND (generation >= ?2
+                        OR (generation = ?3 AND specification_digest <> ?4))",
+                vals![
+                    remote.authority_id.as_str(),
+                    adopted_generation,
+                    remote.generation,
+                    remote.digest
+                ],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                "INSERT INTO storage_authority_admission_revisions
+                 (authority_id, generation, state, attestation_id, specification_json,
+                  specification_digest, approval_plan_id, approved_at)
+                 VALUES (?1, ?2, 'blocked', NULL, ?3, ?4, ?5, ?6)",
+                vals![
+                    remote.authority_id.as_str(),
+                    adopted_generation,
+                    spec_json,
+                    digest,
+                    approval_plan_id,
+                    now
+                ],
+            )
+            .expecting(1),
+        );
+        if existing_head.is_some() {
+            statements.push(
+                Statement::new(
+                    "UPDATE storage_authority_admission_heads
+                     SET desired_generation = ?2,
+                         acknowledged_generation = NULL,
+                         acknowledged_digest = NULL,
+                         resource_version = resource_version + 1
+                     WHERE authority_id = ?1",
+                    vals![remote.authority_id.as_str(), adopted_generation],
+                )
+                .expecting(1),
+            );
+        } else {
+            statements.push(
+                Statement::new(
+                    "INSERT INTO storage_authority_admission_heads
+                     (authority_id, desired_generation, acknowledged_generation,
+                      acknowledged_digest, resource_version)
+                     VALUES (?1, ?2, NULL, NULL, 1)",
+                    vals![remote.authority_id.as_str(), adopted_generation],
+                )
+                .expecting(1),
+            );
+        }
+        statements.push(
+            Statement::new(
+                "INSERT INTO storage_authority_control_requests
+                 (authority_id, generation, request_id, specification_digest, acknowledged_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL)",
+                vals![
+                    remote.authority_id.as_str(),
+                    adopted_generation,
+                    request_id,
+                    digest
+                ],
+            )
+            .expecting(1),
+        );
+
+        self.backend.checked_batch(&statements).await?;
+        Ok(StorageAuthorityAdmissionRecord {
+            specification: spec,
+            generation: adopted_generation,
+            digest,
+        })
+    }
+
     /// Returns reviewed admission only after persisted and fresh remote agreement.
     ///
     /// Callers must obtain `remote` through an authenticated executor adapter.

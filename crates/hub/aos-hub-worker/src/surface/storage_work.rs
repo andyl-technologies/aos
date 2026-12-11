@@ -822,6 +822,7 @@ pub(crate) async fn execute_r2_storage_work(
                 expected_size: *expected_size,
                 expected_hash: expected_hash.clone(),
                 expected_provider_version: expected_provider_version.clone(),
+                expected_incarnation: None,
             };
             let outcome = crate::hybrid_object::delete_if_matches(env, &object_key, &claim).await?;
             let outcome = match outcome {

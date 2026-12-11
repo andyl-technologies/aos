@@ -101,6 +101,12 @@ pub trait SecretSealer: Send + Sync {
         None
     }
 
+    /// Reports whether `key_id` is loaded on this sealer's keyring for
+    /// decryption (including retained non-active rotation keys).
+    fn has_key_id(&self, key_id: &str) -> bool {
+        self.active_key_id() == Some(key_id)
+    }
+
     /// Returns whether `sealed` is framed under [`Self::active_key_id`] AND
     /// cryptographically authenticates under the current active key material.
     ///
@@ -228,6 +234,11 @@ impl AesGcmSealer {
         self.keys.len()
     }
 
+    /// Iterates over all sealing key identifiers loaded on this keyring.
+    pub fn key_ids(&self) -> impl Iterator<Item = &str> {
+        self.keys.keys().map(String::as_str)
+    }
+
     /// Seals `plaintext` using the active key without a `v1:<kid>:` prefix,
     /// returning raw unpadded base64url `(nonce || ciphertext || tag)`.
     ///
@@ -347,6 +358,10 @@ impl SecretSealer for AesGcmSealer {
 
     fn active_key_id(&self) -> Option<&str> {
         Some(&self.active_key_id)
+    }
+
+    fn has_key_id(&self, key_id: &str) -> bool {
+        self.keys.contains_key(key_id)
     }
 
     fn is_sealed_with_active_key(&self, sealed: &str) -> bool {

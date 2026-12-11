@@ -79,8 +79,8 @@ async fn instance_resources_require_explicit_organization_grants() {
         .unwrap();
     let scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
 
-    assert!(db
-        .load_consumer_scope_grant(
+    assert!(
+        db.load_consumer_scope_grant(
             crate::db::GrantResource::NetworkPolicy {
                 id: "instance:public"
             },
@@ -88,12 +88,14 @@ async fn instance_resources_require_explicit_organization_grants() {
         )
         .await
         .unwrap()
-        .is_none());
-    assert!(db
-        .list_bindings_available_to_scope(&scope)
-        .await
-        .unwrap()
-        .is_empty());
+        .is_none()
+    );
+    assert!(
+        db.list_bindings_available_to_scope(&scope)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let registry_id = db
         .create_managed_registry(org_id, "", "main", "public", &[], false)
         .await
@@ -190,20 +192,23 @@ async fn unused_topology_binding_can_be_checked_and_deleted() {
     let binding_id = create_test_binding(&db, org, "archive", "objects").await;
     create_valid_write_credential(&db, binding_id, "native://archive/write/v1").await;
 
-    assert!(db
-        .binding_delete_blockers(binding_id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.binding_delete_blockers(binding_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let binding = db.binding(binding_id).await.unwrap().unwrap();
-    assert!(db
-        .delete_topology_binding(binding_id, &binding.stable_id, &binding.owner_scope_key, 1,)
-        .await
-        .unwrap());
-    assert!(!db
-        .delete_topology_binding(binding_id, &binding.stable_id, &binding.owner_scope_key, 1,)
-        .await
-        .unwrap());
+    assert!(
+        db.delete_topology_binding(binding_id, &binding.stable_id, &binding.owner_scope_key, 1,)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.delete_topology_binding(binding_id, &binding.stable_id, &binding.owner_scope_key, 1,)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -229,28 +234,31 @@ async fn binding_deletion_rejects_a_different_reviewed_identity() {
         .await
         .unwrap();
 
-    assert!(!db
-        .delete_topology_binding(
+    assert!(
+        !db.delete_topology_binding(
             second_id,
             &first.stable_id,
             &first.owner_scope_key,
             first.resource_version,
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
 
     assert!(db.binding(second_id).await.unwrap().is_some());
-    assert!(db
-        .current_binding_credential(second_id, "write")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.current_binding_credential(second_id, "write")
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert!(db.binding_write_state(second_id).await.unwrap().is_some());
-    assert!(db
-        .binding_write_revision(second_id, write_revision.revision)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.binding_write_revision(second_id, write_revision.revision)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(
         db.list_bindings_available_to_scope(&second.owner_scope_key)
             .await
@@ -267,15 +275,16 @@ async fn deleted_binding_ids_are_not_reallocated() {
     let first_id = create_test_binding(&db, org, "first-id", "first").await;
     let first = db.binding(first_id).await.unwrap().unwrap();
 
-    assert!(db
-        .delete_topology_binding(
+    assert!(
+        db.delete_topology_binding(
             first.id,
             &first.stable_id,
             &first.owner_scope_key,
             first.resource_version,
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
 
     let replacement_id = create_test_binding(&db, org, "replacement-id", "replacement").await;
     assert!(replacement_id > first_id);
@@ -660,10 +669,11 @@ async fn signed_images_require_complete_exact_placement_presence_and_remain_gc_r
         .observe_surface_placement(replica.id, "ready", "complete", 1)
         .await
         .unwrap();
-    assert!(db
-        .mark_index_empty_from_placement(registry_id, replica.id)
-        .await
-        .is_err());
+    assert!(
+        db.mark_index_empty_from_placement(registry_id, replica.id)
+            .await
+            .is_err()
+    );
     assert_eq!(
         db.index_status(registry_id).await.unwrap().unwrap().state,
         "fresh",
@@ -672,11 +682,12 @@ async fn signed_images_require_complete_exact_placement_presence_and_remain_gc_r
     db.record_registry_image_presence(registry_id, replica.id, &identities, unix_now())
         .await
         .unwrap();
-    assert!(db
-        .collectible_image_snapshots(100)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.collectible_image_snapshots(100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let visible = db.list_system_images(registry_id).await.unwrap();
     assert_eq!(visible.len(), 2);
     let mut formats = visible
@@ -757,26 +768,29 @@ async fn signed_images_require_complete_exact_placement_presence_and_remain_gc_r
     assert!(empty.description.is_none());
     assert!(empty.readme.is_none());
     assert!(db.refs_digest(registry_id).await.unwrap().is_none());
-    assert!(db
-        .registry_cache_stack(registry_id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.registry_cache_stack(registry_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(db.collectible_image_snapshots(100).await.unwrap().len(), 4);
     assert!(db.list_packages(registry_id).await.unwrap().is_empty());
     assert!(db.list_releases(registry_id).await.unwrap().is_empty());
     assert!(db.list_channels(registry_id).await.unwrap().is_empty());
     assert!(db.list_roster(registry_id).await.unwrap().is_empty());
-    assert!(db
-        .registry_cache_stack_entries(registry_id)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(db
-        .list_system_image_root_keys(registry_id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.registry_cache_stack_entries(registry_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.list_system_image_root_keys(registry_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         db.channel_floor(registry_id, "stable")
             .await
@@ -819,10 +833,11 @@ async fn topology_operation_retry_is_persistently_idempotent() {
     assert_eq!(first.state, "pending");
     assert_eq!(first.resource_version, 4);
     assert_eq!(replay.resource_version, first.resource_version);
-    assert!(db
-        .mutate_topology_operation("retry-op", 3, "cancel", "retry-key")
-        .await
-        .is_err());
+    assert!(
+        db.mutate_topology_operation("retry-op", 3, "cancel", "retry-key")
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -882,8 +897,8 @@ async fn topology_regrant_cannot_race_a_soft_deleted_scope() {
     .await
     .unwrap();
     db.soft_delete_org(org_id, 100).await.unwrap();
-    assert!(db
-        .grant_consumer_scope(
+    assert!(
+        db.grant_consumer_scope(
             crate::db::GrantResource::NetworkPolicy {
                 id: "instance:public",
             },
@@ -893,7 +908,8 @@ async fn topology_regrant_cannot_race_a_soft_deleted_scope() {
             "request:forbidden-regrant",
         )
         .await
-        .is_err());
+        .is_err()
+    );
     let events: i64 = db
         .backend
         .query_opt(
@@ -992,11 +1008,12 @@ async fn degraded_registry_placement_remains_eligible_for_publication_repair() {
     )
     .await
     .unwrap();
-    assert!(db
-        .registry_publication_write_placements(registry_id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.registry_publication_write_placements(registry_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1079,10 +1096,11 @@ async fn registry_placement_delete_detaches_only_terminal_placement_history() {
         9
     );
 
-    assert!(!db
-        .delete_registry_surface_placement(placement.id, placement.resource_version)
-        .await
-        .unwrap());
+    assert!(
+        !db.delete_registry_surface_placement(placement.id, placement.resource_version)
+            .await
+            .unwrap()
+    );
     assert!(db.surface_placement(placement.id).await.unwrap().is_some());
     assert_eq!(
         db.registry_publication_placement_records(publication_id)
@@ -1119,22 +1137,25 @@ async fn registry_placement_delete_detaches_only_terminal_placement_history() {
     assert!(blockers.object_presence);
     assert!(blockers.publication);
     assert!(!blockers.active_publication);
-    assert!(db
-        .delete_registry_surface_placement(placement.id, placement.resource_version)
-        .await
-        .unwrap());
+    assert!(
+        db.delete_registry_surface_placement(placement.id, placement.resource_version)
+            .await
+            .unwrap()
+    );
     assert!(db.surface_placement(placement.id).await.unwrap().is_none());
-    assert!(db
-        .registry_publication(publication_id)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.registry_publication(publication_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert!(db.surface_object(object.id).await.unwrap().is_some());
-    assert!(db
-        .registry_publication_placement_records(publication_id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.registry_publication_placement_records(publication_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1198,10 +1219,11 @@ async fn delete_surface_placement_rejects_sole_live_copy_and_allows_redundant_or
         .unwrap();
 
     // In-service p1 holds the sole remaining verified copy -> deletion MUST fail closed.
-    assert!(!db
-        .delete_surface_placement(p1.id, p1.resource_version)
-        .await
-        .unwrap());
+    assert!(
+        !db.delete_surface_placement(p1.id, p1.resource_version)
+            .await
+            .unwrap()
+    );
     assert!(db.surface_placement(p1.id).await.unwrap().is_some());
 
     // Empty p2 can be deleted cleanly (let's create p3 to test redundancy first).
@@ -1213,10 +1235,11 @@ async fn delete_surface_placement_rejects_sole_live_copy_and_allows_redundant_or
     );
     p3_spec.binding_id = binding_id;
     let p3 = db.create_surface_placement(&p3_spec).await.unwrap();
-    assert!(db
-        .delete_surface_placement(p3.id, p3.resource_version)
-        .await
-        .unwrap());
+    assert!(
+        db.delete_surface_placement(p3.id, p3.resource_version)
+            .await
+            .unwrap()
+    );
 
     // Once p2 ALSO has a verified present copy, p1 is no longer the sole copy.
     db.backend
@@ -1280,35 +1303,62 @@ async fn delete_surface_placement_rejects_sole_live_copy_and_allows_redundant_or
         .unwrap();
 
     // Sole live copy on active r1 -> rejected.
-    assert!(!db
-        .delete_registry_surface_placement(r1.id, r1.resource_version)
-        .await
-        .unwrap());
-    // Replicate verified copy to active r2 -> r1 can now be deleted!
+    assert!(
+        !db.delete_registry_surface_placement(r1.id, r1.resource_version)
+            .await
+            .unwrap()
+    );
+    // RUN-17: a stale unverified presence row on active r2 older than
+    // MAX_COPY_VERIFICATION_AGE_SECS MUST NOT justify deleting r1!
+    let now = aos_hub_model::clock::now_unix_secs();
+    let stale_observed_at = now - crate::db::MAX_COPY_VERIFICATION_AGE_SECS - 60;
     db.backend
         .execute(
             "INSERT INTO object_placements
                (surface_object_id, cache_id, registry_id, placement_id, state,
                 observed_hash, observed_size, etag, observed_inventory_generation,
                 observed_at, catalog_object_resource_version)
-             VALUES (?1, NULL, ?2, ?3, 'present', ?4, 64, '\"r1\"', 1, 11, 1)",
-            &vals![reg_obj.id, registry_id, r2.id, "b".repeat(64)],
+             VALUES (?1, NULL, ?2, ?3, 'present', ?4, 64, '\"r1\"', 1, ?5, 1)",
+            &vals![
+                reg_obj.id,
+                registry_id,
+                r2.id,
+                "b".repeat(64),
+                stale_observed_at
+            ],
         )
         .await
         .unwrap();
-    assert!(db
-        .delete_registry_surface_placement(r1.id, r1.resource_version)
+    assert!(
+        !db.delete_registry_surface_placement(r1.id, r1.resource_version)
+            .await
+            .unwrap(),
+        "stale copy verification on sibling placement must not authorize deleting sole fresh copy"
+    );
+
+    // Refresh r2's verification timestamp within the freshness window -> r1 can now be deleted!
+    db.backend
+        .execute(
+            "UPDATE object_placements SET observed_at = ?1 WHERE surface_object_id = ?2 AND placement_id = ?3",
+            &vals![now, reg_obj.id, r2.id],
+        )
         .await
-        .unwrap());
+        .unwrap();
+    assert!(
+        db.delete_registry_surface_placement(r1.id, r1.resource_version)
+            .await
+            .unwrap()
+    );
     assert!(db.surface_placement(r1.id).await.unwrap().is_none());
 
     // Now r2 holds the sole live copy -> rejected while active AND STILL
     // rejected when marked `offline` (offline MUST NOT bypass sole-live-copy
     // protection while no other active verified copy exists).
-    assert!(!db
-        .delete_registry_surface_placement(r2.id, r2.resource_version)
-        .await
-        .unwrap());
+    assert!(
+        !db.delete_registry_surface_placement(r2.id, r2.resource_version)
+            .await
+            .unwrap()
+    );
     db.backend
         .execute(
             "UPDATE surface_placements SET desired_state = 'offline' WHERE id = ?1",
@@ -1332,10 +1382,11 @@ async fn delete_surface_placement_rejects_sole_live_copy_and_allows_redundant_or
         )
         .await
         .unwrap();
-    assert!(db
-        .delete_registry_surface_placement(r2.id, r2.resource_version)
-        .await
-        .unwrap());
+    assert!(
+        db.delete_registry_surface_placement(r2.id, r2.resource_version)
+            .await
+            .unwrap()
+    );
     assert!(db.surface_placement(r2.id).await.unwrap().is_none());
 
     // NEW-CACHE-5 / PUB-L1: an object belonging to a pinned `retired`

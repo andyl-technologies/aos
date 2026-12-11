@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 
 use super::HubDataBoundary;
 
@@ -14,6 +14,10 @@ pub(super) const CLEAN_SHUTDOWN_SUFFIX: &str = ".clean-shutdown";
 
 /// Suffix of the explicit operator journal-rebind sidecar.
 pub(super) const REBIND_SUFFIX: &str = ".rebind";
+
+/// Suffix of the durable namespace-used marker created on first initialization
+/// so `Install` refuses a reused authority namespace even at generation 1 (`AUTH-5`).
+pub(super) const NAMESPACE_USED_SUFFIX: &str = ".namespace-used";
 
 /// Pinned open-file identity; no journal contents or current head are cached.
 #[derive(Debug, Clone)]
@@ -58,8 +62,25 @@ impl PrivateFile {
 
     pub(super) fn create_new(path: &Path, boundary: &HubDataBoundary) -> Result<Self> {
         validate_location(path, boundary)?;
+        let marker = namespace_used_path(path);
+        match fs::symlink_metadata(&marker) {
+            Ok(_) => {
+                anyhow::bail!("cannot install fresh issuer journal into an already-used namespace")
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         validate_namespace(path, true)?;
         validate_sidecars(path, true)?;
+        let mut marker_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&marker)
+            .context("persisting durable authority namespace-used marker")?;
+        marker_file.write_all(b"namespace-used-v1\n")?;
+        marker_file.sync_all()?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -69,6 +90,11 @@ impl PrivateFile {
             .open(path)
             .context("creating new private issuer journal")?;
         file.sync_all()?;
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
         Self::capture(path)
     }
 
@@ -224,8 +250,9 @@ impl PrivateFile {
 fn validate_location(path: &Path, boundary: &HubDataBoundary) -> Result<()> {
     absolute_normal(path)?;
     absolute_normal(&boundary.hub_root)?;
-    let _ = aos_fs::open_private_parent(path, aos_fs::CustodyPolicy::user_private())
-        .context("issuer journal parent must be an owner-private directory without symlink ancestors")?;
+    let _ = aos_fs::open_private_parent(path, aos_fs::CustodyPolicy::user_private()).context(
+        "issuer journal parent must be an owner-private directory without symlink ancestors",
+    )?;
     let hub_root = resolved_boundary(&boundary.hub_root)?;
     ensure!(
         !path.starts_with(&hub_root),
@@ -295,6 +322,12 @@ fn private_regular_file(metadata: &Metadata) -> Result<()> {
     Ok(())
 }
 
+fn namespace_used_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(NAMESPACE_USED_SUFFIX);
+    PathBuf::from(name)
+}
+
 fn validate_sidecars(path: &Path, initializing: bool) -> Result<()> {
     for suffix in [
         "-journal",
@@ -302,6 +335,7 @@ fn validate_sidecars(path: &Path, initializing: bool) -> Result<()> {
         "-shm",
         CLEAN_SHUTDOWN_SUFFIX,
         REBIND_SUFFIX,
+        NAMESPACE_USED_SUFFIX,
     ] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
@@ -332,6 +366,7 @@ fn validate_namespace(path: &Path, initializing: bool) -> Result<()> {
         "-shm",
         CLEAN_SHUTDOWN_SUFFIX,
         REBIND_SUFFIX,
+        NAMESPACE_USED_SUFFIX,
     ]
     .into_iter()
     .map(|suffix| {
@@ -348,4 +383,43 @@ fn validate_namespace(path: &Path, initializing: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    #[test]
+    fn namespace_used_marker_persists_and_blocks_reinstallation_after_journal_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub_root = dir.path().join("hub-data");
+        let auth_dir = dir.path().join("authority");
+        fs::create_dir_all(&hub_root).unwrap();
+        fs::create_dir_all(&auth_dir).unwrap();
+        fs::set_permissions(&auth_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let boundary = HubDataBoundary {
+            hub_root,
+            hub_sqlite_file: None,
+        };
+        let journal_path = auth_dir.join("issuer.sqlite");
+
+        let created = PrivateFile::create_new(&journal_path, &boundary).unwrap();
+        assert_eq!(created.path, journal_path);
+        assert!(namespace_used_path(&journal_path).is_file());
+
+        // Existing journal opens cleanly with the `.namespace-used` sidecar present.
+        assert!(PrivateFile::existing(&journal_path, &boundary).is_ok());
+
+        // Removing the journal file while the durable `.namespace-used` marker
+        // remains MUST still refuse a fresh `create_new` installation (`AUTH-5`).
+        fs::remove_file(&journal_path).unwrap();
+        let err = PrivateFile::create_new(&journal_path, &boundary).unwrap_err();
+        assert!(
+            err.to_string().contains("already-used namespace"),
+            "unexpected error: {err:#}"
+        );
+    }
 }

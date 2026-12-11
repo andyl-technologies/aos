@@ -67,6 +67,7 @@ const SOLE_LIVE_COPY_DRAIN_GUARD: &str = "NOT EXISTS (
         WHERE other_op.surface_object_id = op.surface_object_id
           AND other_op.placement_id <> ?1
           AND other_op.state = 'present'
+          AND other_op.observed_at >= ?4
           AND other_p.desired_state = 'active'
       )
   )";
@@ -1587,7 +1588,9 @@ impl Database {
                  WHERE n.materialization_placement_id = ?1
                    AND n.state NOT IN ('committed', 'aborted'))"
         );
-        let values = vals![id, expected_version, placement_target_id].to_vec();
+        let freshness_cutoff =
+            aos_hub_model::clock::now_unix_secs().saturating_sub(MAX_COPY_VERIFICATION_AGE_SECS);
+        let values = vals![id, expected_version, placement_target_id, freshness_cutoff].to_vec();
 
         let Some(owner_row) = self
             .backend
@@ -1749,7 +1752,9 @@ impl Database {
             WHERE n.materialization_placement_id = ?1
               AND n.state NOT IN ('committed', 'aborted'))"
         );
-        let values = vals![id, expected_version, placement_target_id].to_vec();
+        let freshness_cutoff =
+            aos_hub_model::clock::now_unix_secs().saturating_sub(MAX_COPY_VERIFICATION_AGE_SECS);
+        let values = vals![id, expected_version, placement_target_id, freshness_cutoff].to_vec();
 
         let Some(owner_row) = self
             .backend
@@ -1896,6 +1901,185 @@ impl Database {
         ]);
         self.backend.checked_batch(&statements).await?;
         Ok(true)
+    }
+
+    /// Lists up to `limit` placements currently marked `desired_state = 'draining'`
+    /// in deterministic `id ASC` order for background drain execution (`RUN-9`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn list_draining_surface_placements(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<SurfacePlacementRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .backend
+            .query(
+                &format!(
+                    "SELECT {PLACEMENT_COLUMNS} FROM surface_placement_effective
+                     WHERE desired_state = 'draining'
+                     ORDER BY id ASC
+                     LIMIT ?1"
+                ),
+                &vals![i64::try_from(limit)?],
+            )
+            .await?;
+        rows.iter().map(row_to_surface_placement).collect()
+    }
+
+    /// Lists up to `limit` live objects present on `placement_id` that do not
+    /// yet have a fresh verified `present` copy (`observed_at >= freshness_cutoff`)
+    /// on any other active placement of the same surface (`RUN-9`, `RUN-17`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn list_unreplicated_live_objects_on_placement(
+        &self,
+        placement_id: i64,
+        freshness_cutoff: i64,
+        limit: usize,
+    ) -> Result<Vec<UnreplicatedPlacementObject>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .backend
+            .query(
+                "SELECT so.id, so.object_key, so.content_hash, so.size, so.resource_version
+                 FROM object_placements op
+                 JOIN surface_objects so ON so.id = op.surface_object_id
+                 WHERE op.placement_id = ?1
+                   AND op.state = 'present'
+                   AND so.lifecycle_state = 'active'
+                   AND (
+                     so.cache_id IS NOT NULL
+                     OR EXISTS (
+                       SELECT 1 FROM oci_blobs blob
+                       WHERE blob.surface_object_id = so.id
+                         AND blob.lifecycle_state = 'active'
+                     )
+                     OR EXISTS (
+                       SELECT 1 FROM registry_publication_objects rpo
+                       JOIN registry_publications pub
+                         ON pub.publication_id = rpo.publication_id
+                       WHERE rpo.surface_object_id = so.id
+                         AND (
+                           pub.state NOT IN ('failed', 'retired')
+                           OR (pub.state = 'retired' AND (
+                             EXISTS (
+                               SELECT 1 FROM registry_publication_state rps
+                               WHERE rps.current_publication_id = pub.publication_id
+                             )
+                             OR EXISTS (
+                               SELECT 1 FROM release_bundle_publications rbp
+                               WHERE rbp.publication_id = pub.publication_id
+                             )
+                             OR EXISTS (
+                               SELECT 1 FROM release_timestamp_publications rtp
+                               WHERE rtp.publication_id = pub.publication_id
+                             )
+                             OR EXISTS (
+                               SELECT 1 FROM staged_releases sr
+                               WHERE sr.publication_id = pub.publication_id
+                                 AND sr.state IN ('ready', 'releasing', 'released')
+                             )
+                           ))
+                         )
+                     )
+                     OR NOT EXISTS (
+                       SELECT 1 FROM registry_publication_objects rpo
+                       WHERE rpo.surface_object_id = so.id
+                     )
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1
+                     FROM object_placements other_op
+                     JOIN surface_placements other_p
+                       ON other_p.id = other_op.placement_id
+                     WHERE other_op.surface_object_id = op.surface_object_id
+                       AND other_op.placement_id <> ?1
+                       AND other_op.state = 'present'
+                       AND other_op.observed_at >= ?2
+                       AND other_p.desired_state = 'active'
+                   )
+                 ORDER BY so.object_key ASC
+                 LIMIT ?3",
+                &vals![placement_id, freshness_cutoff, i64::try_from(limit)?],
+            )
+            .await?;
+
+        rows.iter()
+            .map(|row| {
+                Ok(UnreplicatedPlacementObject {
+                    surface_object_id: row.get(0)?,
+                    object_key: row.get(1)?,
+                    content_hash: row.get(2)?,
+                    size: row.get(3)?,
+                    catalog_object_resource_version: row.get(4)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Upserts a fresh verified `present` `object_placements` row on an active
+    /// destination sibling placement after verified drain replication (`RUN-9`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the destination placement is not active or on
+    /// database failure.
+    pub async fn record_verified_drain_copy_presence(
+        &self,
+        surface: SurfaceTarget,
+        destination_placement_id: i64,
+        object: &UnreplicatedPlacementObject,
+        observed_hash: &str,
+        observed_size: i64,
+        observed_at: i64,
+    ) -> Result<()> {
+        let (registry_id, cache_id) = surface.ids();
+        let placement = self
+            .surface_placement(destination_placement_id)
+            .await?
+            .context("drain destination placement disappeared")?;
+        anyhow::ensure!(
+            placement.desired_state == "active",
+            "drain destination placement is no longer active"
+        );
+        let inventory_generation = placement.observation_version.unwrap_or(1).max(1);
+        self.backend
+            .execute(
+                "INSERT INTO object_placements
+                   (surface_object_id, cache_id, registry_id, placement_id, state,
+                    observed_hash, observed_size, etag, observed_inventory_generation,
+                    observed_at, catalog_object_resource_version)
+                 VALUES (?1, ?2, ?3, ?4, 'present', ?5, ?6, NULL, ?7, ?8, ?9)
+                 ON CONFLICT (surface_object_id, placement_id) DO UPDATE SET
+                   state = 'present',
+                   observed_hash = excluded.observed_hash,
+                   observed_size = excluded.observed_size,
+                   observed_inventory_generation = excluded.observed_inventory_generation,
+                   observed_at = excluded.observed_at,
+                   catalog_object_resource_version = excluded.catalog_object_resource_version",
+                &vals![
+                    object.surface_object_id,
+                    cache_id,
+                    registry_id,
+                    destination_placement_id,
+                    observed_hash,
+                    observed_size,
+                    inventory_generation,
+                    observed_at,
+                    object.catalog_object_resource_version
+                ],
+            )
+            .await?;
+        Ok(())
     }
 
     /// Resolves the stable placement identity captured by a topology operation.

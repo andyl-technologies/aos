@@ -748,8 +748,20 @@ pub(crate) async fn run_serve(
         )
     };
 
+    supervisor.spawn_schema_drift_check(
+        Arc::clone(&inventory_db),
+        std::time::Duration::from_secs(30),
+    );
+
     let placement_scans = Arc::new(
         aos_hub_service::placement_scan::PlacementScanController::new(
+            Arc::clone(&inventory_db),
+            Arc::clone(&inventory_surfaces),
+        )
+        .with_writes(Arc::clone(&inventory_writers)),
+    );
+    let placement_drains = Arc::new(
+        aos_hub_service::placement_scan::PlacementDrainController::new(
             Arc::clone(&inventory_db),
             Arc::clone(&inventory_surfaces),
         )
@@ -770,6 +782,7 @@ pub(crate) async fn run_serve(
     {
         let registry_deletions = Arc::clone(&registry_deletions);
         let placement_scans = Arc::clone(&placement_scans);
+        let placement_drains = Arc::clone(&placement_drains);
         supervisor.spawn_periodic(
             "registry-delete-and-placement-scan",
             std::time::Duration::from_secs(2),
@@ -777,6 +790,7 @@ pub(crate) async fn run_serve(
             move || {
                 let registry_deletions = Arc::clone(&registry_deletions);
                 let placement_scans = Arc::clone(&placement_scans);
+                let placement_drains = Arc::clone(&placement_drains);
                 async move {
                     if let Err(error) = registry_deletions.run_due(5).await {
                         tracing::warn!(
@@ -789,6 +803,24 @@ pub(crate) async fn run_serve(
                             error = %format!("{error:#}"),
                             "placement scan controller pass failed"
                         );
+                    }
+                    match placement_drains.run_due(5).await {
+                        Ok(report) if report.objects_replicated > 0 || report.drain_ready > 0 => {
+                            tracing::info!(
+                                draining_scanned = report.draining_scanned,
+                                objects_replicated = report.objects_replicated,
+                                drain_ready = report.drain_ready,
+                                blocked_no_sibling = report.blocked_no_sibling,
+                                "placement drain controller pass completed"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "placement drain controller pass failed"
+                            );
+                        }
                     }
                 }
             },

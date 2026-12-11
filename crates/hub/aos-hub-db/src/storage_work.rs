@@ -428,6 +428,145 @@ pub enum StorageWorkOperation {
 }
 
 impl StorageWorkOperation {
+    /// Derives a deterministic, cross-retry business `operation_id` for
+    /// mutating storage-work operations so reissued plans with fresh `plan_id`s
+    /// still hit the Worker per-key guard's receipt cache (`RUN-7`).
+    ///
+    /// Returns `None` for read-only operations and `CreateMultipart` (which
+    /// intentionally allocates a fresh multipart upload per invocation).
+    #[must_use]
+    pub fn deterministic_operation_id(&self, placement_id: i64, binding_id: i64) -> Option<String> {
+        let digest = |domain: &str, parts: &[&[u8]]| -> String {
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(domain.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(placement_id.to_be_bytes());
+            hasher.update(binding_id.to_be_bytes());
+            for part in parts {
+                hasher.update(b"\0");
+                hasher.update(part);
+            }
+            hex::encode(hasher.finalize())
+        };
+        match self {
+            Self::DeleteIfMatches { claim_id, .. } => Some(claim_id.clone()),
+            Self::ReapDirectUpload {
+                abort_operation_id, ..
+            } => Some(format!("reap-direct:{abort_operation_id}")),
+            Self::CopyObject {
+                source_placement_id,
+                source_placement_resource_version,
+                path,
+                expected_size,
+                expected_etag,
+                ..
+            } => Some(format!(
+                "copy:{}",
+                digest(
+                    "aos-storage-work-copy-v1",
+                    &[
+                        &source_placement_id.to_be_bytes(),
+                        &source_placement_resource_version.to_be_bytes(),
+                        path.as_bytes(),
+                        &expected_size.to_be_bytes(),
+                        expected_etag.as_bytes(),
+                    ],
+                )
+            )),
+            Self::ComposeOciBlob {
+                path,
+                expected_size,
+                expected_sha256,
+                ..
+            } => Some(format!(
+                "compose-oci:{}",
+                digest(
+                    "aos-storage-work-compose-oci-v1",
+                    &[
+                        path.as_bytes(),
+                        &expected_size.to_be_bytes(),
+                        expected_sha256.as_bytes(),
+                    ],
+                )
+            )),
+            Self::DeleteOciStaging { path } => Some(format!(
+                "del-oci-stage:{}",
+                digest("aos-storage-work-del-oci-stage-v1", &[path.as_bytes()])
+            )),
+            Self::DeleteDirectStaging { path } => Some(format!(
+                "direct-stage-del:{}",
+                digest("aos-storage-work-direct-stage-del-v1", &[path.as_bytes()])
+            )),
+            Self::PutMetadata { path, sha256, .. } => Some(format!(
+                "put-meta:{}",
+                digest(
+                    "aos-storage-work-put-meta-v1",
+                    &[path.as_bytes(), sha256.as_bytes()],
+                )
+            )),
+            Self::PutPreparedControl { path, sha256, size } => Some(format!(
+                "put-ctrl:{}",
+                digest(
+                    "aos-storage-work-put-ctrl-v1",
+                    &[path.as_bytes(), sha256.as_bytes(), &size.to_be_bytes()],
+                )
+            )),
+            Self::PutProbe {
+                path,
+                content_base64,
+            } => Some(format!(
+                "probe-put:{}",
+                digest(
+                    "aos-storage-work-probe-put-v1",
+                    &[path.as_bytes(), content_base64.as_bytes()],
+                )
+            )),
+            Self::DeleteProbe { path } => Some(format!(
+                "probe-del:{}",
+                digest("aos-storage-work-probe-del-v1", &[path.as_bytes()])
+            )),
+            Self::CompleteMultipart {
+                path, upload_id, ..
+            } => Some(format!(
+                "complete-mp:{}",
+                digest(
+                    "aos-storage-work-complete-mp-v1",
+                    &[path.as_bytes(), upload_id.as_bytes()],
+                )
+            )),
+            Self::AbortMultipart { path, upload_id } => Some(format!(
+                "abort-mp:{}",
+                digest(
+                    "aos-storage-work-abort-mp-v1",
+                    &[path.as_bytes(), upload_id.as_bytes()],
+                )
+            )),
+            Self::Head { .. }
+            | Self::ListPage { .. }
+            | Self::InspectSha256 { .. }
+            | Self::InspectMetadata { .. }
+            | Self::InspectMetadataObjects { .. }
+            | Self::InspectGitObject { .. }
+            | Self::InspectGitObjects { .. }
+            | Self::InspectStoredGitPack { .. }
+            | Self::FilterGitTreeEntries { .. }
+            | Self::InspectMirrorPack { .. }
+            | Self::InspectMirrorLiveMetadata { .. }
+            | Self::InspectMirrorLiveMetadataBatch { .. }
+            | Self::InspectMirrorMembership { .. }
+            | Self::InspectMirrorTreeInventory { .. }
+            | Self::FilterStoredGitPackTree { .. }
+            | Self::MirrorTransfer { .. }
+            | Self::MirrorTransferBatch { .. }
+            | Self::InspectDocumentation { .. }
+            | Self::InspectDocumentationContent { .. }
+            | Self::InspectOciRange { .. }
+            | Self::HashOciRange { .. }
+            | Self::VerifyPreparedGitIndex { .. }
+            | Self::CreateMultipart { .. } => None,
+        }
+    }
+
     /// Returns the response limit for this exact admitted query.
     #[must_use]
     pub const fn maximum_result_bytes(&self) -> usize {
@@ -2672,5 +2811,54 @@ mod tests {
                 ..
             } if v == "upload-v1"
         ));
+    }
+
+    #[test]
+    fn deterministic_operation_id_covers_mutations_and_stays_stable_across_reissues() {
+        let mutating = vec![
+            StorageWorkOperation::PutPreparedControl {
+                path: "nix-cache-info".into(),
+                sha256: "a".repeat(64),
+                size: 20,
+            },
+            StorageWorkOperation::PutMetadata {
+                path: "abc.narinfo".into(),
+                content_base64: "YQ==".into(),
+                sha256: "b".repeat(64),
+            },
+            StorageWorkOperation::DeleteOciStaging {
+                path: "oci/staging/1".into(),
+            },
+            StorageWorkOperation::DeleteProbe {
+                path: ".aos-internal/conditional-delete-probes/p1".into(),
+            },
+            StorageWorkOperation::CompleteMultipart {
+                path: "nar/a.nar".into(),
+                upload_id: "upload-42".into(),
+                parts: Vec::new(),
+            },
+        ];
+        for op in mutating {
+            let first = op
+                .deterministic_operation_id(7, 9)
+                .expect("mutating op must produce deterministic operation_id");
+            let second = op
+                .deterministic_operation_id(7, 9)
+                .expect("reissued op must produce same operation_id");
+            assert_eq!(first, second);
+            assert!(first.len() <= 128);
+            assert_ne!(
+                first,
+                op.deterministic_operation_id(8, 9).unwrap(),
+                "different placement must produce distinct operation_id"
+            );
+        }
+        assert!(
+            StorageWorkOperation::Head {
+                path: "nar/a.nar".into(),
+            }
+            .deterministic_operation_id(7, 9)
+            .is_none()
+        );
     }
 }
