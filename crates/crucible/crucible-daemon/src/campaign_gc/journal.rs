@@ -22,8 +22,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use aos_fs::{AtomicWriteOptions, write_atomic};
 use crucible_campaign::CampaignHash;
 use thiserror::Error;
 
@@ -42,8 +42,6 @@ const JOURNAL_STATE_FILE: &str = "state-v1";
 const JOURNAL_STATE_MAGIC: &[u8] = b"crucible.campaign.gc-journal-state.v1\0";
 const JOURNAL_STATE_HASH_DOMAIN: &str = "crucible.campaign.gc-journal-state.v1";
 const JOURNAL_STATE_BYTES: usize = JOURNAL_STATE_MAGIC.len() + 32 + 1 + 32;
-
-static JOURNAL_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Durable phase of one external campaign GC apply journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -389,16 +387,14 @@ fn replace_state(
     phase: CampaignGcJournalPhase,
 ) -> Result<(), CampaignGcJournalError> {
     let bytes = encode_state(plan, phase);
-    let suffix = JOURNAL_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temporary = root.join(format!(
-        ".{JOURNAL_STATE_FILE}.tmp.{}.{suffix}",
-        std::process::id()
-    ));
-    write_new_bytes(&temporary, &bytes, "write-journal-state-staging")?;
     let destination = root.join(JOURNAL_STATE_FILE);
-    fs::rename(&temporary, &destination)
-        .map_err(|source| io_error("rename-journal-state", &destination, source))?;
-    sync_directory(root, "sync-journal-state-directory")
+    write_atomic(&destination, &bytes, AtomicWriteOptions::new()).map_err(|error| {
+        io_error(
+            "replace-journal-state",
+            &destination,
+            crate::anchored_fs::fs_error_to_io(error),
+        )
+    })
 }
 
 fn validate_record_binding(
@@ -526,14 +522,15 @@ fn read_bounded_file(
 }
 
 fn sync_directory(path: &Path, operation: &'static str) -> Result<(), CampaignGcJournalError> {
-    crate::anchored_fs::sync_directory(path).map_err(|source| io_error(operation, path, source))
+    aos_fs::sync_directory(path)
+        .map_err(|error| io_error(operation, path, crate::anchored_fs::fs_error_to_io(error)))
 }
 
 fn sync_parent(path: &Path, operation: &'static str) -> Result<(), CampaignGcJournalError> {
-    let parent = path
-        .parent()
-        .ok_or(CampaignGcJournalError::InvalidDirectory)?;
-    sync_directory(parent, operation)
+    aos_fs::sync_parent(path).map_err(|error| match error {
+        aos_fs::FsError::NoParent { .. } => CampaignGcJournalError::InvalidDirectory,
+        other => io_error(operation, path, crate::anchored_fs::fs_error_to_io(other)),
+    })
 }
 
 fn encode_state(plan: CampaignGcPlanId, phase: CampaignGcJournalPhase) -> Vec<u8> {

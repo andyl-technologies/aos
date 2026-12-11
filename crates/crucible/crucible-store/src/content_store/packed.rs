@@ -288,7 +288,8 @@ impl PackedBlobBackend {
             for candidate in &candidates {
                 remove_temporary(&candidate.temporary, true)?;
             }
-            sync_directory(&self.packs)?;
+            aos_fs::sync_directory(&self.packs)
+                .map_err(|error| fs_io_error("sync packed directory", &self.packs, error))?;
         }
 
         let next_generation = root.generation.checked_add(1).ok_or(StoreError::Quota)?;
@@ -435,7 +436,8 @@ impl PackedBlobBackend {
         } else {
             return Err(StoreError::Incompatible);
         };
-        sync_directory(&self.admin)?;
+        aos_fs::sync_directory(&self.admin)
+            .map_err(|error| fs_io_error("sync packed directory", &self.admin, error))?;
         Ok(root)
     }
 
@@ -560,7 +562,8 @@ impl PackedBlobBackend {
     fn publish_pack(&self, candidate: &PackCandidate) -> Result<(), StoreError> {
         let path = self.pack_path(candidate.id);
         match fs::hard_link(&candidate.temporary, &path) {
-            Ok(()) => sync_directory(&self.packs),
+            Ok(()) => aos_fs::sync_directory(&self.packs)
+                .map_err(|error| fs_io_error("sync packed directory", &self.packs, error)),
             Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
                 let manifest = self.load_pack_manifest(candidate.id)?;
                 if manifest != candidate.entries
@@ -568,7 +571,8 @@ impl PackedBlobBackend {
                 {
                     return Err(StoreError::Incompatible);
                 }
-                sync_directory(&self.packs)
+                aos_fs::sync_directory(&self.packs)
+                    .map_err(|error| fs_io_error("sync packed directory", &self.packs, error))
             }
             Err(source) => Err(io_error("publish immutable pack", &path, source)),
         }
@@ -746,7 +750,8 @@ impl PackedBlobBackend {
         let path = self.pack_path(pack);
         match fs::remove_file(&path) {
             Ok(()) => {
-                sync_directory(&self.packs)?;
+                aos_fs::sync_directory(&self.packs)
+                    .map_err(|error| fs_io_error("sync packed directory", &self.packs, error))?;
                 Ok(true)
             }
             Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -819,7 +824,8 @@ impl PackedBlobBackend {
             removed = removed.checked_add(1).ok_or(StoreError::Quota)?;
         }
         if removed != 0 {
-            sync_directory(&self.packs)?;
+            aos_fs::sync_directory(&self.packs)
+                .map_err(|error| fs_io_error("sync packed directory", &self.packs, error))?;
         }
         Ok(removed)
     }
@@ -1303,10 +1309,6 @@ fn is_canonical_decimal(value: &str) -> bool {
     !value.is_empty()
         && (value.len() == 1 || !value.starts_with('0'))
         && value.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn sync_directory(path: &Path) -> Result<(), StoreError> {
-    aos_fs::sync_directory(path).map_err(|error| fs_io_error("sync packed directory", path, error))
 }
 
 fn read_at_retry(file: &File, output: &mut [u8], offset: u64) -> io::Result<usize> {

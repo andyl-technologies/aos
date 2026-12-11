@@ -154,23 +154,10 @@ pub(in crate::vm_lifecycle) fn persist_run_state_atomic(
     .map_err(|error| DurableRunStateError::Invalid {
         message: format!("encode durable lifecycle state: {error}"),
     })?;
-    let next = path.with_extension("next");
-    let mut file = File::create(&next).map_err(|error| DurableRunStateError::Invalid {
-        message: format!("create durable state {}: {error}", next.display()),
-    })?;
-    file.write_all(&encoding)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| DurableRunStateError::Invalid {
-            message: format!("flush durable state {}: {error}", next.display()),
-        })?;
-    fs::rename(&next, path).map_err(|error| DurableRunStateError::Invalid {
-        message: format!("commit durable state {}: {error}", path.display()),
-    })?;
-    let parent = path.parent().ok_or_else(|| DurableRunStateError::Invalid {
-        message: format!("durable state path {} has no parent", path.display()),
-    })?;
-    crate::anchored_fs::sync_directory(parent).map_err(|error| DurableRunStateError::Invalid {
-        message: format!("flush durable state directory: {error}"),
+    aos_fs::write_atomic(path, &encoding, aos_fs::AtomicWriteOptions::new()).map_err(|error| {
+        DurableRunStateError::Invalid {
+            message: format!("commit durable state {}: {error}", path.display()),
+        }
     })?;
     Ok(encoding.capacity())
 }
@@ -237,7 +224,6 @@ pub(in crate::vm_lifecycle) fn map_journal_limit(
 
 pub(in crate::vm_lifecycle) struct LifecycleStatePersistence {
     path: PathBuf,
-    next: PathBuf,
     encoding: Vec<u8>,
     runtime_event_records: u64,
     runtime_event_log_bytes: u64,
@@ -266,7 +252,6 @@ impl LifecycleStatePersistence {
             .map_err(|_| format!("reserve {capacity} live durable-state bytes"))?;
         Ok(Self {
             path,
-            next: run_directory.join("run-state.next"),
             encoding,
             runtime_event_records: 0,
             runtime_event_log_bytes: 0,
@@ -518,37 +503,16 @@ impl ProductionVmLifecycleLoop {
                 limits,
             )
         })?;
-        let mut file =
-            File::create(&self.authority.lifecycle_persistence.next).map_err(|error| {
-                SchedulerError::BoundaryViolation {
-                    message: format!(
-                        "create lifecycle transaction journal {}: {error}",
-                        self.authority.lifecycle_persistence.next.display()
-                    ),
-                }
-            })?;
-        file.write_all(&self.authority.lifecycle_persistence.encoding)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| SchedulerError::BoundaryViolation {
-                message: format!(
-                    "flush lifecycle transaction journal {}: {error}",
-                    self.authority.lifecycle_persistence.next.display()
-                ),
-            })?;
-        fs::rename(
-            &self.authority.lifecycle_persistence.next,
+        aos_fs::write_atomic(
             &self.authority.lifecycle_persistence.path,
+            &self.authority.lifecycle_persistence.encoding,
+            aos_fs::AtomicWriteOptions::new(),
         )
         .map_err(|error| SchedulerError::BoundaryViolation {
             message: format!(
                 "commit lifecycle transaction journal {}: {error}",
                 self.authority.lifecycle_persistence.path.display()
             ),
-        })?;
-        crate::anchored_fs::sync_directory(self.authority._run_directory.path()).map_err(|error| {
-            SchedulerError::BoundaryViolation {
-                message: format!("flush lifecycle journal directory: {error}"),
-            }
         })
     }
 }

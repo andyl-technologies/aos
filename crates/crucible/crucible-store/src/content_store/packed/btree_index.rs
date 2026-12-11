@@ -36,7 +36,6 @@ use crate::decode_budget::DecodeBudget;
 use super::{
     ContentId, INDEX_CHECKSUM_DOMAIN, INDEX_DIGEST_DOMAIN, INDEX_FILE, IndexEntry, PackId,
     PackedRepackPlanId, StoreError, fs_io_error, io_error, open_regular_file, read_at_retry,
-    sync_directory,
 };
 
 mod page_io;
@@ -961,7 +960,8 @@ pub(super) fn cleanup_stale_page_files(
         }
     }
     if removed_any {
-        sync_directory(admin)?;
+        aos_fs::sync_directory(admin)
+            .map_err(|error| fs_io_error("sync packed directory", admin, error))?;
     }
     Ok(())
 }

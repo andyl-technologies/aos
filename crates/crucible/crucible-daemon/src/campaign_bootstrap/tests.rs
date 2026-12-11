@@ -1290,7 +1290,7 @@ fn repository_owner_drop_releases_lock_held_by_a_duplicated_descriptor() {
     )
     .expect("first repository owner");
     let inherited = owner
-        .lock
+        .lock_file()
         .try_clone()
         .expect("duplicate inherited repository descriptor");
 

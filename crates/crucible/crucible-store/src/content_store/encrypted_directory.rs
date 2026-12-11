@@ -59,7 +59,7 @@ use super::admin::{
 };
 use super::directory::{
     DirectoryBlobBackend, DirectoryInventoryState, create_dir_all_durable, directory_receipt,
-    sync_directory, visit_directory_objects,
+    visit_directory_objects,
 };
 use super::*;
 
@@ -458,7 +458,9 @@ impl EncryptedDirectoryBlobBackend {
                     source,
                 })?;
             match fs::hard_link(&staging_path, &path) {
-                Ok(()) => sync_directory(&directory),
+                Ok(()) => aos_fs::sync_directory(&directory).map_err(|error| {
+                    StoreError::from_fs_error("sync-directory", &directory, error)
+                }),
                 Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {
                     if read_key_state(&path, self.key_id_binding, self.key.bytes())? {
                         Ok(())
@@ -514,7 +516,9 @@ impl EncryptedDirectoryBlobBackend {
                 if !self.contains_with_key_state(id)? {
                     return Err(StoreError::NotFound { id });
                 }
-                sync_directory(directory)?;
+                aos_fs::sync_directory(directory).map_err(|error| {
+                    StoreError::from_fs_error("sync-directory", directory, error)
+                })?;
                 return Ok(directory_receipt(self.name(), id, source.logical_length()));
             }
             Ok(_) => {
@@ -593,7 +597,8 @@ impl EncryptedDirectoryBlobBackend {
                     });
                 }
             }
-            sync_directory(directory)
+            aos_fs::sync_directory(directory)
+                .map_err(|error| StoreError::from_fs_error("sync-directory", directory, error))
         })();
 
         let remove_result = fs::remove_file(&staging_path);
@@ -1264,7 +1269,8 @@ impl BlobInventoryFence for EncryptedDirectoryInventoryFence<'_> {
         let directory = path.parent().ok_or(StoreError::InvalidComposition {
             reason: "planned encrypted-object candidate has no parent directory",
         })?;
-        sync_directory(directory)?;
+        aos_fs::sync_directory(directory)
+            .map_err(|error| StoreError::from_fs_error("sync-directory", directory, error))?;
         Ok(PlannedDeleteDisposition::Deleted)
     }
 

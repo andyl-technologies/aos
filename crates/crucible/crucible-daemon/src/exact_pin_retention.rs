@@ -879,10 +879,7 @@ fn push_bounded_string(bytes: &mut Vec<u8>, value: &[u8]) {
 }
 
 fn is_lower_hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    aos_core::digest::is_lower_hex_len(value, length)
 }
 
 fn create_directory_durable(
@@ -898,14 +895,19 @@ fn create_directory_durable(
 }
 
 fn sync_record_parent(path: &Path) -> Result<(), ExactPinRetentionError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| corrupt("selection-record-parent"))?;
-    sync_directory(parent, "sync-existing-selection-record-parent")
+    aos_fs::sync_parent(path).map_err(|error| match error {
+        FsError::NoParent { .. } => corrupt("selection-record-parent"),
+        other => io_error(
+            "sync-existing-selection-record-parent",
+            path,
+            crate::anchored_fs::fs_error_to_io(other),
+        ),
+    })
 }
 
 fn sync_directory(path: &Path, operation: &'static str) -> Result<(), ExactPinRetentionError> {
-    crate::anchored_fs::sync_directory(path).map_err(|source| io_error(operation, path, source))
+    aos_fs::sync_directory(path)
+        .map_err(|error| io_error(operation, path, crate::anchored_fs::fs_error_to_io(error)))
 }
 
 fn io_error(

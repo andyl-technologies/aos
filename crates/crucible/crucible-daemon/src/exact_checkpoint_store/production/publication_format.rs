@@ -484,10 +484,7 @@ pub(super) fn decode_production_root_children(
             .ok_or_else(|| invalid_root("production root contains an unknown child role"))?;
         let index = usize::from_str_radix(suffix, 16)
             .map_err(|_| invalid_root("production index child role is invalid"))?;
-        if suffix.len() != 8
-            || !suffix
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        if !aos_core::digest::is_lower_hex_len(suffix, 8)
             || index >= indexes.len()
             || index_role(index)? != child.role()
             || indexes[index].replace(child.id()).is_some()

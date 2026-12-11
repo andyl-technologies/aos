@@ -82,16 +82,21 @@ fn direct_contact_counter_overflow_fails_before_mutation() {
                 reservations: Vec::new(),
             },
         );
+        let contact_plan = id("contact-plan");
+        let sender = id("sender");
+        let receiver = id("receiver");
         let error = match reserve_network_contact_service(
             &mut state,
             &topology,
-            &id("contact-plan"),
-            &interval,
-            &id("sender"),
-            &id("receiver"),
-            110_000,
-            1,
-            ContentHash::from_bytes(b"overflow-direct-contact"),
+            ContactServiceRequest {
+                plan: &contact_plan,
+                interval: &interval,
+                producer: &sender,
+                destination: &receiver,
+                now: 110_000,
+                payload_bytes: 1,
+                opportunity: ContentHash::from_bytes(b"overflow-direct-contact"),
+            },
             &action,
             FaultResourceLimits::default(),
         ) {

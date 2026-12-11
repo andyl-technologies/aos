@@ -7,9 +7,13 @@
 use super::*;
 
 mod connection_policy;
+mod contact_service;
 mod contact_state;
 mod custody_and_payload;
+mod custody_queue;
+mod frame_action;
 mod frame_policy;
+mod payload_policy;
 mod random_and_selection;
 
 pub(super) use connection_policy::*;
@@ -1161,20 +1165,24 @@ fn apply_network_frame_actions_with_limits(
             } if opportunity.phase() == FaultPhase::Queue => {
                 let application = apply_network_custody_queue_with_limits(
                     payload,
-                    effects,
-                    state,
-                    pending_outputs,
+                    CustodyQueueRuntime {
+                        effects,
+                        state,
+                        pending_outputs,
+                        typed_response: &mut typed_response,
+                    },
                     topology,
                     action,
                     opportunity,
-                    capacity_bytes.get(),
-                    u64::from(capacity_bundles.get()),
-                    network_duration_ticks(expiry_nanos.get())?,
-                    custody_policy,
-                    route_contact_plan,
-                    *priority,
-                    max_visited_hops.get(),
-                    &mut typed_response,
+                    CustodyQueuePolicy {
+                        capacity_bytes: capacity_bytes.get(),
+                        capacity_bundles: u64::from(capacity_bundles.get()),
+                        expiry_duration: network_duration_ticks(expiry_nanos.get())?,
+                        custody_policy,
+                        route_contact_plan,
+                        priority: *priority,
+                        max_visited_hops: max_visited_hops.get(),
+                    },
                     resource_limits,
                 )?;
                 deferred_until = latest_wakeup(deferred_until, application.defer_until);
@@ -1223,12 +1231,14 @@ fn apply_network_frame_actions_with_limits(
                 apply_network_frame_action_with_limits(
                     payload,
                     effects,
-                    action,
-                    opportunity,
-                    scenario_seed,
-                    topology,
                     state,
-                    resource_limits,
+                    FrameActionContext {
+                        action,
+                        opportunity,
+                        scenario_seed,
+                        topology,
+                        resource_limits,
+                    },
                 )?
             }
         }

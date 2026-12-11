@@ -127,15 +127,11 @@ pub(in crate::vm_lifecycle::quantum_loop) fn try_lifecycle_hash(
     current: usize,
     limits: FaultResourceLimits,
 ) -> Result<String, SchedulerError> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::new();
     encoded
         .try_reserve_exact(64)
         .map_err(|_| lifecycle_resource_error("event_log_bytes", current, 64, limits))?;
-    for byte in value.bytes {
-        encoded.push(HEX[(byte >> 4) as usize] as char);
-        encoded.push(HEX[(byte & 0x0f) as usize] as char);
-    }
+    encoded.push_str(&aos_core::digest::encode_hex(&value.bytes));
     Ok(encoded)
 }
 
@@ -154,30 +150,16 @@ pub(in crate::vm_lifecycle::quantum_loop) fn replace_lifecycle_hash(
     storage: &mut String,
     value: ContentHash,
 ) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     debug_assert!(storage.capacity() >= 64);
     storage.clear();
-    for byte in value.bytes {
-        storage.push(HEX[(byte >> 4) as usize] as char);
-        storage.push(HEX[(byte & 0x0f) as usize] as char);
-    }
+    storage.push_str(&aos_core::digest::encode_hex(&value.bytes));
 }
 
 pub(in crate::vm_lifecycle::quantum_loop) fn lifecycle_hash_matches(
     storage: &str,
     value: ContentHash,
 ) -> bool {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    storage.len() == 64
-        && storage
-            .as_bytes()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(value.bytes)
-            .all(|(encoded, byte)| {
-                encoded[0] == HEX[(byte >> 4) as usize] && encoded[1] == HEX[(byte & 0x0f) as usize]
-            })
+    aos_core::digest::decode_lower_hex_array::<32>(storage) == Ok(value.bytes)
 }
 
 #[cfg(test)]

@@ -7,12 +7,12 @@
 
 use std::fs::File;
 
-use rustix::fs::{FlockOperation, flock};
+use aos_fs::{FileLock, FsError};
 
 /// Exclusive advisory lock whose Rust owner explicitly releases the lease.
 #[derive(Debug)]
 pub(crate) struct OwnedAdvisoryLock {
-    file: File,
+    _lock: FileLock,
     authority: Option<crate::anchored_fs::AnchoredFile>,
 }
 
@@ -24,9 +24,9 @@ impl OwnedAdvisoryLock {
     /// Returns the operating-system error when the lock is held or cannot be
     /// acquired.
     pub(crate) fn try_exclusive(file: File) -> Result<Self, rustix::io::Errno> {
-        flock(&file, FlockOperation::NonBlockingLockExclusive)?;
+        let _lock = FileLock::try_lock_exclusive(file).map_err(fs_error_to_errno)?;
         Ok(Self {
-            file,
+            _lock,
             authority: None,
         })
     }
@@ -37,9 +37,9 @@ impl OwnedAdvisoryLock {
     ///
     /// Returns the operating-system error when the lock cannot be acquired.
     pub(crate) fn exclusive(file: File) -> Result<Self, rustix::io::Errno> {
-        flock(&file, FlockOperation::LockExclusive)?;
+        let _lock = FileLock::lock_exclusive(file).map_err(fs_error_to_errno)?;
         Ok(Self {
-            file,
+            _lock,
             authority: None,
         })
     }
@@ -54,16 +54,16 @@ impl OwnedAdvisoryLock {
         authority: crate::anchored_fs::AnchoredFile,
     ) -> Result<Self, crate::anchored_fs::AnchoredFsError> {
         let file = authority.try_clone()?;
-        flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|source| {
+        let _lock = FileLock::try_lock_exclusive(file).map_err(|error| {
             crate::anchored_fs::AnchoredFsError::Io {
                 operation: "lock-file",
                 path: authority.path().to_owned(),
-                source: std::io::Error::from_raw_os_error(source.raw_os_error()),
+                source: crate::anchored_fs::fs_error_to_io(error),
             }
         })?;
         authority.verify_path_binding()?;
         Ok(Self {
-            file,
+            _lock,
             authority: Some(authority),
         })
     }
@@ -86,17 +86,18 @@ impl OwnedAdvisoryLock {
     /// Borrows the locked file for descriptor-lifetime regressions.
     #[cfg(test)]
     #[must_use]
-    pub(crate) const fn file(&self) -> &File {
-        &self.file
+    pub(crate) fn file(&self) -> &File {
+        self._lock.file()
     }
 }
 
-impl Drop for OwnedAdvisoryLock {
-    fn drop(&mut self) {
-        // Unlocking the shared open-file description prevents a forked or
-        // duplicated descriptor from extending this logical owner's lease.
-        let _ = flock(&self.file, FlockOperation::Unlock);
+fn fs_error_to_errno(error: FsError) -> rustix::io::Errno {
+    if let FsError::Io { source, .. } = &error
+        && let Some(raw) = source.raw_os_error()
+    {
+        return rustix::io::Errno::from_raw_os_error(raw);
     }
+    rustix::io::Errno::IO
 }
 
 #[cfg(test)]
