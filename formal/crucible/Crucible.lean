@@ -5,6 +5,10 @@ import Crucible.Core.Relation
 import Crucible.Core.Rng
 import Crucible.Core.Time
 import Crucible.Core.Trace
+import Crucible.Device.Block
+import Crucible.Device.IoCore
+import Crucible.Device.NetLink
+import Crucible.Device.Ninep
 import Crucible.Engine.Scheduler.Admission
 import Crucible.Engine.Scheduler.Concurrent
 import Crucible.Engine.Scheduler.HeldStop
@@ -12,9 +16,18 @@ import Crucible.Engine.Scheduler.Horizon
 import Crucible.Engine.Scheduler.RunJournal
 import Crucible.NodeContract
 import Crucible.Programs
+import Crucible.Protocol.Cnp
 import Crucible.Protocol.Control
+import Crucible.Protocol.FaultArena
 import Crucible.Protocol.Shmem
 import Crucible.Protocol.SpscRing
+import Crucible.Ram
+import Crucible.Vm.Checkpoint
+import Crucible.Vm.Guest
+import Crucible.Vm.HotFork
+import Crucible.Vm.IdlePlan
+import Crucible.Vm.RamPaging
+import Crucible.Vm.Registration
 import Crucible.Vm.RrBoundary
 import Crucible.Workload
 import Crucible.Workload.Env
@@ -30,11 +43,16 @@ import Crucible.Workload.Storage
 
 Lean 4 specification of Crucible's deterministic simulation core, universal
 node contract (`WorldActivationBarrier`), host/plugin process boundary
-(`NodeSlot` rendezvous, bounded SPSC ring, `ControlLifecycle`, QEMU 8-state
-`RRCrucibleSimExecState` & fault-active mask), authoritative scheduler spine
-(conservative horizon, concurrent host-worker confluence, sealed RUN admission,
-fail-closed held-stop poisoning, and 8 MiB Run Journal sealing), trace coverage
-policy, and nine-program privilege and license boundaries.
+(`NodeSlot` rendezvous, bounded SPSC ring, `ControlLifecycle`, circular
+`FaultPayloadArena`, CNP/1 session & `PeerCredPolicy`, QEMU 8-state
+`RRCrucibleSimExecState` & fault-active mask), VM lifecycle & RAM paging
+(10-step plugin registration, idle wake planning & `PluginDeviceIoFreeze`,
+checkpoint epoch invalidation, 8-phase hot-fork template setup & reverse
+unwind, paused-only `PagedRamRegion` + `MemoryBudgetPermit` conservation, and
+guest doorbell ABI), deterministic devices (`IoCore`, `Block`, `Ninep`
+compaction bisimulation, `NetLink`), RAM `DirtyTracker` & opaque Merkle
+hydration, authoritative scheduler spine, trace coverage policy, and
+nine-program privilege and license boundaries.
 
 ## Module map
 
@@ -62,9 +80,43 @@ policy, and nine-program privilege and license boundaries.
   FIFO preservation, and the `omitCapacityGuard` overwrite counterexample.
 * `Crucible.Protocol.Control` — `ControlLifecycle` state machine, run-phase
   `ControlFrameDuringRun` separation, and weakened counterexample.
+* `Crucible.Protocol.FaultArena` — circular `FaultPayloadArena` non-overlap,
+  ABI-invalid drain liveness, and weakened `wedgeOnAbiInvalid` counterexample.
+* `Crucible.Protocol.Cnp` — CNP/1 session handshake, `PeerCredPolicy`
+  fail-closed empty-allowlist denial (`empty_allowlist_denies_all`), and
+  weakened `openEmptyAllowlist_admits_untrusted_peer` counterexample.
 * `Crucible.Vm.RrBoundary` — exact 8-state `RRCrucibleSimExecState` machine,
   `qemu_crucible_fault_active_mask` conservativity, deadlock-free completion,
   and the `skipAbaGenCheck` counterexample.
+* `Crucible.Vm.Registration` — exact 10-step `PluginRegistrationStep` sequential
+  order, `CanReach` registered, and `allowOutOfOrder` counterexample.
+* `Crucible.Vm.IdlePlan` — `compute_idle_wake_plan` precedence and
+  `PluginDeviceIoFreeze` release safety, plus `leakShmemFlagOnRelease`
+  counterexample.
+* `Crucible.Vm.Checkpoint` — exact checkpoint epoch monotonicity and `!= PAUSED`
+  candidate invalidation, plus `allowUnpausedCommit` counterexample.
+* `Crucible.Vm.HotFork` — 8-phase hot-fork template setup with reverse-order
+  unwind on failure, plus `skipUnwindOnFailure` counterexample.
+* `Crucible.Vm.RamPaging` — paused-only backing-write-before-`MADV_DONTNEED`
+  eviction, `MemoryBudgetPermit` conservation, and
+  `dontneedBeforeBackingWrite_loses_dirty_page` counterexample.
+* `Crucible.Vm.Guest` — bounded white-box doorbell ABI (`4608` bytes),
+  monotonic marker sequence, read-only non-interference, and weakened
+  counterexample.
+* `Crucible.Device.IoCore` — COMPUTE-then-DELIVER, idle-vs-busy-poll
+  equivalence, transactional `published == 0` rollback, and weakened
+  counterexample.
+* `Crucible.Device.Block` — deterministic block queue, flush-barrier durability,
+  uncommitted power-loss discard, and weakened counterexample.
+* `Crucible.Device.Ninep` — `NinepVisibilityState::compact()` lookup
+  bisimulation and weakened `compactPastFrontier` counterexample.
+* `Crucible.Device.NetLink` — `MIN_LINK_LATENCY > 0` strictly advancing
+  delivery, direction-independent `LinkFrameDrawSite` addressing, and
+  `zeroLatency_allows_same_tick_loop` counterexample.
+* `Crucible.Ram` — 4-consumer `DirtyTracker` `PageVersion` receipt fencing,
+  fork incarnation isolation (`fork_incarnation_isolates_receipts`), opaque
+  Merkle hydration (`hydration_preserves_updated_leaf`), and
+  `skipIncarnationFence_accepts_stale_receipt` counterexample.
 * `Crucible.Engine.Scheduler.Horizon` — `ConservativeFloor` ceiling safety and
   `SCHEDULER_CONTROL_RESPONSE_BOUND_QUANTA = 1`.
 * `Crucible.Engine.Scheduler.Concurrent` — `SchedulerConcurrentRunSet` parallel
@@ -78,22 +130,4 @@ policy, and nine-program privilege and license boundaries.
 * `Crucible.Workload` — barrel module re-exporting the zero-dependency Lean 4
   User SDK (`Env`, `Guidance`, `Spec`, `NetQueue`, `Storage`, `Main`,
   `SpatialPacing`).
-* `Crucible.Workload.Env` — canonical `WorldObs` types and
-  `crucible.formal-oracle.v1` JSON wire codecs (`net_frame_observed`,
-  `link_state_changed`, `disk_op_observed`, `node_lifecycle_observed`,
-  `applied_fault_observed`, `guest_marker_observed`).
-* `Crucible.Workload.Guidance` — Lean-guided exploration types, soft vs hard
-  abstract-state deduplication policy, JSON wire encoders, and soundness/contrast
-  theorems.
-* `Crucible.Workload.Spec` — `WorkloadSpec` interface, `Violation` metadata,
-  and generic invariant/replay preservation proofs.
-* `Crucible.Workload.NetQueue` — proven `TokenBucket`, `PriorityQueue`,
-  `InFlightWindow`, and `HandoverState` networking primitives with weakened
-  counterexamples.
-* `Crucible.Workload.Storage` — proven `DurableLog` crash-consistency and
-  `fsync` durability primitives with weakened counterexample.
-* `Crucible.Workload.Main` — drop-in `Crucible.Workload.serveMain` executable
-  runtime for `serve` and `check-trace` with structured break-on-violation JSON.
-* `Crucible.Workload.SpatialPacing` — pilot spatial-network packet pacing & QoS
-  `WorkloadSpec` compiled into `spatial-pacing-oracle`.
 -/

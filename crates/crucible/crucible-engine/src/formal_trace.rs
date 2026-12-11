@@ -746,6 +746,66 @@ pub enum FormalTraceEvent {
         /// Numeric payload associated with the marker.
         value: u64,
     },
+
+    /// One paused-boundary host RAM paging pass (eviction or restore) completed.
+    RamPagingPass {
+        /// Logical identifier of the VM node undergoing paging.
+        node_id: String,
+        /// `true` when the VM was at a paused checkpoint boundary during the pass.
+        paused: bool,
+        /// `true` when resident pages were durably persisted to backing storage before eviction.
+        backing_written: bool,
+        /// Number of 4 KiB pages evicted during the pass.
+        evicted_pages: u64,
+        /// Number of 4 KiB pages remaining resident after the pass.
+        resident_pages: u64,
+    },
+
+    /// Shared host `MemoryBudget` permit usage changed for one VM node.
+    MemoryBudgetDelta {
+        /// Logical identifier of the VM node whose permit changed.
+        node_id: String,
+        /// Total reserved host RAM permits after the update.
+        used_permits: u64,
+        /// Configured host RAM permit ceiling of the shared budget.
+        max_permits: u64,
+    },
+
+    /// One transactional hot-fork adoption phase transition or unwind completed.
+    HotForkPhaseTransition {
+        /// Logical identifier of the forked world.
+        world_id: String,
+        /// Canonical hot-fork phase name.
+        phase: String,
+        /// `true` when the phase succeeded; `false` when it triggered rollback.
+        succeeded: bool,
+        /// Number of prior phases unwound in reverse order during rollback.
+        unwound_phases: u32,
+    },
+
+    /// One node checkpoint epoch transition was checked against VM lifecycle state.
+    CheckpointEpochTransition {
+        /// Logical identifier of the checkpointed node.
+        node_id: String,
+        /// Monotonic checkpoint epoch number.
+        epoch: u64,
+        /// Canonical VM lifecycle state name at the transition boundary.
+        vm_state: String,
+        /// `true` when epoch monotonicity and VM lifecycle state invariants held.
+        valid: bool,
+    },
+
+    /// One CNP/1 control-plane envelope was authorized and dispatched on a session.
+    CnpEnvelopeDispatched {
+        /// Stable identifier of the CNP/1 transport session.
+        session_id: String,
+        /// Canonical CNP/1 request method name (e.g. `"handshake"`, `"step"`, `"shutdown"`).
+        method: String,
+        /// `true` when `SO_PEERCRED` peer authorization succeeded for the session.
+        peer_authorized: bool,
+        /// `true` when the envelope succeeded without returning a CNP/1 `ErrorFrame`.
+        accepted: bool,
+    },
 }
 
 impl FormalTraceEvent {
@@ -763,7 +823,8 @@ impl FormalTraceEvent {
             | Self::BarrierNodePaused { .. }
             | Self::BarrierNodeCheckpointCaptured { .. }
             | Self::BarrierNodeCheckpointRestored { .. }
-            | Self::BarrierShutDown { .. } => TraceChannel::BARRIER,
+            | Self::BarrierShutDown { .. }
+            | Self::CnpEnvelopeDispatched { .. } => TraceChannel::BARRIER,
             Self::ShmemSlotSnapshot { .. }
             | Self::RrBoundaryTransition { .. }
             | Self::ControlLifecycleTransition { .. } => TraceChannel::SHMEM_RR,
@@ -779,6 +840,10 @@ impl FormalTraceEvent {
             Self::NodeLifecycleObserved { .. } => TraceChannel::LIFECYCLE,
             Self::AppliedFaultObserved { .. } => TraceChannel::FAULT_SIGNAL,
             Self::GuestMarkerObserved { .. } => TraceChannel::GUEST_MARKERS,
+            Self::RamPagingPass { .. } | Self::MemoryBudgetDelta { .. } => TraceChannel::RAM_PAGING,
+            Self::HotForkPhaseTransition { .. } | Self::CheckpointEpochTransition { .. } => {
+                TraceChannel::HOT_FORK_CKPT
+            }
         }
     }
 
@@ -811,6 +876,11 @@ impl FormalTraceEvent {
             Self::NodeLifecycleObserved { .. } => "node_lifecycle_observed",
             Self::AppliedFaultObserved { .. } => "applied_fault_observed",
             Self::GuestMarkerObserved { .. } => "guest_marker_observed",
+            Self::RamPagingPass { .. } => "ram_paging_pass",
+            Self::MemoryBudgetDelta { .. } => "memory_budget_delta",
+            Self::HotForkPhaseTransition { .. } => "hot_fork_phase_transition",
+            Self::CheckpointEpochTransition { .. } => "checkpoint_epoch_transition",
+            Self::CnpEnvelopeDispatched { .. } => "cnp_envelope_dispatched",
         }
     }
 }
@@ -1680,6 +1750,100 @@ mod tests {
         let decoded_pin: FormalOracleLineagePin =
             serde_json::from_str(&serde_json::to_string(&pin)?)?;
         assert_eq!(decoded_pin, pin);
+        Ok(())
+    }
+
+    #[test]
+    fn m4_ram_paging_hot_fork_ckpt_and_cnp_events_roundtrip_and_respect_masks() -> TestResult {
+        let cases: Vec<(FormalTraceEvent, TraceChannel, &str)> = vec![
+            (
+                FormalTraceEvent::RamPagingPass {
+                    node_id: "node-a".to_owned(),
+                    paused: true,
+                    backing_written: true,
+                    evicted_pages: 16,
+                    resident_pages: 0,
+                },
+                TraceChannel::RAM_PAGING,
+                "ram_paging_pass",
+            ),
+            (
+                FormalTraceEvent::MemoryBudgetDelta {
+                    node_id: "node-a".to_owned(),
+                    used_permits: 65_536,
+                    max_permits: 131_072,
+                },
+                TraceChannel::RAM_PAGING,
+                "memory_budget_delta",
+            ),
+            (
+                FormalTraceEvent::HotForkPhaseTransition {
+                    world_id: "world/hot-fork-1".to_owned(),
+                    phase: "adopt".to_owned(),
+                    succeeded: true,
+                    unwound_phases: 0,
+                },
+                TraceChannel::HOT_FORK_CKPT,
+                "hot_fork_phase_transition",
+            ),
+            (
+                FormalTraceEvent::CheckpointEpochTransition {
+                    node_id: "node-a".to_owned(),
+                    epoch: 3,
+                    vm_state: "paused".to_owned(),
+                    valid: true,
+                },
+                TraceChannel::HOT_FORK_CKPT,
+                "checkpoint_epoch_transition",
+            ),
+            (
+                FormalTraceEvent::CnpEnvelopeDispatched {
+                    session_id: "cnp-session-1".to_owned(),
+                    method: "step".to_owned(),
+                    peer_authorized: true,
+                    accepted: true,
+                },
+                TraceChannel::BARRIER,
+                "cnp_envelope_dispatched",
+            ),
+        ];
+
+        let ram_sink = VecFormalEventSink::new(TraceChannel::RAM_PAGING.mask());
+        let hf_sink = VecFormalEventSink::new(TraceChannel::HOT_FORK_CKPT.mask());
+        let barrier_sink = VecFormalEventSink::new(TraceChannel::BARRIER.mask());
+        let lifecycle_sink = VecFormalEventSink::from_profile(TraceProfile::Lifecycle);
+
+        for (event, expected_channel, expected_kind) in &cases {
+            assert_eq!(event.channel(), *expected_channel);
+            assert_eq!(event.kind_name(), *expected_kind);
+
+            let value = serde_json::to_value(event)?;
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some(*expected_kind)
+            );
+            let line = serde_json::to_string(event)?;
+            let decoded: FormalTraceEvent = serde_json::from_str(&line)?;
+            assert_eq!(&decoded, event);
+
+            ram_sink.record(event.clone());
+            hf_sink.record(event.clone());
+            barrier_sink.record(event.clone());
+            lifecycle_sink.record(event.clone());
+        }
+
+        assert_eq!(ram_sink.len(), 2);
+        assert_eq!(hf_sink.len(), 2);
+        assert_eq!(barrier_sink.len(), 1);
+        assert_eq!(lifecycle_sink.len(), 5);
+
+        let ndjson = lifecycle_sink.to_ndjson()?;
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), cases.len());
+        for (line, (expected, _, _)) in lines.iter().zip(&cases) {
+            let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+            assert_eq!(&decoded, expected);
+        }
         Ok(())
     }
 }

@@ -23,6 +23,9 @@ optional = true
 workspace = true
 optional = true
 
+[dev-dependencies]
+serde_json = { workspace = true }
+
 [[example]]
 name = "ram-hash-benchmark"
 path = "examples/ram_hash_benchmark.rs"

@@ -9,10 +9,11 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crucible_engine::NodeId;
+use crucible_engine::{FormalEventSink, FormalTraceEvent, NodeId, TraceChannel};
 use crucible_qemu_host::{
     CrucramLayer, CrucramParseError, EvictionReport, FaultServiceStats, HOST_PAGE_SIZE,
     MemoryBudget, MemoryBudgetError, MemoryBudgetPermit, PagedRamRegion, PausedRestoreMode,
@@ -120,7 +121,7 @@ pub enum ProductionVmRamPagingError {
 }
 
 /// Cumulative non-canonical host RAM paging and page-granular deduplication
-/// metrics retained in [`super::run_state::RunCaches`].
+/// metrics retained in the lifecycle's internal `RunCaches`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProductionVmRamPagingStats {
     /// Number of paused-boundary eviction passes executed.
@@ -205,6 +206,7 @@ pub(crate) struct ProductionVmRamPagingAuthority {
     budget: MemoryBudget,
     restore_mode: PausedRestoreMode,
     backing_root: PathBuf,
+    formal_sink: Option<Arc<dyn FormalEventSink>>,
     // Ordered so active pagers drop before mapped regions, which drop before permits.
     active_pagers: BTreeMap<NodeId, UserfaultfdPager>,
     node_regions: BTreeMap<NodeId, PagedRamRegion>,
@@ -251,6 +253,7 @@ impl ProductionVmRamPagingAuthority {
             budget,
             restore_mode: select_paused_restore_mode(),
             backing_root,
+            formal_sink: config.formal_sink().cloned(),
             active_pagers: BTreeMap::new(),
             node_regions: BTreeMap::new(),
             node_backing_paths: BTreeMap::new(),
@@ -258,6 +261,40 @@ impl ProductionVmRamPagingAuthority {
             node_paused: BTreeMap::new(),
             node_evicted_permit_bytes: BTreeMap::new(),
         }))
+    }
+
+    /// Replaces or clears the optional observation-only [`FormalEventSink`].
+    ///
+    /// When `None`, or when [`TraceChannel::RAM_PAGING`] is disabled in the
+    /// sink's mask, paging operations perform zero event allocations.
+    #[cfg(test)]
+    pub(crate) fn set_formal_sink(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        self.formal_sink = sink;
+    }
+
+    /// Emits a lazily constructed [`TraceChannel::RAM_PAGING`] event when a
+    /// sink is attached and enables that channel, isolating any sink panic.
+    #[inline]
+    fn emit_ram_paging_event(&self, make: impl FnOnce() -> FormalTraceEvent) {
+        let Some(sink) = &self.formal_sink else {
+            return;
+        };
+        if !sink.channel_mask().contains(TraceChannel::RAM_PAGING) {
+            return;
+        }
+        let event = make();
+        let _ = catch_unwind(AssertUnwindSafe(|| sink.record(event)));
+    }
+
+    #[inline]
+    fn emit_memory_budget_delta(&self, node: &NodeId) {
+        let used_permits = self.budget.used_bytes();
+        let max_permits = self.budget.capacity_bytes();
+        self.emit_ram_paging_event(|| FormalTraceEvent::MemoryBudgetDelta {
+            node_id: node.name.clone(),
+            used_permits,
+            max_permits,
+        });
     }
 
     /// Returns the configured host [`RamPolicy`], when present.
@@ -323,6 +360,7 @@ impl ProductionVmRamPagingAuthority {
         self.node_permits.insert(node.clone(), permit);
         self.node_paused.insert(node.clone(), false);
         self.node_evicted_permit_bytes.insert(node.clone(), 0);
+        self.emit_memory_budget_delta(node);
         Ok(())
     }
 
@@ -446,15 +484,30 @@ impl ProductionVmRamPagingAuthority {
             return Ok(None);
         }
 
-        let region = self.node_regions.get_mut(node).ok_or_else(|| {
-            ProductionVmRamPagingError::NodeNotAdmitted {
-                node: node.name.clone(),
-            }
-        })?;
-        let page_count = region.page_count();
-        let report = region.evict_cold_range(0, page_count)?;
+        let (report, paused, resident_pages) = {
+            let region = self.node_regions.get_mut(node).ok_or_else(|| {
+                ProductionVmRamPagingError::NodeNotAdmitted {
+                    node: node.name.clone(),
+                }
+            })?;
+            let page_count = region.page_count();
+            let report = region.evict_cold_range(0, page_count)?;
+            (
+                report,
+                region.is_paused(),
+                region.residency().resident_pages() as u64,
+            )
+        };
         stats.record_eviction(report);
         stats.observe_budget(&self.budget);
+        self.emit_ram_paging_event(|| FormalTraceEvent::RamPagingPass {
+            node_id: node.name.clone(),
+            paused,
+            backing_written: report.persisted_pages > 0 || report.evicted_pages == 0,
+            evicted_pages: report.evicted_pages as u64,
+            resident_pages,
+        });
+        self.emit_memory_budget_delta(node);
         Ok(Some(report))
     }
 
@@ -480,11 +533,31 @@ impl ProductionVmRamPagingAuthority {
             return Ok(None);
         }
 
-        if let Some(region) = self.node_regions.get_mut(node) {
-            let page_count = region.page_count();
-            let report = region.evict_cold_range(0, page_count)?;
+        if self.node_regions.contains_key(node) {
+            let (report, paused, resident_pages) = {
+                let region = self.node_regions.get_mut(node).ok_or_else(|| {
+                    ProductionVmRamPagingError::NodeNotAdmitted {
+                        node: node.name.clone(),
+                    }
+                })?;
+                let page_count = region.page_count();
+                let report = region.evict_cold_range(0, page_count)?;
+                (
+                    report,
+                    region.is_paused(),
+                    region.residency().resident_pages() as u64,
+                )
+            };
             stats.record_eviction(report);
             stats.observe_budget(&self.budget);
+            self.emit_ram_paging_event(|| FormalTraceEvent::RamPagingPass {
+                node_id: node.name.clone(),
+                paused,
+                backing_written: report.persisted_pages > 0 || report.evicted_pages == 0,
+                evicted_pages: report.evicted_pages as u64,
+                resident_pages,
+            });
+            self.emit_memory_budget_delta(node);
             return Ok(Some(report));
         }
 
@@ -507,6 +580,16 @@ impl ProductionVmRamPagingAuthority {
             };
             stats.record_eviction(report);
             stats.observe_budget(&self.budget);
+            // Cold permit release occurs only at a paused checkpoint/freeze boundary
+            // where the caller retains the durable paused VM state.
+            self.emit_ram_paging_event(|| FormalTraceEvent::RamPagingPass {
+                node_id: node.name.clone(),
+                paused: true,
+                backing_written: true,
+                evicted_pages: report.evicted_pages as u64,
+                resident_pages: 0,
+            });
+            self.emit_memory_budget_delta(node);
             return Ok(Some(report));
         }
 
@@ -612,11 +695,23 @@ impl ProductionVmRamPagingAuthority {
         stats.observe_budget(&self.budget);
 
         if total_restored_pages > 0 || total_reserved_bytes > 0 {
+            let resident_pages = self.node_regions.get(node).map_or_else(
+                || self.node_resident_bytes(node) / (HOST_PAGE_SIZE as u64),
+                |region| region.residency().resident_pages() as u64,
+            );
             let report = RestoreReport {
                 restored_pages: total_restored_pages,
                 reserved_bytes: total_reserved_bytes,
             };
             stats.record_restore(report);
+            self.emit_ram_paging_event(|| FormalTraceEvent::RamPagingPass {
+                node_id: node.name.clone(),
+                paused: true,
+                backing_written: true,
+                evicted_pages: 0,
+                resident_pages,
+            });
+            self.emit_memory_budget_delta(node);
             Ok(Some(report))
         } else {
             Ok(None)
@@ -666,11 +761,14 @@ impl ProductionVmRamPagingAuthority {
         if let Some(pager) = self.active_pagers.remove(node) {
             let _ = pager.shutdown();
         }
-        self.node_regions.remove(node);
+        let had_region = self.node_regions.remove(node).is_some();
         self.node_backing_paths.remove(node);
-        self.node_permits.remove(node);
+        let had_permit = self.node_permits.remove(node).is_some();
         self.node_paused.remove(node);
         self.node_evicted_permit_bytes.remove(node);
+        if had_region || had_permit {
+            self.emit_memory_budget_delta(node);
+        }
     }
 
     /// Deterministically shuts down all pagers, unmaps all paged regions, and
@@ -679,11 +777,22 @@ impl ProductionVmRamPagingAuthority {
         for (_, pager) in std::mem::take(&mut self.active_pagers) {
             let _ = pager.shutdown();
         }
+        let released_nodes: Vec<NodeId> = self
+            .node_permits
+            .keys()
+            .chain(self.node_regions.keys())
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
         self.node_regions.clear();
         self.node_backing_paths.clear();
         self.node_permits.clear();
         self.node_paused.clear();
         self.node_evicted_permit_bytes.clear();
+        for node in &released_nodes {
+            self.emit_memory_budget_delta(node);
+        }
     }
 
     /// Returns a shared reference to `node`'s [`PagedRamRegion`], when allocated.

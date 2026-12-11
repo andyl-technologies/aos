@@ -30,8 +30,9 @@ use crucible_device::netlink::link::{Frame, FrameDraws, NetLink, PastDeliveryPol
 use crucible_device::ninep::codec;
 use crucible_device::{
     BUSY_POLL_SPIKE, BaseImage, BlockDevice, BlockHarness, BlockLatency, BusyPollSpike,
-    DivergedField, FsTree, IoCore, NetLinkHarness, NinepDevice, NinepHarness, NinepLatency, Node,
-    Script, compare_logs, idle_busy_poll_equivalence, localize_divergence, run_twice,
+    DeliveryRecord, DivergedField, FsTree, IoCore, NetLinkHarness, NinepDevice, NinepHarness,
+    NinepLatency, Node, Script, compare_logs, idle_busy_poll_equivalence, localize_divergence,
+    run_script_observed, run_twice,
 };
 
 /// Unwraps a result in tests, panicking with the error on failure.
@@ -633,4 +634,52 @@ fn busy_poll_spike_conclusion_is_recorded() {
             mitigation_must_preserve_exactness: true,
         }
     );
+}
+
+#[test]
+fn observed_delivery_logs_are_panic_isolated_and_zero_perturbation() {
+    let block_baseline = ok(crucible_device::run_script::<BlockHarness, _>(
+        block_harness,
+        &block_script(),
+    ));
+    let mut observed_block: Vec<DeliveryRecord> = Vec::new();
+    let mut block_tap = |rec: &DeliveryRecord| observed_block.push(rec.clone());
+    let block_observed = ok(run_script_observed::<BlockHarness, _>(
+        block_harness,
+        &block_script(),
+        Some(&mut block_tap),
+    ));
+    let mut panic_tap = |_: &DeliveryRecord| panic!("device observer panic must not perturb I/O");
+    let block_panicked = ok(run_script_observed::<BlockHarness, _>(
+        block_harness,
+        &block_script(),
+        Some(&mut panic_tap),
+    ));
+
+    assert!(compare_logs(&block_baseline, &block_observed).is_identical());
+    assert!(compare_logs(&block_baseline, &block_panicked).is_identical());
+    assert!(compare_logs(&block_baseline, &observed_block).is_identical());
+    assert!(!observed_block.is_empty());
+
+    let link_baseline = ok(crucible_device::run_script::<NetLinkHarness, _>(
+        link_harness,
+        &link_script(),
+    ));
+    let mut observed_link: Vec<DeliveryRecord> = Vec::new();
+    let mut link_tap = |rec: &DeliveryRecord| observed_link.push(rec.clone());
+    let link_observed = ok(run_script_observed::<NetLinkHarness, _>(
+        link_harness,
+        &link_script(),
+        Some(&mut link_tap),
+    ));
+    let link_panicked = ok(run_script_observed::<NetLinkHarness, _>(
+        link_harness,
+        &link_script(),
+        Some(&mut panic_tap),
+    ));
+
+    assert!(compare_logs(&link_baseline, &link_observed).is_identical());
+    assert!(compare_logs(&link_baseline, &link_panicked).is_identical());
+    assert!(compare_logs(&link_baseline, &observed_link).is_identical());
+    assert!(!observed_link.is_empty());
 }
