@@ -1,3 +1,8 @@
+//! Compiler command-line parsers and shared compilation argument models.
+//!
+//! Submodules implement flag-table parsing ([`args`]), shared C/C++ types ([`c`]),
+//! and driver-specific argument extraction for [`gcc`], [`clang`], and [`rust`].
+
 // Copyright 2016 Mozilla Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,11 +18,6 @@
 // limitations under the License.
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
-
-//! Compiler command-line parsers and shared compilation argument models.
-//!
-//! Submodules implement flag-table parsing ([`args`]), shared C/C++ types ([`c`]),
-//! and driver-specific argument extraction for [`gcc`], [`clang`], and [`rust`].
 
 #[macro_use]
 pub mod args;

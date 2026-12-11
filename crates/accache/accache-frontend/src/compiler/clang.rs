@@ -1,3 +1,5 @@
+//! Clang-specific compiler flags and argument parsing extensions over GCC.
+
 // Copyright 2016 Mozilla Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,11 +16,12 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
-//! Clang-specific compiler flags and argument parsing extensions over GCC.
-
 use super::args::*;
 use super::gcc::{self, ArgData::*};
-use std::{ffi::OsString, path::{Path,PathBuf}};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 /// Sorted Clang-specific compiler option table overriding [`gcc::ARGS`].
 pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
@@ -28,15 +31,30 @@ pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
     take_arg!("--config", OsString, CanBeSeparated(b'='), TooHard),
     take_arg!("--dependent-lib", OsString, Concatenated(b'='), PassThrough),
     take_arg!("--embed-dir", OsString, Concatenated(b'='), TooHard),
-    take_arg!("--extract-api-ignores", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!(
+        "--extract-api-ignores",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
     flag!("--precompile", ModuleOnlyFlag),
     flag!("--precompile-reduced-bmi", ModuleOnlyFlag),
     take_arg!("--save-stats", OsString, Concatenated(b'='), TooHard),
     take_arg!("--serialize-diagnostics", OsString, Separated, PassThrough),
     take_arg!("--symbol-graph-dir", OsString, Concatenated(b'='), TooHard),
     take_arg!("--target", OsString, Separated, PassThrough),
-    take_arg!("--vfsoverlay", PathBuf, CanBeSeparated, PreprocessorArgumentPath), // same as -ivfsoverlay
-    take_arg!("--warning-suppression-mappings", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!(
+        "--vfsoverlay",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ), // same as -ivfsoverlay
+    take_arg!(
+        "--warning-suppression-mappings",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
     // Note: for clang we must override the dep options from gcc.rs with `CanBeSeparated`.
     take_arg!("-MF", PathBuf, CanBeSeparated, DepArgumentPath),
     take_arg!("-MJ", OsString, CanBeSeparated, TooHard),
@@ -45,65 +63,185 @@ pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
     flag!("-Wno-unused-parameter", PassThroughFlag),
     take_arg!("-Xclang", OsString, Separated, XClang),
     take_arg!("-add-plugin", OsString, Separated, PassThrough),
-    take_arg!("-debug-info-kind", OsString, Concatenated(b'='), PassThrough),
+    take_arg!(
+        "-debug-info-kind",
+        OsString,
+        Concatenated(b'='),
+        PassThrough
+    ),
     take_arg!("-dependency-dot", OsString, Separated, TooHard),
     take_arg!("-dependency-file", PathBuf, Separated, DepArgumentPath),
     take_arg!("-dsym-dir", OsString, CanBeSeparated, TooHard),
     take_arg!("-dumpdir", OsString, CanBeSeparated, TooHard),
     flag!("-emit-pch", PassThroughFlag),
     flag!("-fbuiltin-module-map", TooHardFlag),
-    take_arg!("-fcodegen-data-generate", OsString, Concatenated(b'='), TooHard),
+    take_arg!(
+        "-fcodegen-data-generate",
+        OsString,
+        Concatenated(b'='),
+        TooHard
+    ),
     flag!("-fcolor-diagnostics", DiagnosticsColorFlag),
     flag!("-fcxx-modules", TooHardFlag),
     take_arg!("-fdebug-compilation-dir", OsString, Separated, PassThrough),
-    take_arg!("-fembed-offload-object", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("-fexperimental-assignment-tracking", OsString, Concatenated(b'='), PassThrough),
+    take_arg!(
+        "-fembed-offload-object",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "-fexperimental-assignment-tracking",
+        OsString,
+        Concatenated(b'='),
+        PassThrough
+    ),
     flag!("-fimplicit-modules", TooHardFlag),
     flag!("-fintegrated-as", IntegratedAs),
     flag!("-fmemory-profile", TooHardFlag),
-    take_arg!("-fmemory-profile-use", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!(
+        "-fmemory-profile-use",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
     take_arg!("-fmemory-profile=", OsString, Concatenated, TooHard),
-    take_arg!("-fmodule-file", OsString, Concatenated(b'='), ExtraHashFileClangModuleFile),
+    take_arg!(
+        "-fmodule-file",
+        OsString,
+        Concatenated(b'='),
+        ExtraHashFileClangModuleFile
+    ),
     take_arg!("-fmodule-header", OsString, Concatenated(b'='), TooHard),
-    take_arg!("-fmodule-map-file", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!(
+        "-fmodule-map-file",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
     take_arg!("-fmodule-output", OsString, Concatenated, ClangModuleOutput),
-    take_arg!("-fmodules-cache-path", OsString, Concatenated(b'='), TooHard),
+    take_arg!(
+        "-fmodules-cache-path",
+        OsString,
+        Concatenated(b'='),
+        TooHard
+    ),
     flag!("-fmodules-reduced-bmi", PassThroughFlag),
     take_arg!("-fmodules-user-build-path", OsString, Separated, TooHard),
-    take_arg!("-fms-secure-hotpatch-functions-file", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!(
+        "-fms-secure-hotpatch-functions-file",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
     flag!("-fno-color-diagnostics", NoDiagnosticsColorFlag),
     flag!("-fno-integrated-as", NoIntegratedAs),
     flag!("-fno-pch-timestamp", PassThroughFlag),
     flag!("-fno-profile-instr-generate", TooHardFlag),
     flag!("-fno-profile-instr-use", TooHardFlag),
-    take_arg!("-foptimization-record-file", OsString, Concatenated(b'='), TooHard),
-    take_arg!("-foptimization-record-passes", OsString, Concatenated(b'='), PassThrough),
+    take_arg!(
+        "-foptimization-record-file",
+        OsString,
+        Concatenated(b'='),
+        TooHard
+    ),
+    take_arg!(
+        "-foptimization-record-passes",
+        OsString,
+        Concatenated(b'='),
+        PassThrough
+    ),
     take_arg!("-fpass-plugin", PathBuf, Concatenated(b'='), ExtraHashFile),
     take_arg!("-fplugin", PathBuf, CanBeConcatenated(b'='), ExtraHashFile),
     flag!("-fprebuilt-implicit-modules", TooHardFlag),
     take_arg!("-fprebuilt-module-path", OsString, Concatenated, TooHard),
     flag!("-fprofile-instr-generate", ProfileGenerate),
     // Note: the PathBuf argument is optional
-    take_arg!("-fprofile-instr-use", PathBuf, Concatenated(b'='), ClangProfileUse),
-    take_arg!("-fprofile-remapping-file", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!(
+        "-fprofile-instr-use",
+        PathBuf,
+        Concatenated(b'='),
+        ClangProfileUse
+    ),
+    take_arg!(
+        "-fprofile-remapping-file",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
     // Note: this overrides the -fprofile-use option in gcc.rs.
-    take_arg!("-fprofile-use", PathBuf, Concatenated(b'='), ClangProfileUse),
-    take_arg!("-frandomize-layout-seed-file", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("-fsanitize-blacklist", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("-fsanitize-ignorelist", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("-fsanitize-system-ignorelist", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("-fsave-optimization-record", OsString, Concatenated(b'='), TooHard),
+    take_arg!(
+        "-fprofile-use",
+        PathBuf,
+        Concatenated(b'='),
+        ClangProfileUse
+    ),
+    take_arg!(
+        "-frandomize-layout-seed-file",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "-fsanitize-blacklist",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "-fsanitize-ignorelist",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "-fsanitize-system-ignorelist",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "-fsave-optimization-record",
+        OsString,
+        Concatenated(b'='),
+        TooHard
+    ),
     take_arg!("-fthin-link-bitcode", OsString, Concatenated(b'='), TooHard),
     take_arg!("-ftime-trace", OsString, Concatenated(b'='), TooHard),
     flag!("-fuse-ctor-homing", PassThroughFlag),
-    take_arg!("-fxray-always-instrument", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("-fxray-attr-list", PathBuf, Concatenated(b'='), ExtraHashFile),
-    take_arg!("-fxray-never-instrument", PathBuf, Concatenated(b'='), ExtraHashFile),
+    take_arg!(
+        "-fxray-always-instrument",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "-fxray-attr-list",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
+    take_arg!(
+        "-fxray-never-instrument",
+        PathBuf,
+        Concatenated(b'='),
+        ExtraHashFile
+    ),
     take_arg!("-gcc-toolchain", OsString, Separated, PassThrough),
     flag!("-gcodeview", PassThroughFlag),
-    take_arg!("-include-pch", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!(
+        "-include-pch",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     flag!("-integrated-as", IntegratedAs),
-    take_arg!("-ivfsoverlay", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!(
+        "-ivfsoverlay",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     take_arg!("-load", PathBuf, Separated, ExtraHashFile),
     flag!("-mconstructor-aliases", PassThroughFlag),
     take_arg!("-mllvm", OsString, Separated, PassThrough),
@@ -117,8 +255,18 @@ pub static ARGS: &[ArgInfo<gcc::ArgData>] = &[
     take_arg!("-target", OsString, Separated, PassThrough),
     flag!("-verify", PreprocessorArgumentFlag),
     flag!("-verify-pch", PassThroughFlag),
-    take_arg!("-vfsoverlay", PathBuf, CanBeSeparated, PreprocessorArgumentPath), // same as -ivfsoverlay
-    take_arg!("-working-directory", OsString, CanBeSeparated(b'='), TooHard),
+    take_arg!(
+        "-vfsoverlay",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ), // same as -ivfsoverlay
+    take_arg!(
+        "-working-directory",
+        OsString,
+        CanBeSeparated(b'='),
+        TooHard
+    ),
 ];
 
 // Maps the `-fprofile-use` argument to the actual path of the
@@ -141,7 +289,6 @@ pub(crate) fn resolve_profile_use_path(arg: &Path, cwd: &Path) -> PathBuf {
 
     path
 }
-
 
 #[cfg(test)]
 mod test {
@@ -280,7 +427,10 @@ mod test {
         );
 
         let load = parse_c(&["-Xclang", "-load", "-Xclang", "plugin.so"]);
-        assert_eq!(ovec!["-Xclang", "-load", "-Xclang", "plugin.so"], load.common_args);
+        assert_eq!(
+            ovec!["-Xclang", "-load", "-Xclang", "plugin.so"],
+            load.common_args
+        );
         assert_eq!(cwd_paths(&["plugin.so"]), load.extra_hash_files);
 
         for common in [
@@ -328,7 +478,12 @@ mod test {
         for preproc in [
             &["-Xclang", "-verify"][..],
             &["-Xclang", "-no-opaque-pointers"],
-            &["-vfsoverlay", "overlay.yaml", "--vfsoverlay", "overlay2.yaml"],
+            &[
+                "-vfsoverlay",
+                "overlay.yaml",
+                "--vfsoverlay",
+                "overlay2.yaml",
+            ],
         ] {
             let parsed = parse_c(preproc);
             let expected: Vec<OsString> = preproc.iter().map(OsString::from).collect();
@@ -339,8 +494,16 @@ mod test {
     #[test]
     fn test_parse_plugins_sanitizers_and_profiles() {
         let cases: &[(&[&str], &[&str], &[&str])] = &[
-            (&["-fplugin", "plugin.so"], &["-fplugin", "plugin.so"], &["plugin.so"]),
-            (&["-fplugin=plugin.so"], &["-fplugin", "plugin.so"], &["plugin.so"]),
+            (
+                &["-fplugin", "plugin.so"],
+                &["-fplugin", "plugin.so"],
+                &["plugin.so"],
+            ),
+            (
+                &["-fplugin=plugin.so"],
+                &["-fplugin", "plugin.so"],
+                &["plugin.so"],
+            ),
             (
                 &["-fsanitize-blacklist=list.txt"],
                 &["-fsanitize-blacklist=list.txt"],
@@ -361,21 +524,36 @@ mod test {
                 &["-fprofile-use=xyz.profdata"],
                 &["xyz.profdata"],
             ),
-            (&["-fprofile-use=."], &["-fprofile-use=."], &["default.profdata"]),
-            (&["-fprofile-use"], &["-fprofile-use"], &["default.profdata"]),
+            (
+                &["-fprofile-use=."],
+                &["-fprofile-use=."],
+                &["default.profdata"],
+            ),
+            (
+                &["-fprofile-use"],
+                &["-fprofile-use"],
+                &["default.profdata"],
+            ),
         ];
         for (extra, expected_common, expected_files) in cases {
             let parsed = parse_c(extra);
             let common: Vec<OsString> = expected_common.iter().map(OsString::from).collect();
             assert_eq!(common, parsed.common_args, "{extra:?}");
-            assert_eq!(cwd_paths(expected_files), parsed.extra_hash_files, "{extra:?}");
+            assert_eq!(
+                cwd_paths(expected_files),
+                parsed.extra_hash_files,
+                "{extra:?}"
+            );
         }
     }
 
     #[test]
     fn test_parse_color_diags() {
         assert_eq!(parse_c(&["-fcolor-diagnostics"]).color_mode, ColorMode::On);
-        assert_eq!(parse_c(&["-fno-color-diagnostics"]).color_mode, ColorMode::Off);
+        assert_eq!(
+            parse_c(&["-fno-color-diagnostics"]).color_mode,
+            ColorMode::Off
+        );
         assert_eq!(parse_c(&[]).color_mode, ColorMode::Auto);
     }
 
@@ -397,7 +575,10 @@ mod test {
                 &["-fprofile-instr-generate", "-fno-profile-instr-generate"],
                 "-fno-profile-instr-generate",
             ),
-            (&["-fprebuilt-implicit-modules"], "-fprebuilt-implicit-modules"),
+            (
+                &["-fprebuilt-implicit-modules"],
+                "-fprebuilt-implicit-modules",
+            ),
             (
                 &["-fprebuilt-module-path=/path/to/modules"],
                 "-fprebuilt-module-path",
@@ -416,13 +597,19 @@ mod test {
             (&["-dumpdir", "/tmp/dumps"], "-dumpdir"),
             (&["-fbuiltin-module-map"], "-fbuiltin-module-map"),
             (&["-fcodegen-data-generate"], "-fcodegen-data-generate"),
-            (&["-fcodegen-data-generate=/tmp/cg"], "-fcodegen-data-generate"),
+            (
+                &["-fcodegen-data-generate=/tmp/cg"],
+                "-fcodegen-data-generate",
+            ),
             (&["-fimplicit-modules"], "-fimplicit-modules"),
             (&["-fmemory-profile"], "-fmemory-profile"),
             (&["-fmemory-profile=/tmp/memprof"], "-fmemory-profile="),
             (&["-fmodule-header"], "-fmodule-header"),
             (&["-fmodule-header=user"], "-fmodule-header"),
-            (&["-fmodules-cache-path=/tmp/modules"], "-fmodules-cache-path"),
+            (
+                &["-fmodules-cache-path=/tmp/modules"],
+                "-fmodules-cache-path",
+            ),
             (
                 &["-fmodules-user-build-path", "/tmp/mods"],
                 "-fmodules-user-build-path",
@@ -431,7 +618,10 @@ mod test {
                 &["-foptimization-record-file=opt.yaml"],
                 "-foptimization-record-file",
             ),
-            (&["-fsave-optimization-record"], "-fsave-optimization-record"),
+            (
+                &["-fsave-optimization-record"],
+                "-fsave-optimization-record",
+            ),
             (
                 &["-fsave-optimization-record=yaml"],
                 "-fsave-optimization-record",
@@ -557,9 +747,13 @@ mod test {
             ("obj", req("module.o")),
             ("module", req("module.pcm"))
         );
-        assert_eq!(ovec!["-fmodule-output=module.pcm"], explicit_out.common_args);
+        assert_eq!(
+            ovec!["-fmodule-output=module.pcm"],
+            explicit_out.common_args
+        );
 
-        let implicit_out = parse_ok(&["-c", "mymodule.cppm", "-o", "mymodule.o", "-fmodule-output"]);
+        let implicit_out =
+            parse_ok(&["-c", "mymodule.cppm", "-o", "mymodule.o", "-fmodule-output"]);
         assert_map_contains!(
             implicit_out.outputs,
             ("obj", req("mymodule.o")),

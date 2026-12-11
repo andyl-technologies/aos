@@ -1,3 +1,5 @@
+//! GCC command-line flag tables, `@file` response expansion, and argument parsing.
+
 // Copyright 2016 Mozilla Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,60 +16,95 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
-//! GCC command-line flag tables, `@file` response expansion, and argument parsing.
+mod response_file;
+#[cfg(test)]
+mod tests;
+
+pub use response_file::{ExpandIncludeFile, split_gnu_response_file_args};
 
 use super::args::*;
 use super::c::{ArtifactDescriptor, CCompilerKind, ParsedArguments};
 use super::{ColorMode, CompilerArguments, Language, clang};
 use crate::util::OsStrExt;
-use std::{collections::BTreeMap, ffi::OsString, fs::File, io::Read, path::{Path, PathBuf}};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 ArgData! { pub
+    /// Flag whose semantics prevent caching (for example `-E` or `-save-temps`).
     TooHardFlag,
+    /// Value-bearing flag whose semantics prevent caching.
     TooHard(OsString),
+    /// Diagnostic color setting taking a value (`-fdiagnostics-color=...`).
     DiagnosticsColor(OsString),
+    /// Flag enabling colored diagnostics.
     DiagnosticsColorFlag,
+    /// Flag disabling colored diagnostics.
     NoDiagnosticsColorFlag,
-    // Should only be necessary for -Xclang flags - unknown flags not hidden behind
-    // that are assumed to not affect compilation
+    /// Flag passed through to both preprocessing and compilation.
+    ///
+    /// Primarily needed for `-Xclang` flags, since unknown flags not hidden behind
+    /// `-Xclang` are assumed not to affect cacheability.
     PassThroughFlag,
+    /// Value-bearing option passed through to both preprocessing and compilation.
     PassThrough(OsString),
+    /// Path-valued option passed through to both preprocessing and compilation.
     PassThroughPath(PathBuf),
+    /// Flag forwarded only to the preprocessor.
     PreprocessorArgumentFlag,
+    /// Value-bearing option forwarded only to the preprocessor.
     PreprocessorArgument(OsString),
+    /// Path-valued option forwarded only to the preprocessor.
     PreprocessorArgumentPath(PathBuf),
-    // Used for arguments that shouldn't affect the computed hash
+    /// Flag preserved on the command line without affecting the cache key.
     UnhashedFlag,
+    /// Value-bearing option preserved on the command line without affecting the cache key.
     Unhashed(OsString),
+    /// Compilation mode switch (`-c`).
     DoCompilation,
+    /// Output object path (`-o`).
     Output(PathBuf),
+    /// Dependency-generation flag requiring an explicit target (`-MD`, `-MMD`, `-MP`).
     NeedDepTarget,
-    // Though you might think this should be a path as it's a Makefile target,
-    // it's not treated as a path by the compiler - it's just written wholesale
-    // (including any funny make syntax) into the dep file.
+    /// Makefile target string written verbatim to the dependency file (`-MT`, `-MQ`).
     DepTarget(OsString),
+    /// Dependency output file path (`-MF`).
     DepArgumentPath(PathBuf),
+    /// Explicit source language override (`-x`).
     Language(OsString),
+    /// Split DWARF debug output flag (`-gsplit-dwarf`).
     SplitDwarf,
+    /// Flag enabling profile or coverage instrumentation generation.
     ProfileGenerate,
+    /// Clang profile-use data path (`-fprofile-use`, `-fprofile-instr-use`).
     ClangProfileUse(PathBuf),
+    /// Flag generating `.gcno` coverage notes (`-ftest-coverage`).
     TestCoverage,
+    /// Combined coverage instrumentation flag (`--coverage`).
     Coverage,
+    /// Clang module-only precompilation flag (`--precompile`).
     ModuleOnlyFlag,
+    /// Auxiliary input file whose contents must be hashed into the cache key.
     ExtraHashFile(PathBuf),
-    // Only valid for clang, but this needs to be here since clang shares gcc's arg parsing.
-    // For -fmodule-file which can be either "path" or "name=path"
+    /// Clang `-fmodule-file` path or `name=path` specification to hash.
     ExtraHashFileClangModuleFile(OsString),
-    // For -fmodule-output
+    /// Clang `-fmodule-output` option value.
     ClangModuleOutput(OsString),
+    /// Argument forwarded to Clang's `-cc1` frontend via `-Xclang`.
     XClang(OsString),
+    /// Target architecture flag (`-arch`).
     Arch(OsString),
+    /// Pedantic warning flag (`-pedantic`, `-Wpedantic`, `-Werror=pedantic`).
     PedanticFlag,
+    /// Language standard flag (`-std=...`).
     Standard(OsString),
+    /// Serialized diagnostics output file (`--serialize-diagnostics`).
     SerializeDiagnostics(PathBuf),
-    // Only valid for clang, but this needs to be here since clang shares gcc's
-    // arg parsing.
+    /// Clang flag enabling the integrated assembler (`-fintegrated-as`).
     IntegratedAs,
+    /// Clang flag disabling the integrated assembler (`-fno-integrated-as`).
     NoIntegratedAs,
 }
 
@@ -84,7 +121,12 @@ pub static ARGS: &[ArgInfo<ArgData>] = &[
     flag!("--save-temps", TooHardFlag),
     flag!("--save-temps=cwd", TooHardFlag),
     flag!("--save-temps=obj", TooHardFlag),
-    take_arg!("--serialize-diagnostics", PathBuf, Separated, SerializeDiagnostics),
+    take_arg!(
+        "--serialize-diagnostics",
+        PathBuf,
+        Separated,
+        SerializeDiagnostics
+    ),
     take_arg!("--sysroot", PathBuf, Separated, PassThroughPath),
     take_arg!("-A", OsString, Separated, PassThrough),
     take_arg!("-B", PathBuf, CanBeSeparated, PassThroughPath),
@@ -116,7 +158,12 @@ pub static ARGS: &[ArgInfo<ArgData>] = &[
     take_arg!("-b", OsString, Separated, PassThrough),
     flag!("-c", DoCompilation),
     take_arg!("-fcallgraph-info", OsString, Concatenated(b'='), TooHard),
-    take_arg!("-fdiagnostics-color", OsString, Concatenated(b'='), DiagnosticsColor),
+    take_arg!(
+        "-fdiagnostics-color",
+        OsString,
+        Concatenated(b'='),
+        DiagnosticsColor
+    ),
     // Old: gcc/clang header module flag.
     flag!("-fmodules", TooHardFlag),
     // New: C++20 gcc modules flag.
@@ -137,20 +184,70 @@ pub static ARGS: &[ArgInfo<ArgData>] = &[
     flag!("-ftest-coverage", TestCoverage),
     flag!("-fworking-directory", PreprocessorArgumentFlag),
     flag!("-gsplit-dwarf", SplitDwarf),
-    take_arg!("-idirafter", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-iframework", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-imacros", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-imultilib", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-include", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!(
+        "-idirafter",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
+    take_arg!(
+        "-iframework",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
+    take_arg!(
+        "-imacros",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
+    take_arg!(
+        "-imultilib",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
+    take_arg!(
+        "-include",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     take_arg!("-index-store-path", OsString, Separated, TooHard),
     take_arg!("-install_name", OsString, Separated, PassThrough),
-    take_arg!("-iprefix", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!(
+        "-iprefix",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     take_arg!("-iquote", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-isysroot", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-isystem", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!(
+        "-isysroot",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
+    take_arg!(
+        "-isystem",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     take_arg!("-ivfsstatcache", PathBuf, CanBeSeparated, PassThroughPath),
-    take_arg!("-iwithprefix", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
-    take_arg!("-iwithprefixbefore", PathBuf, CanBeSeparated, PreprocessorArgumentPath),
+    take_arg!(
+        "-iwithprefix",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
+    take_arg!(
+        "-iwithprefixbefore",
+        PathBuf,
+        CanBeSeparated,
+        PreprocessorArgumentPath
+    ),
     flag!("-nostdinc", PreprocessorArgumentFlag),
     flag!("-nostdinc++", PreprocessorArgumentFlag),
     take_arg!("-o", PathBuf, CanBeSeparated, Output),
@@ -162,7 +259,12 @@ pub static ARGS: &[ArgInfo<ArgData>] = &[
     flag!("-save-temps=cwd", TooHardFlag),
     flag!("-save-temps=obj", TooHardFlag),
     take_arg!("-std", OsString, Concatenated(b'='), Standard),
-    take_arg!("-stdlib", OsString, Concatenated(b'='), PreprocessorArgument),
+    take_arg!(
+        "-stdlib",
+        OsString,
+        Concatenated(b'='),
+        PreprocessorArgument
+    ),
     flag!("-trigraphs", PreprocessorArgumentFlag),
     take_arg!("-u", OsString, CanBeSeparated, PassThrough),
     take_arg!("-x", OsString, CanBeSeparated, Language),
@@ -574,9 +676,7 @@ where
         let Some(dwo_str) = dwo.to_str() else {
             cannot_cache!("non-UTF-8 split dwarf path");
         };
-        common_args.push(OsString::from(
-            "-D_gsplit_dwarf_path=".to_owned() + dwo_str,
-        ));
+        common_args.push(OsString::from("-D_gsplit_dwarf_path=".to_owned() + dwo_str));
         // -gsplit-dwarf doesn't guarantee .dwo file if no -g is specified
         outputs.insert(
             "dwo",
@@ -692,518 +792,5 @@ fn module_artifact_descriptor(
     ArtifactDescriptor {
         path,
         optional: false,
-    }
-}
-
-/// Iterator expanding GCC/Clang `@file` response-file arguments recursively.
-pub struct ExpandIncludeFile<'a> {
-    cwd: &'a Path,
-    stack: Vec<OsString>,
-}
-
-impl<'a> ExpandIncludeFile<'a> {
-    /// Creates an iterator expanding `@file` entries in `args` relative to `cwd`.
-    pub fn new(cwd: &'a Path, args: &[OsString]) -> Self {
-        ExpandIncludeFile {
-            stack: args.iter().rev().map(|a| a.to_owned()).collect(),
-            cwd,
-        }
-    }
-}
-
-impl Iterator for ExpandIncludeFile<'_> {
-    type Item = OsString;
-
-    fn next(&mut self) -> Option<OsString> {
-        loop {
-            let arg = self.stack.pop()?;
-            let Some(suffix) = arg.split_prefix("@") else {
-                return Some(arg);
-            };
-            let file = self.cwd.join(suffix);
-
-            // According to gcc [1], @file means:
-            //
-            //     Read command-line options from file. The options read are
-            //     inserted in place of the original @file option. If file does
-            //     not exist, or cannot be read, then the option will be
-            //     treated literally, and not removed.
-            //
-            //     Options in file are separated by whitespace. A
-            //     whitespace character may be included in an option by
-            //     surrounding the entire option in either single or double
-            //     quotes. Any character (including a backslash) may be
-            //     included by prefixing the character to be included with
-            //     a backslash. The file may itself contain additional
-            //     @file options; any such options will be processed
-            //     recursively.
-            //
-            // So here we interpret any I/O errors as "just return this
-            // argument". On a successful read the contents are tokenized using
-            // the same rules GCC and Clang apply (quotes group an argument and
-            // a backslash escapes the next character) and spliced into the
-            // argument stream in place of the original `@file`. Because the
-            // local and distributed commands are later reconstructed from the
-            // parsed (expanded) arguments, the response file never needs to
-            // exist on a remote machine, so such compilations can be both
-            // cached and distributed.
-            //
-            // If the read fails we return the original `@file` argument, which
-            // the parser treats as `TooHard` and refuses to cache, so we fall
-            // back to invoking the compiler directly.
-            //
-            // [1]: https://gcc.gnu.org/onlinedocs/gcc/Overall-Options.html#Overall-Options
-            let mut contents = String::new();
-            let res = File::open(&file).and_then(|mut f| f.read_to_string(&mut contents));
-            if res.is_err() {
-                return Some(arg);
-            }
-            let new_args = split_gnu_response_file_args(&contents);
-            self.stack.extend(new_args.into_iter().rev());
-        }
-    }
-}
-
-/// Split the contents of a GCC/Clang `@response` file into arguments.
-///
-/// This mirrors `llvm::cl::TokenizeGNUCommandLine`, the routine Clang (and,
-/// equivalently, GCC) uses to parse response files:
-///
-///  - Arguments are separated by whitespace.
-///  - A single- or double-quoted string is part of a single argument; the
-///    surrounding quotes are removed and may abut unquoted text (`a"b"c` is one
-///    argument `abc`).
-///  - A backslash escapes the following character, which is taken literally.
-///    Backslashes are literal inside single quotes, but still escape inside
-///    double quotes.
-///  - Empty quoted strings (`""`) produce no argument. This matches Clang;
-///    GCC's `buildargv` would instead emit an empty argument, but a bare `""`
-///    argument is meaningless to a compiler so the difference is immaterial.
-///
-/// Whitespace is restricted to ASCII, matching the compilers' own tokenizers
-/// (a non-ASCII Unicode space inside a filename must not split an argument).
-pub fn split_gnu_response_file_args(contents: &str) -> Vec<OsString> {
-    let mut args = Vec::new();
-    let mut token = String::new();
-    let mut chars = contents.chars();
-
-    while let Some(c) = chars.next() {
-        match c {
-            c if c.is_ascii_whitespace() => {
-                if !token.is_empty() {
-                    args.push(OsString::from(std::mem::take(&mut token)));
-                }
-            }
-            '\\' => {
-                // A backslash escapes the next character, if any.
-                if let Some(next) = chars.next() {
-                    token.push(next);
-                }
-            }
-            '\'' | '"' => {
-                let quote = c;
-                while let Some(qc) = chars.next() {
-                    if qc == quote {
-                        break;
-                    }
-                    // Backslash escapes inside double-quoted strings only.
-                    if quote == '"' && qc == '\\' {
-                        if let Some(next) = chars.next() {
-                            token.push(next);
-                        }
-                    } else {
-                        token.push(qc);
-                    }
-                }
-            }
-            c => token.push(c),
-        }
-    }
-
-    if !token.is_empty() {
-        args.push(OsString::from(token));
-    }
-
-    args
-}
-
-
-#[cfg(test)]
-mod test {
-    use super::*;
-    use itertools::assert_equal;
-    use std::io::Write;
-
-    fn parse_with(
-        args: &[&str],
-        plusplus: bool,
-        kind: CCompilerKind,
-    ) -> CompilerArguments<ParsedArguments> {
-        let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        parse_arguments(&os_args, ".".as_ref(), ARGS, plusplus, kind)
-    }
-
-    fn parse_gcc(args: &[&str]) -> CompilerArguments<ParsedArguments> {
-        parse_with(args, false, CCompilerKind::Gcc)
-    }
-
-    fn parse_ok(args: &[&str]) -> ParsedArguments {
-        match parse_gcc(args) {
-            CompilerArguments::Ok(parsed) => parsed,
-            other => panic!("unexpected parse result for {args:?}: {other:?}"),
-        }
-    }
-
-    fn parse_ok_with(args: &[&str], plusplus: bool, kind: CCompilerKind) -> ParsedArguments {
-        match parse_with(args, plusplus, kind) {
-            CompilerArguments::Ok(parsed) => parsed,
-            other => panic!("unexpected parse result for {args:?}: {other:?}"),
-        }
-    }
-
-    fn req(path: &str) -> ArtifactDescriptor {
-        ArtifactDescriptor {
-            path: path.into(),
-            optional: false,
-        }
-    }
-
-    fn opt(path: &str) -> ArtifactDescriptor {
-        ArtifactDescriptor {
-            path: path.into(),
-            optional: true,
-        }
-    }
-
-    #[test]
-    fn test_parse_arguments_basic_and_defaults() {
-        let a = parse_ok(&["-c", "foo.c", "-o", "foo.o"]);
-        assert_eq!(Some("foo.c"), a.input.to_str());
-        assert_eq!(Language::C, a.language);
-        assert_eq!(Some("-c"), a.compilation_flag.to_str());
-        assert!(a.uses_external_assembler);
-        assert_map_contains!(a.outputs, ("obj", req("foo.o")));
-        assert!(a.preprocessor_args.is_empty());
-        assert!(a.common_args.is_empty());
-
-        let def_name = parse_ok(&["-c", "foo.c"]);
-        assert_eq!(Some("foo.c"), def_name.input.to_str());
-        assert_eq!(Language::C, def_name.language);
-        assert_map_contains!(def_name.outputs, ("obj", req("foo.o")));
-
-        let def_dir = parse_ok(&["-c", "/tmp/foo.c"]);
-        assert_map_contains!(def_dir.outputs, ("obj", req("foo.o")));
-
-        let plus = parse_ok_with(&["-c", "foo.c", "-o", "foo.o"], true, CCompilerKind::Gcc);
-        assert_eq!(Language::Cxx, plus.language);
-        assert_eq!(Some("-c"), plus.compilation_flag.to_str());
-        assert_map_contains!(plus.outputs, ("obj", req("foo.o")));
-    }
-
-    #[test]
-    fn test_parse_arguments_split_dwarf_and_linker_options() {
-        let dwarf = parse_ok(&["-gsplit-dwarf", "-c", "foo.cpp", "-o", "foo.o"]);
-        assert_eq!(Some("foo.cpp"), dwarf.input.to_str());
-        assert_eq!(Language::Cxx, dwarf.language);
-        assert_map_contains!(dwarf.outputs, ("obj", req("foo.o")), ("dwo", opt("foo.dwo")));
-        assert!(dwarf.preprocessor_args.is_empty());
-        assert!(
-            dwarf.common_args.contains(&"-gsplit-dwarf".into())
-                && dwarf.common_args.contains(&"-D_gsplit_dwarf_path=foo.dwo".into())
-        );
-
-        let linker = parse_ok(&[
-            "-Wl,--unresolved-symbols=report-all",
-            "-z",
-            "call-nop=suffix-nop",
-            "-z",
-            "deps",
-            "-c",
-            "foo.c",
-            "-o",
-            "foo.o",
-        ]);
-        assert_eq!(Language::C, linker.language);
-        assert_map_contains!(linker.outputs, ("obj", req("foo.o")));
-        assert!(linker.preprocessor_args.is_empty());
-        assert_eq!(3, linker.common_args.len());
-    }
-
-    #[test]
-    fn test_parse_arguments_coverage_and_profile_generate() {
-        for (flag, expects_gcno) in [
-            ("--coverage", true),
-            ("-ftest-coverage", true),
-            ("-fprofile-generate", false),
-        ] {
-            let a = parse_ok(&[flag, "-c", "foo.cpp", "-o", "foo.o"]);
-            assert_eq!(Some("foo.cpp"), a.input.to_str());
-            assert_eq!(Language::Cxx, a.language);
-            if expects_gcno {
-                assert_map_contains!(a.outputs, ("obj", req("foo.o")), ("gcno", req("foo.gcno")));
-            } else {
-                assert_map_contains!(a.outputs, ("obj", req("foo.o")));
-            }
-            assert!(a.preprocessor_args.is_empty());
-            assert_eq!(ovec![flag], a.common_args);
-            assert!(a.profile_generate);
-        }
-    }
-
-    #[test]
-    fn test_parse_arguments_depfile_skipped_for_non_preprocessed_inputs() {
-        let asm = parse_ok(&["-c", "foo.s", "-o", "foo.o", "-MD", "-MF", "foo.d"]);
-        assert_eq!(Some("foo.s"), asm.input.to_str());
-        assert_eq!(Language::Assembler, asm.language);
-        assert_equal(asm.outputs, vec![("obj", req("foo.o"))]);
-        assert!(asm.preprocessor_args.is_empty());
-
-        let pre = parse_ok_with(
-            &["-c", "foo.i", "-o", "foo.o", "-MD", "-MF", "foo.d"],
-            false,
-            CCompilerKind::Clang,
-        );
-        assert_eq!(Some("foo.i"), pre.input.to_str());
-        assert_eq!(Language::CPreprocessed, pre.language);
-        assert_equal(pre.outputs, vec![("obj", req("foo.o"))]);
-        assert!(pre.preprocessor_args.is_empty());
-    }
-
-    #[test]
-    fn test_parse_arguments_extra_values_and_unhashed() {
-        let extra = parse_ok(&["-c", "foo.cc", "-fabc", "-o", "foo.o", "-mxyz"]);
-        assert_eq!(Language::Cxx, extra.language);
-        assert_map_contains!(extra.outputs, ("obj", req("foo.o")));
-        assert!(extra.preprocessor_args.is_empty());
-        assert_eq!(ovec!["-fabc", "-mxyz"], extra.common_args);
-
-        let values = parse_ok(&[
-            "-c", "foo.cxx", "-fabc", "-I", "include", "-o", "foo.o", "-include", "file",
-        ]);
-        assert_eq!(Language::Cxx, values.language);
-        assert_eq!(ovec!["-Iinclude", "-include", "file"], values.preprocessor_args);
-        assert_eq!(ovec!["-fabc"], values.common_args);
-
-        let pipe = parse_ok(&["-c", "foo.c", "-o", "foo.o", "-pipe"]);
-        assert_eq!(Language::C, pipe.language);
-        assert!(pipe.preprocessor_args.is_empty());
-        assert!(pipe.common_args.is_empty());
-        assert_eq!(ovec!["-pipe"], pipe.unhashed_args);
-    }
-
-    #[test]
-    fn test_parse_arguments_dependency_flags() {
-        let preproc = parse_ok(&[
-            "-c", "foo.c", "-fabc", "-MF", "foo.o.d", "-o", "foo.o", "-MQ", "abc", "-nostdinc",
-        ]);
-        assert_map_contains!(preproc.outputs, ("obj", req("foo.o")), ("d", req("foo.o.d")));
-        assert_eq!(ovec!["-MF", "foo.o.d"], preproc.dependency_args);
-        assert_eq!(ovec!["-nostdinc"], preproc.preprocessor_args);
-        assert_eq!(ovec!["-fabc"], preproc.common_args);
-
-        let cases: &[(&[&str], &[&str], bool)] = &[
-            (
-                &["-c", "foo.c", "-MT", "depfile", "-fabc", "-MF", "foo.o.d", "-o", "foo.o"],
-                &["-MF", "foo.o.d"],
-                true,
-            ),
-            (
-                &["-c", "foo.c", "-MT", "depfile", "-fabc", "-MF", "foo.o.d", "-o", "foo.o", "-MD"],
-                &["-MF", "foo.o.d", "-MD", "-MT", "depfile"],
-                true,
-            ),
-            (
-                &["-c", "foo.c", "-MQ", "depfile", "-fabc", "-MF", "foo.o.d", "-o", "foo.o", "-MD"],
-                &["-MF", "foo.o.d", "-MD", "-MQ", "depfile"],
-                true,
-            ),
-            (
-                &["-c", "foo.c", "-fabc", "-MF", "foo.o.d", "-o", "foo.o", "-MD"],
-                &["-MF", "foo.o.d", "-MD", "-MT", "foo.o"],
-                true,
-            ),
-            (
-                &["-c", "foo/bar.c", "-fabc", "-o", "foo/bar.o", "-MMD"],
-                &["-MMD", "-MT", "foo/bar.o", "-MF", "foo/bar.d"],
-                false,
-            ),
-        ];
-        for (args, expected_dep, expect_d_output) in cases {
-            let parsed = parse_ok(args);
-            let expected: Vec<OsString> = expected_dep.iter().map(OsString::from).collect();
-            assert_eq!(expected, parsed.dependency_args, "{args:?}");
-            assert_eq!(ovec!["-fabc"], parsed.common_args, "{args:?}");
-            if *expect_d_output {
-                assert_map_contains!(parsed.outputs, ("obj", req("foo.o")), ("d", req("foo.o.d")));
-            } else {
-                assert_map_contains!(parsed.outputs, ("obj", req("foo/bar.o")));
-            }
-        }
-    }
-
-    #[test]
-    fn test_parse_arguments_double_dash() {
-        let gcc = parse_ok(&["-c", "-o", "foo.o", "--", "foo.c"]);
-        assert_eq!(Some("foo.c"), gcc.input.to_str());
-        assert!(!gcc.double_dash_input);
-        assert_eq!(ovec!["--"], gcc.common_args);
-
-        let clang = parse_ok_with(
-            &["-c", "-o", "foo.o", "--", "foo.c"],
-            false,
-            CCompilerKind::Clang,
-        );
-        assert_eq!(Some("foo.c"), clang.input.to_str());
-        assert!(clang.double_dash_input);
-        assert!(clang.common_args.is_empty());
-
-        let trailing = parse_ok_with(
-            &["-c", "-o", "foo.o", "foo.c", "--"],
-            false,
-            CCompilerKind::Clang,
-        );
-        assert!(!trailing.double_dash_input);
-        assert!(trailing.common_args.is_empty());
-
-        assert_eq!(
-            CompilerArguments::CannotCache("multiple input files", Some("[\"bar.c\"]".to_string())),
-            parse_with(&["-c", "-o", "foo.o", "foo.c", "--", "bar.c"], false, CCompilerKind::Clang)
-        );
-        assert_eq!(
-            CompilerArguments::CannotCache("multiple input files", Some("[\"-fPIC\"]".to_string())),
-            parse_with(&["-c", "-o", "foo.o", "foo.c", "--", "-fPIC"], false, CCompilerKind::Clang)
-        );
-    }
-
-    #[test]
-    fn test_parse_arguments_diagnostics_color() {
-        for (flag, expected) in [
-            ("-fdiagnostics-color=always", ColorMode::On),
-            ("-fdiagnostics-color=never", ColorMode::Off),
-            ("-fdiagnostics-color=auto", ColorMode::Auto),
-            ("-fno-diagnostics-color", ColorMode::Off),
-            ("-fdiagnostics-color", ColorMode::On),
-        ] {
-            assert_eq!(parse_ok(&["-c", "foo.c", flag]).color_mode, expected, "{flag}");
-        }
-    }
-
-    #[test]
-    fn test_parse_arguments_not_compilation_and_cannot_cache() {
-        for args in [
-            &[][..],
-            &["-o", "foo"],
-            &["-shared", "foo.o", "-o", "foo.so", "bar.o"],
-        ] {
-            assert_eq!(CompilerArguments::NotCompilation, parse_gcc(args), "{args:?}");
-        }
-
-        for (args, reason, detail) in [
-            (
-                &["-c", "foo.c", "-o", "foo.o", "bar.c"][..],
-                "multiple input files",
-                Some("[\"bar.c\"]"),
-            ),
-            (
-                &["-c", "foo.c", "-o", "foo.o", "bar.c", "baz.c"],
-                "multiple input files",
-                Some("[\"bar.c\", \"baz.c\"]"),
-            ),
-            (&["-c", "foo.c", "-fstack-usage", "-o", "foo.o"], "-fstack-usage", None),
-            (&["-c", "foo.c", "-fcallgraph-info", "-o", "foo.o"], "-fcallgraph-info", None),
-            (
-                &["-c", "foo.c", "-fcallgraph-info=su,da", "-o", "foo.o"],
-                "-fcallgraph-info",
-                None,
-            ),
-            (&["-c", "foo.c", "-save-temps", "-o", "foo.o"], "-save-temps", None),
-            (&["-c", "foo.c", "-save-temps=cwd", "-o", "foo.o"], "-save-temps=cwd", None),
-            (&["-c", "foo.c", "-save-temps=obj", "-o", "foo.o"], "-save-temps=obj", None),
-            (&["-c", "foo.c", "--save-temps", "-o", "foo.o"], "--save-temps", None),
-            (&["-c", "foo.c", "--save-temps=cwd", "-o", "foo.o"], "--save-temps=cwd", None),
-            (&["-c", "foo.c", "--save-temps=obj", "-o", "foo.o"], "--save-temps=obj", None),
-            (&["-c", "foo.c", "-fplugin=plugin.so", "-o", "foo.o"], "-fplugin", None),
-            (&["-c", "foo.c", "-fplugin=libcc1plugin", "-o", "foo.o"], "-fplugin", None),
-            (&["-c", "foo.c", "-fprofile-use", "-o", "foo.o"], "-fprofile-use", None),
-            (&["-c", "foo.c", "-fprofile-use=file", "-o", "foo.o"], "-fprofile-use", None),
-            (&["-c", "foo.cpp", "-fmodules-ts", "-o", "foo.o"], "-fmodules-ts", None),
-            (&["-c", "foo.cpp", "-fmodules", "-o", "foo.o"], "-fmodules", None),
-            (&["-c", "foo.c", "@foo", "-o", "foo.o"], "@", None),
-            (&["-c", "foo.c", "-o", "@foo"], "@", None),
-            (
-                &["-c", "foo.c", "-index-store-path", "index.store", "-o", "foo.o"],
-                "-index-store-path",
-                None,
-            ),
-        ] {
-            assert_eq!(
-                CompilerArguments::CannotCache(reason, detail.map(str::to_string)),
-                parse_gcc(args),
-                "{args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_parse_arguments_multiarch() {
-        assert_eq!(
-            CompilerArguments::CannotCache("multiple different -arch", None),
-            parse_gcc(&[
-                "-fPIC", "-arch", "arm64", "-arch", "i386", "-o", "foo.o", "-c", "foo.cpp"
-            ])
-        );
-
-        let single = parse_ok(&["-arch", "arm64", "-o", "foo.o", "-c", "foo.cpp"]);
-        assert_eq!(ovec!["-arch", "arm64"], single.arch_args);
-
-        let repeated = parse_ok(&[
-            "-arch", "arm64", "-arch", "arm64", "-o", "foo.o", "-c", "foo.cpp",
-        ]);
-        assert_eq!(ovec!["-arch", "arm64", "-arch", "arm64"], repeated.arch_args);
-    }
-
-    #[test]
-    fn test_response_files_and_splitting() {
-        assert_eq!(
-            ovec!["-c", "foo.c", "-o", "foo.o"],
-            split_gnu_response_file_args("-c foo.c\n\t-o  foo.o\n")
-        );
-        assert_eq!(
-            ovec!["-I", "/a path/with spaces", "-DFOO=bar baz"],
-            split_gnu_response_file_args("-I \"/a path/with spaces\" '-DFOO=bar baz'")
-        );
-        assert_eq!(ovec!["-DA=a b c"], split_gnu_response_file_args("-DA=\"a b c\""));
-        assert_eq!(ovec!["a b", "c\\d"], split_gnu_response_file_args("a\\ b c\\\\d"));
-        assert_eq!(
-            ovec!["a\"b", "c\\d"],
-            split_gnu_response_file_args("\"a\\\"b\" 'c\\d'")
-        );
-        assert_eq!(ovec!["-c", "foo.c"], split_gnu_response_file_args("-c \"\" foo.c"));
-        assert!(split_gnu_response_file_args("").is_empty());
-        assert!(split_gnu_response_file_args("   \n\t").is_empty());
-        assert_eq!(ovec!["foo"], split_gnu_response_file_args("foo\\"));
-        assert_eq!(ovec!["x"], split_gnu_response_file_args("\"x\\"));
-        assert_eq!(ovec!["abc"], split_gnu_response_file_args("\"abc"));
-        assert_eq!(ovec!["a b"], split_gnu_response_file_args("'a b"));
-
-        let td = tempfile::Builder::new().prefix("sccache").tempdir().unwrap();
-        let plain = td.path().join("foo");
-        File::create(&plain).unwrap().write_all(b"  -c foo.c -o foo.o  ").unwrap();
-        let a = parse_ok(&[&format!("@{}", plain.display())]);
-        assert_eq!(Some("foo.c"), a.input.to_str());
-        assert_eq!(Language::C, a.language);
-        assert_map_contains!(a.outputs, ("obj", req("foo.o")));
-        assert!(a.preprocessor_args.is_empty());
-        assert!(a.common_args.is_empty());
-
-        let quoted = td.path().join("args");
-        File::create(&quoted)
-            .unwrap()
-            .write_all(b"-c foo.c -o foo.o \"-DGREETING=hello world\"\n")
-            .unwrap();
-        let q = parse_ok(&[&format!("@{}", quoted.display())]);
-        assert_eq!(Some("foo.c"), q.input.to_str());
-        assert_map_contains!(q.outputs, ("obj", req("foo.o")));
-        assert_eq!(ovec!["-DGREETING=hello world"], q.common_args);
     }
 }

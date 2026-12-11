@@ -1,3 +1,5 @@
+//! Shared C and C++ compilation metadata and parsed argument structures.
+
 // Copyright 2016 Mozilla Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,8 +15,6 @@
 // limitations under the License.
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
-
-//! Shared C and C++ compilation metadata and parsed argument structures.
 
 use super::{ColorMode, Language};
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
