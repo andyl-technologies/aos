@@ -124,6 +124,7 @@ fn deletion(path: &str, claim: &str, object: &StorageObjectIdentity) -> StorageW
         delete_binding_write_revision: None,
         expected_hash: None,
         expected_provider_version: object.provider_version.clone(),
+        expected_incarnation: None,
     }
 }
 
@@ -311,17 +312,21 @@ pub(super) async fn run(
     );
     let before = controls.snapshot(&key, "unknown-delete").await;
     assert!(controls.execute(unknown).await.is_err());
-    assert!(controls
-        .execute(StorageWorkOperation::Head { path: path.into() })
-        .await
-        .is_err());
-    assert!(controls
-        .execute(StorageWorkOperation::PutProbe {
-            path: path.into(),
-            content_base64: String::new(),
-        })
-        .await
-        .is_err());
+    assert!(
+        controls
+            .execute(StorageWorkOperation::Head { path: path.into() })
+            .await
+            .is_err()
+    );
+    assert!(
+        controls
+            .execute(StorageWorkOperation::PutProbe {
+                path: path.into(),
+                content_base64: String::new(),
+            })
+            .await
+            .is_err()
+    );
     let after = controls.snapshot(&key, "unknown-delete").await;
     assert_eq!(
         after, before,

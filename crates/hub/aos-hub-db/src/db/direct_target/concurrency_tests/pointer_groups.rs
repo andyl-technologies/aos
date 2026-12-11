@@ -218,7 +218,7 @@ async fn grouped_pointer_contract(postgres_url: Option<String>) {
     assert!(committed[last].is_err());
     for (index, record) in records.iter().enumerate() {
         let expected = if index == last {
-            DirectSessionState::StagedVerified
+            DirectSessionState::Promoting
         } else {
             DirectSessionState::Committed
         };

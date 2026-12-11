@@ -27,7 +27,7 @@
 //!
 //! [query-string presigned form]: https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -78,7 +78,7 @@ mod direct;
 pub use direct::*;
 
 mod provider_readback;
-pub use provider_readback::{presign_bucket_readback, BucketReadback};
+pub use provider_readback::{BucketReadback, presign_bucket_readback};
 
 mod stage_read;
 pub use stage_read::presign_closed_stage_read;
@@ -173,6 +173,21 @@ pub fn presign_list_url(
     presign_url("GET", p, &extra, None)
 }
 
+/// S3 user-metadata header carrying a guard's strictly monotonic attempt number
+/// so read-back settlement can disambiguate identical-byte re-uploads (`EFF-3`).
+pub const S3_GUARD_ATTEMPT_HEADER: &str = "x-amz-meta-aos-guard-attempt";
+
+/// Parses a strictly positive monotonic guard attempt number from an
+/// [`S3_GUARD_ATTEMPT_HEADER`] header value (`EFF-3`).
+#[must_use]
+pub fn parse_guard_attempt_header(value: &str) -> Option<u64> {
+    value
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&attempt| attempt > 0)
+}
+
 /// Build a presigned `PUT` URL valid for [`PresignParams::expires_secs`].
 ///
 /// The upload sibling of [`presign_get_url`]: a client may `PUT` the object's
@@ -185,6 +200,27 @@ pub fn presign_list_url(
 /// Same as [`presign_get_url`].
 pub fn presign_put_url(p: &PresignParams<'_>) -> Result<String> {
     presign_url("PUT", p, &[], None)
+}
+
+/// Builds a presigned `PUT` URL whose signature covers
+/// [`S3_GUARD_ATTEMPT_HEADER`] with the guard's strictly positive monotonic
+/// `attempt` counter (`EFF-3`).
+///
+/// Callers must send the exact `x-amz-meta-aos-guard-attempt: <attempt>`
+/// request header alongside the returned URL.
+///
+/// # Errors
+///
+/// Returns an error when `attempt == 0` or under the same conditions as
+/// [`presign_get_url`].
+pub fn presign_put_url_with_guard_attempt(p: &PresignParams<'_>, attempt: u64) -> Result<String> {
+    anyhow::ensure!(attempt > 0, "guard attempt stamp must be positive");
+    presign_url_with_headers(
+        "PUT",
+        p,
+        &[],
+        &[(S3_GUARD_ATTEMPT_HEADER, attempt.to_string())],
+    )
 }
 
 /// Builds a presigned `PUT` URL whose signature covers `If-None-Match: *`
@@ -611,16 +647,18 @@ mod tests {
         assert!(listing.contains("max-uploads=1000"));
         assert!(listing.contains("prefix=tenant%2F.aos%2Fcredential-probes"));
         assert!(presign_multipart_url(&p, "GET", &[("uploads", String::new())]).is_err());
-        assert!(presign_multipart_url(
-            &p,
-            "GET",
-            &[
-                ("uploads", String::new()),
-                ("prefix", "tenant/probe".into()),
-                ("max-uploads", "1001".into()),
-            ],
-        )
-        .is_err());
+        assert!(
+            presign_multipart_url(
+                &p,
+                "GET",
+                &[
+                    ("uploads", String::new()),
+                    ("prefix", "tenant/probe".into()),
+                    ("max-uploads", "1001".into()),
+                ],
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -737,5 +775,33 @@ mod tests {
         assert!(presign_get_url(&params("has space", "20130524T000000Z")).is_err());
         assert!(presign_get_url(&params("", "20130524T000000Z")).is_err());
         assert!(presign_get_url(&params("ok.example.com", "20130524T000000Z")).is_ok());
+    }
+
+    #[test]
+    fn guard_attempt_put_and_multipart_sign_metadata_header() {
+        let p = params("bucket.example", "20240101T000000Z");
+        assert!(presign_put_url_with_guard_attempt(&p, 0).is_err());
+        let put_a = presign_put_url_with_guard_attempt(&p, 1).unwrap();
+        let put_b = presign_put_url_with_guard_attempt(&p, 2).unwrap();
+        assert!(
+            put_a.contains(S3_GUARD_ATTEMPT_HEADER)
+                || put_a.contains("x-amz-meta-aos-guard-attempt")
+        );
+        assert_ne!(put_a, put_b);
+        assert_eq!(parse_guard_attempt_header("0"), None);
+        assert_eq!(parse_guard_attempt_header("42"), Some(42));
+
+        let mp = presign_direct_create_multipart_with_attempt(
+            &p,
+            aos_hub_db::direct_upload::DirectChecksumAlgorithm::Md5,
+            Some(9),
+            3600,
+        )
+        .unwrap();
+        assert!(
+            mp.required_headers
+                .iter()
+                .any(|h| h.name == S3_GUARD_ATTEMPT_HEADER && h.value == "9")
+        );
     }
 }

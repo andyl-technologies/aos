@@ -286,6 +286,11 @@ impl HybridAuthorityIssuer {
             );
         }
         let signer = signer(&self.env, &config.key_id)?;
+        let ledger_receipt_digest = control
+            .ledger_receipt
+            .as_ref()
+            .map(aos_hub_db::storage_authority::canonical_digest)
+            .transpose()?;
         let reply = IssuerReply {
             protocol_version: 1,
             issuer_key_id: config.key_id,
@@ -295,6 +300,7 @@ impl HybridAuthorityIssuer {
             current: current.head()?,
             applied,
             lease,
+            ledger_receipt_digest,
         };
         let bytes = sign_issuer_reply(&signer, &control, reply)?;
         let final_observation = clock.observe()?;

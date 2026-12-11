@@ -4,14 +4,17 @@
 //! those exact decisions; it cannot establish provider exclusivity. A response
 //! binds a fresh caller nonce and the entire request, independently of TLS.
 
-use anyhow::{ensure, Result};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    canonical_digest, ApproveStorageAuthorityAlias, AssociateStorageAuthorityBinding,
+    ApproveStorageAuthorityAlias, AssociateStorageAuthorityBinding,
     AttestStorageAuthorityExclusivity, CreatePhysicalStorageAuthority, PhysicalStorageAuthorityId,
     SetStorageAuthorityAdmission, StorageAuthorityAdmissionState, StorageAuthorityRemoteWatermark,
-    StorageGuardStamp,
+    StorageGuardStamp, canonical_digest,
 };
 use crate::storage_work::StorageWorkKey;
 
@@ -492,6 +495,292 @@ pub struct StorageAuthorityControlReceipt {
     pub publication_digest: String,
 }
 
+/// Authenticated durable ledger receipt proving that the authority ledger
+/// recorded an exact publication generation before an issuer applies it
+/// (`AUTH-11`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedLedgerReceipt {
+    /// Permanent physical authority recorded by the ledger.
+    pub authority_id: PhysicalStorageAuthorityId,
+    /// Immutable physical guard namespace enforcing this authority.
+    pub guard_namespace_id: String,
+    /// Exact ledger control receipt (`generation`, `digest`, `publication_digest`).
+    pub receipt: StorageAuthorityControlReceipt,
+    /// Domain-separated HMAC-SHA256 authenticating this ledger receipt.
+    pub signature: String,
+}
+
+#[derive(Serialize)]
+struct LedgerReceiptSigningBody<'a> {
+    authority_id: &'a PhysicalStorageAuthorityId,
+    guard_namespace_id: &'a str,
+    receipt: &'a StorageAuthorityControlReceipt,
+}
+
+const LEDGER_RECEIPT_DOMAIN: &[u8] = b"aos-storage-authority-ledger-receipt-v1\0";
+
+/// Signs a durable ledger receipt proving the authority ledger recorded
+/// `receipt` for `(authority_id, guard_namespace_id)` (`AUTH-11`).
+///
+/// # Errors
+/// Returns an error if the namespace/receipt fields are invalid or signing
+/// fails.
+pub fn sign_ledger_receipt(
+    key: &StorageWorkKey,
+    authority_id: PhysicalStorageAuthorityId,
+    guard_namespace_id: String,
+    receipt: StorageAuthorityControlReceipt,
+) -> Result<SignedLedgerReceipt> {
+    valid_key(&guard_namespace_id, MAX_AUTHORITY_NAMESPACE_ID_BYTES)?;
+    ensure!(
+        receipt.generation > 0 && receipt.generation <= MAX_AUTHORITY_GENERATION,
+        "ledger receipt generation is invalid"
+    );
+    valid_digest(&receipt.digest)?;
+    valid_digest(&receipt.publication_digest)?;
+    let input = ledger_receipt_signing_input(&authority_id, &guard_namespace_id, &receipt)?;
+    let signature = key.sign_body(&input)?;
+    Ok(SignedLedgerReceipt {
+        authority_id,
+        guard_namespace_id,
+        receipt,
+        signature,
+    })
+}
+
+impl SignedLedgerReceipt {
+    /// Projects and signs a ledger receipt directly from a validated
+    /// publication using `key` (`AUTH-11`).
+    ///
+    /// # Errors
+    /// Returns an error if serialization or signing fails.
+    pub fn from_publication(
+        key: &StorageWorkKey,
+        publication: &StorageAuthorityPublication,
+    ) -> Result<Self> {
+        let receipt = StorageAuthorityControlReceipt {
+            generation: publication.generation,
+            digest: publication.digest.clone(),
+            publication_digest: canonical_digest(publication)?,
+        };
+        sign_ledger_receipt(
+            key,
+            publication.authority.authority_id.clone(),
+            publication.authority.guard_namespace_id.clone(),
+            receipt,
+        )
+    }
+
+    /// Verifies the domain-separated signature and structural bounds of this
+    /// ledger receipt against `key` and exact `publication` (`AUTH-11`).
+    ///
+    /// # Errors
+    /// Returns an error if the signature is invalid or if any authority,
+    /// namespace, generation, admission digest, or publication digest differs.
+    pub fn verify_for_publication(
+        &self,
+        key: &StorageWorkKey,
+        publication: &StorageAuthorityPublication,
+    ) -> Result<()> {
+        valid_key(&self.guard_namespace_id, MAX_AUTHORITY_NAMESPACE_ID_BYTES)?;
+        valid_digest(&self.receipt.digest)?;
+        valid_digest(&self.receipt.publication_digest)?;
+        valid_digest(&self.signature)?;
+        ensure!(
+            self.authority_id == publication.authority.authority_id
+                && self.guard_namespace_id == publication.authority.guard_namespace_id
+                && self.receipt.generation == publication.generation
+                && self.receipt.digest == publication.digest
+                && self.receipt.publication_digest == canonical_digest(publication)?,
+            "ledger receipt does not match publication"
+        );
+        let input = ledger_receipt_signing_input(
+            &self.authority_id,
+            &self.guard_namespace_id,
+            &self.receipt,
+        )?;
+        key.verify_body(&self.signature, &input)?;
+        Ok(())
+    }
+}
+
+fn ledger_receipt_signing_input(
+    authority_id: &PhysicalStorageAuthorityId,
+    guard_namespace_id: &str,
+    receipt: &StorageAuthorityControlReceipt,
+) -> Result<Vec<u8>> {
+    let payload = serde_json::to_vec(&LedgerReceiptSigningBody {
+        authority_id,
+        guard_namespace_id,
+        receipt,
+    })?;
+    let mut input = Vec::with_capacity(LEDGER_RECEIPT_DOMAIN.len() + payload.len());
+    input.extend_from_slice(LEDGER_RECEIPT_DOMAIN);
+    input.extend_from_slice(&payload);
+    Ok(input)
+}
+
+/// Operation bound to one single-use reconciler watermark challenge (`AUTH-10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatermarkChallengePurpose {
+    /// Preflight or fresh watermark read before SQL acknowledgement.
+    Acknowledge,
+    /// Reviewed operator adoption of a ledger watermark into SQL.
+    Adopt,
+}
+
+/// Authenticated remote watermark bound to the exact single-use challenge
+/// nonce issued by the live reconciler for one operation (`AUTH-10`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NonceBoundStorageAuthorityWatermark {
+    /// Fresh 256-bit lowercase hex challenge nonce issued for this probe.
+    pub watermark_nonce: String,
+    /// Canonical digest of the signed authority request answered by the ledger.
+    pub request_digest: String,
+    /// Authenticated ledger watermark returned for `watermark_nonce`.
+    pub watermark: StorageAuthorityRemoteWatermark,
+}
+
+impl NonceBoundStorageAuthorityWatermark {
+    /// Validates the structural format of the nonce, request digest, and
+    /// watermark bounds.
+    ///
+    /// # Errors
+    /// Returns an error for malformed digests or out-of-range generation.
+    pub fn validate(&self) -> Result<()> {
+        valid_digest(&self.watermark_nonce)?;
+        valid_digest(&self.request_digest)?;
+        valid_key(
+            &self.watermark.guard_namespace_id,
+            MAX_AUTHORITY_NAMESPACE_ID_BYTES,
+        )?;
+        valid_digest(&self.watermark.digest)?;
+        ensure!(
+            self.watermark.generation > 0 && self.watermark.generation <= MAX_AUTHORITY_GENERATION,
+            "nonce-bound watermark generation is invalid"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IssuedWatermarkChallenge {
+    authority_id: PhysicalStorageAuthorityId,
+    guard_namespace_id: String,
+    purpose: WatermarkChallengePurpose,
+    expires_at: i64,
+}
+
+/// Process-ephemeral single-use nonce ledger owned by a live authority
+/// reconciler (`AUTH-10`).
+///
+/// Every issued nonce lives strictly in memory so a reconciler crash or
+/// restart voids all previously issued watermarks (`crash_voids_watermarks`).
+/// Consuming a nonce removes it atomically so a stale or already-applied
+/// watermark answer can never be replayed (`consumed_watermark_refused`,
+/// `adopt_not_older_than_probe`).
+#[derive(Debug, Default)]
+pub struct WatermarkNonceTracker {
+    issued: Mutex<BTreeMap<String, IssuedWatermarkChallenge>>,
+}
+
+impl WatermarkNonceTracker {
+    /// Creates an empty in-memory challenge tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a freshly generated 64-hex challenge `nonce` for one exact
+    /// `(authority_id, guard_namespace_id, purpose)` probe expiring at
+    /// `expires_at`.
+    ///
+    /// # Errors
+    /// Returns an error for malformed nonce/namespace, duplicate active nonce,
+    /// non-positive expiry, or mutex poison.
+    pub fn register(
+        &self,
+        nonce: &str,
+        authority_id: PhysicalStorageAuthorityId,
+        guard_namespace_id: String,
+        purpose: WatermarkChallengePurpose,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<()> {
+        valid_digest(nonce)?;
+        valid_key(&guard_namespace_id, MAX_AUTHORITY_NAMESPACE_ID_BYTES)?;
+        ensure!(
+            now >= 0 && expires_at > now,
+            "watermark challenge deadline is invalid"
+        );
+        let mut issued = self
+            .issued
+            .lock()
+            .map_err(|_| anyhow::anyhow!("watermark nonce tracker mutex poisoned"))?;
+        issued.retain(|_, entry| entry.expires_at > now);
+        ensure!(
+            !issued.contains_key(nonce),
+            "watermark challenge nonce is already active"
+        );
+        issued.insert(
+            nonce.to_owned(),
+            IssuedWatermarkChallenge {
+                authority_id,
+                guard_namespace_id,
+                purpose,
+                expires_at,
+            },
+        );
+        Ok(())
+    }
+
+    /// Verifies and consumes the single-use challenge nonce carried by `bound`
+    /// for `expected_purpose` at `now`.
+    ///
+    /// Fails closed if the nonce was never issued by this live reconciler, was
+    /// already consumed, has expired, or belongs to a different authority,
+    /// namespace, or operation purpose.
+    ///
+    /// # Errors
+    /// Returns an error if validation or consumption fails.
+    pub fn consume(
+        &self,
+        bound: &NonceBoundStorageAuthorityWatermark,
+        expected_purpose: WatermarkChallengePurpose,
+        now: i64,
+    ) -> Result<()> {
+        bound.validate()?;
+        ensure!(now >= 0, "watermark consumption time is invalid");
+        let mut issued = self
+            .issued
+            .lock()
+            .map_err(|_| anyhow::anyhow!("watermark nonce tracker mutex poisoned"))?;
+        issued.retain(|_, entry| entry.expires_at > now);
+        let Some(entry) = issued.remove(&bound.watermark_nonce) else {
+            anyhow::bail!("authority watermark nonce is unknown, expired, or already consumed");
+        };
+        ensure!(
+            entry.authority_id == bound.watermark.authority_id
+                && entry.guard_namespace_id == bound.watermark.guard_namespace_id
+                && entry.purpose == expected_purpose
+                && entry.expires_at > now,
+            "authority watermark nonce does not match this authority, namespace, or operation"
+        );
+        Ok(())
+    }
+
+    /// Discards an unconsumed challenge nonce (for example after a failed HTTP
+    /// exchange before any watermark was accepted).
+    pub fn discard(&self, nonce: &str) {
+        if let Ok(mut issued) = self.issued.lock() {
+            issued.remove(nonce);
+        }
+    }
+}
+
 /// Nonce-bound reply; a historical receipt never substitutes for latest state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -514,6 +803,14 @@ pub struct StorageAuthorityResponse {
     pub watermark: Option<StorageAuthorityRemoteWatermark>,
     /// Exact historical control acknowledgement, absent for a lookup.
     pub control_receipt: Option<StorageAuthorityControlReceipt>,
+    /// Challenge nonce explicitly binding this watermark answer to the caller's
+    /// fresh query (`AUTH-10`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark_nonce: Option<String>,
+    /// Signed durable ledger receipt authenticating `control_receipt` for
+    /// downstream issuer verification (`AUTH-11`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_receipt: Option<SignedLedgerReceipt>,
 }
 
 impl StorageAuthorityResponse {
@@ -527,6 +824,10 @@ impl StorageAuthorityResponse {
             self.version == 1
                 && self.request_digest == canonical_digest(request)?
                 && self.nonce == request.nonce
+                && self
+                    .watermark_nonce
+                    .as_deref()
+                    .is_none_or(|nonce| nonce == request.nonce.as_str())
                 && self.deployment_id == request.deployment_id
                 && self.guard_namespace_id == request.guard_namespace_id
                 && self.issued_at >= request.issued_at
@@ -546,7 +847,16 @@ impl StorageAuthorityResponse {
             );
         }
         match (&request.operation, &self.control_receipt) {
-            (StorageAuthorityOperation::Watermark(_), None) => {}
+            (StorageAuthorityOperation::Watermark(_), None) => {
+                ensure!(
+                    self.watermark_nonce.as_deref() == Some(request.nonce.as_str()),
+                    "watermark lookup response must bind the caller's challenge nonce"
+                );
+                ensure!(
+                    self.ledger_receipt.is_none(),
+                    "watermark lookup cannot carry a ledger control receipt"
+                );
+            }
             (StorageAuthorityOperation::Publish(publication), Some(receipt))
             | (
                 StorageAuthorityOperation::DenyFromWatermark(StorageAuthorityDeniedTransition {
@@ -554,13 +864,23 @@ impl StorageAuthorityResponse {
                     ..
                 }),
                 Some(receipt),
-            ) => ensure!(
-                receipt.generation == publication.generation
-                    && receipt.digest == publication.digest
-                    && receipt.publication_digest == canonical_digest(publication)?
-                    && self.watermark.is_some(),
-                "authority control receipt differs from the reviewed publication"
-            ),
+            ) => {
+                ensure!(
+                    receipt.generation == publication.generation
+                        && receipt.digest == publication.digest
+                        && receipt.publication_digest == canonical_digest(publication)?
+                        && self.watermark.is_some(),
+                    "authority control receipt differs from the reviewed publication"
+                );
+                if let Some(signed) = &self.ledger_receipt {
+                    ensure!(
+                        signed.authority_id == publication.authority.authority_id
+                            && signed.guard_namespace_id == request.guard_namespace_id
+                            && signed.receipt == *receipt,
+                        "authority signed ledger receipt differs from control receipt"
+                    );
+                }
+            }
             _ => anyhow::bail!("authority response operation differs"),
         }
         Ok(())
@@ -729,19 +1049,176 @@ mod tests {
             .validate("deployment-1", "namespace-1", 100)
             .unwrap();
         // +6s future skew is rejected.
-        assert!(make_request(106, 136)
-            .validate("deployment-1", "namespace-1", 100)
-            .is_err());
+        assert!(
+            make_request(106, 136)
+                .validate("deployment-1", "namespace-1", 100)
+                .is_err()
+        );
         // Expired requests remain rejected.
-        assert!(make_request(100, 130)
-            .validate("deployment-1", "namespace-1", 130)
-            .is_err());
+        assert!(
+            make_request(100, 130)
+                .validate("deployment-1", "namespace-1", 130)
+                .is_err()
+        );
         // Non-positive lifetime is rejected even when issued_at is in the future.
-        assert!(make_request(105, 105)
-            .validate("deployment-1", "namespace-1", 100)
-            .is_err());
-        assert!(make_request(105, 102)
-            .validate("deployment-1", "namespace-1", 100)
-            .is_err());
+        assert!(
+            make_request(105, 105)
+                .validate("deployment-1", "namespace-1", 100)
+                .is_err()
+        );
+        assert!(
+            make_request(105, 102)
+                .validate("deployment-1", "namespace-1", 100)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn watermark_nonce_tracker_enforces_single_use_and_voids_across_restart() {
+        let authority =
+            PhysicalStorageAuthorityId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let other_authority =
+            PhysicalStorageAuthorityId::parse("22222222-2222-4222-8222-222222222222").unwrap();
+        let tracker = WatermarkNonceTracker::new();
+        let nonce = "a".repeat(64);
+        tracker
+            .register(
+                &nonce,
+                authority.clone(),
+                "ns-1".into(),
+                WatermarkChallengePurpose::Adopt,
+                100,
+                130,
+            )
+            .unwrap();
+        let bound = NonceBoundStorageAuthorityWatermark {
+            watermark_nonce: nonce.clone(),
+            request_digest: "b".repeat(64),
+            watermark: StorageAuthorityRemoteWatermark {
+                authority_id: authority.clone(),
+                guard_namespace_id: "ns-1".into(),
+                generation: 2,
+                digest: "c".repeat(64),
+            },
+        };
+
+        // Wrong purpose refuses and consumes the nonce fail-closed.
+        assert!(
+            tracker
+                .consume(&bound, WatermarkChallengePurpose::Acknowledge, 105)
+                .is_err()
+        );
+        assert!(
+            tracker
+                .consume(&bound, WatermarkChallengePurpose::Adopt, 105)
+                .is_err()
+        );
+
+        // Fresh registration consumes once and refuses replay.
+        let nonce2 = "d".repeat(64);
+        tracker
+            .register(
+                &nonce2,
+                authority.clone(),
+                "ns-1".into(),
+                WatermarkChallengePurpose::Adopt,
+                100,
+                130,
+            )
+            .unwrap();
+        let mut bound2 = bound.clone();
+        bound2.watermark_nonce = nonce2.clone();
+        tracker
+            .consume(&bound2, WatermarkChallengePurpose::Adopt, 110)
+            .unwrap();
+        assert!(
+            tracker
+                .consume(&bound2, WatermarkChallengePurpose::Adopt, 111)
+                .is_err()
+        );
+
+        // Restarting the reconciler yields an empty tracker that rejects old nonces.
+        let nonce3 = "e".repeat(64);
+        tracker
+            .register(
+                &nonce3,
+                authority.clone(),
+                "ns-1".into(),
+                WatermarkChallengePurpose::Acknowledge,
+                100,
+                130,
+            )
+            .unwrap();
+        let mut bound3 = bound.clone();
+        bound3.watermark_nonce = nonce3;
+        let restarted = WatermarkNonceTracker::new();
+        assert!(
+            restarted
+                .consume(&bound3, WatermarkChallengePurpose::Acknowledge, 110)
+                .is_err()
+        );
+
+        // Wrong authority is rejected.
+        let nonce4 = "f".repeat(64);
+        tracker
+            .register(
+                &nonce4,
+                other_authority,
+                "ns-1".into(),
+                WatermarkChallengePurpose::Adopt,
+                100,
+                130,
+            )
+            .unwrap();
+        let mut bound4 = bound;
+        bound4.watermark_nonce = nonce4;
+        assert!(
+            tracker
+                .consume(&bound4, WatermarkChallengePurpose::Adopt, 110)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn signed_ledger_receipt_rejects_wrong_key_and_tampered_fields() {
+        let authority =
+            PhysicalStorageAuthorityId::parse("11111111-1111-4111-8111-111111111111").unwrap();
+        let key = StorageWorkKey::new("1".repeat(64)).unwrap();
+        let wrong_key = StorageWorkKey::new("2".repeat(64)).unwrap();
+        let admission = SetStorageAuthorityAdmission {
+            authority_id: authority.clone(),
+            guard_namespace_id: "ns-1".into(),
+            expected_generation: 0,
+            expected_digest: None,
+            state: StorageAuthorityAdmissionState::Blocked,
+            attestation_id: None,
+            association_ids: Vec::new(),
+        };
+        let digest = canonical_digest(&admission).unwrap();
+        let publication = StorageAuthorityPublication {
+            authority: CreatePhysicalStorageAuthority {
+                authority_id: authority,
+                guard_namespace_id: "ns-1".into(),
+                physical_resource_evidence_digest: "a".repeat(64),
+                qualification_digest: "b".repeat(64),
+                qualified_managed_prefix: "managed".into(),
+            },
+            aliases: Vec::new(),
+            associations: Vec::new(),
+            attestation: None,
+            admission,
+            generation: 1,
+            digest,
+        };
+        let signed = SignedLedgerReceipt::from_publication(&key, &publication).unwrap();
+        signed.verify_for_publication(&key, &publication).unwrap();
+        assert!(
+            signed
+                .verify_for_publication(&wrong_key, &publication)
+                .is_err()
+        );
+        let mut tampered = signed.clone();
+        tampered.receipt.generation = 2;
+        assert!(tampered.verify_for_publication(&key, &publication).is_err());
     }
 }

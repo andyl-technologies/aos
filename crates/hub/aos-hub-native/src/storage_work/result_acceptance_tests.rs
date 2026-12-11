@@ -189,6 +189,7 @@ fn ordinary_storage_work_operations_reject_expired_replies() {
                 delete_binding_write_revision: None,
                 expected_provider_version: None,
                 expected_hash: Some(format!("sha256:{}", "e".repeat(64))),
+                expected_incarnation: None,
             },
             StorageWorkOutcome::NotFound,
         ),

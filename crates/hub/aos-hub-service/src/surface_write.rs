@@ -56,6 +56,11 @@ pub struct SurfaceDeletePrecondition {
     pub size: Option<i64>,
     /// Upload incarnation frozen by inventory; never substituted from live HEAD.
     pub expected_provider_version: Option<String>,
+    /// Monotonic guard incarnation observed when reviewing this deletion (`EFF-6`).
+    ///
+    /// When supplied, guarded backends refuse deletion if the key's guard
+    /// incarnation counter has moved past it.
+    pub expected_incarnation: Option<u64>,
 }
 
 /// Storage-side precondition enforced atomically on a conditional object write

@@ -4,12 +4,11 @@
 //! and duplicated scalar commitments, never provider settlement, signature
 //! authority, current ACLs, or eligibility to resume effects after restoration.
 
-use anyhow::{ensure, Result};
-use serde::de::DeserializeOwned;
+use anyhow::{Result, ensure};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
-use crate::direct_upload::encode_direct_control;
 use crate::direct_upload::DirectAbortRequest;
 use crate::direct_upload::DirectCompleteRequest;
 use crate::direct_upload::DirectCompletionEvidence;
@@ -20,11 +19,12 @@ use crate::direct_upload::DirectUploadAdmission;
 use crate::direct_upload::DirectUploadIntent;
 use crate::direct_upload::DirectUploadTarget;
 use crate::direct_upload::DirectVerifiedStageEvidence;
+use crate::direct_upload::encode_direct_control;
 use crate::value::FromValue;
 use crate::value::Row;
 use crate::value::Value;
 
-use super::{json, TableContract};
+use super::{TableContract, json};
 
 pub(super) fn validate_row(name: &str, table: &TableContract, row: &Row) -> Result<()> {
     let cells = Cells { table, row };
@@ -38,16 +38,17 @@ pub(super) fn validate_row(name: &str, table: &TableContract, row: &Row) -> Resu
     };
     if let Some(column) =
         identity_column.filter(|name| table.columns.iter().any(|column| column.name == *name))
-        && let Some(value) = cells.get::<Option<String>>(column)? {
-            let parsed = uuid::Uuid::parse_str(&value)
-                .map_err(|_| anyhow::anyhow!("snapshot principal incarnation is invalid"))?;
-            ensure!(
-                parsed.get_version_num() == 4
-                    && parsed.get_variant() == uuid::Variant::RFC4122
-                    && parsed.to_string() == value,
-                "snapshot principal incarnation is invalid"
-            );
-        }
+        && let Some(value) = cells.get::<Option<String>>(column)?
+    {
+        let parsed = uuid::Uuid::parse_str(&value)
+            .map_err(|_| anyhow::anyhow!("snapshot principal incarnation is invalid"))?;
+        ensure!(
+            parsed.get_version_num() == 4
+                && parsed.get_variant() == uuid::Variant::RFC4122
+                && parsed.to_string() == value,
+            "snapshot principal incarnation is invalid"
+        );
+    }
     if name.starts_with("direct_upload_") || name == "direct_oci_allocations" {
         ensure!(
             crate::direct_upload::valid_direct_identity(&cells.get::<String>("deployment_id")?),
@@ -290,6 +291,33 @@ fn session(cells: &Cells<'_>) -> Result<()> {
             && (state == "committed") != cells.null("completed_at")?,
         "snapshot direct session lifecycle mismatch"
     );
+    if cells.has("promotion_state") {
+        let promotion_state: String = cells.get("promotion_state")?;
+        ensure!(
+            matches!(
+                promotion_state.as_str(),
+                "none" | "promoting" | "committed" | "rolled_back"
+            ),
+            "snapshot direct session promotion state is unknown"
+        );
+        let promotion_deadline: Option<i64> = cells.get("promotion_deadline")?;
+        ensure!(
+            promotion_deadline.is_none_or(|deadline| deadline >= 0),
+            "snapshot direct session promotion deadline is invalid"
+        );
+        let reaper_owner: Option<String> = cells.get("reaper_owner")?;
+        ensure!(
+            reaper_owner
+                .as_deref()
+                .is_none_or(|owner| !owner.is_empty()),
+            "snapshot direct session reaper owner is invalid"
+        );
+        let reaper_lease: Option<i64> = cells.get("reaper_lease_expires_at")?;
+        ensure!(
+            reaper_lease.is_none_or(|expires| expires >= 0),
+            "snapshot direct session reaper lease expiry is invalid"
+        );
+    }
     Ok(())
 }
 

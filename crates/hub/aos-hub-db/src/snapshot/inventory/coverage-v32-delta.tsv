@@ -1,0 +1,7 @@
+# Direct-upload promotion state and reaper job leases belong to mutation dependencies.
+direct_upload_sessions	promotion_state	mutation_dependency	value
+direct_upload_sessions	promotion_deadline	mutation_dependency	value
+direct_upload_sessions	reaper_owner	mutation_dependency	value
+direct_upload_sessions	reaper_lease_expires_at	mutation_dependency	value
+native_direct_uploads	reaper_owner	mutation_dependency	value
+native_direct_uploads	reaper_lease_expires_at	mutation_dependency	value

@@ -14,8 +14,8 @@ fn generated_relational_ids_are_positive_and_worker_exact() {
 fn fresh_schema_is_final_and_foreign_key_clean() {
     assert_eq!(
         MIGRATIONS.len(),
-        31,
-        "immutable Hybrid history plus Native projections, identity migrations, inline pointers, package assessments, passkey incarnation/plan expiry, and cache GC leases/leaks/multipart"
+        32,
+        "immutable Hybrid history plus Native projections, identity migrations, inline pointers, package assessments, passkey incarnation/plan expiry, cache GC leases/leaks/multipart, and direct upload reaper leases/promoting"
     );
     let connection = Connection::open_in_memory().unwrap();
     connection

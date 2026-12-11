@@ -27,7 +27,7 @@ mod lifetimes;
 
 pub(super) fn verify<M: Read, P: Read>(
     inputs: ScratchVerificationInputs<M, P>,
-    catalogues: [CompiledSqliteSnapshotCatalogue; 15],
+    catalogues: [CompiledSqliteSnapshotCatalogue; 16],
     limits: ScratchVerificationLimits,
     budget: WorkBudget,
     projection: Option<Box<dyn super::ScratchProjection>>,

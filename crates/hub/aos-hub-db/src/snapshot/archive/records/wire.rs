@@ -59,6 +59,7 @@ impl PostgresSource {
             29 => include_str!("../../../backend/postgres_snapshot/current29.sha256"),
             30 => include_str!("../../../backend/postgres_snapshot/current30.sha256"),
             31 => include_str!("../../../backend/postgres_snapshot/current31.sha256"),
+            32 => include_str!("../../../backend/postgres_snapshot/current32.sha256"),
             _ => return None,
         };
         Some(Self::new(digest.trim().into()))
@@ -102,6 +103,7 @@ pub(super) enum MigrationDigests {
     Generation29([String; 29]),
     Generation30([String; 30]),
     Generation31([String; 31]),
+    Generation32([String; 32]),
 }
 
 impl MigrationDigests {
@@ -150,6 +152,9 @@ impl MigrationDigests {
                 anyhow::anyhow!("snapshot migration shape differs")
             })?)),
             31 => Ok(Self::Generation31(values.try_into().map_err(|_| {
+                anyhow::anyhow!("snapshot migration shape differs")
+            })?)),
+            32 => Ok(Self::Generation32(values.try_into().map_err(|_| {
                 anyhow::anyhow!("snapshot migration shape differs")
             })?)),
             _ => anyhow::bail!("snapshot migration generation is unsupported"),

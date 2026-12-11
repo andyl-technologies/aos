@@ -1,20 +1,20 @@
 //! Typed bounded direct UploadPart, server copy and ListParts capabilities.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
-use aos_hub_db::direct_upload::valid_direct_digest;
 use aos_hub_db::direct_upload::DirectPart;
 use aos_hub_db::direct_upload::DirectRequiredHeader;
 use aos_hub_db::direct_upload::MAX_DIRECT_GRANT_URL_BYTES;
 use aos_hub_db::direct_upload::MAX_DIRECT_OBJECT_BYTES;
-use aos_hub_db::direct_upload::MAX_DIRECT_PARTS;
 use aos_hub_db::direct_upload::MAX_DIRECT_PART_BYTES;
+use aos_hub_db::direct_upload::MAX_DIRECT_PARTS;
+use aos_hub_db::direct_upload::valid_direct_digest;
 
-use super::{presign_url_with_headers, uri_encode, PresignParams};
+use super::{PresignParams, presign_url_with_headers, uri_encode};
 
 mod conditional;
 pub use conditional::{
-    presign_direct_checksum_head, presign_direct_conditional_put, DirectWriteCondition,
+    DirectWriteCondition, presign_direct_checksum_head, presign_direct_conditional_put,
 };
 
 /// Exact signed provider request; bearer URL and header values are Debug-redacted.
@@ -195,13 +195,36 @@ pub fn presign_direct_create_multipart(
     checksum: aos_hub_db::direct_upload::DirectChecksumAlgorithm,
     maximum_expires_secs: u32,
 ) -> Result<DirectSignedProviderRequest> {
+    presign_direct_create_multipart_with_attempt(p, checksum, None, maximum_expires_secs)
+}
+
+/// Signs server-owned multipart creation with exact checksum negotiation and
+/// an optional monotonic guard attempt stamp (`EFF-3`).
+///
+/// When `attempt` is `Some(n)` (`n >= 1`), `x-amz-meta-aos-guard-attempt` is
+/// folded into the SigV4 signature and returned in `required_headers` so the
+/// completed S3 object retains the attempt stamp for read-back disambiguation.
+///
+/// # Errors
+/// Returns an error for zero attempt, invalid coordinates, algorithm lifetime,
+/// or signing failure.
+pub fn presign_direct_create_multipart_with_attempt(
+    p: &PresignParams<'_>,
+    checksum: aos_hub_db::direct_upload::DirectChecksumAlgorithm,
+    attempt: Option<u64>,
+    maximum_expires_secs: u32,
+) -> Result<DirectSignedProviderRequest> {
     validate(p, None, maximum_expires_secs)?;
-    let headers = match checksum {
+    let mut headers = match checksum {
         aos_hub_db::direct_upload::DirectChecksumAlgorithm::Md5 => Vec::new(),
         aos_hub_db::direct_upload::DirectChecksumAlgorithm::Sha256 => {
             vec![("x-amz-checksum-algorithm", "SHA256".to_owned())]
         }
     };
+    if let Some(attempt) = attempt {
+        ensure!(attempt > 0, "guard attempt stamp must be positive");
+        headers.push((super::S3_GUARD_ATTEMPT_HEADER, attempt.to_string()));
+    }
     signed(p, "POST", &[("uploads", String::new())], &headers)
 }
 
@@ -217,17 +240,61 @@ pub fn presign_external_oci_empty_put(
     parameters: &PresignParams<'_>,
     maximum_expires_secs: u32,
 ) -> Result<DirectSignedProviderRequest> {
+    presign_external_oci_empty_put_with_attempt(parameters, None, maximum_expires_secs)
+}
+
+/// Signs a server-owned conditional empty PUT with an optional monotonic guard
+/// attempt stamp (`EFF-3`).
+///
+/// # Errors
+/// Refuses zero attempt, invalid coordinates, lifetime, or signing inputs.
+pub fn presign_external_oci_empty_put_with_attempt(
+    parameters: &PresignParams<'_>,
+    attempt: Option<u64>,
+    maximum_expires_secs: u32,
+) -> Result<DirectSignedProviderRequest> {
     validate(parameters, None, maximum_expires_secs)?;
-    signed(
-        parameters,
-        "PUT",
-        &[],
-        &[
-            ("content-length", "0".into()),
-            ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg==".into()),
-            ("if-none-match", "*".into()),
-        ],
-    )
+    let mut headers = vec![
+        ("content-length", "0".into()),
+        ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg==".into()),
+        ("if-none-match", "*".into()),
+    ];
+    if let Some(attempt) = attempt {
+        ensure!(attempt > 0, "guard attempt stamp must be positive");
+        headers.push((super::S3_GUARD_ATTEMPT_HEADER, attempt.to_string()));
+    }
+    signed(parameters, "PUT", &[], &headers)
+}
+
+/// Signs a standalone native conditional zero-byte PUT with an optional
+/// monotonic guard attempt stamp (`EFF-3`).
+///
+/// # Errors
+/// Refuses zero attempt, weak ETag, invalid coordinates, or signing failure.
+pub fn presign_native_empty_put_with_attempt(
+    parameters: &PresignParams<'_>,
+    prior_etag: Option<&str>,
+    attempt: Option<u64>,
+    maximum_expires_secs: u32,
+) -> Result<DirectSignedProviderRequest> {
+    validate(parameters, None, maximum_expires_secs)?;
+    let condition = match prior_etag {
+        Some(etag) => (
+            "if-match",
+            aos_hub_model::delivery_http::strong_if_match_etag(etag)?,
+        ),
+        None => ("if-none-match", "*".to_owned()),
+    };
+    let mut headers = vec![
+        ("content-length", "0".to_owned()),
+        ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg==".to_owned()),
+        condition,
+    ];
+    if let Some(attempt) = attempt {
+        ensure!(attempt > 0, "guard attempt stamp must be positive");
+        headers.push((super::S3_GUARD_ATTEMPT_HEADER, attempt.to_string()));
+    }
+    signed(parameters, "PUT", &[], &headers)
 }
 
 fn validate(

@@ -1,0 +1,7 @@
+# Generation-thirty-two direct-upload promotion state and durable reaper job leases.
+direct_upload_sessions	retain	promotion_state	text	no	0	retain
+direct_upload_sessions	retain	promotion_deadline	integer	yes	0	retain
+direct_upload_sessions	retain	reaper_owner	text	yes	0	retain
+direct_upload_sessions	retain	reaper_lease_expires_at	integer	yes	0	retain
+native_direct_uploads	retain	reaper_owner	text	yes	0	retain
+native_direct_uploads	retain	reaper_lease_expires_at	integer	yes	0	retain

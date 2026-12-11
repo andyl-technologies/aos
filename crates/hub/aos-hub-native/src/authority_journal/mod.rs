@@ -426,6 +426,33 @@ impl AuthorityJournal {
         })
         .await?
     }
+
+    /// Durably records and fsyncs a verified [`SignedLedgerReceipt`] in the
+    /// owner-private `.ledger-receipts` sidecar (`AUTH-11`), returning its
+    /// canonical digest.
+    ///
+    /// # Errors
+    /// Returns an error if the sidecar cannot be read/written safely or if a
+    /// conflicting receipt was already recorded for the same generation.
+    pub fn record_ledger_receipt(
+        &self,
+        receipt: &aos_hub_db::storage_authority::control::SignedLedgerReceipt,
+    ) -> Result<String> {
+        self.file.record_ledger_receipt(receipt)
+    }
+
+    /// Loads the durably recorded [`SignedLedgerReceipt`] for `generation`, if
+    /// any (`AUTH-11`).
+    ///
+    /// # Errors
+    /// Returns an error if the sidecar fails ownership/integrity checks or
+    /// cannot be decoded.
+    pub fn load_ledger_receipt(
+        &self,
+        generation: i64,
+    ) -> Result<Option<aos_hub_db::storage_authority::control::SignedLedgerReceipt>> {
+        Ok(self.file.load_ledger_receipts()?.remove(&generation))
+    }
 }
 
 /// Durable unresolved observation session owned by one separately running issuer.

@@ -9,7 +9,7 @@
 //! pending = null | {intent, dispatch_nonce}
 //! ```
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use aos_hub_db::storage_authority::control::StorageAuthorityObjectScope;
 use aos_hub_db::storage_authority::lease::EpochLeaseFloor;
 use aos_hub_db::storage_authority::lease::LeaseClock;
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     config::Config,
-    protocol::{digest, digest_string, GuardReply, Intent, Pending, Receipt},
+    protocol::{GuardReply, Intent, Pending, Receipt, digest, digest_string},
 };
 
 pub(super) const MAX_RECEIPTS: i64 = 100_000;
@@ -384,9 +384,16 @@ impl Head {
         )?;
         let mut next = self.clone();
         next.floor = validated.next_floor;
+        let attempt = u64::try_from(
+            self.receipts
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("guard attempt counter exhausted"))?,
+        )?;
         let turn = Pending {
             intent,
             dispatch_nonce: nonce,
+            attempt: Some(attempt),
         };
         next.pending = Some(turn.clone());
         Ok((

@@ -361,6 +361,7 @@ async fn fixture_with_material(db: Database, purposes: &[&str], material: &[u8])
         renewal_key_file: issuer_root.join("renewal.key"),
         signing_seed_file: issuer_root.join("issuer-only-seed.key"),
         signing_key_id: "actual-issuer-key".into(),
+        ledger_receipt_key_file: None,
         tls: None,
     };
     let public_key = hex::encode(

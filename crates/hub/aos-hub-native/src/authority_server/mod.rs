@@ -8,26 +8,26 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{ensure, Context as _, Result};
-use aos_hub_db::storage_authority::lease::control::sign_issuer_reply_observed;
-use aos_hub_db::storage_authority::lease::control::verify_issuer_reply_at_time;
-use aos_hub_db::storage_authority::lease::control::verify_issuer_request;
+use anyhow::{Context as _, Result, ensure};
+use aos_hub_db::storage_authority::lease::EpochLeaseSigningKey;
+use aos_hub_db::storage_authority::lease::EpochLeaseVerifier;
+use aos_hub_db::storage_authority::lease::control::ISSUER_CONTROL_PATH;
 use aos_hub_db::storage_authority::lease::control::IssuerOperation;
 use aos_hub_db::storage_authority::lease::control::IssuerReply;
 use aos_hub_db::storage_authority::lease::control::IssuerRequest;
-use aos_hub_db::storage_authority::lease::control::ISSUER_CONTROL_PATH;
 use aos_hub_db::storage_authority::lease::control::MAX_ISSUER_CONTROL_BYTES;
-use aos_hub_db::storage_authority::lease::EpochLeaseSigningKey;
-use aos_hub_db::storage_authority::lease::EpochLeaseVerifier;
-use aos_hub_db::storage_work::StorageWorkKey;
+use aos_hub_db::storage_authority::lease::control::sign_issuer_reply_observed;
+use aos_hub_db::storage_authority::lease::control::verify_issuer_reply_at_time;
+use aos_hub_db::storage_authority::lease::control::verify_issuer_request;
 use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
+use aos_hub_db::storage_work::StorageWorkKey;
 use axum::{
+    Router,
     body::to_bytes,
     extract::{Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
-    Router,
 };
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
@@ -62,6 +62,7 @@ struct Inner {
     journal: AuthorityJournal,
     installation: crate::authority_journal::IssuerInstallation,
     publisher_key: StorageWorkKey,
+    ledger_receipt_key: StorageWorkKey,
     renewal_key: StorageWorkKey,
     signer: EpochLeaseSigningKey,
     verifier: EpochLeaseVerifier,
@@ -153,6 +154,18 @@ impl AuthorityServer {
             "publisher, renewal and signing material must differ"
         );
         let publisher_key = StorageWorkKey::new(&*publisher)?;
+        let ledger_receipt_key = if let Some(path) = &configuration.ledger_receipt_key_file {
+            let ledger_material = crate::auth::seal::read_secret_file_zeroizing(path)?;
+            ensure!(
+                !same_auth_material(&ledger_material, &publisher)
+                    && !same_auth_material(&ledger_material, &renewal)
+                    && !reuses_seed(&ledger_material, &seed),
+                "ledger receipt key material must differ from publisher, renewal, and signing material"
+            );
+            StorageWorkKey::new(&*ledger_material)?
+        } else {
+            publisher_key.clone()
+        };
         let renewal_key = StorageWorkKey::new(&*renewal)?;
         let signing_key_id = configuration.signing_key_id.clone();
         let signer = EpochLeaseSigningKey::from_bytes(signing_key_id.clone(), &seed)?;
@@ -188,6 +201,7 @@ impl AuthorityServer {
                 journal,
                 installation: configuration.installation.clone(),
                 publisher_key,
+                ledger_receipt_key,
                 renewal_key,
                 signer,
                 verifier,
@@ -303,11 +317,38 @@ impl AuthorityServer {
         let current = self.load_observed(observer.clone()).await?;
         let mut applied = None;
         let mut lease = None;
+        let mut ledger_receipt_digest = None;
         match &request.operation {
             IssuerOperation::Current => {}
             IssuerOperation::Install(_)
             | IssuerOperation::Publish(_)
             | IssuerOperation::Deny(_) => {
+                // AUTH-11: Every standalone `Publish` or `Deny` control
+                // operation must present a verified signed ledger receipt
+                // proving the authority ledger already recorded this exact
+                // generation before the issuer applies it.
+                let verified_ledger_receipt = match &request.operation {
+                    IssuerOperation::Publish(publication) => {
+                        let signed = request.ledger_receipt.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("publish requires a verified authority ledger receipt")
+                        })?;
+                        signed
+                            .verify_for_publication(&self.inner.ledger_receipt_key, publication)?;
+                        Some(signed.clone())
+                    }
+                    IssuerOperation::Deny(denial) => {
+                        let signed = request.ledger_receipt.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("denial requires a verified authority ledger receipt")
+                        })?;
+                        signed.verify_for_publication(
+                            &self.inner.ledger_receipt_key,
+                            &denial.publication,
+                        )?;
+                        Some(signed.clone())
+                    }
+                    IssuerOperation::Install(_) => None,
+                    IssuerOperation::Current | IssuerOperation::Issue { .. } => None,
+                };
                 let journal = self.inner.journal.with_observation(observer.clone());
                 let operation = request.operation.clone();
                 applied =
@@ -318,6 +359,13 @@ impl AuthorityServer {
                         self.apply_control(&current, request, clock, observer.clone())
                             .await?,
                     );
+                }
+                if let Some(signed) = verified_ledger_receipt {
+                    let journal = self.inner.journal.with_observation(observer.clone());
+                    let digest =
+                        tokio::task::spawn_blocking(move || journal.record_ledger_receipt(&signed))
+                            .await??;
+                    ledger_receipt_digest = Some(digest);
                 }
             }
             IssuerOperation::Issue {
@@ -367,6 +415,7 @@ impl AuthorityServer {
             current: head,
             applied,
             lease,
+            ledger_receipt_digest,
         };
         let mut signature = observer
             .as_ref()

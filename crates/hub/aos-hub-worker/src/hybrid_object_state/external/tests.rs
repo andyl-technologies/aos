@@ -649,6 +649,7 @@ async fn bounded_readback_settles_verified_unknown_intent_and_fails_closed_on_in
         Ok(ExternalReadback::VerifiedPut {
             sha256: "f".repeat(64),
             size: 16,
+            guard_attempt: None,
         })
     })
     .await
@@ -665,6 +666,7 @@ async fn bounded_readback_settles_verified_unknown_intent_and_fails_closed_on_in
             Ok(ExternalReadback::VerifiedPut {
                 sha256: "a".repeat(64),
                 size: 42,
+                guard_attempt: None,
             })
         }
     })
@@ -821,4 +823,105 @@ async fn external_readback_settles_reserved_and_post_lag_absent_as_not_performed
         Some(ExternalOutcome::NotPerformed)
     );
     assert!(journal.inner.durable.borrow().pending.is_none());
+}
+
+#[tokio::test]
+async fn external_readback_disambiguates_identical_bytes_by_guard_attempt_stamp() {
+    struct AttemptJournal {
+        inner: Journal,
+        next_attempt: u64,
+        pending_attempt: Option<u64>,
+    }
+    impl ExternalJournal for AttemptJournal {
+        async fn scope(&mut self) -> Result<Option<ExternalObjectScope>> {
+            self.inner.scope().await
+        }
+        async fn pin_scope(&mut self, scope: &ExternalObjectScope) -> Result<()> {
+            self.inner.pin_scope(scope).await
+        }
+        async fn pending(&mut self) -> Result<Option<ExternalMutation>> {
+            self.inner.pending().await
+        }
+        async fn receipt(&mut self, operation_id: &str) -> Result<Option<ExternalReceipt>> {
+            self.inner.receipt(operation_id).await
+        }
+        async fn write_pending(&mut self, mutation: &ExternalMutation) -> Result<()> {
+            self.inner.write_pending(mutation).await
+        }
+        async fn write_receipt(&mut self, receipt: &ExternalReceipt) -> Result<()> {
+            self.inner.write_receipt(receipt).await
+        }
+        async fn clear_pending(&mut self, mutation: &ExternalMutation) -> Result<()> {
+            self.pending_attempt = None;
+            self.inner.clear_pending(mutation).await
+        }
+        async fn allocate_attempt(&mut self) -> Result<Option<u64>> {
+            self.next_attempt += 1;
+            self.pending_attempt = Some(self.next_attempt);
+            Ok(Some(self.next_attempt))
+        }
+        async fn pending_attempt(&mut self) -> Result<Option<u64>> {
+            Ok(self.pending_attempt)
+        }
+    }
+
+    let mut journal = AttemptJournal {
+        inner: Journal::default(),
+        next_attempt: 6,
+        pending_attempt: None,
+    };
+    let op = put("external-attempt-op");
+    let seen_attempt = Cell::new(None);
+    let err = mutate_with_attempt(&mut journal, &op, |attempt| {
+        seen_attempt.set(attempt);
+        async { Err(ExternalDispatchFailure::Unknown(anyhow::anyhow!("timeout"))) }
+    })
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("timeout"));
+    assert_eq!(seen_attempt.get(), Some(7));
+
+    // Identical bytes stamped with an older attempt (6) or missing stamp MUST fail closed.
+    assert_eq!(
+        settle_unknown_by_readback(&mut journal, &op, 1, |_| async {
+            Ok(ExternalReadback::VerifiedPut {
+                sha256: "a".repeat(64),
+                size: 42,
+                guard_attempt: Some(6),
+            })
+        })
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        settle_unknown_by_readback(&mut journal, &op, 1, |_| async {
+            Ok(ExternalReadback::VerifiedPut {
+                sha256: "a".repeat(64),
+                size: 42,
+                guard_attempt: None,
+            })
+        })
+        .await
+        .unwrap(),
+        None
+    );
+
+    // Matching guard_attempt (7) settles and records the receipt with attempt = Some(7).
+    let settled = settle_unknown_by_readback(&mut journal, &op, 1, |_| async {
+        Ok(ExternalReadback::VerifiedPut {
+            sha256: "a".repeat(64),
+            size: 42,
+            guard_attempt: Some(7),
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(settled, Some(ExternalOutcome::PutAcknowledged));
+    let receipt = journal
+        .receipt("external-attempt-op")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.attempt(), Some(7));
 }

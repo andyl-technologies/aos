@@ -1793,8 +1793,11 @@ impl Database {
             bail!("direct cache settlement original owner differs");
         };
         anyhow::ensure!(
-            record.state == crate::direct_upload::DirectSessionState::StagedVerified
-                && record.stage_evidence.is_some()
+            matches!(
+                record.state,
+                crate::direct_upload::DirectSessionState::Promoting
+                    | crate::direct_upload::DirectSessionState::StagedVerified
+            ) && record.stage_evidence.is_some()
                 && record.complete_intent.is_some()
                 && record.baselines.len() == record.admission.placements.len(),
             "direct cache settlement positive originals absent"

@@ -649,6 +649,8 @@ fn signed_fresh_response_rejects_nonce_substitution_domain_replay_and_tampering(
         expires_at: 130,
         watermark: None,
         control_receipt: None,
+        watermark_nonce: Some(request.nonce.clone()),
+        ledger_receipt: None,
     };
     let bytes = serde_json::to_vec(&reply).unwrap();
     let signature = sign_authority_message(&key, true, &bytes).unwrap();

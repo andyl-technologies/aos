@@ -6,10 +6,10 @@ use aos_hub_db::db::NewSurfacePlacementSpec;
 use aos_hub_db::db::RecordOciConditionalDeleteCapability;
 use aos_hub_db::db::SurfaceTarget;
 use aos_hub_db::db::UpdateSurfacePlacementSpec;
+use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use aos_hub_db::storage_work::StorageObjectIdentity;
 use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_db::storage_work::StorageWorkResult;
-use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use aos_hub_service::fetch::SurfaceProvider as _;
 use aos_hub_service::surface_write::SurfaceWriteProvider as _;
 use axum::body::Bytes;
@@ -217,6 +217,7 @@ async fn frozen_hybrid_cleanup_keeps_old_address_after_placement_and_capability_
         etag: Some("\"frozen-etag\"".into()),
         content_hash: Some(format!("sha256:{}", "a".repeat(64))),
         size: Some(4),
+        expected_incarnation: None,
     };
     assert!(deleter.delete(&path).await.is_err());
     assert!(deleter.delete_if_matches(&path, &expected).await.is_err());
