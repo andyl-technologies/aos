@@ -1530,6 +1530,22 @@ impl WorkerReindexer {
         &self,
         registry: &RegistryRecord,
     ) -> Result<aos_hub_service::indexer::IndexOutcome> {
+        self.index_with_build_owner(registry, None).await
+    }
+
+    /// Indexes the captured placement under an active
+    /// `registry_index_build_heads` lease (`PUB-I1`) while preserving deferred
+    /// outcomes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when placement resolution, verification, build-owner
+    /// fencing, or persistence fails.
+    pub(crate) async fn index_with_build_owner(
+        &self,
+        registry: &RegistryRecord,
+        build_owner: Option<(&str, &str)>,
+    ) -> Result<aos_hub_service::indexer::IndexOutcome> {
         // Resolve the exact placement captured before the generation claim —
         // the hub R2 bucket by prefix, or its external S3/R2 binding — then run
         // the shared single-registry index.
@@ -1540,11 +1556,12 @@ impl WorkerReindexer {
             Arc::clone(&self.egress),
         );
         let fetch = provider.placement_fetcher(&self.placement).await?;
-        aos_hub_service::indexer::index_and_record_from_placement(
+        aos_hub_service::indexer::index_and_record_with_build_owner(
             &self.db,
             fetch.as_ref(),
             registry,
             Some(self.placement.id),
+            build_owner,
         )
         .await
     }

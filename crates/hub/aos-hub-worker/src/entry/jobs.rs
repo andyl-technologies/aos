@@ -768,7 +768,7 @@ async fn run_job(
                         }
                     };
                     let result = reindexer
-                        .index(&registry)
+                        .index_with_build_owner(&registry, Some((&build_id, &owner_token)))
                         .await
                         .and_then(crate::completed_index_outcome);
                     if let Err(error) = result {

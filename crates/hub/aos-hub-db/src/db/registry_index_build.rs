@@ -5,11 +5,52 @@
 //! reads begin, preventing periodic and publication-triggered jobs from walking
 //! the same registry concurrently.
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 
 use crate::backend::CheckedStatement;
 
 use super::Database;
+
+/// Active build-lease identity verified inside an index install transaction
+/// (`PUB-I1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryIndexBuildOwnerFence {
+    /// Stable build identity (`registry_index_build_heads.build_id`).
+    pub build_id: String,
+    /// Random owner token returned by [`Database::claim_registry_index_build`].
+    pub owner_token: String,
+    /// Current Unix timestamp (seconds) used to check `lease_expires_at > now`.
+    pub now: i64,
+}
+
+/// Build-owner and publication-head fencing conditions verified atomically
+/// when installing a freshly built registry index snapshot or empty-index
+/// marker (`PUB-I1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegistryIndexInstallFence {
+    /// Expected pre-fetch `registry_index.generation` compare-and-swap.
+    ///
+    /// - `Some(Some(generation))` requires an existing row at `generation`.
+    /// - `Some(None)` requires no `registry_index` row yet.
+    /// - `None` reads the current generation (legacy fallback).
+    pub expected_generation: Option<Option<i64>>,
+    /// Expected pre-fetch authoritative publication head
+    /// (`registry_publication_state.current_publication_id`).
+    ///
+    /// - `Some(Some(publication_id))` requires that exact `'ready'` publication
+    ///   to remain the current head (and matches its `refs_digest` /
+    ///   `default_commit` when present) and records it in
+    ///   `registry_index_publication_state`.
+    /// - `Some(None)` requires no committed publication head to have appeared.
+    /// - `None` skips publication-head pinning.
+    pub expected_publication_id: Option<Option<String>>,
+    /// Optional active `registry_index_build_heads` lease fence.
+    ///
+    /// When `Some`, installation requires that exact unexpired build claim
+    /// inside the committing SQL transaction. When `None`, installation fails
+    /// closed if another unexpired `'building'` claim holds the registry.
+    pub build_owner: Option<RegistryIndexBuildOwnerFence>,
+}
 
 /// Outcome of claiming one registry's next index generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +88,7 @@ impl Database {
         if registry_id <= 0 || now < 0 || !(1..=900).contains(&lease_seconds) {
             bail!("registry index build claim is invalid");
         }
+        self.require_not_restore_quarantined().await?;
         let index_status = self
             .index_status(registry_id)
             .await?
@@ -279,6 +321,33 @@ impl Database {
             )])
             .await
     }
+
+    /// Returns the publication ID recorded in `registry_index_publication_state`
+    /// for the currently installed registry index, if any (`PUB-I1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn registry_index_publication_id(&self, registry_id: i64) -> Result<Option<String>> {
+        self.backend
+            .query_opt(
+                "SELECT publication_id
+                   FROM registry_index_publication_state
+                  WHERE registry_id = ?1",
+                &vals![registry_id],
+            )
+            .await?
+            .map(|row| row.get(0))
+            .transpose()
+    }
+}
+
+pub(in crate::db) fn validate_registry_index_build_hex(
+    value: &str,
+    label: &str,
+    lengths: &[usize],
+) -> Result<()> {
+    validate_hex(value, label, lengths)
 }
 
 fn validate_hex(value: &str, label: &str, lengths: &[usize]) -> Result<()> {

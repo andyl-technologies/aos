@@ -1084,6 +1084,7 @@ impl RpcService {
                     "staged release publication requires explicit finalization".into(),
                 ));
             }
+            let lease_token = self.publication_lease_token(&req.publication_id).await?;
             if publication.state == "ready" {
                 // A retry is also the explicit recovery path when publication
                 // became ready before head promotion, lease release, or index
@@ -1134,6 +1135,7 @@ impl RpcService {
                     }
                     _ => {}
                 }
+                self.lease.release(registry.id, &lease_token).await;
                 self.lease.release(registry.id, &req.publication_id).await;
                 self.db
                     .restore_ready_registry_publication_object_evidence(
@@ -1214,7 +1216,7 @@ impl RpcService {
             let db_lease_token = self
                 .lease
                 .is_database_backed()
-                .then_some(req.publication_id.as_str());
+                .then_some(lease_token.as_str());
             if publication.state == "preparing" {
                 // A publication whose exact objects already exist needs no upload
                 // request. Open its pointer phase here so reuse-only generations
@@ -1222,7 +1224,7 @@ impl RpcService {
                 // pointer body.
                 let now = clock::now_unix_secs();
                 self.lease
-                    .acquire(registry.id, &publication.publication_id, now)
+                    .acquire(registry.id, &lease_token, now)
                     .await
                     .map_err(RpcError::publish_lease)?;
                 if !self
@@ -1371,6 +1373,7 @@ impl RpcService {
                 self.cleanup_pointer_restore_backups(&req.publication_id, parent_id)
                     .await;
             }
+            self.lease.release(registry.id, &lease_token).await;
             self.lease.release(registry.id, &req.publication_id).await;
             publication_observation::completed(
                 &req.publication_id,
@@ -1440,6 +1443,7 @@ impl RpcService {
         let scope = self.registry_scope(&registry).await?;
         self.require_permission(&claims, Permission::Publish, &scope)
             .await?;
+        let lease_token = self.publication_lease_token(&req.publication_id).await?;
         if let Some(state) = self
             .db
             .staged_publication_state(&req.publication_id)
@@ -1463,6 +1467,7 @@ impl RpcService {
                     "restoring previous head pointers during idempotent abort failed"
                 );
             }
+            self.lease.release(registry.id, &lease_token).await;
             self.lease.release(registry.id, &req.publication_id).await;
             return self
                 .registry_publication_response(&req.publication_id, true)
@@ -1504,9 +1509,31 @@ impl RpcService {
                 );
             }
         }
+        self.lease.release(registry.id, &lease_token).await;
         self.lease.release(registry.id, &req.publication_id).await;
         self.registry_publication_response(&req.publication_id, true)
             .await
+    }
+
+    /// Formats the incarnation-bound publish-lease token for `publication_id`
+    /// (`PUB-D1`).
+    ///
+    /// Uses the publication's recorded creation incarnation while in flight so
+    /// every RPC step for that publication shares one deterministic token and
+    /// fails closed immediately if a database restore advances
+    /// `deployment_incarnation`.
+    pub(in crate::service) async fn publication_lease_token(
+        &self,
+        publication_id: &str,
+    ) -> Result<String, RpcError> {
+        let incarnation = self
+            .db
+            .publication_creation_incarnation(publication_id)
+            .await
+            .map_err(RpcError::internal)?
+            .unwrap_or(0);
+        aos_hub_db::db::format_incarnation_publish_lease_token(incarnation, publication_id)
+            .map_err(RpcError::internal)
     }
 
     /// Restores the previous committed publication's mutable pointers on every

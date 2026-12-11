@@ -1234,8 +1234,9 @@ impl DomainTlsProbeVerifier {
             serde_json::to_vec(&statement)? == payload,
             "domain TLS proof payload is not canonical"
         );
-        let verifying_key = aos_crypto::ed25519::parse_verifying_key_base64url(&identity.public_key)
-            .context("endpoint probe public key is invalid")?;
+        let verifying_key =
+            aos_crypto::ed25519::parse_verifying_key_base64url(&identity.public_key)
+                .context("endpoint probe public key is invalid")?;
         aos_crypto::ed25519::verify_strict(&verifying_key, &payload, &signature)
             .map_err(|_| anyhow::anyhow!("domain TLS proof signature is invalid"))?;
         anyhow::ensure!(
@@ -2856,14 +2857,27 @@ pub(crate) async fn reconcile_colocated_write_authorities(
         if desired.binding_id != observed.binding_id {
             continue;
         }
-        match db
-            .confirm_surface_write_authority(
+        // PUB-A1: Persist the per-surface fenced generation floor before
+        // confirming promotion through `confirm_surface_write_authority_after_fence`.
+        let confirmed = async {
+            let fenced_generation = db
+                .record_surface_write_authority_fence(
+                    authority.id,
+                    authority.desired_generation,
+                    None,
+                )
+                .await?;
+            db.confirm_surface_write_authority_after_fence(
                 authority.id,
                 authority.resource_version,
                 authority.desired_generation,
+                fenced_generation,
+                None,
             )
             .await
-        {
+        }
+        .await;
+        match confirmed {
             Ok(_) => reconciled += 1,
             Err(error) => {
                 let current = db.surface_write_authority_by_id(authority.id).await?;

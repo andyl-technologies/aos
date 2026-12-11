@@ -256,6 +256,23 @@ pub async fn index_and_record_from_placement(
     registry: &RegistryRecord,
     indexed_placement_id: Option<i64>,
 ) -> Result<IndexOutcome> {
+    index_and_record_with_build_owner(db, fetch, registry, indexed_placement_id, None).await
+}
+
+/// Indexes a registry from one known placement under an optional active
+/// `registry_index_build_heads` lease `(build_id, owner_token)` (`PUB-I1`) and
+/// records the resulting state.
+///
+/// # Errors
+///
+/// Returns the indexing error after recording it.
+pub async fn index_and_record_with_build_owner(
+    db: &Database,
+    fetch: &dyn SurfaceFetch,
+    registry: &RegistryRecord,
+    indexed_placement_id: Option<i64>,
+    build_owner: Option<(&str, &str)>,
+) -> Result<IndexOutcome> {
     if db.registry_has_active_publication(registry.id).await? {
         return Ok(pending_outcome());
     }
@@ -263,7 +280,9 @@ pub async fn index_and_record_from_placement(
         .index_status(registry.id)
         .await?
         .map_or(0, |status| status.generation);
-    match index_registry(db, fetch, registry, indexed_placement_id).await {
+    match index_registry_with_build_owner(db, fetch, registry, indexed_placement_id, build_owner)
+        .await
+    {
         Ok(outcome) => Ok(outcome),
         Err(err) => {
             let detail = format!("{err:#}");
@@ -352,6 +371,25 @@ pub async fn index_registry(
     registry: &RegistryRecord,
     indexed_placement_id: Option<i64>,
 ) -> Result<IndexOutcome> {
+    index_registry_with_build_owner(db, fetch, registry, indexed_placement_id, None).await
+}
+
+/// Indexes one registry under an optional active `registry_index_build_heads`
+/// lease `(build_id, owner_token)` (`PUB-I1`), pinning installation to both
+/// the pre-fetch `registry_index.generation` and
+/// `registry_publication_state.current_publication_id`.
+///
+/// # Errors
+///
+/// Returns an error if surface reads, signature/tree verification, build-owner
+/// fencing, publication-head pinning, or persistence fail.
+pub async fn index_registry_with_build_owner(
+    db: &Database,
+    fetch: &dyn SurfaceFetch,
+    registry: &RegistryRecord,
+    indexed_placement_id: Option<i64>,
+    build_owner: Option<(&str, &str)>,
+) -> Result<IndexOutcome> {
     let span = tracing::info_span!(
         "registry_index",
         index_run = %uuid::Uuid::new_v4().simple(),
@@ -359,7 +397,9 @@ pub async fn index_registry(
         placement_id = ?indexed_placement_id,
     );
     async {
-        let outcome = index_registry_with_leases(db, fetch, registry, indexed_placement_id).await;
+        let outcome =
+            index_registry_with_leases(db, fetch, registry, indexed_placement_id, build_owner)
+                .await;
         tracing::info!(success = outcome.is_ok(), "registry index run completed");
         outcome
     }
@@ -373,6 +413,7 @@ async fn index_registry_with_leases(
     fetch: &dyn SurfaceFetch,
     registry: &RegistryRecord,
     indexed_placement_id: Option<i64>,
+    build_owner: Option<(&str, &str)>,
 ) -> Result<IndexOutcome> {
     let mut snapshot_leases = Vec::new();
     let outcome = index_registry_inner(
@@ -380,6 +421,7 @@ async fn index_registry_with_leases(
         fetch,
         registry,
         indexed_placement_id,
+        build_owner,
         &mut snapshot_leases,
     )
     .await;
@@ -396,12 +438,29 @@ async fn index_registry_inner(
     fetch: &dyn SurfaceFetch,
     registry: &RegistryRecord,
     indexed_placement_id: Option<i64>,
+    build_owner: Option<(&str, &str)>,
     snapshot_leases: &mut Vec<String>,
 ) -> Result<IndexOutcome> {
     let starting_generation = db
         .index_status(registry.id)
         .await?
         .map(|item| item.generation);
+    let starting_publication_id = db
+        .registry_publication_state(registry.id)
+        .await?
+        .and_then(|state| state.current_publication_id);
+    let make_install_fence =
+        |expected_generation: Option<i64>| aos_hub_db::db::RegistryIndexInstallFence {
+            expected_generation: Some(expected_generation),
+            expected_publication_id: Some(starting_publication_id.clone()),
+            build_owner: build_owner.map(|(build_id, owner_token)| {
+                aos_hub_db::db::RegistryIndexBuildOwnerFence {
+                    build_id: build_id.to_owned(),
+                    owner_token: owner_token.to_owned(),
+                    now: aos_hub_model::clock::now_unix_secs(),
+                }
+            }),
+        };
     let refs_bytes = match fetch.fetch("info/refs").await {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
@@ -415,12 +474,9 @@ async fn index_registry_inner(
             // that `empty` no longer masquerades as in-progress work.
             let placement_id = indexed_placement_id
                 .context("empty registry indexing requires an authoritative placement")?;
-            db.mark_index_empty_from_placement_at_generation(
-                registry.id,
-                placement_id,
-                starting_generation,
-            )
-            .await?;
+            let fence = make_install_fence(starting_generation);
+            db.mark_index_empty_from_placement_fenced(registry.id, placement_id, &fence)
+                .await?;
             return Ok(empty_outcome());
         }
         Err(err) if is_transient_backend_error(&err) => {
@@ -480,24 +536,28 @@ async fn index_registry_inner(
         let has_images = db.has_system_image_catalog(registry.id).await?
             || db.has_container_release_catalog(registry.id).await?;
         let projection_complete = db.release_browse_projection_complete(registry.id).await?;
-        if incremental_preconditions(
-            status.as_ref().map(|status| status.state.as_str()),
-            status
-                .as_ref()
-                .and_then(|status| status.last_indexed_commit.as_deref()),
-            db.refs_digest(registry.id).await?.as_deref() == Some(refs_digest.as_str()),
-            has_images,
-            projection_complete,
-            &advertised_commit,
-        ) && let Some(outcome) = index_incremental(
-            db,
-            fetch,
-            registry,
-            &refs,
-            default_channel.as_deref(),
-            indexed_placement_id,
-        )
-        .await?
+        let publication_pin_matches =
+            db.registry_index_publication_id(registry.id).await? == starting_publication_id;
+        if publication_pin_matches
+            && incremental_preconditions(
+                status.as_ref().map(|status| status.state.as_str()),
+                status
+                    .as_ref()
+                    .and_then(|status| status.last_indexed_commit.as_deref()),
+                db.refs_digest(registry.id).await?.as_deref() == Some(refs_digest.as_str()),
+                has_images,
+                projection_complete,
+                &advertised_commit,
+            )
+            && let Some(outcome) = index_incremental(
+                db,
+                fetch,
+                registry,
+                &refs,
+                default_channel.as_deref(),
+                indexed_placement_id,
+            )
+            .await?
         {
             return Ok(outcome);
         }
@@ -542,12 +602,9 @@ async fn index_registry_inner(
             None => {
                 let placement_id = indexed_placement_id
                     .context("unreleased registry indexing requires an authoritative placement")?;
-                db.mark_index_empty_from_placement_at_generation(
-                    registry.id,
-                    placement_id,
-                    starting_generation,
-                )
-                .await?;
+                let fence = make_install_fence(starting_generation);
+                db.mark_index_empty_from_placement_fenced(registry.id, placement_id, &fence)
+                    .await?;
                 return Ok(empty_outcome());
             }
         },
@@ -1033,30 +1090,25 @@ async fn index_registry_inner(
         incremental: false,
         pending: false,
     };
-    let expected_generation = status.as_ref().map(|item| item.generation);
+    let install_fence = make_install_fence(starting_generation);
     if let Some(placement_id) = indexed_placement_id {
         reconcile_legacy_oci_admin_projections(db, fetch, registry.id, placement_id).await?;
         tracing::info!(phase = "snapshot", "registry index phase started");
-        db.apply_snapshot_with_image_presence_at_generation(
+        db.apply_snapshot_with_image_presence_fenced(
             registry.id,
             &snapshot,
             placement_id,
             &image_presence,
             aos_hub_model::clock::now_unix_secs(),
-            expected_generation,
+            &install_fence,
         )
         .await?;
     } else if !image_presence.is_empty() {
         bail!("signed system images require an exact indexed placement");
     } else {
         tracing::info!(phase = "snapshot", "registry index phase started");
-        db.apply_snapshot_from_placement_at_generation(
-            registry.id,
-            &snapshot,
-            None,
-            expected_generation,
-        )
-        .await?;
+        db.apply_snapshot_from_placement_fenced(registry.id, &snapshot, None, &install_fence)
+            .await?;
     }
     tracing::info!(phase = "snapshot", "registry index phase completed");
 
@@ -3422,7 +3474,6 @@ mod tests {
     use crate::fetch::SurfaceFetch;
     use crate::fetch::SurfaceObjectEvidence;
     use aos_hub_db::db::Database;
-    use base64::Engine as _;
     use aos_oci_types::{
         Annotations, CONTAINER_RELEASE_SCHEMA_VERSION, CONTAINER_SIGNATURE_INPUT_MEDIA_TYPE,
         CONTAINER_SIGNATURE_INPUT_SCHEMA, ContainerDsseSignature, ContainerNixProvenance,
@@ -3430,6 +3481,7 @@ mod tests {
         ContainerSignatureInputEvidence, NixDefinitionIdentity, NixOutputIdentity, Platform,
         to_canonical_json,
     };
+    use base64::Engine as _;
 
     fn container_descriptor(media_type: MediaType, label: &str) -> Descriptor {
         Descriptor {

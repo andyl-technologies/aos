@@ -1475,6 +1475,178 @@ impl Database {
         rows.first().map(row_to_surface_write_authority).transpose()
     }
 
+    /// Returns the persisted monotonic fenced generation floor for a write
+    /// authority, if one has been recorded (`PUB-A1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the persisted floor is malformed or on database
+    /// failure.
+    pub async fn surface_write_authority_fenced_generation(
+        &self,
+        authority_id: i64,
+    ) -> Result<Option<i64>> {
+        let key = crate::db::write_authority_fenced_generation_config_key(authority_id);
+        let Some(raw) = self.instance_config_get(&key).await? else {
+            return Ok(None);
+        };
+        let value = raw
+            .parse::<i64>()
+            .with_context(|| format!("invalid write-authority fenced generation '{raw}'"))?;
+        anyhow::ensure!(
+            value > 0 && value.to_string() == raw,
+            "write-authority fenced generation must be a canonical positive integer"
+        );
+        Ok(Some(value))
+    }
+
+    /// Atomically verifies that no active writers remain on older generations
+    /// and persists a monotonic `fenced_generation` floor for `authority_id`
+    /// (`PUB-A1`).
+    ///
+    /// Locks the owning surface coordination row (`registries` or
+    /// `cache_gc_state`) before `surface_write_authorities` in `hubRank` order,
+    /// checks the optional controller lease fence, refuses any rollback below
+    /// an already-persisted floor, and persists `fenced_generation` in
+    /// `instance_config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `fenced_generation` is non-positive or lower than
+    /// the persisted floor, if post-restore quarantine is active, if an active
+    /// writer remains in flight, if the controller lease fence is stale, or on
+    /// database failure.
+    pub async fn record_surface_write_authority_fence(
+        &self,
+        authority_id: i64,
+        fenced_generation: i64,
+        fence: Option<&ControllerLeaseFence<'_>>,
+    ) -> Result<i64> {
+        if fenced_generation <= 0 {
+            return Err(SurfaceWriteAuthorityMutationFailure::new(
+                "write authority fenced generation must be positive",
+            )
+            .into());
+        }
+        self.require_not_restore_quarantined().await?;
+        let authority = self
+            .surface_write_authority_by_id(authority_id)
+            .await?
+            .ok_or_else(|| {
+                SurfaceWriteAuthorityMutationFailure::new(
+                    "write authority does not exist for fencing",
+                )
+            })?;
+        if let Some(previous_floor) = self
+            .surface_write_authority_fenced_generation(authority_id)
+            .await?
+            && fenced_generation < previous_floor
+        {
+            return Err(SurfaceWriteAuthorityMutationFailure::new(format!(
+                "write authority fenced generation {fenced_generation} cannot regress below persisted floor {previous_floor}"
+            ))
+            .into());
+        }
+        let now = unix_now();
+        let floor_key = crate::db::write_authority_fenced_generation_config_key(authority_id);
+        let mut statements = Vec::with_capacity(6);
+        if let Some(fence) = fence {
+            statements.push(Self::controller_lease_guard_statement(fence)?);
+        }
+        Self::push_write_authority_surface_locks(&mut statements, &authority);
+        statements.push(
+            Statement::new(
+                "UPDATE surface_write_authorities
+                 SET updated_at = updated_at
+                 WHERE id = ?1
+                   AND desired_generation <= ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM instance_config
+                      WHERE config_key = 'restore_reconciliation_pending'
+                        AND value IN ('1', 'true', 'on')
+                   )
+                   AND NOT EXISTS (SELECT 1 FROM cache_write_tickets t
+                     WHERE t.cache_id = surface_write_authorities.cache_id
+                       AND (t.active_cache_slot = 1 OR
+                         (t.state = 'completed' AND t.covered_inventory_generation IS NULL)))
+                   AND NOT EXISTS (SELECT 1 FROM registry_publications pub
+                     WHERE pub.registry_id = surface_write_authorities.registry_id
+                       AND pub.state IN ('preparing', 'writing_pointers'))
+                   AND NOT EXISTS (SELECT 1 FROM publish_leases pl
+                     WHERE pl.registry_id = surface_write_authorities.registry_id
+                       AND pl.deadline > ?3)
+                   AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions ops
+                     WHERE ops.registry_id = surface_write_authorities.registry_id
+                       AND ops.state IN ('preparing', 'committing'))",
+                vals![authority_id, fenced_generation, now],
+            )
+            .expecting(1),
+        );
+        statements.push(
+            Statement::new(
+                "INSERT INTO instance_config (config_key, value)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+                vals![floor_key, fenced_generation.to_string()],
+            )
+            .unchecked(),
+        );
+        self.backend.checked_batch(&statements).await.map_err(|_| {
+            SurfaceWriteAuthorityMutationFailure::new(
+                "write authority cannot be fenced while active writers remain or generation is stale",
+            )
+        })?;
+        Ok(fenced_generation)
+    }
+
+    /// Verifies that a writer stamped with `expected_generation` is not
+    /// superseded by the surface's current write authority or persisted
+    /// `fenced_generation` floor (`PUB-A1`).
+    ///
+    /// Surfaces without a `surface_write_authorities` row succeed immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the authority is not reconciled `'ready'`, if
+    /// `expected_generation` is below `desired_generation`, `observed_generation`,
+    /// or the persisted `fenced_generation` floor, or on database failure.
+    pub async fn verify_surface_write_authority_generation_floor(
+        &self,
+        surface: SurfaceTarget,
+        expected_generation: i64,
+    ) -> Result<()> {
+        let Some(authority) = self.surface_write_authority(surface).await? else {
+            return Ok(());
+        };
+        if authority.reconciliation_state != "ready"
+            || authority.observed_generation != Some(authority.desired_generation)
+            || authority.observed_placement_id != Some(authority.desired_placement_id)
+        {
+            return Err(SurfaceWriteAuthorityMutationFailure::new(
+                "write authority is reconciling and cannot accept storage writes",
+            )
+            .into());
+        }
+        if expected_generation < authority.desired_generation {
+            return Err(SurfaceWriteAuthorityMutationFailure::new(format!(
+                "superseded write generation {expected_generation} is below active authority generation {}",
+                authority.desired_generation
+            ))
+            .into());
+        }
+        if let Some(fenced_floor) = self
+            .surface_write_authority_fenced_generation(authority.id)
+            .await?
+            && expected_generation < fenced_floor
+        {
+            return Err(SurfaceWriteAuthorityMutationFailure::new(format!(
+                "superseded write generation {expected_generation} is below persisted fenced generation floor {fenced_floor}"
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
     /// Confirms the currently desired authority generation after reconciliation.
     ///
     /// # Errors
@@ -1491,6 +1663,7 @@ impl Database {
             authority_id,
             expected_version,
             desired_generation,
+            None,
             None,
             None,
         )
@@ -1514,6 +1687,7 @@ impl Database {
             authority_id,
             expected_version,
             desired_generation,
+            None,
             Some(fence),
             None,
         )
@@ -1539,6 +1713,7 @@ impl Database {
             authority_id,
             expected_version,
             desired_generation,
+            None,
             Some(fence),
             Some(audit),
         )
@@ -1550,11 +1725,14 @@ impl Database {
     ///
     /// Refuses confirmation unless `fenced_generation >= desired_generation`
     /// and every active-writer fence (`publish_leases`, `registry_publications`,
-    /// `cache_write_tickets`, `oci_publication_sessions`) is clear.
+    /// `cache_write_tickets`, `oci_publication_sessions`) is clear. Atomically
+    /// persists `fenced_generation` in `instance_config` as the monotonic
+    /// generation floor for `authority_id`.
     ///
     /// # Errors
     ///
-    /// Returns an error when `fenced_generation < desired_generation`, the
+    /// Returns an error when `fenced_generation < desired_generation`,
+    /// `fenced_generation` regresses below a previously persisted floor, the
     /// lease or authority CAS is stale, an active writer remains in flight, or
     /// the database operation fails.
     pub async fn confirm_surface_write_authority_after_fence(
@@ -1575,8 +1753,45 @@ impl Database {
             authority_id,
             expected_version,
             desired_generation,
+            Some(fenced_generation),
             fence,
             None,
+        )
+        .await
+    }
+
+    /// Confirms a pending surface write-authority promotion after fencing the
+    /// old writer and records the audit entry in the same checked batch
+    /// (`PUB-A1`, `CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `fenced_generation < desired_generation`,
+    /// `fenced_generation` regresses below a previously persisted floor, the
+    /// lease or authority CAS is stale, an active writer remains in flight, or
+    /// the database operation fails.
+    pub async fn confirm_surface_write_authority_after_fence_with_audit(
+        &self,
+        authority_id: i64,
+        expected_version: i64,
+        desired_generation: i64,
+        fenced_generation: i64,
+        fence: Option<&ControllerLeaseFence<'_>>,
+        audit: &NewAuditLogEntry<'_>,
+    ) -> Result<SurfaceWriteAuthorityRecord> {
+        if fenced_generation < desired_generation {
+            return Err(SurfaceWriteAuthorityMutationFailure::new(
+                "write authority confirmation requires fencing the old writer at the desired generation",
+            )
+            .into());
+        }
+        self.confirm_surface_write_authority_inner(
+            authority_id,
+            expected_version,
+            desired_generation,
+            Some(fenced_generation),
+            fence,
+            Some(audit),
         )
         .await
     }
@@ -1586,9 +1801,11 @@ impl Database {
         authority_id: i64,
         expected_version: i64,
         desired_generation: i64,
+        explicit_fenced_generation: Option<i64>,
         fence: Option<&ControllerLeaseFence<'_>>,
         audit: Option<&NewAuditLogEntry<'_>>,
     ) -> Result<SurfaceWriteAuthorityRecord> {
+        self.require_not_restore_quarantined().await?;
         let authority = self
             .surface_write_authority_by_id(authority_id)
             .await?
@@ -1597,13 +1814,37 @@ impl Database {
                     "write authority reconciliation CAS is stale or no longer eligible",
                 )
             })?;
+        let persisted_floor = self
+            .surface_write_authority_fenced_generation(authority_id)
+            .await?;
+        let effective_fenced_generation = explicit_fenced_generation.unwrap_or(desired_generation);
+        if effective_fenced_generation < desired_generation {
+            return Err(SurfaceWriteAuthorityMutationFailure::new(
+                "write authority confirmation requires fencing the old writer at the desired generation",
+            )
+            .into());
+        }
+        if let Some(floor) = persisted_floor
+            && effective_fenced_generation < floor
+        {
+            return Err(SurfaceWriteAuthorityMutationFailure::new(format!(
+                "write authority confirmation generation {effective_fenced_generation} is below persisted fenced generation floor {floor}"
+            ))
+            .into());
+        }
         let now = unix_now();
+        let floor_key = crate::db::write_authority_fenced_generation_config_key(authority_id);
         let lock_authority = Statement::new(
             "UPDATE surface_write_authorities
              SET updated_at = updated_at
              WHERE id = ?1 AND resource_version = ?2 AND desired_generation = ?3
                AND reconciliation_state = 'pending'
-               AND (observed_generation IS NULL OR desired_generation > observed_generation)",
+               AND (observed_generation IS NULL OR desired_generation > observed_generation)
+               AND NOT EXISTS (
+                 SELECT 1 FROM instance_config
+                  WHERE config_key = 'restore_reconciliation_pending'
+                    AND value IN ('1', 'true', 'on')
+               )",
             vals![authority_id, expected_version, desired_generation],
         )
         .expecting(1);
@@ -1712,6 +1953,18 @@ impl Database {
                 .expecting(1),
             );
         }
+        // PUB-A1: Persist the monotonic fenced generation floor atomically with
+        // confirmation so storage-write guards and subsequent promotions cannot
+        // admit or confirm a lower generation.
+        statements.push(
+            Statement::new(
+                "INSERT INTO instance_config (config_key, value)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+                vals![floor_key, effective_fenced_generation.to_string()],
+            )
+            .unchecked(),
+        );
         if let Some(entry) = audit {
             statements.push(Self::audit_log_statement(entry));
         }
@@ -2007,7 +2260,8 @@ impl Database {
             return Ok(false);
         };
         let now = unix_now();
-        let mut statements = Vec::with_capacity(5);
+        let floor_key = crate::db::write_authority_fenced_generation_config_key(authority_id);
+        let mut statements = Vec::with_capacity(6);
         if let Some(commit) = plan_commit {
             statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
         }
@@ -2043,6 +2297,13 @@ impl Database {
                 ],
             )
             .expecting(1),
+        );
+        statements.push(
+            Statement::new(
+                "DELETE FROM instance_config WHERE config_key = ?1",
+                vals![floor_key],
+            )
+            .unchecked(),
         );
         if let Some(entry) = audit {
             statements.push(Self::audit_log_statement(entry));
