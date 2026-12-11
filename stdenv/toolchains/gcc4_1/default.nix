@@ -58,9 +58,16 @@
     "patch"
   ];
 
+  # Phase 0: bzip2 built with prev tools (needed to unpack .tar.bz2 sources).
+  bzip2Phase0 = import ./bzip2.nix {
+    inherit prev buildPlatform hostPlatform;
+    inherit (prev) gcc binutils glibc;
+  };
+  prevWithBzip2 = prev // {bzip2 = bzip2Phase0;};
+
   baseScope = {
+    prev = prevWithBzip2;
     inherit
-      prev
       buildPlatform
       hostPlatform
       targetPlatform
@@ -85,7 +92,7 @@
         inherit (scope) gcc;
         inherit (prev) binutils glibc;
         inherit
-          (prev)
+          (prevWithBzip2)
           coreutils
           findutils
           gnumake
@@ -94,6 +101,7 @@
           sed
           tar
           gzip
+          bzip2
           diffutils
           patch
           bash

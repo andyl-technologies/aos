@@ -75,7 +75,7 @@ in {
     pname = "texinfo";
     version = "4.13";
     url = "https://mirrors.kernel.org/gnu/texinfo/texinfo-4.13a.tar.gz";
-    hash = "012rj0sa6f1jj8namymb68bznq420zfavixm6g9k36jbjb718v78";
+    hash = "sha256-EwPpGhx1K2mjJmakB+n73W6Tbe9LCbx94w9BYwFTDWg=";
     buildDeps = [perl];
     configureInSource = true;
     configureFlags = tripletBuildHostNoNls;
@@ -93,7 +93,6 @@ in {
     version = "1.36.4";
     url = "https://mirrors.kernel.org/gnu/help2man/help2man-1.36.4.tar.gz";
     hash = "sha256-pK2t92tJamvFB5VwIlPs/Lbw0Vm2gDjzGlNiAJNAvKI=";
-    fetchMode = "url";
     buildDeps = [perl];
     configureInSource = true;
     configureFlags = tripletBuildHostNoNls;
@@ -107,7 +106,7 @@ in {
     pname = "m4";
     version = "1.4.13";
     url = "https://mirrors.kernel.org/gnu/m4/m4-1.4.13.tar.bz2";
-    hash = "1nj3c6fjvl4z73ryags6811w8bj45ij6wfvw9zxccmnp44jl6clb";
+    hash = "sha256-/Mb+leMUdtrg/hepQWA8mHbP/QFyyJhXhziLmaXK7AY=";
     buildDeps = [
       texinfo
       help2man
@@ -137,7 +136,7 @@ in {
     pname = "flex";
     version = "2.5.35";
     url = "https://src.fedoraproject.org/lookaside/pkgs/flex/flex-2.5.35.tar.bz2/10714e50cea54dc7a227e3eddcd44d57/flex-2.5.35.tar.bz2";
-    hash = "0nkghq13zhxjcggfb9na8qa0fdv1fdhqwhv4lnskg34lfv8501s9";
+    hash = "sha256-C+y9Sys2uZxn+MIquY9/gMmGCuxw8DUKABjymohwTns=";
     buildDeps = [
       texinfo
       help2man
@@ -160,8 +159,8 @@ in {
   bison = thisStatic {
     pname = "bison";
     version = "3.0.4";
-    url = "https://mirrors.kernel.org/gnu/bison/bison-3.0.4.tar.xz";
-    hash = "1pxj97dfh3iabxcc4g60y739zkd788kf4cv64zb515676lckmj9y";
+    url = "https://mirrors.kernel.org/gnu/bison/bison-3.0.4.tar.gz";
+    hash = "sha256-tn/S2q56ZLW6hixmwHwa3bnmsbBcXyBJOSz9iiFylS4=";
     buildDeps = [
       texinfo
       help2man
@@ -200,7 +199,7 @@ in {
     pname = "autoconf";
     version = "2.63";
     url = "https://mirrors.kernel.org/gnu/autoconf/autoconf-2.63.tar.bz2";
-    hash = "0dr93pzan0q3fwwwsr81sj7mll9k92q0x4n8y0zr8cr2xj2l70p9";
+    hash = "sha256-Jk18HA4mi8d/vg8wjghVRVNe3+c/M+J8gCGcwMnHEkY=";
     buildDeps = [
       texinfo
       help2man
@@ -220,7 +219,7 @@ in {
     pname = "automake";
     version = "1.11.1";
     url = "https://mirrors.kernel.org/gnu/automake/automake-1.11.1.tar.bz2";
-    hash = "0c5z2j7fxchqclm97gmgayl1m6vr73cw2ij1rn95jggp6rb1wrmh";
+    hash = "sha256-WxWdPA4KH4fecbaLy58aHEnp5xdJybcj8X4uHgKVx64=";
     buildDeps = [
       texinfo
       help2man
@@ -259,7 +258,7 @@ in {
     pname = "gperf";
     version = "3.0.4";
     url = "https://mirrors.kernel.org/gnu/gperf/gperf-3.0.4.tar.gz";
-    hash = "12pqgvxmyckqv1b5qhi80qmwkvpvr604w7qckbn1dfkykl96rdgb";
+    hash = "sha256-dnESogRAfmLbwxBmR8+DntVE889dDwUjqqJQhiOq1j4=";
     configureFlags = tripletBuildHost;
     useCxx = true;
     cxxflags = "-O2 -isystem ${prev.glibc}/include";
@@ -271,7 +270,6 @@ in {
     version = "4.1";
     url = "https://mirrors.kernel.org/gnu/bash/bash-4.1.tar.gz";
     hash = "sha256-P2JxJKg8bTTbUDqSPiBxDTcFc6Kd1dEdbxFtGu574do=";
-    fetchMode = "url";
     buildDeps = autotoolsDeps;
     configureFlags =
       tripletNoNls
@@ -303,7 +301,6 @@ in {
     version = "8.4";
     url = "https://mirrors.kernel.org/gnu/coreutils/coreutils-8.4.tar.gz";
     hash = "sha256-i7CNP1hD8l0PMGhIzDUUiJIyJn5o2aZt0g4eNj0NAX8=";
-    fetchMode = "url";
     buildDeps = autotoolsDeps ++ [perl];
     configureFlags =
       tripletNoNls
@@ -322,7 +319,6 @@ in {
     version = "3.82";
     url = "https://mirrors.kernel.org/gnu/make/make-3.82.tar.bz2";
     hash = "sha256-4sGnPxecQMceL+ir+KigaIuEmVOFEphNpKdpWNBAKWY=";
-    fetchMode = "url";
     srcName = "make-3.82.tar.bz2";
     buildDeps = autotoolsDeps ++ [bzip2];
     configureFlags = tripletNoNls;
@@ -334,7 +330,6 @@ in {
     version = "4.2.1";
     url = "https://mirrors.kernel.org/gnu/sed/sed-4.2.1.tar.bz2";
     hash = "sha256-KsOzbKN7/rQ8TvQCV3jNZticd6u4Q9kFUqUVp8nSlI8=";
-    fetchMode = "url";
     buildDeps = autotoolsDeps ++ [bzip2];
     configureFlags = tripletNoNls;
     postUnpack = ''
@@ -349,7 +344,6 @@ in {
     version = "2.6.3";
     url = "https://mirrors.kernel.org/gnu/grep/grep-2.6.3.tar.gz";
     hash = "sha256-o0Dl0VRNmpZAchlr5ie60+Q0/3qH86V+oVqsy76k1mY=";
-    fetchMode = "url";
     buildDeps = autotoolsDeps;
     configureFlags =
       tripletNoNls
@@ -362,7 +356,6 @@ in {
     version = "3.1.7";
     url = "https://mirrors.kernel.org/gnu/gawk/gawk-3.1.7.tar.bz2";
     hash = "sha256-8St2uJY8WkOKVqcyI60prrkAx/AE3rYkL6szJBiO3nE=";
-    fetchMode = "url";
     buildDeps = autotoolsDeps ++ [bzip2];
     configureFlags = tripletNoNls;
     postFreeze = ''
@@ -379,7 +372,6 @@ in {
     version = "4.4.2";
     url = "https://mirrors.kernel.org/gnu/findutils/findutils-4.4.2.tar.gz";
     hash = "sha256-Q08y0XHLwKXnLPxTcsb8TLDmgfjc5Wag3ltvzNcCtio=";
-    fetchMode = "url";
     buildDeps = autotoolsDeps;
     configureFlags = tripletNoNls;
     meta = gnuMeta "GNU find, xargs, and locate utilities, version 4.4.2" "https://www.gnu.org/software/findutils/" "GPL-3.0-or-later";
@@ -390,7 +382,6 @@ in {
     version = "3.0";
     url = "https://mirrors.kernel.org/gnu/diffutils/diffutils-3.0.tar.gz";
     hash = "sha256-L7kfZbuuPGBDuFuiOWfycjWxKSjajkBtyRtIsKWJ6Ak=";
-    fetchMode = "url";
     buildDeps = autotoolsDeps;
     configureFlags = tripletNoNls;
     meta = gnuMeta "GNU file comparison utilities (diff, cmp, sdiff, diff3), version 3.0" "https://www.gnu.org/software/diffutils/" "GPL-3.0-or-later";
@@ -401,7 +392,6 @@ in {
     version = "1.23";
     url = "https://mirrors.kernel.org/gnu/tar/tar-1.23.tar.bz2";
     hash = "sha256-yTKDctti+7HZTJ5OPO/JYREa9G3kcIW2NTWcAKDuvjY=";
-    fetchMode = "url";
     buildDeps = autotoolsDeps ++ [bzip2];
     configureFlags = tripletNoNls;
     meta = gnuMeta "GNU tar archiving utility, version 1.23" "https://www.gnu.org/software/tar/" "GPL-3.0-or-later";
@@ -412,7 +402,6 @@ in {
     version = "1.3.12";
     url = "https://mirrors.kernel.org/gnu/gzip/gzip-1.3.12.tar.gz";
     hash = "sha256-P1Zb4F9/PRr/EXwDDrfHODAFELfQmM7ep5bKjkzVh68=";
-    fetchMode = "url";
     buildDeps = autotoolsDeps;
     postUnpack = ''
       # This gnulib helper predates POSIX futimens and takes a third argument.
@@ -429,7 +418,6 @@ in {
     version = "2.6.1";
     url = "https://mirrors.kernel.org/gnu/patch/patch-2.6.1.tar.bz2";
     hash = "sha256-HRRBOAyS7YVyBJQRQGlkoKmHrv0ii+OruGI+yh887Yo=";
-    fetchMode = "url";
     buildDeps = autotoolsDeps ++ [bzip2];
     configureFlags = [];
     postFreeze = ''

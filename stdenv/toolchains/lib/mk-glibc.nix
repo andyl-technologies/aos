@@ -23,8 +23,10 @@
   sourceDir = spec.sourceDir or "glibc-${version}";
   name = spec.name or "glibc-${version}";
 
-  src = builtins.fetchTarball {
-    inherit (spec) url sha256;
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  src = fetchSrc {
+    inherit (spec) url;
+    hash = spec.hash or spec.sha256;
   };
 
   sourceScriptFilter = spec.sourceScriptFilter or null;
@@ -42,21 +44,32 @@
     rm -rf "$source_runtime_inputs"
   '';
 
-  basePathDeps = [
-    prev.coreutils
-    gcc
-    binutils
-    prev.gnumake
-    prev.sed
-    prev.grep
-    prev.gawk
-    prev.findutils
-    prev.tar
-    prev.gzip
-    prev.diffutils
-    prev.bash
-    prev.patch
-  ];
+  basePathDeps =
+    [
+      prev.coreutils
+      gcc
+      binutils
+      prev.gnumake
+      prev.sed
+      prev.grep
+      prev.gawk
+      prev.findutils
+      prev.tar
+      prev.gzip
+      prev.diffutils
+      prev.bash
+      prev.patch
+    ]
+    ++ (
+      if prev ? bzip2
+      then [prev.bzip2]
+      else []
+    )
+    ++ (
+      if prev ? xz
+      then [prev.xz]
+      else []
+    );
   runtimePathDeps =
     if runtimePerl == null
     then []
@@ -140,7 +153,15 @@ in
         export SHELL="$CONFIG_SHELL"
 
         cd "$TMPDIR"
-        mkdir ${sourceDir} && (cd ${src} && ${prev.tar}/bin/tar cf - .) | (cd ${sourceDir} && ${prev.tar}/bin/tar xf -)
+        mkdir -p "$TMPDIR/.aos-unpack"
+        case "${src}" in
+          *.tar.gz|*.tgz)   gzip -dc "${src}" | (cd "$TMPDIR/.aos-unpack" && ${prev.tar}/bin/tar xf -) ;;
+          *.tar.bz2|*.tbz2) bzip2 -dc "${src}" | (cd "$TMPDIR/.aos-unpack" && ${prev.tar}/bin/tar xf -) ;;
+          *.tar.xz|*.txz)   xz -dc "${src}" | (cd "$TMPDIR/.aos-unpack" && ${prev.tar}/bin/tar xf -) ;;
+          *) echo "Unsupported glibc archive: ${src}" >&2; exit 1 ;;
+        esac
+        mv "$TMPDIR/.aos-unpack"/* ${sourceDir}
+        rmdir "$TMPDIR/.aos-unpack"
         cd ${sourceDir}
         chmod -R u+w .
 

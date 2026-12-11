@@ -14,6 +14,8 @@
   fixRiscvSyscallArguments ? false,
   ...
 }: let
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
   syscallArgumentFix =
     if fixRiscvSyscallArguments
     then ''
@@ -30,9 +32,9 @@
     then "true"
     else "${perl}/bin/perl";
 
-  src = builtins.fetchTarball {
+  src = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/glibc/glibc-2.28.tar.xz";
-    sha256 = "0lyg4znbrzixpbcwp4jkv7kv41dlk597xdizclgkc4fllz2gshzx";
+    hash = "sha256-sZAAUa+tdvek9z5xQT30gm3OCF743beFqUW2bX1RMII=";
   };
 
   elfClass =
@@ -65,10 +67,13 @@ in
       ''
         set -eu
         export AUTOCONF=true AUTOHEADER=true ACLOCAL=true AUTOMAKE=true MAKEINFO=true
-        export PATH="${prev.coreutils}/bin:${crossGccStage1}/bin:${crossBinutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin:${prev.m4}/bin:${prev.bison}/bin:${prev.flex}/bin"
+        export PATH="${prev.coreutils}/bin:${crossGccStage1}/bin:${crossBinutils}/bin:${prev.gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.xz}/bin:${prev.diffutils}/bin:${prev.patch}/bin:${prev.bash}/bin:${prev.m4}/bin:${prev.bison}/bin:${prev.flex}/bin"
         export CONFIG_SHELL="${prev.bash}/bin/bash"
 
-        cp -r --preserve=timestamps ${src} "$TMPDIR/glibc-2.28"
+        ${unpack {
+          src = src;
+          dest = "$TMPDIR/glibc-2.28";
+        }}
         chmod -R u+w "$TMPDIR/glibc-2.28"
 
         # Pin source helpers that configure or make can execute directly.

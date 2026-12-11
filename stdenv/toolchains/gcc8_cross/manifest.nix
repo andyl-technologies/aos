@@ -97,7 +97,7 @@ in {
     pname = "bash";
     version = "4.4";
     url = "https://mirrors.kernel.org/gnu/bash/bash-4.4.tar.gz";
-    hash = "11pcg69yhvfqj51iqm9kxmsinjkdlfz51cjp9mvg727fk60224vw";
+    hash = "sha256-2GszksEgLo/1pCOzAuYoTbf49DXqnzm1sbIP06w238s=";
     buildDeps = [
       prev.gcc
       prev.glibc
@@ -156,7 +156,7 @@ in {
     pname = "coreutils";
     version = "8.30";
     url = "https://mirrors.kernel.org/gnu/coreutils/coreutils-8.30.tar.xz";
-    hash = "0pp6vvpzw0v6s45yq58cszrh514a5v8jq32321apszw7rbffkslb";
+    hash = "sha256-6DGzqGCRSWzbpyBBH5dI3oFQd5j2Ewrervhy0gbhsFc=";
     # The filesystem table generator runs on the build host.
     buildDeps = [prev.perl];
     makeInfo = "true";
@@ -190,7 +190,7 @@ in {
     pname = "gnumake";
     version = "4.3";
     url = "https://mirrors.kernel.org/gnu/make/make-4.3.tar.gz";
-    hash = "17z72ib90c3218ic02maxdxy40d3sdxhzbnmxs9myiy25ysxb434";
+    hash = "sha256-4F/d5HxffKRctpfpc4lP9PXXnhO3UO1X17Ztje/Hjhk=";
     makeInfo = "true";
     configureFlags = tripletNoNls;
     postInstall = ''
@@ -203,7 +203,7 @@ in {
     pname = "sed";
     version = "4.5";
     url = "https://mirrors.kernel.org/gnu/sed/sed-4.5.tar.xz";
-    hash = "1hds0a4k5z2llh9qdkxmmvppc2c8xa3j0jx9ljjy231kwz38l6n9";
+    hash = "sha256-eq1zyIOcK9rcqUdviE0pU82s6VZ+zQ2Q+ZWfIp0Ua0A=";
     makeInfo = "true";
     configureFlags = tripletNoNls;
     postInstall = ''
@@ -216,7 +216,7 @@ in {
     pname = "grep";
     version = "3.1";
     url = "https://mirrors.kernel.org/gnu/grep/grep-3.1.tar.xz";
-    hash = "0msnadmbcq7a7pk23zyllhmmaa7p7my6kqjgzwqmfrwd3qp68w75";
+    hash = "sha256-22JcerO7PudXs5JqXPqNnhw5ka0kcHqD3eil7yv3oH4=";
     makeInfo = "true";
     configureFlags =
       tripletNoNls
@@ -236,7 +236,7 @@ in {
     pname = "gawk";
     version = "4.2.1";
     url = "https://mirrors.kernel.org/gnu/gawk/gawk-4.2.1.tar.xz";
-    hash = "01giqrnwhndrja2jqw54w92bq8qwclypj75x0758j1axc6brzc2b";
+    hash = "sha256-0RGXhedG1GqCCdKLLeQEpX+YOqSGcPTiJVMdO9wXVVE=";
     makeInfo = "true";
     configureFlags = tripletNoNls;
     postInstall = ''
@@ -253,7 +253,7 @@ in {
     pname = "findutils";
     version = "4.6.0";
     url = "https://mirrors.kernel.org/gnu/findutils/findutils-4.6.0.tar.gz";
-    hash = "0aq6sck5sqpbzia1322fk3zyirkwbn909r7mlb6c2yz49m1fcw9d";
+    hash = "sha256-3tTJ9zcxzUj+w7a9rMzolkc7bY4zfpYS4WzxQxuxFp0=";
     makeInfo = "true";
     configureFlags = tripletNoNls;
     cppflags = "-isystem ${crossGlibc}/include -D_IO_ftrylockfile -D_IO_IN_BACKUP=0x100 -include sys/sysmacros.h";
@@ -268,7 +268,7 @@ in {
     pname = "diffutils";
     version = "3.6";
     url = "https://mirrors.kernel.org/gnu/diffutils/diffutils-3.6.tar.xz";
-    hash = "09n0jhyb372c5203g18flpik9mfl0qk9i33lch1r8y114rlvw2r1";
+    hash = "sha256-1iHovdS1c5GMgUX3rmGBfRvp3rTI0jKKZc6o4R14O9Y=";
     makeInfo = "true";
     configureFlags = tripletNoNls;
     installScript = ''
@@ -302,7 +302,7 @@ in {
     pname = "tar";
     version = "1.30";
     url = "https://mirrors.kernel.org/gnu/tar/tar-1.30.tar.xz";
-    hash = "0i9yss8az1nkiw5da1i0ykblbrhns2kax0m3f4nyj1lq0v73fi1j";
+    hash = "sha256-8b+S27HhqyeRGoYeqN3oII7ndIZsRsC7bq1B9NH00tM=";
     makeInfo = "true";
     configureFlags = tripletNoNls;
     postFreeze = ''
@@ -318,7 +318,7 @@ in {
     pname = "gzip";
     version = "1.9";
     url = "https://mirrors.kernel.org/gnu/gzip/gzip-1.9.tar.xz";
-    hash = "0hjbnzqyhbnphcz5z5dwkbkcynjcn32mwqyj5p6ispn0jga31i2n";
+    hash = "sha256-rlBhRPwZi9j4Hx9K0ZzmPVotZeQjMyVZd88dzxR5CJo=";
     makeInfo = "true";
     configureFlags = tripletBuildHost;
     cppflags = "-isystem ${crossGlibc}/include -D_IO_ftrylockfile -D_IO_IN_BACKUP=0x100";
@@ -334,7 +334,7 @@ in {
     pname = "patch";
     version = "2.7.6";
     url = "https://mirrors.kernel.org/gnu/patch/patch-2.7.6.tar.xz";
-    hash = "1yiy0xq1ha193yga0canc9ijw4hbd92c93l7ksqlhmzsn2yph39n";
+    hash = "sha256-rGEL2per4Nn2t8ljJVoR3LGWwl4zfGH5Tkd41jLx2P0=";
     makeInfo = "true";
     configureFlags = tripletBuildHost;
     postInstall = ''

@@ -25,7 +25,7 @@ import ../lib/mk-glibc.nix {
   inherit sourceScriptFilter;
   version = "2.28";
   url = "https://mirrors.kernel.org/gnu/glibc/glibc-2.28.tar.xz";
-  sha256 = "0lyg4znbrzixpbcwp4jkv7kv41dlk597xdizclgkc4fllz2gshzx";
+  hash = "sha256-sZAAUa+tdvek9z5xQT30gm3OCF743beFqUW2bX1RMII=";
   configureBuild = hostPlatform.config;
   cflags = "-O2 -Wno-error=maybe-uninitialized";
   extraPathDeps = [

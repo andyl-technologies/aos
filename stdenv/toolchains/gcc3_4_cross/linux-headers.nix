@@ -8,9 +8,10 @@
   hostPlatform,
   ...
 }: let
-  src = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  src = fetchSrc {
     url = "https://cdn.kernel.org/pub/linux/kernel/v2.6/linux-2.6.9.tar.bz2";
-    sha256 = "1hrnvjlgr4alcs1xcvc98c4vx3bmnc42idp3bav8jnvd0n4kwmq2";
+    hash = "sha256-9dumNm6H6RI00bAGnP6mVbCkyzfql/iZIm8WmY5qufE=";
   };
 
   # Linux 2.6.9 uses include/asm-<arch> directory names
@@ -31,12 +32,13 @@ in
       "-c"
       ''
         set -eu
-        export PATH="${prev.coreutils}/bin:${prev.bash}/bin"
+        export PATH="${prev.coreutils}/bin:${prev.tar}/bin:${prev.bzip2}/bin:${prev.bash}/bin"
 
         mkdir -p "$out/include"
-        cp -r ${src}/include/linux "$out/include/"
-        cp -r ${src}/include/${asmDir} "$out/include/asm"
-        cp -r ${src}/include/asm-generic "$out/include/"
+        bzip2 -dc ${src} | (cd "$TMPDIR" && tar xf -)
+        cp -r "$TMPDIR/linux-2.6.9/include/linux" "$out/include/"
+        cp -r "$TMPDIR/linux-2.6.9/include/${asmDir}" "$out/include/asm"
+        cp -r "$TMPDIR/linux-2.6.9/include/asm-generic" "$out/include/"
         chmod -R u+w "$out/include"
 
         # Architecture-independent version header

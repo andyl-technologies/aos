@@ -133,7 +133,7 @@ in {
     pname = "texinfo";
     version = "4.13";
     url = "https://mirrors.kernel.org/gnu/texinfo/texinfo-4.13a.tar.gz";
-    hash = "012rj0sa6f1jj8namymb68bznq420zfavixm6g9k36jbjb718v78";
+    hash = "sha256-EwPpGhx1K2mjJmakB+n73W6Tbe9LCbx94w9BYwFTDWg=";
     buildDeps = [
       perl
       help2man
@@ -164,7 +164,7 @@ in {
     pname = "help2man";
     version = "1.36.4";
     url = "https://mirrors.kernel.org/gnu/help2man/help2man-1.36.4.tar.gz";
-    hash = "124i3pfk6j1ggpkixsbyxsm374k0yz3n8rdphgkkzzx8cy4ai779";
+    hash = "sha256-pK2t92tJamvFB5VwIlPs/Lbw0Vm2gDjzGlNiAJNAvKI=";
     buildDeps = [perl];
     configureInSource = true;
     configureFlags = tripletBuildHostNoNls;
@@ -178,7 +178,7 @@ in {
     pname = "m4";
     version = "1.4.9";
     url = "https://mirrors.kernel.org/gnu/m4/m4-1.4.9.tar.bz2";
-    hash = "1vxf44182dn77mvx90w3ycyhxzra3msw607ifd8rq46ym9zsiia3";
+    hash = "sha256-qOKThjdLoOrL17M5uX8WlgPWOnNr2H7uhe0nce18PSk=";
     buildDeps = [
       texinfo
       help2man
@@ -195,7 +195,7 @@ in {
     pname = "flex";
     version = "2.5.35";
     url = "https://src.fedoraproject.org/lookaside/pkgs/flex/flex-2.5.35.tar.bz2/10714e50cea54dc7a227e3eddcd44d57/flex-2.5.35.tar.bz2";
-    hash = "0nkghq13zhxjcggfb9na8qa0fdv1fdhqwhv4lnskg34lfv8501s9";
+    hash = "sha256-C+y9Sys2uZxn+MIquY9/gMmGCuxw8DUKABjymohwTns=";
     buildDeps = [
       texinfo
       help2man
@@ -220,7 +220,7 @@ in {
     pname = "bison";
     version = "2.4.3";
     url = "https://mirrors.kernel.org/gnu/bison/bison-2.4.3.tar.gz";
-    hash = "0754bvjsakji89lpvc4yhilgfpqdldz2gbcazqqhmr1ygvgz3m1m";
+    hash = "sha256-axe+XmP/ZmfIP27wQjvv4Loj1LxVTEwzsCzlu2UXmxY=";
     buildDeps = [
       texinfo
       help2man
@@ -266,7 +266,7 @@ in {
     pname = "autoconf";
     version = "2.63";
     url = "https://mirrors.kernel.org/gnu/autoconf/autoconf-2.63.tar.bz2";
-    hash = "0dr93pzan0q3fwwwsr81sj7mll9k92q0x4n8y0zr8cr2xj2l70p9";
+    hash = "sha256-Jk18HA4mi8d/vg8wjghVRVNe3+c/M+J8gCGcwMnHEkY=";
     buildDeps = [
       texinfo
       help2man
@@ -295,7 +295,7 @@ in {
     pname = "automake";
     version = "1.11.1";
     url = "https://mirrors.kernel.org/gnu/automake/automake-1.11.1.tar.bz2";
-    hash = "0c5z2j7fxchqclm97gmgayl1m6vr73cw2ij1rn95jggp6rb1wrmh";
+    hash = "sha256-WxWdPA4KH4fecbaLy58aHEnp5xdJybcj8X4uHgKVx64=";
     buildDeps = [
       texinfo
       help2man
@@ -327,7 +327,7 @@ in {
     pname = "bash";
     version = "3.2";
     url = "https://mirrors.kernel.org/gnu/bash/bash-3.2.tar.gz";
-    hash = "1n8ggjpfbzlfcz891bfms4a5kylz8244m05qx0yw6g5q95b2viwr";
+    hash = "sha256-JsmQJbWeMHeTALaK23ZPgkl00mek18wbNH0Uojk/n7Q=";
     buildDeps = [
       m4
       flex
@@ -362,7 +362,7 @@ in {
     pname = "coreutils";
     version = "5.97";
     url = "https://mirrors.kernel.org/gnu/coreutils/coreutils-5.97.tar.bz2";
-    hash = "0xq92cfg0dgd2d4bj1fc8p6ymapbfaavwcl1vhl6nvrqbxfmbkp5";
+    hash = "sha256-1SZtZCHYiQLBxEJbYTBSzphqv0vdc2FvNXkiY7/ZFRk=";
     buildDeps = [
       texinfo
       help2man
@@ -463,7 +463,7 @@ in {
     pname = "gnumake";
     version = "3.81";
     url = "https://mirrors.kernel.org/gnu/make/make-3.81.tar.bz2";
-    hash = "1lvil72fkzv18p3nlgxpibp2s6058a6080fvg56124c75982bywk";
+    hash = "sha256-8+aQI3ceI5CPXVWSlU2CcdPWrwlpPOz9Kc7m/ehVDcg=";
     srcName = "make-3.81.tar.bz2";
     buildDeps = [
       texinfo
@@ -477,7 +477,7 @@ in {
     pname = "sed";
     version = "4.1.5";
     url = "https://mirrors.kernel.org/gnu/sed/sed-4.1.5.tar.gz";
-    hash = "166i1j1lhnf9kg85qbf27gqfb89ym5c949a2y7pvf20rh3rlfls3";
+    hash = "sha256-vpVb73qB1pIi6Slong3g7PZME9xbFbLuVpbV72b97sA=";
     buildDeps = [
       texinfo
       help2man
@@ -494,7 +494,7 @@ in {
     pname = "grep";
     version = "2.5.1";
     url = "https://mirrors.kernel.org/gnu/grep/grep-2.5.1.tar.bz2";
-    hash = "0in49mhmxsl52jyzp0qwz31xz8yvyfxsjxx17x1az01d5kvkk11l";
+    hash = "sha256-/KBTKktYAhhjtmc9xlsnXz40yv07Mn3PR9omWvNZd4o=";
     buildDeps = [
       texinfo
       help2man
@@ -509,7 +509,7 @@ in {
     pname = "gawk";
     version = "3.1.5";
     url = "https://mirrors.kernel.org/gnu/gawk/gawk-3.1.5.tar.bz2";
-    hash = "1lppns8zam90fngnm54kmzvdxyi11rvzaq2y153a8jkvymdk7ykv";
+    hash = "sha256-NcoGcgOW4l4vT9Dr8GPF7VXUwKkwlpYDFvn2LnKh9A0=";
     buildDeps = [
       texinfo
       help2man
@@ -532,7 +532,7 @@ in {
     pname = "findutils";
     version = "4.2.27";
     url = "https://mirrors.kernel.org/gnu/findutils/findutils-4.2.27.tar.gz";
-    hash = "008jzg0bapzqz4vnyx00dvl73j3z289p5m3j26km99l2x9xamm92";
+    hash = "sha256-VGvHky5xa+qpYBFnZupNiQ8pLG+94iHsEM3Y7DcyllQ=";
     buildDeps = [
       texinfo
       help2man
@@ -546,7 +546,7 @@ in {
     pname = "diffutils";
     version = "2.8.1";
     url = "https://mirrors.kernel.org/gnu/diffutils/diffutils-2.8.1.tar.gz";
-    hash = "198ja157yardrjq27pr5whbv73mn6hld0s9dfv1lkwdisd7y0k37";
+    hash = "sha256-xQAXSLBpIk3Zi/G7nuh3Mhx96LMyyKrVrz4qc3LSP1o=";
     buildDeps = [
       texinfo
       help2man
@@ -559,7 +559,7 @@ in {
     pname = "tar";
     version = "1.15.1";
     url = "https://mirrors.kernel.org/gnu/tar/tar-1.15.1.tar.bz2";
-    hash = "1fdpksngnia6812pcrxhwrmqkr1w9rrdfy1askbbzvyas4p2slm9";
+    hash = "sha256-zJpn0Lzdb9n0VIk1N3mfmKT9luSeaT5bdbBgS549Imc=";
     buildDeps = [
       bison
       texinfo
@@ -573,7 +573,7 @@ in {
     pname = "gzip";
     version = "1.3.5";
     url = "https://alpha.gnu.org/gnu/gzip/gzip-1.3.5.tar.gz";
-    hash = "1pkqayhb6rs3aj858wxyga4q3nha8x9y7bn5lbqad4985y5a0hm7";
+    hash = "sha256-Yxgg5WY1Pq/EvcDZ2CIcJsfva10QolR4Pb6bysiMqgc=";
     buildDeps = [
       texinfo
       help2man
@@ -586,7 +586,7 @@ in {
     pname = "patch";
     version = "2.5.4";
     url = "https://mirrors.kernel.org/gnu/patch/patch-2.5.4.tar.gz";
-    hash = "0wrlwv5qz02ln3m90yxmwrnv7mgdp2yidarrih1ah9ig5lcdjhmg";
+    hash = "sha256-3S/Fp0W/ylRQ0T1wMv3EerECUUquPvs/4zSm7/h995k=";
     buildDeps = [
       texinfo
       help2man

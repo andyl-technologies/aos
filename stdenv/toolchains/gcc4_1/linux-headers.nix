@@ -9,9 +9,11 @@
   buildPlatform,
   hostPlatform,
 }: let
-  src = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  src = fetchSrc {
     url = "https://cdn.kernel.org/pub/linux/kernel/v2.6/linux-2.6.18.tar.bz2";
-    sha256 = "0ad6d97c1z5z79gafbxsd9d9wq4f21hmvp52s91dysqk24fkbdbx";
+    hash = "sha256-yVKA/2xdKhd4j3zFgtI66Kmnuj8gLsbkI46q3858Fj0=";
   };
 
   # Linux 2.6.18 uses asm-<arch> directory names (pre-2.6.24 unification)
@@ -40,10 +42,13 @@ in
       "-c"
       ''
         set -eu
-        export PATH="${prev.coreutils}/bin:${gcc}/bin:${binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.bash}/bin:${prev.patch}/bin"
+        export PATH="${prev.coreutils}/bin:${gcc}/bin:${binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.bzip2}/bin:${prev.diffutils}/bin:${prev.bash}/bin:${prev.patch}/bin"
 
         cd "$TMPDIR"
-        cp -r ${src} linux-2.6.18
+        ${unpack {
+          src = src;
+          dest = "linux-2.6.18";
+        }}
         cd linux-2.6.18
         chmod -R u+w .
 

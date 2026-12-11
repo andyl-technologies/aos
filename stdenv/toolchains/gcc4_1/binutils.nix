@@ -12,9 +12,11 @@
   buildPlatform,
   hostPlatform,
 }: let
-  src = builtins.fetchTarball {
+  fetchSrc = import ../../fetch-src.nix {system = buildPlatform.system;};
+  unpack = import ../lib/unpack.nix;
+  src = fetchSrc {
     url = "https://mirrors.kernel.org/gnu/binutils/binutils-2.17.tar.bz2";
-    sha256 = "054ilydpm1i4clgm2f2ffddwl0047n0cnibyqm60rwa1vizgxw2i";
+    hash = "sha256-uLY2MSGpmq8DCdCm9joYwgPduzT1NoPJpW1Wi+K2pUk=";
   };
 in
   builtins.derivation {
@@ -25,7 +27,7 @@ in
       "-c"
       ''
         set -eu
-        export PATH="${prev.coreutils}/bin:${gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.diffutils}/bin:${prev.bash}/bin:${prev.patch}/bin:${m4}/bin:${flex}/bin:${bison}/bin:${texinfo}/bin"
+        export PATH="${prev.coreutils}/bin:${gcc}/bin:${prev.binutils}/bin:${prev.gnumake}/bin:${prev.sed}/bin:${prev.grep}/bin:${prev.gawk}/bin:${prev.findutils}/bin:${prev.tar}/bin:${prev.gzip}/bin:${prev.bzip2}/bin:${prev.diffutils}/bin:${prev.bash}/bin:${prev.patch}/bin:${m4}/bin:${flex}/bin:${bison}/bin:${texinfo}/bin"
         export CONFIG_SHELL="${prev.bash}/bin/bash"
 
         # Create helper directories up front
@@ -49,7 +51,10 @@ in
         export LDFLAGS="-L$TMPDIR/static-lib -static"
 
         cd "$TMPDIR"
-        cp -r ${src} binutils-2.17
+        ${unpack {
+          src = src;
+          dest = "binutils-2.17";
+        }}
         cd binutils-2.17
         chmod -R u+w .
 
