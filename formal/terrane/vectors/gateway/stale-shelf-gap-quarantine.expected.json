@@ -1,0 +1,15 @@
+{"status": 200,
+ "remembered": [{"timestamp": 1000, "nonce": "gap-rt-1"}],
+ "outcome": "ok",
+ "effects": [],
+ "detail": null,
+ "bytes":
+ "8445706b672d61582011111111111111111111111111111111111111111111111111111111111111115820a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1456e61722d61",
+ "body":
+ {"row":
+  {"variantId":
+   "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+   "metadata": "nar-a",
+   "key": "pkg-a",
+   "contentId":
+   "blake3:1111111111111111111111111111111111111111111111111111111111111111"}}}

@@ -697,11 +697,12 @@ def selectCompleteFromTiers (requiredLocal : List ScopedLabel) (recalls : Recall
 
 /-- Selects an `ActionResult` for `action` given BOTH the unfiltered overlaid
 variants (`allVariants`, used to enforce recall barriers even over scrubbed or
-unparseable records) and the decoded candidate `bindings`. -/
+unparseable records) and the decoded candidate `bindings`, honoring immediate
+uncompacted `extraRecalls` alongside compacted `snap.recalls`. -/
 def selectActionResultWithVariants (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
     (allVariants : List Variant) (bindings : List ActionBinding) (sel : Selector)
     (outputs : Bytes → Option (List BlobDigest)) (cas : Store)
-    (action : BlobDigest) : Option Bytes :=
+    (action : BlobDigest) (extraRecalls : RecallSet := ⟨[]⟩) : Option Bytes :=
   if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     none
   else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
@@ -710,8 +711,8 @@ def selectActionResultWithVariants (env : RouterEnv) (snap : Snapshot) (ts : Opt
   else
     let keyVariants := allVariants.filter fun v => v.ns == reapiAcNamespace && v.key == actionKey action
     let valid := bindings.filter (ActionBindingValid action)
-    (selectCompleteFromTiers sel.requiredLocal snap.recalls outputs cas keyVariants valid
-      (sortTiersDesc sel.tiers)).map ActionBinding.resultBytes
+    (selectCompleteFromTiers sel.requiredLocal (effectiveRecalls snap extraRecalls) outputs cas
+      keyVariants valid (sortTiersDesc sel.tiers)).map ActionBinding.resultBytes
 
 /-- Selects an `ActionResult` for `action` by:
 1. Enforcing `freshnessPolicyAllowed` and store-bound `checkFreshness`,
@@ -722,19 +723,20 @@ def selectActionResultWithVariants (env : RouterEnv) (snap : Snapshot) (ts : Opt
 def selectActionResult (env : RouterEnv) (snap : Snapshot) (ts : Option Timestamp)
     (bindings : List ActionBinding) (sel : Selector)
     (outputs : Bytes → Option (List BlobDigest)) (cas : Store)
-    (action : BlobDigest) : Option Bytes :=
+    (action : BlobDigest) (extraRecalls : RecallSet := ⟨[]⟩) : Option Bytes :=
   selectActionResultWithVariants env snap ts (bindings.map ActionBinding.variant) bindings
-    sel outputs cas action
+    sel outputs cas action extraRecalls
 
 /-- Provenance-routed `GetActionResult` with unfiltered recall-barrier variants,
-fallible `direct`, and fail-closed transitive output-tree CAS checking. -/
+fallible `direct`, fail-closed transitive output-tree CAS checking, and
+immediate uncompacted `extraRecalls`. -/
 def selectActionResultTransitiveWithVariants (env : RouterEnv) (snap : Snapshot)
     (ts : Option Timestamp) (allVariants : List Variant) (bindings : List ActionBinding)
     (sel : Selector) (direct : Bytes → Option ActionOutputs)
     (parseDir : Bytes → Option (List BlobDigest × List BlobDigest)) (depth : Nat)
-    (cas : Store) (action : BlobDigest) : Option Bytes :=
+    (cas : Store) (action : BlobDigest) (extraRecalls : RecallSet := ⟨[]⟩) : Option Bytes :=
   selectActionResultWithVariants env snap ts allVariants bindings sel
-    (transitiveOutputsChecked cas direct parseDir depth) cas action
+    (transitiveOutputsChecked cas direct parseDir depth) cas action extraRecalls
 
 /-- Provenance-routed `GetActionResult` with fallible `direct` and fail-closed
 transitive output-tree CAS checking (`transitiveOutputsChecked`). -/
@@ -742,9 +744,9 @@ def selectActionResultTransitive (env : RouterEnv) (snap : Snapshot) (ts : Optio
     (bindings : List ActionBinding) (sel : Selector)
     (direct : Bytes → Option ActionOutputs)
     (parseDir : Bytes → Option (List BlobDigest × List BlobDigest)) (depth : Nat)
-    (cas : Store) (action : BlobDigest) : Option Bytes :=
+    (cas : Store) (action : BlobDigest) (extraRecalls : RecallSet := ⟨[]⟩) : Option Bytes :=
   selectActionResult env snap ts bindings sel
-    (transitiveOutputsChecked cas direct parseDir depth) cas action
+    (transitiveOutputsChecked cas direct parseDir depth) cas action extraRecalls
 
 private def decodeActionRecord (env : RouterEnv) (policies : List QuorumPolicy)
     (localLabels : Multimap.Record → List (Bytes × Bytes)) (endorsements : List Endorsement)
@@ -779,7 +781,8 @@ def authorizedSelectActionResultTransitive (hash : Hash) (env : RouterEnv)
     (sel : Selector) (direct : Bytes → Option ActionOutputs)
     (parseDir : Bytes → Option (List BlobDigest × List BlobDigest)) (depth : Nat)
     (cas : Store) (action : BlobDigest)
-    (reloadedAfterGap : Bool := false) : Option Bytes :=
+    (reloadedAfterGap : Bool := false)
+    (extraRecalls : RecallSet := ⟨[]⟩) : Option Bytes :=
   if !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
     none
@@ -813,7 +816,7 @@ def authorizedSelectActionResultTransitive (hash : Hash) (env : RouterEnv)
       let bindings := overlaid.filterMap
         (decodeActionRecord env policies localLabels endorsements closureOf decodeAction)
       selectActionResultTransitiveWithVariants env snap ts allVariants bindings sel
-        direct parseDir depth cas action
+        direct parseDir depth cas action extraRecalls
 
 private theorem foldl_pickBinding_mem (init : ActionBinding) (bs : List ActionBinding) :
     bs.foldl (fun best cand =>
@@ -917,17 +920,22 @@ theorem reapi_tombstone_suppresses_live_and_blocks_fallback
     simp only [hNonEmp, ↓reduceIte]
 
 /-- **CAS Completeness + Provenance Admission (`getActionResultWithVariants_complete`):** -/
+private theorem effectiveRecalls_empty (snap : Snapshot) :
+    effectiveRecalls snap ⟨[]⟩ = snap.recalls := by
+  cases h : snap.recalls
+  simp [effectiveRecalls, h]
+
 theorem getActionResultWithVariants_complete {env : RouterEnv} {snap : Snapshot}
     {ts : Option Timestamp} {allVariants : List Variant} {bindings : List ActionBinding}
     {sel : Selector} {outputs : Bytes → Option (List BlobDigest)} {cas : Store}
-    (sound : Sound cas) {action : BlobDigest} {resultBytes : Bytes}
-    (found : selectActionResultWithVariants env snap ts allVariants bindings sel outputs cas action =
-      some resultBytes) :
+    (sound : Sound cas) {action : BlobDigest} {extraRecalls : RecallSet} {resultBytes : Bytes}
+    (found : selectActionResultWithVariants env snap ts allVariants bindings sel outputs cas
+      action extraRecalls = some resultBytes) :
     checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts = true ∧
       (∃ b ∈ bindings, b.resultBytes = resultBytes ∧
         ActionBindingValid action b = true ∧
-        isRecalled snap.recalls b.variant = false ∧
+        isRecalled (effectiveRecalls snap extraRecalls) b.variant = false ∧
         ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true) ∧
       (∃ reqs, outputs resultBytes = some reqs ∧
         ∀ d ∈ reqs, ∃ bytes, readBlob cas d = some bytes ∧
@@ -938,7 +946,8 @@ theorem getActionResultWithVariants_complete {env : RouterEnv} {snap : Snapshot}
   rename_i hFresh
   simp only [Bool.not_eq_true', Bool.not_eq_false] at hFresh
   dsimp only at found
-  cases hPick : selectCompleteFromTiers sel.requiredLocal snap.recalls outputs cas
+  cases hPick : selectCompleteFromTiers sel.requiredLocal (effectiveRecalls snap extraRecalls)
+      outputs cas
       (allVariants.filter fun v => v.ns == reapiAcNamespace && v.key == actionKey action)
       (bindings.filter (ActionBindingValid action)) (sortTiersDesc sel.tiers) with
   | none => simp [hPick] at found
@@ -986,24 +995,26 @@ theorem getActionResult_complete {env : RouterEnv} {snap : Snapshot} {ts : Optio
         ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true) ∧
       (∃ reqs, outputs resultBytes = some reqs ∧
         ∀ d ∈ reqs, ∃ bytes, readBlob cas d = some bytes ∧
-          d.hash = hashHex d.alg bytes ∧ bytes.length = d.size) :=
-  getActionResultWithVariants_complete sound found
+          d.hash = hashHex d.alg bytes ∧ bytes.length = d.size) := by
+  have h := getActionResultWithVariants_complete (extraRecalls := ⟨[]⟩) sound found
+  rw [effectiveRecalls_empty] at h
+  exact h
 
 /-- **Full Arbitrary-Depth Transitive Output-Tree CAS Completeness + Admission
-(with unfiltered recall-barrier variants):** -/
+(with unfiltered recall-barrier variants and immediate `extraRecalls`):** -/
 theorem getActionResultTransitiveWithVariants_complete {env : RouterEnv} {snap : Snapshot}
     {ts : Option Timestamp} {allVariants : List Variant} {bindings : List ActionBinding}
     {sel : Selector} {cas : Store} (sound : Sound cas)
     (direct : Bytes → Option ActionOutputs)
     (parseDir : Bytes → Option (List BlobDigest × List BlobDigest)) (depth : Nat)
-    {action : BlobDigest} {resultBytes : Bytes}
+    {action : BlobDigest} {extraRecalls : RecallSet} {resultBytes : Bytes}
     (found : selectActionResultTransitiveWithVariants env snap ts allVariants bindings sel
-      direct parseDir depth cas action = some resultBytes) :
+      direct parseDir depth cas action extraRecalls = some resultBytes) :
     checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts = true ∧
       (∃ b ∈ bindings, b.resultBytes = resultBytes ∧
         ActionBindingValid action b = true ∧
-        isRecalled snap.recalls b.variant = false ∧
+        isRecalled (effectiveRecalls snap extraRecalls) b.variant = false ∧
         ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true) ∧
       (∃ out, direct resultBytes = some out ∧
         (∀ d ∈ out.directBlobs,
@@ -1067,8 +1078,10 @@ theorem getActionResult_transitive_complete {env : RouterEnv} {snap : Snapshot}
             d.hash = hashHex d.alg bytes ∧ bytes.length = d.size) ∧
         (∀ k f, FileReachable cas parseDir k out.outputTrees f →
           ∃ bytes, readBlob cas f = some bytes ∧
-            f.hash = hashHex f.alg bytes ∧ bytes.length = f.size)) :=
-  getActionResultTransitiveWithVariants_complete sound direct parseDir depth found
+            f.hash = hashHex f.alg bytes ∧ bytes.length = f.size)) := by
+  have h := getActionResultTransitiveWithVariants_complete (extraRecalls := ⟨[]⟩) sound direct parseDir depth found
+  rw [effectiveRecalls_empty] at h
+  exact h
 
 /-- **End-to-End Authorized Transitive REAPI Soundness Theorem:**
 Any `resultBytes` returned by `authorizedSelectActionResultTransitive` satisfies
@@ -1092,10 +1105,10 @@ theorem authorizedSelectActionResultTransitive_sound {hash : Hash} {env : Router
     {sel : Selector} {direct : Bytes → Option ActionOutputs}
     {parseDir : Bytes → Option (List BlobDigest × List BlobDigest)} {depth : Nat}
     {cas : Store} (sound : Sound cas) {action : BlobDigest}
-    {reloadedAfterGap : Bool} {resultBytes : Bytes}
+    {reloadedAfterGap : Bool} {extraRecalls : RecallSet} {resultBytes : Bytes}
     (found : authorizedSelectActionResultTransitive hash env token possession manifest l1
       budget pulledByWriter snap ts policies localLabels endorsements closureOf decodeAction
-      sel direct parseDir depth cas action reloadedAfterGap = some resultBytes) :
+      sel direct parseDir depth cas action reloadedAfterGap extraRecalls = some resultBytes) :
     Format.Token.wellFormed token = true ∧
       Format.Token.withinLimits token (Format.Token.encode token).length = true ∧
       Authz.authorize env.authScheme env.issuers env.now token
@@ -1113,7 +1126,7 @@ theorem authorizedSelectActionResultTransitive_sound {hash : Hash} {env : Router
       Multimap.isValid l1 = true ∧
       (∃ b : ActionBinding, b.resultBytes = resultBytes ∧
         ActionBindingValid action b = true ∧
-        isRecalled snap.recalls b.variant = false ∧
+        isRecalled (effectiveRecalls snap extraRecalls) b.variant = false ∧
         ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true) ∧
       (∃ out, direct resultBytes = some out ∧
         (∀ d ∈ out.directBlobs,
@@ -1151,6 +1164,41 @@ theorem authorizedSelectActionResultTransitive_sound {hash : Hash} {env : Router
       hBind.1.1.1.1.1.1.1.1.2, hBind.1.1.1.2, hBind.1.1.2,
       hBind.1.2, hBind.2, ⟨b, hResEq, hVal, hNotRec, hTier⟩, hTrans⟩
 
+/-- **Immediate Uncompacted Recall Enforcement (REAPI ActionCache):**
+When every candidate binding for `action` is recalled in `extraRecalls`,
+`selectActionResultWithVariants` returns `none` — even before compaction folds
+`extraRecalls` into `snap.recalls`. -/
+theorem selectActionResultWithVariants_hides_extraRecalls {env : RouterEnv} {snap : Snapshot}
+    {ts : Option Timestamp} {allVariants : List Variant} {bindings : List ActionBinding}
+    {sel : Selector} {outputs : Bytes → Option (List BlobDigest)} {cas : Store}
+    {action : BlobDigest} {extraRecalls : RecallSet}
+    (allRecalled : ∀ b ∈ bindings, b.action = action → isRecalled extraRecalls b.variant = true) :
+    selectActionResultWithVariants env snap ts allVariants bindings sel outputs cas
+      action extraRecalls = none := by
+  cases hRes : selectActionResultWithVariants env snap ts allVariants bindings sel outputs cas
+      action extraRecalls with
+  | none => rfl
+  | some res =>
+    exfalso
+    unfold selectActionResultWithVariants at hRes
+    split at hRes; · cases hRes
+    split at hRes; · cases hRes
+    dsimp only at hRes
+    cases hPick : selectCompleteFromTiers sel.requiredLocal (effectiveRecalls snap extraRecalls)
+        outputs cas
+        (allVariants.filter fun v => v.ns == reapiAcNamespace && v.key == actionKey action)
+        (bindings.filter (ActionBindingValid action)) (sortTiersDesc sel.tiers) with
+    | none => simp [hPick] at hRes
+    | some b =>
+      obtain ⟨hInValid, hNotRec, _, _⟩ := selectCompleteFromTiers_spec hPick
+      obtain ⟨hMem, hVal⟩ := List.mem_filter.mp hInValid
+      unfold ActionBindingValid at hVal
+      simp only [Bool.and_eq_true, beq_iff_eq] at hVal
+      have hRec := allRecalled b hMem hVal.1.1.1.1.2
+      have hFalse := (isRecalled_effectiveRecalls_false hNotRec).2
+      rw [hRec] at hFalse
+      cases hFalse
+
 /-- **Recall Exclusion on REAPI ActionCache:** No recalled `ActionResult`
 variant is ever returned by `selectActionResult`, even when all of its CAS
 blobs are present. -/
@@ -1167,6 +1215,7 @@ theorem getActionResult_recalled_excluded {env : RouterEnv} {snap : Snapshot}
     split at hRes; · cases hRes
     split at hRes; · cases hRes
     dsimp only at hRes
+    rw [effectiveRecalls_empty] at hRes
     cases hPick : selectCompleteFromTiers sel.requiredLocal snap.recalls outputs cas
         ((bindings.map ActionBinding.variant).filter fun v => v.ns == reapiAcNamespace && v.key == actionKey action)
         (bindings.filter (ActionBindingValid action)) (sortTiersDesc sel.tiers) with
@@ -1198,6 +1247,7 @@ theorem getActionResult_incomplete_none {env : RouterEnv} {snap : Snapshot}
     split at hRes; · cases hRes
     split at hRes; · cases hRes
     dsimp only at hRes
+    rw [effectiveRecalls_empty] at hRes
     cases hPick : selectCompleteFromTiers sel.requiredLocal snap.recalls outputs cas
         ((bindings.map ActionBinding.variant).filter fun v => v.ns == reapiAcNamespace && v.key == actionKey action)
         (bindings.filter (ActionBindingValid action)) (sortTiersDesc sel.tiers) with
@@ -1293,7 +1343,7 @@ theorem incomplete_variant_does_not_dos_complete_sibling {env : RouterEnv} {snap
   have hPickNe := hNotNone (sortTiersDesc sel.tiers) (fun t ht => mem_sortTiersDesc.mp ht)
     (mem_sortTiersDesc.mpr hTier)
   unfold selectActionResult selectActionResultWithVariants
-  simp only [hPol, hFresh, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+  simp only [hPol, hFresh, Bool.not_true, Bool.false_eq_true, ↓reduceIte, effectiveRecalls_empty]
   cases hPick : selectCompleteFromTiers sel.requiredLocal snap.recalls outputs cas keyVariants valid
       (sortTiersDesc sel.tiers) with
   | none => exact absurd hPick hPickNe
@@ -1640,7 +1690,8 @@ def hotcacheAuthorizedSelectActionResultTransitive (hash : Hash) (env : RouterEn
     (sel : Selector) (direct : Bytes → Option ActionOutputs)
     (parseDir : Bytes → Option (List BlobDigest × List BlobDigest)) (depth : Nat)
     (cas : Store) (action : BlobDigest)
-    (reloadedAfterGap : Bool := false) : Option Bytes :=
+    (reloadedAfterGap : Bool := false)
+    (extraRecalls : RecallSet := ⟨[]⟩) : Option Bytes :=
   if !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
     none
@@ -1676,7 +1727,7 @@ def hotcacheAuthorizedSelectActionResultTransitive (hash : Hash) (env : RouterEn
       let keyBindings := keyRecs.filterMap
         (decodeActionRecord env policies localLabels endorsements closureOf decodeAction)
       selectActionResultTransitiveWithVariants env snap ts keyVariants keyBindings sel
-        direct parseDir depth cas action
+        direct parseDir depth cas action extraRecalls
     | _, _ => none
 
 /-- **Forged Hotcache Fail-Closed (REAPI ActionCache):** If `hotcacheDigest hc ≠
@@ -1860,6 +1911,7 @@ theorem hotcacheAuthorizedSelectActionResultTransitive_equiv
                         simp only [variantOfRecord] at hNs hKey
                         exact ⟨hNs, hKey⟩
                       · cases hDec
+                  rw [effectiveRecalls_empty]
                   change Option.map ActionBinding.resultBytes
                       (selectCompleteFromTiers sel.requiredLocal snap.recalls _ cas
                         (((Multimap.lookup (Multimap.overlayAttributed hash env.authScheme l1 l0Entries)

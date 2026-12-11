@@ -301,14 +301,24 @@ structure CatalogEntry where
   /-- Writer token identity (`Authz.Token.id`) that produced this binding
   (matched against `.tokenId` recall entries in `isEntryRecalled`). -/
   writerTokenId : Digest := Wal.genesisHash
-  /-- Co-signer token identities appended via `commitAddSignatures` (also
-  checked against `.tokenId` recall entries in `isEntryRecalled` so post-hoc
-  revocation of any co-signer hides the co-signed narinfo). -/
+  /-- Co-signer token identities appended via `commitAddSignatures` or merged into
+  a staged narinfo via `stageInfo` (also checked against `.tokenId` recall
+  entries in `isEntryRecalled` so post-hoc revocation of any co-signer hides the
+  co-signed narinfo). -/
   cosignerTokenIds : List Digest := []
   /-- Whether this binding has been superseded by an HTTP `DELETE` tombstone
   `WalEntry` (may be superseded again by a later `PUT`). -/
   deleted : Bool := false
+  /-- `attestedAt` timestamp of the most recent HTTP `DELETE` tombstone for this
+  store path (`none` while never deleted or after a subsequent live `PUT`), so
+  a same-second re-PUT emits `attestedAt := max state.now (tDel + 1)` and
+  deterministically beats the tombstone under `Provenance.variantBetter`. -/
+  deletedAt : Option Nat := none
   deriving DecidableEq, Repr
+
+/-- One gateway-local staged narinfo:
+`(narinfoText, stagedAt, writerTokenId, cosignerTokenIds)`. -/
+abbrev StagedInfo := Bytes × Nat × Digest × List Digest
 
 /-- Gateway state for serving a Nix binary cache over the unified WAL/L1 path. -/
 structure State where
@@ -322,8 +332,9 @@ structure State where
   recalls : List Provenance.RecallEntry
   /-- Bounded gateway-local staged archives `(narHash, nar, stagedAt, writerTokenId)`, newest first. -/
   nars : List (Bytes × Bytes × Nat × Digest)
-  /-- Bounded gateway-local staged narinfos `(text, stagedAt, writerTokenId)`, oldest first. -/
-  infos : List (Bytes × Nat × Digest)
+  /-- Bounded gateway-local staged narinfos `(text, stagedAt, writerTokenId, cosignerTokenIds)`,
+  oldest first. -/
+  infos : List StagedInfo
   /-- Gateway clock in seconds as of the last `tick`. -/
   now : Nat
   /-- Disclosure domain of this Nix exposure (bound into `Wal.computeUnsignedPayloadHash`). -/
@@ -454,14 +465,25 @@ def mkNixWalMeta (storePath : StorePath) (narinfo : Bytes)
   let metaDigest := nixBindingMetadataDigest storePath narinfo refs
   nixBindingWalMetaLayout.encode ⟨payloadRef, narRef, metaDigest⟩
 
+/-- Effective `attestedAt` for a Nix `commitPut` on `hash`: strictly greater than
+any prior `commitDelete` tombstone timestamp (`max state.now (tDel + 1)`) so a
+same-second re-PUT after `DELETE` deterministically beats the tombstone under
+`Provenance.variantBetter`. -/
+def effectivePutAt (state : State) (hash : Bytes) : Nat :=
+  match (state.entries.find? fun e => e.storePath.hash == hash && e.deleted).bind (·.deletedAt) with
+  | some tDel => max state.now (tDel + 1)
+  | none => state.now
+
 /-- Commits one validated `(narinfo, nar)` binding into the unified WAL/L1
 state: checks permanent `state.recalls` upfront (failing closed with `.recalled`
 rather than returning `200 OK` and leaking staged NARs), emits a canonical
-`ns = "nix"` `WalEntry` carrying `mkNixWalMeta` into `state.batch`, upserts the
-live `CatalogEntry` (cleanly superseding any earlier HTTP `DELETE` tombstone),
-and stores `(cid, nar)` in `narsByContent`. -/
+`ns = "nix"` `WalEntry` carrying `mkNixWalMeta` (with `attestedAt := effectivePutAt`
+strictly after any prior tombstone on `hash`) into `state.batch`, upserts the
+live `CatalogEntry` (preserving both `writerTokenId` and any staged
+`cosignerTokenIds`), and stores `(cid, nar)` in `narsByContent`. -/
 def commitPut (cfg : Config) (text nar : Bytes) (state : State)
-    (writerTokenId : Digest := Wal.genesisHash) : Except Error State :=
+    (writerTokenId : Digest := Wal.genesisHash)
+    (cosignerTokenIds : List Digest := []) : Except Error State :=
   match admit cfg text nar with
   | .error refusal => .error refusal
   | .ok (_, facts, _) =>
@@ -479,7 +501,7 @@ def commitPut (cfg : Config) (text nar : Bytes) (state : State)
           key := facts.path.hash
           contentId := cid
           metadata := meta_
-          attestedAt := state.now
+          attestedAt := effectivePutAt state facts.path.hash
         }
         let ph := bindingPayloadDigest state.domain walEntry
         let catEntry : CatalogEntry := {
@@ -492,7 +514,9 @@ def commitPut (cfg : Config) (text nar : Bytes) (state : State)
           refs := refs
           payloadHashes := [ph]
           writerTokenId := writerTokenId
+          cosignerTokenIds := cosignerTokenIds
           deleted := false
+          deletedAt := none
         }
         if isEntryRecalled state.recalls catEntry then .error .recalled
         else
@@ -512,10 +536,10 @@ def referencedLive (cfg : Config) (state : State) (hash : Bytes) : Bool :=
 /-- Executes HTTP `DELETE /<hash>.narinfo` by emitting a first-class
 `EntryKind.tombstone` `WalEntry` (`ns = "nix"`, `key = hash`,
 `contentId = Wal.genesisHash`, `metadata = []`, `kind = .tombstone`) into
-`state.batch` and marking the entry `deleted := true`. Permanent cryptographic
-quarantine remains separate in `state.recalls`, so re-uploading the same
-`(nar, narinfo)` later cleanly supersedes the tombstone and `Nix.Catalog`
-honors the deletion automatically via `Provenance.select`. -/
+`state.batch` and marking the entry `deleted := true, deletedAt := some state.now`.
+Permanent cryptographic quarantine remains separate in `state.recalls`, so
+re-uploading the same `(nar, narinfo)` later emits `attestedAt > state.now` and
+cleanly supersedes the tombstone under `Provenance.variantBetter`. -/
 def commitDelete (cfg : Config) (hash : Bytes) (state : State) : Except Error State :=
   match findLive state hash with
   | none => .error .absent
@@ -531,7 +555,7 @@ def commitDelete (cfg : Config) (hash : Bytes) (state : State) : Except Error St
         kind := .tombstone
       }
       .ok { state with
-        entries := upsertEntry { held with deleted := true } state.entries
+        entries := upsertEntry { held with deleted := true, deletedAt := some state.now } state.entries
         batch := state.batch.stageEntry tombEntry [] }
 
 /-- Computes new `Sig:` lines from `uploaded` that `held` lacks when both share
@@ -627,7 +651,7 @@ def infoBaseKey (cfg : Config) (text : Bytes) : Option (Bytes × Bytes) :=
   | .error _ => none
 
 /-- Number of staged narinfos queued for `(pathHash, narHash)`. -/
-def stagedCountFor (cfg : Config) (infos : List (Bytes × Nat × Digest))
+def stagedCountFor (cfg : Config) (infos : List StagedInfo)
     (pathHash narHash : Bytes) : Nat :=
   (infos.filter fun item => infoBaseKey cfg item.1 == some (pathHash, narHash)).length
 
@@ -638,7 +662,7 @@ def infoKey (cfg : Config) (text : Bytes) : Option (Bytes × Bytes × Option Byt
   | .error _ => none
 
 /-- Whether staging `text` respects `cfg.maxStagedPerKey` and `cfg.maxStagedInfos`. -/
-def canStageInfo (cfg : Config) (infos : List (Bytes × Nat × Digest)) (text : Bytes) : Bool :=
+def canStageInfo (cfg : Config) (infos : List StagedInfo) (text : Bytes) : Bool :=
   match infoKey cfg text with
   | some k =>
     if infos.any fun item => infoKey cfg item.1 == some k then true
@@ -669,39 +693,49 @@ def mergeStagedInfo (cfg : Config) (existing incoming : Bytes) : Bytes :=
   | _, _ => incoming
 
 /-- Replaces the first staged narinfo matching `pred` in-place and drops later duplicates. -/
-def replaceFirstInfo (pred : Bytes × Nat × Digest → Bool)
-    (update : Bytes × Nat × Digest → Bytes × Nat × Digest) :
-    List (Bytes × Nat × Digest) → List (Bytes × Nat × Digest)
+def replaceFirstInfo (pred : StagedInfo → Bool)
+    (update : StagedInfo → StagedInfo) :
+    List StagedInfo → List StagedInfo
   | [] => []
   | item :: rest =>
     if pred item then update item :: rest.filter (!pred ·)
     else item :: replaceFirstInfo pred update rest
 
-/-- Stages a waiting narinfo deduplicated by `(storePathHash, narHash, signedFingerprint)`. -/
-def stageInfo (cfg : Config) (infos : List (Bytes × Nat × Digest)) (text : Bytes) (now : Nat)
+/-- Stages a waiting narinfo deduplicated by `(storePathHash, narHash, signedFingerprint)`,
+recording every distinct uploader `writerTokenId` whose `Sig:` lines are merged
+into the staged narinfo so revoking any staged co-signer recalls the entry upon
+and after commit. -/
+def stageInfo (cfg : Config) (infos : List StagedInfo) (text : Bytes) (now : Nat)
     (writerTokenId : Digest := Wal.genesisHash) :
-    List (Bytes × Nat × Digest) :=
+    List StagedInfo :=
   match infoKey cfg text with
   | some k =>
-    let pred : Bytes × Nat × Digest → Bool := fun item => infoKey cfg item.1 == some k
+    let pred : StagedInfo → Bool := fun item => infoKey cfg item.1 == some k
     if infos.any pred then
       replaceFirstInfo pred
-        (fun (prev, prevTs, prevTok) => (mergeStagedInfo cfg prev text, prevTs, prevTok)) infos
-    else infos ++ [(text, now, writerTokenId)]
+        (fun (prev, prevTs, prevTok, prevCos) =>
+          let merged := mergeStagedInfo cfg prev text
+          let nextCos :=
+            if merged != prev && writerTokenId != prevTok && !prevCos.contains writerTokenId then
+              prevCos ++ [writerTokenId]
+            else prevCos
+          (merged, prevTs, prevTok, nextCos)) infos
+    else infos ++ [(text, now, writerTokenId, [])]
   | none =>
-    let pred : Bytes × Nat × Digest → Bool := fun item => item.1 == text
+    let pred : StagedInfo → Bool := fun item => item.1 == text
     if infos.any pred then
-      replaceFirstInfo pred (fun (_, prevTs, prevTok) => (text, prevTs, prevTok)) infos
-    else infos ++ [(text, now, writerTokenId)]
+      replaceFirstInfo pred (fun (_, prevTs, prevTok, prevCos) => (text, prevTs, prevTok, prevCos)) infos
+    else infos ++ [(text, now, writerTokenId, [])]
 
 /-- One settlement pass over waiting narinfos for a single arriving `nar`,
-preserving each staged narinfo's original uploader `writerTokenId`. -/
+preserving each staged narinfo's original uploader `writerTokenId` and all
+merged `cosignerTokenIds`. -/
 def settleWaitingPass (cfg : Config) (nar : Bytes)
-    (waiting : List (Bytes × Nat × Digest)) (state : State) :
-    State × List (Bytes × Nat × Digest) × Bool :=
+    (waiting : List StagedInfo) (state : State) :
+    State × List StagedInfo × Bool :=
   waiting.foldl
     (fun (accState, kept, progressed) item =>
-      match commitPut cfg item.1 nar accState item.2.2 with
+      match commitPut cfg item.1 nar accState item.2.2.1 item.2.2.2 with
       | .ok nextState => (nextState, kept, true)
       | .error (.missingReference _) => (accState, kept ++ [item], progressed)
       | .error _ => (accState, kept, progressed))
@@ -709,7 +743,7 @@ def settleWaitingPass (cfg : Config) (nar : Bytes)
 
 /-- Iterates `settleWaitingPass` to a fixed point. -/
 def settleWaitingLoop (cfg : Config) (nar : Bytes) :
-    Nat → List (Bytes × Nat × Digest) → State → State × List (Bytes × Nat × Digest)
+    Nat → List StagedInfo → State → State × List StagedInfo
   | 0, waiting, state => (state, waiting)
   | fuel + 1, waiting, state =>
     let (state', kept, progressed) := settleWaitingPass cfg nar waiting state
@@ -718,16 +752,16 @@ def settleWaitingLoop (cfg : Config) (nar : Bytes) :
 
 /-- Settles waiting staged narinfos for `nar` to a fixed point. -/
 def settleWaiting (cfg : Config) (nar : Bytes)
-    (waiting : List (Bytes × Nat × Digest)) (state : State) :
-    State × List (Bytes × Nat × Digest) :=
+    (waiting : List StagedInfo) (state : State) :
+    State × List StagedInfo :=
   settleWaitingLoop cfg nar (waiting.length + 1) waiting state
 
 /-- One settlement pass over all waiting `infos`, looking up each narinfo's
 archive from staged `nars` or live `serveNar` and preserving each staged
-narinfo's uploader `writerTokenId`. -/
+narinfo's uploader `writerTokenId` and merged `cosignerTokenIds`. -/
 def settleStagedPass (cfg : Config) (nars : List (Bytes × Bytes × Nat × Digest))
-    (infos : List (Bytes × Nat × Digest)) (state : State) :
-    State × List (Bytes × Nat × Digest) × Bool :=
+    (infos : List StagedInfo) (state : State) :
+    State × List StagedInfo × Bool :=
   infos.foldl
     (fun (accState, kept, progressed) item =>
       match Narinfo.read cfg.storeDir item.1 with
@@ -736,7 +770,7 @@ def settleStagedPass (cfg : Config) (nars : List (Bytes × Bytes × Nat × Diges
         match ((nars.lookup facts.narHash).map (·.1)).or (serveNar accState facts.narHash) with
         | none => (accState, kept ++ [item], progressed)
         | some body =>
-          match commitPut cfg item.1 body accState item.2.2 with
+          match commitPut cfg item.1 body accState item.2.2.1 item.2.2.2 with
           | .ok nextState => (nextState, kept, true)
           | .error (.missingReference _) => (accState, kept ++ [item], progressed)
           | .error _ => (accState, kept, progressed))
@@ -744,7 +778,7 @@ def settleStagedPass (cfg : Config) (nars : List (Bytes × Bytes × Nat × Diges
 
 /-- Iterates `settleStagedPass` to a fixed point. -/
 def settleStagedLoop (cfg : Config) (nars : List (Bytes × Bytes × Nat × Digest)) :
-    Nat → List (Bytes × Nat × Digest) → State → State × List (Bytes × Nat × Digest)
+    Nat → List StagedInfo → State → State × List StagedInfo
   | 0, infos, state => (state, infos)
   | fuel + 1, infos, state =>
     let (state', kept, progressed) := settleStagedPass cfg nars infos state
@@ -753,8 +787,8 @@ def settleStagedLoop (cfg : Config) (nars : List (Bytes × Bytes × Nat × Diges
 
 /-- Re-settles all waiting staged narinfos after a commit to a fixed point. -/
 def settleStaged (cfg : Config) (nars : List (Bytes × Bytes × Nat × Digest))
-    (infos : List (Bytes × Nat × Digest)) (state : State) :
-    State × List (Bytes × Nat × Digest) :=
+    (infos : List StagedInfo) (state : State) :
+    State × List StagedInfo :=
   settleStagedLoop cfg nars (infos.length + 1) infos state
 
 /-- Answers a routed HTTP request against the unified WAL/L1 Nix catalog state. -/
@@ -991,15 +1025,16 @@ theorem delete_emits_tombstone (cfg : Config) {hash : Bytes} {state next : State
     next.recalls = state.recalls ∧
       (∃ e, next.batch.entries = state.batch.entries ++ [e] ∧
         e.ns = nixNamespace ∧ e.key = hash ∧
-        e.contentId = Wal.genesisHash ∧ e.kind = .tombstone) ∧
-      { held with deleted := true } ∈ next.entries := by
+        e.contentId = Wal.genesisHash ∧ e.kind = .tombstone ∧
+        e.attestedAt = state.now) ∧
+      { held with deleted := true, deletedAt := some state.now } ∈ next.entries := by
   unfold commitDelete at hOk
   rw [hFind] at hOk
   dsimp only at hOk
   split at hOk
   · cases hOk
   · cases hOk
-    refine ⟨rfl, ⟨_, rfl, rfl, rfl, rfl, rfl⟩, ?_⟩
+    refine ⟨rfl, ⟨_, rfl, rfl, rfl, rfl, rfl, rfl⟩, ?_⟩
     clear hFind
     induction state.entries with
     | nil => simp [upsertEntry]
@@ -1010,6 +1045,45 @@ theorem delete_emits_tombstone (cfg : Config) {hash : Bytes} {state next : State
       · split
         · simp
         · exact List.mem_cons_of_mem _ ih
+
+private theorem bindingPayloadDigest_attestedAt_indep (domain : Domains.Domain)
+    (e : Wal.WalEntry) (t : Nat) :
+    bindingPayloadDigest domain { e with attestedAt := t } = bindingPayloadDigest domain e :=
+  rfl
+
+/-- **Same-Second Re-PUT Deterministically Beats Prior `DELETE` Tombstone
+(`commitPut_after_delete_beats_tombstone`):**
+If `commitDelete` emitted a tombstone on `facts.path.hash` at `tDel` (recording
+`deleted := true, deletedAt := some tDel` as the matching entry in `state.entries`),
+then any subsequent `commitPut` (even at the exact same wall-clock second
+`state.now = tDel`!) emits a live `WalEntry` whose `attestedAt` satisfies
+`tDel < liveEntry.attestedAt`, so `Provenance.variantBetter` deterministically
+prefers the re-PUT live realization over the tombstone! -/
+theorem commitPut_after_delete_beats_tombstone (cfg : Config) {text nar : Bytes}
+    {info : Narinfo} {facts : Narinfo.Facts} {lit : Nar.Lit}
+    {state next : State} {held : CatalogEntry} {tDel : Nat}
+    {writerTokenId : Digest} {cosignerTokenIds : List Digest}
+    (hAdmit : admit cfg text nar = .ok (info, facts, lit))
+    (hFresh : holdsLive state facts.path.hash = false)
+    (hMiss : missing cfg (holdsLive state) facts = none)
+    (hDelEntry : state.entries.find? (fun e => e.storePath.hash == facts.path.hash && e.deleted) =
+      some held)
+    (hDelAt : held.deletedAt = some tDel)
+    (hPut : commitPut cfg text nar state writerTokenId cosignerTokenIds = .ok next) :
+    ∃ liveEntry, next.batch.entries = state.batch.entries ++ [liveEntry] ∧
+      liveEntry.ns = nixNamespace ∧ liveEntry.key = facts.path.hash ∧
+      liveEntry.kind = .live ∧ tDel < liveEntry.attestedAt := by
+  unfold commitPut at hPut
+  rw [hAdmit] at hPut
+  dsimp only at hPut
+  rw [hFresh, hMiss] at hPut
+  simp only [Bool.false_eq_true, ↓reduceIte] at hPut
+  split at hPut
+  · cases hPut
+  · cases hPut
+    refine ⟨_, rfl, rfl, rfl, rfl, ?_⟩
+    simp only [effectivePutAt, hDelEntry, Option.bind_some, hDelAt]
+    omega
 
 /-- Permanent recall entries in `state.recalls` fail closed on `commitPut` with
 `.error .recalled` (never silently returning `200 OK` and leaking staged NARs). -/
@@ -1038,6 +1112,20 @@ theorem commitPut_rejects_recalled (cfg : Config) {text nar : Bytes}
   dsimp only
   rw [hFresh, hMiss]
   simp only [Bool.false_eq_true, ↓reduceIte]
+  have hPh :
+      bindingPayloadDigest state.domain {
+        ns := nixNamespace, key := facts.path.hash, contentId := narContentId nar,
+        metadata := mkNixWalMeta facts.path text
+          (resolvePinnedRefs state facts (narContentId nar)) (Format.Manifest.store nar).1,
+        attestedAt := effectivePutAt state facts.path.hash
+      } =
+      bindingPayloadDigest state.domain {
+        ns := nixNamespace, key := facts.path.hash, contentId := narContentId nar,
+        metadata := mkNixWalMeta facts.path text
+          (resolvePinnedRefs state facts (narContentId nar)) (Format.Manifest.store nar).1,
+        attestedAt := state.now
+      } := rfl
+  rw [hPh]
   simp [hRec]
 
 /-- **Token Recall Enforcement (`nix_serve_honors_token_recall`):**
@@ -1085,10 +1173,12 @@ theorem nix_serve_honors_token_recall (state : State) {r : Provenance.RecallEntr
         metadata := mkNixWalMeta facts.path text
           (resolvePinnedRefs state facts (narContentId nar))
           (Format.Manifest.store nar).1,
-        attestedAt := state.now
+        attestedAt := effectivePutAt state facts.path.hash
       }]
       writerTokenId := tokId
+      cosignerTokenIds := []
       deleted := false
+      deletedAt := none
     } = true := hRecOf _ rfl
     simp [hRec]
 
@@ -1154,6 +1244,62 @@ private theorem mem_upsertEntry (e : CatalogEntry) :
       · simp
       · exact List.mem_cons_of_mem _ (mem_upsertEntry e tl)
 
+/-- **Staged Co-Signer Revocation Recalls Committed Entry
+(`staged_cosigner_revocation_recalls_committed_entry`):**
+When uploader 1 stages `text₁` with `tok₁` and uploader 2 (`tok₂ ≠ tok₁`) merges
+additional `Sig:` lines via `stageInfo` (`mergeStagedInfo cfg text₁ text₂ ≠ text₁`):
+1. `stageInfo` records `tok₂` in the staged entry's `cosignerTokenIds`.
+2. When that staged entry commits via `commitPut`, the resulting `CatalogEntry`
+   retains `tok₂ ∈ e.cosignerTokenIds`, so revoking `tok₂` in `recalls` both
+   blocks commit (`.error .recalled`) and hides any already-committed entry
+   from `liveEntries`! -/
+theorem staged_cosigner_revocation_recalls_committed_entry (cfg : Config)
+    {text₁ text₂ nar : Bytes} {k : Bytes × Bytes × Option Bytes}
+    {ts₁ ts₂ : Nat} {tok₁ tok₂ : Digest}
+    (hK1 : infoKey cfg text₁ = some k) (hK2 : infoKey cfg text₂ = some k)
+    (hMerged : mergeStagedInfo cfg text₁ text₂ ≠ text₁)
+    (hDiffTok : tok₂ ≠ tok₁) :
+    let staged1 := stageInfo cfg [] text₁ ts₁ tok₁
+    let staged2 := stageInfo cfg staged1 text₂ ts₂ tok₂
+    staged2 = [(mergeStagedInfo cfg text₁ text₂, ts₁, tok₁, [tok₂])] ∧
+    (∀ (state next : State) {info : Narinfo} {facts : Narinfo.Facts} {lit : Nar.Lit},
+      admit cfg (mergeStagedInfo cfg text₁ text₂) nar = .ok (info, facts, lit) →
+      holdsLive state facts.path.hash = false →
+      missing cfg (holdsLive state) facts = none →
+      commitPut cfg (mergeStagedInfo cfg text₁ text₂) nar state tok₁ [tok₂] = .ok next →
+      ∃ e ∈ next.entries, tok₂ ∈ e.cosignerTokenIds ∧
+        ∀ (r : Provenance.RecallEntry) (exp : Nat), r.target = .tokenId tok₂ exp →
+          isEntryRecalled (r :: next.recalls) e = true ∧
+          e ∉ liveEntries { next with recalls := r :: next.recalls }) := by
+  refine ⟨?_, ?_⟩
+  · simp [stageInfo, hK1, hK2, replaceFirstInfo, hMerged, hDiffTok]
+  · intro state next info facts lit hAdmit hFresh hMiss hPut
+    unfold commitPut at hPut
+    rw [hAdmit] at hPut
+    dsimp only at hPut
+    rw [hFresh, hMiss] at hPut
+    simp only [Bool.false_eq_true, ↓reduceIte] at hPut
+    split at hPut
+    · cases hPut
+    · cases hPut
+      let ce : CatalogEntry := {
+        storePath := facts.path, narinfo := mergeStagedInfo cfg text₁ text₂,
+        contentId := narContentId nar, narContentRef := (Format.Manifest.store nar).1,
+        narHash := facts.narHash, narSize := facts.narSize,
+        refs := resolvePinnedRefs state facts (narContentId nar),
+        payloadHashes := [bindingPayloadDigest state.domain {
+          ns := nixNamespace, key := facts.path.hash, contentId := narContentId nar,
+          metadata := mkNixWalMeta facts.path (mergeStagedInfo cfg text₁ text₂)
+            (resolvePinnedRefs state facts (narContentId nar)) (Format.Manifest.store nar).1,
+          attestedAt := effectivePutAt state facts.path.hash
+        }],
+        writerTokenId := tok₁, cosignerTokenIds := [tok₂], deleted := false, deletedAt := none
+      }
+      refine ⟨ce, mem_upsertEntry ce state.entries, List.mem_cons_self, fun r exp hTgt => ?_⟩
+      have hRec : isEntryRecalled (r :: state.recalls) ce = true := by
+        simp [isEntryRecalled, ce, hTgt]
+      exact ⟨hRec, by simp [liveEntries, hRec]⟩
+
 private theorem serveNar_after_commitPut {cfg : Config} {text nar : Bytes}
     {info : Narinfo} {facts : Narinfo.Facts} {lit : Nar.Lit} {state next : State}
     {writerTokenId : Digest}
@@ -1178,7 +1324,8 @@ private theorem serveNar_after_commitPut {cfg : Config} {text nar : Bytes}
     let refs := resolvePinnedRefs state facts cid
     let walEntry : Wal.WalEntry := {
       ns := nixNamespace, key := facts.path.hash, contentId := cid,
-      metadata := mkNixWalMeta facts.path text refs narRef, attestedAt := state.now
+      metadata := mkNixWalMeta facts.path text refs narRef,
+      attestedAt := effectivePutAt state facts.path.hash
     }
     let catEntry : CatalogEntry := {
       storePath := facts.path
@@ -1247,14 +1394,15 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
   let refs := resolvePinnedRefs state facts cid
   let walEntry : Wal.WalEntry := {
     ns := nixNamespace, key := facts.path.hash, contentId := cid,
-    metadata := mkNixWalMeta facts.path text refs narRef, attestedAt := state.now
+    metadata := mkNixWalMeta facts.path text refs narRef,
+    attestedAt := effectivePutAt state facts.path.hash
   }
   let catEntry : CatalogEntry := {
     storePath := facts.path, narinfo := text, contentId := cid,
     narContentRef := narRef,
     narHash := facts.narHash, narSize := facts.narSize, refs := refs,
     payloadHashes := [bindingPayloadDigest state.domain walEntry],
-    writerTokenId := tokInfo, deleted := false
+    writerTokenId := tokInfo, cosignerTokenIds := [], deleted := false, deletedAt := none
   }
   have hNotRec : isEntryRecalled state.recalls catEntry = false := by
     unfold commitPut at hCommit
@@ -1365,18 +1513,18 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
       (handle cfg plainDecompress (.putNar facts.narHash .none nar tokNar)
         (handle cfg plainDecompress (.putNarinfo facts.path.hash text tokInfo) state).2).2 = committed := by
     have hS1 : (handle cfg plainDecompress (.putNarinfo facts.path.hash text tokInfo) state).2 =
-        { state with infos := [(text, state.now, tokInfo)] } := by
+        { state with infos := [(text, state.now, tokInfo, [])] } := by
       simp [handle, hRead, hSigsOk, hNewSigsNil, hFresh, hNarsEmpty, hUnserved,
         stageInfo, infoKey, hInfosEmpty, canStageInfo, stagedCountFor, hCapKey, hCapInfo]
     rw [hS1]
     have hNames : names cfg facts.narHash text = true := by simp [names, hRead]
     have hCommitOnS1 : commitPut cfg text nar
-        { state with infos := [(text, state.now, tokInfo)] } tokInfo =
-        .ok { committed with infos := [(text, state.now, tokInfo)] } := by
+        { state with infos := [(text, state.now, tokInfo, [])] } tokInfo =
+        .ok { committed with infos := [(text, state.now, tokInfo, [])] } := by
       unfold commitPut
       rw [hAdmit]
       dsimp only
-      have hHoldsEq : holdsLive { state with infos := [(text, state.now, tokInfo)] } =
+      have hHoldsEq : holdsLive { state with infos := [(text, state.now, tokInfo, [])] } =
           holdsLive state := rfl
       rw [hHoldsEq, hFresh, hMiss]
       simp only [Bool.false_eq_true, ↓reduceIte]
@@ -1385,16 +1533,16 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
       simp only [Bool.false_eq_true, ↓reduceIte, Except.ok.injEq]
       rw [hCommittedEq]
       rfl
-    have hSettle : settleWaiting cfg nar [(text, state.now, tokInfo)]
-        { state with infos := [(text, state.now, tokInfo)] } =
-        ({ committed with infos := [(text, state.now, tokInfo)] }, []) := by
+    have hSettle : settleWaiting cfg nar [(text, state.now, tokInfo, [])]
+        { state with infos := [(text, state.now, tokInfo, [])] } =
+        ({ committed with infos := [(text, state.now, tokInfo, [])] }, []) := by
       simp [settleWaiting, settleWaitingLoop, settleWaitingPass, hCommitOnS1]
     simp only [handle, hSha, ne_eq, not_true_eq_false, ↓reduceIte, plainDecompress, hParse,
       Option.isNone_some, Bool.false_eq_true, List.filter_cons, hNames, List.filter_nil, hSettle]
-    have hServeN : (serveNar { committed with infos := [(text, state.now, tokInfo)] }
+    have hServeN : (serveNar { committed with infos := [(text, state.now, tokInfo, [])] }
         facts.narHash).isNone = false :=
       hServeNoneF
-    have hServeS : (serveNar { committed with infos := [(text, state.now, tokInfo)] }
+    have hServeS : (serveNar { committed with infos := [(text, state.now, tokInfo, [])] }
         facts.narHash).isSome = true :=
       hNarServed
     rw [hServeN, hServeS, hCommittedStaging.1]
@@ -1410,16 +1558,16 @@ theorem upload_either_order (cfg : Config) {text nar : Bytes}
 /-! ## Staging Bounds & Expiry Invariants -/
 
 /-- Per-`(storePathHash, narHash)` staging bound invariant. -/
-def StagedPerKeyBounded (cfg : Config) (infos : List (Bytes × Nat × Digest)) : Prop :=
+def StagedPerKeyBounded (cfg : Config) (infos : List StagedInfo) : Prop :=
   ∀ pathHash narHash, stagedCountFor cfg infos pathHash narHash ≤ cfg.maxStagedPerKey
 
 /-- Global staging cardinality bound invariant. -/
 def StagedGlobalBounded (cfg : Config) (state : State) : Prop :=
   state.infos.length ≤ cfg.maxStagedInfos ∧ state.nars.length ≤ cfg.maxStagedNars
 
-private theorem length_replaceFirstInfo_le (pred : Bytes × Nat × Digest → Bool)
-    (update : Bytes × Nat × Digest → Bytes × Nat × Digest) :
-    ∀ xs : List (Bytes × Nat × Digest), (replaceFirstInfo pred update xs).length ≤ xs.length
+private theorem length_replaceFirstInfo_le (pred : StagedInfo → Bool)
+    (update : StagedInfo → StagedInfo) :
+    ∀ xs : List StagedInfo, (replaceFirstInfo pred update xs).length ≤ xs.length
   | [] => Nat.le_refl 0
   | item :: rest => by
     unfold replaceFirstInfo
@@ -1437,10 +1585,10 @@ private theorem length_filter_filter_le {α : Type} (p q : α → Bool) :
     cases hq : q y <;> cases hp : p y <;>
       simp only [List.filter_cons, hq, hp, Bool.false_eq_true, ↓reduceIte, List.length_cons] <;> omega
 
-private theorem count_replaceFirstInfo_le (pred p : Bytes × Nat × Digest → Bool)
-    (update : Bytes × Nat × Digest → Bytes × Nat × Digest)
+private theorem count_replaceFirstInfo_le (pred p : StagedInfo → Bool)
+    (update : StagedInfo → StagedInfo)
     (hPres : ∀ x, pred x = true → p (update x) = p x) :
-    ∀ xs : List (Bytes × Nat × Digest),
+    ∀ xs : List StagedInfo,
       ((replaceFirstInfo pred update xs).filter p).length ≤ (xs.filter p).length
   | [] => Nat.le_refl 0
   | item :: rest => by
@@ -1508,7 +1656,7 @@ private theorem infoBaseKey_mergeStagedInfo (cfg : Config) (existing incoming : 
       simp only [mergeStagedInfo, hR1, hR2, hFp, ↓reduceIte, infoBaseKey, hMergedRead]
 
 /-- Staging a narinfo when `canStageInfo` permits it preserves `StagedPerKeyBounded`. -/
-theorem staged_per_key_bounded (cfg : Config) {infos : List (Bytes × Nat × Digest)}
+theorem staged_per_key_bounded (cfg : Config) {infos : List StagedInfo}
     {text : Bytes} {now : Nat} {writerTokenId : Digest}
     (hBound : StagedPerKeyBounded cfg infos)
     (hCan : canStageInfo cfg infos text = true) :

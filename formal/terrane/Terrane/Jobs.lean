@@ -462,11 +462,18 @@ structure CursorRecord where
   cursor : Nat
   deriving DecidableEq, Repr
 
+/-- Maximum byte length of a job name (`230` bytes), ensuring that the derived
+per-shard WAL writer inbox identifier `jobWriterId job shard`
+(`"job-" ++ job ++ "-" ++ seqText shard`, adding 25 bytes) stays within the
+255-byte `validWriterName` limit (`jobWriterId_valid`). -/
+def maxJobNameBytes : Nat := 230
+
 /-- Whether a cursor record is valid and representable in canonical CBOR:
-`job` is a valid UTF-8 protocol name, `shard < totalShards < 2^64`,
-`baseCommit` is 32 bytes, and `cursor < 2^64`. -/
+`job` is a valid UTF-8 protocol name of at most `maxJobNameBytes` (230) bytes,
+`shard < totalShards < 2^64`, `baseCommit` is 32 bytes, and `cursor < 2^64`. -/
 def CursorRecord.wellFormed (r : CursorRecord) : Bool :=
-  validUtf8Name r.job && decide (r.shard < r.totalShards) &&
+  validUtf8Name r.job && decide (r.job.length ≤ maxJobNameBytes) &&
+    decide (r.shard < r.totalShards) &&
     decide (r.totalShards < Cbor.limit) && (r.baseCommit.bytes.length == 32) &&
     decide (r.cursor < Cbor.limit)
 
@@ -479,7 +486,8 @@ def cursorLayout : Format.Layout CursorRecord where
   fromValue
     | .array [.text job, .uint shard, .uint totalShards, commit, .uint cursor] =>
       (Format.readDigest commit).bind fun baseCommit =>
-        if validUtf8Name job && decide (shard < totalShards) then
+        if validUtf8Name job && decide (job.length ≤ maxJobNameBytes) &&
+            decide (shard < totalShards) then
           some ⟨job, shard, totalShards, baseCommit, cursor⟩
         else none
     | _ => none
@@ -515,9 +523,9 @@ theorem cursorLayout_valid_iff (r : CursorRecord) :
       simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
       have len32 : baseCommit.bytes.length = 32 :=
         (Format.readDigest_digestValue_iff baseCommit).mp readCommit
-      exact ⟨⟨⟨⟨ok.1, ok.2⟩, canonical.2.2.2.1⟩, len32⟩, canonical.2.2.2.2.2.1⟩
+      exact ⟨⟨⟨⟨⟨ok.1.1, ok.1.2⟩, ok.2⟩, canonical.2.2.2.1⟩, len32⟩, canonical.2.2.2.2.2.1⟩
     · cases accepted
-  · rintro ⟨⟨⟨⟨jobValid, shardLt⟩, totalLt⟩, len32⟩, cursorLt⟩
+  · rintro ⟨⟨⟨⟨⟨jobValid, jobBound⟩, shardLt⟩, totalLt⟩, len32⟩, cursorLt⟩
     have jobLen : job.length < Cbor.limit := by
       have vn := validName_of_validUtf8Name jobValid
       simp only [validName, Bool.and_eq_true, decide_eq_true_eq] at vn
@@ -533,7 +541,7 @@ theorem cursorLayout_valid_iff (r : CursorRecord) :
         by simpa [Cbor.Value.wellFormed] using Format.digestValue_wellFormed len32,
         cursorLt, trivial⟩
     · simp [cursorLayout, (Format.readDigest_digestValue_iff baseCommit).mpr len32,
-        jobValid, shardLt]
+        jobValid, jobBound, shardLt]
 
 /-- Encodes a cursor record into canonical CBOR bytes. -/
 def encodeCursor (r : CursorRecord) : Bytes :=
@@ -623,6 +631,130 @@ def jobKey (job : Bytes) (shard : Nat) : Bytes :=
 /-- Writer inbox identifier for shard `shard` of `job` under `<domain>/wal/<writer>/`. -/
 def jobWriterId (job : Bytes) (shard : Nat) : Bytes :=
   Ident.ascii "job-" ++ job ++ [0x2D] ++ Format.Keys.seqText shard
+
+private theorem validUtf8_append {a b : Bytes}
+    (ha : validUtf8 a = true) (hb : validUtf8 b = true) :
+    validUtf8 (a ++ b) = true := by
+  unfold validUtf8 at ha hb ⊢
+  rw [Option.isSome_iff_exists] at ha hb ⊢
+  obtain ⟨sa, hsa⟩ := ha
+  obtain ⟨sb, hsb⟩ := hb
+  have hba : (ByteArray.mk (a ++ b).toArray) = (ByteArray.mk a.toArray) ++ (ByteArray.mk b.toArray) := by
+    apply ByteArray.ext
+    simp [ByteArray.data_append]
+  have hva : (ByteArray.mk a.toArray).IsValidUTF8 := by
+    simp only [String.fromUTF8?] at hsa
+    split at hsa
+    · assumption
+    · cases hsa
+  have hvb : (ByteArray.mk b.toArray).IsValidUTF8 := by
+    simp only [String.fromUTF8?] at hsb
+    split at hsb
+    · assumption
+    · cases hsb
+  have hvab : (ByteArray.mk (a ++ b).toArray).IsValidUTF8 := by
+    rw [hba]
+    exact ByteArray.IsValidUTF8.append hva hvb
+  exact ⟨String.fromUTF8 _ hvab, by simp [String.fromUTF8?, hvab]⟩
+
+private theorem validUtf8_digits (width n : Nat) :
+    validUtf8 (Format.Keys.digits width n) = true := by
+  induction width generalizing n with
+  | zero =>
+    show validUtf8 [] = true
+    decide
+  | succ w ih =>
+    unfold Format.Keys.digits
+    apply validUtf8_append (ih (n / 10))
+    have hDigit : n % 10 < 10 := Nat.mod_lt n (by decide)
+    have hCases : n % 10 = 0 ∨ n % 10 = 1 ∨ n % 10 = 2 ∨ n % 10 = 3 ∨ n % 10 = 4 ∨
+        n % 10 = 5 ∨ n % 10 = 6 ∨ n % 10 = 7 ∨ n % 10 = 8 ∨ n % 10 = 9 := by omega
+    rcases hCases with h | h | h | h | h | h | h | h | h | h <;> rw [h] <;> decide
+
+/-- **Job Shard Writer Name Validity (`jobWriterId_valid`):**
+For any valid UTF-8 protocol job name within `maxJobNameBytes` (230 bytes), the
+per-shard WAL writer inbox name `jobWriterId job shard` ALWAYS satisfies
+`Wal.validWriterName` (1..255 bytes, valid UTF-8, no `/`, NUL, control bytes,
+`.`, `..`, `*`, or `**`). -/
+theorem jobWriterId_valid {job : Bytes} {shard : Nat}
+    (hJob : validUtf8Name job = true) (hLen : job.length ≤ maxJobNameBytes) :
+    Wal.validWriterName (jobWriterId job shard) = true := by
+  have hJobParts := hJob
+  simp only [validUtf8Name, validName, Bool.and_eq_true, Bool.not_eq_true',
+    List.contains_eq_mem, decide_eq_true_eq, decide_eq_false_iff_not,
+    List.all_eq_true, bne_iff_ne] at hJobParts
+  have hDigAll := (Format.Keys.digits_spec Format.Keys.seqWidth shard).1
+  have hDigLen : (Format.Keys.seqText shard).length = 20 :=
+    Format.Keys.digits_length Format.Keys.seqWidth shard
+  have hPrefixLen : (Ident.ascii "job-").length = 4 := by decide
+  have hTotLen : (jobWriterId job shard).length = job.length + 25 := by
+    simp only [jobWriterId, List.length_append, hPrefixLen, List.length_singleton, hDigLen]
+    omega
+  have hDigAscii : ∀ b ∈ Format.Keys.seqText shard, 0x30 ≤ b ∧ b ≤ 0x39 := by
+    intro b hb
+    have hD := List.all_eq_true.mp hDigAll b hb
+    simp only [Format.Keys.isDigit, Bool.and_eq_true, decide_eq_true_eq] at hD
+    exact ⟨UInt8.le_iff_toNat_le.mpr hD.1, UInt8.le_iff_toNat_le.mpr hD.2⟩
+  have hValidUtf8 : validUtf8 (jobWriterId job shard) = true := by
+    unfold jobWriterId
+    apply validUtf8_append
+    · apply validUtf8_append
+      · apply validUtf8_append (by decide) hJobParts.1.2
+      · decide
+    · exact validUtf8_digits Format.Keys.seqWidth shard
+  have hNoSlash : (0x2F : UInt8) ∉ jobWriterId job shard := by
+    unfold jobWriterId
+    intro hMem
+    simp only [List.mem_append, List.mem_singleton] at hMem
+    rcases hMem with ((hPre | hJ) | hDash) | hDig
+    · exact absurd hPre (by decide)
+    · exact hJobParts.1.1.1.1.1.2 hJ
+    · exact absurd hDash (by decide)
+    · have ⟨hLo, _⟩ := hDigAscii _ hDig
+      exact absurd hLo (by decide)
+  have hNoNul : (0x00 : UInt8) ∉ jobWriterId job shard := by
+    unfold jobWriterId
+    intro hMem
+    simp only [List.mem_append, List.mem_singleton] at hMem
+    rcases hMem with ((hPre | hJ) | hDash) | hDig
+    · exact absurd hPre (by decide)
+    · exact hJobParts.1.1.1.1.2 hJ
+    · exact absurd hDash (by decide)
+    · have ⟨hLo, _⟩ := hDigAscii _ hDig
+      exact absurd hLo (by decide)
+  have hPrintable : (jobWriterId job shard).all (fun b => 0x20 ≤ b && b != 0x7F) = true := by
+    rw [List.all_eq_true]
+    intro b hb
+    unfold jobWriterId at hb
+    simp only [List.mem_append, List.mem_singleton] at hb
+    rcases hb with ((hPre | hJ) | hDash) | hDig
+    · have hAllPre : (Ident.ascii "job-").all (fun x => 0x20 ≤ x && x != 0x7F) = true := by decide
+      exact List.all_eq_true.mp hAllPre b hPre
+    · have ⟨hLo, hNe⟩ := hJobParts.2 b hJ
+      simp [hLo, hNe]
+    · subst hDash; decide
+    · have ⟨hLo, hHi⟩ := hDigAscii b hDig
+      simp only [Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne]
+      constructor
+      · apply UInt8.le_iff_toNat_le.mpr
+        have hLo' : (0x30 : UInt8).toNat ≤ b.toNat := UInt8.le_iff_toNat_le.mp hLo
+        have h30 : (0x30 : UInt8).toNat = 48 := rfl
+        have h20 : (0x20 : UInt8).toNat = 32 := rfl
+        omega
+      · intro hEq; subst hEq; exact absurd hHi (by decide)
+  have hNeDot : jobWriterId job shard ≠ [0x2E] := by
+    intro hEq; have := congrArg List.length hEq; rw [hTotLen] at this; simp at this
+  have hNeDotDot : jobWriterId job shard ≠ [0x2E, 0x2E] := by
+    intro hEq; have := congrArg List.length hEq; rw [hTotLen] at this; simp at this
+  have hNeStar : jobWriterId job shard ≠ [0x2A] := by
+    intro hEq; have := congrArg List.length hEq; rw [hTotLen] at this; simp at this
+  have hNeStarStar : jobWriterId job shard ≠ [0x2A, 0x2A] := by
+    intro hEq; have := congrArg List.length hEq; rw [hTotLen] at this; simp at this
+  simp only [Wal.validWriterName, Terrane.validWriterName, validUtf8Name, validName,
+    Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem, decide_eq_true_eq,
+    decide_eq_false_iff_not, bne_iff_ne]
+  exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨by rw [hTotLen]; omega, by rw [hTotLen]; unfold maxJobNameBytes at hLen; omega⟩,
+    hNoSlash⟩, hNoNul⟩, hNeDot⟩, hNeDotDot⟩, hValidUtf8⟩, hPrintable⟩, hNeStar⟩, hNeStarStar⟩
 
 /-- Distinct valid `(job, shard)` pairs produce distinct `ns = "jobs"` keys. -/
 theorem jobKey_injective {j₁ j₂ : Bytes} {s₁ s₂ : Nat}
@@ -759,23 +891,122 @@ private def resolveShardCursorFromTiers (recalls : Provenance.RecallSet)
 
 /-- Authoritative tier-scoped shard cursor resolution over `ns = "jobs"`.
 Enforces `freshnessPolicyAllowed` and `checkFreshness` against `env`/`snap`/`ts`,
-uses ONLY authenticated `snap.recalls`, walks `Provenance.sortTiersDesc sel.tiers`
-strictly per tier (honoring `allowFallbackOnMiss`, `allowFallbackOnRecall`, and
-`EntryKind.tombstone` barriers), and validates `(job, shard, expectedBaseCommit,
-expectedTotalShards, r.cursor ≤ maxCursor)` to close untrusted-writer,
-stale-run, and out-of-bounds cursor hijacking. -/
+uses `Provenance.effectiveRecalls snap extraRecalls` (combining authenticated
+`snap.recalls` with immediate uncompacted `extraRecalls`), walks
+`Provenance.sortTiersDesc sel.tiers` strictly per tier (honoring
+`allowFallbackOnMiss`, `allowFallbackOnRecall`, and `EntryKind.tombstone`
+barriers), and validates `(job, shard, expectedBaseCommit, expectedTotalShards,
+r.cursor ≤ maxCursor)` to close untrusted-writer, stale-run, and out-of-bounds
+cursor hijacking. -/
 def resolveShardCursor (env : Provenance.RouterEnv) (snap : Provenance.Snapshot)
     (ts : Option Provenance.Timestamp) (sel : Provenance.Selector)
     (variants : List Provenance.Variant)
     (job : Bytes) (shard : Nat) (expectedBaseCommit : Digest)
-    (expectedTotalShards maxCursor : Nat) : Option CursorRecord :=
+    (expectedTotalShards maxCursor : Nat)
+    (extraRecalls : Provenance.RecallSet := ⟨[]⟩) : Option CursorRecord :=
   if !Provenance.freshnessPolicyAllowed env.minFreshness sel.freshness then none
   else if !Provenance.checkFreshness env.sigScheme env.snapshotKeys env.tsKeys
       env.catalogId env.domain sel.freshness sel.localFloorSeq env.now snap ts then none
   else
     let keyVariants := variants.filter fun v => v.ns == jobsNamespace && v.key == jobKey job shard
-    resolveShardCursorFromTiers snap.recalls sel.requiredLocal keyVariants
-      job shard expectedBaseCommit expectedTotalShards maxCursor (Provenance.sortTiersDesc sel.tiers)
+    resolveShardCursorFromTiers (Provenance.effectiveRecalls snap extraRecalls)
+      sel.requiredLocal keyVariants job shard expectedBaseCommit expectedTotalShards maxCursor
+      (Provenance.sortTiersDesc sel.tiers)
+
+private theorem effectiveRecalls_empty (snap : Provenance.Snapshot) :
+    Provenance.effectiveRecalls snap ⟨[]⟩ = snap.recalls := by
+  cases h : snap.recalls
+  simp [Provenance.effectiveRecalls, h]
+
+/-- **Immediate Uncompacted Recall Enforcement (Job Shard Cursor):**
+When every variant for `(jobsNamespace, jobKey job shard)` is recalled in
+`extraRecalls`, `resolveShardCursor` returns `none` — even before compaction
+folds `extraRecalls` into `snap.recalls`. -/
+theorem resolveShardCursor_hides_extraRecalls (env : Provenance.RouterEnv)
+    (snap : Provenance.Snapshot) (ts : Option Provenance.Timestamp)
+    (sel : Provenance.Selector) (variants : List Provenance.Variant)
+    (job : Bytes) (shard : Nat) (expectedBaseCommit : Digest)
+    (expectedTotalShards maxCursor : Nat) (extraRecalls : Provenance.RecallSet)
+    (allRecalled : ∀ v ∈ variants, v.ns = jobsNamespace → v.key = jobKey job shard →
+      Provenance.isRecalled extraRecalls v = true) :
+    resolveShardCursor env snap ts sel variants job shard expectedBaseCommit
+      expectedTotalShards maxCursor extraRecalls = none := by
+  unfold resolveShardCursor
+  split
+  · rfl
+  · split
+    · rfl
+    · unfold resolveShardCursorFromTiers
+      have hNone : ∀ tiers, Provenance.selectTiered (fun tier =>
+          let (tierAll, records) :=
+            resolveShardCursorInTier (Provenance.effectiveRecalls snap extraRecalls)
+              sel.requiredLocal tier
+              (variants.filter fun v => v.ns == jobsNamespace && v.key == jobKey job shard)
+              job shard expectedBaseCommit expectedTotalShards maxCursor
+          match pickMaxCursor records with
+          | some win => .selected win
+          | none =>
+            let tierTombs := Provenance.activeTierTombstones sel.requiredLocal
+              (Provenance.effectiveRecalls snap extraRecalls) tier
+              (variants.filter fun v => v.ns == jobsNamespace && v.key == jobKey job shard)
+            let hadRecalled := tierAll.any fun v =>
+              Provenance.isRecalled (Provenance.effectiveRecalls snap extraRecalls) v
+            Provenance.classifyEmptyTier (!tierTombs.isEmpty) hadRecalled) tiers = none := by
+        intro tiers
+        induction tiers with
+        | nil => rfl
+        | cons t rest ih =>
+          simp only [Provenance.selectTiered]
+          have hRecsNil : (resolveShardCursorInTier (Provenance.effectiveRecalls snap extraRecalls)
+              sel.requiredLocal t
+              (variants.filter fun v => v.ns == jobsNamespace && v.key == jobKey job shard)
+              job shard expectedBaseCommit expectedTotalShards maxCursor).2 = [] := by
+            unfold resolveShardCursorInTier
+            dsimp only
+            let keyVars := variants.filter fun v => v.ns == jobsNamespace && v.key == jobKey job shard
+            let tierAll := keyVars.filter (Provenance.Variant.satisfiesTier sel.requiredLocal t)
+            have hAux : ∀ xs : List Provenance.Variant, (∀ v ∈ xs, v ∈ tierAll) →
+                xs.filterMap (fun v =>
+                  if !Provenance.isRecalled (Provenance.effectiveRecalls snap extraRecalls) v &&
+                      v.kind == .live &&
+                      !((Provenance.activeTierTombstones sel.requiredLocal
+                          (Provenance.effectiveRecalls snap extraRecalls) t keyVars).any
+                        fun tomb => Provenance.variantBetter tomb v) then
+                    match decodeCursor v.metadata with
+                    | some r =>
+                      if r.job == job && r.shard == shard &&
+                         r.baseCommit == expectedBaseCommit &&
+                         r.totalShards == expectedTotalShards &&
+                         decide (r.cursor ≤ maxCursor) then some r else none
+                    | none => none
+                  else none) = [] := by
+              intro xs hXs
+              induction xs with
+              | nil => rfl
+              | cons v tl ihXs =>
+                have hvKey := (List.mem_filter.mp (hXs v List.mem_cons_self)).1
+                obtain ⟨hvIn, hvNK⟩ := List.mem_filter.mp hvKey
+                simp only [Bool.and_eq_true, beq_iff_eq] at hvNK
+                have hRecV := allRecalled v hvIn hvNK.1 hvNK.2
+                have hEffV : Provenance.isRecalled (Provenance.effectiveRecalls snap extraRecalls) v = true := by
+                  simp [Provenance.isRecalled_effectiveRecalls_iff, hRecV]
+                simp only [List.filterMap_cons, hEffV, Bool.not_true, Bool.false_and,
+                  Bool.false_eq_true, ↓reduceIte]
+                exact ihXs fun u hu => hXs u (List.mem_cons_of_mem _ hu)
+            exact hAux tierAll fun _ h => h
+          rw [hRecsNil]
+          simp only [pickMaxCursor, Provenance.classifyEmptyTier]
+          cases hEmp : (Provenance.activeTierTombstones sel.requiredLocal
+              (Provenance.effectiveRecalls snap extraRecalls) t
+              (variants.filter fun v => v.ns == jobsNamespace && v.key == jobKey job shard)).isEmpty <;>
+          cases hAnyR : ((resolveShardCursorInTier (Provenance.effectiveRecalls snap extraRecalls)
+              sel.requiredLocal t
+              (variants.filter fun v => v.ns == jobsNamespace && v.key == jobKey job shard)
+              job shard expectedBaseCommit expectedTotalShards maxCursor).1.any fun v =>
+              Provenance.isRecalled (Provenance.effectiveRecalls snap extraRecalls) v) <;>
+            simp only [Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte] <;>
+            (try split <;> first | rfl | exact ih)
+      exact hNone (Provenance.sortTiersDesc sel.tiers)
 
 /-- **Shard Cursor Monotonicity within a Single Tier (`resolveShardCursor_monotone`):**
 When `sel.tiers = [tier]` (or within the active winning tier) and no tombstone
@@ -801,7 +1032,7 @@ theorem resolveShardCursor_monotone (env : Provenance.RouterEnv) (snap : Provena
     split at h₁
     · cases h₁
     · rename_i hFresh
-      simp only [hFresh, hSingle] at h₁ ⊢
+      simp only [hFresh, hSingle, effectiveRecalls_empty] at h₁ ⊢
       unfold resolveShardCursorFromTiers resolveShardCursorInTier at h₁ ⊢
       simp only [Provenance.selectTiered, Provenance.activeTierTombstones, Provenance.classifyEmptyTier] at h₁ ⊢
       have hTombs1Nil : (((vs₁.filter fun v => v.ns == jobsNamespace && v.key == jobKey job shard).filter
@@ -898,7 +1129,8 @@ theorem untrusted_writer_cannot_hijack_job_cursor (env : Provenance.RouterEnv)
   · rfl
   · split
     · rfl
-    · suffices ∀ tiers, (∀ v ∈ untrusted, ∀ t ∈ tiers,
+    · rw [effectiveRecalls_empty]
+      suffices ∀ tiers, (∀ v ∈ untrusted, ∀ t ∈ tiers,
           Provenance.Variant.satisfiesTier sel.requiredLocal t v = false) →
           resolveShardCursorFromTiers snap.recalls sel.requiredLocal
             ((trusted ++ untrusted).filter fun v => v.ns == jobsNamespace && v.key == jobKey job shard)
@@ -947,7 +1179,8 @@ theorem stale_run_cannot_hijack_job_cursor (env : Provenance.RouterEnv)
   · rfl
   · split
     · rfl
-    · let keyPred : Provenance.Variant → Bool := fun v => v.ns == jobsNamespace && v.key == jobKey job shard
+    · rw [effectiveRecalls_empty]
+      let keyPred : Provenance.Variant → Bool := fun v => v.ns == jobsNamespace && v.key == jobKey job shard
       suffices ∀ tiers,
           resolveShardCursorFromTiers snap.recalls sel.requiredLocal
             ((current ++ stale).filter keyPred)
@@ -1081,7 +1314,7 @@ theorem jobs_tombstone_suppresses_older_cursor (env : Provenance.RouterEnv)
   · rfl
   · split
     · rfl
-    · rw [hSort]
+    · rw [hSort, effectiveRecalls_empty]
       unfold resolveShardCursorFromTiers
       apply Provenance.selectTiered_blocked
       simp only [resolveShardCursorInTier, Provenance.classifyEmptyTier]
@@ -1188,7 +1421,7 @@ theorem resolveShardCursor_respects_recall_barrier (env : Provenance.RouterEnv)
   · rfl
   · split
     · rfl
-    · rw [hSort]
+    · rw [hSort, effectiveRecalls_empty]
       unfold resolveShardCursorFromTiers
       simp only [Provenance.selectTiered]
       rw [hNoRecords]

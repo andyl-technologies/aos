@@ -319,7 +319,7 @@ returns:
 - `400 invalid` if `(Authz.writerIdClaimKey, writer) ∉ token.root.claims`,
 - `200 OK` with `Body.walHead nextSeq prevHash` iff
   `(shelves domain).catalog.walNextExpected writer = some (nextSeq, prevHash)`,
-- `409 conflict` iff `(shelves domain).catalog.walNextExpected writer = none`
+- `412 conflict` iff `(shelves domain).catalog.walNextExpected writer = none`
   (gapped or corrupt chain). -/
 theorem walHead_matches_nextExpected (reader : Reader) (readable' : List Domain)
     (shelves : Domain → Shelf) (backing : Option (Domain → Shelf))
@@ -982,12 +982,12 @@ theorem catalog_read_sound {domain : Domain} {ns key : Bytes} {row : CatalogRow}
     | none =>
       change (match selectOnShelf reader shelf₁ now token proof request sel domain ns key false with | some v => _ | none => _) = _ at answered
       simp only [h1] at answered
-      split at answered
-      · cases hBack : backing with
-        | none => simp [hBack, absent] at answered
-        | some b =>
-          simp only [hBack] at answered
-          let ref := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+      cases hBack : backing with
+      | none => simp [hBack, absent] at answered
+      | some b =>
+        simp only [hBack] at answered
+        split at answered
+        · let ref := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
           cases h2 : selectOnShelf reader ref now token proof request sel domain ns key true with
           | none =>
             change (match selectOnShelf reader ref now token proof request sel domain ns key true with | some v => _ | none => _) = _ at answered
@@ -997,7 +997,7 @@ theorem catalog_read_sound {domain : Domain} {ns key : Bytes} {row : CatalogRow}
             simp only [h2, Response.mk.injEq, Body.catalogRow.injEq, true_and] at answered
             obtain ⟨m, s, hM, hS, hA, hRecSnap, hRecExtra⟩ := selectOnShelf_sound h2
             exact ⟨sel, ref, true, m, s, v, rfl, hM, hS, hA, answered.symm, hRecSnap, hRecExtra⟩
-      · simp [absent] at answered
+        · simp [absent] at answered
 
 /-- **Immediate Uncompacted Recall Enforcement (`gateway_immediate_recall_hides_variant`):**
 An uncompacted recall in `reader.globalRecalls` OR `shelf.catalog.recalls`
@@ -1081,12 +1081,12 @@ theorem catalogGet_allVariants_sound {domain : Domain} {ns key : Bytes}
     | none =>
       change (match selectAllOnShelf reader shelf₁ now token proof request sel domain ns key false with | some vs => _ | none => _) = _ at answered
       simp only [h1] at answered
-      split at answered
-      · cases hBack : backing with
-        | none => simp [hBack, absent] at answered
-        | some b =>
-          simp only [hBack] at answered
-          let ref := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+      cases hBack : backing with
+      | none => simp [hBack, absent] at answered
+      | some b =>
+        simp only [hBack] at answered
+        split at answered
+        · let ref := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
           cases h2 : selectAllOnShelf reader ref now token proof request sel domain ns key true with
           | none =>
             change (match selectAllOnShelf reader ref now token proof request sel domain ns key true with | some vs => _ | none => _) = _ at answered
@@ -1096,7 +1096,7 @@ theorem catalogGet_allVariants_sound {domain : Domain} {ns key : Bytes}
             simp only [h2, Response.mk.injEq, Body.catalogVariants.injEq, true_and] at answered
             obtain ⟨m, s, hM, hS, hA, hRec⟩ := hSelectAllSound h2
             exact ⟨sel, ref, true, m, s, vs, rfl, hM, hS, hA, answered.symm, hRec⟩
-      · simp [absent] at answered
+        · simp [absent] at answered
 
 /-- **Multi-Head Branch & Earliest-Wins Tag Preservation Over HTTP `?all=1`
 (`catalogGet_allVariants_preserves_multi_head_and_tag_semantics`):**
@@ -1155,26 +1155,66 @@ theorem catalogGet_readThrough_on_gap {b : Domain → Shelf} {sel : Selector} {d
       ⟨.ok, .catalogRow (variantToRow key v)⟩ := by
   simp [serveCatalogGet, hPSel, readThroughOnMiss, hFresh, hGap, hMiss₁, hHit₂]
 
+/-- **Stale-Shelf Persistent WAL-Gap Quarantine (`catalogGet_stale_shelf_quarantines_persistent_gap`):**
+When the cached shelf is stale (`cacheFresh = false`) and `backing = some b`
+provides a freshly loaded shelf `refreshed` that itself has a persistent WAL gap
+(`shelfHasWalGap reader refreshed = true`), `serveCatalogGet` retries
+`refreshed` with `reloadedAfterGap := true` so the persistently gapped writer is
+quarantined instead of failing closed with `404`! -/
+theorem catalogGet_stale_shelf_quarantines_persistent_gap {b : Domain → Shelf}
+    {sel : Selector} {domain : Domain} {ns key : Bytes} {v : Variant}
+    (hPSel : request.parsedSelector reader = some sel)
+    (hStale : (shelves domain).catalog.cacheFresh = false)
+    (hGap : shelfHasWalGap reader
+      { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+      now proof request domain = true)
+    (hMiss₁ : selectOnShelf reader
+      { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+      now token proof request sel domain ns key false = none)
+    (hHit₂ : selectOnShelf reader
+      { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+      now token proof request sel domain ns key true = some v) :
+    serveCatalogGet reader shelves (some b) now token proof request domain ns key =
+      ⟨.ok, .catalogRow (variantToRow key v)⟩ := by
+  simp [serveCatalogGet, hPSel, readThroughOnMiss, hStale, hGap, hMiss₁, hHit₂]
+
+/-- **Stale-Shelf Persistent WAL-Gap Quarantine on Scan (`catalogScan_stale_shelf_quarantines_persistent_gap`):**
+When the cached shelf is stale (`cacheFresh = false`) and `backing = some b`
+provides a freshly loaded shelf `refreshed` with a persistent WAL gap,
+`serveCatalogScan` retries `refreshed` with `reloadedAfterGap := true` instead
+of failing closed with `404`. -/
+theorem catalogScan_stale_shelf_quarantines_persistent_gap {b : Domain → Shelf}
+    {sel : Selector} {domain : Domain} {ns pre : Bytes} {limit : Nat}
+    {after : Option Bytes} {pairs : List (Bytes × Variant)}
+    (hPSel : request.parsedSelector reader = some sel)
+    (hStale : (shelves domain).catalog.cacheFresh = false)
+    (hGap : shelfHasWalGap reader
+      { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+      now proof request domain = true)
+    (hMiss₁ : scanOnShelf reader
+      { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+      now token proof request sel domain ns pre false = none)
+    (hHit₂ : scanOnShelf reader
+      { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+      now token proof request sel domain ns pre true = some pairs) :
+    serveCatalogScan reader shelves (some b) now token proof request domain ns pre limit after =
+      paginateScan pairs limit after := by
+  simp [serveCatalogScan, hPSel, readThroughOnMiss, hStale, hGap, hMiss₁, hHit₂]
+
 /-- **No Premature WAL Quarantine on Backing (`catalogGet_no_premature_quarantine`):**
-If `shelf₁` already came from `backing` (`(shelves domain).catalog.cacheFresh = false`)
-OR no WAL gap occurred on the cached shelf (`shelfHasWalGap = false`), then a
-`none` from `selectOnShelf ... false` returns `absent` immediately without
+If no WAL gap occurred on the resolved shelf
+(`shelfHasWalGap reader (readThroughOnMiss (shelves domain) (b domain)) = false`),
+then a `none` from `selectOnShelf ... false` returns `absent` immediately without
 ever invoking `reloadedAfterGap := true` on `backing`! -/
 theorem catalogGet_no_premature_quarantine {b : Domain → Shelf} {sel : Selector} {domain : Domain}
     {ns key : Bytes}
     (hPSel : request.parsedSelector reader = some sel)
-    (hNoGapRetry : (shelves domain).catalog.cacheFresh = false ∨
-      shelfHasWalGap reader (shelves domain) now proof request domain = false)
+    (hNoGap : shelfHasWalGap reader (readThroughOnMiss (shelves domain) (b domain))
+      now proof request domain = false)
     (hMiss₁ : selectOnShelf reader (readThroughOnMiss (shelves domain) (b domain)) now token proof
       request sel domain ns key false = none) :
     serveCatalogGet reader shelves (some b) now token proof request domain ns key = absent := by
-  unfold serveCatalogGet
-  rw [hPSel]
-  dsimp only
-  rw [hMiss₁]
-  rcases hNoGapRetry with hStale | hNoGap
-  · simp [hStale]
-  · simp [hNoGap]
+  simp [serveCatalogGet, hPSel, hMiss₁, hNoGap]
 
 private theorem paginateScan_sound {pairs : List (Bytes × Variant)} {limit : Nat}
     {after : Option Bytes} {rows : List CatalogRow} {nextAfter : Option Bytes}
@@ -1277,12 +1317,12 @@ theorem prefix_scan_sound {domain : Domain} {ns pre : Bytes} {limit : Nat}
     | none =>
       change (match scanOnShelf reader shelf₁ now token proof request sel domain ns pre false with | some pairs => _ | none => _) = _ at answered
       simp only [h1] at answered
-      split at answered
-      · cases hBack : backing with
-        | none => simp [hBack, absent] at answered
-        | some b =>
-          simp only [hBack] at answered
-          let ref := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
+      cases hBack : backing with
+      | none => simp [hBack, absent] at answered
+      | some b =>
+        simp only [hBack] at answered
+        split at answered
+        · let ref := { b domain with catalog := { (b domain).catalog with cacheFresh := true } }
           cases h2 : scanOnShelf reader ref now token proof request sel domain ns pre true with
           | none =>
             change (match scanOnShelf reader ref now token proof request sel domain ns pre true with | some pairs => _ | none => _) = _ at answered
@@ -1293,7 +1333,7 @@ theorem prefix_scan_sound {domain : Domain} {ns pre : Bytes} {limit : Nat}
             obtain ⟨m, s, hM, hS, hA, hRec⟩ := scanOnShelf_sound h2
             obtain ⟨hLen, hAll⟩ := paginateScan_sound answered hRec
             exact ⟨sel, ref, true, m, s, pairs, rfl, hM, hS, hA, hLen, hAll⟩
-      · simp [absent] at answered
+        · simp [absent] at answered
 
 /-- `catalogManifest` only answers `ok` when freshness policy, `checkFreshness`,
 and full manifest-snapshot binding hold on the resolved shelf (`readThroughOnMiss`
@@ -1771,6 +1811,41 @@ theorem globalRecall_wellFormed {config : Config} {effect : Effect}
             · simp at mem
 
 /-! ## Operation Class & Domain Alignment -/
+
+/-- **Write-Route Backing Read-Through (`serve_write_routes_readThrough_backing`):**
+`serve` forwards `backing` through `resolveShelves` (`readThroughOnMiss`) to all
+three store-reading write handlers (`servePackPut`, `serveWalAppend`, and
+`serveWalPackPut`), so stale cached shelves (`cacheFresh = false`) never cause
+false dedup, watermark, delta-pack, or closure mismatches when `backing` is set. -/
+theorem serve_write_routes_readThrough_backing {config : Config} {readable : List Domain}
+    {b : Domain → Shelf} {domain : Domain} {writer : Bytes} {pack : Digest} :
+    serve config readable shelves (some b) now token proof request (.packPut domain pack) =
+      servePackPut config (resolveShelves shelves (some b)) now request domain pack ∧
+    serve config readable shelves (some b) now token proof request (.walAppend domain writer) =
+      serveWalAppend config (resolveShelves shelves (some b)) now token proof request domain writer ∧
+    serve config readable shelves (some b) now token proof request (.walPackPut domain writer pack) =
+      serveWalPackPut config (resolveShelves shelves (some b)) now token request domain writer pack :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- **Stale-Shelf `walAppend` Sees Backing Watermark (`handle_walAppend_readThrough_stale_cache`):**
+Even for a WAL-write-only token (`domain ∉ token.readable`), when the cached
+shelf is stale (`(state.shelves domain).catalog.cacheFresh = false`) and
+`state.backing = some b`, `handle` reads through `b`'s `walWriterProjection`
+(preserving `cacheFresh = false` through `walWriterProjection`) so
+`serveWalAppend` checks `walSlotOccupied` and `walNextExpected` against the
+fresh authoritative backing state! -/
+theorem handle_walAppend_readThrough_stale_cache {state : State}
+    {b : Domain → Shelf} {domain : Domain} {writer : Bytes}
+    (hBacking : state.backing = some b)
+    (hNotReadable : domain ∉ token.readable)
+    (hStale : (state.shelves domain).catalog.cacheFresh = false) :
+    (resolveShelves
+      (maskedForRoute token.readable (.walAppend domain writer) state.shelves)
+      (state.backing.map (maskedForRoute token.readable (.walAppend domain writer)))) domain =
+      { (b domain).walWriterProjection writer with
+        catalog := { ((b domain).walWriterProjection writer).catalog with cacheFresh := true } } := by
+  simp [hBacking, resolveShelves, maskedForRoute, hNotReadable, readThroughOnMiss,
+    Shelf.walWriterProjection, DomainCatalog.walWriterProjection, hStale]
 
 /-- Every effect emitted by `serve` affects only the route's own domain (or
 `none` for store-wide `globalRecall` / `putGlobalRecall`). -/

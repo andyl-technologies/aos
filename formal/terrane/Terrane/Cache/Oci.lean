@@ -1688,8 +1688,16 @@ def putBlob (hash bytes : Bytes) (st : CatalogState)
   else .error .digestInvalid
 
 /-- Stores a manifest or image index under `m/<repo>:<digest>`.
-* Re-pushing an already-present digest is immutable (updates only the tag when
-  addressed by tag).
+* Rejects with `.denied` if the resulting manifest record is recalled (e.g.,
+  content-recalled, unsigned-payload-recalled, or uploaded by a revoked writer
+  token), ensuring no tag is ever staged pointing at a content-recalled manifest.
+* When `(repo, digest)` is already present:
+  - If its existing record is hidden only because its previous writer token was
+    revoked (while the new healthy writer's record is not recalled), allows
+    re-publication by updating `attributions` at `m/<repo>:<digest>` and staging
+    a fresh `m/<repo>:<digest>` WAL entry before any tag entry.
+  - Otherwise keeps `m/<repo>:<digest>` immutable (updating only the tag when
+    addressed by tag).
 * Pushing a new manifest with `subject = some subj` stages BOTH
   `m/<repo>:<digest>` and `r/<repo>:<subj>:<digest>` into the SAME
   `Wal.MicroBatch` segment for atomic visibility! -/
@@ -1701,51 +1709,68 @@ def putManifest (repo : Bytes) (reference : Reference) (bytes mediaType : Bytes)
   | some err => .error err
   | none =>
     let d := digestOf bytes
+    let mk := manifestKey repo d
     let tagPayload := encodeTagMeta d
     let attr : OciAttribution := ⟨st.now, writerTokenId, Multimap.sortLabels originClaims⟩
     match st.manifests.lookup (repo, d) with
-    | some _ =>
-      let (tags', attrs', batch') :=
-        match reference with
-        | .tag name =>
-          let tk := tagKey repo name
-          let tEntry := mkOciWalEntry tk (ociTagContentId tagPayload) tagPayload st.now
-          (upsertAssoc (repo, name) d st.tags, upsertAssoc tk attr st.attributions,
-            st.batch.stageEntry tEntry)
-        | .digest _ => (st.tags, st.attributions, st.batch)
-      .ok { st with tags := tags', attributions := attrs', batch := batch', now := st.now + 1 }
+    | some (existingBytes, existingMeta) =>
+      let mCid := ociManifestContentId existingBytes
+      let mMetaBytes := manifestMetaLayout.encode existingMeta
+      let existingRec := mkOciRecord st.domain mk mCid mMetaBytes (st.attrOf mk)
+      let newRec := mkOciRecord st.domain mk mCid mMetaBytes attr
+      if isOciRecordRecalled st newRec then
+        .error .denied
+      else
+        let (attrs1, batch1) :=
+          if isOciRecordRecalled st existingRec then
+            let mEntry := mkOciWalEntry mk mCid mMetaBytes st.now
+            (upsertAssoc mk attr st.attributions, st.batch.stageEntry mEntry)
+          else (st.attributions, st.batch)
+        let (tags', attrs', batch') :=
+          match reference with
+          | .tag name =>
+            let tk := tagKey repo name
+            let tEntry := mkOciWalEntry tk (ociTagContentId tagPayload) tagPayload st.now
+            (upsertAssoc (repo, name) d st.tags, upsertAssoc tk attr attrs1,
+              batch1.stageEntry tEntry)
+          | .digest _ => (st.tags, attrs1, batch1)
+        .ok { st with tags := tags', attributions := attrs', batch := batch', now := st.now + 1 }
     | none =>
       let mmeta : ManifestMeta := ⟨mediaType, refs, manifestRefs, subject, (Format.Manifest.store bytes).1⟩
-      let mk := manifestKey repo d
-      let mEntry := mkOciWalEntry mk (ociManifestContentId bytes)
-        (manifestMetaLayout.encode mmeta) st.now
-      let attrs1 := upsertAssoc mk attr st.attributions
-      let batch1 := st.batch.stageEntry mEntry
-      let (refs', attrs2, batch2) :=
-        match subject with
-        | some subj =>
-          let rm : ReferrerMeta := ⟨bytes.length, mediaType⟩
-          let rPayload := encodeReferrerMeta rm
-          let rk := referrerKey repo subj d
-          let rEntry := mkOciWalEntry rk (ociReferrerContentId rPayload) rPayload st.now
-          (upsertAssoc (repo, subj, d) rm st.referrers, upsertAssoc rk attr attrs1,
-            batch1.stageEntry rEntry)
-        | none => (st.referrers, attrs1, batch1)
-      let (tags', attrs3, batch3) :=
-        match reference with
-        | .tag name =>
-          let tk := tagKey repo name
-          let tEntry := mkOciWalEntry tk (ociTagContentId tagPayload) tagPayload st.now
-          (upsertAssoc (repo, name) d st.tags, upsertAssoc tk attr attrs2,
-            batch2.stageEntry tEntry)
-        | .digest _ => (st.tags, attrs2, batch2)
-      .ok { st with
-        manifests := upsertAssoc (repo, d) (bytes, mmeta) st.manifests
-        referrers := refs'
-        tags := tags'
-        attributions := attrs3
-        batch := batch3
-        now := st.now + 1 }
+      let mCid := ociManifestContentId bytes
+      let mMetaBytes := manifestMetaLayout.encode mmeta
+      let newRec := mkOciRecord st.domain mk mCid mMetaBytes attr
+      if isOciRecordRecalled st newRec then
+        .error .denied
+      else
+        let mEntry := mkOciWalEntry mk mCid mMetaBytes st.now
+        let attrs1 := upsertAssoc mk attr st.attributions
+        let batch1 := st.batch.stageEntry mEntry
+        let (refs', attrs2, batch2) :=
+          match subject with
+          | some subj =>
+            let rm : ReferrerMeta := ⟨bytes.length, mediaType⟩
+            let rPayload := encodeReferrerMeta rm
+            let rk := referrerKey repo subj d
+            let rEntry := mkOciWalEntry rk (ociReferrerContentId rPayload) rPayload st.now
+            (upsertAssoc (repo, subj, d) rm st.referrers, upsertAssoc rk attr attrs1,
+              batch1.stageEntry rEntry)
+          | none => (st.referrers, attrs1, batch1)
+        let (tags', attrs3, batch3) :=
+          match reference with
+          | .tag name =>
+            let tk := tagKey repo name
+            let tEntry := mkOciWalEntry tk (ociTagContentId tagPayload) tagPayload st.now
+            (upsertAssoc (repo, name) d st.tags, upsertAssoc tk attr attrs2,
+              batch2.stageEntry tEntry)
+          | .digest _ => (st.tags, attrs2, batch2)
+        .ok { st with
+          manifests := upsertAssoc (repo, d) (bytes, mmeta) st.manifests
+          referrers := refs'
+          tags := tags'
+          attributions := attrs3
+          batch := batch3
+          now := st.now + 1 }
 
 /-- Deletes a manifest by digest. Refused with `.denied` while any image index
 in `repo` references it; otherwise removes the manifest, erases all tags of
@@ -1886,17 +1911,147 @@ theorem putManifest_subject_same_segment {repo : Bytes} {reference : Reference}
   split at hPut
   · cases hPut
   · simp only [hFresh] at hPut
-    cases reference with
-    | digest _ =>
-      cases hPut
-      simp only [Wal.MicroBatch.stageEntry]
-      refine ⟨⟨_, List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self), rfl, rfl⟩,
-        ⟨_, List.mem_append_right _ List.mem_cons_self, rfl, rfl⟩⟩
-    | tag name =>
-      cases hPut
-      simp only [Wal.MicroBatch.stageEntry]
-      refine ⟨⟨_, List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self)), rfl, rfl⟩,
-        ⟨_, List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self), rfl, rfl⟩⟩
+    split at hPut
+    · cases hPut
+    · cases reference with
+      | digest _ =>
+        cases hPut
+        simp only [Wal.MicroBatch.stageEntry]
+        refine ⟨⟨_, List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self), rfl, rfl⟩,
+          ⟨_, List.mem_append_right _ List.mem_cons_self, rfl, rfl⟩⟩
+      | tag name =>
+        cases hPut
+        simp only [Wal.MicroBatch.stageEntry]
+        refine ⟨⟨_, List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self)), rfl, rfl⟩,
+          ⟨_, List.mem_append_left _ (List.mem_append_right _ List.mem_cons_self), rfl, rfl⟩⟩
+
+/-- **Content-Recalled Manifest Tagging Refused (`putManifest_rejects_content_recalled_tag`):**
+If `(repo, digestOf bytes)` is already stored as `(existingBytes, existingMeta)`
+and its content digest `ociManifestContentId existingBytes` is recalled in
+`st.recalls`, `putManifest` ALWAYS fails closed with `.error .denied` (when
+`manifestRefusal = none`) — never staging a tag pointing to a content-recalled
+manifest! -/
+theorem putManifest_rejects_content_recalled_tag {repo name : Bytes}
+    {bytes mediaType : Bytes} {refs manifestRefs : List Bytes} {subject : Option Bytes}
+    {st : CatalogState} {existingBytes : Bytes} {existingMeta : ManifestMeta}
+    {writerTokenId : Digest} {originClaims : List Multimap.Label}
+    {r : Provenance.RecallEntry}
+    (hNoRef : manifestRefusal st repo (.tag name) bytes refs manifestRefs subject = none)
+    (hPresent : st.manifests.lookup (repo, digestOf bytes) = some (existingBytes, existingMeta))
+    (hRecMem : r ∈ st.recalls.entries)
+    (hRecTarget : r.target = .contentDigest (ociManifestContentId existingBytes)) :
+    putManifest repo (.tag name) bytes mediaType refs manifestRefs subject st
+      writerTokenId originClaims = .error .denied := by
+  have hRec : isOciRecordRecalled st
+      (mkOciRecord st.domain (manifestKey repo (digestOf bytes))
+        (ociManifestContentId existingBytes) (manifestMetaLayout.encode existingMeta)
+        ⟨st.now, writerTokenId, Multimap.sortLabels originClaims⟩) = true := by
+    simp only [isOciRecordRecalled, Provenance.isRecalled, ociRecordToVariant, mkOciRecord,
+      List.any_eq_true]
+    exact ⟨r, hRecMem, by simp [Provenance.RecallEntry.matches, hRecTarget]⟩
+  simp [putManifest, hNoRef, hPresent, hRec]
+
+/-- **Healthy Writer Re-Publishes Token-Recalled Manifest
+(`putManifest_republishes_token_recalled_manifest`):**
+When an existing manifest `(repo, digestOf bytes)` is hidden ONLY because its
+previous writer token was revoked (`isOciRecordRecalled st existingRec = true`)
+while the new healthy writer's record is NOT recalled
+(`isOciRecordRecalled st newRec = false`):
+1. `putManifest` succeeds with `.ok st'`,
+2. updates `st'.attributions` at `m/<repo>:<d>` to the new healthy writer's
+   attribution (preserving it even when also updating a tag `t/<repo>:<name>`),
+3. stages a fresh `m/<repo>:<d>` WAL entry into `st'.batch.entries` (before any
+   tag WAL entry), and
+4. restores manifest visibility under `getManifestByDigest`! -/
+theorem putManifest_republishes_token_recalled_manifest {repo : Bytes} {reference : Reference}
+    {bytes mediaType : Bytes} {refs manifestRefs : List Bytes} {subject : Option Bytes}
+    {st : CatalogState} {existingBytes : Bytes} {existingMeta : ManifestMeta}
+    {writerTokenId : Digest} {originClaims : List Multimap.Label}
+    (hNoRef : manifestRefusal st repo reference bytes refs manifestRefs subject = none)
+    (hPresent : st.manifests.lookup (repo, digestOf bytes) = some (existingBytes, existingMeta))
+    (hOldRec : isOciRecordRecalled st
+      (mkOciRecord st.domain (manifestKey repo (digestOf bytes))
+        (ociManifestContentId existingBytes) (manifestMetaLayout.encode existingMeta)
+        (st.attrOf (manifestKey repo (digestOf bytes)))) = true)
+    (hNewOk : isOciRecordRecalled st
+      (mkOciRecord st.domain (manifestKey repo (digestOf bytes))
+        (ociManifestContentId existingBytes) (manifestMetaLayout.encode existingMeta)
+        ⟨st.now, writerTokenId, Multimap.sortLabels originClaims⟩) = false) :
+    ∃ st',
+      putManifest repo reference bytes mediaType refs manifestRefs subject st
+        writerTokenId originClaims = .ok st' ∧
+      st'.attrOf (manifestKey repo (digestOf bytes)) =
+        ⟨st.now, writerTokenId, Multimap.sortLabels originClaims⟩ ∧
+      (∃ e ∈ st'.batch.entries, e.ns = ociNamespace ∧ e.key = manifestKey repo (digestOf bytes) ∧
+        e.kind = .live) ∧
+      getManifestByDigest st' repo (digestOf bytes) =
+        some (digestOf bytes, existingBytes, existingMeta.mediaType) := by
+  let d := digestOf bytes
+  let mk := manifestKey repo d
+  let mCid := ociManifestContentId existingBytes
+  let mMetaBytes := manifestMetaLayout.encode existingMeta
+  let attr : OciAttribution := ⟨st.now, writerTokenId, Multimap.sortLabels originClaims⟩
+  have hMkAttrTag : ∀ name, mk ≠ tagKey repo name := by
+    intro name hEq
+    have hHead := congrArg List.head? hEq
+    simp [mk, manifestKey, tagKey, Ident.ascii] at hHead
+    cases hHead
+  cases reference with
+  | digest dig =>
+    let st' : CatalogState := { st with
+      attributions := upsertAssoc mk attr st.attributions
+      batch := st.batch.stageEntry (mkOciWalEntry mk mCid mMetaBytes st.now)
+      now := st.now + 1 }
+    have hAttrEq : st'.attrOf mk = attr := by
+      simp only [st', CatalogState.attrOf]
+      rw [lookup_upsertAssoc]
+      simp
+    refine ⟨st', ?_, hAttrEq, ?_, ?_⟩
+    · simp [putManifest, hNoRef, hPresent, hNewOk, hOldRec, d, mk, mCid, mMetaBytes, attr, st']
+    · refine ⟨mkOciWalEntry mk mCid mMetaBytes st.now, ?_, rfl, rfl, rfl⟩
+      simp [st', Wal.MicroBatch.stageEntry]
+    · unfold getManifestByDigest
+      simp only [st', hPresent]
+      have hRecF : isOciRecordRecalled st'
+          (mkOciRecord st'.domain mk mCid mMetaBytes (st'.attrOf mk)) = false := by
+        rw [hAttrEq]
+        exact hNewOk
+      simpa [d, mCid] using
+        (show (if isOciRecordRecalled st' (mkOciRecord st'.domain mk mCid mMetaBytes (st'.attrOf mk)) = true
+            then none else some (d, existingBytes, existingMeta.mediaType)) =
+          some (d, existingBytes, existingMeta.mediaType) by simp [hRecF])
+  | tag name =>
+    let tagPayload := encodeTagMeta d
+    let tk := tagKey repo name
+    let tEntry := mkOciWalEntry tk (ociTagContentId tagPayload) tagPayload st.now
+    let mEntry := mkOciWalEntry mk mCid mMetaBytes st.now
+    let st' : CatalogState := { st with
+      tags := upsertAssoc (repo, name) d st.tags
+      attributions := upsertAssoc tk attr (upsertAssoc mk attr st.attributions)
+      batch := (st.batch.stageEntry mEntry).stageEntry tEntry
+      now := st.now + 1 }
+    have hAttrEq : st'.attrOf mk = attr := by
+      simp only [st', CatalogState.attrOf]
+      rw [lookup_upsertAssoc]
+      have hNe : mk ≠ tk := hMkAttrTag name
+      simp only [hNe, ↓reduceIte]
+      rw [lookup_upsertAssoc]
+      simp
+    refine ⟨st', ?_, hAttrEq, ?_, ?_⟩
+    · simp [putManifest, hNoRef, hPresent, hNewOk, hOldRec, d, mk, mCid, mMetaBytes,
+        attr, tagPayload, tk, tEntry, mEntry, st']
+    · refine ⟨mEntry, ?_, rfl, rfl, rfl⟩
+      simp [st', Wal.MicroBatch.stageEntry]
+    · unfold getManifestByDigest
+      simp only [st', hPresent]
+      have hRecF : isOciRecordRecalled st'
+          (mkOciRecord st'.domain mk mCid mMetaBytes (st'.attrOf mk)) = false := by
+        rw [hAttrEq]
+        exact hNewOk
+      simpa [d, mCid] using
+        (show (if isOciRecordRecalled st' (mkOciRecord st'.domain mk mCid mMetaBytes (st'.attrOf mk)) = true
+            then none else some (d, existingBytes, existingMeta.mediaType)) =
+          some (d, existingBytes, existingMeta.mediaType) by simp [hRecF])
 
 /-- `putBlob` preserves `Sound` for any writer token identity and origin claims. -/
 theorem putBlob_preserves_sound {hash bytes : Bytes} {st st' : CatalogState}
@@ -2054,32 +2209,37 @@ theorem putManifest_preserves_sound {repo : Bytes} {reference : Reference}
                     · cases hEx : st.manifests.lookup (repo, digestOf bytes) with
                       | some existing =>
                         rw [hEx] at hPut
-                        cases reference with
-                        | digest _ =>
-                          cases hPut
-                          exact { hs with }
-                        | tag name =>
-                          cases hPut
-                          have hTagOk := hRefValid name rfl
-                          refine {
-                            blobsNodup := hs.blobsNodup
-                            manifestsNodup := hs.manifestsNodup
-                            tagsNodup := by dsimp only; exact nodup_keys_upsertAssoc hs.tagsNodup
-                            referrersNodup := hs.referrersNodup
-                            blobs := hs.blobs
-                            manifests := hs.manifests
-                            tags := fun r t tv hLk => by
-                              dsimp only at hLk
-                              rw [lookup_upsertAssoc] at hLk
-                              split at hLk
-                              · rename_i hEq
-                                cases hEq; cases hLk
-                                exact ⟨hRepo, hTagOk, by simp [hEx]⟩
-                              · exact hs.tags r t tv hLk
-                            referrers := hs.referrers
-                          }
+                        dsimp only at hPut
+                        split at hPut
+                        · cases hPut
+                        · cases reference with
+                          | digest _ =>
+                            cases hPut
+                            exact { hs with }
+                          | tag name =>
+                            cases hPut
+                            have hTagOk := hRefValid name rfl
+                            refine {
+                              blobsNodup := hs.blobsNodup
+                              manifestsNodup := hs.manifestsNodup
+                              tagsNodup := by dsimp only; exact nodup_keys_upsertAssoc hs.tagsNodup
+                              referrersNodup := hs.referrersNodup
+                              blobs := hs.blobs
+                              manifests := hs.manifests
+                              tags := fun r t tv hLk => by
+                                dsimp only at hLk
+                                rw [lookup_upsertAssoc] at hLk
+                                split at hLk
+                                · rename_i hEq
+                                  cases hEq; cases hLk
+                                  exact ⟨hRepo, hTagOk, by simp [hEx]⟩
+                                · exact hs.tags r t tv hLk
+                              referrers := hs.referrers
+                            }
                       | none =>
                         rw [hEx] at hPut
+                        dsimp only at hPut
+                        split at hPut; · cases hPut
                         cases hPut
                         refine {
                           blobsNodup := hs.blobsNodup
@@ -3222,8 +3382,10 @@ Any first-class OCI deletion tombstone (`v.kind = .tombstone`):
 1. Is completely ignored by `ociProtectedByLive` (`false`) regardless of its
    `metadata` bytes — it NEVER trips `anyTrustedCorrupt` and NEVER freezes OCI GC.
 2. Has ZERO effect on `ociProtectedByLive` of any other variant (`v :: live` vs `live`).
-3. Once no older same-key `.live` variant remains and its idle TTL expires, it is
-   evicted cleanly by BOTH `planCompactionRetention` and
+3. Once every surviving same-key `.live` variant has equal-or-higher trust,
+   carries all of `v`'s labels at equal trust (`v.labels ⊆ u.labels`), and is
+   strictly newer (`v.attestedAt < u.attestedAt`), and `v`'s idle TTL expires,
+   `v` is evicted cleanly by BOTH `planCompactionRetention` and
    `planCompactionRetentionFixpoint`! -/
 theorem oci_delete_tombstone_not_corrupt_and_evictable
     (ociRet : Multimap.Retention.NsRetention) (sizeOf : Variant → Nat)
@@ -3238,7 +3400,7 @@ theorem oci_delete_tombstone_not_corrupt_and_evictable
       Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches touches) v + ttl ≤ now →
       (∀ u ∈ variants, u.kind = .live → u.ns = v.ns → u.key = v.key →
         (isTrustedVariant v = true → isTrustedVariant u = true) ∧
-        (isTrustedVariant v = isTrustedVariant u → v.labels = u.labels) ∧
+        (isTrustedVariant v = isTrustedVariant u → ∀ l ∈ v.labels, l ∈ u.labels) ∧
         v.attestedAt < u.attestedAt) →
       v ∉ (Multimap.Retention.planCompactionRetention
             (ociRetentionPolicy ociRet sizeOf isTrustedVariant)
@@ -3309,26 +3471,32 @@ theorem oci_delete_tombstone_not_corrupt_and_evictable
             simp only [Multimap.Retention.tombstoneGuardsLive, Multimap.Retention.tombstoneBeats,
               pol, ociRetentionPolicy, hvTomb, beq_self_eq_true, Bool.true_and, List.any_eq_false]
             intro u hu
-            simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, bne_iff_ne,
+            simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, Bool.not_eq_true',
               decide_eq_true_eq, not_and]
             intro hUL hPrio
-            have ⟨hTrust, hSameLabels, hGt⟩ := hNoOlderLive u (hSub u hu) hUL.1.1 hUL.1.2 hUL.2
+            have ⟨hTrust, hSubLabels, hGt⟩ := hNoOlderLive u (hSub u hu) hUL.1.1 hUL.1.2 hUL.2
             cases hTv : isTrustedVariant v <;> cases hTu : isTrustedVariant u
             · simp only [hTv, hTu, Bool.false_eq_true, ↓reduceIte] at hPrio
-              rcases hPrio with hLt | ⟨_, (h1 | ⟨hEq, _⟩) | hNe⟩
+              rcases hPrio with hLt | ⟨_, (h1 | ⟨hEq, _⟩) | hAllF⟩
               · omega
               · omega
               · omega
-              · exact hNe (hSameLabels (by rw [hTv, hTu]))
+              · have hAllT : (v.labels.all fun l => u.labels.contains l) = true :=
+                  List.all_eq_true.mpr fun l hl =>
+                    List.contains_iff_mem.mpr (hSubLabels (by rw [hTv, hTu]) l hl)
+                rw [hAllT] at hAllF; cases hAllF
             · simp only [hTv, hTu, Bool.false_eq_true, ↓reduceIte] at hPrio
               rcases hPrio with hLt | ⟨hEq, _⟩ <;> omega
             · exact absurd (hTrust hTv) (by simp [hTu])
             · simp only [hTv, hTu, ↓reduceIte] at hPrio
-              rcases hPrio with hLt | ⟨_, (h1 | ⟨hEq, _⟩) | hNe⟩
+              rcases hPrio with hLt | ⟨_, (h1 | ⟨hEq, _⟩) | hAllF⟩
               · omega
               · omega
               · omega
-              · exact hNe (hSameLabels (by rw [hTv, hTu]))
+              · have hAllT : (v.labels.all fun l => u.labels.contains l) = true :=
+                  List.all_eq_true.mpr fun l hl =>
+                    List.contains_iff_mem.mpr (hSubLabels (by rw [hTv, hTu]) l hl)
+                rw [hAllT] at hAllF; cases hAllF
           have hProtF : effPol.protectedByLive live v = false := by
             show (ociProtectedByLive isTrustedVariant live v ||
               Multimap.Retention.tombstoneGuardsLive pol live v) = false

@@ -29,8 +29,9 @@ reader find the i-th entry or split a directory into ranges without reading
 the leaves. A node's identifier is `Ident.id .node` of its encoding.
 
 Names and link targets are byte strings, not text: they are arbitrary bytes.
-This layer does not check that a name is a valid entry name or that names
-ascend; the reader of a whole tree does (`load`).
+This layer enforces strictly ascending names on leaf items and inner children
+(`readNode`) and positive child counts, while entry-name validity (`validName`)
+and cross-node tree structure are checked by the tree loader (`load`).
 
 ## What an implementer must do
 

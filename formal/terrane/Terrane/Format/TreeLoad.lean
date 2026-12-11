@@ -254,10 +254,12 @@ def childrenBoundedWith (hash : Hash) (fetch : Content.Fetch) (level : Nat)
     Option Bytes → List Child → Option (List (List Item))
   | _, [] => some []
   | lo, c :: rest =>
-    match childWith hash fetch level (beneath lo (some c.lastName)) c,
-          childrenBoundedWith hash fetch level beneath (some c.lastName) rest with
-    | some xs, some xss => some (xs :: xss)
-    | _, _ => none
+    match childWith hash fetch level (beneath lo (some c.lastName)) c with
+    | none => none
+    | some xs =>
+      match childrenBoundedWith hash fetch level beneath (some c.lastName) rest with
+      | none => none
+      | some xss => some (xs :: xss)
 
 /-- The directory entries at or beneath a node under `hash` within strict key
 interval `(lo, hi]`. On inner nodes, verifies every child's `lastName` lies in
@@ -1139,6 +1141,7 @@ theorem itemsAtWith_rejects_overlapping_sibling_child
   simp only [itemsAtWith, itemsAtBoundedWith]
   split
   · simp [childrenBoundedWith, hC1None]
+    cases childWith hash fetch 2 (itemsAtBoundedWith hash fetch (fuel + 1) none (some c0.lastName)) c0 <;> rfl
   · rfl
 
 /-- Whatever `loadWith` returns is a canonical, representable directory whose

@@ -974,11 +974,13 @@ theorem nix_tombstone_suppresses_live_and_blocks_fallback
 
 /-- Selects a valid Nix binding for `storeHash` (matching `pinned?` when
 provided) while enforcing `freshnessPolicyAllowed`, `checkFreshness`, recall
-barriers over unfiltered `allVariants`, and live higher-tier barriers over
-`validAll` (before `pinned?` filtering). -/
+barriers over unfiltered `allVariants` (under `effectiveRecalls snap extraRecalls`,
+combining compacted `snap.recalls` with immediate uncompacted `extraRecalls`),
+and live higher-tier barriers over `validAll` (before `pinned?` filtering). -/
 def selectBindingWithVariants (cfg : Config) (env : RouterEnv) (snap : Snapshot)
     (ts : Option Timestamp) (allVariants : List Variant) (bindings : List NixBinding)
-    (sel : Selector) (storeHash : Bytes) (pinned? : Option (StorePath × Digest)) :
+    (sel : Selector) (storeHash : Bytes) (pinned? : Option (StorePath × Digest))
+    (extraRecalls : RecallSet := ⟨[]⟩) :
     Option NixBinding :=
   if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     none
@@ -993,31 +995,35 @@ def selectBindingWithVariants (cfg : Config) (env : RouterEnv) (snap : Snapshot)
       match pinned? with
       | none => true
       | some (expPath, expNar) => (b.storePath == expPath) && (b.narHash == expNar)
-    selectBindingFromTiers sel.requiredLocal snap.recalls allKeyVariants validAll valid
-      (sortTiersDesc sel.tiers)
+    selectBindingFromTiers sel.requiredLocal (effectiveRecalls snap extraRecalls) allKeyVariants
+      validAll valid (sortTiersDesc sel.tiers)
 
 /-- Selects a valid Nix binding for `storeHash`, evaluating recall and live
 higher-tier barriers over all unfiltered `bindings.map NixBinding.variant` before
 `BindingValid` or `pinned?` filtering. -/
 def selectBinding (cfg : Config) (env : RouterEnv) (snap : Snapshot)
     (ts : Option Timestamp) (bindings : List NixBinding) (sel : Selector)
-    (storeHash : Bytes) (pinned? : Option (StorePath × Digest)) : Option NixBinding :=
+    (storeHash : Bytes) (pinned? : Option (StorePath × Digest))
+    (extraRecalls : RecallSet := ⟨[]⟩) : Option NixBinding :=
   selectBindingWithVariants cfg env snap ts (bindings.map NixBinding.variant) bindings sel
-    storeHash pinned?
+    storeHash pinned? extraRecalls
 
 /-- Every binding returned by `selectBindingWithVariants` is in `bindings`,
 satisfies `BindingValid cfg`, matches `storeHash` (and exact `(expPath, expNar)`
-if pinned), is non-recalled, and satisfies a permitted tier in `sel.tiers`. -/
+if pinned), is non-recalled under `effectiveRecalls snap extraRecalls`, and
+satisfies a permitted tier in `sel.tiers`. -/
 theorem selectBindingWithVariants_spec {cfg : Config} {env : RouterEnv} {snap : Snapshot}
     {ts : Option Timestamp} {allVariants : List Variant} {bindings : List NixBinding}
-    {sel : Selector} {storeHash : Bytes} {pinned? : Option (StorePath × Digest)} {b : NixBinding}
-    (picked : selectBindingWithVariants cfg env snap ts allVariants bindings sel storeHash pinned? = some b) :
+    {sel : Selector} {storeHash : Bytes} {pinned? : Option (StorePath × Digest)}
+    {extraRecalls : RecallSet} {b : NixBinding}
+    (picked : selectBindingWithVariants cfg env snap ts allVariants bindings sel storeHash
+      pinned? extraRecalls = some b) :
     b ∈ bindings ∧
       BindingValid cfg b = true ∧
       b.storePath.hash = storeHash ∧
       (∀ expPath expNar, pinned? = some (expPath, expNar) →
         b.storePath = expPath ∧ b.narHash = expNar) ∧
-      isRecalled snap.recalls b.variant = false ∧
+      isRecalled (effectiveRecalls snap extraRecalls) b.variant = false ∧
       ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true := by
   unfold selectBindingWithVariants at picked
   split at picked; · cases picked
@@ -1048,8 +1054,33 @@ theorem selectBinding_spec {cfg : Config} {env : RouterEnv} {snap : Snapshot}
       (∀ expPath expNar, pinned? = some (expPath, expNar) →
         b.storePath = expPath ∧ b.narHash = expNar) ∧
       isRecalled snap.recalls b.variant = false ∧
-      ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true :=
-  selectBindingWithVariants_spec picked
+      ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true := by
+  have h := selectBindingWithVariants_spec (extraRecalls := ⟨[]⟩) picked
+  have hEff : effectiveRecalls snap ⟨[]⟩ = snap.recalls := by
+    cases hR : snap.recalls; simp [effectiveRecalls, hR]
+  rw [hEff] at h
+  exact h
+
+/-- **Immediate Uncompacted Recall Enforcement (Nix Binding):**
+No binding whose variant is recalled in `extraRecalls` can ever be returned by
+`selectBindingWithVariants`, even before compaction folds `extraRecalls` into
+`snap.recalls`. -/
+theorem selectBindingWithVariants_hides_extraRecalls {cfg : Config} {env : RouterEnv}
+    {snap : Snapshot} {ts : Option Timestamp} {allVariants : List Variant}
+    {bindings : List NixBinding} {sel : Selector} {storeHash : Bytes}
+    {pinned? : Option (StorePath × Digest)} {extraRecalls : RecallSet} {b : NixBinding}
+    (hRec : isRecalled extraRecalls b.variant = true)
+    (picked : selectBindingWithVariants cfg env snap ts allVariants bindings sel storeHash
+      pinned? extraRecalls = some b) : False := by
+  have hNotRec := (selectBindingWithVariants_spec picked).2.2.2.2.1
+  have hExtraFalse := (isRecalled_effectiveRecalls_false hNotRec).2
+  rw [hRec] at hExtraFalse
+  cases hExtraFalse
+
+private theorem effectiveRecalls_empty (snap : Snapshot) :
+    effectiveRecalls snap ⟨[]⟩ = snap.recalls := by
+  cases h : snap.recalls
+  simp [effectiveRecalls, h]
 
 /-- **Scrubbed Recalled Variant Blocks Fallback (`allowFallbackOnRecall = false`):**
 If an unfiltered Tier-1 variant `v ∈ allVariants` for `(nixNamespace, storeHash)`
@@ -1074,7 +1105,7 @@ theorem scrubbed_recalled_variant_blocks_fallback {cfg : Config} {env : RouterEn
   split; · rfl
   split; · rfl
   dsimp only
-  rw [hTiers]
+  rw [hTiers, effectiveRecalls_empty]
   unfold selectBindingFromTiers
   simp only [Provenance.selectTiered, Provenance.classifyEmptyTier]
   have hAdmNil : ((((bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).filter
@@ -1124,7 +1155,7 @@ theorem pinned_edge_cannot_bypass_recall_barrier {cfg : Config} {env : RouterEnv
   split; · rfl
   split; · rfl
   dsimp only
-  rw [hTiers]
+  rw [hTiers, effectiveRecalls_empty]
   unfold selectBindingFromTiers
   simp only [Provenance.selectTiered, Provenance.classifyEmptyTier]
   have hAdmNil : ((((bindings.filter fun b => BindingValid cfg b && (b.storePath.hash == storeHash)).filter
@@ -1178,7 +1209,7 @@ theorem recall_monotone_blocks_tier2_downgrade {cfg : Config} {env : RouterEnv}
   split; · rfl
   split; · rfl
   dsimp only
-  rw [hTiers]
+  rw [hTiers, effectiveRecalls_empty]
   unfold selectBindingFromTiers
   apply Provenance.selectTiered_blocked
   simp only [Provenance.classifyEmptyTier]
@@ -1248,24 +1279,27 @@ by `authorizedCanonicalizeClosure` so recalled records whose payload failed
 `freshnessPolicyAllowed` and `checkFreshness` upfront even when `roots = []`! -/
 def canonicalizeClosureWithVariants (cfg : Config) (env : RouterEnv) (snap : Snapshot)
     (ts : Option Timestamp) (allVariants : List Variant) (bindings : List NixBinding)
-    (sel : Selector) (fuel : Nat) (roots : List Bytes) : Except ClosureError CanonicalClosure :=
+    (sel : Selector) (fuel : Nat) (roots : List Bytes)
+    (extraRecalls : RecallSet := ⟨[]⟩) : Except ClosureError CanonicalClosure :=
   if !freshnessPolicyAllowed env.minFreshness sel.freshness then
     .error .unauthorized
   else if !checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
       sel.freshness sel.localFloorSeq env.now snap ts then
     .error .unauthorized
   else
-    canonicalizeLoop (selectBindingWithVariants cfg env snap ts allVariants bindings sel) fuel []
-      (roots.map fun r => (r, none))
+    canonicalizeLoop
+      (fun h p => selectBindingWithVariants cfg env snap ts allVariants bindings sel h p extraRecalls)
+      fuel [] (roots.map fun r => (r, none))
 
 /-- Fixpoint closure canonicalization for a set of root store-path hashes under
 a single provenance `Selector` and cache config `cfg`, checking freshness upfront
 even when `roots = []`. -/
 def canonicalizeClosure (cfg : Config) (env : RouterEnv) (snap : Snapshot)
     (ts : Option Timestamp) (bindings : List NixBinding) (sel : Selector)
-    (fuel : Nat) (roots : List Bytes) : Except ClosureError CanonicalClosure :=
+    (fuel : Nat) (roots : List Bytes)
+    (extraRecalls : RecallSet := ⟨[]⟩) : Except ClosureError CanonicalClosure :=
   canonicalizeClosureWithVariants cfg env snap ts (bindings.map NixBinding.variant)
-    bindings sel fuel roots
+    bindings sel fuel roots extraRecalls
 
 /-- **End-to-End Authorized Nix Closure Canonicalization:**
 Composes full token wire well-formedness (`Format.Token.wellFormed` +
@@ -1276,8 +1310,10 @@ can NEVER bypass freshness!), full `Manifest` ↔ `Snapshot` ↔ `l1` binding
 (including `catalogId` equality) against canonical `Multimap.multimapRoot l1`,
 `collectValidatedWalEntries`, `Multimap.overlayAttributed`, and
 `variantOfRecord` (with per-record `localLabels`) with
-`canonicalizeClosureWithVariants`! Passes ALL unfiltered overlaid `Variant`s so
-scrubbed recalled Tier-1 records still trigger `allowFallbackOnRecall = false`! -/
+`canonicalizeClosureWithVariants` (enforcing immediate uncompacted
+`extraRecalls` alongside `snap.recalls`)! Passes ALL unfiltered overlaid
+`Variant`s so scrubbed recalled Tier-1 records still trigger
+`allowFallbackOnRecall = false`! -/
 def authorizedCanonicalizeClosure (hash : Hash) (cfg : Config) (env : RouterEnv)
     (token : Authz.Token) (possession : Authz.Signature)
     (manifest : Multimap.Manifest)
@@ -1290,7 +1326,8 @@ def authorizedCanonicalizeClosure (hash : Hash) (cfg : Config) (env : RouterEnv)
     (closureOf : Multimap.Record → Option Digest)
     (decodeNix : Multimap.Record → Variant → Option NixBinding)
     (sel : Selector) (fuel : Nat) (roots : List Bytes)
-    (reloadedAfterGap : Bool := false) :
+    (reloadedAfterGap : Bool := false)
+    (extraRecalls : RecallSet := ⟨[]⟩) :
     Except ClosureError CanonicalClosure :=
   if !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
@@ -1331,6 +1368,7 @@ def authorizedCanonicalizeClosure (hash : Hash) (cfg : Config) (env : RouterEnv)
         | some b => if b.variant == v then some b else none
         | none => none
       canonicalizeClosureWithVariants cfg env snap ts allVariants bindings sel fuel roots
+        extraRecalls
 
 /-! ## Loop Invariants, Termination & Formal Guarantees -/
 
@@ -1512,13 +1550,15 @@ private theorem canonicalizeLoop_inv
 private theorem canonicalizeClosureWithVariants_ok_inv {cfg : Config} {env : RouterEnv}
     {snap : Snapshot} {ts : Option Timestamp} {allVariants : List Variant}
     {bindings : List NixBinding} {sel : Selector} {fuel : Nat} {roots : List Bytes}
-    {closure : CanonicalClosure}
-    (ok : canonicalizeClosureWithVariants cfg env snap ts allVariants bindings sel fuel roots = .ok closure) :
+    {extraRecalls : RecallSet} {closure : CanonicalClosure}
+    (ok : canonicalizeClosureWithVariants cfg env snap ts allVariants bindings sel fuel roots
+      extraRecalls = .ok closure) :
     freshnessPolicyAllowed env.minFreshness sel.freshness = true ∧
       checkFreshness env.sigScheme env.snapshotKeys env.tsKeys env.catalogId env.domain
         sel.freshness sel.localFloorSeq env.now snap ts = true ∧
-      canonicalizeLoop (selectBindingWithVariants cfg env snap ts allVariants bindings sel) fuel []
-        (roots.map fun r => (r, none)) = .ok closure := by
+      canonicalizeLoop
+        (fun h p => selectBindingWithVariants cfg env snap ts allVariants bindings sel h p extraRecalls)
+        fuel [] (roots.map fun r => (r, none)) = .ok closure := by
   unfold canonicalizeClosureWithVariants at ok
   split at ok; · cases ok
   rename_i hPol
@@ -1561,12 +1601,13 @@ theorem canonicalize_unique_narHash {cfg : Config} {env : RouterEnv} {snap : Sna
 theorem canonicalizeWithVariants_all_admitted {cfg : Config} {env : RouterEnv}
     {snap : Snapshot} {ts : Option Timestamp} {allVariants : List Variant}
     {bindings : List NixBinding} {sel : Selector}
-    {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
-    (ok : canonicalizeClosureWithVariants cfg env snap ts allVariants bindings sel fuel roots = .ok closure)
+    {fuel : Nat} {roots : List Bytes} {extraRecalls : RecallSet} {closure : CanonicalClosure}
+    (ok : canonicalizeClosureWithVariants cfg env snap ts allVariants bindings sel fuel roots
+      extraRecalls = .ok closure)
     {h : Bytes} {b : NixBinding} (mem : (h, b) ∈ closure) :
     BindingValid cfg b = true ∧
       b.storePath.hash = h ∧
-      isRecalled snap.recalls b.variant = false ∧
+      isRecalled (effectiveRecalls snap extraRecalls) b.variant = false ∧
       ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true := by
   have hLoop := (canonicalizeClosureWithVariants_ok_inv ok).2.2
   have ⟨_, hR, _, _, _⟩ := canonicalizeLoop_inv fuel [] (roots.map fun r => (r, none)) closure
@@ -1586,15 +1627,20 @@ theorem canonicalize_all_admitted {cfg : Config} {env : RouterEnv} {snap : Snaps
     BindingValid cfg b = true ∧
       b.storePath.hash = h ∧
       isRecalled snap.recalls b.variant = false ∧
-      ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true :=
-  canonicalizeWithVariants_all_admitted ok mem
+      ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true := by
+  have h := canonicalizeWithVariants_all_admitted (extraRecalls := ⟨[]⟩) ok mem
+  have hEff : effectiveRecalls snap ⟨[]⟩ = snap.recalls := by
+    cases hR : snap.recalls; simp [effectiveRecalls, hR]
+  rw [hEff] at h
+  exact h
 
 /-- **Content-Pinned Transitive Closure (With Explicit Unfiltered Variants):** -/
 theorem canonicalizeWithVariants_content_pinned {cfg : Config} {env : RouterEnv}
     {snap : Snapshot} {ts : Option Timestamp} {allVariants : List Variant}
     {bindings : List NixBinding} {sel : Selector}
-    {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
-    (ok : canonicalizeClosureWithVariants cfg env snap ts allVariants bindings sel fuel roots = .ok closure) :
+    {fuel : Nat} {roots : List Bytes} {extraRecalls : RecallSet} {closure : CanonicalClosure}
+    (ok : canonicalizeClosureWithVariants cfg env snap ts allVariants bindings sel fuel roots
+      extraRecalls = .ok closure) :
     (∀ r ∈ roots, ∃ b, (r, b) ∈ closure) ∧
       (∀ h b, (h, b) ∈ closure → ∀ rPath rNar, (rPath, rNar) ∈ b.refs →
         ∃ rb, (rPath.hash, rb) ∈ closure ∧ rb.storePath = rPath ∧ rb.narHash = rNar) := by
@@ -1668,6 +1714,7 @@ theorem canonicalize_rejects_unadmitted_pin {cfg : Config} {env : RouterEnv}
   obtain ⟨rb, hrb, hP, hNar⟩ := (canonicalize_content_pinned ok).2 h b inClosure rPath rNar edge
   obtain ⟨pinned?, hSel⟩ := hR rPath.hash rb hrb
   obtain ⟨hMem, hVal, _, _, hNotRec, tier, hTier, hMatch⟩ := selectBindingWithVariants_spec hSel
+  rw [effectiveRecalls_empty] at hNotRec
   have hFalse := noAdmitted rb hMem hVal hP hNar hNotRec tier hTier
   rw [hFalse] at hMatch; cases hMatch
 
@@ -1732,10 +1779,10 @@ theorem authorizedCanonicalizeClosure_sound {hash : Hash} {cfg : Config} {env : 
     {closureOf : Multimap.Record → Option Digest}
     {decodeNix : Multimap.Record → Variant → Option NixBinding}
     {sel : Selector} {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
-    {reloadedAfterGap : Bool}
+    {reloadedAfterGap : Bool} {extraRecalls : RecallSet}
     (ok : authorizedCanonicalizeClosure hash cfg env token possession manifest l1 budget
       pulledByWriter snap ts policies localLabels endorsements closureOf decodeNix sel fuel roots
-      reloadedAfterGap = .ok closure) :
+      reloadedAfterGap extraRecalls = .ok closure) :
     Format.Token.wellFormed token = true ∧
       Format.Token.withinLimits token (Format.Token.encode token).length = true ∧
       Authz.authorize env.authScheme env.issuers env.now token
@@ -1752,7 +1799,8 @@ theorem authorizedCanonicalizeClosure_sound {hash : Hash} {cfg : Config} {env : 
       Multimap.isCanonical l1 = true ∧
       Multimap.isValid l1 = true ∧
       (∀ h b, (h, b) ∈ closure →
-        BindingValid cfg b = true ∧ isRecalled snap.recalls b.variant = false ∧
+        BindingValid cfg b = true ∧
+          isRecalled (effectiveRecalls snap extraRecalls) b.variant = false ∧
           ∃ tier ∈ sel.tiers, Variant.satisfiesTier sel.requiredLocal tier b.variant = true) ∧
       (∀ h b, (h, b) ∈ closure → ∀ rPath rNar, (rPath, rNar) ∈ b.refs →
         ∃ rb, (rPath.hash, rb) ∈ closure ∧ rb.storePath = rPath ∧ rb.narHash = rNar) := by
@@ -1785,6 +1833,28 @@ theorem authorizedCanonicalizeClosure_sound {hash : Hash} {cfg : Config} {env : 
       have hA := canonicalizeWithVariants_all_admitted ok hb
       exact ⟨hA.1, hA.2.2.1, hA.2.2.2⟩
     · exact (canonicalizeWithVariants_content_pinned ok).2
+
+/-- **Immediate Uncompacted Recall Enforcement (Authorized Nix Closure):**
+No binding whose variant is recalled in `extraRecalls` can appear in any closure
+returned by `authorizedCanonicalizeClosure` — even before compaction folds
+`extraRecalls` into `snap.recalls`. -/
+theorem authorizedCanonicalizeClosure_hides_extraRecalls {hash : Hash} {cfg : Config}
+    {env : RouterEnv} {token : Authz.Token} {possession : Authz.Signature}
+    {manifest : Multimap.Manifest} {l1 : Multimap.Multimap} {budget : Wal.Budget}
+    {pulledByWriter : List (Bytes × List Wal.ListedWalObject)}
+    {snap : Snapshot} {ts : Option Timestamp}
+    {policies : List QuorumPolicy} {localLabels : Multimap.Record → List (Bytes × Bytes)}
+    {endorsements : List Endorsement} {closureOf : Multimap.Record → Option Digest}
+    {decodeNix : Multimap.Record → Variant → Option NixBinding}
+    {sel : Selector} {fuel : Nat} {roots : List Bytes} {closure : CanonicalClosure}
+    {reloadedAfterGap : Bool} {extraRecalls : RecallSet}
+    (ok : authorizedCanonicalizeClosure hash cfg env token possession manifest l1 budget
+      pulledByWriter snap ts policies localLabels endorsements closureOf decodeNix sel fuel roots
+      reloadedAfterGap extraRecalls = .ok closure)
+    {h : Bytes} {b : NixBinding} (mem : (h, b) ∈ closure) :
+    isRecalled extraRecalls b.variant = false := by
+  have hNotRec := ((authorizedCanonicalizeClosure_sound ok).2.2.2.2.2.2.2.2.2.2.2.2.2.1 h b mem).2.1
+  exact (isRecalled_effectiveRecalls_false hNotRec).2
 
 /-! ## Explicit Termination / Fuel Bound (Even Under Reference Cycles) -/
 
@@ -2368,6 +2438,7 @@ theorem canonicalize_pinned_coexistence {cfg : Config} {env : RouterEnv}
               simp only [hRawEmpty, List.any_nil, List.isEmpty_nil,
                 Bool.not_true, Bool.false_or, Bool.false_eq_true, hNoLive, ↓reduceIte, hMiss]
               exact ih (fun x hx => hSub x (List.mem_cons_of_mem _ hx)) hInRest
+    rw [effectiveRecalls_empty] at hSel
     exact hNotNone (sortTiersDesc sel.tiers) (fun t ht => mem_sortTiersDesc.mp ht)
       (mem_sortTiersDesc.mpr hTier) hSel
 
@@ -2441,7 +2512,8 @@ def hotcacheAuthorizedCanonicalizeClosure (hash : Hash) (cfg : Config) (env : Ro
     (closureOf : Multimap.Record → Option Digest)
     (decodeNix : Multimap.Record → Variant → Option NixBinding)
     (sel : Selector) (fuel : Nat) (roots : List Bytes)
-    (reloadedAfterGap : Bool := false) :
+    (reloadedAfterGap : Bool := false)
+    (extraRecalls : RecallSet := ⟨[]⟩) :
     Except ClosureError CanonicalClosure :=
   if !Format.Token.wellFormed token ||
      !Format.Token.withinLimits token (Format.Token.encode token).length then
@@ -2489,7 +2561,8 @@ def hotcacheAuthorizedCanonicalizeClosure (hash : Hash) (cfg : Config) (env : Ro
             (variantOfRecord env policies localLabels endorsements closureOf)
           let keyBindings := keyRecs.filterMap
             (decodeNixRecord env policies localLabels endorsements closureOf decodeNix)
-          .ok (selectBindingWithVariants cfg env snap ts keyVariants keyBindings sel storeHash pinned?)
+          .ok (selectBindingWithVariants cfg env snap ts keyVariants keyBindings sel storeHash
+            pinned? extraRecalls)
       canonicalizeLoopFallible resolveLazy fuel [] (roots.map fun r => (r, none))
 
 /-- **Forged Hotcache Fail-Closed (Nix Closure):** If `hotcacheDigest hc ≠
