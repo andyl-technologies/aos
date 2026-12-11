@@ -6,6 +6,7 @@ fn request() -> HybridIngressAssertion {
     HybridIngressAssertion {
         version: 1,
         deployment_id: "deployment-1".into(),
+        deployment_incarnation: None,
         issued_at: 100,
         expires_at: 130,
         request_id: "live-request-1".into(),
@@ -50,10 +51,12 @@ fn live_grant_binds_complete_original_and_separate_purpose() {
         target
     );
     assert!(key.verify_delivery(&signed, &request, 101).is_err());
-    assert!(HybridIngressKey::new([20; 32])
-        .unwrap()
-        .verify_live_delivery(&signed, &request, 101)
-        .is_err());
+    assert!(
+        HybridIngressKey::new([20; 32])
+            .unwrap()
+            .verify_live_delivery(&signed, &request, 101)
+            .is_err()
+    );
     for changed in [
         "request",
         "path",

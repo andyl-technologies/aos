@@ -14,12 +14,14 @@ use crate::backend::schema_lineage::MAX_SCHEMA_DEFINITION_BYTES;
 use crate::backend::schema_lineage::MAX_SCHEMA_IDENTIFIER_BYTES;
 use crate::backend::schema_lineage::MAX_SCHEMA_IDENTITY_BYTES;
 use crate::backend::schema_lineage::MAX_SCHEMA_OBJECTS;
+use crate::backend::schema_lineage::MINIMUM_SERVING_GENERATION_CONFIG_KEY;
 use crate::backend::schema_lineage::RESET_REQUIRED;
 use crate::backend::schema_lineage::SchemaAdmission;
 use crate::backend::schema_lineage::ServingVersionWindow;
 use crate::backend::schema_lineage::SqliteMigrationLedger;
 use crate::backend::schema_lineage::SqliteSchemaObject;
-use crate::backend::schema_lineage::admit_sqlite_window;
+use crate::backend::schema_lineage::admit_sqlite_window_with_floor;
+use crate::backend::schema_lineage::parse_minimum_serving_generation;
 use crate::db::HISTORICAL_SCHEMA_IDENTITY;
 use crate::db::MIGRATIONS;
 use crate::db::SCHEMA_IDENTITY;
@@ -96,6 +98,14 @@ pub(super) async fn migrate_with_window(
                         "forward SQLite schema version did not settle"
                     );
                 }
+                sqlx::query(
+                    "INSERT INTO instance_config(config_key, value) VALUES (?1, ?2)
+                     ON CONFLICT(config_key) DO NOTHING",
+                )
+                .bind(MINIMUM_SERVING_GENERATION_CONFIG_KEY)
+                .bind(window.min_serving_version.to_string())
+                .execute(&mut *transaction)
+                .await?;
             }
             let current = inspect_sqlite(&mut transaction, window)
                 .await
@@ -237,12 +247,31 @@ async fn inspect_sqlite(
                 .fetch_all(&mut *connection)
                 .await?;
     }
-    admit_sqlite_window(
+    let mut min_serving_generation = None;
+    if objects
+        .iter()
+        .any(|object| object.kind == "table" && object.name == "instance_config")
+    {
+        if let Some(raw) = sqlx::query_scalar::<_, String>(
+            "SELECT value FROM instance_config WHERE config_key = ?1",
+        )
+        .bind(MINIMUM_SERVING_GENERATION_CONFIG_KEY)
+        .fetch_optional(&mut *connection)
+        .await?
+        {
+            min_serving_generation = Some(
+                parse_minimum_serving_generation(&raw)
+                    .map_err(|_| anyhow::anyhow!(RESET_REQUIRED))?,
+            );
+        }
+    }
+    admit_sqlite_window_with_floor(
         &objects,
         SqliteMigrationLedger::Native,
         &versions,
         &[],
         &identities,
+        min_serving_generation,
         window,
     )
 }

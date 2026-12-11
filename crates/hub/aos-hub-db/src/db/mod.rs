@@ -459,6 +459,15 @@ mod native_direct_upload;
 mod publish_lease;
 pub use publish_lease::DEFAULT_ABANDONED_PUBLICATION_TTL_SECS;
 mod registry_accounting;
+mod restore_fencing;
+pub use restore_fencing::{
+    DEPLOYMENT_INCARNATION_CONFIG_KEY, PostRestoreReconciliationEvidence,
+    PostRestoreReconciliationReport, RESTORE_RECONCILIATION_PENDING_CONFIG_KEY,
+    RESTORE_REVOCATION_FLOOR_AT_CONFIG_KEY, RESTORE_REVOCATION_HORIZON_AT_CONFIG_KEY,
+    RESTORE_REVOCATION_SYNC_PENDING_CONFIG_KEY, RestoreFencingOptions, RestoreFencingReport,
+    RestoreRevocationLog, RestoreRevocationState, claim_token_incarnation,
+    format_incarnation_claim_token, parse_incarnation_claim_token,
+};
 mod session_identity;
 mod storage_authority;
 

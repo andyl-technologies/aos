@@ -348,7 +348,13 @@ pub(super) async fn run_job_envelope(
         attempt
     );
 
-    match run_job(envelope, state, env).await {
+    let fence = WorkerJobEffectFence {
+        db: &db,
+        operation_id: &envelope.operation_id,
+        claim_token: &claim_token,
+    };
+
+    match run_job(envelope, &fence, state, env).await {
         Ok(()) => db
             .complete_worker_job(&envelope.operation_id, &claim_token, now_for_worker())
             .await
@@ -373,12 +379,42 @@ pub(super) async fn run_job_envelope(
     }
 }
 
+/// Durable lease fence verified and renewed before each Worker queue job side
+/// effect (`RUN-8`, `RUN-16`).
+struct WorkerJobEffectFence<'a> {
+    db: &'a aos_hub_db::db::Database,
+    operation_id: &'a str,
+    claim_token: &'a str,
+}
+
+impl WorkerJobEffectFence<'_> {
+    async fn assert_live(&self, stage: &str) -> Result<()> {
+        let alive = self
+            .db
+            .renew_worker_job_claim(self.operation_id, self.claim_token, now_for_worker(), 900)
+            .await
+            .map_err(|error| {
+                worker::Error::RustError(format!(
+                    "verify worker job claim before {stage}: {error:#}"
+                ))
+            })?;
+        if !alive {
+            return Err(worker::Error::RustError(format!(
+                "job operation {} lost its claim lease or was fenced before {stage}",
+                self.operation_id
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Runs one deferred [`Job`](aos_hub_service::jobs::Job) in its caller's isolate.
 ///
 /// Queue callers use the remote SQL backend; the retained internal endpoint
 /// uses colocated SQL for compatibility and runtime tests.
-pub(super) async fn run_job(
+async fn run_job(
     envelope: &aos_hub_service::jobs::JobEnvelope,
+    fence: &WorkerJobEffectFence<'_>,
     state: Option<&State>,
     env: &Env,
 ) -> Result<()> {
@@ -391,6 +427,7 @@ pub(super) async fn run_job(
         );
         return Ok(());
     }
+    fence.assert_live("job_dispatch").await?;
     let make = || job_backend(state, env);
     match &envelope.job {
         Job::DispatchMaintenance => run_cron(state, env, envelope).await?,
@@ -398,7 +435,9 @@ pub(super) async fn run_job(
             // Registry deletion and due full-mirror syncs do not depend on
             // domain-probe configuration, so a probe failure must not stall them.
             let probes = run_domain_probes(make(), env).await;
+            fence.assert_live("registry_deletions").await?;
             run_registry_deletions(make(), env, envelope).await?;
+            fence.assert_live("mirror_syncs").await?;
             run_due_mirror_syncs(make(), env).await;
             probes?;
         }
@@ -427,11 +466,13 @@ pub(super) async fn run_job(
             )
             .with_guard_env(env.clone());
             let now = now_for_worker();
+            fence.assert_live("reap_cache_tombstones").await?;
             aos_hub_service::cache_scan::reap_due_cache_tombstones(&db, now)
                 .await
                 .map_err(|error| {
                     worker::Error::RustError(format!("job recover cache tombstones: {error:#}"))
                 })?;
+            fence.assert_live("recover_expired_cache_writes").await?;
             aos_hub_service::cache_scan::recover_expired_cache_writes(
                 &db,
                 &provider,
@@ -579,6 +620,9 @@ pub(super) async fn run_job(
                     ))
                 })?
             {
+                fence
+                    .assert_live("enqueue_oci_inventory_continuation")
+                    .await?;
                 crate::workerqueue::WorkerQueue::from_env(env)?
                     .enqueue_envelopes(&[next])
                     .await
@@ -761,6 +805,7 @@ pub(super) async fn run_job(
                                 "job reindex {registry_id} generation status disappeared"
                             ))
                         })?;
+                    fence.assert_live("complete_registry_index_build").await?;
                     db.complete_registry_index_build(
                         *registry_id,
                         &build_id,
@@ -777,6 +822,7 @@ pub(super) async fn run_job(
                             "job reindex {registry_id} generation completion: {error:#}"
                         ))
                     })?;
+                    fence.assert_live("post_reindex_cache_purge").await?;
                     rebuild_worker_directory(db.as_ref(), env).await?;
                     purge_registry_browse_cache(env, &registry.slug).await?;
                 }

@@ -249,6 +249,26 @@ impl Permission {
         }
     }
 
+    /// Returns whether this permission authorizes only read-only observation
+    /// without mutating control, publication, storage, or IAM state.
+    #[must_use]
+    pub const fn is_read_only(self) -> bool {
+        matches!(
+            self,
+            Self::Read
+                | Self::BindingRead
+                | Self::PlacementRead
+                | Self::PlacementPolicyRead
+                | Self::DomainRead
+                | Self::NetworkPolicyRead
+                | Self::EndpointRead
+                | Self::GatewayRead
+                | Self::RouteRead
+                | Self::AssessmentRead
+                | Self::AuditRead
+        )
+    }
+
     /// Parses a permission from its canonical wire name.
     ///
     /// Returns `None` for aliases, unknown names, and non-canonical spellings.

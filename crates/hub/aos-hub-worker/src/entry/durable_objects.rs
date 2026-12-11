@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use futures_util::lock::Mutex;
-use worker::{durable_object, DurableObject, Env, Method, Request, Response, Result, State};
+use worker::{DurableObject, Env, Method, Request, Response, Result, State, durable_object};
 
 use aos_hub_db::db::Database;
 use aos_hub_service::service::RpcService;
@@ -13,8 +13,8 @@ use aos_hub_service::web::console::ConsoleDeps;
 use super::jobs::{run_cron, run_job_envelope};
 #[cfg(feature = "do-e2e")]
 use super::router::router_from_do_e2e;
-use super::router::{router_from, RouterRuntimeKind};
-use super::{verify_internal_auth, HUB_DEPLOYMENT_ID, HUB_LAYER7_DELIVERY_HOSTS};
+use super::router::{RouterRuntimeKind, router_from};
+use super::{HUB_DEPLOYMENT_ID, HUB_LAYER7_DELIVERY_HOSTS, verify_internal_auth};
 
 /// Cached shared-router dependencies for one request-execution shard.
 #[derive(Clone)]
@@ -218,9 +218,7 @@ fn recovery_identity(env: &Env) -> Result<(String, String)> {
     let database_instance = env
         .var("HUB_DATABASE_INSTANCE")
         .map_err(|_| {
-            worker::Error::RustError(
-                "HUB_DATABASE_INSTANCE is required for recovery".to_owned(),
-            )
+            worker::Error::RustError("HUB_DATABASE_INSTANCE is required for recovery".to_owned())
         })?
         .to_string();
     let deployment_id = env
@@ -242,7 +240,7 @@ pub struct HubDb {
     pub(super) state: State,
     pub(super) env: Env,
     pitr: crate::pitr::DurableObjectPitr,
-    migrated: Mutex<bool>,
+    schema_drift: Mutex<crate::runtime_gate::SchemaDriftRecheckTracker>,
     #[cfg(not(feature = "do-e2e"))]
     request_runtime: Mutex<Option<HubRequestRuntime>>,
 }
@@ -256,7 +254,7 @@ impl DurableObject for HubDb {
             state,
             env,
             pitr,
-            migrated: Mutex::new(false),
+            schema_drift: Mutex::new(crate::runtime_gate::SchemaDriftRecheckTracker::default()),
             #[cfg(not(feature = "do-e2e"))]
             request_runtime: Mutex::new(None),
         }
@@ -370,8 +368,7 @@ impl DurableObject for HubDb {
                     };
                     drop(body);
                     let backend = crate::sqldobackend::SqlDoBackend::new(self.state.storage());
-                    return match crate::remotebackend::execute_remote_sql(&backend, operation)
-                        .await
+                    return match crate::remotebackend::execute_remote_sql(&backend, operation).await
                     {
                         Ok(response) => Response::from_json(&response),
                         Err(error) => Response::error(format!("remote SQL: {error:#}"), 500),
@@ -395,15 +392,12 @@ impl DurableObject for HubDb {
                     let body: BootstrapRoot = match req.json().await {
                         Ok(body) => body,
                         Err(err) => {
-                            return Response::error(
-                                format!("bootstrap-root decode: {err}"),
-                                400,
-                            );
+                            return Response::error(format!("bootstrap-root decode: {err}"), 400);
                         }
                     };
-                    let db = Database::attach(Box::new(
-                        crate::sqldobackend::SqlDoBackend::new(self.state.storage()),
-                    ));
+                    let db = Database::attach(Box::new(crate::sqldobackend::SqlDoBackend::new(
+                        self.state.storage(),
+                    )));
                     return match db.bootstrap_root(&body.email, &body.password).await {
                         Ok((email, user_id)) => Response::from_json(
                             &serde_json::json!({ "email": email, "user_id": user_id }),
@@ -436,8 +430,7 @@ impl DurableObject for HubDb {
                             400,
                         );
                     }
-                    let (database_instance, deployment_id) = match recovery_identity(&self.env)
-                    {
+                    let (database_instance, deployment_id) = match recovery_identity(&self.env) {
                         Ok(identity) => identity,
                         Err(error) => {
                             return Response::error(format!("recovery identity: {error}"), 500);
@@ -473,14 +466,10 @@ impl DurableObject for HubDb {
                     let body: RestoreRequest = match req.json().await {
                         Ok(body) => body,
                         Err(err) => {
-                            return Response::error(
-                                format!("recovery restore decode: {err}"),
-                                400,
-                            );
+                            return Response::error(format!("recovery restore decode: {err}"), 400);
                         }
                     };
-                    let (database_instance, deployment_id) = match recovery_identity(&self.env)
-                    {
+                    let (database_instance, deployment_id) = match recovery_identity(&self.env) {
                         Ok(identity) => identity,
                         Err(error) => {
                             return Response::error(format!("recovery identity: {error}"), 500);
@@ -601,10 +590,14 @@ impl DurableObject for HubDb {
 }
 
 impl HubDb {
-    /// Applies and validates the colocated schema once per object activation.
+    /// Applies and validates the colocated schema on first activation and
+    /// periodically re-verifies schema lineage and `minimum_serving_generation`
+    /// every 30 seconds (`LIFE-4`).
     async fn ensure_migrated(&self) -> anyhow::Result<()> {
-        let mut migrated = self.migrated.lock().await;
-        if *migrated {
+        let mut tracker = self.schema_drift.lock().await;
+        let now = aos_hub_model::clock::now_unix_secs();
+        let action = tracker.check_at(now);
+        if action == crate::runtime_gate::SchemaCheckAction::Fresh {
             return Ok(());
         }
 
@@ -618,9 +611,25 @@ impl HubDb {
             aos_hub_db::backend::schema_lineage::ServingVersionWindow::from_max_compatible_str(
                 max_compat.as_deref(),
             )?;
-        crate::sqldobackend::ensure_migrated_with_window(&backend, window).await?;
-        *migrated = true;
-        Ok(())
+        let result = match action {
+            crate::runtime_gate::SchemaCheckAction::Migrate => {
+                crate::sqldobackend::ensure_migrated_with_window(&backend, window).await
+            }
+            crate::runtime_gate::SchemaCheckAction::RecheckDrift => {
+                crate::sqldobackend::verify_schema_identity_window(&backend, window).await
+            }
+            crate::runtime_gate::SchemaCheckAction::Fresh => Ok(()),
+        };
+        match result {
+            Ok(()) => {
+                tracker.mark_verified(now);
+                Ok(())
+            }
+            Err(error) => {
+                tracker.invalidate();
+                Err(error)
+            }
+        }
     }
 
     /// Builds immutable request dependencies once per object activation.
@@ -651,4 +660,3 @@ impl HubDb {
         Ok(initialized)
     }
 }
-

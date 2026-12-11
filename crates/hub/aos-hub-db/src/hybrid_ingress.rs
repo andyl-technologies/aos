@@ -144,6 +144,13 @@ pub struct HybridIngressAssertion {
     pub version: u8,
     /// Deployment identity shared by the Worker and Native Hub.
     pub deployment_id: String,
+    /// Monotonic deployment incarnation minted on snapshot restore (`RUN-14`).
+    ///
+    /// Omitted (`None`) represents incarnation `0` for backward compatibility
+    /// before any restore; after a restore bumps `deployment_incarnation` above
+    /// `0`, envelopes lacking the matching incarnation are refused fail-closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_incarnation: Option<u64>,
     /// Unix time when the Worker signed the request.
     pub issued_at: i64,
     /// Unix time after which the origin rejects the request.
@@ -165,6 +172,18 @@ pub struct HybridIngressAssertion {
     pub upload_phase: Option<String>,
     /// Client IP verified by the Cloudflare ingress.
     pub client_ip: String,
+}
+
+impl HybridIngressAssertion {
+    /// Returns the effective deployment incarnation attested by this envelope
+    /// (`0` when omitted for pre-restore backward compatibility).
+    #[must_use]
+    pub const fn effective_incarnation(&self) -> u64 {
+        match self.deployment_incarnation {
+            Some(incarnation) => incarnation,
+            None => 0,
+        }
+    }
 }
 
 /// Exact object snapshot that Native authorizes the Worker to deliver.
@@ -533,6 +552,9 @@ pub enum HybridIngressError {
     /// The assertion names a different deployment or HTTP request.
     #[error("hybrid ingress assertion does not match the request")]
     RequestMismatch,
+    /// The assertion carries a stale or mismatched deployment incarnation (`RUN-14`).
+    #[error("hybrid ingress assertion deployment incarnation does not match the origin")]
+    IncarnationMismatch,
 }
 
 /// Signs and verifies requests from one configured hybrid ingress trust domain.
@@ -779,6 +801,32 @@ impl HybridIngressKey {
             self.authenticate_request(compact, deployment_id, method, path_and_query, now)?;
         if assertion.body_sha256 != hex::encode(Sha256::digest(body)) {
             return Err(HybridIngressError::RequestMismatch);
+        }
+        Ok(assertion)
+    }
+
+    /// Verifies a signed assertion against both the received origin request and
+    /// the current durable `expected_incarnation` (`RUN-14`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HybridIngressError::IncarnationMismatch`] when the envelope's
+    /// effective incarnation differs from `expected_incarnation`, or any error
+    /// returned by [`Self::verify`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_with_incarnation(
+        &self,
+        compact: &str,
+        deployment_id: &str,
+        expected_incarnation: u64,
+        method: &str,
+        path_and_query: &str,
+        body: &[u8],
+        now: i64,
+    ) -> Result<HybridIngressAssertion, HybridIngressError> {
+        let assertion = self.verify(compact, deployment_id, method, path_and_query, body, now)?;
+        if assertion.effective_incarnation() != expected_incarnation {
+            return Err(HybridIngressError::IncarnationMismatch);
         }
         Ok(assertion)
     }
@@ -1129,6 +1177,7 @@ mod tests {
         HybridIngressAssertion {
             version: 1,
             deployment_id: "deployment-1".into(),
+            deployment_incarnation: None,
             issued_at: 100,
             expires_at: 130,
             request_id: "request-1".into(),
