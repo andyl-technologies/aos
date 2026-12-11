@@ -26,8 +26,8 @@ the code and the model, not reproduced on a running system.
   `dispatch_lag` waits and `NotPerformed` receipts for undispatched intents.
   The remaining gaps are that settlement still lacks a provider-qualified
   arrival bound ([EFF-2](#eff-2-settlement-needs-an-established-bound-on-late-arrival))
-  and monotonic attempt-stamp object metadata
-  ([EFF-3](#eff-3-a-guarded-write-carries-the-guards-attempt-number)).
+  and attempt-stamp coverage outside guarded R2 writes
+  ([EFF-3](#eff-3-guarded-r2-writes-stamp-attempt-numbers-while-external-s3-and-native-writes-do-not)).
 - **Status.** confirmed.
 - **Consequence.** Crashed or lost-reply guard intents no longer fence a key
   indefinitely, and undispatched intents settle immediately as
@@ -65,19 +65,27 @@ the code and the model, not reproduced on a running system.
 - **Kind.** design change. The constants in `Hub.Effect.Timing.standard` are
   proposals.
 
-### EFF-3 A guarded write carries the guard's attempt number
+### EFF-3 Guarded R2 writes stamp attempt numbers, while external S3 and native writes do not
 
 - **Requires.** Every PUT under a guard stores the guard's attempt number as
   object metadata, so settlement can tell whose upload it observes. The
   number comes from a counter the guard never prunes; an operation identifier
   will not do, because it can come back after a database restore or a retired
   receipt. Multipart completion needs the same stamp on the completed object.
-- **Code today.** No writer metadata was found on guarded PUTs; custom
-  metadata appears only in
-  `crates/hub/aos-hub-service/src/topology_probe.rs`.
-- **Status.** reported (a search, not a reading).
-- **Consequence.** Matching bytes, ETag, or upload version cannot identify the
-  attempt, so a HEAD cannot settle an unknown outcome.
+- **Code today.** `HybridObjectGuard` now allocates monotonic, never-pruned
+  guard attempt numbers (`crates/hub/aos-hub-worker/src/hybrid_object.rs:545`),
+  stamps `x-aos-guard-attempt` metadata onto guarded R2 writes
+  (`r2_adapter.rs`, `surface/r2.rs`), and verifies it during read-back
+  settlement (`settle_unknown_mutation_with_attempt` /
+  `settle_unknown_pending_mutation` in `hybrid_object_state.rs:487-588`),
+  while `ExternalJournal` / `ExternalReceipt` (`external.rs:378`, `:485`)
+  expose attempt hooks. The remaining gap is that external S3 writes,
+  multipart completions, and standalone native writes do not yet stamp
+  `x-aos-guard-attempt` metadata.
+- **Status.** confirmed.
+- **Consequence.** Guarded R2 read-back settlement can now disambiguate
+  identical-byte re-uploads by attempt stamp; external S3, multipart, and
+  standalone native writes still lack attempt-stamp metadata.
 - **Support.** `settle_reads_truth`, `identical_upload_differs`; vector
   `key-guard/lost-reply-settles-as-stored`.
 - **Kind.** design change.
@@ -138,13 +146,14 @@ the code and the model, not reproduced on a running system.
   (`crates/hub/aos-hub-worker/src/surface/s3.rs:674`,
   `crates/hub/aos-hub-native/src/coreports.rs`) propagate
   `expected_provider_version`. The remaining gap is that guard deletions
-  compare ETag/size/provider-version rather than a monotonic guard
-  incarnation ([EFF-6](#eff-6-every-guard-issues-an-incarnation)), and
-  non-R2/S3 backends still lack universal provider version preconditions
+  compare ETag/size/provider-version unless `expected_incarnation` is
+  threaded end-to-end
+  ([EFF-6](#eff-6-guard-incarnation-counters-are-wired-while-end-to-end-caller-threading-and-authority-keyed-do-naming-remain-open)),
+  and non-R2/S3 backends still lack universal provider version preconditions
   ([CACHE-5](cache.md#pipeline)).
 - **Status.** confirmed.
 - **Consequence.** Concurrent `R2Write` bypasses and ETag-only S3 conditional
-  deletes are closed, while monotonic guard-incarnation fencing remains open
+  deletes are closed, while end-to-end incarnation propagation remains open
   under EFF-6.
 - **Support.** `etag_size_accepts_replacement`, `split_delete_unserialized`,
   `split_delete_serialized`, `read_then_delete_removes_replacement`; vectors
@@ -153,20 +162,27 @@ the code and the model, not reproduced on a running system.
   `store/conditional-delete-spares-identical-replacement`.
 - **Kind.** correctness.
 
-### EFF-6 Every guard issues an incarnation
+### EFF-6 Guard incarnation counters are wired, while end-to-end caller threading and authority-keyed DO naming remain open
 
 - **Requires.** Each guard counts the provider's visible changes; review,
   deletion, and restore fencing name that incarnation. A deletion naming an
   incarnation the counter has passed is refused when it begins.
-- **Code today.** The deployment-R2 guard has no incarnation counter; deletion
-  matches ETag, size, and R2 upload version
-  (`crates/hub/aos-hub-worker/src/hybrid_object_state.rs`). Additionally,
-  guard DO names derive from `HUB_DEPLOYMENT_ID` rather than an immutable
-  physical authority ID (`hybrid_object.rs`, `direct_guard/transport.rs`).
+- **Code today.** `HybridObjectGuard` now persists a monotonic
+  `guard-incarnation` counter (`INCARNATION_KEY`, `current_incarnation`,
+  `advance_incarnation` at `crates/hub/aos-hub-worker/src/hybrid_object.rs:36`,
+  `:561-575`, `:747-795`), records `incarnation` on mutation and delete
+  receipts (`hybrid_object_state.rs:144`, `:254`; `external.rs:386`), and
+  enforces `expected_incarnation` via `check_delete_incarnation`
+  (`hybrid_object_state.rs:259`, `hybrid_object.rs:847-855`) on
+  `delete_if_matches`. The remaining gaps are that callers and SQL deletion
+  jobs do not yet persist and thread `expected_incarnation` end-to-end across
+  restore boundaries, and guard DO names still derive from
+  `HUB_DEPLOYMENT_ID` rather than an immutable physical authority ID
+  (`hybrid_object.rs`, `direct_guard/transport.rs`).
 - **Status.** confirmed.
-- **Consequence.** A deletion reviewed before a database restore is not
-  refused by the guard on that ground, and a deployment rename/redeploy can
-  route to a distinct guard DO instance.
+- **Consequence.** The guard itself now counts visible mutations and refuses
+  stale `expected_incarnation` deletes when supplied, while full caller
+  threading and authority-keyed DO naming remain open.
 - **Support.** `changes_counted`, `settled_matches_provider`,
   `delete_removes_reviewed`, `stale_delete_refused`; vector
   `key-guard/delete-names-reviewed-incarnation`.
@@ -210,32 +226,6 @@ the code and the model, not reproduced on a running system.
   `guard-transit/retire-needs-release-and-wait`.
 - **Kind.** lifetime.
 
-### EFF-13 A caller request has a delivery deadline shorter than the receipt wait
-
-- **Requires.** A caller's request sent at guard time `t` is delivered while
-  the guard's clock reads at most `t` plus the delivery bound, or never: the
-  request carries a deadline and is dropped before it reaches the guard's
-  storage once past it. The receipt wait is strictly longer than the bound.
-  The guard decides a delivered request from its own storage only: a receipt
-  answers it, a pending intent refuses it, otherwise the operation begins.
-  The proposed values are a 300 second delivery bound and a 900 second
-  receipt wait.
-- **Code today.** Receipts are never retired, so no such bound is needed yet.
-  The caller-to-guard path was not searched for a request deadline.
-- **Status.** reported (not examined).
-- **Consequence.** Once EFF-7 is implemented without the bound and the wait,
-  a copy of a request still in transit arrives after its receipt was retired
-  and the operation is sent to the provider a second time.
-- **Support.** `Transit.dispatched_once`, `retired_never_arrives`,
-  `late_arrival_replays`, `arrive_began_iff`; counterexample
-  `unwaited_retire_repeats` with its sound twin `late_request_dies`; vectors
-  `guard-transit/counterexample-unwaited-retire-repeats`,
-  `guard-transit/waited-retire-late-copy-expired`,
-  `guard-transit/delivery-past-bound-expired`,
-  `guard-transit/late-delivery-after-terminal-record-replays`.
-- **Kind.** design change. The constants in
-  `Hub.Effect.Transit.Timing.standard` are proposals.
-
 ### EFF-8 A database restore can repeat a retired operation
 
 - **Requires.** A restore replaces only the callers' records; the guard's
@@ -258,7 +248,7 @@ the code and the model, not reproduced on a running system.
   `effect-ledger/restore-before-first-applied`.
 - **Kind.** design change.
 
-### EFF-14 The recorded outcome carries the attempt and upstream applies it by attempt
+### EFF-14 Guard receipts carry attempt numbers, while upstream accounting does not apply by attempt
 
 - **Requires.** What the guard hands a caller for an operation that took
   effect names the attempt that produced it; an implementation stores the
@@ -266,15 +256,14 @@ the code and the model, not reproduced on a running system.
   row per operation that remembers the attempt, and replaces it only for a
   newer attempt, as one compare-and-swap on the row. Metering that counts
   provider effects is keyed by the attempt.
-- **Code today.** Receipts in
-  `crates/hub/aos-hub-worker/src/hybrid_object_state/external.rs` were not
-  checked for an attempt field. No attempt counter was found in the
-  deployment-R2 guard (see EFF-3).
-- **Status.** reported (not examined beyond the search behind EFF-3).
-- **Consequence.** A ledger that adds each outcome it is handed charges a
-  replayed receipt twice. A ledger keyed by the operation alone keeps the
-  first run's amount after a re-run stored something else, and counts one
-  provider effect where there were two.
+- **Code today.** `HybridObjectGuard` receipts (`hybrid_object_state.rs:141`,
+  `:251`) and `ExternalReceipt` (`external.rs:383`) now carry `attempt:
+  Option<u64>`, while upstream SQL charge/metering rows do not yet compare
+  and replace by attempt number.
+- **Status.** confirmed for guard receipts; reported for upstream accounting.
+- **Consequence.** Guard receipts now surface the attempt number on replay,
+  while upstream ledgers still need per-operation attempt-fenced accounting
+  once receipt retirement (`EFF-7`) lands.
 - **Support.** `post_twice`, `redelivery_changes_nothing`, `post_comm`,
   `rerun_charged_once`, `rerun_attempt_greater`, `noted_nodup`;
   counterexamples `additive_double_charges`, `byOperation_misses_rerun`;
@@ -285,6 +274,23 @@ the code and the model, not reproduced on a running system.
 - **Kind.** design change.
 
 ## Conforms
+
+### EFF-13 Caller-to-guard delivery deadline enforced on HybridObjectGuard entry
+
+- **Requires.** A caller's request sent at guard time `t` is delivered while
+  the guard's clock reads at most `t` plus the delivery bound, or never: the
+  request carries a deadline and is dropped before it reaches the guard's
+  storage once past it.
+- **Code today.** `check_delivery_deadline`
+  (`crates/hub/aos-hub-worker/src/hybrid_object_state.rs:102`) and
+  `DELIVERY_DEADLINE_HEADER` (`hybrid_object.rs:117-125`, `:1045-1047`)
+  enforce `now <= delivery_deadline` on `HybridObjectGuard` entry before
+  touching guard storage.
+- **Status.** confirmed.
+- **Support.** `Transit.dispatched_once`, `retired_never_arrives`,
+  `late_arrival_replays`, `arrive_began_iff`; vectors
+  `guard-transit/delivery-past-bound-expired`,
+  `guard-transit/waited-retire-late-copy-expired`.
 
 ### EFF-10 The capability probe includes the negative case
 

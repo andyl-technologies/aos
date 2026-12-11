@@ -39,9 +39,9 @@ the code and the model, not reproduced on a running system.
   `oci_registry_state`). Unbacked anti-join guards remain on cross-keyring
   URL reservations ([CTL-11](control.md#ctl-11-url-uniqueness-across-distinct-endpoints-and-keyrings-remains-an-anti-join)),
   write-authority promotion ticket checks
-  ([PUB-A2](publication.md#pub-a2-no-write-in-flight-is-an-unbacked-absence-read)),
+  ([PUB-A2](publication.md#pub-a2-cache-write-ticket-absence-check-on-authority-promotion-remains-an-unbacked-anti-join)),
   and OCI lock/fence subqueries
-  ([OCI-1](oci.md#oci-1-the-lock-and-fence-are-tested-by-reads-of-other-tables)),
+  ([OCI-1](oci.md#oci-1-the-lock-and-fence-remain-separate-tables-from-oci_registry_state)),
   and no `allBacked` guard inventory covers every remaining batch.
 - **Status.** confirmed for the cited paths; reported for unsurveyed batches.
 - **Consequence.** Each remaining unbacked anti-join has the write-skew shape
