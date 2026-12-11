@@ -110,14 +110,6 @@ pub(super) fn commit_prepared_actions(
     }
 }
 
-pub(super) fn prepare_and_commit(
-    sink: &mut dyn FaultActionSink,
-    actions: &[ResolvedBindingAction],
-) -> Result<Vec<PreparedActionResult>, BindingRuntimeError> {
-    let transaction = prepare_actions(sink, actions)?;
-    commit_prepared_actions(sink, actions, transaction)
-}
-
 fn validate_rejected_batch(actions: &[ResolvedBindingAction], batch: &RejectedActionBatch) -> bool {
     let Some(rejected) = batch.rejected_action else {
         return false;

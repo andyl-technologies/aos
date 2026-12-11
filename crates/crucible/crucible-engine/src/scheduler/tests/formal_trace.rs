@@ -207,3 +207,110 @@ fn backend_loop_held_stop_abort_emits_poisoned_scheduler_held_stop() {
         }]
     );
 }
+
+struct PanickingNetFramesSink;
+
+impl FormalEventSink for PanickingNetFramesSink {
+    fn channel_mask(&self) -> TraceChannelMask {
+        TraceChannel::NET_FRAMES.mask()
+    }
+
+    fn record(&self, _event: FormalTraceEvent) {
+        panic!("observer panic must never perturb topology epoch updates");
+    }
+}
+
+fn apply_partition_and_heal(
+    scheduler: &mut SingleScheduler,
+) -> (Vec<SchedulerTopologyChangeApplication>, u64) {
+    let node_a = scheduler_node("node-a", SchedulingNodeKind::Vm);
+    let node_b = scheduler_node("node-b", SchedulingNodeKind::Vm);
+
+    scheduler
+        .schedule_topology_change(SchedulerTopologyChange::partition(
+            0,
+            vec![SchedulerLookaheadEdgeEndpoint::new(
+                node_a.clone(),
+                node_b.clone(),
+            )],
+        ))
+        .unwrap_or_else(|error| panic!("partition topology change should enqueue: {error}"));
+    let applied_partition = scheduler
+        .apply_queued_topology_changes_at_boundary()
+        .unwrap_or_else(|error| panic!("partition boundary apply should succeed: {error}"));
+    assert!(applied_partition);
+
+    scheduler
+        .schedule_topology_change(SchedulerTopologyChange::heal(
+            1,
+            vec![SchedulerLookaheadEdge::new(
+                node_a,
+                node_b,
+                SimDuration { ticks: 100 },
+            )],
+        ))
+        .unwrap_or_else(|error| panic!("heal topology change should enqueue: {error}"));
+    let applied_heal = scheduler
+        .apply_queued_topology_changes_at_boundary()
+        .unwrap_or_else(|error| panic!("heal boundary apply should succeed: {error}"));
+    assert!(applied_heal);
+
+    (
+        scheduler.topology_change_applications().to_vec(),
+        scheduler.topology_epoch,
+    )
+}
+
+#[test]
+fn scheduler_topology_epoch_updates_emit_net_frames_events_without_perturbation() {
+    let mut baseline = two_node_scheduler().with_formal_sink(Arc::new(NoopFormalEventSink));
+
+    let sink = Arc::new(VecFormalEventSink::new(TraceChannel::NET_FRAMES.mask()));
+    let mut observed =
+        two_node_scheduler().with_formal_sink(Arc::clone(&sink) as Arc<dyn FormalEventSink>);
+
+    let mut panicking = two_node_scheduler().with_formal_sink(Arc::new(PanickingNetFramesSink));
+
+    let (base_apps, base_epoch) = apply_partition_and_heal(&mut baseline);
+    let (obs_apps, obs_epoch) = apply_partition_and_heal(&mut observed);
+    let (panic_apps, panic_epoch) = apply_partition_and_heal(&mut panicking);
+
+    assert_eq!(base_apps, obs_apps);
+    assert_eq!(base_apps, panic_apps);
+    assert_eq!(base_epoch, 2);
+    assert_eq!(base_epoch, obs_epoch);
+    assert_eq!(base_epoch, panic_epoch);
+    assert_eq!(baseline.effective_topology, observed.effective_topology);
+    assert_eq!(baseline.effective_topology, panicking.effective_topology);
+
+    assert_eq!(
+        sink.snapshot(),
+        vec![
+            FormalTraceEvent::TopologyEpochChanged {
+                epoch: 1,
+                link_count: 1,
+                active_routes: 1,
+            },
+            FormalTraceEvent::TopologyEpochChanged {
+                epoch: 2,
+                link_count: 2,
+                active_routes: 2,
+            },
+        ]
+    );
+
+    let ndjson = sink
+        .to_ndjson()
+        .unwrap_or_else(|error| panic!("topology formal trace should encode as ndjson: {error}"));
+    let lines: Vec<&str> = ndjson.lines().collect();
+    assert_eq!(lines.len(), 2);
+    for (index, line) in lines.iter().enumerate() {
+        let value: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|error| panic!("ndjson line should parse as json: {error}"));
+        assert_eq!(value["kind"], "topology_epoch_changed");
+        assert_eq!(value["epoch"], (index as u64) + 1);
+        let decoded: FormalTraceEvent = serde_json::from_str(line)
+            .unwrap_or_else(|error| panic!("ndjson line should deserialize: {error}"));
+        assert_eq!(decoded.channel(), TraceChannel::NET_FRAMES);
+    }
+}

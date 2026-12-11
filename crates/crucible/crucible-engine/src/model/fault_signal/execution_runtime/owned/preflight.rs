@@ -57,6 +57,8 @@ impl OwnedFaultExecutionRuntime {
             recorded_work_items,
             BTreeSet::new(),
             self.state.branch_parent,
+            self.formal_sink.clone(),
+            self.mirror_action_seq,
         );
 
         let evaluation_result = match opportunity {
@@ -71,6 +73,7 @@ impl OwnedFaultExecutionRuntime {
                 backend,
             ),
         };
+        self.mirror_action_seq = runtime.mirror_action_seq;
 
         // Return moved collections immediately before branching so every Ok and
         // Err path retains ownership of the history and replay trace.
@@ -243,6 +246,8 @@ impl OwnedFaultExecutionRuntime {
             Vec::new(),
             BTreeSet::new(),
             self.state.branch_parent,
+            crate::formal_trace::FormalSinkSlot::none(),
+            0,
         );
 
         let preview_result = match opportunity {
@@ -402,6 +407,8 @@ impl OwnedFaultExecutionRuntime {
             Vec::new(),
             BTreeSet::new(),
             self.state.branch_parent,
+            crate::formal_trace::FormalSinkSlot::none(),
+            0,
         ))
     }
 

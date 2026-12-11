@@ -100,6 +100,71 @@ impl GuestMarkerAssertionState {
     }
 }
 
+pub(super) const fn lifecycle_state_label(state: PropertyLifecycleState) -> &'static str {
+    match state {
+        PropertyLifecycleState::Declared => "declared",
+        PropertyLifecycleState::Passing => "passing",
+        PropertyLifecycleState::Satisfied => "satisfied",
+        PropertyLifecycleState::Failing => "failing",
+        PropertyLifecycleState::Violated => "violated",
+    }
+}
+
+pub(super) const fn assertion_quantifier_label(
+    quantifier: AssertionQuantifierKind,
+) -> &'static str {
+    match quantifier {
+        AssertionQuantifierKind::Always => "always",
+        AssertionQuantifierKind::Sometimes => "sometimes",
+        AssertionQuantifierKind::Eventually => "eventually",
+        AssertionQuantifierKind::AfterQuiescence => "after_quiescence",
+        AssertionQuantifierKind::Reachable => "reachable",
+        AssertionQuantifierKind::GuestAlways => "guest_always",
+        AssertionQuantifierKind::GuestSometimes => "guest_sometimes",
+        AssertionQuantifierKind::GuestReachable => "guest_reachable",
+        AssertionQuantifierKind::GuestUnreachable => "guest_unreachable",
+    }
+}
+
+pub(super) fn emit_trigger_assertion_transition(
+    formal_sink: &crate::formal_trace::FormalSinkSlot,
+    assertion_id: &AssertionId,
+    quantifier: AssertionQuantifierKind,
+    from_state: PropertyLifecycleState,
+    to_state: PropertyLifecycleState,
+    evaluation_boundary: u64,
+) {
+    if from_state == to_state {
+        return;
+    }
+    formal_sink.emit(crate::formal_trace::TraceChannel::TRIGGERS, || {
+        crate::formal_trace::FormalTraceEvent::TriggerAssertionTransition {
+            assertion_id: assertion_id.name.clone(),
+            quantifier: assertion_quantifier_label(quantifier).to_owned(),
+            from_state: lifecycle_state_label(from_state).to_owned(),
+            to_state: lifecycle_state_label(to_state).to_owned(),
+            evaluation_boundary,
+        }
+    });
+}
+
+fn emit_eventually_obligation_transition(
+    formal_sink: &crate::formal_trace::FormalSinkSlot,
+    assertion_id: &AssertionId,
+    obligation: EventuallyObligation,
+    action: &'static str,
+    current_ticks: u64,
+) {
+    formal_sink.emit(crate::formal_trace::TraceChannel::TRIGGERS, || {
+        crate::formal_trace::FormalTraceEvent::EventuallyObligationTransition {
+            obligation_id: format!("{}@{}", assertion_id.name, obligation.triggered_at.ticks),
+            action: action.to_owned(),
+            deadline_ticks: obligation.deadline.ticks,
+            current_ticks,
+        }
+    });
+}
+
 impl HostAssertionState {
     pub(in crate::trigger) fn new(assertion: &AssertionDef) -> Self {
         Self {
@@ -111,6 +176,26 @@ impl HostAssertionState {
             eventually_satisfied_at: None,
             pending_eventually: Vec::new(),
             proximity: None,
+        }
+    }
+
+    fn set_lifecycle(
+        &mut self,
+        to: PropertyLifecycleState,
+        evaluation_boundary: u64,
+        formal_sink: &crate::formal_trace::FormalSinkSlot,
+    ) {
+        let from = self.lifecycle;
+        if from != to {
+            self.lifecycle = to;
+            emit_trigger_assertion_transition(
+                formal_sink,
+                &self.assertion.id,
+                property_quantifier_kind(&self.assertion.property),
+                from,
+                to,
+                evaluation_boundary,
+            );
         }
     }
 
@@ -139,8 +224,9 @@ impl HostAssertionState {
         kind: HostAssertionOutcomeKind,
         at: VirtualTime,
         reason: impl Into<String>,
+        formal_sink: &crate::formal_trace::FormalSinkSlot,
     ) -> Option<HostAssertionOutcome> {
-        self.terminal_with_evidence(kind, at, reason, None)
+        self.terminal_with_evidence(kind, at, reason, None, formal_sink)
     }
 
     fn terminal_with_evidence(
@@ -149,12 +235,13 @@ impl HostAssertionState {
         at: VirtualTime,
         reason: impl Into<String>,
         evidence: Option<HostAssertionViolationEvidence>,
+        formal_sink: &crate::formal_trace::FormalSinkSlot,
     ) -> Option<HostAssertionOutcome> {
         if self.terminal.is_some() {
             return None;
         }
         let lifecycle = lifecycle_for_outcome_kind(kind);
-        self.lifecycle = lifecycle;
+        self.set_lifecycle(lifecycle, at.ticks, formal_sink);
         self.terminal = Some(HostAssertionTerminal {
             kind,
             lifecycle,
@@ -241,6 +328,8 @@ pub(in crate::trigger) struct EventuallyObligation {
     pub(super) deadline: VirtualTime,
 }
 
+// crucible-lint: allow rust-allow -- local exception is documented at the allow site.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::trigger) fn observe_host_assertion_state<O>(
     state: &mut HostAssertionState,
     prefix: &ConditionEventLogPrefix,
@@ -249,6 +338,7 @@ pub(in crate::trigger) fn observe_host_assertion_state<O>(
     white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
     code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
     mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
+    formal_sink: &crate::formal_trace::FormalSinkSlot,
 ) -> Option<HostAssertionOutcome>
 where
     O: HostAssertionOracle + ?Sized,
@@ -271,7 +361,7 @@ where
                 return None;
             }
             state.evaluated = true;
-            state.lifecycle = PropertyLifecycleState::Passing;
+            state.set_lifecycle(PropertyLifecycleState::Passing, at.ticks, formal_sink);
             if host_condition_is_true(prefix, &predicate, oracle, once_latches, context) {
                 None
             } else {
@@ -285,12 +375,13 @@ where
                         false,
                         white_box_policies,
                     )),
+                    formal_sink,
                 )
             }
         }
         Property::Sometimes { predicate } => {
             state.evaluated = true;
-            state.lifecycle = PropertyLifecycleState::Passing;
+            state.set_lifecycle(PropertyLifecycleState::Passing, at.ticks, formal_sink);
             let mut leaf_cache = HostConditionEvaluationCache::new();
             let satisfied = host_condition_is_true_with_cache(
                 prefix,
@@ -314,6 +405,7 @@ where
                     HostAssertionOutcomeKind::Satisfied,
                     at,
                     "sometimes predicate became true",
+                    formal_sink,
                 )
             } else {
                 None
@@ -337,6 +429,7 @@ where
                 once_latches,
                 &mut leaf_cache,
                 context,
+                formal_sink,
             )
         }
         Property::AfterQuiescence { .. } => None,
@@ -351,6 +444,7 @@ where
             context,
             &predicate,
             expectation,
+            formal_sink,
         ),
     }
 }
@@ -369,6 +463,7 @@ pub(in crate::trigger) fn observe_eventually_assertion<O>(
     once_latches: &mut Vec<Condition>,
     leaf_cache: &mut HostConditionEvaluationCache,
     context: HostConditionContext<'_>,
+    formal_sink: &crate::formal_trace::FormalSinkSlot,
 ) -> Option<HostAssertionOutcome>
 where
     O: HostAssertionOracle + ?Sized,
@@ -381,7 +476,7 @@ where
     let at = prefix.point().at();
     state.evaluated = true;
     if state.lifecycle == PropertyLifecycleState::Declared {
-        state.lifecycle = PropertyLifecycleState::Passing;
+        state.set_lifecycle(PropertyLifecycleState::Passing, at.ticks, formal_sink);
     }
     if let Some(expired) = state
         .pending_eventually
@@ -389,6 +484,13 @@ where
         .copied()
         .find(|obligation| at.ticks > obligation.deadline.ticks)
     {
+        emit_eventually_obligation_transition(
+            formal_sink,
+            &state.assertion.id,
+            expired,
+            "expired",
+            at.ticks,
+        );
         return state.terminal_with_evidence(
             HostAssertionOutcomeKind::Violated,
             expired.deadline,
@@ -403,6 +505,7 @@ where
                 false,
                 context.white_box_policies,
             )),
+            formal_sink,
         );
     }
 
@@ -417,11 +520,19 @@ where
         )
     {
         state.eventually_triggered = true;
-        state.lifecycle = PropertyLifecycleState::Failing;
-        state.pending_eventually.push(EventuallyObligation {
+        state.set_lifecycle(PropertyLifecycleState::Failing, at.ticks, formal_sink);
+        let obligation = EventuallyObligation {
             triggered_at: at,
             deadline: eventually_deadline(at, deadline),
-        });
+        };
+        state.pending_eventually.push(obligation);
+        emit_eventually_obligation_transition(
+            formal_sink,
+            &state.assertion.id,
+            obligation,
+            "armed",
+            at.ticks,
+        );
     }
 
     let property_satisfied = !state.pending_eventually.is_empty()
@@ -445,12 +556,24 @@ where
         state.observe_proximity(prefix, distance);
     }
     if property_satisfied {
+        if formal_sink.is_enabled(crate::formal_trace::TraceChannel::TRIGGERS) {
+            for &obligation in &state.pending_eventually {
+                emit_eventually_obligation_transition(
+                    formal_sink,
+                    &state.assertion.id,
+                    obligation,
+                    "satisfied",
+                    at.ticks,
+                );
+            }
+        }
         state.pending_eventually.clear();
         state.eventually_satisfied_at = Some(at);
         return state.terminal(
             HostAssertionOutcomeKind::Satisfied,
             at,
             "eventually predicate became true",
+            formal_sink,
         );
     } else if let Some(expired) = state
         .pending_eventually
@@ -458,6 +581,13 @@ where
         .copied()
         .find(|obligation| at.ticks >= obligation.deadline.ticks)
     {
+        emit_eventually_obligation_transition(
+            formal_sink,
+            &state.assertion.id,
+            expired,
+            "expired",
+            at.ticks,
+        );
         return state.terminal_with_evidence(
             HostAssertionOutcomeKind::Violated,
             expired.deadline,
@@ -472,12 +602,15 @@ where
                 false,
                 context.white_box_policies,
             )),
+            formal_sink,
         );
     }
 
     None
 }
 
+// crucible-lint: allow rust-allow -- local exception is documented at the allow site.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::trigger) fn observe_eventually_deadline_state<O>(
     state: &mut HostAssertionState,
     prefix: &ConditionEventLogPrefix,
@@ -486,6 +619,7 @@ pub(in crate::trigger) fn observe_eventually_deadline_state<O>(
     white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
     code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
     mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
+    formal_sink: &crate::formal_trace::FormalSinkSlot,
 ) -> Option<HostAssertionOutcome>
 where
     O: HostAssertionOracle + ?Sized,
@@ -504,7 +638,7 @@ where
         scheduler_quiescence: None,
     };
     let at = prefix.point().at();
-    state.lifecycle = PropertyLifecycleState::Failing;
+    state.set_lifecycle(PropertyLifecycleState::Failing, at.ticks, formal_sink);
     let mut leaf_cache = HostConditionEvaluationCache::new();
     if host_condition_is_true_with_cache(
         prefix,
@@ -514,12 +648,24 @@ where
         &mut leaf_cache,
         context,
     ) {
+        if formal_sink.is_enabled(crate::formal_trace::TraceChannel::TRIGGERS) {
+            for &obligation in &state.pending_eventually {
+                emit_eventually_obligation_transition(
+                    formal_sink,
+                    &state.assertion.id,
+                    obligation,
+                    "satisfied",
+                    at.ticks,
+                );
+            }
+        }
         state.pending_eventually.clear();
         state.eventually_satisfied_at = Some(at);
         return state.terminal(
             HostAssertionOutcomeKind::Satisfied,
             at,
             "eventually predicate became true",
+            formal_sink,
         );
     }
     let distance = host_condition_distance_to_satisfaction(
@@ -537,6 +683,13 @@ where
         .iter()
         .copied()
         .find(|obligation| at.ticks >= obligation.deadline.ticks)?;
+    emit_eventually_obligation_transition(
+        formal_sink,
+        &state.assertion.id,
+        expired,
+        "expired",
+        at.ticks,
+    );
     state.terminal_with_evidence(
         HostAssertionOutcomeKind::Violated,
         expired.deadline,
@@ -550,6 +703,7 @@ where
             false,
             white_box_policies,
         )),
+        formal_sink,
     )
 }
 
@@ -561,12 +715,17 @@ pub(in crate::trigger) fn observe_reachability_assertion<O>(
     context: HostConditionContext<'_>,
     predicate: &Condition,
     expectation: ReachabilityExpectation,
+    formal_sink: &crate::formal_trace::FormalSinkSlot,
 ) -> Option<HostAssertionOutcome>
 where
     O: HostAssertionOracle + ?Sized,
 {
     state.evaluated = true;
-    state.lifecycle = PropertyLifecycleState::Passing;
+    state.set_lifecycle(
+        PropertyLifecycleState::Passing,
+        prefix.point().at().ticks,
+        formal_sink,
+    );
     let mut leaf_cache = HostConditionEvaluationCache::new();
     let reached = host_condition_is_true_with_cache(
         prefix,
@@ -592,6 +751,7 @@ where
             HostAssertionOutcomeKind::Satisfied,
             prefix.point().at(),
             "reachable predicate became true",
+            formal_sink,
         ),
         (ReachabilityExpectation::Unreachable, true) => state.terminal_with_evidence(
             HostAssertionOutcomeKind::Violated,
@@ -603,6 +763,7 @@ where
                 true,
                 context.white_box_policies,
             )),
+            formal_sink,
         ),
         (
             ReachabilityExpectation::Reachable { .. } | ReachabilityExpectation::Unreachable,
@@ -617,6 +778,7 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
     oracle: &mut O,
     once_latches: &mut Vec<Condition>,
     context: HostConditionContext<'_>,
+    formal_sink: &crate::formal_trace::FormalSinkSlot,
 ) where
     O: HostAssertionOracle + ?Sized,
 {
@@ -633,12 +795,14 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                     HostAssertionOutcomeKind::Passed,
                     at,
                     "always predicate stayed true",
+                    formal_sink,
                 );
             } else {
                 state.terminal(
                     HostAssertionOutcomeKind::NeverEvaluated,
                     at,
                     "always predicate scope was never evaluated",
+                    formal_sink,
                 );
             }
         }
@@ -653,6 +817,7 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                     false,
                     context.white_box_policies,
                 )),
+                formal_sink,
             );
         }
         Property::Eventually {
@@ -664,6 +829,7 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                 &trigger,
                 &property,
                 context.white_box_policies,
+                formal_sink,
             );
         }
         Property::AfterQuiescence { predicate } => {
@@ -672,6 +838,7 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                     HostAssertionOutcomeKind::Passed,
                     at,
                     "after-quiescence predicate was true",
+                    formal_sink,
                 );
             } else {
                 state.terminal_with_evidence(
@@ -684,6 +851,7 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                         false,
                         context.white_box_policies,
                     )),
+                    formal_sink,
                 );
             }
         }
@@ -697,6 +865,7 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                         HostAssertionOutcomeKind::NeverReachedWarn,
                         at,
                         "reachable predicate was never reached",
+                        formal_sink,
                     );
                 }
                 ReachableDisposition::Fail => {
@@ -710,6 +879,7 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                             false,
                             context.white_box_policies,
                         )),
+                        formal_sink,
                     );
                 }
             },
@@ -718,6 +888,7 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                     HostAssertionOutcomeKind::Passed,
                     at,
                     "unreachable predicate stayed false",
+                    formal_sink,
                 );
             }
         },
@@ -728,6 +899,7 @@ pub(in crate::trigger) fn finalize_non_terminal_host_assertion_state(
     state: &mut HostAssertionState,
     prefix: &ConditionEventLogPrefix,
     white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
+    formal_sink: &crate::formal_trace::FormalSinkSlot,
 ) {
     if state.terminal.is_some() {
         return;
@@ -741,12 +913,14 @@ pub(in crate::trigger) fn finalize_non_terminal_host_assertion_state(
                     HostAssertionOutcomeKind::Passed,
                     at,
                     "always predicate stayed true",
+                    formal_sink,
                 );
             } else {
                 state.terminal(
                     HostAssertionOutcomeKind::NeverEvaluated,
                     at,
                     "always predicate scope was never evaluated",
+                    formal_sink,
                 );
             }
         }
@@ -758,6 +932,7 @@ pub(in crate::trigger) fn finalize_non_terminal_host_assertion_state(
                 HostAssertionOutcomeKind::Passed,
                 at,
                 "unreachable predicate stayed false",
+                formal_sink,
             );
         }
         Property::Eventually { property, .. } => {
@@ -768,6 +943,13 @@ pub(in crate::trigger) fn finalize_non_terminal_host_assertion_state(
                 .find(|obligation| at.ticks > obligation.deadline.ticks)
             {
                 let property = property.clone();
+                emit_eventually_obligation_transition(
+                    formal_sink,
+                    &state.assertion.id,
+                    expired,
+                    "expired",
+                    at.ticks,
+                );
                 state.terminal_with_evidence(
                     HostAssertionOutcomeKind::Violated,
                     expired.deadline,
@@ -782,6 +964,7 @@ pub(in crate::trigger) fn finalize_non_terminal_host_assertion_state(
                         false,
                         white_box_policies,
                     )),
+                    formal_sink,
                 );
             }
         }
@@ -800,6 +983,7 @@ pub(in crate::trigger) fn finalize_eventually_assertion(
     trigger: &Condition,
     property: &Condition,
     white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
+    formal_sink: &crate::formal_trace::FormalSinkSlot,
 ) {
     let at = prefix.point().at();
     if let Some(expired) = state
@@ -808,6 +992,13 @@ pub(in crate::trigger) fn finalize_eventually_assertion(
         .copied()
         .find(|obligation| at.ticks > obligation.deadline.ticks)
     {
+        emit_eventually_obligation_transition(
+            formal_sink,
+            &state.assertion.id,
+            expired,
+            "expired",
+            at.ticks,
+        );
         state.terminal_with_evidence(
             HostAssertionOutcomeKind::Violated,
             expired.deadline,
@@ -822,8 +1013,20 @@ pub(in crate::trigger) fn finalize_eventually_assertion(
                 false,
                 white_box_policies,
             )),
+            formal_sink,
         );
     } else if !state.pending_eventually.is_empty() {
+        if formal_sink.is_enabled(crate::formal_trace::TraceChannel::TRIGGERS) {
+            for &obligation in &state.pending_eventually {
+                emit_eventually_obligation_transition(
+                    formal_sink,
+                    &state.assertion.id,
+                    obligation,
+                    "expired",
+                    at.ticks,
+                );
+            }
+        }
         state.terminal_with_evidence(
             HostAssertionOutcomeKind::Violated,
             at,
@@ -834,12 +1037,14 @@ pub(in crate::trigger) fn finalize_eventually_assertion(
                 false,
                 white_box_policies,
             )),
+            formal_sink,
         );
     } else if let Some(satisfied_at) = state.eventually_satisfied_at {
         state.terminal(
             HostAssertionOutcomeKind::Satisfied,
             satisfied_at,
             "eventually predicate became true",
+            formal_sink,
         );
     } else if state.eventually_triggered {
         state.terminal_with_evidence(
@@ -852,12 +1057,14 @@ pub(in crate::trigger) fn finalize_eventually_assertion(
                 true,
                 white_box_policies,
             )),
+            formal_sink,
         );
     } else {
         state.terminal(
             HostAssertionOutcomeKind::NeverTriggered,
             at,
             "eventually trigger never fired",
+            formal_sink,
         );
     }
 }
