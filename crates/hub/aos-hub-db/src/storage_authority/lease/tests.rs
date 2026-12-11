@@ -1181,6 +1181,28 @@ async fn used_namespace_initialization_and_invalid_persistent_floors_are_refused
         )
         .is_err()
     );
+    // AUTH-5: even generation 1 (`expected_generation == 0`) MUST be refused
+    // once the durable namespace-used marker is set.
+    assert!(
+        EpochLeaseIssuerJournal::initialize_fresh_namespace_checked(
+            &publication,
+            EXECUTOR,
+            BoundedLeaseRevocationPolicy::new(profile()),
+            clock(100),
+            true,
+        )
+        .is_err()
+    );
+    assert!(
+        EpochLeaseIssuerJournal::initialize_fresh_namespace_checked(
+            &publication,
+            EXECUTOR,
+            BoundedLeaseRevocationPolicy::new(profile()),
+            clock(100),
+            false,
+        )
+        .is_ok()
+    );
     let bytes = issue(&publication, &RefCell::new(journal(&publication)), 100).await;
     let mut floor = fresh_floor(&publication);
     floor.generation = integer(1);

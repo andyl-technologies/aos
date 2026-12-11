@@ -29,7 +29,8 @@ pub use r2::{R2SurfaceProvider, R2SurfaceWriteProvider};
 pub(crate) use r2::{
     hybrid_delivery_head, hybrid_delivery_read, hybrid_publication_companion_pack,
     hybrid_r2_abort_multipart, hybrid_r2_complete, hybrid_r2_create_multipart, hybrid_r2_delete,
-    hybrid_r2_head, hybrid_r2_put, hybrid_r2_upload_part, resume_r2_multipart,
+    hybrid_r2_head, hybrid_r2_put, hybrid_r2_put_with_attempt, hybrid_r2_upload_part,
+    resume_r2_multipart,
 };
 pub use s3::WorkerOriginFetch;
 pub(crate) use s3::{hybrid_s3_delivery_head, hybrid_s3_delivery_read};

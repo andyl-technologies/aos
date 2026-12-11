@@ -1212,6 +1212,245 @@ fn reusable_listing_presence(
     })
 }
 
+/// Summary of one bounded [`PlacementDrainController`] pass (`RUN-9`, `RUN-17`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlacementDrainReport {
+    /// Placements with `desired_state = 'draining'` inspected in this pass.
+    pub draining_scanned: usize,
+    /// Unreplicated live objects verified and replicated onto an active sibling.
+    pub objects_replicated: usize,
+    /// Draining placements whose live objects all have fresh verified copies on
+    /// active siblings and are therefore ready for safe deletion.
+    pub drain_ready: usize,
+    /// Draining placements blocked because no healthy active sibling exists on
+    /// the same surface.
+    pub blocked_no_sibling: usize,
+    /// Draining placements that hit a replication or verification error.
+    pub failed: usize,
+}
+
+/// Drives verified copy replication out of placements marked
+/// `desired_state = 'draining'` onto healthy active sibling placements and
+/// reports drain readiness (`RUN-9`, `RUN-17`).
+pub struct PlacementDrainController {
+    db: Arc<Database>,
+    surfaces: Arc<dyn SurfaceProvider>,
+    writes: Option<Arc<dyn SurfaceWriteProvider>>,
+    max_verification_age_secs: i64,
+    objects_per_placement: usize,
+}
+
+impl PlacementDrainController {
+    /// Creates a drain controller sharing the Hub database and surface provider.
+    #[must_use]
+    pub fn new(db: Arc<Database>, surfaces: Arc<dyn SurfaceProvider>) -> Self {
+        Self {
+            db,
+            surfaces,
+            writes: None,
+            max_verification_age_secs: aos_hub_db::db::MAX_COPY_VERIFICATION_AGE_SECS,
+            objects_per_placement: MAX_PLACEMENT_SCAN_PRESENCE_BATCH,
+        }
+    }
+
+    /// Attaches the physical write provider required to copy unreplicated live
+    /// objects onto healthy active sibling placements.
+    #[must_use]
+    pub fn with_writes(mut self, writes: Arc<dyn SurfaceWriteProvider>) -> Self {
+        self.writes = Some(writes);
+        self
+    }
+
+    /// Overrides the verification freshness window (seconds) used to classify
+    /// sibling copies as fresh (`RUN-17`).
+    #[must_use]
+    pub fn with_max_verification_age_secs(mut self, secs: i64) -> Self {
+        self.max_verification_age_secs = secs.max(0);
+        self
+    }
+
+    /// Scans up to `limit` draining placements, replicates unreplicated live
+    /// objects onto healthy active siblings with SHA-256 verification, and
+    /// returns a [`PlacementDrainReport`] summarizing drain readiness.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if listing draining placements fails. Per-placement
+    /// replication failures are logged and counted in
+    /// [`PlacementDrainReport::failed`] so one unhealthy placement cannot
+    /// block draining other placements.
+    pub async fn run_due(&self, limit: usize) -> Result<PlacementDrainReport> {
+        self.run_due_at(clock::now_unix_secs(), limit).await
+    }
+
+    /// Executes one bounded drain pass at explicit Unix timestamp `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if listing draining placements from the database fails.
+    pub async fn run_due_at(&self, now: i64, limit: usize) -> Result<PlacementDrainReport> {
+        let mut report = PlacementDrainReport::default();
+        let draining = self.db.list_draining_surface_placements(limit).await?;
+        let freshness_cutoff = now.saturating_sub(self.max_verification_age_secs);
+
+        for placement in draining {
+            report.draining_scanned = report.draining_scanned.saturating_add(1);
+            match self.drain_one(&placement, now, freshness_cutoff).await {
+                Ok(DrainOutcome::Ready) => {
+                    report.drain_ready = report.drain_ready.saturating_add(1);
+                }
+                Ok(DrainOutcome::BlockedNoSibling) => {
+                    report.blocked_no_sibling = report.blocked_no_sibling.saturating_add(1);
+                }
+                Ok(DrainOutcome::Progressed { replicated, ready }) => {
+                    report.objects_replicated =
+                        report.objects_replicated.saturating_add(replicated);
+                    if ready {
+                        report.drain_ready = report.drain_ready.saturating_add(1);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        placement_id = placement.id,
+                        placement_name = %placement.name,
+                        error = %format!("{error:#}"),
+                        "placement drain pass failed"
+                    );
+                    report.failed = report.failed.saturating_add(1);
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    async fn drain_one(
+        &self,
+        draining: &SurfacePlacementRecord,
+        now: i64,
+        freshness_cutoff: i64,
+    ) -> Result<DrainOutcome> {
+        let surface = match (draining.registry_id, draining.cache_id) {
+            (Some(id), None) => SurfaceTarget::Registry(id),
+            (None, Some(id)) => SurfaceTarget::BinaryCache(id),
+            _ => bail!(
+                "draining placement {} has malformed surface ownership",
+                draining.id
+            ),
+        };
+        let unreplicated = self
+            .db
+            .list_unreplicated_live_objects_on_placement(
+                draining.id,
+                freshness_cutoff,
+                self.objects_per_placement,
+            )
+            .await?;
+        if unreplicated.is_empty() {
+            return Ok(DrainOutcome::Ready);
+        }
+
+        let siblings = self.db.list_surface_placements(surface).await?;
+        let Some(destination) = siblings.into_iter().find(|candidate| {
+            candidate.id != draining.id
+                && candidate.desired_state == "active"
+                && matches!(candidate.state.as_str(), "ready" | "degraded" | "pending")
+        }) else {
+            return Ok(DrainOutcome::BlockedNoSibling);
+        };
+        let writes = self
+            .writes
+            .as_ref()
+            .context("placement drain controller has no configured write provider")?;
+        let fetch = self.surfaces.placement_fetcher(draining).await?;
+        let writer = writes.placement_writer(&destination).await?;
+
+        let mut replicated = 0usize;
+        for object in &unreplicated {
+            let (observed_hash, observed_size) =
+                copy_and_verify_drain_object(fetch.as_ref(), writer.as_ref(), object).await?;
+            self.db
+                .record_verified_drain_copy_presence(
+                    surface,
+                    destination.id,
+                    object,
+                    &observed_hash,
+                    observed_size,
+                    now,
+                )
+                .await?;
+            replicated = replicated.saturating_add(1);
+        }
+
+        let remaining = self
+            .db
+            .list_unreplicated_live_objects_on_placement(draining.id, freshness_cutoff, 1)
+            .await?;
+        Ok(DrainOutcome::Progressed {
+            replicated,
+            ready: remaining.is_empty(),
+        })
+    }
+}
+
+enum DrainOutcome {
+    Ready,
+    BlockedNoSibling,
+    Progressed { replicated: usize, ready: bool },
+}
+
+/// Streams an unreplicated object from a draining placement, verifies its
+/// catalogued byte size and SHA-256 digest before writing, writes to the
+/// healthy active destination sibling, and returns `(sha256_hex, size)`.
+async fn copy_and_verify_drain_object(
+    fetch: &dyn SurfaceFetch,
+    writer: &dyn SurfaceWrite,
+    object: &aos_hub_db::db::UnreplicatedPlacementObject,
+) -> Result<(String, i64)> {
+    use sha2::{Digest as _, Sha256};
+
+    let path = &object.object_key;
+    let read = fetch
+        .fetch_stream(path, None)
+        .await?
+        .with_context(|| format!("draining source object '{path}' disappeared"))?;
+    let expected = read.total;
+    if let Some(catalog_size) = object.size
+        && u64::try_from(catalog_size).ok() != Some(expected)
+    {
+        bail!("draining source object '{path}' size does not match catalog");
+    }
+    let capacity = usize::try_from(expected).context("draining object exceeds buffer capacity")?;
+    let mut stream = read.body.into_data_stream();
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity)
+        .context("allocating draining copy buffer")?;
+    let mut hasher = Sha256::new();
+    while let Some(chunk) = stream.try_next().await? {
+        let next = bytes
+            .len()
+            .checked_add(chunk.len())
+            .context("draining object size overflowed")?;
+        if next > capacity {
+            bail!("draining source object '{path}' exceeded declared length");
+        }
+        hasher.update(&chunk);
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() != capacity {
+        bail!("draining source object '{path}' truncated during read");
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    if let Some(expected_hash) = object.content_hash.as_deref()
+        && !crate::cache_scan::sha256_hash_matches(expected_hash, &digest)
+    {
+        bail!("draining source object '{path}' failed SHA-256 verification");
+    }
+    writer.write(path, &bytes).await?;
+    let observed_size = i64::try_from(expected).context("draining object size overflowed i64")?;
+    Ok((hex::encode(digest), observed_size))
+}
+
 #[cfg(test)]
 mod tests {
     use base64::Engine as _;
@@ -3299,6 +3538,271 @@ mod tests {
                 "zzzz.narinfo",
                 "aaaa.narinfo",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn placement_drain_controller_replicates_to_active_sibling_and_enables_deletion() {
+        use sha2::{Digest as _, Sha256};
+
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let org_id = db.create_org("drain-ctrl", "Drain Ctrl").await.unwrap();
+        let registry_id = db
+            .create_managed_registry(org_id, "", "drain-reg", "public", &[], false)
+            .await
+            .unwrap();
+        let binding = db
+            .ensure_instance_default_binding("local_fs", Some("/tmp/drain-ctrl-test"), None)
+            .await
+            .unwrap();
+        let reg = db.registry_by_id(registry_id).await.unwrap().unwrap();
+        db.grant_consumer_scope(
+            aos_hub_db::db::GrantResource::Binding {
+                id: binding.id,
+                stable_id: &binding.stable_id,
+            },
+            &reg.owner_scope_key,
+            "instance_default",
+            "system:test",
+            "drain-test",
+        )
+        .await
+        .unwrap();
+
+        let draining = db
+            .create_surface_placement(&aos_hub_db::db::NewSurfacePlacementSpec {
+                surface: SurfaceTarget::Registry(registry_id),
+                name: "old-primary".into(),
+                binding_id: binding.id,
+                prefix: "old".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: false,
+                read_order: 0,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        db.observe_surface_placement(draining.id, "ready", "complete", 1)
+            .await
+            .unwrap();
+        let draining = db.surface_placement(draining.id).await.unwrap().unwrap();
+
+        let body = b"drainable-catalog-payload".to_vec();
+        let digest_hex = hex::encode(Sha256::digest(&body));
+        let obj = db
+            .create_surface_object(&aos_hub_db::db::SetSurfaceObject {
+                surface: SurfaceTarget::Registry(registry_id),
+                object_key: "oci/blobs/sha256/drain-blob".into(),
+                content_hash: Some(digest_hex.clone()),
+                size: Some(body.len() as i64),
+                object_kind: "immutable".into(),
+                mutable_publication_id: None,
+            })
+            .await
+            .unwrap();
+        let now = clock::now_unix_secs();
+        db.record_verified_drain_copy_presence(
+            SurfaceTarget::Registry(registry_id),
+            draining.id,
+            &aos_hub_db::db::UnreplicatedPlacementObject {
+                surface_object_id: obj.id,
+                object_key: obj.object_key.clone(),
+                content_hash: Some(digest_hex.clone()),
+                size: Some(body.len() as i64),
+                catalog_object_resource_version: obj.resource_version,
+            },
+            &digest_hex,
+            body.len() as i64,
+            now,
+        )
+        .await
+        .unwrap();
+
+        let draining = db
+            .update_surface_placement(
+                draining.id,
+                &aos_hub_db::db::UpdateSurfacePlacementSpec {
+                    expected_version: draining.resource_version,
+                    desired_state: "draining".into(),
+                    desired_read_enabled: false,
+                    read_order: 0,
+                },
+            )
+            .await
+            .unwrap();
+
+        let store = Arc::new(std::sync::Mutex::new(
+            HashMap::<(i64, String), Vec<u8>>::new(),
+        ));
+        store
+            .lock()
+            .unwrap()
+            .insert((draining.id, obj.object_key.clone()), body.clone());
+
+        struct MapSurface {
+            placement_id: i64,
+            store: Arc<std::sync::Mutex<HashMap<(i64, String), Vec<u8>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SurfaceFetch for MapSurface {
+            async fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>> {
+                Ok(self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .get(&(self.placement_id, path.to_owned()))
+                    .cloned())
+            }
+
+            async fn fetch_stream(
+                &self,
+                path: &str,
+                _range: Option<(u64, u64)>,
+            ) -> Result<Option<crate::fetch::StreamedRead>> {
+                let Some(bytes) = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .get(&(self.placement_id, path.to_owned()))
+                    .cloned()
+                else {
+                    return Ok(None);
+                };
+                let total = bytes.len() as u64;
+                Ok(Some(crate::fetch::StreamedRead {
+                    body: axum::body::Body::from(bytes),
+                    total,
+                    range: None,
+                    strong_etag: None,
+                    snapshot_lease_id: None,
+                }))
+            }
+
+            fn describe(&self) -> String {
+                format!("map-surface-{}", self.placement_id)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl SurfaceWrite for MapSurface {
+            async fn write(&self, path: &str, bytes: &[u8]) -> Result<()> {
+                self.store
+                    .lock()
+                    .unwrap()
+                    .insert((self.placement_id, path.to_owned()), bytes.to_vec());
+                Ok(())
+            }
+
+            async fn delete(&self, _path: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct MapProvider {
+            store: Arc<std::sync::Mutex<HashMap<(i64, String), Vec<u8>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SurfaceProvider for MapProvider {
+            async fn placement_fetcher(
+                &self,
+                placement: &SurfacePlacementRecord,
+            ) -> Result<Box<dyn SurfaceFetch>> {
+                Ok(Box::new(MapSurface {
+                    placement_id: placement.id,
+                    store: Arc::clone(&self.store),
+                }))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl SurfaceWriteProvider for MapProvider {
+            async fn placement_writer(
+                &self,
+                placement: &SurfacePlacementRecord,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                Ok(Box::new(MapSurface {
+                    placement_id: placement.id,
+                    store: Arc::clone(&self.store),
+                }))
+            }
+
+            async fn placement_writer_at_revision(
+                &self,
+                placement: &SurfacePlacementRecord,
+                _revision: &aos_hub_db::db::BindingWriteRevisionRecord,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                self.placement_writer(placement).await
+            }
+
+            async fn placement_deleter(
+                &self,
+                placement: &SurfacePlacementRecord,
+                _expected_binding_resource_version: i64,
+                _delete_credential_generation: i64,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                self.placement_writer(placement).await
+            }
+
+            async fn frozen_placement_deleter(
+                &self,
+                _access: &aos_hub_model::storage::FrozenSurfaceAccess,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                bail!("unused")
+            }
+        }
+
+        let provider = Arc::new(MapProvider {
+            store: Arc::clone(&store),
+        });
+        let controller =
+            PlacementDrainController::new(Arc::clone(&db), provider.clone()).with_writes(provider);
+
+        // Without an active sibling, the only placement cannot drain.
+        let blocked = controller.run_due_at(now, 10).await.unwrap();
+        assert_eq!(blocked.draining_scanned, 1);
+        assert_eq!(blocked.blocked_no_sibling, 1);
+        assert_eq!(blocked.drain_ready, 0);
+
+        // Add a healthy active sibling placement; drain controller copies and verifies.
+        let sibling = db
+            .create_surface_placement(&aos_hub_db::db::NewSurfacePlacementSpec {
+                surface: SurfaceTarget::Registry(registry_id),
+                name: "new-active".into(),
+                binding_id: binding.id,
+                prefix: "new".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 1,
+                requires_conditional_writes: false,
+            })
+            .await
+            .unwrap();
+        db.observe_surface_placement(sibling.id, "ready", "complete", 1)
+            .await
+            .unwrap();
+
+        let drained = controller.run_due_at(now, 10).await.unwrap();
+        assert_eq!(drained.draining_scanned, 1);
+        assert_eq!(drained.objects_replicated, 1);
+        assert_eq!(drained.drain_ready, 1);
+        assert_eq!(drained.failed, 0);
+        assert_eq!(
+            store.lock().unwrap().get(&(sibling.id, obj.object_key)),
+            Some(&body)
+        );
+
+        // Draining placement now has a fresh verified copy on sibling and can be deleted.
+        let latest = db.surface_placement(draining.id).await.unwrap().unwrap();
+        assert!(
+            db.delete_registry_surface_placement(latest.id, latest.resource_version)
+                .await
+                .unwrap()
         );
     }
 }

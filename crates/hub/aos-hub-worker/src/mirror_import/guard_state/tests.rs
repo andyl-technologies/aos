@@ -3,10 +3,10 @@
 use super::*;
 use aos_hub_db::backend::Backend;
 use aos_hub_db::backend::SqlxBackend;
-use aos_hub_db::mirror_work::digest;
 use aos_hub_db::mirror_work::MirrorPart;
 use aos_hub_db::mirror_work::MirrorVerification;
 use aos_hub_db::mirror_work::MirrorVerifiedObject;
+use aos_hub_db::mirror_work::digest;
 use aos_hub_db::storage_work::StorageObjectIdentity;
 use aos_hub_db::value::Value;
 
@@ -78,6 +78,8 @@ fn records() -> (MirrorOriginal, MirrorProgress, MutationReceipt) {
         outcome: MutationOutcome::Mirror {
             progress: progress.clone(),
         },
+        attempt: None,
+        incarnation: None,
     };
     (original, progress, receipt)
 }
@@ -130,15 +132,17 @@ async fn sqlite_restart_preserves_unknown_and_positive_receipt_before_clear_with
     let owner: MirrorOriginal = read(&db, "mirror-owner").await.unwrap();
     let positive: MirrorProgress = read(&db, "mirror-progress").await.unwrap();
     let pending: Mutation = read(&db, "pending-mutation").await.unwrap();
-    assert!(validate_retained_final(
-        &key,
-        Some(&owner),
-        Some(&positive),
-        None,
-        Some(&pending),
-        None
-    )
-    .is_err());
+    assert!(
+        validate_retained_final(
+            &key,
+            Some(&owner),
+            Some(&positive),
+            None,
+            Some(&pending),
+            None
+        )
+        .is_err()
+    );
     write(&db, &receipt_key, &receipt).await;
     drop(db);
 
@@ -163,27 +167,31 @@ async fn sqlite_restart_preserves_unknown_and_positive_receipt_before_clear_with
     assert_eq!(unchanged, pending);
     let mut other = pending.clone();
     other.fingerprint = "99".repeat(32);
-    assert!(validate_retained_final(
-        &key,
-        Some(&owner),
-        Some(&positive),
-        Some(&retained),
-        Some(&other),
-        None
-    )
-    .is_err());
+    assert!(
+        validate_retained_final(
+            &key,
+            Some(&owner),
+            Some(&positive),
+            Some(&retained),
+            Some(&other),
+            None
+        )
+        .is_err()
+    );
     assert!(
         validate_retained_final(&key, None, Some(&positive), Some(&retained), None, None).is_err()
     );
-    assert!(validate_retained_final(
-        "managed/replacement",
-        Some(&owner),
-        Some(&positive),
-        Some(&retained),
-        None,
-        None
-    )
-    .is_err());
+    assert!(
+        validate_retained_final(
+            "managed/replacement",
+            Some(&owner),
+            Some(&positive),
+            Some(&retained),
+            None,
+            None
+        )
+        .is_err()
+    );
     let mut replacement = positive.clone();
     replacement
         .destination
@@ -191,43 +199,50 @@ async fn sqlite_restart_preserves_unknown_and_positive_receipt_before_clear_with
         .unwrap()
         .object
         .provider_version = Some("replacement-incarnation".into());
-    assert!(validate_retained_final(
-        &key,
-        Some(&owner),
-        Some(&replacement),
-        Some(&retained),
-        None,
-        None
-    )
-    .is_err());
+    assert!(
+        validate_retained_final(
+            &key,
+            Some(&owner),
+            Some(&replacement),
+            Some(&retained),
+            None,
+            None
+        )
+        .is_err()
+    );
     let mut changed = owner.clone();
     changed.protected_profile_digest = "99".repeat(32);
     changed.job_id = changed.identity().unwrap();
-    assert!(validate_retained_final(
-        &key,
-        Some(&changed),
-        Some(&positive),
-        Some(&retained),
-        None,
-        None
-    )
-    .is_err());
+    assert!(
+        validate_retained_final(
+            &key,
+            Some(&changed),
+            Some(&positive),
+            Some(&retained),
+            None,
+            None
+        )
+        .is_err()
+    );
     let delete = DeleteClaim {
         claim_id: "legacy-delete".into(),
         expected_etag: "\"stage\"".into(),
         expected_size: 8,
         expected_hash: None,
         expected_provider_version: Some("final-incarnation".into()),
+        expected_incarnation: None,
     };
-    assert!(validate_retained_final(
-        &key,
-        Some(&owner),
-        Some(&positive),
-        Some(&retained),
-        None,
-        Some(&delete)
-    )
-    .is_err());
+    assert!(
+        validate_retained_final(
+            &key,
+            Some(&owner),
+            Some(&positive),
+            Some(&retained),
+            None,
+            Some(&delete)
+        )
+        .is_err()
+    );
     drop(db);
     std::fs::remove_file(path).unwrap();
 }

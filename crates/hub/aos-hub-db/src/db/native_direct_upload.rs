@@ -354,6 +354,107 @@ impl Database {
             .collect()
     }
 
+    /// Returns the dialect-appropriate SQL expression extracting
+    /// `$.original.expires_at` as an integer from `native_direct_uploads.state_json`.
+    fn native_direct_upload_expires_at_sql(&self) -> &'static str {
+        match self.backend.dialect() {
+            crate::dialect::Dialect::Sqlite => {
+                "CAST(json_extract(state_json, '$.original.expires_at') AS INTEGER)"
+            }
+            crate::dialect::Dialect::Postgres => {
+                "CASE WHEN jsonb_typeof(state_json::jsonb->'original') = 'object' \
+                      AND (state_json::jsonb->'original'->>'expires_at') ~ '^-?[0-9]+$' \
+                 THEN (state_json::jsonb->'original'->>'expires_at')::bigint \
+                 ELSE NULL END"
+            }
+            crate::dialect::Dialect::Mysql => {
+                "CAST(JSON_UNQUOTE(JSON_EXTRACT(state_json, '$.original.expires_at')) AS SIGNED)"
+            }
+        }
+    }
+
+    /// Lists one bounded, expiry-ordered page of reap-eligible non-terminal
+    /// `native_direct_uploads` rows with `expires_at <= pass_horizon` after
+    /// `(after_expires_at, after_session_id)`.
+    ///
+    /// Orders strictly by `(expires_at ASC, session_id ASC)` so long-lived
+    /// uploads with earlier primary keys can never starve due expired uploads,
+    /// and freezes the candidate set to the current pass's `pass_horizon`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid pass horizon or page limit (`1..=256`),
+    /// database failure, or malformed persisted progress.
+    pub async fn list_expired_native_direct_uploads(
+        &self,
+        pass_horizon: i64,
+        after_expires_at: i64,
+        after_session_id: &str,
+        limit: u32,
+    ) -> Result<Vec<NativeDirectUploadRecord>> {
+        ensure!(
+            pass_horizon > 0 && (1..=super::MAX_DIRECT_UPLOAD_REAP_PAGE).contains(&limit),
+            "Native direct upload expiry page bounds are invalid"
+        );
+        let expires_expr = self.native_direct_upload_expires_at_sql();
+        self.backend
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM native_direct_uploads \
+                     WHERE state NOT IN ('committed', 'aborted', 'blocked_unknown') \
+                       AND ({expires_expr}) IS NOT NULL \
+                       AND ({expires_expr}) <= ?1 \
+                       AND (({expires_expr}) > ?2 OR (({expires_expr}) = ?2 AND session_id > ?3)) \
+                     ORDER BY ({expires_expr}) ASC, session_id ASC \
+                     LIMIT ?4"
+                ),
+                &vals![
+                    pass_horizon,
+                    after_expires_at,
+                    after_session_id,
+                    i64::from(limit)
+                ],
+            )
+            .await?
+            .iter()
+            .map(decode)
+            .collect()
+    }
+
+    /// Lists one bounded, cursor-ordered page of `blocked_unknown`
+    /// `native_direct_uploads` rows after `after_session_id` for background
+    /// read-back settlement.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid page limit (`1..=256`), database
+    /// failure, or malformed persisted progress.
+    pub async fn list_blocked_unknown_native_direct_uploads(
+        &self,
+        after_session_id: &str,
+        limit: u32,
+    ) -> Result<Vec<NativeDirectUploadRecord>> {
+        ensure!(
+            (1..=super::MAX_DIRECT_UPLOAD_REAP_PAGE).contains(&limit),
+            "Native direct upload blocked_unknown page limit must be between 1 and 256"
+        );
+        self.backend
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM native_direct_uploads \
+                     WHERE state = 'blocked_unknown' \
+                       AND session_id > ?1 \
+                     ORDER BY session_id ASC \
+                     LIMIT ?2"
+                ),
+                &vals![after_session_id, i64::from(limit)],
+            )
+            .await?
+            .iter()
+            .map(decode)
+            .collect()
+    }
+
     /// Atomically fences one expired non-terminal `native_direct_uploads` row
     /// into `'aborting'` and increments `resource_version` before any external
     /// provider cleanup hook executes.

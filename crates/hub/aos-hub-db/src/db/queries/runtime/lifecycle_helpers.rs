@@ -3,8 +3,14 @@
 use super::*;
 
 impl Database {
-    /// Rejects databases from a different migration lineage before changing data.
-    pub(in crate::db) async fn require_schema_identity(&self) -> Result<()> {
+    /// Rejects databases whose `hub_schema_identity` has drifted outside this
+    /// binary's [`ServingVersionWindow`](crate::backend::schema_lineage::ServingVersionWindow).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `hub_schema_identity` is missing, malformed, or
+    /// incompatible with the binary's serving window, or on database failure.
+    pub async fn require_schema_identity(&self) -> Result<()> {
         let rows = self
             .backend
             .query("SELECT identity FROM hub_schema_identity", &[])
