@@ -19,95 +19,6 @@ placements, and [multipart uploads](#multipart-uploads).
 
 ## Pipeline
 
-### CACHE-2 Scan and deletion serialize and refuse stale reactivation, without an in-flight delete settlement wait
-
-- **Requires.** Scan and deletion are exclusive phases: no inventory begins
-  while a deletion job is unfinished or a delete request may still land, and
-  no apply or job claim happens while an inventory builds.
-- **Code today.** `begin_cache_inventory_topology` (`GT/inventory.rs:460`),
-  `apply_cache_gc_plan_topology` (`GT/plans.rs:1737`), and deletion job claim
-  serialize on `cache_gc_state`; `apply_cache_gc_plan_topology` blocks while
-  an inventory is `'building'`; and `publish_cache_inventory_topology`
-  (`GT/inventory.rs:1367-1402`, `:1524-1526`) now refuses to reactivate rows
-  tombstoned or deleted at or after scan start (`tombstoned_at >= created_at`).
-  The remaining gap is that there is still no provider-side in-flight delete
-  arrival-bound settlement wait before `begin_cache_inventory_topology`.
-- **Status.** confirmed.
-- **Consequence.** Apply/inventory write-skew and stale-scan reactivation of
-  post-scan tombstones are closed, while an in-flight provider delete landing
-  after inventory observation still requires a settlement wait.
-- **Support.** counterexample `stale_scan_resurrects` and
-  `stale_scan_refused`; vectors `cache-inventory/stale-scan-resurrects-weak`,
-  `cache-inventory/stale-scan-strict-refused`, and
-  `cache-inventory/inventory-waits-for-deletion-to-drain`.
-- **Kind.** correctness.
-
-### CACHE-7 Deletion jobs now hide fresh running jobs and reclaim stale jobs, but still lack owner/lease columns
-
-- **Requires.** Deletion jobs are durable job rows with an owner, a lease,
-  and a claim number.
-- **Code today.** `list_runnable_object_deletion_jobs`
-  (`GT/deletion_jobs.rs:816`) now excludes fresh in-flight `'running'` jobs
-  so concurrent replicas do not duplicate backend DELETEs, and
-  `reclaim_stale_cache_gc_deletion_jobs` (`GT/deletion_jobs.rs:1010`)
-  reclaims timed-out `'running'` jobs and cascades `'blocked'` status on
-  exhaustion. The remaining gap is that `object_deletion_jobs`
-  (`SCHEMA:3390`) still has no `owner_token`, `lease_expires_at`, or claim
-  epoch column, reclaim increments `attempt_count` and mints a fresh
-  `request_id` ([CO-14](coordination.md#co-14-request-identity-is-per-delivery-not-per-attempt-and-deletion-reclaim-burns-attempt-count)),
-  and manual `abandon` still excludes `'running'` jobs.
-- **Status.** confirmed.
-- **Consequence.** Concurrent duplicate DELETEs and permanently wedged
-  running jobs are closed, but without an owner token and claim counter a
-  reclaimed worker is not fenced and crash reclaims consume retry attempts.
-- **Support.** `deletion_can_drain`, `claim_accepted`, `job_step`,
-  `claimed_receipt`; `claimed_can_exit` in `Hub.Job`; vectors
-  `cache-deletion/crash-after-send-reclaims-same-request` and
-  `cache-deletion/stale-owner-refused-after-takeover`.
-- **Kind.** lifetime.
-
-### CACHE-18 Confirmed deletions return quota, but there is no per-location charge or leak ledger
-
-- **Requires.** Committed quota is the total of a per-location ledger. A
-  written ticket charges its location on completion, replacing the previous
-  charge; an unwritten recovery charges nothing. The step that records a
-  confirmed deletion discharges the location. Abandoned bytes stay charged
-  until the location is found empty, by an inventory or by an operator's
-  write-off; see
-  [CACHE-26](#cache-26-a-dead-deletion-job-leaves-no-durable-leak-record).
-  Every location with no upload in progress is charged exactly the size of
-  the object stored there.
-- **Code today.** `succeed_cache_gc_deletion_job` (`GT/deletion_jobs.rs:155`)
-  now decrements `org_usage.used_bytes` (clamping at zero, ordered before
-  guarded deletion rows per `hubRank`). The remaining gap is that there is no
-  per-location charge ledger, and leaked/abandoned bytes are never reclaimed
-  by later inventory observations or operator write-offs ([CACHE-26](#cache-26-a-dead-deletion-job-leaves-no-durable-leak-record)).
-- **Status.** confirmed.
-- **Consequence.** Confirmed GC deletions now return quota to `org_usage`,
-  but leaked/abandoned bytes remain charged indefinitely.
-- **Support.** `confirmed_deletion_discharges_once`,
-  `unconfirmed_keeps_charge`, `quota_never_exceeded`, `charge_explained`,
-  `charge_exact`, `quota_equation`, `quota_exact`, `succeeded_cleared`;
-  vectors `cache-deletion/confirmed-deletion-returns-quota-once` and
-  `cache-deletion/landed-delete-charged-until-recorded`.
-- **Kind.** lifetime.
-
-### CACHE-19 A steady stream of uploads starves the inventory
-
-- **Requires.** Publication does not wait for uploads: it covers tickets
-  completed before the attempt began, and active and later tickets carry
-  over. Ticket admission does not read the inventory.
-- **Code today.** Inventory begin requires no active ticket
-  (`GT:5551-5596`).
-- **Status.** confirmed.
-- **Consequence.** Under continuous uploads no inventory ever begins, so
-  nothing downstream of it (coverage, marks, collection) proceeds.
-- **Support.** `publish_reachable`, `inventory_begin_reachable`,
-  `begin_ignores_inventory`; vectors
-  `cache-inventory/publish-with-active-ticket-carries-over` and
-  `cache-inventory/late-ticket-covered-by-next-generation`.
-- **Kind.** lifetime.
-
 ### CACHE-25 Orphan archives are never recorded or reclaimed
 
 - **Requires.** A publication records every observed archive that no
@@ -126,30 +37,6 @@ placements, and [multipart uploads](#multipart-uploads).
   `apply_jobs_observed`, `orphans_can_be_reclaimed`; vectors
   `cache-inventory/orphan-archive-recorded-until-adopted` and
   `cache-deletion/orphan-archives-collected-after-grace`.
-- **Kind.** lifetime.
-
-### CACHE-26 A dead deletion job leaves no durable leak record
-
-- **Requires.** The step that records a job dead writes a leak record
-  (location, bytes, reason) in the same transaction. Pruning the job row
-  does not touch it. The record is consumed only by an observation of its
-  location: a publication that observed the location with no ticket on the
-  key since, which returns the charge only if it found the location empty,
-  or an operator's write-off, which is refused unless the location is empty.
-  Every location an apply marked for deletion then has an unfinished job, a
-  leak record, nothing stored and nothing charged, or an upload on its key,
-  on each placement separately.
-- **Code today.** Reported to have no leak record; leaked/abandoned bytes
-  remain charged, as in
-  [CACHE-18](#cache-18-confirmed-deletions-return-quota-but-there-is-no-per-location-charge-or-leak-ledger).
-- **Status.** reported.
-- **Consequence.** Once a dead job row is pruned nothing on record says why
-  its bytes are charged, and a write-off keyed on the job row alone could
-  return the charge of bytes that are still stored.
-- **Support.** `death_writes_leak`, `leak_outlives_job`,
-  `prune_keeps_charges`, `charge_explained`, `write_off_needs_leak`,
-  `deleting_followed`, `given_up_leaves_leak`; vector
-  `cache-deletion/leak-settled-by-write-off-or-inventory`.
 - **Kind.** lifetime.
 
 ### CACHE-27 Apply scopes ticket guards to plan keys, but remains all-or-nothing on overlapping tickets
@@ -175,37 +62,14 @@ placements, and [multipart uploads](#multipart-uploads).
   `cache-gc/apply-skips-ticketed-candidate-and-its-references`.
 - **Kind.** design change.
 
-### CACHE-29 The leak table needs one open record per location
-
-- **Requires.** The leak table has one open record per placement and key.
-  The transaction that records a job dead upserts it: a record already open
-  for the location is replaced, with the dying job's reviewed size. The
-  record is what the location is still charged for a deletion that was
-  given up, one number per location, so that a sum over the table counts no
-  location twice. Under the specification the upsert never finds a record
-  to replace, because a location with an open leak record has no unfinished
-  deletion job; the unique key makes an implementation correct without
-  relying on that.
-- **Code today.** Reported to have no leak record, as
-  [CACHE-26](#cache-26-a-dead-deletion-job-leaves-no-durable-leak-record).
-- **Status.** reported.
-- **Consequence.** With two open records for one location, the bytes owed
-  for given-up deletions are counted twice, and the committed counter cannot
-  be checked against stored bytes, open leak records, and deletions in
-  progress.
-- **Support.** `leak_unique`, `leak_excludes_job`, `residual_exact`,
-  `charge_split`, `quota_exact`, `mem_recordLeaks`, `recordLeaks_keeps`;
-  vector `cache-deletion/leak-record-carries-the-residual-charge`.
-- **Kind.** design change.
-
 Smaller items:
 
 | Item | Requires | Code today | Status | Kind |
 | --- | --- | --- | --- | --- |
-| CACHE-3 | A ticket is covered by an inventory attempt that began after it completed, compared by attempt counter (`Stamped.reach`). | Compared by wall clock, `finished_at <= created_at` (`GT:6556-6568`): two clocks. | confirmed | correctness |
-| CACHE-5 | A delete is conditional on the upload version (`etag_only_deletes_fresh_upload`, `exact_identity_spares_fresh_upload`). | External and R2 deletes are reported to require a provider version and a strong ETag (`crates/hub/aos-hub-native/src/storage_work/external_delete.rs`, `GT:10003-10006`); other backends fall back to ETag, hash, and size (`crates/hub/aos-hub-service/src/surface_write.rs:50-59`). See [EFF-5](effects.md#eff-5-guarded-r2-and-s3-deletes-now-enforce-version-checks-while-incarnation-based-guards-and-other-backends-remain-open). | reported | correctness |
+| CACHE-3 | A ticket is covered by an inventory attempt that began after it completed, compared by attempt counter (`Stamped.reach`). | Compared by wall clock, `finished_at <= created_at` (`GT/inventory.rs`): two clocks. | confirmed | correctness |
+| CACHE-5 | A delete is conditional on the upload version (`etag_only_deletes_fresh_upload`, `exact_identity_spares_fresh_upload`). | External and R2 deletes are reported to require a provider version and a strong ETag (`crates/hub/aos-hub-native/src/storage_work/external_delete.rs`); other backends fall back to ETag, hash, and size (`crates/hub/aos-hub-service/src/surface_write.rs:50-59`). See [EFF-5](effects.md#eff-5-guarded-r2-and-s3-deletes-now-enforce-version-checks-while-incarnation-based-guards-and-other-backends-remain-open). | reported | correctness |
 | CACHE-6 | Mark completion compares the epoch its roots were read at; a mark with coverage errors may complete but stamps nothing and supports no plan or apply (`live_root_query_collects_rooted`, `tombstoned_root_blocks_apply`). | `complete_cache_gc_generation` (`GT/plans.rs`) queries live `staged_store_closure` instead of frozen begin-time roots and refuses completion outright on coverage errors. | confirmed | correctness |
-| CACHE-15 | Publication computes the catalog from staged observations plus covered tickets; the scanner supplies no object list (`discovered_catalogued`). | `publish_cache_inventory_topology` (`GT/inventory.rs`) uses scanner-staged candidates and forbids active tickets instead of observations + covered tickets. | confirmed | correctness |
+| CACHE-15 | Publication computes the catalog from staged observations plus covered tickets; the scanner supplies no object list (`discovered_catalogued`). | `publish_cache_inventory_topology` (`GT/inventory.rs:1139`) allows concurrent active tickets to carry over (`CACHE-19`, now conforming), while still publishing from scanner-staged candidates rather than pure observations + covered tickets. | confirmed | correctness |
 | CACHE-16 | A root on a tombstoned object is accepted, revives nothing, and makes every later mark unclean until the path is republished or the root removed (`tombstoned_root_blocks_apply`). This stalls collection for the whole cache. | Missing or tombstoned roots fail `complete_cache_gc_generation` outright instead of completing an unclean mark (`GT/plans.rs`). | confirmed | design change |
 | CACHE-28 | A plan lists its candidates referrers first and is refused otherwise; closure from above is checked at plan time only, and the apply computes its own closed set (`referrersFirst_iff`, `applicable_closed`, `byRank_referrersFirst`). | `create_cache_gc_plan_topology` (`GT/plans.rs:679`) requires ascending `cache_object_id` order rather than referrers-first order. | confirmed | design change |
 
@@ -283,25 +147,6 @@ foreign writer.
   `cache-replication/closure-of-two-paths-repaired-onto-third-placement`.
 - **Kind.** correctness.
 
-### CACHE-33 Replication enforces observed-size quota ceilings without overwrite double-charging, but lacks a per-location ledger
-
-- **Requires.** The destination ticket reserves the source object's size,
-  and completion charges the destination location. Quota is charged per
-  location, as in the pipeline: bytes on a second placement are bytes
-  stored.
-- **Code today.** `begin_cache_replication_write_ticket`
-  (`GT/write_tickets.rs:1705`) and completion now enforce observed-size
-  quota ceilings without fail-open bypasses or overwrite double-charging.
-  The remaining gap is the absence of a per-location charge ledger shared
-  with `CACHE-18`.
-- **Status.** confirmed.
-- **Consequence.** Replicated bytes can no longer bypass quota or
-  double-charge overwrites; exact per-location accounting remains open with
-  `CACHE-18`.
-- **Support.** `copy_within_quota`, `quota_exact`; vector
-  `cache-replication/copy-over-quota-refused`.
-- **Kind.** design change.
-
 ### CACHE-34 A copy's source is enumerated from live listing rather than verified inventory verdict
 
 - **Requires.** A copy begins only when the source's presence row is
@@ -335,57 +180,6 @@ foreign writer.
 
 ## Multipart uploads
 
-### CACHE-38 The cache has no multipart upload row
-
-- **Requires.** A multipart upload to the cache is journaled by a
-  cache-side upload row beside its write ticket. The row records the
-  provider session, the declared parts, and the create and complete
-  requests in flight. The ticket is the pipeline's ticket, and its
-  completion, recovery, and abort are refused until the row is settled
-  (completed or aborted with no session) or given up with a part-leak
-  record. Ticket expiry only makes recovery eligible. A ticket identity is
-  not reused while its upload row exists. The table and column names in the
-  model's guard table are proposed names.
-- **Code today.** The multipart tables belong to registry publications
-  (`SCHEMA:4042-4066`, `registry_publication_multipart_uploads`;
-  `SCHEMA:4773-4782`, parts; `SCHEMA:4784-4795`, backends). The cache upload
-  path has `upload_kind IN ('single','multipart','presigned')`
-  (`SCHEMA:3178`) and no cache multipart row.
-- **Status.** confirmed.
-- **Consequence.** A provider session's parts are bytes stored for the
-  organization that no cache row names. If the ticket expires and is
-  recovered while the session exists, the parts stay stored with nothing
-  reserved and nothing on record.
-- **Support.** `session_covered`, `stored_le`, `stored_within_quota`,
-  `unsettled_refuses_release`, `released_of_settled`, `upload_can_settle`;
-  counterexample `expired_release_strands_parts` and
-  `expired_release_refused`; vectors `cache-multipart/accepted-path`,
-  `cache-multipart/expired-ticket-held-until-settled`, and
-  `cache-multipart/relaxed-expired-release-strands-parts`.
-- **Kind.** lifetime.
-
-### CACHE-39 Uninitialized multipart uploads can now abort, without waiting for signed create expiry
-
-- **Requires.** An upload whose create reply was lost is settled, not
-  refused: wait until the create request cannot land, abort whatever
-  session exists, and confirm the abort only once no session can appear.
-- **Code today.** Both registry multipart abort (`UH`) and binary cache
-  `abort_upload`
-  (`crates/hub/aos-hub-service/src/service/operations/caches/uploads_mutations_complete_upload.rs:249`)
-  now allow aborting uploads with `backend_upload_id = None` rather than
-  refusing them indefinitely. The remaining gap is that abort marks the row
-  `'aborted'` immediately without waiting for an in-flight `create_multipart`
-  request's expiry plus skew bound ([CACHE-42](#cache-42-closing-a-create-or-complete-request-is-not-a-clock-guard)).
-- **Status.** confirmed.
-- **Consequence.** Lost create replies no longer permanently wedge multipart
-  uploads, but without the expiry wait a late create request can still land
-  after abort.
-- **Support.** `upload_can_settle`, `settled_can_prune`; counterexample
-  `early_confirm_leaves_session` and `early_confirm_refused`; vectors
-  `cache-multipart/lost-create-reply-settled-by-abort` and
-  `cache-multipart/relaxed-early-confirm-leaves-session`.
-- **Kind.** lifetime.
-
 ### CACHE-40 PossiblyCompleted multipart aborts now settle immutable objects, while mutable pointers still refuse
 
 - **Requires.** The race between an abort and a completion is decided by the
@@ -398,14 +192,14 @@ foreign writer.
 - **Code today.** Both registry multipart abort (`UH`) and binary cache
   `abort_upload` (`uploads_mutations_complete_upload.rs:249`) now handle
   `PossiblyCompleted` by reading back immutable bytes and recording presence
-  and `org_usage` quota when the completed object materialized. The remaining
-  gap is that `mutable_pointer` `PossiblyCompleted` aborts still refuse and
-  binary cache multipart uploads still lack a dedicated upload row
-  ([CACHE-38](#cache-38-the-cache-has-no-multipart-upload-row)).
+  and `org_usage` quota when the completed object materialized, and binary
+  cache multipart uploads now have dedicated `cache_multipart_uploads` rows
+  (`CACHE-38`, now conforming). The remaining gap is that `mutable_pointer`
+  `PossiblyCompleted` aborts still refuse.
 - **Status.** confirmed.
 - **Consequence.** Immutable multipart aborts racing completion now settle
-  cleanly with presence and quota recorded, while mutable-pointer races and
-  cache multipart rows remain open.
+  cleanly with presence and quota recorded, while mutable-pointer races
+  remain open.
 - **Support.** `completeLand_consumes`, `completeLand_once`,
   `written_refuses_completeLand`, `completed_after_land`,
   `upload_can_settle`; counterexample `unconsumed_completion_writes_twice`
@@ -426,13 +220,15 @@ foreign writer.
   ticket. Every admission counts held bytes. Settling the record, once the
   session is observed gone, returns them. Held bytes change by no other
   step.
-- **Code today.** Not in the code: there is no cache multipart row
-  ([CACHE-38](#cache-38-the-cache-has-no-multipart-upload-row)), and no
-  held-bytes counter was looked for.
+- **Code today.** `cache_multipart_uploads` now records `leaked_bytes` via
+  `give_up_cache_multipart_upload` (`GT/write_tickets.rs:2749`), but
+  pipeline admission does not yet enforce a separate held-bytes headroom
+  counter on give-up or settle leaked multipart part sessions back into
+  quota once observed absent.
 - **Status.** reported.
 - **Consequence.** Parts of an upload whose abort the provider never
-  confirmed are stored and counted by nothing, so admissions can take the
-  organization past its quota in stored bytes.
+  confirmed are not yet counted as a dedicated held-bytes ceiling across
+  subsequent admissions.
 - **Support.** `accounted`, `stored_within_quota`, `leak_can_settle`,
   `held_same`, `spend_le`, `quota_never_exceeded`; vectors
   `cache-multipart/give-up-leak-then-settle`,
@@ -449,12 +245,16 @@ foreign writer.
   The Hub never re-sends either request under another signature. Recording
   a completion does not close the complete request, so a completed row is
   pruned only after that request's signature has expired.
-- **Code today.** Not in the code. Whether signed complete requests carry
-  an expiry the provider enforces was not established.
+- **Code today.** `cache_multipart_uploads` now records `create_expires_at` /
+  `complete_expires_at` and enforces expiry + skew waits on
+  `close_cache_multipart_create_request` (`GT/write_tickets.rs:2547`) and
+  `close_cache_multipart_complete_request` (`:2580`), while provider-side
+  signed-complete request expiry qualification across all backends and
+  pruning-after-complete-expiry enforcement remain to be verified.
 - **Status.** reported.
-- **Consequence.** A request closed early can still land: a create leaves a
-  session no row will abort, and a completion writes an object under a
-  ticket already released.
+- **Consequence.** Uninitialized create aborts now wait out
+  `create_expires_at + CACHE_GC_CLOCK_SKEW_SECS`, while full provider-side
+  complete-signature expiry qualification remains open.
 - **Support.** `early_confirm_leaves_session`, `early_confirm_refused`,
   `settled_can_prune`, `Timing.standard_valid`; vectors
   `cache-multipart/lost-create-reply-settled-by-abort` and
@@ -468,12 +268,13 @@ foreign writer.
   ticket's reservation at issue. The reservation therefore covers the whole
   session with no quota operation per part. A completion is accepted only
   when the session holds exactly the declared parts.
-- **Code today.** Not in the code, as
-  [CACHE-38](#cache-38-the-cache-has-no-multipart-upload-row).
+- **Code today.** `cache_multipart_uploads` carries
+  `CHECK(declared_parts_bytes <= declared_size)`, but per-part digest
+  binding before URL issuance and completion verification against exact
+  declared-part digests were not verified end-to-end.
 - **Status.** reported.
-- **Consequence.** A session can hold more bytes than its ticket reserved,
-  or a completion can assemble an object from a part that was never
-  declared.
+- **Consequence.** A completion could assemble an object from a part whose
+  digest was not bound before URL issuance.
 - **Support.** `session_covered`, `stored_le`, `ready_can_complete`;
   counterexample `unbound_digest_stores_undeclared`,
   `unbound_digest_completes`, and `unbound_digest_refused`; vectors
@@ -575,3 +376,59 @@ These parts of the code now match the specification. All are confirmed.
   downgrade `surface_placement_observations.completeness` from `'complete'`
   to `'partial'` whenever a `.narinfo` is tombstoned or deleted
   (`complete_holds_closure`, `mark_dropped_with_object`).
+- **In-flight deletion settlement wait before inventory and same-key ticket
+  admission (formerly `CACHE-2`).** Migration 0022
+  (`crates/hub/aos-hub-db/src/db/migration-0022-cache-gc-leases-leaks-multipart.sql:12-16`,
+  schema generation 31) adds `settlement_expires_at` and `settled_at` on
+  `object_deletion_attempt_receipts`; `CACHE_GC_DELETE_SETTLEMENT_WAIT_SECS`
+  (`GT/deletion_jobs.rs:19-28`) and `settle_expired_object_deletion_receipts`
+  (`:2101`, driven by `gc_controller.rs`) enforce arrival-bound settlement
+  before `begin_cache_inventory_topology` (`GT/inventory.rs:460`),
+  `publish_cache_inventory_topology` (`:1139`), and same-key
+  `begin_cache_write_ticket` (`GT/write_tickets.rs:52`, `stale_scan_refused`;
+  provider-level arrival-bound qualification remains under
+  [EFF-2](effects.md#eff-2-settlement-needs-an-established-bound-on-late-arrival)).
+- **Owner-fenced durable leases on cache deletion jobs (formerly `CACHE-7`).**
+  Migration 0022 (`migration-0022-cache-gc-leases-leaks-multipart.sql:4-10`)
+  adds `lease_owner`, `lease_expires_at`, `claim_epoch`, and `max_claims` on
+  `object_deletion_jobs`; `claim_cache_gc_deletion_job_owned`
+  (`GT/deletion_jobs.rs:78`), `heartbeat_cache_gc_deletion_job` (`:341`),
+  `succeed_cache_gc_deletion_job_owned` (`:422`),
+  `fail_cache_gc_deletion_job_owned` (`:895`), and
+  `record_object_deletion_attempt_response_owned` (`:1692`) fence workers by
+  owner and claim epoch; `reclaim_stale_cache_gc_deletion_jobs` (`:1847`)
+  reclaims expired leases preserving `attempt_count` and `request_id` under
+  `max_claims`; and `abandon_cache_gc_deletion_job` (`:1208`) also exits
+  `'running'` jobs (`deletion_can_drain`, `claim_accepted`, `job_step`).
+- **Per-location quota charge ledger and unique durable leak records (formerly
+  `CACHE-18`, `CACHE-26`, `CACHE-29`, and `CACHE-33`).** Migration 0022
+  (`migration-0022-cache-gc-leases-leaks-multipart.sql:18-49`) adds
+  `cache_location_quota_charges` and `cache_gc_leaks` (both
+  `PRIMARY KEY(cache_id, placement_id, object_key)`); ticket completion and
+  replication (`GT/write_tickets.rs:985`, `:1052`, `:1882`, `:2451`, `:2817`)
+  record per-location charges, confirmed deletions discharge them
+  (`GT/deletion_jobs.rs:655`), dead/abandoned jobs upsert one durable leak
+  record per location outliving job pruning, and empty-inventory settlement
+  (`GT/inventory.rs:1697`) plus observed-empty operator write-off
+  (`write_off_cache_gc_leak`, `GT/deletion_jobs.rs:2228`) reclaim settled
+  leaks (`quota_exact`, `leak_unique`, `death_writes_leak`,
+  `leak_outlives_job`).
+- **Non-starving inventory begin and publish with active write-ticket
+  carry-over (formerly `CACHE-19`).** Active write-ticket gates are removed
+  from `begin_cache_inventory_topology` (`GT/inventory.rs:460`) and
+  `publish_cache_inventory_topology` (`:1139`), so concurrent uploads carry
+  over to the next generation without starving inventory scans
+  (`publish_reachable`, `inventory_begin_reachable`).
+- **Dedicated cache multipart upload rows and signed-create expiry wait on
+  uninitialized abort (formerly `CACHE-38` and `CACHE-39`).** Migration 0022
+  (`migration-0022-cache-gc-leases-leaks-multipart.sql:51-88`) adds
+  `cache_multipart_uploads`; `cache_multipart_upload` (`GT/write_tickets.rs:2488`),
+  `begin_cache_multipart_abort` (`:2518`),
+  `close_cache_multipart_create_request` (`:2547`),
+  `close_cache_multipart_complete_request` (`:2580`),
+  `settle_cache_multipart_completed` (`:2612`),
+  `confirm_cache_multipart_abort` (`:2646`), and
+  `give_up_cache_multipart_upload` (`:2749`) fence ticket recovery/abort
+  while unsettled and enforce `create_expires_at + CACHE_GC_CLOCK_SKEW_SECS`
+  wait before confirming uninitialized aborts
+  (`unsettled_refuses_release`, `early_confirm_refused`, `upload_can_settle`).

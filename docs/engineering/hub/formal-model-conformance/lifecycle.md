@@ -13,51 +13,31 @@ Paths are abbreviated after their first use: `hub-db/` is
 
 ## Schema and rolling upgrade
 
-### LIFE-1 Lineage-prefix admission is wired, but migrators still stamp version-suffixed identity and lack minimum_serving_generation
+### LIFE-1 Migrators enforce minimum_serving_generation, while still stamping version-suffixed identity
 
 - **Requires.** The stored identity is a lineage only. A binary adopts any
   database of its lineage whose generation it can still migrate from and
   whose minimum serving generation it meets, then migrates forward.
-- **Code today.** `admit_serving_window`
-  (`crates/hub/aos-hub-db/src/backend/schema_lineage.rs:242`) is now wired
-  across SQLite, PostgreSQL, MySQL, Worker SqlDO (`hub-worker/sqldobackend.rs:334-439`),
-  authority bootstrap (`hub-native/authority_bootstrap/mod.rs`), and OCI
-  cleanup (`hub-native/storage_work/oci_cleanup/controlled.rs`), accepting
-  older generations sharing the `SCHEMA_LINEAGE` prefix, and post-migration
-  backfills now serialize under a dialect backfill lock. The remaining gap
-  is that migrators still stamp a version-suffixed `SCHEMA_IDENTITY` rather
-  than a lineage-only string, and the schema metadata table does not yet
-  carry a `minimum_serving_generation` column.
+- **Code today.** `admit_serving_window_with_floor` and
+  `admit_sqlite_window_with_floor`
+  (`crates/hub/aos-hub-db/src/backend/schema_lineage.rs:297`, `:392`) are wired
+  across SQLite (`schema_migration.rs`), PostgreSQL
+  (`schema_migration/postgres.rs`), MySQL (`schema_migration/mysql.rs`),
+  Worker SqlDO (`hub-worker/sqldobackend.rs`), `require_schema_identity`
+  (`hub-db/db/queries/runtime/lifecycle_helpers.rs:47`, `:68`), authority
+  bootstrap, and OCI cleanup, adopting any database in `SCHEMA_LINEAGE` whose
+  persisted `minimum_serving_generation` floor (`instance_config`) the binary
+  meets (`LIFE-2`, now conforming). The remaining gap is that migrators
+  still stamp version-suffixed `SCHEMA_IDENTITY` (`schema_migration.rs:69`,
+  `:83`) rather than bare `SCHEMA_LINEAGE`.
 - **Status.** confirmed.
-- **Consequence.** Earlier-release databases in the same lineage are now
-  adopted and migrated forward across all four engines, while replacing the
-  version-suffixed identity string and adding `minimum_serving_generation`
-  remain open alongside `LIFE-2` and `LIFE-3`.
+- **Consequence.** Earlier-release databases in the same lineage are adopted
+  and migrated forward under `minimum_serving_generation` across all four
+  engines; dropping the version suffix from the stored identity string
+  remains a minor cleanup.
 - **Support.** `legacy_strands`, `legacy_forward_dead`;
   `lineage_adopts_older`, `upgrade_reachable`; vector
   `schema-admit/created-by-earlier-release-adopted`.
-- **Kind.** lifetime.
-
-### LIFE-2 ServingVersionWindow is wired across all migrators, but defaults to exact target without minimum_serving_generation
-
-- **Requires.** The schema row carries the minimum binary generation that may
-  serve it. An older binary keeps serving and may start against a newer
-  generation until a contracting script raises that minimum past it.
-- **Code today.** `ServingVersionWindow` and `admit_serving_window`
-  (`hub-db/backend/schema_lineage.rs:37`, `:242`) are now wired across
-  SQLite, PostgreSQL, MySQL, and Worker SqlDO (`hub-worker/sqldobackend.rs:334-439`)
-  migrators. The remaining gap is that `ServingVersionWindow::current()`
-  still defaults `max_compatible_version == target_version` and there is no
-  `minimum_serving_generation` DB column or expand/contract script
-  classification ([LIFE-3](#life-3-nothing-enforces-the-two-phase-migration-rule)).
-- **Status.** confirmed.
-- **Consequence.** The serving-window admission machinery is in place across
-  all engines, but rolling-upgrade tolerance of newer schemas awaits
-  `minimum_serving_generation` and `LIFE-3`.
-- **Support.** `registered_never_excluded`, `adjacent_start_unblocked`,
-  `upgrade_within_window`; vectors
-  `schema-admit/older-binary-serves-expanded-schema`,
-  `schema-admit/downgrade-refused`.
 - **Kind.** lifetime.
 
 ### LIFE-3 Nothing enforces the two-phase migration rule
@@ -75,29 +55,29 @@ Paths are abbreviated after their first use: `hub-db/` is
   vector `schema-admit/contract-waits-for-registered-replica`.
 - **Kind.** design change.
 
-### LIFE-4 Periodic schema-drift checks are wired natively, but per-transaction guards and Worker re-checks remain open
+### LIFE-4 Periodic schema-drift checks are wired on Native and Worker, while per-transaction guards remain open
 
 - **Requires.** Every transaction commits only if the schema row still serves
   its binary, and each replica re-checks the row and its registration at most
   every 30 seconds and before each background-loop iteration, and stops
   serving when the check fails.
-- **Code today.** `TaskSupervisor::spawn_schema_drift_check`
-  (`hub-native/supervisor.rs:137-152`) is now wired in `run_serve`
-  (`hub-native/serve_cmd.rs:751-754`) on a 30-second interval, calling
+- **Code today.** Both Native (`TaskSupervisor::spawn_schema_drift_check` at
+  `hub-native/supervisor.rs:131`, wired in `hub-native/serve_cmd.rs`) and
+  Worker `HubDb` (`hub-worker/runtime_gate.rs:12-71`,
+  `hub-worker/entry/durable_objects.rs:595`, `hub-worker/sqldobackend.rs:452`)
+  now run a 30-second periodic schema-drift re-check via
   `Database::require_schema_identity`
-  (`hub-db/db/queries/runtime/lifecycle_helpers.rs:7-25`) and cancelling the
-  supervisor token to fail closed if the database schema identity drifts
-  outside `ServingVersionWindow`. The remaining gaps are that transactions
-  still have no per-transaction SQL schema-range guard against
-  `minimum_serving_generation` (`LIFE-1`/`LIFE-2`), replica registrations do
-  not yet exist (`LIFE-3`), `/healthz` still only pings, and the Worker still
-  memoises `ensure_migrated` (`hub-worker/lib.rs:3521-3530`) without periodic
-  re-checks.
+  (`hub-db/db/queries/runtime/lifecycle_helpers.rs`), enforcing both
+  `ServingVersionWindow` and persisted `minimum_serving_generation` and
+  failing closed on drift. The remaining gaps are that individual SQL
+  transactions still do not re-check `minimum_serving_generation` in-batch,
+  replica registrations do not yet exist (`LIFE-3`), and `/healthz` still
+  only pings.
 - **Status.** confirmed.
-- **Consequence.** Native servers now fail closed within 30 seconds if schema
-  lineage drifts outside `ServingVersionWindow`, while in-flight transactions
-  and Worker shards still lack per-transaction and periodic schema-range
-  guards.
+- **Consequence.** Both Native servers and Worker `HubDb` activations now
+  fail closed within 30 seconds when schema lineage or
+  `minimum_serving_generation` drifts outside the binary's window, while
+  in-flight transactions lack per-transaction SQL schema-range guards.
 - **Support.** `commits_in_range`, `work_is_fresh`; counterexamples
   `excluded_replica_still_serving`, `unguarded_commit_out_of_range`; vectors
   `schema-admit/excluded-replica-fails-closed`,
@@ -334,21 +314,29 @@ Paths are abbreviated after their first use: `hub-db/` is
 
 ## Backup and restore
 
-### LIFE-12 Restore does not fence the old deployment
+### LIFE-12 Restore bumps deployment_incarnation in SQL, while an external authority ledger for raw store writes remains open
 
 - **Requires.** A restore mints a deployment incarnation in an external
   authority ledger that is never restored backwards. Every store and guard
   write names its incarnation and the authority compares it in the same
   conditional write.
-- **Code today.** The snapshot workflow lists
-  `activation_and_old_writer_fencing` as a pending requirement
-  (`crates/hub/aos-hub-native/src/snapshot/workflow.rs:14-16`, `:337-368`).
-  The design page says a move that preserves the Hub identity fences the old
-  deployment before the target serves writes
-  (`state-deployment-and-portability.md:240-241`) and gives no mechanism.
-- **Status.** confirmed (by search of that file).
-- **Consequence.** The restored deployment and the one it replaces both
-  write.
+- **Code today.** `Database::apply_post_restore_fencing`
+  (`hub-db/db/restore_fencing.rs:452`), called atomically by SQLite and
+  PostgreSQL snapshot restores (`hub-native/snapshot/restore.rs:355`,
+  `:499`), now monotonically bumps `deployment_incarnation` in
+  `instance_config` strictly above both the restored archive's incarnation
+  and any caller-supplied `external_incarnation_floor` (failing closed if the
+  floor is lower), and threads `deployment_incarnation` into placement scan
+  claims, worker job claims, and signed `HybridIngressAssertion` envelopes
+  (`RUN-14`, now conforming). The remaining gap is that
+  `deployment_incarnation` lives in SQL `instance_config` (relying on
+  caller-supplied external floors) rather than an out-of-SQL authority ledger
+  checked conditionally on every raw object-store write.
+- **Status.** confirmed.
+- **Consequence.** Restored deployments now fence stale scan claims, worker
+  job claims, ingress envelopes, leases, and epochs atomically at restore
+  time, while an external never-restored authority ledger gating raw store
+  writes from a still-running old deployment remains open.
 - **Support.** `writes_never_interleave`, `writes_by_current`;
   counterexample `unfenced_restore_two_writers`; vectors
   `restore/restore-fences-old-deployment`,
@@ -356,31 +344,7 @@ Paths are abbreviated after their first use: `hub-db/` is
   `restore/unfenced-restore-two-writers`.
 - **Kind.** correctness.
 
-### LIFE-13 Restore does not reconcile before accepting writes
-
-- **Requires.** A restored deployment starts in reconciling mode and accepts
-  no upload, publication, or deletion until a complete inventory is
-  reconciled. A garbage row survives only if its object exists and its
-  per-key guard records no publication; the guard must therefore record
-  "published". Stored objects the image does not know are recorded
-  untracked, and a published record whose object is absent is recorded
-  missing. LIFE-17 states the rule for every other class of row.
-- **Code today.** None; `application_and_object_closure` is a pending
-  requirement in the same file as LIFE-12. The design page says a restore
-  "requires reconciliation before accepting writes"
-  (`state-deployment-and-portability.md:228-230`).
-- **Status.** confirmed (by search of that file).
-- **Consequence.** A row that was garbage at capture and published afterwards
-  is collected by the restored deployment.
-- **Support.** `published_never_deleted`, `collect_spares_published`,
-  `reconciled_accounts_for_store`, `reconciled_garbage_unpublished`;
-  counterexample `unreconciled_restore_deletes_published`; vectors
-  `restore/reconciling-admits-no-writes`,
-  `restore/published-after-capture-recorded-untracked`,
-  `restore/unreconciled-restore-deletes-published`.
-- **Kind.** correctness.
-
-### LIFE-17 Nothing re-derives restored rows from the state outside SQL
+### LIFE-17 Post-restore reconciliation applies external evidence atomically, while automated external-store discovery remains open
 
 - **Requires.** Reconciliation is led by the state outside SQL for every
   class of row. Published records are the guards' record and the pointer is
@@ -392,17 +356,24 @@ Paths are abbreviated after their first use: `hub-db/` is
   incarnations. Quota charges are the inventory. A restore refuses an image
   outside the binary's schema range and migrates to the newest generation
   before it reconciles.
-- **Code today.** None of this exists; `application_and_object_closure`,
-  `external_credential_custody`, `live_external_journal_continuity`, and
-  `activation_and_old_writer_fencing` are pending requirements
-  (`hub-native/snapshot/workflow.rs:363-369`).
+- **Code today.** `Database::reconcile_post_restore`
+  (`hub-db/db/restore_fencing.rs:787`) now enforces schema lineage admission
+  (`require_schema_identity`) and `expected_incarnation`, applies external
+  revocation logs or pre-restore token revocations, aborts orphan
+  `direct_upload_sessions` not in `confirmed_open_direct_upload_sessions`,
+  cancels orphan `oci_upload_sessions` not in
+  `confirmed_open_oci_upload_sessions`, retires `withdrawn_publication_ids`,
+  and clears post-restore quarantine atomically. The remaining gap is
+  automated discovery directly from external object stores, per-key guards,
+  and deletion receipts to assemble `PostRestoreReconciliationEvidence` and
+  re-derive full inventory and quota charges without operator-supplied lists
+  (see also [UP-17](upload.md#up-17-nothing-reconciles-a-session-with-its-guard-after-a-database-restore),
+  [PUB-D1](publication.md#pub-d1-publication-steps-are-not-fenced-by-incarnation-after-a-restore),
+  [PUB-D2](publication.md#pub-d2-a-registry-is-not-reconciled-as-a-whole-after-a-restore)).
 - **Status.** confirmed.
-- **Consequence.** A restored deployment serves again a publication
-  withdrawn after the backup, deletes the object the pointer names, redoes a
-  deletion that finished after the backup, and charges quota for an
-  inventory that has moved on. A reconcile rule that re-asserts the image's
-  published records has the first of these faults even when the restore is
-  fenced.
+- **Consequence.** Post-restore SQL reconciliation is atomic and fails closed
+  on missing revocation or incarnation evidence, while full automated
+  store-led discovery of inventory, quota, and guard books remains open.
 - **Support.** `served_is_published`, `pointer_never_dangles`,
   `deletions_execute_once`, `sessions_match_guards`,
   `quota_matches_inventory`, `serving_schema_current`,
@@ -416,74 +387,7 @@ Paths are abbreviated after their first use: `hub-db/` is
   `restore-reconcile/upload-sessions-follow-guards`.
 - **Kind.** correctness.
 
-### LIFE-16 Restore installs lease, epoch, and job rows as the backup has them
-
-- **Requires.** No coordination row is installed as the backup has it, and
-  all of them are installed in one transaction on the restored database
-  before the authority admits the new incarnation. A lease row has its
-  holder cleared and its generation raised to a floor kept outside SQL. An
-  epoch is set strictly above its floor. A job table carries the deployment
-  incarnation the authority mints in the same restore, and an owner step
-  presents a ticket of incarnation and claim number. The floor is a ceiling
-  reserved outside SQL before values are issued, or the incarnation carried
-  in the high part of the value. A floor that is too low refuses the whole
-  restore.
-- **Code today.** Snapshot restore inserts rows verbatim, with no treatment
-  of lease rows, claim counters, or epochs
-  (`hub-db/backend/postgres_snapshot.rs:369-`,
-  `hub-native/snapshot/restore.rs`).
-- **Status.** confirmed.
-- **Consequence.** After a restore a lease generation is granted a second
-  time and both holders write; a collection plan computed before the restore
-  passes its epoch comparison and deletes a referenced object; a claim
-  number is issued to a second worker and the first worker's completion is
-  accepted on it.
-- **Support.** `Floor.values_never_repeat`, `RestoreLease.writers_exclusive`,
-  `RestoreEpoch.applied_plans_valid`, `RestoreJob.results_recorded_once`,
-  `restore_fences_all`, `restored_claimed_can_exit`; counterexamples
-  `unfloored_restore_regrants`, `unfloored_restore_applies_stale_plan`,
-  `unstamped_restore_reissues_claim`, `unfloored_restore_repeats`,
-  `lease_unfloored_regrants`, `epoch_unfloored_applies_stale_plan`,
-  `jobs_unstamped_reissue_claim`; vectors
-  `restore-coordination/lease-unfloored-restore-regrants-generation`,
-  `restore-coordination/epoch-unfloored-restore-applies-stale-plan`,
-  `restore-coordination/job-unstamped-restore-reissues-claim`,
-  `restore-system/one-restore-fences-every-earlier-holder`,
-  `restore-system/backup-installed-whole-or-not-at-all`.
-- **Kind.** correctness.
-
-### LIFE-14 Restore resurrects revoked credentials
-
-- **Requires.** Revocations are logged in the external authority. After a
-  restore every credential is refused until the database has applied the
-  whole log, and a revocation is accepted only from a database that is in
-  sync.
-- **Code today.** SQL is the only authority: `tokens.revoked_at`
-  (`schema.sql:657-671`), written by `revoke_token`
-  (`hub-db/db/queries/identity/tokens_mutations.rs:218-226`) and checked per
-  request by `live_token_auth_by_id` (`tokens_helpers.rs:6-80`). Outside SQL
-  there is only a key-value tombstone `tokrev:{id}` with a 600 second
-  lifetime whose write error is ignored
-  (`caches/configuration_mutations.rs:486-494`). On `hub_auth` delivery
-  routes, bearer admission now calls `require_live_claims`
-  (`crates/hub/aos-hub-service/src/connect.rs:1283-1301`,
-  `crates/hub/aos-hub-service/src/service/operations/identity/authorization_mutations.rs:59-74`),
-  checking live provenance in SQL rather than verifying the signature alone,
-  which still trusts the restored SQL state.
-- **Status.** confirmed. That sessions and transient authentication state
-  restore empty was not re-verified.
-- **Consequence.** A restore makes every token revoked after the backup
-  valid again, permanently. Operationally, a deployment refreshes the
-  authority's epoch on a bounded interval, so a fenced old deployment may
-  honour a since-revoked credential for reads until its next refresh.
-- **Support.** `revoked_never_accepted`; counterexample
-  `unsynced_restore_resurrects_credential`; vectors
-  `restore/revoked-credential-stays-revoked`,
-  `restore/unsynced-restore-resurrects-credential`,
-  `restore/sessions-restore-empty`.
-- **Kind.** correctness.
-
-### LIFE-18 Revocation records have no external log or restore horizon
+### LIFE-18 Restore revocation horizon is enforced in SQL, while external authority storage and live prune coupling remain open
 
 - **Requires.** The authority keeps a monotone revocation epoch separate
   from the log, and a horizon: the greatest expiry of any pruned entry. An
@@ -491,19 +395,21 @@ Paths are abbreviated after their first use: `hub-db/` is
   within the skew bound. A sync drops every credential the log lists and
   every credential whose expiry is at or before the horizon, and a
   credential is not issued with an expiry at or before the horizon.
-- **Code today.** `prune_expired_tokens_and_refresh_families`
-  (`hub-db/db/retention_prune.rs:307`, `:518-589`, formerly `IAM-17`) now
-  prunes expired `tokens` and `refresh_token_families` after the 300-second
-  `RETENTION_CLOCK_SKEW_GRACE_SECS` grace window alongside sessions, device
-  codes, magic links, and WebAuthn challenges. However, there is still no
-  external revocation log (`LIFE-14`) and no restore-safe revocation horizon
-  bounding restored credentials or preventing issuance at or before the
-  horizon.
+- **Code today.** `restore_revocation_horizon_at` is now persisted in
+  `instance_config` (`hub-db/db/restore_fencing.rs:63`, `:315-359`),
+  monotonically advanced and applied to restored tokens during
+  `apply_post_restore_fencing` / `reconcile_post_restore` (`:834-848`), and
+  enforced against new token issuance (`tokens_mutations.rs`) alongside
+  skew-aware SQL pruning (`prune_expired_tokens_and_refresh_families`,
+  `hub-db/db/retention_prune.rs:307`, `:518-589`). The remaining gap is that
+  the revocation log and pruning horizon are not yet stored in an external
+  out-of-SQL authority automatically updated by live revocations and
+  `prune_expired_tokens_and_refresh_families`
+  ([IAM-26](iam.md#iam-26-post-restore-revocation-sync-fails-closed-while-automatic-live-external-revocation-logging-remains-open)).
 - **Status.** confirmed.
-- **Consequence.** Expired SQL token and refresh-family rows are now bounded
-  on live databases, while without an external revocation log and restore
-  horizon a credential revoked and pruned before restore can still be
-  accepted again from an older backup.
+- **Consequence.** Restored tokens and new issuances obey a supplied
+  monotonic revocation horizon fail-closed, while automatically maintaining
+  that log and horizon outside SQL during normal live operation remains open.
 - **Support.** `Revocation.revoked_never_accepted`,
   `Revocation.entry_can_be_pruned`, `Revocation.pruned_expired_everywhere`;
   counterexample `Revocation.prune_without_horizon_revalidates`; vectors
@@ -553,6 +459,49 @@ Paths are abbreviated after their first use: `hub-db/` is
 
 ## Conforming
 
+- **Persisted `minimum_serving_generation` enforcement across all four
+  database engines (formerly `LIFE-2`, confirmed).**
+  `MINIMUM_SERVING_GENERATION_CONFIG_KEY` (`hub-db/backend/schema_lineage.rs:37`),
+  `ServingVersionWindow::admits_settled_with_floor` (`:150`),
+  `admit_sqlite_window_with_floor` (`:297`), and
+  `admit_serving_window_with_floor` (`:392`) persist and enforce
+  `minimum_serving_generation` across SQLite (`schema_migration.rs`),
+  PostgreSQL (`schema_migration/postgres.rs`), MySQL
+  (`schema_migration/mysql.rs`), Worker SqlDO (`hub-worker/sqldobackend.rs`),
+  and `Database::require_schema_identity` (`lifecycle_helpers.rs:47`, `:68`).
+- **Atomic post-restore quarantine gating mutations until reconciliation
+  (formerly `LIFE-13`, confirmed).** `Database::apply_post_restore_fencing`
+  (`hub-db/db/restore_fencing.rs:452`, invoked by SQLite and PostgreSQL
+  snapshot restores in `hub-native/snapshot/restore.rs:355`, `:499`) sets
+  `restore_reconciliation_pending = "1"` atomically and gates mutating
+  control, publication, lease (`publish_lease.rs`, `controller_leases.rs`),
+  scan (`placement_scan.rs`), worker job (`worker_jobs.rs:54`, `:88-92`), and
+  hybrid ingress (`egress_nonce.rs:122`, `server.rs:398`) operations until
+  `Database::reconcile_post_restore` (`restore_fencing.rs:787`) clears
+  quarantine (`reconciling_admits_nothing`).
+- **Fail-closed post-restore credential gating and transient auth wipe
+  (formerly `LIFE-14`, confirmed).** `apply_post_restore_fencing`
+  (`restore_fencing.rs:452`) atomically wipes transient authentication tables
+  (`sessions`, `device_codes`, `magic_links`, `webauthn_challenges`,
+  `oidc_flows`, `egress_request_nonces`), advances
+  `restore_revocation_floor_at`, and enables `restore_revocation_sync_pending`
+  unless an inline `RestoreRevocationLog` is applied; `sessions_helpers.rs:46`
+  and `tokens_helpers.rs:60` refuse pre-restore credentials fail-closed until
+  synchronized (`revoked_never_accepted`, `restore_empties_transient`; live
+  automatic external revocation logging remains tracked under
+  [IAM-26](iam.md#iam-26-post-restore-revocation-sync-fails-closed-while-automatic-live-external-revocation-logging-remains-open)
+  and [LIFE-18](#life-18-restore-revocation-horizon-is-enforced-in-sql-while-external-authority-storage-and-live-prune-coupling-remain-open)).
+- **Atomic post-restore clearing and flooring of lease, epoch, and job rows
+  (formerly `LIFE-16`, confirmed).** `apply_post_restore_fencing`
+  (`restore_fencing.rs:452-771`, wired into `restore.rs:355`, `:499`) refuses
+  any external floor below the restored archive's values, clears
+  `publish_leases` and `placement_scan_claims`, expires and bumps
+  `controller_leases` above `external_controller_generation_floor`, advances
+  `cache_gc_state.epoch` and `oci_registry_state.mutation_epoch` above
+  `external_epoch_floor`, resets in-flight `topology_operations` and
+  `worker_job_executions`, cancels active `object_deletion_jobs`, and binds
+  scan and worker job claim tokens to `deployment_incarnation`
+  (`restore_fences_all`, `Floor.values_never_repeat`).
 - **Required `expected_provider_version` wire member on conditional deletes
   (formerly `LIFE-7`, confirmed).** `expected_provider_version`
   (`hub-db/storage_work.rs:119`, `:361`) uses `deserialize_explicit_option`

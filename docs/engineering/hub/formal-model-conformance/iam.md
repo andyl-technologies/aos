@@ -139,31 +139,6 @@ no entry.
 
 ## Credentials and their rows
 
-### IAM-12 OIDC flow completion still splits artifact consumption from session creation
-
-- **Requires.** Consuming an artifact and performing its effect are one
-  step, with expiry and binding in the guard.
-- **Code today.** Invitations consume and grant in one batch, and magic-link
-  consumption and session creation now commit atomically in
-  `consume_magic_link_and_create_session`
-  (`crates/hub/aos-hub-db/src/db/queries/topology/credentials_mutations.rs:286`,
-  called from
-  `crates/hub/aos-hub-service/src/web/console/handlers/magic_logout.rs:102`).
-  The remaining gap is that `take_oidc_flow` (`credentials_mutations.rs`,
-  `DELETE ... RETURNING` with expiry check) still runs in a separate statement
-  from session creation during OIDC callback completion.
-- **Status.** confirmed for magic links and `take_oidc_flow`; reported for
-  OIDC session insertion.
-- **Consequence.** Magic-link sign-ins can no longer strand a spent link
-  without a session, while a crash between `take_oidc_flow` and OIDC session
-  creation still requires starting OIDC sign-in again.
-- **Support.** `consumed_at_most_once`, `consumed_iff_effect`,
-  `consume_before_expiry`, `consumption_needs_live_artifact`; counterexample
-  `split_consumption_strands`; vectors
-  `iam-credentials/split-invitation-acceptance-scenario`,
-  `iam-identity/sign-in-link-creates-session`.
-- **Kind.** lifetime.
-
 ### IAM-33 Principal and credential cascades are hardened but protocol-to-identity coupling is still partial
 
 - **Requires.** A transaction that makes an identity row unusable (a
@@ -208,41 +183,6 @@ no entry.
   `iam-joined/uncoupled-product-rotates-refused-family`.
 - **Kind.** correctness.
 
-### IAM-36 Passkey ceremonies are atomic, while owner_incarnation and deleted-counter retention remain open
-
-- **Requires.** A registration and an assertion each consume a pending,
-  unexpired WebAuthn challenge, write the counter, and (for an assertion)
-  create the session of the passkey's own user in one transaction. A passkey
-  is recorded with its user's incarnation, which is compared at every
-  assertion. A removed passkey keeps its counter row, so the same credential
-  identifier cannot be registered again from zero.
-- **Code today.** `webauthn_credential_by_id`
-  (`crates/hub/aos-hub-db/src/db/queries/topology/credentials_reads.rs:14-24`)
-  now enforces `u.deleted_at IS NULL`, and `complete_webauthn_registration`
-  (`credentials_mutations.rs:120`) and `complete_webauthn_assertion`
-  (`credentials_mutations.rs:209`), called by `finish_registration` and
-  `finish_assertion` (`crates/hub/aos-hub-service/src/auth/webauthn.rs:710`,
-  `:770`, `:882`, `:929`), now commit challenge consumption, monotonic
-  `sign_count` CAS, and session creation atomically in single checked batches.
-  The remaining gap is that `webauthn_credentials`
-  (`crates/hub/aos-hub-db/src/db/schema.sql:443-453`) still has no
-  `owner_incarnation` column, and `delete_webauthn_credential`
-  (`credentials_mutations.rs:52-61`) still hard-deletes the row instead of
-  retaining its counter.
-- **Status.** confirmed.
-- **Consequence.** Challenge replay across split transactions, stranded
-  ceremonies, and assertions by soft-deleted users are closed; re-registering
-  a deleted passkey from counter zero and guarding against recycled user IDs
-  via `owner_incarnation` remain open.
-- **Support.** `replayed_assertion_refused`, `ceremony_consumes_challenge`,
-  `reused_challenge_refused`, `expired_challenge_refused`,
-  `assertion_signs_in_owner`, `removed_passkey_refused`,
-  `counterless_replay_stopped_by_challenge`; vectors
-  `iam-joined/passkey-ceremony-consumes-challenge`,
-  `iam-joined/passkey-belongs-to-one-incarnation`,
-  `iam-joined/challenge-expires-and-prunes`.
-- **Kind.** correctness.
-
 ## Sign-in, policy, and operations
 
 ### IAM-23 Password attempts are not counted and nothing locks
@@ -285,7 +225,7 @@ no entry.
   `iam-identity/audit-one-record-per-accepted-step`.
 - **Kind.** design change.
 
-### IAM-26 Restore has no revocation log outside the database
+### IAM-26 Post-restore revocation sync fails closed, while automatic live external revocation logging remains open
 
 - **Requires.** Retiring a credential, a principal incarnation, or a
   membership grant appends its identifier to an append-only log outside the
@@ -294,14 +234,24 @@ no entry.
   accepts no credential and commits no identity write until it has.
   Identifiers come from a counter a restore does not rewind. Sessions and
   other transient authentication state are restored empty.
-- **Code today.** No revocation epoch or external log was found; a search
-  for `epoch` and `revocation` under `crates/hub/aos-hub-db/src/db` and
-  `crates/hub/aos-hub-service/src` found none.
-- **Status.** reported. The absence rests on the search. See also
-  [LIFE-14](lifecycle.md#life-14-restore-resurrects-revoked-credentials).
-- **Consequence.** A database restored from a backup accepts every
-  credential, membership, and session revoked or deleted after the backup
-  was taken.
+- **Code today.** `Database::apply_post_restore_fencing`
+  (`crates/hub/aos-hub-db/src/db/restore_fencing.rs:452`) now atomically
+  wipes transient authentication state (`sessions`, `device_codes`,
+  `magic_links`, `webauthn_challenges`, `oidc_flows`,
+  `egress_request_nonces`), advances `restore_revocation_floor_at`, and
+  enables `restore_revocation_sync_pending` fail-closed (`sessions_helpers.rs:46`,
+  `tokens_helpers.rs:60`) until `reconcile_post_restore` (`restore_fencing.rs:787`)
+  applies a `RestoreRevocationLog` + `revocation_horizon_at` or revokes all
+  pre-restore tokens (`LIFE-14`, now conforming). The remaining gap is that
+  live revocations (`revoke_token`, `delete_user`, membership revocations) do
+  not yet automatically append entries to an out-of-SQL append-only
+  revocation store during normal operation.
+- **Status.** confirmed. See also
+  [LIFE-18](lifecycle.md#life-18-restore-revocation-horizon-is-enforced-in-sql-while-external-authority-storage-and-live-prune-coupling-remain-open).
+- **Consequence.** Restored databases no longer silently resurrect revoked
+  credentials or sessions, while operators still need an external revocation
+  feed or `revoke_all_prerestore_tokens` at reconcile time until live
+  out-of-SQL logging is wired.
 - **Support.** `accepted_not_retired`, `retired_never_accepted`,
   `deleted_principal_no_access`, `restore_refuses_until_sync`,
   `restore_empties_transient`, `sync_restores_service`; counterexamples
@@ -413,7 +363,7 @@ for.
   in FK order (`prune_only_dead`, `credential_row_can_be_pruned`,
   `family_row_can_be_pruned`). External restore-safe revocation horizons
   remain tracked under
-  [LIFE-18](lifecycle.md#life-18-revocation-records-have-no-external-log-or-restore-horizon).
+  [LIFE-18](lifecycle.md#life-18-restore-revocation-horizon-is-enforced-in-sql-while-external-authority-storage-and-live-prune-coupling-remain-open).
 - **Per-owner organization cap on all owner grants and capturing-owner SSO
   magic-link recovery** (formerly `IAM-24`, confirmed). Organization creation
   and all non-creation owner grants (`set_membership_role_owner_safe`,
@@ -465,6 +415,31 @@ for.
   `assessment.alert.acknowledge`, `assessment.disposition.review`), with
   `assessment.disposition.review` separated from `Admin` alongside release
   authority (`admin_cannot_review_dispositions`, `disposition_reviewers`).
+- **Atomic artifact consumption for invitations, magic links, and OIDC flows**
+  (formerly `IAM-12`, confirmed). Invitations consume and grant in one batch,
+  `consume_magic_link_and_create_session`
+  (`crates/hub/aos-hub-db/src/db/queries/topology/credentials_mutations.rs`)
+  consumes magic links and mints sessions atomically, and
+  `complete_oidc_flow_atomic`
+  (`crates/hub/aos-hub-db/src/db/queries/identity/credentials_mutations.rs:679`,
+  called from `crates/hub/aos-hub-service/src/auth/oidc.rs:686`) consumes
+  single-use `oidc_flows` rows, links or JIT-provisions the user/identity, and
+  mints the browser session in a single checked SQL batch
+  (`consumed_at_most_once`, `consumed_iff_effect`, `consume_before_expiry`).
+- **Atomic passkey ceremonies with `owner_incarnation` and retained counter
+  tombstones** (formerly `IAM-36`, confirmed). Migration 0021
+  (`crates/hub/aos-hub-db/src/db/migration-0021-iam-passkey-incarnation.sql:5-7`,
+  schema generation 30) adds `owner_incarnation` and `deleted_at` to
+  `webauthn_credentials`; `delete_webauthn_credential`
+  (`crates/hub/aos-hub-db/src/db/queries/topology/credentials_mutations.rs:64-75`)
+  soft-deletes credentials so `UNIQUE(credential_id)` and the monotonic
+  `sign_count` floor are retained; and `complete_webauthn_registration`
+  (`:139-223`), `complete_webauthn_assertion` (`:240-302`), and
+  `complete_webauthn_assertion_and_create_session` (`:318-395`) atomically
+  commit challenge consumption, `deleted_at IS NULL`, live
+  `owner_incarnation = u.principal_incarnation`, monotonic `sign_count` CAS,
+  and session creation in one checked batch (`replayed_assertion_refused`,
+  `ceremony_consumes_challenge`, `removed_passkey_refused`).
 - **Session liveness, idle/absolute timeouts, and skew-aware pruning**
   (confirmed). `elevate_session_with_authentication`
   (`crates/hub/aos-hub-db/src/db/queries/identity/sessions_mutations.rs:215`)

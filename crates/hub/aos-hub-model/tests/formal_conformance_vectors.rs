@@ -2220,10 +2220,11 @@ fn replay_oci_path(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
         let input = &case["input"];
         let expected = &case["expected"];
 
-        // OCI Distribution path grammar (`parse_oci_path`), route OCI admission,
-        // and method-to-action mapping live in `aos-hub-service::oci` rather than
-        // `aos-hub-model` (and four-class `Oci` capability classification in
-        // `aos-hub-model` is tracked under KER-13).
+        // `aos_hub_model::delivery::classify_capability` now classifies `/v2`
+        // paths as `DeliveryCapability::Oci` (covered by `target-decode.json`),
+        // while the full `oci-path.json` cases also assert OCI Distribution path
+        // grammar (`parse_oci_path`), route OCI admission, and method-to-action
+        // mapping owned by `aos-hub-service::oci`.
         if expected.get("class").and_then(Value::as_str) == Some("oci") {
             counts.skipped += 1;
             continue;
