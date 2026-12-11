@@ -619,6 +619,7 @@ pub(crate) fn configure(maximum: u32) -> Result<()> {
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn acquire(count: u32) -> Result<Permit> {
     acquire_checked(count, &|| Ok(())).await
 }

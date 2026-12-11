@@ -72,7 +72,7 @@ impl SourceReader for OrdinaryReader<'_> {
 /// Refuses malformed Git content, stale cursors or mismatched source evidence.
 pub(crate) async fn inspect_with_reader(
     reader: &dyn SourceReader,
-    plan: &StorageWorkPlan,
+    _plan: &StorageWorkPlan,
     oid: &str,
     names: &[String],
     cursor: Option<&GitTreeCursor>,

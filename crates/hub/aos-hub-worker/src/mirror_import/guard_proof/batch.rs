@@ -91,7 +91,7 @@ async fn relay(
 ) -> Result<(SignedMirrorGuardControl, Vec<u8>)> {
     let (lookup, body, signature) = authenticate(request, env, candidate).await?;
     let observations = stream::iter(0..lookup.items.len())
-        .map(|index| relay_one(env, &lookup, &body, &signature, index, candidate))
+        .map(|index| relay_one(env, &lookup, &body, &signature, index))
         .buffered(8)
         .collect::<Vec<_>>()
         .await;
@@ -125,7 +125,6 @@ async fn relay_one(
     body: &[u8],
     signature: &str,
     index: usize,
-    candidate: bool,
 ) -> Result<MirrorGuardBatchObservation> {
     let item = &lookup.items[index];
     let full_key = item.original.destination_key();

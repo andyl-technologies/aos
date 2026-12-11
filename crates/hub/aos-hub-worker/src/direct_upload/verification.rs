@@ -162,25 +162,6 @@ pub(crate) async fn load_parts(
     Ok(parts)
 }
 
-pub(crate) async fn close(
-    env: &Env,
-    admission: &DirectUploadAdmission,
-    complete: &DirectCompleteRequest,
-    placement_id: WireInteger,
-    created: &CreatedStage,
-) -> Result<ClosedStage> {
-    close_checked(
-        env,
-        admission,
-        complete,
-        placement_id,
-        created,
-        admission.expires_at,
-        || Ok(()),
-    )
-    .await
-}
-
 pub(crate) async fn close_checked<F: Fn() -> Result<()>>(
     env: &Env,
     admission: &DirectUploadAdmission,
@@ -508,7 +489,7 @@ async fn admit_fresh_read(
 }
 
 /// Uses the same source integrity and capacity path for an isolated admitted fixture.
-pub(crate) async fn run_fixture(
+pub(super) async fn run_fixture(
     env: &Env,
     job: &VerificationJob,
     authority: &dyn super::authority::StageAuthority,
@@ -559,13 +540,6 @@ pub(crate) async fn run_fixture(
     Ok((proof, observed, replayed.get()))
 }
 
-pub(crate) async fn run(env: &Env, job: &VerificationJob) -> Result<VerifiedPlacement> {
-    let qualified = QualifiedConfig::load(env).await?;
-    run_qualified(env, job, &qualified, None)
-        .await
-        .map(|(proof, _)| proof)
-}
-
 async fn run_qualified(
     env: &Env,
     job: &VerificationJob,
@@ -614,10 +588,6 @@ async fn run_qualified(
     )
     .await?;
     Ok((proof, replayed.get()))
-}
-
-async fn verify(env: &Env, job: &VerificationJob, operation_id: &str) -> Result<VerifiedPlacement> {
-    verify_observed(env, job, operation_id, &|| {}).await
 }
 
 async fn verify_observed(

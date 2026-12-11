@@ -10,13 +10,16 @@
 mod policy;
 mod shield;
 
+#[cfg(any(target_arch = "wasm32", test))]
 pub(crate) use policy::{
     BrowseCacheRevision, PUBLICATION_REVISION_HEADER, VISIBILITY_REVISION_HEADER,
     browse_cache_key_url, browse_response_cacheable, cache_store_key, delivery_key,
     instance_browse_purge_key, is_internal_revision_header, origin_class,
     registry_browse_purge_keys, request_key, response_age,
 };
-pub(crate) use shield::{OriginClass, OriginShield, Refusal, ShieldLimits};
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use shield::ShieldLimits;
+pub(crate) use shield::{OriginClass, OriginShield, Refusal};
 
 #[cfg(target_arch = "wasm32")]
 mod runtime;

@@ -15,6 +15,7 @@ use crate::direct_upload::provider_capacity::{self, Class, Permit};
 ///
 /// # Errors
 /// Refuses an incompatible active pool, stale original or bounded wait failure.
+#[cfg(test)]
 pub(crate) async fn acquire(
     policy: &Policy,
     class: Class,

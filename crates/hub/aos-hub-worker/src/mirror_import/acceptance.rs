@@ -5,13 +5,16 @@
 //! A controlled evidence producer must use its separate closed fixture route.
 
 use anyhow::{ensure, Result};
+#[cfg(not(feature = "do-e2e"))]
 use aos_hub_db::direct_upload::valid_direct_digest;
 use aos_hub_db::direct_upload::DirectProtectedProfile;
+#[cfg(not(feature = "do-e2e"))]
 use aos_hub_db::mirror_acceptance::mirror_acceptance_key;
 use aos_hub_db::mirror_acceptance::pack::mirror_pack_acceptance_key;
 use aos_hub_db::mirror_acceptance::pack::MirrorPackAcceptanceArtifact;
 use aos_hub_db::mirror_acceptance::pack::MIRROR_PACK_ACCEPTANCE_MAX_BYTES;
 use aos_hub_db::mirror_acceptance::MirrorAcceptanceArtifact;
+#[cfg(not(feature = "do-e2e"))]
 use aos_hub_db::mirror_acceptance::MIRROR_ACCEPTANCE_MAX_BYTES;
 use aos_hub_db::mirror_work::MirrorOriginal;
 use aos_hub_db::mirror_work::MirrorVerification;
@@ -26,6 +29,8 @@ pub(crate) struct AcceptedMirror {
 
 #[derive(Clone)]
 enum Review {
+    // Production acceptance is never constructed by the controlled do-e2e build.
+    #[cfg_attr(feature = "do-e2e", allow(dead_code))]
     Hosted(MirrorAcceptanceArtifact),
     #[cfg(feature = "do-e2e")]
     Controlled(
@@ -230,8 +235,10 @@ pub(crate) async fn require_pack_inspection(
         );
         return Ok(accepted);
     }
-    let Review::Hosted(artifact) = &accepted.artifact else {
-        anyhow::bail!("production pack review absent");
+    let artifact = match &accepted.artifact {
+        Review::Hosted(artifact) => artifact,
+        #[cfg(feature = "do-e2e")]
+        Review::Controlled(_) => anyhow::bail!("production pack review absent"),
     };
     let address = match profile {
         DirectProtectedProfile::Managed { .. } => mirror_pack_acceptance_key(
@@ -273,58 +280,58 @@ async fn require_profile(
     direct_evidence: &str,
 ) -> Result<AcceptedMirror> {
     #[cfg(feature = "do-e2e")]
-    return controlled::load(env, profile, direct_evidence).await;
+    {
+        controlled::load(env, profile, direct_evidence).await
+    }
 
-    ensure!(
-        !cfg!(feature = "do-e2e"),
-        "controlled mirror runner cannot admit production"
-    );
-
-    let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
-    let source = option_env!("AOS_HUB_WORKER_SOURCE_DIGEST")
-        .filter(|source| valid_direct_digest(source))
-        .ok_or_else(|| anyhow::anyhow!("hermetic mirror source identity absent"))?;
-    let script = crate::direct_upload::config::runtime_script_version(env)?;
-    let key = match profile {
-        DirectProtectedProfile::Managed { .. } => {
-            mirror_acceptance_key(&deployment, source, &script)?
-        }
-        DirectProtectedProfile::External { .. } => {
-            aos_hub_db::mirror_acceptance::external_mirror_acceptance_key(
-                &deployment,
-                source,
-                &script,
-                profile,
-            )?
-        }
-    };
-    let raw = env
-        .kv("HUB_MIRROR_ACCEPTANCE")?
-        .get(&key)
-        .text()
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("measured mirror acceptance absent"))?;
-    ensure!(
-        raw.len() <= MIRROR_ACCEPTANCE_MAX_BYTES,
-        "mirror acceptance exceeds bound"
-    );
-    let artifact: MirrorAcceptanceArtifact =
-        serde_json::from_str(&raw).map_err(|_| anyhow::anyhow!("mirror acceptance malformed"))?;
-    let now = profile_latest_now(profile)?;
-    artifact.require_production(
-        &deployment,
-        &env.var("HUB_DIRECT_UPLOAD_PUBLIC_ORIGIN")?.to_string(),
-        source,
-        &script,
-        profile,
-        direct_evidence,
-        &env.var("HUB_MIRROR_QUALIFICATION_PUBLIC_KEY")?.to_string(),
-        now,
-    )?;
-    Ok(AcceptedMirror {
-        artifact: Review::Hosted(artifact),
-        pack: None,
-    })
+    #[cfg(not(feature = "do-e2e"))]
+    {
+        let deployment = env.var("HUB_DEPLOYMENT_ID")?.to_string();
+        let source = option_env!("AOS_HUB_WORKER_SOURCE_DIGEST")
+            .filter(|source| valid_direct_digest(source))
+            .ok_or_else(|| anyhow::anyhow!("hermetic mirror source identity absent"))?;
+        let script = crate::direct_upload::config::runtime_script_version(env)?;
+        let key = match profile {
+            DirectProtectedProfile::Managed { .. } => {
+                mirror_acceptance_key(&deployment, source, &script)?
+            }
+            DirectProtectedProfile::External { .. } => {
+                aos_hub_db::mirror_acceptance::external_mirror_acceptance_key(
+                    &deployment,
+                    source,
+                    &script,
+                    profile,
+                )?
+            }
+        };
+        let raw = env
+            .kv("HUB_MIRROR_ACCEPTANCE")?
+            .get(&key)
+            .text()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("measured mirror acceptance absent"))?;
+        ensure!(
+            raw.len() <= MIRROR_ACCEPTANCE_MAX_BYTES,
+            "mirror acceptance exceeds bound"
+        );
+        let artifact: MirrorAcceptanceArtifact = serde_json::from_str(&raw)
+            .map_err(|_| anyhow::anyhow!("mirror acceptance malformed"))?;
+        let now = profile_latest_now(profile)?;
+        artifact.require_production(
+            &deployment,
+            &env.var("HUB_DIRECT_UPLOAD_PUBLIC_ORIGIN")?.to_string(),
+            source,
+            &script,
+            profile,
+            direct_evidence,
+            &env.var("HUB_MIRROR_QUALIFICATION_PUBLIC_KEY")?.to_string(),
+            now,
+        )?;
+        Ok(AcceptedMirror {
+            artifact: Review::Hosted(artifact),
+            pack: None,
+        })
+    }
 }
 
 /// Requires the separate live streaming purpose before any upstream dispatch.
@@ -347,8 +354,10 @@ pub(crate) async fn require_live(
         };
         return Ok((accepted, live));
     }
-    let Review::Hosted(artifact) = &accepted.artifact else {
-        anyhow::bail!("production live review absent");
+    let artifact = match &accepted.artifact {
+        Review::Hosted(artifact) => artifact,
+        #[cfg(feature = "do-e2e")]
+        Review::Controlled(_) => anyhow::bail!("production live review absent"),
     };
     let address = mirror_live_acceptance_key(&aos_hub_db::mirror_work::digest(artifact)?)?;
     let raw = env
