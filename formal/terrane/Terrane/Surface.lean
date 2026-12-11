@@ -530,8 +530,8 @@ structure Writer where
   working : Node
 
 /-- One event. A write changes the working tree only. A publishing event
-makes the working tree the committed one, with one compare-and-swap of the
-ref. Any other event changes nothing. `change` is the surface's write. -/
+makes the working tree the committed one, with one create-if-absent WAL append
+for the ref. Any other event changes nothing. `change` is the surface's write. -/
 def Writer.step {Op : Type} (change : Op → Node → Node) (mode : WriterMode) (writer : Writer)
     (event : WriterEvent Op) : Writer :=
   match event with

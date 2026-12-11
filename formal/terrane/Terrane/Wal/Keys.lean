@@ -66,14 +66,12 @@ def WalKey.writer : WalKey → Bytes
   | .segment _ w _ | .deltaPack _ w _ _ | .deltaIndex _ w _ _ | .probe _ w _ => w
 
 /-- Whether a writer name is a valid non-wildcard UTF-8 protocol name
-(forbidding `*` and `**` pattern metacharacters). -/
-def validWriterName (w : Bytes) : Bool :=
-  validUtf8Name w && w != [0x2A] && w != [0x2A, 0x2A]
+(forbidding `*` and `**` pattern metacharacters). Reuses `Terrane.validWriterName`. -/
+abbrev validWriterName : Bytes → Bool := Terrane.validWriterName
 
 theorem validWriterName_utf8 {w : Bytes} (h : validWriterName w = true) :
-    validUtf8Name w = true := by
-  simp only [validWriterName, Bool.and_eq_true] at h
-  exact h.1.1
+    validUtf8Name w = true :=
+  Terrane.validWriterName_utf8 h
 
 /-- Whether a catalog namespace is a valid non-wildcard UTF-8 protocol name
 (`validUtf8Name`, neither `"*"` nor `"**"`, and not the reserved `"_manifest"`

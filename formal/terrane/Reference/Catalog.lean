@@ -159,7 +159,12 @@ private def parseVariant (j : Json) : Except String Provenance.Variant := do
   let labs ← (← optFieldAs? (α := (List Json)) j "labels" []).mapM parseScopedLabel
   let attested ← optFieldAs? (α := Nat) j "attestedAt" 100
   let meta_ := utf8 (← optFieldAs? (α := String) j "metadata" "")
-  return ⟨ns, key, vid, cid, uph, tid, rawSig, labs, attested, meta_⟩
+  let kind : EntryKind ←
+    match ← optFieldAs? (α := String) j "kind" "live" with
+    | "live" => pure .live
+    | "tombstone" => pure .tombstone
+    | other => throw s!"unknown entry kind {other}"
+  return ⟨ns, key, vid, cid, uph, tid, rawSig, labs, attested, meta_, kind⟩
 
 private def mkSignedSnapshotForManifest (m : Multimap.Manifest)
     (recalls : Provenance.RecallSet) (signerSecret : String) (tamperSig : Bool := false) :
@@ -765,7 +770,12 @@ private def parseRecord (j : Json) : Except String Multimap.Record := do
   let labsJson ← optFieldAs? (α := (List Json)) j "labels" []
   let labs ← labsJson.mapM fun lj => do
     return (utf8 (← lj.getObjValAs? String "key"), utf8 (← lj.getObjValAs? String "value"))
-  return ⟨⟨ns, key, vid⟩, ⟨cid, uph, tid, meta_, labs, attested⟩⟩
+  let kind : EntryKind ←
+    match ← optFieldAs? (α := String) j "kind" "live" with
+    | "live" => pure .live
+    | "tombstone" => pure .tombstone
+    | other => throw s!"unknown entry kind {other}"
+  return ⟨⟨ns, key, vid⟩, ⟨cid, uph, tid, meta_, labs, attested, kind⟩⟩
 
 private def runMultimap (j : Json) : Except String Json := do
   let kind ← j.getObjValAs? String "op"
@@ -1800,6 +1810,24 @@ private def runMultimap (j : Json) : Except String Json := do
       ("cascadingSurviving", Json.arr (cascadeSurv.map Json.str).toArray),
       ("cascadingEvicted", Json.arr (cascadeEvict.map Json.str).toArray)
     ]
+  | "tombstoneRetention" =>
+    let now ← optFieldAs? (α := Nat) j "now" 1000
+    let ttl ← optFieldAs? (α := Nat) j "ttl" 300
+    let variants ← (← j.getObjValAs? (List Json) "variants").mapM parseVariant
+    let recalls ← (← optFieldAs? (α := (List Json)) j "recalls" []).mapM parseRecallEntry
+    let protMeta := (← optFieldAs? (α := (List String)) j "protectedMetadata" []).map utf8
+    let pol : Multimap.Retention.RetentionPolicy := {
+      byNs := fun _ => { ttl := some ttl, quotaBytes := none }
+      sizeOf := fun v => if v.kind == .tombstone then 0 else 100
+      protectedByLive := fun _ v => protMeta.contains v.metadata
+    }
+    let plan := Multimap.Retention.planCompactionRetention pol ⟨recalls⟩ [] now variants
+    let fpPlan := Multimap.Retention.planCompactionRetentionFixpoint pol ⟨recalls⟩ [] now variants
+    return Json.mkObj [
+      ("surviving", Json.arr (plan.survivingVariants.map fun v => Json.str (toText v.metadata)).toArray),
+      ("evicted", Json.arr (plan.evictedVariants.map fun v => Json.str (toText v.metadata)).toArray),
+      ("fixpointSurviving", Json.arr (fpPlan.survivingVariants.map fun v => Json.str (toText v.metadata)).toArray)
+    ]
   | other => throw s!"unknown multimap op {other}"
 
 /-! ## `provenance` command -/
@@ -2276,7 +2304,7 @@ private def runCatalog (j : Json) : Except String Json := do
       let vid := mkDigest varName
       let metaDig := Nix.Catalog.nixBindingMetadataDigest sp narinfo refs
       let v : Provenance.Variant := ⟨Nix.Catalog.nixNamespace, sp.hash, vid, narDig, narDig,
-        mkDigest "tok", utf8 "sig", labs, attested, metaDig⟩
+        mkDigest "tok", utf8 "sig", labs, attested, metaDig, .live⟩
       bindings := bindings ++ [⟨sp, narDig, narBytes.length, refs, narinfo, v⟩]
       narMap := (narDig, narBytes) :: narMap
       variantNames := (vid, varName) :: variantNames
@@ -2343,7 +2371,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let metaDig := Nix.Catalog.nixBindingMetadataDigest sp narinfo []
     let recItem : Multimap.Record :=
       ⟨⟨Nix.Catalog.nixNamespace, sp.hash, mkDigest "nix-v1"⟩,
-       ⟨narDig, narDig, mkDigest "tok", metaDig, [(ascii "builder", ascii "hydra")], 100⟩⟩
+       ⟨narDig, narDig, mkDigest "tok", metaDig, [(ascii "builder", ascii "hydra")], 100, .live⟩⟩
     let l1 := Multimap.normalize [recItem]
     let rs : Provenance.RecallSet := ⟨[]⟩
     let manifest : Multimap.Manifest := {
@@ -2417,13 +2445,13 @@ private def runCatalog (j : Json) : Except String Json := do
     let appMeta := Nix.Catalog.nixBindingMetadataDigest spApp appInfo appRefs
     let recLib1 : Multimap.Record :=
       ⟨⟨Nix.Catalog.nixNamespace, spLib.hash, mkDigest "lib-v1"⟩,
-       ⟨libDig1, libDig1, mkDigest "tok", libMeta1, [(ascii "builder", ascii "hydra")], 100⟩⟩
+       ⟨libDig1, libDig1, mkDigest "tok", libMeta1, [(ascii "builder", ascii "hydra")], 100, .live⟩⟩
     let recLib2 : Multimap.Record :=
       ⟨⟨Nix.Catalog.nixNamespace, spLib.hash, mkDigest "lib-v2"⟩,
-       ⟨libDig2, libDig2, mkDigest "tok", libMeta2, [(ascii "builder", ascii "hydra")], 200⟩⟩
+       ⟨libDig2, libDig2, mkDigest "tok", libMeta2, [(ascii "builder", ascii "hydra")], 200, .live⟩⟩
     let otherItem : Multimap.Record :=
       ⟨⟨Nix.Catalog.nixNamespace, utf8 "0000000000000000000000000000000c", mkDigest "nix-other"⟩,
-       ⟨mkDigest "other-nar", mkDigest "other-nar", mkDigest "tok", utf8 "other", [], 100⟩⟩
+       ⟨mkDigest "other-nar", mkDigest "other-nar", mkDigest "tok", utf8 "other", [], 100, .live⟩⟩
     let l1 := Multimap.normalize [recLib1, recLib2, otherItem]
     let (hc, extShards) := Multimap.buildHotcacheWithShards (Multimap.multimapRoot l1) l1 64 1
     let fetchShard := Multimap.shardStoreOf extShards
@@ -2520,10 +2548,10 @@ private def runCatalog (j : Json) : Except String Json := do
       if bs == outDir then some ([outFileDig], []) else none
     let recItem1 : Multimap.Record :=
       ⟨⟨Cache.Reapi.reapiAcNamespace, Cache.Reapi.actionKey action, mkDigest "ac-hc-v1"⟩,
-       ⟨resCidL1, resCidL1, mkDigest "tok", resBytesL1, [(ascii "builder", ascii "ci")], 100⟩⟩
+       ⟨resCidL1, resCidL1, mkDigest "tok", resBytesL1, [(ascii "builder", ascii "ci")], 100, .live⟩⟩
     let recItem2 : Multimap.Record :=
       ⟨⟨Cache.Reapi.reapiAcNamespace, Cache.Reapi.actionKey otherAction, mkDigest "ac-other"⟩,
-       ⟨resCidL1, resCidL1, mkDigest "tok", resBytesL1, [(ascii "builder", ascii "ci")], 100⟩⟩
+       ⟨resCidL1, resCidL1, mkDigest "tok", resBytesL1, [(ascii "builder", ascii "ci")], 100, .live⟩⟩
     let l1 := Multimap.normalize [recItem1, recItem2]
     let (hc, extShards) := Multimap.buildHotcacheWithShards (Multimap.multimapRoot l1) l1 64 1
     let fetchShard := Multimap.shardStoreOf extShards
@@ -2630,7 +2658,7 @@ private def runCatalog (j : Json) : Except String Json := do
       let cid : Digest := Cache.Reapi.actionResultContentId resBytes
       let v : Provenance.Variant := ⟨Cache.Reapi.reapiAcNamespace,
         Cache.Reapi.actionKey action, vid, cid, cid, mkDigest "tok", utf8 "sig",
-        labs, attested, resBytes⟩
+        labs, attested, resBytes, .live⟩
       bindings := bindings ++ [⟨action, resBytes, v⟩]
     let direct (res : Bytes) : Option Cache.Reapi.ActionOutputs :=
       match outputsMap.find? fun p => p.1 == res with
@@ -2675,7 +2703,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let recItem : Multimap.Record :=
       ⟨⟨Cache.Reapi.reapiAcNamespace, Cache.Reapi.actionKey action, mkDigest "ac-v1"⟩,
        ⟨resCid, resCid, mkDigest "tok", resBytes,
-        [(ascii "builder", ascii "ci")], 100⟩⟩
+        [(ascii "builder", ascii "ci")], 100, .live⟩⟩
     let l1 := Multimap.normalize [recItem]
     let rs : Provenance.RecallSet := ⟨[]⟩
     let manifest : Multimap.Manifest := {
@@ -2719,10 +2747,10 @@ private def runCatalog (j : Json) : Except String Json := do
     let libMeta2 := Nix.Catalog.nixBindingMetadataDigest spLib libInfo2 []
     let recNixT1Scrubbed : Multimap.Record :=
       ⟨⟨Nix.Catalog.nixNamespace, spLib.hash, mkDigest "nix-t1-scrubbed"⟩,
-       ⟨libDig1, libDig1, mkDigest "tok-t1", utf8 "SCRUBBED", [(ascii "builder", ascii "official")], 200⟩⟩
+       ⟨libDig1, libDig1, mkDigest "tok-t1", utf8 "SCRUBBED", [(ascii "builder", ascii "official")], 200, .live⟩⟩
     let recNixT2Good : Multimap.Record :=
       ⟨⟨Nix.Catalog.nixNamespace, spLib.hash, mkDigest "nix-t2-good"⟩,
-       ⟨libDig2, libDig2, mkDigest "tok-t2", libMeta2, [(ascii "builder", ascii "community")], 100⟩⟩
+       ⟨libDig2, libDig2, mkDigest "tok-t2", libMeta2, [(ascii "builder", ascii "community")], 100, .live⟩⟩
     let l1Nix := Multimap.normalize [recNixT1Scrubbed, recNixT2Good]
     let (hcNix, shardsNix) := Multimap.buildHotcacheWithShards (Multimap.multimapRoot l1Nix) l1Nix 64 2
     let rsNix : Provenance.RecallSet := ⟨[⟨.contentDigest libDig1, utf8 "cve-t1", 500⟩]⟩
@@ -2752,7 +2780,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let appMeta := Nix.Catalog.nixBindingMetadataDigest spApp appInfo [(spLib, libDig2)]
     let recApp : Multimap.Record :=
       ⟨⟨Nix.Catalog.nixNamespace, spApp.hash, mkDigest "nix-app"⟩,
-       ⟨appDig, appDig, mkDigest "tok-t1", appMeta, [(ascii "builder", ascii "official")], 300⟩⟩
+       ⟨appDig, appDig, mkDigest "tok-t1", appMeta, [(ascii "builder", ascii "official")], 300, .live⟩⟩
     let l1Pin := Multimap.normalize [recApp, recNixT1Scrubbed, recNixT2Good]
     let manPin : Multimap.Manifest := {
       catalogId := defaultCatalogId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1Pin,
@@ -2786,10 +2814,10 @@ private def runCatalog (j : Json) : Except String Json := do
     }
     let recReapiT1Scrubbed : Multimap.Record :=
       ⟨⟨Cache.Reapi.reapiAcNamespace, Cache.Reapi.actionKey action, mkDigest "ac-t1-scrub"⟩,
-       ⟨cidT1, cidT1, mkDigest "tok-t1", utf8 "SCRUBBED", [(ascii "builder", ascii "official")], 200⟩⟩
+       ⟨cidT1, cidT1, mkDigest "tok-t1", utf8 "SCRUBBED", [(ascii "builder", ascii "official")], 200, .live⟩⟩
     let recReapiT2Good : Multimap.Record :=
       ⟨⟨Cache.Reapi.reapiAcNamespace, Cache.Reapi.actionKey action, mkDigest "ac-t2-good"⟩,
-       ⟨cidT2, cidT2, mkDigest "tok-t2", resBytesT2, [(ascii "builder", ascii "community")], 100⟩⟩
+       ⟨cidT2, cidT2, mkDigest "tok-t2", resBytesT2, [(ascii "builder", ascii "community")], 100, .live⟩⟩
     let l1Reapi := Multimap.normalize [recReapiT1Scrubbed, recReapiT2Good]
     let (hcReapi, shardsReapi) := Multimap.buildHotcacheWithShards (Multimap.multimapRoot l1Reapi) l1Reapi 64 2
     let rsReapi : Provenance.RecallSet := ⟨[⟨.contentDigest cidT1, utf8 "cve-ac-t1", 500⟩]⟩
@@ -2851,7 +2879,7 @@ private def runCatalog (j : Json) : Except String Json := do
     let libMetaLive := Nix.Catalog.nixBindingMetadataDigest spLib libInfoLive []
     let recNixT1Live : Multimap.Record :=
       ⟨⟨Nix.Catalog.nixNamespace, spLib.hash, mkDigest "nix-t1-live"⟩,
-       ⟨libDigLive, libDigLive, mkDigest "tok-t1", libMetaLive, [(ascii "builder", ascii "official")], 250⟩⟩
+       ⟨libDigLive, libDigLive, mkDigest "tok-t1", libMetaLive, [(ascii "builder", ascii "official")], 250, .live⟩⟩
     let l1Mono := Multimap.normalize [recApp, recNixT1Scrubbed, recNixT1Live, recNixT2Good]
     let manMono : Multimap.Manifest := {
       catalogId := defaultCatalogId, domain := .public, seq := 1, treeRoot := Multimap.multimapRoot l1Mono,

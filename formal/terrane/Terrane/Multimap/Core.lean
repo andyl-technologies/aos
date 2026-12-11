@@ -97,6 +97,9 @@ structure EntryValue where
   originClaims : List Label
   /-- Bounded effective attestation timestamp (`min attestedAt serverCreatedAt`). -/
   attestedAt : Nat
+  /-- Whether this entry carries a live realization or an explicit deletion
+  tombstone (defaults to `.live`). -/
+  kind : EntryKind := .live
   deriving DecidableEq, Repr
 
 /-- One complete labeled multimap record. -/
@@ -451,7 +454,8 @@ def EntryValue.Compatible (a b : EntryValue) : Prop :=
   a.contentId = b.contentId ∧
     a.unsignedPayloadHash = b.unsignedPayloadHash ∧
     a.writerTokenId = b.writerTokenId ∧
-    a.metadata = b.metadata
+    a.metadata = b.metadata ∧
+    a.kind = b.kind
 
 /-- Deterministic join of two `EntryValue`s sharing the same `RecordKey`:
 takes sorted set union of `originClaims` and `min attestedAt`. -/
@@ -1163,7 +1167,7 @@ theorem merge_comm {a b : Multimap} (ca : Canonical a) (cb : Canonical b)
     | some vb =>
       have pla := findKey_labels_pairwise ca ha
       have plb := findKey_labels_pairwise cb hb
-      have ⟨hC, hU, hT, hM⟩ := compat rk va vb ha hb
+      have ⟨hC, hU, hT, hM, hK⟩ := compat rk va vb ha hb
       have hLabs : mergeLabels va.originClaims vb.originClaims =
           mergeLabels vb.originClaims va.originClaims := by
         refine labels_pairwise_ext (mergeLabels_pairwise pla plb) (mergeLabels_pairwise plb pla)
@@ -1172,8 +1176,8 @@ theorem merge_comm {a b : Multimap} (ca : Canonical a) (cb : Canonical b)
       have hMin : min va.attestedAt vb.attestedAt = min vb.attestedAt va.attestedAt :=
         Nat.min_comm _ _
       cases va; cases vb
-      simp only at hC hU hT hM hLabs hMin
-      simp [mergeValue, hC, hU, hT, hM, hLabs, hMin]
+      simp only at hC hU hT hM hK hLabs hMin
+      simp [mergeValue, hC, hU, hT, hM, hK, hLabs, hMin]
 
 /-- Conflict-free merge is idempotent on canonical multimaps. -/
 theorem merge_idem {a : Multimap} (ca : Canonical a) : merge a a = a := by
@@ -1765,7 +1769,7 @@ private theorem labelFromValue_exact : ∀ v l, labelFromValue v = some l → la
   · cases h
 
 /-- Concrete canonical CBOR `Format.Layout` for `EntryValue`:
-`[contentId(32B), unsignedPayloadHash(32B), writerTokenId(32B), metadata, labels, attestedAt]`. -/
+`[contentId(32B), unsignedPayloadHash(32B), writerTokenId(32B), metadata, labels, attestedAt, kindTag]`. -/
 def entryValueLayout : Format.Layout EntryValue where
   toValue v := .array [
     Format.digestValue v.contentId,
@@ -1773,14 +1777,16 @@ def entryValueLayout : Format.Layout EntryValue where
     Format.digestValue v.writerTokenId,
     .bytes v.metadata,
     .array (v.originClaims.map labelToValue),
-    .uint v.attestedAt
+    .uint v.attestedAt,
+    .uint v.kind.toNat
   ]
   fromValue
-    | .array [cidV, uphV, tokV, .bytes meta_, .array labVs, .uint att] =>
+    | .array [cidV, uphV, tokV, .bytes meta_, .array labVs, .uint att, .uint kindTag] =>
       match Format.readDigest cidV, Format.readDigest uphV, Format.readDigest tokV,
-          Format.traverse labelFromValue labVs with
-      | some cid, some uph, some tok, some labs => some ⟨cid, uph, tok, meta_, labs, att⟩
-      | _, _, _, _ => none
+          Format.traverse labelFromValue labVs, EntryKind.ofNat? kindTag with
+      | some cid, some uph, some tok, some labs, some kind =>
+        some ⟨cid, uph, tok, meta_, labs, att, kind⟩
+      | _, _, _, _, _ => none
     | _ => none
 
 theorem entryValueLayout_exact : entryValueLayout.Exact := by
@@ -1788,10 +1794,11 @@ theorem entryValueLayout_exact : entryValueLayout.Exact := by
   simp only [entryValueLayout] at h ⊢
   split at h
   · split at h
-    · rename_i hCid hUph hTok hLabs
+    · rename_i hCid hUph hTok hLabs hKind
       cases h
       simp only [Format.digestValue_of_readDigest hCid, Format.digestValue_of_readDigest hUph,
-        Format.digestValue_of_readDigest hTok, Format.traverse_inv labelFromValue_exact hLabs]
+        Format.digestValue_of_readDigest hTok, Format.traverse_inv labelFromValue_exact hLabs,
+        EntryKind.toNat_of_ofNat? hKind]
     · cases h
   · cases h
 

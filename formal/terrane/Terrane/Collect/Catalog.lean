@@ -271,16 +271,17 @@ def Evictable (tm : CatalogTiming) (s : CatalogState ι α) (d : Domains.Domain)
     Provenance.isRecalled (effectiveRecalls s d) v = true
 
 /-- Under the default TTL-only retention policy (`ttlOnlyPolicy tm.variantTtl`,
-`touches := []`), `EvictableWith` reduces exactly to `Evictable` on every
-candidate `v ∈ candidates`. -/
+`touches := []`) on a live-only candidate set, `EvictableWith` reduces exactly
+to `Evictable` on every candidate `v ∈ candidates`. -/
 theorem evictableWith_ttlOnly_iff (tm : CatalogTiming) (s : CatalogState ι α)
-    (d : Domains.Domain) {candidates : List Provenance.Variant} {v : Provenance.Variant}
+    (d : Domains.Domain) {candidates : List Provenance.Variant}
+    (hAllLive : ∀ u ∈ candidates, u.kind = .live) {v : Provenance.Variant}
     (hv : v ∈ candidates) :
     EvictableWith (Multimap.Retention.ttlOnlyPolicy tm.variantTtl) [] s d candidates v ↔
       Evictable tm s d v := by
   unfold EvictableWith Evictable
   rw [Multimap.Retention.planCompactionRetention_ttlOnly_mem tm.variantTtl
-    (effectiveRecalls s d) s.storeNow hv]
+    (effectiveRecalls s d) s.storeNow hAllLive hv]
   cases hRec : Provenance.isRecalled (effectiveRecalls s d) v <;> simp
 
 /-- Empty initial multi-domain unified state (`latestSeq d = 0`, `compactorEpoch d = 0`). -/

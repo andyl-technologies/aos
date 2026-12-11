@@ -35,11 +35,12 @@ DELETE   /<hash>.narinfo           tombstone a store path binding (superseding W
 * **Signature additions (`PUT /<hash>.narinfo` on an existing path)** matching
   the stored `Narinfo.fingerprint` emit a new `Wal.WalEntry` reusing the existing
   `narContentId` — zero pack upload!
-* **Deletions (`DELETE /<hash>.narinfo`)** emit a superseding WAL tombstone
-  (`nixTombstoneDomain`, `deleted := true`) into `st.batch` and remove the
-  binding from `st.catalog` without polluting permanent `st.recalls`
+* **Deletions (`DELETE /<hash>.narinfo`)** emit a first-class
+  `EntryKind.tombstone` WAL entry (`deleted := true`) into `st.batch` and remove
+  the binding from `st.catalog` without polluting permanent `st.recalls`
   (`delete_emits_tombstone`), leaving other store paths that share the same NAR
-  archive intact and permitting subsequent clean re-uploads.
+  archive intact, permitting subsequent clean re-uploads, and ensuring
+  `Nix.Catalog` honors deletes automatically via `Provenance.select`.
 
 ## Theorems
 
@@ -269,12 +270,6 @@ def Response.status : Response → Nat
 
 /-! ## Unified WAL/L1 Catalog State & Staging -/
 
-/-- Domain separation tag carried in `WalEntry.metadata` for HTTP `DELETE`
-tombstones in `ns = "nix"`. Unlike permanent `Provenance.RecallEntry`
-quarantines, a tombstone supersedes an earlier live binding while allowing a
-later re-upload of the same store path to succeed cleanly. -/
-def nixTombstoneDomain : Bytes := ascii "terrane-nix-tombstone-v1"
-
 /-- Canonical unsigned-payload digest identifying one Nix catalog `WalEntry`,
 matching `Wal.computeUnsignedPayloadHash` / `Provenance.isRecalled` 1-for-1. -/
 def bindingPayloadDigest (domain : Domains.Domain) (entry : Wal.WalEntry) : Digest :=
@@ -486,12 +481,13 @@ def referencedLive (cfg : Config) (state : State) (hash : Bytes) : Bool :=
       | .ok (_, facts) => facts.references.any fun ref => ref.hash == hash
       | .error _ => false
 
-/-- Executes HTTP `DELETE /<hash>.narinfo` by emitting a superseding tombstone
-`WalEntry` (`ns = "nix"`, `key = hash`, `contentId = Wal.genesisHash`,
-`metadata = nixTombstoneDomain`) into `state.batch` and marking the entry
-`deleted := true`. Permanent cryptographic quarantine remains separate in
-`state.recalls`, so re-uploading the same `(nar, narinfo)` later cleanly
-supersedes the tombstone. -/
+/-- Executes HTTP `DELETE /<hash>.narinfo` by emitting a first-class
+`EntryKind.tombstone` `WalEntry` (`ns = "nix"`, `key = hash`,
+`contentId = Wal.genesisHash`, `metadata = []`, `kind = .tombstone`) into
+`state.batch` and marking the entry `deleted := true`. Permanent cryptographic
+quarantine remains separate in `state.recalls`, so re-uploading the same
+`(nar, narinfo)` later cleanly supersedes the tombstone and `Nix.Catalog`
+honors the deletion automatically via `Provenance.select`. -/
 def commitDelete (cfg : Config) (hash : Bytes) (state : State) : Except Error State :=
   match findLive state hash with
   | none => .error .absent
@@ -502,8 +498,9 @@ def commitDelete (cfg : Config) (hash : Bytes) (state : State) : Except Error St
         ns := nixNamespace
         key := hash
         contentId := Wal.genesisHash
-        metadata := nixTombstoneDomain
+        metadata := []
         attestedAt := state.now
+        kind := .tombstone
       }
       .ok { state with
         entries := upsertEntry { held with deleted := true } state.entries
@@ -935,8 +932,8 @@ theorem putNarinfo_addSignature_reuses_contentId (cfg : Config) {hash : Bytes}
     · cases hOk
       exact ⟨rfl, _, rfl, rfl, rfl, rfl⟩
 
-/-- An accepted HTTP `DELETE /<hash>.narinfo` emits a superseding tombstone
-`WalEntry` (`metadata = nixTombstoneDomain`, `contentId = Wal.genesisHash`)
+/-- An accepted HTTP `DELETE /<hash>.narinfo` emits a first-class
+`EntryKind.tombstone` `WalEntry` (`kind = .tombstone`, `contentId = Wal.genesisHash`)
 into `state.batch` without mutating permanent `state.recalls`, so re-uploading
 the same `(nar, narinfo)` later cleanly supersedes the tombstone. -/
 theorem delete_emits_tombstone (cfg : Config) {hash : Bytes} {state next : State}
@@ -946,7 +943,7 @@ theorem delete_emits_tombstone (cfg : Config) {hash : Bytes} {state next : State
     next.recalls = state.recalls ∧
       (∃ e, next.batch.entries = state.batch.entries ++ [e] ∧
         e.ns = nixNamespace ∧ e.key = hash ∧
-        e.contentId = Wal.genesisHash ∧ e.metadata = nixTombstoneDomain) ∧
+        e.contentId = Wal.genesisHash ∧ e.kind = .tombstone) ∧
       { held with deleted := true } ∈ next.entries := by
   unfold commitDelete at hOk
   rw [hFind] at hOk

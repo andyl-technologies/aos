@@ -57,6 +57,9 @@ structure Variant where
   labels : List ScopedLabel
   attestedAt : Nat
   metadata : Bytes
+  /-- Whether this variant carries a live realization or an explicit deletion
+  tombstone (defaults to `.live`). -/
+  kind : EntryKind := .live
   deriving DecidableEq, Repr
 
 /-- Target of a negative exclusion (recall, quarantine, or revocation).

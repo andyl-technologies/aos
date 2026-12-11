@@ -106,6 +106,54 @@ theorem validName_no_slash {name : Bytes} (valid : validName name = true) : 0x2F
 theorem validUtf8Name_no_slash {name : Bytes} (valid : validUtf8Name name = true) : 0x2F ∉ name :=
   validName_no_slash (validName_of_validUtf8Name valid)
 
+/-- Whether a writer name is a valid non-wildcard UTF-8 protocol name
+(forbidding `*` and `**` pattern metacharacters as well as `/` and control bytes). -/
+def validWriterName (w : Bytes) : Bool :=
+  validUtf8Name w && w != [0x2A] && w != [0x2A, 0x2A]
+
+/-- Every valid writer name is a valid UTF-8 protocol name. -/
+theorem validWriterName_utf8 {w : Bytes} (h : validWriterName w = true) :
+    validUtf8Name w = true := by
+  simp only [validWriterName, Bool.and_eq_true] at h
+  exact h.1.1
+
+/-- Whether a catalog entry carries a live realization or an explicit deletion
+tombstone. Tombstones flow through the same WAL, L1 multimap, and provenance
+routing pipeline as live entries: they never leak as `200 OK` winners and block
+lower-tier fallback when they win a tier. -/
+inductive EntryKind where
+  | live
+  | tombstone
+  deriving DecidableEq, Repr
+
+/-- Canonical numeric encoding of `EntryKind` (`0` = `.live`, `1` = `.tombstone`). -/
+def EntryKind.toNat : EntryKind → Nat
+  | .live => 0
+  | .tombstone => 1
+
+/-- Parses a canonical numeric `EntryKind` tag (`0` or `1`). -/
+def EntryKind.ofNat? : Nat → Option EntryKind
+  | 0 => some .live
+  | 1 => some .tombstone
+  | _ => none
+
+theorem EntryKind.ofNat?_toNat (k : EntryKind) : EntryKind.ofNat? k.toNat = some k := by
+  cases k <;> rfl
+
+theorem EntryKind.toNat_of_ofNat? {n : Nat} {k : EntryKind} (h : EntryKind.ofNat? n = some k) :
+    k.toNat = n := by
+  cases n with
+  | zero => cases h; rfl
+  | succ m =>
+    cases m with
+    | zero => cases h; rfl
+    | succ _ => cases h
+
+theorem EntryKind.toNat_injective {a b : EntryKind} (h : a.toNat = b.toNat) : a = b := by
+  have h1 := congrArg EntryKind.ofNat? h
+  rw [ofNat?_toNat, ofNat?_toNat] at h1
+  exact Option.some.inj h1
+
 /-- A path: entry names from the root down. The empty path is the root. -/
 abbrev Path := List Bytes
 

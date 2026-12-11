@@ -4,7 +4,7 @@ import Terrane.Base
 # Canonical encoding
 
 Every structured object Terrane stores or signs (a manifest, a tree node, a
-commit, a pack index, a token block, a ref record) is one `Value` written
+commit, a pack index, a token block, a WAL segment, a catalog manifest) is one `Value` written
 with `encode`. An object's identifier is a hash of those bytes, so the
 encoding must give one byte string per value and one value per byte string.
 This module defines the encoding and proves both.

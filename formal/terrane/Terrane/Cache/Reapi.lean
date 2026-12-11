@@ -2144,10 +2144,6 @@ inductive Call where
   | getActionResult (action : BlobDigest)
   /-- `UpdateActionResult`. -/
   | updateActionResult (action : BlobDigest) (result : Bytes)
-  /-- Non-REAPI eviction request (always refused on the client protocol surface). -/
-  | evictBlob (alg : DigestAlg) (hash : Bytes)
-  /-- Non-REAPI eviction request (always refused on the client protocol surface). -/
-  | evictResult (alg : DigestAlg) (action : Bytes)
   deriving DecidableEq, Repr
 
 /-- The authorization verb required by a REAPI call. -/
@@ -2158,8 +2154,6 @@ def Call.verb : Call → Authz.Verb
   | .getActionResult _ => .read
   | .writeBlob _ _ => .commit
   | .updateActionResult _ _ => .commit
-  | .evictBlob _ _ => .commit
-  | .evictResult _ _ => .commit
 
 /-- One REAPI request tagged with `instance_name`. -/
 structure Request where
@@ -2185,8 +2179,12 @@ inductive Response where
   | refused (error : Error)
   deriving DecidableEq, Repr
 
-/-- Serves one REAPI request directly against the unified WAL/L1 `CatalogState`. -/
-def serve (cfg : Config) (outputs : Bytes → Option (List BlobDigest))
+/-- Serves one REAPI request directly against the unified WAL/L1 `CatalogState`,
+enforcing fail-closed transitive output completeness (`transitiveOutputsChecked` /
+`updateActionResultChecked`) uniformly on both `getActionResult` and
+`updateActionResult`. -/
+def serve (cfg : Config) (direct : Bytes → Option ActionOutputs)
+    (parseDir : Bytes → Option (List BlobDigest × List BlobDigest)) (depth : Nat)
     (req : Request) (st : CatalogState) : Response × CatalogState :=
   if req.instanceName ≠ cfg.instanceName then
     (.refused .invalidInstance, st)
@@ -2195,7 +2193,9 @@ def serve (cfg : Config) (outputs : Bytes → Option (List BlobDigest))
     | .getCapabilities => (.capabilities (capabilities cfg), st)
     | .findMissing digests => (.missing (findMissing st.toStore digests), st)
     | .readBlob digest => (.blob (readBlob st.toStore digest), st)
-    | .getActionResult action => (.actionResult (st.getActionResultExact outputs action), st)
+    | .getActionResult action =>
+      (.actionResult (st.getActionResultExact
+        (transitiveOutputsChecked st.toStore direct parseDir depth) action), st)
     | .writeBlob digest bytes =>
       match writeBlob st digest bytes with
       | .ok next => (.written, next)
@@ -2203,24 +2203,24 @@ def serve (cfg : Config) (outputs : Bytes → Option (List BlobDigest))
     | .updateActionResult action result =>
       if !cfg.actionCacheUpdateEnabled then (.refused .permissionDenied, st)
       else
-        match updateActionResult st action result with
+        match updateActionResultChecked st direct parseDir depth action result with
         | .ok next => (.written, next)
         | .error err => (.refused err, st)
-    | .evictBlob _ _ => (.refused .permissionDenied, st)
-    | .evictResult _ _ => (.refused .permissionDenied, st)
 
 /-! ## Compaction-Driven REAPI Retention Policy (`reapiRetentionPolicy`) -/
 
 /-- Dependency protection predicate for REAPI compaction retention:
-* Only `ns = "reapi-cas"` blobs are protected by live `ns = "reapi-ac"` results.
-* An unparseable CAS variant (`blobDigestOf v = none`) NEVER protects itself.
-* A CAS blob `v` (with `blobDigestOf v = some d`) is protected whenever ANY
-  surviving `reapi-ac` ActionResult `ac ∈ live` EITHER:
-  1. comes from a **trusted/admitted tier** (`isTrustedVariant ac = true`) AND
-     fails `resultBytesOf ac` or `transitiveOutputsChecked cas direct parseDir depth`
-     (**trusted-tier fail-closed**: a corrupt or depth-overflowing trusted
-     ActionResult pins CAS blobs rather than risking dangling outputs, while an
-     untrusted corrupt WAL entry NEVER freezes REAPI GC!), OR
+* Only live `ns = "reapi-cas"` blobs (`v.kind == .live`) are protected by live
+  trusted `ns = "reapi-ac"` results.
+* An unparseable CAS variant (`blobDigestOf v = none`) or deletion tombstone
+  (`v.kind == .tombstone`) NEVER protects itself.
+* **ALL protection edges are gated on `isTrustedVariant ac = true` and
+  `ac.kind == .live`**, so untrusted `reapi-ac` entries can NEVER pin arbitrary
+  CAS blobs above quota or freeze REAPI GC (whether corrupt OR parseable!).
+* A live CAS blob `v` (with `blobDigestOf v = some d`) is protected whenever ANY
+  surviving live **trusted** `reapi-ac` ActionResult `ac ∈ live` EITHER:
+  1. fails `resultBytesOf ac` or `transitiveOutputsChecked cas direct parseDir depth`
+     (**trusted-tier fail-closed**), OR
   2. names `(d.alg, d.hash)` in its direct or transitive (`expandTreesChecked`)
      output list! -/
 def reapiProtectedByLive (cas : Store) (direct : Bytes → Option ActionOutputs)
@@ -2229,18 +2229,18 @@ def reapiProtectedByLive (cas : Store) (direct : Bytes → Option ActionOutputs)
     (blobDigestOf : Variant → Option BlobDigest)
     (isTrustedVariant : Variant → Bool := fun _ => true)
     (live : List Variant) (v : Variant) : Bool :=
-  if v.ns != reapiCasNamespace then false
+  if v.ns != reapiCasNamespace || v.kind != .live then false
   else
     match blobDigestOf v with
     | none => false
     | some d =>
       live.any fun ac =>
-        ac.ns == reapiAcNamespace &&
+        ac.ns == reapiAcNamespace && ac.kind == .live && isTrustedVariant ac &&
           match resultBytesOf ac with
-          | none => isTrustedVariant ac
+          | none => true
           | some resBytes =>
             match transitiveOutputsChecked cas direct parseDir depth resBytes with
-            | none => isTrustedVariant ac
+            | none => true
             | some deps => deps.any fun dep => dep.alg == d.alg && dep.hash == d.hash
 
 /-- Unified compaction-driven retention policy for REAPI v2:
@@ -2317,12 +2317,17 @@ theorem reapiRetention_preserves_action_completeness
     {d : BlobDigest}
     (hvMem : v ∈ variants)
     (hvNotRec : isRecalled recalls v = false)
+    (hvNotSup : ∀ t ∈ variants, isRecalled recalls t = false →
+      Multimap.Retention.tombstoneSupersedes t v = false)
     (hvNs : v.ns = reapiCasNamespace)
+    (hvLive : v.kind = .live)
     (hvDig : blobDigestOf v = some d)
     (hAcSurv : ac ∈ (Multimap.Retention.planCompactionRetention
       (reapiRetentionPolicy cas direct parseDir depth resultBytesOf blobDigestOf
         acRetention casRetention sizeOf isTrustedVariant) recalls touches now variants).survivingVariants)
     (hAcNs : ac.ns = reapiAcNamespace)
+    (hAcLive : ac.kind = .live)
+    (hAcTrusted : isTrustedVariant ac = true)
     (hAcRes : resultBytesOf ac = some resBytes)
     (hDirect : direct resBytes = some out)
     (hTrans : transitiveOutputsChecked cas direct parseDir depth resBytes = some deps)
@@ -2344,18 +2349,19 @@ theorem reapiRetention_preserves_action_completeness
     · exact List.mem_append_right _ (hFileAll k d hFileR)
   apply Multimap.Retention.retention_preserves_protected _ recalls touches now variants
     (reapiRetentionPolicy_monotone cas direct parseDir depth resultBytesOf blobDigestOf
-      acRetention casRetention sizeOf isTrustedVariant) hvMem hvNotRec
+      acRetention casRetention sizeOf isTrustedVariant) hvMem hvNotRec hvNotSup
   unfold reapiRetentionPolicy reapiProtectedByLive
-  simp only [hvNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hvDig]
+  simp only [hvNs, hvLive, bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte, hvDig]
   refine List.any_eq_true.mpr ⟨ac, hAcSurv, ?_⟩
-  simp only [hAcNs, beq_self_eq_true, hAcRes, hTrans, Bool.true_and]
+  simp only [hAcNs, hAcLive, hAcTrusted, beq_self_eq_true, hAcRes, hTrans, Bool.true_and]
   exact List.any_eq_true.mpr ⟨d, hdInDeps, by simp⟩
 
 /-- **Fail-Closed Retention on Trusted Corrupt or Depth-Overflowing ActionResults:**
-If ANY surviving trusted `reapi-ac` ActionResult (`isTrustedVariant ac = true`)
+If ANY surviving live trusted `reapi-ac` ActionResult (`isTrustedVariant ac = true`)
 fails decoding or transitive tree expansion (`resultBytesOf ac = none ∨
-transitiveOutputsChecked ... = none`), EVERY non-recalled CAS blob variant
-`v ∈ variants` with `blobDigestOf v = some _` survives `planCompactionRetention`! -/
+transitiveOutputsChecked ... = none`), EVERY non-recalled, non-tombstoned live
+CAS blob variant `v ∈ variants` with `blobDigestOf v = some _` survives
+`planCompactionRetention`! -/
 theorem reapiRetention_corrupt_or_overflow_fail_closed
     (cas : Store) (direct : Bytes → Option ActionOutputs)
     (parseDir : Bytes → Option (List BlobDigest × List BlobDigest)) (depth : Nat)
@@ -2369,12 +2375,16 @@ theorem reapiRetention_corrupt_or_overflow_fail_closed
     {ac v : Variant} {d : BlobDigest}
     (hvMem : v ∈ variants)
     (hvNotRec : isRecalled recalls v = false)
+    (hvNotSup : ∀ t ∈ variants, isRecalled recalls t = false →
+      Multimap.Retention.tombstoneSupersedes t v = false)
     (hvNs : v.ns = reapiCasNamespace)
+    (hvLive : v.kind = .live)
     (hvDig : blobDigestOf v = some d)
     (hAcSurv : ac ∈ (Multimap.Retention.planCompactionRetention
       (reapiRetentionPolicy cas direct parseDir depth resultBytesOf blobDigestOf
         acRetention casRetention sizeOf isTrustedVariant) recalls touches now variants).survivingVariants)
     (hAcNs : ac.ns = reapiAcNamespace)
+    (hAcLive : ac.kind = .live)
     (hAcTrusted : isTrustedVariant ac = true)
     (hCorrupt : resultBytesOf ac = none ∨
       ∃ resBytes, resultBytesOf ac = some resBytes ∧
@@ -2384,23 +2394,23 @@ theorem reapiRetention_corrupt_or_overflow_fail_closed
         acRetention casRetention sizeOf isTrustedVariant) recalls touches now variants).survivingVariants := by
   apply Multimap.Retention.retention_preserves_protected _ recalls touches now variants
     (reapiRetentionPolicy_monotone cas direct parseDir depth resultBytesOf blobDigestOf
-      acRetention casRetention sizeOf isTrustedVariant) hvMem hvNotRec
+      acRetention casRetention sizeOf isTrustedVariant) hvMem hvNotRec hvNotSup
   unfold reapiRetentionPolicy reapiProtectedByLive
-  simp only [hvNs, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hvDig]
+  simp only [hvNs, hvLive, bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte, hvDig]
   refine List.any_eq_true.mpr ⟨ac, hAcSurv, ?_⟩
   rcases hCorrupt with hNone | ⟨resBytes, hRes, hTNone⟩
-  · simp [hAcNs, hNone, hAcTrusted]
-  · simp [hAcNs, hRes, hTNone, hAcTrusted]
+  · simp [hAcNs, hAcLive, hNone, hAcTrusted]
+  · simp [hAcNs, hAcLive, hRes, hTNone, hAcTrusted]
 
-/-- **Untrusted Corrupt Entries Cannot Freeze REAPI GC
+/-- **Untrusted `reapi-ac` Entries Cannot Pin CAS Blobs or Freeze REAPI GC
 (`untrusted_corrupt_entry_cannot_freeze_reapi_gc`):**
 1. An unparseable CAS variant (`blobDigestOf v = none`) NEVER protects itself.
-2. An untrusted corrupt/overflowing `reapi-ac` entry (`isTrustedVariant ac = false`
-   with `resultBytesOf ac = none` or `transitiveOutputsChecked ... = none`) has
+2. ANY untrusted `reapi-ac` entry (`isTrustedVariant untrustedAc = false` —
+   whether corrupt, depth-overflowing, OR carrying parseable `some deps`!) has
    ZERO effect on `reapiProtectedByLive` for ANY variant `v`!
-3. Consequently, an expired unreferenced CAS blob `v` is evicted by
-   `planCompactionRetention` even when an untrusted corrupt `reapi-ac` entry is
-   present in `variants`! -/
+3. Consequently, an expired unreferenced live CAS blob `v` is evicted by
+   `planCompactionRetention` even when an untrusted `reapi-ac` entry is present
+   in `variants`! -/
 theorem untrusted_corrupt_entry_cannot_freeze_reapi_gc
     (cas : Store) (direct : Bytes → Option ActionOutputs)
     (parseDir : Bytes → Option (List BlobDigest × List BlobDigest)) (depth : Nat)
@@ -2412,10 +2422,7 @@ theorem untrusted_corrupt_entry_cannot_freeze_reapi_gc
     (recalls : RecallSet) (touches : List Multimap.Retention.AccessTouch)
     (now : Nat) (variants : List Variant)
     {corruptAc : Variant}
-    (hUntrusted : isTrustedVariant corruptAc = false)
-    (hCorrupt : resultBytesOf corruptAc = none ∨
-      ∃ resBytes, resultBytesOf corruptAc = some resBytes ∧
-        transitiveOutputsChecked cas direct parseDir depth resBytes = none) :
+    (hUntrusted : isTrustedVariant corruptAc = false) :
     (∀ live u, blobDigestOf u = none →
       reapiProtectedByLive cas direct parseDir depth resultBytesOf blobDigestOf
         isTrustedVariant live u = false) ∧
@@ -2426,6 +2433,7 @@ theorem untrusted_corrupt_entry_cannot_freeze_reapi_gc
         isTrustedVariant live v) ∧
     (∀ v ttl, casRetention.ttl = some ttl →
       v.ns = reapiCasNamespace →
+      v.kind = .live →
       Multimap.Retention.effectiveLastUsed (Multimap.Retention.mergeTouches touches) v + ttl ≤ now →
       reapiProtectedByLive cas direct parseDir depth resultBytesOf blobDigestOf
         isTrustedVariant variants v = false →
@@ -2453,41 +2461,43 @@ theorem untrusted_corrupt_entry_cannot_freeze_reapi_gc
     · cases blobDigestOf v with
       | none => rfl
       | some d =>
-        simp only [List.any_cons]
-        rcases hCorrupt with hNone | ⟨resBytes, hRes, hTNone⟩
-        · simp [hNone, hUntrusted]
-        · simp [hRes, hTNone, hUntrusted]
+        simp [List.any_cons, hUntrusted]
   refine ⟨hSelfFalse, hInert, ?_⟩
-  intro v ttl hTtl hvNs hExp hUnprotAll hvSurv
+  intro v ttl hTtl hvNs hvLive hExp hUnprotAll hvSurv
   let pol := reapiRetentionPolicy cas direct parseDir depth resultBytesOf blobDigestOf
     acRetention casRetention sizeOf isTrustedVariant
+  let effPol := Multimap.Retention.effectivePolicy pol
   let tMap := Multimap.Retention.mergeTouches touches
   have hMono := reapiRetentionPolicy_monotone cas direct parseDir depth resultBytesOf blobDigestOf
     acRetention casRetention sizeOf isTrustedVariant
   have hUnprotSub : ∀ sub : List Variant, (∀ x ∈ sub, x ∈ corruptAc :: variants) →
-      pol.protectedByLive sub v = false := by
+      effPol.protectedByLive sub v = false := by
     intro sub hSub
-    cases hP : pol.protectedByLive sub v with
-    | false => rfl
-    | true =>
-      have hOnAll : pol.protectedByLive (corruptAc :: variants) v = true := hMono sub _ hSub v hP
-      change reapiProtectedByLive cas direct parseDir depth resultBytesOf blobDigestOf
-        isTrustedVariant (corruptAc :: variants) v = true at hOnAll
-      rw [hInert variants v, hUnprotAll] at hOnAll
-      cases hOnAll
+    have hPFalse : pol.protectedByLive sub v = false := by
+      cases hP : pol.protectedByLive sub v with
+      | false => rfl
+      | true =>
+        have hOnAll : pol.protectedByLive (corruptAc :: variants) v = true := hMono sub _ hSub v hP
+        change reapiProtectedByLive cas direct parseDir depth resultBytesOf blobDigestOf
+          isTrustedVariant (corruptAc :: variants) v = true at hOnAll
+        rw [hInert variants v, hUnprotAll] at hOnAll
+        cases hOnAll
+    simp [effPol, Multimap.Retention.effectivePolicy, hPFalse,
+      Multimap.Retention.tombstoneGuardsLive, hvLive]
   unfold Multimap.Retention.planCompactionRetention at hvSurv
   dsimp only at hvSurv
   let notRec := (corruptAc :: variants).filter fun u => !isRecalled recalls u
-  let orderedNss := Multimap.Retention.sortNsByRank pol (Multimap.Retention.distinctNamespaces notRec)
-  have hvNotRec : v ∈ notRec :=
-    Multimap.Retention.sweepNamespaces_subset pol tMap now orderedNss hvSurv
+  let afterTomb := notRec.filter fun u => !(notRec.any fun t => Multimap.Retention.tombstoneSupersedes t u)
+  let orderedNss := Multimap.Retention.sortNsByRank effPol (Multimap.Retention.distinctNamespaces afterTomb)
+  have hvAfterTomb : v ∈ afterTomb :=
+    Multimap.Retention.sweepNamespaces_subset effPol tMap now orderedNss hvSurv
   have hNsIn : reapiCasNamespace ∈ orderedNss :=
     Multimap.Retention.mem_sortNsByRank.mpr
-      (Multimap.Retention.mem_distinctNamespaces.mpr ⟨v, hvNotRec, hvNs⟩)
+      (Multimap.Retention.mem_distinctNamespaces.mpr ⟨v, hvAfterTomb, hvNs⟩)
   have hDrop : ∀ (nss : List Bytes) (live : List Variant),
       reapiCasNamespace ∈ nss →
       (∀ x ∈ live, x ∈ corruptAc :: variants) →
-      v ∉ Multimap.Retention.sweepNamespaces pol tMap now live nss := by
+      v ∉ Multimap.Retention.sweepNamespaces effPol tMap now live nss := by
     intro nss
     induction nss with
     | nil => intro _ h; cases h
@@ -2495,18 +2505,20 @@ theorem untrusted_corrupt_entry_cannot_freeze_reapi_gc
       intro live hIn hSub hvS
       rw [Multimap.Retention.sweepNamespaces] at hvS
       rcases List.mem_cons.mp hIn with rfl | hRest
-      · have hStep := Multimap.Retention.sweepNamespaces_subset pol tMap now rest hvS
+      · have hStep := Multimap.Retention.sweepNamespaces_subset effPol tMap now rest hvS
         unfold Multimap.Retention.sweepNamespace at hStep
         have hAfter := (List.mem_filter.mp hStep).1
         have hCond := (List.mem_filter.mp hAfter).2
-        have hProtF : pol.protectedByLive live v = false := hUnprotSub live hSub
-        have hTtlT : Multimap.Retention.ttlExpired pol tMap now v = true := by
+        have hProtF : effPol.protectedByLive live v = false := hUnprotSub live hSub
+        have hTtlT : Multimap.Retention.ttlExpired effPol tMap now v = true := by
           unfold Multimap.Retention.ttlExpired
           have hNeAc : reapiCasNamespace ≠ reapiAcNamespace := by decide
-          simp [pol, reapiRetentionPolicy, hvNs, hNeAc, hTtl, hExp, tMap]
+          simp [effPol, Multimap.Retention.effectivePolicy, pol, reapiRetentionPolicy, hvNs, hNeAc,
+            hTtl, hExp, tMap]
         simp [hvNs, hProtF, hTtlT] at hCond
-      · exact ih (Multimap.Retention.sweepNamespace pol tMap now live ns) hRest
-          (fun x hx => hSub x (Multimap.Retention.sweepNamespace_subset pol tMap now live ns hx)) hvS
-  exact hDrop orderedNss notRec hNsIn (fun x hx => (List.mem_filter.mp hx).1) hvSurv
+      · exact ih (Multimap.Retention.sweepNamespace effPol tMap now live ns) hRest
+          (fun x hx => hSub x (Multimap.Retention.sweepNamespace_subset effPol tMap now live ns hx)) hvS
+  exact hDrop orderedNss afterTomb hNsIn
+    (fun x hx => (List.mem_filter.mp (List.mem_filter.mp hx).1).1) hvSurv
 
 end Terrane.Cache.Reapi

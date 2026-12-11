@@ -1,0 +1,86 @@
+{
+  "op": "tombstoneRetention",
+  "now": 1000,
+  "ttl": 300,
+  "variants": [
+    {
+      "ns": "nix",
+      "key": "k-del",
+      "variant": "v-old-live",
+      "content": "c-old-live",
+      "labels": [
+        { "scope": "origin", "key": "builder", "value": "official" }
+      ],
+      "attestedAt": 800,
+      "metadata": "old-live-superseded",
+      "kind": "live"
+    },
+    {
+      "ns": "nix",
+      "key": "k-del",
+      "variant": "v-tomb",
+      "content": "c-tomb",
+      "labels": [
+        { "scope": "origin", "key": "builder", "value": "official" }
+      ],
+      "attestedAt": 900,
+      "metadata": "newer-same-trust-tomb",
+      "kind": "tombstone"
+    },
+    {
+      "ns": "nix",
+      "key": "k-trust",
+      "variant": "v-high-live",
+      "content": "c-high-live",
+      "labels": [
+        { "scope": "origin", "key": "builder", "value": "official" }
+      ],
+      "attestedAt": 800,
+      "metadata": "high-trust-live-kept",
+      "kind": "live"
+    },
+    {
+      "ns": "nix",
+      "key": "k-trust",
+      "variant": "v-untrusted-tomb",
+      "content": "c-untrusted-tomb",
+      "labels": [],
+      "attestedAt": 900,
+      "metadata": "untrusted-tomb-cannot-delete",
+      "kind": "tombstone"
+    },
+    {
+      "ns": "nix",
+      "key": "k-guard",
+      "variant": "v-older-protected-live",
+      "content": "c-older-protected-live",
+      "labels": [
+        { "scope": "origin", "key": "builder", "value": "official" }
+      ],
+      "attestedAt": 500,
+      "metadata": "older-protected-live",
+      "kind": "live"
+    },
+    {
+      "ns": "nix",
+      "key": "k-guard",
+      "variant": "v-old-tomb-guard",
+      "content": "c-old-tomb-guard",
+      "labels": [],
+      "attestedAt": 600,
+      "metadata": "expired-tomb-kept-by-guard",
+      "kind": "tombstone"
+    },
+    {
+      "ns": "nix",
+      "key": "k-solo-tomb",
+      "variant": "v-solo-expired-tomb",
+      "content": "c-solo-expired-tomb",
+      "labels": [],
+      "attestedAt": 600,
+      "metadata": "solo-expired-tomb-evicted",
+      "kind": "tombstone"
+    }
+  ],
+  "protectedMetadata": ["older-protected-live"]
+}

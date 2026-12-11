@@ -1064,58 +1064,109 @@ section Cycle
 variable {ι : Type}
 
 /-- One unified collector cycle (`Terrane.Collect.Catalog`): mark, tombstone
-candidates, wait `tm.grace`, mark again, then delete doomed packs and restore
-live packs. -/
+candidate packs, wait `tm.grace`, mark again, then settle packs (delete doomed
+packs, restore live packs) and reclaim drained WAL segments (`deleteWal`) and
+expired superseded manifests (`deleteManifest`). -/
 def cycle (tm : Collect.Catalog.CatalogTiming) (epoch : Nat)
     (first : Collect.Catalog.CatalogMark ι α) (candidates : List ι)
-    (second : Collect.Catalog.CatalogMark ι α) (doomed : ι → Bool) :
+    (second : Collect.Catalog.CatalogMark ι α) (doomed : ι → Bool)
+    (drainedWals : List (Domains.Domain × Bytes × Nat) := [])
+    (expiredManifests : List (Domains.Domain × Nat × Nat) := []) :
     List (Collect.Catalog.CatalogEvent ι α) :=
   [.mark epoch first] ++ candidates.map (.tombstonePack epoch) ++
     [.tick tm.grace, .mark epoch second] ++
-    candidates.map fun pack => if doomed pack then .deletePack epoch pack else .restorePack epoch pack
+    (candidates.map fun pack => if doomed pack then .deletePack epoch pack else .restorePack epoch pack) ++
+    (drainedWals.map fun row => .deleteWal epoch row.1 row.2.1 row.2.2) ++
+    (expiredManifests.map fun row => .deleteManifest epoch row.1 row.2.1 row.2.2)
 
 omit [DecidableEq α] in
-/-- The cycle deletes nothing before the wait and the second mark, and every
-pack deleted afterwards was tombstoned before the wait and found doomed. -/
+/-- The cycle deletes NOTHING (no pack, no WAL segment, and no manifest) before
+the `tm.grace` wait and second mark; afterwards, every deleted pack was
+tombstoned before the wait and found doomed, every deleted WAL is in
+`drainedWals`, and every deleted manifest is in `expiredManifests`. -/
 theorem cycle_order (tm : Collect.Catalog.CatalogTiming) (epoch : Nat)
     (first : Collect.Catalog.CatalogMark ι α) (candidates : List ι)
-    (second : Collect.Catalog.CatalogMark ι α) (doomed : ι → Bool) :
-    ∃ early late, cycle tm epoch first candidates second doomed =
+    (second : Collect.Catalog.CatalogMark ι α) (doomed : ι → Bool)
+    (drainedWals : List (Domains.Domain × Bytes × Nat) := [])
+    (expiredManifests : List (Domains.Domain × Nat × Nat) := []) :
+    ∃ early late, cycle tm epoch first candidates second doomed drainedWals expiredManifests =
         early ++ .tick tm.grace :: .mark epoch second :: late ∧
       (∀ e pack, .deletePack e pack ∉ early) ∧
-      ∀ e pack, .deletePack e pack ∈ late →
-        e = epoch ∧ doomed pack = true ∧ .tombstonePack epoch pack ∈ early := by
+      (∀ e d w seq, .deleteWal e d w seq ∉ early) ∧
+      (∀ e d ce seq, .deleteManifest e d ce seq ∉ early) ∧
+      (∀ e pack, .deletePack e pack ∈ late →
+        e = epoch ∧ doomed pack = true ∧ .tombstonePack epoch pack ∈ early) ∧
+      (∀ e d w seq, .deleteWal e d w seq ∈ late →
+        e = epoch ∧ (d, w, seq) ∈ drainedWals) ∧
+      (∀ e d ce seq, .deleteManifest e d ce seq ∈ late →
+        e = epoch ∧ (d, ce, seq) ∈ expiredManifests) := by
   refine ⟨[.mark epoch first] ++ candidates.map (.tombstonePack epoch),
-    candidates.map fun pack => if doomed pack then .deletePack epoch pack else .restorePack epoch pack,
-    by simp [cycle], ?_, ?_⟩
+    (candidates.map fun pack => if doomed pack then .deletePack epoch pack else .restorePack epoch pack) ++
+      (drainedWals.map fun row => .deleteWal epoch row.1 row.2.1 row.2.2) ++
+      (expiredManifests.map fun row => .deleteManifest epoch row.1 row.2.1 row.2.2),
+    by simp [cycle, List.append_assoc], ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro e pack mem; simp at mem
+  · intro e d w seq mem; simp at mem
+  · intro e d ce seq mem; simp at mem
   · intro e pack mem
-    simp at mem
-  · intro e pack mem
-    obtain ⟨candidate, inCandidates, same⟩ := List.mem_map.mp mem
-    split at same
-    · next isDoomed =>
-      cases same
-      exact ⟨rfl, isDoomed, by simp [inCandidates]⟩
-    · cases same
+    simp only [List.mem_append, List.mem_map] at mem
+    rcases mem with (⟨candidate, inCandidates, same⟩ | ⟨_, _, hW⟩) | ⟨_, _, hM⟩
+    · split at same
+      · next isDoomed =>
+        cases same
+        exact ⟨rfl, isDoomed, by simp [inCandidates]⟩
+      · cases same
+    · cases hW
+    · cases hM
+  · intro e d w seq mem
+    simp only [List.mem_append, List.mem_map] at mem
+    rcases mem with (⟨_, _, same⟩ | ⟨row, hRow, hW⟩) | ⟨_, _, hM⟩
+    · split at same <;> cases same
+    · cases hW; exact ⟨rfl, hRow⟩
+    · cases hM
+  · intro e d ce seq mem
+    simp only [List.mem_append, List.mem_map] at mem
+    rcases mem with (⟨_, _, same⟩ | ⟨_, _, hW⟩) | ⟨row, hRow, hM⟩
+    · split at same <;> cases same
+    · cases hW
+    · cases hM; exact ⟨rfl, hRow⟩
 
 omit [DecidableEq α] in
-/-- Every pack the cycle tombstones is settled in the second half: deleted if
-doomed, restored otherwise. -/
+/-- Every pack the cycle tombstones is settled in the second half (deleted if
+doomed, restored otherwise), and every drained WAL and expired manifest is
+deleted in the second half. -/
 theorem cycle_settles (tm : Collect.Catalog.CatalogTiming) (epoch : Nat)
     (first : Collect.Catalog.CatalogMark ι α) (candidates : List ι)
     (second : Collect.Catalog.CatalogMark ι α) (doomed : ι → Bool)
-    {pack : ι} (inCandidates : pack ∈ candidates) :
-    (doomed pack = true ∧ .deletePack epoch pack ∈ cycle tm epoch first candidates second doomed) ∨
-      (doomed pack = false ∧ .restorePack epoch pack ∈ cycle tm epoch first candidates second doomed) := by
-  cases isDoomed : doomed pack with
-  | true =>
-    refine .inl ⟨rfl, ?_⟩
-    simp only [cycle, List.mem_append]
-    exact .inr (List.mem_map.mpr ⟨pack, inCandidates, by simp [isDoomed]⟩)
-  | false =>
-    refine .inr ⟨rfl, ?_⟩
-    simp only [cycle, List.mem_append]
-    exact .inr (List.mem_map.mpr ⟨pack, inCandidates, by simp [isDoomed]⟩)
+    (drainedWals : List (Domains.Domain × Bytes × Nat) := [])
+    (expiredManifests : List (Domains.Domain × Nat × Nat) := []) :
+    (∀ pack ∈ candidates,
+      (doomed pack = true ∧
+        .deletePack epoch pack ∈
+          cycle tm epoch first candidates second doomed drainedWals expiredManifests) ∨
+      (doomed pack = false ∧
+        .restorePack epoch pack ∈
+          cycle tm epoch first candidates second doomed drainedWals expiredManifests)) ∧
+    (∀ row ∈ drainedWals,
+      .deleteWal epoch row.1 row.2.1 row.2.2 ∈
+        cycle tm epoch first candidates second doomed drainedWals expiredManifests) ∧
+    (∀ row ∈ expiredManifests,
+      .deleteManifest epoch row.1 row.2.1 row.2.2 ∈
+        cycle tm epoch first candidates second doomed drainedWals expiredManifests) := by
+  refine ⟨fun pack inCandidates => ?_, fun row hRow => ?_, fun row hRow => ?_⟩
+  · cases isDoomed : doomed pack with
+    | true =>
+      refine .inl ⟨rfl, ?_⟩
+      simp only [cycle, List.mem_append]
+      exact .inl (.inl (.inr (List.mem_map.mpr ⟨pack, inCandidates, by simp [isDoomed]⟩)))
+    | false =>
+      refine .inr ⟨rfl, ?_⟩
+      simp only [cycle, List.mem_append]
+      exact .inl (.inl (.inr (List.mem_map.mpr ⟨pack, inCandidates, by simp [isDoomed]⟩)))
+  · simp only [cycle, List.mem_append]
+    exact .inl (.inr (List.mem_map.mpr ⟨row, hRow, rfl⟩))
+  · simp only [cycle, List.mem_append]
+    exact .inr (List.mem_map.mpr ⟨row, hRow, rfl⟩)
 
 end Cycle
 

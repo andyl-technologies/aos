@@ -335,9 +335,8 @@ inductive Key where
   deriving DecidableEq, Repr
 
 /-- Whether a WAL writer name is valid: a valid UTF-8 protocol name that is
-neither `*` nor `**` (matching `Terrane.Wal.validWriterName`). -/
-def validWriterName (w : Bytes) : Bool :=
-  validUtf8Name w && w != [0x2A] && w != [0x2A, 0x2A]
+neither `*` nor `**`. Reuses `Terrane.validWriterName`. -/
+abbrev validWriterName : Bytes → Bool := Terrane.validWriterName
 
 /-- Whether a key can be written: a valid domain, a 32-byte identifier, a
 16-byte nonce, and a valid non-wildcard writer name for WAL tombstones. -/
@@ -604,10 +603,7 @@ theorem parts_noSlash {key : Key} (valid : key.valid = true) : NoSlash key.parts
       ((domainParts_noSlash valid.1.1).append (.cons (packStem_no_slash id nonce) .nil)))
   | walTombstone d writer id nonce =>
     simp only [Key.valid, Bool.and_eq_true] at valid
-    have hWriterUtf8 : validUtf8Name writer = true := by
-      have hw := valid.1.1.2
-      simp only [validWriterName, Bool.and_eq_true] at hw
-      exact hw.1.1
+    have hWriterUtf8 : validUtf8Name writer = true := validWriterName_utf8 valid.1.1.2
     exact .cons (by decide) (.cons (by decide)
       ((domainParts_noSlash valid.1.1.1).append
         (.cons (validUtf8Name_no_slash hWriterUtf8) (.cons (packStem_no_slash id nonce) .nil))))
@@ -702,6 +698,9 @@ def timestampPart : Bytes := Ident.ascii "timestamp.cbor"
 /-- `endorsements`, the content-addressed Endorsement directory under `<domain>/provenance/`. -/
 def endorsementsPart : Bytes := Ident.ascii "endorsements"
 
+/-- `recalls`, the content-addressed Recall directory under `<domain>/provenance/`. -/
+def recallsPart : Bytes := Ident.ascii "recalls"
+
 /-- `.wal`, the suffix of an immutable WAL segment file. -/
 def walSuffix : Bytes := Ident.ascii ".wal"
 
@@ -739,6 +738,7 @@ and per-domain compaction-lease artifacts:
 <domain>/provenance/snapshots/<seq20>.cbor            signed Snapshot (immutable, 0 < seq < seqLimit)
 <domain>/provenance/timestamp.cbor                    signed Timestamp (swap)
 <domain>/provenance/endorsements/<target64>/<id64>.cbor  signed Endorsement (immutable)
+<domain>/provenance/recalls/<id64>.cbor                  recall / revocation record (immutable)
 <domain>/leases/compact                               per-domain compaction lease (swap)
 ```
 -/
@@ -751,6 +751,7 @@ inductive CatalogKey where
   | snapshot (domain : Domain) (seq : Nat)
   | timestamp (domain : Domain)
   | endorsement (domain : Domain) (targetDigest : Digest) (id : Digest)
+  | recall (domain : Domain) (id : Digest)
   | compactLease (domain : Domain)
   deriving DecidableEq, Repr
 
@@ -758,7 +759,7 @@ inductive CatalogKey where
 def CatalogKey.domain : CatalogKey → Domain
   | .manifest d _ _ | .manifestLatest d | .hotcache d _ | .hotcacheShard d _
   | .packDir d _ | .snapshot d _ | .timestamp d | .endorsement d _ _
-  | .compactLease d => d
+  | .recall d _ | .compactLease d => d
 
 /-- Whether a `CatalogKey` is well-formed and writable. -/
 def CatalogKey.valid : CatalogKey → Bool
@@ -769,7 +770,7 @@ def CatalogKey.valid : CatalogKey → Bool
     domainValid d && decide (0 < seq) && decide (seq < seqLimit)
   | .manifestLatest d | .timestamp d | .compactLease d =>
     domainValid d
-  | .hotcache d dig | .hotcacheShard d dig | .packDir d dig =>
+  | .hotcache d dig | .hotcacheShard d dig | .packDir d dig | .recall d dig =>
     domainValid d && dig.bytes.length == 32
   | .endorsement d target id =>
     domainValid d && target.bytes.length == 32 && id.bytes.length == 32
@@ -777,7 +778,7 @@ def CatalogKey.valid : CatalogKey → Bool
 /-- Request discipline (`Terrane.Store.KeyClass`) of each catalog/provenance key. -/
 def CatalogKey.keyClass : CatalogKey → Store.KeyClass
   | .manifest _ _ _ | .hotcache _ _ | .hotcacheShard _ _ | .packDir _ _
-  | .snapshot _ _ | .endorsement _ _ _ => .immutable
+  | .snapshot _ _ | .endorsement _ _ _ | .recall _ _ => .immutable
   | .manifestLatest _ | .timestamp _ | .compactLease _ => .swap
 
 /-- Relative path components of a `CatalogKey` under `<domain>/`. -/
@@ -791,6 +792,7 @@ def CatalogKey.relParts : CatalogKey → List Bytes
   | .timestamp _ => [provenancePart, timestampPart]
   | .endorsement _ target id =>
     [provenancePart, endorsementsPart, hexId target, hexId id ++ cborSuffix]
+  | .recall _ id => [provenancePart, recallsPart, hexId id ++ cborSuffix]
   | .compactLease _ => [leasesPart, compactPart]
 
 /-- Full slash-separated components of a `CatalogKey`. -/
@@ -887,6 +889,8 @@ def CatalogKey.candidate (parts : List Bytes) : Option CatalogKey :=
       | [sub, file] =>
         if sub == snapshotsPart then
           (stripKeySuffix file cborSuffix >>= parseSeq20).map (.snapshot d)
+        else if sub == recallsPart then
+          (stripKeySuffix file cborSuffix >>= parseDigest64).map (.recall d)
         else none
       | [sub, targetHex, file] =>
         if sub == endorsementsPart then
@@ -954,6 +958,10 @@ theorem CatalogKey.parts_noSlash {k : CatalogKey} (valid : k.valid = true) : NoS
     exact (domainParts_noSlash valid.1.1).append
       (.cons (by decide) (.cons (by decide) (.cons (hexId_no_slash target)
         (.cons (append_no_slash (hexId_no_slash id) (by decide)) .nil))))
+  | «recall» d id =>
+    simp only [CatalogKey.valid, Bool.and_eq_true] at valid
+    exact (domainParts_noSlash valid.1).append
+      (.cons (by decide) (.cons (by decide) (.cons (append_no_slash (hexId_no_slash id) (by decide)) .nil)))
   | compactLease d =>
     exact (domainParts_noSlash valid).append (.cons (by decide) (.cons (by decide) .nil))
 
@@ -1023,6 +1031,13 @@ private theorem CatalogKey.candidate_parts {k : CatalogKey} (valid : k.valid = t
     simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts, domain?_parts,
       (by decide : provenancePart ≠ manifestsPart), (by decide : provenancePart ≠ catalogPart),
       stripKeySuffix_append, parseDigest64_hexId valid.1.2, parseDigest64_hexId valid.2]
+  | «recall» d id =>
+    simp only [CatalogKey.valid, Bool.and_eq_true, beq_iff_eq] at valid
+    unfold CatalogKey.candidate
+    simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts, domain?_parts,
+      (by decide : provenancePart ≠ manifestsPart), (by decide : provenancePart ≠ catalogPart),
+      (by decide : recallsPart ≠ snapshotsPart), stripKeySuffix_append,
+      parseDigest64_hexId valid.2]
   | compactLease d =>
     unfold CatalogKey.candidate
     simp [CatalogKey.parts, CatalogKey.domain, CatalogKey.relParts, domain?_parts,
@@ -1332,9 +1347,7 @@ theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
               obtain ⟨⟨ha, hb⟩, hc⟩ := hMatch
               have hPub : a = publicPart := ha
               have hWal : b = walPart := hb
-              have hWU : validUtf8Name c = true := by
-                simp only [Store.ScopedStore.probeWriterNameValid, Bool.and_eq_true] at hc
-                exact hc.1.1
+              have hWU : validUtf8Name c = true := validWriterName_utf8 hc
               have hJoinDrop : SlashPath.join [publicPart, walPart, c] = prefix_.dropLast := by
                 rw [← hPub, ← hWal, ← hParts, splitSlash_eq_split]
                 exact SlashPath.join_split prefix_.dropLast
@@ -1354,9 +1367,7 @@ theorem scopedProbe_disjoint_nonprobe_keys {prefix_ nonce : Bytes}
                 obtain ⟨⟨⟨ha, hDom⟩, hc⟩, hd⟩ := hMatch
                 have hPriv : a = privatePart := ha
                 have hWal : c = walPart := hc
-                have hWU : validUtf8Name d = true := by
-                  simp only [Store.ScopedStore.probeWriterNameValid, Bool.and_eq_true] at hd
-                  exact hd.1.1
+                have hWU : validUtf8Name d = true := validWriterName_utf8 hd
                 have hJoinDrop : SlashPath.join [privatePart, b, walPart, d] = prefix_.dropLast := by
                   rw [← hPriv, ← hWal, ← hParts, splitSlash_eq_split]
                   exact SlashPath.join_split prefix_.dropLast
