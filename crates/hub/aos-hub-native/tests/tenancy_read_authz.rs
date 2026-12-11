@@ -141,7 +141,7 @@ async fn planned_rpc(
 ///
 /// Successful reads return observable released data; denied reads return none.
 async fn seed_inventory(db: &Database, registry_id: i64) {
-    let package: aos_registry_client::registry::parse::PackageToml = toml::from_str(
+    let package: aos_registry_format::manifest::PackageToml = toml::from_str(
         r#"
         [package]
         name = "curl"

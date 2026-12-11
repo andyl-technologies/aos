@@ -188,7 +188,7 @@ impl Pool {
         return self.clock.get();
 
         #[cfg(not(test))]
-        super::observation::now_millis()
+        now_millis()
     }
 
     /// Bounds grants made beyond the free slots.
@@ -710,7 +710,7 @@ pub(crate) async fn acquire_class_until<F: Fn() -> Result<()>>(
                 pool: Rc::clone(&pool),
                 count,
                 class,
-                acquired_millis: super::observation::now_millis(),
+                acquired_millis: now_millis(),
             }));
         }
         pool.stats.polled();
@@ -730,28 +730,39 @@ pub(crate) async fn acquire_class_until<F: Fn() -> Result<()>>(
 
     #[cfg(target_arch = "wasm32")]
     {
-        let phase = match class {
-            Class::Foreground => super::observation::TimingPhase::ProviderForegroundCapacity,
-            Class::Bulk => super::observation::TimingPhase::ProviderBulkCapacity,
-            Class::Metadata => super::observation::TimingPhase::ProviderMetadataCapacity,
-        };
-        let pending = poll_with_runtime_cadence(
+        poll_with_runtime_cadence(
             pending,
             || pool.poll_interval(id, class),
             |interval| {
                 let pool = Rc::clone(&pool);
-                let started = super::observation::now_millis();
+                let started = now_millis();
                 async move {
                     worker::Delay::from(interval).await;
                     let scheduled = u64::try_from(interval.as_millis()).unwrap_or(u64::MAX);
-                    let late = super::observation::now_millis()
+                    let late = now_millis()
                         .saturating_sub(started)
                         .saturating_sub(scheduled);
                     pool.stats.timer(late);
                 }
             },
-        );
-        super::observation::timed(phase, pending).await
+        )
+        .await
+    }
+}
+
+/// Returns the current wall clock in milliseconds.
+pub(crate) fn now_millis() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        worker::Date::now().as_millis()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| {
+                u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+            })
     }
 }
 
@@ -829,7 +840,7 @@ impl Drop for Permit {
         worker::console_log!(
             "direct_stage_timing phase=provider_{}_hold elapsed_millis={} success=true",
             self.class.label(),
-            super::observation::now_millis().saturating_sub(self.acquired_millis)
+            now_millis().saturating_sub(self.acquired_millis)
         );
         self.pool.release(self.class, self.count);
     }

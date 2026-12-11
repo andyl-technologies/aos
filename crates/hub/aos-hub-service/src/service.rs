@@ -616,13 +616,7 @@ fn render_nix_cache_info(want_mass_query: bool, priority: i64) -> String {
 /// fetcher clamps to the object's last byte. Returns `None` for an absent,
 /// malformed, multi-range, or suffix (`bytes=-N`) header — the caller then
 /// serves the whole object.
-pub fn parse_byte_range(header: Option<&str>) -> Option<(u64, u64)> {
-    match aos_hub_model::delivery_http::SingleByteRange::parse(header?).ok()? {
-        aos_hub_model::delivery_http::SingleByteRange::Closed { start, end } => Some((start, end)),
-        aos_hub_model::delivery_http::SingleByteRange::From { start } => Some((start, u64::MAX)),
-        aos_hub_model::delivery_http::SingleByteRange::Suffix { .. } => None,
-    }
-}
+pub use crate::hybrid_helpers::parse_byte_range;
 
 /// Wraps one placement body with an exact signed byte-count contract.
 pub(crate) fn exact_image_body(body: axum::body::Body, remaining: u64) -> axum::body::Body {
@@ -1280,51 +1274,7 @@ fn multipart_next_part(
 ///
 /// Returns an error for malformed state, a non-aligned intermediate part, or
 /// overflow while encoding the final bit length.
-pub fn advance_multipart_sha256(
-    encoded_state: &str,
-    body: &[u8],
-    total_size: u64,
-    final_part: bool,
-) -> anyhow::Result<String> {
-    let state_bytes = hex::decode(encoded_state).context("decoding multipart SHA-256 state")?;
-    anyhow::ensure!(
-        state_bytes.len() == 32,
-        "multipart SHA-256 state is invalid"
-    );
-    let mut state = [0_u32; 8];
-    for (word, bytes) in state.iter_mut().zip(state_bytes.as_chunks::<4>().0) {
-        *word = u32::from_be_bytes(*bytes);
-    }
-
-    let complete = body.len() / 64 * 64;
-    for chunk in body[..complete].as_chunks::<64>().0 {
-        let block = sha2::digest::generic_array::GenericArray::clone_from_slice(chunk);
-        sha2::compress256(&mut state, std::slice::from_ref(&block));
-    }
-    if final_part {
-        let mut tail = body[complete..].to_vec();
-        tail.push(0x80);
-        while tail.len() % 64 != 56 {
-            tail.push(0);
-        }
-        tail.extend_from_slice(
-            &total_size
-                .checked_mul(8)
-                .context("multipart SHA-256 bit length overflowed")?
-                .to_be_bytes(),
-        );
-        for chunk in tail.as_chunks::<64>().0 {
-            let block = sha2::digest::generic_array::GenericArray::clone_from_slice(chunk);
-            sha2::compress256(&mut state, std::slice::from_ref(&block));
-        }
-    } else {
-        anyhow::ensure!(
-            complete == body.len(),
-            "non-final multipart part is not block aligned"
-        );
-    }
-    Ok(state.iter().map(|word| format!("{word:08x}")).collect())
-}
+pub use crate::hybrid_helpers::advance_multipart_sha256;
 
 #[cfg(test)]
 mod multipart_digest_tests {
@@ -2457,14 +2407,13 @@ pub fn verify_registry_publication_object_bytes(
     expected_hash: &str,
     bytes: &[u8],
 ) -> Result<(), RpcError> {
-    if bytes.len() as i64 != expected_size || hex::encode(Sha256::digest(bytes)) != expected_hash {
-        return Err(RpcError::invalid(
-            "upload bytes do not match the declared size and SHA-256",
-        ));
-    }
-    verify_loose_publication_bytes(path, bytes)?;
-    verify_pack_index_publication_bytes(path, bytes)?;
-    Ok(())
+    crate::hybrid_helpers::verify_registry_publication_object_bytes_checked(
+        path,
+        expected_size,
+        expected_hash,
+        bytes,
+    )
+    .map_err(|error| RpcError::invalid(error.to_string()))
 }
 
 // Registration does not validate a credential or authorize provider work.

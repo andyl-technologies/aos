@@ -133,7 +133,6 @@ impl ExternalObjectGuard {
                 session.validate(head, &config)?;
                 ensure!(
                     head.pending.is_none()
-                        && head.observation.is_none()
                         && session.pending.is_none()
                         && session.context == intent.context
                         && !session.destination
@@ -520,7 +519,6 @@ impl ExternalObjectGuard {
                 session.validate(head, &config)?;
                 ensure!(
                     head.pending.is_none()
-                        && head.observation.is_none()
                         && session.pending.is_none()
                         && session.context == context
                         && !session.destination
@@ -612,7 +610,6 @@ fn initialize(object: &ObjectConfig, config: &config::Config, intent: &Intent) -
         configuration: digest(object)?,
         floor,
         pending: None,
-        observation: None,
         visible_receipt: None,
         receipts: LeaseInteger::new(0)?,
         incarnation: WireInteger::new(0),
@@ -867,7 +864,6 @@ pub(in crate::external_object) async fn verify_observable_destination(
     ensure!(
         head.pending.is_none()
             && head.stage.is_none()
-            && head.observation.is_none()
             && head.copy.is_none()
             && head.oci.is_none()
             && head.mirror.is_none(),

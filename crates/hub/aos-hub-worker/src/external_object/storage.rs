@@ -132,9 +132,6 @@ impl DurableObject for ExternalObjectGuard {
             );
             return response;
         }
-        if request.url()?.path() == "/observation-turn" {
-            return self.observation_fetch(&mut request).await;
-        }
         if request.url()?.path() == "/stage-turn" {
             return self.stage_fetch(&mut request).await;
         }

@@ -219,7 +219,6 @@ impl ExternalObjectGuard {
             // turn, and active physical workflows remain excluded.
             ensure!(
                 head.pending.is_none()
-                    && head.observation.is_none()
                     && head.stage.is_none()
                     && head.copy.is_none()
                     && head.oci.is_none()
@@ -305,7 +304,6 @@ impl ExternalObjectGuard {
                 };
                 ensure!(
                     head.pending.is_none()
-                        && head.observation.is_none()
                         && head.stage.is_none()
                         && head.oci.is_none()
                         && head.mirror.is_none()
@@ -574,7 +572,6 @@ fn initialize(object: &ObjectConfig, domain: &config::Domain, message: &Request)
         configuration: digest(object)?,
         floor,
         pending: None,
-        observation: None,
         visible_receipt: None,
         receipts: LeaseInteger::new(0)?,
         incarnation: WireInteger::new(0),

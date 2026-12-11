@@ -197,7 +197,6 @@ pub(crate) async fn direct_baseline(
     head.validate(&object, &scope)?;
     ensure!(
         head.pending.is_none()
-            && head.observation.is_none()
             && head
                 .stage
                 .as_ref()
@@ -430,7 +429,6 @@ pub(crate) async fn direct_source(
         .ok_or_else(|| anyhow::anyhow!("external source session absent"))?;
     ensure!(
         head.pending.is_none()
-            && head.observation.is_none()
             && session.pending.is_none()
             && session.pending_parts.is_empty()
             && session.context == context

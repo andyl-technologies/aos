@@ -29,7 +29,6 @@ LIB_SRCS = glob(
 
 COMPILE_DATA = [
     "src/main.rs",
-    "//crates/hub/aos-hub-db:direct_upload_observation_sources",
 ]
 
 COMMON_DEPS = [
@@ -39,7 +38,6 @@ COMMON_DEPS = [
     "//crates/core/aos-crypto:aos_crypto",
     "//crates/core/aos-fs:aos_fs_sqlite",
     "//crates/core/aos-http:aos_http",
-    "//crates/registry/aos-registry-client:aos_registry_client",
     "//crates/registry/aos-registry-format:aos_registry_format",
     "//crates/release/aos-assessment:aos_assessment",
     "@aos_crates//:anyhow",
@@ -59,6 +57,7 @@ COMMON_DEPS = [
     "@aos_crates//:rusqlite",
     "@aos_crates//:rustix",
     "@aos_crates//:rustls-pemfile",
+    "@aos_crates//:ruzstd",
     "@aos_crates//:semver",
     "@aos_crates//:serde",
     "@aos_crates//:serde_json",
@@ -76,7 +75,6 @@ COMMON_DEPS = [
     "@aos_crates//:uuid",
     "@aos_crates//:xz2",
     "@aos_crates//:zeroize",
-    "@aos_crates//:zstd",
 ]
 
 HUB_DEPS = [
@@ -310,6 +308,7 @@ rust_test(
         "@aos_crates//:rcgen",
         "@aos_crates//:sqlx",
         "@aos_crates//:tower",
+        "@aos_crates//:zstd",
     ],
 )
 
@@ -344,6 +343,17 @@ aos_package(
         "bin/aos-hub-authority-bootstrap",
         "bin/aos-hub-direct-review",
         "bin/aos-hub-provider-conformance",
+    ],
+)
+
+aos_package(
+    name = "server_postgres_package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos-hub-postgres": "bin/aos-hub",
+    },
+    executables = [
+        "bin/aos-hub",
     ],
 )
 

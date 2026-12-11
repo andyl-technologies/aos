@@ -10,9 +10,9 @@
 use std::collections::BTreeMap;
 
 use anyhow::{bail, Context, Result};
-use aos_registry_client::registry::keys::KeysToml;
-use aos_registry_client::registry::parse::{parse_package_file, PackageToml};
-use aos_registry_format::manifest::RegistryRootConfig;
+use aos_registry_format::manifest::{
+    parse_package_file, KeysToml, PackageToml, RegistryRootConfig,
+};
 
 use super::object::{self, Commit, ObjectKind, Oid};
 use crate::fetch::SurfaceFetch;

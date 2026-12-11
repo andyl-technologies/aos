@@ -68,7 +68,6 @@ pub struct HubDataBoundary {
 pub struct AuthorityJournal {
     file: filesystem::PrivateFile,
     marker: IssuerInstallation,
-    observation: Option<crate::authority_server::observation::Observation>,
     connection: Arc<Mutex<sqlite::CachedConnection>>,
 }
 
@@ -82,17 +81,6 @@ impl std::fmt::Debug for AuthorityJournal {
 }
 
 impl AuthorityJournal {
-    pub(crate) fn with_observation(
-        &self,
-        observation: Option<crate::authority_server::observation::Observation>,
-    ) -> Self {
-        Self {
-            file: self.file.clone(),
-            marker: self.marker.clone(),
-            observation,
-            connection: Arc::clone(&self.connection),
-        }
-    }
 
     /// Explicitly creates a freshly qualified per-authority installation.
     ///
@@ -174,7 +162,6 @@ impl AuthorityJournal {
         let adapter = Self {
             file,
             marker,
-            observation: None,
             connection: Arc::new(Mutex::new(sqlite::CachedConnection::default())),
         };
         match recovery {
@@ -199,7 +186,6 @@ impl AuthorityJournal {
         let adapter = Self {
             file: filesystem::PrivateFile::existing(path, boundary)?,
             marker: expected,
-            observation: None,
             connection: Arc::new(Mutex::new(sqlite::CachedConnection::default())),
         };
         adapter.load()?;
@@ -224,7 +210,6 @@ impl AuthorityJournal {
         let adapter = Self {
             file: filesystem::PrivateFile::existing(path, boundary)?,
             marker: expected,
-            observation: None,
             connection: Arc::new(Mutex::new(sqlite::CachedConnection::default())),
         };
         let _lock = adapter.file.lock_exclusive()?;
@@ -256,7 +241,6 @@ impl AuthorityJournal {
         let adapter = Self {
             file: filesystem::PrivateFile::existing(path, boundary)?,
             marker: expected,
-            observation: None,
             connection: Arc::new(Mutex::new(sqlite::CachedConnection::default())),
         };
         let _lock = adapter.file.lock_exclusive()?;

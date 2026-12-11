@@ -85,21 +85,13 @@ impl QualifiedConfig {
     /// Loads the qualified acceptance strictly within its signed `valid_until`
     /// producer window. Required for new `BeginBatch` admissions.
     pub(crate) async fn load(env: &Env) -> Result<Self> {
-        super::observation::timed(
-            super::observation::TimingPhase::Qualification,
-            Self::load_inner(env, false),
-        )
-        .await
+        Self::load_inner(env, false).await
     }
 
     /// Loads the qualified acceptance for already-admitted in-flight sessions,
     /// permitting the bounded rotation grace window past `valid_until`.
     pub(crate) async fn load_for_in_flight(env: &Env) -> Result<Self> {
-        super::observation::timed(
-            super::observation::TimingPhase::Qualification,
-            Self::load_inner(env, true),
-        )
-        .await
+        Self::load_inner(env, true).await
     }
 
     async fn load_inner(env: &Env, allow_in_flight_grace: bool) -> Result<Self> {

@@ -158,10 +158,6 @@ impl DurableObject for HybridObjectGuard {
             .await;
         }
         let _permit = acquire_gate(Arc::clone(&self.gate)).await;
-        #[cfg(feature = "do-e2e")]
-        if path == "/_e2e/managed-gc-state" {
-            return crate::managed_gc_sdk_observer::inspect_guard(self, &key, &mut request).await;
-        }
         if key.starts_with(crate::mirror_import::inventory::CACHE_PREFIX) {
             if matches!(
                 path.as_str(),
@@ -816,14 +812,6 @@ impl HybridObjectGuard {
             return Err(worker::Error::RustError("invalid delete claim".into()));
         }
 
-        #[cfg(feature = "do-e2e")]
-        let trace = crate::managed_gc_sdk_observer::from_env(
-            &self.env,
-            crate::managed_gc_sdk_observer::Scope::ManagedGcGuard,
-            key,
-            &claim.claim_id,
-        );
-
         // Keep receipts per claim so a frequently reused object key never
         // grows one storage value past Durable Object limits.
         let rkey = format!("delete-receipt:{}", claim.claim_id);
@@ -842,10 +830,6 @@ impl HybridObjectGuard {
             if pending.as_ref().map(|item| &item.intent) == Some(&claim) {
                 self.state.storage().delete("pending-delete").await?;
             }
-            #[cfg(feature = "do-e2e")]
-            if let Some(trace) = &trace {
-                trace.finish();
-            }
             return Ok(outcome);
         }
 
@@ -855,10 +839,6 @@ impl HybridObjectGuard {
         if !check_delete_incarnation(&claim, current_incarnation) {
             let outcome = DeleteOutcome::PreconditionFailed;
             self.finish_delete(claim, outcome.clone()).await?;
-            #[cfg(feature = "do-e2e")]
-            if let Some(trace) = &trace {
-                trace.finish();
-            }
             return Ok(outcome);
         }
 
@@ -868,28 +848,7 @@ impl HybridObjectGuard {
         let head = observe_when_ready(
             mutation.as_ref().map(|item| &item.intent),
             pending.as_ref().map(|item| &item.intent),
-            || async {
-                #[cfg(feature = "do-e2e")]
-                let call = trace
-                    .as_ref()
-                    .and_then(|trace| trace.call(crate::managed_gc_sdk_observer::Method::Head));
-                let result = crate::surface::hybrid_r2_head(bucket.clone(), key).await;
-                #[cfg(feature = "do-e2e")]
-                if let Some(call) = call {
-                    use crate::managed_gc_sdk_observer::Outcome;
-                    let outcome = match &result {
-                        Ok(Some(head)) => Outcome::Object {
-                            size: head.size,
-                            etag: head.etag.clone(),
-                            version: head.version.clone(),
-                        },
-                        Ok(None) => Outcome::Absent,
-                        Err(_) => Outcome::Unknown,
-                    };
-                    call.finish(outcome);
-                }
-                result
-            },
+            || async { crate::surface::hybrid_r2_head(bucket.clone(), key).await },
         )
         .await
         .map_err(storage_error)?;
@@ -906,21 +865,9 @@ impl HybridObjectGuard {
                 self.schedule_recovery_alarm().await?;
                 intent.mark_dispatched_at(aos_hub_model::clock::now_unix_secs());
                 self.state.storage().put("pending-delete", &intent).await?;
-                #[cfg(feature = "do-e2e")]
-                let call = trace
-                    .as_ref()
-                    .and_then(|trace| trace.call(crate::managed_gc_sdk_observer::Method::Delete));
-                let result = crate::surface::hybrid_r2_delete(bucket, key).await;
-                #[cfg(feature = "do-e2e")]
-                if let Some(call) = call {
-                    use crate::managed_gc_sdk_observer::Outcome;
-                    call.finish(if result.is_ok() {
-                        Outcome::Resolved
-                    } else {
-                        Outcome::Unknown
-                    });
-                }
-                result.map_err(storage_error)?;
+                crate::surface::hybrid_r2_delete(bucket, key)
+                    .await
+                    .map_err(storage_error)?;
                 DeleteOutcome::Deleted {
                     etag: claim.expected_etag.clone(),
                 }
@@ -928,10 +875,6 @@ impl HybridObjectGuard {
         };
 
         self.finish_delete(claim, outcome.clone()).await?;
-        #[cfg(feature = "do-e2e")]
-        if let Some(trace) = &trace {
-            trace.finish();
-        }
         Ok(outcome)
     }
 }

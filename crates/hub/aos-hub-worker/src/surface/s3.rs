@@ -6,18 +6,21 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use worker::Env;
 
+#[cfg(feature = "worker-only")]
 use aos_hub_db::db::{BindingWriteRevisionRecord, Database, SurfacePlacementRecord};
 use aos_hub_db::hybrid_ingress::HybridDeliveryTarget;
 use aos_hub_db::storage_work::StorageCredentialSelector;
-use aos_hub_service::fetch::{
-    OriginFetch, StreamedRead, SurfaceDeliveryHead, SurfaceFetch, SurfaceListPage,
-};
+#[cfg(feature = "worker-only")]
+use aos_hub_service::fetch::OriginFetch;
+use aos_hub_service::fetch::{StreamedRead, SurfaceDeliveryHead, SurfaceFetch, SurfaceListPage};
 use aos_hub_service::s3surface::{Method as S3Method, S3Surface};
+#[cfg(feature = "worker-only")]
 use aos_hub_service::storage_credential::StorageCredentialResolver;
 use aos_hub_service::surface_write::SurfaceWrite;
 
 use crate::consoleports::WorkerEgressClient;
 
+#[cfg(feature = "worker-only")]
 pub(super) async fn placement_s3_surface(
     db: &Database,
     credentials: &dyn StorageCredentialResolver,
@@ -79,6 +82,7 @@ pub(super) async fn placement_s3_surface(
 }
 
 /// Resolves physical conditional-delete access without consulting write authority.
+#[cfg(feature = "worker-only")]
 pub(super) async fn placement_s3_delete_surface(
     db: &Database,
     credentials: &dyn StorageCredentialResolver,
@@ -524,10 +528,12 @@ impl SurfaceFetch for S3SurfaceFetch {
 /// origin's `Content-Range`/`Content-Length` response headers. The body is the
 /// `worker::Response` `ByteStream`, `SendWrapper`-wrapped into the axum body
 /// exactly like the R2 read path, so a large NAR never buffers in the isolate.
+#[cfg(feature = "worker-only")]
 pub struct WorkerOriginFetch {
     pub(super) egress: Arc<WorkerEgressClient>,
 }
 
+#[cfg(feature = "worker-only")]
 impl WorkerOriginFetch {
     /// Creates an origin reader over the fixed authenticated gateway.
     #[must_use]
@@ -536,6 +542,7 @@ impl WorkerOriginFetch {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl OriginFetch for WorkerOriginFetch {
     async fn get_stream(

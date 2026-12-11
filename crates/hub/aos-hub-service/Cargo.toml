@@ -76,24 +76,31 @@ axum = { version = "0.8", default-features = false, features = [
 ] }
 
 [features]
-default = []
+default = ["full-service", "embedded-assets"]
+# Full Connect/Web/Auth/Indexer/RPC service surface. Disabled in the lean
+# hybrid Cloudflare Worker build, which only consumes S3/SigV4 and pure helpers.
+full-service = ["aos-hub-db/database"]
+# Embed static browse/console asset bytes into the binary for standalone native
+# servers and local workerd e2e fixtures. Disabled on production Cloudflare
+# Workers where `[assets]` serves `$out/assets/_assets/` at the CDN edge.
+embedded-assets = []
 # Enable the postgres / mysql sqlx Database backends. sqlite is always compiled
 # in (native); these add the matching sqlx driver and the SqlxBackend enum arm.
 # The native hub re-delegates its own postgres/mysql features to these.
-postgres = ["aos-hub-db/postgres"]
-mysql = ["aos-hub-db/mysql"]
+postgres = ["full-service", "aos-hub-db/postgres"]
+mysql = ["full-service", "aos-hub-db/mysql"]
 
 # Per-statement query timing. Compiles the `TimingBackend` decorator +
 # `QueryTimings`/`Server-Timing` rendering so a deployment (the preview Worker)
 # can surface the per-request SQL session cost. Off by default: production pays
 # nothing.
-query-timing = ["aos-hub-db/query-timing"]
+query-timing = ["full-service", "aos-hub-db/query-timing"]
 # Disposable live-workerd fixtures. This feature is enabled only by the
 # purpose-built `aos-hub-worker-do-e2e` artifact and is absent from production.
-do-e2e-test-support = ["aos-hub-db/do-e2e-test-support"]
+do-e2e-test-support = ["full-service", "aos-hub-db/do-e2e-test-support", "embedded-assets"]
 # Exposes direct identity-table seed helpers to integration fixtures. Production
 # mutations remain available only through the reviewed control-plane service.
-test-fixtures = ["aos-hub-db/test-fixtures"]
+test-fixtures = ["full-service", "aos-hub-db/test-fixtures"]
 
 # Native service orchestration runs on Tokio; database drivers belong to aos-hub-db.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

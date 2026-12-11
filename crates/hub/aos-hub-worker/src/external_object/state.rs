@@ -32,8 +32,6 @@ pub(super) struct Head {
     pub floor: EpochLeaseFloor,
     pub pending: Option<Pending>,
     #[serde(default)]
-    pub observation: Option<super::observation::Pending>,
-    #[serde(default)]
     pub visible_receipt: Option<VisibleReceipt>,
     pub receipts: LeaseInteger,
     #[serde(default)]
@@ -110,7 +108,6 @@ impl Head {
     /// elapsed time, provider HEAD or absence.
     pub(super) fn direct_effects_settled(&self) -> bool {
         self.pending.is_none()
-            && self.observation.is_none()
             && self.copy.is_none()
             && self.mirror.is_none()
             && self
@@ -122,11 +119,10 @@ impl Head {
     /// Checks uncertainty without treating time or provider absence as settlement.
     ///
     /// # Errors
-    /// Returns an error for any pending observation, mutation or active stage.
+    /// Returns an error for any pending mutation or active stage.
     pub(super) fn require_cleanup_ready(&self) -> Result<()> {
         ensure!(
             self.pending.is_none()
-                && self.observation.is_none()
                 && self.copy.is_none()
                 && self.oci.is_none()
                 && self.mirror.is_none()
@@ -172,7 +168,6 @@ impl Head {
             configuration: digest(config)?,
             floor,
             pending: None,
-            observation: None,
             visible_receipt: None,
             receipts: LeaseInteger::new(0)?,
             incarnation: aos_hub_db::direct_upload::WireInteger::new(0),
@@ -223,7 +218,6 @@ impl Head {
             ensure!(
                 self.pending.is_none()
                     && self.stage.is_none()
-                    && self.observation.is_none()
                     && self.oci.is_none()
                     && self.mirror.is_none(),
                 "copy owner overlaps another physical workflow"
@@ -234,7 +228,6 @@ impl Head {
             oci.validate()?;
             ensure!(
                 self.pending.is_none()
-                    && self.observation.is_none()
                     && self.stage.is_none()
                     && self.copy.is_none()
                     && self.mirror.is_none(),
@@ -246,7 +239,6 @@ impl Head {
             mirror.validate()?;
             ensure!(
                 self.pending.is_none()
-                    && self.observation.is_none()
                     && self.stage.is_none()
                     && self.copy.is_none()
                     && self.oci.is_none(),
@@ -280,21 +272,6 @@ impl Head {
             ensure!(
                 digest_string(commitment),
                 "corrupt retained floor commitment"
-            );
-        }
-        if let Some(slot) = &self.observation {
-            slot.validate()?;
-            ensure!(
-                slot.scope() == &self.scope
-                    && slot.stamp.physical_authority_id == self.scope.physical_authority_id
-                    && slot.stamp.incarnation.as_str() == self.incarnation.get().to_string()
-                    && self.pending.is_none()
-                    && self.stage.is_none()
-                    && self.copy.is_none()
-                    && self.oci.is_none()
-                    && self.mirror.is_none()
-                    && self.visible_receipt.is_some(),
-                "corrupt observation slot"
             );
         }
         if let Some(turn) = &self.pending {
@@ -358,7 +335,6 @@ impl Head {
         ensure!(
             self.pending.is_none()
                 && self.stage.is_none()
-                && self.observation.is_none()
                 && self.copy.is_none()
                 && self.oci.is_none()
                 && self.mirror.is_none(),

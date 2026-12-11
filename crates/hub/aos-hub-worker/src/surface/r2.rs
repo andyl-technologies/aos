@@ -7,27 +7,40 @@ use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
 use worker::{Bucket, Env};
 
+#[cfg(feature = "worker-only")]
 use aos_hub_db::db::{BindingWriteRevisionRecord, Database, SurfacePlacementRecord};
 use aos_hub_db::hybrid_ingress::HybridDeliveryTarget;
+#[cfg(feature = "worker-only")]
 use aos_hub_model::secret_version::SecretVersionResolver;
-use aos_hub_model::storage::{FrozenSurfaceAccess, MultipartAbortOutcome, PartTag};
+#[cfg(feature = "worker-only")]
+use aos_hub_model::storage::FrozenSurfaceAccess;
+use aos_hub_model::storage::{MultipartAbortOutcome, PartTag};
+#[cfg(feature = "worker-only")]
+use aos_hub_service::fetch::SurfaceProvider;
 use aos_hub_service::fetch::{
     StreamedRead, SurfaceFetch, SurfaceInventoryChunk, SurfaceInventoryHead, SurfaceListPage,
-    SurfaceListedEvidence, SurfaceObjectEvidence, SurfaceProvider,
+    SurfaceListedEvidence, SurfaceObjectEvidence,
 };
+#[cfg(feature = "worker-only")]
 use aos_hub_service::s3surface::S3Surface;
+#[cfg(feature = "worker-only")]
 use aos_hub_service::storage_credential::{
     DatabaseStorageCredentialResolver, StorageCredentialResolver,
 };
-use aos_hub_service::surface_write::{SurfaceWrite, SurfaceWriteProvider};
+#[cfg(feature = "worker-only")]
+use aos_hub_service::surface_write::SurfaceWriteProvider;
+use aos_hub_service::surface_write::SurfaceWrite;
 
+#[cfg(feature = "worker-only")]
 use crate::consoleports::WorkerEgressClient;
+#[cfg(feature = "worker-only")]
 use crate::frozen_surface_access::{
     binding as frozen_access_binding, delete_credential as frozen_delete_credential,
 };
 use crate::keymap;
 use crate::r2_adapter::{R2BucketAdapter, R2Contract, R2HeadObject, R2ListObject, R2ListPage};
 
+#[cfg(feature = "worker-only")]
 use super::s3::{S3SurfaceFetch, S3Write, placement_s3_delete_surface, placement_s3_surface};
 
 #[derive(Clone)]
@@ -649,24 +662,6 @@ pub(super) async fn r2_get_range(
     offset: u64,
     length: u64,
 ) -> Result<Option<wasm_bindgen::JsValue>> {
-    r2_get_range_observed(
-        bucket,
-        key,
-        offset,
-        length,
-        #[cfg(feature = "do-e2e")]
-        None,
-    )
-    .await
-}
-
-async fn r2_get_range_observed(
-    bucket: &wasm_bindgen::JsValue,
-    key: &str,
-    offset: u64,
-    length: u64,
-    #[cfg(feature = "do-e2e")] trace: Option<&crate::managed_gc_sdk_observer::RequestTrace>,
-) -> Result<Option<wasm_bindgen::JsValue>> {
     use js_sys::{Function, Object, Promise, Reflect};
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
@@ -700,8 +695,6 @@ async fn r2_get_range_observed(
         .map_err(|e| anyhow::anyhow!("R2 get {key}: get is not a function: {e:?}"))?;
     let mut attempt = 0u32;
     loop {
-        #[cfg(feature = "do-e2e")]
-        let observation = trace.and_then(|trace| trace.call_range(offset, length));
         let promise: Promise = get_fn
             .call2(bucket, &JsValue::from_str(key), &options)
             .map_err(|e| anyhow::anyhow!("R2 get {key}: ranged call: {e:?}"))?
@@ -710,8 +703,6 @@ async fn r2_get_range_observed(
                 anyhow::anyhow!("R2 get {key}: ranged get did not return a promise: {e:?}")
             })?;
         let result = JsFuture::from(promise).await;
-        #[cfg(feature = "do-e2e")]
-        crate::managed_gc_sdk_observer::record_js_result(observation, &result);
         match result {
             Ok(v) if v.is_null() || v.is_undefined() => return Ok(None),
             Ok(v) => return Ok(Some(v)),
@@ -760,6 +751,7 @@ pub(super) fn r2_body_stream(
 /// registry's prefix — proxying to the external origin via signed URLs when the
 /// binding is external ([`S3SurfaceFetch`]), else reading the hub R2 bucket
 /// ([`R2SurfaceFetch`]).
+#[cfg(feature = "worker-only")]
 pub struct R2SurfaceProvider {
     bucket: Bucket,
     db: Arc<Database>,
@@ -767,6 +759,7 @@ pub struct R2SurfaceProvider {
     egress: Arc<WorkerEgressClient>,
 }
 
+#[cfg(feature = "worker-only")]
 impl R2SurfaceProvider {
     /// Wrap a bound R2 bucket (`env.bucket(binding)`) as a surface provider,
     /// with the HubDb [`Database`] and [`SecretVersionResolver`] used to resolve external
@@ -791,6 +784,7 @@ impl R2SurfaceProvider {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl SurfaceProvider for R2SurfaceProvider {
     async fn placement_fetcher(
@@ -806,8 +800,6 @@ impl SurfaceProvider for R2SurfaceProvider {
             }));
         }
         Ok(Box::new(R2SurfaceFetch {
-            #[cfg(feature = "do-e2e")]
-            sdk_trace: None,
             bucket: self.bucket.clone(),
             contract: R2Contract::new(WorkerR2BucketAdapter {
                 bucket: self.bucket.as_ref().clone(),
@@ -849,8 +841,6 @@ impl SurfaceProvider for R2SurfaceProvider {
 
 /// A [`SurfaceFetch`] reading one registry's prefix from an R2 bucket.
 pub(super) struct R2SurfaceFetch {
-    #[cfg(feature = "do-e2e")]
-    pub(super) sdk_trace: Option<crate::managed_gc_sdk_observer::RequestTrace>,
     pub(super) bucket: Bucket,
     pub(super) contract: R2Contract<WorkerR2BucketAdapter>,
     pub(super) prefix: String,
@@ -867,8 +857,6 @@ pub(crate) async fn hybrid_delivery_read(
     range: Option<(u64, u64)>,
 ) -> Result<StreamedRead> {
     let fetcher = R2SurfaceFetch {
-        #[cfg(feature = "do-e2e")]
-        sdk_trace: None,
         contract: R2Contract::new(WorkerR2BucketAdapter {
             bucket: bucket.as_ref().clone(),
         }),
@@ -1051,15 +1039,7 @@ impl R2SurfaceFetch {
                             "R2 range length for {key} overflows u64"
                         ))
                     })?;
-                r2_get_range_observed(
-                    self.bucket.as_ref(),
-                    &key,
-                    start,
-                    length,
-                    #[cfg(feature = "do-e2e")]
-                    self.sdk_trace.as_ref(),
-                )
-                .await?
+                r2_get_range(self.bucket.as_ref(), &key, start, length).await?
             }
             None => r2_get(self.bucket.as_ref(), &key).await?,
             Some(_) => r2_get(self.bucket.as_ref(), &key).await?,
@@ -1383,6 +1363,7 @@ impl SurfaceFetch for R2SurfaceFetch {
 /// large NAR never buffers). A presigned URL signs only the `Host` header, so a
 /// `Range` request header may be added freely on the streaming path.
 
+#[cfg(feature = "worker-only")]
 pub struct R2SurfaceWriteProvider {
     bucket: Bucket,
     db: Arc<Database>,
@@ -1391,6 +1372,7 @@ pub struct R2SurfaceWriteProvider {
     guard_env: Option<Env>,
 }
 
+#[cfg(feature = "worker-only")]
 impl R2SurfaceWriteProvider {
     /// Wrap a bound R2 bucket (`env.bucket(binding)`) as a surface write
     /// provider, with the HubDb [`Database`] and [`SecretVersionResolver`] used to resolve
@@ -1425,6 +1407,7 @@ impl R2SurfaceWriteProvider {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl SurfaceWriteProvider for R2SurfaceWriteProvider {
     async fn placement_writer(
@@ -1536,6 +1519,7 @@ impl SurfaceWriteProvider for R2SurfaceWriteProvider {
     }
 }
 
+#[cfg(feature = "worker-only")]
 impl R2SurfaceWriteProvider {
     /// Returns the bound deployment bucket as a fenced deleter when the
     /// placement's binding is the Worker's own `deployment_r2` binding.

@@ -276,26 +276,13 @@ pub(crate) async fn read_stage_metadata(
                     == aos_hub_model::delivery_http::strong_if_match_etag(etag)?,
                 "external metadata returned incarnation changed"
             );
-            let original = crate::direct_upload::observation::Object::new(
-                &admission.session_id,
-                &admission.logical_fingerprint,
-                &admission.intent,
-                placement_id,
-                &verified.receipt_digest,
-            );
-            let mut observed = crate::direct_upload::observation::Read::metadata(original);
             qualification_attempt::enter(attempt, Phase::SemanticBodyIntegrity);
-            let bytes =
-                crate::direct_digest::read_bounded_native_observed(response, maximum, &|bytes| {
-                    observed.consumed(bytes)
-                })
-                .await?;
+            let bytes = crate::direct_digest::read_bounded_native(response, maximum).await?;
             ensure!(
                 bytes.len() as u64 == admission.intent.byte_size.get()
                     && hex::encode(Sha256::digest(&bytes)) == admission.intent.expected_sha256,
                 "external metadata original full SHA or size changed"
             );
-            observed.positive();
             Ok(bytes)
         },
     )

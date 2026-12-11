@@ -165,7 +165,6 @@ impl Journal {
         ensure!(
             head.pending.is_none()
                 && head.stage.is_none()
-                && head.observation.is_none()
                 && head.copy.is_none()
                 && head.mirror.is_none(),
             "another physical operation owns this OCI key"
@@ -462,7 +461,6 @@ pub(super) async fn closed_for_lookup(
             && head.stage.is_none()
             && head.oci.is_none()
             && head.mirror.is_none()
-            && head.observation.is_none()
             && head.copy.is_none()
             && session.phase == Phase::Closed
             && session.pending.is_none()

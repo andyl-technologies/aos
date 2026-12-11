@@ -823,22 +823,9 @@ fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8], limit: usize) -> Result
 // Observe the real acknowledgment; an error still has an indeterminate write
 // outcome. The recorder cannot change the returned SQLite result.
 fn commit_observed(
-    adapter: &AuthorityJournal,
+    _adapter: &AuthorityJournal,
     transaction: rusqlite::Transaction<'_>,
-    kind: &'static str,
+    _kind: &'static str,
 ) -> rusqlite::Result<()> {
-    let Some(observer) = &adapter.observation else {
-        return transaction.commit();
-    };
-    let started = std::time::Instant::now();
-    let result = transaction.commit();
-    observer.record(
-        "transaction_commit",
-        serde_json::json!({
-            "kind": kind,
-            "wallNs": crate::authority_server::observation::elapsed_ns(started),
-            "outcome": if result.is_ok() { "acknowledged" } else { "indeterminate_error" },
-        }),
-    );
-    result
+    transaction.commit()
 }

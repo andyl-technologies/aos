@@ -40,7 +40,6 @@ pub(crate) use copy::{
 };
 mod delete_config;
 mod deletion;
-mod observation;
 pub(crate) mod oci;
 
 #[cfg(target_arch = "wasm32")]
@@ -76,10 +75,6 @@ pub(crate) use frozen::check_cleanup_ready;
 pub(crate) use executor::{deny_legacy, fetch, PATH};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use executor::{execute_delete_plan, execute_probe_plan, lookup_delete_plan};
-#[cfg(target_arch = "wasm32")]
-pub(crate) use observation::fetch as fetch_observation;
-#[cfg(target_arch = "wasm32")]
-pub(crate) use observation::fetch_semantic as fetch_semantic_observation;
 #[cfg(target_arch = "wasm32")]
 pub use storage::ExternalObjectGuard;
 

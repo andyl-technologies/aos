@@ -497,16 +497,18 @@ async fn consume(
 
     // Observation availability cannot change the authenticated queue outcome.
     // This tracker exists only after the actual Begin nonce has been retained.
+    let sha256_str =
+        |value: &str| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(value.as_bytes()));
     let diagnostic = journal::digest(&queued.job).ok().and_then(|job_digest| {
         Attempt::new(
             Commitments {
                 attempt_nonce: attempt.nonce.clone(),
                 original_digest: queued.original_digest.clone(),
                 job_digest,
-                run_digest: crate::direct_upload::observation::digest(&queued.run_id),
-                object_digest: crate::direct_upload::observation::digest(&queued.object_id),
-                source_digest: crate::direct_upload::observation::digest(&queued.source_digest),
-                script_digest: crate::direct_upload::observation::digest(&queued.script_version),
+                run_digest: sha256_str(&queued.run_id),
+                object_digest: sha256_str(&queued.object_id),
+                source_digest: sha256_str(&queued.source_digest),
+                script_digest: sha256_str(&queued.script_version),
             },
             attempt.started_at_millis.get(),
         )

@@ -11,12 +11,6 @@ pub(crate) use batches::UnknownEffectRefusal;
 pub(crate) mod journal;
 
 #[cfg(any(test, target_arch = "wasm32"))]
-pub(crate) mod observation;
-
-#[cfg(any(test, target_arch = "wasm32"))]
-pub(crate) mod sdk_observation;
-
-#[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) mod acceptance_window;
 
 #[cfg(any(test, target_arch = "wasm32"))]

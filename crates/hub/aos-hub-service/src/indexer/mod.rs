@@ -2550,70 +2550,9 @@ fn insert_expected_image_artifact(
     Ok(())
 }
 
-const MAX_IMAGE_NARINFO_BYTES: usize = 64 * 1024;
-
-#[derive(Debug)]
-struct DocumentationNarInfo {
-    store_path: String,
-    url: String,
-    compression: String,
-    file_hash: String,
-    file_size: u64,
-    nar_hash: String,
-    nar_size: u64,
-    references: Vec<String>,
-}
-
-fn parse_documentation_narinfo(text: &str) -> Result<DocumentationNarInfo> {
-    let mut fields = BTreeMap::<&str, &str>::new();
-    let mut references = Vec::new();
-    let mut references_seen = false;
-    for line in text.lines() {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        if name == "References" {
-            anyhow::ensure!(!references_seen, "documentation narinfo repeats References");
-            references_seen = true;
-            // Signed locators retain hashes; narinfo normally adds store names.
-            references = value
-                .split_whitespace()
-                .map(native_documentation::narinfo_reference_hash)
-                .collect::<Result<Vec<_>>>()?;
-            continue;
-        }
-        if matches!(
-            name,
-            "StorePath" | "URL" | "Compression" | "FileHash" | "FileSize" | "NarHash" | "NarSize"
-        ) {
-            anyhow::ensure!(
-                fields.insert(name, value).is_none(),
-                "documentation narinfo repeats {name}"
-            );
-        }
-    }
-    let required = |name| {
-        fields
-            .get(name)
-            .copied()
-            .with_context(|| format!("documentation narinfo has no {name}"))
-    };
-    Ok(DocumentationNarInfo {
-        store_path: required("StorePath")?.to_string(),
-        url: required("URL")?.to_string(),
-        compression: required("Compression")?.to_string(),
-        file_hash: required("FileHash")?.to_string(),
-        file_size: required("FileSize")?
-            .parse()
-            .context("documentation narinfo has an invalid FileSize")?,
-        nar_hash: required("NarHash")?.to_string(),
-        nar_size: required("NarSize")?
-            .parse()
-            .context("documentation narinfo has an invalid NarSize")?,
-        references,
-    })
-}
+use native_documentation::{
+    DocumentationNarInfo, MAX_IMAGE_NARINFO_BYTES, parse_documentation_narinfo,
+};
 
 struct ImageNarInfo {
     store_path: String,

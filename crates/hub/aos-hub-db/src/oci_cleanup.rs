@@ -12,6 +12,7 @@
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "database")]
 use crate::db::OciTerminalChunkCleanupClaim;
 use crate::mirror_guard::MirrorGuardIssuer;
 use crate::storage_authority::canonical_digest;
@@ -83,6 +84,7 @@ impl ManagedOciCleanupOriginal {
     ///
     /// # Errors
     /// Refuses absent locators, malformed private paths or unsupported bounds.
+    #[cfg(feature = "database")]
     pub fn from_claim(
         claim: &OciTerminalChunkCleanupClaim,
         placement_prefix: String,

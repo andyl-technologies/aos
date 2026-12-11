@@ -314,6 +314,16 @@ in {
         default = "latest";
         description = "Mutable OCI reference included in local archives; release publication also emits an immutable version tag.";
       };
+      packageName = mkOption {
+        type = types.nullOr validatedString;
+        default = null;
+        description = "Optional owning AOS package name for OCI evidence and coordination metadata; defaults to the base AOS package.";
+      };
+      packageVersion = mkOption {
+        type = types.nullOr validatedString;
+        default = null;
+        description = "Optional owning AOS package version for OCI evidence and coordination metadata; defaults to the base AOS package version.";
+      };
       evidenceOverrides = mkOption {
         type = types.listOf evidenceOverrideType;
         default = [];
@@ -397,8 +407,10 @@ in {
         message = "container runtime.entrypoint[0] must be an absolute executable path";
       }
       {
-        assertion = builtins.length config.layers <= config.budgets.maxLayers;
-        message = "container layer plan exceeds budgets.maxLayers";
+        # Emitted images append native-deployment, facade, and root-metadata
+        # layers after config.layers.
+        assertion = builtins.length config.layers + 3 <= config.budgets.maxLayers;
+        message = "container emitted layer count exceeds budgets.maxLayers";
       }
       {
         assertion = builtins.length layerNames == builtins.length (lib.unique layerNames);

@@ -96,8 +96,6 @@ pub mod direct_upload_review;
 pub mod egress_gateway;
 pub mod external_mirror_review;
 pub mod oci_sdk_review;
-/// Default-off remote-storage dispatch inventory without body images.
-pub mod outbound_inventory;
 /// The tenancy/IAM domain model, re-exported from [`aos_hub_model::domain`]
 /// so the Worker shares it; keeps `crate::domain::…` stable.
 pub use aos_hub_model::domain;

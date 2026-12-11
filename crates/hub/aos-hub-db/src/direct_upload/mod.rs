@@ -26,6 +26,7 @@ mod managed_profile;
 mod protected_profile;
 mod runtime_qualification;
 mod selected_complete;
+#[cfg(feature = "database")]
 mod service;
 mod wire;
 mod worker_deployment;
@@ -53,6 +54,7 @@ pub use protected_profile::*;
 pub(crate) use capabilities_wire::tests::mirror_prerequisite as mirror_test_prerequisite;
 pub use runtime_qualification::*;
 pub use selected_complete::*;
+#[cfg(feature = "database")]
 pub use service::*;
 pub use wire::*;
 pub use worker_deployment::*;

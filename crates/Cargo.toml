@@ -350,7 +350,7 @@ aos-configuration-image = { path = "boot/aos-configuration-image" }
 aos-activation-filesystem = { path = "activation/aos-activation-filesystem" }
 aos-activation-nix-store = { path = "activation/aos-activation-nix-store" }
 aos-hub-ui = { path = "hub/aos-hub-ui" }
-aos-hub-service = { path = "hub/aos-hub-service" }
+aos-hub-service = { path = "hub/aos-hub-service", default-features = false }
 aos-hub-native = { path = "hub/aos-hub-native" }
 aos-registry-format = { path = "registry/aos-registry-format" }
 aos-release-format = { path = "release/aos-release-format" }
@@ -373,7 +373,7 @@ aos-deployment = { path = "packages/aos-deployment" }
 aos-registry-client = { path = "registry/aos-registry-client" }
 aos-registry-authoring = { path = "registry/aos-registry-authoring" }
 aos-hub-model = { path = "hub/aos-hub-model" }
-aos-hub-db = { path = "hub/aos-hub-db" }
+aos-hub-db = { path = "hub/aos-hub-db", default-features = false }
 aos-hub-client = { path = "hub/aos-hub-client" }
 crucible-control-client = { path = "crucible/crucible-control-client" }
 crucible-control-server = { path = "crucible/crucible-control-server" }
