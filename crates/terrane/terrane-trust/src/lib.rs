@@ -6,14 +6,15 @@
 //! # Module map
 //!
 //! - [`error`]: [`TrustError`] for signature verification and history errors.
-//! - [`domains`]: [`Shelf`], [`DomainStore`], O(V + E) [`resolves`] and
-//!   [`closure`], [`fold_members`], and non-interfering [`observe`]
-//!   (`Terrane.Domains`).
-//! - [`trust`]: [`Origin`], [`Selector`], [`TrustHistory`], and O(V + E)
-//!   [`CompiledSelector`] checking both `introduced` and `carried_by`
-//!   (`Terrane.Trust`).
-//! - [`view`]: [`VerifiedCommitStore`], Merkle-pruned [`blame_origin`], and
-//!   single-pass bottom-up canonical [`view_tree`] (`Terrane.Trust.View`).
+//! - [`domains`]: [`CatalogRoot`], [`Shelf`], [`DomainStore`], O(V + E)
+//!   [`resolves`] and [`closure`], [`fold_members`], and non-interfering
+//!   [`observe`] (`Terrane.Domains`).
+//! - [`trust`]: [`Origin`], [`Selector`], [`TrustHistory`], and
+//!   [`CompiledSelector`] checking `introduced`, `carried_by`, and per-fold
+//!   entry presence (`holds`) (`Terrane.Trust`).
+//! - [`view`]: [`VerifiedCommitStore`], [`verified_store`], [`holds_at`],
+//!   [`blame_origin`], and single-pass bottom-up canonical [`view_tree`]
+//!   (`Terrane.Trust.View`).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -25,13 +26,15 @@ pub mod trust;
 pub mod view;
 
 pub use domains::{
-    Answer, DomainStore, Query, Shelf, answer, closure, fold_members, observe, resolves,
+    Answer, CatalogRoot, DomainStore, Query, Shelf, answer, closure, fold_members, observe,
+    resolves,
 };
 pub use error::TrustError;
 pub use trust::{
     CompiledSelector, Origin, Selector, TrustCommit, TrustHistory, TrustKey, view_items,
 };
 pub use view::{
-    VerifiedCommitStore, blame_origin, blame_tree_origins, entry_at, filter_entries, filter_node,
-    shallow, tree_view, trust_history_from_ancestors, view_tree,
+    VerifiedCommitStore, all_ancestors_verified, blame_origin, blame_tree_origins, commit_verified,
+    entry_at, filter_entries, filter_node, holds_at, shallow, tree_view,
+    trust_history_from_ancestors, verified_store, view_tree,
 };

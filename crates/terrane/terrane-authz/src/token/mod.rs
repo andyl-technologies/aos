@@ -6,6 +6,8 @@
 //! ```text
 //! token    [root, bytes signature, [link, ...]]
 //! root     [text subject, [grant, ...], uint expiry, bytes holder]
+//!        | [text subject, [grant, ...], uint expiry, bytes holder, claims]  (only when claims != [])
+//! claims   [[text key, text value], ...]           strictly ascending by key
 //! link     [block, bytes signature]
 //! block    [[grant, ...], [caveat, ...], bytes holder]
 //! grant    [domain, pattern, [verb, ...]]
@@ -13,10 +15,14 @@
 //! pattern  [[segment, ...], uint 0 | uint 1]
 //! segment  text name (literal) | uint 0 (*)
 //! verb     uint: 0 read, 1 fork, 2 commit, 3 tag, 4 admin
-//! caveat   [uint 0, uint time] | [uint 1, pattern] | [uint 2, [text, ...], uint epoch]
+//! caveat   [uint 0, uint time]
+//!        | [uint 1, pattern]
+//!        | [uint 3, [[text qualified_key, text value], ...]]  non-empty, strictly sorted by (k, v)
+//!          (tag 2 is permanently reserved and rejected on decode)
 //!
 //! Authorization: Terrane <base64url(token bytes)>
 //! Terrane-Proof: <base64url(CBOR [uint timestamp, bytes nonce, bytes signature])>
+//! Terrane-Selector: <base64url(selector CBOR bytes)>
 //! ```
 //!
 //! Signed preimages prepend `"<domain>\0"` to the canonical CBOR payload:
@@ -25,7 +31,8 @@
 //! terrane-token-root-v1   root
 //! terrane-token-block-v1  [bytes previous, block]
 //! terrane-request-v1      [bytes previous, request, text method, text target,
-//!                          bytes body_hash, uint timestamp, bytes nonce]
+//!                          bytes body_hash, uint timestamp, bytes nonce
+//!                          (, bytes selector_hash)?]
 //! ```
 
 mod codec;
@@ -37,11 +44,13 @@ use terrane_core::base::{valid_utf8, valid_utf8_name};
 use terrane_format::domain::Domain;
 
 pub use self::codec::{
-    AUTHORIZATION_HEADER, AUTHORIZATION_SCHEME, Envelope, MAX_PROOF_HEADER_BYTES, PROOF_HEADER,
-    Proof, base64url_decode, base64url_encode, block_to_cbor, decode_token,
-    decode_token_within_limits, encode_authorization_header, encode_token,
-    parse_authorization_header, parse_authorization_header_within_limits, request_to_cbor,
-    root_to_cbor, token_to_cbor,
+    AUTHORIZATION_HEADER, AUTHORIZATION_SCHEME, Envelope, MAX_PROOF_HEADER_BYTES,
+    MAX_SELECTOR_BYTES, MAX_SELECTOR_HEADER_CHARS, PROOF_HEADER, Proof, SELECTOR_HEADER,
+    TokenBundle, base64url_decode, base64url_encode, block_to_cbor, decode_token,
+    decode_token_within_limits, domain_from_cbor, domain_to_cbor, encode_authorization_header,
+    encode_selector_header_bytes, encode_token, parse_authorization_header,
+    parse_authorization_header_within_limits, parse_selector_header_bytes, request_to_cbor,
+    root_from_cbor_strict, root_to_cbor, token_from_cbor, token_to_cbor,
 };
 pub use self::replay::{DEFAULT_MAX_REPLAY_ENTRIES, ReplayCache, SKEW_SECONDS, fresh};
 use crate::authz::{
@@ -74,6 +83,16 @@ pub const MAX_CAVEATS_PER_BLOCK: usize = 64;
 /// Maximum number of segments in any ref pattern.
 pub const MAX_PATTERN_SEGMENTS: usize = 64;
 
+/// Maximum number of claims in a root authority block or provenance caveat
+/// (`Terrane.Format.Token.maxClaims`).
+pub const MAX_CLAIMS: usize = 64;
+
+/// Qualified prefix for origin provenance labels (`origin.<name>`).
+pub const ORIGIN_KEY_PREFIX: &[u8] = b"origin.";
+
+/// Qualified prefix for endorsed provenance labels (`endorsed.<name>`).
+pub const ENDORSED_KEY_PREFIX: &[u8] = b"endorsed.";
+
 /// Domain prefix for root-block signing preimages (without NUL).
 pub const ROOT_DOMAIN: &[u8] = b"terrane-token-root-v1";
 
@@ -99,11 +118,11 @@ pub fn segment_valid(segment: &Segment) -> bool {
     segment.is_utf8_valid()
 }
 
-/// Returns whether every literal segment of `pattern` satisfies [`valid_utf8_name`]
-/// (`Terrane.Format.Token.patternValid`).
+/// Returns whether `pattern` is wire-valid: every segment passes [`segment_valid`]
+/// and the pattern is not empty (`([], false)`) (`Terrane.Format.Token.patternValid`).
 #[must_use]
 pub fn pattern_valid(pattern: &Pattern) -> bool {
-    pattern.segments.iter().all(segment_valid)
+    pattern.segments.iter().all(segment_valid) && (pattern.rest || !pattern.segments.is_empty())
 }
 
 /// Returns whether every component of `path` satisfies [`valid_utf8_name`]
@@ -119,21 +138,74 @@ pub fn grant_valid(grant: &Grant) -> bool {
     domain_valid(&grant.domain) && pattern_valid(&grant.pattern)
 }
 
-/// Returns whether `caveat`'s pattern or ref path is valid (`Terrane.Format.Token.caveatValid`).
+/// Returns whether `claims` are strictly ascending by key
+/// (`Terrane.Format.Token.claimsSorted`).
+#[must_use]
+pub fn claims_sorted(claims: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    claims.windows(2).all(|pair| pair[0].0 < pair[1].0)
+}
+
+/// Returns whether provenance caveat `labels` are strictly ascending by `(k, v)`
+/// (`Terrane.Format.Token.provenanceSorted`).
+#[must_use]
+pub fn provenance_sorted(labels: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    labels.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+/// Returns whether `key` is a valid qualified provenance caveat key:
+/// `"origin.<valid_utf8_name>"` or `"endorsed.<valid_utf8_name>"`
+/// (`Terrane.Format.Token.provenanceKeyValid`).
+///
+/// Forbids `"local.*"` and unscoped keys.
+#[must_use]
+pub fn provenance_key_valid(key: &[u8]) -> bool {
+    key.strip_prefix(ORIGIN_KEY_PREFIX)
+        .is_some_and(valid_utf8_name)
+        || key
+            .strip_prefix(ENDORSED_KEY_PREFIX)
+            .is_some_and(valid_utf8_name)
+}
+
+/// Returns whether `claims` are strictly sorted by unique `valid_utf8_name` keys
+/// with NUL-free valid UTF-8 values (`Terrane.Format.Token.claimsValid`).
+#[must_use]
+pub fn claims_valid(claims: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    claims_sorted(claims)
+        && claims
+            .iter()
+            .all(|(k, v)| valid_utf8_name(k) && valid_utf8(v) && !v.contains(&0x00))
+}
+
+/// Returns whether provenance caveat `labels` are non-empty, strictly sorted by
+/// `(k, v)`, with valid qualified keys and NUL-free valid UTF-8 values
+/// (`Terrane.Format.Token.provenanceLabelsValid`).
+#[must_use]
+pub fn provenance_labels_valid(labels: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    !labels.is_empty()
+        && provenance_sorted(labels)
+        && labels
+            .iter()
+            .all(|(k, v)| provenance_key_valid(k) && valid_utf8(v) && !v.contains(&0x00))
+}
+
+/// Returns whether `caveat`'s pattern or provenance labels are valid
+/// (`Terrane.Format.Token.caveatValid`).
 #[must_use]
 pub fn caveat_valid(caveat: &Caveat) -> bool {
     match caveat {
         Caveat::Before(_) => true,
         Caveat::Ref(pattern) => pattern_valid(pattern),
-        Caveat::Epoch { name, .. } => path_valid(name),
+        Caveat::Provenance(labels) => provenance_labels_valid(labels),
     }
 }
 
-/// Returns whether `block`'s subject is valid UTF-8 and every grant is valid
+/// Returns whether `block`'s subject, grants, and claims are valid
 /// (`Terrane.Format.Token.rootValid`).
 #[must_use]
 pub fn root_valid(block: &RootBlock) -> bool {
-    valid_utf8(&block.subject) && block.grants.iter().all(grant_valid)
+    valid_utf8(&block.subject)
+        && block.grants.iter().all(grant_valid)
+        && claims_valid(&block.claims)
 }
 
 /// Returns whether `block`'s grants and caveats are valid (`Terrane.Format.Token.blockValid`).
@@ -170,7 +242,7 @@ pub fn sized(token: &Token) -> bool {
 /// Returns whether `token` is well-formed on the wire (`Terrane.Format.Token.wellFormed`).
 #[must_use]
 pub fn well_formed(token: &Token) -> bool {
-    sized(token) && token_valid(token)
+    token_to_cbor(token).is_well_formed() && sized(token) && token_valid(token)
 }
 
 /// Returns whether `pattern` stays within [`MAX_PATTERN_SEGMENTS`].
@@ -179,12 +251,14 @@ pub fn pattern_within_limits(pattern: &Pattern) -> bool {
     pattern.segments.len() <= MAX_PATTERN_SEGMENTS
 }
 
-/// Returns whether `caveat` stays within pattern segment bounds.
+/// Returns whether `caveat` stays within pattern segment and claim bounds
+/// (`Terrane.Format.Token.caveatWithinLimits`).
 #[must_use]
 pub fn caveat_within_limits(caveat: &Caveat) -> bool {
     match caveat {
-        Caveat::Before(_) | Caveat::Epoch { .. } => true,
+        Caveat::Before(_) => true,
         Caveat::Ref(pattern) => pattern_within_limits(pattern),
+        Caveat::Provenance(labels) => labels.len() <= MAX_CLAIMS,
     }
 }
 
@@ -195,6 +269,7 @@ pub fn within_limits(token: &Token, encoded_len: usize) -> bool {
     encoded_len <= MAX_TOKEN_BYTES
         && token.links.len() <= MAX_LINKS
         && token.root.grants.len() <= MAX_GRANTS_PER_BLOCK
+        && token.root.claims.len() <= MAX_CLAIMS
         && token
             .root
             .grants
@@ -277,15 +352,21 @@ impl<'a> Message<'a> {
                 previous,
                 request,
                 envelope,
-            } => CborValue::Array(vec![
-                CborValue::Bytes((*previous).to_vec()),
-                request_to_cbor(request),
-                CborValue::Text(envelope.method.clone()),
-                CborValue::Text(envelope.target.clone()),
-                CborValue::Bytes(envelope.body_hash.clone()),
-                CborValue::Uint(envelope.timestamp),
-                CborValue::Bytes(envelope.nonce.clone()),
-            ]),
+            } => {
+                let mut fields = vec![
+                    CborValue::Bytes((*previous).to_vec()),
+                    request_to_cbor(request),
+                    CborValue::Text(envelope.method.clone()),
+                    CborValue::Text(envelope.target.clone()),
+                    CborValue::Bytes(envelope.body_hash.clone()),
+                    CborValue::Uint(envelope.timestamp),
+                    CborValue::Bytes(envelope.nonce.clone()),
+                ];
+                if !envelope.selector_hash.is_empty() {
+                    fields.push(CborValue::Bytes(envelope.selector_hash.clone()));
+                }
+                CborValue::Array(fields)
+            }
         }
     }
 
@@ -469,7 +550,7 @@ pub fn sign_proof_ed25519(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authz::{Link, Verb, authorize, job_block};
+    use crate::authz::{Link, Verb, authorize, catalog_read_path, job_block};
 
     fn test_grant(domain: Domain, pat: &str, verbs: Vec<Verb>) -> Grant {
         let Some(pattern) = Pattern::parse_utf8(pat) else {
@@ -489,16 +570,16 @@ mod tests {
         let job = SigningKey::from_bytes(&[0x33; 32]);
         let issuers = vec![issuer.verifying_key().to_bytes().to_vec()];
 
-        let root = RootBlock {
-            subject: b"team-build".to_vec(),
-            grants: vec![test_grant(
+        let root = RootBlock::new(
+            b"team-build".to_vec(),
+            vec![test_grant(
                 Domain::Public,
                 "heads/**",
                 vec![Verb::Commit, Verb::Fork],
             )],
-            expiry: 10_000,
-            holder: team.verifying_key().to_bytes().to_vec(),
-        };
+            10_000,
+            team.verifying_key().to_bytes().to_vec(),
+        );
 
         let Ok(root_token) = issue_token_ed25519(&issuer, root) else {
             panic!("issue token");
@@ -518,7 +599,7 @@ mod tests {
         let Ok(root_id) = root_token.id() else {
             panic!("root id");
         };
-        let Ok(job_id) = job_token.id() else {
+        let Ok(job_id) = job_token.id_blake3() else {
             panic!("job id");
         };
         assert_eq!(root_id, job_id);
@@ -527,7 +608,7 @@ mod tests {
         let Ok(auth_header) = encode_authorization_header(&job_token) else {
             panic!("auth header");
         };
-        let Ok(decoded) = parse_authorization_header_within_limits(&auth_header) else {
+        let Ok(decoded) = parse_authorization_header(&auth_header) else {
             panic!("parse auth header");
         };
         assert_eq!(decoded, job_token);
@@ -555,12 +636,10 @@ mod tests {
         assert_eq!(parsed_proof, proof);
 
         let scheme = Ed25519TokenScheme::new(&envelope);
-        let epochs = |_: &Domain, _: &[Vec<u8>]| 0u64;
         assert!(authorize(
             &scheme,
             &issuers,
             1_000,
-            epochs,
             &job_token,
             &req,
             &proof.signature
@@ -578,7 +657,25 @@ mod tests {
             &tampered_scheme,
             &issuers,
             1_000,
-            epochs,
+            &job_token,
+            &req,
+            &proof.signature
+        ));
+
+        // Selector hash binding: adding a selector invalidates the proof signed without one.
+        let selector_env = Envelope::of_with_selector(
+            b"PUT",
+            b"/v1/public/refs/heads/pr/7",
+            b"body",
+            &parsed_proof,
+            b"selector-cbor",
+        );
+        assert_eq!(selector_env.selector_hash.len(), 32);
+        let selector_scheme = Ed25519TokenScheme::new(&selector_env);
+        assert!(!authorize(
+            &selector_scheme,
+            &issuers,
+            1_000,
             &job_token,
             &req,
             &proof.signature
@@ -598,7 +695,6 @@ mod tests {
             &scheme,
             &issuers,
             1_000,
-            epochs,
             &job_token,
             &baseline_commit,
             &bad_proof.signature
@@ -622,7 +718,6 @@ mod tests {
             &scheme,
             &issuers,
             1_000,
-            epochs,
             &job_token,
             &req,
             &malleable_sig
@@ -630,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_token_within_limits_rejects_oversized_tokens_links_grants_caveats_and_patterns() {
+    fn decode_token_rejects_oversized_tokens_links_grants_caveats_claims_and_patterns() {
         let base_grant = test_grant(Domain::Public, "heads/**", vec![Verb::Read]);
         let make_token = |subject: Vec<u8>, grants: Vec<Grant>, links: Vec<Link>| Token {
             root: RootBlock {
@@ -638,6 +733,7 @@ mod tests {
                 grants,
                 expiry: 10_000,
                 holder: vec![0x11; KEY_SIZE],
+                claims: Vec::new(),
             },
             signature: vec![0x22; SIGNATURE_SIZE],
             links,
@@ -663,14 +759,14 @@ mod tests {
         assert!(big_bytes.len() > MAX_TOKEN_BYTES);
         assert!(!within_limits(&big_token, big_bytes.len()));
         assert!(matches!(
-            decode_token_within_limits(&big_bytes),
+            decode_token(&big_bytes),
             Err(AuthzError::LimitExceeded { .. })
         ));
         let Ok(big_hdr) = encode_authorization_header(&big_token) else {
             panic!("encode oversized auth header");
         };
         assert!(matches!(
-            parse_authorization_header_within_limits(&big_hdr),
+            parse_authorization_header(&big_hdr),
             Err(AuthzError::LimitExceeded { .. })
         ));
 
@@ -687,7 +783,7 @@ mod tests {
         };
         assert!(!within_limits(&too_many_links, link_bytes.len()));
         assert!(matches!(
-            decode_token_within_limits(&link_bytes),
+            decode_token(&link_bytes),
             Err(AuthzError::LimitExceeded { .. })
         ));
 
@@ -701,7 +797,7 @@ mod tests {
             panic!("encode root grants");
         };
         assert!(matches!(
-            decode_token_within_limits(&root_grants_bytes),
+            decode_token(&root_grants_bytes),
             Err(AuthzError::LimitExceeded { .. })
         ));
 
@@ -717,7 +813,7 @@ mod tests {
             panic!("encode link grants");
         };
         assert!(matches!(
-            decode_token_within_limits(&link_grants_bytes),
+            decode_token(&link_grants_bytes),
             Err(AuthzError::LimitExceeded { .. })
         ));
 
@@ -734,7 +830,7 @@ mod tests {
             panic!("encode caveats");
         };
         assert!(matches!(
-            decode_token_within_limits(&caveat_bytes),
+            decode_token(&caveat_bytes),
             Err(AuthzError::LimitExceeded { .. })
         ));
 
@@ -756,7 +852,7 @@ mod tests {
             panic!("encode deep grant");
         };
         assert!(matches!(
-            decode_token_within_limits(&deep_grant_bytes),
+            decode_token(&deep_grant_bytes),
             Err(AuthzError::LimitExceeded { .. })
         ));
 
@@ -769,8 +865,21 @@ mod tests {
             panic!("encode deep caveat");
         };
         assert!(matches!(
-            decode_token_within_limits(&deep_caveat_bytes),
+            decode_token(&deep_caveat_bytes),
             Err(AuthzError::LimitExceeded { .. })
         ));
+
+        // 6. catalog_read_path checks
+        assert_eq!(
+            catalog_read_path(b"refs", b"heads/main"),
+            Some(vec![b"heads".to_vec(), b"main".to_vec()])
+        );
+        assert_eq!(catalog_read_path(b"refs", b"wal/w1"), None);
+        assert_eq!(catalog_read_path(b"refs", b"heads"), None);
+        assert_eq!(
+            catalog_read_path(b"oci", b"app:latest"),
+            Some(vec![b"catalog".to_vec(), b"oci".to_vec()])
+        );
+        assert_eq!(catalog_read_path(b"", b"k"), None);
     }
 }

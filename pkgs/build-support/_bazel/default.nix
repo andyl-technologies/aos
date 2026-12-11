@@ -336,6 +336,7 @@
       "release/aos-assessment"
       "release/aos-release-format"
       "terrane/terrane-authz"
+      "terrane/terrane-catalog"
       "terrane/terrane-cbor"
       "terrane/terrane-core"
       "terrane/terrane-edge"

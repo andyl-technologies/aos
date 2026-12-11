@@ -317,6 +317,7 @@ fn issue_public_rw_token(issuer_key: &SigningKey, holder_key: &SigningKey, now: 
         }],
         expiry: now + 3600,
         holder: holder_key.verifying_key().to_bytes().to_vec(),
+        claims: Vec::new(),
     };
     let Ok(token) = issue_token_ed25519(issuer_key, root) else {
         panic!("issue token");
@@ -2634,6 +2635,7 @@ async fn unconfigured_surfaces_fail_closed_and_ref_scoped_tokens_cannot_mutate_s
         }],
         expiry: now + 3600,
         holder: holder_key.verifying_key().to_bytes().to_vec(),
+        claims: Vec::new(),
     };
     let Ok(jobs_token) = issue_token_ed25519(&issuer_key, jobs_only_root) else {
         panic!("issue jobs token");

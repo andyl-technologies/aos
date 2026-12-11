@@ -1,0 +1,19 @@
+[package]
+name = "terrane-catalog"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Pure, WASM-clean WAL, L1 multimap, hotcache, provenance router, recall, retention, GC model, and promotion for Terrane"
+
+[lints]
+workspace = true
+
+[dependencies]
+terrane-authz.workspace = true
+terrane-cbor.workspace = true
+terrane-core.workspace = true
+terrane-format.workspace = true
+terrane-trust.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+thiserror.workspace = true

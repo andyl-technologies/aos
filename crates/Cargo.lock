@@ -8241,6 +8241,7 @@ dependencies = [
 name = "terrane-authz"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "ed25519-dalek",
  "sha2 0.10.9",
  "terrane-cbor",
@@ -8283,6 +8284,20 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "terrane-catalog"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "terrane-authz",
+ "terrane-cbor",
+ "terrane-core",
+ "terrane-format",
+ "terrane-trust",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -8351,10 +8366,13 @@ dependencies = [
 name = "terrane-conformance"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "bytes",
  "serde",
  "serde_json",
  "terrane-authz",
  "terrane-cache-core",
+ "terrane-catalog",
  "terrane-cbor",
  "terrane-checkout",
  "terrane-cli",

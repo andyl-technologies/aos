@@ -22,6 +22,7 @@
     root = ../..;
     sourceDirectories = [
       "crates/terrane/terrane-authz"
+      "crates/terrane/terrane-catalog"
       "crates/terrane/terrane-cbor"
       "crates/terrane/terrane-core"
       "crates/terrane/terrane-edge"
