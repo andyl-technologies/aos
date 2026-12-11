@@ -117,6 +117,93 @@ pub struct WriteObjectIdentity {
     pub strong_etag: Option<String>,
 }
 
+/// Source provenance attached to an active replication write ticket (`CACHE-31`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CacheReplicationCopyContext {
+    /// Originating placement-copy topology operation ID.
+    pub operation_id: String,
+    /// Source placement ID supplying the replicated bytes.
+    pub source_placement_id: i64,
+    /// Optional reviewed source strong ETag.
+    pub source_expected_etag: Option<String>,
+}
+
+/// Durable active replication-copy record coupled to an active write ticket
+/// (`CACHE-31`, `CACHE-36`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CacheReplicationCopyRecord {
+    /// Active replication write ticket ID (`repl:...`).
+    pub ticket_id: String,
+    /// Owning binary cache ID.
+    pub cache_id: i64,
+    /// Source placement ID.
+    pub source_placement_id: i64,
+    /// Destination placement ID.
+    pub destination_placement_id: i64,
+    /// Object key being replicated.
+    pub object_key: String,
+    /// Originating topology operation ID.
+    pub operation_id: String,
+    /// Expected byte length from the source.
+    pub declared_size: i64,
+    /// Optional expected SHA-256 hex digest from the source.
+    pub intended_object_hash: Option<String>,
+    /// Optional reviewed source strong ETag.
+    pub source_expected_etag: Option<String>,
+    /// Unix timestamp when the copy attempt began.
+    pub started_at: i64,
+}
+
+/// Default orphan-archive retention grace before reclamation (`CACHE-25`: 7 days).
+pub const CACHE_ORPHAN_ARCHIVE_GRACE_SECS: i64 = 7 * 86_400;
+
+/// One observed binary-cache archive (`nar/...`) not named by any catalogued
+/// `.narinfo` object (`CACHE-25`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CacheOrphanArchiveRecord {
+    /// Placement where the orphan archive was observed.
+    pub placement_id: i64,
+    /// Placement-relative archive key (`nar/...`).
+    pub object_key: String,
+    /// Earliest publication timestamp when this archive was observed orphaned.
+    pub first_seen_at: i64,
+    /// Most recent publication timestamp when this archive was still observed orphaned.
+    pub last_seen_at: i64,
+    /// Most recently observed SHA-256 hex digest.
+    pub observed_sha256: String,
+    /// Most recently observed byte length.
+    pub observed_size: i64,
+    /// Strong provider ETag when available.
+    pub etag: Option<String>,
+    /// Provider upload/object version when available.
+    pub provider_version: Option<String>,
+}
+
+/// Returns the `instance_config` key storing the active copy record for a replication ticket.
+pub(super) fn cache_replication_copy_config_key(ticket_id: &str) -> String {
+    format!("cache_replication_copy:{ticket_id}")
+}
+
+/// Returns the `instance_config` key storing the attempt number that began one inventory generation.
+pub(super) fn cache_inventory_gen_attempt_config_key(cache_id: i64, generation: i64) -> String {
+    format!("cache_inventory_gen_attempt:{cache_id}:{generation}")
+}
+
+/// Returns the `instance_config` key storing the cache inventory attempt counter when a ticket completed.
+pub(super) fn cache_ticket_completed_attempt_config_key(ticket_id: &str) -> String {
+    format!("cache_ticket_completed_attempt:{ticket_id}")
+}
+
+/// Returns the `instance_config` key storing frozen staged-release root object IDs for a mark generation.
+pub(super) fn cache_gc_gen_staged_roots_config_key(cache_id: i64, generation_id: &str) -> String {
+    format!("cache_gc_gen_staged_roots:{cache_id}:{generation_id}")
+}
+
+/// Returns the `instance_config` key storing observed orphan archives for a binary cache.
+pub(super) fn cache_orphan_archives_config_key(cache_id: i64) -> String {
+    format!("cache_orphan_archives:{cache_id}")
+}
+
 /// One active logical Nix cache object projected from the normalized object graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheObjectRecord {

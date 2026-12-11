@@ -11,9 +11,13 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_hub_db::db::{Database, MirrorSource, RegistryRecord, SurfaceTarget};
-use aos_hub_service::fetch::OriginFetch;
+use aos_hub_service::fetch::{OriginFetch, SurfaceProvider};
 pub(crate) use aos_hub_service::maintenance::{
     MirrorSyncBatchReport, due_full_mirror_registry_ids, purge_expired_orgs,
+};
+use aos_hub_service::oci_gc_controller::{
+    OciGcControllerStats, OciGcDeletionController, OciUntrackedRepairController,
+    OciUntrackedRepairControllerStats,
 };
 use aos_hub_service::retention_prune::{RetentionPruneController, RetentionSweepOutcome};
 use aos_hub_service::surface_write::SurfaceWriteProvider;
@@ -50,6 +54,65 @@ pub(crate) async fn run_retention_prune(
     now: i64,
 ) -> Result<RetentionSweepOutcome> {
     RetentionPruneController::new(db).run_pass(now).await
+}
+
+/// Outcome of one Worker OCI GC and untracked-object repair pass (`OCI-8`).
+#[derive(Debug, Default)]
+pub(crate) struct WorkerOciGcReport {
+    /// Ordinary OCI GC deletion controller pass counts when the pass succeeded.
+    pub(crate) gc: Option<OciGcControllerStats>,
+    /// OCI untracked-object repair controller pass counts when the pass succeeded.
+    pub(crate) repair: Option<OciUntrackedRepairControllerStats>,
+    /// Non-fatal per-controller error messages isolated so neither stalls the other.
+    pub(crate) errors: Vec<String>,
+}
+
+/// Runs one bounded Worker OCI GC deletion pass followed by one bounded OCI
+/// untracked-object repair pass (`OCI-8`), isolating errors so a transient
+/// failure in one controller cannot starve the other.
+pub(crate) async fn run_oci_gc_and_repair(
+    db: Arc<Database>,
+    surfaces: Arc<dyn SurfaceProvider>,
+    writes: Arc<dyn SurfaceWriteProvider>,
+    operation_id: &str,
+    now: i64,
+    limit: usize,
+) -> WorkerOciGcReport {
+    let mut report = WorkerOciGcReport::default();
+    let gc_actor = format!("worker:{operation_id}");
+    let repair_actor = format!("worker-oci-untracked-repair:{operation_id}");
+
+    match OciGcDeletionController::new(Arc::clone(&db), surfaces, Arc::clone(&writes))
+        .run_due(&gc_actor, now, limit)
+        .await
+    {
+        Ok(stats) => report.gc = Some(stats),
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "worker maintenance: OCI GC deletion controller failed"
+            );
+            report.errors.push(format!("oci_gc: {error:#}"));
+        }
+    }
+
+    match OciUntrackedRepairController::new(db, writes)
+        .run_due(&repair_actor, now, limit)
+        .await
+    {
+        Ok(stats) => report.repair = Some(stats),
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "worker maintenance: OCI untracked repair controller failed"
+            );
+            report
+                .errors
+                .push(format!("oci_untracked_repair: {error:#}"));
+        }
+    }
+
+    report
 }
 
 /// Executes the database-only Worker maintenance tasks (`retention_prune` and
@@ -432,5 +495,340 @@ mod tests {
         let recorded = db.mirror_source(reg_id).await.unwrap().unwrap();
         assert_eq!(recorded.last_sync_status.as_deref(), Some("failed"));
         assert_eq!(recorded.last_sync_at, Some(2_000_000));
+    }
+
+    #[tokio::test]
+    async fn worker_oci_gc_and_repair_runs_both_controllers_and_expires_stalled_repair_plans() {
+        use aos_hub_service::fetch::{SurfaceFetch, SurfaceListPage};
+        use aos_hub_service::surface_write::{
+            SurfaceDeleteOutcome, SurfaceDeletePrecondition, SurfaceWrite,
+        };
+
+        struct EmptySurface;
+
+        #[async_trait]
+        impl SurfaceFetch for EmptySurface {
+            async fn fetch(&self, _path: &str) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+
+            async fn list_page(
+                &self,
+                _prefix: &str,
+                _cursor: Option<&str>,
+                _limit: usize,
+            ) -> Result<SurfaceListPage> {
+                Ok(SurfaceListPage {
+                    paths: Vec::new(),
+                    next_cursor: None,
+                    evidence: BTreeMap::new(),
+                })
+            }
+
+            fn describe(&self) -> String {
+                "empty-worker-test-surface".into()
+            }
+        }
+
+        #[async_trait]
+        impl SurfaceWrite for EmptySurface {
+            async fn write(&self, _path: &str, _bytes: &[u8]) -> Result<()> {
+                Ok(())
+            }
+
+            async fn delete(&self, _path: &str) -> Result<()> {
+                Ok(())
+            }
+
+            async fn delete_if_matches(
+                &self,
+                _path: &str,
+                expected: &SurfaceDeletePrecondition,
+            ) -> Result<SurfaceDeleteOutcome> {
+                Ok(SurfaceDeleteOutcome::Deleted {
+                    etag: expected.etag.clone(),
+                    content_hash: expected.content_hash.clone(),
+                    size: expected.size,
+                })
+            }
+        }
+
+        struct EmptyProvider;
+
+        #[async_trait]
+        impl SurfaceProvider for EmptyProvider {
+            async fn placement_fetcher(
+                &self,
+                _placement: &SurfacePlacementRecord,
+            ) -> Result<Box<dyn SurfaceFetch>> {
+                Ok(Box::new(EmptySurface))
+            }
+        }
+
+        #[async_trait]
+        impl SurfaceWriteProvider for EmptyProvider {
+            async fn placement_writer(
+                &self,
+                _placement: &SurfacePlacementRecord,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                Ok(Box::new(EmptySurface))
+            }
+
+            async fn placement_writer_at_revision(
+                &self,
+                _placement: &SurfacePlacementRecord,
+                _revision: &BindingWriteRevisionRecord,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                Ok(Box::new(EmptySurface))
+            }
+
+            async fn placement_deleter(
+                &self,
+                _placement: &SurfacePlacementRecord,
+                _expected_binding_resource_version: i64,
+                _delete_credential_generation: i64,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                Ok(Box::new(EmptySurface))
+            }
+
+            async fn frozen_placement_deleter(
+                &self,
+                _access: &aos_hub_model::storage::FrozenSurfaceAccess,
+            ) -> Result<Box<dyn SurfaceWrite>> {
+                Ok(Box::new(EmptySurface))
+            }
+        }
+
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let org_id = db
+            .create_org("oci-worker-repair", "OCI Worker Repair")
+            .await
+            .unwrap();
+        let org = db.org_by_id(org_id).await.unwrap().unwrap();
+        let registry_id = db
+            .create_managed_registry(org_id, "", "oci-reg", "public", &[], false)
+            .await
+            .unwrap();
+        let binding_id = db
+            .create_topology_binding(
+                Some(org_id),
+                "worker-repair-binding",
+                &org.stable_id,
+                "registry",
+                "s3",
+                None,
+                Some("repair-bucket"),
+                Some("reg"),
+                Some("https"),
+                Some("dns"),
+                Some(b"storage.example.invalid"),
+                Some(443),
+                Some("us-east-1"),
+                Some("private"),
+            )
+            .await
+            .unwrap();
+        let write_cred = db
+            .set_binding_credential_revision(
+                binding_id,
+                "write",
+                "secret://worker-repair/write/v1",
+                0,
+                &"1".repeat(64),
+                "test",
+            )
+            .await
+            .unwrap();
+        let write_cred = db
+            .validate_binding_credential_revision(
+                binding_id,
+                "write",
+                write_cred.generation,
+                "valid",
+                None,
+                write_cred.head_resource_version,
+            )
+            .await
+            .unwrap();
+        let write_rev = db
+            .create_binding_write_revision(&aos_hub_db::db::NewBindingWriteRevision {
+                binding_id,
+                write_credential_generation: write_cred.generation,
+                writes_supported: true,
+                conditional_writes_supported: true,
+                revision_fingerprint: "w-rev".into(),
+                capability_fingerprint: "w-cap".into(),
+            })
+            .await
+            .unwrap();
+        db.observe_binding_write_revision(binding_id, write_rev.revision, "valid", None, None)
+            .await
+            .unwrap();
+        let ws = db.binding_write_state(binding_id).await.unwrap().unwrap();
+        db.set_current_binding_write_revision(binding_id, write_rev.revision, ws.resource_version)
+            .await
+            .unwrap();
+        let delete_cred = db
+            .set_binding_credential_revision(
+                binding_id,
+                "delete",
+                "secret://worker-repair/delete/v1",
+                0,
+                &"2".repeat(64),
+                "test",
+            )
+            .await
+            .unwrap();
+        let delete_cred = db
+            .validate_binding_credential_revision(
+                binding_id,
+                "delete",
+                delete_cred.generation,
+                "valid",
+                None,
+                delete_cred.head_resource_version,
+            )
+            .await
+            .unwrap();
+        let binding = db.binding(binding_id).await.unwrap().unwrap();
+        let now = 1_000_i64;
+        db.record_oci_conditional_delete_capability(
+            &aos_hub_db::db::RecordOciConditionalDeleteCapability {
+                binding_id,
+                binding_write_revision: write_rev.revision,
+                binding_resource_version: binding.resource_version,
+                delete_credential_purpose: Some("delete".into()),
+                delete_credential_generation: Some(delete_cred.generation),
+                capability_fingerprint: "s3-conditional-delete".into(),
+                state: "valid".into(),
+                expected_resource_version: None,
+                observed_at: now,
+            },
+        )
+        .await
+        .unwrap();
+        let placement = db
+            .create_surface_placement(&aos_hub_db::db::NewSurfacePlacementSpec {
+                surface: SurfaceTarget::Registry(registry_id),
+                name: "primary".into(),
+                binding_id,
+                prefix: "reg".into(),
+                kind: "complete".into(),
+                desired_state: "active".into(),
+                hash_range: None,
+                desired_read_enabled: true,
+                read_order: 0,
+                requires_conditional_writes: true,
+            })
+            .await
+            .unwrap();
+        let placement = db
+            .observe_surface_placement(placement.id, "ready", "complete", 1)
+            .await
+            .unwrap();
+
+        let bytes = b"worker-untracked-blob".to_vec();
+        let digest = aos_oci_types::Sha256Digest::digest(&bytes);
+        let key = aos_hub_db::db::oci_blob_object_key(digest);
+        let etag = format!("\"{}\"", digest.encoded());
+
+        let inv_gen = db
+            .begin_oci_provider_inventory(&aos_hub_db::db::BeginOciProviderInventory {
+                registry_id,
+                placement_id: placement.id,
+                expected_placement_resource_version: placement.resource_version,
+                expected_placement_observation_version: placement.observation_version.unwrap(),
+                collector_id: "worker-collector".into(),
+                collector_claim_token: "claim-w1".into(),
+                collector_lease_seconds: 100,
+                idempotency_key: "inv-worker-repair".into(),
+                now,
+            })
+            .await
+            .unwrap();
+        db.append_oci_provider_inventory_page(&aos_hub_db::db::AppendOciProviderInventoryPage {
+            generation_id: inv_gen.id.clone(),
+            collector_id: "worker-collector".into(),
+            collector_claim_token: "claim-w1".into(),
+            expected_checkpoint_ordinal: 0,
+            expected_provider_cursor: None,
+            next_provider_cursor: None,
+            last_listed_key: Some(key.clone()),
+            entries: vec![aos_hub_db::db::OciProviderInventoryEntryInput {
+                provider_version: None,
+                object_key: key.clone(),
+                object_digest: digest,
+                observed_hash: digest,
+                byte_size: u64::try_from(bytes.len()).unwrap(),
+                strong_etag: etag,
+            }],
+            now: now + 1,
+            lease_seconds: 100,
+        })
+        .await
+        .unwrap();
+        db.complete_oci_provider_inventory(&aos_hub_db::db::CompleteOciProviderInventory {
+            generation_id: inv_gen.id,
+            collector_id: "worker-collector".into(),
+            collector_claim_token: "claim-w1".into(),
+            expected_checkpoint_ordinal: 1,
+            observed_at: now + 1,
+            now: now + 2,
+        })
+        .await
+        .unwrap();
+
+        let page = db
+            .list_untracked_oci_provider_inventory(registry_id, None, 10)
+            .await
+            .unwrap();
+        let entry = &page.items[0];
+        let plan = db
+            .plan_oci_untracked_repair(&aos_hub_db::db::PlanOciUntrackedRepair {
+                registry_id,
+                placement_id: entry.placement_id,
+                inventory_generation_id: entry.inventory_generation_id.clone(),
+                object_key: entry.object_key.clone(),
+                repair_kind: aos_hub_db::db::OciUntrackedRepairKind::Delete,
+                adopt_media_type: None,
+                actor_id: "op".into(),
+                idempotency_key: "worker-plan-repair".into(),
+                expected_mutation_epoch: page.captured_mutation_epoch,
+                now: now + 3,
+            })
+            .await
+            .unwrap();
+        db.apply_oci_untracked_repair(&aos_hub_db::db::ApplyOciUntrackedRepair {
+            plan_id: plan.id.clone(),
+            actor_id: "op".into(),
+            idempotency_key: "worker-apply-repair".into(),
+            confirmation_hash: plan.confirmation_hash,
+            expected_resource_version: plan.resource_version,
+            now: now + 4,
+        })
+        .await
+        .unwrap();
+
+        let surfaces: Arc<dyn SurfaceProvider> = Arc::new(EmptyProvider);
+        let writes: Arc<dyn SurfaceWriteProvider> = Arc::new(EmptyProvider);
+        let report =
+            run_oci_gc_and_repair(Arc::clone(&db), surfaces, writes, "op-oci-1", now + 5, 25).await;
+        assert!(
+            report.errors.is_empty(),
+            "unexpected errors: {:?}",
+            report.errors
+        );
+        assert!(report.gc.is_some());
+        let repair_stats = report.repair.expect("repair controller must run in worker");
+        assert_eq!(repair_stats.claimed, 1);
+        assert_eq!(repair_stats.confirmed_absent, 1);
+        assert_eq!(repair_stats.failed, 0);
+
+        let settled = db
+            .oci_untracked_repair_plan_for_actor(&plan.id, "op")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.state, "confirmed_absent");
     }
 }

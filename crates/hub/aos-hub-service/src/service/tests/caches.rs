@@ -1888,6 +1888,10 @@ async fn client_uploads_refuse_replication_tickets_and_missing_narinfo_dependenc
             0,
             now + 600,
             now,
+            None,
+            None,
+            &[],
+            None,
         )
         .await
         .unwrap();
@@ -1971,5 +1975,312 @@ References: 0000000000000000000000000000009b-dep\n";
                 | crate::service::SurfaceWriteOutcome::Overwritten
         ),
         "narinfo upload must fail when declared NAR or referenced narinfo is missing on placement: {narinfo_outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn mutable_pointer_possibly_completed_abort_settles_completed_aborted_or_fails_closed() {
+    let parent_body = b"ref: refs/heads/old\n".to_vec();
+    let parent_hash = hex::encode(Sha256::digest(&parent_body));
+    let parent_size = i64::try_from(parent_body.len()).unwrap();
+
+    let target_body = b"ref: refs/heads/main\n".to_vec();
+    let target_hash = hex::encode(Sha256::digest(&target_body));
+    let target_size = i64::try_from(target_body.len()).unwrap();
+
+    let rogue_body = b"ref: refs/heads/unexpected\n".to_vec();
+
+    let (service, db, _lease, auth) = injected_service(
+        vec![
+            // Upload 1: PossiblyCompleted -> readback sees parent head -> settles aborted
+            FetchBehavior::Evidence {
+                bytes: parent_body.clone(),
+                strong_etag: "\"etag-parent\"".into(),
+            },
+            // Upload 2: PossiblyCompleted -> readback sees new target bytes -> settles completed
+            FetchBehavior::Evidence {
+                bytes: target_body.clone(),
+                strong_etag: "\"etag-target\"".into(),
+            },
+            // Upload 3: PossiblyCompleted -> readback sees unexpected bytes -> fails closed
+            FetchBehavior::Evidence {
+                bytes: rogue_body,
+                strong_etag: "\"etag-rogue\"".into(),
+            },
+        ],
+        vec![
+            WriteBehavior::AbortPossiblyCompleted,
+            WriteBehavior::AbortPossiblyCompleted,
+            WriteBehavior::AbortPossiblyCompleted,
+        ],
+    )
+    .await;
+
+    let org_id = db.create_org("mpptr", "Mutable Pointer Org").await.unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "main", "private", &[], false)
+        .await
+        .unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "mpptr-binding",
+            &org.stable_id,
+            "registry",
+            "r2",
+            None,
+            Some("mpptr"),
+            Some("registry"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "p1".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let now = aos_hub_model::clock::now_unix_secs();
+
+    // Seed an already-ready parent publication with `HEAD` = parent_body.
+    let parent_pub = "mpptrparentpub00000000000000000001";
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: parent_pub.into(),
+        registry_id,
+        generation: "parent-gen".into(),
+        manifest_digest: "1".repeat(64),
+        refs_digest: "2".repeat(64),
+        default_commit: Some("3".repeat(64)),
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: parent_pub.into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: now - 120,
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        parent_pub,
+        &[aos_hub_db::db::RegistryPublicationManifestObject {
+            object_key: "HEAD".into(),
+            expected_hash: parent_hash.clone(),
+            expected_size: parent_size,
+            object_kind: "mutable_pointer".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let head_obj = db
+        .surface_object_named(SurfaceTarget::Registry(registry_id), "HEAD")
+        .await
+        .unwrap()
+        .unwrap();
+    db.record_registry_publication_object_presence(
+        parent_pub,
+        head_obj.id,
+        placement.id,
+        &parent_hash,
+        parent_size,
+        Some("\"etag-parent\""),
+        now - 110,
+    )
+    .await
+    .unwrap();
+    db.fixture_backend()
+        .execute(
+            "UPDATE registry_publications SET state = 'ready', completed_at = ?1 WHERE publication_id = ?2",
+            &[
+                aos_hub_db::value::Value::Int(now - 100),
+                aos_hub_db::value::Value::Text(parent_pub.into()),
+            ],
+        )
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO registry_publication_state (registry_id, current_publication_id, next_ordinal, resource_version, updated_at)
+             VALUES (?1, ?2, 2, 1, ?3)
+             ON CONFLICT(registry_id) DO UPDATE SET
+               current_publication_id = excluded.current_publication_id,
+               next_ordinal = excluded.next_ordinal,
+               updated_at = excluded.updated_at",
+            &[
+                aos_hub_db::value::Value::Int(registry_id),
+                aos_hub_db::value::Value::Text(parent_pub.into()),
+                aos_hub_db::value::Value::Int(now - 100),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Begin child publication advancing `HEAD` to `target_body`.
+    let child_pub = "mpptrchildpub000000000000000000002";
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: child_pub.into(),
+        registry_id,
+        generation: "child-gen".into(),
+        manifest_digest: "4".repeat(64),
+        refs_digest: "5".repeat(64),
+        default_commit: Some("6".repeat(64)),
+        parent_publication_id: Some(parent_pub.into()),
+    })
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: child_pub.into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: now - 30,
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        child_pub,
+        &[aos_hub_db::db::RegistryPublicationManifestObject {
+            object_key: "HEAD".into(),
+            expected_hash: target_hash.clone(),
+            expected_size: target_size,
+            object_kind: "mutable_pointer".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    db.fixture_backend()
+        .execute(
+            "UPDATE registry_publications SET state = 'writing_pointers' WHERE publication_id = ?1",
+            &[aos_hub_db::value::Value::Text(child_pub.into())],
+        )
+        .await
+        .unwrap();
+
+    let seed_upload = |upload_id: &'static str| {
+        let db = Arc::clone(&db);
+        let p_id = placement.id;
+        let p_ver = placement.resource_version;
+        let obj_id = head_obj.id;
+        async move {
+            db.fixture_backend()
+                .execute(
+                    "INSERT INTO registry_publication_multipart_uploads
+                       (upload_id, publication_id, registry_id, surface_object_id,
+                        state, active_object_slot, expires_at, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 'active', 1, ?5, ?6)",
+                    &[
+                        aos_hub_db::value::Value::Text(upload_id.into()),
+                        aos_hub_db::value::Value::Text(child_pub.into()),
+                        aos_hub_db::value::Value::Int(registry_id),
+                        aos_hub_db::value::Value::Int(obj_id),
+                        aos_hub_db::value::Value::Int(now + 3600),
+                        aos_hub_db::value::Value::Int(now - 20),
+                    ],
+                )
+                .await
+                .unwrap();
+            db.fixture_backend()
+                .execute(
+                    "INSERT INTO registry_publication_multipart_backends
+                       (upload_id, placement_id, placement_resource_version,
+                        backend_upload_id, state)
+                     VALUES (?1, ?2, ?3, ?4, 'ready')",
+                    &[
+                        aos_hub_db::value::Value::Text(upload_id.into()),
+                        aos_hub_db::value::Value::Int(p_id),
+                        aos_hub_db::value::Value::Int(p_ver),
+                        aos_hub_db::value::Value::Text(format!("backend-{upload_id}")),
+                    ],
+                )
+                .await
+                .unwrap();
+            db.registry_publication_multipart_upload(upload_id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+
+    // Case 1: PossiblyCompleted + parent head still intact -> settles cleanly as aborted.
+    let parent_intact = seed_upload("mp-ptr-parent-intact").await;
+    service
+        .abort_registry_publication_multipart_record(Some(&auth), parent_intact)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.registry_publication_multipart_upload("mp-ptr-parent-intact")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborted"
+    );
+
+    // Case 2: PossiblyCompleted + new target bytes materialized -> verifies
+    // pointer fence, records presence, and settles cleanly as completed.
+    let landed = seed_upload("mp-ptr-landed").await;
+    service
+        .abort_registry_publication_multipart_record(Some(&auth), landed)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.registry_publication_multipart_upload("mp-ptr-landed")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "completed"
+    );
+    let recorded_hash: Option<String> = db
+        .fixture_backend()
+        .query_opt(
+            "SELECT observed_hash FROM registry_publication_object_evidence
+             WHERE publication_id = ?1 AND surface_object_id = ?2 AND placement_id = ?3",
+            &[
+                aos_hub_db::value::Value::Text(child_pub.into()),
+                aos_hub_db::value::Value::Int(head_obj.id),
+                aos_hub_db::value::Value::Int(placement.id),
+            ],
+        )
+        .await
+        .unwrap()
+        .map(|row| row.get(0).unwrap());
+    assert_eq!(recorded_hash.as_deref(), Some(target_hash.as_str()));
+
+    // Case 3: PossiblyCompleted + unrelated unexpected bytes -> fails closed.
+    let unexpected = seed_upload("mp-ptr-unexpected").await;
+    let err = service
+        .abort_registry_publication_multipart_record(Some(&auth), unexpected)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RpcError::FailedPrecondition(_)));
+    assert_eq!(
+        db.registry_publication_multipart_upload("mp-ptr-unexpected")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "active"
     );
 }

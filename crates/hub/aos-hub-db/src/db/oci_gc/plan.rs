@@ -2,33 +2,33 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_oci_types::Sha256Digest;
 use uuid::Uuid;
 
-use super::plan_model::{
-    canonical_digest, digest_json, oci_gc_grace_cutoff, oci_gc_snapshot_guard_statement,
-    policy_guard_statement, validate_apply_input, validate_plan_input, EffectivePolicy,
-    FrozenAction, FrozenCandidate, FrozenPlacement, FrozenRoot, PlanBlocker,
-};
 pub use super::plan_model::{ApplyOciGc, PlanOciGc};
+use super::plan_model::{
+    EffectivePolicy, FrozenAction, FrozenCandidate, FrozenPlacement, FrozenRoot, PlanBlocker,
+    canonical_digest, digest_json, oci_gc_grace_cutoff, oci_gc_snapshot_guard_statement,
+    policy_guard_statement, validate_apply_input, validate_plan_input,
+};
 use super::retirement::{
-    oci_route_disabled_guard_statement, retire_catalog_root_statements, ENABLED_OCI_ROUTE_PREDICATE,
+    ENABLED_OCI_ROUTE_PREDICATE, oci_route_disabled_guard_statement, retire_catalog_root_statements,
 };
 use super::{
-    OciGcGenerationRecord, OCI_GC_MAX_ACTIONS, OCI_GC_MAX_DEPTH, OCI_GC_MAX_EDGES,
-    OCI_GC_MAX_INVENTORY_AGE_SECONDS, OCI_GC_MAX_OBJECTS, OCI_GC_MAX_PLACEMENTS,
-    OCI_GC_PLAN_TTL_SECONDS, OCI_GC_SCAN_PAGE_SIZE,
+    OCI_GC_MAX_ACTIONS, OCI_GC_MAX_DEPTH, OCI_GC_MAX_EDGES, OCI_GC_MAX_INVENTORY_AGE_SECONDS,
+    OCI_GC_MAX_OBJECTS, OCI_GC_MAX_PLACEMENTS, OCI_GC_PLAN_TTL_SECONDS, OCI_GC_SCAN_PAGE_SIZE,
+    OciGcGenerationRecord,
 };
 use crate::backend::Statement;
-use crate::db::sanitize_log_text;
 use crate::db::Database;
-use crate::db::OciRetentionPolicyRecord;
 use crate::db::OCI_NAMESPACE_EXPOSURE_PREDICATE;
 use crate::db::OCI_RETENTION_DEFAULT_DELETED_TAG_HISTORY_SECONDS;
 use crate::db::OCI_RETENTION_DEFAULT_RECENT_MANUAL_TAG_REVISIONS;
 use crate::db::OCI_RETENTION_DEFAULT_RETAIN_REFERRERS;
 use crate::db::OCI_RETENTION_DEFAULT_UNTAGGED_GRACE_SECONDS;
+use crate::db::OciRetentionPolicyRecord;
+use crate::db::sanitize_log_text;
 
 /// Qualifies a catalog-owned root source within its repository.
 ///
@@ -104,17 +104,23 @@ impl Database {
             && !blockers
                 .iter()
                 .any(|blocker| blocker.kind == "pending_projection_reconciliation");
-        if graph_clean {
-            self.reconcile_oci_unreferenced_since(
+        // OCI-3: compute newly-unreferenced digests read-only during planning
+        // and stamp `unreferenced_since` inline inside `persist_oci_gc_plan`'s
+        // single atomic epoch-guarded batch rather than mutating in a separate
+        // post-traversal step.
+        let newly_unreferenced = if graph_clean {
+            self.collect_newly_unreferenced_oci_digests(
                 input.registry_id,
-                captured_epoch,
-                input.now,
                 &hard_live,
                 &mut blockers,
             )
-            .await?;
-        }
-        let grace_roots = self
+            .await?
+        } else {
+            Vec::new()
+        };
+        let newly_unreferenced_set: BTreeSet<String> = newly_unreferenced.iter().cloned().collect();
+        let cutoff = oci_gc_grace_cutoff(&policy, input.now, input.retire_registry)?;
+        let mut grace_roots = self
             .collect_oci_gc_grace_roots(
                 input.registry_id,
                 &policy,
@@ -122,6 +128,11 @@ impl Database {
                 input.retire_registry,
             )
             .await?;
+        if input.now <= cutoff {
+            for digest in &newly_unreferenced_set {
+                grace_roots.remove(digest);
+            }
+        }
         let live = graph.expand_live_with_grace(
             policy.retain_referrers,
             &mut roots,
@@ -135,6 +146,7 @@ impl Database {
                 input.now,
                 input.retire_registry,
                 &live,
+                &newly_unreferenced_set,
                 &mut blockers,
             )
             .await?;
@@ -154,6 +166,7 @@ impl Database {
             &candidates,
             &actions,
             &blockers,
+            &newly_unreferenced,
             live.len(),
         )
         .await
@@ -544,6 +557,38 @@ impl Database {
                     vals![input.generation_id, digest],
                 )
                 .expecting(1),
+                // Stamp `unreferenced_since` on direct child blobs that lost
+                // their last active parent manifest when this candidate entered
+                // `deleting` (`OCI-3`).
+                Statement::new(
+                    format!(
+                        "UPDATE oci_blobs
+                         SET unreferenced_since = COALESCE(unreferenced_since, ?3),
+                             updated_at = ?3
+                         WHERE registry_id = ?1
+                           AND lifecycle_state = 'active'
+                           AND unreferenced_since IS NULL
+                           AND (
+                             EXISTS (
+                               SELECT 1 FROM oci_descriptor_edges edge
+                               WHERE edge.registry_id = ?1
+                                 AND edge.manifest_digest = ?2
+                                 AND edge.target_digest = oci_blobs.digest
+                             )
+                             OR EXISTS (
+                               SELECT 1 FROM oci_manifests parent
+                               WHERE parent.registry_id = ?1
+                                 AND parent.digest = ?2
+                                 AND (parent.config_digest = oci_blobs.digest
+                                   OR parent.subject_digest = oci_blobs.digest)
+                             )
+                           )
+                           {}",
+                        crate::db::oci::oci_blob_unreferenced_predicate("?3")
+                    ),
+                    vals![plan.registry_id, digest, input.now],
+                )
+                .unchecked(),
             ]);
         }
         statements.push(
@@ -617,7 +662,16 @@ impl Database {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn persist_oci_gc_plan(
+    #[cfg(test)]
+    pub(super) async fn effective_oci_gc_policy_for_test(
+        &self,
+        registry_id: i64,
+    ) -> Result<EffectivePolicy> {
+        self.effective_oci_gc_policy(registry_id).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn persist_oci_gc_plan(
         &self,
         input: &PlanOciGc,
         captured_epoch: i64,
@@ -627,6 +681,7 @@ impl Database {
         candidates: &[FrozenCandidate],
         actions: &[FrozenAction],
         blockers: &[PlanBlocker],
+        newly_unreferenced: &[String],
         reachable_object_count: usize,
     ) -> Result<OciGcGenerationRecord> {
         let generation_id = format!("ocigc-{}", Uuid::new_v4().simple());
@@ -758,6 +813,24 @@ impl Database {
             input.registry_id,
             policy.resource_version,
         ));
+        // OCI-3: stamp newly-unreferenced digests atomically inside the same
+        // epoch-guarded planning transaction so stale snapshots never leak
+        // partial `unreferenced_since` updates.
+        for digest in newly_unreferenced {
+            statements.push(
+                Statement::new(
+                    "UPDATE oci_blobs
+                     SET unreferenced_since = COALESCE(unreferenced_since, ?3),
+                         updated_at = ?3
+                     WHERE registry_id = ?1 AND digest = ?2
+                       AND lifecycle_state = 'active' AND unreferenced_since IS NULL
+                       AND EXISTS (SELECT 1 FROM oci_registry_state
+                         WHERE registry_id = ?1 AND mutation_epoch = ?4)",
+                    vals![input.registry_id, digest, input.now, captured_epoch],
+                )
+                .unchecked(),
+            );
+        }
         for root in roots {
             statements.push(
                 Statement::new(
@@ -928,9 +1001,10 @@ impl Database {
                     &input.idempotency_key,
                 )
                 .await?
-                && existing.policy_resource_version == input.expected_resource_version {
-                    return Ok(existing);
-                }
+                && existing.policy_resource_version == input.expected_resource_version
+            {
+                return Ok(existing);
+            }
             return Err(error);
         }
         self.oci_gc_generation(input.registry_id, &generation_id)
@@ -1599,18 +1673,18 @@ impl Database {
         Ok(())
     }
 
-    /// Stamps the first authoritative unreferenced observation in bounded
-    /// batches. NULL remains fail-closed: digests reachable from current hard
-    /// roots and rows not yet visited by reconciliation are protected from
-    /// candidacy, and existing timestamps are never overwritten.
-    pub(super) async fn reconcile_oci_unreferenced_since(
+    /// Identifies active `oci_blobs` rows with `unreferenced_since IS NULL`
+    /// that are not reachable from current hard roots in bounded batches
+    /// (`OCI-3`).
+    ///
+    /// Pure read-only computation: the returned digests are stamped atomically
+    /// inside [`Self::persist_oci_gc_plan`] under the `mutation_epoch` guard.
+    pub(super) async fn collect_newly_unreferenced_oci_digests(
         &self,
         registry_id: i64,
-        captured_epoch: i64,
-        now: i64,
         hard_live: &BTreeSet<String>,
         blockers: &mut Vec<PlanBlocker>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         const RECONCILE_BATCH: usize = 100;
         let mut cursor: Option<String> = None;
         let mut unreferenced = Vec::with_capacity(RECONCILE_BATCH + 1);
@@ -1647,28 +1721,15 @@ impl Database {
                 break;
             }
         }
-        for digest in unreferenced.iter().take(RECONCILE_BATCH) {
-            self.backend
-                .execute(
-                    "UPDATE oci_blobs
-                     SET unreferenced_since = COALESCE(unreferenced_since, ?3),
-                         updated_at = ?3
-                     WHERE registry_id = ?1 AND digest = ?2
-                       AND lifecycle_state = 'active' AND unreferenced_since IS NULL
-                       AND EXISTS (SELECT 1 FROM oci_registry_state
-                         WHERE registry_id = ?1 AND mutation_epoch = ?4)",
-                    &vals![registry_id, digest, now, captured_epoch],
-                )
-                .await?;
-        }
         if unreferenced.len() > RECONCILE_BATCH {
             blockers.push(PlanBlocker {
                 kind: "pending_unreferenced_reconciliation",
                 digest: None,
                 detail: "bounded unreferenced-time reconciliation requires another pass".into(),
             });
+            unreferenced.truncate(RECONCILE_BATCH);
         }
-        Ok(())
+        Ok(unreferenced)
     }
 
     /// Returns every active object still inside grace (including fail-closed
@@ -2066,7 +2127,7 @@ mod tests {
         use super::EffectivePolicy;
         use crate::db::Database;
         use crate::db::STAGED_RELEASE_GRACE_SECONDS;
-        use aos_registry_format::staging::{inventory_digest, StageRevision, STAGE_SCHEMA};
+        use aos_registry_format::staging::{STAGE_SCHEMA, StageRevision, inventory_digest};
 
         let db = Database::open_in_memory().await.unwrap();
         let registry_id = db
@@ -2123,8 +2184,8 @@ mod tests {
         db.discard_staged_release(registry_id, "candidate", 1, 300)
             .await
             .unwrap();
-        assert!(!db
-            .collect_oci_gc_hard_roots(
+        assert!(
+            !db.collect_oci_gc_hard_roots(
                 registry_id,
                 &policy,
                 300 + STAGED_RELEASE_GRACE_SECONDS - 1,
@@ -2132,9 +2193,10 @@ mod tests {
             )
             .await
             .unwrap()
-            .is_empty());
-        assert!(db
-            .collect_oci_gc_hard_roots(
+            .is_empty()
+        );
+        assert!(
+            db.collect_oci_gc_hard_roots(
                 registry_id,
                 &policy,
                 300 + STAGED_RELEASE_GRACE_SECONDS,
@@ -2142,7 +2204,8 @@ mod tests {
             )
             .await
             .unwrap()
-            .is_empty());
+            .is_empty()
+        );
     }
 
     #[test]

@@ -1877,6 +1877,10 @@ async fn cache_write_authority_and_tickets_serialize_on_cache_gc_state() {
             1,
             500,
             102,
+            None,
+            None,
+            &[],
+            None,
         )
         .await
         .is_err()

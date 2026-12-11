@@ -316,6 +316,7 @@ impl PlacementScanController {
                     &source,
                     destination,
                     fetch.as_ref(),
+                    destination_fetch.as_ref(),
                     writes.as_ref(),
                     surface,
                     catalogue,
@@ -405,6 +406,14 @@ impl PlacementScanController {
             &ref_edges,
         );
 
+        let mut destination_sql_present = if let Some((cache_id, _)) = cache_quota_target {
+            self.db
+                .cache_placement_known_present_keys(cache_id, destination.id)
+                .await?
+        } else {
+            BTreeSet::new()
+        };
+
         let mut writer: Option<Box<dyn SurfaceWrite>> = None;
         let mut copied_objects = 0_i64;
         let mut copied_bytes = 0_u64;
@@ -444,10 +453,14 @@ impl PlacementScanController {
                 bail!("placement copy source or destination state/version changed concurrently");
             }
 
-            if matching_listing_evidence(
-                source_item_evidence.as_ref(),
-                destination_evidence.get(&path),
-            )? {
+            let sql_present_allows_reuse =
+                cache_quota_target.is_none() || destination_sql_present.contains(&path);
+            if sql_present_allows_reuse
+                && matching_listing_evidence(
+                    source_item_evidence.as_ref(),
+                    destination_evidence.get(&path),
+                )?
+            {
                 if policy.is_some() {
                     anyhow::ensure!(
                         writes
@@ -473,15 +486,30 @@ impl PlacementScanController {
                 .map(|evidence| evidence.size)
                 .or_else(|| catalogue_sizes.get(&path).copied())
                 .unwrap_or(0);
+            let expected_catalog_hash = catalogue_hashes.get(&path).map(String::as_str);
+            let intended_hash = expected_catalog_hash.and_then(normalize_sha256_hex);
+            let (nar_dep_key, ref_narinfo_keys) = self
+                .resolve_replication_narinfo_dependencies(cache_quota_target, fetch.as_ref(), &path)
+                .await?;
+            let copy_context = aos_hub_db::db::CacheReplicationCopyContext {
+                operation_id: operation.operation_id.clone(),
+                source_placement_id: source.id,
+                source_expected_etag: source_item_evidence
+                    .as_ref()
+                    .map(|evidence| evidence.strong_etag.clone()),
+            };
             let ticket = self
                 .begin_replication_cache_ticket(
                     cache_quota_target,
                     destination,
                     &path,
                     declared_size,
+                    intended_hash.as_deref(),
+                    nar_dep_key.as_deref(),
+                    &ref_narinfo_keys,
+                    Some(&copy_context),
                 )
                 .await?;
-            let expected_catalog_hash = catalogue_hashes.get(&path).map(String::as_str);
             let expected_catalog_size = catalogue_sizes
                 .get(&path)
                 .copied()
@@ -520,8 +548,9 @@ impl PlacementScanController {
             }
             .await;
             let size = self
-                .finish_replication_cache_ticket(ticket, copy_result)
+                .finish_replication_cache_ticket(ticket, destination_fetch.as_ref(), copy_result)
                 .await?;
+            destination_sql_present.insert(path);
             copied_objects = copied_objects
                 .checked_add(1)
                 .context("placement copy object count overflow")?;
@@ -573,12 +602,65 @@ impl PlacementScanController {
         Ok(Some((cache_id, cache.org_id)))
     }
 
+    async fn resolve_replication_narinfo_dependencies(
+        &self,
+        cache_quota_target: Option<(i64, Option<i64>)>,
+        source_fetch: &dyn SurfaceFetch,
+        object_key: &str,
+    ) -> Result<(Option<String>, Vec<String>)> {
+        let Some((cache_id, _)) = cache_quota_target else {
+            return Ok((None, Vec::new()));
+        };
+        let Some(store_hash) = object_key.strip_suffix(".narinfo") else {
+            return Ok((None, Vec::new()));
+        };
+        if store_hash.contains('/') {
+            return Ok((None, Vec::new()));
+        }
+        if let Some((nar_key, refs)) = self
+            .db
+            .cache_narinfo_dependencies(cache_id, store_hash)
+            .await?
+        {
+            return Ok((Some(nar_key), refs));
+        }
+        let Some(bytes) = source_fetch
+            .fetch_bounded(object_key, aos_hub_model::storage::MAX_CACHE_NARINFO_BYTES)
+            .await?
+        else {
+            return Ok((None, Vec::new()));
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok((None, Vec::new()));
+        };
+        let Some(parsed) = aos_hub_model::cache::parse_cache_narinfo(
+            cache_id,
+            store_hash,
+            text,
+            clock::now_unix_secs(),
+        ) else {
+            return Ok((None, Vec::new()));
+        };
+        let refs = parsed
+            .references
+            .into_iter()
+            .filter(|ref_hash| ref_hash != store_hash)
+            .map(|ref_hash| format!("{ref_hash}.narinfo"))
+            .collect();
+        Ok((Some(parsed.nar_url), refs))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn begin_replication_cache_ticket(
         &self,
         cache_quota_target: Option<(i64, Option<i64>)>,
         destination: &SurfacePlacementRecord,
         object_key: &str,
         declared_size: i64,
+        intended_object_hash: Option<&str>,
+        nar_object_key: Option<&str>,
+        referenced_narinfo_keys: &[String],
+        copy_context: Option<&aos_hub_db::db::CacheReplicationCopyContext>,
     ) -> Result<Option<aos_hub_db::db::CacheWriteTicketRecord>> {
         let Some((cache_id, org_id)) = cache_quota_target else {
             return Ok(None);
@@ -603,6 +685,10 @@ impl PlacementScanController {
                 0,
                 now.saturating_add(CLAIM_LEASE_SECONDS),
                 now,
+                intended_object_hash,
+                nar_object_key,
+                referenced_narinfo_keys,
+                copy_context,
             )
             .await
             .map(Some)
@@ -611,6 +697,7 @@ impl PlacementScanController {
     async fn finish_replication_cache_ticket(
         &self,
         ticket: Option<aos_hub_db::db::CacheWriteTicketRecord>,
+        destination_fetch: &dyn SurfaceFetch,
         copy_result: Result<u64>,
     ) -> Result<u64> {
         let now = clock::now_unix_secs();
@@ -632,27 +719,97 @@ impl PlacementScanController {
             }
             Err(error) => {
                 if let Some(ticket) = ticket
-                    && let Err(abort_error) = self
-                        .db
-                        .abort_cache_write_ticket(
-                            &ticket.ticket_id,
-                            ticket.resource_version,
-                            "failed",
-                            now,
-                        )
+                    && let Err(settle_error) = self
+                        .settle_failed_replication_cache_ticket(&ticket, destination_fetch, now)
                         .await
                 {
                     tracing::warn!(
                         ticket_id = %ticket.ticket_id,
-                        error = %format!("{abort_error:#}"),
-                        "failed to abort cache replication write ticket after copy failure"
+                        error = %format!("{settle_error:#}"),
+                        "failed to settle cache replication write ticket after copy failure"
                     );
                     return Err(error.context(format!(
-                        "replication copy failed and aborting write ticket '{}' also failed: {abort_error:#}",
+                        "replication copy failed and settling write ticket '{}' also failed: {settle_error:#}",
                         ticket.ticket_id
                     )));
                 }
                 Err(error)
+            }
+        }
+    }
+
+    /// Settles a failed or timed-out placement copy via destination read-back
+    /// before releasing or committing its write ticket (`CACHE-31`).
+    async fn settle_failed_replication_cache_ticket(
+        &self,
+        ticket: &aos_hub_db::db::CacheWriteTicketRecord,
+        destination_fetch: &dyn SurfaceFetch,
+        now: i64,
+    ) -> Result<()> {
+        match destination_fetch
+            .inventory_evidence(&ticket.object_key)
+            .await
+        {
+            Ok(None) if ticket.prior_object.is_none() => {
+                self.db
+                    .abort_cache_write_ticket(
+                        &ticket.ticket_id,
+                        ticket.resource_version,
+                        "failed",
+                        now,
+                    )
+                    .await
+            }
+            Ok(Some(observed))
+                if ticket.prior_object.as_ref().is_some_and(|prior| {
+                    prior.size == observed.size
+                        && crate::cache_scan::sha256_hash_matches(&prior.sha256, &observed.sha256)
+                        && prior.strong_etag.as_deref().is_none_or(|expected| {
+                            observed.strong_etag.as_deref() == Some(expected)
+                        })
+                }) =>
+            {
+                self.db
+                    .abort_cache_write_ticket(
+                        &ticket.ticket_id,
+                        ticket.resource_version,
+                        "failed",
+                        now,
+                    )
+                    .await
+            }
+            Ok(Some(observed))
+                if observed.size == ticket.declared_size
+                    && ticket
+                        .intended_object_hash
+                        .as_deref()
+                        .is_some_and(|expected| {
+                            crate::cache_scan::sha256_hash_matches(expected, &observed.sha256)
+                        }) =>
+            {
+                // Destination read-back confirmed the intended bytes landed
+                // despite the copy error; commit the ticket so quota and
+                // location charges remain exact.
+                self.db
+                    .complete_cache_replication_write_ticket(
+                        &ticket.ticket_id,
+                        ticket.resource_version,
+                        observed.size,
+                        now,
+                    )
+                    .await
+            }
+            Ok(_) | Err(_) => {
+                // Destination read-back failed or observed an ambiguous object:
+                // preserve quota and GC fencing conservatively until inventory
+                // reconciles the key.
+                self.db
+                    .mark_cache_write_ticket_uncertain(
+                        &ticket.ticket_id,
+                        ticket.resource_version,
+                        now,
+                    )
+                    .await
             }
         }
     }
@@ -945,6 +1102,17 @@ impl PlacementScanController {
             )
             .await?;
         Ok(())
+    }
+}
+
+/// Normalizes an optional catalog hash (`sha256:<hex>` or raw 64-char hex) to
+/// lowercase 64-char hex suitable for `cache_write_tickets.intended_object_hash`.
+fn normalize_sha256_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.strip_prefix("sha256:").unwrap_or(raw).trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
     }
 }
 
@@ -4143,6 +4311,280 @@ mod tests {
             .await
             .unwrap()
             .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn replication_abort_readback_settles_absent_landed_and_ambiguous_outcomes() {
+        use crate::fetch::SurfaceObjectEvidence;
+
+        struct ReadbackSurface {
+            outcome: std::sync::Mutex<Option<Result<Option<SurfaceObjectEvidence>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SurfaceFetch for ReadbackSurface {
+            async fn fetch(&self, _path: &str) -> Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+
+            async fn list_page(
+                &self,
+                _prefix: &str,
+                _cursor: Option<&str>,
+                _limit: usize,
+            ) -> Result<crate::fetch::SurfaceListPage> {
+                Ok(crate::fetch::SurfaceListPage {
+                    paths: Vec::new(),
+                    next_cursor: None,
+                    evidence: BTreeMap::new(),
+                })
+            }
+
+            async fn inventory_evidence(
+                &self,
+                _path: &str,
+            ) -> Result<Option<SurfaceObjectEvidence>> {
+                self.outcome
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or_else(|| Ok(None))
+            }
+
+            fn describe(&self) -> String {
+                "readback-test-surface".into()
+            }
+        }
+
+        let (db, dest, _scan_op) = cache_scan_fixture().await;
+        let cache_id = dest.cache_id.unwrap();
+        let cache = db.binary_cache_by_id(cache_id).await.unwrap().unwrap();
+        let org_id = cache.org_id.unwrap();
+
+        let cred = db
+            .set_binding_credential_revision(
+                dest.binding_id,
+                "write",
+                "secret://rb/write/v1",
+                0,
+                &"1".repeat(64),
+                "test",
+            )
+            .await
+            .unwrap();
+        let cred = db
+            .validate_binding_credential_revision(
+                dest.binding_id,
+                "write",
+                cred.generation,
+                "valid",
+                None,
+                cred.head_resource_version,
+            )
+            .await
+            .unwrap();
+        let rev = db
+            .create_binding_write_revision(&aos_hub_db::db::NewBindingWriteRevision {
+                binding_id: dest.binding_id,
+                write_credential_generation: cred.generation,
+                writes_supported: true,
+                conditional_writes_supported: false,
+                revision_fingerprint: "rb-rev-fp".into(),
+                capability_fingerprint: "rb-cap-fp".into(),
+            })
+            .await
+            .unwrap();
+        db.observe_binding_write_revision(dest.binding_id, rev.revision, "valid", None, None)
+            .await
+            .unwrap();
+        let ws = db
+            .binding_write_state(dest.binding_id)
+            .await
+            .unwrap()
+            .unwrap();
+        db.set_current_binding_write_revision(dest.binding_id, rev.revision, ws.resource_version)
+            .await
+            .unwrap();
+
+        let surfaces: Arc<dyn SurfaceProvider> = Arc::new(EmptySurfaceProvider);
+        let controller = PlacementScanController::new(Arc::clone(&db), surfaces);
+        let now = clock::now_unix_secs();
+        let ctx = aos_hub_db::db::CacheReplicationCopyContext {
+            operation_id: "op-rb".into(),
+            source_placement_id: dest.id,
+            source_expected_etag: None,
+        };
+
+        // 1. Read-back sees absent -> aborts ticket, releases quota, removes copy record.
+        let t_absent = db
+            .begin_cache_replication_write_ticket(
+                "repl:rb-absent",
+                cache_id,
+                dest.id,
+                dest.resource_version,
+                "nar/rb-absent.nar.zst",
+                100,
+                Some(org_id),
+                100,
+                0,
+                now + 300,
+                now,
+                Some(&"a".repeat(64)),
+                None,
+                &[],
+                Some(&ctx),
+            )
+            .await
+            .unwrap();
+        assert_eq!(db.org_usage(org_id).await.unwrap().used_bytes, 100);
+        let absent_surface = ReadbackSurface {
+            outcome: std::sync::Mutex::new(Some(Ok(None))),
+        };
+        assert!(
+            controller
+                .finish_replication_cache_ticket(
+                    Some(t_absent.clone()),
+                    &absent_surface,
+                    Err(anyhow::anyhow!("copy timed out")),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.cache_write_ticket(&t_absent.ticket_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "failed"
+        );
+        assert_eq!(db.org_usage(org_id).await.unwrap().used_bytes, 0);
+        assert!(
+            db.cache_replication_copy_record(&t_absent.ticket_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Read-back sees exact intended bytes -> completes ticket and retains quota.
+        let landed_bytes = b"exact replicated payload bytes!!";
+        let landed_hash: [u8; 32] = Sha256::digest(landed_bytes).into();
+        let landed_hex = hex::encode(landed_hash);
+        let landed_size = i64::try_from(landed_bytes.len()).unwrap();
+        let t_landed = db
+            .begin_cache_replication_write_ticket(
+                "repl:rb-landed",
+                cache_id,
+                dest.id,
+                dest.resource_version,
+                "nar/rb-landed.nar.zst",
+                landed_size,
+                Some(org_id),
+                landed_size,
+                0,
+                now + 300,
+                now,
+                Some(&landed_hex),
+                None,
+                &[],
+                Some(&ctx),
+            )
+            .await
+            .unwrap();
+        let landed_surface = ReadbackSurface {
+            outcome: std::sync::Mutex::new(Some(Ok(Some(SurfaceObjectEvidence {
+                sha256: landed_hash,
+                size: landed_size,
+                strong_etag: Some("\"etag-landed\"".into()),
+                provider_version: None,
+            })))),
+        };
+        assert!(
+            controller
+                .finish_replication_cache_ticket(
+                    Some(t_landed.clone()),
+                    &landed_surface,
+                    Err(anyhow::anyhow!("reply dropped after PUT")),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.cache_write_ticket(&t_landed.ticket_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "completed"
+        );
+        assert_eq!(db.org_usage(org_id).await.unwrap().used_bytes, landed_size);
+        assert_eq!(
+            db.cache_location_quota_charge(cache_id, dest.id, "nar/rb-landed.nar.zst")
+                .await
+                .unwrap()
+                .unwrap()
+                .charged_bytes,
+            landed_size
+        );
+        assert!(
+            db.cache_replication_copy_record(&t_landed.ticket_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 3. Read-back fails -> marks ticket uncertain, conservatively keeping quota charged.
+        let t_err = db
+            .begin_cache_replication_write_ticket(
+                "repl:rb-err",
+                cache_id,
+                dest.id,
+                dest.resource_version,
+                "nar/rb-err.nar.zst",
+                75,
+                Some(org_id),
+                75,
+                0,
+                now + 300,
+                now,
+                Some(&"d".repeat(64)),
+                None,
+                &[],
+                Some(&ctx),
+            )
+            .await
+            .unwrap();
+        let err_surface = ReadbackSurface {
+            outcome: std::sync::Mutex::new(Some(Err(anyhow::anyhow!("backend 503")))),
+        };
+        assert!(
+            controller
+                .finish_replication_cache_ticket(
+                    Some(t_err.clone()),
+                    &err_surface,
+                    Err(anyhow::anyhow!("copy network reset")),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.cache_write_ticket(&t_err.ticket_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "completed"
+        );
+        assert_eq!(
+            db.org_usage(org_id).await.unwrap().used_bytes,
+            landed_size + 75
+        );
+        assert!(
+            db.cache_replication_copy_record(&t_err.ticket_id)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }

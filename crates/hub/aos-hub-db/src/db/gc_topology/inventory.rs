@@ -1,6 +1,6 @@
 //! Placement-scoped cache inventory staging, evidence queries, and atomic publication.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 use sha2::Digest as _;
@@ -9,11 +9,79 @@ use crate::backend::{CheckedStatement, Statement};
 use crate::db::{Database, validate_key_bytes};
 
 use super::types::{
-    CacheInventoryListedObject, CacheInventoryNarinfoCandidate, CacheObjectPresenceObservation,
-    MAX_CACHE_INVENTORY_LISTED_OBJECT_BATCH, digest_text, epoch_assertion_statement,
+    CACHE_ORPHAN_ARCHIVE_GRACE_SECS, CacheInventoryListedObject, CacheInventoryNarinfoCandidate,
+    CacheObjectPresenceObservation, CacheOrphanArchiveRecord,
+    MAX_CACHE_INVENTORY_LISTED_OBJECT_BATCH, cache_inventory_gen_attempt_config_key,
+    cache_orphan_archives_config_key, digest_text, epoch_assertion_statement,
     epoch_update_statement, validate_optional_provider_version, validate_stable_key,
     validate_store_hash,
 };
+use super::write_tickets::{CACHE_INVENTORY_ATTEMPT_COUNTER_KEY, CACHE_INVENTORY_ATTEMPT_ZERO};
+
+/// Formats an inventory attempt counter as a 20-digit zero-padded decimal
+/// string so SQL string ordering matches exact integer ordering across SQLite,
+/// PostgreSQL, and MySQL (`CACHE-3`).
+fn format_inventory_attempt(attempt: u64) -> String {
+    format!("{attempt:020}")
+}
+
+/// Returns a SQL predicate true when `ticket_alias` completed before the
+/// inventory attempt `gen_attempt_param` began (`CACHE-3`).
+///
+/// Compares monotone attempt counters stored in `instance_config` whenever
+/// both stamps exist, falling back to `finished_at <= inv_created_at_expr`
+/// only for legacy/fixture rows written without attempt metadata.
+fn ticket_covered_by_inventory_sql(
+    ticket_alias: &str,
+    gen_attempt_param: &str,
+    inv_created_at_expr: &str,
+) -> String {
+    format!(
+        "(
+           (CAST({gen_attempt_param} AS VARCHAR) IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM instance_config ticket_attempt
+              WHERE ticket_attempt.config_key = 'cache_ticket_completed_attempt:' || {ticket_alias}.ticket_id
+                AND ticket_attempt.value < {gen_attempt_param}
+            ))
+           OR (
+             (CAST({gen_attempt_param} AS VARCHAR) IS NULL
+              OR NOT EXISTS (
+                SELECT 1 FROM instance_config ticket_attempt
+                WHERE ticket_attempt.config_key = 'cache_ticket_completed_attempt:' || {ticket_alias}.ticket_id
+              ))
+             AND {ticket_alias}.finished_at <= {inv_created_at_expr}
+           )
+         )"
+    )
+}
+
+/// Returns a SQL predicate true when `ticket_alias` completed at or after the
+/// inventory attempt `gen_attempt_param` began (`CACHE-3`).
+fn ticket_after_inventory_begin_sql(
+    ticket_alias: &str,
+    gen_attempt_param: &str,
+    inv_created_at_expr: &str,
+) -> String {
+    format!(
+        "(
+           (CAST({gen_attempt_param} AS VARCHAR) IS NOT NULL
+            AND EXISTS (
+              SELECT 1 FROM instance_config ticket_attempt
+              WHERE ticket_attempt.config_key = 'cache_ticket_completed_attempt:' || {ticket_alias}.ticket_id
+                AND ticket_attempt.value >= {gen_attempt_param}
+            ))
+           OR (
+             (CAST({gen_attempt_param} AS VARCHAR) IS NULL
+              OR NOT EXISTS (
+                SELECT 1 FROM instance_config ticket_attempt
+                WHERE ticket_attempt.config_key = 'cache_ticket_completed_attempt:' || {ticket_alias}.ticket_id
+              ))
+             AND {ticket_alias}.finished_at > {inv_created_at_expr}
+           )
+         )"
+    )
+}
 
 impl Database {
     /// Discards an unpublished cache inventory so its generation can retry.
@@ -470,6 +538,21 @@ impl Database {
         if generation <= 1 || expected_epoch < 0 || lease_expires_at <= created_at {
             bail!("cache inventory successor generation or epoch is invalid");
         }
+        // CACHE-3: assign a strictly increasing attempt counter to every
+        // inventory attempt so write-ticket coverage is decided by attempt
+        // ordering rather than comparing two wall clocks.
+        let current_attempt = self
+            .instance_config_get(CACHE_INVENTORY_ATTEMPT_COUNTER_KEY)
+            .await?
+            .as_deref()
+            .unwrap_or(CACHE_INVENTORY_ATTEMPT_ZERO)
+            .parse::<u64>()
+            .context("invalid persisted cache inventory attempt counter")?;
+        let next_attempt = current_attempt
+            .checked_add(1)
+            .context("cache inventory attempt counter overflowed")?;
+        let next_attempt_text = format_inventory_attempt(next_attempt);
+        let gen_attempt_key = cache_inventory_gen_attempt_config_key(cache_id, generation);
         let statements = vec![
             // Lock `cache_gc_state` first so inventory scan begin serializes
             // against concurrent GC plan apply and deletion job claims under
@@ -529,6 +612,20 @@ impl Database {
                  WHERE placement.cache_id = ?1
                    AND placement.desired_state <> 'offline'",
                 vals![cache_id, generation, created_at],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO instance_config (config_key, value) VALUES (?1, ?2)
+                 ON CONFLICT(config_key) DO UPDATE SET
+                   value = CASE WHEN excluded.value > instance_config.value
+                     THEN excluded.value ELSE instance_config.value END",
+                vals![CACHE_INVENTORY_ATTEMPT_COUNTER_KEY, next_attempt_text],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO instance_config (config_key, value) VALUES (?1, ?2)
+                 ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+                vals![gen_attempt_key, next_attempt_text],
             )
             .unchecked(),
         ];
@@ -1155,14 +1252,41 @@ impl Database {
             .cache_gc_topology_state(cache_id)
             .await?
             .context("cache GC topology is not initialized")?;
+        let gen_attempt = self
+            .instance_config_get(&cache_inventory_gen_attempt_config_key(
+                cache_id, generation,
+            ))
+            .await?;
+        let updated_orphans_json = self
+            .compute_published_cache_orphan_archives_json(cache_id, generation, published_at)
+            .await?;
         let has_changes = self
             .cache_inventory_publication_has_changes(
                 cache_id,
                 generation,
                 owner_token,
                 state.inventory_generation,
+                gen_attempt.as_deref(),
             )
             .await?;
+        let inv_created_at_expr = "(SELECT created_at FROM cache_inventory_generations \
+            WHERE cache_id = ?1 AND generation = ?2)";
+        let after_begin_p6 = ticket_after_inventory_begin_sql("ticket", "?6", inv_created_at_expr);
+        let after_begin_p3 = ticket_after_inventory_begin_sql("ticket", "?3", inv_created_at_expr);
+        let covered_p3 = ticket_covered_by_inventory_sql(
+            "cache_write_tickets",
+            "?3",
+            "(SELECT created_at FROM cache_inventory_generations \
+             WHERE cache_id = ?1 AND generation = ?2 AND state = 'published')",
+        );
+        let covered_staged_p4 =
+            ticket_covered_by_inventory_sql("ticket", "?4", inv_created_at_expr);
+        let covered_noop_p5 = ticket_covered_by_inventory_sql(
+            "ticket",
+            "?5",
+            "(SELECT created_at FROM cache_inventory_generations \
+             WHERE cache_id = ?1 AND generation = ?3 AND state = 'published')",
+        );
 
         let mut statements = Vec::new();
         if has_changes {
@@ -1171,7 +1295,8 @@ impl Database {
             // post-scan write ticket on the key). Ordered first per `hubRank`.
             statements.push(
                 Statement::new(
-                    "UPDATE org_usage
+                    format!(
+                        "UPDATE org_usage
                      SET used_bytes = CASE
                            WHEN used_bytes > COALESCE((
                              SELECT SUM(COALESCE(charge.charged_bytes, leak.leaked_bytes))
@@ -1193,10 +1318,7 @@ impl Database {
                                    AND (ticket.active_cache_slot = 1
                                      OR (ticket.state = 'completed'
                                        AND ticket.covered_inventory_generation IS NULL
-                                       AND ticket.finished_at > (
-                                         SELECT created_at FROM cache_inventory_generations
-                                         WHERE cache_id = ?1 AND generation = ?2
-                                       )))
+                                       AND {after_begin_p6}))
                                )
                                AND NOT EXISTS (
                                  SELECT 1 FROM cache_inventory_object_observations obs
@@ -1226,10 +1348,7 @@ impl Database {
                                    AND (ticket.active_cache_slot = 1
                                      OR (ticket.state = 'completed'
                                        AND ticket.covered_inventory_generation IS NULL
-                                       AND ticket.finished_at > (
-                                         SELECT created_at FROM cache_inventory_generations
-                                         WHERE cache_id = ?1 AND generation = ?2
-                                       )))
+                                       AND {after_begin_p6}))
                                )
                                AND NOT EXISTS (
                                  SELECT 1 FROM cache_inventory_object_observations obs
@@ -1264,10 +1383,7 @@ impl Database {
                                AND (ticket.active_cache_slot = 1
                                  OR (ticket.state = 'completed'
                                    AND ticket.covered_inventory_generation IS NULL
-                                   AND ticket.finished_at > (
-                                     SELECT created_at FROM cache_inventory_generations
-                                     WHERE cache_id = ?1 AND generation = ?2
-                                   )))
+                                   AND {after_begin_p6}))
                            )
                            AND NOT EXISTS (
                              SELECT 1 FROM cache_inventory_object_observations obs
@@ -1276,13 +1392,15 @@ impl Database {
                                AND obs.object_key = leak.object_key
                                AND obs.state = 'present'
                            )
-                       )",
+                       )"
+                    ),
                     vals![
                         cache_id,
                         generation,
                         content_digest,
                         published_at,
-                        owner_token
+                        owner_token,
+                        gen_attempt.as_deref()
                     ],
                 )
                 .unchecked(),
@@ -1449,7 +1567,8 @@ impl Database {
         if has_changes {
             statements.extend([
                 Statement::new(
-                    "INSERT INTO surface_objects
+                    format!(
+                        "INSERT INTO surface_objects
                        (cache_id, object_key, object_kind, partition_key,
                         content_hash, size, lifecycle_state, created_at, updated_at)
                      SELECT staged.cache_id, staged.object_key, 'immutable',
@@ -1462,10 +1581,24 @@ impl Database {
                          WHERE canonical.cache_id = staged.cache_id
                            AND canonical.generation = staged.generation
                            AND canonical.object_key = staged.object_key)
+                       AND (
+                         EXISTS (SELECT 1 FROM cache_inventory_object_observations obs
+                           WHERE obs.cache_id = staged.cache_id
+                             AND obs.generation = staged.generation
+                             AND obs.object_key = staged.object_key
+                             AND obs.state = 'present')
+                         OR EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                           WHERE ticket.cache_id = staged.cache_id
+                             AND ticket.object_key = staged.object_key
+                             AND ticket.state = 'completed'
+                             AND ticket.covered_inventory_generation IS NULL
+                             AND {covered_staged_p4})
+                       )
                        AND NOT EXISTS (SELECT 1 FROM surface_objects object
                          WHERE object.cache_id = staged.cache_id
-                           AND object.object_key = staged.object_key)",
-                    vals![cache_id, generation, published_at],
+                           AND object.object_key = staged.object_key)"
+                    ),
+                    vals![cache_id, generation, published_at, gen_attempt.as_deref()],
                 )
                 .unchecked(),
                 Statement::new(
@@ -1681,20 +1814,20 @@ impl Database {
                 )
                 .unchecked(),
                 Statement::new(
-                    "UPDATE cache_write_tickets
+                    format!(
+                        "UPDATE cache_write_tickets
                      SET covered_inventory_generation = ?2,
                          resource_version = resource_version + 1
                      WHERE cache_id = ?1 AND state = 'completed'
                        AND covered_inventory_generation IS NULL
-                       AND finished_at <= (SELECT created_at
-                         FROM cache_inventory_generations
-                         WHERE cache_id = ?1 AND generation = ?2
-                           AND state = 'published')",
-                    vals![cache_id, generation],
+                       AND {covered_p3}"
+                    ),
+                    vals![cache_id, generation, gen_attempt.as_deref()],
                 )
                 .unchecked(),
                 Statement::new(
-                    "DELETE FROM cache_location_quota_charges
+                    format!(
+                        "DELETE FROM cache_location_quota_charges
                      WHERE cache_id = ?1
                        AND placement_id IN (
                          SELECT scan.placement_id
@@ -1714,10 +1847,7 @@ impl Database {
                            AND (ticket.active_cache_slot = 1
                              OR (ticket.state = 'completed'
                                AND ticket.covered_inventory_generation IS NULL
-                               AND ticket.finished_at > (
-                                 SELECT created_at FROM cache_inventory_generations
-                                 WHERE cache_id = ?1 AND generation = ?2
-                               )))
+                               AND {after_begin_p3}))
                        )
                        AND NOT EXISTS (
                          SELECT 1 FROM cache_inventory_object_observations obs
@@ -1725,12 +1855,14 @@ impl Database {
                            AND obs.placement_id = cache_location_quota_charges.placement_id
                            AND obs.object_key = cache_location_quota_charges.object_key
                            AND obs.state = 'present'
-                       )",
-                    vals![cache_id, generation],
+                       )"
+                    ),
+                    vals![cache_id, generation, gen_attempt.as_deref()],
                 )
                 .unchecked(),
                 Statement::new(
-                    "DELETE FROM cache_gc_leaks
+                    format!(
+                        "DELETE FROM cache_gc_leaks
                      WHERE cache_id = ?1
                        AND placement_id IN (
                          SELECT scan.placement_id
@@ -1744,12 +1876,10 @@ impl Database {
                            AND (ticket.active_cache_slot = 1
                              OR (ticket.state = 'completed'
                                AND ticket.covered_inventory_generation IS NULL
-                               AND ticket.finished_at > (
-                                 SELECT created_at FROM cache_inventory_generations
-                                 WHERE cache_id = ?1 AND generation = ?2
-                               )))
-                       )",
-                    vals![cache_id, generation],
+                               AND {after_begin_p3}))
+                       )"
+                    ),
+                    vals![cache_id, generation, gen_attempt.as_deref()],
                 )
                 .unchecked(),
                 epoch_update_statement(
@@ -1791,32 +1921,245 @@ impl Database {
                 )
                 .unchecked(),
                 Statement::new(
-                    "UPDATE cache_gc_state
+                    format!(
+                        "UPDATE cache_gc_state
                      SET inventory_generation = ?3
                      WHERE cache_id = ?1 AND epoch = ?2
                        AND inventory_generation = ?4
                        AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
                          WHERE ticket.cache_id = ?1 AND ticket.state = 'completed'
                            AND ticket.covered_inventory_generation IS NULL
-                           AND ticket.finished_at <= (SELECT created_at
-                             FROM cache_inventory_generations
-                             WHERE cache_id = ?1 AND generation = ?3
-                               AND state = 'published'))",
+                           AND {covered_noop_p5})"
+                    ),
                     vals![
                         cache_id,
                         expected_epoch,
                         generation,
-                        state.inventory_generation
+                        state.inventory_generation,
+                        gen_attempt.as_deref()
                     ],
                 )
                 .expecting(1),
             ]);
         }
 
+        // CACHE-25: persist the updated orphan-archive ledger atomically with
+        // inventory publication so first-seen timestamps survive across scans
+        // and adopted or vanished archives are removed immediately.
+        statements.push(
+            Statement::new(
+                "INSERT INTO instance_config (config_key, value) VALUES (?1, ?2)
+                 ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+                vals![
+                    cache_orphan_archives_config_key(cache_id),
+                    updated_orphans_json
+                ],
+            )
+            .unchecked(),
+        );
+
         statements.extend(prune_superseded_cache_inventory_statements(
             cache_id, generation,
         ));
         self.backend.checked_batch(&statements).await
+    }
+
+    /// Returns all currently tracked orphan archives (`nar/...` objects observed
+    /// on placements with no naming `.narinfo` in `cache_objects`) for `cache_id`
+    /// (`CACHE-25`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or malformed persisted JSON.
+    pub async fn cache_orphan_archives(
+        &self,
+        cache_id: i64,
+    ) -> Result<Vec<CacheOrphanArchiveRecord>> {
+        let key = cache_orphan_archives_config_key(cache_id);
+        let Some(raw) = self.instance_config_get(&key).await? else {
+            return Ok(Vec::new());
+        };
+        let records: Vec<CacheOrphanArchiveRecord> =
+            serde_json::from_str(&raw).context("decoding cache orphan archive ledger")?;
+        Ok(records)
+    }
+
+    /// Returns tracked orphan archives past their orphan grace period that have
+    /// no active `.narinfo` sharer, no active or uncovered write ticket, and no
+    /// active deletion job (`CACHE-25`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or malformed persisted JSON.
+    pub async fn list_eligible_cache_orphan_archives(
+        &self,
+        cache_id: i64,
+        now: i64,
+        grace_secs: Option<i64>,
+    ) -> Result<Vec<CacheOrphanArchiveRecord>> {
+        let effective_grace = grace_secs.unwrap_or(CACHE_ORPHAN_ARCHIVE_GRACE_SECS).max(0);
+        let orphans = self.cache_orphan_archives(cache_id).await?;
+        let mut eligible = Vec::new();
+        for orphan in orphans {
+            if orphan.first_seen_at.saturating_add(effective_grace) > now {
+                continue;
+            }
+            let blocked = self
+                .backend
+                .query_opt(
+                    "SELECT 1 FROM binary_caches cache
+                     WHERE cache.id = ?1
+                       AND (
+                         EXISTS (
+                           SELECT 1 FROM cache_objects obj
+                           JOIN surface_objects nar
+                             ON nar.id = obj.nar_surface_object_id
+                            AND nar.cache_id = obj.cache_id
+                           WHERE obj.cache_id = ?1
+                             AND obj.lifecycle_state = 'active'
+                             AND nar.object_key = ?3
+                         )
+                         OR EXISTS (
+                           SELECT 1 FROM cache_write_tickets ticket
+                           WHERE ticket.cache_id = ?1
+                             AND ticket.object_key = ?3
+                             AND (ticket.active_cache_slot = 1
+                               OR (ticket.state = 'completed'
+                                 AND ticket.covered_inventory_generation IS NULL))
+                         )
+                         OR EXISTS (
+                           SELECT 1 FROM object_deletion_jobs job
+                           JOIN surface_objects obj
+                             ON obj.id = job.surface_object_id
+                            AND obj.cache_id = job.cache_id
+                           WHERE job.cache_id = ?1
+                             AND job.placement_id = ?2
+                             AND job.active_slot = 1
+                             AND obj.object_key = ?3
+                         )
+                       )",
+                    &vals![cache_id, orphan.placement_id, orphan.object_key.as_str()],
+                )
+                .await?
+                .is_some();
+            if !blocked {
+                eligible.push(orphan);
+            }
+        }
+        Ok(eligible)
+    }
+
+    /// Computes the next serialized orphan-archive ledger for `cache_id` from
+    /// the building inventory generation (`CACHE-25`).
+    async fn compute_published_cache_orphan_archives_json(
+        &self,
+        cache_id: i64,
+        generation: i64,
+        published_at: i64,
+    ) -> Result<String> {
+        let scanned_rows = self
+            .backend
+            .query(
+                "SELECT placement_id FROM cache_inventory_placement_scans
+                 WHERE cache_id = ?1 AND generation = ?2",
+                &vals![cache_id, generation],
+            )
+            .await?;
+        let mut scanned_placements = BTreeSet::new();
+        for row in scanned_rows {
+            scanned_placements.insert(row.get::<i64>(0)?);
+        }
+
+        let existing = self.cache_orphan_archives(cache_id).await?;
+        let mut prior_by_key: BTreeMap<(i64, String), CacheOrphanArchiveRecord> = existing
+            .into_iter()
+            .map(|record| ((record.placement_id, record.object_key.clone()), record))
+            .collect();
+
+        // Collect all observed `nar/...` keys across the scanned placements
+        // (from listed objects and present observations) that are named by
+        // neither a staged candidate narinfo nor an active `cache_objects` row.
+        let orphan_rows = self
+            .backend
+            .query(
+                "SELECT observed.placement_id, observed.object_key,
+                        observed.observed_sha256, observed.observed_size,
+                        observed.etag, observed.provider_version
+                 FROM (
+                   SELECT listed.placement_id, listed.object_key,
+                          listed.observed_sha256, listed.observed_size,
+                          listed.etag, listed.provider_version
+                   FROM cache_inventory_listed_objects listed
+                   WHERE listed.cache_id = ?1 AND listed.generation = ?2
+                     AND listed.object_key LIKE 'nar/%'
+                   UNION
+                   SELECT obs.placement_id, obs.object_key,
+                          COALESCE(obs.observed_hash, ''), COALESCE(obs.observed_size, 0),
+                          obs.etag, obs.provider_version
+                   FROM cache_inventory_object_observations obs
+                   WHERE obs.cache_id = ?1 AND obs.generation = ?2
+                     AND obs.state = 'present'
+                     AND obs.object_key LIKE 'nar/%'
+                     AND NOT EXISTS (
+                       SELECT 1 FROM cache_inventory_listed_objects listed
+                       WHERE listed.cache_id = obs.cache_id
+                         AND listed.generation = obs.generation
+                         AND listed.placement_id = obs.placement_id
+                         AND listed.object_key = obs.object_key
+                     )
+                 ) observed
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM cache_inventory_narinfo_candidates candidate
+                   WHERE candidate.cache_id = ?1 AND candidate.generation = ?2
+                     AND candidate.nar_object_key = observed.object_key
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM cache_objects obj
+                   JOIN surface_objects nar
+                     ON nar.id = obj.nar_surface_object_id
+                    AND nar.cache_id = obj.cache_id
+                   WHERE obj.cache_id = ?1
+                     AND obj.lifecycle_state = 'active'
+                     AND nar.object_key = observed.object_key
+                 )
+                 ORDER BY observed.placement_id, observed.object_key",
+                &vals![cache_id, generation],
+            )
+            .await?;
+
+        let mut next: BTreeMap<(i64, String), CacheOrphanArchiveRecord> = BTreeMap::new();
+        // Retain prior orphan entries on placements not included in this scan.
+        for ((placement_id, object_key), record) in &prior_by_key {
+            if !scanned_placements.contains(placement_id) {
+                next.insert((*placement_id, object_key.clone()), record.clone());
+            }
+        }
+        for row in orphan_rows {
+            let placement_id: i64 = row.get(0)?;
+            let object_key: String = row.get(1)?;
+            let observed_sha256: String = row.get(2)?;
+            let observed_size: i64 = row.get(3)?;
+            let etag: Option<String> = row.get(4)?;
+            let provider_version: Option<String> = row.get(5)?;
+            let first_seen_at = prior_by_key
+                .remove(&(placement_id, object_key.clone()))
+                .map_or(published_at, |prior| prior.first_seen_at);
+            next.insert(
+                (placement_id, object_key.clone()),
+                CacheOrphanArchiveRecord {
+                    placement_id,
+                    object_key,
+                    first_seen_at,
+                    last_seen_at: published_at,
+                    observed_sha256,
+                    observed_size,
+                    etag,
+                    provider_version,
+                },
+            );
+        }
+        let ordered: Vec<CacheOrphanArchiveRecord> = next.into_values().collect();
+        serde_json::to_string(&ordered).context("encoding cache orphan archive ledger")
     }
 
     /// Returns whether a building cache inventory differs from the live cache
@@ -1828,14 +2171,32 @@ impl Database {
         generation: i64,
         owner_token: &str,
         previous_inventory_generation: i64,
+        gen_attempt: Option<&str>,
     ) -> Result<bool> {
+        let covered_p5 = ticket_covered_by_inventory_sql("ticket", "?5", "inventory.created_at");
+        let after_begin_p5 =
+            ticket_after_inventory_begin_sql("ticket", "?5", "inventory.created_at");
         let row = self
             .backend
             .query_opt(
-                "SELECT CASE WHEN
+                &format!(
+                    "SELECT CASE WHEN
                    EXISTS (
                      SELECT 1 FROM cache_inventory_staged_surface_objects staged
                      WHERE staged.cache_id = ?1 AND staged.generation = ?2
+                       AND (
+                         EXISTS (SELECT 1 FROM cache_inventory_object_observations obs
+                           WHERE obs.cache_id = staged.cache_id
+                             AND obs.generation = staged.generation
+                             AND obs.object_key = staged.object_key
+                             AND obs.state = 'present')
+                         OR EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                           WHERE ticket.cache_id = staged.cache_id
+                             AND ticket.object_key = staged.object_key
+                             AND ticket.state = 'completed'
+                             AND ticket.covered_inventory_generation IS NULL
+                             AND {covered_p5})
+                       )
                        AND NOT EXISTS (
                          SELECT 1 FROM surface_objects object
                          WHERE object.cache_id = staged.cache_id
@@ -1952,7 +2313,7 @@ impl Database {
                      SELECT 1 FROM cache_write_tickets ticket
                      WHERE ticket.cache_id = ?1 AND ticket.state = 'completed'
                        AND ticket.covered_inventory_generation IS NULL
-                       AND ticket.finished_at <= inventory.created_at
+                       AND {covered_p5}
                    )
                    OR EXISTS (
                      SELECT 1 FROM cache_inventory_placement_scans curr
@@ -1985,7 +2346,7 @@ impl Database {
                            AND (ticket.active_cache_slot = 1
                              OR (ticket.state = 'completed'
                                AND ticket.covered_inventory_generation IS NULL
-                               AND ticket.finished_at > inventory.created_at))
+                               AND {after_begin_p5}))
                        )
                    )
                    OR EXISTS (
@@ -2000,12 +2361,14 @@ impl Database {
                  THEN 1 ELSE 0 END
                  FROM cache_inventory_generations inventory
                  WHERE inventory.cache_id = ?1 AND inventory.generation = ?2
-                   AND inventory.state = 'building' AND inventory.owner_token = ?3",
+                   AND inventory.state = 'building' AND inventory.owner_token = ?3"
+                ),
                 &vals![
                     cache_id,
                     generation,
                     owner_token,
-                    previous_inventory_generation
+                    previous_inventory_generation,
+                    gen_attempt
                 ],
             )
             .await?;

@@ -41,17 +41,19 @@ pub use retention::CACHE_RETENTION_REFRESH_LEASE_TIMEOUT_SECS;
 pub use test_fixtures::TestWriteTicketSettlement;
 pub use types::{
     ActivateCacheObject, ApplyCacheGcPlan, BeginCacheGcGeneration, BeginRetentionRefresh,
-    CacheGcActionDependencyInput, CacheGcCoverageError, CacheGcLeakRecord, CacheGcPlanActionInput,
-    CacheGcPlanActionView, CacheGcPlanObjectActionInput, CacheGcPlanObjectInput,
-    CacheGcPlanObjectView, CacheGcPlanView, CacheGcPolicyRecord, CacheGcStateRecord,
-    CacheInventoryListedObject, CacheInventoryNarinfoCandidate, CacheLocationQuotaChargeRecord,
-    CacheMetrics, CacheMultipartUploadRecord, CacheObjectPresenceObservation, CacheObjectRecord,
-    CacheRetentionSubscriptionRecord, CacheRootReasonRecord, CacheUsage, CacheWriteTicketRecord,
-    CreateCacheGcPlan, CreateManualRetentionRoot, DeletionAttempt,
-    MAX_CACHE_INVENTORY_LISTED_OBJECT_BATCH, ManualRetentionRootRecord, ObjectDeletionJobRecord,
-    ReapableCacheObjectTombstone, RecordObjectDeletionAttemptResponse, RenewRetentionLease,
-    RetentionLeaseRecord, RetentionRefreshReason, SetCacheRetentionSubscriptionTopology,
-    WriteObjectIdentity, WriteTicketPartRecord,
+    CACHE_ORPHAN_ARCHIVE_GRACE_SECS, CacheGcActionDependencyInput, CacheGcCoverageError,
+    CacheGcLeakRecord, CacheGcPlanActionInput, CacheGcPlanActionView, CacheGcPlanObjectActionInput,
+    CacheGcPlanObjectInput, CacheGcPlanObjectView, CacheGcPlanView, CacheGcPolicyRecord,
+    CacheGcStateRecord, CacheInventoryListedObject, CacheInventoryNarinfoCandidate,
+    CacheLocationQuotaChargeRecord, CacheMetrics, CacheMultipartUploadRecord,
+    CacheObjectPresenceObservation, CacheObjectRecord, CacheOrphanArchiveRecord,
+    CacheReplicationCopyContext, CacheReplicationCopyRecord, CacheRetentionSubscriptionRecord,
+    CacheRootReasonRecord, CacheUsage, CacheWriteTicketRecord, CreateCacheGcPlan,
+    CreateManualRetentionRoot, DeletionAttempt, MAX_CACHE_INVENTORY_LISTED_OBJECT_BATCH,
+    ManualRetentionRootRecord, ObjectDeletionJobRecord, ReapableCacheObjectTombstone,
+    RecordObjectDeletionAttemptResponse, RenewRetentionLease, RetentionLeaseRecord,
+    RetentionRefreshReason, SetCacheRetentionSubscriptionTopology, WriteObjectIdentity,
+    WriteTicketPartRecord,
 };
 pub(in crate::db) use write_tickets::row_to_cache_write_ticket;
 pub use write_tickets::{

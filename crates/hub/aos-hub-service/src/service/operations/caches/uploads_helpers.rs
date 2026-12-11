@@ -403,6 +403,103 @@ impl RpcService {
                                 .map_err(RpcError::internal)?;
                             completed_placements.insert(backend.placement_id);
                         }
+                        Some(observed) if object.object_kind == "mutable_pointer" => {
+                            // CACHE-40: settle mutable-pointer PossiblyCompleted
+                            // aborts via read-back + pointer version-fence
+                            // verification instead of refusing forever.
+                            let now = clock::now_unix_secs();
+                            let matches_target = observed.size == object.expected_size
+                                && crate::cache_scan::sha256_hash_matches(
+                                    &object.expected_hash,
+                                    &observed.sha256,
+                                );
+                            let publication = self
+                                .db
+                                .registry_publication(&upload.publication_id)
+                                .await
+                                .map_err(RpcError::internal)?
+                                .ok_or_else(|| RpcError::not_found("registry publication"))?;
+                            let parent_pointer = if let Some(parent_id) =
+                                publication.parent_publication_id.as_deref()
+                            {
+                                self.db
+                                    .registry_publication_upload_objects(parent_id)
+                                    .await
+                                    .map_err(RpcError::internal)?
+                                    .into_iter()
+                                    .find(|entry| {
+                                        entry.object_kind == "mutable_pointer"
+                                            && entry.object_key == object.object_key
+                                    })
+                            } else {
+                                None
+                            };
+                            let matches_parent = parent_pointer.as_ref().is_some_and(|parent| {
+                                observed.size == parent.expected_size
+                                    && crate::cache_scan::sha256_hash_matches(
+                                        &parent.expected_hash,
+                                        &observed.sha256,
+                                    )
+                            });
+                            let matches_prior_catalog = if parent_pointer.is_none() {
+                                self.db
+                                    .surface_object(object.surface_object_id)
+                                    .await
+                                    .map_err(RpcError::internal)?
+                                    .is_some_and(|surface_obj| {
+                                        surface_obj.size == Some(observed.size)
+                                            && surface_obj.content_hash.as_deref().is_some_and(
+                                                |prior_hash| {
+                                                    crate::cache_scan::sha256_hash_matches(
+                                                        prior_hash,
+                                                        &observed.sha256,
+                                                    )
+                                                },
+                                            )
+                                    })
+                            } else {
+                                false
+                            };
+                            if matches_target {
+                                let db_lease_token = self
+                                    .lease
+                                    .is_database_backed()
+                                    .then_some(upload.publication_id.as_str());
+                                self.db
+                                    .verify_registry_publication_pointer_fence(
+                                        &upload.publication_id,
+                                        registry.id,
+                                        db_lease_token,
+                                        now,
+                                    )
+                                    .await
+                                    .map_err(|error| {
+                                        RpcError::FailedPrecondition(format!("{error:#}"))
+                                    })?;
+                                self.db
+                                    .record_registry_publication_object_presence(
+                                        &upload.publication_id,
+                                        object.surface_object_id,
+                                        backend.placement_id,
+                                        &object.expected_hash,
+                                        observed.size,
+                                        observed.strong_etag.as_deref(),
+                                        now,
+                                    )
+                                    .await
+                                    .map_err(RpcError::internal)?;
+                                completed_placements.insert(backend.placement_id);
+                            } else if matches_parent || matches_prior_catalog {
+                                // Prior pointer head remains intact on this
+                                // placement: the racing completion did not land,
+                                // so this placement settles cleanly as aborted.
+                            } else {
+                                return Err(RpcError::FailedPrecondition(
+                                    "multipart abort observed an unexpected object at target key"
+                                        .into(),
+                                ));
+                            }
+                        }
                         Some(_) => {
                             return Err(RpcError::FailedPrecondition(
                                 "multipart abort observed an unexpected object at target key"
