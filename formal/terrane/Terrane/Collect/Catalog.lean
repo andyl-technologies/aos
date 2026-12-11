@@ -249,12 +249,41 @@ recalls and `d`'s per-domain recalls. -/
 def effectiveRecalls (s : CatalogState ι α) (d : Domains.Domain) : Provenance.RecallSet :=
   ⟨s.globalRecalls.entries ++ (s.domainRecalls d).entries⟩
 
+/-- Maximum `compactorEpoch` among all manifests for domain `d` currently in
+`s.manifests` (100% observable from S3 listing, matching
+`Multimap.resolveLatestManifest`). -/
+def maxEpochIn (s : CatalogState ι α) (d : Domains.Domain) : Nat :=
+  Multimap.maxCompactorEpoch
+    ((s.manifests.filter fun m => m.manifest.domain == d).map (·.manifest))
+
+/-- Purely observable accepted manifests for domain `d` at the highest observed
+compactor epoch for `d` (`m.manifest.compactorEpoch = maxEpochIn s d`). -/
+def acceptedManifestsIn (s : CatalogState ι α) (d : Domains.Domain) :
+    List (StoredManifest ι α) :=
+  s.manifests.filter fun m =>
+    m.manifest.domain == d && m.manifest.compactorEpoch == maxEpochIn s d
+
+/-- All purely observable accepted manifests across all domains (`m` is at the
+highest observed compactor epoch for its own `m.manifest.domain`). -/
+def acceptedManifests (s : CatalogState ι α) : List (StoredManifest ι α) :=
+  s.manifests.filter fun m => m.manifest.compactorEpoch == maxEpochIn s m.manifest.domain
+
+/-- All candidate variants currently visible in domain `d`: the latest accepted
+manifest's variants plus all uncompacted WAL variants in `d`. -/
+def domainVariants (s : CatalogState ι α) (d : Domains.Domain) : List Provenance.Variant :=
+  let prevVars :=
+    match (acceptedManifestsIn s d).find? fun m => m.manifest.seq == s.latestSeq d with
+    | none => []
+    | some prev => prev.variants
+  let walVars := (s.wals.filter fun w => w.domain == d).flatMap (·.variants)
+  prevVars ++ walVars
+
 /-- Generalized compaction-driven eviction predicate under retention policy `pol`,
 lock-free `ns = "access"` touches `touches`, and domain candidate set
 `candidates`: a variant `v` is eligible for eviction iff it is actively recalled
 OR is evicted by `Multimap.Retention.planCompactionRetention` (which strictly
-respects `protectedByLive`, per-namespace idle TTL via `effectiveLastUsed`, and
-dependency-ranked LRU quota sweeps). -/
+respects `protectedByLive`, per-namespace idle TTL via `effectiveLastUsed`,
+anti-resurrection tombstone rules, and dependency-ranked LRU quota sweeps). -/
 def EvictableWith (pol : Multimap.Retention.RetentionPolicy)
     (touches : List Multimap.Retention.AccessTouch)
     (s : CatalogState ι α) (d : Domains.Domain)
@@ -263,23 +292,25 @@ def EvictableWith (pol : Multimap.Retention.RetentionPolicy)
     v ∉ (Multimap.Retention.planCompactionRetention pol (effectiveRecalls s d)
       touches s.storeNow candidates).survivingVariants
 
-/-- Default TTL-and-recall eviction predicate (matching `CatalogTiming.variantTtl`
-with no `ns = "access"` touches and no byte quota). -/
+/-- Default compaction eviction predicate delegating directly to `EvictableWith`
+with `ttlOnlyPolicy tm.variantTtl` over `domainVariants s d`, so default
+`CatalogAllowed` / `CatalogStep` automatically inherits
+`retention_no_tombstone_resurrection` and `tombstoneGuardsLive`. -/
 def Evictable (tm : CatalogTiming) (s : CatalogState ι α) (d : Domains.Domain)
     (v : Provenance.Variant) : Prop :=
-  v.attestedAt + tm.variantTtl ≤ s.storeNow ∨
-    Provenance.isRecalled (effectiveRecalls s d) v = true
+  EvictableWith (Multimap.Retention.ttlOnlyPolicy tm.variantTtl) [] s d (domainVariants s d) v
 
 /-- Under the default TTL-only retention policy (`ttlOnlyPolicy tm.variantTtl`,
 `touches := []`) on a live-only candidate set, `EvictableWith` reduces exactly
-to `Evictable` on every candidate `v ∈ candidates`. -/
+to `v.attestedAt + tm.variantTtl ≤ s.storeNow ∨ isRecalled ... = true`. -/
 theorem evictableWith_ttlOnly_iff (tm : CatalogTiming) (s : CatalogState ι α)
     (d : Domains.Domain) {candidates : List Provenance.Variant}
     (hAllLive : ∀ u ∈ candidates, u.kind = .live) {v : Provenance.Variant}
     (hv : v ∈ candidates) :
     EvictableWith (Multimap.Retention.ttlOnlyPolicy tm.variantTtl) [] s d candidates v ↔
-      Evictable tm s d v := by
-  unfold EvictableWith Evictable
+      (v.attestedAt + tm.variantTtl ≤ s.storeNow ∨
+        Provenance.isRecalled (effectiveRecalls s d) v = true) := by
+  unfold EvictableWith
   rw [Multimap.Retention.planCompactionRetention_ttlOnly_mem tm.variantTtl
     (effectiveRecalls s d) s.storeNow hAllLive hv]
   cases hRec : Provenance.isRecalled (effectiveRecalls s d) v <;> simp
@@ -300,25 +331,6 @@ def CatalogState.empty : CatalogState ι α where
   markStarted := none
   latestSeq := fun _ => 0
   storeNow := 0
-
-/-- Maximum `compactorEpoch` among all manifests for domain `d` currently in
-`s.manifests` (100% observable from S3 listing, matching
-`Multimap.resolveLatestManifest`). -/
-def maxEpochIn (s : CatalogState ι α) (d : Domains.Domain) : Nat :=
-  Multimap.maxCompactorEpoch
-    ((s.manifests.filter fun m => m.manifest.domain == d).map (·.manifest))
-
-/-- Purely observable accepted manifests for domain `d` at the highest observed
-compactor epoch for `d` (`m.manifest.compactorEpoch = maxEpochIn s d`). -/
-def acceptedManifestsIn (s : CatalogState ι α) (d : Domains.Domain) :
-    List (StoredManifest ι α) :=
-  s.manifests.filter fun m =>
-    m.manifest.domain == d && m.manifest.compactorEpoch == maxEpochIn s d
-
-/-- All purely observable accepted manifests across all domains (`m` is at the
-highest observed compactor epoch for its own `m.manifest.domain`). -/
-def acceptedManifests (s : CatalogState ι α) : List (StoredManifest ι α) :=
-  s.manifests.filter fun m => m.manifest.compactorEpoch == maxEpochIn s m.manifest.domain
 
 theorem mem_acceptedIn_iff_mem_accepted {s : CatalogState ι α} {d : Domains.Domain}
     {m : StoredManifest ι α} :
@@ -567,9 +579,10 @@ def CatalogAllowedWith (evictable : Domains.Domain → Provenance.Variant → Pr
        | some prev =>
          acceptManifest (some prev.manifest) newM.manifest = true ∧
            (∀ v ∈ prev.variants, v ∈ newM.variants ∨ evictable d v) ∧
-           (∀ v ∈ newM.variants, v ∈ prev.variants ∨
-             ∃ w ∈ s.wals, w.domain = d ∧ v ∈ w.variants ∧
-               Provenance.isRecalled (effectiveRecalls s d) v = false)) ∧
+           (∀ v ∈ newM.variants,
+             Provenance.isRecalled (effectiveRecalls s d) v = false ∧
+               (v ∈ prev.variants ∨
+                 ∃ w ∈ s.wals, w.domain = d ∧ v ∈ w.variants))) ∧
       (∀ w ∈ s.wals, w.domain = d → w.segment.header.seq ≤ (newM.manifest.watermarkOf w.writer).seq →
         ∀ v ∈ w.variants, v ∈ newM.variants ∨ evictable d v) ∧
       (∀ p ∈ newPacks, p.tombstone = none ∧ p.born = s.storeNow ∧
@@ -3832,12 +3845,8 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
             rw [hRecTrue] at hNotRec; cases hNotRec
           | some prev =>
             rw [hFind] at hAcceptPrev
-            have hPrevAcc := List.mem_of_find?_eq_some hFind
-            have hPrevSeq : prev.manifest.seq = s.latestSeq newM.manifest.domain :=
-              beq_iff_eq.mp (by simpa using List.find?_some hFind)
-            rcases hAcceptPrev.2.2 v hvNew with hvPrev | ⟨_, _, _, _, hNotRec⟩
-            · exact ⟨prev, hPrevAcc, hPrevSeq, hvPrev⟩
-            · rw [hRecTrue] at hNotRec; cases hNotRec
+            have hNotRec := (hAcceptPrev.2.2 v hvNew).1
+            rw [hRecTrue] at hNotRec; cases hNotRec
         refine .inl ⟨r, hrMem, seq₀, epoch₀, hrMatch,
           by simp [catalogApply]; omega,
           by simp [catalogApply]; omega,
@@ -4141,7 +4150,7 @@ theorem VariantAccounted.step [DecidableEq ι] {hash : Hash} (cf : CollisionFree
             exact hNoWal w hw hDomW hvW
           | some prev =>
             rw [hFind] at hAcceptPrev
-            rcases hAcceptPrev.2.2 v hvNew with hvPrev | ⟨w, hw, hDomW, hvW, _⟩
+            rcases (hAcceptPrev.2.2 v hvNew).2 with hvPrev | ⟨w, hw, hDomW, hvW⟩
             · exact hNoMan prev (List.mem_of_find?_eq_some hFind) hvPrev
             · exact hNoWal w hw hDomW hvW
         refine .inr ⟨⟨root, hRootWf, hTokEq, hExpLe⟩, fun m hm => ?_, hNoRd', hNoWal⟩
@@ -4830,11 +4839,8 @@ theorem retention_evictable_preserves_catalogInv [DecidableEq ι] {hash : Hash}
           ⟨w, hw, hDom, hvW, hNotRecNew v hv⟩⟩
       | some prev =>
         rw [hFind] at hPrevMatch
-        refine ⟨hPrevMatch.1, fun v hvPrev => ?_, fun v hv => ?_⟩
-        · exact hEvictCov v (List.mem_append_left _ (by simp [prevVars, d, hFind, hvPrev]))
-        · rcases hPrevMatch.2 v hv with hP | ⟨w, hw, hDom, hvW⟩
-          · exact .inl hP
-          · exact .inr ⟨w, hw, hDom, hvW, hNotRecNew v hv⟩
+        refine ⟨hPrevMatch.1, fun v hvPrev => ?_, fun v hv => ⟨hNotRecNew v hv, hPrevMatch.2 v hv⟩⟩
+        exact hEvictCov v (List.mem_append_left _ (by simp [prevVars, d, hFind, hvPrev]))
     · intro w hw hDomW hWmSeq v hvW
       have hvWal : v ∈ walVars :=
         List.mem_flatMap.mpr ⟨w, List.mem_filter.mpr ⟨hw, by simp [d, hDomW, hWmSeq]⟩, hvW⟩

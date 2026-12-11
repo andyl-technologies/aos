@@ -121,7 +121,7 @@ reproduce, the user it runs as, and what it must never hold.
 | Program | Role |
 | --- | --- |
 | `terrane` | Command line: commit, checkout, fork, merge, fold, diff, log, blame, tag, delete, promote, endorse, recall, push, pull, mount, token, compact, gc. |
-| `terraned` | Gateway: the 12-route HTTP protocol in front of a store, authorization, and the protocol surfaces. |
+| `terraned` | Gateway: the 13-route HTTP protocol in front of a store, authorization, and the protocol surfaces. |
 | `terrane-gc` | The unified catalog collector. |
 | `terrane-compact` | Optional maintenance/compaction daemon: compacts WAL segments into immutable L1 manifests and refreshes short-TTL snapshot Timestamps; never deletes WALs or old packs. |
 | `terrane-cached` | Host cache: verified chunks and sealed files on one machine, leases, eviction, quota. |
@@ -144,7 +144,7 @@ reproduce, the user it runs as, and what it must never hold.
 5. `Authz`, `Trust`, `Domains`: tokens, who may do what, whose content a view
    shows, and what a caller can learn about content it may not read.
 6. `Format.*`: the bytes of every stored object and every key.
-7. `Wire`, `Wire.Gateway`, `Edge`: the 12-route HTTP protocol, the gateway's
+7. `Wire`, `Wire.Gateway`, `Edge`: the 13-route HTTP protocol, the gateway's
    decision for each request, and the stateless edge reader.
 8. `Host.*`: the cache on one machine, sealing, eviction, and recovery.
 9. `Surface`, `Overlay`, `Mount`, `Format.Index`, `Fuse`, `Composefs`,

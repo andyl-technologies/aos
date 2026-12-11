@@ -54,9 +54,9 @@ same structure from JSON and rejects unknown keys at every object level.
   follows a ref; a writer, when there is one, publishes on explicit commit or
   on `fsync`. A writable exposure moves a ref, so its view must name a ref.
   So must one that follows.
-* **Retention.** A cache surface (REAPI, OCI, GitHub Actions) may name a
-  retention age in seconds: `terrane retain` removes entries not used for
-  that long (`Terrane.Multimap.Retention`). Without one the cache only grows.
+* **Retention.** A cache surface (Nix, REAPI, OCI, GitHub Actions) may name a
+  retention age in seconds: compaction-driven retention removes entries not used
+  for that long (`Terrane.Multimap.Retention`). Without one the cache only grows.
   No other surface has entries to expire.
 * **Staging age.** How long the gateway keeps an upload that has not been
   completed (an OCI upload session, a reserved Actions save, a Nix archive
@@ -183,7 +183,7 @@ def SurfaceKind.mounted : SurfaceKind → Bool
 
 /-- Whether a surface is a cache whose entries retention may expire. -/
 def SurfaceKind.expires : SurfaceKind → Bool
-  | .reapi | .oci | .actions => true
+  | .nix | .reapi | .oci | .actions => true
   | _ => false
 
 /-- One view exposed through one surface. -/
@@ -343,6 +343,8 @@ inductive Problem where
   | zeroWriterTtl
   /-- Collector timing has `readerTtl = 0`. -/
   | zeroReaderTtl
+  /-- Collector timing has `variantTtl = 0`. -/
+  | zeroVariantTtl
   /-- Collector timing fails `max(writerTtl, readerTtl) + 2 * listLag < grace`. -/
   | graceTooShort
   /-- The gateway listening address is empty. -/
@@ -420,6 +422,7 @@ def Problem.code : Problem → Text × List Text
   | .zeroStagingAge => (t!"zeroStagingAge", [])
   | .zeroWriterTtl => (t!"zeroWriterTtl", [])
   | .zeroReaderTtl => (t!"zeroReaderTtl", [])
+  | .zeroVariantTtl => (t!"zeroVariantTtl", [])
   | .graceTooShort => (t!"graceTooShort", [])
   | .badGatewayAddress => (t!"badGatewayAddress", [])
   | .unpairedTls => (t!"unpairedTls", [])
@@ -625,6 +628,7 @@ def retentionProblems (exposures : List Exposure) : List Problem :=
 def timingProblems (timing : Collect.Catalog.CatalogTiming) : List Problem :=
   (if timing.writerTtl = 0 then [.zeroWriterTtl] else []) ++
   (if timing.readerTtl = 0 then [.zeroReaderTtl] else []) ++
+  (if timing.variantTtl = 0 then [.zeroVariantTtl] else []) ++
   (if timing.writerTtl + 2 * timing.listLag < timing.grace &&
       timing.readerTtl + 2 * timing.listLag < timing.grace then []
    else [.graceTooShort])
@@ -1123,20 +1127,22 @@ theorem valid_retention (valid : Valid config) :
   refine ⟨isCache, Nat.pos_of_ne_zero fun zero => ?_⟩
   simp [set, zero] at positive
 
-/-- Valid timing has positive writer and reader TTLs and satisfies
+/-- Valid timing has positive writer, reader, and variant TTLs and satisfies
 `Collect.Catalog.CatalogTiming.Valid`. -/
 theorem valid_timing (valid : Valid config) :
-    0 < config.timing.writerTtl ∧ 0 < config.timing.readerTtl ∧ config.timing.Valid := by
+    0 < config.timing.writerTtl ∧ 0 < config.timing.readerTtl ∧
+      0 < config.timing.variantTtl ∧ config.timing.Valid := by
   simp only [Valid, problems, List.append_eq_nil_iff] at valid
   have clean := valid.1.1.1.1.1.1.1.2
   simp only [timingProblems, List.append_eq_nil_iff] at clean
-  obtain ⟨⟨hW, hR⟩, hG⟩ := clean
+  obtain ⟨⟨⟨hW, hR⟩, hV⟩, hG⟩ := clean
   have hWPos : 0 < config.timing.writerTtl := Nat.pos_of_ne_zero fun z => by simp [z] at hW
   have hRPos : 0 < config.timing.readerTtl := Nat.pos_of_ne_zero fun z => by simp [z] at hR
+  have hVPos : 0 < config.timing.variantTtl := Nat.pos_of_ne_zero fun z => by simp [z] at hV
   split at hG
   · rename_i hOk
     simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
-    exact ⟨hWPos, hRPos, hOk.1, hOk.2⟩
+    exact ⟨hWPos, hRPos, hVPos, hOk.1, hOk.2⟩
   · cases hG
 
 /-- The unified catalog collector's safety theorem applies to every valid
@@ -1151,7 +1157,7 @@ theorem valid_collector_safe {ι α : Type} [DecidableEq ι]
     (run : Star (Collect.Catalog.CatalogStep hash authScheme config.timing packDomain g variantObjects) s₀ s) :
     ∀ d o, Collect.Catalog.CatalogRootedIn config.timing g s d o →
       Collect.Catalog.ReadableIn packDomain d s.packs o :=
-  Collect.Catalog.unified_catalog_gc_safe (valid_timing valid).2.2 init run
+  Collect.Catalog.unified_catalog_gc_safe (valid_timing valid).2.2.2 init run
 
 /-! ## An example -/
 

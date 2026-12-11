@@ -195,8 +195,8 @@ def number (text : Bytes) : Option Nat :=
 /-- The width of a sequence number in a log key. -/
 def seqWidth : Nat := 20
 
-/-- The bound on a sequence number in a log key: `2^64` (`Cbor.limit`),
-matching the CBOR unsigned integer bound of ref records. -/
+/-- The bound on a sequence number in a WAL or manifest key: `2^64` (`Cbor.limit`),
+matching the CBOR unsigned integer bound of WAL sequence numbers and catalog records. -/
 def seqLimit : Nat := Cbor.limit
 
 /-- Every valid sequence number fits in `seqWidth` decimal digits. -/

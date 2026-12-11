@@ -47,14 +47,15 @@ Theorems:
 * `unserved_elsewhere`, `has_not_served`, `catalogScan_not_served`: unserved
   routes (including `has`, `catalogScan`, and all writes) return `421 notServed(home)`.
 * `served_no_effect`: the home gateway writes nothing on any route the edge serves.
-* `matches_home`: on `store`, `index`, `presign`, and `catalogManifest`, the
-  edge answers identically to the home gateway with an empty replay state.
+* `matches_home`: on `store`, `index`, and `presign`, the edge answers
+  identically to the home gateway with an empty replay state.
 * `hotcache_matches_home`: whenever the edge returns `200 OK` on `catalogGet`
   (either via authenticated `cat.l1` or via a faithfully built `Multimap.Hotcache`
   committed in `manifest.hotcacheHash`), its answer is provably IDENTICAL to
   `Gateway.handle`!
 * `pack_redirect`: `packGet` returns a 307 redirect iff the home gateway would
-  have served the pack, and `absent` otherwise.
+  have served the pack, `400 invalid` on an invalid `Range` header (matching
+  `Gateway`), and `absent` otherwise.
 * `hotcache_hit_sound`: an edge `catalogGet` `200 OK` honors `FreshnessMode`,
   `selectorAdmittedByToken`, manifest-snapshot binding, full `Provenance.select`,
   and deny-overrides recalls.
@@ -113,19 +114,27 @@ def serveHotcacheGet (reader : Reader) (home : Bytes) (shelves : Domain → Shel
       | some v => ⟨.ok, .catalogRow (variantToRow key v)⟩
     | _, _ => elsewhere home
 
-/-- The edge's answer to an accepted request for a served route. -/
+/-- The edge's answer to an accepted request for a served route.
+* On `packGet`, preserves `400 invalid` for invalid `Range` headers (matching
+  `Gateway`) and issues a `307` redirect to a presigned bucket URL on success.
+* On `catalogManifest`, routes stale/missing manifests to the home gateway via
+  `421 notServed(home)` (`elsewhere home`), consistent with `catalogGet`. -/
 def answer (reader : Reader) (home : Bytes) (readable : List Domain) (shelves : Domain → Shelf)
     (now : Nat) (token : Authz.Token) (proof : Proof) (request : Request) : Route → Response
   | .packGet domain pack =>
-    if (serveRead reader readable shelves none now token proof request (.packGet domain pack)).outcome.success
-    then
+    let gw := serveRead reader readable shelves none now token proof request (.packGet domain pack)
+    if gw.outcome.success then
       match (shelves domain).findPack pack with
       | some (nonce, _) =>
         ⟨.redirect (reader.sign (.pack domain pack nonce) (now + presignLifetime)), .none⟩
       | none => absent
+    else if gw.outcome == .invalid then ⟨.invalid, .none⟩
     else absent
   | .catalogGet domain ns key =>
     serveHotcacheGet reader home shelves now token proof request domain ns key
+  | .catalogManifest domain =>
+    let gw := serveCatalogManifest reader shelves none now request domain
+    if gw.outcome.success then gw else elsewhere home
   | route => serveRead reader readable shelves none now token proof request route
 
 /-- The edge reader. `shelves` is the store as GET and LIST return it. -/
@@ -190,13 +199,14 @@ private theorem maskedForRoute_of_served (readable : List Domain) {route : Route
     maskedForRoute readable route s = masked readable s := by
   cases route <;> first | rfl | cases isServed
 
-/-- On `store`, `index`, `presign`, and `catalogManifest`, the edge answers
-identically to the home gateway with an empty replay state. -/
+/-- On `store`, `index`, and `presign`, the edge answers identically to the
+home gateway with an empty replay state. -/
 theorem matches_home (config : Config) {route : Route}
     (parsed : parse request.method request.path request.query = some route)
     (isServed : served route = true)
     (notPack : ∀ domain pack, route ≠ .packGet domain pack)
-    (notCatGet : ∀ domain ns key, route ≠ .catalogGet domain ns key) :
+    (notCatGet : ∀ domain ns key, route ≠ .catalogGet domain ns key)
+    (notCatManifest : ∀ domain, route ≠ .catalogManifest domain) :
     handle config.toReader home shelves now request =
       (Gateway.handle config ⟨shelves, Replay.empty, none⟩ now request).response := by
   unfold handle Gateway.handle
@@ -214,17 +224,21 @@ theorem matches_home (config : Config) {route : Route}
         | rfl
         | exact absurd rfl (notPack _ _)
         | exact absurd rfl (notCatGet _ _ _)
+        | exact absurd rfl (notCatManifest _)
 
 /-- A `packGet` is answered with a 307 redirect to a presigned URL iff the home
-gateway would have served the pack, and `absent` otherwise. -/
+gateway would have served the pack, `400 invalid` when the home gateway rejected
+an invalid `Range` header, and `absent` otherwise. -/
 theorem pack_redirect (config : Config) {domain : Domain} {pack : Digest}
     (parsed : parse request.method request.path request.query = some (.packGet domain pack)) :
+    let gw := (Gateway.handle config ⟨shelves, Replay.empty, none⟩ now request).response
     handle config.toReader home shelves now request =
-      if (Gateway.handle config ⟨shelves, Replay.empty, none⟩ now request).response.outcome.success then
+      if gw.outcome.success then
         match (shelves domain).findPack pack with
         | some (nonce, _) =>
           ⟨.redirect (config.sign (.pack domain pack nonce) (now + presignLifetime)), .none⟩
         | none => absent
+      else if gw.outcome == .invalid then ⟨.invalid, .none⟩
       else absent := by
   unfold handle Gateway.handle
   simp only [parsed, served, Bool.not_true, Bool.false_eq_true, ↓reduceIte, reduceCtorEq]

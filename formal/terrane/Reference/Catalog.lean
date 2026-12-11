@@ -1012,15 +1012,19 @@ private def runMultimap (j : Json) : Except String Json := do
     let extraWalEntry ← optFieldAs? (α := Bool) j "extraWalEntry" false
     let omitDeltaPackHeader ← optFieldAs? (α := Bool) j "omitDeltaPackHeader" false
     let forgedSrcVariant ← optFieldAs? (α := Bool) j "forgedSrcVariant" false
+    let srcIsTombstone ← optFieldAs? (α := Bool) j "srcIsTombstone" false
+    let supersedingSrcTombstone ← optFieldAs? (α := Bool) j "supersedingSrcTombstone" false
     let issuerPk := symbolicSigScheme.publicKey (utf8 "issuer-secret")
     let promoterIssuerSecret := if unauthorizedPromoter then "rogue-issuer" else "issuer-secret"
     let promoterWriter := utf8 "promoter-1"
     let promoterTok := mkTestToken promoterIssuerSecret "promoter-secret" promoterWriter (now + 5000)
       dstDom ⟨[.literal (ascii "wal"), .literal promoterWriter], false⟩
       [(ascii "role", ascii "release-promoter")]
+    let srcKind : EntryKind := if srcIsTombstone then .tombstone else .live
     let srcEntry : Wal.WalEntry := {
       ns := ascii "nix", key := utf8 "0000000000000000000000000000000a",
-      contentId := mkDigest "promoted-nar", metadata := utf8 "app-v1", attestedAt := now - 50
+      contentId := mkDigest "promoted-nar", metadata := utf8 "app-v1", attestedAt := now - 50,
+      kind := srcKind
     }
     let extraEntry : Wal.WalEntry := {
       ns := ascii "nix", key := utf8 "0000000000000000000000000000000b",
@@ -1037,7 +1041,18 @@ private def runMultimap (j : Json) : Except String Json := do
       unsignedPayloadHash := Wal.computeUnsignedPayloadHash srcDom srcEntry,
       writerTokenId := srcTokId, rawSignature := [],
       labels := [⟨.origin, ascii "builder", ascii "private-only-ci"⟩],
-      attestedAt := now - 50, metadata := srcEntry.metadata
+      attestedAt := now - 50, metadata := srcEntry.metadata,
+      kind := srcKind
+    }
+    let supTombVar : Provenance.Variant := {
+      ns := srcEntry.ns, key := srcEntry.key,
+      variantId := mkDigest "src-superseding-tombstone",
+      contentId := Wal.genesisHash,
+      unsignedPayloadHash := Wal.genesisHash,
+      writerTokenId := srcTokId, rawSignature := [],
+      labels := [⟨.origin, ascii "builder", ascii "private-only-ci"⟩],
+      attestedAt := now - 10, metadata := [],
+      kind := .tombstone
     }
     let srcSeg := mkSignedWalSegment srcDom (utf8 "src-w1") 1 Wal.genesisHash srcTok
       "src-writer-secret" [srcEntry]
@@ -1057,8 +1072,9 @@ private def runMultimap (j : Json) : Except String Json := do
       (if recallContentInSrc then [⟨.contentDigest srcEntry.contentId, utf8 "compromised-content", now - 10⟩] else []) ++
       (if recallUnsignedInSrc then [⟨.unsignedPayload (Wal.computeUnsignedPayloadHash srcDom srcEntry), utf8 "compromised-payload", now - 10⟩] else []) ++
       (if recallTokenInSrc then [⟨.tokenId srcTokId (now + 5000), utf8 "compromised-token", now - 10⟩] else [])
+    let srcWalVars := if supersedingSrcTombstone then [srcVar, supTombVar] else [srcVar]
     let srcWal : Collect.Catalog.StoredWal String String :=
-      ⟨srcDom, utf8 "src-w1", srcSeg, 0, ["obj-1"], [srcVar], [], 0, now - 50⟩
+      ⟨srcDom, utf8 "src-w1", srcSeg, 0, ["obj-1"], srcWalVars, [], 0, now - 50⟩
     let st0 : Collect.Catalog.CatalogState String String := {
       Collect.Catalog.CatalogState.empty with
       packs := [srcPack]
@@ -1187,7 +1203,12 @@ private def runMultimap (j : Json) : Except String Json := do
       copiedPacks.all fun pn =>
         pn.1.tombstone.isNone && pn.1.born == now && packDomain pn.1.id == dstDom &&
         pn.2.length == Format.Keys.nonceBytes && st0.packs.all fun old => old.id != pn.1.id
-    let allowed := srcLive && srcBound && notRecalled && segOk && endorsementsOk && writerAndClosureOk && packsOk
+    let srcNotTombstoned :=
+      srcVar.kind == .live && srcEntry.kind == .live &&
+      !((Collect.Catalog.domainVariants st0 srcDom).any fun t =>
+        t.kind == .tombstone && !Provenance.isRecalled effSrc t &&
+          t.ns == srcVar.ns && t.key == srcVar.key && Provenance.variantBetter t srcVar)
+    let allowed := srcLive && srcBound && notRecalled && segOk && endorsementsOk && writerAndClosureOk && packsOk && srcNotTombstoned
     let st1 := if allowed then Domains.CatalogPromote.promoteApply symbolicHash symbolicAuthScheme
       tm st0 req else st0
     let publicPackOnly := st1.packs.any fun p => packDomain p.id == dstDom && p.members.contains "obj-1"
@@ -1813,13 +1834,20 @@ private def runMultimap (j : Json) : Except String Json := do
   | "tombstoneRetention" =>
     let now ← optFieldAs? (α := Nat) j "now" 1000
     let ttl ← optFieldAs? (α := Nat) j "ttl" 300
-    let variants ← (← j.getObjValAs? (List Json) "variants").mapM parseVariant
+    let variantsJson ← j.getObjValAs? (List Json) "variants"
+    let variants ← variantsJson.mapM parseVariant
+    let mut prioMap : List (Bytes × Nat) := []
+    for vj in variantsJson do
+      let md := utf8 (← optFieldAs? (α := String) vj "metadata" "")
+      let pr ← optFieldAs? (α := Nat) vj "priority" 0
+      prioMap := prioMap ++ [(md, pr)]
     let recalls ← (← optFieldAs? (α := (List Json)) j "recalls" []).mapM parseRecallEntry
     let protMeta := (← optFieldAs? (α := (List String)) j "protectedMetadata" []).map utf8
     let pol : Multimap.Retention.RetentionPolicy := {
       byNs := fun _ => { ttl := some ttl, quotaBytes := none }
       sizeOf := fun v => if v.kind == .tombstone then 0 else 100
       protectedByLive := fun _ v => protMeta.contains v.metadata
+      evictionPriority := fun v => (prioMap.lookup v.metadata).getD 0
     }
     let plan := Multimap.Retention.planCompactionRetention pol ⟨recalls⟩ [] now variants
     let fpPlan := Multimap.Retention.planCompactionRetentionFixpoint pol ⟨recalls⟩ [] now variants
@@ -2301,10 +2329,15 @@ private def runCatalog (j : Json) : Except String Json := do
       let labs ← (← optFieldAs? (α := (List Json)) bj "labels" []).mapM parseScopedLabel
       let attested ← optFieldAs? (α := Nat) bj "attestedAt" 100
       let varName ← bj.getObjValAs? String "variant"
+      let kindStr ← optFieldAs? (α := String) bj "kind" "live"
+      let vKind : EntryKind ← match kindStr with
+        | "live" => pure .live
+        | "tombstone" => pure .tombstone
+        | other => throw s!"unknown entry kind {other}"
       let vid := mkDigest varName
       let metaDig := Nix.Catalog.nixBindingMetadataDigest sp narinfo refs
       let v : Provenance.Variant := ⟨Nix.Catalog.nixNamespace, sp.hash, vid, narDig, narDig,
-        mkDigest "tok", utf8 "sig", labs, attested, metaDig, .live⟩
+        mkDigest "tok", utf8 "sig", labs, attested, metaDig, vKind⟩
       bindings := bindings ++ [⟨sp, narDig, narBytes.length, refs, narinfo, v⟩]
       narMap := (narDig, narBytes) :: narMap
       variantNames := (vid, varName) :: variantNames
@@ -2655,10 +2688,15 @@ private def runCatalog (j : Json) : Except String Json := do
       let labs ← (← optFieldAs? (α := (List Json)) bj "labels" []).mapM parseScopedLabel
       let attested ← optFieldAs? (α := Nat) bj "attestedAt" 100
       let vid := mkDigest (← bj.getObjValAs? String "variant")
+      let kindStr ← optFieldAs? (α := String) bj "kind" "live"
+      let vKind : EntryKind ← match kindStr with
+        | "live" => pure .live
+        | "tombstone" => pure .tombstone
+        | other => throw s!"unknown entry kind {other}"
       let cid : Digest := Cache.Reapi.actionResultContentId resBytes
       let v : Provenance.Variant := ⟨Cache.Reapi.reapiAcNamespace,
         Cache.Reapi.actionKey action, vid, cid, cid, mkDigest "tok", utf8 "sig",
-        labs, attested, resBytes, .live⟩
+        labs, attested, resBytes, vKind⟩
       bindings := bindings ++ [⟨action, resBytes, v⟩]
     let direct (res : Bytes) : Option Cache.Reapi.ActionOutputs :=
       match outputsMap.find? fun p => p.1 == res with

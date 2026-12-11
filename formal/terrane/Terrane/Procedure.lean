@@ -37,7 +37,8 @@ referenced delta pack and index is already durable (`walPublish_crash_safe`).
 Direct clients (`Transport.direct`: `file://`, `s3://`, `gs://`) send every
 effect in the procedure, including `.putDeltaIndex`. Gateway clients
 (`Transport.gateway`: `https://`) strip `.putDeltaIndex` via `forTransport`,
-because `terraned` derives `.idx` server-side on `PUT /packs/<id>`.
+because `terraned` derives `.idx` server-side on `PUT /v1/<domain>/packs/<id>`
+and `PUT /v1/<domain>/wal/<writer>/packs/<id>`.
 
 Theorems:
 

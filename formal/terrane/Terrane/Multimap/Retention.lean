@@ -881,35 +881,59 @@ def tombstoneSupersedes (t v : Variant) : Bool :=
     (decide (v.attestedAt < t.attestedAt) ||
       ((v.attestedAt == t.attestedAt) && decide (t.variantId.bytes < v.variantId.bytes)))
 
+/-- Whether a non-recalled `.tombstone` `t` makes an older `.tombstone` `v`
+redundant for `(ns, key)`: `t` carries at least `v`'s `evictionPriority` and
+label set (`v.labels ⊆ t.labels`) and strictly beats `v` under `variantBetter`.
+Collapsing redundant older tombstones bounds tombstone accumulation per key. -/
+def tombstoneSubsumesTombstone (pol : RetentionPolicy) (t v : Variant) : Bool :=
+  (t.kind == .tombstone) &&
+    (v.kind == .tombstone) &&
+    (t.ns == v.ns) &&
+    (t.key == v.key) &&
+    decide (pol.evictionPriority v ≤ pol.evictionPriority t) &&
+    (v.labels.all fun l => t.labels.contains l) &&
+    (decide (v.attestedAt < t.attestedAt) ||
+      ((v.attestedAt == t.attestedAt) && decide (t.variantId.bytes < v.variantId.bytes)))
+
 /-- Whether a `.tombstone` variant `t` must remain protected while `live` still
-contains an older (or same-timestamp) `.live` variant for the same `(ns, key)`,
-preventing cross-tier tombstone-eviction resurrection when `t` and `v` have
-different label sets. -/
-def tombstoneGuardsLive (live : List Variant) (t : Variant) : Bool :=
+contains a surviving `.live` variant `v` for `(t.ns, t.key)`:
+1. **Priority gate (`pol.evictionPriority v ≤ pol.evictionPriority t`):** an
+   untrusted/lower-priority writer (`evictionPriority t < evictionPriority v`)
+   can NEVER permanently pin tombstones against higher-priority trusted keys.
+2. **Same-priority anti-resurrection (`pol.evictionPriority v = pol.evictionPriority t`):**
+   guards `t` while any older or equal-timestamp `.live` variant `v`
+   (`v.attestedAt ≤ t.attestedAt`) survives for `(ns, key)`.
+3. **Cross-tier fallback anti-resurrection (`pol.evictionPriority v < pol.evictionPriority t`):**
+   guards higher-priority tombstone `t` while ANY lower-priority `.live` variant
+   `v` survives for `(ns, key)` (even if `v.attestedAt > t.attestedAt`), so
+   compaction never evicts a higher-tier tombstone and resurrects a lower-tier
+   live variant via miss fallback. -/
+def tombstoneGuardsLive (pol : RetentionPolicy) (live : List Variant) (t : Variant) : Bool :=
   (t.kind == .tombstone) &&
     live.any fun v =>
       (v.kind == .live) && (v.ns == t.ns) && (v.key == t.key) &&
-        decide (v.attestedAt ≤ t.attestedAt)
+        (decide (pol.evictionPriority v < pol.evictionPriority t) ||
+          ((pol.evictionPriority v == pol.evictionPriority t) &&
+            decide (v.attestedAt ≤ t.attestedAt)))
 
 /-- Effective compaction retention policy augmenting `pol.protectedByLive` with
-`tombstoneGuardsLive` so no `.tombstone` is ever evicted while an older live
-variant for `(ns, key)` still survives. -/
+`tombstoneGuardsLive pol` so no `.tombstone` is ever evicted while a same-priority
+older live variant or any lower-priority live variant for `(ns, key)` still
+survives. -/
 def effectivePolicy (pol : RetentionPolicy) : RetentionPolicy :=
   { pol with
-    protectedByLive := fun live v => pol.protectedByLive live v || tombstoneGuardsLive live v }
+    protectedByLive := fun live v => pol.protectedByLive live v || tombstoneGuardsLive pol live v }
 
 /-- **Single-Pass Dependency-Ranked Compaction Retention (`planCompactionRetention`):**
 1. Evicts EVERY recalled variant unconditionally (regardless of TTL, touches,
    or `protectedByLive`).
 2. Collapses/drops every `.live` variant superseded by a non-recalled `.tombstone`
-   (`tombstoneSupersedes t v = true`) BEFORE TTL/quota sweeps, preventing same-tier
-   tombstone-eviction resurrection while allowing tombstones to expire once older
-   live variants are gone.
+   (`tombstoneSupersedes t v = true`) AND every redundant older `.tombstone`
+   subsumed by a newer same-or-higher priority/label `.tombstone`
+   (`tombstoneSubsumesTombstone pol t v = true`) BEFORE TTL/quota sweeps.
 3. Sorts all surviving namespaces ascending by `(pol.nsRank ns, ns)` and sweeps
-   them sequentially under `effectivePolicy pol` (protecting any `.tombstone`
-   while an older same-key `.live` variant still exists), updating the live set
-   after each namespace's TTL + LRU quota pass so evicting a referrer immediately
-   unprotects its higher-rank dependencies within the same compaction pass.
+   them sequentially under `effectivePolicy pol`, updating the live set after
+   each namespace's TTL + priority-LRU quota pass.
 4. Prunes every `ns = "access"` touch record whose target variant did not
    survive into `survivingVariants`. -/
 def planCompactionRetention (pol : RetentionPolicy) (recalls : RecallSet)
@@ -917,7 +941,7 @@ def planCompactionRetention (pol : RetentionPolicy) (recalls : RecallSet)
   let touchMap := mergeTouches touches
   let notRecalled := variants.filter fun v => !isRecalled recalls v
   let afterTombstones := notRecalled.filter fun v =>
-    !(notRecalled.any fun t => tombstoneSupersedes t v)
+    !(notRecalled.any fun t => tombstoneSupersedes t v || tombstoneSubsumesTombstone pol t v)
   let effPol := effectivePolicy pol
   let orderedNss := sortNsByRank effPol (distinctNamespaces afterTombstones)
   let survivors := sweepNamespaces effPol touchMap now afterTombstones orderedNss
@@ -976,8 +1000,29 @@ theorem retention_no_tombstone_resurrection (pol : RetentionPolicy) (recalls : R
   have hNotSup := (List.mem_filter.mp hAfterTomb).2
   have htIn : t ∈ variants.filter fun u => !isRecalled recalls u :=
     List.mem_filter.mpr ⟨ht, by simp [hNotRecT]⟩
-  have hAny : (variants.filter fun u => !isRecalled recalls u).any (fun u => tombstoneSupersedes u v) = true :=
-    List.any_eq_true.mpr ⟨t, htIn, hSup⟩
+  have hAny : (variants.filter fun u => !isRecalled recalls u).any
+      (fun u => tombstoneSupersedes u v || tombstoneSubsumesTombstone pol u v) = true :=
+    List.any_eq_true.mpr ⟨t, htIn, by simp [hSup]⟩
+  simp [hAny] at hNotSup
+
+/-- **Redundant Older Tombstones Are Collapsed (`retention_collapses_redundant_tombstone`):**
+Whenever a non-recalled `.tombstone` `t ∈ variants` subsumes an older `.tombstone`
+`v` (`tombstoneSubsumesTombstone pol t v = true`), `v` is dropped before TTL/quota
+sweeps, bounding tombstone accumulation per `(ns, key)`. -/
+theorem retention_collapses_redundant_tombstone (pol : RetentionPolicy) (recalls : RecallSet)
+    (touches : List AccessTouch) (now : Nat) (variants : List Variant)
+    {t v : Variant} (ht : t ∈ variants) (hNotRecT : isRecalled recalls t = false)
+    (hSub : tombstoneSubsumesTombstone pol t v = true) :
+    v ∉ (planCompactionRetention pol recalls touches now variants).survivingVariants := by
+  unfold planCompactionRetention
+  intro hIn
+  have hAfterTomb := sweepNamespaces_subset (effectivePolicy pol) (mergeTouches touches) now _ hIn
+  have hNotSup := (List.mem_filter.mp hAfterTomb).2
+  have htIn : t ∈ variants.filter fun u => !isRecalled recalls u :=
+    List.mem_filter.mpr ⟨ht, by simp [hNotRecT]⟩
+  have hAny : (variants.filter fun u => !isRecalled recalls u).any
+      (fun u => tombstoneSupersedes u v || tombstoneSubsumesTombstone pol u v) = true :=
+    List.any_eq_true.mpr ⟨t, htIn, by simp [hSub]⟩
   simp [hAny] at hNotSup
 
 /-- **Untrusted Tombstone Isolation (`untrusted_tombstone_cannot_delete_higher_trust_live`):**
@@ -1046,6 +1091,7 @@ theorem retention_preserves_protected (pol : RetentionPolicy) (recalls : RecallS
     (hMono : ProtectedMonotone pol)
     {v : Variant} (hv : v ∈ variants) (hNotRec : isRecalled recalls v = false)
     (hNotSup : ∀ t ∈ variants, isRecalled recalls t = false → tombstoneSupersedes t v = false)
+    (hNotSub : ∀ t ∈ variants, isRecalled recalls t = false → tombstoneSubsumesTombstone pol t v = false)
     (hProt : pol.protectedByLive
       (planCompactionRetention pol recalls touches now variants).survivingVariants v = true) :
     v ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants := by
@@ -1053,70 +1099,195 @@ theorem retention_preserves_protected (pol : RetentionPolicy) (recalls : RecallS
   dsimp only at hProt ⊢
   have hInNotRec : v ∈ variants.filter fun u => !isRecalled recalls u :=
     List.mem_filter.mpr ⟨hv, by simp [hNotRec]⟩
-  have hNotAny : (variants.filter fun u => !isRecalled recalls u).any (fun t => tombstoneSupersedes t v) = false := by
-    cases hA : (variants.filter fun u => !isRecalled recalls u).any (fun t => tombstoneSupersedes t v) with
+  have hNotAny : (variants.filter fun u => !isRecalled recalls u).any
+      (fun t => tombstoneSupersedes t v || tombstoneSubsumesTombstone pol t v) = false := by
+    cases hA : (variants.filter fun u => !isRecalled recalls u).any
+        (fun t => tombstoneSupersedes t v || tombstoneSubsumesTombstone pol t v) with
     | false => rfl
     | true =>
-      obtain ⟨t, htMem, htSup⟩ := List.any_eq_true.mp hA
+      obtain ⟨t, htMem, htCond⟩ := List.any_eq_true.mp hA
       obtain ⟨htIn, htRecB⟩ := List.mem_filter.mp htMem
       have htRecF : isRecalled recalls t = false := by simpa using htRecB
-      rw [hNotSup t htIn htRecF] at htSup
-      cases htSup
+      rw [hNotSup t htIn htRecF, hNotSub t htIn htRecF] at htCond
+      cases htCond
   have hInAfter : v ∈ (variants.filter fun u => !isRecalled recalls u).filter fun u =>
-      !((variants.filter fun w => !isRecalled recalls w).any fun t => tombstoneSupersedes t u) :=
+      !((variants.filter fun w => !isRecalled recalls w).any
+        fun t => tombstoneSupersedes t u || tombstoneSubsumesTombstone pol t u) :=
     List.mem_filter.mpr ⟨hInNotRec, by simp [hNotAny]⟩
   have hEffProt : (effectivePolicy pol).protectedByLive
       (sweepNamespaces (effectivePolicy pol) (mergeTouches touches) now
         ((variants.filter fun u => !isRecalled recalls u).filter fun u =>
-          !((variants.filter fun w => !isRecalled recalls w).any fun t => tombstoneSupersedes t u))
+          !((variants.filter fun w => !isRecalled recalls w).any
+            fun t => tombstoneSupersedes t u || tombstoneSubsumesTombstone pol t u))
         (sortNsByRank (effectivePolicy pol) (distinctNamespaces
           ((variants.filter fun u => !isRecalled recalls u).filter fun u =>
-            !((variants.filter fun w => !isRecalled recalls w).any fun t => tombstoneSupersedes t u))))) v = true := by
-    show pol.protectedByLive _ v || tombstoneGuardsLive _ v = true
+            !((variants.filter fun w => !isRecalled recalls w).any
+              fun t => tombstoneSupersedes t u || tombstoneSubsumesTombstone pol t u))))) v = true := by
+    show pol.protectedByLive _ v || tombstoneGuardsLive pol _ v = true
     rw [hProt]
     rfl
   exact sweepNamespaces_preserves_protected (effectivePolicy pol) (mergeTouches touches) now
     (effectivePolicy_monotone hMono) _ hInAfter hEffProt
 
-/-- **Cross-Tier Tombstone Anti-Resurrection (`retention_tombstone_outlives_older_live`):**
-Under any monotone protection policy, a non-recalled `.tombstone` `t ∈ variants`
-is NEVER evicted while ANY older (or same-timestamp) `.live` variant `v` for the
-same `(ns, key)` still survives in `plan.survivingVariants`! -/
+/-- **Same-Priority Tombstone Anti-Resurrection (`retention_tombstone_outlives_older_live`):**
+Under any monotone protection policy, a non-recalled, non-subsumed `.tombstone`
+`t ∈ variants` is NEVER evicted while ANY older (or same-timestamp) `.live`
+variant `v` of same-or-lower priority (`pol.evictionPriority v ≤ pol.evictionPriority t`)
+for `(t.ns, t.key)` still survives in `plan.survivingVariants`! -/
 theorem retention_tombstone_outlives_older_live (pol : RetentionPolicy) (recalls : RecallSet)
     (touches : List AccessTouch) (now : Nat) (variants : List Variant)
     (hMono : ProtectedMonotone pol)
     {t v : Variant} (ht : t ∈ variants) (hNotRecT : isRecalled recalls t = false)
     (htKind : t.kind = .tombstone)
+    (hNotSub : ∀ u ∈ variants, isRecalled recalls u = false → tombstoneSubsumesTombstone pol u t = false)
     (hvSurv : v ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants)
     (hvKind : v.kind = .live) (hSameNs : v.ns = t.ns) (hSameKey : v.key = t.key)
+    (hPrio : pol.evictionPriority v ≤ pol.evictionPriority t)
     (hOlder : v.attestedAt ≤ t.attestedAt) :
     t ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants := by
   unfold planCompactionRetention at hvSurv ⊢
   dsimp only at hvSurv ⊢
   let notRec := variants.filter fun u => !isRecalled recalls u
-  let afterTomb := notRec.filter fun u => !(notRec.any fun x => tombstoneSupersedes x u)
+  let afterTomb := notRec.filter fun u =>
+    !(notRec.any fun x => tombstoneSupersedes x u || tombstoneSubsumesTombstone pol x u)
   let effPol := effectivePolicy pol
   let surv := sweepNamespaces effPol (mergeTouches touches) now afterTomb
     (sortNsByRank effPol (distinctNamespaces afterTomb))
   have htInNotRec : t ∈ notRec :=
     List.mem_filter.mpr ⟨ht, by simp [hNotRecT]⟩
-  have htNotSup : notRec.any (fun u => tombstoneSupersedes u t) = false := by
-    cases hA : notRec.any (fun u => tombstoneSupersedes u t) with
+  have htNotSup : notRec.any (fun u => tombstoneSupersedes u t || tombstoneSubsumesTombstone pol u t) = false := by
+    cases hA : notRec.any (fun u => tombstoneSupersedes u t || tombstoneSubsumesTombstone pol u t) with
     | false => rfl
     | true =>
-      obtain ⟨u, _, huSup⟩ := List.any_eq_true.mp hA
-      simp [tombstoneSupersedes, htKind] at huSup
+      obtain ⟨u, huMem, huCond⟩ := List.any_eq_true.mp hA
+      obtain ⟨huIn, huRecB⟩ := List.mem_filter.mp huMem
+      have huRecF : isRecalled recalls u = false := by simpa using huRecB
+      simp [tombstoneSupersedes, htKind, hNotSub u huIn huRecF] at huCond
   have htInAfter : t ∈ afterTomb :=
     List.mem_filter.mpr ⟨htInNotRec, by simp [htNotSup]⟩
-  have hGuard : tombstoneGuardsLive surv t = true := by
+  have hGuard : tombstoneGuardsLive pol surv t = true := by
     simp only [tombstoneGuardsLive, htKind, beq_self_eq_true, Bool.true_and, List.any_eq_true]
-    exact ⟨v, hvSurv, by simp [hvKind, hSameNs, hSameKey, hOlder]⟩
+    refine ⟨v, hvSurv, ?_⟩
+    by_cases hLt : pol.evictionPriority v < pol.evictionPriority t
+    · simp [hvKind, hSameNs, hSameKey, hLt]
+    · have hEq : pol.evictionPriority v = pol.evictionPriority t := by omega
+      simp [hvKind, hSameNs, hSameKey, hEq, hOlder]
   have hEffProt : effPol.protectedByLive surv t = true := by
-    show pol.protectedByLive surv t || tombstoneGuardsLive surv t = true
+    show pol.protectedByLive surv t || tombstoneGuardsLive pol surv t = true
     rw [hGuard]
     exact Bool.or_true _
   exact sweepNamespaces_preserves_protected effPol (mergeTouches touches) now
     (effectivePolicy_monotone hMono) _ htInAfter hEffProt
+
+/-- **Cross-Tier Anti-Resurrection (`trusted_tombstone_blocks_cross_tier_resurrection`):**
+Under any monotone protection policy, a non-recalled, non-subsumed higher-priority
+`.tombstone` `t ∈ variants` is NEVER evicted while ANY lower-priority `.live`
+variant `v` (`pol.evictionPriority v < pol.evictionPriority t`) for `(t.ns, t.key)`
+still survives — EVEN WHEN `v.attestedAt > t.attestedAt` — preventing compaction
+from dropping a higher-tier tombstone and resurrecting a newer lower-tier live
+variant via miss fallback! -/
+theorem trusted_tombstone_blocks_cross_tier_resurrection (pol : RetentionPolicy)
+    (recalls : RecallSet) (touches : List AccessTouch) (now : Nat) (variants : List Variant)
+    (hMono : ProtectedMonotone pol)
+    {t v : Variant} (ht : t ∈ variants) (hNotRecT : isRecalled recalls t = false)
+    (htKind : t.kind = .tombstone)
+    (hNotSub : ∀ u ∈ variants, isRecalled recalls u = false → tombstoneSubsumesTombstone pol u t = false)
+    (hvSurv : v ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants)
+    (hvKind : v.kind = .live) (hSameNs : v.ns = t.ns) (hSameKey : v.key = t.key)
+    (hLowerPrio : pol.evictionPriority v < pol.evictionPriority t) :
+    t ∈ (planCompactionRetention pol recalls touches now variants).survivingVariants := by
+  unfold planCompactionRetention at hvSurv ⊢
+  dsimp only at hvSurv ⊢
+  let notRec := variants.filter fun u => !isRecalled recalls u
+  let afterTomb := notRec.filter fun u =>
+    !(notRec.any fun x => tombstoneSupersedes x u || tombstoneSubsumesTombstone pol x u)
+  let effPol := effectivePolicy pol
+  let surv := sweepNamespaces effPol (mergeTouches touches) now afterTomb
+    (sortNsByRank effPol (distinctNamespaces afterTomb))
+  have htInNotRec : t ∈ notRec := List.mem_filter.mpr ⟨ht, by simp [hNotRecT]⟩
+  have htNotSup : notRec.any (fun u => tombstoneSupersedes u t || tombstoneSubsumesTombstone pol u t) = false := by
+    cases hA : notRec.any (fun u => tombstoneSupersedes u t || tombstoneSubsumesTombstone pol u t) with
+    | false => rfl
+    | true =>
+      obtain ⟨u, huMem, huCond⟩ := List.any_eq_true.mp hA
+      obtain ⟨huIn, huRecB⟩ := List.mem_filter.mp huMem
+      have huRecF : isRecalled recalls u = false := by simpa using huRecB
+      simp [tombstoneSupersedes, htKind, hNotSub u huIn huRecF] at huCond
+  have htInAfter : t ∈ afterTomb := List.mem_filter.mpr ⟨htInNotRec, by simp [htNotSup]⟩
+  have hGuard : tombstoneGuardsLive pol surv t = true := by
+    simp only [tombstoneGuardsLive, htKind, beq_self_eq_true, Bool.true_and, List.any_eq_true]
+    exact ⟨v, hvSurv, by simp [hvKind, hSameNs, hSameKey, hLowerPrio]⟩
+  have hEffProt : effPol.protectedByLive surv t = true := by
+    show pol.protectedByLive surv t || tombstoneGuardsLive pol surv t = true
+    rw [hGuard]
+    exact Bool.or_true _
+  exact sweepNamespaces_preserves_protected effPol (mergeTouches touches) now
+    (effectivePolicy_monotone hMono) _ htInAfter hEffProt
+
+/-- **Untrusted Tombstone Cannot Pin Trusted Key (`untrusted_tombstone_cannot_pin_trusted_key`):**
+If a `.tombstone` `t` has strictly lower `pol.evictionPriority` than every `.live`
+variant for `(t.ns, t.key)` in `variants` (and `pol.protectedByLive _ t = false`),
+then:
+1. `tombstoneGuardsLive pol live t = false` for every subset `live ⊆ variants`, AND
+2. Once `t`'s idle TTL expires (`(pol.byNs t.ns).ttl = some ttl`,
+   `effectiveLastUsed (mergeTouches touches) t + ttl ≤ now`), `t` is EVICTED by
+   `planCompactionRetention`! -/
+theorem untrusted_tombstone_cannot_pin_trusted_key (pol : RetentionPolicy)
+    (recalls : RecallSet) (touches : List AccessTouch) (now : Nat) (variants : List Variant)
+    {t : Variant} (htKind : t.kind = .tombstone)
+    (hUnprot : ∀ live, pol.protectedByLive live t = false)
+    (hStrictHigher : ∀ v ∈ variants, v.kind = .live → v.ns = t.ns → v.key = t.key →
+      pol.evictionPriority t < pol.evictionPriority v) :
+    (∀ live, (∀ u ∈ live, u ∈ variants) → tombstoneGuardsLive pol live t = false) ∧
+    (∀ ttl, (pol.byNs t.ns).ttl = some ttl →
+      effectiveLastUsed (mergeTouches touches) t + ttl ≤ now →
+      t ∉ (planCompactionRetention pol recalls touches now variants).survivingVariants) := by
+  have hNoGuard : ∀ live, (∀ u ∈ live, u ∈ variants) → tombstoneGuardsLive pol live t = false := by
+    intro live hSub
+    simp only [tombstoneGuardsLive, htKind, beq_self_eq_true, Bool.true_and, List.any_eq_false]
+    intro v hv
+    simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_and]
+    intro hV hPrio
+    have hGt := hStrictHigher v (hSub v hv) hV.1.1 hV.1.2 hV.2
+    rcases hPrio with hLt | ⟨hEq, _⟩ <;> omega
+  refine ⟨hNoGuard, fun ttl hTtl hExp htSurv => ?_⟩
+  unfold planCompactionRetention at htSurv
+  dsimp only at htSurv
+  let effPol := effectivePolicy pol
+  let tMap := mergeTouches touches
+  let notRec := variants.filter fun u => !isRecalled recalls u
+  let afterTomb := notRec.filter fun u =>
+    !(notRec.any fun x => tombstoneSupersedes x u || tombstoneSubsumesTombstone pol x u)
+  let orderedNss := sortNsByRank effPol (distinctNamespaces afterTomb)
+  have htAfter : t ∈ afterTomb := sweepNamespaces_subset effPol tMap now orderedNss htSurv
+  have hNsIn : t.ns ∈ orderedNss :=
+    mem_sortNsByRank.mpr (mem_distinctNamespaces.mpr ⟨t, htAfter, rfl⟩)
+  have hSweepDrop : ∀ (nss : List Bytes) (live : List Variant),
+      t.ns ∈ nss → (∀ u ∈ live, u ∈ variants) →
+      t ∉ sweepNamespaces effPol tMap now live nss := by
+    intro nss
+    induction nss with
+    | nil => intro _ h _; cases h
+    | cons ns rest ih =>
+      intro live hIn hSub htS
+      rw [sweepNamespaces] at htS
+      rcases List.mem_cons.mp hIn with rfl | hRest
+      · have hStep := sweepNamespaces_subset effPol tMap now rest htS
+        unfold sweepNamespace at hStep
+        have hAfter := (List.mem_filter.mp hStep).1
+        have hCond := (List.mem_filter.mp hAfter).2
+        have hProtF : effPol.protectedByLive live t = false := by
+          show (pol.protectedByLive live t || tombstoneGuardsLive pol live t) = false
+          rw [hUnprot live, hNoGuard live hSub]
+          rfl
+        have hTtlT : ttlExpired effPol tMap now t = true := by
+          unfold ttlExpired
+          simp [effPol, effectivePolicy, hTtl, hExp, tMap]
+        simp [hProtF, hTtlT] at hCond
+      · exact ih (sweepNamespace effPol tMap now live ns) hRest
+          (fun u hu => hSub u (sweepNamespace_subset effPol tMap now live ns hu)) htS
+  exact hSweepDrop orderedNss afterTomb hNsIn
+    (fun u hu => (List.mem_filter.mp (List.mem_filter.mp hu).1).1) htSurv
 
 /-- **Priority-First LRU Eviction Order (`retention_priority_lru_order`):**
 Within any namespace `ns`, among unprotected post-TTL candidates, `selectQuotaVictims`
@@ -1301,7 +1472,7 @@ theorem retention_respects_quota (pol : RetentionPolicy) (recalls : RecallSet)
   dsimp only
   let effPol := effectivePolicy pol
   let afterTombstones := notRecalled.filter fun v =>
-    !(notRecalled.any fun t => tombstoneSupersedes t v)
+    !(notRecalled.any fun t => tombstoneSupersedes t v || tombstoneSubsumesTombstone pol t v)
   let orderedNss := sortNsByRank effPol (distinctNamespaces afterTombstones)
   have hEffMono : ProtectedMonotone effPol := effectivePolicy_monotone hMono
   have hEffQuota : (effPol.byNs ns).quotaBytes = some quota := hQuota
@@ -1401,14 +1572,15 @@ theorem planCompactionRetention_ttlOnly_mem (variantTtl : Nat) (recalls : Recall
   unfold planCompactionRetention
   dsimp only
   have hAfterEq : ((variants.filter fun u => !isRecalled recalls u).filter fun u =>
-      !((variants.filter fun w => !isRecalled recalls w).any fun t => tombstoneSupersedes t u)) =
+      !((variants.filter fun w => !isRecalled recalls w).any
+        fun t => tombstoneSupersedes t u || tombstoneSubsumesTombstone (ttlOnlyPolicy variantTtl) t u)) =
       (variants.filter fun u => !isRecalled recalls u) := by
     apply List.filter_eq_self.mpr
     intro u hu
     simp only [Bool.not_eq_true', List.any_eq_false]
     intro t ht
     have htLive := hAllLive t (List.mem_filter.mp ht).1
-    simp [tombstoneSupersedes, htLive]
+    simp [tombstoneSupersedes, tombstoneSubsumesTombstone, htLive]
   rw [hAfterEq, hSweep _ _ (fun u hu => hAllLive u (List.mem_filter.mp hu).1)]
   constructor
   · rintro ⟨hNotRec, hExp⟩
@@ -1516,25 +1688,27 @@ private theorem fixpointSurviving_preserves_protected (pol : RetentionPolicy) (r
     ∀ {cur : List Variant} {v : Variant},
       v ∈ cur → isRecalled recalls v = false →
       (∀ t ∈ cur, isRecalled recalls t = false → tombstoneSupersedes t v = false) →
+      (∀ t ∈ cur, isRecalled recalls t = false → tombstoneSubsumesTombstone pol t v = false) →
       pol.protectedByLive (fixpointSurviving pol recalls touches now fuel cur) v = true →
       v ∈ fixpointSurviving pol recalls touches now fuel cur := by
   induction fuel with
-  | zero => intro _ _ hv _ _ _; exact hv
+  | zero => intro _ _ hv _ _ _ _; exact hv
   | succ k ih =>
-    intro cur v hv hNotRec hNotSup hProt
+    intro cur v hv hNotRec hNotSup hNotSub hProt
     unfold fixpointSurviving at hProt ⊢
     dsimp only at hProt ⊢
     by_cases hStop : ((planCompactionRetention pol recalls touches now cur).survivingVariants.length == cur.length) = true
     · simp only [hStop, ↓reduceIte] at hProt ⊢
-      exact retention_preserves_protected pol recalls touches now cur hMono hv hNotRec hNotSup hProt
+      exact retention_preserves_protected pol recalls touches now cur hMono hv hNotRec hNotSup hNotSub hProt
     · simp only [hStop] at hProt ⊢
       have hProtNext :
           pol.protectedByLive (planCompactionRetention pol recalls touches now cur).survivingVariants v = true :=
         hMono _ _ (fun _ hx => fixpointSurviving_subset pol recalls touches now k hx) v hProt
       have hvNext : v ∈ (planCompactionRetention pol recalls touches now cur).survivingVariants :=
-        retention_preserves_protected pol recalls touches now cur hMono hv hNotRec hNotSup hProtNext
+        retention_preserves_protected pol recalls touches now cur hMono hv hNotRec hNotSup hNotSub hProtNext
       exact ih hvNext hNotRec
         (fun t ht hRec => hNotSup t (planCompactionRetention_subset pol recalls touches now cur ht) hRec)
+        (fun t ht hRec => hNotSub t (planCompactionRetention_subset pol recalls touches now cur ht) hRec)
         hProt
 
 /-- **Fixed-Point Protected Variants Never Evicted:** Under any monotone
@@ -1546,11 +1720,12 @@ theorem fixpoint_preserves_protected (pol : RetentionPolicy) (recalls : RecallSe
     (hMono : ProtectedMonotone pol)
     {v : Variant} (hv : v ∈ variants) (hNotRec : isRecalled recalls v = false)
     (hNotSup : ∀ t ∈ variants, isRecalled recalls t = false → tombstoneSupersedes t v = false)
+    (hNotSub : ∀ t ∈ variants, isRecalled recalls t = false → tombstoneSubsumesTombstone pol t v = false)
     (hProt : pol.protectedByLive
       (planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants v = true) :
     v ∈ (planCompactionRetentionFixpoint pol recalls touches now variants).survivingVariants :=
   fixpointSurviving_preserves_protected pol recalls touches now hMono (variants.length + 1)
-    hv hNotRec hNotSup hProt
+    hv hNotRec hNotSup hNotSub hProt
 
 /-- **Fixed-Point No Tombstone Resurrection:** No `.live` variant superseded by
 a non-recalled `.tombstone` ever survives `planCompactionRetentionFixpoint`. -/
