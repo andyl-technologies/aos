@@ -1,9 +1,9 @@
 //! Arguments for `aos test` — the test-layer runner.
 //!
-//! `TestCmd` selects one of the five test layers (`eval`, `rust`, `build`,
-//! `vm`, `fleet`). `eval` runs the independent `checks.eval-suites` derivations;
-//! the other layers map to `checks.*` attributes. With no subcommand, `aos test`
-//! runs all layers in sequence. The `fleet`
+//! `TestCmd` selects one of the six test layers (`eval`, `formal`, `rust`,
+//! `build`, `vm`, `fleet`). `eval` runs the independent `checks.eval-suites`
+//! derivations; the other layers map to `checks.*` attributes. With no
+//! subcommand, `aos test` runs all layers in sequence. The `fleet`
 //! layer additionally supports `--interactive` for booting the fleet VMs
 //! outside the Nix sandbox with SSH access.
 //!
@@ -17,6 +17,11 @@ pub enum TestCmd {
     /// Run evaluation suites
     Eval {
         /// Evaluation suite name
+        suite: Option<String>,
+    },
+    /// Run formal Lean model checks
+    Formal {
+        /// Formal model name (for example `hub`, `sandbox`, `terrane`)
         suite: Option<String>,
     },
     /// Run parallel Rust tests

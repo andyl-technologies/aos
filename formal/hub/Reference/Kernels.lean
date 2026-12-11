@@ -1,24 +1,16 @@
 import Reference.Kernels.Core
-import Reference.Kernels.Request
 import Reference.Kernels.Paths
+import Reference.Kernels.Request
 
 /-!
 # Reference commands for the retention and delivery kernels
 
-The command table of the retention and delivery area. The commands live in
-three files:
+The command table of the retention and delivery area:
 
 * `Reference.Kernels.Core`: `semver`, `retention-requirement`,
-  `retention-select`, `route-match`, `placement-read`, `http-evaluate`, and
-  `http-range`, with the JSON helpers the other two share.
-* `Reference.Kernels.Request`: `target-decode`, `endpoint-origin`, and
-  `http-headers`, which turn request text into typed values.
-* `Reference.Kernels.Paths`: `redirect-grant`, `outbound-redirect`,
-  `image-read`, `oci-path`, `oci-namespace`, `placement-probe`, and
-  `retention-document`.
-
-Each command reads one JSON input and answers with the definitions of
-`Hub.Retention` and `Hub.Delivery`; the adapter decides nothing itself.
+  `retention-select`, `route-match`, `http-evaluate`, and `http-range`.
+* `Reference.Kernels.Request`: `endpoint-origin` and `http-headers`.
+* `Reference.Kernels.Paths`: `oci-path` and `retention-document`.
 -/
 
 namespace Reference.Kernels

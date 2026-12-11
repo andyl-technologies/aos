@@ -120,6 +120,11 @@ pub fn run(
             }
             None => run_eval_layer(nix, printer, jobs),
         },
+        Some(TestCmd::Formal { suite }) => {
+            let attr = suite_attr("checks.formal", suite.as_deref())?;
+            let label = suite_label("formal", suite.as_deref());
+            run_layer(nix, printer, &attr, &label, jobs, None)
+        }
         Some(TestCmd::Rust { suite }) => {
             let attr = suite_attr("checks.rust", suite.as_deref())?;
             let label = suite_label("rust", suite.as_deref());
@@ -174,6 +179,7 @@ pub fn run(
 fn run_all(nix: &NixRunner, printer: &Printer, jobs: usize) -> Result<()> {
     let layers: &[(&str, &str)] = &[
         ("checks.eval", "eval"),
+        ("checks.formal", "formal"),
         ("checks.rust", "rust"),
         ("checks.build", "build"),
         ("checks.vm", "vm"),

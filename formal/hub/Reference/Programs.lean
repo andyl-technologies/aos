@@ -5,14 +5,14 @@ import Reference.Run
 /-!
 # The program table as a command
 
-`programs` prints `Hub.Programs`: every program with its modules, commands,
-and denied capabilities, plus the sorted lists of every module and every
-command. The project's check compares those two lists with the files under
-`Hub/` and the files under `vectors/`.
+`programs` prints `Hub.Programs`: every program with its modules and commands,
+plus the sorted lists of every module and every command. The project's check
+compares those two lists with the files under `Hub/` and the files under
+`vectors/`.
 
 ```text
 input:  {}
-output: {"programs": [{"name", "role", "modules", "vectors", "denied"}],
+output: {"programs": [{"name", "role", "modules", "vectors"}],
          "shared": [module], "modules": [module], "commands": [command]}
 ```
 -/
@@ -20,16 +20,6 @@ output: {"programs": [{"name", "role", "modules", "vectors", "denied"}],
 open Lean Hub.Programs
 
 namespace Reference.Programs
-
-/-- A capability's name in the table. -/
-def capabilityName : Capability → String
-  | .commitSql => "commitSql"
-  | .writeManagedKey => "writeManagedKey"
-  | .signExecutionLease => "signExecutionLease"
-  | .signAsMaintainer => "signAsMaintainer"
-  | .unsealSecret => "unsealSecret"
-  | .holdProviderCredential => "holdProviderCredential"
-  | .acceptPublicRequest => "acceptPublicRequest"
 
 /-- A list of names as a JSON array. -/
 def names (values : List String) : Json :=
@@ -43,7 +33,7 @@ def sortedNames (values : List String) : Json :=
 def programJson (p : Program) : Json :=
   Json.mkObj
     [("name", Json.str p.name), ("role", Json.str p.role), ("modules", names p.modules),
-     ("vectors", names p.vectors), ("denied", names (p.denied.map capabilityName))]
+     ("vectors", names p.vectors)]
 
 /-- Prints the table. The input is ignored. -/
 def run (_ : Json) : Except String Json :=

@@ -2,12 +2,6 @@ import Hub.Cache.Collect
 import Hub.Cache.Residual
 import Hub.Cache.Counterexample
 import Hub.Cache.Everywhere
-import Hub.Cache.ReplicateRepair
-import Hub.Cache.ReplicateClosure
-import Hub.Cache.ReplicateCounterexample
-import Hub.Cache.MultipartAccounting
-import Hub.Cache.MultipartLiveness
-import Hub.Cache.MultipartCounterexample
 
 /-!
 # The binary cache
@@ -64,16 +58,6 @@ placements (`Hub.Cache.Placements`).
 * `Hub.Cache.Counterexample`: what each rule is for.
 * `Hub.Cache.Everywhere`: collection deletes on every placement or leaves
   a leak record for each location it could not clear.
-* `Hub.Cache.Replicate`, `Hub.Cache.ReplicateInvariant`,
-  `Hub.Cache.ReplicateRepair`, `Hub.Cache.ReplicateClosure`,
-  `Hub.Cache.ReplicateCounterexample`: copies
-  between placements through a ticket on the destination, completeness
-  marks, and repair, as a layer over the pipeline.
-* `Hub.Cache.Multipart`, `Hub.Cache.MultipartFrame`, `Hub.Cache.MultipartRows`,
-  `Hub.Cache.MultipartInvariant`, `Hub.Cache.MultipartAccounting`,
-  `Hub.Cache.MultipartLiveness`, `Hub.Cache.MultipartCounterexample`:
-  multipart uploads as a ticket shape, with the provider upload accounted
-  until it is completed or aborted.
 
 ## Theorems
 

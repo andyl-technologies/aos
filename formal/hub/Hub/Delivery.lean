@@ -1,6 +1,3 @@
-import Hub.Delivery.Utf8
-import Hub.Delivery.Normalize
-import Hub.Delivery.Target
 import Hub.Delivery.Route
 import Hub.Delivery.Class
 import Hub.Delivery.OciNamespace
@@ -26,8 +23,6 @@ import Hub.Delivery.Resolved
 
 The root of the delivery kernels, in the order a request meets them.
 
-* `Hub.Delivery.Utf8`, `Hub.Delivery.Normalize`, `Hub.Delivery.Target`:
-  request-target bytes to one canonical path.
 * `Hub.Delivery.Route`, `Hub.Delivery.Class`, `Hub.Delivery.OciNamespace`:
   the matched route, the capability class of the path including OCI
   distribution, and the registry an OCI repository name belongs to.

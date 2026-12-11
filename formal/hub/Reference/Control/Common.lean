@@ -1,35 +1,64 @@
-import Reference.Coordination
+import Hub.Job
 import Reference.Json
 import Reference.Run
 
 /-!
 # Reference commands: helpers shared by the control-plane commands
-
-The control-plane commands (`Reference.Control`) each replay a list of steps
-from the model's initial state through the model's own `trace` and print,
-for every step, whether the model accepted it and the reason if not,
-followed by a projection of the final state named after the tables and
-columns the implementation stores. A refused step changes nothing and the
-replay continues, so one vector can show a stale or superseded actor being
-refused and the work carrying on.
-
-Keys, actors, workers, resources, webhooks, and values are strings. Plan,
-operation, event, and charge identities are numbers. Every clock reading is
-the reading of the actor taking the step, given in the step as `now`; the
-commands keep no clock.
-
-State that the model keeps as a function is printed for the keys the input
-names. Nothing in these modules decides anything: every verdict, reason, and
-answer is computed by a definition in `Hub.Control`.
-
-This module holds the JSON helpers the command modules share, and the byte
-helpers of the commands that print canonical bytes: a string is its UTF-8
-bytes, and bytes are printed in lowercase hexadecimal.
 -/
 
 open Lean
 
 namespace Reference.Control
+
+/-- A verdict as JSON. -/
+def outcomeJson {ε : Type} (name : ε → String) : Except ε Unit → Json
+  | .ok () => Json.mkObj [("accepted", Json.bool true)]
+  | .error why => Json.mkObj [("accepted", Json.bool false), ("reason", Json.str (name why))]
+
+/-- A list of strings as a JSON array. -/
+def stringsJson (values : List String) : Json :=
+  listJson Json.str values
+
+/-- A list-of-strings field; absent means empty. -/
+def strings (j : Json) (key : String) : List String :=
+  fieldOr (List String) j key []
+
+/-- Job refusal name for webhook delivery jobs. -/
+def jobRefusalName : Hub.Job.Refusal → String
+  | .duplicateJob => "duplicateJob"
+  | .unknownPrerequisite => "unknownPrerequisite"
+  | .noSuchJob => "noSuchJob"
+  | .notBlocked => "notBlocked"
+  | .prerequisitePending => "prerequisitePending"
+  | .prerequisiteDead => "prerequisiteDead"
+  | .prerequisitesAlive => "prerequisitesAlive"
+  | .notClaimable => "notClaimable"
+  | .notDue => "notDue"
+  | .stillClaimed => "stillClaimed"
+  | .claimsExhausted => "claimsExhausted"
+  | .superseded => "superseded"
+  | .notClaimed => "notClaimed"
+  | .reclaimable => "reclaimable"
+  | .alreadyTerminal => "alreadyTerminal"
+  | .notTerminal => "notTerminal"
+  | .retained => "retained"
+  | .stillReferenced => "stillReferenced"
+
+/-- Job death reason name for webhook delivery jobs. -/
+def jobDeathName : Hub.Job.Death → String
+  | .exhausted => "exhausted"
+  | .abandoned => "abandoned"
+  | .upstream => "upstream"
+
+/-- Parses webhook job timing overrides. -/
+def parseJobTiming (j : Json) : Hub.Job.Timing :=
+  let t := fieldOr Json j "timing" Json.null
+  { lease := fieldOr Nat t "lease" Hub.Job.Timing.webhook.lease
+    backoffBase := fieldOr Nat t "backoffBase" Hub.Job.Timing.webhook.backoffBase
+    backoffCap := fieldOr Nat t "backoffCap" Hub.Job.Timing.webhook.backoffCap
+    maxAttempts := fieldOr Nat t "maxAttempts" Hub.Job.Timing.webhook.maxAttempts
+    maxClaims := fieldOr Nat t "maxClaims" Hub.Job.Timing.webhook.maxClaims
+    retention := fieldOr Nat t "retention" Hub.Job.Timing.webhook.retention }
 
 /-- A list-of-numbers field; absent means empty. -/
 def nats (j : Json) (key : String) : List Nat :=

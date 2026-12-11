@@ -302,6 +302,7 @@
         advisories = aos.checks.advisories;
       }
       // flattenAttrs "eval" (builtins.removeAttrs aos.checks.eval-suites ["core"])
+      // flattenAttrs "formal" aos.checks.formal
       // flattenAttrs "build" aos.checks.build
       // flattenAttrs "downstream" aos.checks.downstream
       // flattenAttrs "container" aos.checks.container
