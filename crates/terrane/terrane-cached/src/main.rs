@@ -961,6 +961,9 @@ async fn execute(cli: Cli) -> Result<(), String> {
         .socket
         .as_ref()
         .ok_or_else(|| "--socket is required in daemon mode".to_owned())?;
+    if cli.reader_uids.is_empty() {
+        return Err("at least one --reader-uid is required in daemon mode".to_owned());
+    }
 
     let upstream = build_upstream(&cli).await?;
     let sealer = SealerClient::connect_with_retry(

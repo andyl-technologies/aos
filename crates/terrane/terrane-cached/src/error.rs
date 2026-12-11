@@ -61,6 +61,13 @@ pub enum CacheDaemonError {
     #[error("no live lease covers the requested key")]
     LeaseRequired,
 
+    /// Caller lacked permission for the requested cache operation.
+    #[error("permission denied: {detail}")]
+    PermissionDenied {
+        /// Diagnostic description.
+        detail: String,
+    },
+
     /// Requested handle, lease, chunk, or sealed file was not found.
     #[error("requested cache object not found: {detail}")]
     NotFound {
@@ -100,9 +107,9 @@ impl CacheDaemonError {
     #[must_use]
     pub fn wire_code(&self) -> IpcErrorCode {
         match self {
-            Self::LeaseRequired | Self::Ipc(IpcError::UnauthorizedPeerUid { .. }) => {
-                IpcErrorCode::PermissionDenied
-            }
+            Self::LeaseRequired
+            | Self::PermissionDenied { .. }
+            | Self::Ipc(IpcError::UnauthorizedPeerUid { .. }) => IpcErrorCode::PermissionDenied,
             Self::NotFound { .. } => IpcErrorCode::NotFound,
             Self::QuotaExceeded { .. } => IpcErrorCode::QuotaExceeded,
             Self::IntegrityFailed { .. } | Self::FsVerity(_) => IpcErrorCode::IntegrityFailed,

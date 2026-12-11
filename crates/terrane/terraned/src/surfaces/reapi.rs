@@ -28,7 +28,8 @@ use terrane_surfaces::reapi_proto::{
 };
 
 use super::auth::{
-    AuthCheckError, SurfaceAuthContext, auth_error_http, check_auth, set_header, status_response,
+    AuthCheckError, SurfaceAuthContext, auth_error_http_for_policy, check_auth, set_header,
+    status_response,
 };
 use super::{
     MAX_UPLOAD_SESSIONS_PER_SURFACE, ReapiUploadSession, SurfaceId, SurfaceRegistry, SurfaceWriter,
@@ -62,7 +63,7 @@ impl SurfaceRegistry {
             auth,
             &mut unused_writer,
         ) {
-            return auth_error_http(err);
+            return auth_error_http_for_policy(err, &self.reapi_policy);
         }
         if *method != Method::GET {
             return status_response(
@@ -120,6 +121,9 @@ impl SurfaceRegistry {
             auth,
             writer_out,
         ) {
+            if self.reapi_policy.hide_existence {
+                return grpc_error(GRPC_NOT_FOUND, "not found");
+            }
             let (code, msg) = match err {
                 AuthCheckError::Unauthenticated => (GRPC_UNAUTHENTICATED, "unauthenticated"),
                 AuthCheckError::Forbidden => (GRPC_PERMISSION_DENIED, "permission denied"),
