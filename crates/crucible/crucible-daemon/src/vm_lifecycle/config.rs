@@ -184,6 +184,7 @@ impl ProductionVmLifecycleConfig {
             ram_policy: None,
             memory_budget: None,
             ram_page_store: None,
+            formal_sink: None,
         }
     }
 
@@ -236,6 +237,25 @@ impl ProductionVmLifecycleConfig {
         backend: Arc<dyn crucible_store::content_store::ImmutableBlobBackend>,
     ) -> Self {
         self.ram_page_store = Some(backend);
+        self
+    }
+
+    /// Returns the optional observation-only [`FormalEventSink`](crucible_engine::FormalEventSink)
+    /// attached to this lifecycle, when configured.
+    #[must_use]
+    pub const fn formal_sink(&self) -> Option<&Arc<dyn crucible_engine::FormalEventSink>> {
+        self.formal_sink.as_ref()
+    }
+
+    /// Attaches an observation-only [`FormalEventSink`](crucible_engine::FormalEventSink)
+    /// for channel-gated formal trace capture.
+    ///
+    /// Formal sinks are strictly non-canonical observers: they are gated by
+    /// channel mask, panic-isolated via `catch_unwind`, and never enter
+    /// `RunArena`, `StateRootV0`, or QEMU launch arguments.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn crucible_engine::FormalEventSink>) -> Self {
+        self.formal_sink = Some(sink);
         self
     }
 

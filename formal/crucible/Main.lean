@@ -1,11 +1,15 @@
 import Reference.Core
+import Reference.Devices
 import Reference.NodeContract
 import Reference.Programs
 import Reference.Protocol
+import Reference.ProtocolRam
+import Reference.RamPaging
 import Reference.RrBoundary
 import Reference.Run
 import Reference.Scheduler
 import Reference.Shmem
+import Reference.VmLifecycle
 import Reference.Workload
 
 /-!
@@ -21,6 +25,10 @@ Lean theorems are proved about.
 | `Reference.NodeContract` | Whole-world activation barrier | `Crucible.NodeContract` |
 | `Reference.Shmem` | `NodeSlot` rendezvous, SPSC ring, `ControlLifecycle`, `"shmem-rr"` oracle | `Crucible.Protocol.*` |
 | `Reference.RrBoundary` | QEMU 8-state RR control boundary & fault active mask | `Crucible.Vm.RrBoundary` |
+| `Reference.VmLifecycle` | Registration, IdlePlan, Checkpoint, HotFork, Guest, `"hot-fork"` oracle | `Crucible.Vm.*` |
+| `Reference.RamPaging` | Paused-only RAM paging & `MemoryBudgetPermit`, `"ram-paging"` oracle | `Crucible.Vm.RamPaging` |
+| `Reference.Devices` | Deterministic `IoCore`, `Block`, `Ninep`, `NetLink` | `Crucible.Device.*` |
+| `Reference.ProtocolRam` | `FaultArena`, CNP/1 & `PeerCredPolicy`, RAM `DirtyTracker`/Merkle, `"cnp-session"` oracle | `Crucible.Protocol.*`, `Crucible.Ram` |
 | `Reference.Scheduler` | Horizon, concurrent confluence, admission, held stop, 8 MiB Run Journal | `Crucible.Engine.Scheduler.*` |
 | `Reference.Programs` | Nine-program boundary table | `Crucible.Programs` |
 | `Reference.Workload` | Workload User SDK, `DurableLog`, and `"spatial-pacing"` oracle | `Crucible.Workload.*` |
@@ -32,12 +40,14 @@ open Reference
 /-- Every vector command of `crucible-model`. -/
 def commands : List Command :=
   Core.commands ++ NodeContract.commands ++ Shmem.commands ++ RrBoundary.commands ++
-    Scheduler.commands ++ Workload.commands ++ Programs.commands
+    VmLifecycle.commands ++ RamPaging.commands ++ Devices.commands ++
+    ProtocolRam.commands ++ Scheduler.commands ++ Workload.commands ++ Programs.commands
 
 /-- Every stateful oracle model exposed by `serve` and `check-trace`. -/
 def oracles : List Protocol.OracleModel :=
-  [NodeContract.oracleModel, Shmem.oracleModel, RrBoundary.oracleModel, Scheduler.oracleModel,
-   Workload.oracleModel]
+  [NodeContract.oracleModel, Shmem.oracleModel, RrBoundary.oracleModel,
+   RamPaging.oracleModel, VmLifecycle.hotForkOracleModel, ProtocolRam.cnpOracleModel,
+   Scheduler.oracleModel, Workload.oracleModel]
 
 def main (args : List String) : IO UInt32 :=
   runMain "crucible-model" commands oracles args

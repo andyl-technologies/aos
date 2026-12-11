@@ -561,3 +561,157 @@ fn crucram_sparse_direct_capture_matches_dense_and_fails_closed_on_duplicates() 
         Err(ProductionVmRamPagingError::InvalidCrucramLayout { .. })
     ));
 }
+
+#[test]
+fn formal_trace_sink_is_channel_gated_panic_isolated_and_zero_perturbation() {
+    use crucible_engine::{
+        FormalEventSink, FormalTraceEvent, TraceChannel, TraceChannelMask, VecFormalEventSink,
+    };
+
+    struct PanickingRamSink;
+    impl FormalEventSink for PanickingRamSink {
+        fn channel_mask(&self) -> TraceChannelMask {
+            TraceChannel::RAM_PAGING.mask()
+        }
+
+        fn record(&self, _event: FormalTraceEvent) {
+            panic!("formal observer panic must never perturb host RAM paging");
+        }
+    }
+
+    let page_count = 16;
+    let vm_bytes = (page_count * HOST_PAGE_SIZE) as u64;
+    let direct_layer = synthetic_direct_layer(page_count);
+    let vm_a = NodeId {
+        name: String::from("vm-a"),
+    };
+
+    let run_cycle = |sink: Option<Arc<dyn FormalEventSink>>| -> (
+        EvictionReport,
+        RestoreReport,
+        ProductionVmRamPagingStats,
+        Vec<[u8; HOST_PAGE_SIZE]>,
+        u64,
+    ) {
+        let temp = TempDir::new().expect("temp paging dir");
+        let budget = MemoryBudget::new(vm_bytes).expect("budget");
+        let policy = RamPolicy::new(
+            vm_bytes,
+            vm_bytes / 2,
+            vm_bytes,
+            SwapMode::Disabled,
+            vm_bytes / 2,
+        )
+        .expect("policy");
+        let mut config =
+            ProductionVmLifecycleConfig::new("qemu", "plugin", "kernel", "root", temp.path())
+                .with_ram_policy(policy)
+                .with_memory_budget(budget.clone());
+        if let Some(sink) = sink {
+            config = config.with_formal_sink(sink);
+        }
+        let mut authority =
+            ProductionVmRamPagingAuthority::from_config(&config, temp.path().join("ram-paging"))
+                .expect("create authority")
+                .expect("authority enabled");
+        let mut stats = ProductionVmRamPagingStats::default();
+
+        authority
+            .admit_live_node_bytes(&vm_a, vm_bytes)
+            .expect("admit vm-a");
+        let eviction = authority
+            .sync_and_evict_crucram_node(&vm_a, 0, &direct_layer, &mut stats)
+            .expect("evict vm-a")
+            .expect("eviction report");
+        let restore = authority
+            .restore_node_before_resume(&vm_a, &mut stats)
+            .expect("restore vm-a")
+            .expect("restore report");
+        let pages = {
+            let region = authority.node_region(&vm_a).expect("region allocated");
+            (0..page_count)
+                .map(|idx| region.read_page(idx).expect("read restored page"))
+                .collect::<Vec<_>>()
+        };
+        authority.shutdown();
+        (eviction, restore, stats, pages, budget.used_bytes())
+    };
+
+    // 1. Default baseline (no formal sink attached).
+    let baseline = run_cycle(None);
+
+    // 2. Active RAM_PAGING sink records RamPagingPass & MemoryBudgetDelta.
+    let ram_sink = Arc::new(VecFormalEventSink::new(TraceChannel::RAM_PAGING.mask()));
+    let observed = run_cycle(Some(Arc::clone(&ram_sink) as Arc<dyn FormalEventSink>));
+
+    // 3. Sink with RAM_PAGING disabled receives zero events.
+    let disabled_sink = Arc::new(VecFormalEventSink::new(TraceChannel::BARRIER.mask()));
+    let disabled = run_cycle(Some(Arc::clone(&disabled_sink) as Arc<dyn FormalEventSink>));
+
+    // 4. Panicking sink is isolated via catch_unwind with zero perturbation.
+    let panicked = run_cycle(Some(Arc::new(PanickingRamSink)));
+
+    assert_eq!(observed, baseline);
+    assert_eq!(disabled, baseline);
+    assert_eq!(panicked, baseline);
+    assert_eq!(baseline.4, 0);
+    assert!(disabled_sink.is_empty());
+
+    let events = ram_sink.snapshot();
+    assert_eq!(
+        events,
+        vec![
+            FormalTraceEvent::MemoryBudgetDelta {
+                node_id: String::from("vm-a"),
+                used_permits: vm_bytes,
+                max_permits: vm_bytes,
+            },
+            FormalTraceEvent::RamPagingPass {
+                node_id: String::from("vm-a"),
+                paused: true,
+                backing_written: true,
+                evicted_pages: page_count as u64,
+                resident_pages: 0,
+            },
+            FormalTraceEvent::MemoryBudgetDelta {
+                node_id: String::from("vm-a"),
+                used_permits: 0,
+                max_permits: vm_bytes,
+            },
+            FormalTraceEvent::RamPagingPass {
+                node_id: String::from("vm-a"),
+                paused: true,
+                backing_written: true,
+                evicted_pages: 0,
+                resident_pages: page_count as u64,
+            },
+            FormalTraceEvent::MemoryBudgetDelta {
+                node_id: String::from("vm-a"),
+                used_permits: vm_bytes,
+                max_permits: vm_bytes,
+            },
+            FormalTraceEvent::MemoryBudgetDelta {
+                node_id: String::from("vm-a"),
+                used_permits: 0,
+                max_permits: vm_bytes,
+            },
+        ]
+    );
+
+    // Confirm set_formal_sink can also clear an active sink cleanly.
+    let temp = TempDir::new().expect("temp dir");
+    let config = ProductionVmLifecycleConfig::new("qemu", "plugin", "kernel", "root", temp.path())
+        .with_memory_budget(MemoryBudget::new(vm_bytes).expect("budget"))
+        .with_formal_sink(Arc::clone(&ram_sink) as Arc<dyn FormalEventSink>);
+    let mut authority =
+        ProductionVmRamPagingAuthority::from_config(&config, temp.path().join("ram-paging"))
+            .expect("create authority")
+            .expect("authority enabled");
+    let before = ram_sink.len();
+    authority.set_formal_sink(None);
+    authority
+        .admit_live_node_bytes(&vm_a, vm_bytes)
+        .expect("admit with cleared sink");
+    authority.shutdown();
+    assert_eq!(ram_sink.len(), before);
+}

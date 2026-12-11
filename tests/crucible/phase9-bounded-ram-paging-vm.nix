@@ -4,6 +4,7 @@
 {
   pkgs,
   lib,
+  crucibleModel ? pkgs.crucible-model,
   attrPath ? "checks.crucible.phase9.boundedRamPagingVm",
   testing ? import ../../lib/testing {inherit pkgs lib;},
 }: let
@@ -110,6 +111,7 @@
     export CRUCIBLE_BOUNDED_RAM_STORAGE=/tmp/attempts/run
     export CRUCIBLE_BOUNDED_RAM_RUN_STATE=/tmp/run-state
     export CRUCIBLE_BOUNDED_RAM_PAGE_STORE=/tmp/ram-page-store
+    export CRUCIBLE_BOUNDED_RAM_FORMAL_TRACE=/tmp/live-ram-paging.ndjson
     export CRUCIBLE_BOUNDED_RAM_UID=65534
     export CRUCIBLE_BOUNDED_RAM_GID=65534
 
@@ -169,6 +171,89 @@
       require_case_marker "$case_name" "$evidence"
     done
 
+    # verify-formal-ram-paging: validate the live 2-node bounded-RAM-paging
+    # NDJSON trace against the proven Lean 4 `ram-paging` oracle (plus
+    # fail-closed negative controls for unbacked eviction, eviction while
+    # running, and shared MemoryBudget permit overshoot).
+    ${pkgs.python3}/bin/python3 - \
+      /tmp/live-ram-paging.ndjson \
+      ${crucibleModel}/bin/crucible-model <<'PY'
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    trace_path = Path(sys.argv[1])
+    model_bin = sys.argv[2]
+
+    def run_check_trace(ndjson_text):
+        return subprocess.run(
+            [model_bin, "check-trace", "ram-paging"],
+            input=ndjson_text,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def encode_ndjson(events):
+        return "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+
+    # 1. Positive trace captured directly from the live 2-node paged QEMU run.
+    live_ndjson = trace_path.read_text()
+    live_events = [json.loads(line) for line in live_ndjson.splitlines() if line.strip()]
+    kinds = {ev.get("kind") for ev in live_events}
+    assert "ram_paging_pass" in kinds, f"missing ram_paging_pass in live trace: {kinds}"
+    assert "memory_budget_delta" in kinds, f"missing memory_budget_delta in live trace: {kinds}"
+
+    pos_proc = run_check_trace(live_ndjson)
+    assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
+    pos_verdict = json.loads(pos_proc.stdout)
+    assert pos_verdict["ok"] is True, pos_verdict
+
+    # 2. Fail-closed negative control: unbacked eviction (backing_written=false).
+    unbacked_eviction = [
+        {
+            "kind": "ram_paging_pass",
+            "node_id": "node-a",
+            "paused": True,
+            "backing_written": False,
+            "evicted_pages": 16,
+            "resident_pages": 0,
+        },
+    ]
+    unbacked_proc = run_check_trace(encode_ndjson(unbacked_eviction))
+    assert unbacked_proc.returncode != 0, "unbacked eviction must fail closed"
+    assert json.loads(unbacked_proc.stdout)["ok"] is False
+
+    # 3. Fail-closed negative control: eviction while running (paused=false).
+    running_eviction = [
+        {
+            "kind": "ram_paging_pass",
+            "node_id": "node-a",
+            "paused": False,
+            "backing_written": True,
+            "evicted_pages": 16,
+            "resident_pages": 0,
+        },
+    ]
+    running_proc = run_check_trace(encode_ndjson(running_eviction))
+    assert running_proc.returncode != 0, "eviction while running must fail closed"
+    assert json.loads(running_proc.stdout)["ok"] is False
+
+    # 4. Fail-closed negative control: shared MemoryBudget permit overshoot.
+    permit_overshoot = [
+        {
+            "kind": "memory_budget_delta",
+            "node_id": "node-a",
+            "used_permits": 335544321,
+            "max_permits": 335544320,
+        },
+    ]
+    overshoot_proc = run_check_trace(encode_ndjson(permit_overshoot))
+    assert overshoot_proc.returncode != 0, "permit overshoot must fail closed"
+    assert json.loads(overshoot_proc.stdout)["ok"] is False
+    PY
+
     printf '%s\n' \
       'PASS' \
       'gate=gate:bounded-ram-paging' \
@@ -176,6 +261,8 @@
       'bounded_ram_eviction_and_restore_exercised=true' \
       'bounded_ram_store_dedup_verified=true' \
       'bounded_ram_bit_identical_to_unpaged=true' \
+      'formal_ram_paging_trace_verified=true' \
+      'formal_ram_paging_negative_controls_failed_closed=true' \
       'check=${attrPath}' \
       > ${resultPath}
     cat ${resultPath}
@@ -189,6 +276,7 @@ in
     headlessVcpuCount = 4;
     extraWritableMiB = 4096;
     rootfsDeps = [
+      crucibleModel
       flight
       guest
       pkgs.qemu-crucible
@@ -198,6 +286,7 @@ in
       pkgs.coreutils
       pkgs.util-linux
       pkgs.grep
+      pkgs.python3
     ];
     testScript = runtimeScript;
   }

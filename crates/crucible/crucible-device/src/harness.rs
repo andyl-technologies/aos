@@ -287,9 +287,31 @@ pub trait HarnessDevice {
 /// Returns any [`DeviceError`] raised while applying a request, advancing the
 /// clock, or draining records — the run fails loudly rather than silently
 /// dropping a step.
-pub fn run_script<D, F>(
+pub fn run_script<D, F>(factory: F, script: &Script<D::Request>) -> Result<DeliveryLog, DeviceError>
+where
+    D: HarnessDevice,
+    F: FnMut() -> D,
+{
+    run_script_observed(factory, script, None)
+}
+
+/// Drives a freshly-built device through `script` with an optional
+/// panic-isolated observer invoked for each drained [`DeliveryRecord`].
+///
+/// The observer runs strictly after each delivery record is drained and returns
+/// `()`; any panic raised by `observer` is caught via
+/// [`std::panic::catch_unwind`] so trace observation can never perturb
+/// deterministic device state, delivery icounts, or the returned
+/// [`DeliveryLog`].
+///
+/// # Errors
+///
+/// Returns any [`DeviceError`] raised while applying a request, advancing the
+/// clock, or draining records.
+pub fn run_script_observed<D, F>(
     mut factory: F,
     script: &Script<D::Request>,
+    mut observer: Option<&mut dyn FnMut(&DeliveryRecord)>,
 ) -> Result<DeliveryLog, DeviceError>
 where
     D: HarnessDevice,
@@ -304,7 +326,15 @@ where
             }
             Step::AdvanceTo { limit } => {
                 device.advance_to(*limit)?;
-                log.extend(device.drain_records()?);
+                let batch = device.drain_records()?;
+                if let Some(obs) = observer.as_deref_mut() {
+                    for record in &batch {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            obs(record);
+                        }));
+                    }
+                }
+                log.extend(batch);
             }
         }
     }

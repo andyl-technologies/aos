@@ -55,7 +55,11 @@ pub use framing::{
     HARD_MAX_FRAME_BYTES, TransportLimits, read_blob_async, read_blob_sync, read_frame_async,
     read_frame_sync, write_blob_async, write_blob_sync, write_frame_async, write_frame_sync,
 };
-pub use handler::{CnpRouter, CnpServiceHandler, SessionPhase, SessionState};
+pub use handler::{
+    CnpEnvelopeObservation, CnpEnvelopeObserver, CnpRouter, CnpServiceHandler, SessionPhase,
+    SessionState, cnp_payload_method_name, dispatch_control_envelope,
+    dispatch_control_envelope_observed,
+};
 pub use peer_cred::{
     PeerCredPolicy, PeerCredentials, verify_peer_cred_async, verify_peer_cred_sync,
 };

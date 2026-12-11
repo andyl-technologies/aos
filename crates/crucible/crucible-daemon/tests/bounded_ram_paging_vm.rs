@@ -32,11 +32,12 @@ use crucible_daemon::{
     ProductionVmRamPagingStats, build_guarded_interactive_qemu_session,
 };
 use crucible_engine::{
-    Configuration, ContentAddressedBlobRef, ContentHash, EventGraph, FingerprintSample, Icount,
-    LinkDef, LinkId, LinkLossProbability, NodeId, ObservableEventPayload, Plan, Properties,
-    QuantumLoop, QuantumRequest, ReadyPoint, ScenarioDefForm, SchedulerEventLogEntry,
-    SchedulerEventLogPayload, Seed, SimDuration, VirtualTime, VmArchitecture, WhiteBoxPolicy,
-    World, WorldNode,
+    Configuration, ContentAddressedBlobRef, ContentHash, EventGraph, FingerprintSample,
+    FormalEventSink, FormalTraceEvent, Icount, LinkDef, LinkId, LinkLossProbability, NodeId,
+    ObservableEventPayload, Plan, Properties, QuantumLoop, QuantumRequest, ReadyPoint,
+    ScenarioDefForm, SchedulerEventLogEntry, SchedulerEventLogPayload, Seed, SimDuration,
+    TraceChannel, VecFormalEventSink, VirtualTime, VmArchitecture, WhiteBoxPolicy, World,
+    WorldNode,
 };
 use crucible_qemu_host::{
     MemoryBudget, PausedRestoreMode, QemuRootImageFormat, RamPolicy, SwapMode,
@@ -384,12 +385,17 @@ fn execute_two_node_run(
     fs::create_dir_all(&run_state_dir)?;
 
     let mut config = base_lifecycle_config(paths, run_state_dir.clone());
-    if let Some((policy, budget, store_backend)) = paging_config.clone() {
+    let formal_ram_sink = if let Some((policy, budget, store_backend)) = paging_config.clone() {
+        let sink = Arc::new(VecFormalEventSink::new(TraceChannel::RAM_PAGING.mask()));
         config = config
             .with_ram_policy(policy)
             .with_memory_budget(budget)
-            .with_ram_page_store(store_backend);
-    }
+            .with_ram_page_store(store_backend)
+            .with_formal_sink(Arc::clone(&sink) as Arc<dyn FormalEventSink>);
+        Some(sink)
+    } else {
+        None
+    };
 
     let host_config = host_config_for_lane(paths, lane, first_project_id)?;
     let resources = attempt_resource_limits()?;
@@ -620,6 +626,26 @@ fn execute_two_node_run(
 
     lifecycle.shutdown()?;
     let _ = fs::remove_dir_all(&run_state_dir);
+
+    if let Some(sink) = formal_ram_sink {
+        let events = sink.snapshot();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, FormalTraceEvent::RamPagingPass { .. })),
+            "live paged run must emit at least one RamPagingPass formal trace event"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, FormalTraceEvent::MemoryBudgetDelta { .. })),
+            "live paged run must emit at least one MemoryBudgetDelta formal trace event"
+        );
+        if let Some(trace_path) = std::env::var_os("CRUCIBLE_BOUNDED_RAM_FORMAL_TRACE") {
+            let ndjson = sink.to_ndjson()?;
+            fs::write(&trace_path, ndjson)?;
+        }
+    }
 
     Ok(RunTranscript {
         checkpoint_1,

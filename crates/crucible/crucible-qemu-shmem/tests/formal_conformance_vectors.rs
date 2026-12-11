@@ -1,6 +1,8 @@
 //! Conformance test suite replaying checked-in Lean 4 formal model vectors from
-//! `formal/crucible/vectors/shmem.json` and `formal/crucible/vectors/spsc-ring.json`
-//! against the Rust `crucible-qemu-shmem` `NodeSlot` and `RingHeader` implementations.
+//! `formal/crucible/vectors/shmem.json`, `formal/crucible/vectors/spsc-ring.json`,
+//! and `formal/crucible/vectors/fault-arena.json` against the Rust
+//! `crucible-qemu-shmem` `NodeSlot`, `RingHeader`, and circular
+//! `FaultPayloadArenaHeader` implementations.
 
 #![forbid(unsafe_code)]
 
@@ -11,9 +13,13 @@ use std::time::Duration;
 
 use crucible_qemu_shmem::{
     ADVANCE_STOP_CONDITION_CEILING, ADVANCE_STOP_CONDITION_NEXT_AUTHENTICATED_IDLE,
-    AdvanceStopCondition, FrameEntry, FutexWait, FutexWaitOutcome, HostPublicationWaitOutcome,
+    AdvanceStopCondition, DequeuedFaultCommand, FAULT_COMMAND_ABI_MAJOR, FAULT_COMMAND_ABI_MINOR,
+    FAULT_COMMAND_FLAG_NONE, FAULT_COMMAND_SEMANTIC_VERSION, FaultAbiError, FaultBoundaryPhase,
+    FaultCommandHeaderV1, FaultCommandKind, FaultCommandSlotV1, FaultPayloadArenaHeader,
+    FaultTransportError, FrameEntry, FutexWait, FutexWaitOutcome, HostPublicationWaitOutcome,
     IDLE_WAKE_NONE, KIND_VM, LookaheadGateError, NodeSlot, NodeSlotError, RingHeader, STATUS_DONE,
-    STATUS_IDLE, STATUS_RUNNING, SpscRingError, authorize_advance_ceiling,
+    STATUS_IDLE, STATUS_RUNNING, SpscRingError, authorize_advance_ceiling, dequeue_fault_command,
+    enqueue_fault_command,
 };
 use serde_json::{Value, json};
 
@@ -630,6 +636,225 @@ fn spsc_ring_vectors_match_rust_ring_header() -> TestResult {
     }
 
     assert_eq!(replayed, 2);
+    assert_eq!(skipped_counterexamples, 1);
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+fn fault_command_header(sequence: u64) -> FaultCommandHeaderV1 {
+    FaultCommandHeaderV1 {
+        abi_major: FAULT_COMMAND_ABI_MAJOR,
+        abi_minor: FAULT_COMMAND_ABI_MINOR,
+        command_kind: FaultCommandKind::MemoryMutation,
+        command_flags: FAULT_COMMAND_FLAG_NONE,
+        phase: FaultBoundaryPhase::NodeBoundary,
+        semantic_version: FAULT_COMMAND_SEMANTIC_VERSION,
+        command_sequence: sequence,
+        target_node_hash: [0x11; 32],
+        target_icount: 10,
+        authorization_ceiling_icount: 20,
+        binding_hash: [0x22; 32],
+        opportunity_hash: [0; 32],
+        expected_precondition_hash: [0x33; 32],
+        payload_hash: [0; 32],
+        payload_offset: 0,
+        payload_length: 0,
+    }
+}
+
+#[test]
+fn fault_arena_vectors_match_rust_fault_payload_arena() -> TestResult {
+    let vectors = load_vectors("fault-arena.json")?;
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        // Skip weakened-rule counterexamples (explicitly accounted for below).
+        if input.get("drain_abi_invalid").and_then(Value::as_bool) == Some(false) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let arena_capacity = usize::try_from(
+            input
+                .get("arena_capacity")
+                .and_then(Value::as_u64)
+                .unwrap_or(256),
+        )?;
+        let ring_capacity = usize::try_from(
+            input
+                .get("ring_capacity")
+                .and_then(Value::as_u64)
+                .unwrap_or(4),
+        )?;
+
+        let ring = RingHeader::new();
+        let arena_header = FaultPayloadArenaHeader::new();
+        let mut slots = vec![FaultCommandSlotV1::new(); ring_capacity];
+        let mut arena = vec![0_u8; arena_capacity];
+        let arena_region_offset = 4_096_u64;
+        let mut next_seq = 1_u64;
+        let mut drained_valid = 0_u64;
+        let mut drained_rejected = 0_u64;
+
+        let steps = input["steps"].as_array().ok_or("missing input.steps")?;
+        let exp_steps = expected["steps"]
+            .as_array()
+            .ok_or("missing expected.steps")?;
+        assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+        for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+            let op = step["op"].as_str().ok_or("missing step.op")?;
+            let expect_accepted = exp_step["accepted"].as_bool().ok_or("missing accepted")?;
+            let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+            let outcome: Result<(), &'static str> = match op {
+                "enqueue" => {
+                    let payload_len =
+                        usize::try_from(step["payload_len"].as_u64().ok_or("payload_len")?)?;
+                    let abi_valid = step
+                        .get("abi_valid")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let payload = vec![0xA5_u8; payload_len];
+                    let prev_write = arena_header.write_cursor();
+                    let header = fault_command_header(next_seq);
+
+                    match enqueue_fault_command(
+                        &ring,
+                        &mut slots,
+                        &arena_header,
+                        &mut arena,
+                        arena_region_offset,
+                        header,
+                        &payload,
+                    ) {
+                        Ok(()) => {
+                            next_seq += 1;
+                            if !abi_valid && payload_len > 0 {
+                                // Corrupt one payload byte in the circular arena after
+                                // sound transport framing so `dequeue_fault_command`
+                                // observes an ABI digest rejection (`PayloadDigest`) and
+                                // still drains the reservation without wedging.
+                                let cap_u64 = u64::try_from(arena_capacity)?;
+                                let len_u64 = u64::try_from(payload_len)?;
+                                let physical = prev_write % cap_u64;
+                                let remaining = cap_u64 - physical;
+                                let payload_start = if len_u64 > remaining {
+                                    prev_write + remaining
+                                } else {
+                                    prev_write
+                                };
+                                let corrupt_idx = usize::try_from(payload_start % cap_u64)?;
+                                arena[corrupt_idx] ^= 0xFF;
+                            }
+                            Ok(())
+                        }
+                        Err(FaultTransportError::PayloadTooLarge { .. }) => {
+                            Err("payload_too_large")
+                        }
+                        Err(FaultTransportError::RingFull { .. }) => Err("ring_full"),
+                        Err(FaultTransportError::PayloadArenaFull { .. }) => Err("arena_full"),
+                        Err(err) => {
+                            return Err(format!("unexpected fault enqueue error: {err}").into());
+                        }
+                    }
+                }
+                "dequeue" => {
+                    match dequeue_fault_command(
+                        &ring,
+                        &slots,
+                        &arena_header,
+                        &arena,
+                        arena_region_offset,
+                    ) {
+                        Ok(None) => Err("ring_empty"),
+                        Ok(Some(DequeuedFaultCommand::Valid { .. })) => {
+                            drained_valid += 1;
+                            Ok(())
+                        }
+                        Ok(Some(DequeuedFaultCommand::Rejected { error, .. })) => {
+                            assert_eq!(error, FaultAbiError::PayloadDigest);
+                            drained_rejected += 1;
+                            Ok(())
+                        }
+                        Err(err) => {
+                            return Err(format!("unexpected fault dequeue error: {err}").into());
+                        }
+                    }
+                }
+                other => return Err(format!("unknown fault-arena op `{other}`").into()),
+            };
+
+            assert_eq!(
+                outcome.is_ok(),
+                expect_accepted,
+                "vector {name} step {step_idx} ({op}) acceptance mismatch"
+            );
+            assert_eq!(
+                outcome.err(),
+                expect_reason,
+                "vector {name} step {step_idx} ({op}) refusal reason mismatch"
+            );
+        }
+
+        let exp_state = &expected["state"];
+        assert_eq!(
+            u64::try_from(arena_capacity)?,
+            exp_state["arena_capacity"]
+                .as_u64()
+                .ok_or("arena_capacity")?,
+            "vector {name} arena_capacity"
+        );
+        assert_eq!(
+            u64::try_from(ring_capacity)?,
+            exp_state["ring_capacity"].as_u64().ok_or("ring_capacity")?,
+            "vector {name} ring_capacity"
+        );
+        assert_eq!(
+            arena_header.read_cursor(),
+            exp_state["read_cursor"].as_u64().ok_or("read_cursor")?,
+            "vector {name} read_cursor"
+        );
+        assert_eq!(
+            arena_header.write_cursor(),
+            exp_state["write_cursor"].as_u64().ok_or("write_cursor")?,
+            "vector {name} write_cursor"
+        );
+        let live_slots = ring.write_index().wrapping_sub(ring.read_index());
+        assert_eq!(
+            live_slots,
+            exp_state["live_slots"].as_u64().ok_or("live_slots")?,
+            "vector {name} live_slots"
+        );
+        assert_eq!(
+            drained_valid,
+            exp_state["drained_valid"].as_u64().ok_or("drained_valid")?,
+            "vector {name} drained_valid"
+        );
+        assert_eq!(
+            drained_rejected,
+            exp_state["drained_rejected"]
+                .as_u64()
+                .ok_or("drained_rejected")?,
+            "vector {name} drained_rejected"
+        );
+        assert_eq!(
+            0_u64,
+            exp_state["wedged_count"].as_u64().ok_or("wedged_count")?,
+            "vector {name} wedged_count"
+        );
+        assert!(arena_header.padding_bytes_are_zero());
+        assert!(ring.padding_bytes_are_zero());
+
+        replayed += 1;
+    }
+
+    assert_eq!(replayed, 1);
     assert_eq!(skipped_counterexamples, 1);
     assert_eq!(replayed + skipped_counterexamples, vectors.len());
     Ok(())
