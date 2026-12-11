@@ -21,7 +21,7 @@ use std::process::{Command, Stdio};
 
 use aos_sandbox_core::alloc::host_uid;
 use aos_sandbox_core::layout::{Item, Runtime, run_dir, sandbox_dir};
-use aos_sandbox_core::spec::valid_store_path;
+use aos_sandbox_core::spec::{valid_store_path, valid_terrane_base};
 use aos_sandbox_core::store_plan::{StoreAction, StoreGraph, closure, procedure};
 use serde_json::Value;
 
@@ -35,7 +35,7 @@ pub struct StoreSyncJob {
     pub desired: Vec<String>,
     /// Optional PID 1 store path whose mountpoint placeholder is preserved.
     pub init: Option<String>,
-    /// Optional base image store path kept rooted alongside `desired`.
+    /// Optional base root tree store path kept rooted alongside `desired`.
     pub base: Option<String>,
     /// Optional sandbox slot index (used for idmapped local store mounts).
     pub slot: Option<u64>,
@@ -85,7 +85,7 @@ pub fn parse_store_sync_job(job: &Value) -> Result<StoreSyncJob, (i32, String)> 
     }
 
     let init = parse_optional_store_path(job, "init")?;
-    let base = parse_optional_store_path(job, "base")?;
+    let base = parse_optional_base_store_path(job)?;
     let slot = job.get("slot").and_then(Value::as_u64);
     let uid_base = job.get("uidBase").and_then(Value::as_u64);
 
@@ -153,10 +153,30 @@ fn parse_optional_store_path(job: &Value, field: &str) -> Result<Option<String>,
     }
 }
 
-/// Reads optional base-image required store roots from
+fn parse_optional_base_store_path(job: &Value) -> Result<Option<String>, (i32, String)> {
+    match job.get("base") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) if raw.starts_with("terrane:") => {
+            if !valid_terrane_base(raw) {
+                return Err((2, format!("invalid Terrane base `{raw}` in job.base")));
+            }
+            // Terrane bases are not `/nix/store` GC roots.
+            Ok(None)
+        }
+        Some(Value::String(raw)) => {
+            if !valid_store_path(raw) {
+                return Err((2, format!("invalid store path `{raw}` in job.base")));
+            }
+            Ok(Some(raw.clone()))
+        }
+        Some(_) => Err((2, "job.base must be a string".to_string())),
+    }
+}
+
+/// Reads optional base-required store roots from
 /// `<root_dir>/etc/aos-sandbox-roots`, validating each entry with
 /// [`valid_store_path`].
-fn read_base_image_roots(root_dir: &Path) -> Vec<String> {
+fn read_base_roots(root_dir: &Path) -> Vec<String> {
     let manifest = root_dir.join("etc/aos-sandbox-roots");
     let Ok(raw) = fs::read_to_string(&manifest) else {
         return Vec::new();
@@ -179,7 +199,7 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
     fs::create_dir_all(&roots_dir).map_err(|e| (1, format!("mkdir roots dir: {e}")))?;
     let _ = fs::set_permissions(&roots_dir, fs::Permissions::from_mode(0o700));
 
-    // Keep the base image registered as a GC root whenever the host Nix DB is present.
+    // Keep the base root tree registered as a GC root whenever the host Nix DB is present.
     if let Some(base) = &job.base {
         let base_link = roots_dir.join("base");
         let already_ok = fs::read_link(&base_link)
@@ -198,9 +218,9 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
         .and_then(|p| Path::new(p).file_name().and_then(|s| s.to_str()));
 
     // Merge user-requested roots with any runtime closures declared by the
-    // base image (`/etc/aos-sandbox-roots`, e.g. guest `systemd` and `nix`).
+    // base root tree (`/etc/aos-sandbox-roots`, e.g. guest `systemd` and `nix`).
     let mut effective_desired = job.desired.clone();
-    for base_root in read_base_image_roots(&root_dir) {
+    for base_root in read_base_roots(&root_dir) {
         if !effective_desired
             .iter()
             .any(|existing| existing == &base_root)
@@ -236,13 +256,19 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
     };
 
     // Step 3: plan the GC-safe procedure using the formally verified planner.
-    let actions = procedure(&graph, &current_roots, &mounted, &effective_desired, &target)
-        .ok_or_else(|| {
-            (
-                1,
-                "store reference cycle prevents closed mount transition".to_string(),
-            )
-        })?;
+    let actions = procedure(
+        &graph,
+        &current_roots,
+        &mounted,
+        &effective_desired,
+        &target,
+    )
+    .ok_or_else(|| {
+        (
+            1,
+            "store reference cycle prevents closed mount transition".to_string(),
+        )
+    })?;
 
     // Step 4: execute mounts (dependency-first), unmounts (referrer-first),
     // and finally drop obsolete GC roots.
@@ -278,58 +304,78 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
 
     seed_local_nix_db(id, &target);
 
-    // Step 5: maintain the `/usr/local/bin` PATH facade for installed store roots
-    // when the sandbox rootfs is mounted, removing stale symlinks from removed roots.
-    sync_profile_bin_facade(id, &job.desired);
+    // Step 5: maintain the read-only host profile (`/run/host/profile/{bin,sbin}`)
+    // for installed store roots via atomic symlink replacement without mutating
+    // the sandbox overlay upper layer (`/usr/local/bin`).
+    let host_profile = PathBuf::from(Runtime::HostProfile.path(id));
+    if host_profile.is_dir() {
+        sync_host_profile_dir(&host_profile, &job.desired);
+    }
 
     Ok(())
 }
 
-fn sync_profile_bin_facade(id: u64, desired_roots: &[String]) {
-    let root_dir = PathBuf::from(Runtime::Root.path(id));
-    if !root_dir.is_dir() {
-        return;
-    }
-    let bin_dir = root_dir.join("usr/local/bin");
-    if fs::create_dir_all(&bin_dir).is_err() {
-        return;
-    }
-
-    let mut desired_links: std::collections::BTreeMap<String, PathBuf> =
-        std::collections::BTreeMap::new();
-    for root in desired_roots {
-        let pkg_bin = Path::new(root).join("bin");
-        let Ok(entries) = fs::read_dir(&pkg_bin) else {
+/// Synchronizes `profile_dir/{bin,sbin}` symlinks to reflect `desired_roots`.
+///
+/// Updates every symlink atomically via a sibling temporary link + `rename(2)`
+/// and prunes stale `/nix/store/...` links that are no longer backed by
+/// `desired_roots`. Never touches the sandbox overlay upper layer.
+pub fn sync_host_profile_dir(profile_dir: &Path, desired_roots: &[String]) {
+    let pid = std::process::id();
+    for sub in ["bin", "sbin"] {
+        let target_dir = profile_dir.join(sub);
+        if fs::create_dir_all(&target_dir).is_err() {
             continue;
-        };
-        for entry in entries.flatten() {
-            if let Some(name) = entry.file_name().to_str()
-                && !name.starts_with('.')
-            {
-                desired_links.insert(name.to_string(), pkg_bin.join(name));
+        }
+        let _ = fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755));
+
+        let mut desired_links: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for root in desired_roots {
+            let pkg_sub = Path::new(root).join(sub);
+            let Ok(entries) = fs::read_dir(&pkg_sub) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && !name.starts_with('.')
+                {
+                    desired_links.insert(name.to_string(), pkg_sub.join(name));
+                }
             }
         }
-    }
 
-    // Remove stale `/nix/store/...` symlinks no longer backed by `desired_roots`.
-    if let Ok(existing) = fs::read_dir(&bin_dir) {
-        for entry in existing.flatten() {
-            let path = entry.path();
-            if let Ok(target) = fs::read_link(&path)
-                && target.starts_with("/nix/store/")
-                && let Some(name) = entry.file_name().to_str()
-                && desired_links.get(name) != Some(&target)
-            {
-                let _ = fs::remove_file(&path);
+        // Remove stale `/nix/store/...` symlinks and leftover temp links.
+        if let Ok(existing) = fs::read_dir(&target_dir) {
+            for entry in existing.flatten() {
+                let path = entry.path();
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if name.starts_with(".tmp.") {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                if let Ok(target) = fs::read_link(&path)
+                    && target.starts_with("/nix/store/")
+                    && desired_links.get(&name) != Some(&target)
+                {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
-    }
 
-    for (name, target) in desired_links {
-        let link = bin_dir.join(name);
-        if fs::read_link(&link).ok().as_ref() != Some(&target) {
-            let _ = fs::remove_file(&link);
-            let _ = std::os::unix::fs::symlink(&target, &link);
+        for (name, target) in desired_links {
+            let link = target_dir.join(&name);
+            if fs::read_link(&link).ok().as_ref() == Some(&target) {
+                continue;
+            }
+            let tmp_link = target_dir.join(format!(".tmp.{name}.{pid}"));
+            let _ = fs::remove_file(&tmp_link);
+            if std::os::unix::fs::symlink(&target, &tmp_link).is_ok()
+                && fs::rename(&tmp_link, &link).is_err()
+            {
+                let _ = fs::remove_file(&tmp_link);
+            }
         }
     }
 }
@@ -337,6 +383,7 @@ fn sync_profile_bin_facade(id: u64, desired_roots: &[String]) {
 fn cmd_down(id: u64) -> Result<(), (i32, String)> {
     let root_dir = PathBuf::from(Runtime::Root.path(id));
     let local_store = PathBuf::from(Runtime::Store.path(id));
+    let host_profile = PathBuf::from(Runtime::HostProfile.path(id));
     let local_var = root_dir.join("nix/var");
     if is_mountpoint(&local_store) {
         let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
@@ -348,6 +395,14 @@ fn cmd_down(id: u64) -> Result<(), (i32, String)> {
             unsafe {
                 let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH);
             }
+        }
+    }
+    if is_mountpoint(&host_profile)
+        && let Ok(c_dst) = CString::new(host_profile.as_os_str().as_bytes())
+    {
+        // SAFETY: Detaching host-profile staging mount on teardown.
+        unsafe {
+            let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH);
         }
     }
     if is_mountpoint(&local_var)
@@ -559,8 +614,12 @@ fn prepare_local_store_mounts(
     let _ = fs::set_permissions(&store_upper, fs::Permissions::from_mode(0o1775));
 
     let store_stage = PathBuf::from(Runtime::Store.path(id));
-    fs::create_dir_all(&store_stage)
-        .map_err(|e| (1, format!("mkdir store stage {}: {e}", store_stage.display())))?;
+    fs::create_dir_all(&store_stage).map_err(|e| {
+        (
+            1,
+            format!("mkdir store stage {}: {e}", store_stage.display()),
+        )
+    })?;
     let local_var_dst = root_dir.join("nix/var");
     let rw_mapped = PathBuf::from(run_dir(id)).join("rw");
 

@@ -237,30 +237,18 @@
     destination = "/init";
     executable = true;
   };
-  preparedInput =
-    if evaluationInput != null
-    then evaluationInput
-    else
-      lib.build.evaluationInput {
-        inherit lib pkgs runtimeConfiguration;
-        configuration = imageConfiguration;
-        osRelease = hostOsRelease;
-        packages = container.packageModules;
-        packageArtifacts = lib.packageModules.payloads container.packageRoots;
-        scope = ["profile" "/var/lib/profiles/per-user/root"];
-        system = lib.platform.system;
-      };
-  evaluatedDeployment = lib.evalPackageModules {
+  deploymentEval = import ../eval-deployment.nix {
+    inherit lib pkgs operatorModules runtimeConfiguration evaluationInput;
+    configuration = imageConfiguration;
     osRelease = hostOsRelease;
-    enforceOsRequirements = true;
-    scope = ["profile" "/var/lib/profiles/per-user/root"];
     packages = container.packageModules;
     packageArtifacts = lib.packageModules.payloads container.packageRoots;
-    operatorModules = operatorModules ++ imageConfiguration;
-    runtimeModules = runtimeConfiguration;
-    evaluationInput = preparedInput;
-    evaluationInputs = [lib.packageModuleLibrary preparedInput];
+    scope = ["profile" "/var/lib/profiles/per-user/root"];
+    system = lib.platform.system;
+    buildBundle = false;
   };
+  preparedInput = deploymentEval.preparedInput;
+  evaluatedDeployment = deploymentEval.evaluatedDeployment;
   deploymentArtifact = oci.mkDeploymentArtifact {
     pname = "aos-container-${container.name}-deployment";
     withProfileRecords = true;

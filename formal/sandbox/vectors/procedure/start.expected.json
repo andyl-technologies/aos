@@ -12,7 +12,6 @@
   "call aos-sbx-bind sync --id=42",
   "start publish 42",
   "stage 42",
-  "start proxy 42",
   "start sockets 42",
   "start sandbox 42",
   "unstage 42",

@@ -15,9 +15,12 @@ implementation is built from: it fixes every schema, path, unit property,
 helper invocation, and daemon procedure, and proves the properties below.
 This page explains the design and its reasons; where it and the model
 differ, the model is right. The runtime binaries (`aos-sandbox`, `aos-sandboxd`,
-`aos-sbx-init`, and the privileged `aos-sbx-*` helpers) live in
-`crates/sandbox/`, the host module lives in `modules/services/sandbox.nix`, and
-`aos-sandbox-core` reproduces every conformance vector emitted by the Lean model.
+`aos-sandbox-ability-handler`, `aos-sbx-init`, and the privileged `aos-sbx-*`
+helpers) live in `crates/sandbox/`, the native host package module lives in
+`pkgs/tools/_aos-sandbox/` (with a compatibility shim at
+`modules/services/sandbox.nix`), the guest base module lives in
+`pkgs/system/_aos-sandbox-guest/`, and `aos-sandbox-core` reproduces every
+conformance vector emitted by the Lean model.
 
 ## Scope
 
@@ -43,10 +46,11 @@ host owns.
 | --- | --- |
 | `aos-sandbox` | Unprivileged CLI. Speaks only the daemon socket; copies a command's bytes and forwards ports itself. |
 | `aos-sandboxd` | Socket-activated root daemon. Identifies clients with `SO_PEERCRED`, authorizes, serializes requests per sandbox with `flock`, writes specs, drives systemd, and writes the audit record. |
-| `aos-sbx-rootfs` | Mounts the read-only base rootfs directory under an overlay whose upper layer sits on XFS with a per-sandbox project quota, the workspace, and cache layers; reflink-copies for snapshots, restores, and forks. |
+| `aos-sandbox-ability-handler` | Native AOS ability provider implementing `aos.abilities.sandbox.operations.ensure` (idempotent observe/apply/remove with live `config-sync` updates and `unavailable` fallback when the XFS state pool is absent). |
+| `aos-sbx-rootfs` | Mounts the read-only base root tree (Nix store path or issuer-verified Terrane tree via `terrane-fuse --uid/--gid` / XFS fallback) under an overlay whose upper layer sits on XFS with a per-sandbox project quota, manages live `MS_SHARED` `/run/host/config` hot-swaps via `MOVE_MOUNT_BENEATH`, prepares `/run/host/profile`, and reflink-copies for snapshots, restores, and forks. |
 | `aos-sbx-tree` | Unpacks a workspace seed and copies an export. |
 | `aos-sbx-net` | Creates the network namespace and interface and writes the sandbox's filter chain. |
-| `aos-sbx-store` | Registers host GC roots, mounts the sandbox's writable XFS-quota `/nix/store` and `/nix/var`, and keeps lower read-only closure mounts equal to its roots. |
+| `aos-sbx-store` | Registers host GC roots, mounts the sandbox's writable XFS-quota `/nix/store` and `/nix/var`, keeps lower read-only closure mounts equal to its roots, and atomically syncs `/run/host/profile/{bin,sbin}` symlinks. |
 | `aos-sbx-bind` | Opens attachment sources as the owner and keeps the attachment mounts equal to the spec. |
 | `aos-sbx-exec` | Hands a command request and fresh pipe ends to a sandbox's PID 1. |
 | `aos-sbx-init` | Confined seccomp trampoline and command/PTY agent inside a sandbox: installs the seccomp filter first, forks the exec agent into `/sys/fs/cgroup/aos-agent.scope`, runs Phase-1 native container setup, and hands PID 1 to guest `/lib/systemd/systemd`. |
@@ -111,7 +115,7 @@ secret references: they would be opened with the new owner's credentials, at
 paths the old owner chose.
 
 A root-owned policy file sets host-wide ceilings: sandboxes per user, and the
-base images, attachment and secret sources, destinations, and ports a spec
+base root trees, attachment and secret sources, destinations, and ports a spec
 may name. Authority ceilings are checked at every start, so tightening the
 policy applies at each sandbox's next start. There are no tokens, expiring
 grants, or projects.
@@ -148,7 +152,7 @@ them into a new sandbox.
 An upper layer refers to store paths, so a snapshot records the sandbox's
 store roots with the layer and keeps them registered as GC roots in its own
 directory until it is deleted. A restore therefore brings back roots that are
-still valid and realizes nothing. The base image is a store path rooted the
+still valid and realizes nothing. The base root tree is a store path rooted the
 same way.
 
 ## Exports
@@ -181,14 +185,22 @@ running sandbox by propagation: the payload can keep its own copy. The host
 guarantees only what it adds, and stopping the sandbox is the only way to
 take something back. The same is true of store mounts.
 
-## Secrets
+## Secrets and native credential bridge
 
 A spec names secrets by reference: a host file, or a value supplied with the
 start request. At every start the daemon reads each file with the owner's
 credentials and the unit presents the values on a read-only, memory-backed
-filesystem. Nothing persistent holds a value, so snapshots, forks, and
-exports never contain one the daemon delivered. An agent socket is forwarded
-through a proxy that runs as the owner.
+filesystem at `/run/host/credentials`. Nothing persistent holds a value, so
+snapshots, forks, and exports never contain one the daemon delivered. An agent
+socket is forwarded through a proxy that runs as the owner.
+
+Inside the guest, `aos-activation-systemd`'s `credential.deliver` handler
+recognizes the internal read-only `container` mode and authorizes unencrypted
+host-delivered secrets from `/run/host/credentials` only after verifying
+read-only `ramfs`/`tmpfs` mount properties (`ST_RDONLY`), root ownership,
+no-symlink custody, and zero source ambiguity. Guest services therefore declare
+their secrets with the same `aos.abilities.credential.operations.deliver`
+contract used on bare-metal hosts.
 
 A process in the sandbox can still copy a secret into its layer or send it
 to any destination its network rules allow.
@@ -312,13 +324,17 @@ are published explicitly to Terrane or immutable exports.
 
 ## Native AOS abilities and APM runtime
 
-`pkgs.aos-sandbox-base-image` is evaluated through the same `lib.evalPackageModules`
-and native container deployment pipeline (`aos.initSystem.container = true`, profile
-scope `["profile" "/var/lib/profiles/per-user/root"]`) used by AOS OCI containers.
-It ships D-Bus, `apm`, `aos-package-runtime`, `aos-configuration-provider`,
+`pkgs.mkSandboxBase` (in `pkgs/system/_aos-sandbox-guest/`) and
+`pkgs.aos-sandbox-base` share the exact same `evalContainerDeployment`
+and `pkgs.ociTools.mkContainerRoot` pipeline used by AOS OCI containers
+(`pkgs/containers/_aos-oci-backend/`), composing `pkgs.aos-sandbox-guest` on
+top of a plain merged-usr rootfs tree. It ships D-Bus, `apm`,
+`aos-package-runtime`, `aos-configuration-provider`,
 `aos-filesystem-provider`, `aos-init-provider`, `aos-host-policy`, and
 `systemd.handlers` in its authenticated deployment bundle at
-`/usr/lib/aos-container/native-deployment`.
+`/usr/lib/aos-container/native-deployment`, with guest bootstrap services
+(`sandbox-setup`, `nix-daemon`, `aos-sandbox-config`) declared through
+`aos.services` (`bootstrap = true`).
 
 Boot follows AOS's two-phase container activation contract:
 
@@ -335,36 +351,44 @@ Boot follows AOS's two-phase container activation contract:
    `sd_notify(READY=1)` to `systemd-nspawn`.
 
 Inside a running sandbox, `AOS_RUNTIME=container` is set by default for `exec`,
-`shell`, and systemd units, so live `apm config add/apply/rollback`, `apm switch`,
-and `apm install` operate identically to containerized and bare-metal AOS while
-staying confined to the sandbox's writable overlay, local Nix store, and user
-namespace. Host-only abilities (EROFS `/etc`, kernel modules/sysctls, host
-`nftables`, `networkd`/`resolved`, host `nix-store-provider`, EFI boot commit,
-and TPM attestation) remain disabled via `aos.initSystem.container = true`.
+`shell`, and systemd units, and `PATH` places `/run/host/profile/bin:/run/host/profile/sbin`
+(populated atomically by `aos-sbx-store` from registered store roots without
+mutating the overlay upper layer) immediately after per-user/root profiles.
+When `aos.sandbox.hostRegistry` is configured on the host, the registry tree is
+bind-mounted read-only at `/run/host/registry` so `aos sandbox store install`
+can install APM packages offline inside the guest. Host-only abilities (EROFS
+`/etc`, kernel modules/sysctls, host `nftables`, `networkd`/`resolved`, host
+`nix-store-provider`, EFI boot commit, and TPM attestation) remain disabled via
+`aos.initSystem.container = true`.
 
-### First-boot `--config` layering and declarative host sandboxes
+### Live `/run/host/config` hot-swap and host-side sandbox abilities
 
-- **Host staging (`Item::Config`)**: `aos sandbox create` and `aos sandbox configure`
-  accept repeatable `--config <path.nix>` flags. The unprivileged CLI reads each
-  module with the caller's credentials and sends normalized `00-host-NN-<stem>.nix`
-  entries to `aos-sandboxd`, which validates and atomically writes them under
-  `/var/lib/aos-sandbox/sandboxes/<id>/config/`. When non-empty, `aos-sandboxd`
-  passes `--bind-ro=...:/run/host/config` to `systemd-nspawn`.
+- **Unconditional `/run/host/config` propagation (`Runtime::Config`)**:
+  `Sandbox.Unit` unconditionally bind-mounts `/run/aos-sandbox/<id>/config`
+  read-only at `/run/host/config` (`MS_SHARED` peer group created by
+  `aos-sbx-rootfs up`), staging active modules under `/run/host/config/modules`.
+  `aos sandbox config sync` sends the `"config-sync"` wire verb to atomically
+  replace `Item::Config` and swap the live `config/modules` mount via
+  `MOVE_MOUNT_BENEATH` while the sandbox stays running; passing `--apply` runs
+  guest `aos-sandbox-apply-host-config` immediately.
 - **Guest convergence (`aos-sandbox-config.service`)**: ordered
   `After=aos-container-startup.service dbus.service` and `Before=multi-user.target`
-  with `ConditionDirectoryNotEmpty=/run/host/config`. It hashes sorted
-  `/run/host/config/*.nix`, skips evaluation immediately when the digest matches
-  `/var/lib/apm/sandbox-config-adopted.sha256`, and otherwise syncs only
+  with `ConditionDirectoryNotEmpty=/run/host/config/modules`. It hashes sorted
+  `/run/host/config/modules/*.nix`, skips evaluation when unchanged, syncs only
   `00-host-*.nix` entries in `/var/lib/aos/config/modules.d` (preserving
-  interactive runtime modules added inside the sandbox) and runs
+  interactive runtime modules added via `aos sandbox config add`), and runs
   `apm config apply`. Because `systemd-nspawn` uses `--notify-ready=yes`,
   `aos sandbox start` blocks until first-boot configuration has converged.
-- **Declarative host sandboxes**: `aos.sandbox.sandboxes.<name>` in
-  `modules/services/sandbox.nix` generates an idempotent
-  `aos-sandbox-reconcile.service` oneshot unit (gated on
-  `ConditionPathIsDirectory=/var/lib/aos-sandbox`) that creates, configures, and
-  optionally starts host-declared sandboxes with their Nix `configFiles`,
-  inline `configuration`, and store `roots`.
+- **Native host package module & `aos.abilities.sandbox.operations.ensure`**:
+  `pkgs/tools/_aos-sandbox/` declares every host sandbox resource (groups,
+  kernel modules, sysctls, firewall deferral, `aos-sbx-gateway`, `aos-sbx-dns`,
+  socket-activated `aos-sandboxd`) through native AOS abilities, and reconciles
+  declarative `aos.sandbox.sandboxes.<name>` entries through the typed
+  `aos.abilities.sandbox.operations.ensure` ability (`aos-sandbox-ability-handler`,
+  phase `startup`, strict ownership markers, live `config-sync` for config-only
+  changes, and graceful `unavailable` status when the XFS state pool is absent
+  and `requireStatePool = false`). `modules/services/sandbox.nix` delegates
+  tailored `packages`/`modules` base synthesis to `pkgs.mkSandboxBase`.
 
 ## Not built
 

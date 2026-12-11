@@ -209,6 +209,8 @@ inductive Kind where
   /-- A host path, absolute or relative. -/
   | path
   | storePath
+  /-- A sandbox base: `/nix/store/<name>` or `terrane:[<domain>:]<ref>`. -/
+  | base
   | number
   | size
   | rule
@@ -260,6 +262,7 @@ def accepts : Kind → Text → Bool
   | .name, raw => validName raw
   | .path, raw => !raw.isEmpty && !raw.contains '\x00'
   | .storePath, raw => validStorePath raw
+  | .base, raw => validBase raw
   | .number, raw => (number? raw).isSome
   | .size, raw => (size? raw).isSome
   | .rule, raw => (rule? raw).isSome
@@ -295,15 +298,22 @@ structure Flag where
 structure Command where
   /-- The words that select it. -/
   words : List Text
-  /-- Its positional arguments: the JSON field each is sent in, and its
+  /-- Its required positional arguments: the JSON field each is sent in, and its
   kind. -/
   args : List (Text × Kind)
+  /-- Optional trailing positional arguments accepted after `args`. -/
+  optionalArgs : List (Text × Kind) := []
   /-- Whether everything after the positional arguments is a command to run
   in the sandbox. -/
   rest : Bool
   flags : List Flag
   /-- The verb of the request it sends (`Wire.Request.verb`). -/
   sends : Text
+
+/-- Constructs a command with no optional positional arguments. -/
+def cmd (words : List Text) (args : List (Text × Kind)) (rest : Bool)
+    (flags : List Flag) (sends : Text) : Command :=
+  { words, args, optionalArgs := [], rest, flags, sends }
 
 /-- A flag with a value, given once. -/
 def one (long : Text) (kind : Kind) : Flag := ⟨long, some kind, false⟩
@@ -316,7 +326,7 @@ def switch (long : Text) : Flag := ⟨long, none, false⟩
 
 /-- The flags that set a spec, shared by `create` and `configure`. -/
 def specFlags : List Flag :=
-  [one t!"image" .storePath, many t!"root" .storePath, many t!"config" .path,
+  [one t!"base" .base, many t!"root" .storePath, many t!"config" .path,
    one t!"memory" .size, one t!"cpu" .number, one t!"tasks" .number, one t!"disk" .size,
    one t!"fuse" .switch, one t!"dns" .switch, many t!"allow" .rule, many t!"publish" .publish,
    many t!"cache" .free, many t!"secret-file" .assign, many t!"secret-supplied" .name,
@@ -336,77 +346,101 @@ def box : Text × Kind := (t!"sandbox", .sandbox)
 
 /-- Every command. -/
 def commands : List Command :=
-  [⟨[t!"create"], [(t!"name", .name)], false,
-      specFlags ++ [one t!"seed" .path, one t!"seed-export" .exportRef, one t!"seed-git" .path,
-                    one t!"seed-terrane" .free, one t!"terrane-domain" .free,
-                    one t!"spec" .path, one t!"profile" .free, many t!"share" .grant,
-                    switch t!"dry-run", switch t!"json"],
-      t!"create"⟩,
-   ⟨[t!"configure"], [box], false, specFlags ++ [switch t!"dry-run", switch t!"json"], t!"configure"⟩,
-   ⟨[t!"fork"], [box, (t!"name", .name)], false, [one t!"from-snapshot" .name], t!"fork"⟩,
-   ⟨[t!"start"], [box], false, [many t!"secret" .secret], t!"start"⟩,
-   ⟨[t!"stop"], [box], false, [], t!"stop"⟩,
-   ⟨[t!"freeze"], [box], false, [], t!"freeze"⟩,
-   ⟨[t!"thaw"], [box], false, [], t!"thaw"⟩,
-   ⟨[t!"hibernate"], [box], false, [one t!"snapshot" .name], t!"stop"⟩,
-   ⟨[t!"remove"], [box], false, [], t!"remove"⟩,
-   ⟨[t!"repair"], [box], false, [switch t!"dry-run"], t!"repair"⟩,
-   ⟨[t!"list"], [], false, [switch t!"all", switch t!"json"], t!"list"⟩,
-   ⟨[t!"limits"], [], false, [switch t!"json"], t!"limits"⟩,
-   ⟨[t!"status"], [box], false, [switch t!"json"], t!"status"⟩,
-   ⟨[t!"logs"], [box], false,
+  [cmd [t!"create"] [(t!"name", .name)] false
+      (specFlags ++ [one t!"seed" .path, one t!"seed-export" .exportRef, one t!"seed-git" .path,
+                     one t!"seed-terrane" .free, one t!"terrane-domain" .free,
+                     one t!"spec" .path, one t!"profile" .free, many t!"share" .grant,
+                     switch t!"dry-run", switch t!"json"])
+      t!"create",
+   cmd [t!"configure"] [box] false (specFlags ++ [switch t!"dry-run", switch t!"json"]) t!"configure",
+   cmd [t!"fork"] [box, (t!"name", .name)] false
+      [one t!"from-snapshot" .name, switch t!"json"] t!"fork",
+   cmd [t!"start"] [box] false [many t!"secret" .secret] t!"start",
+   cmd [t!"stop"] [box] false [] t!"stop",
+   cmd [t!"freeze"] [box] false [] t!"freeze",
+   cmd [t!"thaw"] [box] false [] t!"thaw",
+   cmd [t!"hibernate"] [box] false [one t!"snapshot" .name, switch t!"json"] t!"stop",
+   cmd [t!"remove"] [box] false [] t!"remove",
+   cmd [t!"repair"] [box] false [switch t!"dry-run", switch t!"json"] t!"repair",
+   cmd [t!"list"] [] false [switch t!"all", switch t!"json"] t!"list",
+   cmd [t!"limits"] [] false [switch t!"json"] t!"limits",
+   cmd [t!"status"] [box] false [switch t!"json"] t!"status",
+   cmd [t!"logs"] [box] false
       [switch t!"follow", one t!"lines" .number, one t!"since" .free,
-       switch t!"json", switch t!"json-lines"], t!"logs"⟩,
-   ⟨[t!"events"], [box], false,
+       switch t!"json", switch t!"json-lines"] t!"logs",
+   cmd [t!"events"] [box] false
       [switch t!"follow", one t!"since" .free, switch t!"audit-only",
-       one t!"resume-after" .free, switch t!"json", switch t!"json-lines"], t!"events"⟩,
-   ⟨[t!"stats"], [box], false, [switch t!"json"], t!"stats"⟩,
-   ⟨[t!"wait"], [box], false, [one t!"for" .phase, one t!"timeout" .number], t!"wait"⟩,
-   ⟨[t!"exec"], [box], true, runFlags, t!"exec"⟩,
-   ⟨[t!"shell"], [box], false,
+       one t!"resume-after" .free, switch t!"json", switch t!"json-lines"] t!"events",
+   cmd [t!"stats"] [box] false [switch t!"json"] t!"stats",
+   cmd [t!"wait"] [box] false
+      [one t!"for" .phase, one t!"timeout" .number, switch t!"json"] t!"wait",
+   cmd [t!"exec"] [box] true runFlags t!"exec",
+   cmd [t!"shell"] [box] false
       [one t!"user" .user, one t!"group" .user, one t!"workdir" .free,
-       many t!"env" .assign, switch t!"start"],
-      t!"exec"⟩,
-   ⟨[t!"sessions"], [box], false, [switch t!"json"], t!"sessions"⟩,
-   ⟨[t!"forward"], [box, (t!"ports", .free)], false, [], t!"dial"⟩,
-   ⟨[t!"job", t!"list"], [box], false, [switch t!"json"], t!"job"⟩,
-   ⟨[t!"job", t!"logs"], [box, (t!"job", .number)], false, [switch t!"follow"], t!"job"⟩,
-   ⟨[t!"job", t!"wait"], [box, (t!"job", .number)], false, [], t!"job"⟩,
-   ⟨[t!"job", t!"kill"], [box, (t!"job", .number)], false, [one t!"signal" .signal], t!"job"⟩,
-   ⟨[t!"snapshot", t!"create"], [box, (t!"name", .name)], false, [], t!"snapshot"⟩,
-   ⟨[t!"snapshot", t!"list"], [box], false, [switch t!"json"], t!"snapshots"⟩,
-   ⟨[t!"snapshot", t!"delete"], [box, (t!"name", .name)], false, [], t!"snapshot-delete"⟩,
-   ⟨[t!"restore"], [box, (t!"name", .name)], false, [], t!"restore"⟩,
-   ⟨[t!"store", t!"add"], [box, (t!"add", .storePath)], false, [], t!"roots"⟩,
-   ⟨[t!"store", t!"install"], [box, (t!"package", .free)], false, [], t!"roots"⟩,
-   ⟨[t!"store", t!"remove"], [box, (t!"remove", .storePath)], false, [], t!"roots"⟩,
-   ⟨[t!"store", t!"list"], [box], false, [switch t!"json"], t!"status"⟩,
-   ⟨[t!"attach"], [box, (t!"name", .name), (t!"source", .free)], false,
+       many t!"env" .assign, switch t!"start"]
+      t!"exec",
+   cmd [t!"sessions"] [box] false [switch t!"json"] t!"sessions",
+   cmd [t!"forward"] [box, (t!"ports", .free)] false [] t!"dial",
+   cmd [t!"job", t!"list"] [box] false [switch t!"json"] t!"job",
+   cmd [t!"job", t!"logs"] [box, (t!"job", .number)] false [switch t!"follow"] t!"job",
+   cmd [t!"job", t!"wait"] [box, (t!"job", .number)] false [] t!"job",
+   cmd [t!"job", t!"kill"] [box, (t!"job", .number)] false [one t!"signal" .signal] t!"job",
+   cmd [t!"snapshot", t!"create"] [box, (t!"name", .name)] false [] t!"snapshot",
+   cmd [t!"snapshot", t!"list"] [box] false [switch t!"json"] t!"snapshots",
+   cmd [t!"snapshot", t!"delete"] [box, (t!"name", .name)] false [] t!"snapshot-delete",
+   cmd [t!"snapshot", t!"publish"] [box, (t!"name", .name)] false
+      [one t!"to" .free, one t!"domain" .free, switch t!"json"] t!"snapshot-publish",
+   { words := [t!"restore"]
+     args := [box]
+     optionalArgs := [(t!"name", .name)]
+     rest := false
+     flags := [one t!"from-terrane" .free, one t!"domain" .free, switch t!"json"]
+     sends := t!"restore" },
+   cmd [t!"store", t!"add"] [box, (t!"add", .storePath)] false [] t!"roots",
+   cmd [t!"store", t!"install"] [box, (t!"package", .free)] true [] t!"roots",
+   cmd [t!"store", t!"remove"] [box, (t!"remove", .storePath)] false [] t!"roots",
+   cmd [t!"store", t!"list"] [box] false [switch t!"json"] t!"status",
+   cmd [t!"attach"] [box, (t!"name", .name), (t!"source", .free)] false
       [switch t!"write", switch t!"replace", switch t!"export", switch t!"noexec",
-       switch t!"terrane", one t!"domain" .free, one t!"subpath" .free, switch t!"follow"],
-      t!"attach"⟩,
-   ⟨[t!"detach"], [box, (t!"name", .name)], false, [], t!"detach"⟩,
-   ⟨[t!"export", t!"create"], [box, (t!"name", .name)], false,
-      [one t!"subpath" .free, switch t!"freeze"], t!"export"⟩,
-   ⟨[t!"export", t!"list"], [box], false, [switch t!"json"], t!"exports"⟩,
-   ⟨[t!"export", t!"delete"], [box, (t!"name", .name)], false, [], t!"export-delete"⟩,
-   ⟨[t!"export", t!"path"], [box, (t!"name", .name)], false, [], t!"export-view"⟩,
-   ⟨[t!"export", t!"git-bundle"], [box, (t!"output", .path)], false,
-      [one t!"ref" .free], t!"exec"⟩,
-   ⟨[t!"export", t!"terrane"], [box, (t!"ref", .free)], false,
+       switch t!"terrane", one t!"domain" .free, one t!"subpath" .free, switch t!"follow"]
+      t!"attach",
+   cmd [t!"detach"] [box, (t!"name", .name)] false [] t!"detach",
+   cmd [t!"export", t!"create"] [box, (t!"name", .name)] false
+      [one t!"subpath" .free, switch t!"freeze"] t!"export",
+   cmd [t!"export", t!"list"] [box] false [switch t!"json"] t!"exports",
+   cmd [t!"export", t!"delete"] [box, (t!"name", .name)] false [] t!"export-delete",
+   cmd [t!"export", t!"path"] [box, (t!"name", .name)] false [switch t!"json"] t!"export-view",
+   cmd [t!"export", t!"git-bundle"] [box, (t!"output", .path)] false
+      [one t!"ref" .free] t!"exec",
+   cmd [t!"export", t!"terrane"] [box, (t!"ref", .free)] false
       [one t!"subpath" .free, one t!"domain" .free, switch t!"freeze",
-       one t!"message" .free, switch t!"json"], t!"export"⟩,
-   ⟨[t!"refresh"], [box, (t!"name", .name)], false, [], t!"attach"⟩,
-   ⟨[t!"inspect-files"], [box], false,
-      [one t!"export" .name, one t!"subpath" .free, switch t!"json"], t!"export-view"⟩,
-   ⟨[t!"net", t!"allow"], [box, (t!"rule", .rule)], false, [], t!"allow"⟩,
-   ⟨[t!"net", t!"deny"], [box, (t!"rule", .rule)], false, [], t!"deny"⟩,
-   ⟨[t!"net", t!"show"], [box], false, [switch t!"json"], t!"status"⟩,
-   ⟨[t!"share"], [box, (t!"grant", .grant)], false, [one t!"as" .user], t!"share"⟩,
-   ⟨[t!"unshare"], [box, (t!"subject", .free)], false, [], t!"share"⟩,
-   ⟨[t!"access"], [box], false, [switch t!"json"], t!"access"⟩,
-   ⟨[t!"cache", t!"clear"], [box], false, [], t!"cache-clear"⟩,
-   ⟨[t!"cache", t!"status"], [box], false, [switch t!"json"], t!"status"⟩]
+       one t!"message" .free, switch t!"json"] t!"export",
+   cmd [t!"refresh"] [box, (t!"name", .name)] false [] t!"attach",
+   cmd [t!"inspect-files"] [box] false
+      [one t!"export" .name, one t!"subpath" .free, switch t!"json"] t!"export-view",
+   cmd [t!"net", t!"allow"] [box, (t!"rule", .rule)] false [] t!"allow",
+   cmd [t!"net", t!"deny"] [box, (t!"rule", .rule)] false [] t!"deny",
+   cmd [t!"net", t!"show"] [box] false [switch t!"json"] t!"status",
+   cmd [t!"share"] [box, (t!"grant", .grant)] false [one t!"as" .user] t!"share",
+   cmd [t!"unshare"] [box, (t!"subject", .free)] false [] t!"share",
+   cmd [t!"access"] [box] false [switch t!"json"] t!"access",
+   cmd [t!"cache", t!"clear"] [box] false [] t!"cache-clear",
+   cmd [t!"cache", t!"status"] [box] false [switch t!"json"] t!"status",
+   cmd [t!"config", t!"sync"] [box] false
+      [many t!"config" .path, switch t!"apply", switch t!"clear", switch t!"json"]
+      t!"config-sync",
+   cmd [t!"config", t!"status"] [box] false [switch t!"json"] t!"exec",
+   cmd [t!"config", t!"list"] [box] false [switch t!"json"] t!"exec",
+   cmd [t!"config", t!"add"] [box, (t!"file", .path)] false
+      [one t!"name" .free, switch t!"json"] t!"exec",
+   cmd [t!"config", t!"replace"] [box, (t!"name", .free), (t!"file", .path)] false
+      [switch t!"json"] t!"exec",
+   cmd [t!"config", t!"remove"] [box, (t!"name", .free)] false [switch t!"json"] t!"exec",
+   cmd [t!"config", t!"diff"] [box] false [switch t!"json"] t!"exec",
+   cmd [t!"config", t!"apply"] [box] false [switch t!"json"] t!"exec",
+   cmd [t!"config", t!"rollback"] [box] false
+      [one t!"generation" .number, switch t!"json"] t!"exec",
+   cmd [t!"config", t!"discard"] [box] false [switch t!"json"] t!"exec"]
 
 /-- Every command sends a request the daemon knows. -/
 theorem commands_send_known : ∀ command ∈ commands, command.sends ∈ Wire.verbs := by decide
@@ -593,13 +627,19 @@ def scan (command : Command) : List Text → Option Flag → Scan → Except Err
         if token.head? = some '-' && token != t!"-" then .error (.unknownFlag token)
         else scan command rest none { acc with args := acc.args ++ [token] }
 
-/-- Checks positional arguments against the command's, in order. -/
-def checkArgs : List (Text × Kind) → List Text → Except Error Unit
-  | [], [] => .ok ()
+/-- Checks optional trailing positional arguments in order. -/
+def checkOptArgs : List (Text × Kind) → List Text → Except Error Unit
+  | _, [] => .ok ()
   | [], extra :: _ => .error (.extraArgument extra)
-  | (field, _) :: _, [] => .error (.missingArgument field)
   | (field, kind) :: fields, raw :: texts =>
-    if accepts kind raw then checkArgs fields texts else .error (.badValue field raw)
+    if accepts kind raw then checkOptArgs fields texts else .error (.badValue field raw)
+
+/-- Checks required positional arguments, then any optional trailing arguments. -/
+def checkArgs : List (Text × Kind) → List (Text × Kind) → List Text → Except Error Unit
+  | [], opt, texts => checkOptArgs opt texts
+  | (field, _) :: _, _, [] => .error (.missingArgument field)
+  | (field, kind) :: fields, opt, raw :: texts =>
+    if accepts kind raw then checkArgs fields opt texts else .error (.badValue field raw)
 
 /-- A parsed command line. -/
 structure Invocation where
@@ -616,7 +656,7 @@ def parse (tokens : List Text) : Except Error Invocation :=
     match scan command rest none ⟨[], [], []⟩ with
     | .error error => .error error
     | .ok scanned =>
-      match checkArgs command.args scanned.args with
+      match checkArgs command.args command.optionalArgs scanned.args with
       | .error error => .error error
       | .ok _ => .ok ⟨command, scanned.args, scanned.flags, scanned.rest⟩
 
@@ -748,35 +788,61 @@ def pick (visible : List (Nat × Text)) (typed : Text) : Except Error Nat :=
 
 /-! ## Positional argument, disambiguation, and value-parser theorems -/
 
-/-- `checkArgs` succeeds only when the positional arguments have the exact
-declared count and every argument is accepted by its declared kind. -/
-theorem checkArgs_spec :
-    ∀ {fields : List (Text × Kind)} {raws : List Text},
-      checkArgs fields raws = .ok () →
-        raws.length = fields.length ∧
-          ∀ i (hi : i < fields.length) (hr : i < raws.length),
-            accepts (fields[i]).2 (raws[i]) = true
-  | [], [], _ => ⟨rfl, fun i hi _ => by simp at hi⟩
-  | [], _ :: _, h => by simp [checkArgs] at h
-  | (_, _) :: _, [], h => by simp [checkArgs] at h
-  | (_, kind) :: fields, raw :: raws, h => by
-    simp only [checkArgs] at h
+/-- `checkOptArgs` succeeds only when the trailing arguments fit within `opt`
+and each is accepted by its declared kind. -/
+theorem checkOptArgs_spec :
+    ∀ {opt : List (Text × Kind)} {raws : List Text},
+      checkOptArgs opt raws = .ok () →
+        raws.length ≤ opt.length ∧
+          ∀ i (hi : i < opt.length) (hr : i < raws.length),
+            accepts (opt[i]).2 (raws[i]) = true
+  | _, [], _ => ⟨Nat.zero_le _, fun _ _ hr => by simp at hr⟩
+  | [], _ :: _, h => by simp [checkOptArgs] at h
+  | (_, kind) :: opt, raw :: raws, h => by
+    simp only [checkOptArgs] at h
     split at h
     · next okHead =>
-      obtain ⟨hlen, hrest⟩ := checkArgs_spec h
-      refine ⟨by simp [hlen], fun i hi hr => ?_⟩
+      obtain ⟨hlen, hrest⟩ := checkOptArgs_spec h
+      refine ⟨Nat.succ_le_succ hlen, fun i hi hr => ?_⟩
       cases i with
       | zero => exact okHead
       | succ i => exact hrest i (Nat.lt_of_succ_lt_succ hi) (Nat.lt_of_succ_lt_succ hr)
     · simp at h
 
-/-- A parsed command line has the exact number of positional arguments its
-command declares, each accepted by its kind. -/
+/-- `checkArgs` succeeds only when the positional arguments satisfy the required
+and optional count bounds and every argument is accepted by its declared kind. -/
+theorem checkArgs_spec :
+    ∀ {req opt : List (Text × Kind)} {raws : List Text},
+      checkArgs req opt raws = .ok () →
+        req.length ≤ raws.length ∧ raws.length ≤ (req ++ opt).length ∧
+          ∀ i (hi : i < (req ++ opt).length) (hr : i < raws.length),
+            accepts ((req ++ opt)[i]).2 (raws[i]) = true
+  | [], opt, raws, h => by
+    obtain ⟨hlen, hrest⟩ := checkOptArgs_spec h
+    simpa using ⟨hlen, hrest⟩
+  | (_, _) :: _, _, [], h => by simp [checkArgs] at h
+  | (_, kind) :: req, opt, raw :: raws, h => by
+    simp only [checkArgs] at h
+    split at h
+    · next okHead =>
+      obtain ⟨hmin, hmax, hrest⟩ := checkArgs_spec h
+      refine ⟨Nat.succ_le_succ hmin, by simpa using Nat.succ_le_succ hmax, fun i hi hr => ?_⟩
+      cases i with
+      | zero => exact okHead
+      | succ i =>
+        exact hrest i (by simpa using Nat.lt_of_succ_lt_succ hi) (Nat.lt_of_succ_lt_succ hr)
+    · simp at h
+
+/-- A parsed command line has positional arguments within its required and
+optional bounds, each accepted by its kind. -/
 theorem parse_args {tokens : List Text} {invocation : Invocation}
     (h : parse tokens = .ok invocation) :
-    invocation.args.length = invocation.command.args.length ∧
-      ∀ i (hi : i < invocation.command.args.length) (hr : i < invocation.args.length),
-        accepts (invocation.command.args[i]).2 (invocation.args[i]) = true := by
+    invocation.command.args.length ≤ invocation.args.length ∧
+      invocation.args.length ≤ (invocation.command.args ++ invocation.command.optionalArgs).length ∧
+      ∀ i (hi : i < (invocation.command.args ++ invocation.command.optionalArgs).length)
+          (hr : i < invocation.args.length),
+        accepts ((invocation.command.args ++ invocation.command.optionalArgs)[i]).2
+          (invocation.args[i]) = true := by
   unfold parse at h
   cases hch : choose tokens with
   | error e => simp [hch] at h
@@ -787,7 +853,7 @@ theorem parse_args {tokens : List Text} {invocation : Invocation}
     | error e => simp [hsc] at h
     | ok scanned =>
       simp only [hsc] at h
-      cases hc : checkArgs command.args scanned.args with
+      cases hc : checkArgs command.args command.optionalArgs scanned.args with
       | error e => simp [hc] at h
       | ok u =>
         simp only [hc, Except.ok.injEq] at h

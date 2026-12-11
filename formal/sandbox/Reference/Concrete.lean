@@ -6,7 +6,7 @@ import Reference.Schema
 Each command reads one JSON input and answers with the definitions an
 implementation must reproduce exactly: spec validation and policy, the unit's
 properties and arguments, firewall text and verdicts, the command line, the
-daemon's procedures, framing, PID 1's replies, the Nix proxy's table, tree
+daemon's procedures, framing, PID 1's replies, tree
 copying, names and places, admission, command environments, value parsing,
 and audit records. Each namespace documents its input and output.
 -/
@@ -227,7 +227,6 @@ def checkName : Check → String
 
 def unitsName : Units → String
   | .sandbox => "sandbox"
-  | .proxy => "proxy"
   | .sockets => "sockets"
   | .publish => "publish"
 
@@ -285,6 +284,7 @@ def request (verb : String) (id fresh : Nat) (name : Text) (seed : Bool) :
   | "job" => pure (.job id 0 .list)
   | "dial" => pure (.dial id 0)
   | "snapshot" => pure (.snapshot id name)
+  | "snapshot-publish" => pure (.snapshotPublish id name)
   | "restore" => pure (.restore id name)
   | "snapshot-delete" => pure (.snapshotDelete id name)
   | "roots" => pure (.roots id [] [])
@@ -299,6 +299,7 @@ def request (verb : String) (id fresh : Nat) (name : Text) (seed : Bool) :
   | "share" => pure (.share id [])
   | "cache-clear" => pure (.cacheClear id)
   | "repair" => pure (.repair id)
+  | "config-sync" => pure (.configSync id)
   | other => throw s!"unknown verb {other}"
 
 def run (j : Json) : Except String Json := do
@@ -426,6 +427,8 @@ def run (j : Json) : Except String Json := do
     ("root", textJson (Runtime.path id .root)),
     ("store", textJson (Runtime.path id .store)),
     ("mnt", textJson (Runtime.path id .mnt)),
+    ("config", textJson (Runtime.path id .config)),
+    ("hostProfile", textJson (Runtime.path id .hostProfile)),
     ("execSocket", textJson (Runtime.path id .execSocket)),
     ("secret", textJson (Runtime.path id (.secret name))),
     ("socket", textJson (Runtime.path id (.socket name))),

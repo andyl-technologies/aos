@@ -17,7 +17,7 @@
     systemName = "server-sandbox-lifecycle";
   };
 
-  baseImage = "${pkgs.aos-sandbox-base-image}";
+  sandboxBase = "${pkgs.aos-sandbox-base}";
 in
   testing.mkVMTest {
     name = "sandbox-lifecycle";
@@ -31,7 +31,7 @@ in
       import shlex
       import textwrap
 
-      BASE_IMAGE = ${builtins.toJSON baseImage}
+      SANDBOX_BASE = ${builtins.toJSON sandboxBase}
 
       USERS = {
           "alice": (1000, 100, "100,960", "/var/home/alice"),
@@ -101,12 +101,12 @@ in
       # Alice queries policy limits (also exercising unambiguous prefix `lim`).
       limits = json.loads(run_as("alice", "aos-sandbox lim --json"))
       assert limits["result"] == "ok", limits
-      assert BASE_IMAGE in limits["images"], limits
+      assert SANDBOX_BASE in limits["bases"], limits
 
       # 4. Create + list + start + status (including prefix abbreviation `statu`).
       sbx_id = int(run_as(
           "alice",
-          f"aos-sandbox create alpha --image {shlex.quote(BASE_IMAGE)} "
+          f"aos-sandbox create alpha --base {shlex.quote(SANDBOX_BASE)} "
           "--disk 32M --memory 256M --cpu 100 --tasks 64",
       ).strip())
       assert sbx_id >= 1, sbx_id
@@ -244,7 +244,7 @@ in
       unavail_rc = vm.succeed(
           _as_cmd(
               "alice",
-              f"aos-sandbox create should-fail --image {shlex.quote(BASE_IMAGE)}; echo $?",
+              f"aos-sandbox create should-fail --base {shlex.quote(SANDBOX_BASE)}; echo $?",
           )
       ).strip().splitlines()[-1]
       assert unavail_rc != "0", f"expected non-zero fail-closed exit when aos-audit stopped, got {unavail_rc}"

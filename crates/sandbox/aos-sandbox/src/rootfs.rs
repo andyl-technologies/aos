@@ -8,16 +8,23 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use aos_sandbox_core::alloc::{UID_SPAN, host_uid};
 use aos_sandbox_core::layout::{Item, Runtime, STATE_ROOT, run_dir, sandbox_dir};
-use serde_json::Value;
+use aos_sandbox_core::spec::parse_terrane_base;
+use serde_json::{Value, json};
 
 use crate::sys::{
     atomic_write_file, create_idmap_userns, lchown_path, mount_idmapped_bind,
-    mount_idmapped_bind_fd, reflink_copy_tree,
+    mount_idmapped_bind_fd, mount_idmapped_bind_with_beneath, reflink_copy_tree,
+};
+use crate::terrane_bridge::{
+    ResolvedTree, SANDBOX_CACHE_LEASE_TTL_SECS, materialize_terrane_tree, release_cache_lease,
+    resolve_terrane_tree_verified, try_acquire_cache_lease,
 };
 use crate::xfs::{set_project_inherit, set_project_quota};
 
@@ -73,6 +80,7 @@ pub fn run_rootfs_helper(args: &[String]) -> Result<(), (i32, String)> {
             cmd_fork(parsed.id, child, &job)
         }
         "cache-clear" => cmd_cache_clear(parsed.id),
+        "config-sync" => cmd_config_sync(parsed.id, &job),
         unknown => Err((2, format!("unknown verb `{unknown}`"))),
     }
 }
@@ -150,13 +158,23 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
     let root_dir = PathBuf::from(Runtime::Root.path(id));
     let store_dir = PathBuf::from(Runtime::Store.path(id));
     let mnt_dir = PathBuf::from(Runtime::Mnt.path(id));
+    let config_dir = PathBuf::from(Runtime::Config.path(id));
+    let config_modules_dir = config_dir.join("modules");
+    let host_profile_dir = PathBuf::from(Runtime::HostProfile.path(id));
     if is_mountpoint(&root_dir) {
-        // Only treat `up` as already complete when `/work` and `/mnt` staging
-        // are also mounted; otherwise clean up partial crash residue first.
-        if is_mountpoint(&root_dir.join("work")) && is_mountpoint(&mnt_dir) {
+        // Only treat `up` as already complete when `/work`, `/mnt`,
+        // `/run/host/config`, and `/run/host/profile` staging mounts are all
+        // active; otherwise clean up partial crash residue first.
+        if is_mountpoint(&root_dir.join("work"))
+            && is_mountpoint(&mnt_dir)
+            && is_mountpoint(&config_dir)
+            && is_mountpoint(&config_modules_dir)
+            && is_mountpoint(&host_profile_dir)
+        {
             return Ok(());
         }
         unmount_all_under(&rdir);
+        teardown_terrane_base_fuse(&rdir);
     }
 
     let lower_raw = rdir.join("lower-raw");
@@ -171,68 +189,84 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
         &root_dir,
         &store_dir,
         &mnt_dir,
+        &config_dir,
+        &host_profile_dir,
     ] {
         fs::create_dir_all(dir).map_err(|e| (1, format!("mkdir {}: {e}", dir.display())))?;
     }
     let _ = fs::set_permissions(&rdir, fs::Permissions::from_mode(0o755));
     let _ = fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755));
     let _ = fs::set_permissions(&mnt_dir, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755));
+    let _ = fs::set_permissions(&host_profile_dir, fs::Permissions::from_mode(0o755));
 
     // Create the slot's userns FD for ID-mapped mounts (`0..65536 -> uid_first`).
     let uid_first = host_uid(uid_base, slot, 0);
     let userns_fd = create_idmap_userns(uid_first, UID_SPAN)
         .map_err(|e| (1, format!("create idmap userns: {e}")))?;
 
-    // 1. Bind-mount read-only base image directory from `/nix/store` and ID-map
-    //    it to the sandbox's slot UID range. When host `/nix/store` sits on a
-    //    filesystem without `MOUNT_ATTR_IDMAP` support (e.g. composefs/overlayfs),
-    //    stage a shared read-only copy once under `<STATE_ROOT>/.bases/<name>` on
-    //    the XFS pool, which supports ID-mapped mounts natively without EROFS or
-    //    loop devices.
-    let base_path = Path::new(base);
-    if !base_path.is_dir() {
-        return Err((
-            1,
-            format!("base image directory `{base}` not found or not a directory"),
-        ));
-    }
-    run_mount_cmd(&["--bind", base, &lower_raw.to_string_lossy()])?;
-    run_mount_cmd(&["-o", "remount,ro,bind", &lower_raw.to_string_lossy()])?;
+    // 1. Mount read-only base root tree onto `lower_mapped` mapped to the sandbox's
+    //    slot UID range. Terrane bases (`terrane:[<domain>:]<ref>`) are verified
+    //    against trusted policy issuers and served via `terrane-fuse` (public
+    //    domain fast path) or materialized once on XFS; Nix store bases are
+    //    ID-mapped directly (or staged once on XFS when host `/nix/store` lacks
+    //    `MOUNT_ATTR_IDMAP`).
+    if base.starts_with("terrane:") {
+        mount_terrane_base(
+            &rdir,
+            &lower_raw,
+            &lower_mapped,
+            base,
+            job,
+            uid_first,
+            userns_fd.as_fd(),
+        )?;
+    } else {
+        let base_path = Path::new(base);
+        if !base_path.is_dir() {
+            return Err((
+                1,
+                format!("base root directory `{base}` not found or not a directory"),
+            ));
+        }
+        run_mount_cmd(&["--bind", base, &lower_raw.to_string_lossy()])?;
+        run_mount_cmd(&["-o", "remount,ro,bind", &lower_raw.to_string_lossy()])?;
 
-    if let Err(err) = mount_idmapped_bind(
-        &lower_raw,
-        &lower_mapped,
-        Some(userns_fd.as_fd()),
-        true,
-        false,
-        false,
-        false,
-    ) {
-        if matches!(
-            err.raw_os_error(),
-            Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+        if let Err(err) = mount_idmapped_bind(
+            &lower_raw,
+            &lower_mapped,
+            Some(userns_fd.as_fd()),
+            true,
+            false,
+            false,
+            false,
         ) {
-            unmount_all_under(&lower_raw);
-            let staged = ensure_xfs_base_dir(base_path)
-                .map_err(|e| (1, format!("stage XFS base image `{base}`: {e}")))?;
-            run_mount_cmd(&[
-                "--bind",
-                &staged.to_string_lossy(),
-                &lower_raw.to_string_lossy(),
-            ])?;
-            run_mount_cmd(&["-o", "remount,ro,bind", &lower_raw.to_string_lossy()])?;
-            mount_idmapped_bind(
-                &lower_raw,
-                &lower_mapped,
-                Some(userns_fd.as_fd()),
-                true,
-                false,
-                false,
-                false,
-            )
-            .map_err(|e| (1, format!("idmap staged lower: {e}")))?;
-        } else {
-            return Err((1, format!("idmap lower: {err}")));
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+            ) {
+                unmount_all_under(&lower_raw);
+                let staged = ensure_xfs_base_dir(base_path)
+                    .map_err(|e| (1, format!("stage XFS base root `{base}`: {e}")))?;
+                run_mount_cmd(&[
+                    "--bind",
+                    &staged.to_string_lossy(),
+                    &lower_raw.to_string_lossy(),
+                ])?;
+                run_mount_cmd(&["-o", "remount,ro,bind", &lower_raw.to_string_lossy()])?;
+                mount_idmapped_bind(
+                    &lower_raw,
+                    &lower_mapped,
+                    Some(userns_fd.as_fd()),
+                    true,
+                    false,
+                    false,
+                    false,
+                )
+                .map_err(|e| (1, format!("idmap staged lower: {e}")))?;
+            } else {
+                return Err((1, format!("idmap lower: {err}")));
+            }
         }
     }
 
@@ -273,6 +307,9 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
             "mnt",
             "nix/store",
             "nix/var/nix/daemon-socket",
+            "run/host/config",
+            "run/host/profile",
+            "run/host/registry",
             "run/host/sockets",
             "etc",
         ] {
@@ -408,6 +445,112 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
     run_mount_cmd(&["--make-private", &m])?;
     run_mount_cmd(&["--make-shared", &m])?;
 
+    // 7. Make the `config` staging directory a shared mount in its own peer
+    //    group and mount `Item::Config` read-only onto its `modules/` child.
+    //    Linux only propagates mount events on child mountpoints into a slave
+    //    bind-mount (`--bind-ro=<Runtime::Config>:/run/host/config`), so live
+    //    `config-sync` swaps `config/modules` atomically with zero restart.
+    let cfg = config_dir.to_string_lossy();
+    run_mount_cmd(&["--bind", &cfg, &cfg])?;
+    run_mount_cmd(&["--make-private", &cfg])?;
+    run_mount_cmd(&["--make-shared", &cfg])?;
+
+    let persistent_config = PathBuf::from(Item::Config.path(id));
+    fs::create_dir_all(&persistent_config)
+        .map_err(|e| (1, format!("mkdir persistent config: {e}")))?;
+    let _ = fs::set_permissions(&persistent_config, fs::Permissions::from_mode(0o755));
+
+    fs::create_dir_all(&config_modules_dir)
+        .map_err(|e| (1, format!("mkdir config/modules: {e}")))?;
+    let _ = fs::set_permissions(&config_modules_dir, fs::Permissions::from_mode(0o755));
+
+    mount_idmapped_bind(
+        &persistent_config,
+        &config_modules_dir,
+        Some(userns_fd.as_fd()),
+        true,
+        true,
+        true,
+        false,
+    )
+    .map_err(|e| (1, format!("mount host config modules: {e}")))?;
+
+    // 8. Make the `host-profile` staging directory a shared mount in its own
+    //    peer group so live `aos-sbx-store sync` symlink updates under `bin/`
+    //    and `sbin/` propagate into `/run/host/profile` without mutating the
+    //    overlay upper layer.
+    let hp = host_profile_dir.to_string_lossy();
+    run_mount_cmd(&["--bind", &hp, &hp])?;
+    run_mount_cmd(&["--make-private", &hp])?;
+    run_mount_cmd(&["--make-shared", &hp])?;
+    for sub in ["bin", "sbin"] {
+        let dir = host_profile_dir.join(sub);
+        fs::create_dir_all(&dir).map_err(|e| (1, format!("mkdir host-profile/{sub}: {e}")))?;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+    }
+
+    Ok(())
+}
+
+fn cmd_config_sync(id: u64, job: &Value) -> Result<(), (i32, String)> {
+    let persistent_config = PathBuf::from(Item::Config.path(id));
+    fs::create_dir_all(&persistent_config)
+        .map_err(|e| (1, format!("mkdir persistent config: {e}")))?;
+    let _ = fs::set_permissions(&persistent_config, fs::Permissions::from_mode(0o755));
+
+    let config_dir = PathBuf::from(Runtime::Config.path(id));
+    if !config_dir.is_dir() {
+        return Err((
+            1,
+            format!("config staging dir {} not mounted", config_dir.display()),
+        ));
+    }
+
+    let modules_dir = config_dir.join("modules");
+    let already_mounted = is_mountpoint(&modules_dir);
+    if !already_mounted {
+        fs::create_dir_all(&modules_dir).map_err(|e| (1, format!("mkdir config/modules: {e}")))?;
+        let _ = fs::set_permissions(&modules_dir, fs::Permissions::from_mode(0o755));
+    }
+
+    let userns_fd = match (
+        job.get("slot").and_then(Value::as_u64),
+        job.get("uidBase").and_then(Value::as_u64),
+    ) {
+        (Some(slot), Some(uid_base)) => {
+            let uid_first = host_uid(uid_base, slot, 0);
+            Some(
+                create_idmap_userns(uid_first, UID_SPAN)
+                    .map_err(|e| (1, format!("create idmap userns: {e}")))?,
+            )
+        }
+        _ => None,
+    };
+
+    mount_idmapped_bind_with_beneath(
+        &persistent_config,
+        &modules_dir,
+        userns_fd.as_ref().map(AsFd::as_fd),
+        true,
+        true,
+        true,
+        false,
+        already_mounted,
+    )
+    .map_err(|e| (1, format!("sync host config mount: {e}")))?;
+
+    if already_mounted {
+        let c_mp = CString::new(modules_dir.to_string_lossy().as_bytes())
+            .map_err(|_| (1, "NUL in config/modules path".to_string()))?;
+        // SAFETY: Detaching the previous top mount after `MOVE_MOUNT_BENEATH`
+        // placed the replacement mount directly underneath it.
+        let rc = unsafe { libc::umount2(c_mp.as_ptr(), libc::MNT_DETACH) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            return Err((1, format!("detach old host config mount: {err}")));
+        }
+    }
+
     Ok(())
 }
 
@@ -418,6 +561,7 @@ fn cmd_down(id: u64) -> Result<(), (i32, String)> {
     }
 
     unmount_all_under(&rdir);
+    teardown_terrane_base_fuse(&rdir);
     let _ = fs::remove_dir_all(&rdir);
     Ok(())
 }
@@ -775,6 +919,269 @@ fn ensure_xfs_base_dir(base_path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+fn mount_terrane_base(
+    rdir: &Path,
+    lower_raw: &Path,
+    lower_mapped: &Path,
+    base: &str,
+    job: &Value,
+    uid_first: u64,
+    userns_fd: BorrowedFd<'_>,
+) -> Result<(), (i32, String)> {
+    let (domain, reference) =
+        parse_terrane_base(base).ok_or_else(|| (2, format!("invalid Terrane base `{base}`")))?;
+
+    let terrane_obj = job
+        .get("terrane")
+        .and_then(Value::as_object)
+        .ok_or_else(|| (2, "missing job.terrane for Terrane base".to_string()))?;
+    let store = terrane_obj
+        .get("store")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if store.is_empty() {
+        return Err((1, "Terrane bases require policy.terrane.store".to_string()));
+    }
+    let ipc_dir = terrane_obj
+        .get("ipcDir")
+        .and_then(Value::as_str)
+        .unwrap_or("/run/terrane");
+    let issuers: Vec<String> = terrane_obj
+        .get("issuers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    if issuers.is_empty() {
+        return Err((
+            1,
+            "Terrane bases require at least one trusted issuer in policy.terrane.issuers"
+                .to_string(),
+        ));
+    }
+    let domains: Vec<String> = terrane_obj
+        .get("domains")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    if !domains.is_empty() && !domains.iter().any(|d| d == &domain) {
+        return Err((
+            1,
+            format!("Terrane base domain `{domain}` not allowed by host policy"),
+        ));
+    }
+
+    // Strictly `allow_local_daemon_signer = false`: base root trees MUST be
+    // signed by a trusted policy issuer (`policy.terrane.issuers`), never
+    // implicitly by the local sandbox daemon key.
+    let resolved = resolve_terrane_tree_verified(store, &domain, &reference, "", &issuers, false)
+        .map_err(|e| (1, format!("verify Terrane base `{base}`: {e}")))?;
+
+    // Public-domain fast path: mount `terrane-fuse` directly on `lower_mapped`
+    // with `--uid <uid_first> --gid <uid_first>` so FUSE NAR inodes stack
+    // directly under overlayfs without `MOUNT_ATTR_IDMAP`.
+    if domain == "public"
+        && let Ok(slot_uid) = u32::try_from(uid_first)
+        && try_start_terrane_base_fuse(rdir, lower_mapped, &resolved, Path::new(ipc_dir), slot_uid)
+    {
+        return Ok(());
+    }
+
+    // Fallback (private domains or when `terrane-fuse` / `cache.sock` is
+    // unavailable): materialize the verified tree once on XFS and ID-map
+    // bind-mount it exactly like a store base root tree.
+    let digest_hex = resolved
+        .commit_hex
+        .strip_prefix("blake3:")
+        .unwrap_or(&resolved.commit_hex);
+    let staged = ensure_xfs_terrane_base_dir(&resolved, digest_hex)
+        .map_err(|e| (1, format!("stage XFS Terrane base `{base}`: {e}")))?;
+    run_mount_cmd(&[
+        "--bind",
+        &staged.to_string_lossy(),
+        &lower_raw.to_string_lossy(),
+    ])?;
+    run_mount_cmd(&["-o", "remount,ro,bind", &lower_raw.to_string_lossy()])?;
+    mount_idmapped_bind(
+        lower_raw,
+        lower_mapped,
+        Some(userns_fd),
+        true,
+        false,
+        false,
+        false,
+    )
+    .map_err(|e| (1, format!("idmap Terrane lower: {e}")))?;
+    Ok(())
+}
+
+fn try_start_terrane_base_fuse(
+    rdir: &Path,
+    lower_mapped: &Path,
+    resolved: &ResolvedTree,
+    ipc_dir: &Path,
+    slot_uid: u32,
+) -> bool {
+    if !Path::new("/dev/fuse").exists() || ipc_dir.as_os_str().is_empty() {
+        return false;
+    }
+    let cache_sock = ipc_dir.join("cache.sock");
+    if !cache_sock.exists() {
+        return false;
+    }
+
+    let index_path = rdir.join("base.trnindex");
+    if fs::write(&index_path, &resolved.structural_index).is_err() {
+        return false;
+    }
+    let _ = fs::set_permissions(&index_path, fs::Permissions::from_mode(0o644));
+
+    let lease_id = try_acquire_cache_lease(
+        ipc_dir,
+        &resolved.sealed_file_ids,
+        SANDBOX_CACHE_LEASE_TTL_SECS,
+    )
+    .ok()
+    .flatten();
+
+    let uid_str = slot_uid.to_string();
+    let mut cmd = Command::new("terrane-fuse");
+    cmd.arg("--index")
+        .arg(&index_path)
+        .arg("--cache-socket")
+        .arg(&cache_sock)
+        .arg("--mountpoint")
+        .arg(lower_mapped)
+        .arg("--uid")
+        .arg(&uid_str)
+        .arg("--gid")
+        .arg(&uid_str)
+        .arg("--workers")
+        .arg("2")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(lid) = lease_id {
+        cmd.arg("--lease").arg(lid.to_string());
+    }
+
+    // SAFETY: Calling `setsid()` in the child after fork detaches the FUSE
+    // server from `aos-sbx-rootfs`'s session so it remains alive serving reads.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        if let Some(lid) = lease_id {
+            release_cache_lease(ipc_dir, lid);
+        }
+        return false;
+    };
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            unmount_all_under(lower_mapped);
+            if let Some(lid) = lease_id {
+                release_cache_lease(ipc_dir, lid);
+            }
+            return false;
+        }
+        if is_mountpoint(lower_mapped) && fs::read_dir(lower_mapped).is_ok() {
+            let _ = fs::write(rdir.join("base-fuse.pid"), pid.to_string());
+            if let Some(lid) = lease_id {
+                let payload = json!({
+                    "ipcDir": ipc_dir.to_string_lossy(),
+                    "leaseId": lid,
+                });
+                let _ = fs::write(rdir.join("base-fuse-lease.json"), payload.to_string());
+            }
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    unmount_all_under(lower_mapped);
+    if let Some(lid) = lease_id {
+        release_cache_lease(ipc_dir, lid);
+    }
+    false
+}
+
+fn teardown_terrane_base_fuse(rdir: &Path) {
+    let pid_path = rdir.join("base-fuse.pid");
+    if let Ok(raw) = fs::read_to_string(&pid_path)
+        && let Ok(pid) = raw.trim().parse::<i32>()
+        && pid > 1
+    {
+        // SAFETY: Sending SIGTERM to the detached `terrane-fuse` server we spawned.
+        unsafe {
+            let _ = libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    let _ = fs::remove_file(&pid_path);
+
+    let lease_path = rdir.join("base-fuse-lease.json");
+    if let Ok(raw) = fs::read_to_string(&lease_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(ipc_dir) = val.get("ipcDir").and_then(Value::as_str)
+        && let Some(lease_id) = val.get("leaseId").and_then(Value::as_u64)
+        && !ipc_dir.is_empty()
+    {
+        release_cache_lease(Path::new(ipc_dir), lease_id);
+    }
+    let _ = fs::remove_file(&lease_path);
+}
+
+fn ensure_xfs_terrane_base_dir(
+    resolved: &ResolvedTree,
+    digest_hex: &str,
+) -> Result<PathBuf, String> {
+    if digest_hex.is_empty() || !digest_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("invalid Terrane commit digest `{digest_hex}`"));
+    }
+    let bases_dir = Path::new(STATE_ROOT).join(".bases");
+    let target = bases_dir.join(format!("terrane-{digest_hex}"));
+    if target.is_dir() {
+        return Ok(target);
+    }
+
+    fs::create_dir_all(&bases_dir).map_err(|e| format!("mkdir {}: {e}", bases_dir.display()))?;
+    let tmp = bases_dir.join(format!(".terrane-{digest_hex}.tmp.{}", std::process::id()));
+    if tmp.exists() {
+        make_tree_removable(&tmp);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    if let Err(err) = materialize_terrane_tree(resolved, &tmp, None) {
+        make_tree_removable(&tmp);
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+
+    match fs::rename(&tmp, &target) {
+        Ok(()) => Ok(target),
+        Err(_) if target.is_dir() => {
+            make_tree_removable(&tmp);
+            let _ = fs::remove_dir_all(&tmp);
+            Ok(target)
+        }
+        Err(err) => {
+            make_tree_removable(&tmp);
+            let _ = fs::remove_dir_all(&tmp);
+            Err(format!("commit Terrane base dir: {err}"))
+        }
+    }
+}
+
 fn copy_base_tree(src: &Path, dst: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
     let ft = meta.file_type();
@@ -795,7 +1202,10 @@ fn copy_base_tree(src: &Path, dst: &Path) -> io::Result<()> {
     } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("unsupported entry type in base image: {}", src.display()),
+            format!(
+                "unsupported entry type in base root tree: {}",
+                src.display()
+            ),
         ));
     }
     Ok(())

@@ -2,7 +2,7 @@
 # Host policy
 
 A root-owned policy file sets what any user may ask of the host: how many
-sandboxes a user may have, and which base images, attachment sources, secret
+sandboxes a user may have, and which base root trees, attachment sources, secret
 sources, network destinations, and published ports a spec may name. The
 daemon reads the file at each request and keeps no copy.
 

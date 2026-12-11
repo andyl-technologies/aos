@@ -22,7 +22,7 @@ use crate::spec::{
 pub const MAX_FRAME: usize = 2_097_152;
 
 /// Every valid request verb (`do` field).
-pub const VERBS: [&str; 36] = [
+pub const VERBS: [&str; 38] = [
     "list",
     "limits",
     "create",
@@ -45,6 +45,7 @@ pub const VERBS: [&str; 36] = [
     "job",
     "dial",
     "snapshot",
+    "snapshot-publish",
     "restore",
     "snapshot-delete",
     "roots",
@@ -59,6 +60,7 @@ pub const VERBS: [&str; 36] = [
     "share",
     "cache-clear",
     "repair",
+    "config-sync",
 ];
 
 /// Encodes `payload` with its 4-byte big-endian length prefix.
@@ -232,7 +234,14 @@ pub enum Request {
         /// Snapshot name.
         name: String,
     },
-    /// Restore from a named snapshot.
+    /// Publish a named snapshot to a Terrane ref.
+    SnapshotPublish {
+        /// Sandbox ID.
+        id: u64,
+        /// Snapshot name.
+        name: String,
+    },
+    /// Restore from a named snapshot or Terrane snapshot ref.
     Restore {
         /// Sandbox ID.
         id: u64,
@@ -326,6 +335,8 @@ pub enum Request {
     CacheClear(u64),
     /// Reconcile/tear down residue on a stopped sandbox.
     Repair(u64),
+    /// Atomically stage and hot-swap host-layered Nix configuration modules.
+    ConfigSync(u64),
 }
 
 /// Authorization dispatch classification for a request (`Sandbox.Wire.Kind`).
@@ -368,6 +379,7 @@ impl Request {
             Self::Job { .. } => "job",
             Self::Dial { .. } => "dial",
             Self::Snapshot { .. } => "snapshot",
+            Self::SnapshotPublish { .. } => "snapshot-publish",
             Self::Restore { .. } => "restore",
             Self::SnapshotDelete { .. } => "snapshot-delete",
             Self::Roots { .. } => "roots",
@@ -382,6 +394,7 @@ impl Request {
             Self::Share { .. } => "share",
             Self::CacheClear(_) => "cache-clear",
             Self::Repair(_) => "repair",
+            Self::ConfigSync(_) => "config-sync",
         }
     }
 
@@ -411,11 +424,12 @@ impl Request {
             Self::Job { id, .. } => RequestKind::Operate(id, Op::Job),
             Self::Dial { id, .. } => RequestKind::Operate(id, Op::Dial),
             Self::Snapshot { id, .. } => RequestKind::Operate(id, Op::Snapshot),
+            Self::SnapshotPublish { id, .. } => RequestKind::Operate(id, Op::Export),
             Self::Restore { id, .. } => RequestKind::Operate(id, Op::Restore),
             Self::SnapshotDelete { id, .. } | Self::ExportDelete { id, .. } => {
                 RequestKind::Operate(id, Op::Prune)
             }
-            Self::Roots { id, .. } => RequestKind::Operate(id, Op::Update),
+            Self::Roots { id, .. } | Self::ConfigSync(id) => RequestKind::Operate(id, Op::Update),
             Self::Attach { id, .. } => RequestKind::Operate(id, Op::Attach),
             Self::Detach { id, .. } => RequestKind::Operate(id, Op::Detach),
             Self::Export { id, .. } => RequestKind::Operate(id, Op::Export),
@@ -499,10 +513,22 @@ impl Request {
                 id: get_u64(obj, "sandbox")?,
                 name: get_str(obj, "name")?.to_string(),
             }),
-            "restore" => Ok(Self::Restore {
+            "snapshot-publish" => Ok(Self::SnapshotPublish {
                 id: get_u64(obj, "sandbox")?,
                 name: get_str(obj, "name")?.to_string(),
             }),
+            "restore" => {
+                let id = get_u64(obj, "sandbox")?;
+                let name = if let Some(n) = get_opt_str(obj, "name")? {
+                    n.to_string()
+                } else if let Some(ft) = obj.get("from_terrane") {
+                    let ft_obj = as_object(ft, "from_terrane")?;
+                    get_str(ft_obj, "ref")?.to_string()
+                } else {
+                    return Err(field_err("name", "missing restore name or from_terrane"));
+                };
+                Ok(Self::Restore { id, name })
+            }
             "snapshot-delete" => Ok(Self::SnapshotDelete {
                 id: get_u64(obj, "sandbox")?,
                 name: get_str(obj, "name")?.to_string(),
@@ -578,6 +604,7 @@ impl Request {
             }
             "cache-clear" => Ok(Self::CacheClear(get_u64(obj, "sandbox")?)),
             "repair" => Ok(Self::Repair(get_u64(obj, "sandbox")?)),
+            "config-sync" => Ok(Self::ConfigSync(get_u64(obj, "sandbox")?)),
             other => Err(field_err("do", &format!("unknown verb {other}"))),
         }
     }

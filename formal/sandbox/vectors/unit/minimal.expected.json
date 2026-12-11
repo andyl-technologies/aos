@@ -42,5 +42,7 @@
   "--bind=/run/aos-sandbox/42/store:/nix/store",
   "--bind-ro=/nix/store/3kq9d0v1m2xa-aos-sbx-init",
   "--bind-ro=/run/aos-sandbox/42/mnt:/mnt",
+  "--bind-ro=/run/aos-sandbox/42/config:/run/host/config",
+  "--bind-ro=/run/aos-sandbox/42/host-profile:/run/host/profile",
   "--",
   "/nix/store/3kq9d0v1m2xa-aos-sbx-init"]}

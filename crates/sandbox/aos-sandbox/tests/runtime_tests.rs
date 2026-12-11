@@ -572,7 +572,7 @@ fn store_helper_job_parsing_and_mountinfo_scanning() {
     let valid = json!({
         "desired": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-jq-1.7"],
         "init": "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-aos-sbx-init-0.1.0",
-        "base": "/nix/store/cccccccccccccccccccccccccccccccc-aos-sandbox-base-image-0.1.0",
+        "base": "/nix/store/cccccccccccccccccccccccccccccccc-aos-sandbox-base-0.1.0",
     });
     let parsed = parse_store_sync_job(&valid).expect("valid store job");
     assert_eq!(parsed.desired.len(), 1);
@@ -802,10 +802,30 @@ fn pr7_cli_signals_completions_and_git_sanitization() {
 
     // Extended CLI parsing for PR #7 commands and flags.
     let s = |arr: &[&str]| arr.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
-    assert!(parse_cli(&s(&["create", "dev", "--dry-run", "--profile", "rust", "--json"])).is_ok());
+    assert!(
+        parse_cli(&s(&[
+            "create",
+            "dev",
+            "--dry-run",
+            "--profile",
+            "rust",
+            "--json"
+        ]))
+        .is_ok()
+    );
     assert!(parse_cli(&s(&["configure", "dev", "--disk", "1G", "--dry-run"])).is_ok());
     assert!(parse_cli(&s(&["fork", "dev", "dev2", "--from-snapshot", "snap1"])).is_ok());
-    assert!(parse_cli(&s(&["exec", "dev", "--timeout", "10", "--shell", "echo hi"])).is_ok());
+    assert!(
+        parse_cli(&s(&[
+            "exec",
+            "dev",
+            "--timeout",
+            "10",
+            "--shell",
+            "echo hi"
+        ]))
+        .is_ok()
+    );
     assert!(parse_cli(&s(&["attach", "dev", "data", "/tmp", "--noexec"])).is_ok());
     assert!(parse_cli(&s(&["job", "kill", "dev", "1", "--signal", "TERM"])).is_ok());
     assert!(parse_cli(&s(&["cache", "status", "dev", "--json"])).is_ok());
@@ -813,7 +833,17 @@ fn pr7_cli_signals_completions_and_git_sanitization() {
     assert!(parse_cli(&s(&["inspect-files", "dev", "--json"])).is_ok());
     assert!(parse_cli(&s(&["export", "git-bundle", "dev", "/tmp/out.bundle"])).is_ok());
     assert!(parse_cli(&s(&["store", "install", "dev", "nixpkgs#hello"])).is_ok());
-    assert!(parse_cli(&s(&["events", "dev", "--audit-only", "--json-lines", "--resume-after", "c1"])).is_ok());
+    assert!(
+        parse_cli(&s(&[
+            "events",
+            "dev",
+            "--audit-only",
+            "--json-lines",
+            "--resume-after",
+            "c1"
+        ]))
+        .is_ok()
+    );
 
     // Attachment `noexec` JSON round-trip preserves default omission and explicit true.
     let att = Attachment {
@@ -830,8 +860,14 @@ fn pr7_cli_signals_completions_and_git_sanitization() {
     for shell in ["bash", "fish", "zsh"] {
         let script = generate_completions("aos-sandbox", shell).expect("completions");
         assert!(script.contains("hibernate"), "{shell} missing hibernate");
-        assert!(script.contains("inspect-files"), "{shell} missing inspect-files");
-        assert!(script.contains("completions"), "{shell} missing completions");
+        assert!(
+            script.contains("inspect-files"),
+            "{shell} missing inspect-files"
+        );
+        assert!(
+            script.contains("completions"),
+            "{shell} missing completions"
+        );
     }
 
     // `.git/config` sanitization strips dangerous hooks/exec keys while preserving safe config.
@@ -853,21 +889,38 @@ fn pr7_cli_signals_completions_and_git_sanitization() {
     let clean = sanitize_git_config(hostile_cfg);
     assert!(clean.contains("repositoryformatversion = 0"), "{clean}");
     assert!(clean.contains("https://example.com/repo.git"), "{clean}");
-    for forbidden in ["fsmonitor", "sshCommand", "hooksPath", "credential", "smudge", "!evil"] {
-        assert!(!clean.contains(forbidden), "leaked `{forbidden}` in:\n{clean}");
+    for forbidden in [
+        "fsmonitor",
+        "sshCommand",
+        "hooksPath",
+        "credential",
+        "smudge",
+        "!evil",
+    ] {
+        assert!(
+            !clean.contains(forbidden),
+            "leaked `{forbidden}` in:\n{clean}"
+        );
     }
 
     // `prepare_sanitized_git_seed` strips `.git/hooks/` and sanitizes `.git/config`.
     let tmp = tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(repo.join(".git/hooks")).expect("mkdir hooks");
-    fs::write(repo.join(".git/hooks/post-checkout"), b"#!/bin/sh\necho pwn\n").expect("hook");
+    fs::write(
+        repo.join(".git/hooks/post-checkout"),
+        b"#!/bin/sh\necho pwn\n",
+    )
+    .expect("hook");
     fs::write(repo.join(".git/config"), hostile_cfg).expect("config");
     fs::write(repo.join("README.md"), b"hello\n").expect("readme");
 
     let staged = prepare_sanitized_git_seed(&repo).expect("sanitized git seed");
     assert!(staged.join("README.md").is_file());
-    assert!(!staged.join(".git/hooks").exists(), ".git/hooks must be stripped");
+    assert!(
+        !staged.join(".git/hooks").exists(),
+        ".git/hooks must be stripped"
+    );
     let staged_cfg = fs::read_to_string(staged.join(".git/config")).expect("read staged config");
     assert!(!staged_cfg.contains("fsmonitor"));
     assert!(staged_cfg.contains("repositoryformatversion = 0"));
@@ -948,8 +1001,11 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
     fs::create_dir_all(src_dir.join("sub")).expect("mkdir src");
     fs::write(src_dir.join("sub/data.txt"), b"v1-payload\n").expect("write data");
     fs::write(src_dir.join("sub/run.sh"), b"#!/bin/sh\necho hi\n").expect("write run.sh");
-    fs::set_permissions(src_dir.join("sub/run.sh"), fs::Permissions::from_mode(0o755))
-        .expect("chmod run.sh");
+    fs::set_permissions(
+        src_dir.join("sub/run.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .expect("chmod run.sh");
     std::os::unix::fs::symlink("data.txt", src_dir.join("sub/link.txt")).expect("symlink");
 
     // 1. Publish v1 to `heads/artifacts` in `public`.
@@ -974,7 +1030,10 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
     let out1 = tmp.path().join("out1");
     let idx1 = tmp.path().join("out1.trnindex");
     materialize_terrane_tree(&resolved1, &out1, Some(&idx1)).expect("materialize v1");
-    assert_eq!(fs::read_to_string(out1.join("data.txt")).expect("read"), "v1-payload\n");
+    assert_eq!(
+        fs::read_to_string(out1.join("data.txt")).expect("read"),
+        "v1-payload\n"
+    );
     assert_eq!(
         fs::read_link(out1.join("link.txt")).expect("readlink"),
         PathBuf::from("data.txt")
@@ -999,7 +1058,10 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
         resolve_terrane_tree(&store_url, "public", "heads/artifacts", "sub").expect("resolve v2");
     let out2 = tmp.path().join("out2");
     materialize_terrane_tree(&resolved2, &out2, None).expect("materialize v2");
-    assert_eq!(fs::read_to_string(out2.join("data.txt")).expect("read"), "v2-payload\n");
+    assert_eq!(
+        fs::read_to_string(out2.join("data.txt")).expect("read"),
+        "v2-payload\n"
+    );
 
     // 4. Verify CLI parsing for new Terrane commands and attachment JSON roundtrip.
     let inv = parse(&[
@@ -1042,10 +1104,14 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
         write: false,
         noexec: true,
     };
-    assert_eq!(Attachment::from_json(&att.to_json()).expect("roundtrip"), att);
+    assert_eq!(
+        Attachment::from_json(&att.to_json()).expect("roundtrip"),
+        att
+    );
 
     // 5. Verify fail-closed issuer trust rejection (`terrane-trust` policy).
-    let fake_issuer = vec!["0000000000000000000000000000000000000000000000000000000000000000".to_string()];
+    let fake_issuer =
+        vec!["0000000000000000000000000000000000000000000000000000000000000000".to_string()];
     let untrusted = resolve_terrane_tree_verified(
         &store_url,
         "public",
@@ -1054,7 +1120,10 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
         &fake_issuer,
         false,
     );
-    assert!(untrusted.is_err(), "commit from untrusted signer must fail closed");
+    assert!(
+        untrusted.is_err(),
+        "commit from untrusted signer must fail closed"
+    );
 
     // 6. Verify canonical Terrane domain syntax (`public` / `private/<name>`) and `refresh` parsing.
     assert!(valid_terrane_domain("public"));
@@ -1138,14 +1207,9 @@ fn guest_identity_resolution_and_login_shell_ux() {
     };
 
     // 1. Named user resolves UID, primary GID, account shell, and supplementary groups.
-    let by_name = resolve_guest_identity_from_root(
-        tmp.path(),
-        &spec,
-        &base_cmd,
-        Some("sandbox"),
-        None,
-    )
-    .expect("resolve sandbox");
+    let by_name =
+        resolve_guest_identity_from_root(tmp.path(), &spec, &base_cmd, Some("sandbox"), None)
+            .expect("resolve sandbox");
     assert_eq!(by_name.uid, 1000);
     assert_eq!(by_name.gid, 1000);
     assert_eq!(by_name.groups, vec![1000, 10, 2000]);
@@ -1369,5 +1433,597 @@ fn first_boot_config_flag_parsing_and_layout() {
     );
 
     // 3. Persistent `Item::Config` path sits beneath the sandbox directory.
-    assert_eq!(Item::Config.path(7), "/var/lib/aos-sandbox/sandboxes/7/config");
+    assert_eq!(
+        Item::Config.path(7),
+        "/var/lib/aos-sandbox/sandboxes/7/config"
+    );
+}
+
+#[test]
+fn live_config_sync_cli_unit_and_helper_contract() {
+    use aos_sandbox_core::cli::parse;
+    use aos_sandbox_core::daemon::{ProcedureContext, procedure};
+    use aos_sandbox_core::helpers::HelperCall;
+    use aos_sandbox_core::layout::Runtime;
+    use aos_sandbox_core::lifecycle::Op;
+    use aos_sandbox_core::spec::{Limits, Network, Spec};
+    use aos_sandbox_core::unit::{UnitHost, argv as unit_argv};
+    use aos_sandbox_core::wire::{Request, RequestKind};
+
+    let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+
+    // 1. `config sync` CLI parsing: repeatable `--config`, `--apply`, `--clear`, `--json`.
+    let sync_inv = parse(&s(&[
+        "config", "sync", "dev", "--config", "./a.nix", "--config", "./b.nix", "--apply", "--json",
+    ]))
+    .expect("parse config sync");
+    assert_eq!(sync_inv.command.words, &["config", "sync"]);
+    assert_eq!(sync_inv.command.sends, "config-sync");
+    assert_eq!(sync_inv.args, vec!["dev"]);
+    assert!(
+        sync_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "apply" && v.is_none())
+    );
+    assert!(
+        sync_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "json" && v.is_none())
+    );
+
+    let clear_inv = parse(&s(&["config", "sync", "dev", "--clear", "--apply"]))
+        .expect("parse config sync --clear");
+    assert_eq!(clear_inv.command.sends, "config-sync");
+    assert!(
+        clear_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "clear" && v.is_none())
+    );
+
+    // 2. `config add/replace/remove/apply/rollback/status/list/diff/discard` CLI parsing.
+    let add_inv = parse(&s(&[
+        "config",
+        "add",
+        "dev",
+        "./custom.nix",
+        "--name",
+        "10-custom.nix",
+        "--json",
+    ]))
+    .expect("parse config add");
+    assert_eq!(add_inv.command.words, &["config", "add"]);
+    assert_eq!(add_inv.command.sends, "exec");
+    assert_eq!(add_inv.args, vec!["dev", "./custom.nix"]);
+    assert!(
+        add_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "name" && v.as_deref() == Some("10-custom.nix"))
+    );
+
+    let replace_inv = parse(&s(&[
+        "config",
+        "replace",
+        "dev",
+        "10-custom.nix",
+        "./custom-v2.nix",
+    ]))
+    .expect("parse config replace");
+    assert_eq!(replace_inv.command.words, &["config", "replace"]);
+    assert_eq!(
+        replace_inv.args,
+        vec!["dev", "10-custom.nix", "./custom-v2.nix"]
+    );
+
+    let remove_inv =
+        parse(&s(&["config", "remove", "dev", "10-custom.nix"])).expect("parse config remove");
+    assert_eq!(remove_inv.command.words, &["config", "remove"]);
+    assert_eq!(remove_inv.args, vec!["dev", "10-custom.nix"]);
+
+    let apply_inv = parse(&s(&["config", "apply", "dev", "--json"])).expect("parse config apply");
+    assert_eq!(apply_inv.command.words, &["config", "apply"]);
+    assert_eq!(apply_inv.command.sends, "exec");
+
+    let rollback_inv = parse(&s(&["config", "rollback", "dev", "--generation", "3"]))
+        .expect("parse config rollback");
+    assert_eq!(rollback_inv.command.words, &["config", "rollback"]);
+    assert!(
+        rollback_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "generation" && v.as_deref() == Some("3"))
+    );
+
+    for sub in ["status", "list", "diff", "discard"] {
+        let inv = parse(&s(&["config", sub, "dev", "--json"])).expect("parse config query");
+        assert_eq!(inv.command.words, &["config", sub]);
+        assert_eq!(inv.command.sends, "exec");
+    }
+
+    // 3. `Runtime::Config` mount placement sits unconditionally right after `/mnt`.
+    assert_eq!(Runtime::Config.path(42), "/run/aos-sandbox/42/config");
+    let host = UnitHost {
+        id: 42,
+        slot: 0,
+        uid_base: 1_073_741_824,
+        init: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-sbx-init".to_string(),
+    };
+    let spec = Spec {
+        version: 1,
+        name: "dev".to_string(),
+        base: "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-aos-sandbox-base".to_string(),
+        roots: Vec::new(),
+        limits: Limits {
+            memory: 512 * 1024 * 1024,
+            cpu: 200,
+            tasks: 256,
+            disk: 256 * 1024 * 1024,
+        },
+        fuse: false,
+        network: Network::default(),
+        attachments: Vec::new(),
+        secrets: Vec::new(),
+        sockets: Vec::new(),
+        caches: Vec::new(),
+        user: 0,
+        group: 0,
+        workdir: "/work".to_string(),
+        env: Vec::new(),
+    };
+    let rendered = unit_argv(&host, &spec);
+    let mnt_idx = rendered
+        .iter()
+        .position(|a| a == "--bind-ro=/run/aos-sandbox/42/mnt:/mnt")
+        .expect("mnt bind present");
+    assert_eq!(
+        rendered.get(mnt_idx + 1).map(String::as_str),
+        Some("--bind-ro=/run/aos-sandbox/42/config:/run/host/config")
+    );
+
+    // 4. `HelperCall::RootfsConfigSync` argv and `Request::ConfigSync` procedure.
+    assert_eq!(
+        HelperCall::RootfsConfigSync(42).argv(),
+        vec!["aos-sbx-rootfs", "config-sync", "--id=42"]
+    );
+    let req = Request::from_json(&json!({"version": 1, "do": "config-sync", "sandbox": 42}))
+        .expect("decode config-sync request");
+    assert_eq!(req, Request::ConfigSync(42));
+    assert_eq!(req.kind(), RequestKind::Operate(42, Op::Update));
+
+    let active_effects: Vec<String> = procedure(
+        ProcedureContext {
+            active: true,
+            fresh: 0,
+        },
+        &req,
+    )
+    .into_iter()
+    .map(|e| e.display_text())
+    .collect();
+    assert_eq!(
+        active_effects,
+        vec![
+            "lock 42",
+            "check authorize",
+            "audit",
+            "call aos-sbx-rootfs config-sync --id=42",
+            "reply",
+        ]
+    );
+
+    let stopped_effects: Vec<String> = procedure(
+        ProcedureContext {
+            active: false,
+            fresh: 0,
+        },
+        &req,
+    )
+    .into_iter()
+    .map(|e| e.display_text())
+    .collect();
+    assert_eq!(
+        stopped_effects,
+        vec!["lock 42", "check authorize", "audit", "reply"]
+    );
+}
+
+#[test]
+fn pr_e_host_profile_path_host_registry_terrane_base_and_snapshots() {
+    use aos_sandbox::cli_app::build_apm_install_argv;
+    use aos_sandbox::snapshot_terrane::{
+        SNAPSHOT_SCHEMA, UpperMeta, UpperMetaEntry, replay_upper_meta,
+    };
+    use aos_sandbox::store_helper::{parse_store_sync_job, sync_host_profile_dir};
+    use aos_sandbox::systemd::build_nspawn_argv;
+    use aos_sandbox_core::cli::parse;
+    use aos_sandbox_core::host_policy::{HostPolicy, Refusal, TerranePolicy};
+    use aos_sandbox_core::init_proto::{Account, EnvValue, environment};
+    use aos_sandbox_core::layout::Runtime;
+    use aos_sandbox_core::lifecycle::Op;
+    use aos_sandbox_core::spec::{
+        Limits, Network, Spec, parse_terrane_base, valid_base, valid_terrane_base,
+    };
+    use aos_sandbox_core::unit::{UnitHost, argv as unit_argv};
+    use aos_sandbox_core::wire::{ExecCommand, Request, RequestKind};
+
+    let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+    let mut spec = Spec {
+        version: 1,
+        name: "dev".to_string(),
+        base: "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-aos-sandbox-base".to_string(),
+        roots: Vec::new(),
+        limits: Limits {
+            memory: 512 * 1024 * 1024,
+            cpu: 200,
+            tasks: 256,
+            disk: 256 * 1024 * 1024,
+        },
+        fuse: false,
+        network: Network::default(),
+        attachments: Vec::new(),
+        secrets: Vec::new(),
+        sockets: Vec::new(),
+        caches: Vec::new(),
+        user: 0,
+        group: 0,
+        workdir: "/work".to_string(),
+        env: Vec::new(),
+    };
+
+    // 1. Default non-login `exec` PATH places per-user/root profile before
+    //    `/run/host/profile/{bin,sbin}`, system profile, and `/usr/local/bin`.
+    let env = environment(
+        &spec,
+        &Account {
+            name: "root".to_string(),
+            home: "/root".to_string(),
+            shell: "/bin/sh".to_string(),
+        },
+        &ExecCommand {
+            argv: vec!["env".to_string()],
+            env: Vec::new(),
+            user: None,
+            group: None,
+            workdir: None,
+            tty: false,
+            detach: false,
+            limit: 65_536,
+        },
+        None,
+    );
+    let path_val = env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v)
+        .expect("PATH present in exec environment");
+    assert_eq!(
+        path_val,
+        &EnvValue::Literal(
+            "/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/run/host/profile/bin:/run/host/profile/sbin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin"
+                .to_string()
+        )
+    );
+
+    // 2. `Runtime::HostProfile` layout, unit placement immediately after
+    //    `/run/host/config`, and live symlink sync without touching `usr/local/bin`.
+    assert_eq!(
+        Runtime::HostProfile.path(42),
+        "/run/aos-sandbox/42/host-profile"
+    );
+    let host = UnitHost {
+        id: 42,
+        slot: 0,
+        uid_base: 1_073_741_824,
+        init: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-sbx-init".to_string(),
+    };
+    let rendered = unit_argv(&host, &spec);
+    let cfg_idx = rendered
+        .iter()
+        .position(|a| a == "--bind-ro=/run/aos-sandbox/42/config:/run/host/config")
+        .expect("config bind present");
+    assert_eq!(
+        rendered.get(cfg_idx + 1).map(String::as_str),
+        Some("--bind-ro=/run/aos-sandbox/42/host-profile:/run/host/profile")
+    );
+
+    let tmp = tempdir().expect("pr_e tmp");
+    let fake_profile = tmp.path().join("host-profile");
+    let fake_upper_usr_local = tmp.path().join("upper/usr/local/bin");
+    fs::create_dir_all(&fake_upper_usr_local).expect("mkdir upper/usr/local/bin");
+    let pkg_a = tmp.path().join("pkg-a");
+    let pkg_b = tmp.path().join("pkg-b");
+    fs::create_dir_all(pkg_a.join("bin")).expect("mkdir pkg-a/bin");
+    fs::create_dir_all(pkg_a.join("sbin")).expect("mkdir pkg-a/sbin");
+    fs::create_dir_all(pkg_b.join("bin")).expect("mkdir pkg-b/bin");
+    fs::write(pkg_a.join("bin/rg"), b"#!/bin/sh\n").expect("write rg");
+    fs::write(pkg_a.join("sbin/adm"), b"#!/bin/sh\n").expect("write adm");
+    fs::write(pkg_b.join("bin/jq"), b"#!/bin/sh\n").expect("write jq");
+
+    sync_host_profile_dir(&fake_profile, &[pkg_a.to_string_lossy().into_owned()]);
+    assert_eq!(
+        fs::read_link(fake_profile.join("bin/rg")).expect("rg symlink"),
+        pkg_a.join("bin/rg")
+    );
+    assert_eq!(
+        fs::read_link(fake_profile.join("sbin/adm")).expect("adm symlink"),
+        pkg_a.join("sbin/adm")
+    );
+    // Add a fake stale `/nix/store/` symlink and confirm pruning on re-sync.
+    std::os::unix::fs::symlink(
+        "/nix/store/cccccccccccccccccccccccccccccccc-old/bin/oldtool",
+        fake_profile.join("bin/oldtool"),
+    )
+    .expect("stale symlink");
+    sync_host_profile_dir(&fake_profile, &[pkg_b.to_string_lossy().into_owned()]);
+    assert!(!fake_profile.join("bin/oldtool").exists());
+    assert_eq!(
+        fs::read_link(fake_profile.join("bin/jq")).expect("jq symlink"),
+        pkg_b.join("bin/jq")
+    );
+    assert!(
+        fs::read_dir(&fake_upper_usr_local)
+            .expect("read upper")
+            .next()
+            .is_none(),
+        "upper/usr/local/bin must never be mutated"
+    );
+
+    // 3. `hostRegistry` policy parsing/serialization, nspawn `--bind-ro` placement,
+    //    and `build_apm_install_argv`.
+    let reg_dir = tmp.path().join("host-registry");
+    fs::create_dir_all(&reg_dir).expect("mkdir host-registry");
+    let reg_str = reg_dir.to_string_lossy().into_owned();
+    let policy_json = json!({
+        "users": 1000,
+        "admins": 1001,
+        "uidBase": 1_073_741_824u64,
+        "projectBase": 100_000u64,
+        "subnet": "10.200.0.0/16",
+        "capacity": 8,
+        "pool": 10_000_000_000u64,
+        "maxPerUser": 4,
+        "maxDisk": 1_000_000_000u64,
+        "maxMemory": 2_000_000_000u64,
+        "maxCpu": 400,
+        "maxTasks": 512,
+        "bases": [
+            "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-aos-sandbox-base",
+            "terrane:heads/aos-base",
+            "terrane:private/team:heads/dev"
+        ],
+        "hostRegistry": reg_str,
+        "attachRoots": ["~"],
+        "secretRoots": ["~"],
+        "socketRoots": ["~"],
+        "destinations": [],
+        "internet": false,
+        "publishLow": 10_000,
+        "publishHigh": 20_000,
+        "init": "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-sbx-init",
+        "terrane": {
+            "enabled": true,
+            "store": "file:///var/lib/terrane",
+            "ipcDir": "/run/terrane",
+            "domains": ["public"],
+            "issuers": []
+        }
+    });
+    let mut policy = HostPolicy::from_json(&policy_json).expect("parse host policy");
+    assert_eq!(policy.host_registry.as_deref(), Some(reg_str.as_str()));
+    assert_eq!(
+        policy
+            .to_json()
+            .get("hostRegistry")
+            .and_then(|v| v.as_str()),
+        Some(reg_str.as_str())
+    );
+
+    let with_reg = build_nspawn_argv("systemd-nspawn", &host, &spec, Some(&reg_str));
+    let sep_idx = with_reg.iter().position(|a| a == "--").expect("-- sep");
+    assert_eq!(
+        with_reg.get(sep_idx - 1).map(String::as_str),
+        Some(format!("--bind-ro={reg_str}:/run/host/registry").as_str())
+    );
+    let without_reg = build_nspawn_argv(
+        "systemd-nspawn",
+        &host,
+        &spec,
+        Some("/nonexistent/host/registry"),
+    );
+    assert!(
+        !without_reg
+            .iter()
+            .any(|a| a.ends_with(":/run/host/registry"))
+    );
+
+    assert_eq!(
+        build_apm_install_argv(&s(&["ripgrep", "jq"]), true),
+        vec![
+            "apm",
+            "install",
+            "--yes",
+            "--registry",
+            "file:///run/host/registry",
+            "ripgrep",
+            "jq"
+        ]
+    );
+    assert_eq!(
+        build_apm_install_argv(&s(&["ripgrep"]), false),
+        vec!["apm", "install", "--yes", "ripgrep"]
+    );
+
+    // 4. Terrane base validation, policy enforcement, and `store_helper` base skipping.
+    assert!(valid_terrane_base("terrane:heads/aos-base"));
+    assert_eq!(
+        parse_terrane_base("terrane:private/team:heads/dev"),
+        Some(("private/team".to_string(), "heads/dev".to_string()))
+    );
+    assert!(!valid_terrane_base("terrane:heads/../escape"));
+    assert!(valid_base("terrane:heads/aos-base"));
+
+    spec.base = "terrane:heads/aos-base".to_string();
+    assert!(spec.problems().is_empty());
+    assert!(policy.allows_base(&spec.base));
+    assert!(policy.refusals("/home/alice", false, &spec).is_empty());
+
+    // Private domain not in `policy.terrane.domains` MUST be refused.
+    spec.base = "terrane:private/team:heads/dev".to_string();
+    assert!(!policy.allows_base(&spec.base));
+    assert_eq!(
+        policy.refusals("/home/alice", false, &spec),
+        vec![Refusal::Base]
+    );
+
+    // Disabling Terrane refuses even approved `terrane:` bases.
+    policy.terrane = TerranePolicy::default();
+    spec.base = "terrane:heads/aos-base".to_string();
+    assert!(!policy.allows_base(&spec.base));
+
+    let sync_job = parse_store_sync_job(&json!({
+        "desired": [],
+        "base": "terrane:heads/aos-base",
+    }))
+    .expect("parse store sync job with terrane base");
+    assert_eq!(sync_job.base, None);
+    assert!(
+        parse_store_sync_job(&json!({
+            "desired": [],
+            "base": "terrane:heads/../evil",
+        }))
+        .is_err()
+    );
+
+    // 5. `upper-meta.json` validation & `openat2(RESOLVE_BENEATH)` escape rejection.
+    let escape_upper = tmp.path().join("escape-upper");
+    let escape_outside = tmp.path().join("escape-outside");
+    fs::create_dir_all(&escape_upper).expect("mkdir escape-upper");
+    fs::create_dir_all(&escape_outside).expect("mkdir escape-outside");
+    fs::write(escape_outside.join("victim"), b"secret").expect("write victim");
+    std::os::unix::fs::symlink(&escape_outside, escape_upper.join("sym")).expect("symlink");
+    let bad_meta = UpperMeta {
+        schema: SNAPSHOT_SCHEMA.to_string(),
+        entries: vec![UpperMetaEntry {
+            path: "sym/victim".to_string(),
+            whiteout: false,
+            opaque: false,
+            uid: 0,
+            gid: 0,
+            mode: 0o600,
+        }],
+    };
+    assert!(replay_upper_meta(&escape_upper, &bad_meta).is_err());
+
+    // 6. CLI parsing & wire decoding for `store install`, `snapshot publish`,
+    //    `restore --from-terrane`, and `create --base terrane:...`.
+    let install_inv = parse(&s(&[
+        "store",
+        "install",
+        "dev",
+        "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep",
+        "jq",
+        "fd",
+    ]))
+    .expect("parse store install multi-arg");
+    assert_eq!(install_inv.command.words, &["store", "install"]);
+    assert_eq!(
+        install_inv.args,
+        vec!["dev", "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ripgrep"]
+    );
+    assert_eq!(install_inv.rest, vec!["jq", "fd"]);
+
+    let pub_inv = parse(&s(&[
+        "snapshot",
+        "publish",
+        "dev",
+        "snap1",
+        "--to",
+        "heads/snap1",
+        "--domain",
+        "private/team",
+        "--json",
+    ]))
+    .expect("parse snapshot publish");
+    assert_eq!(pub_inv.command.words, &["snapshot", "publish"]);
+    assert_eq!(pub_inv.command.sends, "snapshot-publish");
+    assert_eq!(pub_inv.args, vec!["dev", "snap1"]);
+    assert!(
+        pub_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "to" && v.as_deref() == Some("heads/snap1"))
+    );
+    assert!(
+        pub_inv
+            .flags
+            .iter()
+            .any(|(k, v)| k == "domain" && v.as_deref() == Some("private/team"))
+    );
+
+    let restore_local = parse(&s(&["restore", "dev", "snap1"])).expect("parse local restore");
+    assert_eq!(restore_local.args, vec!["dev", "snap1"]);
+
+    let restore_terrane = parse(&s(&[
+        "restore",
+        "dev",
+        "--from-terrane",
+        "heads/snap1",
+        "--domain",
+        "public",
+        "--json",
+    ]))
+    .expect("parse terrane restore");
+    assert_eq!(restore_terrane.args, vec!["dev"]);
+    assert!(
+        restore_terrane
+            .flags
+            .iter()
+            .any(|(k, v)| k == "from-terrane" && v.as_deref() == Some("heads/snap1"))
+    );
+
+    let create_terrane = parse(&s(&["create", "dev", "--base", "terrane:heads/aos-base"]))
+        .expect("parse create with terrane base");
+    assert!(
+        create_terrane
+            .flags
+            .iter()
+            .any(|(k, v)| k == "base" && v.as_deref() == Some("terrane:heads/aos-base"))
+    );
+
+    let pub_req = Request::from_json(&json!({
+        "version": 1,
+        "do": "snapshot-publish",
+        "sandbox": 42,
+        "name": "snap1",
+        "to": "heads/snap1",
+        "domain": "public",
+    }))
+    .expect("decode snapshot-publish request");
+    assert_eq!(
+        pub_req,
+        Request::SnapshotPublish {
+            id: 42,
+            name: "snap1".to_string()
+        }
+    );
+    assert_eq!(pub_req.kind(), RequestKind::Operate(42, Op::Export));
+
+    let restore_req = Request::from_json(&json!({
+        "version": 1,
+        "do": "restore",
+        "sandbox": 42,
+        "from_terrane": {"ref": "heads/snap1", "domain": "public"},
+    }))
+    .expect("decode terrane restore request");
+    assert_eq!(
+        restore_req,
+        Request::Restore {
+            id: 42,
+            name: "heads/snap1".to_string()
+        }
+    );
 }

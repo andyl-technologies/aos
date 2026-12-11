@@ -155,7 +155,7 @@ def parsePolicy (j : Json) : Except String HostPolicy.HostPolicy := do
     maxMemory := ← j.getObjValAs? Nat "maxMemory"
     maxCpu := ← j.getObjValAs? Nat "maxCpu"
     maxTasks := ← j.getObjValAs? Nat "maxTasks"
-    images := textItems j "images"
+    bases := textItems j "bases"
     attachRoots := parseRoots j "attachRoots"
     secretRoots := parseRoots j "secretRoots"
     socketRoots := parseRoots j "socketRoots"
@@ -179,6 +179,7 @@ def parsePolicy (j : Json) : Except String HostPolicy.HostPolicy := do
     terraneIssuers := match j.getObjVal? "terrane" with
       | .ok t => textItems t "issuers"
       | .error _ => []
+    hostRegistry := textOpt j "hostRegistry"
   }
 
 end Reference

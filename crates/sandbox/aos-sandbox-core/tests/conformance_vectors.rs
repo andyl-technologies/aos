@@ -40,11 +40,13 @@ use aos_sandbox_core::init_proto::{
     accept_pty, environment, exit_status, identity, workdir,
 };
 use aos_sandbox_core::layout::{
-    Item, MAX_ID, Runtime, interface, netns, publish_unit, run_dir, sandbox_dir,
-    socket_unit, take_id, unit, view,
+    Item, MAX_ID, Runtime, interface, netns, publish_unit, run_dir, sandbox_dir, socket_unit,
+    take_id, unit, view,
 };
 use aos_sandbox_core::lifecycle::{Op, Phase, next as phase_next};
-use aos_sandbox_core::report::{AuditRecord, TRUSTED_MATCH, UnitState, console_match, observe_phase};
+use aos_sandbox_core::report::{
+    AuditRecord, TRUSTED_MATCH, UnitState, console_match, observe_phase,
+};
 use aos_sandbox_core::spec::{
     Allow, AttachSource, Attachment, Limits, Network, Spec, Target, parse_env_entry,
 };
@@ -916,6 +918,8 @@ fn run_layout_vector(input: &Value) -> Value {
         "root": Runtime::Root.path(id),
         "store": Runtime::Store.path(id),
         "mnt": Runtime::Mnt.path(id),
+        "config": Runtime::Config.path(id),
+        "hostProfile": Runtime::HostProfile.path(id),
         "execSocket": Runtime::ExecSocket.path(id),
         "secret": Runtime::Secret(name).path(id),
         "socket": Runtime::Socket(name).path(id),
@@ -1242,6 +1246,7 @@ fn dummy_request(verb: &str, id: u64, fresh: u64, name: String, seed: bool) -> R
         },
         "dial" => Request::Dial { id, port: 0 },
         "snapshot" => Request::Snapshot { id, name },
+        "snapshot-publish" => Request::SnapshotPublish { id, name },
         "restore" => Request::Restore { id, name },
         "snapshot-delete" => Request::SnapshotDelete { id, name },
         "roots" => Request::Roots {
@@ -1276,6 +1281,7 @@ fn dummy_request(verb: &str, id: u64, fresh: u64, name: String, seed: bool) -> R
         },
         "cache-clear" => Request::CacheClear(id),
         "repair" => Request::Repair(id),
+        "config-sync" => Request::ConfigSync(id),
         other => panic!("unknown verb {other}"),
     }
 }
@@ -1754,7 +1760,10 @@ fn run_caches_vector(input: &Value) -> Value {
     let mut seeds: BTreeMap<(u64, u64), u64> = BTreeMap::new();
     for s in input["seedEntries"].as_array().expect("seedEntries") {
         seeds.insert(
-            (s["seed"].as_u64().expect("seed"), s["key"].as_u64().expect("key")),
+            (
+                s["seed"].as_u64().expect("seed"),
+                s["key"].as_u64().expect("key"),
+            ),
             s["hostUid"].as_u64().expect("hostUid"),
         );
     }

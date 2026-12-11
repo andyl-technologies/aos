@@ -19,10 +19,12 @@
  "mnt": "/run/aos-sandbox/42/mnt",
  "lock": "/var/lib/aos-sandbox/sandboxes/42/lock",
  "interface": "sbx42",
+ "hostProfile": "/run/aos-sandbox/42/host-profile",
  "hostChain": "h_42",
  "gcroots": "/var/lib/aos-sandbox/sandboxes/42/gcroots",
  "export": "/var/lib/aos-sandbox/sandboxes/42/exports/r1",
  "execSocket": "/run/aos-sandbox/42/exec.sock",
  "egressChain": "e_42",
+ "config": "/run/aos-sandbox/42/config",
  "cache": "/var/lib/aos-sandbox/sandboxes/42/caches/2",
  "access": "/var/lib/aos-sandbox/sandboxes/42/access.json"}

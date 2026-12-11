@@ -47,6 +47,9 @@ in rec {
   mkImageLayout = import ./image-layout.nix baseDependencies;
   mkMultiPlatformIndex = import ./multi-platform-index.nix baseDependencies;
   mkDockerArchive = import ./docker-archive.nix baseDependencies;
+  mkContainerRoot = import ../container/root-tree.nix {
+    inherit lib mkDerivation coreutils findutils jq;
+  };
   mkEvidenceSourceGraph = import ./referrers-source-graph.nix {
     inherit lib mkDerivation coreutils jq;
   };

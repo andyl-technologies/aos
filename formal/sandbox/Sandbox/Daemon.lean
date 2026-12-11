@@ -97,8 +97,6 @@ inductive File where
 inductive Units where
   /-- `Layout.unit`: the sandbox itself. -/
   | sandbox
-  /-- `Layout.proxyUnit`. -/
-  | proxy
   /-- One socket and service pair per forwarded socket. -/
   | sockets
   /-- One socket and service pair per published port. -/
@@ -149,12 +147,12 @@ def raise (id : Nat) : Part → List Effect
   | .store => [.call (.storeSync id)]
   | .binds => [.call (.bindSync id)]
   | .publish => [.start .publish id]
-  | .unit => [.stage id, .start .proxy id, .start .sockets id, .start .sandbox id, .unstage id]
+  | .unit => [.stage id, .start .sockets id, .start .sandbox id, .unstage id]
 
 /-- What destroys a part. Stopping the unit thaws it first: a frozen unit
 cannot act on its stop signal. -/
 def lower (id : Nat) : Part → List Effect
-  | .unit => [.thaw id, .stop .sandbox id, .stop .sockets id, .stop .proxy id, .unstage id]
+  | .unit => [.thaw id, .stop .sandbox id, .stop .sockets id, .unstage id]
   | .publish => [.stop .publish id]
   | .binds => [.call (.bindDown id)]
   | .store => [.call (.storeDown id)]
@@ -217,6 +215,8 @@ def procedure (ctx : Context) : Wire.Request → List Effect
   | .dial id _ => [.lock id, .check .authorize, .audit, .call (.execDial id), .reply]
   | .snapshot id name =>
     [.lock id, .check .authorize, .audit, .call (.rootfsSnapshot id name), .reply]
+  | .snapshotPublish id _ =>
+    [.lock id, .check .authorize, .audit, .reply]
   | .restore id name =>
     [.lock id, .check .authorize, .audit, .call (.rootfsRestore id name), .write (.spec id),
      .reply]
@@ -251,6 +251,9 @@ def procedure (ctx : Context) : Wire.Request → List Effect
       [.write (.spec id), .reply]
   | .share id _ => [.lock id, .check .authorize, .audit, .write (.access id), .reply]
   | .cacheClear id => [.lock id, .check .authorize, .audit, .call (.rootfsCacheClear id), .reply]
+  | .configSync id =>
+    [.lock id, .check .authorize, .audit] ++ whenActive ctx [.call (.rootfsConfigSync id)] ++
+      [.reply]
 
 /-- What the daemon does for one sandbox directory when it starts. -/
 def recovery (id : Nat) (active : Bool) : List Effect :=

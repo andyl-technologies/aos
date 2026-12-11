@@ -267,7 +267,7 @@ theorem secret_env_entries_are_credentials (spec : Spec.Spec) (account : Init.Ac
   have h1 := foldl_intro
     (List.foldl Init.set
       (List.foldl Init.set []
-        [(t!"PATH", .literal t!"/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin"),
+        [(t!"PATH", .literal t!"/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/run/host/profile/bin:/run/host/profile/sbin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin"),
          (t!"HOME", .literal account.home), (t!"USER", .literal account.name),
          (t!"LOGNAME", .literal account.name), (t!"SHELL", .literal account.shell),
          (t!"CREDENTIALS_DIRECTORY", .literal t!"/run/host/credentials")])

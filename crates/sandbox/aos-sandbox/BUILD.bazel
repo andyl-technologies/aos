@@ -13,28 +13,28 @@ PACKAGE = aos_rust_package(
 )
 
 LIB_DEPS = [
+    "//crates/activation/aos-activation:aos_activation",
+    "//crates/core/aos-core:aos_core",
     "//crates/sandbox/aos-sandbox-core:aos_sandbox_core",
     "//crates/sandbox/aos-sbx-init:aos_sbx_init",
-    "//crates/terrane/terrane-authz:terrane_authz",
-    "//crates/terrane/terrane-cache-core:terrane_cache_core",
     "//crates/terrane/terrane-checkout:terrane_checkout",
     "//crates/terrane/terrane-core:terrane_core",
     "//crates/terrane/terrane-format:terrane_format",
     "//crates/terrane/terrane-host-ipc:terrane_host_ipc",
     "//crates/terrane/terrane-index:terrane_index",
-    "//crates/terrane/terrane-mount:terrane_mount",
     "//crates/terrane/terrane-pack:terrane_pack",
     "//crates/terrane/terrane-store:terrane_store",
-    "//crates/terrane/terrane-surfaces:terrane_surfaces",
-    "//crates/terrane/terrane-trust:terrane_trust",
+    "@aos_crates//:anyhow",
     "@aos_crates//:base64",
     "@aos_crates//:blake3",
     "@aos_crates//:bytes",
     "@aos_crates//:ed25519-dalek",
+    "@aos_crates//:hex",
     "@aos_crates//:libc",
     "@aos_crates//:rustix",
     "@aos_crates//:serde",
     "@aos_crates//:serde_json",
+    "@aos_crates//:sha2",
     "@aos_crates//:thiserror",
     "@aos_crates//:tokio",
     "@aos_crates//:zbus",
@@ -43,7 +43,10 @@ LIB_DEPS = [
 rust_library(
     name = "aos_sandbox",
     crate_name = "aos_sandbox",
-    srcs = glob(["src/*.rs"]),
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = LIB_DEPS,
@@ -60,6 +63,7 @@ rust_library(
     for bin_name in [
         "aos_sandbox",
         "aos_sandboxd",
+        "aos_sandbox_ability_handler",
         "aos_sbx_rootfs",
         "aos_sbx_exec",
         "aos_sbx_net",
@@ -73,4 +77,5 @@ rust_library(
 rust_test(
     name = "aos_sandbox_test",
     crate = ":aos_sandbox",
+    deps = ["@aos_crates//:tempfile"],
 )

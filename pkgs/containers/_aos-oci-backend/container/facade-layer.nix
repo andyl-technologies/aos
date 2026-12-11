@@ -42,15 +42,15 @@
     else if builtins.match "^[A-Za-z0-9][A-Za-z0-9._-]*$" layerName == null
     then oci.common.fail "facade layerName is invalid"
     else builtins.deepSeq [explicitEntries checkedExpectedCollisions] true;
+  facadeCommon = import ./facade-common.nix {inherit lib;};
   rootArguments = lib.concatMapStringsSep " " lib.escapeShellArg rootPaths;
-  explicitScripts =
-    lib.concatMapStringsSep "\n" (entry: ''
-      add_candidate \
-        ${lib.escapeShellArg entry.name} \
-        ${lib.escapeShellArg "explicit:${entry.name}"} \
-        ${lib.escapeShellArg entry.target}
-    '')
-    explicitEntries;
+  explicitScripts = facadeCommon.explicitFacadeScripts {
+    binDir = "root/usr/bin";
+    entriesFile = "entries.jsonl";
+    collisionsFile = "collisions.jsonl";
+    allowedPathsFile = "allowed-store-paths";
+    inherit explicitEntries;
+  };
   facadeSpec = {
     schema = "aos.container.facade-policy/v1";
     inherit layerName;
@@ -108,80 +108,11 @@ in
           : > entries.jsonl
           : > collisions.jsonl
 
-          add_candidate() {
-            candidate_name="$1"
-            candidate_source="$2"
-            candidate_path="$3"
-
-            [ -n "$candidate_name" ] \
-              || { echo "empty executable name in baked facade" >&2; exit 1; }
-            case "$candidate_name" in
-              .|..|*/*)
-                echo "unsafe executable name in baked facade: $candidate_name" >&2
-                exit 1
-                ;;
-            esac
-            jq -e -n --arg name "$candidate_name" \
-              '$name | (contains("\\n") or contains("\\r")) | not' >/dev/null \
-              || { echo "executable name contains a line separator" >&2; exit 1; }
-            if [ ! -f "$candidate_path" ] || [ ! -x "$candidate_path" ]; then
-              echo "baked facade candidate is not an executable file: $candidate_path" >&2
-              exit 1
-            fi
-            candidate_target=$(readlink -f "$candidate_path")
-            validate_store_symlink_target allowed-store-paths "$candidate_target" 1
-
-            destination="root/usr/bin/$candidate_name"
-            if [ -e "$destination" ] || [ -L "$destination" ]; then
-              winner_target=$(readlink "$destination")
-              if [ "$winner_target" = "$candidate_target" ]; then
-                return
-              fi
-              jq -cS -n \
-                --arg name "$candidate_name" \
-                --arg winner "$winner_target" \
-                --arg shadowed "$candidate_target" \
-                --arg shadowedSource "$candidate_source" \
-                '{
-                  name: $name,
-                  winner: $winner,
-                  shadowed: $shadowed,
-                  shadowedSource: $shadowedSource
-                }' >> collisions.jsonl
-              return
-            fi
-
-            ln -s "$candidate_target" "$destination"
-            jq -cS -n \
-              --arg name "$candidate_name" \
-              --arg source "$candidate_source" \
-              --arg target "$candidate_target" \
-              '{name: $name, source: $source, target: $target}' >> entries.jsonl
-          }
+          ${facadeCommon.facadeHelperScript}
 
           ${explicitScripts}
 
-          # Keep this loop order byte-for-byte aligned with systemPath:
-          # all package bin directories, then all package sbin directories.
-          for directory_name in bin sbin; do
-            for package_root in ${rootArguments}; do
-              candidate_directory="$package_root/$directory_name"
-              [ -d "$candidate_directory" ] || continue
-              for candidate_path in "$candidate_directory"/*; do
-                if [ ! -e "$candidate_path" ] && [ ! -L "$candidate_path" ]; then
-                  continue
-                fi
-                if [ ! -f "$candidate_path" ] || [ ! -x "$candidate_path" ]; then
-                  continue
-                fi
-                candidate_name=''${candidate_path##*/}
-                add_candidate \
-                  "$candidate_name" \
-                  "$package_root/$directory_name/$candidate_name" \
-                  "$candidate_path"
-              done
-            done
-          done
+          populate_facade_tree root/usr/bin entries.jsonl collisions.jsonl allowed-store-paths ${rootArguments}
 
           # Compare one line per record, without deduplication: an additional
           # provider for an already reviewed command is a new collision and
